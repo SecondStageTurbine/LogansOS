@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "neo-files"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "OT-88 F1b: the Files window (no_std + alloc): files-core's render model painted, its keys and pointer, the broker's answers; neo-worker's files-app runs it"
+
+[lib]
+name = "neo_files"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+# F1a: the listing, navigation, operations and render model.
+files-core = { path = "../files-core" }
+# The Files catalog (English and Spanish), for the broker's answers.
+i18n-core = { path = "../i18n-core", features = ["files"] }
+# The editor's text layer over neo-text (Inter), its US key table and its
+# click counter: the same drawing and keys as the editor's window.
+neo-editor = { path = "../neo-editor" }
+# The text layer's `Measure` (a line's width, for the size column).
+neo-edit-core = { path = "../neo-edit-core" }
+neo-text = { path = "../neo-text", features = ["inter"] }

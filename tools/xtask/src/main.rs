@@ -887,6 +887,109 @@ const DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     ),
     step(DESKTOP_EDITOR_ENDED_PROMPT, b"again\n"),
 ];
+/// OT-88 F1b, `desktop_files_boot`: the Spine's Files chip opens Files on
+/// its root, `/neofs/Documents` (the WM makes an empty `subdir` in it and
+/// moves the fixture's `notes.txt` and `blob.bin` into it), captured.
+/// N makes "New folder"; F2 (alone, until its dialog is drawn), ten
+/// Backspaces, `stale` and Enter rename it;
+/// End, C copies `notes.txt`; Home, Enter opens `stale`; V pastes. Super+Tab
+/// to Arthur: the WM (another process) renames `/neofs/stale` to
+/// `/neofs/moved` as Files leaves the front. Super+Tab back: Files' turn
+/// finds its folder gone and opens the root, with its message (captured).
+/// Enter opens `moved`; Super+Tab away again: the WM moves `moved` to `gone`
+/// and makes a different `moved` holding `other.txt`. Back: Files reopens the
+/// path and says the folder changed (relay 462 P1). Backspace goes up.
+/// N, Delete, Enter make and delete a folder; Ctrl+W closes Files.
+const DESKTOP_FILES_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_FILES_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(DESKTOP_FILES_SHOWN_PROMPT, b"n"),
+    // F2 alone, then the edit once the dialog is drawn: keys sent in one
+    // batch may all be handled before a frame, and the dialog's first
+    // frame would never be logged.
+    step(b">|New folder/|Folder|0 items|", &[HMP_F2]),
+    step(
+        b"FILES dialog=rename field=|New folder|",
+        &[
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, b's', b't', b'a', b'l',
+            b'e', b'\n',
+        ],
+    ),
+    step(
+        b">|stale/|Folder|0 items|",
+        &[HMP_END, b'c', HMP_HOME, b'\n', b'v'],
+    ),
+    step(b"FILES message=|Pasted.|", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP files stale rename ret=0", &[HMP_SUPER_TAB]),
+    step(b"FILES message=|That folder moved", &[]),
+    step(DESKTOP_FILES_SHOWN_PROMPT, b"\n"),
+    step(b"FILES location=/moved\n", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP files stale replace", &[HMP_SUPER_TAB]),
+    step(b"FILES message=|This folder changed", &[]),
+    step(DESKTOP_FILES_SHOWN_PROMPT, &[0x08]),
+    step(b"FILES location=/\n", &[]),
+    step(DESKTOP_FILES_SHOWN_PROMPT, b"n"),
+    step(b">|New folder/|Folder|0 items|", &[HMP_DELETE]),
+    step(b"FILES dialog=delete name=|New folder|", b"\n"),
+    step(b"FILES rows=5 footer=", &[HMP_CTRL_W]),
+    step(DESKTOP_FILES_ENDED_PROMPT, b"again\n"),
+];
+/// OT-88 F1b, `desktop_files_open_with_boot`: Home's `files` intent opens
+/// Files. `blob.bin` (Down, Enter) opens with nothing. `notes.txt` (End,
+/// Enter) is asked for with rights beyond the editor's manifest (refused,
+/// 41), then for the terminal, which takes no file (refused, 40), then
+/// with a newline in its name (refused before any grant, 42), then with
+/// Files' root folder granted in its place (refused after the grant: not a
+/// regular file, 42), then as Files asks: the editor opens on it, captured. Ctrl+End, `abc`, Ctrl+S
+/// saves; Ctrl+W closes the editor. Super+Tab to Files: its turn lists
+/// `notes.txt` at its new size (captured); Ctrl+W closes Files.
+const DESKTOP_FILES_OPEN_WITH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    step(b"DESKTOP home ready", b"files"),
+    step(b"DESKTOP home keystroke ascii=115\n", b"\n"),
+    step(DESKTOP_FILES_SHOWN_PROMPT, &[HMP_DOWN, b'\n']),
+    step(b"FILES message=|No app can open this.|", &[HMP_END, b'\n']),
+    step(b"FILES open-with status=41", b"\n"),
+    step(b"FILES open-with status=40", b"\n"),
+    step(b"FILES open-with status=42", b"\n"),
+    // The pointer (at the screen centre since boot) leaves the window first,
+    // so the captures hold only the clients' pixels.
+    step(
+        b"FILES open-with status=42",
+        &[HMP_POINTER_OFF_WINDOW, HMP_PAUSE_1S, b'\n'],
+    ),
+    step(
+        DESKTOP_EDITOR_SHOWN_PROMPT,
+        &[HMP_CTRL_END, b'a', b'b', b'c', HMP_CTRL_S],
+    ),
+    step(b"EDIT saved ret=0 bytes=17", &[HMP_CTRL_W]),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, &[HMP_SUPER_TAB]),
+    step(b"FILES turn n=2", &[]),
+    step(DESKTOP_FILES_SHOWN_PROMPT, &[HMP_CTRL_W]),
+    step(DESKTOP_FILES_ENDED_PROMPT, b"again\n"),
+];
+/// Files' line once a frame it drew is with the WM (the commit's reply came
+/// back).
+const DESKTOP_FILES_SHOWN_PROMPT: &[u8] = b"FILES shown fnv1a64=";
+/// The WM's line once an ended Files is reaped (slot 5).
+const DESKTOP_FILES_ENDED_PROMPT: &[u8] = b"DESKTOP apps client ended client=5";
+const DESKTOP_FILES_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_files_boot.ppm";
+const DESKTOP_FILES_LIST_REL: &str = "target/neo-test/desktop_files_list.ppm";
+const DESKTOP_FILES_STALE_REL: &str = "target/neo-test/desktop_files_stale.ppm";
+const DESKTOP_FILES_OPEN_WITH_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_files_open_with_boot.ppm";
+const DESKTOP_FILES_EDITOR_REL: &str = "target/neo-test/desktop_files_editor.ppm";
+const DESKTOP_FILES_RELIST_REL: &str = "target/neo-test/desktop_files_relist.ppm";
 /// The editor's line once its first frame after reading the file is with
 /// the WM (the commit's reply came back).
 const DESKTOP_EDITOR_SHOWN_PROMPT: &[u8] = b"EDIT shown fnv1a64=";
@@ -1301,7 +1404,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 61] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1528,6 +1631,36 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 61] = [
             "desktop_editor_refusals_boot",
             DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS,
             DESKTOP_EDITOR_REFUSALS_BOOT_CAPTURE_REL,
+            b"again\n",
+        )
+    },
+    // OT-88 F1b: Files. The listing is captured as Files first shows it
+    // (step 3), and the root it falls back to after its folder moved
+    // (step 10); the editor Files opened (step 6) and the relisting after
+    // its save (step 10).
+    DesktopScenario {
+        long_timeout: true,
+        captures: &[
+            (3, DESKTOP_FILES_SHOWN_PROMPT, DESKTOP_FILES_LIST_REL),
+            (10, DESKTOP_FILES_SHOWN_PROMPT, DESKTOP_FILES_STALE_REL),
+        ],
+        ..desktop(
+            "desktop_files_boot",
+            DESKTOP_FILES_BOOT_HID_STEPS,
+            DESKTOP_FILES_BOOT_CAPTURE_REL,
+            b"again\n",
+        )
+    },
+    DesktopScenario {
+        long_timeout: true,
+        captures: &[
+            (8, DESKTOP_EDITOR_SHOWN_PROMPT, DESKTOP_FILES_EDITOR_REL),
+            (12, DESKTOP_FILES_SHOWN_PROMPT, DESKTOP_FILES_RELIST_REL),
+        ],
+        ..desktop(
+            "desktop_files_open_with_boot",
+            DESKTOP_FILES_OPEN_WITH_BOOT_HID_STEPS,
+            DESKTOP_FILES_OPEN_WITH_BOOT_CAPTURE_REL,
             b"again\n",
         )
     },
@@ -4849,6 +4982,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_editor_refusals_boot",
         feature: "neo-test-desktop-editor-refusals-boot",
         user_feature: Some("desktop-editor-refusals-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 F1b: Files from its chip: the listing, new folder, rename,
+        // copy, the folder moved by another process, delete.
+        name: "desktop_files_boot",
+        feature: "neo-test-desktop-files-boot",
+        user_feature: Some("desktop-files-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 F1b (E2b): Files' "open with" into the editor, the broker's
+        // two refusals, the save seen in Files' listing.
+        name: "desktop_files_open_with_boot",
+        feature: "neo-test-desktop-files-open-with-boot",
+        user_feature: Some("desktop-files-open-with-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9794,6 +9945,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // #121 item 2: and Reduce Motion on (the build feature, the motion
         // engine's Reduced profile), so the WM's note holds the caret steady.
         Some("desktop-editor-refusals-boot-test") => vec!["editor-refusals-test", "reduce-motion"],
+        // OT-88 F1b: Home's WM with Files (and the stale-folder hook), and
+        // with Files and the editor and the broker's "open with".
+        Some("desktop-files-boot-test") => vec!["files-boot-test", "files-stale-test"],
+        Some("desktop-files-open-with-boot-test") => vec!["files-open-with-boot-test"],
         // M2: neo-init drives the encrypted scenario, so it needs the marker
         // feature that selects the falsifiable driver (arthur_memory_encrypted_tests).
         // Previously this was empty, so the M2 scenario ran the default no-op driver
@@ -9962,6 +10117,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-67 E2: the worker is the editor.
         Some("desktop-editor-boot-test") | Some("desktop-editor-refusals-boot-test") => {
             vec!["editor-app"]
+        }
+        // OT-88 F1b: the worker is Files (spawned with its root cap) and, for
+        // "open with", the editor too; the root cap picks the role.
+        Some("desktop-files-boot-test") => vec!["files-app"],
+        Some("desktop-files-open-with-boot-test") => {
+            vec!["files-open-with-refusal-test", "editor-app"]
         }
         Some("desktop-apps-hang-boot-test") => vec!["probe-app-hang-reply"],
         Some("desktop-apps-stall-boot-test") => vec!["probe-app-stall-handshake"],
@@ -10161,6 +10322,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-editor",
+        ],
+        // OT-88 F1b: Home's Arthur, whose `files` intent opens Files.
+        Some("desktop-files-boot-test") | Some("desktop-files-open-with-boot-test") => vec![
+            "desktop-session-boot-test",
+            "desktop-home",
+            "atrium-files",
         ],
         // A2: and Files' and Settings' "not available yet".
         Some("desktop-launch-boot-test") => vec![
@@ -18959,6 +19126,11 @@ const HMP_ORIGIN_TO_ARTHUR_CHIP: u8 = 0xB8;
 const HMP_ORIGIN_TO_TERMINAL_CHIP: u8 = 0xB9;
 const HMP_ORIGIN_TO_FILES_CHIP: u8 = 0xBA;
 const HMP_ORIGIN_TO_PARK: u8 = 0xBB;
+/// OT-88 F1b: Files' keys that have no byte of their own.
+const HMP_F2: u8 = 0xBC;
+const HMP_DELETE: u8 = 0xBD;
+const HMP_HOME: u8 = 0xBE;
+const HMP_END: u8 = 0xBF;
 
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
@@ -19004,6 +19176,10 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
         HMP_CTRL_W => Some("sendkey ctrl-w\n"),
         HMP_CTRL_HOME => Some("sendkey ctrl-home\n"),
         HMP_CTRL_END => Some("sendkey ctrl-end\n"),
+        HMP_F2 => Some("sendkey f2\n"),
+        HMP_DELETE => Some("sendkey delete\n"),
+        HMP_HOME => Some("sendkey home\n"),
+        HMP_END => Some("sendkey end\n"),
         HMP_POINTER_OFF_WINDOW => Some("mouse_move -400 0\n"),
         0x03 => Some("mouse_button 1\n"),
         0x04 => Some("mouse_button 0\n"),
@@ -19308,6 +19484,9 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         // OT-67 E2: the boot NeoFS volume with the editor's files.
         || scenario.name == "desktop_editor_boot"
         || scenario.name == "desktop_editor_refusals_boot"
+        // OT-88 F1b: the volume Files browses.
+        || scenario.name == "desktop_files_boot"
+        || scenario.name == "desktop_files_open_with_boot"
         || scenario.name == "ot90_stuck_disk"
         || scenario.name == "ot90_stuck_sink_off"
         || scenario.name == "ot90_stuck_sink_restart"
@@ -19886,7 +20065,10 @@ fn prepare_storage_disk(scenario_name: &str) -> Result<PathBuf, String> {
                 ],
             );
         }
-        if scenario_name == "desktop_editor_boot" || scenario_name == "desktop_editor_refusals_boot"
+        if scenario_name == "desktop_editor_boot"
+            || scenario_name == "desktop_editor_refusals_boot"
+            || scenario_name == "desktop_files_boot"
+            || scenario_name == "desktop_files_open_with_boot"
         {
             let files = editor_fixture_files(scenario_name)?;
             let files: Vec<(&str, &Path)> = files
@@ -20314,6 +20496,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         NEOFS_GROW_WRITE_SCENARIO => Some("normal"),
         "neofs_file_replace" => Some("normal"),
         "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
+        "desktop_files_boot" | "desktop_files_open_with_boot" => Some("normal"),
         "neofs_dir_ops" | "neofs_dir_ops_arthur" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
@@ -21026,6 +21209,10 @@ fn editor_fixture_files(scenario_name: &str) -> Result<Vec<(&'static str, PathBu
         Ok(())
     };
     put("notes.txt", EDITOR_NOTES)?;
+    // OT-88 F1b: a file no app opens, beside the notes.
+    if scenario_name.starts_with("desktop_files_") {
+        put("blob.bin", EDITOR_BLOB)?;
+    }
     if scenario_name == "desktop_editor_refusals_boot" {
         put("blob.bin", EDITOR_BLOB)?;
         put("big.txt", &big)?;
@@ -23739,6 +23926,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         "desktop_editor_boot" | "desktop_editor_refusals_boot"
     ) {
         require_editor_pass(scenario, observed)?;
+    }
+    if matches!(
+        scenario.name,
+        "desktop_files_boot" | "desktop_files_open_with_boot"
+    ) {
+        require_files_pass(scenario, observed)?;
     }
     if scenario.name == "desktop_launch_chip_boot" {
         launch_chip_checks(scenario, observed)?;
@@ -27168,6 +27361,457 @@ fn editor_ready_line(name: &str, access: &str, bytes: &[u8], lines: usize, endin
         bytes.len(),
         editor_fnv1a64(bytes.iter().copied())
     )
+}
+
+/// OT-88 F1b: the Files scenarios' witness, one chain of lines per process
+/// (the WM's, Files', the editor's: lines of different processes may
+/// interleave), the captured windows against the frames Files logged and the
+/// layout worked by hand, and the volume read back after the run by two
+/// readers that share no code with the kernel's writer.
+fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let detail = "OT-88 F1b: Files";
+    let serial = read_serial(observed)?;
+    let fail = |what: String| format!("`{}` {what} ({detail})", scenario.name);
+    let in_order = |needles: &[String]| -> Result<(), String> {
+        let mut from = 0usize;
+        for needle in needles {
+            match serial[from..].find(needle.as_str()) {
+                Some(at) => from += at + needle.len(),
+                None => return Err(fail(format!("missing, or out of order: `{needle}`"))),
+            }
+        }
+        Ok(())
+    };
+    let s = |x: &str| x.to_string();
+    let size = |n: usize| format!("{n} B");
+    // Its one root, and nothing above it (app-model THINK §2.4).
+    in_order(&[
+        // The fixture moved into the interim root, and a file put in
+        // Arthur's private tree (relay 463 item 6).
+        s("DESKTOP files seed moved=3 arthur_mkdir=0 memory_mkdir=0 probe_file=0"),
+        s("DESKTOP apps files spawn root=/neofs/Documents"),
+        s("FILES handshake done"),
+        s("FILES private open errno=-"),
+        s("FILES above-root open errno=-"),
+    ])?;
+    if serial.contains("FILES private open errno=0") {
+        return Err(fail(s("Files opened a file in Arthur's private tree")));
+    }
+    if serial.contains("FILES above-root open errno=0") {
+        return Err(fail(s("Files opened a path above its root")));
+    }
+    let root_rows = [
+        s("FILES row=0 >|subdir/|Folder|0 items|"),
+        format!("FILES row=1 |blob.bin|File|{}|", size(EDITOR_BLOB.len())),
+        format!("FILES row=2 |notes.txt|File|{}|", size(EDITOR_NOTES.len())),
+        s("FILES rows=3 footer=||"),
+    ];
+    let disk = workspace_root()
+        .join(TEST_OUTPUT_REL)
+        .join(format!("{}.raw", scenario.name));
+    let tree = files_volume_tree(&disk).map_err(fail)?;
+    if scenario.name == "desktop_files_boot" {
+        in_order(&[
+            s("DESKTOP apps chip app=files status=0"),
+            s("DESKTOP files stale rename ret=0"),
+            s("DESKTOP files stale replace rename=0 mkdir=0 create=0"),
+            s("DESKTOP apps client ended client=5 value=0"),
+        ])?;
+        if serial.matches("DESKTOP files stale rename").count() != 1
+            || serial.matches("DESKTOP files stale replace").count() != 1
+        {
+            return Err(fail(s("the WM moved Files' folders other than twice")));
+        }
+        let mut files = vec![s("FILES turn n=1"), s("FILES location=/")];
+        files.extend(root_rows.iter().cloned());
+        files.extend([
+            s("FILES shown fnv1a64="),
+            // N: the new folder, selected.
+            s("FILES row=0 >|New folder/|Folder|0 items|"),
+            // F2: the field starts with its name (the script waits for this
+            // frame before it types); Enter renames it.
+            s("FILES dialog=rename field=|New folder|"),
+            s("FILES row=0 >|stale/|Folder|0 items|"),
+            // End, C, Home, Enter, V: the notes copied into stale.
+            s("FILES location=/stale"),
+            format!("FILES row=0 >|notes.txt|File|{}|", size(EDITOR_NOTES.len())),
+            s("FILES message=|Pasted.|"),
+            // Back in front after the WM moved the folder: the root, said.
+            s("FILES turn n=2"),
+            s("FILES location=/"),
+            s("|moved/|Folder|1 item|"),
+            s("FILES message=|That folder moved or was removed. Files opened the nearest folder above it.|"),
+            // Enter: into `moved`, with the copy.
+            s("FILES location=/moved"),
+            format!("FILES row=0 >|notes.txt|File|{}|", size(EDITOR_NOTES.len())),
+            // Back after the WM replaced it: the folder now at /moved,
+            // listed, and the owner told it changed.
+            // (Its location line is unchanged, so not logged again.)
+            s("FILES turn n=3"),
+            s("FILES row=0 >|other.txt|File|0 B|"),
+            s("FILES message=|This folder changed in the background. Files shows it as it is now.|"),
+            // Backspace: the root, with both folders.
+            s("FILES location=/"),
+            s("|gone/|Folder|1 item|"),
+            // N, Delete, Enter: a folder made and deleted.
+            s("FILES dialog=delete name=|New folder|"),
+            s("FILES rows=5 footer=||"),
+            s("FILES exit"),
+        ]);
+        in_order(&files)?;
+        // Files didn't follow its folder to its new name: it shows `/moved`
+        // only once the owner opens it, after the fallback's message.
+        let fallback = serial.find("FILES message=|That folder moved").unwrap_or(0);
+        if serial
+            .find("FILES location=/moved")
+            .is_some_and(|at| at < fallback)
+        {
+            return Err(fail(s("Files followed its folder to its new name")));
+        }
+        // Relay 462 P1: the folder now at /moved is not the one Files had
+        // open; whenever Files lists it, it has said the folder changed.
+        // Every view that lists `other.txt` carries the notice (each view's
+        // lines end with `FILES view end`).
+        for (at, _) in serial.match_indices("|other.txt|") {
+            let end = serial[at..]
+                .find("FILES view end")
+                .map_or(serial.len(), |e| at + e);
+            if !serial[at..end].contains("FILES message=|This folder changed") {
+                return Err(fail(s(
+                    "Files listed the replaced folder without saying it changed",
+                )));
+            }
+        }
+        files_window_matches(scenario, &serial, DESKTOP_FILES_LIST_REL, Some(0), false)?;
+        files_window_matches(scenario, &serial, DESKTOP_FILES_STALE_REL, None, true)?;
+        // The volume: the folder (renamed by Files, moved by the WM) holds
+        // the copy; nothing else was left behind.
+        for (path, want) in [
+            // One 64-byte directory entry (the inspector counts bytes).
+            ("/Documents/gone", Some("Directory size=64")),
+            ("/Documents/notes.txt", Some("Regular size=14")),
+            // The WM's second move, and the new folder at /moved.
+            ("/Documents/gone/notes.txt", Some("Regular size=14")),
+            ("/Documents/moved/other.txt", Some("Regular size=0")),
+            ("/Documents/stale", None),
+            ("/Documents/New folder", None),
+        ] {
+            let row = tree
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, r)| r.as_str());
+            match (row, want) {
+                (Some(r), Some(w)) if r.contains(w) => {}
+                (None, None) => {}
+                (r, w) => {
+                    return Err(fail(format!(
+                        "volume: {path} is {r:?}, want {w:?}\n{tree:?}"
+                    )));
+                }
+            }
+        }
+        // The copy holds the source's bytes, not only its size (relay 490
+        // item 6), and the source is untouched.
+        for path in ["Documents/gone/notes.txt", "Documents/notes.txt"] {
+            let bytes = files_volume_extract(&disk, path).map_err(fail)?;
+            if bytes != EDITOR_NOTES {
+                return Err(fail(format!(
+                    "volume: {path} holds {bytes:?}, want {EDITOR_NOTES:?}"
+                )));
+            }
+        }
+    } else {
+        // The WM's chain: each "open with" judged, the fifth launched.
+        in_order(&[
+            s("DESKTOP arthur line=files"),
+            s("DESKTOP apps open-with ask module=7 rights=7 name=notes.txt"),
+            s("DESKTOP apps open-with refused status=41"),
+            s("DESKTOP apps open-with ask module=4 rights=3 name=notes.txt"),
+            s("DESKTOP apps open-with refused status=40"),
+            // The newline, logged escaped, and refused before the grant.
+            s("DESKTOP apps open-with ask module=7 rights=3 name=notes\\x0a.txt"),
+            s("DESKTOP apps open-with refused status=42"),
+            // Files' root scope, granted as the file: the broker's readdir
+            // finds a directory (EACCES: no READDIR on the narrowed handle).
+            s("DESKTOP apps open-with ask module=7 rights=3 name=notes.txt"),
+            s("DESKTOP apps open-with handle file_rights="),
+            s(" dir_probe=-13"),
+            s("DESKTOP apps open-with refused status=42"),
+            s("DESKTOP apps open-with ask module=7 rights=3 name=notes.txt"),
+            s("DESKTOP apps open-with granted rights=3"),
+            s("DESKTOP apps editor prepared n=0 file=yes from=files"),
+            s("DESKTOP apps editor spawn n=0 file=yes"),
+            // The lend runs inside the connect, before its log line.
+            s("DESKTOP apps editor file lent rights=3"),
+            s("DESKTOP apps client connected client=4"),
+            s("DESKTOP apps front client=4 via=launch"),
+            s("DESKTOP apps open-with status=0"),
+            s("DESKTOP apps client ended client=4 value=0"),
+            s("DESKTOP apps client ended client=5 value=0"),
+        ])?;
+        // Files' chain.
+        let mut files = vec![s("FILES turn n=1")];
+        files.extend(root_rows.iter().cloned());
+        files.extend([
+            s("FILES message=|No app can open this.|"),
+            s("FILES open-with name=notes.txt module=7 rights=7"),
+            s("FILES open-with status=41"),
+            s("FILES message=|That app isn't allowed to open this file. Try another file.|"),
+            s("FILES open-with name=notes.txt module=4 rights=3"),
+            s("FILES open-with status=40"),
+            s("FILES message=|That app can't open files. Try opening a text file.|"),
+            s("FILES open-with name=notes\\x0a.txt module=7 rights=3"),
+            s("FILES open-with status=42"),
+            s("FILES message=|The file couldn't be opened in the app. Try again.|"),
+            s("FILES open-with name=notes.txt module=7 rights=3"),
+            s("FILES open-with ready"),
+            // (Its message is the one above; the next Enter may come before
+            // the frame is drawn, so it isn't required twice.)
+            s("FILES open-with status=42"),
+            s("FILES open-with name=notes.txt module=7 rights=3"),
+            s("FILES open-with ready"),
+            s("FILES open-with status=0"),
+            s("FILES turn n=2"),
+            format!(
+                "FILES row=2 >|notes.txt|File|{}|",
+                size(EDITOR_SAVED_1.len())
+            ),
+            // The editor's save changed the folder: reopened, and said.
+            s("FILES message=|This folder changed in the background. Files shows it as it is now.|"),
+            s("FILES exit"),
+        ]);
+        in_order(&files)?;
+        // Only the folder's ask and the file's reached the grant: the
+        // judged refusals (41, 40) and the bad name never did.
+        if serial.matches("FILES open-with ready").count() != 2 {
+            return Err(fail(s("a refused open-with reached the grant")));
+        }
+        // The folder was refused by the broker, not by Files' own grant.
+        if serial.contains("FILES open-with grant errno") {
+            return Err(fail(s(
+                "Files' grant failed; the broker never saw the folder",
+            )));
+        }
+        // Files kept its own root through the test's folder grant.
+        if serial.contains("FILES message=|The Files app can't read its folders right now.|") {
+            return Err(fail(s("Files lost its root folder")));
+        }
+        if serial.contains("DESKTOP apps open-with granted rights=3")
+            && serial.matches("DESKTOP apps open-with granted").count() != 1
+        {
+            return Err(fail(s("the broker accepted more than one handle")));
+        }
+        // The editor's chain: it got that one file, read-write, and nothing
+        // else (its own root-form open is refused).
+        in_order(&[
+            s("EDIT file lent"),
+            editor_ready_line("notes.txt", "read-write", EDITOR_NOTES, 3, "crlf"),
+            s("EDIT ambient open errno=-1"),
+            format!(
+                "EDIT saved ret=0 bytes={} fnv1a64={:016x}",
+                EDITOR_SAVED_1.len(),
+                editor_fnv1a64(EDITOR_SAVED_1.iter().copied())
+            ),
+            s("EDIT exit"),
+        ])?;
+        check_editor_window(
+            scenario,
+            &serial,
+            0,
+            DESKTOP_FILES_EDITOR_REL,
+            // `Hello`, `world`, and the empty last line after the CRLF.
+            EditorView::Text { rows: 2 },
+        )?;
+        files_window_matches(scenario, &serial, DESKTOP_FILES_RELIST_REL, Some(2), true)?;
+        let row = tree
+            .iter()
+            .find(|(p, _)| p == "/Documents/notes.txt")
+            .map(|(_, r)| r.as_str())
+            .unwrap_or("");
+        if !row.contains(&format!("Regular size={}", EDITOR_SAVED_1.len())) {
+            return Err(fail(format!(
+                "volume: /Documents/notes.txt is `{row}`\n{tree:?}"
+            )));
+        }
+        let saved = files_volume_extract(&disk, "Documents/notes.txt").map_err(fail)?;
+        if saved != EDITOR_SAVED_1 {
+            return Err(fail(format!("volume: notes.txt holds {saved:?}")));
+        }
+    }
+    require_framebuffer_capture(
+        scenario,
+        desktop_scenario(scenario.name).map_or(DESKTOP_HOME_BOOT_CAPTURE_REL, |d| d.capture),
+    )
+}
+
+/// The volume's tree after a run, by `tools/neofs-inspect.py --verify` (every
+/// hash recomputed) and `neofs-mkfs verify`: `(path, the rest of its row)`.
+/// Both readers must pass, with no mismatch anywhere.
+fn files_volume_tree(disk: &Path) -> Result<Vec<(String, String)>, String> {
+    let inspect = Command::new("python3")
+        .arg("-I")
+        .arg(workspace_root().join("tools/neofs-inspect.py"))
+        .arg(disk)
+        .arg("--verify")
+        .output()
+        .map_err(|e| format!("run neofs-inspect.py: {e}"))?;
+    let report = String::from_utf8_lossy(&inspect.stdout).to_string();
+    if !inspect.status.success()
+        || report.contains("MISMATCH")
+        || report.contains("ERROR")
+        || !report.contains("root_inode_hash     = MATCHES")
+    {
+        return Err(format!(
+            "neofs-inspect.py on {}: {report}{}",
+            disk.display(),
+            String::from_utf8_lossy(&inspect.stderr)
+        ));
+    }
+    let verify = Command::new("cargo")
+        .current_dir(workspace_root())
+        .args(["run", "-q", "-p", "neofs-mkfs", "--", "verify"])
+        .arg(disk)
+        .output()
+        .map_err(|e| format!("run neofs-mkfs verify: {e}"))?;
+    let verified = String::from_utf8_lossy(&verify.stdout).to_string();
+    if !verify.status.success() || !verified.contains("status=ok") {
+        return Err(format!(
+            "neofs-mkfs verify on {}: {verified}{}",
+            disk.display(),
+            String::from_utf8_lossy(&verify.stderr)
+        ));
+    }
+    Ok(report
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            if !l.starts_with('/') {
+                return None;
+            }
+            // `/name  Kind  size=N ...`: names here have one space at most.
+            let at = l.find("  ")?;
+            let rest = l[at..].split_whitespace().collect::<Vec<_>>().join(" ");
+            Some((l[..at].to_string(), rest))
+        })
+        .collect())
+}
+
+/// One root-level file's bytes, extracted by `neofs-inspect.py`.
+fn files_volume_extract(disk: &Path, name: &str) -> Result<Vec<u8>, String> {
+    // A path below the root (`Documents/notes.txt`) names one output file.
+    let out = disk.with_extension(format!("{}.extracted", name.replace('/', "_")));
+    let _ = fs::remove_file(&out);
+    let run = Command::new("python3")
+        .arg("-I")
+        .arg(workspace_root().join("tools/neofs-inspect.py"))
+        .arg(disk)
+        .args(["--verify", "--extract"])
+        .arg(format!("{name}={}", out.display()))
+        .output()
+        .map_err(|e| format!("run neofs-inspect.py --extract: {e}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "neofs-inspect.py --extract {name}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    fs::read(&out).map_err(|e| format!("read {}: {e}", out.display()))
+}
+
+/// Files' window on the 640 x 400 client at (682, 371), against its layout
+/// worked by hand from `userland/neo-files/src/paint.rs`'s module doc and
+/// the editor's palette, never its drawing code:
+/// - the title band, y 0..27, `#181d36`, its rule at y 27: ink (the title)
+///   from x 16;
+/// - listing rows of 20 px from y 36; the selected one (`selected`) on
+///   `#304a80` from x 0, its left margin x 0..14 that colour only, the row
+///   after it the background `#101426`;
+/// - the message line from y 306, with ink when `message`;
+/// - the hints band from y 350, `#181d36` with its rule at y 350.
+///
+/// And the bytes: FNV-1a 64 of the client rect is one of the frames Files
+/// logged (`FILES shown`), so the WM presented a frame Files drew, exactly.
+fn files_window_matches(
+    scenario: TestScenario,
+    serial: &str,
+    capture_rel: &str,
+    selected: Option<usize>,
+    message: bool,
+) -> Result<(), String> {
+    const BG: u32 = 0x10_1426;
+    const BAND: u32 = 0x18_1d36;
+    const RULE: u32 = 0x2a_3152;
+    const SELECTION: u32 = 0x30_4a80;
+    let (capture, raster) = load_capture(
+        scenario,
+        capture_rel,
+        ("Files capture", "Files capture", ", not 1920x1080"),
+    )?;
+    let (cx, cy, cw, ch) = BROWSER_CLIENT;
+    let px = |x: usize, y: usize| rgb(&raster, cx + x, cy + y);
+    let fail = |what: String| {
+        format!(
+            "`{}` Files window: {what}; capture={}",
+            scenario.name,
+            capture.display()
+        )
+    };
+    let raster_ref = &raster;
+    let hash = editor_fnv1a64((0..ch).flat_map(|y| {
+        (0..cw).flat_map(move |x| {
+            let p = rgb(raster_ref, cx + x, cy + y);
+            [(p >> 16) as u8, (p >> 8) as u8, p as u8]
+        })
+    }));
+    let hash = format!("{hash:016x}");
+    let logged: Vec<&str> = serial
+        .match_indices("FILES shown fnv1a64=")
+        .map(|(i, n)| &serial[i + n.len()..(i + n.len() + 16).min(serial.len())])
+        .collect();
+    if !logged.contains(&hash.as_str()) {
+        return Err(fail(format!(
+            "the client rect hashes {hash}, none of Files' frames {logged:?}"
+        )));
+    }
+    let only = |x0: usize, x1: usize, y0: usize, y1: usize, colour: u32, what: &str| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if px(x, y) != colour {
+                    return Err(fail(format!(
+                        "{what}: client ({x},{y}) is {:06x}, want {colour:06x}",
+                        px(x, y)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    let ink = |x0: usize, x1: usize, y0: usize, y1: usize, bg: u32, what: &str| {
+        if (y0..y1).any(|y| (x0..x1).any(|x| px(x, y) != bg)) {
+            Ok(())
+        } else {
+            Err(fail(format!(
+                "{what}: no ink in x {x0}..{x1}, y {y0}..{y1}"
+            )))
+        }
+    };
+    only(0, 640, 0, 2, BAND, "title band top")?;
+    only(0, 640, 27, 28, RULE, "title rule")?;
+    ink(16, 90, 2, 26, BAND, "the title")?;
+    only(0, 640, 28, 36, BG, "above the rows")?;
+    if let Some(sel) = selected {
+        let y = 36 + sel * 20;
+        only(0, 14, y, y + 20, SELECTION, "the selected row's margin")?;
+        ink(16, 200, y, y + 20, SELECTION, "the selected row's name")?;
+        only(0, 14, y + 20, y + 40, BG, "the row after the selection")?;
+    }
+    if message {
+        ink(16, 400, 306, 326, BG, "the message line")?;
+    }
+    only(0, 640, 350, 351, RULE, "the hints rule")?;
+    only(600, 640, 351, 400, BAND, "the hints band's right end")?;
+    ink(16, 300, 352, 374, BAND, "the first hint")?;
+    Ok(())
 }
 
 /// OT-67 E2: the editor scenarios' witness. The WM's lines (its launches,

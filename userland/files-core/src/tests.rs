@@ -259,6 +259,21 @@ fn an_entry_gone_between_readdir_and_stat_is_left_out() {
 }
 
 #[test]
+fn an_entry_the_kernel_refuses_to_stat_is_left_out() {
+    // A `.system` (EPERM without the SystemStore cap) beside two files: the
+    // listing keeps the files and says nothing (relay 463 item 6).
+    let mut files = files_with(|fs| {
+        fs.ext_file(".system", b"");
+        fs.ext_file("a", b"");
+        fs.ext_file("b", b"");
+    });
+    files.fs_mut().fail_next(Op::Stat, FsError::Refused);
+    files.handle(Input::Refresh);
+    assert_eq!(names(&files), ["a", "b"]);
+    assert_eq!(note(&files), None);
+}
+
+#[test]
 fn a_failed_read_leaves_no_listing_behind() {
     let mut files = files_with(|fs| fs.ext_file("a", b""));
     files.fs_mut().fail_next(Op::Readdir, FsError::Io);
@@ -516,6 +531,42 @@ fn the_name_check_is_f0s() {
     assert_eq!(name::check(" spaced "), Ok(()));
 }
 
+/// The PM's ruling (the `.arthur` gate THINK, Q1): `.arthur` and `.system`
+/// are refused, with case folded as FAT folds it; near names are not.
+#[test]
+fn the_reserved_names_are_refused_in_any_case() {
+    for name in [
+        ".arthur", ".system", ".ARTHUR", ".Arthur", ".SYSTEM", ".sYsTeM",
+    ] {
+        assert_eq!(name::check(name), Err(NameError::Reserved), "{name:?}");
+    }
+    for name in [
+        "arthur",
+        ".arthurx",
+        ".arthur ",
+        " .arthur",
+        ".system2",
+        "system",
+        ".arthur.txt",
+        ".systém",
+    ] {
+        assert_eq!(name::check(name), Ok(()), "{name:?}");
+    }
+    // A paste of a file with a reserved name (made by another app) takes the
+    // next free name, which is not reserved.
+    assert_eq!(
+        name::numbered(".arthur", true, |_| false).as_deref(),
+        Some(".arthur 2")
+    );
+    assert_eq!(
+        name_note(NameError::Reserved),
+        Note {
+            msg: Msg::FilesNameReserved,
+            arg: None
+        }
+    );
+}
+
 #[test]
 fn rename_validates_first_and_refuses_a_taken_name() {
     let mut files = files_with(|fs| {
@@ -531,11 +582,13 @@ fn rename_validates_first_and_refuses_a_taken_name() {
             text: "a.txt".into()
         }
     );
-    let cases: [(&str, Msg); 5] = [
+    let cases: [(&str, Msg); 7] = [
         ("", Msg::FilesNameEmpty),
         ("a/b", Msg::FilesNameSlash),
         ("..", Msg::FilesNameDot),
         ("x\u{7}", Msg::FilesNameControl),
+        (".arthur", Msg::FilesNameReserved),
+        (".System", Msg::FilesNameReserved),
         ("b.txt", Msg::FilesErrExists),
     ];
     for (name, msg) in cases {
@@ -1258,6 +1311,7 @@ fn every_name_message_has_its_own_row() {
         NameError::Slash,
         NameError::Control,
         NameError::Dot,
+        NameError::Reserved,
     ];
     let msgs: Vec<Msg> = all.iter().map(|&e| name_note(e).msg).collect();
     for (i, m) in msgs.iter().enumerate() {
@@ -1549,4 +1603,55 @@ fn a_random_operation_sequence_matches_the_model() {
     }
     std::eprintln!("changed {changed}, stale {stale}, opened {opened}, listings checked {checked}");
     assert!(changed > 500 && stale > 20 && opened > 20 && checked > 2000);
+}
+
+/// Relay 490 item 3: the listing after Files' own create is checked against
+/// the folder's last listing plus Files' creates. Chad's interleaving: Files
+/// pastes `notes.txt` into `a`, and before its listing another app renames
+/// `a` away and makes a new `a` holding `other.txt`.
+#[test]
+fn a_folder_replaced_during_a_paste_is_reported_changed() {
+    use crate::fs::same_after_own_creates;
+    let v = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| String::from(n)).collect() };
+    // The paste alone: the folder lists what it did, plus the copy.
+    assert!(same_after_own_creates(
+        &v(&["x.txt"]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt", "x.txt"])
+    ));
+    assert!(same_after_own_creates(
+        &v(&[]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt"])
+    ));
+    // Order doesn't matter, and a create of a name already listed is one name.
+    assert!(same_after_own_creates(
+        &v(&["b", "a"]),
+        &v(&["a"]),
+        &v(&["a", "b"])
+    ));
+    // Chad's interleaving: the new `a` holds other.txt, and not the copy.
+    assert!(!same_after_own_creates(
+        &v(&[]),
+        &v(&["notes.txt"]),
+        &v(&["other.txt"])
+    ));
+    // The replacement holds the copy's name too, and more.
+    assert!(!same_after_own_creates(
+        &v(&[]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt", "other.txt"])
+    ));
+    // Something the folder listed is gone.
+    assert!(!same_after_own_creates(
+        &v(&["x.txt"]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt"])
+    ));
+    // The copy itself is missing.
+    assert!(!same_after_own_creates(
+        &v(&["x.txt"]),
+        &v(&["notes.txt"]),
+        &v(&["x.txt"])
+    ));
 }

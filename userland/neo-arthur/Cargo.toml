@@ -26,6 +26,8 @@ chacha20poly1305 = { version = "0.10", default-features = false, optional = true
 # Desktop S2 text engine (pure no_std). Only the compositor surface references
 # it, so non-showcase builds link none of its code or font data.
 neo-text = { path = "../neo-text", features = ["inter", "plex-mono"] }
+# F1b round 3: the catalog, for Arthur's answers to the `files` intent.
+i18n-core = { path = "../i18n-core", optional = true }
 
 [features]
 default = []
@@ -109,6 +111,10 @@ atrium-editor = ["desktop-home", "libneo/atrium-editor"]
 # settings`) are answered "not available yet" and launch nothing, until F1 and
 # S1 add those modules.
 atrium-launcher = ["desktop-home"]
+# OT-88 F1b: Home's `files` intent (and `open files`) launches Files
+# (MODULE_FILES = 9) through the LaunchCap, instead of "not available yet".
+# F1b round 3: Arthur's answers to `files` come from the catalog (relay 490).
+atrium-files = ["atrium-launcher", "libneo/atrium-files", "dep:i18n-core"]
 # PR #15 review item 3 boot test: once the probe app is open, Arthur commits
 # back to back for a while (each commit waits for its reply), so his channel
 # is never quiet; the probe app's turns must still come.

@@ -1303,11 +1303,19 @@ fn run_desktop_session(
                 let handled = handled || editor;
                 // A2: Files and Settings have no module until F1 and S1; their
                 // intents are answered, and nothing is launched.
+                // OT-88 F1b: Files has its module; its intent launches it.
+                #[cfg(feature = "atrium-files")]
+                let files = launcher_logic::opens_files(&input[..input_len]);
+                #[cfg(not(feature = "atrium-files"))]
+                let files = false;
                 #[cfg(feature = "atrium-launcher")]
                 let unavailable = launcher_logic::unavailable(&input[..input_len]);
                 #[cfg(not(feature = "atrium-launcher"))]
                 let unavailable: Option<&[u8]> = None;
                 if handled {
+                } else if files {
+                    #[cfg(feature = "atrium-files")]
+                    open_files(surface, launch_cap);
                 } else if let Some(app) = unavailable {
                     #[cfg(feature = "atrium-launcher")]
                     app_unavailable(surface, app);
@@ -1571,6 +1579,30 @@ fn open_terminal(surface: &mut showcase_surface::ArthurSurface, cap: libneo::Han
         Err(_) => {
             stage_b_log_line(b"DESKTOP arthur terminal refused");
             surface.write_text(b"I could not open the terminal.");
+        }
+    }
+}
+
+/// OT-88 F1b: launch Files through the LaunchCap. The WM brings it to the
+/// front before it answers, so the next keys are Files'.
+#[cfg(feature = "atrium-files")]
+fn open_files(surface: &mut showcase_surface::ArthurSurface, cap: libneo::Handle) {
+    const TOKEN: u64 = 0x4649_4C45_4F50_4E31;
+    let module = libneo::atrium_launch::MODULE_FILES;
+    match surface.launch(cap, module, TOKEN, Some(TOKEN)) {
+        // The catalog's rows, in English: Arthur isn't told the session's
+        // language yet (relay 490).
+        Ok(()) => {
+            stage_b_log_line(b"DESKTOP arthur files opened");
+            surface.write_text(
+                i18n_core::text(i18n_core::Lang::En, i18n_core::Msg::ArthurFilesOpened).as_bytes(),
+            );
+        }
+        Err(_) => {
+            stage_b_log_line(b"DESKTOP arthur files refused");
+            surface.write_text(
+                i18n_core::text(i18n_core::Lang::En, i18n_core::Msg::ArthurFilesRefused).as_bytes(),
+            );
         }
     }
 }

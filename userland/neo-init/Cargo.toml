@@ -117,6 +117,21 @@ atrium-editor = ["atrium-apps", "libneo/atrium-editor"]
 # Their kernels are cap-rooted-open, as the product's.
 editor-boot-test = ["atrium-editor", "desktop-home-boot-test", "cap-rooted-open"]
 editor-refusals-test = ["atrium-editor", "desktop-home-boot-test", "cap-rooted-open"]
+# OT-88 F1b: Files in the client table (MODULE_FILES = 9, slot 5): the Spine's
+# Files chip and Home's `files` intent launch it, with one directory cap, its
+# root (a K1b scope, so `cap-rooted-open`). Off, none of it is compiled and the
+# chip answers "Not yet" as before (the kill-switch).
+atrium-files = ["atrium-apps", "libneo/atrium-files", "cap-rooted-open"]
+# OT-88 F1b (E2b): the broker's OP_OPEN_WITH. Files hands one file to the
+# editor, which is launched with exactly that handle (app-model THINK §4.3).
+atrium-open-with = ["atrium-files", "atrium-editor", "libneo/atrium-open-with"]
+# The Files scenarios: Home's WM with Files (and, for open with, the editor).
+files-boot-test = ["atrium-files", "desktop-home-boot-test"]
+files-open-with-boot-test = ["atrium-open-with", "desktop-home-boot-test"]
+# Test only: when Files leaves the front, the WM (another process) renames
+# `/neofs/stale` to `/neofs/moved`, so Files' next turn finds its folder gone
+# (F1a's item 6 on the real filesystem).
+files-stale-test = ["atrium-files"]
 desktop-pointer-boot-test = ["desktop-pointer", "desktop-home-boot-test"]
 # F7 (drag smoothness) control: a drag frame recomposes the bounding box of
 # the old and new outlines (the behaviour before the fix), for the

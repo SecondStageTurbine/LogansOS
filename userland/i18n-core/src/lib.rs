@@ -359,6 +359,12 @@ catalog! {
     /// S6b: Home's readout, after the time while the zone isn't set (S6a
     /// missed it: the literal sat in neo-init's clock module).
     ClockReadoutZoneNotSet = " (zone not set)", " (zona sin definir)";
+
+    // ---- F1b: Arthur's answer to the `files` intent (`neo-arthur` open_files) ----
+    /// Shown in English for now: Arthur isn't told the session's language
+    /// yet (`SetupBodyLanguageArthur`).
+    ArthurFilesOpened = "I opened Files.", "Abrí Archivos.";
+    ArthurFilesRefused = "I could not open Files.", "No pude abrir Archivos.";
 }
 
 /// The table for `lang`.
@@ -575,6 +581,8 @@ pub mod files {
         FilesNameControl = "A name can't contain control characters.",
             "Un nombre no puede contener caracteres de control.";
         FilesNameDot = "A name can't be . or ..", "Un nombre no puede ser . ni ..";
+        /// F1b round 3: `.arthur` and `.system`, in any case (the PM's ruling).
+        FilesNameReserved = "That name is reserved.", "Ese nombre está reservado.";
         FilesErrStale = "That folder moved or was removed. Files opened the nearest folder above it.",
             "Esa carpeta se movió o se eliminó. Archivos abrió la carpeta más cercana por encima.";
         FilesErrExists = "Something here already has that name.", "Ya hay algo aquí con ese nombre.";
@@ -614,6 +622,25 @@ pub mod files {
         FilesNoApp = "No app can open this.", "Ninguna app puede abrir esto.";
         FilesModelArthur = "Models are Arthur's; no app opens them.",
             "Los modelos son de Arthur; ninguna app los abre.";
+        /// F1b: The broker refused an "open with" whose app takes no file (STATUS_OPEN_WITH_MODULE).
+        FilesOpenNotAnApp = "That app can't open files. Try opening a text file.",
+            "Esa app no puede abrir archivos. Prueba con un archivo de texto.";
+        /// F1b: The broker refused rights beyond the app's manifest (STATUS_OPEN_WITH_RIGHTS).
+        FilesOpenRights = "That app isn't allowed to open this file. Try another file.",
+            "Esa app no tiene permiso para abrir este archivo. Prueba con otro.";
+        /// F1b: The grant of the file didn't reach the broker, or wasn't the file asked for (STATUS_OPEN_WITH_HANDLE).
+        FilesOpenHandle = "The file couldn't be opened in the app. Try again.",
+            "No se pudo abrir el archivo en la app. Inténtalo de nuevo.";
+        /// F1b: One instance per app: the editor already has its file (STATUS_OPEN_WITH_RUNNING).
+        FilesOpenRunning = "The editor is busy. Close it if open, wait a moment, then try again.",
+            "El editor está ocupado. Ciérralo si está abierto, espera un momento y prueba otra vez.";
+        /// F1b: The broker couldn't launch the editor; the file was dropped (STATUS_OPEN_WITH_LAUNCH).
+        FilesOpenLaunch = "The editor couldn't open this file. Try again.",
+            "El editor no pudo abrir este archivo. Inténtalo de nuevo.";
+        /// F1b: Files' folder changed while it was in the background, and Files
+        /// reopened it by its path; it may not be the same folder (relay 462 P1).
+        FilesFolderChanged = "This folder changed in the background. Files shows it as it is now.",
+            "Esta carpeta cambió en segundo plano. Archivos la muestra como está ahora.";
     }
 }
 

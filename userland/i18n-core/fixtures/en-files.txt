@@ -24,6 +24,7 @@ FilesNameTooLong	A name can be at most {} bytes long.
 FilesNameSlash	A name can't contain /.
 FilesNameControl	A name can't contain control characters.
 FilesNameDot	A name can't be . or ..
+FilesNameReserved	That name is reserved.
 FilesErrStale	That folder moved or was removed. Files opened the nearest folder above it.
 FilesErrExists	Something here already has that name.
 FilesErrNotEmpty	That folder isn't empty. Empty it first.
@@ -45,3 +46,9 @@ FilesErrPasteLeftEmpty	The paste didn't finish. The empty file it left is select
 FilesNothingToPaste	Copy a file first.
 FilesNoApp	No app can open this.
 FilesModelArthur	Models are Arthur's; no app opens them.
+FilesOpenNotAnApp	That app can't open files. Try opening a text file.
+FilesOpenRights	That app isn't allowed to open this file. Try another file.
+FilesOpenHandle	The file couldn't be opened in the app. Try again.
+FilesOpenRunning	The editor is busy. Close it if open, wait a moment, then try again.
+FilesOpenLaunch	The editor couldn't open this file. Try again.
+FilesFolderChanged	This folder changed in the background. Files shows it as it is now.

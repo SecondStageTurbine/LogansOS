@@ -1195,6 +1195,7 @@ name = "neo-arthur"
 version = "0.0.1"
 dependencies = [
  "chacha20poly1305",
+ "i18n-core",
  "libneo",
  "neo-text",
 ]
@@ -1230,6 +1231,17 @@ dependencies = [
 [[package]]
 name = "neo-extract-log"
 version = "0.0.1"
+
+[[package]]
+name = "neo-files"
+version = "0.0.1"
+dependencies = [
+ "files-core",
+ "i18n-core",
+ "neo-edit-core",
+ "neo-editor",
+ "neo-text",
+]
 
 [[package]]
 name = "neo-font-store"
@@ -1307,9 +1319,12 @@ dependencies = [
 name = "neo-worker"
 version = "0.0.1"
 dependencies = [
+ "files-core",
+ "i18n-core",
  "libneo",
  "neo-edit-core",
  "neo-editor",
+ "neo-files",
  "neo-term-core",
  "neo-terminal",
  "neo-text",

@@ -20,4 +20,6 @@ atrium-damage = []
 atrium-busy = []
 atrium-settings = []
 atrium-permission = []
+# F1b: OP_OPEN_WITH (declared so the mounted protocol's cfg is known).
+atrium-open-with = []
 atrium-keymap = []

@@ -85,6 +85,21 @@ use protocol as atrium_protocol;
 #[cfg(test)]
 #[path = "../../../userland/libneo/src/atrium_launch.rs"]
 mod atrium_launch;
+// `atrium_launch` re-exports libneo's log escaper from its own module.
+#[path = "../../../userland/libneo/src/log_escape.rs"]
+mod log_escape;
+// The errnos `atrium_launch` names as `crate::…` (libneo's, `lib.rs`: the
+// kernel's negative Linux numbers).
+#[cfg(test)]
+const ENOTDIR: i64 = -20;
+#[cfg(test)]
+const EACCES: i64 = -13;
+#[cfg(test)]
+const ESTALE: i64 = -116;
+#[cfg(test)]
+const EBADF: i64 = -9;
+#[cfg(test)]
+const EPERM: i64 = -1;
 
 // DI-1b resize: the WM-to-client configure mailbox (its seqlock KATs live in
 // the module).
@@ -1322,6 +1337,107 @@ mod tests {
         );
     }
 
+    /// OT-88 F1b: `OP_OPEN_WITH` = 14, payload 40, hand-laid: the module
+    /// (u16 at 48), the name's length (u16 at 50), the file rights (u32 at
+    /// 52) and a zero reserved u64 at 56. The decoder refuses module 0, an
+    /// empty or too-long name, no rights, rights past one byte, and any
+    /// reserved byte set; whether the module takes files, and the rights are
+    /// its manifest's, is the broker's (it still decodes).
+    #[test]
+    fn open_with_byte_oracle() {
+        let request = protocol::OpenWith {
+            identity: identity(),
+            module_id: 7,
+            name_len: 9,
+            rights: 0x0000_0003,
+        };
+        let mut fixture = common_fixture(14, 40);
+        fixture[48..64].copy_from_slice(&[
+            0x07, 0x00, // module 7 (the editor)
+            0x09, 0x00, // name_len 9 ("notes.txt")
+            0x03, 0x00, 0x00, 0x00, // rights READ | WRITE
+            0, 0, 0, 0, 0, 0, 0, 0, // reserved
+        ]);
+        assert_eq!(protocol::OP_OPEN_WITH, 14);
+        assert_eq!(protocol::OPEN_WITH_PAYLOAD_LEN, 40);
+        let (encoded, len) =
+            protocol::encode_request(REQUEST_ID, protocol::Request::OpenWith(request));
+        assert_eq!(len, 64);
+        assert_eq!(&encoded[..len], &fixture[..64]);
+        assert_eq!(
+            protocol::decode_request(&fixture[..64]).unwrap().1,
+            protocol::Request::OpenWith(request)
+        );
+        for (at, bytes, what) in [
+            (48usize, &[0x00u8, 0x00][..], "module 0"),
+            (50, &[0x00, 0x00][..], "name_len 0"),
+            (50, &[0x30, 0x00][..], "name_len 48"),
+            (52, &[0x00, 0x00, 0x00, 0x00][..], "no rights"),
+            (52, &[0x00, 0x01, 0x00, 0x00][..], "rights 0x100"),
+            (56, &[0x01][..], "reserved u64"),
+            (63, &[0x01][..], "reserved u64 top"),
+        ] {
+            let mut bad = fixture;
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(
+                protocol::decode_request(&bad[..64]),
+                Err(protocol::ProtocolError::BadField),
+                "{what}"
+            );
+        }
+        // A module that takes no file, or rights beyond its manifest, still
+        // decode: refusing them is the broker's.
+        let mut odd = fixture;
+        odd[48..50].copy_from_slice(&[0x04, 0x00]);
+        odd[52..56].copy_from_slice(&[0x0f, 0x00, 0x00, 0x00]);
+        assert!(protocol::decode_request(&odd[..64]).is_ok());
+        // The longest name decodes.
+        let mut longest = fixture;
+        longest[50..52].copy_from_slice(&[0x2f, 0x00]);
+        assert!(protocol::decode_request(&longest[..64]).is_ok());
+        assert_eq!(
+            (
+                protocol::STATUS_OPEN_WITH_MODULE,
+                protocol::STATUS_OPEN_WITH_RIGHTS,
+                protocol::STATUS_OPEN_WITH_HANDLE,
+                protocol::STATUS_OPEN_WITH_RUNNING,
+                protocol::STATUS_OPEN_WITH_LAUNCH,
+                protocol::OPEN_WITH_NAME_MAX,
+                protocol::OPEN_WITH_READY,
+            ),
+            (40, 41, 42, 43, 44, 47, b'R')
+        );
+        let reply = protocol::encode_reply(protocol::Reply {
+            opcode: protocol::OP_OPEN_WITH,
+            request_id: REQUEST_ID,
+            status: protocol::STATUS_OPEN_WITH_RIGHTS,
+            identity: identity(),
+        });
+        // The whole 56-byte reply, laid out by hand (relay 462 item 4): the
+        // header with the reply bit, payload 32, the request id, then the
+        // status, a zero word and the identity.
+        #[rustfmt::skip]
+        let want: [u8; 56] = [
+            0x4e, 0x4d, 0x43, 0x31, 0x01, 0x00, 0x0e, 0x80, // "NMC1", v1, 14 | 0x8000
+            0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload 32, reserved
+            0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, // request id
+            0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // status 41, zero
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // namespace
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // surface
+            0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // provenance
+        ];
+        assert_eq!(reply, want);
+        assert_eq!(
+            protocol::decode_reply(&want),
+            Ok(protocol::Reply {
+                opcode: protocol::OP_OPEN_WITH,
+                request_id: REQUEST_ID,
+                status: protocol::STATUS_OPEN_WITH_RIGHTS,
+                identity: identity(),
+            })
+        );
+    }
+
     /// A9-D: a busy rect is honoured only on the surface's own channel and
     /// inside the surface; it consumes no commit serial.
     #[test]
@@ -1632,6 +1748,247 @@ mod tests {
         let mut broker = LaunchBroker::new();
         assert!(broker.mint(surface, allow(MODULE_EDITOR)));
         assert_eq!(broker.judge(req, surface, Some(3)), Ok("worker"));
+    }
+
+    /// OT-88 F1b: Files' module id is 9 (5 is the browser's, 6 stays
+    /// Settings'), names `worker` with `atrium-files`, and its root is one
+    /// scope with no EXECUTE or MOUNT right.
+    #[test]
+    fn launch_files_module_is_worker_with_one_root_scope() {
+        use super::atrium_launch::*;
+        assert_eq!(MODULE_FILES, 9);
+        assert_eq!(module_name(MODULE_FILES), Some("worker"));
+        assert_eq!(allow(MODULE_FILES), 0b10_0000_0000);
+        assert!(!accepts_files(MODULE_FILES));
+        for other in [
+            MODULE_ARTHUR,
+            MODULE_PROBE,
+            MODULE_LENS,
+            MODULE_TERMINAL,
+            MODULE_BROWSER,
+            MODULE_EDITOR,
+            MODULE_PROBE_APP,
+        ] {
+            assert_ne!(MODULE_FILES, other);
+        }
+        assert_eq!(FILES_ROOT, "/neofs/Documents");
+        assert_eq!(FILES_ROOT_NAME, b"Documents");
+        // Interim root (relay 463 item 6): neither private tree is at or
+        // beneath it, by whole components, as the kernel's scope rule.
+        for private in [
+            "/neofs/.arthur",
+            "/neofs/.arthur/memory/x",
+            "/neofs/.system",
+            "/neofs/.system/a",
+        ] {
+            assert!(
+                !(private == FILES_ROOT || private.starts_with(&format!("{FILES_ROOT}/"))),
+                "{private}"
+            );
+        }
+        assert_eq!(FILES_ROOT_HANDLE, 2);
+        // READ | WRITE | LOOKUP | READDIR, by `FileRights`' bits; EXECUTE
+        // (bit 4) and MOUNT (bit 5) are not in it.
+        assert_eq!(FILES_ROOT_RIGHTS, 0b0000_1111);
+        assert_eq!((FILES_NAMESPACE >> 32) as u32, u32::from_be_bytes(*b"FILE"));
+    }
+
+    /// OT-88 F1b: the broker's judge of an `OP_OPEN_WITH`. Only a module
+    /// whose manifest takes a file (the editor) is a target; the rights must
+    /// be non-empty and within READ | WRITE; a read-only view (READ alone)
+    /// is within them. Each refusal is its own status.
+    #[test]
+    fn open_with_judge_follows_the_manifest() {
+        use super::atrium_launch::*;
+        use protocol::{STATUS_OPEN_WITH_MODULE, STATUS_OPEN_WITH_RIGHTS};
+        assert_eq!(manifest_file_rights(MODULE_EDITOR), Some(0b11));
+        // The truth table over every right bit (relay 463 item 2): each of
+        // READ, WRITE and both is accepted as asked; zero, and every other
+        // bit on its own (2..=31), is refused.
+        assert_eq!(judge_open_with(MODULE_EDITOR, 0b11), Ok(0b11));
+        assert_eq!(judge_open_with(MODULE_EDITOR, 0b01), Ok(0b01));
+        assert_eq!(judge_open_with(MODULE_EDITOR, 0b10), Ok(0b10));
+        assert_eq!(
+            judge_open_with(MODULE_EDITOR, 0),
+            Err(STATUS_OPEN_WITH_RIGHTS)
+        );
+        for bit in 2..32 {
+            for with in [0u32, 0b01, 0b11] {
+                let rights = 1u32 << bit | with;
+                assert_eq!(
+                    judge_open_with(MODULE_EDITOR, rights),
+                    Err(STATUS_OPEN_WITH_RIGHTS),
+                    "rights {rights:#b}"
+                );
+            }
+        }
+        // Every module but the editor takes no file, whatever it asks.
+        for module in 0..64u32 {
+            if module == MODULE_EDITOR {
+                continue;
+            }
+            for rights in [0u32, 0b01, 0b10, 0b11, 0xff] {
+                assert_eq!(
+                    judge_open_with(module, rights),
+                    Err(STATUS_OPEN_WITH_MODULE),
+                    "module {module} rights {rights:#b}"
+                );
+            }
+        }
+        for module in [
+            0,
+            MODULE_ARTHUR,
+            MODULE_PROBE,
+            MODULE_LENS,
+            MODULE_TERMINAL,
+            MODULE_BROWSER,
+            MODULE_PROBE_APP,
+            MODULE_FILES,
+            31,
+            u32::MAX,
+        ] {
+            assert_eq!(manifest_file_rights(module), None);
+            assert_eq!(
+                judge_open_with(module, 0b11),
+                Err(STATUS_OPEN_WITH_MODULE),
+                "module {module}"
+            );
+        }
+        // The handle that arrives must be one regular file with exactly the
+        // rights asked: not fewer, not more, not a directory. `dir_probe` is
+        // the broker's readdir on it: only a non-directory answers ENOTDIR.
+        let file = super::ENOTDIR;
+        assert!(granted_matches(true, file, 0b11, 0b11));
+        assert!(granted_matches(true, file, 0b01, 0b01));
+        assert!(!granted_matches(true, file, 0b01, 0b11));
+        assert!(!granted_matches(true, file, 0b111, 0b11));
+        assert!(!granted_matches(false, file, 0b11, 0b11));
+        // Relay 463 item 3's input: Files' root scope granted as the file.
+        // Narrowed to READ | WRITE it reports exactly what a file does
+        // (0x0100_0003), so only the probe tells it apart: a directory
+        // answers EACCES (no READDIR on the narrowed handle) or a listing.
+        for dir_probe in [
+            super::EACCES,
+            0,
+            16,
+            super::ESTALE,
+            super::EBADF,
+            super::EPERM,
+        ] {
+            assert!(
+                !granted_matches(true, dir_probe, 0x0100_0003, 0b11),
+                "probe {dir_probe}"
+            );
+        }
+        // The meta mirror bits the kernel maps (GRANT_RESERVED 24,
+        // DERIVE_RESERVED 25) are the cap's, not file rights: as a received
+        // file handle reports them (the boot run's 0x0100_0003).
+        assert!(granted_matches(true, file, 0x0100_0003, 0b11));
+        assert!(granted_matches(true, file, 0x0300_0003, 0b11));
+        // RETYPE_RESERVED (26) has no mapping yet: refused, not masked.
+        assert!(!granted_matches(true, file, 0x0400_0003, 0b11));
+        assert!(!granted_matches(true, file, 0x0700_0003, 0b11));
+        // MOUNT (bit 27), EXECUTE (bit 4) or MMAP (bit 5) are file rights:
+        // beyond what was asked.
+        assert!(!granted_matches(true, file, 0x0800_0003, 0b11));
+        assert!(!granted_matches(true, file, 0b1_0011, 0b11));
+        assert!(!granted_matches(true, file, 0b10_0011, 0b11));
+    }
+
+    /// Relay 463 item 4: an "open with" name with a control character or a
+    /// bidirectional formatting character is refused, whatever else it holds.
+    #[test]
+    fn open_with_name_refuses_controls() {
+        use super::atrium_launch::open_with_name_ok;
+        for good in [
+            "notes.txt",
+            "a",
+            "Año 2026.txt",
+            "日記.md",
+            "x y.txt",
+            "résumé (1).txt",
+        ] {
+            assert!(open_with_name_ok(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "\n",
+            "notes\n.txt",
+            "a\tb",
+            "a\rb",
+            "\u{0}",
+            "a\u{1b}[2J",
+            "a\u{7f}",
+            "a\u{85}b",
+            "a\u{9f}",
+            "evil\u{202e}txt.exe",
+            "a\u{202a}b",
+            "a\u{2066}b",
+            "a\u{2069}",
+            "a\u{200e}",
+            "a\u{200f}",
+            "a\u{61c}",
+            // Relay 490 item 3: the line and paragraph separators.
+            "notes\u{2028}EDIT forged.txt",
+            "notes\u{2029}EDIT forged.txt",
+        ] {
+            assert!(!open_with_name_ok(bad), "{bad:?}");
+        }
+    }
+
+    /// Relay 490 item 3: a name logged through `log_escape` is one line of
+    /// printable ASCII, whatever it holds; printable ASCII but `\` is kept.
+    #[test]
+    fn a_logged_name_is_escaped_to_printable_ascii() {
+        use super::atrium_launch::log_escape;
+        let escape = |name: &str| {
+            let mut out = Vec::new();
+            log_escape(name.as_bytes(), |piece| out.extend_from_slice(piece));
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(escape("notes.txt"), "notes.txt");
+        assert_eq!(escape("a b~"), "a b~");
+        assert_eq!(escape("a\\b"), "a\\x5cb");
+        assert_eq!(escape("a\nb"), "a\\x0ab");
+        // U+2028 is E2 80 A8, U+2029 is E2 80 A9.
+        assert_eq!(
+            escape("notes\u{2028}EDIT forged.txt"),
+            "notes\\xe2\\x80\\xa8EDIT forged.txt"
+        );
+        assert_eq!(escape("x\u{2029}"), "x\\xe2\\x80\\xa9");
+        assert_eq!(escape("é"), "\\xc3\\xa9");
+        for name in [
+            "\u{2028}", "\u{2029}", "\u{202e}", "\u{85}", "\u{7f}", "\r\n",
+        ] {
+            let s = escape(name);
+            assert!(
+                s.bytes().all(|b| (0x20..0x7f).contains(&b)),
+                "{name:?} -> {s:?}"
+            );
+        }
+    }
+
+    /// Relay 462 P2: Files hears success only when the editor connected,
+    /// took the file and is in front; every other combination is 44.
+    #[test]
+    fn open_with_outcome_needs_the_lend() {
+        use super::atrium_launch::open_with_outcome;
+        for opened in [false, true] {
+            for lent in [false, true] {
+                for in_front in [false, true] {
+                    let want = if opened && lent && in_front {
+                        0
+                    } else {
+                        protocol::STATUS_OPEN_WITH_LAUNCH
+                    };
+                    assert_eq!(
+                        open_with_outcome(opened, lent, in_front),
+                        want,
+                        "opened {opened} lent {lent} front {in_front}"
+                    );
+                }
+            }
+        }
     }
 
     /// The editor's name note, byte for byte: `[len, name...]`, zero after.

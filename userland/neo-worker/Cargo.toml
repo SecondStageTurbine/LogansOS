@@ -27,6 +27,10 @@ neo-term-core = { path = "../neo-term-core", optional = true }
 # OT-67 E2: the editor window's logic and drawing, and its text core.
 neo-editor = { path = "../neo-editor", optional = true }
 neo-edit-core = { path = "../neo-edit-core", optional = true }
+# OT-88 F1b: the Files window and its core, and the catalog's language.
+neo-files = { path = "../neo-files", optional = true }
+files-core = { path = "../files-core", optional = true }
+i18n-core = { path = "../i18n-core", features = ["files"], optional = true }
 
 [features]
 default = []
@@ -73,6 +77,28 @@ editor-app = [
 # The editor's buffer is the one a WM with `desktop-resize` imports (1280 x
 # 800, the window at its top left); off, it is exactly the window.
 editor-desktop-resize = ["editor-app"]
+# OT-88 F1b: the Files window (src/files_app.rs), a client of the WM's table
+# (MODULE_FILES = 9), spawned with one directory cap, its root, at handle 2.
+# It browses, makes, renames, deletes and copies through F0's calls, and
+# hands a file to the editor with OP_OPEN_WITH. Built beside `editor-app`,
+# the role is chosen at spawn: a root cap at handle 2 is Files', anything
+# else the editor's (docs/THINK-2026-10-29-ot88-app-model.md §4.3).
+files-app = [
+    "dep:neo-files",
+    "dep:files-core",
+    "dep:i18n-core",
+    "dep:neo-editor",
+    "libneo/atrium-damage",
+    "libneo/atrium-launch",
+    "libneo/atrium-files",
+    "libneo/atrium-open-with",
+]
+# Its buffer for a WM with `desktop-resize`, as the editor's.
+files-desktop-resize = ["files-app"]
+# Test only: the first "open with" asks for rights beyond the editor's
+# manifest, the second names the terminal (an app that takes no file); the
+# broker must refuse both.
+files-open-with-refusal-test = ["files-app"]
 # The terminal parks in SYS_WAIT_ANY between wakes (for an image whose WM and
 # Arthur park too, `desktop-park`); off, it scans and yields each pass.
 terminal-park = ["terminal-app"]

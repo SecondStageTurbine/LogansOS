@@ -219,3 +219,25 @@ pub trait Fs {
     /// `sys_close` of a file.
     fn close_file(&mut self, file: Self::File);
 }
+
+/// Relay 490 item 3 (the PM's ruling on Chad's P1): after Files' own create
+/// by path, its next listing of that folder reopens it by its path. That is
+/// the same folder, as far as Files can tell, only if the reopened listing
+/// holds exactly the names the folder last listed (`before`) plus the names
+/// Files created in it since (`created`). Anything else (another app
+/// replaced the folder between the create and the listing, or changed it)
+/// and the window says the folder changed. No inode identity is needed: a
+/// replacement that happens to list the same names is indistinguishable, and
+/// shows the same names either way.
+pub fn same_after_own_creates(before: &[String], created: &[String], now: &[String]) -> bool {
+    let mut want: Vec<&str> = before
+        .iter()
+        .chain(created.iter())
+        .map(String::as_str)
+        .collect();
+    want.sort_unstable();
+    want.dedup();
+    let mut got: Vec<&str> = now.iter().map(String::as_str).collect();
+    got.sort_unstable();
+    want == got
+}

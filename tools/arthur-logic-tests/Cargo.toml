@@ -28,6 +28,10 @@ arthur-real-vocab = []
 # Declared (never enabled here) so the mounted memory_logic.rs's
 # `#[cfg(feature = "arthur-memory-encryption")]` is a known cfg under check-cfg.
 arthur-memory-encryption = []
+# Declared (never enabled here: the KATs pin Files as unavailable, and
+# `opens_files` is tested on its own) so the mounted launcher_logic.rs's
+# F1b cfg is known under check-cfg.
+atrium-files = []
 # Declared (never enabled here) so the mounted memory_logic.rs's M3 delegation
 # cfg is known under check-cfg, matching neo-arthur's feature implication.
 arthur-memory-delegation = ["arthur-memory-encryption"]

@@ -487,7 +487,16 @@ def main():
 
     if args.extract:
         name, _, dest = args.extract.partition("=")
-        for e in read_dirents(dev, root):
+        # A path below the root ("Documents/notes.txt"): walk its folders.
+        *folders, name = name.split("/")
+        at = root
+        for part in folders:
+            sub = [e for e in read_dirents(dev, at) if e["name"] == part]
+            if not sub:
+                print(f"\nno folder named {part!r}")
+                return 0
+            at = read_inode(dev, sub[0]["child_block"], sel["total_blocks"])
+        for e in read_dirents(dev, at):
             if e["name"] == name:
                 ino = read_inode(dev, e["child_block"], sel["total_blocks"])
                 left = ino["file_size"]

@@ -36,7 +36,28 @@ mod showcase_text;
 /// and S1 add their modules; only the bare word or `open <word>` counts.
 #[cfg(test)]
 mod launcher_tests {
-    use super::launcher_logic::{unavailable, unavailable_reply};
+    use super::launcher_logic::{opens_files, unavailable, unavailable_reply};
+
+    /// F1b: Files' intent is the bare word or `open files`, with spaces
+    /// around it, and nothing else.
+    #[test]
+    fn files_intent_is_the_word_or_open_files() {
+        for line in [&b"files"[..], b"  files ", b"open files", b"open   files  "] {
+            assert!(opens_files(line), "{:?}", core::str::from_utf8(line));
+        }
+        for line in [
+            &b"file"[..],
+            b"filesx",
+            b"open file",
+            b"open files now",
+            b"list files",
+            b"",
+            b"open",
+            b"settings",
+        ] {
+            assert!(!opens_files(line), "{:?}", core::str::from_utf8(line));
+        }
+    }
 
     #[test]
     fn files_and_settings_are_unavailable() {

@@ -445,7 +445,8 @@ fn open_editor(file: Option<FileHandle>) -> Option<Editor> {
     };
     let mut line: Vec<u8> = Vec::new();
     line.extend_from_slice(b"EDIT ready name=");
-    line.extend_from_slice(name.as_bytes());
+    // Escaped: the name comes from Files' note, and the log is lines.
+    libneo::atrium_launch::log_escape(name.as_bytes(), |piece| line.extend_from_slice(piece));
     line.extend_from_slice(match access {
         Some(editor_logic::Access::ReadWrite) => b" access=read-write",
         Some(editor_logic::Access::ReadOnly) => b" access=read-only",

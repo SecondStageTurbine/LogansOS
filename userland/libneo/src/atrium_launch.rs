@@ -71,6 +71,8 @@ pub const fn module_name(module_id: u32) -> Option<&'static str> {
         MODULE_TERMINAL => Some("worker"),
         #[cfg(feature = "atrium-editor")]
         MODULE_EDITOR => Some("worker"),
+        #[cfg(feature = "atrium-files")]
+        MODULE_FILES => Some("worker"),
         _ => None,
     }
 }
@@ -334,5 +336,138 @@ pub const fn motion_note_due(sent: Option<bool>, now: bool) -> Option<u8> {
     match sent {
         Some(s) if s == now => None,
         _ => Some(motion_note(now)),
+    }
+}
+
+// OT-88 F1b: Files and "open with". Off (`atrium-files`, `atrium-open-with`),
+// none of it exists, and it sits last in the file so nothing before it moves.
+
+/// OT-88 F1b: Files, `neo-worker` built with `files-app` (app-model THINK
+/// §4.3). The THINK's list gave it 5, which the browser took (OT-61 L5); 6
+/// stays Settings', so Files is the next free id. Its spawn name is `worker`
+/// only with libneo's `atrium-files`: off, the id names nothing, so the
+/// broker refuses it (the kill-switch).
+#[cfg(feature = "atrium-files")]
+pub const MODULE_FILES: u32 = 9;
+/// Files' surface namespace and buffer provenance ("FILE" and "FILEBU").
+#[cfg(feature = "atrium-files")]
+pub const FILES_NAMESPACE: u64 = 0x4649_4C45_0000_0001;
+#[cfg(feature = "atrium-files")]
+pub const FILES_BUFFER_PROVENANCE: u64 = 0x4649_4C45_4255_0001;
+/// Files' manifest: the one directory cap it is spawned with, its root, as a
+/// K1b scope at
+/// handle [`FILES_ROOT_HANDLE`] (index 2, behind a placeholder: file I/O
+/// reserves index 1 for stdout, as the Lens's spawn does), with these file rights (`FileRights` bits:
+/// READ, WRITE, LOOKUP, READDIR; never EXECUTE or MOUNT). Every open Files
+/// makes is by a path at or beneath it, and the kernel refuses any other.
+///
+/// **Interim (PM ruling on relay 463 item 6):** the root is
+/// `/neofs/Documents`, which the WM makes if it is missing, not the whole
+/// volume. A scope on `/neofs` would contain Arthur's private tree
+/// (`.arthur`), which no kernel rule closes yet, and `.system`. So files at
+/// the top level of `/neofs` don't show in Files until the kernel gates
+/// `.arthur` as it gates `.system`; then the root goes back to the owner's
+/// whole space.
+#[cfg(feature = "atrium-files")]
+pub const FILES_ROOT: &str = "/neofs/Documents";
+/// Its name in the volume's root, which the WM makes when it is missing.
+#[cfg(feature = "atrium-files")]
+pub const FILES_ROOT_NAME: &[u8] = b"Documents";
+#[cfg(feature = "atrium-files")]
+pub const FILES_ROOT_RIGHTS: u8 = 0b1111;
+#[cfg(feature = "atrium-files")]
+pub const FILES_ROOT_HANDLE: u32 = 2;
+
+/// The file rights a module's manifest names for the one file it is handed
+/// ("open with"), or `None` for a module that takes no file. The editor's:
+/// READ and WRITE (`FileRights` bits 0 and 1; D6: a handle without WRITE is
+/// a read-only view, which is within it).
+#[cfg(feature = "atrium-open-with")]
+pub const fn manifest_file_rights(module_id: u32) -> Option<u8> {
+    if accepts_files(module_id) {
+        Some(0b11)
+    } else {
+        None
+    }
+}
+
+/// The broker's check of an `OP_OPEN_WITH` before it takes the grant: the
+/// module takes files, and `rights` are no more than its manifest names.
+/// `Ok` is the rights the broker then accepts the grant with; `Err` the
+/// reply's status (the handle is never taken).
+#[cfg(feature = "atrium-open-with")]
+pub const fn judge_open_with(module_id: u32, rights: u32) -> Result<u8, u32> {
+    use crate::atrium_protocol::{STATUS_OPEN_WITH_MODULE, STATUS_OPEN_WITH_RIGHTS};
+    match manifest_file_rights(module_id) {
+        None => Err(STATUS_OPEN_WITH_MODULE),
+        Some(named) if rights == 0 || rights & !(named as u32) != 0 => Err(STATUS_OPEN_WITH_RIGHTS),
+        Some(_) => Ok(rights as u8),
+    }
+}
+
+/// The bits of a handle's `file_rights` that mirror its cap meta-rights and
+/// that the kernel's file-cap mapping actually sets: `GRANT_RESERVED` (24)
+/// and `DERIVE_RESERVED` (25), `kernel/src/sched/file_cap_logic.rs`.
+/// `RETYPE_RESERVED` (26) has no mapping yet, so a handle reporting it is
+/// refused rather than masked (relay 463's note: a mask on an unmapped bit
+/// would let a future meaning of it through unchecked).
+#[cfg(feature = "atrium-open-with")]
+pub const FILE_RIGHTS_META_MIRROR: u32 = 0b11 << 24;
+
+/// Whether the handle the broker received is the one Files promised: a
+/// file-kind handle (`kind_is_file`), on a regular file, with exactly the
+/// file rights the request named (the meta mirror bits aside; the broker
+/// checks GRANT in the cap's meta).
+///
+/// `dir_probe` is the broker's `sys_readdir` on the handle. The kernel checks
+/// the inode's kind before the handle's rights (`readdir_one`, type first),
+/// so only a non-directory answers `ENOTDIR`; a directory or a K1b scope
+/// answers a listing or `EACCES`, whatever rights its handle was narrowed to,
+/// and a stale handle `ESTALE` (relay 463 items 3 and 5: `HandleKind::File`
+/// alone can't tell a file from a directory scope). Anything else is refused
+/// and dropped.
+#[cfg(feature = "atrium-open-with")]
+pub const fn granted_matches(
+    kind_is_file: bool,
+    dir_probe: i64,
+    file_rights: u32,
+    asked: u8,
+) -> bool {
+    kind_is_file
+        && dir_probe == crate::ENOTDIR
+        && file_rights & !FILE_RIGHTS_META_MIRROR == asked as u32
+}
+
+/// Whether an "open with" name may be shown and logged as it is: no control
+/// characters (C0, DEL, C1), no line or paragraph separator (U+2028, U+2029;
+/// relay 490 item 3: neither is `char::is_control`), and no bidirectional
+/// formatting characters, which would break the WM's log lines or reorder
+/// the editor's title (relay 463 item 4). A name with any is refused
+/// (`STATUS_OPEN_WITH_HANDLE`); NeoFS allows them in names, but an app's
+/// title is no place for them.
+#[cfg(feature = "atrium-open-with")]
+pub fn open_with_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+/// Relay 490 item 3: the log-name escaper, in its own pure module
+/// (`crate::log_escape`) so the Files window crate can mount it too.
+pub use crate::log_escape::log_escape;
+
+/// Files' reply once the broker has launched the editor: success only when
+/// the launch connected (`opened`), the file was lent to the editor (`lent`),
+/// and the editor is in front (`in_front`; a failed handoff ends it and falls
+/// back). Anything less is `STATUS_OPEN_WITH_LAUNCH` (relay 462 P2: a lend
+/// that timed out had still answered success).
+#[cfg(feature = "atrium-open-with")]
+pub const fn open_with_outcome(opened: bool, lent: bool, in_front: bool) -> u32 {
+    if opened && lent && in_front {
+        0
+    } else {
+        crate::atrium_protocol::STATUS_OPEN_WITH_LAUNCH
     }
 }

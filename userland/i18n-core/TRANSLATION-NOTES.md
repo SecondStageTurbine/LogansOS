@@ -185,6 +185,7 @@ the card.
 | `FilesNameSlash` | A name can't contain /. | Un nombre no puede contener /. | F1a. |
 | `FilesNameControl` | A name can't contain control characters. | Un nombre no puede contener caracteres de control. | F1a. |
 | `FilesNameDot` | A name can't be . or .. | Un nombre no puede ser . ni .. | F1a. Ends without a period after "..", which is the name itself. |
+| `FilesNameReserved` | That name is reserved. | Ese nombre está reservado. | F1b round 3. `.arthur` and `.system`, which the system keeps; the PM's wording. "Reservado" is the plain word, as in a reserved seat. |
 | `FilesErrStale` | That folder moved or was removed. Files opened the nearest folder above it. | Esa carpeta se movió o se eliminó. Archivos abrió la carpeta más cercana por encima. | F1a. Shown after Files falls back to an ancestor (Muse's path-binding case). "Archivos abrió la carpeta más cercana por encima": Files already opened the nearest folder above (PM ruling on #114: the row says what Files did). |
 | `FilesErrExists` | Something here already has that name. | Ya hay algo aquí con ese nombre. | F1a. |
 | `FilesErrNotEmpty` | That folder isn't empty. Empty it first. | Esa carpeta no está vacía. Vacíala primero. | F1a. "Vacíala primero": empty it (the folder) first. |
@@ -206,3 +207,9 @@ the card.
 | `FilesNothingToPaste` | Copy a file first. | Copia un archivo primero. | F1a. |
 | `FilesNoApp` | No app can open this. | Ninguna app puede abrir esto. | F1a. Wording per Chad's #114 review. "app" stays, as in PowerWarning. |
 | `FilesModelArthur` | Models are Arthur's; no app opens them. | Los modelos son de Arthur; ninguna app los abre. | F1a. Models are Arthur's (`.neom`). |
+| `FilesOpenNotAnApp` | That app can't open files. Try opening a text file. | Esa app no puede abrir archivos. Prueba con un archivo de texto. | F1b. The broker's refusal: the target app takes no file. Wording per Chad's #155 review. |
+| `FilesOpenRights` | That app isn't allowed to open this file. Try another file. | Esa app no tiene permiso para abrir este archivo. Prueba con otro. | F1b. The broker's refusal: rights beyond the app's manifest. "permiso", as the permission prompt; no word for rights the owner can't act on. Wording per Chad's #155 review. |
+| `FilesOpenHandle` | The file couldn't be opened in the app. Try again. | No se pudo abrir el archivo en la app. Inténtalo de nuevo. | F1b. The grant didn't arrive, wasn't one regular file with the rights asked (a folder is refused), or its name held control characters. Wording per Chad's #155 review. |
+| `FilesOpenRunning` | The editor is busy. Close it if open, wait a moment, then try again. | El editor está ocupado. Ciérralo si está abierto, espera un momento y prueba otra vez. | F1b. One instance per app (THINK §2.3 item 6), also while a closed editor is still being ended, hence "if open" and "wait". Wording per Chad's #155 review. |
+| `FilesOpenLaunch` | The editor couldn't open this file. Try again. | El editor no pudo abrir este archivo. Inténtalo de nuevo. | F1b. The launch failed, or the file didn't reach the editor; nothing keeps the file. |
+| `FilesFolderChanged` | This folder changed in the background. Files shows it as it is now. | Esta carpeta cambió en segundo plano. Archivos la muestra como está ahora. | F1b. Another app changed the open folder (or put a different folder at its path); Files reopened it by its path and says so (relay 462 P1). "Archivos" as in `FilesErrStale`. |

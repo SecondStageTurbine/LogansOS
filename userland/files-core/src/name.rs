@@ -8,9 +8,9 @@ use alloc::string::String;
 use core::cmp::Ordering;
 
 /// Why a name can't be used. F0's own check (`dir_ops_logic::check_name`)
-/// refuses the same names, except [`NameError::Control`], which is Files'
-/// (F0 refuses NUL; Files refuses every control character, which can't be
-/// typed or drawn).
+/// refuses the same names, except [`NameError::Control`] and
+/// [`NameError::Reserved`], which are Files' (F0 refuses NUL; Files refuses
+/// every control character, which can't be typed or drawn).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NameError {
     Empty,
@@ -21,6 +21,28 @@ pub enum NameError {
     Control,
     /// `.` or `..`.
     Dot,
+    /// A name the system keeps for itself (`.arthur`, `.system`), in any
+    /// case (PM ruling on the `.arthur` gate THINK, Q1). Files' own rule:
+    /// F0 allows these names.
+    Reserved,
+}
+
+/// The names Files refuses (Arthur's private tree, the sign-in store). The
+/// kernel gate's design folds case the way FAT does
+/// (`docs/THINK-2026-12-04-arthur-private-tree-gate.md` §1.1), and so does
+/// [`reserved`]. Seat L's picker hides the same names; one shared list is a
+/// follow-up (the THINK's Q1).
+pub const RESERVED: [&str; 2] = [".arthur", ".system"];
+
+/// Whether `name` is one of [`RESERVED`], with case folded as FAT folds it
+/// (Unicode uppercase, character by character), so `.ARTHUR` and `.System`
+/// are reserved too.
+pub fn reserved(name: &str) -> bool {
+    RESERVED.iter().any(|r| {
+        name.chars()
+            .flat_map(char::to_uppercase)
+            .eq(r.chars().flat_map(char::to_uppercase))
+    })
 }
 
 /// Whether `name` can be a file or folder's name.
@@ -35,6 +57,8 @@ pub fn check(name: &str) -> Result<(), NameError> {
         Err(NameError::Control)
     } else if name == "." || name == ".." {
         Err(NameError::Dot)
+    } else if reserved(name) {
+        Err(NameError::Reserved)
     } else {
         Ok(())
     }

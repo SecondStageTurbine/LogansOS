@@ -21,6 +21,7 @@ members = [
     "userland/settings-core",
     "userland/i18n-core",
     "userland/files-core",
+    "userland/neo-files",
     "userland/setup-core",
     "userland/action-log-core",
     "userland/arthur-view-core",

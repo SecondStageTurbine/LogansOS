@@ -115,8 +115,8 @@ pub fn open(launch: &LaunchFile) -> Result<Opened, i64> {
 }
 
 /// A one-page buffer holding `[len, name...]`, and a copy of its handle
-/// narrowed to reading it.
-fn name_note(name: &str) -> Option<(Handle, Handle)> {
+/// narrowed to reading it (also F1b's "open with", for the name Files sent).
+pub fn name_note(name: &str) -> Option<(Handle, Handle)> {
     use libneo::atrium_launch::{NAME_NOTE_BYTES, encode_name_note};
     // 1024 x 1 XRGB8888 is 4 KiB, one page.
     let desc = libneo::encode_buffer_desc(1024, 1, 4096, libneo::FORMAT_XRGB8888_LE, 4096);
