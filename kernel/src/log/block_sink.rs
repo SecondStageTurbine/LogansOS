@@ -589,11 +589,11 @@ pub fn write_fmt_waiting(args: fmt::Arguments<'_>) -> bool {
 /// How long the panic path tries a sink lock before giving up, in spin
 /// iterations (well over a millisecond; the holder may be the CPU that
 /// panicked, so this can never become a wait).
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 const PANIC_LOCK_SPINS: u32 = 1_000_000;
 
 /// `try_lock`, retried for a bounded number of spins.
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
     for _ in 0..PANIC_LOCK_SPINS {
         if let Some(guard) = lock.try_lock() {
@@ -607,7 +607,7 @@ fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
 /// Panic path (R1 pass 2): stage the line without ever blocking or flushing
 /// inline. Both locks are tried with a bounded wait, and what does not fit in
 /// the staging buffer is dropped, counted. `panic_flush` writes it out once.
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn write_fmt_panicking(args: fmt::Arguments<'_>) {
     if closed() {
         return;
@@ -654,7 +654,7 @@ impl Write for StageOnly<'_> {
 /// only by a bounded try. Skipped if the panic came from inside a flush
 /// (its device I/O may be what failed, or hold the driver's lock). No
 /// degradation marker is written: that would be a second I/O.
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn panic_flush() {
     if closed() {
         return;

@@ -623,6 +623,14 @@ struct Inner {
     int_buf: Option<Arc<DmaBuffer>>,
 }
 
+/// Print sites follow-up B: each bulk pipe's completion-error lines.
+#[cfg(feature = "print-throttle")]
+static OUT_ERROR_LINES: crate::drivers::console::serial_logic::CompletionThrottle =
+    crate::drivers::console::serial_logic::CompletionThrottle::new();
+#[cfg(feature = "print-throttle")]
+static IN_ERROR_LINES: crate::drivers::console::serial_logic::CompletionThrottle =
+    crate::drivers::console::serial_logic::CompletionThrottle::new();
+
 impl Inner {
     fn post_rx(&mut self, buffer: Arc<DmaBuffer>) -> Result<(), &'static str> {
         let addr = fence_whole(&buffer)?;
@@ -637,13 +645,29 @@ impl Inner {
                 continue;
             };
             let code = event.code;
+            // Print sites follow-up B.3: the injection hook at the decode.
+            #[cfg(feature = "neo-test-inject-completion-codes")]
+            let code = crate::test_harness::completion_inject::usb(
+                crate::test_harness::completion_inject::Site::EcmOut,
+                code,
+            );
             stats
                 .tx_last_completion_code
                 .store(code as u64, Ordering::Relaxed);
             if code != CC_SUCCESS && code != CC_SHORT_PACKET {
                 stats.ep_errors.fetch_add(1, Ordering::Relaxed);
                 SUMMARY_EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(not(feature = "print-throttle"))]
                 crate::serial_println!("cdc-ecm: bulk-out completion code={} (E5)", code);
+                #[cfg(feature = "print-throttle")]
+                crate::drivers::console::serial::throttled(
+                    &OUT_ERROR_LINES,
+                    Some(crate::drivers::console::serial_logic::usb_class(code)),
+                    format_args!("cdc-ecm: bulk-out completion code={} (E5)", code),
+                    format_args!(
+                        "cdc-ecm: bulk-out completion errors: repeats throttled after 8; a new code still prints; ep_errors keeps the total"
+                    ),
+                );
             }
             if let Some(buffer) = self.tx_table[index].take() {
                 self.tx_free.push(buffer);
@@ -659,6 +683,12 @@ impl Inner {
                 continue;
             };
             let code = event.code;
+            // Print sites follow-up B.3: the injection hook at the decode.
+            #[cfg(feature = "neo-test-inject-completion-codes")]
+            let code = crate::test_harness::completion_inject::usb(
+                crate::test_harness::completion_inject::Site::EcmIn,
+                code,
+            );
             stats
                 .rx_last_completion_code
                 .store(code as u64, Ordering::Relaxed);
@@ -678,7 +708,17 @@ impl Inner {
             } else {
                 stats.ep_errors.fetch_add(1, Ordering::Relaxed);
                 SUMMARY_EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(not(feature = "print-throttle"))]
                 crate::serial_println!("cdc-ecm: bulk-in completion code={} (E5)", code);
+                #[cfg(feature = "print-throttle")]
+                crate::drivers::console::serial::throttled(
+                    &IN_ERROR_LINES,
+                    Some(crate::drivers::console::serial_logic::usb_class(code)),
+                    format_args!("cdc-ecm: bulk-in completion code={} (E5)", code),
+                    format_args!(
+                        "cdc-ecm: bulk-in completion errors: repeats throttled after 8; a new code still prints; ep_errors keeps the total"
+                    ),
+                );
             }
             // Error or empty: repost the buffer directly.
             let _ = self.post_rx(buffer);

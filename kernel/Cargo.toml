@@ -239,6 +239,18 @@ fb-progress-console = []
 # compiled (today's code).
 serial-probe = []
 serial-timing = []
+# Serial phase B0's kill-switch: a build without `fb-progress-console` keeps
+# main's panic print, which waits for `SERIAL` (and hangs if the panicking CPU
+# holds it). Off (the default): the panic path never waits
+# (`docs/THINK-2026-12-13-serial-phase-b0.md`).
+serial-panic-blocking = []
+# Print sites follow-up (`docs/THINK-2026-12-13-print-sites-followup.md`).
+# A: the admission traces of `complete` and `cancel_pid` print after `QUEUES`
+# drops, each with a trace number taken under it. Off: today's code.
+print-after-lock = []
+# B: per-site completion-error lines throttled (a new code always prints;
+# repeats print 8, then one suppression line). Off: every line prints.
+print-throttle = []
 # L7.1: the boot-time numbers. The kernel stamps the TSC at entry and at
 # desktop start, reads the firmware's boot timestamps (FPDT/FBPT), prints
 # one `[ boot ] time:` line as the boot console's last, and serves them
@@ -1103,12 +1115,16 @@ neo-test-i2c-hid-absent-control = ["neo-test-i2c-hid-absent"]
 # Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). The hooks both
 # probe scenarios share (delivery counters, the post-probe COM1 write count);
 # not a scenario.
-neo-test-serial-probe-hooks = ["serial-probe", "serial-timing", "fb-progress-console"]
+neo-test-serial-probe-hooks = ["serial-probe", "serial-timing", "fb-progress-console", "neo-test-com1-count"]
+# Test only: count every COM1 write after `serial::init` (the probe scenarios).
+neo-test-com1-count = []
+# Test only: copy the transcript to QEMU's debug console (a run with no COM1).
+neo-test-debugcon-transcript = []
 # `serial_probe_absent`: QEMU with no COM1 (transcript on debugcon 0xE9). The
 # probe says absent, no COM1 write after it, and the verdict line is delivered
 # exactly once to the mirror and to a sink installed later. Control: no probe
 # (must FAIL com1_written_after_probe).
-neo-test-serial-probe-absent = ["neo-test", "neo-test-serial-probe-hooks"]
+neo-test-serial-probe-absent = ["neo-test", "neo-test-serial-probe-hooks", "neo-test-debugcon-transcript"]
 neo-test-serial-probe-absent-control = ["neo-test-serial-probe-absent"]
 # `serial_probe_present`: QEMU's COM1 with the mirror on; the line exactly once
 # on the UART, the mirror and the sink.
@@ -1118,6 +1134,66 @@ neo-test-serial-probe-duplicate-control = ["neo-test-serial-probe-present"]
 # `serial_probe_sink_failed`: the sink is degraded between install and the
 # report's delivery; the attempt is recorded as failed (sink=0 failed=1).
 neo-test-serial-probe-sink-failed = ["neo-test", "neo-test-serial-probe-hooks"]
+# Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`), all built
+# without `fb-progress-console`. Each panics on purpose; the verdict runs from
+# the panic handler. Control for `panic_holding_serial` and
+# `panic_serial_wedged_other`: add `serial-panic-blocking`, which must hang.
+# Print sites follow-up A.3: the admission trace scenarios.
+neo-test-admission-traces-hooks = ["neo-test", "print-after-lock"]
+# The recorder's exits, failed wakes, the ninth event and many, at SMP=1.
+neo-test-admission-traces = ["neo-test-admission-traces-hooks"]
+# Control: print each event when it is recorded, under `QUEUES`: must FAIL.
+neo-test-admission-traces-control = ["neo-test-admission-traces"]
+# Two threads chaining admissions on one device; the trace numbers' order.
+neo-test-admission-traces-seq = ["neo-test-admission-traces-hooks"]
+# Print sites follow-up B.3: decode injection (per-site code lists).
+neo-test-inject-completion-codes = []
+neo-test-print-throttle-hooks = ["neo-test", "print-throttle", "neo-test-inject-completion-codes"]
+# USB legs: errors injected under real traffic, then fresh traffic delivered.
+neo-test-completion-errors-kbd = ["neo-test-print-throttle-hooks", "usb-hid"]
+neo-test-completion-errors-mouse = ["neo-test-print-throttle-hooks", "usb-hid-mouse"]
+neo-test-completion-errors-rx = ["neo-test-print-throttle-hooks", "usb-host"]
+neo-test-completion-errors-tx = ["neo-test-print-throttle-hooks", "usb-host"]
+# Accelerator legs (CI: the test device): after 12 successes, a shape
+# mismatch, a malformed completion, or two unknown statuses.
+neo-test-virtio-accel-completion-lines-shape = ["neo-test-print-throttle-hooks", "virtio-accel"]
+neo-test-virtio-accel-completion-lines-malformed = ["neo-test-print-throttle-hooks", "virtio-accel"]
+neo-test-virtio-accel-completion-lines-unknown = ["neo-test-print-throttle-hooks", "virtio-accel"]
+# Controls: every line prints; the new-class rule off. Each must FAIL xtask's
+# line counts.
+neo-test-print-throttle-control = []
+neo-test-print-throttle-no-new-rule = []
+neo-test-serial-b0 = ["neo-test"]
+# This CPU holds `SERIAL` and panics.
+neo-test-serial-b0-holding = ["neo-test-serial-b0"]
+# The same, with the audio driver built and up.
+neo-test-serial-b0-holding-audio = ["neo-test-serial-b0", "audio-hda"]
+# The same, before trap init (no GS yet).
+neo-test-serial-b0-early = ["neo-test-serial-b0"]
+# Another CPU prints in a loop (`_print`, `_print_isr` or `write_bytes`, one
+# per boot); after the panic it halts at that entry point's gate.
+neo-test-serial-b0-other-halts = ["neo-test-serial-b0"]
+neo-test-serial-b0-other-halts-isr = ["neo-test-serial-b0"]
+neo-test-serial-b0-other-halts-bytes = ["neo-test-serial-b0"]
+# Relay 976's schedule: an interrupt-context print admitted inside an outer
+# print before its UART section, then the claim. One residual section only.
+neo-test-serial-b0-nested = ["neo-test-serial-b0"]
+# Its control: the gate at function entry (r2): the outer print writes too.
+neo-test-serial-b0-nested-control = ["neo-test-serial-b0-nested"]
+# Another CPU holds `SERIAL` for good; this CPU panics, then sends it an NMI.
+neo-test-serial-b0-wedged = ["neo-test-serial-b0", "neo-test-serial-b0-nmi"]
+# Test only: the NMI IPI sender, for the B0 NMI legs.
+neo-test-serial-b0-nmi = []
+# An NMI to the panicking CPU right after its claim, before any panic print.
+neo-test-serial-b0-nmi-window = ["neo-test-serial-b0", "neo-test-serial-b0-nmi"]
+# Its control: route on a second, later flag (r1's design): must time out.
+neo-test-serial-b0-nmi-window-control = ["neo-test-serial-b0-nmi-window"]
+# A panic before `serial::init`: no COM1 write (transcript on debugcon).
+neo-test-serial-b0-before-init = ["neo-test-serial-b0", "neo-test-com1-count", "neo-test-debugcon-transcript"]
+# Two CPUs panic at once; exactly one message.
+neo-test-serial-b0-second = ["neo-test-serial-b0"]
+# No COM1 (`-serial none`): the panic writes nothing to it.
+neo-test-serial-b0-absent = ["neo-test-serial-b0", "neo-test-com1-count", "neo-test-debugcon-transcript"]
 neo-test-arthur-console = ["neo-test", "framebuffer-console", "usb-hid"]
 neo-test-v1-console-liveness = ["neo-test", "framebuffer-console", "usb-hid"]
 # Atrium G1 compositor slice-1 (Rung 0, OT-63/OT-52): the two ratified kernel

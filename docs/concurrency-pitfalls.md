@@ -160,6 +160,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-115 | **A lock on another CPU taken from an interrupt handler, then held for slow work** (OT-tick-1, #102 review, 2026-12-04). An ISR that `try_lock`s another CPU's scheduler lock cannot deadlock, but if it then prints (serial is slow), formats or allocates while holding it, that CPU spins for its own lock for milliseconds behind the ISR: the latency it adds can be the very gap being measured | Test diagnostics run from the timer tick (`scheduler::tick_diag_dump`, `neo-test-tick-diag`); any ISR-side reader of per-CPU scheduler state | **Guard: try, never wait (a busy lock is reported, not waited on); under the lock, only copy fixed-size values into a stack buffer (bounded rows, a count of the rest); release the lock, then print. Accepted from the tick only for test-only diagnostics** | **Review item (the copy-then-print shape is checkable by reading: no print, format or allocation between `try_lock` and the guard's drop); `tick_preempt_ring3` runs it at SMP=4** |
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 | CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
+| CP-125 | **A non-owner CPU's one admitted UART section racing the panic owner's unlocked output** (serial phase B0, 2026-12-13). In a build without `fb-progress-console`, the panic owner never waits for `SERIAL`: one try, then a lock-free COM1 handle. Another CPU whose gate read "no panic" just before the claim can still be writing its one admitted UART section, so the two writers' bytes interleave on the wire | Serial / panic path (`serial::gate`, `uart_panicking`) | **Accepted, bounded:** every UART writer's gate is the first statement inside its IF-off section, so at most one residual section per non-owner CPU after the claim; its next section halts at the gate; the forced write is marked once (`[serial] panic: SERIAL held, unlocked writes (forced=1)`); text may garble, no software ownership cycle forms (transmit is one `outb` after an LSR read; nothing reprograms the UART). Kill-switch `serial-panic-blocking` | **Yes (`panic_serial_nested_admission`: exactly one post-claim section, then a halt at the outer print's gate; control with the gate at entry writes two; `panic_serial_other_cpu_halts`, `_isr`, `_bytes`: a live writer halts per entry point; `panic_serial_wedged_other`: a silent holder, intact text)** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
@@ -4802,8 +4803,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   takeover (`panic_takeover` + `serial::enter_panic`, which never waits) runs.
 - **Guard.** `idt::fatal_kernel_trap`: outside the test harness it panics first, with every diagnostic in
   the panic message (`FatalTrap`'s `Display`); nothing blocking runs before it. The ring-0-fault-halts hook
-  still runs first. Builds without `fb-progress-console` have no lock-free panic print at all; the product
-  image has it.
+  still runs first. Builds without `fb-progress-console` got a never-waiting panic print with serial phase
+  B0 (CP-125): a first-panic claim that is also the routing, one try of `SERIAL`, then a marked lock-free
+  write. With B0's kill-switch `serial-panic-blocking` a non-console build is main's again and has none.
+  The `neo-test` trap print (print, then fail by name) and an NMI on a `SERIAL` holder before any panic is
+  claimed (the ring note's P11) are unchanged by B0.
 - **Discriminator.** `fb_gp_holding_serial`: takes `SERIAL`, never releases it, and loads through a
   non-canonical address; the panic must reach the screen and the raw UART, and come from the #GP path.
   Control: print first (must time out).
@@ -5070,3 +5074,27 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   notice the exit), and H2's `desktop_behind_home_boot` and `desktop_files_behind_home_boot`.
 - **Source.** Ours. The principle is the lost-wakeup rule (CP-14) seen from the waiter: a waiter that
   consumes the event before it parks has to count its own pending work as a reason not to sleep.
+
+### CP-125 — A non-owner CPU's one admitted UART section racing the panic owner's unlocked output
+
+- **Shape.** Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`) gives non-console builds a panic
+  print that never waits for `SERIAL`: the panic owner tries the lock once and otherwise writes COM1
+  through a second, lock-free handle. Another CPU that read "no panic" at its gate just before the claim
+  is still inside its one admitted UART section, so both write the UART at once.
+- **Guard.** `serial::gate` is the first statement inside every UART writer's IF-off section (`_print`,
+  `_print_isr`, `write_bytes`, `write_uart_only`, `print_stopped`, `try_read_byte`), before the lock or
+  the first byte. No maskable interrupt or thread switch can admit a second section on that CPU, and an
+  NMI's own print reaches the same gate, so a non-owner writes at most one UART section after the claim
+  and halts at its next one. A sink tail's diagnostic re-entry passes the same gate. The owner marks its
+  first unlocked write once (`[serial] panic: SERIAL held, unlocked writes (forced=1)`).
+- **Accepted.** Bytes can interleave and text can garble during that one section. No ownership cycle
+  forms: a 16550 transmit is one `outb` after an LSR read, and no writer reprograms DLAB, the divisor or
+  the FIFO after init. Working hardware is assumed: a UART that never asserts THRE spins any writer,
+  owner included. Nothing promises the non-owner's section finishes.
+- **Discriminator.** `panic_serial_nested_admission` forces the interrupt-before-mask schedule: one
+  post-claim section, then a halt at the outer print's gate (control: the gate at function entry writes
+  two). `panic_serial_other_cpu_halts`, `_isr` and `_bytes`: a live writer halts at that entry point's
+  gate. `panic_serial_wedged_other`: a silent holder; the panic text arrives whole, and an NMI to the
+  holder halts at the gate. Kill-switch `serial-panic-blocking`: the holding and wedged legs time out.
+- **Source.** Ours (B0's relays 970, 976, 982, 994). Linux's 8250 console takes the same trade on oops: with
+  `oops_in_progress` it only tries the port lock and writes either way. Read for the principle only.

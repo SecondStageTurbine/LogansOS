@@ -89,6 +89,8 @@ const GATE_PATHS: &[&str] = &[
     "kernel/src/test_harness.rs",
     "kernel/src/test_harness_latency_oracle.rs",
     "kernel/src/test_harness_pipe.rs",
+    // The completion-injection lists, which the harness and xtask share.
+    "kernel/src/test_completion_lists.rs",
     "tools/xtask/",
     // The toolchain, the container, and how the kernel is built and linked.
     "rust-toolchain.toml",

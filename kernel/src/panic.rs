@@ -40,6 +40,24 @@ fn on_panic(info: &PanicInfo) -> ! {
     // may hold: the screen gets each line first.
     #[cfg(feature = "fb-progress-console")]
     crate::drivers::console::serial::enter_panic();
+    // Serial phase B0: without the console, the same two steps for the UART:
+    // only the first panic goes on (here or on another CPU), and its prints
+    // never wait for `SERIAL`, which this CPU may hold.
+    // The claim is also the routing (`serial::gate`): from the CAS on, this
+    // CPU's prints take the owner's path and every other CPU halts at its
+    // next print, with no second store to wait for.
+    #[cfg(serial_b0)]
+    if !crate::drivers::console::serial::panic_claim() {
+        #[cfg(feature = "neo-test-serial-b0")]
+        crate::drivers::console::serial::note_claim_loser_for_test();
+        crate::arch::halt_forever();
+    }
+    // `panic_serial_nmi_window`: an NMI to this CPU right after the claim,
+    // before any panic print (its control routes only after this).
+    #[cfg(feature = "neo-test-serial-b0-nmi-window")]
+    crate::test_harness::serial_b0_nmi_window_hook();
+    #[cfg(feature = "neo-test-serial-b0-nmi-window-control")]
+    crate::drivers::console::serial::route_late_for_test();
 
     // Serial first — it has the simplest dependency chain and is most
     // likely to actually work.
@@ -50,7 +68,7 @@ fn on_panic(info: &PanicInfo) -> ! {
     serial_println!("================================================");
     // The bare-metal log sink, if any: one bounded attempt to write the
     // panic out (R1 pass 2: never a blocking lock, never a wait).
-    #[cfg(feature = "fb-progress-console")]
+    #[cfg(any(feature = "fb-progress-console", serial_b0))]
     crate::log::panic_flush();
 
     #[cfg(feature = "neo-test")]

@@ -1424,6 +1424,9 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     #[cfg(feature = "power-stop-cpus")]
     crate::arch::x86_64::cpu_stop::park_from_nmi();
     dump("NMI", &sf);
+    // Serial B0's NMI legs: the dump reached here without deadlocking.
+    #[cfg(feature = "neo-test-serial-b0-nmi-window")]
+    crate::test_harness::serial_b0_nmi_verdict();
     // NMI is non-fatal in principle; for Phase 1.3 we have no recovery story
     // so we halt to avoid silently masking a hardware fault.
     halt_forever();
