@@ -34680,8 +34680,8 @@ mod tests {
             suite.len()
         );
         let by_name = |name: &str| *suite.iter().find(|s| s.name == name).expect(name);
-        // 741.2 s in the table.
-        assert_eq!(scenario_shard_weight(by_name("install_stop_finish")), 742);
+        // 805.7 s in the table.
+        assert_eq!(scenario_shard_weight(by_name("install_stop_finish")), 806);
         assert_eq!(measured_shard_wall_s("no_such_scenario"), None);
         let unmeasured = TestScenario {
             name: "no_such_scenario",
