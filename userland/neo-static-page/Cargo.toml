@@ -37,7 +37,7 @@ servo_arc = "=0.5.0"
 servo_base = { package = "servo-base", version = "=0.7.0" }
 servo_url = { package = "servo-url", version = "=0.7.0" }
 style = { package = "stylo", version = "=0.22.0" }
-url = "=2.5.8"
+url = "=2.5.9"
 uuid = "1"
 webrender_api = "0.70"
 # As in layout-smoke: servo-constellation-traits needs zeroize's derive;
