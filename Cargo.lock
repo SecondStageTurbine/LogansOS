@@ -1803,6 +1803,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rng-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "roxmltree"
 version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

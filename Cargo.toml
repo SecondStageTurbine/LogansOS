@@ -60,6 +60,7 @@ members = [
     "tools/fb-progress-logic-tests",
     "tools/apic-logic-tests",
     "tools/fpu-logic-tests",
+    "tools/rng-logic-tests",
     "tools/neo-crt-logic-tests",
     "tools/pipe-logic-tests",
     "tools/lapic-timer-logic-tests",

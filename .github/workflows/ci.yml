@@ -805,6 +805,11 @@ jobs:
                 --target x86_64-unknown-none,aarch64-unknown-none
           fi
 
+      # Review F2 (#139): the gate must only ever boot the image this run
+      # built. A fake cargo/QEMU self-test, seconds, before the real boots.
+      - name: Self-test the seed-boot gate (no stale image)
+        run: bash scripts/ci/rng-seed-boot-selftest.sh
+
       - name: Boot a non-test kernel-rng kernel to a seeded DRBG
         run: |
           docker compose run --rm \
@@ -1512,6 +1517,9 @@ jobs:
     #   misc:         browser-runtime,net-dial-cap,virtio-accel,framebuffer-console,kernel-rng,model-boot-module
     #                 -> browser-runtime, net-dial-cap, virtio-accel, framebuffer-console, kernel-rng,
     #                    model-boot-module (B1a: boot-module registry + second allocator zone), net-info (F11 S4)
+    #   rng-seed:     rng-jitter-seed                   -> OT-122/OT-123: the jitter seed path
+    #                 (misc keeps kernel-rng alone, the kill-switch path)
+    #   rng-witness:  rng-fail-closed-witness           -> the CI fail-closed witness
     #   boot-eth0:    boot-eth0,net-info                -> usb-host, interface-identity, and
     #                 SYS_NET_IF_STATUS over the identity registry (misc has it without)
     #   desktop:      desktop                           -> the shipped desktop set: product +
@@ -1545,6 +1553,8 @@ jobs:
             "gpu-iommu|accel-intel,vtd"
             "atrium-ai|atrium-compositor-g1,threaded-matmul,forward-perf,ot16-graph-walker,phase9-data-driven-config"
             "misc|browser-runtime,net-dial-cap,net-dial-public-only,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info"
+            "rng-seed|rng-jitter-seed"
+            "rng-witness|rng-fail-closed-witness"
             "boot-eth0|boot-eth0,net-info"
             "desktop|desktop"
             "product-real-lm|desktop,atrium-pointer-forward,real-lm,model-boot-module,fb-progress-console,lapic-timer,boot-model-preload,freeze-watchdog,i2c-hid-touchpad,i2c-hid-bar-assign,key-autorepeat,rtl8125,rtl8125-dma-without-iommu,prefill-perf,matmul-steal-grace-time,tick-sleep,hwp-performance,net-tick"

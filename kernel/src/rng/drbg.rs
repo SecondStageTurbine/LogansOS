@@ -27,12 +27,11 @@ pub struct Csprng {
 }
 
 impl Csprng {
-    /// Initialize the DRBG from real entropy. Panics if RDRAND is unavailable (D6).
+    /// Initialize the DRBG from real entropy. Panics, naming the failed
+    /// source and test, when no credited source delivered (D6 fail-closed).
     pub fn init() -> Self {
-        let entropy_bytes = entropy::collect_entropy_32().expect(
-            "CSPRNG init: RDRAND unavailable after 10 retries — \
-             fail-closed panic (D6). This CPU cannot provide trusted entropy.",
-        );
+        let entropy_bytes =
+            entropy::collect_entropy_32().unwrap_or_else(|f| fail_closed("init", f));
         let seed = sha256_seed_mix(&entropy_bytes, 0);
         Self::from_seed(seed)
     }
@@ -80,13 +79,8 @@ impl Csprng {
 
     /// Force a reseed from fresh entropy.
     fn reseed(&mut self) {
-        let entropy_bytes = match entropy::collect_entropy_32() {
-            Some(e) => e,
-            None => panic!(
-                "CSPRNG reseed: RDRAND unavailable — \
-                 fail-closed panic (D6). Cannot continue without trusted entropy."
-            ),
-        };
+        let entropy_bytes =
+            entropy::collect_entropy_32().unwrap_or_else(|f| fail_closed("reseed", f));
 
         // Include previous state in the seed mix for forward security.
         let mut personalization = [0u8; 64];
@@ -98,6 +92,17 @@ impl Csprng {
         self.gen_count = 0;
         self.block_count = 0;
     }
+}
+
+/// D6 fail-closed: put the reason on the console (the fb progress console
+/// mirrors it, so a photo names the failed test), then stop.
+fn fail_closed(stage: &str, f: entropy::FailClosed) -> ! {
+    crate::serial_println!("[ kernel ] rng: FAIL-CLOSED at {}: {}", stage, f.reason());
+    panic!(
+        "CSPRNG {}: fail-closed (D6): {}. This CPU cannot provide trusted entropy.",
+        stage,
+        f.reason()
+    );
 }
 
 /// SHA-256 seed mixing: H(seed || reseed_count_be).

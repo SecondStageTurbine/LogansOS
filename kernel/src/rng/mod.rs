@@ -7,13 +7,20 @@
 //! the kernel binary — the Rule-1 kill-switch.
 //!
 //! Architecture:
-//!   entropy.rs  — RDRAND source + timer-jitter mixing (D1), fail-closed panic (D6)
+//!   entropy.rs  — RDRAND (CPUID-checked, self-tested) + the jitter source (D1)
+//!   seed_logic.rs — credit policy, health tests, fail-closed verdict (D6); host-tested
 //!   drbg.rs     — ChaCha20 DRBG with SHA-256 seed-mix (D2+D3), reseed guards
 //!   kat.rs      — Known-answer tests: ChaCha20 RFC 8439, SHA-256 NIST, golden composition (D7)
 
 mod drbg;
 mod entropy;
 mod kat;
+mod seed_logic;
+
+#[cfg(all(feature = "rng-fail-closed-witness", feature = "product"))]
+compile_error!(
+    "`rng-fail-closed-witness` disables every entropy source; it is a CI witness, never an image feature"
+);
 
 use spin::Mutex;
 
@@ -33,7 +40,8 @@ static KERNEL_RNG: Mutex<Option<Csprng>> = Mutex::new(None);
 /// Initialize the global CSPRNG singleton at boot.
 ///
 /// In neo-test mode, uses a fixed seed for deterministic KATs.
-/// In production, seeds from RDRAND + jitter (fail-closed panic if unavailable).
+/// In production, seeds from the credited sources (`seed_logic`), failing
+/// closed with the named reason when none delivered.
 #[cfg(feature = "neo-test")]
 pub fn init() {
     let rng = Csprng::from_seed([0x42u8; 32]);
