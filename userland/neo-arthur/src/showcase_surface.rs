@@ -200,6 +200,9 @@ impl ArthurSurface {
             return Err(31);
         }
 
+        // OT-133's boot test (Jarvis F2): stall before the first commit.
+        #[cfg(feature = "arthur-stall-probe")]
+        crate::stall::at(b'c');
         this.commit_next().map_err(|_| 32)?;
         let focus_request_id = this.next_request_id();
         if !send_request(
@@ -511,6 +514,8 @@ impl ArthurSurface {
             MAILBOX_BYTES, MAILBOX_HEIGHT, MAILBOX_STRIDE, MAILBOX_WIDTH, words,
         };
         let mut offer = [0u8; 1];
+        #[cfg(feature = "arthur-stall-probe")]
+        crate::stall::at(b'r');
         if sys_recv(session, &mut offer) != 1 || offer[0] != b'O' || sys_send(session, b"R") != 1 {
             return Err(70);
         }

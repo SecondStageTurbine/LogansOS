@@ -57,6 +57,10 @@ pub const SETTINGS_STORE_SCENARIO: &str = "login_settings_store";
 pub const SETTINGS_CUT_SCENARIO: &str = "login_settings_cut";
 pub const SETTINGS_REFUSED_SCENARIO: &str = "login_settings_refused";
 pub const ARTHUR_PERMISSION_SCENARIO: &str = "login_arthur_permission";
+/// OT-133: no Arthur can hold off the lock in image A.
+pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
+/// OT-133's second half: the mailbox leg five times, Home's resume, his exit.
+pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
@@ -97,6 +101,8 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | SETTINGS_CUT_SCENARIO
             | SETTINGS_REFUSED_SCENARIO
             | ARTHUR_PERMISSION_SCENARIO
+            | ARTHUR_CONTAINED_SCENARIO
+            | ARTHUR_CONTAINED_MAILBOX_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -946,6 +952,9 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         ARTHUR_PERMISSION_SCENARIO => {
             arthur_permission(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
+        ARTHUR_CONTAINED_SCENARIO | ARTHUR_CONTAINED_MAILBOX_SCENARIO => {
+            arthur_contained(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
+        }
         LOGIN_SETUP_STORE_SCENARIO => {
             setup_store(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
@@ -1505,6 +1514,184 @@ impl ActionLog {
             self.records
         )
     }
+}
+
+/// OT-133 `login_arthur_contained`: one Arthur per Home launch, each
+/// stalling at one point where the WM waits on him (the WM's test chose it:
+/// his handshake, his first commit, `G`, the load, the handoff, the
+/// LaunchCap, the mailbox five times, Home's resume, his exit). Each time
+/// Super+L locks and the lock screen is drawn while he stalls (but in four of
+/// the mailbox legs), he is ended at the bound while the screen is still
+/// locked, Home says so, and after the unlock Home is back. The last Arthur
+/// is healthy and answers.
+const CONTAINED: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    // h: his surface handshake.
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=h", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // c: his first commit (Jarvis F2).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=c", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // g: his `G`.
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=g", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // m: the model load (`M`).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=m", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // d: the handoff (he never takes `K`).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=d", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // l: the LaunchCap grant (Jarvis F1, Depak 1).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=l", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // A healthy Arthur: the session still works after six failures.
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// `login_arthur_contained_mailbox`: OT-133's second half, split from
+/// [`CONTAINED`] to keep each inside its QEMU budget on CI (#178's full run:
+/// the one scenario reached 600 s).
+const CONTAINED_MAILBOX: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    // r: the mailbox grant (he never takes the offer).
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=r", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // r four more times, unlocked (Jarvis F4): a LaunchCap slot left behind
+    // each time would fail the fifth launch (the broker holds four).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
+    // y: Home's resume (he yields, then never takes the intent).
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, 0x1b]),
+    // Typed once Home holds the keyboard (keys before the hold are Home's
+    // to discard).
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[PAUSE, b'h', b'i', b'\n', PAUSE, HMP_SUPER_L],
+    ),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // x: his exit (he destroys his surface, then never exits).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, 0x1b]),
+    step(b"DESKTOP arthur stalled at=x", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // A healthy Arthur: the session still works after seven failures.
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// OT-133: the single boot of `login_arthur_contained`.
+fn arthur_contained(
+    scenario: TestScenario,
+    attempt: usize,
+    ovmf: &vm_image::Ovmf,
+    vars: &Path,
+    boot_disk: &Path,
+    data: &Path,
+) -> Result<(), String> {
+    let observed = boot(
+        scenario,
+        attempt,
+        "boot1",
+        ovmf,
+        vars,
+        boot_disk,
+        data,
+        Some(if scenario.name == ARTHUR_CONTAINED_MAILBOX_SCENARIO {
+            CONTAINED_MAILBOX
+        } else {
+            CONTAINED
+        }),
+    )?;
+    let mut lines: Vec<String> = Vec::new();
+    // (point, his failure code, whether the leg locks the screen)
+    const LEGS: [(u8, i32, bool); 6] = [
+        (b'h', 5, true),
+        (b'c', 50, true),
+        (b'g', 21, true),
+        (b'm', 21, true),
+        (b'd', 23, true),
+        (b'l', 82, true),
+    ];
+    const MAILBOX_LEGS: [(u8, i32, bool); 7] = [
+        (b'r', 94, true),
+        (b'r', 94, false),
+        (b'r', 94, false),
+        (b'r', 94, false),
+        (b'r', 94, false),
+        (b'y', 33, true),
+        (b'x', 30, true),
+    ];
+    let legs: &[(u8, i32, bool)] = if scenario.name == ARTHUR_CONTAINED_MAILBOX_SCENARIO {
+        &MAILBOX_LEGS
+    } else {
+        &LEGS
+    };
+    for (round, &(point, code, locks)) in legs.iter().enumerate() {
+        let point = point as char;
+        lines.push(format!(
+            "DESKTOP arthur stall plan round={round} point={point} written=1"
+        ));
+        lines.push(format!("DESKTOP arthur stall point={point}"));
+        lines.push(format!("DESKTOP arthur stalled at={point}"));
+        if locks {
+            // The lock engages and is drawn while he stalls ...
+            lines.push("LOCK locked reason=sak".into());
+            lines.push("LOCK prompt=password".into());
+        }
+        // ... he is ended at the bound (the screen still locked), and Home
+        // says so on screen (Depak 4).
+        lines.push(format!("DESKTOP arthur failed code={code} contained=1"));
+        lines.push("DESKTOP notice shown arthur=failed rows=2".into());
+        if locks {
+            lines.push("LOCK unlocked failures=0".into());
+        }
+    }
+    lines.extend([
+        format!(
+            "DESKTOP arthur stall plan round={} point=. written=1",
+            legs.len()
+        ),
+        "DESKTOP arthur stall point=.".into(),
+        "DESKTOP arthur line=hi".into(),
+        "LOCK locked reason=sak".into(),
+        "LOCK unlocked failures=0".into(),
+        "LOCK boot test done".into(),
+    ]);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    require_serial_sequence(
+        scenario,
+        &observed,
+        &refs,
+        "no Arthur can hold off the lock: at each point where the WM waits on him, Super+L locks and draws while he stalls, he is ended at the bound, and Home is back",
+    )
 }
 
 /// L1.3a: the two boots of `login_arthur_permission`.
