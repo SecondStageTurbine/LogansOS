@@ -21,9 +21,20 @@ static BOOT: AtomicU32 = AtomicU32::new(0);
 /// handler bumps it first thing, so from then on every CPU charges the boot
 /// counter and records no lock owner, and every window refuses. Those
 /// handlers end in a halt, so the bump is never undone: fail closed.
+///
+/// OT-134 F0b: the word itself lives in `neo_fatal::marks`, with the bump
+/// ([`enter_unknown_gs`]), so that a fatal entry's path holds no panic edge
+/// in any code generation. Every other access is here, as before. With the
+/// kill-switch `fatal-report-via-panic` the word and the bump are here, as
+/// they were.
+#[cfg(not(feature = "fatal-report-via-panic"))]
+use neo_fatal::marks::HELD_STATE as STATE;
+#[cfg(feature = "fatal-report-via-panic")]
 static STATE: AtomicU32 = AtomicU32::new(0);
 const READY: u32 = 1;
 const UNKNOWN_GS: u32 = 2;
+#[cfg(not(feature = "fatal-report-via-panic"))]
+const _: () = assert!(UNKNOWN_GS == neo_fatal::marks::UNKNOWN_GS);
 
 /// Counters poisoned (an overflow or underflow). Counted, never printed on
 /// the path that found it (it may hold the serial lock); `report` prints.
@@ -210,6 +221,9 @@ pub fn per_cpu_ready() {
 /// undone.
 #[inline(always)]
 pub fn enter_unknown_gs() {
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    neo_fatal::marks::enter_unknown_gs();
+    #[cfg(feature = "fatal-report-via-panic")]
     STATE.fetch_add(UNKNOWN_GS, Ordering::AcqRel);
 }
 

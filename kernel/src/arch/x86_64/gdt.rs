@@ -93,6 +93,14 @@ static GDTS: [Once<PerCpuGdt>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
 static IST_STACKS: [PerCpuIstStacks; MAX_CPUS] = [const { PerCpuIstStacks::EMPTY }; MAX_CPUS];
 static TSS_STORAGE: [TssSlot; MAX_CPUS] = [const { TssSlot::EMPTY }; MAX_CPUS];
 
+/// A CPU's NMI stack, `[low, top)`: a fatal-report scenario fills it and
+/// the reporter scans it (OT-134 note 22.7 group 8).
+#[cfg(feature = "neo-test")]
+pub fn nmi_stack_for_test(cpu_id: u32) -> (u64, u64) {
+    let top = IST_STACKS[cpu_id as usize].nmi.top().as_u64();
+    (top - STACK_SIZE as u64, top)
+}
+
 fn initialize_per_cpu_tss(cpu_id: u32) -> *mut TaskStateSegment {
     let idx = cpu_id as usize;
     let mut tss = TaskStateSegment::new();

@@ -121,6 +121,13 @@ fn cpu_apic_id() -> u32 {
     )
 }
 
+/// OT-134 F0b: the claim word, for the fatal reporter, which claims it by
+/// the same compare-exchange and the same identity.
+#[cfg(all(serial_b0, not(feature = "fatal-report-via-panic")))]
+pub fn panic_claim_word() -> &'static core::sync::atomic::AtomicU32 {
+    &PANIC_CPU
+}
+
 /// B0: claim the panic for this CPU. False for every panic after the first,
 /// on this CPU (a recursion) or another: the caller halts before printing.
 #[cfg(serial_b0)]
@@ -313,6 +320,11 @@ pub fn init() {
     *SERIAL.lock() = Some(port);
     #[cfg(any(feature = "fb-progress-console", serial_b0))]
     READY.store(true, Ordering::Release);
+    // OT-134 F0b: the fatal reporter may write COM1 from here (it never
+    // writes a port that was not initialized, or that the probe found
+    // absent).
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    neo_fatal::uart::set_ready();
     // The probe scenarios count COM1 writes from here (the epoch, in the
     // probe build and its control alike).
     #[cfg(feature = "neo-test-com1-count")]

@@ -8465,11 +8465,13 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
-        // #52 review item 4: a kernel-mode #GP while this CPU holds the
-        // serial lock still reaches the panic screen (the fatal-trap path
-        // panics before it prints). Control:
-        // NEO_TEST_EXTRA_FEATURES=neo-test-fb-gp-holding-serial-control
-        // (print first: must FAIL by timeout).
+        // #52 review item 4, as OT-134 F0b leaves it: a kernel-mode #GP
+        // while this CPU holds the serial lock and another CPU draws is
+        // reported by the closed reporter: its lines come out and its band
+        // is drawn. Control: NEO_TEST_EXTRA_FEATURES=fatal-report-print-first
+        // (an ordinary print first: must FAIL by timeout). With the
+        // kill-switch it is the old scenario, whose own control is
+        // neo-test-fb-gp-holding-serial-control.
         name: "fb_gp_holding_serial",
         feature: "neo-test-fb-gp-holding-serial",
         user_feature: None,
@@ -9853,6 +9855,128 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-134 F0b, 22.7 group 3 and 4e: CPU 1 takes a fatal trap while CPU 0 reports; the
+    // owner prints it under "second fatal" and ends the run itself.
+    // Controls: fatal-walks-off, fatal-loser-exits (both must FAIL).
+    TestScenario {
+        name: "fatal_second_cpu",
+        feature: "neo-test-fatal-second-cpu",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4a: the owner faults in its own report. The run ends with
+    // the reporter-fault exit code carrying the slot's state (READY).
+    // Controls: fatal-slot-store-off, fatal-no-depth-check (must FAIL).
+    TestScenario {
+        name: "fatal_reporter_fault",
+        feature: "neo-test-fatal-reporter-fault",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4b: the loser is interrupted before it reserves its slot:
+    // the nested trap's record is the one published.
+    TestScenario {
+        name: "fatal_slot_before",
+        feature: "neo-test-fatal-slot-before",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4c: interrupted in the middle of the copy: the slot is
+    // printed as incomplete, with the nested word. Control:
+    // fatal-slot-flag-only (must FAIL).
+    TestScenario {
+        name: "fatal_slot_mid",
+        feature: "neo-test-fatal-slot-mid",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4d: interrupted after READY: the first record, and the
+    // nested word.
+    TestScenario {
+        name: "fatal_slot_after",
+        feature: "neo-test-fatal-slot-after",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 5: the transmitter never reads as ready during the report.
+    // Control: fatal-uart-unbounded-poll (must FAIL by timeout).
+    TestScenario {
+        name: "fatal_uart_never_ready",
+        feature: "neo-test-fatal-uart-never-ready",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 6: CPU 1 holds the sink's lock inside a write. Control:
+    // fatal-report-flush-first (must FAIL by timeout).
+    TestScenario {
+        name: "fatal_peer_in_sink",
+        feature: "neo-test-fatal-peer-in-sink",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b: the terminal-CPU flush rule with a live control in the default build
+    // (a test-only caller; no product path flushes on a terminal CPU). Control:
+    // fatal-report-terminal-flushes (must FAIL reason=terminal_cpu_flushed).
+    TestScenario {
+        name: "fatal_terminal_flush",
+        feature: "neo-test-fatal-terminal-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 9a: a fatal before the framebuffer is published and before
+    // the boot CPU is registered: the early set, the UART, no screen store.
+    TestScenario {
+        name: "fatal_early",
+        feature: "neo-test-fatal-early",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 9b: a fatal between the publication's geometry and its
+    // base. Control: fatal-publish-base-first (must FAIL
+    // reason=geometry_read_before_ready).
+    TestScenario {
+        name: "fatal_fb_mid_publication",
+        feature: "neo-test-fatal-fb-mid-publication",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 9c: a mode too small for one glyph is not published.
+    // Control: fatal-publish-small-anyway (must FAIL).
+    TestScenario {
+        name: "fatal_fb_small_mode",
+        feature: "neo-test-fatal-fb-small-mode",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 10: a fatal on CPU 1 while an ordinary panic owns the
+    // output. Control: panic-walks-off (must FAIL).
+    TestScenario {
+        name: "fatal_during_panic",
+        feature: "neo-test-fatal-during-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 2: the console's and the framebuffer's locks both held.
+    // Control: fatal-report-takes-fb (must FAIL by timeout).
+    TestScenario {
+        name: "fatal_holding_console_fb",
+        feature: "neo-test-fatal-holding-console-fb",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Relay 1071: the terminal NMI with `serial-timing`, whose exit summary
     // is a waiting print. The run must reach the exit port with the serial
     // lock held. Control: fatal-report-terminal-flushes (timeout after PASS).
@@ -10590,11 +10714,56 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
 /// target directory of its own (`target/stack-depth/<code>`), for each
 /// code generation named (both by default): the gate's (`dev`) and the
 /// product image's (its features, optimisation level and flags).
+/// `--bound-fatal`'s lines for one kernel.
+fn bound_fatal_lines(label: &str, report: &stack_depth::FatalReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for row in &report.rows {
+        let composed = row.composed();
+        let fits = match row.stack {
+            stack_depth::FatalStack::Own => {
+                format!("of its {}-byte stack", stack_depth::FATAL_OWN_STACK_BYTES)
+            }
+            stack_depth::FatalStack::Interrupted => {
+                "needed below the fault's stack pointer (not claimed to be there)".to_string()
+            }
+        };
+        lines.push(format!(
+            "stack-depth [{label}] --bound-fatal {}: {} bytes = cpu {} + stub {} + path {} + reporter {}; with two re-entries of {} on its stack {composed} {fits}",
+            row.handler,
+            row.total(),
+            row.hardware,
+            row.stub,
+            row.path_bytes,
+            row.reporter,
+            row.tail
+        ));
+        for (name, frame) in &row.path {
+            lines.push(format!("  {frame:>6} B  {name}"));
+        }
+        for (function, callee, panic, reason) in &row.excluded {
+            lines.push(format!(
+                "  excluded: {function} calls {callee} (reaches {panic}): {reason}"
+            ));
+        }
+    }
+    lines.push(format!(
+        "stack-depth [{label}] --bound-fatal: {} entries; a re-entry is the worst whole chain that can arrive on the row's stack (on the interrupted stack: {} bytes; on a stack of the entry's own: that or the entry again, whichever is larger); failures: {}",
+        report.rows.len(),
+        report.reentry,
+        report.failures.len()
+    ));
+    for failure in &report.failures {
+        lines.push(format!("  FAIL {failure}"));
+    }
+    lines
+}
+
 fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
     let mut elf = None;
     let mut strict = false;
     let mut why = None;
     let mut chains: Vec<String> = Vec::new();
+    let mut bound_fatal = false;
     let mut without: Vec<String> = Vec::new();
     let mut codes: Vec<&str> = Vec::new();
     let mut iter = args.iter();
@@ -10602,6 +10771,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
             "--strict" => strict = true,
+            "--bound-fatal" => bound_fatal = true,
             "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
             "--without" => without.push(iter.next().ok_or("--without needs a whole name")?.clone()),
             "--chain" => chains.push(iter.next().ok_or("--chain needs a whole name")?.clone()),
@@ -10612,6 +10782,8 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             other => return Err(format!("stack-depth: unknown option `{other}`")),
         }
     }
+    let whole_pair = elf.is_none() && (codes.is_empty() || codes == ["dev", "product"]);
+    let elf_given = elf.clone();
     let mut kernels: Vec<(String, PathBuf)> = Vec::new();
     if let Some(elf) = elf {
         kernels.push((elf.clone(), PathBuf::from(elf)));
@@ -10622,6 +10794,53 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         for code in codes {
             kernels.push((code.to_string(), build_stack_depth_kernel(code)?));
         }
+    }
+    if bound_fatal {
+        // OT-134 F0b: a gate. Every fatal entry's chain to the reporter's
+        // halt is closed and, composed with two re-entries, fits the stack
+        // it runs on. Fails on anything else.
+        let mut failed = false;
+        let mut reports = Vec::new();
+        for (label, elf) in &kernels {
+            let report = stack_depth::bound_fatal_elf(elf)?;
+            for line in bound_fatal_lines(label, &report) {
+                println!("{line}");
+            }
+            failed |= !report.failures.is_empty();
+            // The test-hook prefix is for test kernels only (PM's
+            // condition): in the gate's own kernels, the dev and the
+            // product kernel, it must match nothing.
+            if elf_given.is_none() {
+                for failure in report.shipped_kernel_failures() {
+                    println!("  FAIL {failure}");
+                    failed = true;
+                }
+            }
+            reports.push(report);
+        }
+        // An exclusion of the table that matched in no kernel is stale.
+        // Only the gate's own pair (the dev and the product kernel) can say
+        // so: one kernel alone, or a test kernel, holds fewer of the paths.
+        if whole_pair {
+            let all: Vec<&stack_depth::FatalReport> = reports.iter().collect();
+            for (handler, callee) in stack_depth::stale_exclusions(&all) {
+                println!(
+                    "  FAIL {handler}: the excluded callee {callee} matched in no kernel: a stale exclusion"
+                );
+                failed = true;
+            }
+        } else {
+            println!(
+                "stack-depth --bound-fatal: stale exclusions are checked only on the dev and product kernels together"
+            );
+        }
+        if failed {
+            return Err(
+                "stack-depth --bound-fatal: a fatal entry's chain is not closed, or does not fit"
+                    .to_string(),
+            );
+        }
+        return Ok(());
     }
     if let Some(part) = why {
         // A diagnostic: which functions are proven never to return, and
@@ -10737,8 +10956,15 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
 /// as the product image does (`product`). Only code generation is read
 /// from it; no image is made from it.
 fn build_stack_depth_kernel(code: &str) -> Result<PathBuf, String> {
+    build_stack_depth_kernel_with(code, &[])
+}
+
+/// As [`build_stack_depth_kernel`], with extra kernel features (a test
+/// scenario's, for `code` "test": OT-134 F0b's measured-against-bound
+/// check reads the bound of the very kernel a scenario measured).
+fn build_stack_depth_kernel_with(code: &str, extra: &[&str]) -> Result<PathBuf, String> {
     let target_dir = workspace_root().join("target/stack-depth").join(code);
-    let mut features: Vec<&str> = Vec::new();
+    let mut features: Vec<&str> = extra.to_vec();
     let mut flags = String::from("-Zemit-stack-sizes");
     let mut cmd = Command::new(env!("CARGO"));
     if code == "product" {
@@ -21567,6 +21793,8 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "fatal_report_no_flush"
         || scenario.name == "fatal_report_holding_sink"
         || scenario.name == "fatal_report_nmi_sink"
+        || scenario.name == "fatal_peer_in_sink"
+        || scenario.name == "fatal_terminal_flush"
         || scenario.name == "irq_sink_flush"
         || scenario.name == "sink_gate_flush"
         || scenario.name == "sink_gate_flush_two"
@@ -21832,6 +22060,8 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "fatal_report_no_flush"
         || scenario_name == "fatal_report_holding_sink"
         || scenario_name == "fatal_report_nmi_sink"
+        || scenario_name == "fatal_peer_in_sink"
+        || scenario_name == "fatal_terminal_flush"
         || scenario_name == "irq_sink_flush"
         || scenario_name == "sink_gate_flush"
         || scenario_name == "sink_gate_gs_unknown"
@@ -25174,6 +25404,128 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `stack_written=<16 hex digits>` of a reporter's PASS line.
+fn fatal_stack_written(serial: &str) -> Option<u64> {
+    let line = serial.lines().find(|l| l.contains("event=PASS"))?;
+    let at = line.find(" stack_written=")? + " stack_written=".len();
+    u64::from_str_radix(line.get(at..at + 16)?, 16).ok()
+}
+
+/// OT-134 F0b (note 22.7 group 8). The scenario filled its stack and the
+/// reporter, after its report, measured how much of the fill it had written
+/// below the fault's stack pointer. That measurement must be at most the
+/// bound `--bound-fatal` states for the same entry (`#UD`) in a kernel
+/// built from the same features, and that kernel must pass the gate. A
+/// measurement above the bound means the bound is wrong.
+/// Control: NEO_TEST_EXTRA_FEATURES=fatal-measure-excess (the measurement
+/// reports 64 KiB more: the guest fails `measured_above_bound`, and so
+/// would this).
+fn check_fatal_measured_against_bound(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+    handler: &str,
+) -> Result<(), String> {
+    let serial = read_serial(observed)?;
+    let measured = fatal_stack_written(&serial).ok_or_else(|| {
+        format!(
+            "`{}`: no `stack_written=` on the PASS line; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        )
+    })?;
+    let elf = build_stack_depth_kernel_with("test", &[scenario.feature])?;
+    let report = stack_depth::bound_fatal_elf(&elf)?;
+    if !report.failures.is_empty() {
+        return Err(format!(
+            "`{}`: the test kernel fails the fatal gate: {}",
+            scenario.name,
+            report.failures.join("; ")
+        ));
+    }
+    let row = report
+        .rows
+        .iter()
+        .find(|row| row.handler == handler)
+        .ok_or_else(|| format!("`{}`: the gate has no row for `{handler}`", scenario.name))?;
+    eprintln!(
+        "[xtask] neo-test: `{}` fatal report measured {measured} bytes; the gate's bound for `{handler}` in this kernel is {}",
+        scenario.name,
+        row.total()
+    );
+    fatal_measured_within(measured, row.total()).map_err(|e| format!("`{}`: {e}", scenario.name))
+}
+
+/// The durable copy of a fatal record (OT-134 F0b, relay 1072 item 11):
+/// the line an ordinary CPU wrote to the log sink for `slot`'s record must be
+/// on the sink's disk **exactly once**, and must be the record that CPU's own
+/// report printed on the transcript: the same kind, CPU, vector, `rip`,
+/// `rsp` and `link_rip`.
+fn check_fatal_durable_copy(serial: &str, disk: &[u8], slot: u64) -> Result<(), String> {
+    let field = |line: &str, name: &str| -> Option<String> {
+        let at = line.find(name)? + name.len();
+        Some(line[at..].split_whitespace().next()?.to_string())
+    };
+    let cpu = format!("{slot:016x}");
+    let first = format!("[ fatal ] NMI cpu={cpu} ");
+    let lines: Vec<&str> = serial.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(&first))
+        .ok_or("the transcript has no record printed by the NMI's CPU")?;
+    let frame = lines[at..]
+        .iter()
+        .find(|l| l.contains("[ fatal ] rip="))
+        .ok_or("the printed record has no frame line")?;
+    let vector = lines[at..]
+        .iter()
+        .find(|l| l.contains("[ fatal ] vector="))
+        .and_then(|l| field(l, "vector="))
+        .ok_or("the printed record has no vector line")?;
+    let (rip, rsp, link) = (
+        field(frame, " rip=").ok_or("no rip")?,
+        field(frame, " rsp=").ok_or("no rsp")?,
+        field(frame, "link_rip=").ok_or("no link_rip")?,
+    );
+    let want = format!(
+        "[ fatal ] logged from slot {cpu}: NMI cpu={cpu} vector={vector} rip={rip} rsp={rsp} link_rip={link}\n"
+    );
+    let count = |needle: &[u8]| disk.windows(needle.len()).filter(|w| *w == needle).count();
+    let any = count(format!("[ fatal ] logged from slot {cpu}: ").as_bytes());
+    let exact = count(want.as_bytes());
+    if any != 1 || exact != 1 {
+        return Err(format!(
+            "the sink's disk holds {any} line(s) for slot {slot}, {exact} equal to the printed record (want exactly 1 of each): `{}`",
+            want.trim_end()
+        ));
+    }
+    Ok(())
+}
+
+/// The comparison itself.
+fn fatal_measured_within(measured: u64, bound: u64) -> Result<(), String> {
+    if measured == 0 {
+        return Err("the report measured nothing (the fill was not found)".to_string());
+    }
+    if measured > bound {
+        return Err(format!(
+            "measured_above_bound: the report wrote {measured} bytes, the gate's bound is {bound}"
+        ));
+    }
+    Ok(())
+}
+
+/// OT-134 F0b: whether this run was built with the fatal reporter's
+/// kill-switch (`fatal-report-via-panic`, or F0a's `fatal-report-flushes`,
+/// which implies it): the fatal entries then print F0a's lines, and the
+/// transcript checks below read those.
+fn fatal_report_via_panic() -> bool {
+    env::var(NEO_TEST_EXTRA_FEATURES_ENV).is_ok_and(|extra| {
+        extra
+            .split(',')
+            .any(|f| matches!(f.trim(), "fatal-report-via-panic" | "fatal-report-flushes"))
+    })
+}
+
 /// OT-134 F0: what a fatal report must have put on the transcript before
 /// the scenario's PASS line. The guest's verdict only says its print calls
 /// returned; this says the lines arrived.
@@ -25183,6 +25535,55 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
 /// - the panic-first scenarios: the panic's message, under exactly one
 ///   banner.
 fn check_fatal_report_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    check_fatal_report_transcript_for(scenario, serial, fatal_report_via_panic())
+}
+
+/// OT-134 F0b: the reporter's fixed record lines. Before the verdict there
+/// must be exactly one report's first line for the expected trap (a second
+/// would be a restarted report), with its frame line, and no panic banner:
+/// a fatal entry does not enter the panic handler.
+fn check_fatal_record_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    let lines: Vec<&str> = serial.lines().collect();
+    let pass = lines
+        .iter()
+        .position(|l| l.contains("event=PASS") && l.contains(scenario))
+        .ok_or("no PASS line")?;
+    let before = &lines[..pass];
+    let count = |needle: &str| before.iter().filter(|l| l.contains(needle)).count();
+    let what = match scenario {
+        "fatal_report_holding_serial"
+        | "fatal_report_holding_fb"
+        | "fatal_report_no_flush"
+        | "fatal_report_holding_sink" => "[ fatal ] INVALID_OPCODE (#UD) cpu=",
+        "fatal_report_nmi"
+        | "fatal_report_nmi_sink"
+        | "fatal_report_nmi_holding_fb"
+        | "fatal_report_nmi_timing" => "[ fatal ] NMI cpu=",
+        other => return Err(format!("`{other}` is not a fatal-report scenario")),
+    };
+    if count(what) != 1 {
+        return Err(format!(
+            "{} `{what}` lines before the verdict (want 1)",
+            count(what)
+        ));
+    }
+    if count("[ fatal ] rip=") != 1 {
+        return Err("the report's frame line is not before the verdict".to_string());
+    }
+    if count(SERIAL_B0_BANNER) != 0 {
+        return Err("a panic banner before the verdict: a fatal entry must not panic".to_string());
+    }
+    Ok(())
+}
+
+fn check_fatal_report_transcript_for(
+    scenario: &str,
+    serial: &str,
+    via_panic: bool,
+) -> Result<(), String> {
+    if !via_panic {
+        return check_fatal_record_transcript(scenario, serial);
+    }
     let lines: Vec<&str> = serial.lines().collect();
     let pass = lines
         .iter()
@@ -25248,9 +25649,59 @@ const SERIAL_B0_BANNER: &str = "!!  KERNEL PANIC  !!";
 /// - `panic_serial_other_cpu_halts`: at most one CPU-1 line after the banner
 ///   (the call that was in flight at the claim).
 fn check_serial_b0_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    check_serial_b0_transcript_for(scenario, serial, fatal_report_via_panic())
+}
+
+fn check_serial_b0_transcript_for(
+    scenario: &str,
+    serial: &str,
+    via_panic: bool,
+) -> Result<(), String> {
     let lines: Vec<&str> = serial.lines().collect();
-    // The NMI lands right after the claim, before the banner: the marker,
-    // then the NMI's trap line, and the run ends in the NMI path.
+    // OT-134 F0b: the NMI lands right after the claim, before the banner, on
+    // the CPU that holds the claim. The reporter prints the record with its
+    // own emitter, which takes no lock and so forces none: the record's
+    // first line exactly once after the scenario's own line, and neither a
+    // forced-write marker nor a banner (the panic never got to print).
+    if scenario == "panic_serial_nmi_window" && !via_panic {
+        let own = lines
+            .iter()
+            .position(|l| l.contains("serial_b0: panic_serial_nmi_window"));
+        let records: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains("[ fatal ] NMI cpu="))
+            .map(|(i, _)| i)
+            .collect();
+        let count = |needle: &str| lines.iter().filter(|l| l.contains(needle)).count();
+        return match (own, records.as_slice()) {
+            (Some(o), [n]) if o < *n => {
+                if count(SERIAL_B0_MARKER) != 0 {
+                    Err("a forced-write marker: the reporter takes no serial lock".to_string())
+                } else if count(SERIAL_B0_BANNER) != 0 {
+                    Err("a panic banner: the NMI ends the run before it".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            other => Err(format!(
+                "want the scenario's line, then one NMI record; got (line, records) = {other:?}"
+            )),
+        };
+    }
+    // OT-134 F0b: the silent holder's NMI finds the claim held by the
+    // panicking CPU, so it publishes its record and halts: not a byte of it
+    // on the UART (the guest's verdict checks the slot).
+    if scenario == "panic_serial_wedged_other"
+        && !via_panic
+        && lines.iter().any(|l| l.contains("[ fatal ] NMI cpu="))
+    {
+        return Err(
+            "the holder's NMI printed: a CPU that lost the claim only publishes".to_string(),
+        );
+    }
+    // The kill switch's form: the marker, then the NMI's trap line, and the
+    // run ends in the NMI path.
     if scenario == "panic_serial_nmi_window" {
         let marker = lines.iter().position(|l| l.contains(SERIAL_B0_MARKER));
         let nmi = lines.iter().position(|l| l.contains("[ trap  ] NMI"));
@@ -25535,7 +25986,50 @@ fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), Str
     Ok(())
 }
 
+/// OT-134 F0b (note 22.3): a fault in the reporter itself, on the CPU that
+/// owns the output, ends a test run with this code. Bits 0 and 1 are the
+/// slot's final state (2: READY); bit 2 says the nested word was written.
+const TEST_EXIT_REPORTER_FAULT: u32 = 0x20;
+
+/// `fatal_reporter_fault` (22.7 group 4a): the run must end with the
+/// reporter-fault code and a READY slot, after exactly one first line of the
+/// report (a second would be a restarted report) and with no verdict frame.
+fn require_reporter_fault(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let want = qemu_debug_exit_status(TEST_EXIT_REPORTER_FAULT | 2);
+    if observed.exit_status.code() != Some(want) {
+        return Err(format!(
+            "`{}` did not exit with the reporter-fault code and a READY slot (want status {want}); status={} serial={}",
+            scenario.name,
+            observed.exit_status,
+            observed.serial_log.display()
+        ));
+    }
+    let serial = read_serial(observed)?;
+    let first_lines = serial
+        .lines()
+        .filter(|l| l.contains("[ fatal ] INVALID_OPCODE (#UD) cpu="))
+        .count();
+    if first_lines != 1 {
+        return Err(format!(
+            "`{}`: {first_lines} first lines of the report (want 1: the reporter must not start again); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    if serial.contains("event=PASS") || serial.contains("event=FAIL") {
+        return Err(format!(
+            "`{}`: a verdict frame after the reporter faulted; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    Ok(())
+}
+
 fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    if scenario.name == "fatal_reporter_fault" {
+        return require_reporter_fault(scenario, observed);
+    }
     if observed.exit_status.code() != Some(qemu_debug_exit_status(TEST_EXIT_SUCCESS)) {
         return Err(format!(
             "`{}` did not exit via debug success; status={} serial={}",
@@ -25599,6 +26093,21 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 )
             },
         )?;
+    }
+    // OT-134 F0b (note 22.7 group 8): what the report wrote of the stack,
+    // as the guest measured it, against the gate's bound for the same entry
+    // in the same kernel.
+    // Each on the stack its bound is stated for: the `#UD` on the thread's
+    // stack, the NMI on its own.
+    if !fatal_report_via_panic() {
+        let handler = match scenario.name {
+            "fatal_report_holding_serial" => Some("kernel::arch::x86_64::idt::invalid_opcode"),
+            "fatal_report_nmi" => Some("kernel::arch::x86_64::idt::nmi"),
+            _ => None,
+        };
+        if let Some(handler) = handler {
+            check_fatal_measured_against_bound(scenario, observed, handler)?;
+        }
     }
     // Serial phase B0: what the panic put on the transcript.
     if serial_b0_scenario(scenario.name) {
@@ -28228,23 +28737,56 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         || scenario.name == "kthread_stack_overflow_switch"
         || scenario.name == "kthread_stack_overflow_exhausted"
     {
-        let site = if scenario.name == "kthread_stack_overflow_switch" {
-            "(seen at a context switch)"
+        let via_panic = fatal_report_via_panic();
+        let (site, word) = if via_panic {
+            (
+                if scenario.name == "kthread_stack_overflow_switch" {
+                    "(seen at a context switch)"
+                } else {
+                    "(seen in the timer interrupt)"
+                },
+                if scenario.name == "kthread_stack_overflow_exhausted" {
+                    ": canary word 3 at 0x"
+                } else {
+                    ": canary word 1 at 0x"
+                },
+            )
         } else {
-            "(seen in the timer interrupt)"
+            // OT-134 F0b: the reporter's record. Site 0 is a context switch,
+            // 1 the timer interrupt; the word is the damaged canary word.
+            (
+                if scenario.name == "kthread_stack_overflow_switch" {
+                    " site=0000000000000000 "
+                } else {
+                    " site=0000000000000001 "
+                },
+                if scenario.name == "kthread_stack_overflow_exhausted" {
+                    " word=0000000000000003 "
+                } else {
+                    " word=0000000000000001 "
+                },
+            )
         };
-        let word = if scenario.name == "kthread_stack_overflow_exhausted" {
-            ": canary word 3 at 0x"
+        let needles: [&str; 5] = if via_panic {
+            [
+                "kernel thread stack overflow: thread ",
+                " 'stack-eater' stack 0x",
+                word,
+                site,
+                "kthread_stack_overflow: panic named=true on_timer_stack=true",
+            ]
         } else {
-            ": canary word 1 at 0x"
+            [
+                "[ fatal ] kernel thread stack overflow cpu=",
+                "[ fatal ] name=stack-eater",
+                word,
+                site,
+                // The reporter checked the name, the site, the word and that
+                // it ran on the timer stack (observers 0x180).
+                "fatal=reported observers=0000000000000180",
+            ]
         };
-        for needle in [
-            "kernel thread stack overflow: thread ",
-            " 'stack-eater' stack 0x",
-            word,
-            site,
-            "kthread_stack_overflow: panic named=true on_timer_stack=true",
-        ] {
+        for needle in needles {
             require_serial_contains(
                 scenario,
                 observed,
@@ -28266,6 +28808,91 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             )?;
         }
     }
+    // OT-134 F0b (note 22.7). The guest's verdict is the reporter's own;
+    // these hold what the reporter must have put on the wire before it.
+    let second = "[ fatal ] second fatal, cpu 0000000000000001 depth=";
+    let ud = "[ fatal ] INVALID_OPCODE (#UD) cpu=";
+    let f0b_sequence: Option<(Vec<String>, &str)> = match scenario.name {
+        "fatal_second_cpu" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000001:"),
+                ud.to_string(),
+                "event=PASS".to_string(),
+            ],
+            "the owner must print its own report, then the second CPU's record under `second fatal`, then end the run itself",
+        )),
+        "fatal_slot_before" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000002:"),
+                ud.to_string(),
+                "event=PASS".to_string(),
+            ],
+            "a loser interrupted before it reserved its slot leaves the nested trap's record, whole, at depth 2",
+        )),
+        "fatal_slot_mid" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000002: record incomplete"),
+                "[ fatal ] nested=".to_string(),
+                "event=PASS".to_string(),
+            ],
+            "a loser interrupted in the middle of its copy leaves a slot that is printed as incomplete and never read, with the nested word",
+        )),
+        "fatal_slot_after" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000002:"),
+                ud.to_string(),
+                "[ fatal ] nested=".to_string(),
+                "event=PASS".to_string(),
+            ],
+            "a loser interrupted after READY leaves its first record intact, with the nested word",
+        )),
+        "fatal_during_panic" => Some((
+            vec![
+                "!!  KERNEL PANIC  !!".to_string(),
+                "fatal_during_panic: an ordinary panic".to_string(),
+                format!("{second}0000000000000001:"),
+                ud.to_string(),
+                "event=PASS".to_string(),
+            ],
+            "an ordinary panic that owns the output must print another CPU's fatal record after its own lines",
+        )),
+        "fatal_early" => Some((
+            vec![
+                ud.to_string(),
+                "event=PASS".to_string(),
+                // The early set's slot index (64).
+                " slot=0000000000000040".to_string(),
+            ],
+            "a fatal before the boot CPU is registered must report from the early set",
+        )),
+        _ => None,
+    };
+    if let Some((needles, detail)) = f0b_sequence {
+        let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+        require_serial_sequence(scenario, observed, &needles, detail)?;
+    }
+    if scenario.name == "fatal_slot_before" || scenario.name == "fatal_slot_after" {
+        require_serial_absent(
+            scenario,
+            observed,
+            "record incomplete",
+            "this slot's record was published whole",
+        )?;
+    }
+    if scenario.name == "fatal_uart_never_ready" {
+        // Every byte of the report was dropped at the bounded poll; the
+        // verdict's own lines came after the transmitter was given back.
+        require_serial_absent(
+            scenario,
+            observed,
+            ud,
+            "the report ran with a transmitter that never read as ready: none of it can be on the wire",
+        )?;
+    }
     if scenario.name == "inference_stack_overflow" {
         for needle in [
             "[ kernel ] inference stack: 256 KiB at",
@@ -28273,8 +28900,18 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "canary=intact",
             "inference_stack canary_control=detected",
             "inference_stack overflow armed frames=100",
-            "[ trap  ] inference stack overflow guard=Low",
-            "trap=double_fault guard=low",
+            if fatal_report_via_panic() {
+                "[ trap  ] inference stack overflow guard=Low"
+            } else {
+                "[ fatal ] DOUBLE_FAULT (#DF) inference stack overflow cpu="
+            },
+            if fatal_report_via_panic() {
+                "trap=double_fault guard=low"
+            } else {
+                // The reporter's record names the low guard, and its
+                // observer checked it (observers 0x8).
+                "[ fatal ] guard=0000000000000000"
+            },
         ] {
             require_serial_contains(
                 scenario,
@@ -28306,8 +28943,30 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             )?;
         }
     }
+    // OT-134 F0b (relay 1072 item 11): the NMI's record is on the sink's
+    // disk exactly once, and it is the record the NMI's CPU printed.
+    if scenario.name == "sink_gate_nmi_stage" && !fatal_report_via_panic() {
+        let serial = read_serial(observed)?;
+        let disk_path = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}.sink.raw", scenario.name));
+        let disk =
+            fs::read(&disk_path).map_err(|e| format!("read {}: {e}", disk_path.display()))?;
+        check_fatal_durable_copy(&serial, &disk, 1).map_err(|e| {
+            format!(
+                "`{}`: {e}; sink disk {}",
+                scenario.name,
+                disk_path.display()
+            )
+        })?;
+    }
     if scenario.name == "irq_window_nmi_unknown_gs" {
-        for needle in ["[ trap  ] NMI ", "irq_window_nmi_unknown_gs=ok "] {
+        let record = if fatal_report_via_panic() {
+            "[ trap  ] NMI "
+        } else {
+            "[ fatal ] NMI cpu="
+        };
+        for needle in [record, "irq_window_nmi_unknown_gs=ok "] {
             require_serial_contains(
                 scenario,
                 observed,
@@ -34762,16 +35421,20 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         let pass = |name: &str| format!("NEO_TEST/1 event=PASS name={name} x=1\n");
         for name in ["fatal_report_holding_serial", "fatal_report_holding_fb"] {
             assert_eq!(
-                check_fatal_report_transcript(name, &format!("{trap}{}", pass(name))),
+                check_fatal_report_transcript_for(name, &format!("{trap}{}", pass(name)), true),
                 Ok(())
             );
             // One line only; the lines after the verdict; no verdict.
             let one = trap.lines().next().unwrap();
             assert!(
-                check_fatal_report_transcript(name, &format!("{one}\n{}", pass(name))).is_err()
+                check_fatal_report_transcript_for(name, &format!("{one}\n{}", pass(name)), true)
+                    .is_err()
             );
-            assert!(check_fatal_report_transcript(name, &format!("{}{trap}", pass(name))).is_err());
-            assert!(check_fatal_report_transcript(name, trap).is_err());
+            assert!(
+                check_fatal_report_transcript_for(name, &format!("{}{trap}", pass(name)), true)
+                    .is_err()
+            );
+            assert!(check_fatal_report_transcript_for(name, trap, true).is_err());
         }
         let nmi = "[ trap  ] NMI InterruptStackFrame {}\n";
         for name in [
@@ -34781,29 +35444,163 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
             "fatal_report_nmi_timing",
         ] {
             assert_eq!(
-                check_fatal_report_transcript(name, &format!("{nmi}{}", pass(name))),
+                check_fatal_report_transcript_for(name, &format!("{nmi}{}", pass(name)), true),
                 Ok(())
             );
-            assert!(check_fatal_report_transcript(name, &pass(name)).is_err());
+            assert!(check_fatal_report_transcript_for(name, &pass(name), true).is_err());
         }
         let panic = format!(
             "{SERIAL_B0_BANNER}\nfatal CPU exception in kernel mode: INVALID_OPCODE (#UD) rip=0x1\n"
         );
         for name in ["fatal_report_no_flush", "fatal_report_holding_sink"] {
             assert_eq!(
-                check_fatal_report_transcript(name, &format!("{panic}{}", pass(name))),
+                check_fatal_report_transcript_for(name, &format!("{panic}{}", pass(name)), true),
                 Ok(())
             );
             assert!(
-                check_fatal_report_transcript(name, &format!("{panic}{panic}{}", pass(name)))
-                    .is_err()
+                check_fatal_report_transcript_for(
+                    name,
+                    &format!("{panic}{panic}{}", pass(name)),
+                    true
+                )
+                .is_err()
             );
             assert!(
-                check_fatal_report_transcript(name, &format!("{SERIAL_B0_BANNER}\n{}", pass(name)))
-                    .is_err()
+                check_fatal_report_transcript_for(
+                    name,
+                    &format!("{SERIAL_B0_BANNER}\n{}", pass(name)),
+                    true
+                )
+                .is_err()
             );
         }
-        assert!(check_fatal_report_transcript("something_else", "").is_err());
+        assert!(check_fatal_report_transcript_for("something_else", "", true).is_err());
+    }
+
+    /// OT-134 F0b: `neo-fatal` is checkable only as its profile override
+    /// builds it. The crate refuses debug assertions itself; this holds the
+    /// rest of the block, so the gate cannot pass on a differently built
+    /// crate without this test failing first.
+    #[test]
+    fn the_fatal_reporter_keeps_its_profile_override() {
+        let manifest = fs::read_to_string(workspace_root().join("Cargo.toml")).unwrap();
+        let at = manifest
+            .find("[profile.dev.package.neo-fatal]")
+            .expect("the workspace Cargo.toml has no [profile.dev.package.neo-fatal]");
+        let block: Vec<&str> = manifest[at..]
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with('['))
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        for line in [
+            "opt-level = 3",
+            "debug-assertions = false",
+            "overflow-checks = false",
+            "codegen-units = 1",
+        ] {
+            assert!(block.contains(&line), "missing `{line}` in {block:?}");
+        }
+        let lib = fs::read_to_string(workspace_root().join("kernel/fatal/src/lib.rs")).unwrap();
+        assert!(
+            lib.contains("#[cfg(debug_assertions)]\ncompile_error!("),
+            "neo-fatal no longer refuses to build with debug assertions"
+        );
+    }
+
+    /// OT-134 F0b, 22.7 group 8: the measurement against the bound.
+    #[test]
+    fn a_fatal_measurement_above_the_bound_fails() {
+        assert_eq!(fatal_measured_within(1752, 2279), Ok(()));
+        assert_eq!(fatal_measured_within(2279, 2279), Ok(()));
+        assert!(
+            fatal_measured_within(2280, 2279)
+                .unwrap_err()
+                .starts_with("measured_above_bound")
+        );
+        assert!(fatal_measured_within(0, 2279).is_err());
+        let pass = "x\nNEO_TEST/1 event=PASS name=s fatal=reported observers=0000000000000002 stack_written=00000000000006d8 glyph_stores=0000000000000000\n";
+        assert_eq!(fatal_stack_written(pass), Some(0x6d8));
+        assert_eq!(fatal_stack_written("NEO_TEST/1 event=PASS name=s\n"), None);
+    }
+
+    /// OT-134 F0b: the reporter's fixed record lines.
+    #[test]
+    fn a_fatal_record_must_be_whole_and_single_before_its_verdict() {
+        let pass = |name: &str| format!("NEO_TEST/1 event=PASS name={name} fatal=reported\n");
+        let ud = "[ fatal ] INVALID_OPCODE (#UD) cpu=0000000000000000 depth=0000000000000000\n[ fatal ] vector=0000000000000006\n[ fatal ] rip=0000000000000001 link_rip=0000000000000001 rsp=0000000000000002\n";
+        for name in [
+            "fatal_report_holding_serial",
+            "fatal_report_holding_fb",
+            "fatal_report_no_flush",
+            "fatal_report_holding_sink",
+        ] {
+            assert_eq!(
+                check_fatal_record_transcript(name, &format!("{ud}{}", pass(name))),
+                Ok(())
+            );
+            // No record; the record after the verdict; a restarted report;
+            // the first line without its frame; a panic banner.
+            assert!(check_fatal_record_transcript(name, &pass(name)).is_err());
+            assert!(check_fatal_record_transcript(name, &format!("{}{ud}", pass(name))).is_err());
+            assert!(
+                check_fatal_record_transcript(name, &format!("{ud}{ud}{}", pass(name))).is_err()
+            );
+            let first = ud.lines().next().unwrap();
+            assert!(
+                check_fatal_record_transcript(name, &format!("{first}\n{}", pass(name))).is_err()
+            );
+            assert!(
+                check_fatal_record_transcript(
+                    name,
+                    &format!("{SERIAL_B0_BANNER}\n{ud}{}", pass(name))
+                )
+                .is_err()
+            );
+            // The wrong trap's record.
+            assert!(
+                check_fatal_record_transcript(
+                    name,
+                    &format!(
+                        "{}{}",
+                        ud.replace("INVALID_OPCODE (#UD)", "NMI"),
+                        pass(name)
+                    )
+                )
+                .is_err()
+            );
+        }
+        assert!(check_fatal_record_transcript("something_else", "").is_err());
+    }
+
+    #[test]
+    fn the_durable_copy_is_on_the_disk_once_and_is_the_printed_record() {
+        let serial = "x\n[ fatal ] NMI cpu=0000000000000001 depth=0000000000000000\n\
+[ fatal ] vector=0000000000000002\n\
+[ fatal ] rip=ffffffff80001234 link_rip=ffffffff80000234 rsp=ffff800000005678\n";
+        let line = "[ fatal ] logged from slot 0000000000000001: NMI cpu=0000000000000001 vector=0000000000000002 rip=ffffffff80001234 rsp=ffff800000005678 link_rip=ffffffff80000234\n";
+        let disk = |text: &str| {
+            let mut bytes = vec![0u8; 512];
+            bytes.extend_from_slice(b"an earlier line\n");
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(&[0u8; 512]);
+            bytes
+        };
+        assert_eq!(check_fatal_durable_copy(serial, &disk(line), 1), Ok(()));
+        // Never written (a reader that only marks the slot).
+        assert!(check_fatal_durable_copy(serial, &disk(""), 1).is_err());
+        // Written twice.
+        assert!(check_fatal_durable_copy(serial, &disk(&format!("{line}{line}")), 1).is_err());
+        // Another record's frame.
+        let other = line.replace("80001234", "80001238");
+        assert!(check_fatal_durable_copy(serial, &disk(&other), 1).is_err());
+        // Cut short.
+        assert!(check_fatal_durable_copy(serial, &disk(&line[..line.len() - 20]), 1).is_err());
+        // Another slot's line does not count.
+        assert!(check_fatal_durable_copy(serial, &disk(line), 2).is_err());
+        // No printed record to compare with.
+        assert!(check_fatal_durable_copy("x\n", &disk(line), 1).is_err());
     }
 
     #[test]
@@ -34848,18 +35645,46 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         );
         let two = format!("{one}panicked: serial_b0: panic_serial_second_cpu panic from cpu0\n");
         assert!(check_serial_b0_transcript("panic_serial_second_cpu", &two).is_err());
-        // NMI window: the marker, then the NMI's trap line.
+        // NMI window, the kill switch's form: the marker, then the NMI's
+        // trap line.
         let nmi = format!(
             "serial_b0: x\n{SERIAL_B0_MARKER}\n[ trap  ] NMI InterruptStackFrame {{}}\nNEO_TEST/1 event=PASS\n"
         );
         assert_eq!(
-            check_serial_b0_transcript("panic_serial_nmi_window", &nmi),
+            check_serial_b0_transcript_for("panic_serial_nmi_window", &nmi, true),
             Ok(())
         );
         let nmi_first = format!("[ trap  ] NMI x\n{SERIAL_B0_MARKER}\n");
-        assert!(check_serial_b0_transcript("panic_serial_nmi_window", &nmi_first).is_err());
         assert!(
-            check_serial_b0_transcript("panic_serial_nmi_window", "[ trap  ] NMI x\n").is_err()
+            check_serial_b0_transcript_for("panic_serial_nmi_window", &nmi_first, true).is_err()
+        );
+        assert!(
+            check_serial_b0_transcript_for("panic_serial_nmi_window", "[ trap  ] NMI x\n", true)
+                .is_err()
+        );
+        // NMI window, the reporter's form: the scenario's line, then one
+        // record; no marker, no banner, and not the old form.
+        let own = "serial_b0: panic_serial_nmi_window - panicking\n";
+        let record = "[ fatal ] NMI cpu=0000000000000000 depth=0000000000000000\n";
+        let check = |s: &str| check_serial_b0_transcript_for("panic_serial_nmi_window", s, false);
+        assert_eq!(check(&format!("{own}{record}")), Ok(()));
+        assert!(check(&format!("{record}{own}")).is_err());
+        assert!(check(own).is_err());
+        assert!(check(&format!("{own}{record}{record}")).is_err());
+        assert!(check(&format!("{own}{SERIAL_B0_MARKER}\n{record}")).is_err());
+        assert!(check(&format!("{own}{record}{SERIAL_B0_BANNER}\n")).is_err());
+        assert!(check(&nmi).is_err());
+        // The wedged holder's NMI lost the claim: its record is not printed.
+        let wedged = format!(
+            "{SERIAL_B0_MARKER}\n{SERIAL_B0_BANNER}\npanicked: serial_b0: panic_serial_wedged_other panic from cpu0\n"
+        );
+        let printed = format!("{wedged}{record}");
+        assert!(
+            check_serial_b0_transcript_for("panic_serial_wedged_other", &printed, false).is_err()
+        );
+        assert_eq!(
+            check_serial_b0_transcript_for("panic_serial_wedged_other", &wedged, false),
+            check_serial_b0_transcript_for("panic_serial_wedged_other", &wedged, true)
         );
         // Other CPU: one in-flight line after the banner, not two.
         let halts =

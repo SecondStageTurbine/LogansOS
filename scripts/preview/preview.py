@@ -49,8 +49,9 @@ SERIAL_LOG = "logansos-serial.log"
 # hold the VM image to (tools/xtask/src/login_scenarios.rs).
 READY_MARKERS = ["LOGIN first-boot shown"]
 # Lines that fail the check at once (the kernel's panic banner, a Rust
-# panic message), and lines that must never appear on a fresh disk.
-FATAL_MARKERS = ["KERNEL PANIC", "panicked at"]
+# panic message, a fatal trap's record: OT-134 F0b), and lines that must
+# never appear on a fresh disk.
+FATAL_MARKERS = ["KERNEL PANIC", "panicked at", "[ fatal ] "]
 FORBIDDEN_MARKERS = ["LOGIN skipped"]
 
 ZIP_LIMIT = 1900 * 1024 * 1024  # GitHub's release-asset cap is 2 GiB.

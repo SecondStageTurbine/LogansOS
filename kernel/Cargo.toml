@@ -13,6 +13,8 @@ test = false
 bench = false
 
 [dependencies]
+# OT-134 F0b: the closed fatal reporter and the entry marks' write side.
+neo-fatal = { path = "fatal" }
 # Limine bootloader protocol bindings.
 # Pinned to 0.6: 0.2 / 0.4.0 are yanked, and the API was significantly
 # rewritten between 0.5 and 0.6. Our main.rs targets the 0.6 surface:
@@ -612,7 +614,7 @@ usb-hid-mouse = ["usb-hid"]
 
 # Phase 1.5c BUILD-1 QEMU integration-test harness. `neo-test` enables
 # the common harness; exactly one scenario feature is selected by xtask.
-neo-test = []
+neo-test = ["neo-fatal/test-tail"]
 neo-test-instrumentation = []
 neo-test-ipc-smoke = ["neo-test"]
 # OT-61 browser C0.5: spawn the real-std-linked smoke ELF (built with
@@ -909,7 +911,91 @@ neo-test-kthread-stack-overflow-exhausted = ["neo-test-kthread-stack-overflow"]
 # OT-134 F0, the fatal report's kill-switch: with it a fatal trap's panic
 # still tries to write the log sink to its disk, and the test kernels' trap
 # lines wait for the serial lock, as before. Never in an image.
-fatal-report-flushes = []
+fatal-report-flushes = ["fatal-report-via-panic"]
+# OT-134 F0b, the closed fatal reporter's kill-switch: with it every fatal
+# entry takes F0a's path (the flag, then `panic!` or the test prints), the
+# entry marks are compiled in their own files as before, and nothing of
+# `neo-fatal` is linked. Never in an image.
+fatal-report-via-panic = []
+# F0b's controls (22.7 groups 1 and 6), test kernels only: a fatal entry
+# does first what the reporter replaced. `-print-first`: an ordinary print,
+# which waits for the serial lock (the held-serial scenarios must FAIL by
+# timeout). `-flush-first`: an explicit flush of the log sink, which waits
+# for its locks and writes the disk (the no-flush scenario must FAIL
+# `device_flush_during_report`; the held-sink ones by timeout).
+fatal-report-print-first = []
+fatal-report-flush-first = []
+# 22.7 group 2's control: the entry draws through the framebuffer's lock
+# first (must FAIL by timeout with that lock held).
+fatal-report-takes-fb = []
+# 22.7 group 10's control: an ordinary panic does not walk the slots.
+panic-walks-off = []
+# `sink_gate_nmi_stage`'s control under F0b: no CPU copies a published
+# fatal record to the log (must FAIL reason=nmi_record_not_logged).
+fatal-slot-log-off = []
+# Relay 1072's control: the reader marks a published record logged and
+# never delivers its line. `sink_gate_nmi_stage` must FAIL
+# reason=nmi_record_not_accepted.
+fatal-slot-log-drops = []
+# The NMI ruling's control: the terminal NMI claims the output like any
+# other fatal entry. `fatal_report_nmi` must FAIL reason=claimed_the_output;
+# `sink_gate_nmi_stage` must FAIL (the surviving CPU halts at its next print).
+fatal-nmi-claims = []
+# Controls that live in `neo-fatal` (each restores something F0b removed;
+# see that crate's Cargo.toml), by the names NEO_TEST_EXTRA_FEATURES takes.
+fatal-walks-off = ["neo-fatal/walks-off"]
+fatal-loser-exits = ["neo-fatal/loser-exits"]
+fatal-slot-flag-only = ["neo-fatal/slot-flag-only"]
+fatal-slot-store-off = ["neo-fatal/slot-store-off"]
+fatal-no-depth-check = ["neo-fatal/no-depth-check"]
+fatal-uart-unbounded-poll = ["neo-fatal/uart-unbounded-poll"]
+fatal-measure-excess = ["neo-fatal/measure-excess"]
+fatal-publish-base-first = ["neo-fatal/publish-base-first"]
+fatal-publish-small-anyway = ["neo-fatal/publish-small-anyway"]
+# OT-134 F0b's own scenarios (note 22.7). Each implies `neo-test-fatal-f0b`.
+neo-test-fatal-f0b = ["neo-test"]
+# Group 3 (and 4e): a second CPU takes a fatal trap while the first
+# reports; the owner prints it under "second fatal". Controls:
+# fatal-walks-off (the line is absent), fatal-loser-exits (the run is cut
+# short before the owner finishes).
+neo-test-fatal-second-cpu = ["neo-test-fatal-f0b"]
+# Group 4a: the owner faults in its own report after the first line. The
+# run ends with the reporter-fault exit code carrying the slot's state.
+# Controls: fatal-slot-store-off (the state is EMPTY), fatal-no-depth-check
+# (the report starts again).
+neo-test-fatal-reporter-fault = ["neo-test-fatal-f0b"]
+# Group 4b, 4c, 4d: the loser is interrupted before it reserves its slot,
+# in the middle of the copy, and after READY. Control: fatal-slot-flag-only
+# (the mid-copy case prints a record that is not whole).
+neo-test-fatal-slot-before = ["neo-test-fatal-second-cpu"]
+neo-test-fatal-slot-mid = ["neo-test-fatal-second-cpu"]
+neo-test-fatal-slot-after = ["neo-test-fatal-second-cpu"]
+# Group 5: the UART's transmitter never reads as ready during the report.
+# Control: fatal-uart-unbounded-poll (must FAIL by timeout).
+neo-test-fatal-uart-never-ready = ["neo-test-fatal-f0b"]
+# Group 6: another CPU sits inside a sink write, holding the sink's lock,
+# when the fatal begins. Control: fatal-report-flush-first (timeout).
+neo-test-fatal-peer-in-sink = ["neo-test-fatal-f0b"]
+# The rule that a terminal CPU never flushes the log sink, with a live
+# control in the default build: a test-only caller marks its CPU terminal
+# and calls `flush` and `flush_pending`. No product path does this today.
+# Control: fatal-report-terminal-flushes (must FAIL
+# reason=terminal_cpu_flushed).
+neo-test-fatal-terminal-flush = ["neo-test-fatal-f0b"]
+# Group 9a: a fatal before the framebuffer is published and before the
+# boot CPU is registered (the early set). 9b: between the geometry and the
+# base (control: fatal-publish-base-first, must FAIL
+# geometry_read_before_ready). 9c: a mode too small for one glyph is not
+# published (control: fatal-publish-small-anyway).
+neo-test-fatal-early = ["neo-test-fatal-f0b"]
+neo-test-fatal-fb-mid-publication = ["neo-test-fatal-f0b"]
+neo-test-fatal-fb-small-mode = ["neo-test-fatal-f0b"]
+# Group 10: a fatal on another CPU while an ordinary panic owns the claim.
+# Control: panic-walks-off (the line is absent).
+neo-test-fatal-during-panic = ["neo-test-fatal-f0b"]
+# Group 2: the console's lock and the framebuffer's lock both held, in the
+# progress-console build. Control: fatal-report-takes-fb (timeout).
+neo-test-fatal-holding-console-fb = ["neo-test-fatal-f0b", "fb-progress-console"]
 # `fatal_report_holding_serial`: ring 0 takes an invalid-opcode fault while
 # it holds the serial lock; the trap's lines must come out and the report
 # finish. Control: NEO_TEST_EXTRA_FEATURES=fatal-report-flushes (the trap's

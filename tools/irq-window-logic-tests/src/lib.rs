@@ -289,6 +289,10 @@ mod lint {
         "pbkdf2",
         "p256",
         "hkdf",
+        // OT-134 F0b: the fatal reporter. It has no dependency of its own
+        // and takes no lock of any kind: atomics only
+        // (`the_fatal_reporter_has_no_lock` below holds it to that).
+        "neo-fatal",
     ];
 
     /// Lock types other crates export; the kernel must not use any of them.
@@ -687,6 +691,57 @@ mod lint {
         assert!(
             found.is_empty(),
             "foreign lock types in the kernel:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// `neo-fatal` (OT-134 F0b) is a kernel dependency outside `kernel/src`,
+    /// so the scans above do not read it. It must stay what its audit says:
+    /// no lock type, no lock call, and no dependency that could bring one.
+    #[test]
+    fn the_fatal_reporter_has_no_lock() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/fatal");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("its manifest");
+        let mut in_deps = false;
+        for line in manifest.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_deps = t.ends_with("dependencies]");
+                continue;
+            }
+            assert!(
+                !in_deps || t.is_empty() || t.starts_with('#'),
+                "neo-fatal gained a dependency: audit it for lock types: {t}"
+            );
+        }
+        let mut found = Vec::new();
+        let mut files = 0;
+        for entry in std::fs::read_dir(root.join("src")).expect("its sources") {
+            let path = entry.expect("entry").path();
+            let text = std::fs::read_to_string(&path).expect("read");
+            let code = code_only(&text);
+            files += 1;
+            for name in [
+                "Mutex",
+                "RwLock",
+                "spin::",
+                ".lock(",
+                ".try_lock(",
+                "Once<",
+                "Lazy<",
+            ]
+            .iter()
+            .chain(FOREIGN_LOCKS)
+            {
+                if code.contains(name) {
+                    found.push(format!("{}: {name}", path.display()));
+                }
+            }
+        }
+        assert!(files >= 8, "only {files} source files read");
+        assert!(
+            found.is_empty(),
+            "locks in neo-fatal:\n{}",
             found.join("\n")
         );
     }

@@ -167,6 +167,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-128 | **A kernel thread stack that overflows into the heap beside it** (PR #265's CI, 2026-12-25; B-30, B-33). Kernel thread stacks are 32 KiB heap `Vec`s with no guard page (`sched/thread.rs`), so a chain that runs past the low end writes into whatever heap object lies below, silently. The symptom shows up far from the cause: a timer interrupt's `pushfq` landed in CPU 0's `PerCpuScheduler` (its lock byte read 8, CPU 0 spun for good); a CDC-ECM hot-plug faulted in `consume_preempt_defer`, and with the canary in place in the allocator's free list | Every kernel thread stack, deepest where a class driver binds on the `usb-ports` kthread (hot-plug enumeration behind a hub); any large frame on a kthread chain | **Was EXPOSED → guarded per driver, not in general:** the class drivers' slot tables moved to the heap (`hid_keyboard` #267, `cdc_ecm` and `hid_mouse` #269), so no bind frame copies a kilobyte table by value; the canary at the stack floor (#268) catches gradual growth at a switch or tick, but not one large frame that steps past it; a guard page (OT-135) is the general fix. Product kernels (opt-level 3) have bind frames of 3-6 KB | **Yes for the measured chains: `usb_hotplug` (keyboard replug through a hub; hung 4/4 on #265 before #267) and `usb_net_hotplug` (USB-Ethernet, then a mouse, behind a hub; faults on main before #269); `kthread_stack_overflow` and its switch and exhausted legs (#268) for the canary** |
 | CP-129 | **A print inside a maskable interrupt's body flushing the log sink there** (B-37, 2026-12-25). A handler's line reached `block_sink::write_fmt` with nothing asking whether it ran in an interrupt; a full staging buffer then flushed: a block write, the log's hashing, and with a virtio-blk sink a yield or a park, inside the handler. Guard: a per-CPU `irq_depth` (`gs:[28]`) raised around every maskable body (the entry macro and the timer stub) makes the body a stage-only section; the three switch wrappers carry the count with the thread. | `irq_sink_flush` (control: `irq-depth-off`); `irq_depth_carry` (control: `irq-depth-carry-off`) |
 | CP-130 | **Block I/O for the log started while holding a block gate** (B-38, 2026-12-25). A print made while this thread held a virtio-blk `io_gate` filled the staging buffer and flushed: on the sink's own disk the flush yielded for the gate its own thread held, for good; on another disk it took a second gate at the same lock level and the lock-order check panicked. Rule: never start block I/O for the log while holding a block gate. Guard: a lock-free table of gate holders, asked without a `gs:` read; a print stages when its thread holds a gate or can't be named, `flush_pending` waits, and the panic drain skips while any gate is held or GS is unknown. | `sink_gate_flush`, `sink_gate_flush_two` (control: `sink-gate-stage-off`); `sink_gate_gs_unknown` (control: `sink-gate-gs-unchecked`); `sink_gate_canary_panic` (control: `sink-gate-panic-by-id`) |
+| CP-131 | **A fatal report that needs a lock, a format call or another CPU's cooperation** (OT-134 F0b, 2026-12-26). A CPU that takes a fatal trap may have interrupted the holder of any lock, may be out of stack, and may not be the only CPU dying. Rule: from the entry to the halt a fatal report takes no lock, calls nothing through a pointer, reaches no panic path, and waits for no other CPU; one CPU owns the output, every other CPU publishes a fixed record to its own slot and halts. Guard: the reporter is a crate of its own (`neo-fatal`), closed and bounded by `cargo xtask stack-depth --bound-fatal`; a per-CPU slot with a three-state word that only its own CPU writes and a reader that reads only `READY`. | `fatal_second_cpu` (controls: `fatal-walks-off`, `fatal-loser-exits`); `fatal_slot_before`/`_mid`/`_after` (controls: `fatal-slot-store-off`, `fatal-slot-flag-only`); `fatal_reporter_fault` (control: `fatal-no-depth-check`); `fatal_report_nmi` and `sink_gate_nmi_stage` (controls: `fatal-nmi-claims`, `fatal-slot-log-off`); the gate's negative fixtures |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
@@ -5211,6 +5212,14 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     lock-free handle while B writes.
 
   Neither is closed here. OT-134 F0b gives every fatal report one shared claim, and that claim owns both.
+  **As built (F0b, CP-131):** a fatal exception, the double fault and the canary's stop claim the same word as
+  the panic, in both build families, and a CPU that loses the claim prints nothing: it publishes its record and
+  halts. The terminal NMI is the stated exception. It halts one CPU and the machine goes on, so it does not
+  claim: with no claim held it prints its record with the reporter's lock-free emitter, and **that print can
+  interleave with a live writer on another CPU**, which nothing stops. With a claim held by another CPU it
+  publishes and halts without printing, so the first case above (a second CPU printing over a panic) is closed
+  for the NMI too. `panic_serial_wedged_other`'s NMI leg now shows that: the holder's record is in its slot and
+  none of it is on the wire.
 - **Source.** Ours (B0's relays 970, 976, 982, 994). Linux's 8250 console takes the same trade on oops: with
   `oops_in_progress` it only tries the port lock and writes either way. Read for the principle only.
 
@@ -5437,7 +5446,87 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   frame line short of full, then a real NMI to CPU 1, whose handler prints and halts. Pass: its line staged, no
   flush while the NMI ran, then written out from CPU 0. Control `sink-gate-nmi-unstaged`: the NMI's print flushes
   on CPU 1.
+- **After OT-134 F0b (CP-131).** Two of these scenarios now assert the reporter's behaviour; their old forms
+  are what the kill switch `fatal-report-via-panic` runs. `sink_gate_canary_panic`: the canary's stop no longer
+  panics, so there is no drain to skip. Pass: the holder is named, and no flush of the sink reaches the device
+  during the report, with the gate still held. `sink_gate_nmi_stage`: the NMI's CPU publishes its record and
+  halts, with the sink's buffer nearly full and no device write. A drain with the sink's lock held is refused
+  and leaves the record unlogged; then three threads drain two thousand times each and the log accepts the
+  record's whole line exactly once; the runner finds that line once on the sink's disk, with the printed
+  record's fields. Controls `fatal-slot-log-off` (`nmi_record_not_logged`) and `fatal-slot-log-drops`
+  (`nmi_record_not_accepted`).
 - **Not covered.** An explicit `log::flush()` from inside a submit, or while a stopped holder's gate is held (no
   product caller; the test harness's `debug_exit` calls it, so the canary verdict exits without it). More than 32 virtio-blk
   devices. The AHCI and NVMe drivers have no gate at this level.
 - **Source.** Ours (B-38; the wide rule is the PM's call, relay of 2026-12-25 07:13).
+
+### CP-131 — A fatal report that needs a lock, a format call or another CPU's cooperation
+
+- **Shape.** A fatal trap arrives anywhere: under the serial lock, the framebuffer lock or the log sink's
+  locks, on a stack that is nearly gone, on a CPU whose GS base is the user's, and while another CPU is in a
+  fatal trap or a panic of its own. Before F0b the report was a `panic!` or a formatted print. In the gate's code
+  generation one formatted print is about 10 KiB of stack over 30 frames, reaches calls through pointers
+  (`core::fmt`), and ends in the panic handler's flush, which takes locks. Two CPUs reporting at once wrote over
+  each other, and each could end a test run with the other's report half out.
+- **Guard.** The reporter is a crate of its own (`kernel/fatal`, `neo-fatal`), built at one fixed optimisation
+  in every kernel (a profile override; the crate refuses to build with debug assertions, and a host test fails
+  if the override is dropped). A fatal entry builds a fixed record of twenty words and makes one call into it.
+  From that call to the halt there is no lock, no pointer call, no cycle and no panic path:
+  `cargo xtask stack-depth --bound-fatal` proves that on the built dev and product kernels for every fatal
+  entry, sums each entry's chain, adds two re-entries on the entry's own stack, and holds entries on a stack
+  of their own to that stack's size. It also holds every function **between** a handler and the reporter: none
+  may call through a pointer, and none may call something that reaches a panic path unless the gate's table
+  names that callee for that entry as a non-fatal path (the ring-3 kill, the shutdown park), with its reason.
+  An exclusion with no reason fails, one that matches in neither kernel fails, and a test kernel's hook in a
+  fatal entry fails in the dev and the product kernel.
+  CI runs it in the build-checks job.
+  - **One owner.** The reporter claims the panic's claim word by compare-exchange. The winner (or a CPU that
+    already holds it: a fatal trap inside a panic) prints its record to the UART through an unlocked port
+    handle with a bounded poll per byte, draws a band on the screen from a published descriptor, walks the
+    other CPUs' slots twice with a bounded delay between, and halts.
+  - **Everyone else publishes.** Each CPU has a slot: `depth`, a state word (`EMPTY`, `WRITING`, `READY`), the
+    record, one `nested` word and a count. Only the slot's own CPU writes it. A loser moves the state to
+    `WRITING` by compare-exchange, copies the record, stores `READY` with release ordering and halts. A
+    reader loads the state with acquire ordering and reads the record only at `READY`, never at `WRITING`.
+  - **Re-entry.** `depth` 1 on entry (a fault inside the reporter) never calls the emitter again: it writes the
+    `nested` word, or counts, and halts. `depth` 2 or more halts at once.
+  - **Which CPU.** The slot is found by the CPU's own identity from CPUID, searched in the registered table; no
+    GS read, no APIC register read. Before a CPU is registered there is one shared early slot, taken by
+    compare-exchange; a CPU that finds neither halts and is counted.
+  - **The NMI.** It does not claim (CP-125, as built). Its record is the one an ordinary CPU later copies to
+    the log. `flush_pending` **reserves** a `READY` slot by compare-exchange, offers the record's whole line
+    to the sink's staging buffer through a route that says whether it was accepted, and only then marks the
+    slot logged; if the line was refused (a lock held, a flush in progress, no sink yet, no room) it gives
+    the reservation back and a later drain tries again. So a record is delivered at most once, and a drain
+    that could not deliver it does not consume it (relay 1072). A reader whose CPU halts between the
+    reservation and the commit leaves that one record unlogged for good.
+- **Accepted.** The UART copy can lose bytes to the bounded poll (counted and printed) and can interleave with
+  one admitted section of another writer; the band can be overdrawn by a CPU that is mid-draw. A record published
+  after the owner's second walk is not printed. A machine-fatal report reaches the UART and the screen only: the
+  log sink gets nothing from it. For entries on the interrupted stack the gate states the bytes needed below the
+  fault's stack pointer; it does not claim they are there (that is the later rungs' guard page).
+- **Kill switch.** `fatal-report-via-panic`: every fatal entry reports as F0a did. The product kernel under
+  the switch has the F0a baseline's functions, with identical bodies, and the same section sizes; it is **not**
+  byte-identical. `scripts/compare-kernel-functions.py` compares the code function by function and the loaded
+  data by content: two functions and a few constants sit in another order, the source positions of panic
+  locations in the changed files differ, and one type-identity constant has another value. Those last two are named
+  exceptions, not a proof of full equivalence: the type identity is the same identity under another value
+  within one image, and the source positions are diagnostic output.
+- **Discriminator.** `fatal_second_cpu` (the owner's transcript holds the other CPU's record; controls
+  `fatal-walks-off`, `fatal-loser-exits`), `fatal_slot_before`, `_mid` and `_after` (an entry interrupted at
+  each stage of publishing; controls `fatal-slot-store-off`, `fatal-slot-flag-only`), `fatal_reporter_fault`
+  (control `fatal-no-depth-check`), `fatal_uart_never_ready` (control `fatal-uart-unbounded-poll`),
+  `fatal_peer_in_sink`, `fatal_early`, `fatal_fb_mid_publication` (control `fatal-publish-base-first`),
+  `fatal_fb_small_mode` (control `fatal-publish-small-anyway`), `fatal_during_panic` (control
+  `panic-walks-off`), `fatal_holding_console_fb` (control `fatal-report-takes-fb`), `fatal_report_nmi` (control
+  `fatal-nmi-claims`), `sink_gate_nmi_stage` (controls `fatal-slot-log-off`, `fatal-slot-log-drops`), and the gate's negative fixtures
+  in `tools/xtask` (a pointer call, a cycle, a panic path, a missing frame, a chain that misses the reporter, a
+  sum over the stack).
+- **The terminal-CPU flush rule after F0b.** F0a's rule (`block_sink::terminal_cpu_never_flushes`, CP-129) is
+  kept, but with the reporter no terminal CPU calls into the log, so nothing in the default build reaches it.
+  `fatal_terminal_flush` keeps its control live: a test-only caller marks its CPU terminal and calls `flush`
+  and `flush_pending` with a sink installed and a line staged; the device-flush count must not move. Control
+  `fatal-report-terminal-flushes`: `terminal_cpu_flushed`. No product path does this today.
+- **Source.** Ours (OT-134 note, section 22; relays 1068 and 1070). Linux's `panic_smp_self_stop` and NMI
+  backtrace buffers, FreeBSD's `stoppcbs`, seL4's halt path and Redox's and Hermit's exception handlers were
+  read for the principle only; no code copied.

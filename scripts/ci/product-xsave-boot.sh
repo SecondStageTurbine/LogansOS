@@ -19,9 +19,11 @@
 #
 # The witnesses PASS when the boot line reports the understated EBX, the AP
 # comes online under the boot CPU's policy, and the scheduler runs on LAPIC
-# ticks with no panic. The controls add `test-xsave-ebx-trusted` (the area
-# sized from EBX alone, as before the fix) and PASS when the boot ends in the
-# product panic screen with the #GP diagnostics (#52 review, item 4).
+# ticks with no panic and no fatal record. The controls add
+# `test-xsave-ebx-trusted` (the area sized from EBX alone, as before the fix)
+# and PASS when the boot ends in the fatal reporter's whole record of the
+# #GP(0), diagnostics included (#52 review, item 4; since OT-134 F0b a fatal
+# trap reports by record and does not panic).
 #
 # Hermetic: no model, no network. Runs in the dev container (QEMU, Limine,
 # python3, objdump).
@@ -92,6 +94,11 @@ for _ in $(seq 1 60); do
             reason='kernel panic'
             break
         fi
+        # OT-134 F0b: a fatal trap reports by record, with no panic banner.
+        if has '[ fatal ] '; then
+            reason='fatal trap'
+            break
+        fi
         if has 'cpuid_0d_ebx=576 (understated; sized from the components)' &&
             has '[ kernel ] smp: AP cpu_id=1 ready' &&
             has '[ kernel ] sched: preemption ready (cpu=0, LAPIC timer' &&
@@ -101,11 +108,19 @@ for _ in $(seq 1 60); do
             break
         fi
     else
-        if has '!!  KERNEL PANIC  !!' &&
-            has 'fatal CPU exception in kernel mode: GENERAL_PROTECTION_FAULT (#GP) err=0x0' &&
-            has 'link_rip=' && model_applied; then
+        # OT-134 F0b: the #GP no longer panics. The closed reporter prints
+        # its record: the trap's name, the error code, the frame with the
+        # link-time address, and its closing counts line (the report ran to
+        # its end). No panic banner may appear.
+        if has '[ fatal ] GENERAL_PROTECTION_FAULT (#GP) cpu=' &&
+            has '[ fatal ] vector=000000000000000d error=0000000000000000' &&
+            has 'link_rip=' && has '[ fatal ] unrecorded=' && model_applied; then
+            if has 'KERNEL PANIC' || has 'panicked at'; then
+                reason='a panic banner beside the fatal record'
+                break
+            fi
             verdict=PASS
-            reason='EBX trusted: #GP(0), ended in the panic screen with its diagnostics'
+            reason='EBX trusted: #GP(0), reported whole by the fatal reporter'
             break
         fi
     fi

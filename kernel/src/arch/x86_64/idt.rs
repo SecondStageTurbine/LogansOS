@@ -30,6 +30,7 @@ use x86_64::structures::idt::{
     PageFaultHandlerFunc,
 };
 
+#[cfg_attr(not(feature = "fatal-report-via-panic"), allow(unused_imports))]
 use crate::arch::halt_forever;
 use crate::arch::x86_64::apic;
 use crate::arch::x86_64::timer::timer_isr_entry;
@@ -778,6 +779,9 @@ fn contain_user_fault(vector: Vector, sf: &InterruptStackFrame, detail: u64) {
 /// harness, its trap line) reports it.
 struct FatalTrap<'a> {
     name: &'static str,
+    /// The vector's number, for the fatal reporter's record.
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    number: u32,
     sf: &'a InterruptStackFrame,
     err: Option<u64>,
     cr2: Option<u64>,
@@ -816,6 +820,7 @@ impl core::fmt::Display for FatalTrap<'_> {
 /// always do this. In the test harness the trap line is printed and the
 /// scenario fails by name, except in `fb_gp_holding_serial`, which proves
 /// the product order; its `-control` restores print-first (must time out).
+#[cfg(feature = "fatal-report-via-panic")]
 const FATAL_TRAP_PANICS_FIRST: bool = cfg!(any(
     not(feature = "neo-test"),
     feature = "neo-test-fatal-report-no-flush",
@@ -840,6 +845,50 @@ pub fn fatal_gp_seen_for_test() -> bool {
 /// here and not the kill path. `test_trap` names the trap for
 /// `unexpected_trap` in the test harness (else the harness halts, as before).
 fn fatal_kernel_trap(
+    vector: Option<Vector>,
+    trap: FatalTrap<'_>,
+    test_trap: Option<&'static str>,
+) -> ! {
+    // OT-134 F0b: the closed reporter. It makes the three marks below in
+    // the same order (terminal, machine-fatal, unknown GS), then reports
+    // from the record: no `panic!`, no `fmt`, no lock. A test kernel's
+    // verdict is the reporter's (an armed expectation, else
+    // `unexpected_trap`).
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    {
+        let _ = (vector, test_trap);
+        // Controls (test kernels only): what the reporter replaced, put
+        // back ahead of it. An ordinary print waits for the serial lock;
+        // an explicit flush waits for the sink's locks and writes the disk.
+        #[cfg(feature = "fatal-report-print-first")]
+        serial_println!("[ trap  ] {} (control: an ordinary print first)", trap.name);
+        #[cfg(feature = "fatal-report-flush-first")]
+        crate::log::block_sink::flush();
+        #[cfg(feature = "fatal-report-takes-fb")]
+        crate::drivers::fb::fill_rect(0, 0, 1, 1, crate::drivers::fb::Color::BLACK);
+        crate::fatal::trap(
+            if trap.number == 18 {
+                crate::fatal::Kind::MachineCheck
+            } else {
+                crate::fatal::Kind::Exception
+            },
+            trap.name,
+            trap.number,
+            trap.sf,
+            trap.err,
+            trap.cr2,
+            crate::fatal::MARKS_ALL,
+            true,
+        )
+    }
+    #[cfg(feature = "fatal-report-via-panic")]
+    fatal_kernel_trap_via_panic(vector, trap, test_trap)
+}
+
+/// F0a's path (the kill-switch `fatal-report-via-panic`).
+#[cfg(feature = "fatal-report-via-panic")]
+#[inline(always)]
+fn fatal_kernel_trap_via_panic(
     vector: Option<Vector>,
     trap: FatalTrap<'_>,
     test_trap: Option<&'static str>,
@@ -888,12 +937,34 @@ fn fatal_kernel_trap(
     halt_forever();
 }
 
+/// The vector's number (the fatal reporter's record carries it).
+#[cfg(not(feature = "fatal-report-via-panic"))]
+const fn vector_number(vector: Vector) -> u32 {
+    match vector {
+        Vector::DivideError => 0,
+        Vector::Debug => 1,
+        Vector::Overflow => 4,
+        Vector::BoundRange => 5,
+        Vector::InvalidOpcode => 6,
+        Vector::DeviceNotAvailable => 7,
+        Vector::SegmentNotPresent => 11,
+        Vector::StackSegment => 12,
+        Vector::GeneralProtection => 13,
+        Vector::PageFault => 14,
+        Vector::X87FloatingPoint => 16,
+        Vector::AlignmentCheck => 17,
+        Vector::SimdFloatingPoint => 19,
+    }
+}
+
 /// A fatal exception without an error code.
 fn fatal(vector: Vector, name: &'static str, sf: &InterruptStackFrame) -> ! {
     fatal_kernel_trap(
         Some(vector),
         FatalTrap {
             name,
+            #[cfg(not(feature = "fatal-report-via-panic"))]
+            number: vector_number(vector),
             sf,
             err: None,
             cr2: None,
@@ -908,6 +979,8 @@ fn fatal_err(vector: Vector, name: &'static str, f: &ErrorCodeFrame) -> ! {
         Some(vector),
         FatalTrap {
             name,
+            #[cfg(not(feature = "fatal-report-via-panic"))]
+            number: vector_number(vector),
             sf: &f.frame,
             err: Some(f.error_code),
             cr2: None,
@@ -983,6 +1056,8 @@ extern "C" fn invalid_tss(f: &ErrorCodeFrame) -> ! {
         None,
         FatalTrap {
             name: "INVALID_TSS (#TS)",
+            #[cfg(not(feature = "fatal-report-via-panic"))]
+            number: 10,
             sf: &f.frame,
             err: Some(f.error_code),
             cr2: None,
@@ -1136,6 +1211,8 @@ extern "C" fn page_fault(f: &ErrorCodeFrame) -> ! {
         Some(Vector::PageFault),
         FatalTrap {
             name: "PAGE_FAULT (#PF)",
+            #[cfg(not(feature = "fatal-report-via-panic"))]
+            number: 14,
             sf,
             err: Some(f.error_code),
             cr2: Some(Cr2::read_raw()),
@@ -1164,6 +1241,8 @@ extern "x86-interrupt" fn simd_floating_point(sf: InterruptStackFrame) {
         Some(Vector::SimdFloatingPoint),
         FatalTrap {
             name: "SIMD_FP_EXCEPTION (#XF)",
+            #[cfg(not(feature = "fatal-report-via-panic"))]
+            number: 19,
             sf: &sf,
             err: None,
             cr2: None,
@@ -1194,6 +1273,37 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
         let rsp = f.frame.stack_pointer.as_u64();
         let hit = crate::mm::inference_stack::guard_hit(cr2)
             .or_else(|| crate::mm::inference_stack::guard_hit(rsp));
+        // OT-134 F0b: the closed reporter names it from a record (the same
+        // two marks first, in the same order).
+        #[cfg(not(feature = "fatal-report-via-panic"))]
+        if let Some(hit) = hit {
+            let record = crate::fatal::Record::new(crate::fatal::Kind::InferenceStackOverflow)
+                .with_what("DOUBLE_FAULT (#DF) inference stack overflow")
+                .with_vector(8)
+                .with_error_code(f.error_code)
+                .with_cr2(cr2)
+                .with_extra([
+                    match hit {
+                        crate::mm::inference_stack_logic::GuardHit::Low => 0,
+                        crate::mm::inference_stack_logic::GuardHit::High => 1,
+                    },
+                    0,
+                    0,
+                    0,
+                ]);
+            // SAFETY: the CPU's frame, on this handler's own (IST) stack.
+            let record = unsafe {
+                neo_fatal::entry::frame_into(
+                    record,
+                    &f.frame as *const InterruptStackFrame as *const u64,
+                )
+            };
+            crate::fatal::stop(
+                crate::fatal::MARKS_TERMINAL | crate::fatal::MARK_MACHINE_FATAL,
+                &record,
+            );
+        }
+        #[cfg(feature = "fatal-report-via-panic")]
         if let Some(hit) = hit {
             // B-38: before the print below (this branch never returns).
             #[cfg(not(feature = "sink-gate-stage-off"))]
@@ -1228,6 +1338,8 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
         None,
         FatalTrap {
             name: "DOUBLE_FAULT (#DF)",
+            #[cfg(not(feature = "fatal-report-via-panic"))]
+            number: 8,
             sf: &f.frame,
             err: Some(f.error_code),
             cr2: None,
@@ -1244,6 +1356,8 @@ extern "x86-interrupt" fn machine_check(sf: InterruptStackFrame) -> ! {
         None,
         FatalTrap {
             name: "MACHINE_CHECK (#MC)",
+            #[cfg(not(feature = "fatal-report-via-panic"))]
+            number: 18,
             sf: &sf,
             err: None,
             cr2: None,
@@ -1515,6 +1629,49 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // parks through here each CPU that missed its stop IPI, and marking
     // them could fill the terminal table, past which every CPU, the one
     // shutting down included, only stages and never flushes.
+    // OT-134 F0b: the closed reporter makes that mark and reports from a
+    // record: no `fmt`, no lock. **A terminal NMI halts one CPU and the
+    // machine goes on, so it does not claim the output** (`claims: false`):
+    // it prints, publishes its record to its own slot and halts; an
+    // ordinary CPU copies the record to the log (`block_sink`), and no call
+    // goes from here into the ordinary log. If another CPU already owns
+    // the output it publishes and halts without printing. Serial B0's
+    // window control keeps the old print, which is what it is there to
+    // show hanging.
+    // (The same two controls as the shared helper's.)
+    #[cfg(feature = "fatal-report-print-first")]
+    serial_println!("[ trap  ] NMI (control: an ordinary print first)");
+    #[cfg(feature = "fatal-report-flush-first")]
+    crate::log::block_sink::flush();
+    #[cfg(not(any(
+        feature = "fatal-report-via-panic",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    )))]
+    crate::fatal::trap(
+        crate::fatal::Kind::Nmi,
+        "NMI",
+        2,
+        &sf,
+        None,
+        None,
+        crate::fatal::MARKS_TERMINAL,
+        cfg!(feature = "fatal-nmi-claims"),
+    );
+    #[cfg(any(
+        feature = "fatal-report-via-panic",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    ))]
+    nmi_via_print(sf)
+}
+
+/// F0a's path for the terminal NMI (the kill-switch, and serial B0's window
+/// control).
+#[cfg(any(
+    feature = "fatal-report-via-panic",
+    feature = "neo-test-serial-b0-nmi-window-control"
+))]
+#[inline(always)]
+fn nmi_via_print(sf: InterruptStackFrame) {
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();
     // OT-134 F0a: this NMI is terminal for this CPU (it halts below), and

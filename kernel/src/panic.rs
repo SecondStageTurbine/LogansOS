@@ -66,6 +66,17 @@ fn on_panic(info: &PanicInfo) -> ! {
     serial_println!("!!  KERNEL PANIC  !!");
     serial_println!("{}", info);
     serial_println!("================================================");
+    // OT-134 F0b: fatal entries on other CPUs that lost the claim to this
+    // panic published their records; print them now, after the panic's own
+    // lines and before its flush, its bar and any test exit (two bounded
+    // walks; silent when there is nothing). Only a panic that owns the
+    // claim gets here in these builds.
+    #[cfg(all(
+        any(feature = "fb-progress-console", serial_b0),
+        not(feature = "fatal-report-via-panic"),
+        not(feature = "panic-walks-off")
+    ))]
+    neo_fatal::panic_walks();
     // The bare-metal log sink, if any: one bounded attempt to write the
     // panic out (R1 pass 2: never a blocking lock, never a wait).
     #[cfg(any(feature = "fb-progress-console", serial_b0))]

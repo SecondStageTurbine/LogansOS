@@ -761,6 +761,9 @@ dependencies = [
 [[package]]
 name = "fb-progress-logic-tests"
 version = "0.0.1"
+dependencies = [
+ "neo-fatal",
+]
 
 [[package]]
 name = "fdeflate"
@@ -1446,6 +1449,10 @@ name = "neo-extract-log"
 version = "0.0.1"
 
 [[package]]
+name = "neo-fatal"
+version = "0.0.1"
+
+[[package]]
 name = "neo-files"
 version = "0.0.1"
 dependencies = [
@@ -1599,6 +1606,7 @@ dependencies = [
  "limine",
  "linked_list_allocator",
  "log",
+ "neo-fatal",
  "p256",
  "pbkdf2",
  "sha1",

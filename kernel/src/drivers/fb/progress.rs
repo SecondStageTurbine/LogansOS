@@ -107,6 +107,21 @@ fn cpu_apic_id() -> u32 {
     super::progress_logic::panic_cpu_id(max_leaf, leaf_b.ebx, leaf_b.edx, __cpuid(1).ebx)
 }
 
+/// `fatal_holding_console_fb`: take the console's lock and keep it, as code
+/// that faults in the middle of a mirrored print would.
+#[cfg(feature = "neo-test-fatal-holding-console-fb")]
+pub fn hold_console_lock_for_test() {
+    core::mem::forget(CONSOLE.lock());
+}
+
+/// OT-134 F0b: the claim word, for the fatal reporter, which claims it by
+/// the same compare-exchange and the same identity. It does not call
+/// [`panic_takeover`]: it takes no lock and draws its own band.
+#[cfg(not(feature = "fatal-report-via-panic"))]
+pub fn panic_claim_word() -> &'static AtomicU32 {
+    &PANIC_CPU
+}
+
 /// Whether a CPU has panicked.
 pub fn panicking() -> bool {
     PANIC_CPU.load(Ordering::Acquire) != NO_PANIC

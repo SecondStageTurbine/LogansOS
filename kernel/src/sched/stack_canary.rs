@@ -153,6 +153,36 @@ extern "C" fn report(
     value_low: u64,
     value_high: u64,
 ) -> ! {
+    // OT-134 F0b: the closed reporter. Its record carries both halves of
+    // the canary's value, the site and the word's index; the stack's top
+    // and the word's address are derived there from these scalars. The
+    // machine-fatal mark first, as before.
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    {
+        let record = crate::fatal::Record::new(crate::fatal::Kind::ThreadStackOverflow)
+            .with_what("kernel thread stack overflow")
+            .with_detail((packed & 0xffff) | (STACK_SIZE as u64) << 16)
+            .with_extra([value_low, value_high, floor, id]);
+        // SAFETY: `name` and its length (`packed >> 16`) are one
+        // `&'static str`, taken apart by `pack` and its caller.
+        let record = unsafe { record.with_name_parts(name, (packed >> 16) as usize) };
+        crate::fatal::stop(crate::fatal::MARK_MACHINE_FATAL, &record)
+    }
+    #[cfg(feature = "fatal-report-via-panic")]
+    report_via_panic(packed, floor, id, name, value_low, value_high)
+}
+
+/// F0a's path (the kill-switch `fatal-report-via-panic`).
+#[cfg(feature = "fatal-report-via-panic")]
+#[inline(always)]
+fn report_via_panic(
+    packed: u64,
+    floor: u64,
+    id: u64,
+    name: *const u8,
+    value_low: u64,
+    value_high: u64,
+) -> ! {
     let index = (packed >> 8) & 0xff;
     let len = (packed >> 16) as usize;
     // SAFETY: `name` and `len` are one `&'static str`, taken apart by

@@ -79,6 +79,29 @@ pub enum GuardHit {
 /// Classify `addr` against the guard pages of the region at `region`.
 /// `region == 0` means no inference stack was mapped.
 pub const fn guard_hit(region: u64, addr: u64) -> Option<GuardHit> {
+    // By offset from the region's base, with wrapping subtractions: the
+    // double fault's handler calls this before it reports (OT-134 F0b), so
+    // it must hold no overflow check, which is a panic edge. For a region
+    // whose end does not wrap, this is the comparison of addresses it was.
+    if region == 0 || addr < region {
+        return None;
+    }
+    let offset = addr.wrapping_sub(region);
+    if offset < GUARD_LOW {
+        return Some(GuardHit::Low);
+    }
+    const HIGH: u64 = GUARD_LOW + SIZE;
+    if offset >= HIGH && offset.wrapping_sub(HIGH) < GUARD_HIGH {
+        return Some(GuardHit::High);
+    }
+    None
+}
+
+/// [`guard_hit`] as it was before OT-134 F0b, by comparing addresses. Its
+/// additions are overflow-checked, which is a panic edge; the kernel uses
+/// it only under the kill switch `fatal-report-via-panic`, so that kernel
+/// keeps F0a's code. A host test holds the two equal.
+pub const fn guard_hit_by_address(region: u64, addr: u64) -> Option<GuardHit> {
     if region == 0 {
         return None;
     }

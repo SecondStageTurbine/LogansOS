@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MPL-2.0
+# OT-134 F0b: the closed fatal reporter and the entry marks' write side.
+#
+# This crate is built with a profile override of its own (the workspace
+# Cargo.toml, `[profile.dev.package.neo-fatal]`): opt-level 3, debug
+# assertions off, overflow checks off. In the kernel crate's own dev code
+# generation (opt-level 0) every atomic access and every index reaches a
+# panic path, so nothing written there can pass the stack-depth gate. Built
+# this way the crate has one code generation, linked into every kernel, and
+# the gate checks it in each. `src/lib.rs` refuses to compile without the
+# override.
+[package]
+name = "neo-fatal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+# rustdoc builds doctests without the profile override; there are none.
+doctest = false
+
+[features]
+# Test kernels: the expectation, the observers, the verdict line and the
+# exit port (OT-134 note 22.4).
+test-tail = []
+# Controls (test kernels only), each restoring something F0b removed:
+# 22.7 group 9: the framebuffer's base stored first and its pitch last.
+publish-base-first = []
+# 22.7 group 4: a slot with a flag stored last and no reservation.
+slot-flag-only = []
+# 22.7 group 4e: a loser writes the exit port.
+loser-exits = ["test-tail"]
+# 22.7 group 3: the owner does not walk the slots.
+walks-off = []
+# 22.7 group 4a: a nested entry stores nothing; and no depth check, so a
+# fault in the reporter starts the report again.
+slot-store-off = []
+no-depth-check = []
+# 22.7 group 5: the transmitter poll has no bound.
+uart-unbounded-poll = []
+# 22.7 group 8: the stack measurement reports 64 KiB more than it found.
+measure-excess = ["test-tail"]
+# 22.7 group 9c: a mode too small for one glyph is published anyway.
+publish-small-anyway = []
+
+[dependencies]

@@ -212,9 +212,59 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
         state.height,
         state.pitch_bytes,
     );
+    // OT-134 F0b: publish the framebuffer for the fatal reporter, which
+    // draws its band with no lock. **The published mapping and geometry
+    // never change**: this is called once, the mapping lives for the
+    // kernel's lifetime (the safety contract above), and there is no
+    // run-time mode change. One that unmapped this base would need a
+    // publication protocol of its own before it could be enabled.
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    publish_for_fatal_report(&state);
     *FB.lock() = Some(state);
 
     clear_screen(Color::BLACK);
+}
+
+/// OT-134 F0b (note 22.2): the font, the geometry and the rectangle the
+/// band must never store in, then the base **last**: the base is the
+/// reporter's ready flag. A mode the band cannot draw in is not published.
+#[cfg(not(feature = "fatal-report-via-panic"))]
+fn publish_for_fatal_report(state: &FbState) {
+    use neo_fatal::screen;
+    const _: () = assert!(screen::GLYPH_WIDTH == font::GLYPH_WIDTH);
+    const _: () = assert!(screen::GLYPH_HEIGHT == font::GLYPH_HEIGHT);
+    for index in 0..screen::GLYPHS {
+        screen::set_glyph(index, font::glyph((0x20 + index as u8) as char));
+    }
+    // The microphone indicator's strip is the kernel's against every
+    // framebuffer writer (OT-126 R3). The band never stores there, on or
+    // off.
+    #[cfg(feature = "audio-capture")]
+    let keep = crate::drivers::audio::indicator_logic::strip(state.width, state.height);
+    #[cfg(not(feature = "audio-capture"))]
+    let keep = None;
+    // 22.7 group 9c: a mode too small for one glyph (the test stands in
+    // for one: QEMU's mode is not small).
+    let width = if cfg!(feature = "neo-test-fatal-fb-small-mode") {
+        screen::GLYPH_WIDTH - 1
+    } else {
+        state.width
+    };
+    if !screen::publish_geometry(
+        state.base.as_ptr() as usize,
+        width,
+        state.height,
+        state.pitch_bytes,
+        state.bpp,
+        keep,
+    ) {
+        return;
+    }
+    // 22.7 group 9b: a test kernel raises its fault here, between the
+    // geometry and the base.
+    #[cfg(feature = "neo-test-fatal-fb-mid-publication")]
+    crate::test_harness::fatal_f0b_early();
+    screen::publish_base();
 }
 
 // Every function in the kernel that stores to the framebuffer (OT-126 R3,
@@ -235,6 +285,13 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
 // capture-off build, unchanged). A text scan: it catches a raw store in a
 // new function, a new file or a `keep` writer, not a primitive whose own
 // check is broken; the primitives' arithmetic has its own host tests.
+//
+// One writer is outside these two files and outside this scan: the fatal
+// reporter's band (`neo-fatal`, `screen.rs`; OT-134 F0b). It runs only on a
+// CPU that is reporting a fatal entry and never returns. `init` hands it
+// the strip's rectangle, and its one store is behind `may_store`, which
+// refuses that rectangle whether the indicator is on or off (host-tested
+// in that crate).
 //
 // fb-store: drivers/fb/mod.rs | unsafe fn show_refusal( | boot
 // fb-store: drivers/fb/mod.rs | pub unsafe fn init( | boot
@@ -380,7 +437,10 @@ fn console_barrier() {
 
 /// `fatal_report_holding_fb`: take the framebuffer lock and keep it, as
 /// code that faults in the middle of a draw would.
-#[cfg(feature = "neo-test-fatal-report-holding-fb")]
+#[cfg(any(
+    feature = "neo-test-fatal-report-holding-fb",
+    feature = "neo-test-fatal-holding-console-fb"
+))]
 pub fn hold_lock_for_test() {
     core::mem::forget(FB.lock());
 }
