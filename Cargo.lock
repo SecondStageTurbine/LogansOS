@@ -293,6 +293,10 @@ name = "boot-eth0-logic-tests"
 version = "0.0.1"
 
 [[package]]
+name = "boot-identity-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "boot-time-logic-tests"
 version = "0.0.1"
 dependencies = [

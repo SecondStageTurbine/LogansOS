@@ -25,6 +25,9 @@ pub mod console;
 #[cfg(feature = "framebuffer-console")]
 pub mod console_logic;
 pub(crate) mod font;
+// OT-123: the `cpu:` / `fb:` boot-identity lines (pure formatting).
+#[cfg(feature = "fb-progress-console")]
+pub mod identity_logic;
 #[cfg(feature = "fb-progress-console")]
 pub mod progress;
 #[cfg(feature = "fb-progress-console")]
@@ -90,6 +93,65 @@ unsafe impl Send for FbState {}
 
 static FB: Mutex<Option<FbState>> = Mutex::new(None);
 
+/// OT-123: the Limine mode `init` was given, for the `fb:` identity line.
+#[cfg(feature = "fb-progress-console")]
+static MODE: Mutex<Option<identity_logic::FbMode>> = Mutex::new(None);
+
+/// OT-123 (THINK §5 items 2(a), 5): print the `cpu:` and `fb:` identity
+/// lines. Called once the progress console mirrors, so a photo carries them.
+#[cfg(feature = "fb-progress-console")]
+pub fn log_identity() {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    use identity_logic::{CpuLine, CpuWords, FbLine};
+    let l0 = __cpuid(0);
+    let l1 = __cpuid(1);
+    let ext_max = __cpuid(0x8000_0000).eax;
+    let words = CpuWords {
+        leaf0: [l0.eax, l0.ebx, l0.edx, l0.ecx],
+        leaf1: [l1.eax, l1.ecx, l1.edx],
+        leaf7_ebx: (l0.eax >= 7).then(|| __cpuid_count(7, 0).ebx),
+        ext7_edx: (ext_max >= 0x8000_0007).then(|| __cpuid(0x8000_0007).edx),
+    };
+    crate::serial_println!("[ kernel ] {}", CpuLine(words));
+    if let Some(mode) = *MODE.lock() {
+        crate::serial_println!("[ kernel ] {}", FbLine(mode));
+    }
+}
+
+/// Review #140: draw the `fb:` line and the refusal at the top of a
+/// framebuffer of a depth we don't drive, byte by byte (white on black in any
+/// layout), and print them. The boot then stops at `init`'s assertion.
+///
+/// # Safety
+/// `base` is Limine's framebuffer for `mode`: `pitch * height` bytes,
+/// mapped and exclusively ours.
+#[cfg(feature = "fb-progress-console")]
+unsafe fn show_refusal(base: *mut u8, mode: identity_logic::FbMode) {
+    use core::fmt::Write as _;
+    use identity_logic::LineBuf;
+    let mut lines = [LineBuf::new(), LineBuf::new()];
+    let _ = write!(lines[0], "{}", identity_logic::FbLine(mode));
+    let _ = write!(lines[1], "{}", identity_logic::RefusalLine(mode));
+    let len = (mode.pitch as usize).saturating_mul(mode.height as usize);
+    for (row, line) in lines.iter().enumerate() {
+        let line = line.as_str();
+        crate::serial_println!("[ kernel ] {}", line);
+        identity_logic::draw_text(
+            mode,
+            row,
+            line,
+            |c| *font::glyph(c),
+            |at, v| {
+                if at < len {
+                    // SAFETY: `at` is inside the `pitch * height` bytes (checked).
+                    unsafe { core::ptr::write_volatile(base.add(at), v) };
+                }
+            },
+        );
+    }
+    crate::log::flush();
+}
+
 /// Initialize the framebuffer module from a Limine framebuffer response.
 ///
 /// # Safety
@@ -97,6 +159,32 @@ static FB: Mutex<Option<FbState>> = Mutex::new(None);
 /// framebuffer that lives for the rest of the kernel's lifetime. Limine's
 /// guarantees satisfy this when called once during boot.
 pub unsafe fn init(framebuffer: &Framebuffer) {
+    // Review #140: the mode is named on screen before an unsupported depth
+    // stops the boot (`identity_logic::init_plan`, host-tested). Without the
+    // feature, the assertion below is the whole check, as before.
+    #[cfg(feature = "fb-progress-console")]
+    {
+        let mode = identity_logic::FbMode {
+            width: framebuffer.width,
+            height: framebuffer.height,
+            pitch: framebuffer.pitch,
+            bpp: framebuffer.bpp,
+            red: (framebuffer.red_mask_size, framebuffer.red_mask_shift),
+            green: (framebuffer.green_mask_size, framebuffer.green_mask_shift),
+            blue: (framebuffer.blue_mask_size, framebuffer.blue_mask_shift),
+        };
+        for step in identity_logic::init_plan(framebuffer.bpp) {
+            match step {
+                identity_logic::InitStep::RecordMode => *MODE.lock() = Some(mode),
+                // SAFETY: as for `init`: Limine's framebuffer, exclusively ours.
+                identity_logic::InitStep::ShowRefusal => unsafe {
+                    show_refusal(framebuffer.address() as *mut u8, mode)
+                },
+                // The assertion below fires; the lines are already shown.
+                identity_logic::InitStep::Refuse | identity_logic::InitStep::Continue => {}
+            }
+        }
+    }
     let bpp = framebuffer.bpp as usize;
     assert!(
         bpp == 32,
