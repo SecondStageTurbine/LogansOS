@@ -74,11 +74,14 @@ mod esp_template_tests;
 /// OT-58: `gate-plan`, the tier a diff needs.
 mod gate_plan;
 mod install_bundle;
+// The stack-depth report: what the interrupt entries and named chains use
+// of a kernel stack, read from a built kernel (OT-134).
 /// OT-87 R4.2: the install bundle (`NEOINST1`), one source of truth with the
 /// kernel's reader, its ESP templates (vendored `fatfs`), and its pin.
 #[path = "../../../kernel/src/install_bundle_logic.rs"]
 #[allow(dead_code)]
 mod install_bundle_logic;
+mod stack_depth;
 /// OT-61: vendored crates still match what crates.io published.
 mod vendor_verify;
 use gate_plan::{cmd_gate_plan, git_diff_added_lines};
@@ -9821,6 +9824,7 @@ fn main() -> ExitCode {
         "tzdata" => tzdata::cmd_tzdata(&args[1..], &workspace_root()),
         "product-elf-check" => cmd_product_elf_check(&args[1..]),
         "image-kernel-build" => cmd_image_kernel_build(&args[1..]),
+        "stack-depth" => cmd_stack_depth(&args[1..]),
         "size-budget" => cmd_size_budget(&args[1..]),
         "neo-test-build" => cmd_neo_test_build(&args[1..]),
         "ot61-closure-build" => cmd_ot61_closure_build(&args[1..]),
@@ -9989,6 +9993,9 @@ fn print_help() {
         "                  (--with-model <neom>: the product image; kernel at opt-level {PRODUCT_IMAGE_KERNEL_OPT_LEVEL})"
     );
     println!("    image-kernel-build  build exactly the product image's kernel (CI)");
+    println!(
+        "    stack-depth    report what interrupt entries and named chains use of a kernel stack, from a built kernel (OT-134); --chain <fn>, --why <part>, --strict"
+    );
     println!(
         "    size-budget   measure image A's kernel .text and ISO (less kernel debug sections) against {SIZE_BUDGET_REL} (CI); --stability: check a behaviour-free change barely moves them"
     );
@@ -10318,6 +10325,221 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
 /// `cargo xtask image-kernel-build`: build exactly the kernel
 /// `iso --with-model` ships (features and opt-level), without the model
 /// files. CI's product build runs it, so CI compiles what ships.
+/// `cargo xtask stack-depth [--elf <kernel>] [--code dev|product]
+/// [--strict] [--chain <name> [--without <name>]..] [--why <part>]`: a report,
+/// and three exit codes.
+///
+/// - **0**: every bound the check can make holds. Arrivals it cannot bound
+///   may exist; each is printed and counted, and each is on the recorded
+///   list (`stack_depth::RECORDED_UNBOUNDED`: what OT-134 closes).
+/// - **1**: a bound it made does not hold, or what it was given is wrong (an
+///   entry missing, an unknown installed handler, assembly that breaks its
+///   account, even on a recorded arrival), or the check could not run.
+/// - **2**: every bound made holds, and an arrival has no bound and is not
+///   on the recorded list. With `--strict`, any unbounded arrival: what
+///   the gate asks for once OT-134 has landed.
+///
+/// `--chain <name>` (with `--without <name>`) and `--why <part>` are
+/// reports only and check nothing.
+///
+/// Without `--elf` it builds the kernel with frame sizes recorded, in a
+/// target directory of its own (`target/stack-depth/<code>`), for each
+/// code generation named (both by default): the gate's (`dev`) and the
+/// product image's (its features, optimisation level and flags).
+fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
+    let mut elf = None;
+    let mut strict = false;
+    let mut why = None;
+    let mut chains: Vec<String> = Vec::new();
+    let mut without: Vec<String> = Vec::new();
+    let mut codes: Vec<&str> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
+            "--strict" => strict = true,
+            "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
+            "--without" => without.push(iter.next().ok_or("--without needs a whole name")?.clone()),
+            "--chain" => chains.push(iter.next().ok_or("--chain needs a whole name")?.clone()),
+            "--code" => match iter.next().map(String::as_str) {
+                Some(code @ ("dev" | "product")) => codes.push(code),
+                _ => return Err("--code needs `dev` or `product`".to_string()),
+            },
+            other => return Err(format!("stack-depth: unknown option `{other}`")),
+        }
+    }
+    let mut kernels: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(elf) = elf {
+        kernels.push((elf.clone(), PathBuf::from(elf)));
+    } else {
+        if codes.is_empty() {
+            codes = vec!["dev", "product"];
+        }
+        for code in codes {
+            kernels.push((code.to_string(), build_stack_depth_kernel(code)?));
+        }
+    }
+    if let Some(part) = why {
+        // A diagnostic: which functions are proven never to return, and
+        // how control leaves the others. It checks nothing.
+        for (label, elf) in &kernels {
+            println!("stack-depth [{label}] --why {part}");
+            for line in stack_depth::why_elf(elf, &part)? {
+                println!("  {line}");
+            }
+        }
+        return Ok(());
+    }
+    if !chains.is_empty() {
+        // A report: everything each named function reaches, panic paths
+        // included. It checks nothing.
+        for (label, elf) in &kernels {
+            for name in &chains {
+                for (addr, whole) in stack_depth::whole_chain_elf(elf, name, &without)? {
+                    let bounded = whole.indirect.is_empty()
+                        && whole.cycles.is_empty()
+                        && whole.no_frame.is_empty();
+                    println!(
+                        "stack-depth [{label}] --chain {name} ({addr:#x}): {} bytes over {} frames, {} functions reached: {}",
+                        whole.depth,
+                        whole.chain.len(),
+                        whole.reachable,
+                        if bounded {
+                            "an upper bound"
+                        } else {
+                            "NOT a bound (see below)"
+                        }
+                    );
+                    for (function, frame) in &whole.chain {
+                        println!("  {frame:>6} B  {function}");
+                    }
+                    if !without.is_empty() {
+                        println!("  left out, on the caller's word: {}", without.join(", "));
+                    }
+                    for (what, list) in [
+                        ("through a pointer", &whole.indirect),
+                        ("cycle", &whole.cycles),
+                        ("no frame", &whole.no_frame),
+                    ] {
+                        println!("  {what}: {}", list.len());
+                        for item in list {
+                            println!("    {item}");
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut failed = Vec::new();
+    let mut gaps = Vec::new();
+    for (label, elf) in kernels {
+        let report = stack_depth::check_elf(&elf)?;
+        println!("stack-depth [{label}] {}", elf.display());
+        for line in &report.lines {
+            println!("  {line}");
+        }
+        let unrecorded = report.unrecorded();
+        for (which, why) in &report.unbounded {
+            let recorded = if unrecorded.contains(&which.as_str()) {
+                "NOT RECORDED"
+            } else {
+                stack_depth::recorded_reason(which)
+            };
+            println!("  UNBOUNDED ({recorded}): {why}");
+        }
+        for failure in &report.failures {
+            println!("  FAIL: {failure}");
+        }
+        println!(
+            "stack-depth [{label}] failed bounds: {}; unbounded arrivals: {} ({} not recorded)",
+            report.failures.len(),
+            report.unbounded.len(),
+            unrecorded.len()
+        );
+        if !report.failures.is_empty() {
+            failed.push(label.clone());
+        }
+        if !unrecorded.is_empty() || (strict && !report.unbounded.is_empty()) {
+            gaps.push(label);
+        }
+    }
+    if !failed.is_empty() {
+        // Exit 1: a bound the check made does not hold, or what it was
+        // given is wrong.
+        return Err(format!(
+            "stack-depth: a bound fails for {}",
+            failed.join(", ")
+        ));
+    }
+    if !gaps.is_empty() {
+        // Exit 2: every bound made holds, and there is an arrival with no
+        // bound that is not on the recorded list (or any, with --strict).
+        eprintln!(
+            "xtask: stack-depth: unbounded arrivals {} for {}",
+            if strict {
+                "(--strict)"
+            } else {
+                "that are not recorded"
+            },
+            gaps.join(", ")
+        );
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// The kernel with `-Z emit-stack-sizes`, as the gate builds it (`dev`) or
+/// as the product image does (`product`). Only code generation is read
+/// from it; no image is made from it.
+fn build_stack_depth_kernel(code: &str) -> Result<PathBuf, String> {
+    let target_dir = workspace_root().join("target/stack-depth").join(code);
+    let mut features: Vec<&str> = Vec::new();
+    let mut flags = String::from("-Zemit-stack-sizes");
+    let mut cmd = Command::new(env!("CARGO"));
+    if code == "product" {
+        features.extend(PRODUCT_IMAGE_KERNEL_FEATURES.iter().copied());
+        cmd.env(
+            "CARGO_PROFILE_DEV_OPT_LEVEL",
+            PRODUCT_IMAGE_KERNEL_OPT_LEVEL,
+        );
+        cmd.env(
+            "CARGO_PROFILE_DEV_CODEGEN_UNITS",
+            PRODUCT_IMAGE_KERNEL_CODEGEN_UNITS,
+        );
+        flags.push(' ');
+        flags.push_str(PRODUCT_IMAGE_UB_CHECKS_OFF);
+    }
+    eprintln!(
+        "[xtask] stack-depth: building the {code} kernel (features {}, flags {flags})",
+        features.join(",")
+    );
+    cmd.args(["build", "-Zjson-target-spec", "--package", KERNEL_PACKAGE])
+        .args(["--bin", KERNEL_BIN]);
+    if !features.is_empty() {
+        cmd.args(["--features", &features.join(",")]);
+    }
+    let status = cmd
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env(
+            format!(
+                "CARGO_TARGET_{}_RUSTFLAGS",
+                KERNEL_TARGET.to_ascii_uppercase().replace(['-', '.'], "_")
+            ),
+            flags,
+        )
+        .current_dir(workspace_root().join("kernel"))
+        .status()
+        .map_err(|e| format!("failed to invoke cargo for the stack-depth kernel: {e}"))?;
+    if !status.success() {
+        return Err(format!("the {code} stack-depth kernel did not build"));
+    }
+    Ok(target_dir
+        .join(KERNEL_TARGET)
+        .join("debug")
+        .join(KERNEL_BIN))
+}
+
 fn cmd_image_kernel_build(args: &[String]) -> Result<(), String> {
     parse_image_flags(args, "image-kernel-build")?;
     build_product_image_kernel()
