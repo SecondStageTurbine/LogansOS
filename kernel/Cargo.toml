@@ -489,6 +489,13 @@ rtl8125-dma-without-iommu = ["rtl8125"]
 # timed park that nap would be a yield loop for the life of the system
 # (CP-81).
 audio-hda = ["tick-sleep", "dma-isolation"]
+# The re-arm race's off mode (OT-126): the interrupt handler counts its mask
+# without reading it back and the service re-arms on the entry count, as
+# before the fix. A handler preempted between its entry count and its mask
+# by a whole service pass then masks the controller after the service has
+# re-enabled it, and nothing re-enables it again. Off by default; on, the
+# driver is today's code bit for bit (kernel text compared in the PR).
+audio-hda-rearm-on-entry = ["audio-hda"]
 # OT-131 item 1: the Intel Wi-Fi 7 BE211 (8086:E340) identity probe for the
 # first Zenbook run. Read-only: PCI config reads, at most a transient
 # MEMORY-decode bit (restored), four CSR reads through BAR0, and a byte
@@ -1210,6 +1217,17 @@ neo-test-rtl8125-vtd = ["neo-test", "rtl8125", "vtd"]
 #   read through CORB/RIRB DMA, a real MSI counted and masked by the handler,
 #   then a clean stop that releases the spans.
 neo-test-audio-hda-codec-identity = ["neo-test", "audio-hda", "vtd"]
+# The re-arm race, made certain: the handler is held between its entry count
+# and its mask until a service pass has run (`audio_hda_rearm_race`). With
+# the fix, the controller is re-armed after every held interrupt. The control
+# (`_off`) builds the off mode and must see the controller left masked.
+neo-test-audio-hda-rearm-race = ["neo-test", "audio-hda", "vtd"]
+neo-test-audio-hda-rearm-race-off = ["neo-test-audio-hda-rearm-race", "audio-hda-rearm-on-entry"]
+# The falsification of the cell's crediting (relay 1024 item 5): the held
+# handler waits three more passes before masking; INTCTL reads enabled in
+# that window, and the cell must still credit the leg only after its mask and
+# a re-arm that consumed it.
+neo-test-audio-hda-rearm-race-late-mask = ["neo-test-audio-hda-rearm-race"]
 # - control: `audio_hda_isr_unmasked`, the same scenario with a handler that
 #   skips its INTCTL mask write; the handler's read-back must catch it.
 neo-test-audio-hda-isr-unmasked = ["neo-test-audio-hda-codec-identity"]

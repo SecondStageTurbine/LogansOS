@@ -445,6 +445,17 @@ pub fn spurious_vector_register() -> u32 {
     read_reg(APIC_SVR)
 }
 
+/// Test-only (`audio_hda_rearm_race`): the MSI message address for
+/// `cpu_id`, so a cell can take a device's interrupt on another CPU than the
+/// BSP.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+pub fn msi_address_for_cpu(cpu_id: u32) -> Option<u32> {
+    match lapic_id_for_cpu(cpu_id) {
+        INVALID_LAPIC_ID => None,
+        id => apic_logic::msi_address(id),
+    }
+}
+
 /// The local APIC ID registered for `cpu_id` (`INVALID_LAPIC_ID` if none).
 #[cfg(any(
     feature = "ps2-keyboard",

@@ -85,3 +85,6 @@ mod model;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rearm_model;

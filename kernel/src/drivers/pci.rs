@@ -859,6 +859,17 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
     true
 }
 
+/// Test-only (`audio_hda_rearm_race`): point a function's MSI at another
+/// message address; returns whether it reads back.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+pub fn set_msi_address_for_test(dev: Device, address: u32) -> bool {
+    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI) else {
+        return false;
+    };
+    config_write_u32(dev.bus, dev.device, dev.function, cap + 4, address);
+    config_read_u32(dev.bus, dev.device, dev.function, cap + 4) == address
+}
+
 /// Test-only (the codec-identity check): a function's MSI message address
 /// and whether MSI Enable is set.
 #[cfg(all(feature = "audio-hda", feature = "neo-test"))]

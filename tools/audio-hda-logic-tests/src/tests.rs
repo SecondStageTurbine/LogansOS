@@ -1116,6 +1116,28 @@ fn interrupt_handler_takes_no_lock_and_does_no_slow_work() {
 }
 
 #[test]
+fn the_unmasked_control_counts_its_skipped_mask_for_the_deferred_enable() {
+    // Where the codec-identity control (a handler with no mask) meets the
+    // re-arm fix (an enable deferred until every counted entry has masked or
+    // been counted unmasked): the control's handler counts its entry in
+    // `UNMASKED`, or the deferred enable would wait for ever in that kernel.
+    let body = fn_body("pub fn handle_interrupt() {");
+    let skip = body
+        .find("#[cfg(not(feature = \"neo-test-audio-hda-isr-unmasked\"))]")
+        .expect("the mask is skipped only by the control");
+    let credit = body
+        .find(
+            "#[cfg(all(\n        feature = \"neo-test-audio-hda-isr-unmasked\",\n        not(feature = \"audio-hda-rearm-on-entry\")\n    ))]\n    UNMASKED.fetch_add(1, Ordering::Release);",
+        )
+        .expect("the control's handler counts its skipped mask in UNMASKED");
+    assert!(skip < credit);
+    // And it is the only other way out of the mask: one mask write, and
+    // `UNMASKED` counted only at the early return and here.
+    assert_eq!(body.matches("regs.w32(reg::INTCTL, 0)").count(), 1);
+    assert_eq!(body.matches("UNMASKED.fetch_add(").count(), 2);
+}
+
+#[test]
 fn bus_mastering_is_set_in_one_place_behind_the_proof() {
     // I-14(c): exactly one call sets Bus Master Enable, inside
     // `grant_bus_master`, which cannot be called without an `Admitted`.
