@@ -782,6 +782,105 @@ fn no_image_a_user_runs_holds_the_capture_root() {
     assert!(!product.contains("audio-capture") && !product.contains("audio-bringup"));
 }
 
+// --- R3B: the decimator's measured response -----------------------------------------------------
+
+/// Amplitude of `freq` in 16 kHz `y`, by a floating-point DFT over whole
+/// samples (an oracle independent of the integer code under test).
+fn amplitude_16k(y: &[i16], freq: f64) -> f64 {
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (n, &v) in y.iter().enumerate() {
+        let a = 2.0 * core::f64::consts::PI * freq * n as f64 / 16_000.0;
+        re += v as f64 * a.cos();
+        im += v as f64 * a.sin();
+    }
+    2.0 * (re * re + im * im).sqrt() / y.len() as f64
+}
+
+/// A 48 kHz stereo tone (both channels), amplitude `amp`, as S16LE bytes.
+fn tone_48k(freq: f64, amp: f64, frames: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(frames * 4);
+    for n in 0..frames {
+        let v =
+            (amp * (2.0 * core::f64::consts::PI * freq * n as f64 / 48_000.0).sin()).round() as i16;
+        b.extend_from_slice(&v.to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+fn decimate(pcm: &[u8]) -> Vec<i16> {
+    let mut d = super::audio_resample::Decimator::new();
+    let mut out = vec![0i16; pcm.len() / 12 + 1];
+    let (n, dropped) = d.process(pcm, &mut out);
+    assert_eq!(dropped, 0);
+    out.truncate(n);
+    // Drop the filter's start-up (63 taps = 21 outputs).
+    out.split_off(32)
+}
+
+#[test]
+fn decimator_passband_keeps_level_to_6khz() {
+    // 0.5 dB = a factor of 0.944..1.059. Each tone is a whole number of
+    // cycles over the 16 kHz window, so the DFT bin is exact.
+    for f in [500.0, 1000.0, 3000.0, 6000.0] {
+        let y = decimate(&tone_48k(f, 16_000.0, 48_096));
+        let y = &y[..15_936];
+        let a = amplitude_16k(y, f);
+        assert!(
+            (16_000.0 * 0.944..=16_000.0 * 1.059).contains(&a),
+            "{f} Hz: {a}"
+        );
+    }
+}
+
+#[test]
+fn decimator_removes_what_would_fold_into_the_passband() {
+    // 10, 12 and 15 kHz fold to 6, 4 and 1 kHz at 16 kHz: each must come
+    // out at least 60 dB (a factor of 1,000) below its input level.
+    for (f, alias) in [
+        (10_000.0, 6_000.0),
+        (12_000.0, 4_000.0),
+        (15_000.0, 1_000.0),
+    ] {
+        let y = decimate(&tone_48k(f, 30_000.0, 48_096));
+        let y = &y[..15_936];
+        let a = amplitude_16k(y, alias);
+        assert!(a <= 30.0, "{f} Hz folds to {alias} Hz at {a}");
+    }
+}
+
+/// The taps' own response at `f` Hz (48 kHz), in dB relative to DC, by a
+/// float DFT of the committed table (the generator's measurement, made here
+/// so the documented limits are asserted, not just claimed).
+fn taps_db(f: f64) -> f64 {
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (n, &t) in super::audio_resample::TAPS.iter().enumerate() {
+        let a = 2.0 * core::f64::consts::PI * f * n as f64 / 48_000.0;
+        re += t as f64 * a.cos();
+        im += t as f64 * a.sin();
+    }
+    20.0 * ((re * re + im * im).sqrt() / 32_768.0).max(1e-12).log10()
+}
+
+#[test]
+fn decimator_taps_meet_the_documented_limits_across_the_band() {
+    // Documented in audio_resample.rs: within 0.0022 dB to 6 kHz (measured
+    // worst 0.00216 dB; the earlier 0.002 dB claim was below it, relay 802),
+    // at least
+    // 71.8 dB down from 10 kHz to Nyquist. Swept every 10 Hz (the worst
+    // stopband point, -71.88 dB, sits between the generator's 50 Hz steps).
+    let mut worst_pass = 0.0f64;
+    for f in (0..=600).map(|k| k as f64 * 10.0) {
+        worst_pass = worst_pass.max(taps_db(f).abs());
+    }
+    assert!(worst_pass <= 0.0022, "passband ripple {worst_pass} dB");
+    let mut worst_stop = f64::MIN;
+    for f in (1_000..=2_400).map(|k| k as f64 * 10.0) {
+        worst_stop = worst_stop.max(taps_db(f));
+    }
+    assert!(worst_stop <= -71.8, "stopband {worst_stop} dB");
+}
+
 // --- B-31: the capture ledger and the staging ring stay in step ----------------------------
 
 /// One driver path over the real `CaptureQueue` (the ledger) and the real
