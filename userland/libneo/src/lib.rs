@@ -1685,6 +1685,8 @@ pub fn sys_kill(handle: ProcessHandle) -> i64 {
     unsafe { raw3(SYS_KILL, handle.0 as u64, 0, 0) }
 }
 
+/// Returns when the child's exit code is available, which can be before its
+/// memory is uncharged from the caller's account (`sys_mem_info`; B-26).
 #[inline]
 pub fn sys_wait(handle: ProcessHandle, flags: u64) -> Result<i32, i64> {
     // SAFETY: SYS_WAIT takes a process handle plus scalar flags.
