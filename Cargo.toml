@@ -63,6 +63,7 @@ members = [
     "tools/fpu-logic-tests",
     "tools/rng-logic-tests",
     "tools/boot-identity-logic-tests",
+    "tools/ehci-logic-tests",
     "tools/neo-crt-logic-tests",
     "tools/pipe-logic-tests",
     "tools/lapic-timer-logic-tests",

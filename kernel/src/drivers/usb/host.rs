@@ -87,16 +87,22 @@ pub struct TtPort {
 /// owned by it for the device's lifetime.
 pub enum Claimed {
     Xhci(xhci::ClaimedDevice),
+    #[cfg(feature = "usb-ehci")]
+    Ehci(super::ehci::Device),
 }
 
 /// One configured bulk or interrupt endpoint, owned by its class driver.
 pub enum Pipe {
     Xhci(xhci::EndpointPipe),
+    #[cfg(feature = "usb-ehci")]
+    Ehci(super::ehci::Pipe),
 }
 
 /// The completions one [`Pipe::completions`] call drained, in order.
 pub enum Completions {
     Xhci(xhci::Completions),
+    #[cfg(feature = "usb-ehci")]
+    Ehci(alloc::vec::IntoIter<Completion>),
 }
 
 impl Iterator for Completions {
@@ -105,6 +111,8 @@ impl Iterator for Completions {
     fn next(&mut self) -> Option<Completion> {
         match self {
             Completions::Xhci(c) => c.next(),
+            #[cfg(feature = "usb-ehci")]
+            Completions::Ehci(c) => c.next(),
         }
     }
 }
@@ -127,6 +135,8 @@ impl Claimed {
     pub fn as_xhci(&self) -> Option<&xhci::ClaimedDevice> {
         match self {
             Claimed::Xhci(c) => Some(c),
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(_) => None,
         }
     }
 
@@ -137,6 +147,8 @@ impl Claimed {
     pub fn into_xhci(self) -> Result<xhci::ClaimedDevice, Claimed> {
         match self {
             Claimed::Xhci(c) => Ok(c),
+            #[cfg(feature = "usb-ehci")]
+            other @ Claimed::Ehci(_) => Err(other),
         }
     }
 
@@ -153,6 +165,10 @@ impl Claimed {
             Claimed::Xhci(c) => {
                 c.control_read(bm_request_type, b_request, w_value, w_index, len, out)
             }
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(c) => {
+                c.control_read(bm_request_type, b_request, w_value, w_index, len, out)
+            }
         }
     }
 
@@ -165,6 +181,8 @@ impl Claimed {
     ) -> Result<(), &'static str> {
         match self {
             Claimed::Xhci(c) => c.control_no_data(bm_request_type, b_request, w_value, w_index),
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(c) => c.control_no_data(bm_request_type, b_request, w_value, w_index),
         }
     }
 
@@ -181,6 +199,9 @@ impl Claimed {
             Claimed::Xhci(c) => {
                 c.control_no_data_until(bm_request_type, b_request, w_value, w_index, until)
             }
+            // EHCI control transfers carry their own bound (CONTROL_TIMEOUT_MS).
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(c) => c.control_no_data(bm_request_type, b_request, w_value, w_index),
         }
     }
 
@@ -194,12 +215,16 @@ impl Claimed {
     ) -> Result<(), &'static str> {
         match self {
             Claimed::Xhci(c) => c.control_write(bm_request_type, b_request, w_value, w_index, data),
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(c) => c.control_write(bm_request_type, b_request, w_value, w_index, data),
         }
     }
 
     pub fn read_string(&mut self, index: u8, out: &mut [u8; 64]) -> Result<(), &'static str> {
         match self {
             Claimed::Xhci(c) => c.read_string(index, out),
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(c) => c.read_string(index, out),
         }
     }
 
@@ -213,6 +238,12 @@ impl Claimed {
                 .configure_endpoints(endpoints)?
                 .into_iter()
                 .map(Pipe::Xhci)
+                .collect()),
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(c) => Ok(c
+                .configure_endpoints(endpoints)?
+                .into_iter()
+                .map(Pipe::Ehci)
                 .collect()),
         }
     }
@@ -245,11 +276,24 @@ impl Claimed {
                     (Claimed::Xhci(c), Pipe::Xhci(p)) => {
                         matches!(c.recover_endpoint_stop(p, true, until), Ok((_, true)))
                     }
+                    // An EHCI queue head stops itself when it halts.
+                    #[cfg(feature = "usb-ehci")]
+                    (Claimed::Ehci(_), Pipe::Ehci(_)) => true,
+                    #[cfg(feature = "usb-ehci")]
+                    _ => false,
                 }
             }
             fn set_dequeue(&mut self, until: Option<u64>) -> bool {
                 match (&*self.claimed, &mut *self.pipe) {
                     (Claimed::Xhci(c), Pipe::Xhci(p)) => c.recover_endpoint_requeue(p, until),
+                    // EHCI: restart the queue head on an empty qTD ring.
+                    #[cfg(feature = "usb-ehci")]
+                    (Claimed::Ehci(_), Pipe::Ehci(p)) => {
+                        p.requeue();
+                        true
+                    }
+                    #[cfg(feature = "usb-ehci")]
+                    _ => false,
                 }
             }
             fn clear_feature(&mut self, until: Option<u64>) -> bool {
@@ -257,6 +301,11 @@ impl Claimed {
                     (Claimed::Xhci(c), Pipe::Xhci(p)) => {
                         c.clear_endpoint_halt_until(p.dci, until).is_ok()
                     }
+                    // EHCI control transfers carry their own bound.
+                    #[cfg(feature = "usb-ehci")]
+                    (Claimed::Ehci(c), Pipe::Ehci(p)) => c.clear_endpoint_halt(p).is_ok(),
+                    #[cfg(feature = "usb-ehci")]
+                    _ => false,
                 }
             }
         }
@@ -282,6 +331,13 @@ impl Claimed {
                     tt: tt.map(|(hub, port)| TtPort { hub, port }),
                 }
             }
+            // E1 drives high-speed devices only: no TT.
+            #[cfg(feature = "usb-ehci")]
+            Claimed::Ehci(d) => Link {
+                address: d.address,
+                speed,
+                tt: None,
+            },
         }
     }
 }
@@ -292,6 +348,8 @@ impl Pipe {
     pub fn submit(&mut self, addr: FencedDmaAddr, len: u32) -> usize {
         match self {
             Pipe::Xhci(p) => p.submit(addr, len),
+            #[cfg(feature = "usb-ehci")]
+            Pipe::Ehci(p) => p.submit(addr, len),
         }
     }
 
@@ -299,6 +357,8 @@ impl Pipe {
     pub fn completions(&mut self) -> Completions {
         match self {
             Pipe::Xhci(p) => Completions::Xhci(p.completions_indexed()),
+            #[cfg(feature = "usb-ehci")]
+            Pipe::Ehci(p) => Completions::Ehci(p.completions().into_iter()),
         }
     }
 
@@ -308,6 +368,8 @@ impl Pipe {
     pub fn xhci_dci(&self) -> Option<u8> {
         match self {
             Pipe::Xhci(p) => Some(p.dci),
+            #[cfg(feature = "usb-ehci")]
+            Pipe::Ehci(_) => None,
         }
     }
 }

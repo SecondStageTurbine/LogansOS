@@ -1183,6 +1183,10 @@ const SCENARIO: &str = "vtd_fence";
 const SCENARIO: &str = "graphics_vtd_domain";
 #[cfg(feature = "neo-test-usb-storage-read")]
 const SCENARIO: &str = "usb_storage_read";
+#[cfg(feature = "neo-test-usb-ehci-hs")]
+const SCENARIO: &str = "usb_ehci_hs";
+#[cfg(feature = "neo-test-usb-ehci-hid")]
+const SCENARIO: &str = "usb_ehci_hid";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
 const SCENARIO: &str = "usb_storage_unplug";
 #[cfg(feature = "neo-test-usb-storage-off")]
@@ -1323,6 +1327,8 @@ const SCENARIO: &str = "dma_isolation_none";
 const SCENARIO: &str = "dma_isolation_dmar";
 #[cfg(feature = "neo-test-dma-isolation-ivrs")]
 const SCENARIO: &str = "dma_isolation_ivrs";
+#[cfg(feature = "neo-test-usb-ehci-iommu")]
+const SCENARIO: &str = "usb_ehci_iommu";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
 const SCENARIO: &str = "ot90_s5_exits_qemu";
 #[cfg(feature = "neo-test-ot90-restart-second-boot")]
@@ -1928,6 +1934,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-graphics-vtd-domain",
     feature = "neo-test-usb-enumerate",
     feature = "neo-test-usb-storage-read",
+    feature = "neo-test-usb-ehci-hs",
+    feature = "neo-test-usb-ehci-hid",
     feature = "neo-test-usb-storage-off",
     feature = "neo-test-usb-msc-write",
     feature = "neo-test-usb-persist-two-boot",
@@ -2003,7 +2011,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-threads-cap-compose",
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
-    feature = "neo-test-dma-isolation-ivrs"
+    feature = "neo-test-dma-isolation-ivrs",
+    feature = "neo-test-usb-ehci-iommu"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -2309,6 +2318,8 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-graphics-vtd-domain",
         feature = "neo-test-usb-enumerate",
         feature = "neo-test-usb-storage-read",
+        feature = "neo-test-usb-ehci-hs",
+        feature = "neo-test-usb-ehci-hid",
         feature = "neo-test-usb-storage-off",
         feature = "neo-test-usb-msc-write",
         feature = "neo-test-usb-persist-two-boot",
@@ -6086,6 +6097,12 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-usb-storage-read")]
     run_usb_storage_read();
 
+    #[cfg(feature = "neo-test-usb-ehci-hs")]
+    run_usb_storage_read();
+
+    #[cfg(feature = "neo-test-usb-ehci-hid")]
+    run_usb_ehci_hid();
+
     #[cfg(feature = "neo-test-usb-storage-off")]
     run_usb_storage_off();
 
@@ -6230,6 +6247,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-dma-isolation-ivrs"
     ))]
     run_dma_isolation();
+
+    #[cfg(feature = "neo-test-usb-ehci-iommu")]
+    run_usb_ehci_iommu();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -18606,8 +18626,58 @@ fn run_usb_msc_write() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
-#[cfg(feature = "neo-test-usb-storage-read")]
+#[cfg(any(
+    feature = "neo-test-usb-storage-read",
+    feature = "neo-test-usb-ehci-hs"
+))]
 fn run_usb_storage_read() -> ! {
+    // OT-123 E1: on the EHCI-only machine, the stick must have come through
+    // the EHCI driver (its slot ids are 0x81 and up, `ehci_logic::host_slot_id`).
+    #[cfg(feature = "neo-test-usb-ehci-hs")]
+    {
+        let controllers = crate::drivers::usb::ehci::controllers();
+        let stick = crate::drivers::usb::devices()
+            .into_iter()
+            .find(|d| d.vendor_id == 0x46f4 && d.product_id == 0x0001);
+        match stick {
+            Some(d) if controllers == 1 && d.slot_id >= 0x81 => {
+                serial_println!(
+                    "USB_EHCI controllers={} stick_slot={:#x} speed={} port={}",
+                    controllers,
+                    d.slot_id,
+                    d.speed.name(),
+                    d.port
+                );
+                // Review 508 on #168: every queue head the controller can
+                // reach is kept for its life (the stick's control, bulk-in
+                // and bulk-out queues at least), so none can be freed.
+                let (reachable, unkept) = crate::drivers::usb::ehci::schedule_audit(0);
+                serial_println!(
+                    "USB_EHCI schedule reachable_qh={} unkept={}",
+                    reachable,
+                    unkept
+                );
+                if reachable < 3 || unkept != 0 {
+                    serial_println!(
+                        "NEO_TEST/1 event=FAIL name={} reason=ehci_reachable_page_not_kept reachable={} unkept={}",
+                        SCENARIO,
+                        reachable,
+                        unkept
+                    );
+                    debug_exit(EXIT_FAILURE);
+                }
+            }
+            other => {
+                serial_println!(
+                    "NEO_TEST/1 event=FAIL name={} reason=ehci_stick_missing controllers={} stick={:?}",
+                    SCENARIO,
+                    controllers,
+                    other.map(|d| (d.slot_id, d.speed.name()))
+                );
+                debug_exit(EXIT_FAILURE);
+            }
+        }
+    }
     let Some((index, device)) = crate::drivers::block::find_device_by_driver("usb-storage") else {
         fail("reason=usb_storage_not_registered");
     };
@@ -18826,8 +18896,101 @@ fn run_usb_storage_unplug() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
+/// OT-123 E1 `usb_ehci_hid`: a usb-mouse and a usb-kbd on QEMU's usb-ehci
+/// (no xHCI). Both bind through the EHCI driver; xtask then sends, through
+/// the monitor, `mouse_move 7 3`, `mouse_button 1`, `mouse_button 0` and the
+/// key `k`. The reports travel the EHCI periodic schedule's interrupt queues
+/// and the class drivers decode them: motion (7, 3), the button down then
+/// up, and the byte `k`.
+#[cfg(feature = "neo-test-usb-ehci-hid")]
+fn run_usb_ehci_hid() -> ! {
+    use crate::drivers::usb::{hid_keyboard, hid_mouse};
+    let ehci = |vid_pid: (u16, u16)| {
+        crate::drivers::usb::devices()
+            .into_iter()
+            .find(|d| (d.vendor_id, d.product_id) == vid_pid)
+            .map(|d| d.slot_id >= 0x81)
+    };
+    // QEMU's usb-mouse 0627:0001, usb-kbd 0627:0001 too: check the class
+    // drivers bound, and that every enumerated device came through EHCI.
+    let all_ehci = crate::drivers::usb::devices()
+        .iter()
+        .all(|d| d.slot_id >= 0x81);
+    if !hid_mouse::is_bound()
+        || !hid_keyboard::is_bound()
+        || !all_ehci
+        || ehci((0x0627, 0x0001)) != Some(true)
+    {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=ehci_hid_not_bound mouse={} keyboard={} all_ehci={} devices={}",
+            SCENARIO,
+            hid_mouse::is_bound(),
+            hid_keyboard::is_bound(),
+            all_ehci,
+            crate::drivers::usb::devices().len()
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!("USBEHCI_HID ready");
+    let (mut dx, mut dy) = (0i32, 0i32);
+    let mut buttons: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut key = None;
+    // 15 s at a 10 GHz TSC: never shorter than 15 s on any CPU we run on.
+    let rdtsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let start = rdtsc();
+    while rdtsc().wrapping_sub(start) < 15 * 10_000_000_000 {
+        while let Some(e) = hid_mouse::try_read_pointer_event() {
+            dx += i32::from(e.dx);
+            dy += i32::from(e.dy);
+            if buttons.last() != Some(&e.buttons) {
+                buttons.push(e.buttons);
+            }
+        }
+        while let Some(b) = hid_keyboard::try_read_byte() {
+            if b == b'k' {
+                key = Some(b);
+            }
+        }
+        let clicked = buttons.windows(2).any(|w| w[0] & 1 != 0 && w[1] & 1 == 0);
+        if dx == 7 && dy == 3 && clicked && key.is_some() {
+            let (reports, _, ep_errors, dropped) = hid_mouse::debug_counters();
+            let (kbd_reports, _, kbd_errors) = hid_keyboard::debug_counters();
+            serial_println!(
+                "NEO_TEST/1 event=PASS name={} dx={} dy={} buttons={:?} key=k mouse_reports={} kbd_reports={} ep_errors={} dropped={}",
+                SCENARIO,
+                dx,
+                dy,
+                buttons,
+                reports,
+                kbd_reports,
+                ep_errors + kbd_errors,
+                dropped
+            );
+            debug_exit(EXIT_SUCCESS);
+        }
+        core::hint::spin_loop();
+    }
+    let (reports, _, ep_errors, _) = hid_mouse::debug_counters();
+    let (kbd_reports, _, kbd_errors) = hid_keyboard::debug_counters();
+    serial_println!(
+        "NEO_TEST/1 event=FAIL name={} reason=ehci_hid_timeout dx={} dy={} buttons={:?} key={:?} mouse_reports={} kbd_reports={} ep_errors={}",
+        SCENARIO,
+        dx,
+        dy,
+        buttons,
+        key,
+        reports,
+        kbd_reports,
+        ep_errors + kbd_errors
+    );
+    debug_exit(EXIT_FAILURE);
+}
+
 /// The FAT32 fixture image's size in 512-byte blocks (xtask's 64 MiB).
-#[cfg(feature = "neo-test-usb-storage-read")]
+#[cfg(any(
+    feature = "neo-test-usb-storage-read",
+    feature = "neo-test-usb-ehci-hs"
+))]
 const USB_STORAGE_FIXTURE_BLOCKS: u64 = 64 * 1024 * 1024 / 512;
 
 /// L3u-2 kill-switch: built without `usb-storage`, the same stick enumerates
@@ -50969,6 +51132,43 @@ fn cap_graph_two_cpu_grant_leg() -> Result<(), &'static str> {
         "[ cap-graph ] two-CPU grant: the revoke on CPU 2 waited for the grant on CPU 1, then removed its child"
     );
     Ok(())
+}
+
+/// Review 508 item 4 on #168, under J.c.'s rule of 2026-12-05 (CLAUDE.md
+/// I-14): QEMU's intel-iommu publishes a DMAR and this kernel is built without
+/// `vtd`, so the state is iommu-not-driven. EHCI runs there like on a machine
+/// with no IOMMU, in the fenced arena, and the plain notice is up. (The
+/// refusing states, remapping, tables-unreadable and unknown, are KAT legs:
+/// QEMU can't make the tables unreadable without a build flag, which the rule
+/// forbids.)
+#[cfg(feature = "neo-test-usb-ehci-iommu")]
+fn run_usb_ehci_iommu() -> ! {
+    use crate::drivers::dma_isolation_logic::Isolation;
+    use crate::drivers::usb::ehci;
+
+    let state = crate::drivers::dma_isolation::state();
+    let notice = crate::drivers::dma_isolation::notice_raised();
+    let (running, refused) = (ehci::controllers(), ehci::refused());
+    serial_println!(
+        "USB_EHCI isolation={} notice={} running={} refused={}",
+        state.name(),
+        notice,
+        running,
+        refused
+    );
+    if state != Isolation::NotDriven || !notice || running != 1 || refused != 0 {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=ehci_not_driven_under_notice state={} notice={} running={} refused={}",
+            SCENARIO,
+            state.name(),
+            notice,
+            running,
+            refused
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
+    debug_exit(EXIT_SUCCESS);
 }
 
 /// OT-123: the machine-wide device-isolation state, decided once at boot from

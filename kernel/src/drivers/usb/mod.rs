@@ -40,6 +40,11 @@ pub mod boot_eth0;
 #[cfg(feature = "boot-eth0")]
 pub mod boot_eth0_logic;
 pub mod cdc_ecm;
+// OT-123 E1: the EHCI register map and structure encodings (pure, host-tested).
+#[cfg(feature = "usb-ehci")]
+pub mod ehci;
+#[cfg(feature = "usb-ehci")]
+pub mod ehci_logic;
 #[cfg(feature = "usb-hid")]
 pub mod hid_keyboard;
 #[cfg(feature = "usb-hid")]
@@ -344,6 +349,9 @@ pub fn init() {
     #[cfg(feature = "mt7601u")]
     mt7601u::init();
     xhci::init();
+    // OT-123 E1: the EHCI controllers (the 80E3's USB 2.0 sockets).
+    #[cfg(feature = "usb-ehci")]
+    ehci::init();
     // F11 S4: the setup menu's Network gate boots the product's bring-up too
     // (`neo-test-setup-net-boot`: its page reads the lease this takes).
     #[cfg(all(

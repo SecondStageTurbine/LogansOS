@@ -6843,6 +6843,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-123 E1: the FAT32 stick on QEMU's usb-ehci (no xHCI), read
+    // through the EHCI driver.
+    TestScenario {
+        name: "usb_ehci_hs",
+        feature: "neo-test-usb-ehci-hs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-123 E1: a usb-mouse and a usb-kbd on QEMU's usb-ehci (no xHCI):
+    // real monitor input through the EHCI interrupt queues.
+    TestScenario {
+        name: "usb_ehci_hid",
+        feature: "neo-test-usb-ehci-hid",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "usb_storage_off",
         feature: "neo-test-usb-storage-off",
@@ -8387,6 +8405,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "dma_isolation_ivrs",
         feature: "neo-test-dma-isolation-ivrs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Review 508 on #168: an EHCI controller on a machine whose IOMMU this
+    // kernel doesn't drive (intel-iommu, no vtd) runs in the fenced arena
+    // under the plain notice (J.c., 2026-12-05).
+    TestScenario {
+        name: "usb_ehci_iommu",
+        feature: "neo-test-usb-ehci-iommu",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -18509,8 +18537,11 @@ fn run_qemu_test_invocation(
     }
     // OT-123: a DMAR, or an IVRS, for the device-isolation decision. The
     // audio cell with an IOMMU this kernel has no driver for uses the IVRS.
-    if scenario.name == "dma_isolation_dmar" {
+    if scenario.name == "dma_isolation_dmar" || scenario.name == "usb_ehci_iommu" {
         qemu.arg("-device").arg("intel-iommu,intremap=off");
+    }
+    if scenario.name == "usb_ehci_iommu" {
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
     }
     if scenario.name == "dma_isolation_ivrs" || scenario.name == "audio_hda_amd_iommu" {
         qemu.arg("-device").arg("amd-iommu,intremap=off");
@@ -18809,6 +18840,31 @@ fn run_qemu_test_invocation(
         ));
         qemu.arg("-device")
             .arg("usb-storage,drive=usbstick,bus=xhci0.0");
+    }
+
+    if scenario.name == "usb_ehci_hid" {
+        // OT-123 E1: QEMU's HID devices offer high speed on usb-ehci, so the
+        // EHCI driver drives them on root ports (no transaction translator).
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+        qemu.arg("-device").arg("usb-mouse,bus=ehci0.0");
+        qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
+    }
+
+    if scenario.name == "usb_ehci_hs" {
+        // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
+        // offers high speed to usb-storage; there is no xHCI and no
+        // companion, so only the EHCI driver can reach it.
+        let stick = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}-usbstick.raw", scenario.name));
+        let stick = prepare_fat32_storage_disk(&stick)?;
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+        qemu.arg("-drive").arg(format!(
+            "if=none,id=usbstick,format=raw,file={}",
+            stick.display()
+        ));
+        qemu.arg("-device")
+            .arg("usb-storage,drive=usbstick,bus=ehci0.0");
     }
 
     let virtio_accel_host = if virtio_accel_scenario {
@@ -19178,6 +19234,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         }),
         "hid_contention" => Some(ScenarioScript {
             steps: HID_CONTENTION_HID_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "usb_ehci_hid" => Some(ScenarioScript {
+            steps: USB_EHCI_HID_HMP_STEPS,
             transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
@@ -19720,6 +19782,13 @@ const HMP_END: u8 = 0xBF;
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
 /// by the guest once the previous step has been observed.
+/// OT-123 E1 `usb_ehci_hid`: `mouse_move 7 3`, `mouse_button 1`,
+/// `mouse_button 0` (the existing special bytes 0x05, 0x03, 0x04), then the
+/// key `k`. Must match the kernel's `run_usb_ehci_hid`.
+const USB_EHCI_HID_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
+    prompt: b"USBEHCI_HID ready",
+    command: &[0x05, 0x03, 0x04, b'k'],
+}];
 const USB_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[
     SerialScriptStep {
         prompt: b"hotplug=ready-for-plug",
