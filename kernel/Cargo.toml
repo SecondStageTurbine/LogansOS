@@ -280,6 +280,7 @@ desktop = [
     "phase9-real-quant",
     "threaded-matmul",
     "phase9-avx2-matmul",
+    "phase9-vnni-matmul",
     "forward-perf",
 ]
 # F11 S4 (setup-menu THINK §3.3): SYS_NET_IF_STATUS, a read-only snapshot of
@@ -308,6 +309,11 @@ phase9-quantized-matmul = []
 # Phase 9 BUILD-9.3: host-gated AVX2 Q4_K x Q8_K dot. OFF by default and
 # depends on the scalar/helper surface; runtime CPUID/XCR0 still gates execution.
 phase9-avx2-matmul = ["phase9-quantized-matmul"]
+# OT-128 C1: tiled AVX-VNNI Q8_0 x Q8_0 matmul, byte-identical to the per-column
+# AVX2/scalar dot (docs/THINK-2026-12-04-arthur-on-the-gpu.md §2.6). Runs only
+# when every CPU reports AVX2 + AVX-VNNI (census) and the boot self-check passes.
+# OFF => not compiled, the previous layer bit for bit (the kill-switch).
+phase9-vnni-matmul = ["phase9-avx2-matmul"]
 # Lever 1 kill-switch (Plans/NOTE-2026-10-25-arthur-non-matvec-cost.md): `soft_f32` add/sub/mul
 # use SSE by default, byte-identical to the integer path (host oracles in tools/ai-ops-tests).
 # ON compiles the integer path only, bit-for-bit the previous layer.
