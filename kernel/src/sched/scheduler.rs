@@ -1459,6 +1459,143 @@ pub fn on_tick() {
     yield_now_recording(YieldKind::TimerPreemption);
 }
 
+/// OT-tick-1 step 1 (relay 381, test only): where every thread the
+/// schedulers hold is, and the BSP's preemption gates, printed from the BSP's
+/// tick. Per CPU: its `PREEMPT_DISABLE_DEPTH`, then its current thread, its
+/// ready ring in order and its token-parked threads, each as
+/// `tid/pid/state/defer`. A thread in none of them is blocked outside the
+/// scheduler (a channel, a futex, a wait-any).
+///
+/// **This runs in interrupt context** (the BSP's timer ISR, through
+/// `wake_trace::on_tick_watchdog`). That is accepted only because it is a
+/// test-only diagnostic (`neo-test-tick-diag`, never in a product kernel). It
+/// reads other CPUs' scheduler state under the rule of CP-115:
+/// - each scheduler lock is taken with a try: a busy CPU is reported as
+///   `locked`, never waited on;
+/// - while a lock is held, the dump only copies fixed-size values into a stack
+///   buffer ([`TickDiagSnap`], at most [`TICK_DIAG_ROWS`] rows plus an
+///   `omitted` count). No printing, formatting or allocation happens under any
+///   scheduler lock, so the hold is a bounded copy and the CPU that owns the
+///   lock never spins behind a serial write;
+/// - the lock is released, then the copy is printed.
+#[cfg(feature = "neo-test-tick-diag")]
+pub(crate) fn tick_diag_dump(now: u64) {
+    for (idx, depth) in PREEMPT_DISABLE_DEPTH.iter().enumerate() {
+        let Some(sched) = scheduler_for_cpu(idx as u32) else {
+            continue;
+        };
+        let depth = depth.load(Ordering::Relaxed);
+        let snap = {
+            let Some(s) = sched.inner.try_lock() else {
+                crate::serial_println_isr!("TICKDIAG t={} cpu={} depth={} locked", now, idx, depth);
+                continue;
+            };
+            TickDiagSnap::copy(&s)
+            // `s` drops here: the lock is released before anything is printed.
+        };
+        crate::serial_println_isr!(
+            "TICKDIAG t={} cpu={} depth={} ready={} idle_tid={}",
+            now,
+            idx,
+            depth,
+            snap.ready_len,
+            snap.idle_tid
+        );
+        for row in snap.rows[..snap.len].iter() {
+            crate::serial_println_isr!(
+                "TICKDIAG t={} cpu={} {} tid={} pid={} state={:?} defer={}",
+                now,
+                idx,
+                row.role,
+                row.tid,
+                row.pid,
+                row.state,
+                row.defer
+            );
+        }
+        if snap.omitted != 0 {
+            crate::serial_println_isr!("TICKDIAG t={} cpu={} omitted={}", now, idx, snap.omitted);
+        }
+    }
+}
+
+/// The most thread rows one CPU's tick-diagnostic snapshot keeps (test only).
+/// Rows past it are counted in [`TickDiagSnap::omitted`], not copied.
+#[cfg(feature = "neo-test-tick-diag")]
+const TICK_DIAG_ROWS: usize = 16;
+
+/// One thread as the tick diagnostic prints it (test only).
+#[cfg(feature = "neo-test-tick-diag")]
+#[derive(Clone, Copy)]
+struct TickDiagRow {
+    role: &'static str,
+    tid: u64,
+    pid: u32,
+    state: ThreadState,
+    defer: u8,
+}
+
+/// What [`tick_diag_dump`] copies out of one CPU's scheduler under its lock: a
+/// fixed-size stack value, so the copy cannot allocate (test only).
+#[cfg(feature = "neo-test-tick-diag")]
+struct TickDiagSnap {
+    ready_len: usize,
+    idle_tid: u64,
+    rows: [TickDiagRow; TICK_DIAG_ROWS],
+    len: usize,
+    omitted: usize,
+}
+
+#[cfg(feature = "neo-test-tick-diag")]
+impl TickDiagSnap {
+    /// Copy the current thread, the ready ring in order and the token-parked
+    /// threads. Only loads and stores: called with the scheduler lock held.
+    fn copy(s: &PerCpuSchedulerInner) -> Self {
+        let blank = TickDiagRow {
+            role: "",
+            tid: 0,
+            pid: 0,
+            state: s.current.state,
+            defer: 0,
+        };
+        let mut snap = TickDiagSnap {
+            ready_len: s.ready.len(),
+            idle_tid: s.idle_tid,
+            rows: [blank; TICK_DIAG_ROWS],
+            len: 0,
+            omitted: 0,
+        };
+        snap.push("cur", &s.current);
+        let n = s.ready.capacity();
+        for k in 0..n {
+            if let Some(t) = s.ready.slots[(s.ready.head + k) % n].as_ref() {
+                snap.push("ready", t);
+            }
+        }
+        for slot in s.token_parked.iter() {
+            if let Some(t) = slot.thread.as_ref() {
+                snap.push("parked", t);
+            }
+        }
+        snap
+    }
+
+    fn push(&mut self, role: &'static str, t: &Thread) {
+        let Some(row) = self.rows.get_mut(self.len) else {
+            self.omitted += 1;
+            return;
+        };
+        *row = TickDiagRow {
+            role,
+            tid: t.id.0,
+            pid: t.pid.0,
+            state: t.state,
+            defer: t.preempt_defer_ticks,
+        };
+        self.len += 1;
+    }
+}
+
 /// OT-49 (AAG B4): one-shot wake token for the deterministic idle-entry probe.
 /// `park_current_until_tick` stores the parking thread's token here; the next
 /// `on_tick` takes it and wakes the thread. Test-only — never compiled into a
