@@ -1305,6 +1305,8 @@ neo-test-lock-park = ["neo-test-login", "sak-lock-route"]
 # client table's polling loop (SYS_TRY_RECV, the pointer route) and the kernel
 # pipe with the stdio chosen at spawn.
 neo-test-terminal-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
+neo-test-windows-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
+neo-test-windows-open-with-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
 # A2 (Muse, #98): the terminal-lock image, with Super+Tab and Super+L taken
 # together; the switch due as the lock engages is dropped.
 neo-test-switch-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
@@ -1372,6 +1374,13 @@ neo-test-desktop-drag-cross-control-boot = ["neo-test-desktop-pointer", "neo-tes
 # (the chips' looks are checked from xtask's captures instead).
 neo-test-app-chips = []
 neo-test-desktop-apps-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+# OT-88 A1b: the same kernel; the WM shows every window.
+neo-test-desktop-windows-two-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-raise-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-move-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-perf-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-oracle-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-minimise-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 # OT-61 L5: the same session, with the browser (a real-std client,
 # /modules/neo-browser) as the client Arthur opens. browser-runtime: its
 # threads (SYS_THREAD_CREATE, a BrowserRuntime handle neo-init passes on);
@@ -1423,6 +1432,8 @@ neo-test-desktop-apps-grab-boot = ["neo-test-desktop-pointer", "neo-test-app-chi
 # PR #15 re-check item 3: Arthur hangs on a reply with the probe app live; he
 # alone is ended.
 neo-test-desktop-apps-arthur-hang-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-arthur-hang-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-drag-death-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 # PR #15 re-check 2: Arthur's untaken Yield reply is settled with the WM's
 # input still served.
 neo-test-desktop-apps-arthur-yield-hang-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]

@@ -98,6 +98,14 @@ desktop-pointer = ["desktop-home"]
 # A2: the Spine's app chips (Terminal, Files, Settings) with their looks, a
 # click on a chip launching or switching to its app (neo-atrium's `app-chips`).
 atrium-apps = ["desktop-pointer", "neo-atrium/app-chips"]
+# OT-88 A1b (`docs/THINK-2026-12-06-a1b-n-windows.md`): every shown client's
+# window on screen at once, stacked, the focused one lit; commits presented by
+# each window's state. Off: A1a's one window at a time, bit for bit.
+atrium-windows = ["atrium-apps", "neo-atrium/windows"]
+# OT-88 A1b step 6 (test only): the WM paces a `T` to each client not in
+# front (every 500 ms; `probe-app-tick` commits on it), logs each app
+# commit's presented rects, and Files' chip is the probe app's.
+windows-tick-test = ["atrium-windows"]
 # OT-61 L5: the browser takes slot 2 of the client table (MODULE_BROWSER,
 # /modules/neo-browser), connected like the probe app.
 atrium-apps-browser = ["atrium-apps"]
@@ -423,6 +431,10 @@ wm-stack-watermark = ["lock-boot-test"]
 # for 2 s, so the scenario's Super+Tab and Super+L come out of one take: the
 # switch is due in the turn the lock engages, and is dropped (Muse, #98).
 lock-switch-test = ["lock-terminal-test"]
+# A1b relay 668 item 3 (`login_windows_open_with_lock`): the terminal lock's
+# boot with Files and the editor; Files' root gets `notes.txt`, and Files'
+# "open with" arrives as the session locks.
+lock-open-with-test = ["lock-terminal-test", "atrium-open-with"]
 # `login_settings_store` (OT-88 S1): the store's boot test. A setting's minute is
 # four seconds (the idle lock fires at the chosen time, scaled); the session
 # ends at the first unlock.

@@ -132,6 +132,10 @@ struct Client {
     /// The client's pixels, mapped read-only (S1-F2: read only through
     /// `SharedPixels`).
     pixels: SharedPixels,
+    /// A1b (§2.3's third guard): the generation its window was opened with,
+    /// fixed at its open; a commit names its window by `(slot, generation)`.
+    #[cfg_attr(not(feature = "atrium-windows"), allow(dead_code))]
+    generation: u32,
     /// Chad #177 item 4: unmaps `pixels` when the client is dropped, on every
     /// path, so its pin (and charge) don't outlive it in this long-lived WM.
     /// Declared after `pixels`, so `pixels` (the only view of the pages)
@@ -352,11 +356,20 @@ struct Scene {
     /// OT-127 I0: the turn the WM last handed Arthur, and what it saw of it.
     #[cfg(feature = "desktop-workfield")]
     turn: workfield::Turn,
+    /// OT-88 A1b: every shown window, its frame and its copy.
+    #[cfg(feature = "atrium-windows")]
+    wins: alloc::boxed::Box<wins::Wins>,
+    /// A1b: a window the pointer tick took a press on, for `apps::turns` to
+    /// raise and focus.
+    #[cfg(feature = "atrium-windows")]
+    window_click: Option<usize>,
 }
 
 impl Scene {
     fn new(chrome: Chrome) -> Result<Self, i32> {
         let geo = geometry(&chrome);
+        #[cfg(feature = "atrium-windows")]
+        let geo_workfield = chrome.layout.workfield;
         let (output, out) = Plane::create(geo.screen.w, geo.screen.h).map_err(|c| 10 + c)?;
         let (_base_handle, base) = Plane::create(geo.screen.w, geo.screen.h).map_err(|c| 20 + c)?;
         let (_copy_handle, client_copy) = Plane::create(BUFFER_W, BUFFER_H).map_err(|c| 50 + c)?;
@@ -422,10 +435,17 @@ impl Scene {
             chip_click: None,
             #[cfg(feature = "desktop-workfield")]
             turn: workfield::Turn::default(),
+            #[cfg(feature = "atrium-windows")]
+            wins: alloc::boxed::Box::new(wins::Wins::new(geo_workfield)),
+            #[cfg(feature = "atrium-windows")]
+            window_click: None,
         };
         // A2: the app chips are on the Spine wherever the client table is.
         #[cfg(feature = "atrium-apps")]
         scene.chrome.set_app_chips(true);
+        // A1b: the base holds no window; each window is its own layer.
+        #[cfg(feature = "atrium-windows")]
+        scene.chrome.set_bare(true);
         scene.repaint_chrome(geo.screen);
         Ok(scene)
     }
@@ -470,10 +490,23 @@ impl Scene {
         // never sleeps past it (and, locked, the lock screen gets its tick).
         #[cfg(feature = "login")]
         let deadline_ns = deadline_ns.min(lock::park_deadline_ns());
+        // A1b step 6 (test only): the tick pacing is a time too, every
+        // 500 ms (`apps::tick_others`).
+        #[cfg(feature = "windows-tick-test")]
+        let deadline_ns = deadline_ns.min(monotonic_ns().saturating_add(500_000_000));
         // A3p: Super+Tab latched this turn queues the next client for the
-        // next turn's `apps::turns`; don't sleep on it.
+        // next turn's `apps::turns`; don't sleep on it. #197 batch red: nor
+        // on a Spine chip click (A2) or a window click (A1b), latched the
+        // same way by the pointer tick just before this park: with the press
+        // and release both read, nothing else would wake the loop to run it.
         #[cfg(feature = "atrium-apps")]
-        let deadline_ns = if self.next_client.is_some() {
+        let deadline_ns = if self.next_client.is_some() || self.chip_click.is_some() {
+            0
+        } else {
+            deadline_ns
+        };
+        #[cfg(feature = "atrium-windows")]
+        let deadline_ns = if self.window_click.is_some() {
             0
         } else {
             deadline_ns
@@ -540,20 +573,38 @@ impl Scene {
             feature = "desktop-lens",
             not(feature = "desktop-resize")
         )) && self.chrome.lens_shown();
+        // A1b: the window in front is the focused (top) one, wherever it is;
+        // another client's window has no title-band move or resize yet (A1c
+        // and step 3).
+        #[cfg(feature = "atrium-windows")]
+        let (front_client, front_frame, front_is_arthur, others, others_len) =
+            self.wins.ctx(self.geo.client);
+        #[cfg(not(feature = "atrium-windows"))]
+        let (front_client, front_frame, front_is_arthur) = (self.geo.client, r(layout.frame), true);
         let ctx = pointer::Ctx {
-            client: self.geo.client,
-            frame: r(layout.frame),
+            client: front_client,
+            frame: front_frame,
             spine: r(layout.spine),
             title: if window_fixed {
                 Rect::default()
-            } else {
+            } else if front_is_arthur {
                 r(layout.title_band())
+            } else {
+                // A1b step 3: any focused window moves by its title band.
+                Rect::new(
+                    front_frame.x,
+                    front_frame.y,
+                    front_frame.w,
+                    neo_atrium::layout::TITLE_H,
+                )
             },
             arthur_focused: !*escaped,
             activator: (!*escaped).then_some(arthur),
             #[cfg(feature = "desktop-resize")]
-            resize: (!window_fixed && self.configure.as_ref().is_none_or(|c| c.pending.is_none()))
-                .then_some(layout),
+            resize: (front_is_arthur
+                && !window_fixed
+                && self.configure.as_ref().is_none_or(|c| c.pending.is_none()))
+            .then_some(layout),
             #[cfg(feature = "desktop-lens")]
             chip: r(layout.chip),
             #[cfg(feature = "desktop-lens")]
@@ -578,6 +629,10 @@ impl Scene {
                     r(apps[2]),
                 ]
             },
+            #[cfg(feature = "atrium-windows")]
+            others,
+            #[cfg(feature = "atrium-windows")]
+            others_len,
         };
         let (moved, press) = pointer_state.poll(&ctx);
         let at = pointer_state.position();
@@ -594,10 +649,16 @@ impl Scene {
         let keep = matches!(press, Some(pointer::Action::Move(..)));
         let outline = match pointer_state.drag() {
             _ if keep => self.outline,
-            Some(pointer::Drag::Move(dx, dy)) if (dx, dy) != (0, 0) => {
+            Some(pointer::Drag::Move(dx, dy)) if (dx, dy) != (0, 0) && front_is_arthur => {
                 let f = layout.frame;
                 let (x, y) = layout.clamp_frame(f.x as i64 + dx as i64, f.y as i64 + dy as i64);
                 Some(Rect::new(x, y, f.w, f.h))
+            }
+            // A1b step 3: another client's window, clamped as the window set
+            // clamps its move (the frame and its light in the work area).
+            #[cfg(feature = "atrium-windows")]
+            Some(pointer::Drag::Move(dx, dy)) if (dx, dy) != (0, 0) => {
+                Some(self.wins.moved_frame(front_frame, dx, dy))
             }
             #[cfg(feature = "desktop-resize")]
             Some(pointer::Drag::Resize(edges, dx, dy)) if (dx, dy) != (0, 0) => {
@@ -712,6 +773,12 @@ impl Scene {
     /// both with the drag outline erased.
     #[cfg(feature = "desktop-pointer")]
     fn move_window(&mut self, dx: i32, dy: i32) -> Result<(), i32> {
+        // A1b step 3: the focused window moves, whichever it is.
+        #[cfg(feature = "atrium-windows")]
+        if !self.win_focused_is_arthur() {
+            let outline = self.outline.take().unwrap_or_default();
+            return self.win_move_focused(dx, dy, outline);
+        }
         #[cfg(feature = "desktop-session-boot-test")]
         let started = drag_perf::now();
         let l = self.chrome.layout;
@@ -722,6 +789,16 @@ impl Scene {
         if moved {
             self.geo = geometry(&self.chrome);
             damage = damage.union(&self.repaint_reframed(old));
+        }
+        // A1b: Arthur's window in the set follows his layout's frame; the old
+        // and the new place are presented apart.
+        #[cfg(feature = "atrium-windows")]
+        if moved {
+            if !damage.is_empty() {
+                self.present(true, damage).map_err(|c| 100 + c)?;
+            }
+            damage = Rect::default();
+            self.win_arthur_reframed().map_err(|c| 100 + c)?;
         }
         if !damage.is_empty() {
             self.present(true, damage).map_err(|c| 100 + c)?;
@@ -844,6 +921,9 @@ impl Scene {
         let c = self.geo.client;
         damage = damage.union(&self.take_client(client, Rect::new(0, 0, c.w, c.h)));
         self.present(true, damage).map_err(|c| Fault::Wm(100 + c))?;
+        // A1b: Arthur's window in the set takes the resized frame.
+        #[cfg(feature = "atrium-windows")]
+        self.win_arthur_reframed().map_err(Fault::Wm)?;
         #[cfg(feature = "desktop-workfield")]
         workfield::sync(self).map_err(Fault::Wm)?;
         resize::log_applied(self, from, pending.serial, old, client);
@@ -1107,6 +1187,12 @@ impl Scene {
         } else {
             damage.union(&core::mem::take(&mut self.extra_damage))
         };
+        // A1b: the window view is every shown window, stacked (§2.2).
+        #[cfg(feature = "atrium-windows")]
+        if client && self.home.is_none() {
+            let written = self.compose_windows(damage)?;
+            return Ok(self.overlay(written));
+        }
         let mut layers = [Layer {
             pixels: self.base.slice(),
             width: l.screen.w,
@@ -1183,9 +1269,15 @@ impl Scene {
             damage,
         )
         .map_err(|_| 40)?;
+        Ok(self.overlay(written))
+    }
+
+    /// The drag outline and the sprite over what a compose just wrote.
+    fn overlay(&mut self, written: Rect) -> Rect {
         if written.is_empty() {
-            return Ok(written);
+            return written;
         }
+        let l = self.geo;
         // DI-1b: the drag outline, then (DI-1a) the sprite, ride on top,
         // only where this present recomposed.
         #[cfg(feature = "desktop-pointer")]
@@ -1202,7 +1294,9 @@ impl Scene {
                 written,
             );
         }
-        Ok(written)
+        #[cfg(not(feature = "desktop-pointer"))]
+        let _ = l;
+        written
     }
 
     /// Commit exactly `written` of the output plane and present it; wait
@@ -2152,6 +2246,7 @@ fn handshake(
         registry,
         identity,
         pixels: client,
+        generation: 0,
         _mapping: mapping,
     })
 }
@@ -2486,6 +2581,12 @@ fn arthur_session_turns(
         start: 0,
         generation: [0; MAX_CLIENTS - 1],
         arthur_gone: false,
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        held_open_with: None,
     });
     let Client {
         session,
@@ -2915,18 +3016,25 @@ fn arthur_session_turns(
             Request::Commit(_) | Request::CommitDamage(_) => {
                 #[cfg(feature = "desktop-glass")]
                 let frame_start = perf::now();
-                let (serial, opcode, damage) =
-                    match commit(&request, registry, identity, scene, client, arthur_shown) {
-                        Ok(v) => v,
-                        Err(Fault::Wm(code)) => return code,
-                        Err(Fault::Client(status)) => {
-                            if !refuse(surface, header.opcode, header.request_id, identity, status)
-                            {
-                                break 'serve Some(26);
-                            }
-                            continue;
+                let (serial, opcode, damage) = match commit(
+                    &request,
+                    registry,
+                    identity,
+                    scene,
+                    client,
+                    arthur_shown,
+                    ARTHUR,
+                    0,
+                ) {
+                    Ok(v) => v,
+                    Err(Fault::Wm(code)) => return code,
+                    Err(Fault::Client(status)) => {
+                        if !refuse(surface, header.opcode, header.request_id, identity, status) {
+                            break 'serve Some(26);
                         }
-                    };
+                        continue;
+                    }
+                };
                 #[cfg(feature = "desktop-glass")]
                 frames.record(perf::now().wrapping_sub(frame_start));
                 // Logged before the reply: Arthur logs (in several writes)
@@ -3456,6 +3564,10 @@ fn arthur_session_turns(
     // OT-88 A1a: the other clients end with Arthur's session in A1a.
     #[cfg(feature = "atrium-apps")]
     apps::end_all(&mut apps);
+    // A1b (review item 5): the session's windows leave the set with it; their
+    // places are repainted when Home returns.
+    #[cfg(feature = "atrium-windows")]
+    scene.win_end_session();
     // PR #15 review item 3: Arthur is reaped like the others, without
     // waiting on him: killed if he hasn't exited within the grace. (Already
     // reaped when he failed.)
@@ -3596,17 +3708,24 @@ fn handle_commit(
     let (header, request) = link
         .recv_request(Some(&mut *scene), surface)
         .map_err(|_| 50)?;
-    let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown).map_err(
-        |fault| match fault {
+    // Review item 1 (relay 655): only Arthur's handshake has a window to
+    // commit into; another client's first commit is checked, and its pixels
+    // wait for its own window (`win_open` takes them).
+    let index = if shown { ARTHUR } else { HANDSHAKE };
+    let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown, index, 0)
+        .map_err(|fault| match fault {
             Fault::Wm(code) => code,
             Fault::Client(_) => 51,
-        },
-    )?;
+        })?;
     if !link.send_reply(Some(scene), surface, opcode, header.request_id, identity) {
         return Err(52);
     }
     Ok(())
 }
+
+/// A1b review item 1: the `index` an app's handshake commit is made under.
+/// It names no window, so nothing is copied or presented.
+const HANDSHAKE: usize = usize::MAX;
 
 /// `DESKTOP client damage first=WxH at=X,Y band=yes|no`: what the present of
 /// the first damage commit actually wrote; `band=yes` when it lies inside the
@@ -3666,6 +3785,7 @@ fn log_footer_damage(damage: Rect, client: Rect) {
 /// commit (`Wm(50)`).
 /// `shown` is false for a client not in front (OT-88 A1a): its commit is
 /// accepted and its surface's state kept, and nothing is presented.
+#[allow(clippy::too_many_arguments)]
 fn commit(
     request: &Request,
     registry: &mut SurfaceRegistry,
@@ -3673,6 +3793,8 @@ fn commit(
     scene: &mut Scene,
     client: &SharedPixels,
     shown: bool,
+    #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))] index: usize,
+    #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))] generation: u32,
 ) -> Result<(u64, u16, Rect), Fault> {
     let provenance = identity.surface_cap_provenance;
     let refused = |e: libneo::atrium_protocol::ProtocolError| Fault::Client(e.status());
@@ -3681,7 +3803,13 @@ fn commit(
             let serial = registry
                 .commit_on_channel(commit, provenance)
                 .map_err(refused)?;
+            #[cfg(not(feature = "atrium-windows"))]
             let c = scene.geo.client;
+            #[cfg(feature = "atrium-windows")]
+            let c = {
+                let (w, h) = scene.win_client_size(index);
+                Rect::new(0, 0, w, h)
+            };
             (serial, OP_COMMIT, Rect::new(0, 0, c.w, c.h))
         }
         Request::CommitDamage(commit) => {
@@ -3698,6 +3826,60 @@ fn commit(
         }
         _ => return Err(Fault::Wm(50)),
     };
+    // A1b (§2.3): every window's commit is taken into its own copy, and
+    // presented where its window shows, focused or not. Arthur's window opens
+    // with his first commit.
+    #[cfg(feature = "atrium-windows")]
+    {
+        let _ = shown;
+        // An app's handshake commit: valid, and nothing copied or presented.
+        if index == HANDSHAKE {
+            Line::new()
+                .s(b"DESKTOP windows handshake commit held\n")
+                .emit();
+            return Ok((serial, opcode, Rect::default()));
+        }
+        if index == ARTHUR && scene.wins.id(ARTHUR).is_none() {
+            scene.win_open(ARTHUR, 0, client).map_err(Fault::Wm)?;
+        }
+        let region = scene.win_take(index, generation, client, rect);
+        // A1b step 6 (test only): the presented-rect log the minimise leg
+        // reads (none while its window is minimised).
+        #[cfg(feature = "windows-tick-test")]
+        if index != ARTHUR {
+            Line::new()
+                .s(b"DESKTOP windows commit client=")
+                .n(index as u64)
+                .s(b" rects=")
+                .n(region.rects().len() as u64)
+                .s(b"\n")
+                .emit();
+        }
+        #[cfg(feature = "desktop-busy")]
+        let busy = if index == ARTHUR {
+            scene.end_busy()
+        } else {
+            Rect::default()
+        };
+        if scene.home.is_some() {
+            return Ok((serial, opcode, Rect::default()));
+        }
+        let mut written = Rect::default();
+        for r in region.rects() {
+            let w = scene
+                .present(true, wm_rect(*r))
+                .map_err(|code| Fault::Wm(100 + code))?;
+            written = written.union(&w);
+        }
+        #[cfg(feature = "desktop-busy")]
+        if !busy.is_empty() {
+            scene
+                .present(true, busy)
+                .map_err(|code| Fault::Wm(100 + code))?;
+        }
+        return Ok((serial, opcode, written));
+    }
+    #[cfg_attr(feature = "atrium-windows", allow(unreachable_code))]
     if !shown {
         return Ok((serial, opcode, Rect::default()));
     }
@@ -4143,10 +4325,8 @@ mod apps {
     /// named here is a live client's (CP-61).
     ///
     /// A client that sends on its session unprompted breaks the protocol;
-    /// `turns` drops the message (logged `session-dropped`), so the wait
-    /// parks again. A message too long to drop that way keeps the session
-    /// ready, and the loop polls (as before A3p) until the client ends. That
-    /// costs CPU, never a missed request.
+    /// `turns` drops the message, whatever its length (logged
+    /// `session-dropped`), so the wait parks again.
     #[cfg(feature = "desktop-park")]
     pub fn wait_items(apps: &Apps, out: &mut [libneo::WaitItem]) -> usize {
         use libneo::{WAIT_KIND_CHANNEL, WaitItem};
@@ -4484,19 +4664,38 @@ mod apps {
             .n(others as u64)
             .s(b"\n")
             .emit();
-        if apps.front == ARTHUR
-            && let Some(next) = next_other(apps)
+        // A1b (review item 5): his window goes, and if he was in front the
+        // window the set focused next takes it.
+        #[cfg(feature = "atrium-windows")]
         {
-            switch(
-                scene,
-                apps,
-                next,
-                arthur_activator,
-                arthur_pixels,
-                b"arthur-failed",
-            )?;
+            scene.win_remove(ARTHUR)?;
+            if apps.front == ARTHUR {
+                fall_back(
+                    scene,
+                    apps,
+                    arthur_activator,
+                    arthur_pixels,
+                    b"arthur-failed",
+                )?;
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(feature = "atrium-windows"))]
+        {
+            if apps.front == ARTHUR
+                && let Some(next) = next_other(apps)
+            {
+                switch(
+                    scene,
+                    apps,
+                    next,
+                    arthur_activator,
+                    arthur_pixels,
+                    b"arthur-failed",
+                )?;
+            }
+            Ok(())
+        }
     }
 
     /// An ended client the WM is reaping without waiting on it.
@@ -4538,6 +4737,29 @@ mod apps {
         /// PR #15 re-check item 3: Arthur failed and was ended alone
         /// ([`contain_arthur`]); the front never goes back to him.
         pub arthur_gone: bool,
+        /// A1b (relay 668 item 3): an "open with" Files asked for as the
+        /// session locked, held until unlock: Files' slot, its client's
+        /// generation, the request id and what was taken. Files waits in its
+        /// receive for the reply, so holding it costs Files nothing.
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        pub held_open_with: Option<HeldOpenWith>,
+    }
+
+    /// A1b (relay 668 item 3): see [`Apps::held_open_with`].
+    #[cfg(all(
+        feature = "atrium-open-with",
+        feature = "atrium-windows",
+        feature = "login"
+    ))]
+    pub struct HeldOpenWith {
+        slot: usize,
+        generation: u32,
+        request_id: u64,
+        taken: open_with::Taken,
     }
 
     impl Apps<'_> {
@@ -4924,6 +5146,8 @@ mod apps {
         make_files_root();
         #[cfg(any(feature = "files-boot-test", feature = "files-open-with-boot-test"))]
         seed_files_root();
+        #[cfg(feature = "lock-open-with-test")]
+        seed_lock_notes();
         let root = libneo::sys_open(
             FILES_ROOT,
             libneo::OPEN_SCOPE_DIR,
@@ -4951,6 +5175,30 @@ mod apps {
             Err(errno) => line.s(b"none errno=").i(errno).s(b"\n").emit(),
         }
         spawned.map(|(_pid, process)| process).map_err(|_| 61)
+    }
+
+    /// `login_windows_open_with_lock` (A1b relay 668 item 3): the login VM's
+    /// volume has no files of its own, so `notes.txt` is written into Files'
+    /// root (once; a later boot keeps it) for Files to open with the editor.
+    #[cfg(feature = "lock-open-with-test")]
+    fn seed_lock_notes() {
+        let ret = match libneo::sys_open(
+            "/neofs/Documents/notes.txt",
+            libneo::OPEN_CREATE_REGULAR,
+            libneo::FileRights::READ.union(libneo::FileRights::WRITE),
+        ) {
+            Ok(file) => {
+                let ret = libneo::sys_file_replace(file, b"Hello\nworld\n");
+                let _ = libneo::sys_close(file);
+                ret
+            }
+            Err(errno) => errno,
+        };
+        Line::new()
+            .s(b"DESKTOP files lock seed ret=")
+            .i(ret)
+            .s(b"\n")
+            .emit();
     }
 
     /// Files' root (`FILES_ROOT`, interim: `/neofs/Documents`) is made in the
@@ -5169,6 +5417,44 @@ mod apps {
         }
     }
 
+    /// A1b (relay 668 item 3): the "open with" to launch this turn, if any.
+    /// One taken while `locking` is held (Files waits for its reply); a held
+    /// one is let go once the session is unlocked, or dropped (its file
+    /// closed, no reply) if Files ended meanwhile.
+    #[cfg(all(
+        feature = "atrium-open-with",
+        feature = "atrium-windows",
+        feature = "login"
+    ))]
+    fn hold_open_with(
+        apps: &mut Apps,
+        taken: Option<(usize, u64, open_with::Taken)>,
+        locking: bool,
+    ) -> Option<(usize, u64, open_with::Taken)> {
+        if let Some((slot, request_id, taken)) = taken {
+            Line::new().s(b"DESKTOP apps open-with held lock\n").emit();
+            apps.held_open_with = Some(HeldOpenWith {
+                slot,
+                generation: apps.generation[slot],
+                request_id,
+                taken,
+            });
+        }
+        if locking {
+            return None;
+        }
+        let held = apps.held_open_with.take()?;
+        if apps.others[held.slot].is_none() || apps.generation[held.slot] != held.generation {
+            held.taken.drop_file();
+            Line::new()
+                .s(b"DESKTOP apps open-with dropped reason=files-ended\n")
+                .emit();
+            return None;
+        }
+        Line::new().s(b"DESKTOP apps open-with released\n").emit();
+        Some((held.slot, held.request_id, held.taken))
+    }
+
     /// Launch (or, if it is running, bring forward) `module`'s app (the
     /// probe app, under `atrium-apps-browser` the browser, or under
     /// `atrium-terminal` (L1a.3) the terminal). Returns the
@@ -5183,6 +5469,20 @@ mod apps {
     ) -> Result<u32, i32> {
         let index = index_of(module).ok_or(140)?;
         let (ids, spawn) = client_of(module).ok_or(140)?;
+        // A1b (relay 668 item 3): no launch while the session is locked or
+        // locking, as no switch is (A2): the window set is frozen, and a new
+        // window would change its stacking and focus under the lock screen.
+        // Arthur's launch is refused; Files' "open with" is held before it
+        // gets here ([`hold_open_with`]).
+        #[cfg(all(feature = "atrium-windows", feature = "login"))]
+        if super::lock::locking() {
+            Line::new()
+                .s(b"DESKTOP apps launch dropped lock module=")
+                .n(u64::from(module))
+                .s(b"\n")
+                .emit();
+            return Ok(STATUS_SPAWN_FAILED);
+        }
         if apps.others[index - 1].is_some() || apps.dying[index - 1].is_some() {
             if apps.others[index - 1].is_none() {
                 // Still being reaped: one instance per app.
@@ -5225,9 +5525,16 @@ mod apps {
                     // handoff's `K` (a new editor has had none).
                     first_editor_motion(scene, client.session);
                 }
-                apps.others[index - 1] = Some(client);
                 apps.pending[index - 1] = None;
                 apps.generation[index - 1] = apps.generation[index - 1].wrapping_add(1);
+                let mut client = client;
+                client.generation = apps.generation[index - 1];
+                // A1b: the new client's window, at the cascade's next place,
+                // its copy taken from its own surface before anything shows
+                // (review item 6: never its slot's predecessor's pixels).
+                #[cfg(feature = "atrium-windows")]
+                scene.win_open(index, client.generation, &client.pixels)?;
+                apps.others[index - 1] = Some(client);
                 CYCLE.store(true, Ordering::Relaxed);
                 log_client(b"connected", index, u64::from(apps.generation[index - 1]));
                 switch(
@@ -5278,9 +5585,36 @@ mod apps {
         arthur_activator: Handle,
         arthur_pixels: &SharedPixels,
     ) -> Result<(), i32> {
+        // A1b step 5 (§5 item 4): the window set is frozen while the session
+        // is locked or locking, and thawed (the screen repainted from the
+        // set) once it is unlocked, before the unlock's route goes back.
+        #[cfg(all(feature = "atrium-windows", feature = "login"))]
+        let locking = super::lock::locking();
+        #[cfg(all(feature = "atrium-windows", feature = "login"))]
+        scene.win_hold(locking)?;
+        #[cfg(feature = "windows-tick-test")]
+        tick_others(apps);
         #[cfg(all(feature = "atrium-terminal", feature = "login"))]
         if super::lock::take_resumed() && apps.front != ARTHUR {
-            resume_front(scene, apps, arthur_activator, arthur_pixels)?;
+            // A1b (relay 668 item 3): Files with an "open with" held over
+            // the lock waits in its receive for that reply, not for a `K`;
+            // the release below answers it (and the launch moves the front).
+            #[cfg(all(feature = "atrium-open-with", feature = "atrium-windows"))]
+            let held = apps
+                .held_open_with
+                .as_ref()
+                .is_some_and(|held| held.slot + 1 == apps.front);
+            #[cfg(not(all(feature = "atrium-open-with", feature = "atrium-windows")))]
+            let held = false;
+            if held {
+                Line::new()
+                    .s(b"DESKTOP apps client resume skipped reason=open-with client=")
+                    .n(apps.front as u64)
+                    .s(b"\n")
+                    .emit();
+            } else {
+                resume_front(scene, apps, arthur_activator, arthur_pixels)?;
+            }
         }
         // #121 item 2: a Reduce Motion change reaches the running editor.
         #[cfg(feature = "atrium-editor")]
@@ -5336,6 +5670,8 @@ mod apps {
                                     scene,
                                     &client.pixels,
                                     shown,
+                                    index,
+                                    client.generation,
                                 ) {
                                     Ok((_, opcode, _)) => {
                                         reply(
@@ -5434,6 +5770,15 @@ mod apps {
         reap_dying(apps);
         // OT-88 F1b: launch the editor with the file Files handed over, then
         // answer Files (which waits in its receive for exactly this reply).
+        // A1b (relay 668 item 3): not while the set is frozen. Taken as the
+        // session locks, it is held, and launched on the first turn after
+        // unlock (once the thaw has repainted the set).
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        let open_with_taken = hold_open_with(apps, open_with_taken, locking);
         #[cfg(feature = "atrium-open-with")]
         if let Some((slot, request_id, taken)) = open_with_taken {
             let status = open_with::launch(scene, apps, taken, arthur_activator, arthur_pixels)?;
@@ -5465,9 +5810,23 @@ mod apps {
                 .emit();
         }
         if let Some(via) = scene.next_client.take() {
+            // A1b (§2.4): the next shown window in stacking order; a
+            // minimised one is skipped, and with one window shown there is
+            // nothing to switch to.
+            #[cfg(feature = "atrium-windows")]
+            let next = scene.win_next().unwrap_or(apps.front);
+            #[cfg(not(feature = "atrium-windows"))]
             let next = next_live(apps);
             if next != apps.front {
                 switch(scene, apps, next, arthur_activator, arthur_pixels, via)?;
+            } else {
+                // A1b: nothing to switch to (one window shown, say).
+                #[cfg(feature = "atrium-windows")]
+                Line::new()
+                    .s(b"DESKTOP apps switch none via=")
+                    .s(via)
+                    .s(b"\n")
+                    .emit();
             }
         }
         // A2: a Spine chip clicked in the window view (dropped while locked,
@@ -5481,6 +5840,34 @@ mod apps {
                 log_chip(b"DESKTOP apps chip dropped lock chip=", chip);
             } else {
                 chip_clicked(scene, apps, chip, arthur_activator, arthur_pixels)?;
+            }
+        }
+        // A1b: a window clicked in the window view (dropped while locked).
+        #[cfg(feature = "atrium-windows")]
+        if let Some(index) = scene.window_click.take() {
+            #[cfg(feature = "login")]
+            let locked = super::lock::locking();
+            #[cfg(not(feature = "login"))]
+            let locked = false;
+            let live = index == ARTHUR && !apps.arthur_gone
+                || apps
+                    .others
+                    .get(index.wrapping_sub(1))
+                    .is_some_and(Option::is_some);
+            if !locked && live && index != apps.front {
+                Line::new()
+                    .s(b"DESKTOP windows click client=")
+                    .n(index as u64)
+                    .s(b"\n")
+                    .emit();
+                switch(
+                    scene,
+                    apps,
+                    index,
+                    arthur_activator,
+                    arthur_pixels,
+                    b"click",
+                )?;
             }
         }
         refresh_chips(scene, apps).map_err(|c| 100 + c)?;
@@ -5503,6 +5890,10 @@ mod apps {
             // OT-88 F1b: Files' chip launches Files.
             #[cfg(feature = "atrium-files")]
             1 => Some(libneo::atrium_launch::MODULE_FILES),
+            // A1b step 6 (test only): Files' chip is the probe app's, so a
+            // chip can minimise it.
+            #[cfg(all(feature = "windows-tick-test", not(feature = "atrium-files")))]
+            1 => Some(MODULE_PROBE_APP),
             _ => None,
         }
     }
@@ -5540,6 +5931,29 @@ mod apps {
             .checked_sub(CHIP_APPS)
             .filter(|&a| a < CHIP_NAMES.len())
         {
+            // A1b step 4: the focused app's chip minimises its window, and
+            // the keys go to the window the focus fell to.
+            #[cfg(feature = "atrium-windows")]
+            if let Some(index) = chip_module(app).and_then(index_of)
+                && apps.front == index
+                && apps.others[index - 1].is_some()
+                && scene.win_shown(index)
+            {
+                if let Some(next) = scene.win_minimise(index)? {
+                    switch(
+                        scene,
+                        apps,
+                        next,
+                        arthur_activator,
+                        arthur_pixels,
+                        b"minimise",
+                    )?;
+                }
+                let spine = super::wm_rect(scene.chrome.layout.spine);
+                scene.repaint_chrome(spine);
+                scene.present(false, spine).map_err(|c| 100 + c)?;
+                return Ok(());
+            }
             match chip_module(app) {
                 Some(module) => {
                     let status = open(scene, apps, module, arthur_activator, arthur_pixels)?;
@@ -5636,6 +6050,27 @@ mod apps {
         }
     }
 
+    /// A1b step 6 (test only): every 500 ms, a `T` to each client not in
+    /// front, a try that lands only on one parked in its session receive (a
+    /// busy client misses that tick). `probe-app-tick` commits on it.
+    #[cfg(feature = "windows-tick-test")]
+    fn tick_others(apps: &Apps) {
+        use core::sync::atomic::AtomicU64;
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = monotonic_ns();
+        if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 500_000_000 {
+            return;
+        }
+        LAST.store(now, Ordering::Relaxed);
+        for (slot, client) in apps.others.iter().enumerate() {
+            if let Some(client) = client
+                && slot + 1 != apps.front
+            {
+                let _ = libneo::sys_try_send(client.session, b"T");
+            }
+        }
+    }
+
     /// The live client after the one in front, wrapping to Arthur (to the
     /// one in front itself, once Arthur is gone and no other is live).
     fn next_live(apps: &Apps) -> usize {
@@ -5705,6 +6140,18 @@ mod apps {
         arthur_pixels: &SharedPixels,
         via: &[u8],
     ) -> Result<(), i32> {
+        // A1b (review item 4): the window the set focused once the ended one
+        // left (the next shown window down), if its client is live.
+        #[cfg(feature = "atrium-windows")]
+        if let Some(next) = scene.win_focused_client().filter(|&next| {
+            if next == ARTHUR {
+                !apps.arthur_gone
+            } else {
+                apps.others.get(next - 1).is_some_and(Option::is_some)
+            }
+        }) {
+            return switch(scene, apps, next, arthur_activator, arthur_pixels, via);
+        }
         if !apps.arthur_gone {
             return switch(scene, apps, ARTHUR, arthur_activator, arthur_pixels, via);
         }
@@ -5737,9 +6184,13 @@ mod apps {
         {
             open_with::rename_stale();
         }
+        // A1b (§2.4, review item 2): the window is raised and presented
+        // first, then the handoff (swap, discard, present) as before.
+        #[cfg(feature = "atrium-windows")]
+        scene.win_raise(index)?;
         if index == ARTHUR {
             home::swap_to(arthur_activator, 141)?;
-            show(scene, arthur_pixels)?;
+            show(scene, ARTHUR, arthur_pixels)?;
         } else {
             let client = apps.others[index - 1].as_ref().ok_or(142)?;
             let link = Link::within(DISCARD_NS);
@@ -5756,7 +6207,7 @@ mod apps {
                         }
                         Ok(())
                     },
-                    present: || show(scene, &client.pixels),
+                    present: || show(scene, index, &client.pixels),
                 },
                 &HANDOFF,
             );
@@ -5855,8 +6306,15 @@ mod apps {
     /// [`switch`]'s discard step failed: the client's fault, not the WM's.
     const DISCARD_FAILED: i32 = 144;
 
-    /// Present a client's whole surface in the window.
-    fn show(scene: &mut Scene, pixels: &SharedPixels) -> Result<(), i32> {
+    /// Present a client's whole surface in the window (A1b: in its own
+    /// window, which [`switch`] raised before the handoff).
+    #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))]
+    fn show(scene: &mut Scene, index: usize, pixels: &SharedPixels) -> Result<(), i32> {
+        #[cfg(feature = "atrium-windows")]
+        {
+            return scene.win_show(index, pixels);
+        }
+        #[cfg_attr(feature = "atrium-windows", allow(unreachable_code))]
         let c = scene.geo.client;
         let damage = scene.take_client(pixels, Rect::new(0, 0, c.w, c.h));
         scene
@@ -5900,6 +6358,9 @@ mod apps {
             killed: false,
         });
         CYCLE.store(apps.live(), Ordering::Relaxed);
+        // A1b: its window goes, and what it covered is repainted.
+        #[cfg(feature = "atrium-windows")]
+        scene.win_remove(index)?;
         if apps.front == index {
             fall_back(
                 scene,
@@ -6074,7 +6535,7 @@ mod apps {
         #[cfg(feature = "atrium-open-with")]
         use libneo::atrium_protocol::{
             OPEN_WITH_NAME_MAX, OPEN_WITH_READY, OpenWith, STATUS_OPEN_WITH_HANDLE,
-            STATUS_OPEN_WITH_LAUNCH, STATUS_OPEN_WITH_RUNNING,
+            STATUS_OPEN_WITH_RUNNING,
         };
 
         /// What the broker took from Files: the one file, its rights, and
@@ -6085,6 +6546,19 @@ mod apps {
             rights: u8,
             name: [u8; OPEN_WITH_NAME_MAX],
             name_len: usize,
+        }
+
+        /// A1b (relay 668 item 3): a held "open with" let go without a
+        /// launch: the file Files granted is closed.
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        impl Taken {
+            pub fn drop_file(self) {
+                let _ = libneo::sys_close(libneo::FileHandle(self.file.0));
+            }
         }
 
         /// Steps 1-3. `Err` is the reply's status; nothing is kept.
@@ -8507,8 +8981,17 @@ mod home {
                     // with them (repainted with the view).
                     #[cfg(feature = "atrium-apps")]
                     scene.chrome.reset_app_chips();
+                    // A1b: the session's windows are gone; each one's place
+                    // (wherever it was moved) is repainted with Home, not
+                    // only the regions Home itself repaints.
+                    #[cfg(feature = "atrium-windows")]
+                    let gone = scene.win_clear_all();
                     scene.show_home(true, false);
                     scene.view_transition(Kind::Close, false)?;
+                    #[cfg(feature = "atrium-windows")]
+                    for r in gone.iter().filter(|r| !r.is_empty()) {
+                        scene.present(false, *r).map_err(|c| 100 + c)?;
+                    }
                     #[cfg(feature = "desktop-session-boot-test")]
                     log_stale(scene, b"home");
                     #[cfg(feature = "desktop-session-boot-test")]
@@ -9267,6 +9750,12 @@ mod pointer {
         Move {
             px: i32,
             py: i32,
+            /// A1b (relay 668 item 5): the front at the press. The release
+            /// moves the focused window, so a drag whose window lost the
+            /// front (its client ended, say) is dropped, not applied to the
+            /// window that has it now.
+            #[cfg(feature = "atrium-windows")]
+            of: Option<Handle>,
         },
         /// DI-1b resize: a press on the frame's `edges`, at `(px, py)`: the
         /// outline follows until the release asks the client for the size.
@@ -9311,6 +9800,10 @@ mod pointer {
         /// chip's `apps::CHIP_APPS + i`); `apps::turns` launches or switches.
         #[cfg(feature = "atrium-apps")]
         Chip(usize),
+        /// OT-88 A1b: a press on client `n`'s window, not the focused one:
+        /// it is raised and focused (`apps::turns`); the press is consumed.
+        #[cfg(feature = "atrium-windows")]
+        Raise(usize),
     }
 
     /// DI-1b: what a held drag is doing, and how far it has gone.
@@ -9352,6 +9845,13 @@ mod pointer {
         /// chips. Empty in Home's ctx.
         #[cfg(feature = "atrium-apps")]
         pub app_chips: [Rect; 4],
+        /// OT-88 A1b: the other shown windows' frames, top first, with their
+        /// client index. A press on one (outside the focused window) raises
+        /// it and is consumed (THINK §2.4).
+        #[cfg(feature = "atrium-windows")]
+        pub others: [(Rect, usize); 5],
+        #[cfg(feature = "atrium-windows")]
+        pub others_len: usize,
     }
 
     impl Pointer {
@@ -9420,7 +9920,7 @@ mod pointer {
         /// which, and how far the pointer is from the press.
         pub fn drag(&self) -> Option<Drag> {
             match self.grab {
-                Grab::Move { px, py } => Some(Drag::Move(self.x - px, self.y - py)),
+                Grab::Move { px, py, .. } => Some(Drag::Move(self.x - px, self.y - py)),
                 #[cfg(feature = "desktop-resize")]
                 Grab::Resize { edges, px, py } => {
                     Some(Drag::Resize(edges, self.x - px, self.y - py))
@@ -9554,6 +10054,8 @@ mod pointer {
                             self.grab = Grab::Move {
                                 px: self.x,
                                 py: self.y,
+                                #[cfg(feature = "atrium-windows")]
+                                of: ctx.activator,
                             };
                         }
                     } else if let (true, true, true, Some(target)) = (
@@ -9574,6 +10076,10 @@ mod pointer {
                         };
                     } else if let Some(chip) = chip_action(ctx, x, y) {
                         action = Some(chip);
+                    } else if let Some(index) = other_window_at(ctx, x, y) {
+                        // A1b: the focusing click goes to no client (§2.4).
+                        action = raise(index);
+                        self.grab = Grab::Consumed;
                     } else if ctx.frame.contains(x, y) && !ctx.arthur_focused {
                         action = Some(Action::FocusWindow(b"click"));
                     } else if ctx.spine.contains(x, y) && ctx.arthur_focused {
@@ -9598,6 +10104,15 @@ mod pointer {
                     self.grab = Grab::Consumed;
                     #[cfg(feature = "desktop-session-boot-test")]
                     log(b"DESKTOP pointer grab consumed reason=front-changed\n");
+                }
+                // A1b (relay 668 item 5): the same for a title-band drag.
+                #[cfg(feature = "atrium-windows")]
+                if let Grab::Move { of, .. } = self.grab
+                    && ctx.activator != of
+                {
+                    self.grab = Grab::Consumed;
+                    #[cfg(feature = "desktop-session-boot-test")]
+                    log(b"DESKTOP pointer grab reset kind=move reason=front-changed\n");
                 }
                 match self.grab {
                     Grab::Client {
@@ -9656,6 +10171,35 @@ mod pointer {
             }
             (moved, action)
         }
+    }
+
+    /// A1b: the window a press lands on, if it is another shown window than
+    /// the focused one: the top frame holding `(x, y)`, outside the focused
+    /// window's own frame (which is on top of every other).
+    #[cfg(feature = "atrium-windows")]
+    fn other_window_at(ctx: &Ctx, x: usize, y: usize) -> Option<usize> {
+        if ctx.frame.contains(x, y) {
+            return None;
+        }
+        ctx.others[..ctx.others_len]
+            .iter()
+            .find(|(frame, _)| frame.contains(x, y))
+            .map(|&(_, index)| index)
+    }
+
+    #[cfg(not(feature = "atrium-windows"))]
+    fn other_window_at(_ctx: &Ctx, _x: usize, _y: usize) -> Option<core::convert::Infallible> {
+        None
+    }
+
+    #[cfg(feature = "atrium-windows")]
+    fn raise(index: usize) -> Option<Action> {
+        Some(Action::Raise(index))
+    }
+
+    #[cfg(not(feature = "atrium-windows"))]
+    fn raise(never: core::convert::Infallible) -> Option<Action> {
+        match never {}
     }
 
     /// DS-1c: a press on a Spine chip switches: the Lens's chip to the Lens,
@@ -9877,6 +10421,11 @@ mod pointer {
                 #[cfg(feature = "atrium-apps")]
                 Action::Chip(chip) => {
                     scene.chip_click = Some(chip);
+                    return Ok(());
+                }
+                #[cfg(feature = "atrium-windows")]
+                Action::Raise(index) => {
+                    scene.window_click = Some(index);
                     return Ok(());
                 }
             };
@@ -11605,5 +12154,678 @@ mod clock {
     #[cfg(feature = "desktop-session-boot-test")]
     pub fn text_box(scene: &Scene) -> neo_atrium::Rect {
         scene.chrome.clock_text_box()
+    }
+}
+
+/// OT-88 A1b (`docs/THINK-2026-12-06-a1b-n-windows.md`): every shown window on
+/// screen at once. The window set (`neo_atrium::windows`) decides the order,
+/// the focus (the top shown window), what a change repaints and what a
+/// rect's compose needs; this module keeps each window's planes and turns
+/// those decisions into presents.
+///
+/// - Each window has a frame plane (its glass, title and client floor,
+///   painted by `BaseScene::paint_window` from the backdrop alone, so it is
+///   the same wherever other windows are) and a copy of its client's pixels
+///   (Arthur's is the scene's `client_copy`).
+/// - The focus light is one plane, the focused window's.
+/// - Every reference to a window is its `Id` (client index and
+///   generation): a commit, a raise, a removal. A commit from a client whose
+///   window is gone, or from an older generation in the slot, presents
+///   nothing and copies nothing (§2.3, Janus relay 624 item 2).
+/// - `plan` is given the real screen (Janus relay 643): the base reaches past
+///   the work area, and nothing reaches past the screen.
+#[cfg(feature = "atrium-windows")]
+mod wins {
+    use super::{
+        BUFFER_H, BUFFER_W, Blend, Layer, Line, MAX_CLIENTS, Plane, Rect, Scene, SharedPixels,
+        atrium_rect, compose_layers_xrgb8888, wm_rect,
+    };
+    use neo_atrium::Layout;
+    use neo_atrium::windows::{Damage, Id, PLAN_MAX, Plane as Part, State, Windows};
+
+    pub(super) struct Wins {
+        pub(super) set: Windows,
+        /// The work area the set keeps every frame in.
+        area: neo_atrium::Rect,
+        /// Each client's window id, while it has one.
+        ids: [Option<Id>; MAX_CLIENTS],
+        /// Each window's frame plane and the frame it was painted for.
+        frames: [Option<(Plane, neo_atrium::Rect)>; MAX_CLIENTS],
+        /// Each client's copy of its pixels (Arthur's is `client_copy`).
+        copies: [Option<Plane>; MAX_CLIENTS],
+        /// Whose light the glow plane holds, and where.
+        light: Option<(Id, neo_atrium::Rect)>,
+        /// Where the windows of an ended session were (review item 5): their
+        /// places, repainted when Home returns.
+        cleared: [Rect; MAX_CLIENTS],
+    }
+
+    impl Wins {
+        pub(super) fn new(area: neo_atrium::Rect) -> Self {
+            Wins {
+                set: Windows::new(area),
+                area,
+                ids: [None; MAX_CLIENTS],
+                frames: [const { None }; MAX_CLIENTS],
+                copies: [const { None }; MAX_CLIENTS],
+                light: None,
+                cleared: [Rect::default(); MAX_CLIENTS],
+            }
+        }
+
+        pub(super) fn id(&self, index: usize) -> Option<Id> {
+            self.ids.get(index).copied().flatten()
+        }
+    }
+
+    impl Scene {
+        /// Open client `index`'s window (generation `generation`): Arthur's
+        /// at his layout's frame, any other at the cascade's next place. Its
+        /// frame is painted and its copy made, and the open's damage is
+        /// presented: the new window, and the light leaving the window that
+        /// had the focus (its client area shows the copy's last pixels, or
+        /// none yet, until `win_show` takes them).
+        pub(super) fn win_open(
+            &mut self,
+            index: usize,
+            generation: u32,
+            pixels: &SharedPixels,
+        ) -> Result<(), i32> {
+            let id = Id {
+                client: index,
+                generation,
+            };
+            if let Some(old) = self.wins.id(index) {
+                let _ = self.wins.set.remove(old);
+            }
+            // No launch reaches here while the set is frozen (relay 668 item
+            // 3: `apps::open` refuses one under the lock, and Files' "open
+            // with" is held until unlock); the set refuses an open while
+            // frozen, so one that did would fail loudly, not slip in on top.
+            let opened = if index == super::ARTHUR {
+                self.wins.set.open_at(id, self.chrome.layout.frame)
+            } else {
+                self.wins.set.open(id, super::CLIENT_W, super::CLIENT_H)
+            };
+            let Ok(damage) = opened else {
+                log(index, b"refused", 0);
+                return Err(150);
+            };
+            self.wins.ids[index] = Some(id);
+            if index != super::ARTHUR && self.wins.copies[index].is_none() {
+                self.wins.copies[index] =
+                    Some(Plane::create(BUFFER_W, BUFFER_H).map_err(|c| 151 + c)?.1);
+            }
+            // Review item 6: the copy is this client's surface before the
+            // open is presented, never what the slot's last client (or the
+            // last session's Arthur) left in it.
+            let (w, h) = self.win_client_size(index);
+            let copy = if index == super::ARTHUR {
+                Some(&mut self.client_copy)
+            } else {
+                self.wins.copies[index].as_mut()
+            };
+            if let Some(copy) = copy {
+                pixels.snapshot(Rect::new(0, 0, w, h), copy.slice_mut());
+            }
+            self.win_paint_frame(index)?;
+            self.win_light()?;
+            if self.home.is_none() && !self.wins.set.frozen() {
+                self.win_present(damage)?;
+            }
+            let f = self.wins.set.get(id).map(|w| w.frame).unwrap_or_default();
+            Line::new()
+                .s(b"DESKTOP windows open client=")
+                .n(index as u64)
+                .s(b" frame=")
+                .n(f.x as u64)
+                .s(b",")
+                .n(f.y as u64)
+                .s(b",")
+                .n(f.w as u64)
+                .s(b",")
+                .n(f.h as u64)
+                .s(b"\n")
+                .emit();
+            Ok(())
+        }
+
+        /// The client's window ended: its planes go, and what it covered
+        /// is repainted.
+        pub(super) fn win_remove(&mut self, index: usize) -> Result<(), i32> {
+            let Some(id) = self.wins.id(index) else {
+                return Ok(());
+            };
+            self.wins.ids[index] = None;
+            let damage = self.wins.set.remove(id).unwrap_or_default();
+            self.wins.frames[index] = None;
+            log(index, b"removed", 0);
+            self.win_light()?;
+            // Frozen (§5 item 2): the removal stands, its damage is dropped;
+            // the thaw repaints the whole screen.
+            if self.wins.set.frozen() {
+                return Ok(());
+            }
+            self.win_present(damage)
+        }
+
+        /// Step 5 (§5): hold the window set while a trusted view or the lock
+        /// is up (`on`), and release it when it comes down. Frozen, nothing
+        /// moves and no commit is presented, though each is copied. The
+        /// release repaints the whole screen from the set; the keyboard's
+        /// owner never changed while frozen, so the caller's own return of
+        /// the route (the unlock's) is the focus restore.
+        pub(super) fn win_hold(&mut self, on: bool) -> Result<(), i32> {
+            if on == self.wins.set.frozen() {
+                return Ok(());
+            }
+            if on {
+                self.wins.set.freeze();
+                log(0, b"frozen", self.wins.set.shown().count() as u64);
+                return Ok(());
+            }
+            self.wins.set.thaw();
+            self.win_light()?;
+            if self.home.is_none() {
+                self.present(true, self.geo.screen).map_err(|c| 100 + c)?;
+            }
+            let focused = self
+                .wins
+                .set
+                .focused()
+                .map_or(u64::MAX, |id| id.client as u64);
+            log(0, b"thawed", focused);
+            Ok(())
+        }
+
+        /// Raise client `index`'s window to the top (which focuses it) and
+        /// present what changed: before its keyboard handoff, so the window
+        /// the keys go to is the one on top. A minimised window is restored
+        /// (§2.6: back on top, focused): the keys never go to a window that
+        /// isn't on screen.
+        pub(super) fn win_raise(&mut self, index: usize) -> Result<(), i32> {
+            let Some(id) = self.wins.id(index) else {
+                return Ok(());
+            };
+            let minimised = self
+                .wins
+                .set
+                .get(id)
+                .is_some_and(|w| w.state == State::Minimised);
+            let changed = if minimised {
+                self.wins.set.restore(id)
+            } else {
+                self.wins.set.raise(id)
+            };
+            let Ok(damage) = changed else {
+                return Ok(());
+            };
+            self.win_light()?;
+            self.win_present(damage)?;
+            if minimised {
+                log(index, b"restored", 0);
+            } else if !damage.rects().is_empty() {
+                log(index, b"raised", 0);
+            }
+            Ok(())
+        }
+
+        /// Step 4 (§2.4, PM decision 2): the focused app's chip minimises its
+        /// window. Refused while it is the only window shown, so the keys
+        /// always have a window on screen. Returns the client the focus went
+        /// to (the next shown window down), for the caller's handoff.
+        pub(super) fn win_minimise(&mut self, index: usize) -> Result<Option<usize>, i32> {
+            let Some(id) = self.wins.id(index) else {
+                return Ok(None);
+            };
+            if self.wins.set.focused() != Some(id) || self.wins.set.shown().count() < 2 {
+                log(index, b"minimise refused", 0);
+                return Ok(None);
+            }
+            let Ok(damage) = self.wins.set.minimise(id) else {
+                return Ok(None);
+            };
+            self.win_light()?;
+            self.win_present(damage)?;
+            log(index, b"minimised", 0);
+            Ok(self.wins.set.focused().map(|f| f.client))
+        }
+
+        /// Super+Tab (§2.4): the next shown window in stacking order (the
+        /// bottom one), if two or more are shown.
+        pub(super) fn win_next(&self) -> Option<usize> {
+            self.wins.set.next_in_order().map(|id| id.client)
+        }
+
+        /// Take `rect` (surface coordinates) of client `index`'s pixels into
+        /// its copy, and return the screen rects that show (§2.3): none for a
+        /// window covered there, minimised, or gone. A client with no live
+        /// window (ended, or an older generation) copies nothing.
+        pub(super) fn win_take(
+            &mut self,
+            index: usize,
+            generation: u32,
+            pixels: &SharedPixels,
+            rect: Rect,
+        ) -> neo_atrium::windows::Region {
+            // §2.3's third guard (review item 6): the commit names its window
+            // by `(slot, generation)`, the generation its client was opened
+            // with; a commit for any other generation copies nothing.
+            let named = Id {
+                client: index,
+                generation,
+            };
+            let Some(id) = self
+                .wins
+                .id(index)
+                .filter(|&id| id == named && self.wins.set.is_live(id))
+            else {
+                return self.wins.set.commit_damage(
+                    Id {
+                        client: index,
+                        generation: u32::MAX,
+                    },
+                    atrium_rect(rect),
+                );
+            };
+            let copy = if index == super::ARTHUR {
+                Some(&mut self.client_copy)
+            } else {
+                self.wins.copies[index].as_mut()
+            };
+            let taken = match copy {
+                Some(copy) => pixels.snapshot(rect, copy.slice_mut()),
+                None => Rect::default(),
+            };
+            self.wins.set.commit_damage(id, atrium_rect(taken))
+        }
+
+        /// A client's whole surface, taken and presented where it shows.
+        pub(super) fn win_show(&mut self, index: usize, pixels: &SharedPixels) -> Result<(), i32> {
+            let size = self.win_client_size(index);
+            let generation = self.wins.id(index).map_or(u32::MAX, |id| id.generation);
+            let region = self.win_take(index, generation, pixels, Rect::new(0, 0, size.0, size.1));
+            for r in region.rects() {
+                self.present(true, wm_rect(*r))?;
+            }
+            // The light and the frame, whose state may have changed with it
+            // (nothing while frozen: the thaw repaints the screen).
+            if let Some(w) = self
+                .wins
+                .id(index)
+                .and_then(|id| self.wins.set.get(id))
+                .filter(|_| !self.wins.set.frozen())
+            {
+                let light = neo_atrium::windows::glow_rect(&w.frame);
+                self.present(true, wm_rect(light))?;
+            }
+            Ok(())
+        }
+
+        /// The size of client `index`'s surface: Arthur's from his layout,
+        /// any other the fixed 640 x 400.
+        pub(super) fn win_client_size(&self, index: usize) -> (usize, usize) {
+            if index == super::ARTHUR {
+                let c = self.chrome.layout.client;
+                (c.w, c.h)
+            } else {
+                (super::CLIENT_W, super::CLIENT_H)
+            }
+        }
+
+        /// Present each rect of a window-set change, apart.
+        pub(super) fn win_present(&mut self, damage: Damage) -> Result<(), i32> {
+            for r in damage.rects() {
+                self.present(true, wm_rect(*r))?;
+            }
+            Ok(())
+        }
+
+        /// Paint client `index`'s frame plane for its window's frame (a new
+        /// plane when the frame's size changed).
+        fn win_paint_frame(&mut self, index: usize) -> Result<(), i32> {
+            let Some(w) = self
+                .wins
+                .id(index)
+                .and_then(|id| self.wins.set.get(id))
+                .copied()
+            else {
+                return Ok(());
+            };
+            let f = w.frame;
+            let fresh =
+                !matches!(&self.wins.frames[index], Some((_, at)) if at.w == f.w && at.h == f.h);
+            if fresh {
+                let plane = Plane::create(f.w, f.h).map_err(|c| 155 + c)?.1;
+                self.wins.frames[index] = Some((plane, f));
+            }
+            let (cw, ch) = self.win_client_size(index);
+            let screen = self.chrome.layout.screen;
+            let Some(layout) = Layout::placed(screen.w, screen.h, cw, ch, f.x, f.y) else {
+                return Err(159);
+            };
+            let title = super::apps::title_for(index);
+            if let Some((plane, at)) = self.wins.frames[index].as_mut() {
+                self.chrome.paint_window(plane.slice_mut(), &layout, title);
+                *at = f;
+            }
+            Ok(())
+        }
+
+        /// Fill the glow plane with the focused window's light (nothing when
+        /// no window has the focus, or its light outgrows the plane).
+        fn win_light(&mut self) -> Result<(), i32> {
+            let focused = self.wins.set.focused();
+            let Some(id) = focused else {
+                self.wins.light = None;
+                return Ok(());
+            };
+            let Some(w) = self.wins.set.get(id).copied() else {
+                return Ok(());
+            };
+            let (cw, ch) = self.win_client_size(id.client);
+            let screen = self.chrome.layout.screen;
+            let Some(layout) = Layout::placed(screen.w, screen.h, cw, ch, w.frame.x, w.frame.y)
+            else {
+                return Err(159);
+            };
+            let g = layout.glow;
+            let stride = self.glow_stride;
+            let Some(glow) = self.glow.as_mut() else {
+                self.wins.light = None;
+                return Ok(());
+            };
+            if g.w > stride || g.w * g.h > glow.slice().len() {
+                self.wins.light = None;
+                return Ok(());
+            }
+            let px = glow.slice_mut();
+            for y in 0..g.h {
+                for x in 0..g.w {
+                    px[y * stride + x] = neo_atrium::glow_pixel(&layout, true, g.x + x, g.y + y);
+                }
+            }
+            self.wins.light = Some((id, g));
+            Ok(())
+        }
+
+        /// The window view's compose (§2.2): the plan's layers over
+        /// `damage`, bottom to top. The base is bare (no window in it); the
+        /// light is the focused window's while the window view has the
+        /// keyboard.
+        pub(super) fn compose_windows(&mut self, damage: Rect) -> Result<Rect, i32> {
+            let l = self.geo;
+            let plan = self
+                .wins
+                .set
+                .plan(atrium_rect(damage), atrium_rect(l.screen));
+            let base = Layer {
+                pixels: self.base.slice(),
+                width: l.screen.w,
+                height: l.screen.h,
+                stride: l.screen.w,
+                x: 0,
+                y: 0,
+                blend: Blend::Opaque,
+            };
+            // The compositor takes the opaque full-screen base first, always;
+            // where the plan starts at a covering client, that client's
+            // opaque pixels hide the base again, so the skip still saves
+            // every other layer under it.
+            let mut layers = [base; PLAN_MAX + 1];
+            let mut count = 1;
+            for &(part, _) in plan.items() {
+                let layer = match part {
+                    Part::Base => continue,
+                    Part::Light(id) => match (&self.wins.light, self.glow.as_ref()) {
+                        (Some((lit, g)), Some(glow)) if *lit == id && self.focused => Layer {
+                            pixels: glow.slice(),
+                            width: g.w,
+                            height: g.h,
+                            stride: self.glow_stride,
+                            x: g.x,
+                            y: g.y,
+                            blend: Blend::Alpha,
+                        },
+                        _ => continue,
+                    },
+                    Part::Frost(id) => match &self.wins.frames[id.client] {
+                        Some((plane, f)) => Layer {
+                            pixels: plane.slice(),
+                            width: f.w,
+                            height: f.h,
+                            stride: f.w,
+                            x: f.x,
+                            y: f.y,
+                            blend: Blend::Alpha,
+                        },
+                        None => continue,
+                    },
+                    // The title is drawn in the frame plane.
+                    Part::Title(_) => continue,
+                    Part::Client(id) => {
+                        let Some(w) = self.wins.set.get(id) else {
+                            continue;
+                        };
+                        let c = neo_atrium::windows::client_rect(&w.frame);
+                        let pixels = if id.client == super::ARTHUR {
+                            self.client_copy.slice()
+                        } else {
+                            match self.wins.copies[id.client].as_ref() {
+                                Some(copy) => copy.slice(),
+                                None => continue,
+                            }
+                        };
+                        Layer {
+                            pixels,
+                            width: c.w,
+                            height: c.h,
+                            stride: BUFFER_W,
+                            x: c.x,
+                            y: c.y,
+                            blend: Blend::Opaque,
+                        }
+                    }
+                };
+                layers[count] = layer;
+                count += 1;
+            }
+            if plan.items().is_empty() {
+                return Ok(Rect::default());
+            }
+            compose_layers_xrgb8888(
+                self.out.slice_mut(),
+                l.screen.w,
+                l.screen.h,
+                l.screen.w,
+                &layers[..count],
+                damage,
+            )
+            .map_err(|_| 40)
+        }
+    }
+
+    impl Wins {
+        /// Where a drag of `(dx, dy)` puts `frame`: kept, with its light, in
+        /// the work area, as `Windows::move_to` keeps it.
+        pub(super) fn moved_frame(&self, frame: Rect, dx: i32, dy: i32) -> Rect {
+            let area = self.set_area();
+            let g = neo_atrium::layout::GLOW as i64;
+            let lo_x = area.x as i64 + g;
+            let lo_y = area.y as i64 + g;
+            let hi_x = (area.right() as i64 - g - frame.w as i64).max(lo_x);
+            let hi_y = (area.bottom() as i64 - g - frame.h as i64).max(lo_y);
+            let x = (frame.x as i64 + dx as i64).clamp(lo_x, hi_x) as usize;
+            let y = (frame.y as i64 + dy as i64).clamp(lo_y, hi_y) as usize;
+            Rect::new(x, y, frame.w, frame.h)
+        }
+
+        fn set_area(&self) -> neo_atrium::Rect {
+            self.area
+        }
+
+        /// The pointer's view of the windows (§2.5): the focused window's
+        /// client rect and frame, whether it is Arthur's, and the other shown
+        /// windows' frames, top first, with their client index. `fallback`
+        /// is the client rect when no window is shown.
+        #[allow(clippy::type_complexity)]
+        pub(super) fn ctx(&self, fallback: Rect) -> (Rect, Rect, bool, [(Rect, usize); 5], usize) {
+            let mut others = [(Rect::default(), 0); 5];
+            let mut len = 0;
+            let focused = self.set.focused();
+            let mut front = (fallback, Rect::default(), true);
+            for w in self.set.shown().rev() {
+                if Some(w.id) == focused {
+                    front = (
+                        wm_rect(neo_atrium::windows::client_rect(&w.frame)),
+                        wm_rect(w.frame),
+                        w.id.client == super::ARTHUR,
+                    );
+                } else if len < others.len() {
+                    others[len] = (wm_rect(w.frame), w.id.client);
+                    len += 1;
+                }
+            }
+            (front.0, front.1, front.2, others, len)
+        }
+    }
+
+    impl Scene {
+        /// The session ended: every window leaves the set (frozen or not),
+        /// its planes go, and the places they held (with their lights) are
+        /// returned for the caller to repaint.
+        pub(super) fn win_clear_all(&mut self) -> [Rect; MAX_CLIENTS] {
+            self.win_end_session();
+            core::mem::take(&mut self.wins.cleared)
+        }
+
+        /// Review item 5: the session ended. Every window leaves the set
+        /// (frozen or not) and its planes go; where each was (with its
+        /// light) is kept for Home's return to repaint
+        /// ([`win_clear_all`](Self::win_clear_all)). A new session starts
+        /// with an empty set.
+        pub(super) fn win_end_session(&mut self) {
+            for index in 0..MAX_CLIENTS {
+                let Some(id) = self.wins.ids[index].take() else {
+                    continue;
+                };
+                if let Some(w) = self.wins.set.get(id) {
+                    let place = wm_rect(neo_atrium::windows::glow_rect(&w.frame));
+                    let kept = &mut self.wins.cleared[index];
+                    *kept = if kept.is_empty() {
+                        place
+                    } else {
+                        kept.union(&place)
+                    };
+                }
+                let _ = self.wins.set.remove(id);
+                self.wins.frames[index] = None;
+                log(index, b"removed", 1);
+            }
+            self.wins.light = None;
+        }
+
+        /// The client whose window the set has focused (the top shown one).
+        pub(super) fn win_focused_client(&self) -> Option<usize> {
+            self.wins.set.focused().map(|id| id.client)
+        }
+
+        /// Whether the focused window is Arthur's (or none is focused).
+        pub(super) fn win_focused_is_arthur(&self) -> bool {
+            self.wins
+                .set
+                .focused()
+                .is_none_or(|id| id.client == super::ARTHUR)
+        }
+
+        /// Step 3: the focused (non-Arthur) window's title-band drag released
+        /// `(dx, dy)` from its press: moved in the set (clamped there), its
+        /// frame repainted at the new place, and the old and the new place
+        /// presented apart, with the outline erased.
+        pub(super) fn win_move_focused(
+            &mut self,
+            dx: i32,
+            dy: i32,
+            outline: Rect,
+        ) -> Result<(), i32> {
+            let Some(id) = self.wins.set.focused() else {
+                return Ok(());
+            };
+            let Some(w) = self.wins.set.get(id).copied() else {
+                return Ok(());
+            };
+            let x = (w.frame.x as i64 + dx as i64).max(0) as usize;
+            let y = (w.frame.y as i64 + dy as i64).max(0) as usize;
+            let Ok((damage, frame)) = self.wins.set.move_to(id, x, y) else {
+                return Ok(());
+            };
+            if frame != w.frame {
+                self.win_paint_frame(id.client).map_err(|c| 100 + c)?;
+                self.win_light().map_err(|c| 100 + c)?;
+            }
+            if !outline.is_empty() {
+                self.present(true, outline).map_err(|c| 100 + c)?;
+            }
+            self.win_present(damage).map_err(|c| 100 + c)?;
+            // After the present: a capture keyed on the line sees the move.
+            if frame != w.frame {
+                log_moved(id.client, frame);
+            }
+            Ok(())
+        }
+
+        /// Arthur's own move or resize: his window in the set takes his
+        /// layout's frame, its plane is repainted, and the change presented.
+        pub(super) fn win_arthur_reframed(&mut self) -> Result<(), i32> {
+            let Some(id) = self.wins.id(super::ARTHUR) else {
+                return Ok(());
+            };
+            let frame = self.chrome.layout.frame;
+            let Ok(damage) = self.wins.set.set_frame(id, frame) else {
+                return Ok(());
+            };
+            self.win_paint_frame(super::ARTHUR)?;
+            self.win_light()?;
+            self.win_present(damage)?;
+            log_moved(super::ARTHUR, frame);
+            Ok(())
+        }
+
+        /// Whether client `index`'s window is on screen (not minimised, not
+        /// gone).
+        pub(super) fn win_shown(&self, index: usize) -> bool {
+            self.wins
+                .id(index)
+                .and_then(|id| self.wins.set.get(id))
+                .is_some_and(|w| w.state == State::Shown)
+        }
+    }
+
+    fn log_moved(index: usize, f: neo_atrium::Rect) {
+        Line::new()
+            .s(b"DESKTOP windows moved client=")
+            .n(index as u64)
+            .s(b" frame=")
+            .n(f.x as u64)
+            .s(b",")
+            .n(f.y as u64)
+            .s(b",")
+            .n(f.w as u64)
+            .s(b",")
+            .n(f.h as u64)
+            .s(b"\n")
+            .emit();
+    }
+
+    fn log(index: usize, what: &[u8], n: u64) {
+        Line::new()
+            .s(b"DESKTOP windows ")
+            .s(what)
+            .s(b" client=")
+            .n(index as u64)
+            .s(b" n=")
+            .n(n)
+            .s(b"\n")
+            .emit();
     }
 }

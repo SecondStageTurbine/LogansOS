@@ -567,6 +567,10 @@ const SCENARIO: &str = "login_lock_stall";
 const SCENARIO: &str = "login_lock_park";
 #[cfg(feature = "neo-test-terminal-lock")]
 const SCENARIO: &str = "login_terminal_lock";
+#[cfg(feature = "neo-test-windows-lock")]
+const SCENARIO: &str = "login_windows_lock";
+#[cfg(feature = "neo-test-windows-open-with-lock")]
+const SCENARIO: &str = "login_windows_open_with_lock";
 #[cfg(feature = "neo-test-switch-lock")]
 const SCENARIO: &str = "login_switch_lock";
 #[cfg(feature = "neo-test-settings-store")]
@@ -614,6 +618,19 @@ const SCENARIO: &str = "desktop_drag_cross_control_boot";
 /// OT-88 A1a: the pointer session with the probe app as a second client.
 #[cfg(feature = "neo-test-desktop-apps-boot")]
 const SCENARIO: &str = "desktop_apps_boot";
+/// OT-88 A1b: the same, with every shown window on screen.
+#[cfg(feature = "neo-test-desktop-windows-two-boot")]
+const SCENARIO: &str = "desktop_windows_two_boot";
+#[cfg(feature = "neo-test-desktop-windows-raise-boot")]
+const SCENARIO: &str = "desktop_windows_raise_boot";
+#[cfg(feature = "neo-test-desktop-windows-move-boot")]
+const SCENARIO: &str = "desktop_windows_move_boot";
+#[cfg(feature = "neo-test-desktop-windows-minimise-boot")]
+const SCENARIO: &str = "desktop_windows_minimise_boot";
+#[cfg(feature = "neo-test-desktop-windows-perf-boot")]
+const SCENARIO: &str = "desktop_windows_perf_boot";
+#[cfg(feature = "neo-test-desktop-windows-oracle-boot")]
+const SCENARIO: &str = "desktop_windows_oracle_boot";
 /// OT-61 L5: the first page in a LogansOS window.
 #[cfg(feature = "neo-test-desktop-browser-boot")]
 const SCENARIO: &str = "desktop_browser_boot";
@@ -655,6 +672,10 @@ const SCENARIO: &str = "desktop_apps_reuse_boot";
 const SCENARIO: &str = "desktop_apps_flood_boot";
 #[cfg(feature = "neo-test-desktop-apps-arthur-hang-boot")]
 const SCENARIO: &str = "desktop_apps_arthur_hang_boot";
+#[cfg(feature = "neo-test-desktop-windows-arthur-hang-boot")]
+const SCENARIO: &str = "desktop_windows_arthur_hang_boot";
+#[cfg(feature = "neo-test-desktop-windows-drag-death-boot")]
+const SCENARIO: &str = "desktop_windows_drag_death_boot";
 #[cfg(feature = "neo-test-desktop-apps-arthur-yield-hang-boot")]
 const SCENARIO: &str = "desktop_apps_arthur_yield_hang_boot";
 #[cfg(feature = "neo-test-desktop-apps-grab-boot")]
@@ -734,6 +755,20 @@ const DESKTOP_PASS: &str =
 const DESKTOP_PASS: &str = "desktop_browser_boot=ok view=home clients=arthur,browser page=oracle_640x400 screen=hand_derived_frame";
 #[cfg(feature = "neo-test-desktop-apps-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_boot=ok view=home clients=arthur,probe_app front=launch_then_sak_tab keys=front_client_only probe_app_end=with_session";
+#[cfg(feature = "neo-test-desktop-windows-move-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_windows_move_boot=ok view=home clients=arthur,probe_app move=title_band_each apart=1";
+#[cfg(feature = "neo-test-desktop-windows-oracle-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_oracle_boot=ok view=home clients=arthur,probe_app minimised_commits=unpresented restored=fnv";
+#[cfg(feature = "neo-test-desktop-windows-perf-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_windows_perf_boot=ok view=home clients=arthur,probe_app drag=one_then_two_windows";
+#[cfg(feature = "neo-test-desktop-windows-minimise-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_minimise_boot=ok view=home clients=arthur,terminal chip=minimise_restore focus=next_down";
+#[cfg(feature = "neo-test-desktop-windows-raise-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_raise_boot=ok view=home clients=arthur,probe_app raise=click_consumed keys=front_client_only";
+#[cfg(feature = "neo-test-desktop-windows-two-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_two_boot=ok view=home clients=arthur,probe_app windows=both_shown front=launch_then_sak_tab keys=front_client_only";
 #[cfg(feature = "neo-test-desktop-launch-chip-boot")]
 const DESKTOP_PASS: &str = "desktop_launch_chip_boot=ok view=home clients=arthur,terminal chips=launch_switch_unavailable looks=capture_digests";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
@@ -767,6 +802,11 @@ const DESKTOP_PASS: &str = "desktop_apps_handoff_death_boot=ok view=home probe_a
 const DESKTOP_PASS: &str = "desktop_apps_reuse_boot=ok view=home slot=reused generation=new handles=released stale_activator=refused";
 #[cfg(feature = "neo-test-desktop-apps-arthur-yield-hang-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_arthur_yield_hang_boot=ok view=home arthur=yield_unreceived sak_tab=served_during_settle ended=arthur_only";
+#[cfg(feature = "neo-test-desktop-windows-drag-death-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_drag_death_boot=ok view=home clients=arthur,probe_app grab=reset_on_death focus=arthur";
+#[cfg(feature = "neo-test-desktop-windows-arthur-hang-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_windows_arthur_hang_boot=ok view=home arthur=hung ended=arthur_only window=removed";
 #[cfg(feature = "neo-test-desktop-apps-arthur-hang-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_arthur_hang_boot=ok view=home arthur=hung ended=arthur_only probe_app=kept_served wm=live";
 #[cfg(feature = "neo-test-desktop-apps-flood-boot")]

@@ -462,6 +462,15 @@ fn ask(
     name: &str,
     file: FileHandle,
 ) -> u32 {
+    // Test only: the request arrives once the session has locked.
+    #[cfg(feature = "files-open-with-lock-test")]
+    {
+        let until = now_ms() + 1_500;
+        while now_ms() < until {
+            libneo::sys_sched_yield();
+        }
+        log(b"FILES open-with sending");
+    }
     let request = Request::OpenWith(OpenWith {
         identity,
         module_id,

@@ -280,6 +280,34 @@ const INSTALL_ATRIUM_BAD_PIN_MID_REL: &str = "target/neo-test/install_atrium_bad
 const INSTALL_ATRIUM_BAD_PIN_CAPTURE_REL: &str = "target/neo-test/install_atrium_bad_pin.ppm";
 const DESKTOP_CLOCK_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_clock_boot.ppm";
 const DESKTOP_APPS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_boot.ppm";
+/// OT-88 A1b: Arthur's window and the probe app's, both on screen.
+const DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_two_boot.ppm";
+const DESKTOP_WINDOWS_TWO_BOOT_END_REL: &str = "target/neo-test/desktop_windows_two_boot_end.ppm";
+/// The probe app's line once its second key's frame is presented
+/// (`probe-app-key-fnv`).
+const DESKTOP_WINDOWS_TWO_KEY_FRAME_PROMPT: &[u8] = b"PROBEAPP key frame n=2 fnv1a64=";
+const DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_move_boot.ppm";
+/// The same scenario's end (Home back), not checked beyond its presence.
+const DESKTOP_WINDOWS_MOVE_BOOT_END_REL: &str = "target/neo-test/desktop_windows_move_boot_end.ppm";
+const DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_raise_boot.ppm";
+/// OT-88 A1b step 6: the probe app restored (its client rect is checked
+/// against its own last frame), and the end view.
+const DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_oracle_boot.ppm";
+const DESKTOP_WINDOWS_ORACLE_BOOT_END_REL: &str =
+    "target/neo-test/desktop_windows_oracle_boot_end.ppm";
+/// OT-88 A1b step 6: the perf witness's end view, not checked beyond its
+/// presence.
+const DESKTOP_WINDOWS_PERF_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_perf_boot.ppm";
+/// OT-88 A1b step 4: the terminal minimised (Arthur's window alone), then
+/// restored; the end view is Home, not checked beyond its presence.
+const DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot.ppm";
+const DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot_restored.ppm";
+const DESKTOP_WINDOWS_MINIMISE_BOOT_END_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot_end.ppm";
 /// OT-61 L5: the end view (Home, after Arthur's second line) and the capture
 /// with the browser in front, which the pixel check reads.
 const DESKTOP_BROWSER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_browser_boot.ppm";
@@ -313,6 +341,10 @@ const DESKTOP_APPS_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_APPS_GRAB_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_grab_boot.ppm";
 const DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_hang_boot.ppm";
+const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_drag_death_boot.ppm";
+const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_arthur_hang_boot.ppm";
 const DESKTOP_APPS_ARTHUR_YIELD_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_yield_hang_boot.ppm";
 const DESKTOP_CLOCK_BOOT_MID_REL: &str = "target/neo-test/desktop_clock_boot_mid.ppm";
@@ -718,6 +750,25 @@ const DESKTOP_APPS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     ),
     step(b"DESKTOP apps front client=1 via=launch", b"ab"),
     step(b"PROBEAPP key code=5 count=2", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
+];
+/// OT-88 A1b `desktop_windows_two_boot`: `desktop_apps_boot`'s script with
+/// every shown window on screen. The pointer leaves the windows before `ab`
+/// (so the capture of the probe app's client rect holds only its pixels);
+/// the capture is taken once its second key's frame is presented, then
+/// Super+Tab raises Arthur's window and gives him the keyboard back.
+const DESKTOP_WINDOWS_TWO_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[HMP_POINTER_OFF_WINDOW, HMP_PAUSE_1S, b'a', b'b'],
+    ),
+    step(DESKTOP_WINDOWS_TWO_KEY_FRAME_PROMPT, &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
 /// OT-61 L5: Arthur's line `open browser` launches the browser; once it is in
@@ -1218,6 +1269,289 @@ const DESKTOP_APPS_FLOOD_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// a press in Arthur's client held while he opens the probe app (the move
 /// after the switch is consumed), then a press held on the probe app while
 /// its key ends it (the move after its death is consumed). Then `again`.
+/// OT-88 A1b (THINK §2.4, §7): a click on the unfocused window raises and
+/// focuses it, and the app doesn't receive that click. The pointer starts at
+/// the screen's centre (960, 540) on a 1920 x 1080 screen; Arthur's frame is
+/// (674, 337, 656, 442), client (682, 371, 640, 400); the probe app's frame
+/// (706, 369, 656, 442), client (714, 403, 640, 400), on top.
+/// 1. Left 280 to (680, 540), Arthur's left border (the probe's frame starts
+///    at 706): a click raises Arthur, forwarding nothing.
+/// 2. Right 6 to (686, 540), in Arthur's client: a click forwards local
+///    (4, 169).
+/// 3. Right 650 and down 15 to (1336, 555): past Arthur's right edge (1330),
+///    in the probe's client: a click raises the probe, forwarding nothing.
+/// 4. The same place again: forwarded at local (622, 152).
+/// 5. A key reaches the probe (in front); Super+Tab gives Arthur the front.
+const DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[0x17, 0x17, 0x19, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[0x12, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down local=4,169",
+        &[0x10, 0x10, 0x10, 0x10, 0x10, 0x13, 0x03, 0x04],
+    ),
+    step(b"DESKTOP apps front client=1 via=click", &[0x03, 0x04]),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down local=622,152",
+        b"a",
+    ),
+    step(b"PROBEAPP key code=4 count=1", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
+];
+/// OT-88 A1b step 6, `desktop_windows_perf_boot` (THINK §3.2): the same
+/// title-band drag of Arthur's window twice, with his window alone and then
+/// with the probe app's shown behind it. Each drag is 40 steps of 6 px right
+/// (measured: 216 px over 36 frames, then 240 px over 40; the clock's 10 ms
+/// tick makes a mean over a few frames meaningless). From the screen's
+/// centre (960, 540):
+/// - up 108, up 50, then left 50 and up 10 twice, to (860, 362) in Arthur's
+///   title band (674, 337, 656, 442: y 337..371); the drag moves him 216 px,
+///   to x 890;
+/// - `open probe app`: its window opens at (706, 369) over his, and the
+///   pointer at (1100, 362) is in his title band, above the probe's frame; a
+///   click raises him (consumed);
+/// - the same drag moves him to x 1130, the probe's window behind him.
+const DESKTOP_WINDOWS_PERF_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            0x14, 0x1c, 0x0b, 0x0b, 0x03, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, 0x04,
+        ],
+    ),
+    step(
+        b"DESKTOP windows moved client=0 frame=890,337",
+        b"open probe app\n",
+    ),
+    step(b"DESKTOP apps front client=1 via=launch", &[0x03, 0x04]),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[
+            HMP_PAUSE_1S,
+            0x03,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP windows moved client=0 frame=1130,337", b"again\n"),
+];
+/// One perf drag step: 6 px right.
+const PERF_STEP: u8 = 0x12;
+/// OT-88 A1b step 6, `desktop_windows_oracle_boot` (THINK §7: "a minimised
+/// app's commits are not presented"; the per-client FNV oracle). Test only,
+/// Files' chip is the probe app's, and the WM paces a `T` to it while it
+/// isn't in front (`probe-app-tick` commits a new frame on each):
+/// - `open probe app`: in front, its window over Arthur's;
+/// - a click on Files' chip minimises it; the WM's `T`s draw its six frames,
+///   each committed while minimised;
+/// - once the sixth is logged, Super+Tab: with one window shown (Arthur's)
+///   there is nothing to switch to (review item 3: the stack's order, not
+///   the slots', which would restore the probe app);
+/// - a click on the chip restores it (captured: its client rect is its last
+///   frame);
+/// - Arthur's chip, and his `again` ends the session.
+const DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_FILES_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"PROBEAPP frames done n=6", &[HMP_PAUSE_1S, HMP_SUPER_TAB]),
+    step(
+        b"DESKTOP apps switch none via=sak-tab",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP windows restored client=1",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_ARTHUR_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP apps front client=0 via=chip", b"again\n"),
+];
+/// OT-88 A1b step 4, `desktop_windows_minimise_boot` (THINK §2.4, PM
+/// decision 2: the focused app's chip toggles minimise). Arthur's second line
+/// ends the session, so every switch is by a chip:
+/// - a click on Terminal's chip launches it, in front;
+/// - a second click on its chip minimises it: the focus falls to Arthur
+///   (captured, the cursor still on the chip);
+/// - a third click restores it, on top and in front (captured);
+/// - a click on Arthur's chip, and his `again` ends the session.
+const DESKTOP_WINDOWS_MINIMISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_TERMINAL_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(
+        b"DESKTOP apps chip look app=terminal look=front",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps chip look app=terminal look=background",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP windows restored client=3",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_ARTHUR_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP apps front client=0 via=chip", b"again\n"),
+];
+/// OT-88 A1b step 3 (THINK §3.5): each window moves by its title band, and
+/// two windows end side by side. From the screen's centre (960, 540), with
+/// the probe app's frame at (706, 369, 656, 442) on top of Arthur's
+/// (674, 337, 656, 442):
+/// 1. Up 158 to (960, 382), the probe's title band; a drag right 496 moves
+///    it to x 1202.
+/// 2. Left 100, up 20, left 250 to (1106, 362): Arthur's title band (y 337..
+///    371), clear of the probe's frame (now x 1202..); a click raises Arthur.
+/// 3. A drag left 500 from there moves Arthur to x 174: Arthur 174..830 and
+///    the probe 1202..1858, apart. Captured there.
+const DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[0x14, 0x1c, 0x03, 0x10, 0x10, 0x10, 0x10, 0x04],
+    ),
+    step(
+        b"DESKTOP windows moved client=1 frame=1202,369",
+        &[0x0b, 0x0b, 0x17, 0x17, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[0x03, 0x17, 0x17, 0x17, 0x17, 0x04],
+    ),
+    step(b"DESKTOP windows moved client=0 frame=174,337", b"again\n"),
+];
+/// OT-88 A1b `desktop_windows_drag_death_boot` (THINK §7, §2.5): the probe
+/// app dies (its key, `probe-app-exit-after-key`) while its window is being
+/// dragged by the title band, with Arthur's shown under it. From (967, 543),
+/// up 158 to the probe's title band (y 369..403); the press starts the drag,
+/// held moves of 6 px carry it, then the key ends the probe. Its window
+/// leaves the set and the focus goes to Arthur; the next held move resets
+/// the drag (relay 668 item 5), so the release moves no window, Arthur's
+/// least of all. A fresh press then reaches Arthur.
+const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP arthur answer composited round=1", &[0x03]),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down",
+        b"open probe app\n",
+    ),
+    step(b"DESKTOP apps front client=1 via=launch", &[0x05]),
+    step(
+        b"DESKTOP pointer grab consumed reason=front-changed",
+        &[0x04, 0x14, 0x1c, 0x03, 0x12, 0x12, 0x12, b'a'],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=client-ended",
+        &[0x12, 0x12],
+    ),
+    step(
+        b"DESKTOP pointer grab reset kind=move reason=front-changed",
+        &[0x04, HMP_PAUSE_1S, 0x03],
+    ),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down",
+        b"\x04again\n",
+    ),
+];
 const DESKTOP_APPS_GRAB_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1412,7 +1746,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1578,6 +1912,85 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
         DESKTOP_APPS_BOOT_CAPTURE_REL,
         b"again\n",
     ),
+    // OT-88 A1b: the same, every shown window on screen; captured with the
+    // probe app on top of Arthur's, once its second key's frame is presented
+    // (relay 668 item 5: the per-window FNV), and at the end.
+    DesktopScenario {
+        captures: &[(
+            4,
+            DESKTOP_WINDOWS_TWO_KEY_FRAME_PROMPT,
+            DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_two_boot",
+            DESKTOP_WINDOWS_TWO_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_TWO_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    desktop(
+        "desktop_windows_raise_boot",
+        DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL,
+        b"a",
+    ),
+    // Captured when Arthur's move is presented (step 6), before the line
+    // that ends the session.
+    DesktopScenario {
+        captures: &[(
+            6,
+            b"DESKTOP windows moved client=0 frame=174,337",
+            DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_move_boot",
+            DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_MOVE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    // Captured when the restore is logged (step 6).
+    DesktopScenario {
+        captures: &[(
+            6,
+            b"DESKTOP windows restored client=1",
+            DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_oracle_boot",
+            DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_ORACLE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    desktop(
+        "desktop_windows_perf_boot",
+        DESKTOP_WINDOWS_PERF_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_PERF_BOOT_CAPTURE_REL,
+        b"again\n",
+    ),
+    // Captured with the terminal minimised (step 4), and when the restore
+    // is logged (step 5).
+    DesktopScenario {
+        captures: &[
+            (
+                4,
+                b"DESKTOP apps chip look app=terminal look=background",
+                DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL,
+            ),
+            (
+                5,
+                b"DESKTOP windows restored client=3",
+                DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL,
+            ),
+        ],
+        ..desktop(
+            "desktop_windows_minimise_boot",
+            DESKTOP_WINDOWS_MINIMISE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_MINIMISE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
     desktop(
         "desktop_apps_fault_boot",
         DESKTOP_APPS_FAULT_BOOT_HID_STEPS,
@@ -1721,6 +2134,20 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
         "desktop_apps_arthur_hang_boot",
         DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
         DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL,
+        b"a",
+    ),
+    // A1b: a held press when the window under it dies.
+    desktop(
+        "desktop_windows_drag_death_boot",
+        DESKTOP_WINDOWS_DRAG_DEATH_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL,
+        b"\x04again\n",
+    ),
+    // A1b review item 5: the same, every shown window on screen.
+    desktop(
+        "desktop_windows_arthur_hang_boot",
+        DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL,
         b"a",
     ),
     // PR #15 re-check 2: input served while his reply is settled.
@@ -3304,6 +3731,8 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_lock_stall"
         | "login_lock_park"
         | "login_terminal_lock"
+        | "login_windows_lock"
+        | "login_windows_open_with_lock"
         | "login_switch_lock"
         | "login_settings_store"
         | "login_settings_refused"
@@ -4806,6 +5235,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-88 A1b step 5: the same boot with every shown window on screen;
+        // the window set is frozen while locked, thawed at each unlock.
+        name: login_scenarios::LOGIN_WINDOWS_LOCK_SCENARIO,
+        feature: "neo-test-windows-lock",
+        user_feature: Some("lock-windows-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // A1b relay 668 item 3: Files' "open with" arrives as the session
+        // locks; it is held, and the editor opens only after the unlock.
+        name: login_scenarios::LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO,
+        feature: "neo-test-windows-open-with-lock",
+        user_feature: Some("lock-open-with-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // A2 (Muse, #98): a Super+Tab taken with Super+L is dropped once the
         // lock is up; no client is signalled while the session is locked.
         name: login_scenarios::LOGIN_SWITCH_LOCK_SCENARIO,
@@ -4973,6 +5420,71 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: the probe app dies with a press held on its window.
+        name: "desktop_windows_drag_death_boot",
+        feature: "neo-test-desktop-windows-drag-death-boot",
+        user_feature: Some("desktop-windows-drag-death-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b review item 5: a hung Arthur's window leaves the set.
+        name: "desktop_windows_arthur_hang_boot",
+        feature: "neo-test-desktop-windows-arthur-hang-boot",
+        user_feature: Some("desktop-windows-arthur-hang-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 6: a minimised app's commits are not presented, and
+        // the restored window is the app's own last frame (FNV).
+        name: "desktop_windows_oracle_boot",
+        feature: "neo-test-desktop-windows-oracle-boot",
+        user_feature: Some("desktop-windows-oracle-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 6: the frame-time witness, two windows against one.
+        name: "desktop_windows_perf_boot",
+        feature: "neo-test-desktop-windows-perf-boot",
+        user_feature: Some("desktop-windows-perf-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 4: the focused app's chip minimises its window.
+        name: "desktop_windows_minimise_boot",
+        feature: "neo-test-desktop-windows-minimise-boot",
+        user_feature: Some("desktop-windows-minimise-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 3: each window moves by its title band.
+        name: "desktop_windows_move_boot",
+        feature: "neo-test-desktop-windows-move-boot",
+        user_feature: Some("desktop-windows-move-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: click to raise and focus, the click consumed.
+        name: "desktop_windows_raise_boot",
+        feature: "neo-test-desktop-windows-raise-boot",
+        user_feature: Some("desktop-windows-raise-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: desktop_apps_boot with every shown window on screen.
+        name: "desktop_windows_two_boot",
+        feature: "neo-test-desktop-windows-two-boot",
+        user_feature: Some("desktop-windows-two-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10083,6 +10595,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("lock-terminal-test") => {
             vec!["lock-terminal-test", "desktop-busy", "wm-stack-watermark"]
         }
+        Some("lock-windows-test") => vec!["lock-terminal-test", "desktop-busy", "atrium-windows"],
+        Some("lock-open-with-test") => {
+            vec!["lock-open-with-test", "desktop-busy", "atrium-windows"]
+        }
         Some("lock-switch-test") => vec!["lock-switch-test", "desktop-busy"],
         Some("settings-boot-test") => vec!["settings-boot-test", "desktop-busy"],
         Some("settings-refused-test") => vec!["settings-refused-test", "desktop-busy"],
@@ -10164,6 +10680,29 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // the client table's wait set.
             vec!["atrium-apps", "desktop-home-boot-test", "desktop-park"]
         }
+        // OT-88 A1b: the same WM with every shown window on screen.
+        Some("desktop-windows-two-boot-test")
+        | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test")
+        | Some("desktop-windows-drag-death-boot-test") => {
+            vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
+        }
+        // OT-88 A1b step 6: and the WM's tick pacing, the commit log and the
+        // probe app's chip.
+        Some("desktop-windows-oracle-boot-test") => vec![
+            "windows-tick-test",
+            "desktop-home-boot-test",
+            "desktop-park",
+        ],
+        // OT-88 A1b step 4: and the terminal, whose chip toggles minimise.
+        Some("desktop-windows-minimise-boot-test") => vec![
+            "atrium-windows",
+            "atrium-terminal",
+            "desktop-home-boot-test",
+            "desktop-park",
+        ],
         // A3p CP-61: parked, with the park witness (its oracle reads the
         // park's client set and the wakes the clients' items caused).
         Some("desktop-apps-reuse-boot-test") => vec![
@@ -10344,22 +10883,36 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-spin-boot-test")
         | None => Vec::new(),
         // OT-88 A1a: the worker is the probe app (with no handles, DS-1b's
-        // probe, as the Lens is).
+        // probe, as the Lens is). A1b relay 668 item 5: and, for the two
+        // windows' check, the FNV of each key's frame.
+        Some("desktop-windows-two-boot-test") => vec!["probe-app-key-fnv"],
         Some("desktop-apps-boot-test")
+        | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
         | Some("desktop-drag-cross-boot-test")
         | Some("desktop-drag-cross-control-boot-test") => vec!["probe-app"],
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
+        // OT-88 A1b step 6: the probe app draws a frame on each WM `T`.
+        Some("desktop-windows-oracle-boot-test") => vec!["probe-app-tick"],
         // L1a.3: the worker is the terminal (and, spawned by it with a stdio,
         // its test child).
-        Some("desktop-terminal-shell-boot-test") | Some("desktop-launch-boot-test") => {
-            vec!["terminal-app"]
-        }
+        Some("desktop-terminal-shell-boot-test")
+        | Some("desktop-launch-boot-test")
+        | Some("desktop-windows-minimise-boot-test") => vec!["terminal-app"],
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
         // terminal's buffer is the size it imports.
-        Some("lock-terminal-test") | Some("lock-switch-test") => {
+        Some("lock-terminal-test") | Some("lock-switch-test") | Some("lock-windows-test") => {
             vec!["terminal-test-echo", "desktop-resize"]
         }
+        // A1b relay 668 item 3: Files and the editor, at the login VM's size;
+        // Files' "open with" waits until the session has locked.
+        Some("lock-open-with-test") => vec![
+            "files-desktop-resize",
+            "editor-desktop-resize",
+            "files-open-with-lock-test",
+        ],
         Some("desktop-terminal-flood-boot-test") => vec!["terminal-test-flood"],
         // OT-67 E2: the worker is the editor.
         Some("desktop-editor-boot-test") | Some("desktop-editor-refusals-boot-test") => {
@@ -10380,6 +10933,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-apps-reuse-boot-test") => vec!["probe-app-exit-idle"],
         Some("desktop-apps-grab-boot-test")
         | Some("desktop-apps-arthur-hang-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test")
+        | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-arthur-yield-hang-boot-test") => vec!["probe-app-exit-after-key"],
         Some("desktop-apps-flood-boot-test") => vec!["probe-app"],
         // DS-1c: the worker is the Lens (and, with no handles, DS-1b's probe).
@@ -10542,6 +11097,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         }
         // OT-88 A1a: Home's Arthur, who opens the probe app on its line.
         Some("desktop-apps-boot-test")
+        | Some("desktop-windows-two-boot-test")
+        | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
+        | Some("desktop-windows-oracle-boot-test")
+        | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-fault-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
@@ -10582,7 +11143,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "atrium-files",
         ],
         // A2: and Files' and Settings' "not available yet".
-        Some("desktop-launch-boot-test") => vec![
+        Some("desktop-launch-boot-test") | Some("desktop-windows-minimise-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-terminal",
@@ -10593,7 +11154,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-home",
             "atrium-apps-arthur-flood",
         ],
-        Some("desktop-apps-arthur-hang-boot-test") => vec![
+        Some("desktop-apps-arthur-hang-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-apps-arthur-hang",
@@ -10652,7 +11214,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // L1a.3: the lock's Arthur (the same build as the other lock tests',
         // which the login image's WM expects: its buffer import is refused
         // without `desktop-resize`), who opens the terminal on `open terminal`.
-        Some("lock-terminal-test") | Some("lock-switch-test") => vec![
+        Some("lock-terminal-test") | Some("lock-switch-test") | Some("lock-windows-test") => vec![
             "desktop-session",
             "desktop-home",
             "desktop-lens",
@@ -10660,6 +11222,18 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-busy-emblem",
             "arthur-scrollback",
             "atrium-terminal",
+        ],
+        // A1b relay 668 item 3: the same Arthur, whose `files` intent opens
+        // Files.
+        Some("lock-open-with-test") => vec![
+            "desktop-session",
+            "desktop-home",
+            "desktop-lens",
+            "desktop-resize",
+            "arthur-busy-emblem",
+            "arthur-scrollback",
+            "atrium-terminal",
+            "atrium-files",
         ],
         Some("settings-boot-test") | Some("settings-wm-only-control") => vec![
             "desktop-session",
@@ -24550,6 +25124,29 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
     }
     // PR #15 re-check item 3: Arthur's failure is his alone.
+    // A1b review item 5: Arthur's containment removes his window; the
+    // session's end removes the probe app's (already ended) and leaves the
+    // set empty for the next session.
+    if scenario.name == "desktop_windows_arthur_hang_boot" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP windows open client=0 frame=",
+                "DESKTOP windows open client=1 frame=706,369,656,442",
+                "DESKTOP apps front client=1 via=launch",
+                "DESKTOP apps client hung client=0",
+                "DESKTOP apps arthur failed code=24 wait=",
+                "DESKTOP windows removed client=0 n=0",
+                "PROBEAPP key code=4 count=1",
+                "DESKTOP windows removed client=1 n=0",
+                "DESKTOP apps client ended client=1 value=7",
+                "DESKTOP session end client=arthur contained=24",
+                "DESKTOP home return client=arthur exit=0",
+            ],
+            "A1b review item 5: a hung Arthur's window leaves the set; the probe app's goes when it ends",
+        )?;
+    }
     if scenario.name == "desktop_apps_arthur_hang_boot" {
         require_serial_sequence(
             scenario,
@@ -24616,6 +25213,38 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         )?;
     }
     // PR #15 review item 4: a grab follows the front, not its press.
+    if scenario.name == "desktop_windows_drag_death_boot" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP windows open client=1 frame=706,369,656,442",
+                "DESKTOP apps front client=1 via=launch",
+                "DESKTOP pointer grab consumed reason=front-changed",
+                "PROBEAPP key code=4 count=1",
+                // Its window leaves the set before the focus moves; the set
+                // focused Arthur's, the next shown window down.
+                "DESKTOP windows removed client=1 n=0",
+                "DESKTOP apps front client=0 via=client-ended",
+                // The drag in progress resets at the next held move (only a
+                // title-band press makes a move grab, so this line is also
+                // the proof that the press started a drag).
+                "DESKTOP pointer grab reset kind=move reason=front-changed",
+                // The next press reaches Arthur.
+                "DESKTOP pointer forward client=arthur phase=down",
+                "DESKTOP arthur line=again\n",
+            ],
+            "A1b: the window being dragged dies; the drag resets, no window moves, and the next press reaches Arthur",
+        )?;
+        let serial = read_serial(observed)?;
+        if let Some(line) = serial.lines().find(|l| l.contains("DESKTOP windows moved")) {
+            return Err(format!(
+                "`{}`: the dead window's drag moved a window: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
     if scenario.name == "desktop_apps_grab_boot" {
         require_serial_sequence(
             scenario,
@@ -24674,6 +25303,24 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         let serial = read_serial(observed)?;
         check_browser_capture(scenario, &serial)?;
         require_framebuffer_capture(scenario, DESKTOP_BROWSER_BOOT_CAPTURE_REL)?;
+    }
+    if scenario.name == "desktop_windows_two_boot" {
+        windows_two_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_raise_boot" {
+        windows_raise_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_move_boot" {
+        windows_move_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_oracle_boot" {
+        windows_oracle_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_perf_boot" {
+        windows_perf_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_minimise_boot" {
+        windows_minimise_checks(scenario, observed)?;
     }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
@@ -31387,6 +32034,308 @@ fn check_arthur_boot_module_serial(
             needle,
             "B1b boot-module control must not reach another state's breadcrumb",
         )?;
+    }
+    Ok(())
+}
+
+/// OT-88 A1b step 3 `desktop_windows_move_boot` (THINK §3.5): the probe
+/// app's window moves by its title band, Arthur's is raised by a click and
+/// moves by his, and they end apart. Every frame is the geometry's (the
+/// scenario's comment). The capture holds both windows whole: Arthur's frame
+/// at x 174..830 and the probe's at 1202..1858.
+/// OT-88 A1b step 6 (THINK §7): every commit the probe app made while its
+/// window was minimised presented no rect, and the restored window's client
+/// rect (714, 403, 640, 400: the cascade's second frame, by hand) is the
+/// probe app's own last frame, by its FNV.
+fn windows_oracle_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            // Review item 1: the probe app's handshake commit is held, not
+            // copied into Arthur's window, until its own window opens.
+            "DESKTOP windows handshake commit held",
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows minimised client=1",
+            "DESKTOP apps front client=0 via=minimise",
+            "PROBEAPP frame n=1 fnv1a64=",
+            "PROBEAPP frames done n=6 fnv1a64=",
+            // Review item 3: the minimised window is not Super+Tab's next.
+            "DESKTOP apps switch none via=sak-tab",
+            "DESKTOP windows restored client=1",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP apps front client=0 via=chip",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 6: the probe app minimised, committing, then restored",
+    )?;
+    let serial = read_serial(observed)?;
+    let fail = |what: String| {
+        Err(format!(
+            "`{}`: {what}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let (Some(from), Some(to)) = (
+        serial.find("DESKTOP windows minimised client=1"),
+        serial.find("DESKTOP windows restored client=1"),
+    ) else {
+        return fail("no minimise, or no restore".into());
+    };
+    let commits: Vec<&str> = serial[from..to]
+        .lines()
+        .filter_map(|l| l.strip_prefix("DESKTOP windows commit client=1 rects="))
+        .collect();
+    if commits.len() != 6 || commits.iter().any(|n| *n != "0") {
+        return fail(format!(
+            "while minimised, the probe app's six commits must present no rect: {commits:?}"
+        ));
+    }
+    let Some(last) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBEAPP frames done n=6 fnv1a64="))
+        .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+    else {
+        return fail("no last-frame FNV".into());
+    };
+    let path = workspace_root().join(DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let Some((CAPTURE_W, CAPTURE_H, raster)) = ppm_raster(&bytes) else {
+        return fail(format!("{} is not a 1920x1080 capture", path.display()));
+    };
+    let shown = rect_fnv(raster, 714, 403, 640, 400);
+    if shown != last {
+        return fail(format!(
+            "the restored window shows FNV {shown:016x}, the probe app's last frame is {last:016x}"
+        ));
+    }
+    Ok(())
+}
+
+/// FNV-1a over a rect of a 1920x1080 capture, each pixel's `0x00RRGGBB` as
+/// four little-endian bytes, row-major (the clients' own frame digest).
+fn rect_fnv(raster: &[u8], x: usize, y: usize, w: usize, h: usize) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for row in y..y + h {
+        for col in x..x + w {
+            for b in rgb(raster, col, row).to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+/// OT-88 A1b step 6 (THINK §3.2): the frame-time ceiling of the same drag
+/// with two windows shown against one. A budget, not a tolerance: the mean
+/// drag frame with the probe app's window behind Arthur's is at most 1.5x
+/// the mean with his alone. Both means go to the job log.
+const WINDOWS_PERF_CEILING: (u64, u64) = (3, 2);
+
+fn windows_perf_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows moved client=0 frame=890,337,656,442",
+            "DESKTOP drag perf frames=",
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP windows raised client=0",
+            "DESKTOP windows moved client=0 frame=1130,337,656,442",
+            "DESKTOP drag perf frames=",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 6: the same drag with one window, then two",
+    )?;
+    let serial = read_serial(observed)?;
+    let means: Vec<(u64, u64)> = serial
+        .lines()
+        .filter_map(|l| l.strip_prefix("DESKTOP drag perf frames="))
+        .filter_map(|rest| {
+            let (frames, rest) = rest.split_once(' ')?;
+            let mean = rest.strip_prefix("frame_us_mean=")?.split(' ').next()?;
+            Some((frames.parse().ok()?, mean.parse().ok()?))
+        })
+        .collect();
+    let [(one_frames, one), (two_frames, two)] = means[..] else {
+        return Err(format!(
+            "`{}`: expected two drag perf lines, got {means:?}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    };
+    eprintln!(
+        "[xtask] {} drag frame_us_mean: one window {one} ({one_frames} frames), two windows {two} ({two_frames} frames), ceiling {}/{}x",
+        scenario.name, WINDOWS_PERF_CEILING.0, WINDOWS_PERF_CEILING.1
+    );
+    if one_frames == 0 || two_frames == 0 {
+        return Err(format!(
+            "`{}`: a drag with no frames measured ({one_frames}, {two_frames}); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    if two * WINDOWS_PERF_CEILING.1 > one * WINDOWS_PERF_CEILING.0 {
+        return Err(format!(
+            "`{}`: two windows' mean drag frame {two} us exceeds 1.5x one window's {one} us; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    Ok(())
+}
+
+/// OT-88 A1b step 4 `desktop_windows_minimise_boot` (THINK §2.4, §2.6): the
+/// focused terminal's chip minimises it and the focus falls to Arthur; the
+/// chip restores it on top, in front; Arthur's chip, and his line is `again`; one terminal is
+/// spawned (the chip toggles, it never launches a second).
+fn windows_minimise_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=3 frame=",
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps chip look app=terminal look=front",
+            "DESKTOP windows minimised client=3",
+            "DESKTOP apps front client=0 via=minimise",
+            "DESKTOP apps chip look app=terminal look=background",
+            "DESKTOP windows restored client=3",
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps front client=0 via=chip",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 4: the focused app's chip minimises and restores its window",
+    )?;
+    let serial = read_serial(observed)?;
+    let spawned = serial.matches("DESKTOP apps client connected").count();
+    if spawned != 1 || serial.contains("DESKTOP windows minimise refused") {
+        return Err(format!(
+            "`{}`: {spawned} clients connected (one terminal), or a minimise refused: serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL)?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL)
+}
+
+fn windows_move_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows moved client=1 frame=1202,369,656,442",
+            "DESKTOP windows click client=0",
+            "DESKTOP apps front client=0 via=click",
+            "DESKTOP windows moved client=0 frame=174,337,656,442",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 3: each window moves by its title band; the two end apart",
+    )?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL)
+}
+
+/// OT-88 A1b `desktop_windows_raise_boot` (THINK §7: "a click on the
+/// unfocused window focuses and raises it, and the app does not receive that
+/// click"; "keys reach only the focused window"). The raising clicks forward
+/// nothing: the WM forwards exactly the two clicks made inside the focused
+/// window's client, at the local points the geometry gives.
+fn windows_raise_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows click client=0",
+            "DESKTOP windows raised client=0",
+            "DESKTOP apps front client=0 via=click",
+            "DESKTOP pointer forward client=arthur phase=down local=4,169",
+            "DESKTOP windows click client=1",
+            "DESKTOP windows raised client=1",
+            // Review item 2: raised and presented before the handoff's `K`
+            // (the probe app logs its turn on it).
+            "PROBEAPP turn n=2",
+            "DESKTOP apps front client=1 via=click",
+            "DESKTOP pointer forward client=arthur phase=down local=622,152",
+            "PROBEAPP key code=4 count=1",
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b: a click raises and focuses its window; in front, the next click is the window's",
+    )?;
+    let serial = read_serial(observed)?;
+    let forwards = serial
+        .lines()
+        .filter(|l| l.contains("DESKTOP pointer forward"))
+        .count();
+    if forwards != 2 {
+        return Err(format!(
+            "`{}`: {forwards} pointer forwards; exactly the two clicks inside the focused window's client are forwarded (the two raising clicks are consumed)",
+            scenario.name
+        ));
+    }
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL)
+}
+
+/// OT-88 A1b `desktop_windows_two_boot`: desktop_apps_boot's legs (the probe
+/// app takes the front and its keys, Super+Tab gives Arthur his), with each
+/// client's window opened in the window set, Arthur's raised back over the
+/// probe app's, and the capture taken with both on screen.
+fn windows_two_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=0 frame=",
+            "DESKTOP arthur line=open probe app",
+            "DESKTOP windows open client=1 frame=",
+            "DESKTOP apps front client=1 via=launch",
+            "PROBEAPP key code=4 count=1",
+            "DESKTOP windows raised client=0",
+            "DESKTOP apps front client=0",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b: both windows open (a new one on top); Arthur's is raised before he takes the keyboard back",
+    )?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL)?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_TWO_BOOT_END_REL)?;
+    // Relay 668 item 5 (THINK §7): the probe app's client rect in the
+    // capture is its own last frame. Arthur has no FNV of his frame (a
+    // stated gap), so only the probe app's window is checked.
+    let fail = |why: String| {
+        Err(format!(
+            "`{}`: {why}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let serial = read_serial(observed)?;
+    let Some(last) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBEAPP key frame n=2 fnv1a64="))
+        .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+    else {
+        return fail("no FNV of the probe app's second key frame".into());
+    };
+    let path = workspace_root().join(DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let Some((CAPTURE_W, CAPTURE_H, raster)) = ppm_raster(&bytes) else {
+        return fail(format!("{} is not a 1920x1080 capture", path.display()));
+    };
+    // The cascade's place (706, 369), the client inside the frame's border
+    // and title band, as `desktop_windows_oracle_boot` reads it.
+    let shown = rect_fnv(raster, 714, 403, 640, 400);
+    if shown != last {
+        return fail(format!(
+            "the probe app's window shows FNV {shown:016x}, its last frame is {last:016x}"
+        ));
     }
     Ok(())
 }
