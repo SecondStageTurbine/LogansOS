@@ -6989,6 +6989,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while
+    // the port service runs. Its bind runs on the usb-ports kthread's 32 KiB
+    // stack; a bind frame that doesn't fit overflows it (CP-128).
+    TestScenario {
+        name: "usb_net_hotplug",
+        feature: "neo-test-usb-net-hotplug",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // i8042 lane: HMP `sendkey` into QEMU's own PS/2 keyboard (q35's i8042;
     // no USB keyboard is attached, so the keys reach it) must decode to the
     // exact HID key events, through IRQ1 on the I/O APIC. Control:
@@ -19363,6 +19373,15 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-mouse,bus=south.0,port=2.1");
     }
 
+    if scenario.name == "usb_net_hotplug" {
+        // B-33: an empty hub on root port 1 and a user netdev (built into
+        // QEMU, nothing leaves the runner); the script plugs a usb-net behind
+        // the hub (port 1.1), the deepest enumeration.
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+        qemu.arg("-device").arg("usb-hub,bus=xhci0.0,port=1");
+        qemu.args(["-netdev", "user,id=usbnet0"]);
+    }
+
     if scenario.name == "usb_hotplug" {
         // No input device at boot, only an empty hub on root port 1: the
         // script plugs the keyboard into root port 2, unplugs it, and plugs
@@ -19802,6 +19821,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         "neo_shell_builtins" => Some(ScenarioScript {
             steps: NEO_SHELL_BUILTINS_SERIAL_STEPS,
             transport: ScriptTransport::Serial,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "usb_net_hotplug" => Some(ScenarioScript {
+            steps: USB_NET_HOTPLUG_HMP_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
         }),
@@ -20327,6 +20352,23 @@ const HMP_PAUSE_1S: u8 = 0x80;
 const HMP_HOTPLUG_ADD_KBD: u8 = 0x86;
 const HMP_HOTPLUG_DEL_KBD: u8 = 0x87;
 const HMP_HOTPLUG_ADD_KBD_HUB: u8 = 0x88;
+/// B-33 `usb_net_hotplug`: a usb-net behind the hub.
+const HMP_HOTPLUG_ADD_NET_HUB: u8 = 0xAC;
+/// B-33 `usb_net_hotplug`: then a boot mouse behind the same hub.
+const HMP_HOTPLUG_ADD_MOUSE_HUB: u8 = 0xAD;
+
+/// B-33 `usb_net_hotplug`: plug the adapter behind the hub once the guest's
+/// port service runs.
+const USB_NET_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[
+    SerialScriptStep {
+        prompt: b"net-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_NET_HUB],
+    },
+    SerialScriptStep {
+        prompt: b"mouse-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_MOUSE_HUB],
+    },
+];
 
 /// usb_storage_unplug (#30): plug and pull the stick.
 const HMP_HOTPLUG_ADD_STICK: u8 = 0xA0;
@@ -20542,6 +20584,12 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
             Some("device_add usb-storage,drive=usbstick,bus=xhci0.0,port=2,id=hotstick\n")
         }
         HMP_HOTPLUG_DEL_STICK => Some("device_del hotstick\n"),
+        HMP_HOTPLUG_ADD_NET_HUB => {
+            Some("device_add usb-net,netdev=usbnet0,bus=xhci0.0,port=1.1,id=hotnet\n")
+        }
+        HMP_HOTPLUG_ADD_MOUSE_HUB => {
+            Some("device_add usb-mouse,bus=xhci0.0,port=1.2,id=hotmouse\n")
+        }
         // i8042 lane (`ps2_keyboard`): a shifted letter, an `E0` key, a
         // right-hand modifier, and the `E1` Pause sequence.
         0x82 => Some("sendkey shift-b\n"),

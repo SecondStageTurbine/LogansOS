@@ -963,6 +963,8 @@ const SCENARIO: &str = "usb_hid_mouse";
 const SCENARIO: &str = "usb_xhci_select";
 #[cfg(feature = "neo-test-usb-hotplug")]
 const SCENARIO: &str = "usb_hotplug";
+#[cfg(feature = "neo-test-usb-net-hotplug")]
+const SCENARIO: &str = "usb_net_hotplug";
 #[cfg(feature = "neo-test-ps2-keyboard")]
 const SCENARIO: &str = "ps2_keyboard";
 #[cfg(feature = "neo-test-ps2-key-repeat")]
@@ -1871,6 +1873,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-hid-mouse",
     feature = "neo-test-usb-xhci-select",
     feature = "neo-test-usb-hotplug",
+    feature = "neo-test-usb-net-hotplug",
     feature = "neo-test-usb-storage-unplug",
     feature = "neo-test-ps2-keyboard",
     feature = "neo-test-ps2-key-repeat",
@@ -2311,6 +2314,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-hid-mouse",
         feature = "neo-test-usb-xhci-select",
         feature = "neo-test-usb-hotplug",
+        feature = "neo-test-usb-net-hotplug",
         feature = "neo-test-usb-storage-unplug",
         feature = "neo-test-ps2-keyboard",
         feature = "neo-test-ps2-key-repeat",
@@ -6081,6 +6085,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-hotplug")]
     run_usb_hotplug();
+    #[cfg(feature = "neo-test-usb-net-hotplug")]
+    run_usb_net_hotplug();
     #[cfg(feature = "neo-test-ps2-keyboard")]
     run_ps2_keyboard();
     #[cfg(feature = "neo-test-ps2-key-repeat")]
@@ -32712,6 +32718,81 @@ fn run_usb_xhci_select() -> ! {
 /// enumerate both plugs, see the unplug, and the re-plugged keyboard must
 /// deliver. Its control never starts the service and FAILs
 /// `hotplug_not_bound`.
+/// B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while the
+/// port service runs. Its enumeration and `cdc_ecm::bind` run on the
+/// usb-ports kthread's stack (32 KiB, no guard page), the deepest place a
+/// class driver binds; a bind frame too big for it overflows into the heap
+/// beside it and the guest hangs or corrupts instead of reaching the PASS.
+/// Then a boot mouse is plugged behind the same hub, for `hid_mouse::bind`
+/// on the same stack. Hermetic: the adapter's netdev is QEMU's built-in user
+/// network; nothing is sent.
+#[cfg(feature = "neo-test-usb-net-hotplug")]
+fn run_usb_net_hotplug() -> ! {
+    use crate::drivers::usb::{self, cdc_ecm, hid_mouse, xhci};
+
+    fn wait_for(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
+        let start = crate::arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            if done() {
+                return true;
+            }
+            let now = crate::arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(start) >= ticks {
+                return false;
+            }
+            usb::nap_ticks(5);
+        }
+    }
+
+    if cdc_ecm::is_bound() {
+        fail("reason=net_bound_before_plug");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} net-hotplug=ready-for-plug",
+        SCENARIO
+    );
+    if !wait_for(1500, cdc_ecm::is_bound) {
+        let (passes, enumerated, detached) = xhci::hotplug::counters();
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=net_not_bound passes={} enumerated={} detached={}",
+            SCENARIO,
+            passes,
+            enumerated,
+            detached
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    // Then a boot mouse behind the same hub (port 1.2): `hid_mouse::bind`
+    // on the same kthread stack.
+    if hid_mouse::is_bound() {
+        fail("reason=mouse_bound_before_plug");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} mouse-hotplug=ready-for-plug",
+        SCENARIO
+    );
+    if !wait_for(1500, hid_mouse::is_bound) {
+        let (passes, enumerated, detached) = xhci::hotplug::counters();
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=mouse_not_bound passes={} enumerated={} detached={}",
+            SCENARIO,
+            passes,
+            enumerated,
+            detached
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    let (passes, enumerated, detached) = xhci::hotplug::counters();
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} usb_net_hotplug=ok bound=1 mouse=1 passes={} enumerated={} detached={}",
+        SCENARIO,
+        passes,
+        enumerated,
+        detached
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
 #[cfg(feature = "neo-test-usb-hotplug")]
 fn run_usb_hotplug() -> ! {
     use crate::drivers::usb::{self, hid_keyboard, xhci};

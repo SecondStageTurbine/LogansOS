@@ -2621,6 +2621,10 @@ neo-test-usb-xhci-select-control = ["neo-test-usb-xhci-select"]
 # `hotplug_not_bound`.
 neo-test-usb-hotplug = ["neo-test", "usb-hid", "usb-hotplug", "tick-sleep"]
 neo-test-usb-hotplug-control = ["neo-test-usb-hotplug"]
+# B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while the
+# port service runs: its bind runs on the usb-ports kthread's 32 KiB stack.
+# Then a boot mouse behind the same hub, the same stack, for `hid_mouse`.
+neo-test-usb-net-hotplug = ["neo-test", "usb-host", "usb-hid-mouse", "usb-hotplug", "tick-sleep"]
 # CP-81 control: `tick_sleep` never parks (every sleep is the old yield
 # loop). `usb_hotplug` must FAIL `tick_sleep_not_parked`.
 neo-test-tick-sleep-control = ["neo-test-usb-hotplug"]
