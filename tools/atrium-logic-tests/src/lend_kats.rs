@@ -340,3 +340,156 @@ mod decided {
         assert!(!d.refused());
     }
 }
+
+// ── Landing run 47735067681: a lend the WM gave up ends in step ─────────────
+
+mod given_up {
+    use super::super::atrium_lend::{
+        LEND_ABANDONED, LendError, Step, Tail, TailIo, Try, drive, tail,
+    };
+    use std::collections::VecDeque;
+
+    /// The peer's side of the channel, as a rendezvous: `parked` says whether
+    /// it waits in a receive (a send lands only then), `outbox` holds the
+    /// messages it is blocked sending, in order.
+    struct Peer {
+        parked: bool,
+        in_grant_receive: bool,
+        outbox: VecDeque<Vec<u8>>,
+        received: Vec<u8>,
+        released: u32,
+    }
+
+    impl TailIo for Peer {
+        fn try_send(&mut self, byte: u8) -> Try {
+            if !self.parked {
+                return Try::NotReady;
+            }
+            self.received.push(byte);
+            self.parked = false;
+            Try::Done
+        }
+        fn try_control(&mut self, expected: u8) -> Try {
+            match self.outbox.pop_front() {
+                None => Try::NotReady,
+                Some(m) if m == [expected] => Try::Done,
+                Some(_) => Try::Failed,
+            }
+        }
+        fn release_grant(&mut self) {
+            if self.in_grant_receive {
+                self.in_grant_receive = false;
+                self.released += 1;
+            }
+        }
+    }
+
+    fn peer() -> Peer {
+        Peer {
+            parked: false,
+            in_grant_receive: false,
+            outbox: VecDeque::new(),
+            received: Vec::new(),
+            released: 0,
+        }
+    }
+
+    /// The ADR-060 amendment's literal, not the constant the code sends.
+    #[test]
+    fn the_abandon_byte_is_x() {
+        assert_eq!(LEND_ABANDONED, 0x58);
+    }
+
+    #[test]
+    fn each_way_a_lend_is_given_up_owes_its_own_tail() {
+        let t = |e: LendError<()>, g| tail(&e, g);
+        assert_eq!(
+            t(LendError::TimedOut(Step::Offer), false),
+            Some(Tail::Abandon)
+        );
+        assert_eq!(
+            t(LendError::TimedOut(Step::Ready), false),
+            Some(Tail::TakeReady)
+        );
+        assert_eq!(
+            t(LendError::TimedOut(Step::Grant), false),
+            Some(Tail::Abandon)
+        );
+        assert_eq!(
+            t(LendError::Failed(Step::Grant), true),
+            Some(Tail::ReleaseGrant)
+        );
+        assert_eq!(
+            t(LendError::TimedOut(Step::Ack), false),
+            Some(Tail::TakeAck)
+        );
+        // A failed channel or a wrong byte: the peer is out of the lend.
+        for step in [Step::Offer, Step::Ready, Step::Ack] {
+            assert_eq!(t(LendError::Failed(step), false), None);
+        }
+        // `N` sent (the decision's refusal ends as `Failed(Grant)`, not granting).
+        assert_eq!(t(LendError::Failed(Step::Grant), false), None);
+        assert_eq!(t(LendError::Between(()), false), None);
+    }
+
+    #[test]
+    fn the_abandon_waits_for_the_peer_to_park_then_lands_once() {
+        let mut p = peer();
+        // The peer is still in its hold: nothing lands, the tail stays owed.
+        assert_eq!(drive(Tail::Abandon, &mut p), Some(Tail::Abandon));
+        assert_eq!(drive(Tail::Abandon, &mut p), Some(Tail::Abandon));
+        assert!(p.received.is_empty());
+        // It parks for the offer: `X` lands there, and nothing more is owed.
+        p.parked = true;
+        assert_eq!(drive(Tail::Abandon, &mut p), None);
+        assert_eq!(p.received, [LEND_ABANDONED]);
+    }
+
+    #[test]
+    fn a_late_ready_is_taken_then_answered_and_the_next_request_is_left_alone() {
+        // The PM's leg: timed out at Ready; the peer's late `R`, then (once
+        // answered) its next request.
+        let mut p = peer();
+        let mut owed = Some(Tail::TakeReady);
+        // Not sent yet.
+        owed = drive(owed.unwrap(), &mut p);
+        assert_eq!(owed, Some(Tail::TakeReady));
+        // The late `R`: taken, and the peer parks for the decision.
+        p.outbox.push_back(vec![b'R']);
+        p.parked = true;
+        owed = drive(owed.unwrap(), &mut p);
+        assert_eq!(owed, None);
+        assert_eq!(p.received, [LEND_ABANDONED]);
+        // The peer's next request (sent only after `X`) is on the channel
+        // untouched, for the session loop.
+        p.outbox.push_back(b"request header and body".to_vec());
+        assert_eq!(p.outbox.front().map(Vec::len), Some(23));
+    }
+
+    #[test]
+    fn a_wrong_byte_where_the_ready_is_owed_ends_the_tail() {
+        let mut p = peer();
+        p.outbox.push_back(b"not a control byte".to_vec());
+        assert_eq!(drive(Tail::TakeReady, &mut p), None);
+        assert!(p.received.is_empty());
+    }
+
+    #[test]
+    fn a_released_grant_stays_owed_until_the_caller_sees_the_peer_move_on() {
+        let mut p = peer();
+        assert_eq!(drive(Tail::ReleaseGrant, &mut p), Some(Tail::ReleaseGrant));
+        assert_eq!(p.released, 0);
+        p.in_grant_receive = true;
+        assert_eq!(drive(Tail::ReleaseGrant, &mut p), Some(Tail::ReleaseGrant));
+        assert_eq!(p.released, 1);
+    }
+
+    #[test]
+    fn a_late_ack_is_taken() {
+        let mut p = peer();
+        assert_eq!(drive(Tail::TakeAck, &mut p), Some(Tail::TakeAck));
+        p.outbox.push_back(vec![b'A']);
+        assert_eq!(drive(Tail::TakeAck, &mut p), None);
+        assert!(p.outbox.is_empty());
+    }
+}

@@ -1212,6 +1212,20 @@ pub static HOLD_PATH_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 /// armed` first.
 #[cfg(feature = "desktop-actions-probe")]
 pub static HOLD_LEND_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Landing run 47735067681's legs: where the next lent `OP_PERMISSION` holds
+/// until a key reaches Arthur (the script types it once the WM has said it
+/// gave the lend up), so the WM's bound runs out by sequence, not by time.
+/// `HOLD_KEY_OFFER`: before taking the offer; `HOLD_KEY_READY`: after taking
+/// it, before sending `R`.
+#[cfg(feature = "desktop-actions-probe")]
+pub static HOLD_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "desktop-actions-probe")]
+pub const HOLD_KEY_OFFER: u8 = 1;
+#[cfg(feature = "desktop-actions-probe")]
+pub const HOLD_KEY_READY: u8 = 2;
+/// After `G`, before the grant receive (Janus 820).
+#[cfg(feature = "desktop-actions-probe")]
+pub const HOLD_KEY_GRANT: u8 = 3;
 /// #138 re-check 4 (Dexter 515): the next yield or destroy waits this long
 /// after its request before taking the WM's reply (the reply is owed
 /// meanwhile, and the WM must deliver it before it leaves the session loop),
@@ -1268,8 +1282,8 @@ impl ArthurSurface {
         rights: libneo::CapRights,
     ) -> Result<(u32, Option<(Handle, alloc::string::String)>), i32> {
         use libneo::atrium_protocol::{
-            OP_PERMISSION, PERMISSION_PATH_MAX, Permission, STATUS_PERMISSION_GRANTED,
-            STATUS_PERMISSION_GRANTED_ALWAYS,
+            OP_PERMISSION, PERMISSION_PATH_MAX, Permission, STATUS_PERMISSION_GIVEN_UP,
+            STATUS_PERMISSION_GRANTED, STATUS_PERMISSION_GRANTED_ALWAYS,
         };
         if path.is_empty() || path.len() > PERMISSION_PATH_MAX {
             return Err(46);
@@ -1314,6 +1328,11 @@ impl ArthurSurface {
         if n <= 0 || n as usize > picked.len() {
             return Err(47);
         }
+        // The WM gave the request up before the path landed (no path is one
+        // byte).
+        if n == 1 && picked[0] == libneo::atrium_lend::LEND_ABANDONED {
+            return Ok((STATUS_PERMISSION_GIVEN_UP, None));
+        }
         let picked = core::str::from_utf8(&picked[..n as usize])
             .map(alloc::string::String::from)
             .map_err(|_| 47)?;
@@ -1347,11 +1366,29 @@ impl ArthurSurface {
                 }
             }
         }
+        #[cfg(feature = "desktop-actions-probe")]
+        if HOLD_KEY.load(core::sync::atomic::Ordering::Relaxed) == HOLD_KEY_OFFER {
+            self.hold_for_key(b"offer");
+        }
+        // Landing run 47735067681: every wait here ends. The WM answers each
+        // step, or, past its bound, owes the rest of the lend
+        // (`atrium_lend::Tail`): `X` where the offer or the decision goes, or a
+        // failed grant receive. Either is "given up": nothing is lent.
+        let given_up = Ok((STATUS_PERMISSION_GIVEN_UP, None));
         let mut offer = [0u8; 1];
-        if sys_recv(self.surface, &mut offer) != 1
-            || offer[0] != b'O'
-            || sys_send(self.surface, b"R") != 1
-        {
+        if sys_recv(self.surface, &mut offer) != 1 {
+            return Err(47);
+        }
+        match offer[0] {
+            b'O' => {}
+            libneo::atrium_lend::LEND_ABANDONED => return given_up,
+            _ => return Err(47),
+        }
+        #[cfg(feature = "desktop-actions-probe")]
+        if HOLD_KEY.load(core::sync::atomic::Ordering::Relaxed) == HOLD_KEY_READY {
+            self.hold_for_key(b"ready");
+        }
+        if sys_send(self.surface, b"R") != 1 {
             return Err(47);
         }
         // #138 re-check (Chad 3): the WM's decision. `LEND_NONE`: the lock
@@ -1365,9 +1402,19 @@ impl ArthurSurface {
             libneo::atrium_lend::LEND_NONE => {
                 return Ok((libneo::atrium_protocol::STATUS_PERMISSION_DENIED, None));
             }
+            libneo::atrium_lend::LEND_ABANDONED => return given_up,
             _ => return Err(47),
         }
-        let cap = libneo::sys_recv_grant(self.surface, rights).map_err(|_| 47)?;
+        #[cfg(feature = "desktop-actions-probe")]
+        if HOLD_KEY.load(core::sync::atomic::Ordering::Relaxed) == HOLD_KEY_GRANT {
+            self.hold_for_key(b"grant");
+        }
+        let cap = match libneo::sys_recv_grant(self.surface, rights) {
+            Ok(cap) => cap,
+            // The WM released the grant receive (it gave the grant up).
+            Err(libneo::EPIPE) => return given_up,
+            Err(_) => return Err(47),
+        };
         if sys_send(self.surface, b"A") != 1 {
             return Err(47);
         }
@@ -1375,16 +1422,13 @@ impl ArthurSurface {
     }
 
     /// Boot test (`desktop-actions-probe`, #138 re-check 2): a read request
-    /// for `path`, sent whole, whose reply is never taken: Arthur waits
-    /// `wait_ns` and returns without receiving (the WM must give it up, as
-    /// a refusal, and keep the lock live meanwhile).
+    /// for `path`, sent whole, whose reply Arthur doesn't take until a key
+    /// reaches him (the script types it once the WM has given the request up
+    /// and the lock is undone): the WM must give it up, as a refusal, keep the
+    /// lock live meanwhile, and owe him the reply (Janus 811 item 7: released
+    /// by that event, not by a timer).
     #[cfg(feature = "desktop-actions-probe")]
-    pub fn permission_unanswered(
-        &mut self,
-        path: &str,
-        intent: &str,
-        wait_ns: u64,
-    ) -> Result<(), i32> {
+    pub fn permission_unanswered(&mut self, path: &str, intent: &str) -> Result<u32, i32> {
         use libneo::atrium_protocol::{PERMISSION_READ, Permission};
         let request_id = self.next_request_id();
         let request = Request::Permission(Permission {
@@ -1401,12 +1445,40 @@ impl ArthurSurface {
         }
         crate::stage_b_log_bytes(b"DESKTOP arthur reply stall armed");
         crate::stage_b_log_newline();
+        self.hold_for_key(b"reply");
+        // Landing run 47735067681: the WM gave the request up, and owes its
+        // reply (the given-up status: a lend would have followed). Taken late,
+        // it lands.
+        recv_reply(
+            self.surface,
+            libneo::atrium_protocol::OP_PERMISSION,
+            request_id,
+        )
+        .map(|reply| reply.status)
+        .ok_or(49)
+    }
+
+    /// Boot test: hold a lend at `step` until a key reaches Arthur's focus,
+    /// logging `DESKTOP arthur late hold armed step=<step>`. A hold that
+    /// reaches its 60 s cap with no key logs `late hold capped`, which the
+    /// scenario fails on: the cap is a bound, never a pass (Janus 811 item 7).
+    #[cfg(feature = "desktop-actions-probe")]
+    fn hold_for_key(&self, step: &[u8]) {
+        HOLD_KEY.store(0, core::sync::atomic::Ordering::Relaxed);
+        crate::stage_b_log_bytes(b"DESKTOP arthur late hold armed step=");
+        crate::stage_b_log_bytes(step);
+        crate::stage_b_log_newline();
         let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
-        let until = now().saturating_add(wait_ns);
+        let until = now().saturating_add(60_000_000_000);
         while now() < until {
+            if let Ok(Some(_)) = self.poll_ascii() {
+                return;
+            }
             libneo::sys_sched_yield();
         }
-        Ok(())
+        crate::stage_b_log_bytes(b"DESKTOP arthur late hold capped step=");
+        crate::stage_b_log_bytes(step);
+        crate::stage_b_log_newline();
     }
 
     /// Boot test (`desktop-actions-probe`, #138 re-check, Chad 5): a read

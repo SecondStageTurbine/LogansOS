@@ -346,7 +346,34 @@ const PERMISSION1: &[SerialScriptStep] = &[
     ),
     // #138 re-check 3 (Chad): a done whose reply Arthur takes 10 s late;
     // Super+L must lock and draw meanwhile (the reply is owed, not waited).
-    step(b"LOCK unlocked", b"\x80donestall\n"),
+    // Landing run 47735067681: a lend of todo.txt the WM gives up, held by
+    // Arthur before the offer, then after it (before his `R`), each until
+    // the key the script types once the WM says what it owes him. He must
+    // hear "given up", and his next request must work.
+    step(b"LOCK unlocked", b"\x80lateoffer\n"),
+    step(b"PERMISSION given up owes=abandon", b"g"),
+    step(
+        b"DESKTOP arthur late lend done leg=offer",
+        b"\x80lateready\n",
+    ),
+    step(b"PERMISSION given up owes=take-ready", b"g"),
+    // Janus 820: held after `G`, before his grant receive, until the WM's
+    // release has fallen to its slow phase; then released, he must hear 36.
+    // No key may reach him meanwhile, so the idle lock (30 s after the last
+    // key) engages first, about 5 s before the slow phase (the WM's 5 s lend
+    // bound, then 30 s of fast tries). The password goes after the slow
+    // line; the unlock gives Arthur his route back, and the key ends his hold.
+    step(
+        b"DESKTOP arthur late lend done leg=ready",
+        b"\x80lategrant\n",
+    ),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"PERMISSION given up slow after=release-grant", P1),
+    step(b"LOCK unlocked", b"g"),
+    step(
+        b"DESKTOP arthur late lend done leg=grant",
+        b"\x80donestall\n",
+    ),
     step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"DESKTOP arthur done stall status=", P1),
     // #138 re-check 4 (Dexter 515): Esc's yield, whose reply Arthur takes
@@ -473,11 +500,17 @@ const PERMISSION2: &[SerialScriptStep] = &[
     step(b"LOCK unlocked", b"\x80stallreply\n"),
     step(b"DESKTOP arthur reply stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"PERMISSION refused reason=undelivered", P1),
+    // Janus 811 item 7: Arthur takes his stalled reply on a key, typed only
+    // after the WM gave it up and the lock is undone; he must hear 36.
+    step(b"LOCK unlocked", b"g"),
     // #138 re-check 4 (Dexter 515): a destroy whose reply Arthur takes 4 s
     // late, then his exit. The WM serves the lock meanwhile and delivers the
     // reply (while still locked) before it waits for the exit; after the
     // unlock, Home launches a new Arthur.
-    step(b"LOCK unlocked", b"\x80quithold\n"),
+    step(
+        b"DESKTOP arthur reply stall done status=",
+        b"\x80quithold\n",
+    ),
     step(
         b"DESKTOP arthur ack hold armed op=destroy",
         &[PAUSE, HMP_SUPER_L],
@@ -489,6 +522,10 @@ const PERMISSION2: &[SerialScriptStep] = &[
     step(b"DESKTOP arthur line=hi", b"\x80donestall\n"),
     step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"DESKTOP arthur done stall status=", P1),
+    // Boot 1's lategrant leg (Janus 820) unlocks once more than boot 2's
+    // legs, and the WM counts the same unlocks each boot: one more here.
+    step(b"LOCK unlocked", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
 ];
 
 // `\x80` is `HMP_PAUSE_1S` (a byte string can't name the const).
@@ -1865,6 +1902,38 @@ fn arthur_permission(
             "LOCK locked reason=sak",
             "PERMISSION lend refused reason=locked",
             "LOCK unlocked failures=0",
+            // Landing run 47735067681: a lend given up past its bound owes
+            // its tail; Arthur hears "given up" (36), and his next request is
+            // lent and done.
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "PERMISSION refused reason=undelivered action=read path=/neofs/todo.txt",
+            "PERMISSION given up owes=abandon",
+            "DESKTOP arthur permission action=read path=/neofs/todo.txt status=36",
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "DESKTOP arthur permission action=read path=/neofs/todo.txt status=30 always",
+            "PERMISSION done outcome=0 revoked=1",
+            "DESKTOP arthur late lend done leg=offer",
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "PERMISSION refused reason=undelivered action=read path=/neofs/todo.txt",
+            "PERMISSION given up owes=take-ready",
+            "PERMISSION given up took late=R",
+            "DESKTOP arthur permission action=read path=/neofs/todo.txt status=36",
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "DESKTOP arthur permission action=read path=/neofs/todo.txt status=30 always",
+            "PERMISSION done outcome=0 revoked=1",
+            "DESKTOP arthur late lend done leg=ready",
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "PERMISSION refused reason=undelivered action=read path=/neofs/todo.txt",
+            "PERMISSION given up owes=release-grant",
+            "LOCK locked reason=idle",
+            "PERMISSION given up slow after=release-grant",
+            "LOCK unlocked failures=0",
+            "DESKTOP arthur permission action=read path=/neofs/todo.txt status=36",
+            "PERMISSION given up done after=release-grant",
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "DESKTOP arthur permission action=read path=/neofs/todo.txt status=30 always",
+            "PERMISSION done outcome=0 revoked=1",
+            "DESKTOP arthur late lend done leg=grant",
             // #138 re-check 3 (Chad): the done's reply is owed, not waited
             // for: the lock engages and draws before Arthur takes it.
             "DESKTOP arthur done stall armed",
@@ -2053,6 +2122,15 @@ fn arthur_permission(
     log.push(Asked, 1, 0, e, "holdready");
     log.push(AllowedOnce, 1, 0, e, "holdready");
     log.push(Done, 1, action_log_core::DONE_LOCKED, e, "holdready");
+    // Landing run 47735067681: each given-up lend is lent from the record,
+    // revoked unreported, and refused as undelivered; the next is lent, done.
+    for late in ["lateoffer", "lateready", "lategrant"] {
+        log.push(LentFromRecord, 1, 0, t, late);
+        log.push(Done, 1, action_log_core::DONE_UNREPORTED, t, late);
+        log.push(Refused, 1, action_log_core::REFUSED_UNDELIVERED, t, late);
+        log.push(LentFromRecord, 1, 0, t, "latenext");
+        log.push(Done, 1, 0, t, "latenext");
+    }
     stalls(&mut log);
     log.push(Asked, 1, 0, e, "escapewait");
     log.push(AllowedOnce, 1, 0, e, "escapewait");
@@ -2196,6 +2274,35 @@ fn arthur_permission(
         ],
         "boot 2: the path allowed Always is lent from the record, with no prompt; a request stalled on its path or its intent can't keep the idle lock out",
     )?;
+    // Landing run 47735067681: the stalled reply is owed once given up, and
+    // Arthur, taking it late, hears "given up" (36).
+    require_serial_sequence(
+        scenario,
+        &second,
+        &[
+            "PERMISSION refused reason=undelivered action=read path=/neofs/todo.txt",
+            "PERMISSION given up owes=reply",
+            "DESKTOP arthur reply stall done status=36",
+        ],
+        "boot 2: a reply the WM gave up is owed, and Arthur, taking it late, hears it was given up",
+    )?;
+    absent(
+        scenario,
+        &second,
+        "DESKTOP arthur late hold capped",
+        "Arthur's stalled reply is released by the script's key, never by the cap",
+    )?;
+    require_serial_sequence(
+        scenario,
+        &first,
+        &[
+            // Each tail ends; which step it ends on depends on the pass that
+            // takes `R` (Janus 811 item 7: `R` and `X` may go in one).
+            "PERMISSION given up done after=",
+            "PERMISSION given up done after=",
+        ],
+        "boot 1: each given-up lend's tail is paid in full",
+    )?;
     log.push(LentFromRecord, 1, 0, t, rt);
     log.push(Done, 1, 0, t, rt);
     lock_hold(&mut log);
@@ -2223,6 +2330,7 @@ fn arthur_permission(
     for needle in [
         "DESKTOP arthur lend delay capped",
         "DESKTOP arthur lend delay unrouted",
+        "DESKTOP arthur late hold capped",
     ] {
         absent(
             scenario,

@@ -100,6 +100,11 @@ pub const STATUS_PERMISSION_UNDONE: u32 = 34;
 /// A0a: there was no write of Arthur's left to undo.
 #[cfg(any(feature = "atrium-permission", test))]
 pub const STATUS_PERMISSION_NOTHING_TO_UNDO: u32 = 35;
+/// Never sent by the WM: Arthur's reading of a lend the WM gave up
+/// (`atrium_lend::LEND_ABANDONED`, or a grant it released). The WM recorded
+/// the request refused as undelivered, and nothing is lent.
+#[cfg(any(feature = "atrium-permission", test))]
+pub const STATUS_PERMISSION_GIVEN_UP: u32 = 36;
 /// The longest path an `OP_PERMISSION` names.
 #[cfg(any(feature = "atrium-permission", test))]
 pub const PERMISSION_PATH_MAX: usize = 255;
