@@ -997,3 +997,234 @@ pub fn switch_route(
         run_checks(io, &checks, mismatch)
     }
 }
+
+// --- capture route (rung 3) ----------------------------------------------------------------
+
+/// Pin capabilities: input capable (bit 5); VREF 80% supported (bit 12 of
+/// the VREF field, bits 15:8).
+pub const PIN_CAP_INPUT: u32 = 1 << 5;
+pub const PIN_CAP_VREF_80: u32 = 1 << 12;
+/// Pin control: input enable; VREF field (bits 2:0) value for 80%.
+pub const PIN_CONTROL_IN: u8 = 0x20;
+pub const PIN_CONTROL_VREF_80: u8 = 0x04;
+/// Pin default-configuration device codes for capture.
+pub const DEVICE_LINE_IN: u8 = 0x8;
+pub const DEVICE_MIC_IN: u8 = 0xa;
+
+/// The capture route: an ADC, the widgets between it and an input pin
+/// (`hops[0]` is the ADC, each with the connection index it takes), and the
+/// pin.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct CaptureRoute {
+    pub adc: u8,
+    pub hops: Vec<Hop>,
+    pub pin: u8,
+    pub pin_device: u8,
+    /// The pin's control value: IN, plus VREF 80% when the pin offers it.
+    pub pin_control: u8,
+}
+
+/// Whether `w` is an ADC that records 48 kHz, 16-bit.
+fn adc_records(w: &Widget, afg_pcm: u32) -> bool {
+    if w.kind() != WidgetType::AudioIn {
+        return false;
+    }
+    let pcm = if w.caps & wcap::FORMAT_OVERRIDE != 0 {
+        w.pcm
+    } else {
+        afg_pcm
+    };
+    pcm & PCM_16BIT != 0 && pcm & PCM_48KHZ != 0
+}
+
+/// A usable capture pin: input-capable, connected, a mic or line in.
+fn capture_pin_rank(w: &Widget) -> Option<u8> {
+    if w.kind() != WidgetType::Pin
+        || w.pin_caps & PIN_CAP_INPUT == 0
+        || pin_connectivity(w.config) == CONNECTIVITY_NONE
+    {
+        return None;
+    }
+    let fixed = pin_connectivity(w.config) == CONNECTIVITY_FIXED;
+    match (pin_device(w.config), fixed) {
+        (DEVICE_MIC_IN, true) => Some(0),
+        (DEVICE_MIC_IN, false) => Some(1),
+        (DEVICE_LINE_IN, _) => Some(2),
+        _ => None,
+    }
+}
+
+/// Depth-first from `nid` (the ADC or a widget behind it) toward an input
+/// pin, in connection order; every reachable pin is offered to `found`
+/// with the path taken.
+fn capture_walk(
+    widgets: &[Widget],
+    nid: u8,
+    depth: usize,
+    path: &mut Vec<Hop>,
+    found: &mut impl FnMut(&Widget, &[Hop]),
+) {
+    let Some(w) = widget(widgets, nid) else {
+        return;
+    };
+    if w.kind() == WidgetType::Pin {
+        found(w, path);
+        return;
+    }
+    if depth + 1 >= MAX_DEPTH {
+        return;
+    }
+    match w.kind() {
+        WidgetType::AudioIn | WidgetType::Mixer | WidgetType::Selector => {}
+        _ => return,
+    }
+    for (i, &next) in w.conn.iter().enumerate() {
+        if path.iter().any(|h| h.nid == next) || next == nid {
+            continue;
+        }
+        path.push(Hop {
+            nid,
+            kind: w.kind(),
+            index: i as u8,
+            inputs: w.conn.len() as u8,
+        });
+        capture_walk(widgets, next, depth + 1, path, found);
+        path.pop();
+    }
+}
+
+/// Choose the capture route: among every (ADC, input pin) pair reachable
+/// within the depth limit, the best pin (an internal mic, then a jack mic,
+/// then line in), then the lowest ADC, then the first path found. Generic:
+/// no node numbers. `None` when no ADC reaches a usable pin.
+pub fn find_capture_route(widgets: &[Widget], afg_pcm: u32) -> Option<CaptureRoute> {
+    let mut best: Option<(u8, CaptureRoute)> = None;
+    let mut adcs: Vec<&Widget> = widgets.iter().filter(|w| adc_records(w, afg_pcm)).collect();
+    adcs.sort_by_key(|w| w.nid);
+    for adc in adcs {
+        let mut path = Vec::new();
+        capture_walk(widgets, adc.nid, 0, &mut path, &mut |pin, hops| {
+            let Some(rank) = capture_pin_rank(pin) else {
+                return;
+            };
+            if best.as_ref().is_some_and(|(r, _)| *r <= rank) {
+                return;
+            }
+            let vref = if pin.pin_caps & PIN_CAP_VREF_80 != 0 {
+                PIN_CONTROL_VREF_80
+            } else {
+                0
+            };
+            best = Some((
+                rank,
+                CaptureRoute {
+                    adc: adc.nid,
+                    hops: hops.to_vec(),
+                    pin: pin.nid,
+                    pin_device: pin_device(pin.config),
+                    pin_control: PIN_CONTROL_IN | vref,
+                },
+            ));
+        });
+    }
+    best.map(|(_, r)| r)
+}
+
+/// The capture amps opened at START and closed at STOP: `(nid, output,
+/// index, step)`, each at its 0 dB step (no boost): every hop's input amp
+/// at the connection it takes (an ADC's or mixer's amp is per input), and
+/// the pin's input amp.
+pub fn capture_amps(
+    widgets: &[Widget],
+    route: &CaptureRoute,
+    afg_amp_in: u32,
+) -> Vec<(u8, bool, u8, u8)> {
+    let caps_in = |w: &Widget| {
+        if w.caps & wcap::AMP_OVERRIDE != 0 {
+            w.amp_in
+        } else {
+            afg_amp_in
+        }
+    };
+    let mut amps = Vec::new();
+    for hop in &route.hops {
+        if let Some(w) = widget(widgets, hop.nid)
+            && w.caps & wcap::IN_AMP != 0
+        {
+            let index = if hop.kind == WidgetType::Selector {
+                0
+            } else {
+                hop.index
+            };
+            amps.push((w.nid, false, index, attenuated_step(caps_in(w), 0)));
+        }
+    }
+    if let Some(p) = widget(widgets, route.pin)
+        && p.caps & wcap::IN_AMP != 0
+    {
+        amps.push((p.nid, false, 0, attenuated_step(caps_in(p), 0)));
+    }
+    amps
+}
+
+/// The verbs that configure the capture route, muted, for `format` on
+/// stream `tag`: power, selects, pin control (IN, VREF), every amp muted,
+/// the ADC's format and stream.
+pub fn capture_setup_verbs(
+    cad: u8,
+    afg: u8,
+    widgets: &[Widget],
+    route: &CaptureRoute,
+    amps: &[(u8, bool, u8, u8)],
+    format: u16,
+    tag: u8,
+) -> Option<Vec<u32>> {
+    if tag == 0 || tag > 15 {
+        return None;
+    }
+    let mut v = Vec::new();
+    v.push(verb12(cad, afg, verb::SET_POWER_STATE, POWER_D0)?);
+    for nid in route.hops.iter().map(|h| h.nid).chain([route.pin]) {
+        if widget(widgets, nid).is_some_and(|w| w.caps & wcap::POWER_CONTROL != 0) {
+            v.push(verb12(cad, nid, verb::SET_POWER_STATE, POWER_D0)?);
+        }
+    }
+    for hop in &route.hops {
+        if hop.kind != WidgetType::Mixer && hop.inputs > 1 {
+            v.push(verb12(
+                cad,
+                hop.nid,
+                verb::SET_CONNECTION_SELECT,
+                hop.index,
+            )?);
+        }
+    }
+    v.extend(amp_verbs(cad, amps, true)?);
+    v.push(verb12(
+        cad,
+        route.pin,
+        verb::SET_PIN_CONTROL,
+        route.pin_control,
+    )?);
+    v.push(verb4(cad, route.adc, verb::SET_CONVERTER_FORMAT, format)?);
+    v.push(verb12(
+        cad,
+        route.adc,
+        verb::SET_CONVERTER_STREAM,
+        tag << 4,
+    )?);
+    Some(v)
+}
+
+/// Take the capture route out at teardown: amps muted, the pin's input off,
+/// the ADC off the stream.
+pub fn capture_release_verbs(
+    cad: u8,
+    route: &CaptureRoute,
+    amps: &[(u8, bool, u8, u8)],
+) -> Option<Vec<u32>> {
+    let mut v = amp_verbs(cad, amps, true)?;
+    v.push(verb12(cad, route.pin, verb::SET_PIN_CONTROL, 0)?);
+    v.push(verb12(cad, route.adc, verb::SET_CONVERTER_STREAM, 0)?);
+    Some(v)
+}

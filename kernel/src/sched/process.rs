@@ -1112,6 +1112,13 @@ pub enum Handle {
     /// `abi_logic::rights` (SUBMIT, CONTROL, QUERY).
     #[cfg(feature = "audio-hda")]
     AudioPlayback { cap_id: CapId, rights: CapRights },
+    /// OT-126 rung 3: the authority to open a capture (microphone) stream.
+    /// No object; minted only by `root_audio_capture_cap()` into a neo-test
+    /// fixture or the bring-up step. Semantic rights are
+    /// `abi_logic::capture_rights` (READ, CONTROL, QUERY); a capture cap
+    /// never opens playback and a playback cap never opens capture.
+    #[cfg(feature = "audio-capture")]
+    AudioCapture { cap_id: CapId, rights: CapRights },
     /// OT-126 rung 1B: an open playback stream, a child of the playback cap
     /// it was opened from. Counted per table entry (`retain_audio` /
     /// `release_audio`): when the last entry goes, the stream's authority
@@ -1187,6 +1194,8 @@ impl Handle {
             Handle::Pipe { cap_id, .. } => *cap_id,
             #[cfg(feature = "audio-hda")]
             Handle::AudioPlayback { cap_id, .. } | Handle::AudioStream { cap_id, .. } => *cap_id,
+            #[cfg(feature = "audio-capture")]
+            Handle::AudioCapture { cap_id, .. } => *cap_id,
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { cap_id, .. }
             | Handle::InputFocus { cap_id, .. }
@@ -1222,6 +1231,8 @@ impl Handle {
             Handle::Pipe { rights, .. } => *rights,
             #[cfg(feature = "audio-hda")]
             Handle::AudioPlayback { rights, .. } | Handle::AudioStream { rights, .. } => *rights,
+            #[cfg(feature = "audio-capture")]
+            Handle::AudioCapture { rights, .. } => *rights,
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { rights, .. }
             | Handle::InputFocus { rights, .. }
@@ -1277,6 +1288,8 @@ impl Handle {
             Handle::Pipe { .. } => hi::KIND_PIPE,
             #[cfg(feature = "audio-hda")]
             Handle::AudioPlayback { .. } => hi::KIND_AUDIO_PLAYBACK,
+            #[cfg(feature = "audio-capture")]
+            Handle::AudioCapture { .. } => hi::KIND_AUDIO_CAPTURE,
             #[cfg(feature = "audio-hda")]
             Handle::AudioStream { .. } => hi::KIND_AUDIO_STREAM,
             #[cfg(feature = "atrium-compositor-g1")]
@@ -1404,6 +1417,8 @@ impl Handle {
             },
             #[cfg(feature = "audio-hda")]
             Handle::AudioPlayback { .. } => Handle::AudioPlayback { cap_id, rights },
+            #[cfg(feature = "audio-capture")]
+            Handle::AudioCapture { .. } => Handle::AudioCapture { cap_id, rights },
             #[cfg(feature = "audio-hda")]
             Handle::AudioStream { stream, .. } => Handle::AudioStream {
                 stream,
@@ -1615,6 +1630,36 @@ pub fn root_audio_playback_cap() -> Handle {
             meta_rights::USE | meta_rights::DERIVE | meta_rights::GRANT | meta_rights::REVOKE,
             rights::ALL,
         ),
+    }
+}
+
+/// OT-126 rung 3: the capture root. Installed only into a neo-test capture
+/// fixture or the bring-up step; never into the product image (main.rs
+/// `compile_error!`). It stays with the process the kernel installed it in
+/// (Depak F5): no GRANT and no DERIVE, so it is never passed at spawn or
+/// over a channel and never duplicated, and its streams inherit the same
+/// meta rights. The kind refusals in spawn, grant and derive hold this
+/// even if the rights here change.
+#[cfg(feature = "audio-capture")]
+pub fn root_audio_capture_cap() -> Handle {
+    use crate::drivers::audio::abi_logic::capture_rights;
+    Handle::AudioCapture {
+        cap_id: alloc_cap_id(),
+        rights: CapRights::new(
+            meta_rights::USE | meta_rights::REVOKE,
+            capture_rights::READ | capture_rights::CONTROL | capture_rights::QUERY,
+        ),
+    }
+}
+
+/// OT-126 rung 3 (Depak F5): the capture cap, or a stream opened from it.
+/// Neither is derived, granted or passed at spawn by a process.
+#[cfg(feature = "audio-capture")]
+pub fn is_capture_authority(h: &Handle) -> bool {
+    match h {
+        Handle::AudioCapture { .. } => true,
+        Handle::AudioStream { stream, .. } => stream.is_capture(),
+        _ => false,
     }
 }
 
@@ -3820,6 +3865,12 @@ pub fn derive_handle(pid: ProcessId, h: u32, child_rights: CapRights) -> Result<
         if matches!(parent, Handle::ArthurStore { .. }) {
             return Err(EPERM);
         }
+        // OT-126 rung 3 (Depak F5): microphone authority is never derived
+        // by a process, by its kind, whatever its rights.
+        #[cfg(feature = "audio-capture")]
+        if is_capture_authority(&parent) {
+            return Err(EPERM);
+        }
         let parent_rights = parent.rights();
         if !parent_rights.has_meta(meta_rights::DERIVE) {
             return Err(EPERM);
@@ -4322,6 +4373,12 @@ pub fn complete_grant(
         // if a donor-side syscall ever let one into a channel.
         #[cfg(feature = "arthur-store")]
         if matches!(source, Handle::ArthurStore { .. }) {
+            return Err(GrantInstallError::GrantorMissingGrant);
+        }
+        // OT-126 rung 3 (Depak, relay 742): microphone authority likewise,
+        // whichever grant syscall offered it.
+        #[cfg(feature = "audio-capture")]
+        if is_capture_authority(&source) {
             return Err(GrantInstallError::GrantorMissingGrant);
         }
         let source_rights = source.rights();

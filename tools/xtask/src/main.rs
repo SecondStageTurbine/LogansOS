@@ -7188,6 +7188,76 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    TestScenario {
+        // OT-126 R3, relay 712: Janus F1: every stop fails; the indicator stays on, START again refused.
+        name: "audio_hda_capture_stopfail",
+        feature: "neo-test-audio-hda-capture-stopfail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R3, relay 712: Janus F2: ancestor revoke with non-zero staging and a failed first stop.
+        name: "audio_hda_capture_scrub_revoke",
+        feature: "neo-test-audio-hda-capture-scrub-revoke",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R3, relay 712: Janus F2: killed holder with non-zero staging and a failed first stop.
+        name: "audio_hda_capture_scrub_kill",
+        feature: "neo-test-audio-hda-capture-scrub-kill",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R3 (PM, 2026-12-25): the overrun's own stop fails; the dead slot is held until bring-up (B-32).
+        name: "audio_hda_capture_scrub_overrun",
+        feature: "neo-test-audio-hda-capture-scrub-overrun",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R3, relay 712: Janus F3: every framebuffer writer leaves the mic strip intact.
+        name: "audio_hda_capture_console",
+        feature: "neo-test-audio-hda-capture-console",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 rung 3 (plan §7): the bring-up step with its capture legs
+        // (tone, quiet) on QEMU: the path only; content is the Lenovo's.
+        name: "audio_hda_bringup_capture",
+        feature: "neo-test-audio-hda-bringup-capture",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 rung 3: neo-init reads the microphone through the public
+        // calls (QEMU's input is silence; the kernel's canary proves the
+        // device wrote each period); duplex, overrun and revoke legs; the
+        // kernel checks the indicator/DMA ordering record (PM decision D1).
+        name: "audio_hda_capture",
+        feature: "neo-test-audio-hda-capture",
+        user_feature: Some("audio-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 rung 3: the capture cap alone; START refused while the
+        // indicator isn't shown, STOP's discard, revoke of the cap above a
+        // running stream.
+        name: "audio_hda_capture_privacy",
+        feature: "neo-test-audio-hda-capture-privacy",
+        user_feature: Some("audio-capture-privacy-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -22249,6 +22319,14 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_recovery"
             | "audio_hda_revoke"
             | "audio_hda_bringup"
+            | "audio_hda_capture"
+            | "audio_hda_capture_privacy"
+            | "audio_hda_bringup_capture"
+            | "audio_hda_capture_stopfail"
+            | "audio_hda_capture_scrub_revoke"
+            | "audio_hda_capture_scrub_kill"
+            | "audio_hda_capture_scrub_overrun"
+            | "audio_hda_capture_console"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"

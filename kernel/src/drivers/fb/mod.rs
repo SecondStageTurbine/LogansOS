@@ -217,6 +217,118 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
     clear_screen(Color::BLACK);
 }
 
+// Every function in the kernel that stores to the framebuffer (OT-126 R3,
+// relays 741 and 762). The framebuffer's address leaves Limine only here
+// (`init`, which publishes it to the watchdog) and in `main.rs`'s one log
+// line, so these two files hold every store. In a capture build the
+// writers store only through three primitives that decide the strip
+// themselves (`fill_row_keep`, `store_px`, `copy_span`, built on the
+// host-tested `indicator_logic::split_span` and `in_keep`); a caller can't
+// skip the check. The kinds:
+// - `store`: a primitive; it holds the build's raw stores;
+// - `keep`: a writer; in a capture build it has no raw store of its own;
+// - `logic`: the watchdog, whose raster (`watchdog_paint_logic`, host-tested)
+//   never stores in the strip's rectangle;
+// - `strip`: the indicator itself; `boot`: runs before any capture.
+// `tools/audio-hda-logic-tests` checks this list against the store sites of
+// the capture build (code under `cfg(not(feature = "audio-capture"))` is the
+// capture-off build, unchanged). A text scan: it catches a raw store in a
+// new function, a new file or a `keep` writer, not a primitive whose own
+// check is broken; the primitives' arithmetic has its own host tests.
+//
+// fb-store: drivers/fb/mod.rs | unsafe fn show_refusal( | boot
+// fb-store: drivers/fb/mod.rs | pub unsafe fn init( | boot
+// fb-store: drivers/fb/mod.rs | unsafe fn fill_row_keep( | store
+// fb-store: drivers/fb/mod.rs | unsafe fn store_px( | store
+// fb-store: drivers/fb/mod.rs | unsafe fn copy_span( | store
+// fb-store: drivers/fb/mod.rs | fn draw_mic( | strip
+// fb-store: drivers/fb/mod.rs | fn fill(&self, | keep
+// fb-store: drivers/fb/mod.rs | fn clear_screen( | keep
+// fb-store: drivers/fb/mod.rs | pub fn plot( | keep
+// fb-store: drivers/fb/mod.rs | pub fn fill_rect( | keep
+// fb-store: drivers/fb/mod.rs | fn scroll_up_pixels( | keep
+// fb-store: drivers/fb/mod.rs | pub fn blit_rgba( | keep
+// fb-store: drivers/fb/mod.rs | pub fn copy_row_px( | keep
+// fb-store: watchdog.rs | fn paint( | logic
+
+/// OT-126 R3 (Janus F3, relay 712): while the microphone indicator is on, the
+/// kernel owns its strip against every framebuffer writer, not only the
+/// compositor's present. Each pixel primitive below skips the strip's pixels
+/// (`mic_keep`), so no writer — the kernel console, the progress console,
+/// a fill, a scroll, a blit — can cover it. Off, or without `audio-capture`,
+/// nothing is skipped.
+#[cfg(feature = "audio-capture")]
+#[inline]
+fn mic_keep(s: &FbState) -> Option<(usize, usize, usize, usize)> {
+    if crate::drivers::audio::indicator::is_on() {
+        crate::drivers::audio::indicator_logic::strip(s.width, s.height)
+    } else {
+        None
+    }
+}
+
+/// Fill row `yy`, columns `x..x_end` (inside the framebuffer), skipping the
+/// microphone strip while the indicator is on. One of the three stores of a
+/// capture build (with [`store_px`] and [`copy_span`]): each decides the
+/// strip itself, so a caller can't skip the check (OT-126 R3, relay 762).
+///
+/// # Safety
+/// `yy < s.height` and `x <= x_end <= s.width`.
+#[cfg(feature = "audio-capture")]
+unsafe fn fill_row_keep(s: &FbState, yy: usize, x: usize, x_end: usize, color: Color) {
+    use crate::drivers::audio::indicator_logic::split_span;
+    for (a, b) in split_span(mic_keep(s), yy, x, x_end) {
+        if a < b {
+            // SAFETY: the caller keeps the row and columns inside the
+            // framebuffer; `split_span` returns sub-ranges of them.
+            unsafe {
+                let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
+                slice::from_raw_parts_mut(row_ptr.add(a), b - a).fill(color.0);
+            }
+        }
+    }
+}
+
+/// Store one pixel, unless it is in the microphone strip while the
+/// indicator is on.
+///
+/// # Safety
+/// `x < s.width` and `y < s.height`.
+#[cfg(feature = "audio-capture")]
+#[inline]
+unsafe fn store_px(s: &FbState, x: usize, y: usize, v: u32) {
+    if crate::drivers::audio::indicator_logic::in_keep(mic_keep(s), x, y) {
+        return;
+    }
+    // SAFETY: the caller keeps (x, y) inside the framebuffer.
+    unsafe {
+        let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+        *row_ptr.add(x) = v;
+    }
+}
+
+/// Copy row `src_y`, columns `0..width`, onto row `y`, skipping the
+/// microphone strip while the indicator is on (`ptr::copy`: the scroll's
+/// rows may overlap in memory).
+///
+/// # Safety
+/// `y < s.height` and `src_y < s.height`.
+#[cfg(feature = "audio-capture")]
+unsafe fn copy_span(s: &FbState, y: usize, src_y: usize) {
+    use crate::drivers::audio::indicator_logic::split_span;
+    for (a, b) in split_span(mic_keep(s), y, 0, s.width) {
+        if a < b {
+            // SAFETY: both rows are inside the framebuffer; `split_span`
+            // returns sub-ranges of `0..width`.
+            unsafe {
+                let dst = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                let src = (s.base.as_ptr() as *mut u8).add(src_y * s.pitch_bytes) as *const u32;
+                core::ptr::copy(src.add(a), dst.add(a), b - a);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "fb-progress-console")]
 impl FbState {
     /// Fill a rectangle, clipped to the framebuffer.
@@ -229,9 +341,14 @@ impl FbState {
         // SAFETY: bounds clamped to the framebuffer above.
         unsafe {
             for yy in y..y_end {
-                let row_ptr =
-                    (self.base.as_ptr() as *mut u8).add(yy * self.pitch_bytes) as *mut u32;
-                slice::from_raw_parts_mut(row_ptr.add(x), x_end - x).fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(self, yy, x, x_end, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr =
+                        (self.base.as_ptr() as *mut u8).add(yy * self.pitch_bytes) as *mut u32;
+                    slice::from_raw_parts_mut(row_ptr.add(x), x_end - x).fill(color.0);
+                }
             }
         }
     }
@@ -334,6 +451,70 @@ pub fn dimensions() -> (usize, usize) {
     }
 }
 
+/// OT-126 rung 3: draw or clear the microphone indicator strip, as `want`
+/// says when asked under the framebuffer lock. Doesn't take the screen from
+/// the progress console. `Some(drawn_on)`, or `None` if there is no
+/// framebuffer or it is too small for the strip (then the indicator can't
+/// be shown and capture can't start). Takes the framebuffer lock: never
+/// call it under a lock held with interrupts off (CP-37).
+#[cfg(feature = "audio-capture")]
+pub fn mic_sync(want: impl FnOnce() -> bool) -> Option<bool> {
+    let guard = FB.lock();
+    let s = guard.as_ref()?;
+    let on = want();
+    draw_mic(s, on).then_some(on)
+}
+
+/// [`mic_sync`], then read the strip back under the same lock (Depak,
+/// check 1): `Some(true)` only if every pixel of the drawn strip is in the
+/// framebuffer. For the START acknowledgement, not every service pass.
+#[cfg(feature = "audio-capture")]
+pub fn mic_sync_checked(want: impl FnOnce() -> bool) -> Option<bool> {
+    let guard = FB.lock();
+    let s = guard.as_ref()?;
+    let on = want();
+    (draw_mic(s, on) && mic_strip_reads(s, on)).then_some(on)
+}
+
+#[cfg(feature = "audio-capture")]
+fn draw_mic(s: &FbState, on: bool) -> bool {
+    use crate::drivers::audio::indicator_logic as lamp;
+    let Some((x, y, w, h)) = lamp::strip(s.width, s.height) else {
+        return false;
+    };
+    for dy in 0..h {
+        // SAFETY: `strip` keeps the rectangle inside the framebuffer; the
+        // row pointer derives from Limine's valid base and pitch.
+        unsafe {
+            let row = (s.base.as_ptr() as *mut u8).add((y + dy) * s.pitch_bytes) as *mut u32;
+            for dx in 0..w {
+                let px = if on { lamp::pixel(dx, dy) } else { lamp::OFF };
+                core::ptr::write_volatile(row.add(x + dx), px);
+            }
+        }
+    }
+    true
+}
+
+/// Whether every pixel of the strip reads back as drawn `on` (or off).
+#[cfg(feature = "audio-capture")]
+fn mic_strip_reads(s: &FbState, on: bool) -> bool {
+    use crate::drivers::audio::indicator_logic as lamp;
+    let Some((x, y, w, h)) = lamp::strip(s.width, s.height) else {
+        return false;
+    };
+    (0..h).all(|dy| {
+        // SAFETY: as `draw_mic`.
+        let row =
+            unsafe { (s.base.as_ptr() as *const u8).add((y + dy) * s.pitch_bytes) as *const u32 };
+        (0..w).all(|dx| {
+            let want = if on { lamp::pixel(dx, dy) } else { lamp::OFF };
+            // SAFETY: inside the strip, inside the framebuffer.
+            unsafe { core::ptr::read_volatile(row.add(x + dx)) == want }
+        })
+    })
+}
+
 /// Fill the entire framebuffer with a single color.
 pub fn clear(color: Color) {
     take_screen();
@@ -347,9 +528,14 @@ fn clear_screen(color: Color) {
         // which is at least `s.height * s.width` u32s.
         unsafe {
             for y in 0..s.height {
-                let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
-                let row = slice::from_raw_parts_mut(row_ptr, s.width);
-                row.fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(s, y, 0, s.width, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                    let row = slice::from_raw_parts_mut(row_ptr, s.width);
+                    row.fill(color.0);
+                }
             }
         }
     }
@@ -363,6 +549,12 @@ pub fn plot(x: usize, y: usize, color: Color) {
             return;
         }
         // SAFETY: bounds checked above.
+        #[cfg(feature = "audio-capture")]
+        unsafe {
+            store_px(s, x, y, color.0)
+        };
+        // SAFETY: bounds checked above.
+        #[cfg(not(feature = "audio-capture"))]
         unsafe {
             let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
             *row_ptr.add(x) = color.0;
@@ -382,9 +574,14 @@ pub fn fill_rect(x: usize, y: usize, w: usize, h: usize, color: Color) {
         // SAFETY: bounds clamped above.
         unsafe {
             for yy in y..y_end {
-                let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
-                let row = slice::from_raw_parts_mut(row_ptr.add(x), x_end - x);
-                row.fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(s, yy, x, x_end, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
+                    let row = slice::from_raw_parts_mut(row_ptr.add(x), x_end - x);
+                    row.fill(color.0);
+                }
             }
         }
     }
@@ -402,15 +599,25 @@ fn scroll_up_pixels(rows: usize, color: Color) {
         // ranges while scrolling toward lower addresses.
         unsafe {
             for y in 0..s.height.saturating_sub(rows) {
-                let dst = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
-                let src =
-                    (s.base.as_ptr() as *mut u8).add((y + rows) * s.pitch_bytes) as *const u32;
-                core::ptr::copy(src, dst, s.width);
+                #[cfg(feature = "audio-capture")]
+                copy_span(s, y, y + rows);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let dst = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                    let src =
+                        (s.base.as_ptr() as *mut u8).add((y + rows) * s.pitch_bytes) as *const u32;
+                    core::ptr::copy(src, dst, s.width);
+                }
             }
             for y in s.height.saturating_sub(rows)..s.height {
-                let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
-                let row = slice::from_raw_parts_mut(row_ptr, s.width);
-                row.fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(s, y, 0, s.width, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                    let row = slice::from_raw_parts_mut(row_ptr, s.width);
+                    row.fill(color.0);
+                }
             }
         }
     }
@@ -450,7 +657,6 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
                     if dst_x >= s.width {
                         continue;
                     }
-
                     let src_i = (src_y * w + src_x) * 4;
                     let r = rgba[src_i] as u32;
                     let g = rgba[src_i + 1] as u32;
@@ -463,7 +669,12 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
 
                     let dst = row_ptr.add(dst_x);
                     if a == 255 {
-                        *dst = Color::rgb(r as u8, g as u8, b as u8).0;
+                        #[cfg(feature = "audio-capture")]
+                        store_px(s, dst_x, dst_y, Color::rgb(r as u8, g as u8, b as u8).0);
+                        #[cfg(not(feature = "audio-capture"))]
+                        {
+                            *dst = Color::rgb(r as u8, g as u8, b as u8).0;
+                        }
                         continue;
                     }
 
@@ -476,7 +687,17 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
                     let out_g = (g * a + old_g * inv_a + 127) / 255;
                     let out_b = (b * a + old_b * inv_a + 127) / 255;
 
-                    *dst = Color::rgb(out_r as u8, out_g as u8, out_b as u8).0;
+                    #[cfg(feature = "audio-capture")]
+                    store_px(
+                        s,
+                        dst_x,
+                        dst_y,
+                        Color::rgb(out_r as u8, out_g as u8, out_b as u8).0,
+                    );
+                    #[cfg(not(feature = "audio-capture"))]
+                    {
+                        *dst = Color::rgb(out_r as u8, out_g as u8, out_b as u8).0;
+                    }
                 }
             }
         }
@@ -494,7 +715,25 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
 pub fn with_present<R>(f: impl FnOnce(Option<PresentTarget<'_>>) -> R) -> R {
     take_screen();
     let guard = FB.lock();
-    f(guard.as_ref().map(|s| PresentTarget { s }))
+    // Without capture: exactly the expression it was (the kill-switch build
+    // must not change).
+    #[cfg(not(feature = "audio-capture"))]
+    {
+        f(guard.as_ref().map(|s| PresentTarget { s }))
+    }
+    #[cfg(feature = "audio-capture")]
+    {
+        let r = f(guard.as_ref().map(|s| PresentTarget { s }));
+        // OT-126 rung 3: the microphone indicator is drawn last, over the frame
+        // just copied, under the same lock, so no process's frame can leave it
+        // covered.
+        if crate::drivers::audio::indicator::is_on()
+            && let Some(s) = guard.as_ref()
+        {
+            draw_mic(s, true);
+        }
+        r
+    }
 }
 
 /// Access token proving the framebuffer lock is held (constructed only by
@@ -510,16 +749,27 @@ impl PresentTarget<'_> {
     /// Copy `src` (whole little-endian XRGB8888 pixels, `src.len() % 4 == 0`)
     /// to the row `dst_y`, starting at pixel `dst_x`. Clipped against the
     /// framebuffer bounds.
+    /// The microphone strip reads back as drawn on, read under the lock
+    /// this batch holds (the gate's look inside a present).
+    #[cfg(all(feature = "neo-test", feature = "audio-capture"))]
+    pub fn mic_strip_shows_on(&self) -> bool {
+        mic_strip_reads(self.s, true)
+    }
+
     pub fn copy_row_px(&self, dst_x: usize, dst_y: usize, src: &[u8]) {
         if dst_y >= self.s.height || dst_x >= self.s.width {
             return;
         }
         let px = (src.len() / 4).min(self.s.width - dst_x);
+        // OT-126 R3 (Janus, relay 741): while the microphone indicator is
+        // on, a client frame never lands on its strip, not even until the
+        // overlay after the batch redraws it.
         // SAFETY: dst_y/dst_x bounds-checked above, `px` clipped to the row
         // remainder; the row pointer derives from Limine's valid base+pitch.
         // Source pixels are read as unaligned little-endian u32s (frame
         // chunks are 4-byte multiples but carry no alignment guarantee).
         unsafe {
+            #[cfg(not(feature = "audio-capture"))]
             let row_ptr =
                 (self.s.base.as_ptr() as *mut u8).add(dst_y * self.s.pitch_bytes) as *mut u32;
             for i in 0..px {
@@ -529,7 +779,12 @@ impl PresentTarget<'_> {
                     src[i * 4 + 2],
                     src[i * 4 + 3],
                 ]);
-                *row_ptr.add(dst_x + i) = v;
+                #[cfg(feature = "audio-capture")]
+                store_px(self.s, dst_x + i, dst_y, v);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    *row_ptr.add(dst_x + i) = v;
+                }
             }
         }
     }

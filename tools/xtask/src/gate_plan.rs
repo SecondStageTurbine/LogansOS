@@ -146,6 +146,8 @@ const NON_CORE_PATHS: &[&str] = &[
     "kernel/src/persist_logic.rs",
     "kernel/src/user_fault_logic.rs",
     "kernel/src/watchdog_timeline_logic.rs",
+    // OT-126 R3: the freeze watchdog's raster (host-tested).
+    "kernel/src/watchdog_paint_logic.rs",
     // Pure logic helpers inside the core directories.
     "kernel/src/sched/cap_graph_logic.rs",
     "kernel/src/sched/file_cap_logic.rs",

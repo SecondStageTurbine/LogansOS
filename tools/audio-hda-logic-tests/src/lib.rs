@@ -38,8 +38,39 @@ mod abi_logic;
 #[path = "../../../kernel/src/drivers/audio/codec_logic.rs"]
 mod codec_logic;
 
+#[allow(dead_code)]
+#[path = "../../../kernel/src/drivers/audio/indicator_logic.rs"]
+mod indicator_logic;
+
+// The kernel's path to it, for `watchdog_paint_logic`.
+mod drivers {
+    pub mod audio {
+        pub(crate) use crate::indicator_logic;
+    }
+}
+
+// OT-126 R3 (relay 762): the freeze watchdog's raster. Only the tests call it.
+#[allow(dead_code)]
+#[path = "../../../kernel/src/watchdog_paint_logic.rs"]
+mod watchdog_paint_logic;
+
+/// The playback fixture's tables, which the capture measures correlate
+/// against (`crate::audio_fixture` in the file below).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_fixture.rs"]
+mod audio_fixture;
+
+/// Rung 3: the bring-up step's capture measures (its tests run here; libneo
+/// itself can't build host tests).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_measure.rs"]
+mod audio_measure;
+
 #[cfg(test)]
 mod abi_tests;
+
+#[cfg(test)]
+mod capture_tests;
 
 #[cfg(test)]
 mod codec_tests;
