@@ -2267,6 +2267,7 @@ dependencies = [
  "ipc-channel",
  "libz-sys",
  "neo-crt",
+ "neo-font-store",
  "neo-std-pal",
  "servo-background-hang-monitor-api",
  "servo-base",
