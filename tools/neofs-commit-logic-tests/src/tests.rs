@@ -360,3 +360,71 @@ fn a_cancelled_free_is_no_longer_deferred() {
     f.cancel(99);
     assert_eq!(f.len(), 1);
 }
+
+/// The raw drain pass's callers in `source`: each `drain_pass(` that is not
+/// the function's own definition, with the function it is called from.
+fn raw_drain_pass_callers(source: &str) -> Vec<String> {
+    let mut callers = Vec::new();
+    let mut current = String::from("(top level)");
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let after_vis = trimmed
+            .strip_prefix("pub(super) ")
+            .or_else(|| trimmed.strip_prefix("pub(crate) "))
+            .or_else(|| trimmed.strip_prefix("pub "))
+            .unwrap_or(trimmed);
+        if let Some(rest) = after_vis.strip_prefix("fn ") {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if name == "drain_pass" {
+                continue; // the definition
+            }
+            current = name;
+        }
+        if !trimmed.starts_with("//") && trimmed.contains("drain_pass(") {
+            callers.push(current.clone());
+        }
+    }
+    callers
+}
+
+/// Source guard for CP-113 (OT-100 R3): every drain pass of a NeoFS mount
+/// goes through `pass_locked`, which checks the volume's loss after taking
+/// the drain lock and latches a failure under the same hold. A pass that
+/// calls `drain_pass` directly can write to a device after the volume was
+/// flipped read-only.
+///
+/// OT-101's rebase found exactly that: a throttle drain written before R3
+/// landed applied cleanly on top of it and skipped the check.
+#[test]
+fn every_drain_pass_goes_through_pass_locked() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src/fs/neofs/cache.rs");
+    let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+
+    assert!(
+        source.contains("fn pass_locked("),
+        "`pass_locked` is gone; this guard needs the new name"
+    );
+    assert_eq!(
+        raw_drain_pass_callers(&source),
+        ["pass_locked"],
+        "a drain pass bypasses `pass_locked` (CP-113)"
+    );
+
+    // Seeded negative control: the defect, planted, is caught and named.
+    let planted = format!(
+        "{source}\nimpl NeoFsBlockCache {{\n    fn throttle_again(&self) {{\n        \
+         let _ = drain_pass(&self.device, &self.inner, &self.durable_generation, None, false);\n    \
+         }}\n}}\n"
+    );
+    assert_eq!(
+        raw_drain_pass_callers(&planted),
+        ["pass_locked", "throttle_again"]
+    );
+    // A mention in a comment is not a call.
+    let commented = format!("{source}\n// drain_pass( in a comment\n");
+    assert_eq!(raw_drain_pass_callers(&commented), ["pass_locked"]);
+}
