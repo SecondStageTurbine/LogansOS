@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       # OT-58 (docs/THINK-2026-11-01-ot58-tiered-gate.md): `full` is the gate
-      # as it always was (4 QEMU shards). `quick` runs one QEMU job instead:
+      # as it always was (8 QEMU shards). `quick` runs one QEMU job instead:
       # the 31-scenario smoke list plus the scenarios the branch adds or edits
       # (`cargo neo-test --tier quick`), within a 12-minute budget.
       tier:
-        description: "full (4 QEMU shards) or quick (the smoke tier)"
+        description: "full (8 QEMU shards) or quick (the smoke tier)"
         type: choice
         options: [full, quick]
         default: full
@@ -137,9 +137,9 @@ jobs:
       batch_members: ${{ steps.batch.outputs.members }}
       batch_tree: ${{ steps.batch.outputs.tree }}
       # OT-58: the QEMU matrix. `["quick"]` (one smoke job) for a PR or a
-      # `tier: quick` dispatch; the four shards otherwise.
+      # `tier: quick` dispatch; the eight shards otherwise.
       shards: ${{ steps.tier.outputs.shards }}
-      # "true" when this run is the full tier (4 shards): a dispatch with
+      # "true" when this run is the full tier (8 shards): a dispatch with
       # tier: full, the schedule, or a PR that gate-plan puts in full-alone.
       # "false" for the quick tier and for `main`'s push run (host-only).
       full: ${{ steps.tier.outputs.full }}
@@ -164,7 +164,7 @@ jobs:
       # OT-58 (THINK 2.3; Dexter #45 item 2): a PR or a `tier: quick` dispatch
       # takes the quick tier only if gate-plan says so. A diff in the
       # concurrency core, the test machinery, the workflow or the build
-      # configuration (or one gate-plan can't classify) gets the 4 shards on
+      # configuration (or one gate-plan can't classify) gets the 8 shards on
       # this same run: the full tier on its own.
       - name: Checkout (tier plan)
         if: github.event_name == 'pull_request' || inputs.tier == 'quick'
@@ -222,7 +222,7 @@ jobs:
             fi
             echo "mode=full" >> "$GITHUB_OUTPUT"
             echo "full=true" >> "$GITHUB_OUTPUT"
-            echo 'shards=[1,2,3,4]' >> "$GITHUB_OUTPUT"
+            echo 'shards=[1,2,3,4,5,6,7,8]' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$EVENT" = push ]; then
@@ -243,7 +243,7 @@ jobs:
             if [ "$tier" = quick ]; then
               full=false
             else
-              echo "::notice::gate-plan: ${tier:-no tier}, so this run is the full tier (4 QEMU shards). $(sed -n 's/^reasons=//p' <<<"$plan")"
+              echo "::notice::gate-plan: ${tier:-no tier}, so this run is the full tier (8 QEMU shards). $(sed -n 's/^reasons=//p' <<<"$plan")"
             fi
           fi
           echo "full=$full" >> "$GITHUB_OUTPUT"
@@ -254,7 +254,7 @@ jobs:
             echo 'shards=["quick"]' >> "$GITHUB_OUTPUT"
           else
             [ "$EVENT" = push ] && echo "mode=host" >> "$GITHUB_OUTPUT" || echo "mode=full" >> "$GITHUB_OUTPUT"
-            echo 'shards=[1,2,3,4]' >> "$GITHUB_OUTPUT"
+            echo 'shards=[1,2,3,4,5,6,7,8]' >> "$GITHUB_OUTPUT"
           fi
 
       # OT-58 S2b: resolve a batch once (heads, quick-green, gate-plan, tree).
@@ -288,12 +288,12 @@ jobs:
           cat "$RUNNER_TEMP/batch-plan.out" >> "$GITHUB_OUTPUT"
 
   neo-test:
-    name: ${{ matrix.shard == 'quick' && 'QEMU smoke (quick tier)' || matrix.shard == 'bisect' && 'QEMU bisect leg (named scenarios)' || format('QEMU Integration Tests (shard {0}/4)', matrix.shard) }}
+    name: ${{ matrix.shard == 'quick' && 'QEMU smoke (quick tier)' || matrix.shard == 'bisect' && 'QEMU bisect leg (named scenarios)' || format('QEMU Integration Tests (shard {0}/8)', matrix.shard) }}
     # OT-58 S2: no longer waits for host-checks and product-build. On hosted
     # runners a slot is the scarce thing, not minutes, and the quick tier's
     # critical path is its smoke job alone (THINK 2.1).
     needs: [nightly-skip]
-    # HERMETICITY (gate invariant): every scenario in this 4-shard QEMU gate
+    # HERMETICITY (gate invariant): every scenario in this 8-shard QEMU gate
     # MUST be hermetic — no dependence on the live internet or any other
     # host-variable input. A scenario that needs real external network is
     # reclassified out of the gate as a bare-metal/network-gated scenario (the
@@ -303,7 +303,7 @@ jobs:
     # gate must mean "the code is correct," never "the runner cooperated."
     #
     # QEMU-GATE POLICY (revised 2026-07-09, PL-approved — the redundant-main-gate fix):
-    # The full 4-shard QEMU gate runs on **manual branch dispatch** (the coder/PM
+    # The full 8-shard QEMU gate runs on **manual branch dispatch** (the coder/PM
     # pre-merge close-gate, at the exact tree) and the **nightly schedule** (the
     # main integration net). It does NOT run on push-to-main. Rationale: every
     # branch is already QEMU-gated via workflow_dispatch at its exact tree before
@@ -330,13 +330,18 @@ jobs:
     # every timeout rebuilt QEMU next run: a vicious cycle. The 90-min band-aid
     # let a run finally complete; this is the durable fix.
     #
-    # The suite is now sharded 4 ways across parallel jobs via
-    # `cargo neo-test --shard i/4`. xtask uses a deterministic cost-aware
+    # The suite is sharded 8 ways across parallel jobs via
+    # `cargo neo-test --shard i/8` (4 ways until 2026-12-05; each shard then
+    # ran 70-120 min). xtask balances the shards by each scenario's measured
+    # wall time (tools/xtask/data/shard-timings.tsv), deterministically, so
+    # they finish together. The number 8 is CI_QEMU_SHARDS in xtask, and a
+    # host test holds this file and scripts/batch-plan.sh to it.
+    # (The older note:) xtask uses a deterministic cost-aware
     # partition so timeout-heavy scenarios do not pile onto one shard when the
     # suite order changes. The dev container is reused from the buildx layer
     # cache (keyed on the Dockerfile only, so a kernel/doc commit does NOT
     # recompile QEMU). The shard-coverage gate in the host-checks job proves the
-    # 4-way partition is complete + disjoint — KEEP that gate's N in sync with
+    # 8-way partition is complete + disjoint — KEEP that gate's N in sync with
     # this matrix. Cargo caches are restored below, but not saved from these QEMU
     # jobs: self-hosted target uploads can run for 30+ min after a shard has
     # already passed.
@@ -607,9 +612,9 @@ jobs:
                 exec cargo neo-test $SCENARIOS --keep-going $rerun
               fi
               if [ -n "$BATCH" ]; then
-                exec cargo neo-test --shard "$SHARD/4" --keep-going $rerun
+                exec cargo neo-test --shard "$SHARD/8" --keep-going $rerun
               fi
-              exec cargo neo-test --shard "$SHARD/4"
+              exec cargo neo-test --shard "$SHARD/8"
             '
 
       # OT-58 S2: the quick tier's budget (THINK 2.1). Twelve minutes of
@@ -1085,13 +1090,14 @@ jobs:
           # feature, which only files-core turns on).
           cargo test -p i18n-core --features files
 
-      # Sharding coverage gate: prove the 4-way neo-test partition the QEMU
+      # Sharding coverage gate: prove the 8-way neo-test partition the QEMU
       # matrix uses is complete + pairwise-disjoint, so sharding can never
       # produce a false green by dropping (or double-running) a scenario. The
-      # `4` here MUST match the `matrix.shard` list in the neo-test job above.
+      # `8` here MUST match the `matrix.shard` list in the neo-test job above
+      # (a host test in xtask checks that it does).
       # Exits non-zero (failing the job) on any gap or overlap.
-      - name: neo-test shard coverage (4-way partition is complete + disjoint)
-        run: cargo run -p xtask -- shard-coverage 4
+      - name: neo-test shard coverage (8-way partition is complete + disjoint)
+        run: cargo run -p xtask -- shard-coverage 8
 
       # OT-61: crates vendored by `cargo vendor` (third_party/*/vendor) are
       # reached through [patch] paths, which Cargo never checksums. Every file
@@ -1705,7 +1711,7 @@ jobs:
           [ "$missing" -lt 0 ] && missing=0
 
           green=true
-          [ "$MODE" = full ] && [ "$FULL" = true ] && [ "$k" -eq 4 ] || green=false
+          [ "$MODE" = full ] && [ "$FULL" = true ] && [ "$k" -eq 8 ] || green=false
           for r in "$PLAN_RESULT" "$QEMU_RESULT" "$HOST_RESULT" "$BUILD_RESULT" "$RNG_RESULT" "$XSAVE_RESULT" "$FUZZ_RESULT"; do
             [ "$r" = success ] || green=false
           done
@@ -1754,7 +1760,7 @@ jobs:
                 echo "**Verdict: prefix ${PREFIX} fails.** A bisect leg is never merge evidence."
               fi
             elif [ "$green" = true ]; then
-              echo "**Verdict: GREEN, full tier (4 shards + host, build, RNG boot, fuzz) on tree \`$TREE\`. Merge evidence: yes.**"
+              echo "**Verdict: GREEN, full tier (8 shards + host, build, RNG boot, fuzz) on tree \`$TREE\`. Merge evidence: yes.**"
             else
               echo "**Verdict: NOT GREEN. Merge evidence: no.**"
             fi

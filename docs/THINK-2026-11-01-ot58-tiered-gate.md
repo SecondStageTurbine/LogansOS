@@ -331,6 +331,14 @@ jobs before S2a. The RNG seed boot (#43) and the fuzz job run only in the full t
 | 4 seats + a batch, K = 6 (after S3) | 22 | no: 2 jobs queue. S3 either keeps K = 4 while four seats gate, or accepts the queue. |
 | A landing's `main` run + 4 seats | 14 | yes. The batch has finished before it lands, so the two never overlap. |
 
+*As built (2026-12-05): K = 8, and the 20-job figure is out of date.* The full tier's suite runs as 8 shards
+balanced by each scenario's measured wall time (about 51 minutes each by the estimate, against 70 to 120 for the 4),
+so a full tier is 8 + 8 = 16 job instances, 12 at once. The tables above assume the free tier's 20 concurrent jobs.
+Measured over the 12 hours to 2026-12-05 06:00 UTC, the ceiling is 40: never more than 40 jobs ran in any minute,
+38 to 40 ran in 223 of 600 minutes, and at 06:03 UTC exactly 40 were running with 25 queued. So the rule below is
+stricter than it needs to be on count, and it misses the real constraint, which is job-minutes: the account was at
+its ceiling about a third of the time. CLAUDE.md's "QEMU stagger" paragraph carries the current wording.
+
 **Scheduling rule (F19, F20):**
 - The PM dispatches a batch only when at most 4 quick tiers are running (4 × 3 + 8 = 20 at K = 4).
 - While a batch runs, a fifth seat's quick tier queues for at most one smoke duration (about 13 min). That is

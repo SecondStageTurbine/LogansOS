@@ -19,20 +19,20 @@ There is **one PL** (JC — the human lead), **one PM** (Claude), and **eight CL
   - **Oracle** — a main-tier coder (added 2026-06-22); builds the OS. On par with Cerebro/Jarvis/Janus.
   - **Chad** — a main-tier coder (added 2026-07-10); a **frontier model on the Codex CLI** (same setup as Jarvis/Janus; branches `codex/…-chad`); builds the OS. On par with Cerebro/Jarvis/Janus/Oracle — runs the full kernel + QEMU loop (not scope-limited like Prometheus).
 - **The OpenCode CLI coders (open-weight models)** — the PL runs each through the **OpenCode** CLI; the PM scores/verifies their diffs the same verify-before-merge way:
-  - **Prometheus = Qwen-27B.** Originally the research / doc-cleanup / light-coding seat; the 2026-06-19 open-weight A/B proved it **main-tier on un-gameable cells** (2× BINDING PASS — incl. the OT-24 per-CPU-guard fix that **shipped to `main` as `3724ad1`**). Free (local). Still the strongest research seat. **SCOPE (PL decision 2026-06-22): Prometheus is scoped to research/design THINKs, prior-art/trap-mining, doc & consolidation support, and *bounded HOST-only builds* (host KATs/oracles/tooling — push-CI only). Kernel-touching / QEMU-gated builds route to the main-tier CLI coders (Cerebro/Jarvis/Janus/Oracle) — do NOT dispatch Prometheus a build whose gate needs the 4-shard QEMU `workflow_dispatch`. Rationale: reliable design + host-cell record, but recurring *close-gate under-runs* on gated builds (M2 3× xtask-wiring + false infra-attribution → reassigned; L1 skipped `fmt`, reported green w/o URL while push-CI was red; F3 stale base + cited only push-CI, no QEMU gate). The verify-before-merge funnel caught all three, but each cost a bounce — the code was usually fine; the kernel-touching *release ritual* (rebase-freshness, the mandatory QEMU gate, honest CI-URL citation, failure attribution) is the unreliable axis. Scope to strengths; the cheapest capable research seat is best spent there.**
+  - **Prometheus = Qwen-27B.** Originally the research / doc-cleanup / light-coding seat; the 2026-06-19 open-weight A/B proved it **main-tier on un-gameable cells** (2× BINDING PASS — incl. the OT-24 per-CPU-guard fix that **shipped to `main` as `3724ad1`**). Free (local). Still the strongest research seat. **SCOPE (PL decision 2026-06-22): Prometheus is scoped to research/design THINKs, prior-art/trap-mining, doc & consolidation support, and *bounded HOST-only builds* (host KATs/oracles/tooling — push-CI only). Kernel-touching / QEMU-gated builds route to the main-tier CLI coders (Cerebro/Jarvis/Janus/Oracle) — do NOT dispatch Prometheus a build whose gate needs the full-tier QEMU `workflow_dispatch`. Rationale: reliable design + host-cell record, but recurring *close-gate under-runs* on gated builds (M2 3× xtask-wiring + false infra-attribution → reassigned; L1 skipped `fmt`, reported green w/o URL while push-CI was red; F3 stale base + cited only push-CI, no QEMU gate). The verify-before-merge funnel caught all three, but each cost a bounce — the code was usually fine; the kernel-touching *release ritual* (rebase-freshness, the mandatory QEMU gate, honest CI-URL citation, failure attribution) is the unreliable axis. Scope to strengths; the cheapest capable research seat is best spent there.**
   - **Genesis = GLM-5.2 — OFF-BOARDED 2026-06-22.** Historical A/B record only; its E1b spawn-wiring dispatch was reassigned to Janus (main-tier).
 - **The DeepSeek-family seats** — a distinct model family from Claude/Codex/Qwen, so **either one satisfies the cross-family requirement against all three**:
   - **Dexter — an implementation seat** (added ~2026-07). Takes bounded builds and fixes. Note the practical constraint that has already bitten once: **Dexter runs against a weekly usage limit** and can be exhausted mid-lane (it happened on C1.1, 2026-08-01, forcing a handoff to Janus). Do not put a *time-critical* lane on Dexter without a named fallback seat.
   - **Sage — folded into Dexter (PL, 2026-10-30).** Same DeepSeek model and `dsh` profile as Dexter, so it isn't a separate seat any more. A "Sage-shaped" task is now a **diagnosis job sent to Dexter**: one hard question, one reasoned answer, always a hypothesis plus a named falsification test. The original rules below still describe that kind of job.
   - *(Historical)* **Sage — the DIAGNOSIS seat (added 2026-08-04). A different SHAPE from every other coder, and dispatching it wrong wastes it.** Sage is a one-shot depth seat: paste it the relevant files and ask the hard question — *why does this deadlock under load?*, *design the migration strategy for X*, *what did everyone miss in this 800-line diff?* — and it returns **one deeply-reasoned answer** worth waiting minutes for. **It does not turn the crank.** File edits, test runs, gate iteration, and bounce cycles go to a fast implementation seat afterwards.
     - **Dispatch Sage:** diagnosis of an unexplained failure; a migration/refactor *design* whose implementation is large but mechanical; an adversarial read of a big diff; a design cross-check where a fourth model family is the point.
-    - **Do NOT dispatch Sage:** anything whose close-gate is a 4-shard QEMU run, anything needing bounce-fix-regate iteration, or anything where the deliverable is a merged branch. **Its deliverable is an answer, and the answer routes to another seat.**
+    - **Do NOT dispatch Sage:** anything whose close-gate is a full-tier QEMU run, anything needing bounce-fix-regate iteration, or anything where the deliverable is a merged branch. **Its deliverable is an answer, and the answer routes to another seat.**
     - **Close condition for a Sage dispatch is always a hypothesis PLUS a named falsification test**, never a bare verdict. A seat that produces one confident answer and never iterates has no self-correction loop — the standing risk is *confident and wrong*, which is the most expensive failure mode this project has. If Sage cannot name what would prove its answer wrong, that is itself the finding and must be reported as such.
 
 
 The PM never types on the CLI and never is "Cerebro"; **Cerebro is a coder.** The "PM seat" throughout this file means **Claude, the cloud PM** — historical text that read "the PM seat (Cerebro)" was a mislabel and has been corrected.
 
-**Six coders is the staffed roster (five main-tier — Cerebro/Jarvis/Janus/Oracle/Chad — plus Prometheus in its scoped lane), not the steady-state parallelism.** The throughput bound is NOT the coder count — it is (a) the number of **independent, non-conflicting work lanes** open at once, (b) the **PM verify-before-merge funnel** (every branch costs a `pm-merge-check` + own-`git show --stat` inspection + independent CI-run verification — the PM is the serializing point, by design), and (c) **CI runner capacity** (only ~3 self-hosted runners; the 4-shard QEMU gate is already contended — the exit-137/runner-loss events came from piling concurrent heavy jobs onto them). **With five main-tier coders now able to open kernel/QEMU lanes, (c) is even more the *binding* constraint — five concurrent kernel-touching gates cannot fit ~3 runners (the 4th runner box is not up yet).** So: staff all main-tier coders when that many clean lanes exist, but **keep at most ~2–3 kernel-touching QEMU gates in flight at once** (prefer a mix — e.g. some host-only/userland lanes, or a consolidation), expect real concurrency to be gated by the merge funnel + CI, and **stagger kernel-touching gates** so they don't thrash the runners. With more main-tier coders than runner slots, the surplus seats are best pointed at **no-gate lanes** (host-only builds, design/research THINKs) until a kernel window opens. Don't manufacture make-work to keep a seat busy — an idle seat is cheaper than a contended gate or a rushed review.
+**Six coders is the staffed roster (five main-tier — Cerebro/Jarvis/Janus/Oracle/Chad — plus Prometheus in its scoped lane), not the steady-state parallelism.** The throughput bound is NOT the coder count — it is (a) the number of **independent, non-conflicting work lanes** open at once, (b) the **PM verify-before-merge funnel** (every branch costs a `pm-merge-check` + own-`git show --stat` inspection + independent CI-run verification — the PM is the serializing point, by design), and (c) **CI runner capacity** (only ~3 self-hosted runners; the full-tier QEMU gate is already contended — the exit-137/runner-loss events came from piling concurrent heavy jobs onto them). **With five main-tier coders now able to open kernel/QEMU lanes, (c) is even more the *binding* constraint — five concurrent kernel-touching gates cannot fit ~3 runners (the 4th runner box is not up yet).** So: staff all main-tier coders when that many clean lanes exist, but **keep at most ~2–3 kernel-touching QEMU gates in flight at once** (prefer a mix — e.g. some host-only/userland lanes, or a consolidation), expect real concurrency to be gated by the merge funnel + CI, and **stagger kernel-touching gates** so they don't thrash the runners. With more main-tier coders than runner slots, the surplus seats are best pointed at **no-gate lanes** (host-only builds, design/research THINKs) until a kernel window opens. Don't manufacture make-work to keep a seat busy — an idle seat is cheaper than a contended gate or a rushed review.
 
 ### Cross-model diversity for convergence-signal work (PL standing rule, 2026-07-10)
 
@@ -434,7 +434,7 @@ being 16 commits behind `origin/main`.
 
 **Docs-only staleness does NOT require a re-gate (the tree-identity rule).** When every commit `main` gained
 touches only `Plans/`, `docs/`, or `CLAUDE.md`, a rebase produces a **byte-identical code tree**, so an
-existing green gate remains valid evidence for the rebased SHA. Prove it instead of re-burning a 4-shard run
+existing green gate remains valid evidence for the rebased SHA. Prove it instead of re-burning a full-tier run
 (~25 min on the binding constraint): after rebasing, assert the code subtrees match the gated SHA —
 `git rev-parse <gated-sha>:kernel` vs `<rebased-sha>:kernel`, and likewise `userland`, `tools`, `Cargo.toml`,
 `Cargo.lock`. Identical hashes ⇒ the gate transfers; cite both SHAs in the RETURN. A re-gate is required the
@@ -524,7 +524,7 @@ a code change does not save cost; it *defers and compounds* it. The cost discipl
 *what CI runs* (sharding, caching), not in skipping the gate on code. **A green CI is a falsifiable safety
 property the same way the byte-oracle and the invariant ledger are; do not let it rot.**
 
-**Hermeticity is a gate invariant (CI-hygiene build, add484c, 2026-06-19).** No scenario in the 4-shard
+**Hermeticity is a gate invariant (CI-hygiene build, add484c, 2026-06-19).** No scenario in the full-tier
 QEMU gate may depend on a host-variable input — not the live internet, and not a CPU feature that differs by
 runner. A green gate must mean "the code is correct," never "the runner cooperated." The fix that established
 this: `phase4_https_fetch` flaked by *which runner picked it up* because RDRAND under pure TCG advertises the
@@ -595,7 +595,7 @@ from running *part* of the ritual. The script (and therefore the ritual) does fo
 **Two hard rules the ritual enforces — these are what actually gets "baked in":**
 
 - **"Green" without a CI URL is not done.** A RETURN MUST paste the **green CI run URL** — the push CI, and for
-  any kernel-touching build the **`workflow_dispatch` QEMU run** (all 4 shards + host + SPDX). A local
+  any kernel-touching build the **`workflow_dispatch` QEMU run** (all 8 shards + host + SPDX). A local
   `cargo`/`neo-test` pass is not the gate; the *CI run* is. (CSPRNG 10.1 was reported "Green. Pushed" while the
   branch CI was red — this rule is the fix.)
 - **The PM inspects the commit's OWN `git show --stat` before merge, always.** A "GREEN, ready" report is not
@@ -617,7 +617,7 @@ moves the catch upstream so the branch arrives clean.
 **Merging the CODE and claiming the FEATURE WORKS are two different gates.** Conflating them left good branches
 rotting on the vine, accumulating rebase tax and going stale against a `main` that moves daily.
 
-- **Merge bar (for landing code on `main`):** rebase-fresh + **4-shard gate green on the exact SHA** + PM
+- **Merge bar (for landing code on `main`):** rebase-fresh + **full-tier gate (all 8 shards) green on the exact SHA** + PM
   verify-before-merge (independent CI re-verify + own `git show --stat`) + **AAG clean** + no regression.
   A branch that clears this is *strictly better than `main`* and should land.
 - **Acceptance bar (for claiming a capability works):** the **bare-metal proof** — a real lease, a real
@@ -661,22 +661,33 @@ close-gate evidence and the AAG to match.
   - `base_sha` defaults to main's tip, and must be on `main`;
   - a batch is always the full tier: the plan job fails a batch dispatched with `tier: quick`.
 - **A member must be green on its exact head, in the evidence its `gate-plan` tier calls for:** its PR run's smoke
-  job passed (`tier=quick`), or its PR run's 4 shards passed (`full-alone`). A `full-alone` PR may only be a batch
+  job passed (`tier=quick`), or its PR run's 8 shards passed (`full-alone`). A `full-alone` PR may only be a batch
   of one.
   - **Approved change, not yet built (PL, 2026-12-04):** a `full-alone` PR that doesn't touch the SMP/concurrency
     core may share a batch of up to four. SMP-core PRs stay alone. Until the plan job and `batch-plan.sh` implement
     it (`Plans/DISPATCH-2026-12-04-seat-p-shared-full-batches.md`), the rule above is what the tooling enforces.
 - **A PR `gate-plan` puts in `full-alone` gets the full tier on its own PR run:** the plan job sees `full-alone` and
-  runs the 4 shards instead of the smoke job. That covers the SMP/concurrency core, the harness and xtask (except a
+  runs the 8 shards instead of the smoke job. That covers the SMP/concurrency core, the harness and xtask (except a
   scenario-only addition), `scripts/`, the workflows and the build configuration. That run is its close-gate
   evidence; **its merge evidence is still its batch-of-one run**, on the assembled tree (main at the base plus the PR).
 - Every job rebuilds the same tree with `scripts/batch-assemble.sh` and fails unless its hash is the plan's.
 - `batch-report` is the verdict. It is green, and prints "Merge evidence: yes", only for a full-tier batch with all
-  4 shards and every other job green. It classifies what failed: scenario failures, build failures (`FAIL-build`:
+  8 shards and every other job green. It classifies what failed: scenario failures, build failures (`FAIL-build`:
   the scenario never reached QEMU), timeouts that failed their re-run, timeouts that passed it, and QEMU jobs with no
   timing table (infra).
 
-**Merge bar.** It replaces "4-shard gate green on the exact SHA". The batch run's `batch-report` must say "Merge
+**Eight shards, balanced by measured time (2026-12-05).** The full tier's QEMU suite runs as 8 shards, not 4: each
+of the 4 took 70 to 120 minutes, and nothing else in a run takes 10.
+- `xtask` gives each scenario its measured median wall time (`tools/xtask/data/shard-timings.tsv`, refreshed from
+  green runs' `[xtask] timing` lines) and fills the lightest shard longest-first, so the shards finish together.
+  Scenarios that share a large build stay in one shard.
+- The partition is derived, not listed: a new scenario needs no table row (it gets an estimate until it is
+  measured), so a scenario-only PR is still `quick`. `cargo xtask shard-coverage 8`, in the host job, proves every
+  scenario is in exactly one shard; a host test holds the workflow, the batch plan and the report to the one number.
+- Same scenarios, same assertions.
+- A run from before the change counts as evidence with its complete set of 4 shards; never a mix of the two.
+
+**Merge bar.** It replaces "the gate green on the exact SHA" in the merge bar above. The batch run's `batch-report` must say "Merge
 evidence: yes" for the batch tree. The merge report names:
 - the batch base SHA;
 - every member's head SHA;
@@ -717,9 +728,20 @@ applies to the named owner.
 - SMP-core PRs are `full-alone`, so they never share a batch, and their cross-family lens stays per PR.
 
 **QEMU stagger.** The "at most ~2-3 kernel-touching QEMU gates in flight" rule is **superseded for GitHub-hosted
-runs** by the 20-job limit. A quick tier is 3 jobs at once and a K = 4 batch is 8, so the PM dispatches a batch only
-while at most 4 quick tiers are running (4 × 3 + 8 = 20; THINK section 3). The stagger still applies if
-`QEMU_RUNNER_LABELS` points the QEMU jobs back at self-hosted runners.
+runs** by the account's limit on jobs running at once. A quick tier is 3 jobs at once and a full tier is 12 (8 shards
+and 4 others, which finish within about 10 minutes).
+- **The limit is 40 jobs running at once, not the 20 this rule first assumed.** Measured over the 12 hours to
+  2026-12-05 06:00 UTC (240 runs, 955 finished jobs): never more than 40 ran in any minute, 38 to 40 were running
+  in 223 of 600 minutes, and at 06:03 UTC exactly 40 were running with 25 queued. THINK section 3's tables use 20
+  and are out of date. (A queued job reports a start time equal to its creation time; count a job as running only
+  once it has a runner.)
+- **We are at that limit about a third of the time, so what matters is job-minutes, not job count.** More shards
+  don't add capacity: 8 shards of about 51 minutes are the same work as 4 of about 100. They make one run finish
+  sooner; when jobs queue, a run starts later.
+- The QEMU shards are 86% of all job-minutes. In that window, 45% of job-minutes went to full tiers on PR heads
+  that a later code push replaced (16% cancelled part-way, 29% run to green and then superseded). Push to a
+  `full-alone` PR when the change is ready, not as work in progress.
+- The stagger still applies if `QEMU_RUNNER_LABELS` points the QEMU jobs back at self-hosted runners.
 
 **Tree identity** (a docs-only rebase keeps a gate): compare everything **except** `Plans/`, `docs/` and `*.md`, not
 only `kernel`/`userland`/`tools`/`Cargo.*`.
@@ -740,7 +762,7 @@ race in the dispatcher hand-off, the EOI-ordering mistake, the ABI drift that br
 AI verification is now a **standing leg of PM verify-before-merge**, not an occasional reflex. The authoritative
 spec is `docs/adversarial-audit-gate.md`; the rule:
 
-**Before merging ANY kernel-touching branch** (same trigger as the mandatory 4-shard QEMU gate; doc-only /
+**Before merging ANY kernel-touching branch** (same trigger as the mandatory full-tier QEMU gate; doc-only /
 host-only branches are exempt), the PM runs an **adversarial-audit panel** — N independent agents, each on a
 distinct failure-lens, each prompted to **REFUTE correctness, default-to-suspicious**: (1) concurrency /
 dispatcher hand-off, (2) interrupt / EOI ordering + the I-14 ISR-lock boundary, (3) ABI / format / on-wire

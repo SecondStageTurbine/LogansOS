@@ -162,7 +162,7 @@ printf '\033[32m✓ CLOSE-GATE SATISFIED (host side).\033[0m Now, in order:\n'
 note "1. git push -u origin $BRANCH"
 if [[ "$KERNEL_TOUCHING" == "yes" ]]; then
   note "2. KERNEL-TOUCHING: trigger the pre-merge workflow_dispatch QEMU gate on this branch"
-  note "   and confirm all 4 shards + host + SPDX are GREEN on CI."
+  note "   and confirm all 8 shards + host + SPDX are GREEN on CI."
 else
   note "2. host-only change: no workflow_dispatch QEMU gate required (confirm the push CI is green)."
 fi
@@ -173,7 +173,7 @@ echo "   Branch:        $BRANCH @ $(git rev-parse --short HEAD)"
 echo "   Rebased on:    $MAIN_REF @ ${MAIN_TIP:0:7}  (ff-clean)"
 echo "   Kernel-touching: $KERNEL_TOUCHING"
 echo "   Push CI:       <paste green run URL>"
-[[ "$KERNEL_TOUCHING" == "yes" ]] && echo "   QEMU gate:     <paste green workflow_dispatch run URL — all 4 shards>"
+[[ "$KERNEL_TOUCHING" == "yes" ]] && echo "   QEMU gate:     <paste green workflow_dispatch run URL — all 8 shards>"
 echo "   Self-stat:     $(git diff --stat "$MAIN_REF"...HEAD 2>/dev/null | tail -1 | sed 's/^ *//')"
 echo "   ---------------------------------------------"
 exit 0
