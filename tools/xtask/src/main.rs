@@ -8106,6 +8106,81 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // B-37 (CP-129): a print in the virtio-blk completion interrupt, with
+        // the sink's staging buffer one line short of full, is staged: no
+        // flush (a block write) and no switch inside the interrupt, written
+        // out from thread context after. Needs NEO_SMP>=2. Control:
+        // NEO_TEST_EXTRA_FEATURES=irq-depth-off (must FAIL flush_in_interrupt).
+        name: "irq_sink_flush",
+        feature: "neo-test-irq-sink-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-37: a thread switched to from inside the timer resumes with its
+        // own interrupt count, 0. Needs NEO_SMP>=2.
+        name: "irq_depth_carry",
+        feature: "neo-test-irq-depth-carry",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1057 F1): a print and the panic drain on a GS that
+        // names no per-CPU slot stage and don't drain.
+        name: "sink_gate_gs_unknown",
+        feature: "neo-test-sink-gate-gs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1061 open 1): the same with another CPU's stage-only
+        // bit set.
+        name: "sink_gate_gs_mask",
+        feature: "neo-test-sink-gate-gs-mask",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1061 open 2): an NMI's print stages, never flushes.
+        // Needs NEO_SMP>=2.
+        name: "sink_gate_nmi_stage",
+        feature: "neo-test-sink-gate-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1057 F2): a gate holder stopped by its stack canary at
+        // the switch: the panic doesn't drain to the disk whose gate it holds.
+        name: "sink_gate_canary_panic",
+        feature: "neo-test-sink-gate-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (CP-130): a print from inside the sink device's own submit
+        // path stages instead of flushing. Needs NEO_SMP>=2.
+        name: "sink_gate_flush",
+        feature: "neo-test-sink-gate-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (CP-130): the same print under a second virtio-blk disk's
+        // gate stages too, with no lock-order panic. Needs NEO_SMP>=2.
+        name: "sink_gate_flush_two",
+        feature: "neo-test-sink-gate-flush-two",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // Print sites follow-up A.3: two threads chaining admissions; the
         // trace numbers are the decision order. Needs NEO_SMP>=2.
         name: "admission_traces_seq",
@@ -21021,6 +21096,13 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "serial_probe_present"
         || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "panic_serial_absent"
+        || scenario.name == "irq_sink_flush"
+        || scenario.name == "sink_gate_flush"
+        || scenario.name == "sink_gate_flush_two"
+        || scenario.name == "sink_gate_gs_unknown"
+        || scenario.name == "sink_gate_gs_mask"
+        || scenario.name == "sink_gate_nmi_stage"
+        || scenario.name == "sink_gate_canary_panic"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -21276,11 +21358,26 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "serial_probe_present"
         || scenario_name == "serial_probe_sink_failed"
         || scenario_name == "panic_serial_absent"
+        || scenario_name == "irq_sink_flush"
+        || scenario_name == "sink_gate_flush"
+        || scenario_name == "sink_gate_gs_unknown"
+        || scenario_name == "sink_gate_gs_mask"
+        || scenario_name == "sink_gate_nmi_stage"
+        || scenario_name == "sink_gate_canary_panic"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
             prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
         return Ok(vec![sink]);
+    }
+    // B-38: the log-sink disk as disk 0 and a second virtio-blk disk.
+    if scenario_name == "sink_gate_flush_two" {
+        let output_dir = workspace_root().join(TEST_OUTPUT_REL);
+        let sink =
+            prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
+        let other =
+            prepare_raw_storage_disk(&output_dir.join(format!("{scenario_name}.device1.raw")))?;
+        return Ok(vec![sink, other]);
     }
     if scenario_name == "block_write_guard" || scenario_name == "block_write_guard_4k" {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);

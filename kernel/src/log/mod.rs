@@ -14,6 +14,13 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
     block_sink::write_fmt(args);
 }
 
+/// B-38: an NMI or a fatal kernel trap, before it prints (`block_sink`).
+#[cfg(not(feature = "sink-gate-stage-off"))]
+#[inline]
+pub fn enter_terminal_trap() {
+    block_sink::enter_terminal_trap();
+}
+
 pub fn flush() {
     // OT-90 P3b: after K4 a parked CPU may hold the sink's lock; K3 already
     // flushed it.

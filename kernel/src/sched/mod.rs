@@ -53,7 +53,10 @@ pub mod wake_trace;
 pub use scheduler::ParkHold;
 #[cfg(feature = "neo-test-inference-preemptible-liveness")]
 pub use scheduler::context_switch_count_for_test;
-#[cfg(feature = "neo-test-kthread-stack-overflow")]
+#[cfg(any(
+    feature = "neo-test-kthread-stack-overflow",
+    feature = "neo-test-sink-gate-panic"
+))]
 pub use scheduler::current_stack_floor_for_test;
 #[cfg(feature = "neo-test-phase3-neofs-entries-park")]
 pub use scheduler::debug_token_parked_kill_protected;

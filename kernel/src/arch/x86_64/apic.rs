@@ -208,6 +208,13 @@ pub fn send_reschedule_ipi(target_cpu: u32) {
 }
 
 #[allow(dead_code)] // Used by 4b shootdown machinery; Pmap callers land in 4c.
+/// B-37 confirmation: deliver a device vector to `target_cpu` as an IPI, so
+/// the device's real interrupt entry runs there.
+#[cfg(feature = "neo-test-irq-sink-flush")]
+pub fn send_test_vector_ipi(target_cpu: u32, vector: u8) {
+    send_fixed_ipi(target_cpu, vector);
+}
+
 pub fn send_tlb_shootdown_ipi(target_cpu: u32) {
     send_fixed_ipi(target_cpu, TLB_SHOOTDOWN_IPI_VECTOR);
 }
@@ -224,6 +231,7 @@ pub fn send_stop_ipi(target_cpu: u32) {
 #[cfg(any(
     feature = "power-stop-cpus",
     feature = "neo-test-serial-b0-nmi",
+    feature = "neo-test-sink-gate-nmi",
     feature = "neo-test-irq-window-nmi"
 ))]
 pub fn send_nmi_ipi(target_cpu: u32) {
@@ -301,6 +309,7 @@ fn send_fixed_ipi(target_cpu: u32, vector: u8) {
 #[cfg(any(
     feature = "power-stop-cpus",
     feature = "neo-test-serial-b0-nmi",
+    feature = "neo-test-sink-gate-nmi",
     feature = "neo-test-irq-window-nmi"
 ))]
 fn send_ipi_low(target_cpu: u32, icr_low: u32) {

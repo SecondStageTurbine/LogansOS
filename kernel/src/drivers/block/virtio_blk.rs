@@ -396,6 +396,8 @@ pub fn probe_pci(dev: Device) -> Result<(), ProbeError> {
             bdf,
         }),
         io_gate: SwitchMutex::new_ordered((), crate::sync::lock_order::BLOCK_IO_GATE),
+        #[cfg(not(feature = "sink-gate-stage-off"))]
+        io_gate_holder: claim_io_gate_slot(),
         #[cfg(feature = "installer")]
         common: common.virt,
         #[cfg(feature = "installer")]
@@ -462,6 +464,16 @@ pub fn last_probe_snapshot() -> ProbeSnapshot {
         interrupt_count: INTERRUPTS.load(Ordering::Acquire),
         irq_completion_count: IRQ_COMPLETIONS.load(Ordering::Acquire),
     }
+}
+
+/// B-37 confirmation: let the next completions print their trace line again.
+#[cfg(any(
+    feature = "neo-test-irq-sink-flush",
+    feature = "neo-test-sink-gate-flush",
+    feature = "neo-test-sink-gate-panic"
+))]
+pub fn debug_reset_completion_trace() {
+    COMPLETION_TRACE_EMITTED.store(0, Ordering::Relaxed);
 }
 
 #[allow(dead_code)]
@@ -652,6 +664,10 @@ struct VirtioBlkDevice {
     // kill-switch build cfg's that acquire out, leaving the field unread.
     #[cfg_attr(feature = "virtio-blk-io-gate-off", allow(dead_code))]
     io_gate: SwitchMutex<()>,
+    /// B-38 (CP-130): this device's slot in [`IO_GATE_HOLDERS`] (`None` past
+    /// the table's end: not covered).
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    io_gate_holder: Option<&'static AtomicU64>,
     /// OT-87 R4.1: the common config, for the lock-free status and
     /// config-generation poll in `media_state` (byte register reads).
     #[cfg(feature = "installer")]
@@ -664,6 +680,132 @@ struct VirtioBlkDevice {
     config_generation: core::sync::atomic::AtomicU8,
     #[cfg(feature = "installer")]
     media: block::MediaTracker,
+}
+
+/// B-38 (CP-130): one word per virtio-blk device, the thread holding that
+/// device's `io_gate` plus one (0: none). Each word is set and cleared only by
+/// its holder, while it holds the gate; a reader only compares words with its
+/// own id, so only the holder can ever find its own id here. The block-gate
+/// level (`BLOCK_IO_GATE`) has no other lock, so "this thread holds a block
+/// gate" is "its id is in this table".
+#[cfg(not(feature = "sink-gate-stage-off"))]
+static IO_GATE_HOLDERS: [AtomicU64; IO_GATE_SLOTS] = [const { AtomicU64::new(0) }; IO_GATE_SLOTS];
+#[cfg(not(feature = "sink-gate-stage-off"))]
+const IO_GATE_SLOTS: usize = 32;
+#[cfg(not(feature = "sink-gate-stage-off"))]
+static IO_GATE_SLOTS_USED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(feature = "sink-gate-stage-off"))]
+fn claim_io_gate_slot() -> Option<&'static AtomicU64> {
+    let slot = IO_GATE_SLOTS_USED.fetch_add(1, Ordering::AcqRel);
+    if slot >= IO_GATE_SLOTS {
+        serial_println!(
+            "[ kernel ] virtio-blk: more than {} devices; this one's I/O gate is not in the log's gate table (B-38)",
+            IO_GATE_SLOTS
+        );
+        return None;
+    }
+    Some(&IO_GATE_HOLDERS[slot])
+}
+
+/// B-38 (CP-130): what [`gate_state`] knows about the current thread.
+#[cfg(not(feature = "sink-gate-stage-off"))]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum GateState {
+    /// It holds no virtio-blk `io_gate`.
+    NotHeld,
+    /// It holds one.
+    Held,
+    /// It can't be told: the CPU isn't on a kernel GS this code can name (a
+    /// fatal trap or an NMI from ring 3, or before the boot CPU's GS is set).
+    /// Treated as held: never start block I/O for the log then.
+    Unknown,
+}
+
+/// B-38 (CP-130): whether the current thread holds any virtio-blk `io_gate`
+/// (the only lock at the block-gate level). The log sink stages instead of
+/// flushing unless the answer is `NotHeld`. A scan of the used slots, no lock.
+/// The thread is named through [`per_cpu::kernel_gs_slot`], never by a `gs:`
+/// read (CP-44, relay 1057 F1).
+#[cfg(not(feature = "sink-gate-stage-off"))]
+pub fn gate_state() -> GateState {
+    let used = IO_GATE_SLOTS_USED
+        .load(Ordering::Acquire)
+        .min(IO_GATE_SLOTS);
+    if used == 0 {
+        return GateState::NotHeld;
+    }
+    // Test-only control: the reviewed commit's unchecked `gs:` read.
+    #[cfg(feature = "sink-gate-gs-unchecked")]
+    let me = Some(current_thread_mark());
+    #[cfg(not(feature = "sink-gate-gs-unchecked"))]
+    let me = x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::arch::x86_64::per_cpu::kernel_gs_slot().map(|slot| {
+            slot.current_thread_id
+                .load(Ordering::Relaxed)
+                .wrapping_add(1)
+        })
+    });
+    let Some(me) = me else {
+        return GateState::Unknown;
+    };
+    if IO_GATE_HOLDERS[..used]
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) == me)
+    {
+        GateState::Held
+    } else {
+        GateState::NotHeld
+    }
+}
+
+/// B-38 (CP-130, relay 1057 F2): whether any thread holds a virtio-blk
+/// `io_gate`, by any id. The panic drain asks this, not [`gate_state`]: the
+/// scheduler publishes the incoming thread's id before the stack canary checks
+/// the outgoing one, so a gate holder that panics there is not the published
+/// current thread. A panic can't know it isn't the holder, so any held gate
+/// means no block drain.
+#[cfg(not(feature = "sink-gate-stage-off"))]
+pub fn any_io_gate_held() -> bool {
+    let used = IO_GATE_SLOTS_USED
+        .load(Ordering::Acquire)
+        .min(IO_GATE_SLOTS);
+    IO_GATE_HOLDERS[..used]
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) != 0)
+}
+
+/// B-38 (CP-130): records the current thread as `io_gate`'s holder for the
+/// guard's life.
+#[cfg(not(any(feature = "virtio-blk-io-gate-off", feature = "sink-gate-stage-off")))]
+struct GateHolder(&'static AtomicU64);
+
+#[cfg(not(any(feature = "virtio-blk-io-gate-off", feature = "sink-gate-stage-off")))]
+impl GateHolder {
+    fn mark(slot: &'static AtomicU64) -> Self {
+        slot.store(current_thread_mark(), Ordering::Release);
+        Self(slot)
+    }
+}
+
+#[cfg(not(any(feature = "virtio-blk-io-gate-off", feature = "sink-gate-stage-off")))]
+impl Drop for GateHolder {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// The current thread's id plus one, read with interrupts off so a migration
+/// can't pair one CPU's block with another CPU's thread. Through `gs:`: only
+/// the submitter calls it (thread context, kernel GS), and the test-only
+/// `sink-gate-gs-unchecked` control.
+#[cfg(not(feature = "sink-gate-stage-off"))]
+fn current_thread_mark() -> u64 {
+    x86_64::instructions::interrupts::without_interrupts(
+        crate::arch::x86_64::per_cpu::current_thread_id,
+    )
+    .wrapping_add(1)
 }
 
 impl BlockDevice for VirtioBlkDevice {
@@ -815,6 +957,12 @@ impl VirtioBlkDevice {
                 sched::yield_now();
             }
         });
+        // B-38: declared after the gate's guard, so it is cleared before the
+        // gate is released.
+        #[cfg(not(any(feature = "virtio-blk-io-gate-off", feature = "sink-gate-stage-off")))]
+        let _gate_holder = self.io_gate_holder.map(GateHolder::mark);
+        #[cfg(feature = "neo-test-sink-gate-panic")]
+        crate::test_harness::sink_gate_panic::after_gate_taken();
         #[cfg(any(
             not(feature = "virtio-blk-irq"),
             feature = "neo-test-phase3-storage-completion-cross-cpu-wake"
@@ -1093,6 +1241,8 @@ impl VirtioBlkDevice {
         {
             let emitted = COMPLETION_TRACE_EMITTED.fetch_add(1, Ordering::Relaxed);
             if emitted < COMPLETION_TRACE_LIMIT {
+                #[cfg(feature = "neo-test-irq-sink-flush")]
+                crate::test_harness::irq_sink_flush::note_completion_print();
                 serial_println!(
                     "[ kernel ] virtio-blk: completion bdf=0x{:06x} status={} claim={} completion_cpu={} token_cpu={} token_slot={} wake={}",
                     _bdf,

@@ -249,6 +249,30 @@ serial-timing = []
 # holds it). Off (the default): the panic path never waits
 # (`docs/THINK-2026-12-13-serial-phase-b0.md`).
 serial-panic-blocking = []
+# B-37 (CP-129) kill switch: no `irq_depth`. Maskable-interrupt bodies are
+# then not a stage-only section of the log (a handler's print can flush the
+# block sink inside the handler, main's behaviour) and the switch wrappers
+# don't carry the count. Product `.text` equals main's.
+irq-depth-off = []
+# B-37 test-only control: the count is kept but the switch wrappers don't
+# carry it with the thread (a thread switched to from inside a handler then
+# resumes at the handler's depth). `irq_depth_carry` must fail with it.
+irq-depth-carry-off = []
+# B-37: a thread switched to from inside the timer (a preemption) resumes with
+# its own count, 0. Needs NEO_SMP>=2.
+neo-test-irq-depth-carry = ["neo-test"]
+# B-38 (CP-130) kill switch: a sink write while this thread holds a block
+# gate (a virtio-blk `io_gate`) flushes as on main instead of staging: on the
+# sink's own disk it waits for its own gate for good, on another disk the
+# lock-order check panics. Product `.text` equals main's.
+sink-gate-stage-off = []
+# B-38 test-only controls (relay 1057): the reviewed commit's gate query, an
+# unchecked `gs:` read of the thread id (F1), and its panic drain, gated by
+# the published current id (F2).
+sink-gate-gs-unchecked = []
+sink-gate-panic-by-id = []
+# B-38 test-only control (relay 1061 open 2): an NMI's print is not staged.
+sink-gate-nmi-unstaged = []
 # Print sites follow-up (`docs/THINK-2026-12-13-print-sites-followup.md`).
 # A: the admission traces of `complete` and `cancel_pid` print after `QUEUES`
 # drops, each with a trace number taken under it. Off: today's code.
@@ -1213,6 +1237,24 @@ neo-test-serial-probe-sink-failed = ["neo-test", "neo-test-serial-probe-hooks"]
 neo-test-admission-traces-hooks = ["neo-test", "print-after-lock"]
 # The recorder's exits, failed wakes, the ninth event and many, at SMP=1.
 neo-test-admission-traces = ["neo-test-admission-traces-hooks"]
+# B-37 (CP-129) confirmation: a print in the virtio-blk completion interrupt
+# fills the sink staging buffer; does the flush (a block write) run in the
+# interrupt? A test-only per-CPU interrupt depth is the witness.
+neo-test-irq-sink-flush = ["neo-test", "virtio-blk-irq"]
+# B-38 (CP-130): a print from inside the sink device's own submit path stages.
+neo-test-sink-gate-flush = ["neo-test", "virtio-blk-irq"]
+# B-38: the print is under a second virtio-blk disk's gate.
+neo-test-sink-gate-flush-two = ["neo-test-sink-gate-flush"]
+# B-38 (relay 1057 F1): a print and the panic drain on a GS that names no
+# per-CPU slot (as an NMI or #MC from ring 3 has) stage and don't drain.
+neo-test-sink-gate-gs = ["neo-test", "virtio-blk-irq"]
+# B-38 (relay 1061 open 1): the same with another CPU's stage-only bit set.
+neo-test-sink-gate-gs-mask = ["neo-test-sink-gate-gs"]
+# B-38 (relay 1061 open 2): an NMI's print on a CPU stages, never flushes.
+neo-test-sink-gate-nmi = ["neo-test", "virtio-blk-irq"]
+# B-38 (relay 1057 F2): a gate holder stopped by its stack canary at the
+# switch (after the next thread's id is published): the panic doesn't drain.
+neo-test-sink-gate-panic = ["neo-test", "virtio-blk-irq"]
 # Control: print each event when it is recorded, under `QUEUES`: must FAIL.
 neo-test-admission-traces-control = ["neo-test-admission-traces"]
 # Two threads chaining admissions on one device; the trace numbers' order.

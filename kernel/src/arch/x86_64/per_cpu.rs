@@ -22,6 +22,29 @@ pub const USER_RSP_SAVE_OFFSET: usize = 8;
 pub const SLAB_STATE_OFFSET: usize = 16;
 #[allow(dead_code)]
 pub const CPU_ID_OFFSET: usize = 24;
+/// B-37 / OT-134 P0: `irq_depth`, the count of maskable-interrupt entries this
+/// CPU is inside (0 in thread context). The entry stubs raise and lower it with
+/// `gs:[28]`, so it has a fixed offset: the word that was padding after
+/// `cpu_id`, so no other field moves.
+#[allow(dead_code)]
+pub const IRQ_DEPTH_OFFSET: usize = 28;
+
+// B-38: the relay 1057 controls bring back the reviewed defects.
+#[cfg(all(
+    any(
+        feature = "sink-gate-gs-unchecked",
+        feature = "sink-gate-panic-by-id",
+        feature = "sink-gate-nmi-unstaged"
+    ),
+    not(feature = "neo-test")
+))]
+compile_error!(
+    "sink-gate-gs-unchecked, sink-gate-panic-by-id and sink-gate-nmi-unstaged are test-only controls"
+);
+
+// B-37: the carry-off control leaves stale counts behind by design.
+#[cfg(all(feature = "irq-depth-carry-off", not(feature = "neo-test")))]
+compile_error!("irq-depth-carry-off is a test-only control");
 
 /// Per-CPU data block addressed through IA32_GS_BASE in kernel mode.
 ///
@@ -33,7 +56,9 @@ pub struct PerCpu {
     pub user_rsp_save: UnsafeCell<u64>,
     pub slab_state: UnsafeCell<*mut ()>,
     pub cpu_id: UnsafeCell<u32>,
-    _pad1: u32,
+    /// See [`IRQ_DEPTH_OFFSET`]. Written only by this CPU (its entry stubs and
+    /// the switch wrappers' carry); read by this CPU.
+    pub irq_depth: UnsafeCell<u32>,
     pub active_pmap_cr3: AtomicU64,
     pub scheduler_ptr: AtomicPtr<()>,
     pub tss_ptr: AtomicPtr<TaskStateSegment>,
@@ -109,7 +134,7 @@ impl PerCpu {
         user_rsp_save: UnsafeCell::new(0),
         slab_state: UnsafeCell::new(core::ptr::null_mut()),
         cpu_id: UnsafeCell::new(0),
-        _pad1: 0,
+        irq_depth: UnsafeCell::new(0),
         active_pmap_cr3: AtomicU64::new(0),
         scheduler_ptr: AtomicPtr::new(core::ptr::null_mut()),
         tss_ptr: AtomicPtr::new(core::ptr::null_mut()),
@@ -183,6 +208,111 @@ pub fn current_cpu_id() -> u32 {
         );
     }
     cpu_id
+}
+
+const _: () = assert!(core::mem::offset_of!(PerCpu, irq_depth) == IRQ_DEPTH_OFFSET);
+
+/// B-37 / B-38: set once the boot CPU's GS base names its slot. Before that no
+/// interrupt is enabled, so nothing reads `irq_depth`, and [`kernel_gs_slot`]
+/// answers `None`.
+#[cfg(not(all(feature = "irq-depth-off", feature = "sink-gate-stage-off")))]
+static BSP_GS_READY: AtomicBool = AtomicBool::new(false);
+
+/// B-37 / B-38 (CP-44): this CPU's slot, if `IA32_GS_BASE` names one, read
+/// without any `gs:` access. `None` before the boot CPU's GS is set, and on
+/// any other base: a fatal trap or an NMI that arrived on the user's GS. Call
+/// with interrupts off, so the slot stays this CPU's while it is used.
+#[cfg(not(all(feature = "irq-depth-off", feature = "sink-gate-stage-off")))]
+pub fn kernel_gs_slot() -> Option<&'static PerCpu> {
+    if !BSP_GS_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let base = GsBase::read().as_u64();
+    let first = PER_CPU.as_ptr() as u64;
+    let size = core::mem::size_of::<PerCpu>() as u64;
+    if base < first
+        || base >= first + size * MAX_CPUS as u64
+        || !(base - first).is_multiple_of(size)
+    {
+        return None;
+    }
+    Some(&PER_CPU[((base - first) / size) as usize])
+}
+
+/// B-37: this CPU's `irq_depth`, read through `gs:` (kernel GS only). Test
+/// builds only: the syscall-entry check and the scenarios.
+#[cfg(all(feature = "neo-test", not(feature = "irq-depth-off")))]
+#[inline(always)]
+pub fn irq_depth() -> u32 {
+    let depth: u32;
+    // SAFETY: kernel GS names this CPU's slot (the callers above).
+    unsafe {
+        core::arch::asm!(
+            "mov {0:e}, gs:[28]",
+            out(reg) depth,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    depth
+}
+
+/// B-37 test builds: an interrupt nests at most a few levels, so a larger
+/// count is an unbalanced raise or lower (a wrap past 0 reads as ~4 billion).
+#[cfg(all(feature = "neo-test", not(feature = "irq-depth-off")))]
+pub fn irq_depth_check_small(depth: u32, at: &str) {
+    if depth > 8 {
+        panic!("irq_depth={} at {}: the count is unbalanced", depth, at);
+    }
+}
+
+/// B-37: whether this CPU is inside a maskable interrupt's body, safely from
+/// any context, including a print before GS is set or a fatal trap that may
+/// have arrived on the user's GS: false until the boot CPU's GS is set, false
+/// with interrupts on (an interrupt body runs with IF=0, and the stage-only
+/// rule is for those), and otherwise read through `IA32_GS_BASE` only if it
+/// names a slot in `PER_CPU` (no `gs:` access).
+#[cfg(not(feature = "irq-depth-off"))]
+pub fn in_interrupt() -> bool {
+    if x86_64::instructions::interrupts::are_enabled() {
+        return false;
+    }
+    let Some(slot) = kernel_gs_slot() else {
+        return false;
+    };
+    // SAFETY: this CPU's own slot; the word is only written by this CPU.
+    unsafe { core::ptr::read_volatile(slot.irq_depth.get()) != 0 }
+}
+
+/// B-37: a context switch takes this CPU's count with the outgoing thread
+/// (`scheduler::carry_irq_depth`): returns it and leaves 0 for the next.
+#[cfg(not(feature = "irq-depth-off"))]
+#[inline(always)]
+pub fn irq_depth_take() -> u32 {
+    let depth: u32;
+    // SAFETY: kernel GS (the scheduler's switch wrappers); this CPU's word,
+    // with interrupts off.
+    unsafe {
+        core::arch::asm!(
+            "xchg {0:e}, gs:[28]",
+            inout(reg) 0u32 => depth,
+            options(nostack, preserves_flags),
+        );
+    }
+    depth
+}
+
+/// B-37: the thread runs again (on whatever CPU): its count comes back.
+#[cfg(not(feature = "irq-depth-off"))]
+#[inline(always)]
+pub fn irq_depth_restore(depth: u32) {
+    // SAFETY: kernel GS; this CPU's word, with interrupts off.
+    unsafe {
+        core::arch::asm!(
+            "mov dword ptr gs:[28], {0:e}",
+            in(reg) depth,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 /// Return a reference to the current CPU's PerCpu slot.
@@ -318,6 +448,10 @@ fn init_cpu(cpu_id: u32, role: &str) {
 
     GsBase::write(VirtAddr::new(per_cpu_addr));
     KernelGsBase::write(VirtAddr::new(0));
+    #[cfg(not(all(feature = "irq-depth-off", feature = "sink-gate-stage-off")))]
+    if cpu_id == 0 {
+        BSP_GS_READY.store(true, Ordering::Release);
+    }
 
     serial_println!(
         "[ kernel ] per_cpu: PER_CPU[{}] at 0x{:016x} → IA32_GS_BASE ({})",
