@@ -2693,10 +2693,21 @@ mod tick_preempt {
         sys_write,
     };
 
-    /// Three runnable processes share the BSP; a fair rotation gives each
-    /// one tick (10 ms) in three, so the compute process waits at most two
-    /// other ticks. 30 ms allows one tick of slack.
-    pub const MAX_GAP_NS: u64 = 30_000_000;
+    /// Three runnable processes share the BSP and a fair rotation gives each
+    /// one tick (10 ms) in three. The worker reads the monotonic clock, which
+    /// counts 100 Hz ticks, so a gap is measured in whole ticks:
+    /// - 2 other slices: the compute process's last read is in its own tick
+    ///   T, and the two spinners run in T+1 and T+2;
+    /// - + 1 tick of read quantization: its next read is in tick T+3, so the
+    ///   steady state reads 30 ms;
+    /// - + 1 tick of slack = 40 ms.
+    ///
+    /// This used to be 30 ms, which sat on the steady state with no slack:
+    /// one late tick on a slow runner read 40 ms and failed (the shard-5 reds
+    /// of 2026-12-06). A starved rotation still fails: a fourth runnable
+    /// thread reads 50 ms. A host that stalls the guest for two ticks or more
+    /// can still exceed the limit; that is the residual of an emulated clock.
+    pub const MAX_GAP_NS: u64 = 40_000_000;
 
     fn say(m: &[u8]) {
         let _ = sys_write(1, m.as_ptr(), m.len());
@@ -2745,6 +2756,8 @@ mod tick_preempt {
         let mut buf = [0u8; 20];
         say(b"TICKPRE compute worst_gap_us=");
         say(dec(&mut buf, worst / 1000));
+        say(b" limit_us=");
+        say(dec(&mut buf, MAX_GAP_NS / 1000));
         say(b" reads=");
         say(dec(&mut buf, reads));
         say(b"\n");

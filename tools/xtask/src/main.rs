@@ -3845,8 +3845,9 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         // OT-tick-1 (relay 381): two ring-3 spinners and a compute process on
         // the BSP; the compute process's worst gap between runs is at most
-        // 30 ms. The tick diagnostic prints every scheduler's threads and
-        // preemption gates every 2 s.
+        // 40 ms on the 10 ms tick clock (30 ms steady state plus one tick of
+        // slack; neo-init's `tick_preempt::MAX_GAP_NS`). The tick diagnostic
+        // prints every scheduler's threads and preemption gates every 2 s.
         name: "tick_preempt_ring3",
         feature: "neo-test-tick-preempt-ring3",
         user_feature: Some("tick-preempt-test"),

@@ -4145,13 +4145,16 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     // OT-tick-1 (relay 381): neo-init spawns two ring-3 spinners and a compute
     // process that measures its worst gap between runs for 5 s; it exits 0 when
-    // the gap is within 30 ms (fair rotation of three on the BSP). The
+    // the gap is within 40 ms (fair rotation of three on the BSP, read on the
+    // 10 ms tick clock: 30 ms steady state plus one tick of slack). The limit
+    // is neo-init's `tick_preempt::MAX_GAP_NS`, which its TICKPRE line prints
+    // as `limit_us`; keep the pass string below in step with it. The
     // diagnostic prints every scheduler's threads and gates every 2 s.
     #[cfg(feature = "neo-test-tick-preempt-ring3")]
     {
         let exit_code = _ipc_smoke();
         if exit_code == 0 {
-            pass("tick_preempt_ring3=ok spinners=2 compute_worst_gap<=30ms");
+            pass("tick_preempt_ring3=ok spinners=2 compute_worst_gap<=40ms");
         }
         serial_println!(
             "NEO_TEST/1 event=FAIL name={} reason=tick_preempt_ring3_starved code={}",
