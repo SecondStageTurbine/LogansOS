@@ -24,6 +24,8 @@ mod desktop_actions;
 mod intent_logic;
 #[cfg(feature = "atrium-launcher")]
 mod launcher_logic;
+#[cfg(feature = "arthur-real-brain-boot")]
+mod log_line_logic;
 #[cfg(any(feature = "arthur-memory-encryption", feature = "arthur-reversibility"))]
 #[cfg_attr(feature = "arthur-reversibility", allow(dead_code))]
 mod memory_crypto;
@@ -111,7 +113,6 @@ use libneo::action::{
 use libneo::action::{ActionSyscalls, TcpRights};
 #[cfg(any(feature = "arthur-grants", feature = "agentic-actions-a3"))]
 use libneo::process_rights;
-use libneo::sys_exit;
 #[cfg(feature = "arthur-compositor")]
 use libneo::sys_sysstat;
 #[cfg(any(
@@ -523,6 +524,14 @@ const BPE_MERGES: &[BpeMergeEntry<'static>] = &[
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     sys_exit(run())
+}
+
+/// Every exit of Arthur's: the log line he had begun reaches the console
+/// first ([`stage_b_log_flush`]), then `libneo::sys_exit`.
+fn sys_exit(code: i32) -> ! {
+    #[cfg(feature = "arthur-real-brain-boot")]
+    stage_b_log_flush();
+    libneo::sys_exit(code)
 }
 
 #[cfg_attr(feature = "arthur-compositor", allow(unreachable_code))]
@@ -1844,7 +1853,7 @@ fn lock_probe_forever(surface: &mut showcase_surface::ArthurSurface) -> ! {
     let mut n = 1usize;
     loop {
         if surface.lock_probe(n).is_err() {
-            libneo::sys_exit(48);
+            sys_exit(48);
         }
         if n <= 3 {
             stage_b_log_bytes(b"DESKTOP arthur lock probe committed picture=");
@@ -2126,9 +2135,56 @@ fn stage_b_log_line(bytes: &[u8]) {
     stage_b_log_newline();
 }
 
+/// Arthur's log line in progress ([`log_line_logic`]): each line reaches the
+/// console in one `sys_write`, so another process's line can't split it.
+#[cfg(feature = "arthur-real-brain-boot")]
+struct LogLine {
+    busy: core::sync::atomic::AtomicBool,
+    line: core::cell::UnsafeCell<log_line_logic::LineAssembler>,
+}
+
+// SAFETY: `line` is touched only while `busy` is held.
+#[cfg(feature = "arthur-real-brain-boot")]
+unsafe impl Sync for LogLine {}
+
+#[cfg(feature = "arthur-real-brain-boot")]
+static LOG_LINE: LogLine = LogLine {
+    busy: core::sync::atomic::AtomicBool::new(false),
+    line: core::cell::UnsafeCell::new(log_line_logic::LineAssembler::new()),
+};
+
 #[cfg(feature = "arthur-real-brain-boot")]
 fn stage_b_log_bytes(bytes: &[u8]) {
-    let _ = libneo::sys_write(1, bytes.as_ptr(), bytes.len());
+    use core::sync::atomic::Ordering;
+    if LOG_LINE.busy.swap(true, Ordering::Acquire) {
+        // Re-entered (Arthur logs from one thread, so never expected):
+        // write through rather than lose the bytes.
+        let _ = libneo::sys_write(1, bytes.as_ptr(), bytes.len());
+        return;
+    }
+    // SAFETY: `busy` is held (above): nothing else touches the line.
+    let line = unsafe { &mut *LOG_LINE.line.get() };
+    line.push(bytes, |out| {
+        let _ = libneo::sys_write(1, out.as_ptr(), out.len());
+    });
+    LOG_LINE.busy.store(false, Ordering::Release);
+}
+
+/// Write the line in progress, unended, if there is one (before an exit).
+/// Skipped if a log write is under way (a panic inside one): its bytes are
+/// that write's to finish, never to be raced.
+#[cfg(feature = "arthur-real-brain-boot")]
+fn stage_b_log_flush() {
+    use core::sync::atomic::Ordering;
+    if LOG_LINE.busy.swap(true, Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `busy` is held (above): nothing else touches the line.
+    let line = unsafe { &mut *LOG_LINE.line.get() };
+    line.flush(|out| {
+        let _ = libneo::sys_write(1, out.as_ptr(), out.len());
+    });
+    LOG_LINE.busy.store(false, Ordering::Release);
 }
 
 #[cfg(feature = "arthur-real-brain-boot")]

@@ -17,6 +17,8 @@ mod desktop_action_logic;
 mod intent_logic;
 #[path = "../../../userland/neo-arthur/src/launcher_logic.rs"]
 mod launcher_logic;
+#[path = "../../../userland/neo-arthur/src/log_line_logic.rs"]
+mod log_line_logic;
 #[path = "../../../userland/neo-arthur/src/memory_logic.rs"]
 mod memory_logic;
 // The REAL M2 crypto core (no libneo, no MemoryType deps), mounted so the
@@ -2932,4 +2934,95 @@ fn arthur_decodes_in_the_session_layout() {
     assert_eq!(input_event_to_ascii(key(0x28, 0)), Some(b'\n'));
     assert!(set_layout(0));
     assert_eq!(typed(), [Some(b'@'), Some(b'2'), Some(b';'), Some(b'[')]);
+}
+
+/// Arthur's log lines reach the console whole, whatever another process
+/// writes between his fragments (`login_arthur_permission` step 38).
+#[cfg(test)]
+mod log_line_tests {
+    use super::log_line_logic::{LOG_LINE_CAP, LineAssembler};
+
+    /// The console: each write lands whole, in order.
+    #[derive(Default)]
+    struct Console(Vec<u8>);
+
+    #[test]
+    fn a_wm_line_between_fragments_does_not_split_the_line() {
+        let mut console = Console::default();
+        let mut line = LineAssembler::new();
+        // `desktop_actions::log_answer`'s fragments, with the WM's whole line
+        // written after the third, as on the failing run.
+        let fragments: [&[u8]; 7] = [
+            b"DESKTOP arthur permission action=",
+            b"read",
+            b" path=",
+            b"/neofs/escape.txt",
+            b" status=",
+            b"31",
+            b"\n",
+        ];
+        for (i, fragment) in fragments.iter().enumerate() {
+            line.push(fragment, |out| console.0.extend_from_slice(out));
+            if i == 2 {
+                console
+                    .0
+                    .extend_from_slice(b"PERMISSION lend refused reason=locked\n");
+            }
+        }
+        let text = String::from_utf8(console.0).unwrap();
+        assert_eq!(
+            text,
+            "PERMISSION lend refused reason=locked\n\
+             DESKTOP arthur permission action=read path=/neofs/escape.txt status=31\n"
+        );
+    }
+
+    #[test]
+    fn fragments_are_written_once_per_line() {
+        let mut writes = Vec::new();
+        let mut line = LineAssembler::new();
+        line.push(b"a=", |out| writes.push(out.to_vec()));
+        line.push(b"1\nb=2", |out| writes.push(out.to_vec()));
+        assert_eq!(writes, vec![b"a=1\n".to_vec()]);
+        assert_eq!(line.pending(), 3);
+        line.push(b"\n", |out| writes.push(out.to_vec()));
+        assert_eq!(writes, vec![b"a=1\n".to_vec(), b"b=2\n".to_vec()]);
+        assert_eq!(line.pending(), 0);
+    }
+
+    /// Atlas 670 (3): a line begun when the process exits still reaches the
+    /// console, as one write, and an empty assembler writes nothing.
+    #[test]
+    fn a_line_in_progress_is_written_at_exit() {
+        let mut writes = Vec::new();
+        let mut line = LineAssembler::new();
+        line.flush(|out| writes.push(out.to_vec()));
+        assert!(writes.is_empty());
+        line.push(b"a=1\nDESKTOP arthur done stall status=", |out| {
+            writes.push(out.to_vec())
+        });
+        line.flush(|out| writes.push(out.to_vec()));
+        assert_eq!(
+            writes,
+            vec![
+                b"a=1\n".to_vec(),
+                b"DESKTOP arthur done stall status=".to_vec()
+            ]
+        );
+        assert_eq!(line.pending(), 0);
+        line.flush(|out| writes.push(out.to_vec()));
+        assert_eq!(writes.len(), 2);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_buffer_is_written_in_full_pieces() {
+        let mut writes = Vec::new();
+        let mut line = LineAssembler::new();
+        let long = vec![b'x'; LOG_LINE_CAP + 3];
+        line.push(&long, |out| writes.push(out.to_vec()));
+        line.push(b"\n", |out| writes.push(out.to_vec()));
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].len(), LOG_LINE_CAP);
+        assert_eq!(writes[1], b"xxx\n".to_vec());
+    }
 }

@@ -19320,6 +19320,7 @@ fn drive_serial_script(plan: SerialScriptPlan) -> Result<(), String> {
         .map_err(|e| format!("set serial chardev read timeout: {e}"))?;
     let _ = stream.set_nodelay(true);
     let mut target = connect_command_target(plan.target, connect_deadline)?;
+    HMP_KEYS_SENT.with(|sent| sent.set(0));
 
     let mut log = fs::OpenOptions::new()
         .create(true)
@@ -19341,6 +19342,7 @@ fn drive_serial_script(plan: SerialScriptPlan) -> Result<(), String> {
         match stream.read(&mut buf) {
             Ok(0) => {
                 log_script_close(&plan, next_command, started);
+                log_keys_sent(&mut log, &target);
                 return Ok(());
             }
             Ok(n) => {
@@ -19418,6 +19420,7 @@ fn drive_serial_script(plan: SerialScriptPlan) -> Result<(), String> {
                     || e.kind() == io::ErrorKind::BrokenPipe =>
             {
                 log_script_close(&plan, next_command, started);
+                log_keys_sent(&mut log, &target);
                 return Ok(());
             }
             Err(e) => return Err(format!("read serial chardev {}: {e}", plan.addr)),
@@ -19430,6 +19433,29 @@ fn log_script_progress(plan: &SerialScriptPlan, state: &str, step: usize, starte
         "{}",
         script_progress_line(&plan.serial_log, plan.steps, state, step, started.elapsed())
     );
+}
+
+thread_local! {
+    /// Keys the running serial script typed through HMP `sendkey` (one per
+    /// command: each names exactly one non-modifier key).
+    static HMP_KEYS_SENT: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// The harness's half of the lost-keys witness (2026-12-06): an HMP script
+/// appends how many keys it sent to its serial log, after everything the
+/// guest wrote. The kernel logs how many key presses its USB keyboard decoded
+/// (`hid-keyboard: key presses=`) and how many keys a full input queue
+/// evicted after decode (`input: keys evicted=`). Together they cover the
+/// path from QEMU to a focus queue: a key lost on it fails the run as lost,
+/// not as a timeout. What they don't cover is in `login_scenarios`'
+/// `keys_all_arrived`.
+pub(crate) const HMP_KEYS_SENT_LINE: &str = "XTASK hmp keys_sent=";
+
+fn log_keys_sent(log: &mut fs::File, target: &CommandTargetState) {
+    if matches!(target, CommandTargetState::HmpKeyboard { .. }) {
+        let sent = HMP_KEYS_SENT.with(core::cell::Cell::get);
+        let _ = writeln!(log, "{HMP_KEYS_SENT_LINE}{sent}");
+    }
 }
 
 fn log_script_close(plan: &SerialScriptPlan, next_command: usize, started: Instant) {
@@ -19862,6 +19888,9 @@ fn write_hmp_keys(stream: &mut TcpStream, command: &[u8]) -> Result<(), String> 
         }
         if let Some(command) = hmp_special_for_byte(byte) {
             write_hmp_command(stream, command)?;
+            if command.starts_with("sendkey ") {
+                HMP_KEYS_SENT.with(|sent| sent.set(sent.get() + 1));
+            }
             thread::sleep(Duration::from_millis(60));
             continue;
         }
@@ -19869,6 +19898,7 @@ fn write_hmp_keys(stream: &mut TcpStream, command: &[u8]) -> Result<(), String> 
             continue;
         };
         write_hmp_command(stream, &format!("sendkey {key}\n"))?;
+        HMP_KEYS_SENT.with(|sent| sent.set(sent.get() + 1));
         thread::sleep(Duration::from_millis(60));
     }
     Ok(())

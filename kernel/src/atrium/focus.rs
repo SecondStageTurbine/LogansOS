@@ -406,6 +406,7 @@ fn route_event_checked(event: InputEventV1, epoch: Option<u64>) -> bool {
     } else {
         entry.queue.enqueue(event)
     };
+    note_key_eviction(&outcome);
     if !matches!(outcome, Enqueued::Appended | Enqueued::Coalesced) {
         entry.dropped = entry.dropped.saturating_add(1);
     }
@@ -434,12 +435,39 @@ fn stage_at(stage: &mut Stage, event: InputEventV1, epoch: u64) {
         stage.discard();
         stage.epoch = epoch;
     }
-    if !matches!(
-        stage.queue.enqueue(event),
-        Enqueued::Appended | Enqueued::Coalesced
-    ) {
+    let outcome = stage.queue.enqueue(event);
+    note_key_eviction(&outcome);
+    if !matches!(outcome, Enqueued::Appended | Enqueued::Coalesced) {
         STAGE_DROPPED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Lost keys (2026-12-06): key events a bounded queue evicted, whichever
+/// queue (a device's stage, or a focus's) and whatever focus it belonged to.
+/// Each one is a key a decoder counted (`hid_keyboard`'s key presses) that
+/// never reached its focus, so a scenario that compares keys sent with keys
+/// decoded also requires this to stay zero. Only overflow counts. The input
+/// layer's intended discards stay out of it:
+/// - a batch for a focus that lost the keyboard (`Stage::discard`, the
+///   epoch check);
+/// - a repeat checked under an older epoch (`STAGE_STALE`);
+/// - a queue emptied because its input crossed a lock (`fresh`);
+/// - a SAK chord, latched instead of queued;
+/// - keys with no active route;
+/// - a client's own discard at a handoff (`discard_queued`);
+/// - motion and button evictions (the pointer's coalescing policy).
+static KEYS_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+fn note_key_eviction(outcome: &Enqueued) {
+    if matches!(outcome, Enqueued::EvictedKey) {
+        KEYS_EVICTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Key events evicted by a full queue so far ([`KEYS_EVICTED`]).
+#[cfg(feature = "neo-test")]
+pub fn keys_evicted() -> u64 {
+    KEYS_EVICTED.load(Ordering::Relaxed)
 }
 
 /// [`stage_event`] for an event already checked against an activation epoch
@@ -549,6 +577,7 @@ fn enqueue(entry: &mut RouteEntry, event: InputEventV1) -> bool {
     } else {
         entry.queue.enqueue(event)
     };
+    note_key_eviction(&outcome);
     let kept = matches!(outcome, Enqueued::Appended | Enqueued::Coalesced);
     if !kept {
         entry.dropped = entry.dropped.saturating_add(1);

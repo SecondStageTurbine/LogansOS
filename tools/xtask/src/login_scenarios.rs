@@ -741,6 +741,58 @@ fn boot(
     Ok(observed)
 }
 
+/// Lost keys (2026-12-06): every key the harness sent reached a focus queue.
+/// Two witnesses, read at the end of the session, cover the path together:
+/// - keys sent (`XTASK hmp keys_sent=N`, xtask) equal key presses decoded
+///   (`hid-keyboard: key presses=N`, the kernel's USB keyboard): nothing was
+///   lost before the decoder (QEMU's queue, the report slots, the event
+///   ring);
+/// - no key was evicted by a full input queue after it was decoded (`input:
+///   keys evicted=0`: a device's stage or a focus queue).
+///
+/// Not covered: the input layer's intended discards (a batch for a focus that
+/// lost the keyboard, input that crossed a lock, a SAK chord, keys with no
+/// route, a client's own discard at a handoff; the list is at
+/// `atrium::focus::KEYS_EVICTED`), and anything after a client took the key
+/// from its queue.
+fn keys_all_arrived(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let serial = read_serial(observed)?;
+    keys_witness(&serial).map_err(|why| {
+        format!(
+            "`{}` keys lost: {why}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        )
+    })
+}
+
+/// [`keys_all_arrived`]'s check over one boot's serial log.
+fn keys_witness(serial: &str) -> Result<(), String> {
+    let shown = |n: Option<u64>| n.map_or("?".to_string(), |n| n.to_string());
+    let sent = last_number_after(serial, crate::HMP_KEYS_SENT_LINE);
+    let decoded = last_number_after(serial, "hid-keyboard: key presses=");
+    let evicted = last_number_after(serial, "input: keys evicted=");
+    match (sent, decoded, evicted) {
+        (Some(sent), Some(decoded), Some(0)) if sent == decoded => Ok(()),
+        (sent, decoded, evicted) => Err(format!(
+            "xtask sent {} key(s), the guest decoded {} press(es), input queues evicted {} key(s)",
+            shown(sent),
+            shown(decoded),
+            shown(evicted)
+        )),
+    }
+}
+
+/// The number after the last `prefix` in `text`.
+fn last_number_after(text: &str, prefix: &str) -> Option<u64> {
+    let at = text.rfind(prefix)? + prefix.len();
+    let digits: String = text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 fn absent(
     scenario: TestScenario,
     observed: &ObservedTest,
@@ -1953,6 +2005,26 @@ fn arthur_permission(
         "PERMISSION picker",
         "a recorded grant must not prompt again",
     )?;
+    // Lost keys (2026-12-06): every key xtask sent was decoded by the guest
+    // and none was evicted from an input queue afterwards (`keys_all_arrived`
+    // says what the two witnesses cover), and no pump found every report slot
+    // used (the device had nowhere to put a key; past QEMU's own queue, keys
+    // were lost).
+    for observed in [&first, &second] {
+        keys_all_arrived(scenario, observed)?;
+        require_serial_sequence(
+            scenario,
+            observed,
+            &["hid-keyboard: ready boot_protocol=true report_len=8 report_slots=48"],
+            "the keyboard keeps 48 report slots posted",
+        )?;
+        absent(
+            scenario,
+            observed,
+            "hid-keyboard: report slots exhausted",
+            "every typed key finds a posted report slot",
+        )?;
+    }
     Ok(())
 }
 
@@ -3309,6 +3381,59 @@ fn settings_cut(
         println!("SETTINGS_CUT/1 step {row}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod keys_witness_tests {
+    use super::{keys_witness, last_number_after};
+
+    fn serial(decoded: u64, evicted: u64, sent: u64) -> String {
+        format!(
+            "hid-keyboard: key presses={decoded}\ninput: keys evicted={evicted}\n\
+             XTASK hmp keys_sent={sent}\n"
+        )
+    }
+
+    #[test]
+    fn every_key_sent_decoded_and_kept_passes() {
+        assert_eq!(keys_witness(&serial(566, 0, 566)), Ok(()));
+    }
+
+    /// Atlas 672: 33 sent, 33 decoded, one evicted by a full queue (32
+    /// delivered). Sent equals decoded, and the run still fails.
+    #[test]
+    fn a_key_evicted_after_decode_fails() {
+        let err = keys_witness(&serial(33, 1, 33)).unwrap_err();
+        assert!(err.contains("evicted 1"), "{err}");
+    }
+
+    #[test]
+    fn a_key_lost_before_decode_fails() {
+        let err = keys_witness(&serial(32, 0, 33)).unwrap_err();
+        assert!(
+            err.contains("sent 33") && err.contains("decoded 32"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_count_fails() {
+        assert!(keys_witness("XTASK hmp keys_sent=3\nhid-keyboard: key presses=3\n").is_err());
+        assert!(keys_witness("input: keys evicted=0\nhid-keyboard: key presses=3\n").is_err());
+    }
+
+    #[test]
+    fn the_last_count_is_read() {
+        let serial = "hid-keyboard: key presses=3\nXTASK hmp keys_sent=412\n";
+        assert_eq!(last_number_after(serial, "XTASK hmp keys_sent="), Some(412));
+        assert_eq!(
+            last_number_after(serial, "hid-keyboard: key presses="),
+            Some(3)
+        );
+        assert_eq!(last_number_after(serial, "absent="), None);
+        assert_eq!(last_number_after("a=1 a=22\n", "a="), Some(22));
+        assert_eq!(last_number_after("a=\n", "a="), None);
+    }
 }
 
 #[cfg(test)]
