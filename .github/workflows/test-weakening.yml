@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# Test-weakening guard (step S16, Plans/PLAN-2026-12-02-robustness-survey.md;
+# J.c., 2026-12-02). On a pull request, flags a bare #[ignore], a crate-wide
+# allow, a removed assert or test, a raised timeout or budget, a new
+# continue-on-error, `|| true` or [skip ci]. Each flagged file must be named,
+# with its reason, under a "Weakened:" heading in the PR body. BLOCKING. Item
+# allows and #[ignore = "reason"] are notices for the reviewer (CLAUDE.md's
+# review rule), never failures. The rules and their KATs are in the script.
+#
+# Its own workflow so that editing the PR body (to add the Weakened: section)
+# re-runs this check alone, not the whole CI.
+name: Test-weakening guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-weakening-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Test-weakening guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout (full history, for the merge base)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Guard self-test
+        run: python3 -I scripts/check-test-weakening.py --self-test
+
+      - name: Check this PR's diff against its body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          python3 -I scripts/check-test-weakening.py "$BASE_SHA" "$HEAD_SHA" --body "$RUNNER_TEMP/pr-body.md"
