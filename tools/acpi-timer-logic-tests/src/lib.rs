@@ -486,3 +486,367 @@ mod tests {
         assert!(pit_gapped(&steady, 10, 500, 3000, 100));
     }
 }
+
+/// OT-123 item 2(b): the HPET read and written 32 bits at a time
+/// (`timers_logic::Split`). The register model accepts only dword accesses at
+/// dword-aligned offsets, as the 32-bit-only FCH HPETs Linux's `readl` path
+/// is built for.
+#[cfg(test)]
+mod split32 {
+    use super::timers_logic::{
+        Elapsed, HPET_CAPS, HPET_CONFIG, HPET_COUNTER, HPET_COUNTER_READ_TRIES, HPET_ENABLE_CNF,
+        HPET_INT_STATUS, HPET_LEG_RT_CNF, HPET_TN_INT_ENB_CNF, HPET_TN_INT_TYPE_CNF, Hpet32,
+        HpetRegs, Measured, Split, hpet_caps, hpet_hz, hpet_take_ownership, hpet_timer_config,
+        measure_ticks, wrap_safe,
+    };
+    use std::collections::{BTreeMap, VecDeque};
+
+    /// A dword-only register block. Each dword access is logged in order;
+    /// the counter's dwords come from a script of (low, high) reads.
+    #[derive(Default)]
+    struct Dwords {
+        regs: BTreeMap<usize, u32>,
+        counter_reads: VecDeque<u32>,
+        log: Vec<(char, usize, u32)>,
+    }
+
+    impl Hpet32 for Dwords {
+        fn read32(&mut self, offset: usize) -> u32 {
+            assert_eq!(offset % 4, 0, "unaligned dword read at 0x{offset:x}");
+            let v = if offset == HPET_COUNTER || offset == HPET_COUNTER + 4 {
+                self.counter_reads
+                    .pop_front()
+                    .expect("unscripted counter read")
+            } else {
+                *self
+                    .regs
+                    .get(&offset)
+                    .unwrap_or_else(|| panic!("read of 0x{offset:x}"))
+            };
+            self.log.push(('r', offset, v));
+            v
+        }
+
+        fn write32(&mut self, offset: usize, value: u32) {
+            assert_eq!(offset % 4, 0, "unaligned dword write at 0x{offset:x}");
+            self.log.push(('w', offset, value));
+            if offset == HPET_INT_STATUS || offset == HPET_INT_STATUS + 4 {
+                *self.regs.get_mut(&offset).unwrap() &= !value;
+            } else {
+                assert!(self.regs.contains_key(&offset), "write to 0x{offset:x}");
+                self.regs.insert(offset, value);
+            }
+        }
+    }
+
+    fn counter_script(reads: &[u32]) -> Dwords {
+        Dwords {
+            counter_reads: reads.iter().copied().collect(),
+            ..Default::default()
+        }
+    }
+
+    fn put(d: &mut Dwords, offset: usize, v: u64) {
+        d.regs.insert(offset, v as u32);
+        d.regs.insert(offset + 4, (v >> 32) as u32);
+    }
+
+    fn get(d: &Dwords, offset: usize) -> u64 {
+        u64::from(d.regs[&offset]) | (u64::from(d.regs[&(offset + 4)]) << 32)
+    }
+
+    /// The Lenovo 80E3's HPET, from its ACPI tables (probe mirror, THINK
+    /// §1.7): block ID 0x10228210 in the low dword (bit 13 clear: a 32-bit
+    /// counter), 14.318180 MHz, so a period of 69 841 279 fs = 0x0429_B17F in
+    /// the high dword. Hand-computed: 10^15 / 69 841 279 = 14 318 179.
+    #[test]
+    fn caps_compose_from_two_dwords() {
+        let mut d = Dwords::default();
+        put(&mut d, HPET_CAPS, 0x0429_B17F_1022_8210);
+        let caps = Split(&mut d).read(HPET_CAPS);
+        assert_eq!(caps, 0x0429_B17F_1022_8210);
+        assert_eq!(hpet_caps(caps), Some((69_841_279, false)));
+        assert_eq!(hpet_hz(69_841_279), 14_318_179);
+        assert_eq!(
+            d.log,
+            vec![('r', 0x000, 0x1022_8210), ('r', 0x004, 0x0429_B17F)]
+        );
+    }
+
+    #[test]
+    fn a_counter_read_that_spans_a_carry_is_retried() {
+        // hi=0, lo=0xffff_fff0, hi=1 (carried: retry), lo=0x10, hi=1.
+        let mut d = counter_script(&[0, 0xffff_fff0, 1, 0x10, 1]);
+        assert_eq!(Split(&mut d).read_counter(), Some(0x1_0000_0010));
+        assert!(d.counter_reads.is_empty());
+    }
+
+    #[test]
+    fn a_steady_counter_read_takes_three_dwords() {
+        let mut d = Dwords {
+            counter_reads: VecDeque::from(vec![7, 0x1234_5678, 7]),
+            ..Default::default()
+        };
+        assert_eq!(Split(&mut d).read_counter(), Some(0x7_1234_5678));
+        assert_eq!(
+            d.log,
+            vec![('r', 0x0f4, 7), ('r', 0x0f0, 0x1234_5678), ('r', 0x0f4, 7)]
+        );
+    }
+
+    /// A 32-bit main counter: the high dword reads 0, so the first read stands.
+    #[test]
+    fn a_32_bit_counter_reads_its_low_dword() {
+        let mut d = Dwords {
+            counter_reads: VecDeque::from(vec![0, 0xdead_beef, 0]),
+            ..Default::default()
+        };
+        assert_eq!(Split(&mut d).read_counter(), Some(0xdead_beef));
+    }
+
+    /// Review #142, F1 (Chad's sequence): a carry after every low read, so
+    /// all four attempts see the high half change. The old reader combined
+    /// the last high with the last low into 0x4_ffff_fff0, a count that never
+    /// existed (the counter had reached 0x4_0000_0010). Now: no value, after
+    /// exactly 1 + 2 * 4 = 9 dword reads.
+    #[test]
+    fn a_counter_read_that_never_settles_has_no_value() {
+        let mut d = counter_script(&[
+            0,
+            0xffff_fff0,
+            1,
+            0xffff_fff0,
+            2,
+            0xffff_fff0,
+            3,
+            0xffff_fff0,
+            4,
+        ]);
+        assert_eq!(HPET_COUNTER_READ_TRIES, 4);
+        assert_eq!(Split(&mut d).read_counter(), None);
+        assert!(d.counter_reads.is_empty());
+        assert_eq!(d.log.len(), 9);
+    }
+
+    /// The last attempt settling still counts: carries on attempts 1-3, a
+    /// steady high on attempt 4.
+    #[test]
+    fn a_counter_read_that_settles_on_the_last_try() {
+        let mut d = counter_script(&[0, 0xffff_fff0, 1, 0xffff_fff0, 2, 0xffff_fff0, 3, 0x20, 3]);
+        assert_eq!(Split(&mut d).read_counter(), Some(0x3_0000_0020));
+    }
+
+    /// F3: a 32-bit counter crossing zero inside a measurement. Lenovo rate
+    /// 14 318 179 Hz; 10 ms is 143 181.79 ticks, so the target is 143 181.
+    /// From 0xffff_fff0 to 0x0002_2f3e: 0x10 ticks to zero, then 0x22f3e =
+    /// 143 166, total 143 182 (hand-computed).
+    #[test]
+    fn a_32_bit_count_across_zero_is_the_ordinary_delta() {
+        let mask = u64::from(u32::MAX);
+        let mut e = Elapsed::new(0xffff_fff0, mask);
+        assert_eq!(e.advance(0x0000_0005), 0x15);
+        assert_eq!(e.advance(0x0002_2f3e), 143_182);
+        // A count above the width (a stray high half) is masked off.
+        let mut e = Elapsed::new(0xffff_fff0, mask);
+        assert_eq!(e.advance(0x1_0002_2f3e), 143_182);
+    }
+
+    /// Summed poll by poll, a measurement longer than one wrap still counts
+    /// every tick: three polls 0x8000_0000 apart on a 32-bit counter are
+    /// 0x1_8000_0000 ticks, more than 2^32. A single `r - r0` would say
+    /// 0x8000_0000.
+    #[test]
+    fn polls_within_a_wrap_add_up_past_one_wrap() {
+        let mut e = Elapsed::new(0, u64::from(u32::MAX));
+        assert_eq!(e.advance(0x8000_0000), 0x8000_0000);
+        assert_eq!(e.advance(0x0000_0000), 0x1_0000_0000);
+        assert_eq!(e.advance(0x8000_0000), 0x1_8000_0000);
+    }
+
+    /// F2: which counters no full wrap can hide in, for a 1 s poll gap
+    /// (refclock's bound at the TSC floor). Periods hand-computed:
+    /// - 32-bit HPET at 14 318 179 Hz: 2^32 / 14 318 179 = 299.97 s;
+    /// - 24-bit PM timer at 3 579 545 Hz: 2^24 / 3 579 545 = 4.687 s;
+    /// - 32-bit counter at 5 GHz (no real HPET): 0.859 s, not safe;
+    /// - 24-bit counter at 20 MHz: 0.839 s, not safe;
+    /// - a 64-bit HPET: centuries.
+    #[test]
+    fn wrap_safety_against_a_one_second_poll_gap() {
+        const GAP: u64 = 1_000_000_000;
+        assert!(wrap_safe(u64::from(u32::MAX), 14_318_179, GAP));
+        assert!(wrap_safe(0x00ff_ffff, 3_579_545, GAP));
+        assert!(!wrap_safe(u64::from(u32::MAX), 5_000_000_000, GAP));
+        assert!(!wrap_safe(0x00ff_ffff, 20_000_000, GAP));
+        assert!(wrap_safe(u64::MAX, 14_318_179, GAP));
+        assert!(!wrap_safe(u64::from(u32::MAX), 0, GAP));
+        // The boundary: a period equal to the gap is not safe. 2^24 ticks at
+        // 2^24 Hz is exactly 1 s.
+        assert!(!wrap_safe(0x00ff_ffff, 1 << 24, GAP));
+        assert!(wrap_safe(0x00ff_ffff, (1 << 24) - 1, GAP));
+    }
+
+    /// A scripted run of `measure_ticks`: TSC stamps and counter reads are
+    /// consumed in call order, and every call is logged so a test can check
+    /// the order (`T` a TSC stamp, `R` a counter read, `B` the caller's
+    /// sample between the first read and the polling).
+    fn run_measure(
+        mask: u64,
+        target: u64,
+        max_gap: u64,
+        timeout: u64,
+        tscs: &[u64],
+        reads: &[Option<u64>],
+    ) -> (Measured, String) {
+        use std::cell::RefCell;
+        let log = RefCell::new(String::new());
+        let mut tscs = tscs.iter().copied();
+        let mut reads = reads.iter().copied();
+        let measured = measure_ticks(
+            mask,
+            target,
+            max_gap,
+            timeout,
+            &mut || {
+                log.borrow_mut().push('T');
+                tscs.next().expect("unscripted TSC read")
+            },
+            &mut || {
+                log.borrow_mut().push('R');
+                reads.next().expect("unscripted counter read")
+            },
+            &mut || log.borrow_mut().push('B'),
+        );
+        (measured, log.into_inner())
+    }
+
+    const W32: u64 = u32::MAX as u64;
+    /// refclock's bound: one second at the 500 MHz TSC floor.
+    const GAP: u64 = 500_000_000;
+    const TIMEOUT: u64 = 3_000_000_000;
+
+    /// The ordinary case: 0xffff_fff0 -> 0x5 -> 0x22f3e is 143 182 ticks
+    /// (hand-computed, as in `a_32_bit_count_across_zero...`), with every
+    /// gap 110 cycles. Order: stamp, first read, the caller's sample, then
+    /// (stamp, read, stamp) per poll.
+    #[test]
+    fn measure_ticks_counts_across_zero() {
+        let (m, log) = run_measure(
+            W32,
+            143_181,
+            GAP,
+            TIMEOUT,
+            &[0, 100, 110, 200, 210],
+            &[Some(0xffff_fff0), Some(0x5), Some(0x0002_2f3e)],
+        );
+        assert_eq!(m, Measured::Done(143_182));
+        assert_eq!(log, "TRBTRTTRT");
+    }
+
+    /// Review #142 re-check (Chad): a pause right after the first counter
+    /// read. The old code stamped t0 only after the caller's sample, so this
+    /// pause was outside every checked gap, and two whole wraps of a 32-bit
+    /// HPET (about 600 s) could pass as an ordinary 143 182 ticks. Now the
+    /// first read's window starts at the stamp taken BEFORE it (0), so the
+    /// first poll's window is 0..600_000_100 cycles, over the bound.
+    #[test]
+    fn a_pause_after_the_first_read_is_refused() {
+        let (m, log) = run_measure(
+            W32,
+            143_181,
+            GAP,
+            TIMEOUT,
+            &[0, 600_000_000, 600_000_100],
+            &[Some(0xffff_fff0), Some(0x0002_2f3e)],
+        );
+        assert_eq!(m, Measured::Refused(600_000_100));
+        assert_eq!(log, "TRBTRT");
+    }
+
+    /// A pause between a poll's own stamp and its read is caught in the same
+    /// poll: poll 1 stamps 100, its read stalls, the stamp after it is
+    /// 600_000_100, and the window runs from the previous read's 'before'
+    /// stamp (0, the first read's) to there: over the bound.
+    #[test]
+    fn a_pause_inside_a_poll_is_refused() {
+        let (m, _) = run_measure(
+            W32,
+            143_181,
+            GAP,
+            TIMEOUT,
+            &[0, 100, 600_000_100],
+            &[Some(0), Some(0x10)],
+        );
+        assert_eq!(m, Measured::Refused(600_000_100));
+    }
+
+    #[test]
+    fn a_counter_that_never_reaches_the_target_times_out() {
+        // Gaps of 10 cycles, but 2 000 cycles in all against a timeout of 1 000.
+        let (m, _) = run_measure(
+            W32,
+            1_000,
+            GAP,
+            1_000,
+            &[0, 10, 20, 1_990, 2_000],
+            &[Some(7), Some(7), Some(7)],
+        );
+        assert_eq!(m, Measured::Timeout);
+    }
+
+    #[test]
+    fn an_unreadable_counter_is_unavailable() {
+        let (m, log) = run_measure(W32, 1_000, GAP, TIMEOUT, &[0], &[None]);
+        assert_eq!((m, log.as_str()), (Measured::Unavailable, "TR"));
+        let (m, log) = run_measure(W32, 1_000, GAP, TIMEOUT, &[0, 10], &[Some(1), None]);
+        assert_eq!((m, log.as_str()), (Measured::Unavailable, "TRBTR"));
+    }
+
+    #[test]
+    fn writes_go_low_dword_then_high() {
+        let mut d = Dwords::default();
+        put(&mut d, HPET_CONFIG, 0);
+        Split(&mut d).write(HPET_CONFIG, 0x0000_0001_0000_0003);
+        assert_eq!(d.log, vec![('w', 0x010, 3), ('w', 0x014, 1)]);
+    }
+
+    /// Taking the HPET over through 32-bit accesses ends in the same state
+    /// the 64-bit path's KATs require: counter running, legacy routing off,
+    /// every comparator's interrupt off, the level comparator's latched
+    /// status cleared, and the edge comparator's status bit not written.
+    #[test]
+    fn take_ownership_through_dwords() {
+        let mut d = Dwords::default();
+        put(
+            &mut d,
+            HPET_CONFIG,
+            HPET_ENABLE_CNF | HPET_LEG_RT_CNF | (1 << 8),
+        );
+        put(
+            &mut d,
+            hpet_timer_config(0),
+            HPET_TN_INT_ENB_CNF | HPET_TN_INT_TYPE_CNF | (0xff << 32),
+        );
+        put(&mut d, hpet_timer_config(1), HPET_TN_INT_ENB_CNF);
+        put(&mut d, hpet_timer_config(2), 0);
+        put(&mut d, HPET_INT_STATUS, 0b011);
+        let caps = 0x0429_B17F_0000_0000 | (2 << 8);
+        let took = hpet_take_ownership(&mut Split(&mut d), caps);
+        assert!(took.was_enabled && took.was_legacy);
+        assert_eq!(took.comparators_quieted, 2);
+        assert_eq!(get(&d, HPET_CONFIG), HPET_ENABLE_CNF | (1 << 8));
+        assert_eq!(
+            get(&d, hpet_timer_config(0)),
+            HPET_TN_INT_TYPE_CNF | (0xff << 32)
+        );
+        assert_eq!(get(&d, hpet_timer_config(1)), 0);
+        // Level comparator 0's bit cleared; edge comparator 1's left alone.
+        assert_eq!(get(&d, HPET_INT_STATUS), 0b010);
+        // The counter is enabled only by the last write, after the rest.
+        let last = d.log.iter().rposition(|e| e.0 == 'w').unwrap();
+        assert_eq!(
+            d.log[last - 1],
+            ('w', HPET_CONFIG, (HPET_ENABLE_CNF | (1 << 8)) as u32)
+        );
+        assert!(d.log.iter().all(|e| e.1 % 4 == 0));
+    }
+}

@@ -21,8 +21,8 @@ use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
 
 use crate::acpi::timers_logic::{
-    HPET_CAPS, HPET_COUNTER, HpetRegs, PM_TIMER_HZ, hpet_caps, hpet_hz, hpet_take_ownership,
-    pit_one_shot_completed,
+    HPET_CAPS, HPET_COUNTER_READ_TRIES, Hpet32, HpetRegs, Measured, PM_TIMER_HZ, Split, hpet_caps,
+    hpet_hz, hpet_take_ownership, measure_ticks, pit_one_shot_completed, wrap_safe,
 };
 use crate::mm;
 
@@ -71,21 +71,31 @@ const PIT_MIN_WINDOW_TSC_CYCLES: u64 = TSC_HZ_FLOOR * (WINDOW_NS / 2) / 1_000_00
 /// missed the edge: the sample is refused (#84 round 4).
 const PIT_MAX_POLL_GAP_TSC_CYCLES: u64 = TSC_HZ_FLOOR * (WINDOW_NS / 10) / 1_000_000_000;
 
-/// The mapped HPET block, for `hpet_take_ownership`.
+/// The longest gap allowed between two polls of a free-running reference
+/// clock during [`measure`]: a second at `TSC_HZ_FLOOR` (less real time on
+/// any faster TSC). Every counter we use goes round slower than that (a
+/// 32-bit HPET at 14.318 MHz in about 300 s, a 24-bit PM timer in about
+/// 4.7 s), which `wrap_safe` checks per clock (review #142, F2).
+const MAX_POLL_GAP_TSC_CYCLES: u64 = TSC_HZ_FLOOR;
+/// [`MAX_POLL_GAP_TSC_CYCLES`] as real time at `TSC_HZ_FLOOR`, its longest.
+const MAX_POLL_GAP_NS_AT_FLOOR: u64 = MAX_POLL_GAP_TSC_CYCLES * 1_000_000_000 / TSC_HZ_FLOOR;
+
+/// The mapped HPET block, accessed 32 bits at a time ([`Split`] builds the
+/// 64-bit registers; OT-123 item 2(b)).
 struct MmioHpet(u64);
 
-impl HpetRegs for MmioHpet {
-    fn read(&mut self, offset: usize) -> u64 {
+impl Hpet32 for MmioHpet {
+    fn read32(&mut self, offset: usize) -> u32 {
         // SAFETY: a register of the HPET block the ACPI table names, mapped
         // uncached by `discover`; offsets come from the HPET spec.
-        unsafe { read_volatile((self.0 as usize + offset) as *const u64) }
+        unsafe { read_volatile((self.0 as usize + offset) as *const u32) }
     }
 
-    fn write(&mut self, offset: usize, value: u64) {
-        // SAFETY: as in `read`; `hpet_take_ownership` writes only the
+    fn write32(&mut self, offset: usize, value: u32) {
+        // SAFETY: as in `read32`; `hpet_take_ownership` writes only the
         // general configuration, comparator configuration and status
         // registers, in the order the HPET spec needs.
-        unsafe { write_volatile((self.0 as usize + offset) as *mut u64, value) }
+        unsafe { write_volatile((self.0 as usize + offset) as *mut u32, value) }
     }
 }
 
@@ -103,14 +113,13 @@ pub fn discover(rsdp_phys: u64) {
     let hw = crate::acpi::timer_hardware(rsdp_phys);
     if let Some(phys) = hw.hpet_phys {
         let virt = mm::map_kernel_mmio_page(PhysAddr::new(phys & !0xfff)).as_u64() + (phys & 0xfff);
-        // SAFETY: the HPET register block the ACPI table names, mapped
-        // uncached above; the capabilities register is read-only.
-        let caps = unsafe { read_volatile((virt as usize + HPET_CAPS) as *const u64) };
+        // The capabilities register is read-only.
+        let caps = Split(&mut MmioHpet(virt)).read(HPET_CAPS);
         match hpet_caps(caps) {
             Some((period_fs, wide)) => {
                 // Jarvis R2: stop it, give IRQ0 back to the 8254, silence
                 // every comparator firmware armed, then start the counter.
-                let took = hpet_take_ownership(&mut MmioHpet(virt), caps);
+                let took = hpet_take_ownership(&mut Split(&mut MmioHpet(virt)), caps);
                 if took.was_enabled || took.was_legacy || took.comparators_quieted != 0 {
                     crate::serial_println!(
                         "[ kernel ] timer: hpet taken over from firmware (was enabled={} legacy-routing={} comparator irqs disabled={})",
@@ -175,8 +184,16 @@ fn read_free_running(clock: RefClock) -> Option<(u64, u64, u64)> {
                 return None;
             }
             let wide = HPET_WIDE.load(Ordering::Acquire);
-            // SAFETY: the mapped HPET block; the main counter is read only.
-            let count = unsafe { read_volatile((virt as usize + HPET_COUNTER) as *const u64) };
+            // The main counter is only read (hi/lo/hi, `Split`). A read
+            // whose every attempt saw a carry has no value: the measurement
+            // is refused, and calibration moves to the next clock.
+            let Some(count) = Split(&mut MmioHpet(virt)).read_counter() else {
+                crate::serial_println!(
+                    "refclock: hpet counter read inconsistent after {} tries - sample refused",
+                    HPET_COUNTER_READ_TRIES
+                );
+                return None;
+            };
             let mask = if wide { u64::MAX } else { u32::MAX as u64 };
             Some((count & mask, mask, HPET_HZ.load(Ordering::Acquire)))
         }
@@ -217,25 +234,48 @@ pub fn measure(
         }
         return Some((sample().wrapping_sub(s0), elapsed));
     }
-    let (r0, mask, hz) = read_free_running(clock)?;
-    if hz == 0 {
+    let (_, mask, hz) = read_free_running(clock)?;
+    // Review #142, F2: a counter that could go round between two polls
+    // allowed apart cannot be trusted at all; none at a real rate does.
+    if !wrap_safe(mask, hz, MAX_POLL_GAP_NS_AT_FLOOR) {
+        crate::serial_println!(
+            "refclock: {} wraps faster than the poll-gap bound (mask={:#x} hz={}) - not used",
+            clock.name(),
+            mask,
+            hz
+        );
         return None;
     }
     let target = (hz as u128 * window_ns as u128 / 1_000_000_000) as u64;
-    let s0 = sample();
-    let t0 = rdtsc();
-    loop {
-        let (r, _, _) = read_free_running(clock)?;
-        let ticks = r.wrapping_sub(r0) & mask;
-        if ticks >= target {
+    // Every counter read is bracketed by TSC stamps and every gap between
+    // two reads is bounded, the first one included (`measure_ticks`).
+    let mut s0 = 0;
+    let measured = measure_ticks(
+        mask,
+        target,
+        MAX_POLL_GAP_TSC_CYCLES,
+        TIMEOUT_TSC_CYCLES,
+        &mut rdtsc,
+        &mut || read_free_running(clock).map(|(count, _, _)| count),
+        &mut || s0 = sample(),
+    );
+    match measured {
+        Measured::Done(ticks) => {
             let s1 = sample();
             let ns = (ticks as u128 * 1_000_000_000 / hz as u128) as u64;
-            return Some((s1.wrapping_sub(s0), ns));
+            Some((s1.wrapping_sub(s0), ns))
         }
-        if rdtsc().wrapping_sub(t0) > TIMEOUT_TSC_CYCLES {
-            return None;
+        Measured::Refused(gap) => {
+            // Polls held apart longer than the bound may hide a whole wrap
+            // of the counter: refuse the sample rather than under-count it.
+            crate::serial_println!(
+                "refclock: {} poll held off {} TSC cycles - sample refused",
+                clock.name(),
+                gap
+            );
+            None
         }
-        core::hint::spin_loop();
+        Measured::Unavailable | Measured::Timeout => None,
     }
 }
 

@@ -142,6 +142,176 @@ pub trait HpetRegs {
     fn write(&mut self, offset: usize, value: u64);
 }
 
+/// The HPET's registers as 32-bit accesses only (OT-123, THINK
+/// docs/THINK-2026-12-04-lenovo-80e3-bringup.md §5 item 2(b)). The HPET spec
+/// allows 32- and 64-bit accesses (HPET 1.0a §2.3), but Linux touches the
+/// HPET only with 32-bit `readl`/`writel` (`arch/x86/include/asm/hpet.h`,
+/// read for principle only), and AMD FCH HPETs, such as the Lenovo 80E3's
+/// (32-bit main counter), are the parts never exercised here with 64-bit
+/// MMIO. [`Split`] builds [`HpetRegs`] out of these.
+pub trait Hpet32 {
+    fn read32(&mut self, offset: usize) -> u32;
+    fn write32(&mut self, offset: usize, value: u32);
+}
+
+/// Attempts at a consistent hi/lo/hi read of the main counter before giving
+/// up. Each retry means the low half carried between two reads; two in a
+/// row is already implausible at any real HPET rate. Running out is an
+/// error ([`Split::read_counter`] returns `None`), never a combined value
+/// (review #142, F1: nine reads can otherwise yield a count that never was).
+pub const HPET_COUNTER_READ_TRIES: usize = 4;
+
+/// [`HpetRegs`] over a 32-bit-only register block.
+/// - Every register is read as low then high dword, and written low then
+///   high (the HPET's 64-bit registers either keep their upper half reserved
+///   or read-only, or, for the counter, need a stopped counter to write).
+/// - The main counter, which runs while it is read, is NOT read through
+///   [`HpetRegs::read`]: it has its own reader, [`Split::read_counter`].
+pub struct Split<'a, T: Hpet32 + ?Sized>(pub &'a mut T);
+
+impl<T: Hpet32 + ?Sized> Split<'_, T> {
+    /// The running main counter, read hi/lo/hi: a high half that changed
+    /// means the low half carried in between, so read again. With a 32-bit
+    /// counter the high half reads 0 and the first read stands. `None` when
+    /// [`HPET_COUNTER_READ_TRIES`] attempts all saw a carry: the caller has
+    /// no counter value this time (at most `1 + 2 * TRIES` dword reads).
+    pub fn read_counter(&mut self) -> Option<u64> {
+        let mut hi = self.0.read32(HPET_COUNTER + 4);
+        for _ in 0..HPET_COUNTER_READ_TRIES {
+            let lo = self.0.read32(HPET_COUNTER);
+            let hi2 = self.0.read32(HPET_COUNTER + 4);
+            if hi2 == hi {
+                return Some((u64::from(hi) << 32) | u64::from(lo));
+            }
+            hi = hi2;
+        }
+        None
+    }
+}
+
+impl<T: Hpet32 + ?Sized> HpetRegs for Split<'_, T> {
+    /// A register that does not change while it is read (capabilities,
+    /// configuration, status, comparators): low dword, then high.
+    fn read(&mut self, offset: usize) -> u64 {
+        debug_assert_ne!(offset, HPET_COUNTER, "the main counter has its own reader");
+        let lo = self.0.read32(offset);
+        let hi = self.0.read32(offset + 4);
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    fn write(&mut self, offset: usize, value: u64) {
+        self.0.write32(offset, value as u32);
+        self.0.write32(offset + 4, (value >> 32) as u32);
+    }
+}
+
+/// Elapsed reference-clock ticks over a measurement, summed poll by poll
+/// (review #142, F2). Each step adds `(r - last) & mask`, which is right as
+/// long as the counter did not go all the way round between two polls; the
+/// caller guarantees that with a poll-gap bound checked by [`wrap_safe`].
+/// Summing per poll (not `r - r0` once) also stays right when the whole
+/// measurement is longer than one wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Elapsed {
+    mask: u64,
+    last: u64,
+    total: u64,
+}
+
+impl Elapsed {
+    pub const fn new(first: u64, mask: u64) -> Self {
+        Self {
+            mask,
+            last: first & mask,
+            total: 0,
+        }
+    }
+
+    /// Take one more poll's count; returns the ticks since the first.
+    pub fn advance(&mut self, count: u64) -> u64 {
+        let count = count & self.mask;
+        self.total = self
+            .total
+            .saturating_add(count.wrapping_sub(self.last) & self.mask);
+        self.last = count;
+        self.total
+    }
+}
+
+/// How a [`measure_ticks`] run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measured {
+    /// The counter advanced at least the target: these many ticks.
+    Done(u64),
+    /// The counter couldn't be read (an inconsistent split read, or gone).
+    Unavailable,
+    /// Two reads may have been further apart than the gap bound: a whole
+    /// wrap could hide between them. The TSC cycles that may have passed.
+    Refused(u64),
+    /// The target wasn't reached within the timeout (a dead counter).
+    Timeout,
+}
+
+/// Poll a free-running counter of width `mask` until it has advanced
+/// `target` ticks, summing poll by poll ([`Elapsed`]).
+///
+/// Every read is bracketed by TSC stamps: `before`, the read, `after`. The
+/// time between two reads is at most `after` of the later minus `before` of
+/// the earlier, and that is what is checked against `max_gap`, so a pause
+/// anywhere, including between the first read and the first stamp taken
+/// after it, is inside a checked window (review #142 re-check: the first
+/// read and its stamp were not taken together). `between` runs once, after
+/// the first read: the caller samples the clock it is calibrating there.
+pub fn measure_ticks(
+    mask: u64,
+    target: u64,
+    max_gap: u64,
+    timeout: u64,
+    tsc: &mut dyn FnMut() -> u64,
+    read: &mut dyn FnMut() -> Option<u64>,
+    between: &mut dyn FnMut(),
+) -> Measured {
+    let start = tsc();
+    let Some(first) = read() else {
+        return Measured::Unavailable;
+    };
+    between();
+    let mut elapsed = Elapsed::new(first, mask);
+    let mut prev_before = start;
+    loop {
+        let before = tsc();
+        let Some(count) = read() else {
+            return Measured::Unavailable;
+        };
+        let after = tsc();
+        let gap = after.wrapping_sub(prev_before);
+        if gap > max_gap {
+            return Measured::Refused(gap);
+        }
+        prev_before = before;
+        let ticks = elapsed.advance(count);
+        if ticks >= target {
+            return Measured::Done(ticks);
+        }
+        if after.wrapping_sub(start) > timeout {
+            return Measured::Timeout;
+        }
+    }
+}
+
+/// Whether a counter of `mask` (all ones, its width) at `hz` takes longer to
+/// go round once than `max_gap_ns`, the longest gap a measurement allows
+/// between two polls. Only then can no full wrap hide between two polls.
+/// `false` for a zero rate.
+pub fn wrap_safe(mask: u64, hz: u64, max_gap_ns: u64) -> bool {
+    if hz == 0 {
+        return false;
+    }
+    // Wrap period in ns, exactly: (mask + 1) / hz seconds.
+    let period_ns = (u128::from(mask) + 1) * 1_000_000_000 / u128::from(hz);
+    period_ns > u128::from(max_gap_ns)
+}
+
 /// What firmware had left set when the HPET was taken over (for the log).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HpetTakeover {
