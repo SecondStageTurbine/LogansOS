@@ -10,6 +10,14 @@
 #[path = "../../../kernel/src/fs/fat_logic.rs"]
 mod fat_logic;
 
+extern crate alloc;
+
+/// The `.arthur` gate's FAT lookup rule (`fat_matches`), run here over real
+/// directories the vendored rust-fatfs writes, the entries the kernel's
+/// `fs::fat::find` iterates.
+#[path = "../../../kernel/src/fs/private_tree_logic.rs"]
+mod private_tree_logic;
+
 #[cfg(test)]
 mod tests {
     use super::fat_logic::*;
@@ -399,5 +407,118 @@ mod tests {
             dir_result.is_err(),
             "a looping directory chain was walked: {dir_result:?}"
         );
+    }
+
+    /// `fs::fat::find` over a real directory: the first non-dot entry
+    /// `fat_matches` accepts, by its long name.
+    fn find_in(img: &[u8], name: &str, refuse: bool) -> Option<String> {
+        let fs = fatfs::FileSystem::new(
+            fatfs::StdIoWrapper::new(Cursor::new(img.to_vec())),
+            fatfs::FsOptions::new(),
+        )
+        .expect("mount");
+        for entry in fs.root_dir().iter() {
+            let entry = entry.expect("entry");
+            let short = entry.short_file_name();
+            if short == "." || short == ".." {
+                continue;
+            }
+            if super::private_tree_logic::fat_matches(&entry.file_name(), &short, name, refuse) {
+                return Some(entry.file_name());
+            }
+        }
+        None
+    }
+
+    /// The short names rust-fatfs gave the root's entries, by long name.
+    fn short_of(img: &[u8], long: &str) -> String {
+        let fs = fatfs::FileSystem::new(
+            fatfs::StdIoWrapper::new(Cursor::new(img.to_vec())),
+            fatfs::FsOptions::new(),
+        )
+        .expect("mount");
+        fs.root_dir()
+            .iter()
+            .map(|e| e.expect("entry"))
+            .find(|e| e.file_name() == long)
+            .map(|e| e.short_file_name())
+            .expect("entry exists")
+    }
+
+    #[test]
+    fn a_reserved_entry_never_resolves_by_its_short_name() {
+        let mut img = fat16();
+        {
+            let fs = fatfs::FileSystem::new(
+                fatfs::StdIoWrapper::new(Cursor::new(&mut img)),
+                fatfs::FsOptions::new(),
+            )
+            .expect("mount");
+            let root = fs.root_dir();
+            root.create_dir(".arthur").expect(".arthur");
+            root.create_dir(".system").expect(".system");
+            root.create_file("notes.txt").expect("notes");
+            // Two plain 8.3 entries (no long name), renamed below by hand.
+            root.create_file("ZZZZZZZZ").expect("z");
+            root.create_file("YYYYYYYY").expect("y");
+        }
+        let arthur_short = short_of(&img, ".arthur");
+        let system_short = short_of(&img, ".system");
+        assert_eq!(
+            (arthur_short.as_str(), system_short.as_str()),
+            ("ARTHUR~1", "SYSTEM~1")
+        );
+        // The later entries take the reserved entries' short names as their
+        // own names (the library won't create them: its own lookup finds the
+        // reserved entry first). Each 11-byte 8.3 field is patched in place;
+        // an entry with no long name is named by it.
+        for (from, to) in [
+            (b"ZZZZZZZZ   ", b"ARTHUR~1   "),
+            (b"YYYYYYYY   ", b"SYSTEM~1   "),
+        ] {
+            let at: Vec<usize> = (0..img.len() - 11)
+                .filter(|&i| &img[i..i + 11] == from)
+                .collect();
+            assert_eq!(at.len(), 1, "one directory entry to patch");
+            img[at[0]..at[0] + 11].copy_from_slice(to);
+        }
+        // The library gave them short names that aren't their long names,
+        // so the short name is a second way in.
+        assert!(!arthur_short.eq_ignore_ascii_case(".arthur"));
+        assert!(!system_short.eq_ignore_ascii_case(".system"));
+        for (long, short) in [(".arthur", &arthur_short), (".system", &system_short)] {
+            // With the rule (the kernel's `arthur-store`): the reserved
+            // entry is skipped, in any case, and the lookup goes on to the
+            // later entry whose own name that is.
+            assert_eq!(
+                find_in(&img, short, true).as_deref(),
+                Some(short.as_str()),
+                "{short}"
+            );
+            assert_eq!(
+                find_in(&img, &short.to_lowercase(), true).as_deref(),
+                Some(short.as_str())
+            );
+            // By the long name it still resolves, so the path rule sees it.
+            assert_eq!(find_in(&img, long, true).as_deref(), Some(long));
+            assert_eq!(
+                find_in(&img, &long.to_uppercase(), true).as_deref(),
+                Some(long)
+            );
+            // Without the rule (feature off): the old match, by either name.
+            assert_eq!(find_in(&img, short, false).as_deref(), Some(long));
+        }
+        // An ordinary entry: by either name, both ways.
+        let notes_short = short_of(&img, "notes.txt");
+        for refuse in [false, true] {
+            assert_eq!(
+                find_in(&img, &notes_short, refuse).as_deref(),
+                Some("notes.txt")
+            );
+            assert_eq!(
+                find_in(&img, "NOTES.TXT", refuse).as_deref(),
+                Some("notes.txt")
+            );
+        }
     }
 }

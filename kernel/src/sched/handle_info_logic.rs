@@ -46,6 +46,9 @@ pub const KIND_MOUNT_AUTHORITY: u32 = 18;
 pub const KIND_POWER_CONTROL: u32 = 19;
 /// L1a.1 step 2a: one end of a byte pipe (`pipe_rights` say which end).
 pub const KIND_PIPE: u32 = 20;
+/// The `.arthur` gate: an `ArthurStore` cap. The v1 record carries no tree
+/// (kind, rights and flags only), so `handle_info` never says which tree.
+pub const KIND_ARTHUR_STORE: u32 = 21;
 
 /// `flags` bit: a `File` handle on the VFS root, a RootDirCap (OT-66 K1a).
 pub const FLAG_ROOT_DIR: u8 = 1 << 0;

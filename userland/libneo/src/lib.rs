@@ -1287,6 +1287,64 @@ pub fn sys_spawn_scoped(
     sys_spawn(name, inherited)
 }
 
+/// The `.arthur` gate (THINK §1.2, §1.7): `SYS_SPAWN` plus the mint of an
+/// `ArthurStore` bound to the one private tree the inherited directory caps
+/// lie in. `ENOSYS` on a kernel without `arthur-store`.
+#[cfg(feature = "arthur-store")]
+pub const SYS_SPAWN_ARTHUR_STORE: u64 = 0x1C2;
+
+/// The `.arthur` gate: [`sys_spawn`] through `SYS_SPAWN_ARTHUR_STORE`. The
+/// child also gets an `ArthurStore` bound to the tree of its inherited
+/// private scopes, at index `handles.len()`. `EPERM` (nothing spawned) unless
+/// the caller is the session root and the private scopes name one tree.
+/// Never falls back to a plain spawn: a caller that asks for the cap never
+/// gets a child without it.
+#[cfg(feature = "arthur-store")]
+pub fn sys_spawn_arthur_store(name: &str, handles: &[Handle]) -> Result<(u32, ProcessHandle), i64> {
+    // SAFETY: name + handles are valid slices; kernel validates buf+len.
+    let r = unsafe {
+        raw4(
+            SYS_SPAWN_ARTHUR_STORE,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            handles.as_ptr() as u64,
+            handles.len() as u64,
+        )
+    };
+    if r < 0 {
+        return Err(r);
+    }
+    let packed = r as u64;
+    Ok((
+        (packed & 0xFFFF_FFFF) as u32,
+        ProcessHandle((packed >> 32) as u32),
+    ))
+}
+
+/// The `.arthur` gate: [`sys_spawn_scoped`] through
+/// [`sys_spawn_arthur_store`]: the scopes open exactly as there, after
+/// `inherited`, and the minted cap comes after them.
+#[cfg(feature = "arthur-store")]
+pub fn sys_spawn_arthur_store_scoped(
+    name: &str,
+    inherited: &[Handle],
+    scopes: &[(&str, FileRights)],
+) -> Result<(u32, ProcessHandle), i64> {
+    let mut all = alloc::vec::Vec::with_capacity(inherited.len() + scopes.len());
+    all.extend_from_slice(inherited);
+    let first_scope = all.len();
+    for &(path, rights) in scopes {
+        if let Ok(dir) = sys_open(path, OPEN_SCOPE_DIR, rights) {
+            all.push(Handle(dir.0));
+        }
+    }
+    let spawned = sys_spawn_arthur_store(name, &all);
+    for &scope in &all[first_scope..] {
+        let _ = sys_close(FileHandle(scope.0));
+    }
+    spawned
+}
+
 /// OT-61 C2.1: the kind and rights of handle `idx`; `Err` carries the
 /// negative errno (EBADF for an empty slot).
 pub fn sys_handle_info(idx: u32) -> Result<handle_info::HandleInfo, i64> {

@@ -38,6 +38,9 @@ pub enum HandleKind {
     PowerControl,
     /// L1a.1 step 2a: one end of a byte pipe (its rights say which end).
     Pipe,
+    /// The `.arthur` gate: an `ArthurStore` (the record never says which
+    /// tree).
+    ArthurStore,
     /// A code this decoder does not know (a newer kernel).
     Unknown(u32),
 }
@@ -65,6 +68,7 @@ impl HandleKind {
             18 => Self::MountAuthority,
             19 => Self::PowerControl,
             20 => Self::Pipe,
+            21 => Self::ArthurStore,
             other => Self::Unknown(other),
         }
     }

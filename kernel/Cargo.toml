@@ -116,6 +116,17 @@ cap-rooted-open = ["file-caps"]
 # can't be derived, granted or inherited. EPERM for every other process,
 # whatever the root form allows them elsewhere. Off: no handle kind, no check.
 system-store = []
+# The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md). A
+# path with a `.arthur` component (any case, as FAT folds) is in Arthur's
+# private tree: it opens, loads, lists (through a handle scoped inside it)
+# and takes dir ops only for a holder of an `ArthurStore` cap bound to that
+# tree, or of the session root's every-tree cap. Arthur's bound cap is minted
+# only by SYS_SPAWN_ARTHUR_STORE, from the session root; the kind is never
+# derived, granted or inherited. A cap-less directory move whose subtree holds
+# a tree is refused, and FAT never resolves a reserved name by its short
+# name. Needs cap-rooted-open (private-scope inheritance) and neofs-dir-ops.
+# Off: no handle kind, no syscall (ENOSYS), no check: today's behaviour.
+arthur-store = ["cap-rooted-open", "neofs-dir-ops"]
 # Dexter #187 item 3a (J.c., option A): mounting and unmounting need the
 # `MountAuthority`, which the kernel mints into the session root (neo-init)
 # alone and which can't be derived, granted or inherited. SYS_MOUNT and
@@ -857,6 +868,18 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 neo-test-mount-authority = ["neo-test", "mount-authority"]
 # Revert-check: every process passes the authority check, as before.
 neo-test-mount-authority-control = ["neo-test-mount-authority"]
+# The `.arthur` gate's revert-check (THINK §4): a caller holding no
+# `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
+# still checked against its tree, so the cross-account leg reads the same.
+# Test only; never in a product image.
+neo-test-arthur-store-control = ["neo-test-arthur-store-gate"]
+# The `.arthur` gate's scenario (THINK §6): neo-init lays out the trees with
+# the every-tree cap, runs the mint's refusals, and four workers (a minted
+# cap bound to one home, Arthur's own inherit set, a cap-less private scope,
+# a cap-less /neofs scope). Test only: the bound caps carry GRANT and DERIVE,
+# so every transfer refusal can only be the kind's. `ipc-try-send` for the
+# SYS_TRY_GRANT leg.
+neo-test-arthur-store-gate = ["neo-test", "arthur-store", "ipc-try-send"]
 neo-test-cap-revoke-spawn-inheritance-descendants = ["neo-test"]
 neo-test-cap-survive-exit = ["neo-test"]
 # File-capability unification (I-15) live proof: a process opens a file (rooted
@@ -1128,6 +1151,10 @@ neo-test-desktop-home-cycle-control = ["neo-test-desktop-home-cycle"]
 # `/neofs` succeeds.
 neo-test-desktop-arthur-scope = ["neo-test-desktop-home", "cap-rooted-open"]
 neo-test-desktop-arthur-scope-control = ["neo-test-desktop-arthur-scope"]
+# The `.arthur` gate on the real path: desktop_arthur_scope with `arthur-store`.
+# Arthur's root-form open of his memory directory then needs the ArthurStore
+# the WM's SYS_SPAWN_ARTHUR_STORE bound to his tree; `/neofs` stays EPERM.
+neo-test-desktop-arthur-store = ["neo-test-desktop-arthur-scope", "arthur-store"]
 # OT-66 L1: the sign-in scenarios' kernel: the desktop (NeoFS mounted at
 # boot, the WM's own focus) with `kernel-rng` (the salts, account id and
 # recovery code come from SYS_GETRANDOM, which `desktop` does not carry),
@@ -2061,6 +2088,10 @@ neofs-dir-ops = ["cap-rooted-open"]
 # F0's scenario: the byte oracle, the rights, the refusals, and a rename
 # across directories cut before its publish (two boots).
 neo-test-neofs-dir-ops = ["neo-test", "neofs-dir-ops", "neo-test-phase3-neofs-2e"]
+# The same scenario with the `.arthur` gate on: its ancestor walk runs for
+# every directory rename, and a leg measures it against the dir-ops probes
+# (cold reads outside the lock; a publish between walk and lock re-walks).
+neo-test-neofs-dir-ops-arthur = ["neo-test-neofs-dir-ops", "arthur-store"]
 # #206 AAG U2: a commit between a read and its re-check makes the read
 # return ESTALE. `vfs-read-no-recheck` (test only) drops the re-check.
 neo-test-neofs-read-recheck = ["neo-test", "neo-test-phase3-neofs-2e"]

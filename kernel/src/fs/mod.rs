@@ -19,6 +19,9 @@ pub mod fat32;
 #[cfg(feature = "fat-fs")]
 pub mod fat_logic;
 pub mod neofs;
+/// The `.arthur` gate's pure rules (the fold FAT shares, the tree, the
+/// check, the mint). Always compiled: FAT's lookup uses its fold.
+pub mod private_tree_logic;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -143,6 +146,10 @@ pub enum VfsError {
     /// F0: commits kept landing while an operation read; retry (`EAGAIN`).
     #[cfg(feature = "neofs-dir-ops")]
     Again,
+    /// The `.arthur` gate (THINK §1.4): a cap-less directory move whose
+    /// subtree holds a private tree. `EPERM`, as every gate refusal.
+    #[cfg(feature = "arthur-store")]
+    PrivateTree,
 }
 
 #[derive(Clone, Debug)]
@@ -187,7 +194,16 @@ pub trait Inode: Send + Sync {
     /// F0: move `name` here to `to_name` in `to`, on the same volume, never
     /// replacing.
     #[cfg(feature = "neofs-dir-ops")]
-    fn rename_at(&self, _name: &str, _to: &dyn Inode, _to_name: &str) -> Result<(), VfsError> {
+    /// `refuse_private`: the `.arthur` gate's ancestor rule (THINK §1.4).
+    /// A directory move whose subtree holds a private name is refused. Only
+    /// NeoFS supports rename; any filesystem that adds it must honour this.
+    fn rename_at(
+        &self,
+        _name: &str,
+        _to: &dyn Inode,
+        _to_name: &str,
+        _refuse_private: bool,
+    ) -> Result<(), VfsError> {
         Err(VfsError::Unsupported)
     }
     /// F0: `name`'s kind, flags and size.
@@ -630,13 +646,16 @@ impl OpenFile {
         to: &OpenFile,
         to_name: &[u8],
         to_handle: FileRights,
+        refuse_private: bool,
     ) -> Result<(), VfsError> {
         let name = self.dir_op_check(name, handle, true)?;
         let to_name = to.dir_op_check(to_name, to_handle, true)?;
         if self.mount_id != to.mount_id {
             return Err(VfsError::CrossDevice);
         }
-        let result = self.inode.rename_at(name, &*to.inode, to_name);
+        let result = self
+            .inode
+            .rename_at(name, &*to.inode, to_name, refuse_private);
         // Both handles reload after a committed rename, even if the
         // source's reload fails (Muse, #106): the first error is returned.
         let source = self.after_dir_op(result);
@@ -2442,10 +2461,8 @@ pub fn is_system_store_path(path: &str) -> bool {
     // A child mount's `.system` (`/neofs/.system`), or the root mount's own
     // (`/.system`; Dexter #187 qualifier A): the record must stay closed if
     // it ever lives on the root volume.
-    normalize_absolute_path(path).is_ok_and(|normalized| {
-        let mut parts = normalized.split('/');
-        parts.next() == Some(".system") || parts.next() == Some(".system")
-    })
+    normalize_absolute_path(path)
+        .is_ok_and(|normalized| private_tree_logic::is_system_store_normalized(&normalized))
 }
 
 /// OT-66 K1b: is `path` at or beneath `scope`? Both normalized (no leading

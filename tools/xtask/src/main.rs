@@ -1299,7 +1299,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 60] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 61] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1354,6 +1354,17 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 60] = [
         band: Some(true),
         ..desktop(
             "desktop_arthur_scope",
+            DESKTOP_HOME_BOOT_HID_STEPS,
+            DESKTOP_HOME_BOOT_CAPTURE_REL,
+            b"\n",
+        )
+    },
+    // The `.arthur` gate: the same, Arthur spawned through
+    // SYS_SPAWN_ARTHUR_STORE.
+    DesktopScenario {
+        band: Some(true),
+        ..desktop(
+            "desktop_arthur_store",
             DESKTOP_HOME_BOOT_HID_STEPS,
             DESKTOP_HOME_BOOT_CAPTURE_REL,
             b"\n",
@@ -4402,6 +4413,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // The `.arthur` gate on the real path: desktop_arthur_scope with
+        // `arthur-store`. The WM spawns Arthur through
+        // SYS_SPAWN_ARTHUR_STORE (his memory folder and his `.arthur` scope:
+        // one tree), so his open of `/neofs/.arthur/memory` passes only with
+        // the cap bound to his tree; his open of `/neofs` is still EPERM.
+        name: "desktop_arthur_store",
+        feature: "neo-test-desktop-arthur-store",
+        user_feature: Some("desktop-arthur-store-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // `atrium-app-icons`: DS-1's Home session with the Spine chips drawing
         // their app icons. The kernel reads Arthur's icon box back against
         // scene_oracle.py's digest of the pinned blob over its chip pixels.
@@ -6339,6 +6362,28 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
+        // §6): neo-init, the session root, lays out Arthur's tree, two homes'
+        // trees and an attic tree with its every-tree cap; the mint is refused
+        // for two trees and for none; four workers: C minted bound to
+        // home/a (home/b refused through a scope above both; every transfer of
+        // its cap refused by kind, the cap carrying GRANT and DERIVE), D
+        // minted from Arthur's inherit set, B a cap-less private scope (no
+        // listing, no stat, its own mint refused on condition 2), A a
+        // cap-less /neofs scope (the raw listing names .arthur; open, stat,
+        // mkdir, unlink, rename to .Arthur, model load: EPERM; moving a
+        // folder holding a tree, and at the same depth: EPERM; a plain
+        // folder moves). Control (run by hand):
+        // NEO_TEST_EXTRA_FEATURES=neo-test-arthur-store-control, under which
+        // C and D still pass, and B and A run every cap-less leg and exit 77
+        // (each leg opened as the control predicts): the scenario fails 66077.
+        name: "arthur_store_gate",
+        feature: "neo-test-arthur-store-gate",
+        user_feature: Some("arthur-store-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // user-copy-fixup: syscalls whose user buffer is unmapped, crosses
         // into an unmapped page, or is read-only return EFAULT, commit
         // nothing (SYS_READ's offset, a join), and the kernel keeps running;
@@ -8015,6 +8060,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // directories cut before its publish leaves the old tree for boot 2.
         name: "neofs_dir_ops",
         feature: "neo-test-neofs-dir-ops",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // neofs_dir_ops with `arthur-store`: every directory rename walks the
+        // moved subtree for `.arthur` (THINK §1.4). Its extra leg measures the
+        // walk with the dir-ops probes: on a cold cache it reads outside the
+        // namespace lock, eight publishes between walk and lock make the
+        // rename EAGAIN with nothing moved, and two make it re-walk and pass.
+        name: "neofs_dir_ops_arthur",
+        feature: "neo-test-neofs-dir-ops-arthur",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -9827,6 +9884,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-home-boot-test")
         | Some("desktop-home-cycle-test")
         | Some("desktop-arthur-scope-test")
+        | Some("desktop-arthur-store-test")
         | Some("atrium-app-icons-boot-test")
         | Some("desktop-busy-boot-test")
         // OT-66 L1: sign-in is neo-init's; the worker plays no part.
@@ -10050,7 +10108,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             vec!["desktop-session-boot-test", "desktop-home"]
         }
         Some("desktop-home-cycle-test") => vec!["desktop-home-cycle-test"],
-        Some("desktop-arthur-scope-test") => vec!["arthur-scope-probe-test"],
+        Some("desktop-arthur-scope-test" | "desktop-arthur-store-test") => {
+            vec!["arthur-scope-probe-test"]
+        }
         // OT-88 A1a: Home's Arthur, who opens the probe app on its line.
         Some("desktop-apps-boot-test")
         | Some("desktop-apps-fault-boot-test")
@@ -13553,6 +13613,7 @@ fn is_reboot_persistence_scenario(scenario: TestScenario) -> bool {
         || scenario.name == "neofs_overwrite_frees"
         || scenario.name == "neofs_file_replace"
         || scenario.name == "neofs_dir_ops"
+        || scenario.name == "neofs_dir_ops_arthur"
         || scenario.name == "phase3_neofs_superblock_rotation_recovery"
         || scenario.name == "phase3_neofs_crash_mid_create_recovery"
         || scenario.name == "phase3_neofs_gc_reboot_persistence"
@@ -19229,7 +19290,9 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
+        || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
+        || scenario.name == "desktop_arthur_store"
         || scenario.name == "infer_mlp_forward"
         || scenario.name == "infer_transformer_forward"
         || scenario.name == "inference_preemptible_liveness"
@@ -20199,6 +20262,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
+        "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
         "phase3_neofs_gc_waits_for_clean_cache" => Some("normal"),
@@ -20219,7 +20283,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         NEOFS_GROW_WRITE_SCENARIO => Some("normal"),
         "neofs_file_replace" => Some("normal"),
         "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
-        "neofs_dir_ops" => Some("normal"),
+        "neofs_dir_ops" | "neofs_dir_ops_arthur" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
         "model_load_cascade" => Some("normal"),
@@ -20239,6 +20303,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "arthur_grants_persist" => Some("arthur-memory"),
         "arthur_memory" => Some("arthur-memory"),
         "desktop_arthur_scope" => Some("arthur-memory"),
+        "desktop_arthur_store" => Some("arthur-memory"),
         "boot_neofs_userland_persistence" => Some("arthur-memory"),
         "product_integration" => Some("arthur-memory"),
         "boot_neofs_unexpected_error" => Some("normal"),
@@ -23672,7 +23737,25 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         let serial = read_serial(observed)?;
         check_wheel_sequence(&serial).map_err(|e| format!("`{}` {e}", scenario.name))?;
     }
-    if scenario.name == "desktop_arthur_scope" {
+    if scenario.name == "arthur_store_gate" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "[ arthur-store ] complete_grant refuses an ArthurStore that carries GRANT",
+                "[ arthur-store ] trees laid out by the session root",
+                "[ arthur-store ] mint refused: two trees, and no private scope",
+                "[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree",
+                "[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere",
+                "[ arthur-store ] the root's cap can't be closed or revoked; C still reaches its tree",
+                "[ arthur-store ] B: a private scope without the cap: no listing, no mint",
+                "[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur",
+                "[ arthur-store ] PASS",
+            ],
+            "the .arthur gate: neo-init's legs, in order",
+        )?;
+    }
+    if scenario.name == "desktop_arthur_scope" || scenario.name == "desktop_arthur_store" {
         require_serial_contains(
             scenario,
             observed,
@@ -32445,6 +32528,55 @@ mod tests {
     /// The check is on the rows, not on "does the name appear anywhere in the
     /// file", so deleting one row fails even when the name is mentioned in a
     /// note. Falsified by deleting any non-test row: the missing list names it.
+    /// The `.arthur` gate's table reads (#177, Jarvis §4 row 3): every call
+    /// in the syscall layer that reads a store cap out of a handle table
+    /// takes the table lock inside `without_interrupts`, as the rest of the
+    /// table's users do (an interrupt on this CPU must not find the lock
+    /// held). The statement holding each call, read back to its start, must
+    /// name `without_interrupts`. Falsified by unwrapping any one of them:
+    /// the failure names its line.
+    #[test]
+    fn store_cap_table_reads_run_with_interrupts_off() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let src = fs::read_to_string(root.join("kernel/src/arch/x86_64/syscall.rs"))
+            .expect("read kernel/src/arch/x86_64/syscall.rs");
+        let lines: Vec<&str> = src.lines().collect();
+        let calls = [
+            ".holds_every_tree_arthur_store()",
+            ".arthur_store_permits(",
+            ".holds_arthur_store()",
+            ".holds_system_store()",
+        ];
+        let mut seen = 0;
+        let mut bare = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("//") || !calls.iter().any(|c| line.contains(c)) {
+                continue;
+            }
+            seen += 1;
+            // Back to the statement's start: at most six lines, stopping at
+            // the previous statement's end (unless that statement is the
+            // lock itself, taken into a local inside the same closure).
+            let wrapped = (i.saturating_sub(6)..=i)
+                .rev()
+                .take_while(|&j| {
+                    j == i
+                        || !lines[j].trim_end().ends_with(';')
+                        || lines[j].contains(".handles.lock()")
+                })
+                .any(|j| lines[j].contains("without_interrupts"));
+            if !wrapped {
+                bare.push(format!("syscall.rs:{}: {}", i + 1, line.trim()));
+            }
+        }
+        assert!(seen >= 5, "expected the gate's table reads, found {seen}");
+        assert!(
+            bare.is_empty(),
+            "table reads outside without_interrupts:\n{}",
+            bare.join("\n")
+        );
+    }
+
     #[test]
     fn sdk_abi_doc_covers_every_kernel_syscall() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

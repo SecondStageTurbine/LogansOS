@@ -83,6 +83,8 @@ image-decode = ["dep:neo-image-decode"]
 # handles. For kernels built with `cap-rooted-open`. Default-off ⇒
 # `sys_spawn_client` is `sys_spawn`.
 cap-rooted-open = []
+# The `.arthur` gate: SYS_SPAWN_ARTHUR_STORE and its scoped wrapper.
+arthur-store = ["cap-rooted-open"]
 # OT-18 E2: on-miss re-request logic + grants.json writer. Default-off ⇒ on
 # Denied Arthur stops with "I can't do that" (no escalation) ≡ E1a.
 arthur-grant-rerequest = []

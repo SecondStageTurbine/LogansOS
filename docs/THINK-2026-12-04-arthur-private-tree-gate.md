@@ -79,7 +79,7 @@ A path is **private** when one of its normalized components names `.arthur` (`is
 **How a component is compared (F5).** What the filesystems do, read at `79a728cd8`:
 - **NeoFS compares names byte for byte** (`entry.name == *part`, `kernel/src/fs/neofs/inode.rs:359`). `.ARTHUR` is
   a different directory there.
-- **FAT folds case**, by Unicode uppercase, character by character (`same_name`, `kernel/src/fs/fat.rs:313-319`).
+- **FAT folds case**, by Unicode uppercase, character by character (before this build `same_name` in `kernel/src/fs/fat.rs`; now `private_tree_logic::fat_matches`).
   On a FAT volume, `.ARTHUR` and `.Arthur` open `.arthur`.
 - **Nothing normalizes Unicode.** Neither the VFS, nor NeoFS, nor FAT applies NFC or NFD. So `.arthur` spelled with
   a decomposed or look-alike character is a different name on every filesystem in the tree.
@@ -104,7 +104,7 @@ A path is **private** when one of its normalized components names `.arthur` (`is
   - FAT refuses the short name of a `.system` entry at any depth. That is stricter than the kernel's
     `.system` rule (a mount's top level only), and intended: it is the one-name policy of Q1 and Q3. A user's
     nested `.system` folder is still reached by its long name.
-- **One fold function, shared.** The path rule and FAT's `same_name` (`fat.rs:315-319`) must fold the same way:
+- **One fold function, shared.** The path rule and FAT's lookup (`fat_matches`, which `fs::fat::find` calls) must fold the same way:
   `a.chars().flat_map(char::to_uppercase)` against the same for `b`, never `to_uppercase().next()` and never
   ASCII-only. The build moves the fold into one function that both call. Then a long name FAT would fold to
   `.arthur` is already private by the path rule, and a name that differs after the fold matches in neither.
@@ -135,7 +135,15 @@ The same FAT alias exists for `.system`, which compares exact bytes today. That'
   - **every tree**: the session root's copy.
 
 **Who passes the check.** A caller passes for a private path when it holds an `ArthurStore` whose `tree` is
-*every tree*, or equals the path's tree under §1.1's comparison.
+*every tree*, or equals the path's tree **byte for byte**.
+- **Which comparison where (Jarvis, #177 review item 4).** §1.1's case fold decides *whether* a path is private
+  and *where its tree ends*: it is the strict direction, so `.ARTHUR` is private too. The binding is then exact
+  bytes: the path's tree, as the path spells it, must be the cap's `tree`. On NeoFS `neofs/.arthur` and
+  `neofs/.ARTHUR` are two directories, so a fold here would let a cap bound to one reach the other. A path
+  under `.ARTHUR` is therefore private *and* outside a cap bound to `.arthur` (`permits`,
+  `kernel/src/fs/private_tree_logic.rs`; KAT `the_binding_is_byte_exact`). On FAT, where the two spellings are
+  one directory, the cost is only that a bound holder must spell its tree as minted; Arthur's paths come from
+  the WM in one spelling.
 - An `ArthurStore` bound to `/neofs/home/a/.arthur` does not pass for `/neofs/home/b/.arthur/x`, whatever scopes
   its holder has.
 - That is the account boundary for Arthur: **it comes from the cap, not from his scopes** (F3). §1.5 covers what
@@ -171,8 +179,9 @@ relay 478 item 2).
      with `GRANT_RESERVED|DERIVE_RESERVED` (`process.rs:1368-1392`), and `sys_spawn_client` derives a `/` cap
      into every client (`CLIENT_ROOT_CAP_RIGHTS`, `libneo/src/lib.rs:1204-1235`). It is not required.
 3. **The inherited private scopes name exactly one tree.** The inherited handles include at least one directory
-   cap whose scope is private, and every such cap's scope is under the same tree (§1.1's first `.arthur`). The
-   minted cap's `tree` is that tree.
+   cap whose scope is private, and every such cap's scope is under the same tree (§1.1's first `.arthur`,
+   compared byte for byte as in the check: `neofs/.arthur` and `neofs/.ARTHUR` are two trees). The minted cap's
+   `tree` is that tree.
    - **Arthur's real spawn meets this.** `spawn_arthur` (`desktop_session.rs:2955-2982`) passes his memory
      folder (`/neofs/.arthur/memory`, `LOOKUP|READDIR`), and `sys_spawn_scoped` adds the `/neofs/.arthur` scope
      and `/boot`. Two private scopes, one tree. Revision 2's "exactly one cap" would have refused it.
@@ -221,6 +230,19 @@ relay 478 item 2).
 The check is `private_tree_check(proc, path)`: the `.system` rule under `system-store`, and the `.arthur` rule
 under `arthur-store`, each compiled and tested under its own feature (§4). It runs at every site that checks
 `SystemStore` today, before anything resolves, so a refusal says nothing about whether the path exists.
+
+**What the `.arthur` rule compares** (`private_tree_logic::permits`, through `store_check`):
+1. The path is normalized (`normalize_absolute_path`: `//`, `.`, `..` and a trailing `/` folded).
+2. Its tree is the prefix up to and including its **first** component that names `.arthur` under §1.1's fold
+   (`tree_of`). A path with no such component is not private and passes.
+3. A caller holding the every-tree cap passes. A caller holding a bound cap passes only if the cap's `tree` is
+   **byte for byte** equal to that prefix, as the path spells it. A caller holding no cap is refused (the
+   control lifts only this case).
+
+So `Holder::Tree("neofs/.arthur")` passes `neofs/.arthur/memory/x` and is refused `neofs/.ARTHUR/memory/x`:
+the fold makes the second path private, and the byte comparison keeps it outside the cap (§1.2). The KAT
+`the_binding_is_byte_exact` pins exactly this input.
+
 - `open_path_and_install` (`syscall.rs:7299`): every root-form open, and every create.
 - `model_load_path` (`:3606`): a model load by path.
 - `dir_op_handle` (`:7951`, check at `:7962`): `stat_at`, `mkdir_at`, `unlink_at` and `rename_at`.
@@ -281,6 +303,7 @@ nothing is written.
 
 - **For Arthur and every app, the boundary is the cap's `tree`** (§1.2). An Arthur is spawned with a cap bound to
   one tree and a scope at that tree. A second account's tree is a different path, so his cap doesn't pass there.
+  The comparison is exact bytes (§1.2), so a tree spelled in another case is a different tree too.
   This holds even if a future change gave him a scope above his tree (Dexter item 3's caution).
 - **For the session root, there is no boundary:** it holds every tree, as it holds `/` and `.system` (§1.2).
   Account separation *between sessions* is L3's, and the login THINK places it in the broker: "the broker passes
@@ -293,6 +316,16 @@ nothing is written.
 - **The re-point Dexter describes** (move `home/a` aside, rename `home/b` to `home/a`) is therefore a WM-only
   action. L3's broker must never do it, whether a session is live or not (relay 478: a swap while both accounts
   are signed out re-points the next sign-in's cap). That is a requirement on L3, recorded in §7 Q4.
+- **A scope is a path too (Dexter, relay 517 note 3a).** A process holding a directory handle at a plain path
+  keeps that scope if a holder of the tree's cap later moves the directory into the tree (the walk refuses only
+  a moved subtree that holds a reserved name). That is K1b's path-scope rule, not a reach across accounts: the
+  mover already holds the tree's authority, and it is the one that chose to move the folder in.
+- **The mint's authority is read once (Jarvis #177 §4, Dexter 517 §1).** `SYS_SPAWN_ARTHUR_STORE` checks
+  condition 2 against the caller's table and keeps the answer; the minted cap is installed with no parent. So
+  authorization takes effect at that check. The window after it can't be opened from userland: the every-tree
+  cap can't be closed (`SYS_CLOSE` is `EBADF` for the kind) or revoked (it carries no `REVOKE` right), so it
+  ends only with the session root's process. A minted cap has no parent, so it doesn't end with the root's
+  cap either: it ends with its holder (Arthur's process). The scenario checks both while a minted holder runs.
 - **Before L3 there is one account and one tree,** `/neofs/.arthur`, whose only ancestor is a mount root.
 
 ### 1.6 Arthur keeps his reach
@@ -538,7 +571,10 @@ the scenario's cap-less refusals come from the rule.
 - the AAG: kernel-touching, though not the SMP core.
 
 **Prior art:**
-- The pitfall bank doesn't apply: no new lock, atomic or cross-CPU path. The check runs where `.system`'s does.
+- The pitfall bank: no new lock, atomic or cross-CPU path, and the check runs where `.system`'s does. The
+  build's concurrency table (PR #177's body: the walk against a concurrent publish, the walk's reads outside the
+  lock, table reads with interrupts off, scope lifetime at spawn, the mint's authority) names each concern with
+  its discriminator.
   The walk runs in the read phase, **before** the rename's lock (§1.4); it never holds `DirOpLock`.
 - The trap-mining pass is `.system`'s own history, plus this read:
   - the normalization cases;

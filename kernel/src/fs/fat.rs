@@ -303,19 +303,21 @@ fn find<'a>(dir: &FatDir<'a>, name: &str) -> Result<Option<FatEntry<'a>>, VfsErr
         if is_dot(&entry) {
             continue;
         }
-        if same_name(&entry.file_name(), name) || same_name(&entry.short_file_name(), name) {
+        // The match is the `.arthur` gate's pure rule (host-tested over real
+        // FAT images in `tools/fat-logic-tests`): either name under the
+        // shared fold and, with `arthur-store`, never an entry reached only
+        // by its short name whose long name is reserved (THINK §1.1). A
+        // refused entry is skipped; a later one may still match.
+        if crate::fs::private_tree_logic::fat_matches(
+            &entry.file_name(),
+            &entry.short_file_name(),
+            name,
+            cfg!(feature = "arthur-store"),
+        ) {
             return Ok(Some(entry));
         }
     }
     Ok(None)
-}
-
-/// FAT names compare case-insensitively: both sides folded to uppercase
-/// character by character (rust-fatfs's own rule for its path walk).
-fn same_name(a: &str, b: &str) -> bool {
-    a.chars()
-        .flat_map(char::to_uppercase)
-        .eq(b.chars().flat_map(char::to_uppercase))
 }
 
 fn is_dot(entry: &FatEntry<'_>) -> bool {

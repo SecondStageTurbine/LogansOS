@@ -98,6 +98,10 @@ pub enum NeoFsError {
     /// F0: a rename into itself or beneath itself.
     #[cfg(feature = "neofs-dir-ops")]
     IntoItself,
+    /// The `.arthur` gate: a cap-less directory move whose subtree holds a
+    /// private tree (THINK §1.4).
+    #[cfg(feature = "arthur-store")]
+    PrivateTree,
     /// F0: commits kept landing between an operation's reads and its lock
     /// (`EAGAIN`; the caller retries).
     #[cfg(feature = "neofs-dir-ops")]

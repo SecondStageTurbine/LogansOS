@@ -47,6 +47,7 @@
         feature = "socket-teardown-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "arthur-store-test",
         feature = "user-copy-fault-test",
         feature = "interface-cap-derive-revoke",
         feature = "arthur-grant-revoke",
@@ -255,6 +256,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "mount-authority-test")]
 fn run_selected_scenario() -> i32 {
     mount_authority_tests::run()
+}
+
+#[cfg(feature = "arthur-store-test")]
+fn run_selected_scenario() -> i32 {
+    arthur_store_tests::run()
 }
 
 #[cfg(feature = "user-copy-fault-test")]
@@ -2176,6 +2182,7 @@ mod gpu_glass_slice6_tests {
     feature = "socket-teardown-test",
     feature = "exit-codes-test",
     feature = "mount-authority-test",
+    feature = "arthur-store-test",
     feature = "user-copy-fault-test",
     feature = "interface-cap-derive-revoke",
     feature = "arthur-grant-revoke",
@@ -10261,10 +10268,40 @@ mod mount_authority_tests {
         }
     }
 
+    /// Live handles in neo-init's table (`SYS_HANDLE_INFO` answers for each).
+    fn live_handles() -> usize {
+        (0..64)
+            .filter(|&i| libneo::sys_handle_info(i).is_ok())
+            .count()
+    }
+
+    /// The `.arthur` gate's ENOSYS sweep (THINK §1.7 item 1): this build has
+    /// no `arthur-store`, so `SYS_SPAWN_ARTHUR_STORE` (0x1C2) is `ENOSYS`
+    /// before any argument is read, even with every pointer invalid, and
+    /// leaves no child and no cap (a spawn would add a `Process` handle).
+    fn arthur_store_is_enosys() -> Result<(), i32> {
+        let before = live_handles();
+        for (name, len, handles, n) in
+            [(1u64, 6u64, 1u64, 1u64), (0, 0, 0, 0), (u64::MAX, 6, 8, 64)]
+        {
+            // SAFETY: the kernel validates every pointer; none is dereferenced here.
+            let rc = unsafe { libneo::raw4(0x1C2, name, len, handles, n) };
+            if rc != libneo::ENOSYS {
+                return Err(40);
+            }
+        }
+        if live_handles() != before {
+            return Err(41);
+        }
+        say(b"[ mount-authority ] 0x1C2 without arthur-store: ENOSYS, nothing created\n");
+        Ok(())
+    }
+
     fn steps() -> Result<(), i32> {
         if !neofs_mounted() {
             return Err(1);
         }
+        arthur_store_is_enosys()?;
         // 1. The worker, without the authority: its exit code is its result.
         let (mine, theirs) = sys_chan_create().map_err(|_| 2)?;
         let (_, worker) = sys_spawn("worker", &[theirs]).map_err(|_| 3)?;
@@ -10313,6 +10350,300 @@ mod mount_authority_tests {
             }
             Err(code) => {
                 say(b"[ mount-authority ] FAIL\n");
+                code
+            }
+        }
+    }
+}
+
+/// The `.arthur` gate's scenario, `arthur_store_gate`
+/// (`docs/THINK-2026-12-04-arthur-private-tree-gate.md` §6). neo-init is the
+/// session root: it holds the every-tree `ArthurStore`, so it lays out the
+/// trees and runs the mint's refusals itself, then runs four workers, each
+/// a result in its exit code:
+/// - `A`: a cap-less worker with a `/neofs` scope (Files' shape): the raw
+///   listing still names `.arthur`; every path into a tree, and a move of a
+///   folder holding one, is refused; a folder elsewhere is made and moved.
+/// - `B`: a cap-less worker holding a scope inside Arthur's tree: it can't
+///   list or stat through it, and its own mint is refused on condition 2.
+/// - `C`: minted by `SYS_SPAWN_ARTHUR_STORE` with a scope on
+///   `/neofs/home/a/.arthur` and one on `/neofs/home`: its cap reaches
+///   `home/a`'s tree and not `home/b`'s, and every transfer of it is
+///   refused by its kind (the scenario's cap carries GRANT and DERIVE, so
+///   the refusals can only be the kind's).
+/// - `D`: minted with Arthur's own inherit set (his memory folder, his
+///   `.arthur` scope, `/boot`): one tree, so it mints, bound to his.
+///
+/// D and C run first. While C runs, neo-init checks that its own
+/// every-tree cap can't be closed or revoked, and C then still reaches its
+/// tree. Under the kernel's control (`neo-test-arthur-store-control`: a
+/// caller holding no `ArthurStore` passes the rule and the walk), D and C
+/// still pass, because a bound cap is
+/// still checked against its tree, and B and A each run every cap-less leg
+/// and exit `CONTROL_SHAPE` (77): every leg opened exactly as the control
+/// predicts. The scenario then fails with B's code (66077). That is the
+/// revert-check, run by hand, as `mount_authority`'s.
+#[cfg(feature = "arthur-store-test")]
+mod arthur_store_tests {
+    use super::*;
+    use libneo::{
+        EPERM, FileHandle, FileRights, Handle, OPEN_CREATE_REGULAR, OPEN_SCOPE_DIR, sys_close,
+        sys_mkdir_at, sys_open, sys_spawn_arthur_store, sys_wait,
+    };
+
+    const EEXIST: i64 = -17;
+    /// neo-worker's `CONTROL_SHAPE`: a cap-less role whose every leg opened
+    /// as the kernel's control predicts.
+    const CONTROL_SHAPE: i32 = 77;
+
+    fn say(line: &[u8]) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    fn lrw() -> FileRights {
+        FileRights::LOOKUP
+            .union(FileRights::READDIR)
+            .union(FileRights::WRITE)
+            .union(FileRights::READ)
+    }
+
+    fn scope(path: &str, rights: FileRights) -> Result<FileHandle, i32> {
+        sys_open(path, OPEN_SCOPE_DIR, rights).map_err(|_| 2)
+    }
+
+    /// `mkdir` under `dir`, an existing one accepted (a re-run image).
+    fn mkdir(dir: FileHandle, name: &[u8]) -> Result<(), i32> {
+        match sys_mkdir_at(dir, name) {
+            0 | EEXIST => Ok(()),
+            _ => Err(3),
+        }
+    }
+
+    fn create(path: &str) -> Result<(), i32> {
+        let file = sys_open(
+            path,
+            OPEN_CREATE_REGULAR,
+            FileRights::READ.union(FileRights::WRITE),
+        )
+        .map_err(|_| 4)?;
+        let _ = sys_close(file);
+        Ok(())
+    }
+
+    /// The trees, made with neo-init's every-tree cap.
+    fn lay_out() -> Result<(), i32> {
+        let neofs = scope("/neofs", lrw())?;
+        for name in [&b".arthur"[..], b"home", b"attic", b"plain"] {
+            mkdir(neofs, name)?;
+        }
+        let _ = sys_close(neofs);
+        for (dir, name) in [
+            ("/neofs/.arthur", &b"memory"[..]),
+            ("/neofs/home", b"a"),
+            ("/neofs/home", b"b"),
+            ("/neofs/home/a", b".arthur"),
+            ("/neofs/home/b", b".arthur"),
+            ("/neofs/attic", b"p"),
+            ("/neofs/attic/p", b".arthur"),
+            ("/neofs/plain", b"sub"),
+        ] {
+            let d = scope(dir, lrw())?;
+            mkdir(d, name)?;
+            let _ = sys_close(d);
+        }
+        for path in [
+            "/neofs/sync",
+            "/neofs/.arthur/memory/probe.txt",
+            "/neofs/home/a/.arthur/g",
+            "/neofs/home/b/.arthur/g",
+        ] {
+            create(path)?;
+        }
+        say(b"[ arthur-store ] trees laid out by the session root\n");
+        Ok(())
+    }
+
+    /// Spawn `worker` with `handles` after its channel and a spare channel,
+    /// plainly or through the mint, send `role`, and wait: its exit code is
+    /// its result. The spare holds index 1, which the kernel reserves for
+    /// stdout (a file handle there is `EBADF`), so the scopes start at 2.
+    fn worker(role: u8, handles: &[Handle], mint: bool) -> Result<(), i32> {
+        let (mine, theirs) = sys_chan_create().map_err(|_| 5)?;
+        let (_spare_mine, spare) = sys_chan_create().map_err(|_| 5)?;
+        let mut all = alloc::vec![theirs, spare];
+        all.extend_from_slice(handles);
+        let spawned = if mint {
+            sys_spawn_arthur_store("worker", &all)
+        } else {
+            sys_spawn("worker", &all)
+        };
+        let (_, child) = spawned.map_err(|_| 6)?;
+        if sys_send(mine, &[role]) < 0 {
+            return Err(7);
+        }
+        match sys_wait(child, 0) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(i32::from(role) * 1000 + code),
+            Err(_) => Err(8),
+        }
+    }
+
+    /// C, then the mint's authority (THINK §1.5): C runs its legs and waits,
+    /// holding the cap minted for it. neo-init tries to drop its own
+    /// every-tree cap, by close and by revoke: both are refused and the cap
+    /// stays, so no userland call opens the window between the mint's check
+    /// and the spawn. C, told to go on, still opens a file in its tree.
+    fn worker_c(home_a: FileHandle, home: FileHandle) -> Result<(), i32> {
+        use libneo::handle_info::HandleKind;
+        let fail = |code: i32| i32::from(b'C') * 1000 + 500 + code;
+        let (mine, theirs) = sys_chan_create().map_err(|_| fail(1))?;
+        let (_spare_mine, spare) = sys_chan_create().map_err(|_| fail(1))?;
+        let (_, child) =
+            sys_spawn_arthur_store("worker", &[theirs, spare, Handle(home_a.0), Handle(home.0)])
+                .map_err(|_| fail(2))?;
+        if sys_send(mine, b"C") < 0 {
+            return Err(fail(3));
+        }
+        // C's legs, then its "ready"; a failed leg exits instead.
+        let mut ready = [0u8; 1];
+        if sys_recv(mine, &mut ready) < 1 {
+            return match sys_wait(child, 0) {
+                Ok(code) => Err(i32::from(b'C') * 1000 + code),
+                Err(_) => Err(fail(4)),
+            };
+        }
+        let root_cap = || {
+            (0..64u32).find(|&i| {
+                matches!(libneo::sys_handle_info(i), Ok(info) if info.kind == HandleKind::ArthurStore)
+            })
+        };
+        // The root cap can't be dropped from userland: a close is EBADF for
+        // the kind and a revoke is refused (it carries no REVOKE right), and
+        // the cap is still there. So the window between the mint's check
+        // and the spawn can't be opened by a close or a revoke.
+        let idx = root_cap().ok_or(fail(5))?;
+        if sys_close(FileHandle(idx)) != libneo::EBADF {
+            return Err(fail(6));
+        }
+        if libneo::sys_revoke(Handle(idx)) >= 0 {
+            return Err(fail(7));
+        }
+        if root_cap() != Some(idx) {
+            return Err(fail(8));
+        }
+        if sys_send(mine, b"g") < 0 {
+            return Err(fail(9));
+        }
+        match sys_wait(child, 0) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(i32::from(b'C') * 1000 + code),
+            Err(_) => Err(fail(10)),
+        }
+    }
+
+    fn steps() -> Result<(), i32> {
+        lay_out()?;
+        let read = FileRights::LOOKUP
+            .union(FileRights::READDIR)
+            .union(FileRights::READ);
+        // The mint's refusals, by the session root itself (condition 3).
+        let arthur = scope("/neofs/.arthur", read)?;
+        let home_a = scope("/neofs/home/a/.arthur", read)?;
+        let home = scope("/neofs/home", read)?;
+        let (_, theirs) = sys_chan_create().map_err(|_| 9)?;
+        match sys_spawn_arthur_store("worker", &[theirs, Handle(arthur.0), Handle(home_a.0)]) {
+            Err(EPERM) => {}
+            _ => return Err(10),
+        }
+        match sys_spawn_arthur_store("worker", &[theirs, Handle(home.0)]) {
+            Err(EPERM) => {}
+            _ => return Err(11),
+        }
+        say(b"[ arthur-store ] mint refused: two trees, and no private scope\n");
+        // The raw call takes the implemented arm: a bad name pointer is
+        // spawn's own EFAULT, not ENOSYS (THINK §1.7 item 1).
+        // SAFETY: the kernel validates the pointer; nothing is dereferenced here.
+        if unsafe { libneo::raw4(libneo::SYS_SPAWN_ARTHUR_STORE, 1, 6, 0, 0) } != libneo::EFAULT {
+            return Err(13);
+        }
+        // D: Arthur's inherit set: his memory folder, his scope, /boot.
+        let memory = sys_open(
+            "/neofs/.arthur/memory",
+            libneo::OPEN_ROOT_TEMPORARY,
+            FileRights::LOOKUP.union(FileRights::READDIR),
+        )
+        .map_err(|_| 12)?;
+        // `/boot` joins when it opens, as `sys_spawn_scoped` leaves out a
+        // scope that doesn't (this image has no boot volume to scope).
+        let boot = scope("/boot", read).ok();
+        let mut set = alloc::vec![Handle(memory.0), Handle(arthur.0)];
+        if let Some(boot) = boot {
+            set.push(Handle(boot.0));
+        }
+        worker(b'D', &set, true)?;
+        say(b"[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree\n");
+        // C: minted, bound to home/a's tree, with a scope above both homes;
+        // then the session root drops its own cap while C still runs.
+        worker_c(home_a, home)?;
+        say(b"[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere\n");
+        say(b"[ arthur-store ] the root's cap can't be closed or revoked; C still reaches its tree\n");
+        // B and A hold no cap. Both run whatever the other did, so the
+        // control run (by hand) reports every cap-less leg of both: each
+        // exits CONTROL_SHAPE there, and the scenario fails on B's.
+        let control_shape = |role: u8, result: &Result<(), i32>| {
+            if *result == Err(i32::from(role) * 1000 + CONTROL_SHAPE) {
+                say(b"[ arthur-store ] control shape: every cap-less leg opened as the control predicts\n");
+            }
+        };
+        // B: cap-less, a scope inside Arthur's tree.
+        let b = worker(b'B', &[Handle(arthur.0)], false);
+        control_shape(b'B', &b);
+        if b.is_ok() {
+            say(b"[ arthur-store ] B: a private scope without the cap: no listing, no mint\n");
+        }
+        // A: cap-less, a /neofs scope.
+        let neofs = scope("/neofs", lrw())?;
+        let a = worker(b'A', &[Handle(neofs.0)], false);
+        control_shape(b'A', &a);
+        if a.is_ok() {
+            say(b"[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur\n");
+        }
+        b?;
+        a?;
+        for h in [arthur, home_a, home, neofs, memory]
+            .into_iter()
+            .chain(boot)
+        {
+            let _ = sys_close(h);
+        }
+        Ok(())
+    }
+
+    /// Flush the volume before exiting, on every path: the kernel's frame
+    /// audit runs when neo-init is reaped, and a write-back still in flight
+    /// then holds its block buffers, which the audit reads as a leak of one
+    /// to three frames (it did, on most first attempts, before this step).
+    fn flush() -> Result<(), i32> {
+        let file = sys_open("/neofs/sync", libneo::OPEN_ROOT_TEMPORARY, FileRights::READ)
+            .map_err(|_| 60)?;
+        let synced = libneo::sys_fsync(file);
+        let _ = sys_close(file);
+        if synced != 0 {
+            return Err(61);
+        }
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        let result = steps();
+        let flushed = flush();
+        match result.and(flushed) {
+            Ok(()) => {
+                say(b"[ arthur-store ] PASS\n");
+                0
+            }
+            Err(code) => {
+                say(b"[ arthur-store ] FAIL\n");
                 code
             }
         }

@@ -3314,6 +3314,16 @@ fn spawn_arthur(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
                 return Err(60);
             };
             let inherited = [session_client, slot1, slot2, Handle(memory.0)];
+            // The `.arthur` gate (THINK §1.2): Arthur also gets an
+            // ArthurStore bound to his tree (his memory folder and his
+            // `.arthur` scope name one tree), through its own syscall.
+            #[cfg(feature = "arthur-store")]
+            let spawned = libneo::sys_spawn_arthur_store_scoped(
+                ARTHUR_MODULE,
+                &inherited,
+                libneo::ARTHUR_SCOPES,
+            );
+            #[cfg(not(feature = "arthur-store"))]
             let spawned =
                 libneo::sys_spawn_scoped(ARTHUR_MODULE, &inherited, libneo::ARTHUR_SCOPES);
             let _ = sys_close(memory);

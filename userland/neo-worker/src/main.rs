@@ -35,6 +35,7 @@
         feature = "obj-quota-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
         feature = "atrium-slice3",
         feature = "atrium-interactive",
@@ -568,6 +569,11 @@ pub extern "C" fn _start() -> ! {
         sys_exit(mount_authority_worker());
     }
 
+    #[cfg(feature = "arthur-store-test")]
+    {
+        sys_exit(arthur_store_worker());
+    }
+
     #[cfg(any(
         feature = "sys-wait-blocking",
         feature = "sys-wait-wnohang",
@@ -668,6 +674,7 @@ pub extern "C" fn _start() -> ! {
         feature = "obj-quota-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
         feature = "atrium-slice3",
         feature = "atrium-interactive",
@@ -2791,6 +2798,236 @@ fn mount_authority_worker() -> i32 {
         EPERM => 0,
         0 => 20,
         _ => 21,
+    }
+}
+
+/// `arthur_store_worker`'s exit code when every cap-less leg of its role
+/// opened exactly as the kernel's control predicts (neo-init reports it).
+#[cfg(feature = "arthur-store-test")]
+const CONTROL_SHAPE: i32 = 77;
+
+/// The `.arthur` gate's scenario (`arthur_store_gate`): one role per byte
+/// neo-init sends; the exit code is the role's result (0: all passed).
+/// C and D hold bound caps, so their legs read the same in both builds and
+/// stop at the first failure. A and B hold no cap: every one of their
+/// cap-less legs runs and is graded both ways (`Legs`), so under the
+/// kernel's control (a cap-less caller passes) each exits `CONTROL_SHAPE`,
+/// having opened every leg exactly as the control predicts, while C still
+/// finds home/b refused.
+#[cfg(feature = "arthur-store-test")]
+fn arthur_store_worker() -> i32 {
+    use libneo::handle_info::HandleKind;
+    use libneo::{
+        CapRights, EPERM, FileHandle, FileRights, OPEN_ROOT_TEMPORARY, OPEN_SCOPE_DIR, meta_rights,
+        stat_at, sys_derive, sys_grant, sys_handle_info, sys_mkdir_at, sys_model_load, sys_open,
+        sys_readdir, sys_rename_at, sys_spawn, sys_spawn_arthur_store, sys_stat_at, sys_try_grant,
+        sys_unlink_at,
+    };
+    let mut buf = [0u8; 8];
+    if sys_recv(MAIN, &mut buf) < 1 {
+        return 90;
+    }
+    // Index 1 is a spare channel (the kernel reserves it for stdout), so the
+    // first inherited scope is at 2.
+    let scope1 = FileHandle(2);
+    // Every cap-less leg runs, in both builds, and is checked against both
+    // expectations: refused (`EPERM`), and what the kernel's control
+    // (`neo-test-arthur-store-control`, a cap-less caller passes) makes of it.
+    // All refused is 0; every one opened exactly as the control predicts is
+    // `CONTROL_SHAPE`; anything else is the first leg not refused. So the
+    // by-hand control run reads each leg, not only the first.
+    #[derive(Default)]
+    struct Legs {
+        not_refused: Option<i32>,
+        not_opened: bool,
+    }
+    impl Legs {
+        fn leg(&mut self, n: i32, rc: i64, opened_under_control: bool) {
+            if rc != EPERM && self.not_refused.is_none() {
+                self.not_refused = Some(n);
+            }
+            if !opened_under_control {
+                self.not_opened = true;
+            }
+        }
+        fn code(&self) -> i32 {
+            match self.not_refused {
+                None => 0,
+                Some(_) if !self.not_opened => CONTROL_SHAPE,
+                Some(n) => n,
+            }
+        }
+    }
+    let open_read = |path: &str| sys_open(path, OPEN_ROOT_TEMPORARY, FileRights::READ);
+    let lists = |dir: FileHandle, name: &[u8]| -> Result<bool, i64> {
+        let mut cursor = 0u64;
+        let mut out = [0u8; 256];
+        loop {
+            let n = sys_readdir(dir, &mut out, &mut cursor);
+            if n < 0 {
+                return Err(n);
+            }
+            if n == 0 {
+                return Ok(false);
+            }
+            if let Ok(entry) = libneo::parse_dirent_v1(&out[..n as usize])
+                && entry.name == name
+            {
+                return Ok(true);
+            }
+        }
+    };
+    let holds_kind = || {
+        (0..16)
+            .any(|i| matches!(sys_handle_info(i), Ok(info) if info.kind == HandleKind::ArthurStore))
+    };
+    match buf[0] {
+        // A: a cap-less worker with a /neofs scope.
+        b'A' => {
+            let mut legs = Legs::default();
+            // The raw parent listing still names `.arthur` (the gate is on
+            // the handle's own scope, not each row).
+            if lists(scope1, b".arthur") != Ok(true) {
+                return 1;
+            }
+            let rc = open_read("/neofs/.arthur/memory/probe.txt").map_or_else(|e| e, |_| 0);
+            legs.leg(2, rc, rc == 0);
+            let mut st = [0u8; stat_at::LEN];
+            let rc = sys_stat_at(scope1, b".arthur", &mut st);
+            legs.leg(3, rc, rc == 0);
+            // Making `.arthur` again: refused before anything resolves.
+            let rc = sys_mkdir_at(scope1, b".arthur");
+            legs.leg(4, rc, rc == -17);
+            // A folder elsewhere is made (the positive control).
+            match sys_mkdir_at(scope1, b"x") {
+                0 | -17 => {}
+                _ => return 5,
+            }
+            let rc = sys_unlink_at(scope1, b".arthur");
+            legs.leg(6, rc, rc == -39);
+            // `x` renamed to the name of a tree, in another case.
+            let rc = sys_rename_at(scope1, b"x", scope1, b".Arthur");
+            legs.leg(7, rc, rc == 0);
+            // A model load from inside the tree.
+            let rc = sys_model_load("/neofs/.arthur/m", 0).map_or_else(|e| e, |_| 0);
+            legs.leg(9, rc, rc != EPERM);
+            // Moving a folder that holds a tree, and at the same depth.
+            let Ok(attic) = sys_open(
+                "/neofs/attic",
+                OPEN_SCOPE_DIR,
+                FileRights::LOOKUP
+                    .union(FileRights::READDIR)
+                    .union(FileRights::WRITE),
+            ) else {
+                return 10;
+            };
+            let rc = sys_rename_at(attic, b"p", attic, b"q");
+            legs.leg(11, rc, rc == 0);
+            let rc = sys_rename_at(scope1, b"attic", scope1, b"attic2");
+            legs.leg(12, rc, rc == 0);
+            // A folder with no tree in it moves, either way.
+            if sys_rename_at(scope1, b"plain", scope1, b"plain2") != 0 {
+                return 13;
+            }
+            if holds_kind() {
+                return 14;
+            }
+            legs.code()
+        }
+        // B: a cap-less worker holding a scope inside Arthur's tree.
+        b'B' => {
+            let mut legs = Legs::default();
+            let rc = lists(scope1, b"memory").map_or_else(|e| e, |_| 0);
+            legs.leg(21, rc, rc == 0);
+            let mut st = [0u8; stat_at::LEN];
+            let rc = sys_stat_at(scope1, b"memory", &mut st);
+            legs.leg(22, rc, rc == 0);
+            // Its own mint: a private scope, but not the every-tree cap.
+            match sys_spawn_arthur_store("worker", &[libneo::Handle(2)]) {
+                Err(EPERM) => {}
+                _ => return 23,
+            }
+            if holds_kind() {
+                return 24;
+            }
+            legs.code()
+        }
+        // C: minted, bound to home/a's tree; a scope on /neofs/home too.
+        // Handles: channel, spare, home/a/.arthur, /neofs/home, the cap (4).
+        b'C' => {
+            let cap = libneo::Handle(4);
+            match sys_handle_info(4) {
+                Ok(info) if info.kind == HandleKind::ArthurStore => {
+                    // The scenario's cap carries GRANT and DERIVE, so the
+                    // refusals below can only be the kind's.
+                    let both = meta_rights::GRANT | meta_rights::DERIVE;
+                    if info.cap_meta & both != both {
+                        return 31;
+                    }
+                }
+                _ => return 32,
+            }
+            if open_read("/neofs/home/a/.arthur/g").is_err() {
+                return 33;
+            }
+            // Its scope reaches home/b; its cap's tree doesn't. Both builds.
+            match open_read("/neofs/home/b/.arthur/g") {
+                Err(EPERM) => {}
+                _ => return 34,
+            }
+            match lists(FileHandle(2), b"g") {
+                Ok(true) => {}
+                Ok(false) => return 35,
+                // The errno, for the log (neo-init adds the role's 1000s).
+                Err(e) => return 300 + e.unsigned_abs() as i32,
+            }
+            match sys_spawn("worker", &[cap]) {
+                Err(EPERM) => {}
+                _ => return 36,
+            }
+            let use_store = CapRights::new(meta_rights::USE, 1);
+            match sys_derive(cap, use_store) {
+                Err(EPERM) => {}
+                _ => return 37,
+            }
+            if sys_grant(MAIN, cap, use_store) != EPERM {
+                return 38;
+            }
+            if sys_try_grant(MAIN, cap, use_store) != EPERM {
+                return 39;
+            }
+            // The mint's authority (THINK §1.5): neo-init now tries to drop
+            // its every-tree cap. This cap, minted from it, still reaches its
+            // tree afterwards.
+            if sys_send(MAIN, b"r") < 0 {
+                return 40;
+            }
+            let mut go = [0u8; 1];
+            if sys_recv(MAIN, &mut go) < 1 {
+                return 41;
+            }
+            if open_read("/neofs/home/a/.arthur/g").is_err() {
+                return 42;
+            }
+            0
+        }
+        // D: Arthur's inherit set (memory folder, his scope, and /boot when
+        // it opens), then the cap: the one ArthurStore in its table.
+        b'D' => {
+            let caps = (0..8)
+                .filter(|&i| matches!(sys_handle_info(i), Ok(info) if info.kind == HandleKind::ArthurStore))
+                .count();
+            if caps != 1 {
+                return 41;
+            }
+            // Its cap reaches its tree (the binding's cross-tree refusal is
+            // C's leg: D's scopes don't reach another tree at all).
+            if open_read("/neofs/.arthur/memory/probe.txt").is_err() {
+                return 42;
+            }
+            0
+        }
+        _ => 99,
     }
 }
 

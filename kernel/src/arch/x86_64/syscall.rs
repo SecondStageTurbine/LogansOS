@@ -440,6 +440,16 @@ pub const SYS_INSTALL_LIST: u64 = 0x1C0;
 /// `Installer` cap; ENOSYS without `installer`.
 #[cfg(feature = "installer")]
 pub const SYS_INSTALL_RUN: u64 = 0x1C1;
+/// The `.arthur` gate (THINK §1.2, §1.7): `SYS_SPAWN_ARTHUR_STORE(name, len,
+/// handles, n)` → `SYS_SPAWN`'s return. `SYS_SPAWN` with exactly its
+/// arguments, plus a mint: the child also receives an `ArthurStore` bound to
+/// the one private tree its inherited directory caps lie in, at index `n`
+/// (after the inherited handles). `EPERM`, with nothing spawned, unless the
+/// caller holds the every-tree `ArthurStore` (condition 2) and the inherited
+/// private scopes name exactly one tree (condition 3). No tree argument: the
+/// tree is derived, never supplied. `ENOSYS` without `arthur-store`.
+#[cfg(feature = "arthur-store")]
+pub const SYS_SPAWN_ARTHUR_STORE: u64 = 0x1C2;
 /// `rtc-offset` (THINK-2026-11-02-time-zones §2.1):
 /// `SYS_CLOCK_CONFIRM_REALTIME(offset_s)`: the session confirms realtime as
 /// UTC, once (input-system authority).
@@ -1131,6 +1141,22 @@ extern "C" fn syscall_dispatch(
             None,
             #[cfg(feature = "pipe")]
             None,
+            #[cfg(feature = "arthur-store")]
+            false,
+        ),
+        #[cfg(feature = "arthur-store")]
+        SYS_SPAWN_ARTHUR_STORE => sys_spawn_impl(
+            a0 as *const u8,
+            a1 as usize,
+            a2 as *const u32,
+            a3 as usize,
+            #[cfg(feature = "mem-quota")]
+            None,
+            #[cfg(feature = "obj-quota")]
+            None,
+            #[cfg(feature = "pipe")]
+            None,
+            true,
         ),
         SYS_CHAN_CREATE => sys_chan_create_impl(),
         SYS_SEND => sys_send_impl(a0 as u32, a1, a2 as usize),
@@ -1470,6 +1496,8 @@ extern "C" fn syscall_dispatch(
             #[cfg(feature = "obj-quota")]
             None,
             Some(a4),
+            #[cfg(feature = "arthur-store")]
+            false,
         ),
         #[cfg(feature = "pipe")]
         SYS_STDIO_INFO => sys_stdio_info_impl(a0, a1 as usize),
@@ -2049,6 +2077,8 @@ fn sys_spawn_impl(
     #[cfg(feature = "obj-quota")] obj_budget: Option<u64>,
     // L1a.1 step 2b: `Some(word)` from `SYS_SPAWN_STDIO`.
     #[cfg(feature = "pipe")] stdio_word: Option<u64>,
+    // The `.arthur` gate: `true` from `SYS_SPAWN_ARTHUR_STORE` (THINK §1.2).
+    #[cfg(feature = "arthur-store")] mint_arthur: bool,
 ) -> i64 {
     if name_len == 0 || name_len > MAX_SPAWN_NAME_LEN {
         return EINVAL;
@@ -2121,6 +2151,12 @@ fn sys_spawn_impl(
                     // OT-66 L1: the system store never leaves the session root.
                     #[cfg(feature = "system-store")]
                     Some(Handle::SystemStore { .. }) => return Err(EPERM),
+                    // The `.arthur` gate (THINK §1.2): an ArthurStore is never
+                    // inherited, whatever its rights. This arm comes before
+                    // the generic GRANT branch below, so a cap that carried
+                    // GRANT would still be refused by its kind.
+                    #[cfg(feature = "arthur-store")]
+                    Some(Handle::ArthurStore { .. }) => return Err(EPERM),
                     // Dexter #187 item 3a: nor does the mount authority.
                     #[cfg(feature = "mount-authority")]
                     Some(Handle::MountAuthority { .. }) => return Err(EPERM),
@@ -2175,6 +2211,31 @@ fn sys_spawn_impl(
     #[cfg(feature = "pipe")]
     if !stdio_roles_ok(stdio_sel, &inherited) {
         return EINVAL;
+    }
+    // The `.arthur` gate (THINK §1.2, §1.7 item 4): the mint, decided before
+    // anything is built, so a refusal leaves no child, no parent-side handle
+    // and no cap. Condition 2: the caller holds the every-tree cap (only the
+    // session root does). Condition 3: the inherited private scopes name one
+    // tree. The cap goes in after the inherited handles, at index `n`.
+    #[cfg(feature = "arthur-store")]
+    if mint_arthur {
+        let every = crate::arch::x86_64::without_interrupts(|| {
+            caller.handles.lock().holds_every_tree_arthur_store()
+        });
+        if !every {
+            return EPERM;
+        }
+        let scopes = inherited.iter().filter_map(|ih| match &ih.handle {
+            Handle::File { file, .. } => file.scope(),
+            _ => None,
+        });
+        match fs::private_tree_logic::mint_tree(scopes) {
+            Ok(tree) => inherited.push(InheritedHandle {
+                handle: process::bound_arthur_store_cap(tree),
+                parent: None,
+            }),
+            Err(_) => return EPERM,
+        }
     }
     // The late-control stores the stdio only after the child can run.
     #[cfg(feature = "neo-test-pipe-stdio-late-control")]
@@ -2281,6 +2342,8 @@ fn sys_spawn_budgeted_impl(
         None,
         #[cfg(feature = "pipe")]
         None,
+        #[cfg(feature = "arthur-store")]
+        false,
     )
 }
 
@@ -2313,6 +2376,8 @@ fn sys_spawn_budgeted2_impl(
         Some(obj_bytes),
         #[cfg(feature = "pipe")]
         None,
+        #[cfg(feature = "arthur-store")]
+        false,
     )
 }
 
@@ -3602,8 +3667,8 @@ fn sys_model_load_impl(path_ptr: *const u8, path_len: usize, flags: u32) -> i64 
 
 /// `sys_model_load` after the user copy.
 fn model_load_path(proc: &alloc::sync::Arc<process::Process>, path: &str, flags: u32) -> i64 {
-    #[cfg(feature = "system-store")]
-    if let Err(e) = system_store_check(proc, path) {
+    #[cfg(any(feature = "system-store", feature = "arthur-store"))]
+    if let Err(e) = private_tree_check(proc, path) {
         return e;
     }
     // OT-66 K1a: a model load names a root-form path (a boot module, a
@@ -6697,6 +6762,8 @@ fn ipc_lookup(
             Handle::Installer { .. } => Err(EBADF),
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => Err(EBADF),
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { .. } => Err(EBADF),
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => Err(EBADF),
             #[cfg(feature = "power-cap")]
@@ -6750,6 +6817,8 @@ fn channel_lookup(
             Handle::Installer { .. } => Err(EBADF),
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => Err(EBADF),
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { .. } => Err(EBADF),
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => Err(EBADF),
             #[cfg(feature = "power-cap")]
@@ -6819,6 +6888,8 @@ fn process_handle_lookup_pinned(
             Handle::Installer { .. } => Err(EBADF),
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => Err(EBADF),
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { .. } => Err(EBADF),
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => Err(EBADF),
             #[cfg(feature = "power-cap")]
@@ -6946,6 +7017,21 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
     }
     #[cfg(feature = "installer")]
     if matches!(source, Handle::Installer { .. }) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
+    // OT-66 L1 (relay 478): nor the system store, as `sys_grant` refuses it.
+    // Only the missing GRANT right stopped it here before.
+    #[cfg(feature = "system-store")]
+    if matches!(source, Handle::SystemStore { .. }) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
+    // The `.arthur` gate (THINK §1.2, relay 478): `SYS_TRY_GRANT` refuses an
+    // ArthurStore by its kind, as `sys_grant` does. Only the missing GRANT
+    // right stopped one here before.
+    #[cfg(feature = "arthur-store")]
+    if matches!(source, Handle::ArthurStore { .. }) {
         channel.fail_recv_grant(side);
         return EPERM;
     }
@@ -7295,8 +7381,8 @@ fn open_path_and_install(
     flags: u32,
     rights: u32,
 ) -> i64 {
-    #[cfg(feature = "system-store")]
-    if let Err(e) = system_store_check(proc, path) {
+    #[cfg(any(feature = "system-store", feature = "arthur-store"))]
+    if let Err(e) = private_tree_check(proc, path) {
         return e;
     }
     // Dexter #187 item 3a: a plain open no longer carries `MOUNT` (it has no
@@ -7518,6 +7604,22 @@ fn sys_readdir_impl(fd: u32, out_ptr: *mut u8, out_len: usize, cursor_ptr: *mut 
         Ok(found) => found,
         Err(e) => return e,
     };
+    // The `.arthur` gate (THINK §1.3): listing through a handle whose own
+    // scope is inside a private tree needs the cap for that tree. The
+    // handle's scope, not each row: a listing of `/neofs` still names
+    // `.arthur`.
+    #[cfg(feature = "arthur-store")]
+    if let Some(scope) = file.scope().filter(|scope| !scope.is_empty()) {
+        let mut path = alloc::string::String::from("/");
+        path.push_str(scope);
+        let proc = match current_process_for_syscall() {
+            Ok(proc) => proc,
+            Err(e) => return e,
+        };
+        if let Err(e) = arthur_store_check(&proc, &path) {
+            return e;
+        }
+    }
     let entry = match vfs_body_if_on(|| file.readdir_one(cursor, rights)) {
         Ok(Some(entry)) => entry,
         Ok(None) => return 0,
@@ -7950,7 +8052,7 @@ fn dir_op_user_name(ptr: *const u8, len: usize) -> Result<alloc::vec::Vec<u8>, i
 #[cfg(feature = "neofs-dir-ops")]
 fn dir_op_handle(fd: u32, name: &[u8]) -> Result<(alloc::sync::Arc<OpenFile>, FileRights), i64> {
     let (file, rights) = file_lookup_with_rights(fd)?;
-    #[cfg(feature = "system-store")]
+    #[cfg(any(feature = "system-store", feature = "arthur-store"))]
     {
         let mut path = alloc::string::String::from("/");
         if let Some(scope) = file.scope().filter(|scope| !scope.is_empty()) {
@@ -7959,9 +8061,9 @@ fn dir_op_handle(fd: u32, name: &[u8]) -> Result<(alloc::sync::Arc<OpenFile>, Fi
         }
         path.push_str(core::str::from_utf8(name).map_err(|_| EINVAL)?);
         let proc = current_process_for_syscall()?;
-        system_store_check(&proc, &path)?;
+        private_tree_check(&proc, &path)?;
     }
-    #[cfg(not(feature = "system-store"))]
+    #[cfg(not(any(feature = "system-store", feature = "arthur-store")))]
     let _ = name;
     Ok((file, rights))
 }
@@ -8031,7 +8133,21 @@ fn rename_at_body((fd, name): (u32, &[u8]), (to_fd, to_name): (u32, &[u8])) -> i
         Ok(found) => found,
         Err(e) => return e,
     };
-    match vfs_body_if_on(|| file.rename_at(name, rights, &to, to_name, to_rights)) {
+    // The `.arthur` gate (THINK §1.4): a caller without the every-tree cap
+    // may not move a directory that holds a private tree. The control lifts
+    // this for a caller holding no ArthurStore at all, as the path rule.
+    #[cfg(feature = "arthur-store")]
+    let refuse_private = match current_process_for_syscall() {
+        Ok(proc) => crate::arch::x86_64::without_interrupts(|| {
+            let table = proc.handles.lock();
+            !table.holds_every_tree_arthur_store()
+                && (!cfg!(feature = "neo-test-arthur-store-control") || table.holds_arthur_store())
+        }),
+        Err(e) => return e,
+    };
+    #[cfg(not(feature = "arthur-store"))]
+    let refuse_private = false;
+    match vfs_body_if_on(|| file.rename_at(name, rights, &to, to_name, to_rights, refuse_private)) {
         Ok(()) => 0,
         Err(e) => vfs_errno(e),
     }
@@ -8256,6 +8372,8 @@ pub(crate) fn vfs_errno(e: VfsError) -> i64 {
         VfsError::CrossDevice => crate::errno::EXDEV,
         #[cfg(feature = "neofs-dir-ops")]
         VfsError::Again => EAGAIN,
+        #[cfg(feature = "arthur-store")]
+        VfsError::PrivateTree => EPERM,
     }
 }
 
@@ -9254,6 +9372,12 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         channel.fail_recv_grant(side);
         return EPERM;
     }
+    // The `.arthur` gate (THINK §1.2): nor an ArthurStore, by its kind.
+    #[cfg(feature = "arthur-store")]
+    if matches!(source, Handle::ArthurStore { .. }) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
     // Dexter #187 item 3a: nor the mount authority.
     #[cfg(feature = "mount-authority")]
     if matches!(source, Handle::MountAuthority { .. }) {
@@ -10175,19 +10299,65 @@ fn installer_inheritable_by(name: &str) -> bool {
     name == "shell"
 }
 
-/// OT-66 L1 (Dexter #186 item 4): a root-form path under a mount's
-/// `.system/` is the sign-in record's store, so it is `EPERM` unless `proc`
-/// holds the `SystemStore` cap (the session root alone). Checked on the
-/// normalized path (`//`, `.` and `..` folded) before anything resolves, so
-/// a refusal says nothing about what exists there.
-#[cfg(feature = "system-store")]
-fn system_store_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> Result<(), i64> {
-    if !fs::is_system_store_path(path) {
+/// The `.arthur` gate (THINK §1.3): a path in a private tree (a `.arthur`
+/// component, any case) is `EPERM` unless `proc` holds an `ArthurStore` that
+/// reaches that tree: the session root's every-tree cap, or a cap bound to
+/// that tree. Checked on the normalized path before anything resolves, so a
+/// refusal says nothing about what exists there.
+#[cfg(feature = "arthur-store")]
+fn arthur_store_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> Result<(), i64> {
+    let Ok(normalized) = fs::normalize_absolute_path(path) else {
+        // Unnormalizable: the open itself fails as `Invalid`.
+        return Ok(());
+    };
+    if fs::private_tree_logic::tree_of(&normalized).is_none() {
         return Ok(());
     }
-    let holds =
-        crate::arch::x86_64::without_interrupts(|| proc.handles.lock().holds_system_store());
-    if holds { Ok(()) } else { Err(EPERM) }
+    let ok = crate::arch::x86_64::without_interrupts(|| {
+        proc.handles.lock().arthur_store_permits(&normalized)
+    });
+    if ok { Ok(()) } else { Err(EPERM) }
+}
+
+/// Both stores' rules, each under its own feature (THINK §4), decided by the
+/// pure `private_tree_logic::store_check` (whose host KAT pins that with
+/// `arthur-store` off it is `.system`'s old rule exactly):
+/// - `.system` with `system-store` (OT-66 L1, Dexter #186 item 4): a path
+///   under a mount's `.system/` is `EPERM` unless `proc` holds the
+///   `SystemStore` cap (the session root alone);
+/// - `.arthur` with `arthur-store`: a path in a private tree is `EPERM`
+///   unless `proc` holds an `ArthurStore` that reaches that tree.
+///
+/// A store that isn't compiled refuses nothing, so a build with one doesn't
+/// refuse the other's names. Checked on the normalized path before anything
+/// resolves, so a refusal says nothing about what exists there; the table
+/// is read only for a path a store covers.
+#[cfg(any(feature = "system-store", feature = "arthur-store"))]
+fn private_tree_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> Result<(), i64> {
+    let normalized = fs::normalize_absolute_path(path).ok();
+    #[cfg(feature = "system-store")]
+    let system = Some(match normalized.as_deref() {
+        Some(p) if fs::private_tree_logic::is_system_store_normalized(p) => {
+            crate::arch::x86_64::without_interrupts(|| proc.handles.lock().holds_system_store())
+        }
+        _ => false,
+    });
+    #[cfg(not(feature = "system-store"))]
+    let system = None;
+    #[cfg(feature = "arthur-store")]
+    let arthur = Some(match normalized.as_deref() {
+        Some(p) if fs::private_tree_logic::tree_of(p).is_some() => {
+            crate::arch::x86_64::without_interrupts(|| proc.handles.lock().arthur_store_permits(p))
+        }
+        _ => true,
+    });
+    #[cfg(not(feature = "arthur-store"))]
+    let arthur = None;
+    if fs::private_tree_logic::store_check(normalized.as_deref(), system, arthur) {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
 }
 
 /// Dexter #187 item 3a (J.c., option A): `EPERM` unless the caller holds the
