@@ -822,6 +822,28 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
     true
 }
 
+/// Turn a function's MSI off (clear MSI Enable in its capability), so it can
+/// signal no more messages. Returns whether the bit reads back clear (`true`
+/// too when the function has no MSI capability). OT-126: the HD Audio
+/// driver's stop and quarantine.
+#[cfg(feature = "audio-hda")]
+pub fn disable_msi(dev: Device) -> bool {
+    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI) else {
+        return true;
+    };
+    let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
+    config_write_u16(dev.bus, dev.device, dev.function, cap + 2, control & !1);
+    config_read_u16(dev.bus, dev.device, dev.function, cap + 2) & 1 == 0
+}
+
+/// Whether a function's MSI Enable bit is set (gate-read).
+#[cfg(feature = "audio-hda")]
+#[allow(dead_code)] // gate-consumed
+pub fn msi_enabled(dev: Device) -> bool {
+    find_capability(dev, PCI_CAP_ID_MSI)
+        .is_some_and(|cap| config_read_u16(dev.bus, dev.device, dev.function, cap + 2) & 1 != 0)
+}
+
 pub fn configure_msix_fixed_vector(dev: Device, vector: u8, table_entry: u16) -> bool {
     let Some(cap) = find_capability(dev, PCI_CAP_ID_MSIX) else {
         return false;
@@ -903,27 +925,31 @@ pub fn write_power_management_csr(dev: Device, value: u16) {
 
 /// Read a 16-bit config register of `dev` (the RTL8125 bind: COMMAND, PMCSR,
 /// PCIe Link Control). Feature-gated so `rtl8125`-off builds are unchanged.
-#[cfg(feature = "rtl8125")]
+#[cfg(any(feature = "rtl8125", feature = "audio-hda"))]
 pub fn config_read16(dev: Device, offset: u8) -> u16 {
     config_read_u16(dev.bus, dev.device, dev.function, offset)
 }
 
 /// Write a 16-bit config register of `dev`. See [`config_read16`]. Also the
 /// I2C-HID touchpad's command register around its BAR restore.
-#[cfg(any(feature = "rtl8125", feature = "i2c-hid-touchpad"))]
+#[cfg(any(
+    feature = "rtl8125",
+    feature = "i2c-hid-touchpad",
+    feature = "audio-hda"
+))]
 pub fn config_write16(dev: Device, offset: u8, value: u16) {
     config_write_u16(dev.bus, dev.device, dev.function, offset, value)
 }
 
 /// The config-space offset of `dev`'s capability `cap_id`, if listed.
-#[cfg(feature = "rtl8125")]
+#[cfg(any(feature = "rtl8125", feature = "neo-test-audio-hda-off"))]
 pub fn capability(dev: Device, cap_id: u8) -> Option<u8> {
     find_capability(dev, cap_id)
 }
 
 /// Read a 32-bit config register of `dev` (the I2C-HID touchpad's raw BAR
 /// dwords across its D3hot -> D0 transition).
-#[cfg(feature = "i2c-hid-touchpad")]
+#[cfg(any(feature = "i2c-hid-touchpad", feature = "neo-test-audio-hda-off"))]
 pub fn config_read32(dev: Device, offset: u8) -> u32 {
     config_read_u32(dev.bus, dev.device, dev.function, offset)
 }

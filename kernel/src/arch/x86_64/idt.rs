@@ -338,6 +338,9 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         #[cfg(feature = "i2c-hid-touchpad")]
         idt[crate::drivers::i2c_hid::touchpad::VECTOR]
             .set_handler_addr(VirtAddr::new(i2c_hid_interrupt_entry as *const () as u64));
+        #[cfg(feature = "audio-hda")]
+        idt[crate::drivers::audio::hda::HDA_MSI_VECTOR]
+            .set_handler_addr(VirtAddr::new(audio_hda_interrupt_entry as *const () as u64));
         idt[apic::SPURIOUS_VECTOR]
             .set_handler_addr(VirtAddr::new(spurious_interrupt_entry as *const () as u64));
         #[cfg(feature = "neo-test-irq-xmm-preserve")]
@@ -465,6 +468,22 @@ macro_rules! i2c_hid_irq_instance {
 
 #[cfg(not(feature = "i2c-hid-touchpad"))]
 macro_rules! i2c_hid_irq_instance {
+    () => {
+        ""
+    };
+}
+
+/// The HD Audio controller's MSI (`audio-hda`): assembled only with the
+/// feature, so feature-off builds carry no trace of the driver.
+#[cfg(feature = "audio-hda")]
+macro_rules! audio_hda_irq_instance {
+    () => {
+        "swapgs_irq_entry audio_hda_interrupt_entry, audio_hda_interrupt_body\n"
+    };
+}
+
+#[cfg(not(feature = "audio-hda"))]
+macro_rules! audio_hda_irq_instance {
     () => {
         ""
     };
@@ -605,6 +624,7 @@ swapgs_irq_entry spurious_interrupt_entry, spurious_interrupt_body
     syscall_exit_irq_test_instance!(),
     i8042_irq_instance!(),
     i2c_hid_irq_instance!(),
+    audio_hda_irq_instance!(),
 ));
 
 unsafe extern "C" {
@@ -622,6 +642,8 @@ unsafe extern "C" {
     fn i8042_interrupt_entry();
     #[cfg(feature = "i2c-hid-touchpad")]
     fn i2c_hid_interrupt_entry();
+    #[cfg(feature = "audio-hda")]
+    fn audio_hda_interrupt_entry();
     fn spurious_interrupt_entry();
     #[cfg(feature = "neo-test-irq-xmm-preserve")]
     fn irq_xmm_test_entry();
@@ -1246,6 +1268,16 @@ extern "C" fn i8042_interrupt_body(_from_ring3: u64) {
 #[unsafe(no_mangle)]
 extern "C" fn i2c_hid_interrupt_body(_from_ring3: u64) {
     crate::drivers::i2c_hid::touchpad::handle_interrupt();
+    apic::end_of_interrupt();
+}
+
+/// The HD Audio controller's MSI (`audio-hda`). The handler takes no lock
+/// (I-14(a)): it masks the controller, acknowledges leaf status and bumps
+/// atomics; then the local APIC EOI.
+#[cfg(feature = "audio-hda")]
+#[unsafe(no_mangle)]
+extern "C" fn audio_hda_interrupt_body(_from_ring3: u64) {
+    crate::drivers::audio::hda::handle_interrupt();
     apic::end_of_interrupt();
 }
 

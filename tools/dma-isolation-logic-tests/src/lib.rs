@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn only_no_iommu_allows_the_arena_alone_and_raises_the_notice() {
+    fn no_iommu_and_not_driven_allow_the_arena_alone_and_raise_the_notice() {
         let all = [
             Isolation::Unknown,
             Isolation::Remapping,
@@ -154,9 +154,11 @@ mod tests {
             Isolation::Unreadable,
         ];
         for s in all {
-            let no = s == Isolation::NoIommu;
-            assert_eq!(s.arena_only_allowed(), no, "{s:?}");
-            assert_eq!(s.needs_notice(), no, "{s:?}");
+            // J.c., 2026-12-05: an IOMMU this kernel does not drive runs
+            // like no IOMMU. Remapping, unreadable and unknown never do.
+            let arena = matches!(s, Isolation::NoIommu | Isolation::NotDriven);
+            assert_eq!(s.arena_only_allowed(), arena, "{s:?}");
+            assert_eq!(s.needs_notice(), arena, "{s:?}");
         }
     }
 
