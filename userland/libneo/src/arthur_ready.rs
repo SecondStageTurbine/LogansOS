@@ -44,11 +44,30 @@ pub const fn load_bound_ns(size: u64) -> u64 {
 }
 
 /// The bound for what a `G` reported ([`decode_ready`]'s answer).
+///
+/// A reported size of 0 is not a model: it is read as no size at all, so it
+/// gets the long bound of a bare `G` (relay 978 item 6). A non-zero size that
+/// is too small (Arthur under-reporting) only shortens the bound on Arthur's
+/// own load: past it the WM declares *Arthur* failed and ends him, serving the
+/// lock throughout. No other client's work depends on that wait, so a wrong
+/// small size can cost the user their Arthur session early, never another
+/// program's; and an Arthur able to lie could as well exit.
 pub const fn ready_bound_ns(reported: Option<u64>) -> u64 {
     load_bound_ns(match reported {
+        Some(0) | None => UNREPORTED_MODEL_BYTES,
         Some(size) => size,
-        None => UNREPORTED_MODEL_BYTES,
     })
+}
+
+/// The size of the model a `/boot/models/` path names, when that path is the
+/// one a product kernel pins ([`super::boot_model_logic::QWEN25_05B`]): the
+/// kernel builds that module only if its digest matches the pin, so its size
+/// is the pinned file's. Any other path: `None` (the caller keeps its stat or
+/// sends a bare `G`). A test kernel also accepts a small fixture under the same
+/// name, so only the product Arthur (`arthur-pinned-size`) asks.
+pub fn pinned_model_bytes(path: &str) -> Option<u64> {
+    use super::boot_model_logic::{QWEN25_05B, QWEN25_05B_BYTES, module_suffix};
+    (module_suffix(path)? == QWEN25_05B.module).then_some(QWEN25_05B_BYTES)
 }
 
 /// `G` with the model's size.
