@@ -607,4 +607,33 @@ mod tests {
         assert_eq!(port_action(track, true), PortAction::Nothing);
         assert_eq!(port_action(track, false), PortAction::Detached);
     }
+
+    /// The EHCI summary line says driven only when the controller runs; a
+    /// refused controller is "present, NOT driven" with the reason. Only the
+    /// PCI location, the PCI IDs and a fixed reason string are printed.
+    #[test]
+    fn ehci_summary_line_says_what_happened() {
+        let mut row = EhciSummary {
+            bdf: (0, 0x12, 2),
+            vendor: 0x1022,
+            device: 0x7808,
+            not_driven: None,
+        };
+        assert_eq!(
+            row.to_string(),
+            "usb-summary: ehci 00:12.2 1022:7808 driven (high-speed root-port devices; see ehci: lines)"
+        );
+        row.not_driven = Some("cannot reach the dma arena");
+        assert_eq!(
+            row.to_string(),
+            "usb-summary: ehci 00:12.2 1022:7808 present, NOT driven: cannot reach the dma arena - USB 2.0 sockets don't work"
+        );
+        assert!(!row.to_string().contains(" driven ("));
+        // A controller stopped after it ran (relay 1018 item 1).
+        row.not_driven = Some("stopped after a host system error");
+        assert_eq!(
+            row.to_string(),
+            "usb-summary: ehci 00:12.2 1022:7808 present, NOT driven: stopped after a host system error - USB 2.0 sockets don't work"
+        );
+    }
 }

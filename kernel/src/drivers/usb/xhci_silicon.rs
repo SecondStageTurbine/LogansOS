@@ -655,14 +655,23 @@ pub fn log_usb_summary() {
         }
         // OT-123 E1: with `usb-ehci`, EHCI controllers are driven (high-speed
         // devices on root ports; a hub on one is named in the ehci: lines).
-        if cfg!(feature = "usb-ehci") && dev.prog_if == 0x20 {
+        // The line says what happened, not what was built: a controller the
+        // driver refused (an arena above 4 GiB, the isolation state) says
+        // "NOT driven" and why.
+        #[cfg(feature = "usb-ehci")]
+        if dev.prog_if == 0x20 {
             crate::serial_println!(
-                "usb-summary: ehci {:02x}:{:02x}.{} {:04x}:{:04x} driven (high-speed root-port devices; see ehci: lines)",
-                dev.bus,
-                dev.device,
-                dev.function,
-                dev.vendor_id,
-                dev.device_id
+                "{}",
+                super::super::xhci_silicon_logic::EhciSummary {
+                    bdf: (dev.bus, dev.device, dev.function),
+                    vendor: dev.vendor_id,
+                    device: dev.device_id,
+                    not_driven: super::super::ehci::not_driven_reason((
+                        dev.bus,
+                        dev.device,
+                        dev.function
+                    )),
+                }
             );
             continue;
         }

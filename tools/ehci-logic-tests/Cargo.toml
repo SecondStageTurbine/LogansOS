@@ -4,3 +4,7 @@ name = "ehci-logic-tests"
 version = "0.0.1"
 edition = "2024"
 license = "MPL-2.0"
+
+[features]
+# The path-`mod`'d `ehci_logic.rs` gates `summary_reason` on the kernel feature.
+xhci-silicon = []

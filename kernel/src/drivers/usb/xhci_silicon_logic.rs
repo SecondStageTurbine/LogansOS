@@ -488,3 +488,31 @@ pub fn route_is_under(route: u32, parent: u32) -> bool {
     };
     route & mask == parent & mask
 }
+
+/// The usb-summary line for one EHCI controller (OT-123 E1). It says what
+/// happened, not what was built: `not_driven` is the reason the driver
+/// refused the controller (the arena out of its 32-bit reach, the isolation
+/// state, a failed bring-up), and the line then says the USB 2.0 sockets
+/// don't work. Fields: PCI location and IDs, plus a fixed reason string.
+#[cfg_attr(not(feature = "usb-ehci"), allow(dead_code))]
+pub struct EhciSummary {
+    pub bdf: (u8, u8, u8),
+    pub vendor: u16,
+    pub device: u16,
+    pub not_driven: Option<&'static str>,
+}
+
+impl core::fmt::Display for EhciSummary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (b, d, func) = self.bdf;
+        write!(
+            f,
+            "usb-summary: ehci {b:02x}:{d:02x}.{func} {:04x}:{:04x} ",
+            self.vendor, self.device
+        )?;
+        match self.not_driven {
+            None => f.write_str("driven (high-speed root-port devices; see ehci: lines)"),
+            Some(why) => write!(f, "present, NOT driven: {why} - USB 2.0 sockets don't work"),
+        }
+    }
+}

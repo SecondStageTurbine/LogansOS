@@ -42,7 +42,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, compiler_fence};
 
 use spin::Mutex;
 use x86_64::VirtAddr;
@@ -236,6 +236,19 @@ static CONTROLLERS: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
 /// schedule that wouldn't pause): nothing more is driven on them.
 static DEAD: [AtomicBool; MAX_CONTROLLERS] = [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
 
+/// Why each controller was stopped (`logic::stop_code`; 0 = never), for the
+/// usb-summary. Atomics, not a lock: `kill` runs with `CMD_LOCK` held and
+/// from class-driver paths, and must take nothing else.
+static STOPPED: [AtomicU8; MAX_CONTROLLERS] = [const { AtomicU8::new(0) }; MAX_CONTROLLERS];
+
+/// Each running controller's bus position, packed `bus << 16 | dev << 8 |
+/// fn`; `u32::MAX` for a slot no controller holds.
+static BDF_OF: [AtomicU32; MAX_CONTROLLERS] = [const { AtomicU32::new(u32::MAX) }; MAX_CONTROLLERS];
+
+fn pack_bdf((b, d, f): (u8, u8, u8)) -> u32 {
+    u32::from(b) << 16 | u32::from(d) << 8 | u32::from(f)
+}
+
 /// Serializes USBCMD read-modify-writes (schedule pause and resume, stop)
 /// across class drivers.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
@@ -248,6 +261,7 @@ fn kill(ctrl: usize, op: VirtAddr, why: &str) {
     if DEAD[ctrl].swap(true, Ordering::SeqCst) {
         return;
     }
+    STOPPED[ctrl].store(logic::stop_code(why), Ordering::SeqCst);
     let halted = logic::stop(&mut Mmio(op));
     crate::serial_println!(
         "ehci: controller {} stopped ({}): halted={} sts={:#x} - not driven",
@@ -398,6 +412,9 @@ pub fn init() {
             why
         );
         REFUSED.store(found.len(), Ordering::SeqCst);
+        for dev in &found {
+            not_driven(*dev, why);
+        }
         return;
     }
     crate::serial_println!(
@@ -407,6 +424,9 @@ pub fn init() {
     let _ = dma_arena::init(ARENA_PAGES);
     let Some((base, len)) = dma_arena::bounds() else {
         crate::serial_println!("ehci: dma arena unavailable - refusing unfenced bring-up");
+        for dev in &found {
+            not_driven(*dev, "dma arena unavailable");
+        }
         return;
     };
     for dev in found {
@@ -415,10 +435,39 @@ pub fn init() {
             Ok(index) => port_scan(index),
             Err(reason) => {
                 crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
+                not_driven(dev, reason);
             }
         }
         crate::log::flush();
     }
+}
+
+/// Controllers found at boot and not brought up, with why, by bus position:
+/// the USB summary reads it, so the photo says what the ehci: lines said.
+/// A controller's bus position and why it was not brought up.
+type Refusal = ((u8, u8, u8), &'static str);
+static NOT_DRIVEN: Mutex<Vec<Refusal>> = Mutex::new(Vec::new());
+
+fn not_driven(dev: PciDeviceId, why: &'static str) {
+    NOT_DRIVEN.lock().push((dev.bdf(), why));
+}
+
+/// Why the EHCI controller at `bdf` is not driven: refused at boot, or
+/// stopped later after a failure (`kill`). `None` if it runs (or was never
+/// seen). Takes only `NOT_DRIVEN`, which `kill` never takes.
+#[cfg_attr(not(feature = "xhci-silicon"), allow(dead_code))]
+pub fn not_driven_reason(bdf: (u8, u8, u8)) -> Option<&'static str> {
+    let refused = NOT_DRIVEN
+        .lock()
+        .iter()
+        .find(|(at, _)| *at == bdf)
+        .map(|(_, why)| *why);
+    let packed = pack_bdf(bdf);
+    let stopped = BDF_OF
+        .iter()
+        .position(|slot| slot.load(Ordering::SeqCst) == packed)
+        .map_or(0, |ctrl| STOPPED[ctrl].load(Ordering::SeqCst));
+    logic::summary_reason(refused, stopped)
 }
 
 /// Controllers found but refused by the isolation state.
@@ -585,6 +634,9 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
     });
     let index = list.len() - 1;
     drop(list);
+    if let Some(slot) = BDF_OF.get(index) {
+        slot.store(pack_bdf((bus, device, function)), Ordering::SeqCst);
+    }
     crate::serial_println!(
         "ehci: controller {} running ports={} frame_list=dummy-qh(all 1024)",
         index,
