@@ -5,9 +5,11 @@
 //!
 //! What E1 drives: the controller (BIOS handoff, reset, schedules), its root
 //! ports, and control, bulk and interrupt transfers to HIGH-SPEED devices on
-//! a root port, handed to the class drivers through `usb::host`. A hub (E2)
-//! and full/low-speed devices behind a hub's transaction translator (E3) are
-//! named in the log and left alone. There is no companion controller on the
+//! a root port, handed to the class drivers through `usb::host`.
+//!
+//! E2 adds high-speed hubs ([`drive_hub`], over the shared `hub_logic`) and
+//! the high-speed devices behind them. Full/low-speed devices behind a hub's
+//! transaction translator (E3) are named in the log and left alone. There is no companion controller on the
 //! 80E3 (N_CC = 0), so a full- or low-speed device on a root port is named
 //! and not driven.
 //!
@@ -42,6 +44,7 @@ use x86_64::VirtAddr;
 
 use super::ehci_logic as logic;
 use super::ehci_logic::{Addressing, Eps, Pid};
+use super::hub_logic;
 use crate::drivers::block::DmaBuffer;
 use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::drivers::pci::{self, Device as PciDeviceId};
@@ -1113,6 +1116,20 @@ fn port_scan(ctrl: usize) {
 }
 
 fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
+    enumerate_device(ctrl, port, 0, None)
+}
+
+/// Address and describe the high-speed device now answering at address 0,
+/// and hand it on: a hub to [`drive_hub`], anything else to the class
+/// drivers. `root_port` is the root port it hangs from; `parent` is the hub
+/// address and port it sits on, if any; `depth` counts the hubs above it.
+fn enumerate_device(
+    ctrl: usize,
+    root_port: u8,
+    depth: u8,
+    parent: Option<(u8, u8)>,
+) -> Result<(), &'static str> {
+    let port = root_port;
     let mut dev = Device::new(ctrl)?;
     let mut desc = [0u8; 18];
     dev.control_read(0x80, 6, 0x0100, 0, 18, &mut desc)?;
@@ -1134,15 +1151,8 @@ fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
     let product_id = u16::from_le_bytes([desc[10], desc[11]]);
     let (class, subclass, protocol) = (desc[4], desc[5], desc[6]);
     let num_configs = desc[17].clamp(1, 4);
-    if class == 0x09 {
-        crate::serial_println!(
-            "ehci: controller {} port {} hub {:04x}:{:04x} - hubs on EHCI are E2, not driven yet",
-            ctrl,
-            port,
-            vendor_id,
-            product_id
-        );
-        return Ok(());
+    if class == hub_logic::CLASS_HUB {
+        return drive_hub(ctrl, root_port, depth, dev, vendor_id, product_id);
     }
     let mut configurations = Vec::new();
     for idx in 0..num_configs {
@@ -1166,19 +1176,220 @@ fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
         protocol,
         configurations,
     };
-    crate::serial_println!(
-        "ehci: controller {} port {} address {} high-speed {:04x}:{:04x}",
-        ctrl,
-        port,
-        address,
-        vendor_id,
-        product_id
-    );
+    match parent {
+        None => {
+            crate::serial_println!(
+                "ehci: controller {} port {} address {} high-speed {:04x}:{:04x}",
+                ctrl,
+                port,
+                address,
+                vendor_id,
+                product_id
+            );
+        }
+        Some((hub, hub_port)) => {
+            crate::serial_println!(
+                "ehci: controller {} port {} hub {} port {} address {} high-speed {:04x}:{:04x}",
+                ctrl,
+                port,
+                hub,
+                hub_port,
+                address,
+                vendor_id,
+                product_id
+            );
+        }
+    }
     // An unclaimed device keeps its idle control queue linked (E1 does not
     // unlink: that needs the async-advance doorbell, trap E10). Its pages are
     // kept by the controller (`Controller::keep`), so dropping `dev` frees
     // nothing the controller can reach; it costs two arena pages and nothing
     // runs on it.
     let _ = super::offer_device(device, super::host::Claimed::Ehci(dev));
+    Ok(())
+}
+
+// --- E2: hubs ---------------------------------------------------------------------
+
+/// Hubs on EHCI, kept for the system's lifetime: their control queues stay
+/// linked, and nothing polls their status-change endpoint (no hotplug yet).
+static HUBS: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+
+/// Send one hub-class request; `out` receives an IN data stage.
+fn hub_request(
+    dev: &mut Device,
+    req: hub_logic::Request,
+    out: &mut [u8],
+) -> Result<(), &'static str> {
+    if req.bm_request_type & 0x80 != 0 {
+        dev.control_read(
+            req.bm_request_type,
+            req.b_request,
+            req.w_value,
+            req.w_index,
+            req.w_length,
+            out,
+        )
+    } else {
+        dev.control_no_data(req.bm_request_type, req.b_request, req.w_value, req.w_index)
+    }
+}
+
+/// A hub's control pipe as the port walk's transport (`hub_logic::walk_ports`).
+struct HubLink<'a>(&'a mut Device);
+
+impl hub_logic::HubTransport for HubLink<'_> {
+    fn request(&mut self, req: hub_logic::Request, data: &mut [u8]) -> Result<(), &'static str> {
+        hub_request(self.0, req, data)
+    }
+    fn delay_ms(&mut self, ms: u64) {
+        spin_ms(ms);
+    }
+    fn now_ms(&mut self) -> u64 {
+        rdtsc() / cycles(1).max(1)
+    }
+}
+
+/// Log one port's outcome from the walk.
+fn log_port(ctrl: usize, hub: u8, port: u8, outcome: hub_logic::PortOutcome) {
+    use hub_logic::PortOutcome as O;
+    match outcome {
+        O::Empty | O::Enumerated(_) => {}
+        O::StatusFailed => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} status failed",
+                ctrl,
+                hub,
+                port
+            );
+        }
+        O::OverCurrent(status) => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} over-current (status={:#06x}) - not driven",
+                ctrl,
+                hub,
+                port,
+                status
+            );
+        }
+        O::ResetFailed { isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset request failed - isolated={}",
+                ctrl,
+                hub,
+                port,
+                isolated
+            );
+        }
+        O::NotEnabled { status, isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset did not enable the device (status={:#06x}) - isolated={}",
+                ctrl,
+                hub,
+                port,
+                status,
+                isolated
+            );
+        }
+        O::NotDriven { speed, isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} {} device: needs split transactions (E3) - not driven, isolated={}",
+                ctrl,
+                hub,
+                port,
+                speed.name(),
+                isolated
+            );
+        }
+        O::EnumerationFailed { isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} enumeration failed - isolated={}",
+                ctrl,
+                hub,
+                port,
+                isolated
+            );
+        }
+    }
+    crate::log::flush();
+}
+
+/// Drive a high-speed hub (USB 2.0 §11): configure it, power every port, wait
+/// for power-good, then reset each connected port in turn and enumerate the
+/// high-speed device behind it. A full- or low-speed device needs split
+/// transactions through the hub's TT (E3) and is named, not driven. Each wait
+/// is bounded in TSC time, and one bad port never stops the others.
+fn drive_hub(
+    ctrl: usize,
+    root_port: u8,
+    depth: u8,
+    mut hub: Device,
+    vendor_id: u16,
+    product_id: u16,
+) -> Result<(), &'static str> {
+    let address = hub.address;
+    if depth + 1 >= hub_logic::MAX_HUB_DEPTH {
+        crate::serial_println!(
+            "ehci: controller {} hub {} {:04x}:{:04x}: too many hub tiers - not driven",
+            ctrl,
+            address,
+            vendor_id,
+            product_id
+        );
+        return Ok(());
+    }
+    let mut config = [0u8; 9];
+    hub.control_read(0x80, 6, 0x0200, 0, 9, &mut config)?;
+    hub.control_no_data(0x00, 9, u16::from(config[5]), 0)?;
+    let mut raw = [0u8; hub_logic::HUB_DESCRIPTOR_LEN as usize];
+    hub_request(&mut hub, hub_logic::get_hub_descriptor(), &mut raw)?;
+    let desc = hub_logic::HubDescriptor::parse(&raw)?;
+    crate::serial_println!(
+        "ehci: controller {} port {} hub {} {:04x}:{:04x} ports={} tt_think={} power_good={}ms",
+        ctrl,
+        root_port,
+        address,
+        vendor_id,
+        product_id,
+        desc.ports,
+        desc.tt_think_bits(),
+        desc.power_good_ms()
+    );
+    for p in 1..=desc.ports {
+        if let Err(reason) = hub_request(
+            &mut hub,
+            hub_logic::set_port_feature(p, hub_logic::FEAT_PORT_POWER),
+            &mut [],
+        ) {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} power failed: {}",
+                ctrl,
+                address,
+                p,
+                reason
+            );
+        }
+    }
+    spin_ms(desc.power_good_ms());
+
+    // Relay 649 (A1): every port given up on is isolated, and the walk stops
+    // at the first one whose isolation can't be confirmed, before any later
+    // port's device is reset to the default address.
+    let walk = hub_logic::walk_ports(
+        &mut HubLink(&mut hub),
+        desc.ports,
+        hub_logic::ehci_child_plan,
+        |_, p, _| enumerate_device(ctrl, root_port, depth + 1, Some((address, p))).map(|_| ()),
+        |p, outcome| log_port(ctrl, address, p, outcome),
+    );
+    if let Err(p) = walk {
+        crate::serial_println!(
+            "ehci: controller {} hub {} port {}: isolation not confirmed - later ports not reset",
+            ctrl,
+            address,
+            p
+        );
+    }
+    HUBS.lock().push(hub);
     Ok(())
 }
