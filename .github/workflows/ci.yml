@@ -25,8 +25,26 @@ on:
         description: "Batch base SHA (default: main's tip at plan time)"
         type: string
         default: ""
+      # OT-58 stacked batches: the batches ahead of this one in the landing
+      # queue. This batch is gated on the commit main will be once they have
+      # landed, so it need not wait for them. The report names that commit, and
+      # the run is merge evidence only if main is that commit at landing
+      # (scripts/batch-land-check.sh); otherwise it is void and is re-fired.
+      # `stack_runs` names the run that gates each batch ahead. The plan checks
+      # each against that run's own record and writes this run's record (a
+      # `batch-record` notice) with the chain; the landing check reads it back
+      # and refuses this run if any run in the chain is red, cancelled, missing
+      # or was run again.
+      stack:
+        description: "Batches ahead of this one, in landing order: PR numbers, space-separated; a shared batch joined with + (7+9); empty = none"
+        type: string
+        default: ""
+      stack_runs:
+        description: "With stack: the run ID that gates each batch ahead, in the same order (space-separated)"
+        type: string
+        default: ""
       prefix:
-        description: "Bisect leg: only the first N batch members (0 = the base alone); empty = all"
+        description: "Bisect leg: only the first N of the stack's PRs then the batch's (0 = the base alone); empty = all"
         type: string
         default: ""
       # THINK 2.5 (Dexter #47 item 2.4): a bisect leg runs only the batch's
@@ -95,6 +113,8 @@ env:
 # OT-58: a batch and its bisect legs are dispatched on `main`; the batch
 # inputs keep two different batches (or a batch and a leg) from cancelling
 # each other.
+# `inputs.stack` is deliberately not in the group: re-firing a batch on a new
+# stack replaces its earlier run, which the new stack has made void.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.batch }}-${{ inputs.prefix }}
   cancel-in-progress: true
@@ -136,6 +156,12 @@ jobs:
       batch_base: ${{ steps.batch.outputs.base }}
       batch_members: ${{ steps.batch.outputs.members }}
       batch_tree: ${{ steps.batch.outputs.tree }}
+      # OT-58 stacked batches: the stack, the commit main must be when this
+      # batch lands, and this batch's own members.
+      batch_stack: ${{ steps.batch.outputs.stack }}
+      batch_lands_on: ${{ steps.batch.outputs.lands_on }}
+      batch_landing: ${{ steps.batch.outputs.landing }}
+      batch_stack_runs: ${{ steps.batch.outputs.stack_runs }}
       # OT-58: the QEMU matrix. `["quick"]` (one smoke job) for a PR or a
       # `tier: quick` dispatch; the eight shards otherwise.
       shards: ${{ steps.tier.outputs.shards }}
@@ -190,10 +216,18 @@ jobs:
           BATCH: ${{ inputs.batch }}
           PREFIX: ${{ inputs.prefix }}
           SCENARIOS: ${{ inputs.scenarios }}
+          STACK: ${{ inputs.stack }}
+          STACK_RUNS: ${{ inputs.stack_runs }}
         run: |
           set -uo pipefail
           full=true
           gate_base=""
+          if [ -n "$STACK$STACK_RUNS" ] && [ -z "$BATCH" ]; then
+            echo "::error::stack needs a batch"; exit 1
+          fi
+          if [ -n "$STACK_RUNS" ] && [ -z "$STACK" ]; then
+            echo "::error::stack_runs needs a stack"; exit 1
+          fi
           if [ -n "$BATCH$PREFIX$SCENARIOS" ]; then
             # OT-58 THINK 2.4/2.5 (Dexter #47 items 2.3, 2.4): a batch is
             # always the full tier, and a bisect leg is one job running the
@@ -276,6 +310,8 @@ jobs:
           REPO: ${{ github.repository }}
           BATCH: ${{ inputs.batch }}
           BASE_SHA: ${{ inputs.base_sha }}
+          STACK: ${{ inputs.stack }}
+          STACK_RUNS: ${{ inputs.stack_runs }}
           PREFIX: ${{ inputs.prefix }}
         # `shell: bash` runs with -o pipefail, and the plan is written to a
         # file first: a failed plan fails this step, never a run whose jobs
@@ -286,6 +322,13 @@ jobs:
           scripts/batch-plan.sh > "$RUNNER_TEMP/batch-plan.out"
           cat "$RUNNER_TEMP/batch-plan.out"
           cat "$RUNNER_TEMP/batch-plan.out" >> "$GITHUB_OUTPUT"
+          # The run's record: what it gated and the runs it is stacked on.
+          # scripts/batch-run-record.sh reads it back from this job. A bisect
+          # leg has none, so it can never be landed or stacked on.
+          record="$(sed -n 's/^record=//p' "$RUNNER_TEMP/batch-plan.out")"
+          if [ -n "$record" ]; then
+            echo "::notice title=batch-record::${record}"
+          fi
 
   neo-test:
     name: ${{ matrix.shard == 'quick' && 'QEMU smoke (quick tier)' || matrix.shard == 'bisect' && 'QEMU bisect leg (named scenarios)' || format('QEMU Integration Tests (shard {0}/8)', matrix.shard) }}
@@ -1672,6 +1715,11 @@ jobs:
           BASE: ${{ needs.nightly-skip.outputs.batch_base }}
           MEMBERS: ${{ needs.nightly-skip.outputs.batch_members }}
           TREE: ${{ needs.nightly-skip.outputs.batch_tree }}
+          STACK: ${{ needs.nightly-skip.outputs.batch_stack }}
+          LANDS_ON: ${{ needs.nightly-skip.outputs.batch_lands_on }}
+          LANDING: ${{ needs.nightly-skip.outputs.batch_landing }}
+          STACK_RUNS: ${{ needs.nightly-skip.outputs.batch_stack_runs }}
+          RUN_ID: ${{ github.run_id }}
           MODE: ${{ needs.nightly-skip.outputs.mode }}
           FULL: ${{ needs.nightly-skip.outputs.full }}
           SHARDS: ${{ needs.nightly-skip.outputs.shards }}
@@ -1727,6 +1775,14 @@ jobs:
             echo "- base: \`$BASE\`"
             echo "- members (PR:head, landing order): \`$MEMBERS\`"
             echo "- tree: \`$TREE\`"
+            if [ -n "$STACK" ]; then
+              echo "- stacked on (the batches ahead, PR:head): \`$STACK\`"
+              echo "- this batch's own members: \`$LANDING\`"
+              echo "- lands on: \`$LANDS_ON\` (main, once the batches ahead have landed)"
+              echo "- stacked on runs (run.attempt): \`$STACK_RUNS\`"
+            elif [ "$MODE" != bisect ]; then
+              echo "- lands on: \`$LANDS_ON\`"
+            fi
             echo "- run: $RUN_URL"
             echo "- mode: \`$MODE\`, $k QEMU job(s), $present with a timing table"
             echo "- jobs: plan $PLAN_RESULT, QEMU $QEMU_RESULT, host $HOST_RESULT, build $BUILD_RESULT, RNG boot $RNG_RESULT, product XSAVE boot $XSAVE_RESULT, fuzz $FUZZ_RESULT"
@@ -1761,6 +1817,14 @@ jobs:
               fi
             elif [ "$green" = true ]; then
               echo "**Verdict: GREEN, full tier (8 shards + host, build, RNG boot, fuzz) on tree \`$TREE\`. Merge evidence: yes.**"
+              if [ -n "$STACK" ]; then
+                echo
+                echo "**Stacked: this is evidence only if every run it is stacked on (\`$STACK_RUNS\`) is green on that attempt, and \`main\` is exactly \`$LANDS_ON\` when this batch lands. If a run ahead is red, cancelled or run again, or a batch ahead changes or is reordered, this run is void: re-fire it on the new stack.**"
+              fi
+              if [ "$MODE" != bisect ]; then
+                echo
+                echo "Before pushing: \`scripts/batch-land-check.sh $RUN_ID\`"
+              fi
             else
               echo "**Verdict: NOT GREEN. Merge evidence: no.**"
             fi

@@ -18,15 +18,57 @@
 #      for a full-alone PR (Dexter #47 item 2.1).
 # then assemble the batch tree and print the plan.
 #
+# A stacked batch (STACK): the batches ahead of this one in the landing queue
+# have not landed yet, but what `main` will be once they have is known, because
+# a landing is `batch-assemble.sh` and that is deterministic. The plan resolves
+# each of them like a member (head, tier, green on that head), builds that
+# commit with `batch-stack.sh`, and gates this batch on it. The run is merge
+# evidence only if `main` is that commit when this batch lands
+# (`batch-land-check.sh`); if a batch ahead is bounced or changes, it is void
+# and is re-fired.
+#
+# A stacked batch also names the run that gates each batch ahead (STACK_RUNS).
+# The plan reads each of those runs' own records (`batch-run-record.sh`) and
+# requires that it gated exactly that batch, on exactly the commit this plan
+# puts under it, on the runs before it in this stack, and that it has not
+# already failed. It then writes this batch's record, with that chain of runs
+# and their attempts. At landing, `batch-land-check.sh` reads the chain back
+# and refuses this run if any run in it is red, cancelled, missing or was run
+# again: a red run voids every run stacked on it.
+#
+# A stacked run is started by the workflow and plan that are on `main` now,
+# not the ones `main` will have after the stack. So two things are refused:
+#   - a stack member that changes the workflow or the batch scripts
+#     (`.github/`, `scripts/batch-*.sh`): nothing is stacked on it; it lands
+#     first, and the batches behind it are planned by what it lands;
+#   - a batch whose members get another tier from the stack's own `gate-plan`
+#     than from main's: the stack changes how they are judged.
+#
 # Environment:
 #   BATCH      space-separated PR numbers, in landing order (required)
 #   BASE_SHA   the batch base; default: origin/main
-#   PREFIX     run only the first N members (a bisect leg; 0 = the base alone)
+#   STACK      the batches ahead of this one, in landing order: PR numbers,
+#              space-separated; a shared batch's PRs joined with `+` (`7+9`)
+#   STACK_RUNS the run ID that gates each STACK entry, in the same order
+#              (required with STACK, except for a bisect leg)
+#   PREFIX     run only the first N members, the stack's first (a bisect leg;
+#              0 = the base alone)
 #   GH_TOKEN   for the GitHub API (`gh api`)
 #   REPO       owner/name
 #
-# Output (stdout, `key=value`, for $GITHUB_OUTPUT): base=, members= (PR:SHA
-# pairs), tree=. Human-readable detail goes to stderr, and so does every
+# Output (stdout, `key=value`, for $GITHUB_OUTPUT):
+#   base=      the base, on main
+#   members=   PR:SHA pairs every job merges onto the base, in order: the
+#              stack's, then this batch's
+#   tree=      the tree that gives, which is the tree main has after this batch
+#   stack=     the stack's PR:SHA pairs, a shared batch's joined with `+`
+#   lands_on=  the commit main must be when this batch lands: the base, or
+#              the stack's commit
+#   landing=   this batch's own PR:SHA pairs
+#   stack_runs= the chain: each STACK_RUNS entry as `run.attempt`
+#   record=    all of the above on one line, for the run's `batch-record`
+#              notice (empty for a bisect leg)
+# Human-readable detail goes to stderr, and so does every
 # `::error::` line: CI writes stdout to a file and stops on the failed exit
 # before printing it, so an error on stdout would vanish from the log.
 
@@ -45,26 +87,71 @@ if ! git merge-base --is-ancestor "$base" origin/main; then
   exit 1
 fi
 
-read -r -a prs <<<"$BATCH"
+# Every PR the jobs merge, the stack's first, with the size of the batch each
+# belongs to (its own landing), and that batch's number (0 = this batch).
+prs=()
+batch_size=()
+batch_no=()
+read -r -a stack_groups <<<"${STACK:-}"
+n=0
+for group in "${stack_groups[@]}"; do
+  n=$((n + 1))
+  if ! grep -qx '[0-9]\+\(+[0-9]\+\)*' <<<"$group"; then
+    echo "::error::stack entry '${group}' is not a PR number, or PR numbers joined with +" >&2
+    exit 1
+  fi
+  IFS='+' read -r -a group_prs <<<"$group"
+  for pr in "${group_prs[@]}"; do
+    prs+=("$pr")
+    batch_size+=("${#group_prs[@]}")
+    batch_no+=("$n")
+  done
+done
+read -r -a own <<<"$BATCH"
+for pr in "${own[@]}"; do
+  prs+=("$pr")
+  batch_size+=("${#own[@]}")
+  batch_no+=(0)
+done
+dup="$(printf '%s\n' "${prs[@]}" | sort | uniq -d | tr '\n' ' ')"
+if [[ -n "$dup" ]]; then
+  echo "::error::PR(s) named twice across the stack and the batch: ${dup}" >&2
+  exit 1
+fi
 if [[ -n "${PREFIX:-}" ]]; then
   prs=("${prs[@]:0:${PREFIX}}")
 fi
-echo "batch-plan: base ${base}; members: ${prs[*]:-(none: the base alone)}" >&2
+echo "batch-plan: base ${base}; stack: ${STACK:-(none)}; members: ${prs[*]:-(none: the base alone)}" >&2
+
+# What a stack member may not change (see the header).
+controller=(.github scripts/batch-plan.sh scripts/batch-assemble.sh scripts/batch-stack.sh scripts/batch-land-check.sh scripts/batch-run-record.sh)
+tier_of() { # tier_of HEAD_SHA: quick, or full-alone (a failed plan is full-alone)
+  local plan tier=""
+  if plan="$(cargo run -q -p xtask -- gate-plan --base "$base" --head "$1" 2>/dev/null)"; then
+    tier="$(sed -n 's/^tier=//p' <<<"$plan" | tail -n 1)"
+  fi
+  [[ "$tier" == quick ]] || tier=full-alone
+  echo "$tier"
+}
 
 members=()
 heads=()
-for pr in "${prs[@]}"; do
+tiers=()
+for i in "${!prs[@]}"; do
+  pr="${prs[$i]}"
   sha="$(gh api "repos/${REPO}/pulls/${pr}" --jq .head.sha)"
   git fetch --quiet --no-tags origin "+refs/pull/${pr}/head:refs/batch/pr-${pr}"
 
   # 2. The tier gate-plan gives this PR on its own.
-  if plan="$(cargo run -q -p xtask -- gate-plan --base "$base" --head "$sha" 2>/dev/null)"; then
-    tier="$(sed -n 's/^tier=//p' <<<"$plan" | tail -n 1)"
-  else
-    tier=""
+  tier="$(tier_of "$sha")"
+  if [[ ${batch_no[$i]} -ne 0 ]]; then
+    changed="$(git diff --name-only "$(git merge-base "$base" "$sha")" "$sha" -- "${controller[@]}" | tr '\n' ' ')"
+    if [[ -n "$changed" ]]; then
+      echo "::error::PR #${pr} changes the gate's own workflow or batch scripts (${changed% }): nothing can be stacked on it. Land it first." >&2
+      exit 1
+    fi
   fi
-  [[ "$tier" == quick ]] || tier=full-alone
-  if [[ "$tier" != quick && ${#prs[@]} -gt 1 ]]; then
+  if [[ "$tier" != quick && ${batch_size[$i]} -gt 1 ]]; then
     echo "::error::PR #${pr} is ${tier} by gate-plan: it can only be gated alone (a batch of one)" >&2
     exit 1
   fi
@@ -98,15 +185,110 @@ for pr in "${prs[@]}"; do
 
   members+=("${pr}:${sha}")
   heads+=("$sha")
+  tiers+=("$tier")
 done
 
+here="$(dirname "${BASH_SOURCE[0]}")"
 if [[ ${#heads[@]} -eq 0 ]]; then
   tree="$(git rev-parse "${base}^{tree}")"
 else
-  tree="$(scripts/batch-assemble.sh "$base" "${heads[@]}" | sed -n 's/^tree=//p')"
+  tree="$("$here/batch-assemble.sh" "$base" "${heads[@]}" | sed -n 's/^tree=//p')"
 fi
 echo "batch-plan: tree ${tree}" >&2
+
+# The stack's commit: each batch ahead assembled as its own landing. Not for a
+# bisect leg, which cuts the list anywhere and is never merge evidence.
+stack=""
+stack_runs=""
+lands_on="$base"
+landing=()
+if [[ -z "${PREFIX:-}" ]]; then
+  entries=()
+  stack_pairs=()
+  for i in "${!prs[@]}"; do
+    n="${batch_no[$i]}"
+    if [[ "$n" -eq 0 ]]; then
+      landing+=("${members[$i]}")
+    elif [[ -n "${entries[$n]:-}" ]]; then
+      entries[n]+="+${heads[$i]}"
+      stack_pairs[n]+="+${members[$i]}"
+    else
+      entries[n]="${heads[$i]}"
+      stack_pairs[n]="${members[$i]}"
+    fi
+  done
+  if [[ ${#entries[@]} -gt 0 ]]; then
+    lands_on="$("$here/batch-stack.sh" "$base" "${entries[@]}" | sed -n 's/^commit=//p')"
+    stack="${stack_pairs[*]}"
+    # The jobs merge every head onto the base in one pass; the landings merge
+    # them batch by batch. Both must give one tree, or the run tests a tree
+    # main will not have.
+    own_heads=()
+    for pair in "${landing[@]}"; do own_heads+=("${pair##*:}"); done
+    staged="$("$here/batch-assemble.sh" "$lands_on" "${own_heads[@]}" | sed -n 's/^tree=//p')"
+    if [[ "$staged" != "$tree" ]]; then
+      echo "::error::landing batch by batch gives tree ${staged}, not the plan's ${tree}" >&2
+      exit 1
+    fi
+    # The tier each of this batch's members gets from the stack's gate-plan.
+    git -c advice.detachedHead=false checkout --quiet --detach "$lands_on"
+    for i in "${!prs[@]}"; do
+      [[ ${batch_no[$i]} -eq 0 ]] || continue
+      staged_tier="$(tier_of "${heads[$i]}")"
+      if [[ "$staged_tier" != "${tiers[$i]}" ]]; then
+        echo "::error::PR #${prs[$i]} is ${tiers[$i]} by main's gate-plan but ${staged_tier} by the stack's: the stack changes how it is judged. Land the stack first." >&2
+        exit 1
+      fi
+    done
+    # The runs that gate the batches ahead, each checked against its own
+    # record: the batch it gated, the commit under it, the runs before it.
+    read -r -a ahead_runs <<<"${STACK_RUNS:-}"
+    if [[ ${#ahead_runs[@]} -ne ${#entries[@]} ]]; then
+      echo "::error::the stack has ${#entries[@]} batch(es) but stack_runs names ${#ahead_runs[@]} run(s): give the run that gates each, in order" >&2
+      exit 1
+    fi
+    field() { sed -n "s/^$1=//p" <<<"$2"; }
+    under="$base"
+    k=0
+    for n in "${!entries[@]}"; do
+      ahead="${ahead_runs[$k]}"
+      k=$((k + 1))
+      # That run's plan job may still be writing its record.
+      arec=""
+      for _ in $(seq 1 "${BATCH_RECORD_TRIES:-10}"); do
+        if arec="$("$here/batch-run-record.sh" "$ahead" 2>/dev/null)"; then break; fi
+        arec=""
+        sleep "${BATCH_RECORD_WAIT:-30}"
+      done
+      if [[ -z "$arec" ]]; then
+        echo "::error::run ${ahead} is not a batch run on main with a record (for the batch ahead: ${stack_pairs[$n]})" >&2
+        exit 1
+      fi
+      if [[ "$(field landing "$arec")" != "${stack_pairs[$n]//+/ }" || "$(field lands_on "$arec")" != "$under" \
+            || "$(field stack_runs "$arec")" != "$stack_runs" ]]; then
+        echo "::error::run ${ahead} did not gate the batch ${stack_pairs[$n]} on ${under} and on the runs before it in this stack" >&2
+        exit 1
+      fi
+      if [[ "$(field status "$arec")" == completed && "$(field conclusion "$arec")" != success ]]; then
+        echo "::error::run ${ahead} (the batch ahead: ${stack_pairs[$n]}) is $(field conclusion "$arec"): nothing is stacked on a run that is not green" >&2
+        exit 1
+      fi
+      stack_runs="${stack_runs:+$stack_runs }${ahead}.$(field attempt "$arec")"
+      under="$("$here/batch-stack.sh" "$under" "${entries[$n]}" | sed -n 's/^commit=//p')"
+    done
+    echo "batch-plan: stacked on ${lands_on} (${stack}); runs ${stack_runs}" >&2
+  fi
+fi
 
 echo "base=${base}"
 echo "members=${members[*]:-}"
 echo "tree=${tree}"
+echo "stack=${stack}"
+echo "lands_on=${lands_on}"
+echo "landing=${landing[*]:-}"
+echo "stack_runs=${stack_runs}"
+if [[ -z "${PREFIX:-}" ]]; then
+  echo "record=v1|base=${base}|stack=${stack}|stack_runs=${stack_runs}|lands_on=${lands_on}|landing=${landing[*]:-}|tree=${tree}"
+else
+  echo "record="
+fi
