@@ -57,7 +57,8 @@ const SIG_DMAR: &[u8; 4] = b"DMAR";
     feature = "lapic-timer",
     feature = "ps2-keyboard",
     feature = "i2c-hid-touchpad",
-    feature = "power-control"
+    feature = "power-control",
+    feature = "iwl-be211-probe"
 ))]
 const SIG_FADT: &[u8; 4] = b"FACP";
 #[cfg(any(
@@ -367,7 +368,8 @@ pub struct TimerHardware {
     feature = "lapic-timer",
     feature = "ps2-keyboard",
     feature = "i2c-hid-touchpad",
-    feature = "power-control"
+    feature = "power-control",
+    feature = "iwl-be211-probe"
 ))]
 fn read_table(root_phys: u64, is_xsdt: bool, sig: &[u8; 4]) -> Option<&'static [u8]> {
     read_table_in(root_phys, is_xsdt, sig, &|_, _| true)
@@ -446,7 +448,11 @@ pub fn fadt_boot_arch(rsdp_phys: u64) -> Option<u16> {
 /// I2C-HID touchpad lane: the whole DSDT, through the FADT's `X_DSDT`
 /// (u64 at 140, ACPI 2.0+) or, when that is zero, `DSDT` (u32 at 40).
 /// Checksum-valid, signature `DSDT`, at most 4 MiB; `None` otherwise.
-#[cfg(any(feature = "i2c-hid-touchpad", feature = "power-control"))]
+#[cfg(any(
+    feature = "i2c-hid-touchpad",
+    feature = "power-control",
+    feature = "iwl-be211-probe"
+))]
 pub fn dsdt(rsdp_phys: u64) -> Option<&'static [u8]> {
     if rsdp_phys == 0 {
         return None;
@@ -505,7 +511,9 @@ pub mod shutdown;
 /// OT-90: the definition blocks the static `\_S5` decode reads, in the order it
 /// expects: the DSDT, then every XSDT-listed SSDT in root-table order. An SSDT
 /// that isn't checksum-valid, or is longer than 4 MiB, is left out and logged.
-#[cfg(feature = "power-control")]
+/// Also read (never evaluated) by the BE211 identity probe, which looks for
+/// the Wi-Fi platform objects' names in the bytes.
+#[cfg(any(feature = "power-control", feature = "iwl-be211-probe"))]
 pub fn definition_blocks(rsdp_phys: u64) -> Option<alloc::vec::Vec<&'static [u8]>> {
     if rsdp_phys == 0 {
         return None;
