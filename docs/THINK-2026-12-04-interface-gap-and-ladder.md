@@ -342,6 +342,41 @@ the WM's own `TrustState` table draws them. Today only *owned* is ever on screen
 
 ---
 
+## 6a. J.c.'s mock-up: what belongs in Home and the Spine (2026-12-04)
+
+J.c. shared a mock-up of a future-facing desktop. The standing rule holds: we take the spirit, never the names,
+characters, art or look of its source. The PM's reading, in words: a generated ambient backdrop that shifts with the
+time of day and with system or network state; a thin status line at the top (time, network, battery); a rail of large
+labelled entries down the left, each sliding a panel into focus beside it instead of opening a floating window; mail
+and a news feed on the home view; small procedural sounds; a "launch" entry that gives the whole screen to one
+activity. His rulings bind: windows and typing stay first-class, and the intent layer goes on top. So the question is
+what of this joins Home and the Spine, not whether it replaces the windowed desktop.
+
+| Idea | Home and the Spine today, or planned | Verdict, and the rung |
+|---|---|---|
+| **Generated backdrop** | Already generated in code, never a picture: the Threshold backdrop, a Void ground with two soft lights and two ring arcs (`neo-atrium/src/backdrop.rs`). It is fixed. | **Add a slow time-of-day drift, at I4.** The lights' colour and height follow the wall clock (OT-85), stepped a few times an hour. Each step recomputes the backdrop and the cached frost under glass once, never per frame. Reduce-Motion holds it still. **Not with system or network state:** that is the one conflict here (below). |
+| **Status line at the top** | A 36 px bar exists (`layout.rs:72`). It carries a label; the time is in Home's readout (`desktop-clock`). | **Add it, beside I1.** The bar shows the time, then network and battery, **each only once a real source reaches the WM**. The network drivers know their link state but nothing passes it to the WM yet, and nothing reads the battery at all. A blank slot beats a guessed icon. The bar is also where I1 puts the vault's state and the grants entry (Super+G), so it becomes the honest strip: WM-drawn, never a client's. |
+| **A rail whose entries open a side panel** | The Spine exists: Arthur's chip, the Lens, Install, the app chips. Q4 put Workfields above the apps. The Lens already docks beside the frame (`lens_regions`). | **Add the docked side panel for WM-owned views only, at I1a.** The first is the grants view: it opens beside the Spine from Super+G or a chip click, not as a floating window. "What Arthur did" (Seat L's A0b list), the power and lock card and the system view follow in that slot. Apps keep windows. Large labels: the Spine keeps its chips, with the label shown on focus (as now); a wider labelled Spine is an I4 option for J.c. to see in a screenshot. |
+| **Communications panel (mail, news)** | Nothing: no mail or feed backend, and no authority for Home to fetch anything. | **Not on the ladder yet.** It needs its own lane for the backend and the network grant (the PM's and J.c.'s call). When it exists it is an app, or a Workfield's member, wearing the *untrusted* material for fetched content. At most, Home later shows one plain row ("3 new") that opens it. |
+| **Procedural sounds** | None in the WM; Seat O is building audio (relay 448, rung 0). | **Add at I4, once Seat O's output path lands.** Short sounds for real events only: a Workfield blooms, a grant is cut, an undo commits. A sound is a liveness claim, so the honest-liveness rule applies: never on a timer. There's a quiet setting, like Reduce-Motion, and nothing ever depends on hearing it. |
+| **"Launch": one activity takes the whole screen** | The WM composes full screen, but a client gets at most the frame beside the Spine. | **Add a focus mode after I1, with a trust guard.** One window takes the screen; Super+Escape, which already hands the keyboard back to the Spine (DI-1a), brings the room back. The guard: a thin WM-drawn edge stays, so a full-screen client can never pose as the lock screen, the picker or the grants view. |
+
+**What conflicts with J.c.'s rulings, and stays out:**
+- **Backdrop light that follows system or network state.** Q3 made the room's light *Arthur's* presence, and I3
+  ties its brightness to measured work. A backdrop that also brightens for the network would make the same light
+  mean two things, and honest liveness says one light, one meaning. That state goes in the status line.
+- **Side panels instead of windows for apps.** Windows stay first-class, and Q1 made a Workfield ordinary windows
+  tethered by light. The panel slot is for the WM's own views.
+- **A fixed menu of categories as the primary way in.** Intent sits on top and Q4 lists Workfields above the apps.
+  The Spine stays a list of what you asked for and what you opened, not a set of departments.
+- **Full screen that hides the trusted chrome.** The WM draws everything that states authority. Focus mode keeps
+  an edge of it.
+
+No build from this note until the PM has read it on `main`. The queue is unchanged: #134 after #133, then I1b after
+#138.
+
+---
+
 ## 7. Close
 
 - **First rung:** I0, the Workfield (§2). Contained userland WM code, zero kernel delta; review GPT-6-Luna, high.
