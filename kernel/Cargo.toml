@@ -1019,6 +1019,10 @@ sak-lock = ["atrium-sak"]
 # the latch itself, so no client gets input while locked even when the WM is
 # parked in a send (CP-57). Off => `sak-lock` (L2) bit-for-bit.
 sak-lock-route = ["sak-lock", "atrium-pointer-forward"]
+# OT-127 I1a: Super+G joins the SAK table (`sak_logic::KEY_G`, latch bit
+# 0x20), so no client can read the grants chord; the WM opens What Arthur
+# holds on it. Off => `sak-lock`'s table (Tab, Space, Escape, L), bit-for-bit.
+sak-grants = ["sak-lock"]
 # DI-1a B-ref kill-switch (default off; off = ADR-074 bit-for-bit, the mouse
 # keeps its kind-2 route to the keyboard focus). On: the InputSystem cap is
 # minted into the session root, and SYS_INPUT_POINTER_CLAIM /
