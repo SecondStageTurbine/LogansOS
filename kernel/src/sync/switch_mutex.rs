@@ -55,6 +55,18 @@ mod lockdep {
     /// its mask (plain stores), other threads only read or CAS-claim empties.
     static HELD: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
+    /// The key `acquire` returns when it tracked nothing (relay 999 F6): the
+    /// release then clears nothing.
+    pub const NO_KEY: u64 = u64::MAX;
+
+    /// Whether the current thread can be identified: its id is a GS-relative
+    /// read, valid only while no CPU is in an unknown-GS handler (relay 999
+    /// F6, the state-first contract). Otherwise lockdep tracks nothing: it is
+    /// a diagnostic, never a correctness gate.
+    fn identity_known() -> bool {
+        crate::sync::held::per_cpu_is_ready()
+    }
+
     fn thread_key() -> u64 {
         // Truncation is fine for diagnostics: thread ids are small.
         (crate::arch::x86_64::per_cpu::current_thread_id() as u32 as u64) << 32
@@ -69,6 +81,9 @@ mod lockdep {
     #[track_caller]
     pub fn acquire(level: u8) -> u64 {
         debug_assert!((1..=31).contains(&level));
+        if !identity_known() {
+            return NO_KEY;
+        }
         let key = thread_key();
         let bit = 1u32 << level;
         for slot in &HELD {
@@ -103,6 +118,9 @@ mod lockdep {
 
     /// The ordered levels the current thread holds (0: none, or untracked).
     pub fn held_mask() -> u32 {
+        if !identity_known() {
+            return 0;
+        }
         let key = thread_key();
         HELD.iter()
             .map(|slot| slot.load(Ordering::Acquire))
@@ -115,6 +133,9 @@ mod lockdep {
     /// thread on the context-switch release path). Idempotent, so it is safe
     /// from both the guard `Drop` and the token-release path.
     pub fn release_key(key: u64, level: u8) {
+        if key == NO_KEY {
+            return;
+        }
         let bit = 1u32 << level;
         for slot in &HELD {
             let cur = slot.load(Ordering::Acquire);
@@ -144,6 +165,11 @@ pub struct SwitchMutex<T> {
     /// this stored key, never by current-thread identity (see lockdep docs).
     #[cfg(debug_assertions)]
     lockdep_owner: core::sync::atomic::AtomicU64,
+    /// The held-spin counter the live acquirer charged (`sync::held`); the
+    /// release discharges this one, never the current thread's (the switch
+    /// token releases after the current identity has moved on). Null when
+    /// free. Swapped out at release, so a release discharges exactly once.
+    held: crate::sync::held::Charge,
     inner: UnsafeCell<T>,
 }
 
@@ -170,6 +196,7 @@ impl<T> SwitchMutex<T> {
             order: 0,
             #[cfg(debug_assertions)]
             lockdep_owner: core::sync::atomic::AtomicU64::new(0),
+            held: crate::sync::held::Charge::new(),
             inner: UnsafeCell::new(value),
         }
     }
@@ -187,6 +214,7 @@ impl<T> SwitchMutex<T> {
             order,
             #[cfg(debug_assertions)]
             lockdep_owner: core::sync::atomic::AtomicU64::new(0),
+            held: crate::sync::held::Charge::new(),
             inner: UnsafeCell::new(value),
         }
     }
@@ -211,6 +239,7 @@ impl<T> SwitchMutex<T> {
         }
         #[cfg(feature = "kernel-diagnostic")]
         self.record_owner_acquire();
+        self.charge_held();
         SwitchMutexGuard {
             mutex: self,
             _not_send: PhantomData,
@@ -234,6 +263,7 @@ impl<T> SwitchMutex<T> {
             }
             #[cfg(feature = "kernel-diagnostic")]
             self.record_owner_acquire();
+            self.charge_held();
             Some(SwitchMutexGuard {
                 mutex: self,
                 _not_send: PhantomData,
@@ -241,6 +271,42 @@ impl<T> SwitchMutex<T> {
         } else {
             None
         }
+    }
+
+    /// Charge the acquirer's held-spin count, and keep the counter charged.
+    #[inline(always)]
+    fn charge_held(&self) {
+        crate::sync::held::acquire(&self.held);
+    }
+
+    /// Discharge the counter the acquirer charged, once.
+    #[inline(always)]
+    fn discharge_held(&self) {
+        crate::sync::held::release(&self.held);
+    }
+
+    /// Whether the lock is held now (a snapshot; for the panic path).
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn is_locked(&self) -> bool {
+        self.lock.load(Ordering::Relaxed)
+    }
+
+    /// Release the lock whoever holds it, discharging the holder's count.
+    ///
+    /// # Safety
+    /// Only for the panic path (OT-90): the holder must never run again, or
+    /// must not touch the value or its guard again.
+    #[allow(dead_code)]
+    pub unsafe fn force_unlock(&self) {
+        self.discharge_held();
+        self.lock.store(false, Ordering::Release);
+    }
+
+    /// Mutable access without locking: `&mut self` proves no guard exists.
+    #[allow(dead_code)]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
     }
 
     #[allow(dead_code)]
@@ -252,6 +318,12 @@ impl<T> SwitchMutex<T> {
     #[track_caller]
     #[inline(always)]
     fn record_owner_acquire(&self) {
+        // A lock taken before every CPU's GS base is wired (the serial port
+        // at boot, now a `SwitchMutex`) records no owner: the CPU id read
+        // would be GS-relative with GS not yet set.
+        if !crate::sync::held::per_cpu_is_ready() {
+            return;
+        }
         const SITE: u32 = crate::lock_site!();
         self.owner
             .acquire(per_cpu::current_cpu_id(), current_thread_id_u32(), SITE);
@@ -278,6 +350,10 @@ impl<'a, T> SwitchMutexGuard<'a, T> {
         }
         #[cfg(feature = "kernel-diagnostic")]
         self.mutex.owner.release();
+        // The guard is forgotten after this, so its drop never runs: this is
+        // the one discharge, charged to the acquirer, not to the thread the
+        // CPU now runs (THINK long-IF=0 §5.2).
+        self.mutex.discharge_held();
         &self.mutex.lock
     }
 }
@@ -315,6 +391,7 @@ impl<T> Drop for SwitchMutexGuard<'_, T> {
         }
         #[cfg(feature = "kernel-diagnostic")]
         self.mutex.owner.release();
+        self.mutex.discharge_held();
         self.mutex.lock.store(false, Ordering::Release);
     }
 }

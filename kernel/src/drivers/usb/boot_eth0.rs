@@ -29,8 +29,8 @@ static STATUS: AtomicU8 = AtomicU8::new(BootEth0Status::NotStarted.code());
 static IFACE_ID: AtomicU32 = AtomicU32::new(0);
 static LEASE_IP: AtomicU32 = AtomicU32::new(0);
 /// OT-123 C1: what the flow reached and counted, for the evidence summary.
-static EVIDENCE: spin::Mutex<boot_eth0_logic::Evidence> =
-    spin::Mutex::new(boot_eth0_logic::Evidence::NOT_RUN);
+static EVIDENCE: crate::sync::spin::Mutex<boot_eth0_logic::Evidence> =
+    crate::sync::spin::Mutex::new(boot_eth0_logic::Evidence::NOT_RUN);
 
 #[derive(Default)]
 struct PumpStats {

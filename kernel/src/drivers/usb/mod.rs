@@ -224,15 +224,16 @@ static DEVICES: SwitchMutex<Vec<Arc<UsbDevice>>> =
     SwitchMutex::new_ordered(Vec::new(), crate::sync::lock_order::USB_CORE);
 /// Which driver claimed which slot (the USB summary's `driver=` column).
 #[cfg(feature = "xhci-silicon")]
-static CLAIMS: spin::Mutex<Vec<(u8, &'static str)>> = spin::Mutex::new(Vec::new());
+static CLAIMS: crate::sync::spin::Mutex<Vec<(u8, &'static str)>> =
+    crate::sync::spin::Mutex::new(Vec::new());
 
 /// OT-123 C1: every USB device enumerated, as the eth0 evidence summary
 /// prints it: the first [`boot_eth0_logic::SEEN_SHOWN`] kept, all counted,
 /// and the adapter kept on its own. Model ids and bus position only (no
 /// serial-number string).
 #[cfg(feature = "boot-eth0")]
-static SEEN: spin::Mutex<boot_eth0_logic::SeenLog> =
-    spin::Mutex::new(boot_eth0_logic::SeenLog::new());
+static SEEN: crate::sync::spin::Mutex<boot_eth0_logic::SeenLog> =
+    crate::sync::spin::Mutex::new(boot_eth0_logic::SeenLog::new());
 
 #[cfg(feature = "boot-eth0")]
 fn note_seen(device: &UsbDevice, host: boot_eth0_logic::UsbHost, claimed_by: Option<&'static str>) {

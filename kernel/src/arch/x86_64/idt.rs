@@ -21,7 +21,7 @@ use core::arch::global_asm;
 #[cfg(feature = "neo-test")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{
@@ -809,6 +809,10 @@ fn fatal_kernel_trap(
     trap: FatalTrap<'_>,
     test_trap: Option<&'static str>,
 ) -> ! {
+    // Relay 973 F6: a kernel-mode trap may have hit a swapgs transition (a
+    // fault on SYSRET runs at CPL 0 on the user's GS), so before the print
+    // takes the serial lock: no lock reads GS from here on. This halts.
+    crate::sync::held::enter_unknown_gs();
     #[cfg(feature = "neo-test-ring0-fault-halts")]
     if let Some(vector) = vector {
         crate::test_harness::ring0_fault_reached_halt(vector);
@@ -1018,6 +1022,14 @@ extern "C" fn page_fault(f: &ErrorCodeFrame) -> ! {
         // path that never returns to ring 3.
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
+    // Relay 999 F6: a ring-0 #PF here never returns (it ends in
+    // `fatal_kernel_trap`, or a test hook that diverges), and it may have hit a
+    // swapgs transition with the user's GS live. So it marks GS unknown before
+    // anything that could read it: the trace below, the test hook, the print.
+    #[cfg(not(feature = "neo-test-irq-window-pf-unknown-gs-control"))]
+    if sf.code_segment.0 & 3 == 0 {
+        crate::sync::held::enter_unknown_gs();
+    }
     let err = PageFaultErrorCode::from_bits_retain(f.error_code);
 
     // CP-48: ring 0 fetching at RIP 0 is a compatibility-mode SYSCALL through
@@ -1113,6 +1125,8 @@ extern "x86-interrupt" fn simd_floating_point(sf: InterruptStackFrame) {
 }
 
 extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
+    // Relay 973 F6: GS may be the user's; no lock reads it from here on.
+    crate::sync::held::enter_unknown_gs();
     #[cfg(any(
         feature = "neo-test-syscall-nt-masked",
         feature = "neo-test-compat-mode-unreachable"
@@ -1168,6 +1182,8 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
 }
 
 extern "x86-interrupt" fn machine_check(sf: InterruptStackFrame) -> ! {
+    // Relay 973 F6: GS may be the user's; no lock reads it from here on.
+    crate::sync::held::enter_unknown_gs();
     // Hardware reported an uncorrected error.
     fatal_kernel_trap(
         None,
@@ -1422,6 +1438,11 @@ extern "C" fn spurious_interrupt_body(from_ring3: u64) {
 /// NMI runs on IST 1 so a corrupted thread stack can't wedge it. Phase 1.3
 /// has no real NMI source we expect — this handler exists as defense-in-depth.
 extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
+    // Relay 973 F6: an NMI may arrive with the user's GS base live (from ring
+    // 3, or in a swapgs transition), so before any lock: no lock reads GS from
+    // here on. This handler halts. (Its control skips this, to show the fault.)
+    #[cfg(not(feature = "neo-test-irq-window-nmi-control"))]
+    crate::sync::held::enter_unknown_gs();
     // OT-90 P3b: during a shutdown, a CPU that never took the STOP IPI is
     // parked here, quietly (no dump: it would take the serial lock).
     #[cfg(feature = "power-stop-cpus")]

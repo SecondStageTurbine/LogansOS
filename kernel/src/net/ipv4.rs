@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::{Lazy, Mutex};
+use crate::sync::spin::{Lazy, Mutex};
 
 pub const IPV4_PROTOCOL_UDP: u8 = 17;
 pub const ETHERNET_IPV4: u16 = 0x0800;

@@ -217,6 +217,11 @@ pub struct Thread {
     /// exits there, with its frames unwound. Written by the thread under its CPU's scheduler lock;
     /// read by the kill scan under the lock of the queue that holds it.
     pub(super) in_syscall: bool,
+    /// The spin locks this thread holds (`sync::held`, THINK long-IF=0
+    /// §5.2). The thread is a slab `Box`, so this address is stable while it
+    /// lives; the CPU running it publishes a pointer to it, and each lock it
+    /// takes keeps that pointer for its release.
+    pub(crate) held_spin: core::sync::atomic::AtomicU32,
     /// OT-61 C2.2b: what this thread's creation charged its process's
     /// account (`SYS_THREAD_CREATE`); released by `Thread::free`.
     #[cfg(feature = "obj-quota")]
@@ -323,10 +328,18 @@ impl Thread {
             {
                 thread.fpu_state = None;
             }
-            THREAD_CACHE
-                .get()
-                .expect("slab not initialized")
-                .free(thread);
+            // Relay 973 F2: a thread that exits still charged (it forgot a
+            // guard) may be pointed at by that lock's charge, which a later
+            // release or `force_unlock` discharges. Its storage is kept for
+            // good rather than reused, and counted.
+            if crate::sync::held::reap_may_free(&thread.held_spin) {
+                THREAD_CACHE
+                    .get()
+                    .expect("slab not initialized")
+                    .free(thread);
+            } else {
+                core::mem::forget(thread);
+            }
             anchor
         });
         drop(anchor);
@@ -408,6 +421,7 @@ impl Thread {
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
+            held_spin: core::sync::atomic::AtomicU32::new(0),
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
             #[cfg(feature = "browser-runtime")]
@@ -478,6 +492,7 @@ impl Thread {
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
+            held_spin: core::sync::atomic::AtomicU32::new(0),
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
             #[cfg(feature = "browser-runtime")]
@@ -623,6 +638,7 @@ impl Thread {
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
+            held_spin: core::sync::atomic::AtomicU32::new(0),
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
             #[cfg(feature = "browser-runtime")]
@@ -711,6 +727,7 @@ impl Thread {
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
+            held_spin: core::sync::atomic::AtomicU32::new(0),
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
             #[cfg(feature = "browser-runtime")]

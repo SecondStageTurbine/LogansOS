@@ -69,7 +69,7 @@ static DEMOTIONS: AtomicU64 = AtomicU64::new(0);
 /// The calibrated LAPIC count rate (divide by 1; 0 if unknown or unused).
 static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
 /// Why the LAPIC tick is not running ("none" while it is, or untried).
-static FAILURE: spin::Mutex<&'static str> = spin::Mutex::new("none");
+static FAILURE: crate::sync::spin::Mutex<&'static str> = crate::sync::spin::Mutex::new("none");
 
 fn set_failure(reason: &'static str) {
     *FAILURE.lock() = reason;

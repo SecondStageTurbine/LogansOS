@@ -20,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 
 use crate::arch::x86_64::per_cpu;
 use crate::sync::SwitchMutex;

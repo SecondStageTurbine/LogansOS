@@ -8,6 +8,7 @@
 use core::fmt;
 
 pub mod block_sink;
+pub mod stage_route;
 
 pub fn write_fmt(args: fmt::Arguments<'_>) {
     block_sink::write_fmt(args);

@@ -46,7 +46,7 @@ use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use spin::{Mutex, Once};
+use crate::sync::spin::{Mutex, Once};
 
 // Helper to write a pointer to memory
 unsafe fn write_ptr<T>(dst: *mut T, src: T) {

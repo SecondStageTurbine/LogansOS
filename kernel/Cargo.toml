@@ -86,6 +86,11 @@ default = ["kernel-diagnostic", "accel-sim", "inference-preemptible", "user-copy
 # fault halts the kernel, as before.
 user-copy-fixup = []
 kernel-diagnostic = []
+# Interrupt windows in syscall bodies (THINK-2026-12-13-long-if0-syscalls §5):
+# `arch::x86_64::irq_window` / `with_irqs_on` open interrupts only where the
+# thread holds no spin lock. Off, both are inert (a body runs as before). No
+# syscall uses them yet; the held-spin count (`sync::held`) is in both builds.
+syscall-irq-windows = []
 # `cargo xtask size-budget --stability` only: one behaviour-free call in
 # `_kernel_start` (a `black_box` of a 3-line function), the smallest change
 # the size budget must see as almost nothing. Never in an image.
@@ -2766,6 +2771,27 @@ neo-test-log-sink-target-nvme = []
 # (ChaCha20 RFC 8439 + SHA-256 NIST + golden composition) at boot and emits
 # NEO_TEST/1 event=PASS when all three pass. Requires RDRAND passthrough in QEMU.
 neo-test-kernel-rng-selftest = ["neo-test", "kernel-rng"]
+# THINK long-IF=0 §7 (the primitive's acceptance): the held-spin count on
+# every lock kind, a window taking a pending tick, a forced skip, the IF-on
+# stretch, per-thread attribution across a switch. Needs NEO_SMP>=1.
+neo-test-irq-window = ["neo-test", "syscall-irq-windows"]
+# ...and its control: nothing is counted, so the window under a lock opens
+# (the scenario reports it; the forced skip can fail).
+neo-test-irq-window-count-off-control = ["neo-test-irq-window"]
+# Relay 973 F6: an NMI to an AP whose GS base is not the kernel's (a swapgs
+# transition, as from ring 3) completes its trap print: no lock reads GS once
+# the NMI has marked GS unknown. Needs NEO_SMP>=2. Its control skips that
+# mark; the lock's lookup then faults inside the NMI and the run hangs
+# (ignored in the gate; run by hand, it must time out).
+neo-test-irq-window-nmi = ["neo-test", "syscall-irq-windows"]
+neo-test-irq-window-nmi-control = ["neo-test-irq-window-nmi"]
+# Relay 999 F6: a ring-0 #PF on a CPU whose GS base isn't the kernel's, with
+# kernel-observability tracing on: the handler marks GS unknown before the
+# trace, so the trace doesn't read GS and the expected-fault hook is reached.
+# Its control skips that mark (the trace then faults on GS; ignored in the
+# gate, it must not pass).
+neo-test-irq-window-pf-unknown-gs = ["neo-test", "syscall-irq-windows", "kernel-observability"]
+neo-test-irq-window-pf-unknown-gs-control = ["neo-test-irq-window-pf-unknown-gs"]
 # OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
 # an IVRS), and the notice exactly once wherever the arena alone is allowed
 # (no IOMMU, or one this kernel does not drive: J.c., 2026-12-05). All three

@@ -4,9 +4,19 @@
 //! Keep synchronization mechanisms that participate in low-level kernel ABI
 //! here instead of depending on third-party private layouts.
 
+#[path = "held.rs"]
+mod held_core;
+mod held_kernel;
+/// The held-spin count (THINK long-IF=0 §5): the pure rules (`held.rs`, also
+/// run by the host KAT) and the kernel's per-CPU side.
+pub mod held {
+    pub use super::held_core::*;
+    pub use super::held_kernel::*;
+}
 pub mod irqsafe_mutex;
 pub mod lock_owner;
 pub mod park_mutex;
+pub mod spin;
 pub mod switch_mutex;
 pub mod ticket_mutex;
 

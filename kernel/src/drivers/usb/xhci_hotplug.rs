@@ -25,7 +25,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Mutex;
+use crate::sync::spin::Mutex;
 use x86_64::VirtAddr;
 
 use super::super::xhci_silicon_logic::{self as logic, AddressedSet, PortAction, PortTrack};

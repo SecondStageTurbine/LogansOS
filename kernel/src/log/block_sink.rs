@@ -6,10 +6,10 @@
 
 extern crate alloc;
 
+use crate::sync::spin::Mutex;
 use alloc::sync::Arc;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::Mutex;
 
 use crate::drivers::block::{BlockDevice, BlockError, BlockResult, DmaBuffer};
 use crate::serial_println;
@@ -594,7 +594,7 @@ const PANIC_LOCK_SPINS: u32 = 1_000_000;
 
 /// `try_lock`, retried for a bounded number of spins.
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
-fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
+fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<crate::sync::spin::MutexGuard<'_, T>> {
     for _ in 0..PANIC_LOCK_SPINS {
         if let Some(guard) = lock.try_lock() {
             return Some(guard);
@@ -681,6 +681,12 @@ pub fn panic_flush() {
 /// at IF=0 where a `SINK` holder may be preempted on this same CPU (the ring-3
 /// exception kill). Call with interrupts disabled. Returns whether this CPU
 /// was already in a section.
+///
+/// Precondition (relay 1033): this CPU's own kernel GS is valid, because the
+/// bit is found from this CPU's id. The global readiness state is not
+/// consulted: a remote fatal mark doesn't invalidate this CPU's base, and the
+/// identity is needed to keep the mask right. A caller on an entry path that
+/// can run with an unknown local GS must establish kernel GS first.
 pub fn enter_stage_only() -> bool {
     let bit = cpu_bit();
     STAGE_ONLY_CPUS.fetch_or(bit, Ordering::AcqRel) & bit != 0
@@ -701,8 +707,12 @@ fn cpu_bit() -> u64 {
 fn on_stage_only_cpu() -> bool {
     // The mask is zero outside a kill, so early boot (GS not yet wired) never
     // reads the CPU id.
+    // Relay 999 F6: and never while GS can't be trusted (a fatal trap after
+    // the unknown-GS mark, or an AP bringup that never published READY).
+    // Relay 1021 R3.1: then the line is STAGED, not written: this CPU may be the
+    // one in the section, and only the stage path is safe there.
     let mask = STAGE_ONLY_CPUS.load(Ordering::Acquire);
-    mask != 0 && mask & cpu_bit() != 0
+    super::stage_route::must_stage(mask, crate::sync::held::per_cpu_is_ready(), cpu_bit)
 }
 
 /// Stage a line without waiting or flushing: both locks are tried once, and a
@@ -754,7 +764,7 @@ pub fn flush_pending() {
 /// Test-only: hold `SINK` as a preempted logger would (the OT-83 F1
 /// discriminator).
 #[cfg(feature = "neo-test-admission-park-kill-sink-held")]
-pub fn hold_sink_for_test() -> spin::MutexGuard<'static, Option<BlockDeviceLogSink>> {
+pub fn hold_sink_for_test() -> crate::sync::spin::MutexGuard<'static, Option<BlockDeviceLogSink>> {
     SINK.lock()
 }
 

@@ -9454,6 +9454,59 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // THINK long-IF=0 §7: the interrupt-window primitive's acceptance (the
+    // held-spin count on every lock kind, a window taking a pending tick, a
+    // forced skip, per-thread attribution), and its count-off control, where
+    // the window under a lock opens.
+    TestScenario {
+        name: "irq_window_primitive",
+        feature: "neo-test-irq-window",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 973 F6: an NMI on an AP whose GS base isn't the kernel's.
+        name: "irq_window_nmi_unknown_gs",
+        feature: "neo-test-irq-window-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the NMI doesn't mark GS unknown, so the serial lock's
+        // GS read faults inside the NMI with the lock held. IGNORED in the
+        // gate: it must time out (run by hand with `--include-ignored`).
+        name: "irq_window_nmi_unknown_gs_control",
+        feature: "neo-test-irq-window-nmi-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 999 F6: a ring-0 #PF on an AP without the kernel's GS, traced.
+        name: "irq_window_pf_unknown_gs",
+        feature: "neo-test-irq-window-pf-unknown-gs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the #PF doesn't mark GS unknown, so its trace reads the
+        // bad GS and faults again. IGNORED in the gate: it must not pass.
+        name: "irq_window_pf_unknown_gs_control",
+        feature: "neo-test-irq-window-pf-unknown-gs-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "irq_window_count_off_control",
+        feature: "neo-test-irq-window-count-off-control",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-123: the device-isolation state from the firmware tables, and the
     // no-IOMMU notice exactly once. `_none`: q35 with no IOMMU; `_dmar`: an
     // intel-iommu (a DMAR, not driven without `vtd`); `_ivrs`: an amd-iommu.
@@ -27569,6 +27622,54 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "an inference-stack overflow must reach #DF on the low guard, named, after both controls",
             )?;
         }
+    }
+    if scenario.name == "irq_window_primitive" {
+        for needle in [
+            "irq_window counts switch=1 ticket=1 irqsafe=1 once=1 lazy=1 failed_try=0 if_restored=true balanced=true",
+            "irq_window take opened=true tick_taken=true if_after=off",
+            "irq_window skip opened=false tick_pending=true skipped=1",
+            "irq_window stretch on=true under_lock=skipped runs=1 if_restored=off",
+            "irq_window switch holder=1 main=0 holder_after=0",
+            "irq_window stretch restored if1_closure_off=on if0_skip_closure_on=off",
+            "irq_window switch_in_window switched=true xmm8_15=kept",
+            "irq_window quarantine exited_holding=quarantined force_unlock=safe",
+            "irq_window poison drained=poisoned window=refused quarantined=true",
+            "irq_window cross_cpu ",
+            "irq_window_primitive=ok counts=balanced window=tick skip=forced stretch=checked switch=per_thread",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "every spin lock must count once per holder, and a window must open only at count 0",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_nmi_unknown_gs" {
+        for needle in ["[ trap  ] NMI ", "irq_window_nmi_unknown_gs=ok "] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "an NMI on a CPU without the kernel's GS must print and mark GS unknown, never read it",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_pf_unknown_gs" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_pf_unknown_gs=ok trace=gated gs_marked_unknown=true",
+            "a ring-0 #PF without the kernel's GS must mark GS unknown before its trace",
+        )?;
+    }
+    if scenario.name == "irq_window_count_off_control" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_count_off_control=expected window_opened_under_lock tick_taken=true",
+            "with nothing counted, the window under a lock must open (the forced skip is what the count buys)",
+        )?;
     }
     if scenario.name == "inference_stack_shootdown" {
         for needle in [

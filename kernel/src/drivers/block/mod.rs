@@ -34,10 +34,10 @@ pub mod virtio_barrier;
 pub mod virtio_blk;
 pub mod write_guard_logic;
 
+use crate::sync::spin::Lazy;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::Lazy;
 
 use crate::serial_println;
 use crate::sync::SwitchMutex;
@@ -287,7 +287,7 @@ impl MediaTracker {
 struct GuardedDevice {
     inner: Arc<dyn BlockDevice>,
     index: usize,
-    arming: spin::Once<write_guard_logic::Arming>,
+    arming: crate::sync::spin::Once<write_guard_logic::Arming>,
     /// Set by the one caller that runs the judgement; every other caller
     /// waits for `arming` without entering `call_once` (see `arming`).
     judging: AtomicBool,
@@ -820,7 +820,7 @@ pub fn register_device(device: Arc<dyn BlockDevice>) -> usize {
     let guard = Arc::new(GuardedDevice {
         inner: device,
         index: idx,
-        arming: spin::Once::new(),
+        arming: crate::sync::spin::Once::new(),
         judging: AtomicBool::new(false),
         refused_writes: AtomicU64::new(0),
         #[cfg(feature = "installer")]
@@ -1094,7 +1094,7 @@ pub mod login_cut {
                     inner: old.inner.clone(),
                 }),
                 index: old.index,
-                arming: spin::Once::new(),
+                arming: crate::sync::spin::Once::new(),
                 judging: AtomicBool::new(false),
                 refused_writes: AtomicU64::new(0),
                 #[cfg(feature = "installer")]

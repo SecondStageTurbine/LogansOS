@@ -7,7 +7,7 @@ use alloc::collections::BTreeMap;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::{Lazy, Mutex};
+use crate::sync::spin::{Lazy, Mutex};
 
 use crate::drivers::net;
 use crate::net::icmpv6::IPV6_NEXT_HEADER_ICMPV6;

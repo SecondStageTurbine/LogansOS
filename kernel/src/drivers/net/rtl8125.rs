@@ -69,7 +69,8 @@ use rtl8125_logic::{DmaMode, MacVersion, reg};
 /// console, which is the only evidence on a machine with no serial port.
 /// Boot-time only; the service/poll path keeps nothing.
 #[cfg(any(feature = "fb-progress-console", feature = "neo-test-rtl8125-absent"))]
-static BOOT_LINES: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+static BOOT_LINES: crate::sync::spin::Mutex<Vec<String>> =
+    crate::sync::spin::Mutex::new(Vec::new());
 
 /// Keep one boot line. A DHCP discover line replaces the previous one, so the
 /// summary shows the last attempt only.

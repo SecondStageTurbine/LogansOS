@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 #[cfg(feature = "atrium-compositor-g1")]
-use spin::Mutex;
+use crate::sync::spin::Mutex;
 
 use crate::sync::irqsafe_mutex::{IrqSafeGuard, IrqSafeMutex};
 use x86_64::registers::control::Cr3Flags;
@@ -186,7 +186,8 @@ struct BorrowedMapping {
 /// drifted (per ISC-45a). Wrapped in `Once` so we have no `static mut`;
 /// `Once::call_once` provides the single-write discipline AND is SMP-safe
 /// (Phase 2 doesn't need to migrate this).
-static KERNEL_PML4_SNAPSHOT: spin::Once<[u64; KERNEL_PML4_ENTRIES]> = spin::Once::new();
+static KERNEL_PML4_SNAPSHOT: crate::sync::spin::Once<[u64; KERNEL_PML4_ENTRIES]> =
+    crate::sync::spin::Once::new();
 
 pub struct Pmap {
     /// Physical frame holding this process's top-level PML4 page table.

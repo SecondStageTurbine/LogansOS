@@ -22,7 +22,7 @@ compile_error!(
     "`rng-fail-closed-witness` disables every entropy source; it is a CI witness, never an image feature"
 );
 
-use spin::Mutex;
+use crate::sync::spin::Mutex;
 
 pub use drbg::Csprng;
 #[cfg(feature = "neo-test")]

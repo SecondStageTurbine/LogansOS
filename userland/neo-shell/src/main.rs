@@ -434,15 +434,11 @@ fn arthur_relay(local: Handle) {
 fn wait_for_arthur(process: ProcessHandle) -> i32 {
     match sys_wait(process, 0) {
         Ok(code) => {
-            write_all(ARTHUR_EXIT);
-            write_i32(code);
-            write_all(NEWLINE);
+            write_line_i64(ARTHUR_EXIT, code as i64);
             code
         }
         Err(e) => {
-            write_all(ARTHUR_FAIL);
-            write_i64(e);
-            write_all(NEWLINE);
+            write_line_i64(ARTHUR_FAIL, e);
             252
         }
     }
@@ -1289,6 +1285,41 @@ fn write_all(mut bytes: &[u8]) {
         }
         bytes = &bytes[n as usize..];
     }
+}
+
+/// `prefix`, `value` in decimal and a newline, in ONE write. The kernel
+/// writes one `SYS_WRITE` to the console under one serial lock, so a kernel
+/// line printed meanwhile on another CPU (a reap's) lands before or after it,
+/// never inside: the gate reads the line whole (`v1_console_liveness`).
+fn write_line_i64(prefix: &[u8], value: i64) {
+    let mut line = [0u8; 96];
+    let mut len = 0;
+    for &b in prefix.iter().take(line.len() - 22) {
+        line[len] = b;
+        len += 1;
+    }
+    if value < 0 {
+        line[len] = b'-';
+        len += 1;
+    }
+    let mut digits = [0u8; 20];
+    let mut idx = digits.len();
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        idx -= 1;
+        digits[idx] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    for &b in &digits[idx..] {
+        line[len] = b;
+        len += 1;
+    }
+    line[len] = b'\n';
+    len += 1;
+    write_all(&line[..len]);
 }
 
 fn write_i32(value: i32) {
