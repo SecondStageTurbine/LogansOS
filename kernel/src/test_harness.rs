@@ -995,6 +995,8 @@ const SCENARIO: &str = "audio_hda_playback";
 const SCENARIO: &str = "audio_hda_playback_arena";
 #[cfg(feature = "neo-test-audio-hda-revoke")]
 const SCENARIO: &str = "audio_hda_revoke";
+#[cfg(feature = "neo-test-audio-hda-bringup")]
+const SCENARIO: &str = "audio_hda_bringup";
 #[cfg(feature = "neo-test-audio-hda-recovery")]
 const SCENARIO: &str = "audio_hda_recovery";
 #[cfg(feature = "neo-test-audio-hda-no-iommu")]
@@ -1933,6 +1935,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-playback",
     feature = "neo-test-audio-hda-recovery",
     feature = "neo-test-audio-hda-revoke",
+    feature = "neo-test-audio-hda-bringup",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-serial-probe-absent",
     feature = "neo-test-serial-probe-present",
@@ -5004,6 +5007,20 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if report.laps_lost != 0 {
             fail("audio_playback_lap_lost");
         }
+        // Rung 2A: every setting with a get form read back as set, at
+        // setup and after each START, and the emulated codec (no jack
+        // detect) never switched route.
+        serial_println!(
+            "[ kernel ] audio-playback: readback_mismatches={} route_switches={}",
+            report.readback_mismatches,
+            report.route_switches
+        );
+        if report.readback_mismatches != 0 {
+            fail("audio_playback_readback_mismatch");
+        }
+        if report.route_switches != 0 {
+            fail("audio_playback_route_switched");
+        }
         if hda::quarantined_pages() != 0 {
             fail("audio_playback_quarantined");
         }
@@ -5156,6 +5173,43 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         pass(
             "audio_recovery=ran a=underrun b=stopped c=underrun d=exit-teardown fifo=counted lap=caught stuck=quarantined",
         );
+    }
+
+    // OT-126 R2A (PM decision A): neo-init's bring-up step played the
+    // program three times, one stream each, closed each, then closed the
+    // root and checked it was gone (its verdict is the exit code).
+    #[cfg(feature = "neo-test-audio-hda-bringup")]
+    {
+        use crate::drivers::audio::{hda, stream};
+        let exit_code = _ipc_smoke();
+        let report = hda::playback_report();
+        serial_println!(
+            "[ kernel ] audio-bringup: code={} starts={} teardowns={} kills={} periods={} open={} readback_mismatches={}",
+            exit_code,
+            report.starts,
+            report.teardowns,
+            stream::kills(),
+            report.periods,
+            report.open,
+            report.readback_mismatches
+        );
+        let ok = exit_code == 0
+            && report.starts == 3
+            && report.teardowns >= 3
+            && stream::kills() == 3
+            && report.periods >= 600
+            && !report.open
+            && report.readback_mismatches == 0
+            && hda::quarantined_pages() == 0;
+        if ok {
+            pass("audio_bringup=played3 root=closed");
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=audio_bringup code={}",
+            SCENARIO,
+            exit_code
+        );
+        debug_exit(EXIT_FAILURE);
     }
 
     // OT-126 R1B, relays 550/551: the revoke bound (Dexter F2), the
