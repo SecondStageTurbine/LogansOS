@@ -310,6 +310,10 @@ pub fn guard_input() {
 /// (the lock screen) is [`show`], now or at the next [`service`].
 fn lock_input(reason: &[u8], idle_ns: u64) -> Result<(), i32> {
     LOCKED.store(true, Ordering::Release);
+    // #138 re-check (Chad 2): the lock's own transition revokes the cap lent
+    // to Arthur, first, whichever loop engaged it.
+    #[cfg(feature = "arthur-actions")]
+    super::permission::on_lock();
     PAINT_PENDING.store(true, Ordering::Release);
     // L2b: Super+L locked the kernel's route already; the idle lock asks now.
     if KERNEL_ROUTE.load(Ordering::Acquire)
@@ -679,11 +683,17 @@ mod test {
         feature = "arthur-actions-test"
     )))]
     pub const UNLOCKS: u32 = 2;
-    /// `login_arthur_permission`, each boot: the two stall legs (the path's
-    /// and the intent's), then the lock with a prompt up (boot 1) or Super+L
-    /// (boot 2).
+    /// `login_arthur_permission`, each boot: the lock over a held cap (#138
+    /// review, Chad 5), the two stall legs (the path's and the intent's), the
+    /// lock with a prompt up (boot 1) or Super+L (boot 2), and the #138
+    /// re-check's lock leg (Chad 2): a kept cap, the lock, and a request sent
+    /// behind it; and the re-check 2 leg: the lock while the WM waits for
+    /// Arthur to take a lend (boot 1, Dexter D3) or a reply (boot 2, Chad 5);
+    /// and the re-check 3 leg, each boot: a done's reply Arthur takes late;
+    /// and the re-check 4 leg: the lock while a yield's (boot 1) or a
+    /// destroy's (boot 2) reply is owed.
     #[cfg(feature = "arthur-actions-test")]
-    pub const UNLOCKS: u32 = 3;
+    pub const UNLOCKS: u32 = 8;
     #[cfg(any(
         feature = "lock-idle-test",
         feature = "lock-stall-test",

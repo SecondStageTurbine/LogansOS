@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "picker-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+action-log-core = { path = "../action-log-core" }

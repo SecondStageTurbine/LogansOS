@@ -4663,6 +4663,10 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // refused unprompted (read-only by default); the lock during a prompt
         // denies it. Control: `arthur-actions-revoke-control` as the user
         // feature (must FAIL: the lent cap still reads after the action).
+        // A0a: the prompt is the file picker (Enter / Space+Enter / Esc for
+        // the three answers), on a `cap-rooted-open` kernel and WM, and the
+        // owner's pick of another file than Arthur's suggestion is what is
+        // lent and read.
         name: login_scenarios::ARTHUR_PERMISSION_SCENARIO,
         feature: "neo-test-arthur-permission",
         user_feature: Some("arthur-actions-test"),
@@ -8613,6 +8617,10 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // OT-66 L2b (#216): the kernel's lock route, so Super+L locks the input
     // even while the WM is parked in a send (CP-57, CP-97).
     "sak-lock-route",
+    // OT-125 #138 re-check 2: the try-sends and try-grant the WM delivers a
+    // permission to Arthur with (reply, path, lend), each bounded, the lock
+    // served between, so no stalled Arthur holds the lock off.
+    "ipc-try-send",
     // OT-66 L1 (Dexter #186 item 4): the sign-in record under `.system/`
     // opens only for the WM (the kernel's SystemStore cap, the session
     // root's alone); every other process gets EPERM.
@@ -9611,6 +9619,15 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // keeps the zone and the RTC mode across boots (Home's
             // `timezone` / `rtc` verbs); with the kernel's `rtc-offset`.
             "atrium-settings-store",
+            // OT-125 A0a (THINK-2026-12-04-arthur-acts §A0.1): Arthur's
+            // actions, each file lent only through the WM's picker (the pick
+            // is the grant), every request and lend in the WM-only action
+            // log, and writes (J.c., 2026-12-04: "pen the book"), each with
+            // the WM's copy kept to undo it. With Arthur's `desktop-actions`
+            // and the kernel's `cap-rooted-open` (`file-caps`).
+            "arthur-actions",
+            "arthur-action-log",
+            "arthur-actions-write",
         ],
         Some("desktop-busy-boot-test") => vec!["desktop-busy-boot-test", "desktop-home-boot-test"],
         // F7: the pointer session, with the fix or the control's old damage.
@@ -9645,19 +9662,29 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("settings-authority-control") => vec!["settings-authority-control", "desktop-busy"],
         Some("settings-wm-only-control") => vec!["settings-wm-only-control", "desktop-busy"],
         // #248 bounce F2: the pointer, for Super+Escape's escaped state.
-        Some("arthur-actions-test") => {
-            vec!["arthur-actions-test", "desktop-busy", "desktop-pointer"]
-        }
+        // A0a: with the product's `cap-rooted-open` (its kernel's too) and
+        // writes with undo (`arthur-actions-write`).
+        Some("arthur-actions-test") => vec![
+            "arthur-actions-test",
+            "arthur-actions-write",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+        ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
+            "arthur-actions-write",
             "arthur-actions-revoke-control",
             "desktop-busy",
             "desktop-pointer",
+            "cap-rooted-open",
         ],
         Some("arthur-action-log-chain-control") => vec![
             "arthur-actions-test",
+            "arthur-actions-write",
             "arthur-action-log-chain-control",
             "desktop-busy",
+            "cap-rooted-open",
         ],
         // A9-C: the WM is Home's; the scroll is Arthur's alone.
         Some("desktop-scroll-boot-test") => vec!["desktop-home-boot-test"],
@@ -10008,6 +10035,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-scrollback",
             // F8: the time and the date from the clock, before the model.
             "arthur-clock",
+            // OT-125 A0a: `read`/`list` lines go through the WM's picker
+            // (with the WM's `arthur-actions`).
+            "desktop-actions",
         ],
         Some("desktop-session-boot-test")
         | Some("desktop-glass-boot-test")
@@ -31136,6 +31166,90 @@ mod tests {
             .unwrap();
         assert!(init.contains("\"login\""), "{init}");
         assert!(init.contains("\"cap-rooted-open\""), "{init}");
+    }
+
+    /// OT-125 A0a: the product image ships Arthur's actions as a pair (the
+    /// WM's `arthur-actions` serves the `OP_PERMISSION` Arthur's
+    /// `desktop-actions` sends; either alone is a refused request or a dead
+    /// opcode), with the action log, on a kernel whose lent caps are real
+    /// (`cap-rooted-open` implies `file-caps`), and writes with undo (J.c.,
+    /// THINK-2026-12-04 §6 Q1).
+    /// #138 re-check (Chad 5): the WM's permission decision answers no
+    /// refusal itself. Every `return` in `decide` is a [`Refusal`] (which
+    /// `serve`'s one exit logs and records) or a decision, so a new early
+    /// return without a record fails here, not on a reviewer's read.
+    #[test]
+    fn every_permission_refusal_goes_through_the_recorder() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("userland/neo-init/src/desktop_session/permission.rs"),
+        )
+        .unwrap();
+        let start = src.find("\nfn decide(").expect("decide()");
+        let end = start + src[start..].find("\n}\n").expect("decide's end");
+        let body = &src[start..end];
+        let returns: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("return ") || l.contains(" return "))
+            .collect();
+        assert!(returns.len() >= 10, "decide's returns: {returns:?}");
+        for line in &returns {
+            assert!(
+                line.contains("return refuse(Refusal::") || line.contains("return Ok(Decision::"),
+                "a return in decide() that isn't a recorded refusal: {line}"
+            );
+        }
+        // Nothing in it answers or records a refusal by hand.
+        // The one answer it builds is the lend's.
+        assert_eq!(body.matches("Answer {").count(), 1);
+        assert_eq!(body.matches("Decision::Lend(Answer {").count(), 1);
+        for needle in [
+            "note(REFUSED",
+            "note(DENIED",
+            "STATUS_PERMISSION_PATH",
+            "STATUS_PERMISSION_DENIED",
+        ] {
+            assert!(
+                !body.contains(needle),
+                "decide() answers a refusal itself: {needle}"
+            );
+        }
+        // And `serve` turns every refusal into its record.
+        let serve = &src[src.find("\npub fn serve(").expect("serve()")..start];
+        assert!(serve.contains("Decision::Refuse(why, path, intent) => refuse(why"));
+        let exit = &src[src.find("\nfn refuse(").expect("refuse()")..];
+        let exit = &exit[..exit.find("\n}\n").unwrap()];
+        assert!(exit.contains("note(record.kind() as u8, action, reason"));
+    }
+
+    #[test]
+    fn product_image_pairs_arthur_actions() {
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"cap-rooted-open"));
+        let src = include_str!("main.rs");
+        let list = |first: &str| {
+            src.split("Some(\"desktop-with-model\") => vec![")
+                .find(|r| r.trim_start().starts_with(first))
+                .and_then(|r| r.split(']').next())
+                .unwrap()
+                .to_string()
+        };
+        let init = list("\"desktop-intro\"");
+        let arthur = list("\"desktop-session\"");
+        assert!(init.contains("\"arthur-actions\""), "{init}");
+        assert!(init.contains("\"arthur-action-log\""), "{init}");
+        assert!(init.contains("\"arthur-actions-write\""), "{init}");
+        assert!(!init.contains("-test\""), "{init}");
+        assert!(!init.contains("-control\""), "{init}");
+        assert!(arthur.contains("\"desktop-actions\""), "{arthur}");
+        assert!(!arthur.contains("\"desktop-actions-probe\""), "{arthur}");
+        // #138 review O7: no test or control feature in Arthur's list either.
+        assert!(!arthur.contains("-test\""), "{arthur}");
+        assert!(!arthur.contains("-control\""), "{arthur}");
+        // #138 review F4: no "whenever" in image A until A0b brings revoke and
+        // the grants view, so nothing granted there lasts past its action.
+        assert!(!init.contains("\"arthur-actions-standing\""), "{init}");
+        // #138 re-check 2: the WM delivers a permission with try-calls only.
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"ipc-try-send"));
     }
 
     /// OT-90 (L1.4): the product image's WM offers Shut down and Restart, so

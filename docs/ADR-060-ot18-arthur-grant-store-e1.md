@@ -170,3 +170,20 @@ Host suite `tools/arthur-grant-logic-tests` extended with 6 E3-revoke KATs (defa
 ## Verification
 
 Host suite `tools/arthur-grant-logic-tests` (18 tests, mounts `action.rs` + `grant_store.rs` against shims): the byte oracle, the D7 default (write-free, `.arthur/`-only), fail-safe degradation (missing/corrupt → D7), the kill-switch equivalence, format rejections (bad version, unknown scope/right, missing field, escape sequence, trailing garbage, empty, buffer overflow), and the authority boundary (grant-without-cap → EPERM; grant-with-cap → ok; absent-grant → Denied-before-syscall). Full close-gate host set green: `cargo fmt --all --check`, `cargo test --workspace --exclude neoplutarch-kernel`, `cargo clippy --workspace --all-targets -- -D warnings`, and the blocking kernel clippy. Host-only (no `kernel/`, `boot/`, `tools/xtask/` touch) ⇒ no QEMU gate required for E1.
+
+## Amendment (2026-12-04, OT-125 A0a): the desktop's record, and the picker
+
+On the desktop (image A), the grant record is **`/neofs/.system/arthur-grants.json`**, in the WM-only store, not
+`.arthur/grants.json` (THINK-2026-10-30-l1.3 D2): a record in Arthur's own directory would let Arthur grant itself on
+the next boot. The format is this ADR's grants.json v1, unchanged; the serial/neo-shell path keeps `.arthur/grants.json`.
+Since A0a (`docs/THINK-2026-12-04-arthur-acts.md` §A0.1, J.c. 2026-12-04), the entries the desktop writes come from
+the owner's pick in the WM's trusted file picker with "Let Arthur use this whenever it needs to" on, and say
+`granted_by: "picker"` (L1.3a's prompt wrote `"wm-prompt"`; both parse). The record is still never the authority:
+the WM derives a fresh cap from its own root for each action and revokes it when the action is done.
+
+**The lend's decision byte (#138 re-check, 2026-12-04).** The WM lends a permission's cap to Arthur with the atrium
+lend (`O`, the client's `R`, the grant, the client's `A`), plus one byte after `R`: `G` (`LEND_GRANT`), then the grant,
+or `N` (`LEND_NONE`), with no grant. The WM sends `N` when the screen locked while it waited for `R`. The lock's
+transition has then revoked the cap, so nothing is lent behind the lock. The client takes `N` as a denial
+(`STATUS_PERMISSION_DENIED`, no cap), and its session goes on. Only the permission lend carries the byte; every other
+atrium lend is unchanged.

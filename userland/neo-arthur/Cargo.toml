@@ -88,7 +88,9 @@ desktop-lens = ["desktop-home"]
 # L1.3a (THINK-2026-10-30-l1.3): an explicit `read`, `list` or `write` line is
 # done through the WM's permission prompt (OP_PERMISSION): the WM lends a cap
 # for that one action and revokes it at OP_PERMISSION_DONE. Needs the WM's
-# `arthur-actions`. Off = such a line is chat, as before.
+# `arthur-actions`. Off = such a line is chat, as before. A0a: the WM's prompt
+# is a file picker; Arthur acts on the path the owner picked (sent after the
+# reply), not the one it asked for.
 desktop-actions = ["desktop-home", "libneo/atrium-permission"]
 # Boot test only: after each action, read through the lent cap again and log
 # the result (the WM's revoke must have taken it).

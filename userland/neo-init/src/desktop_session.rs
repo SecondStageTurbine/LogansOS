@@ -1374,7 +1374,13 @@ pub fn run() -> i32 {
     // launches Arthur with it, and Arthur's exit hands the keyboard back.
     // (The boot test runs one Home -> Arthur -> Home round, then ends.)
     #[cfg(feature = "desktop-home")]
-    #[cfg_attr(feature = "desktop-session-boot-test", allow(clippy::never_loop))]
+    #[cfg_attr(
+        all(
+            feature = "desktop-session-boot-test",
+            not(feature = "arthur-actions-test")
+        ),
+        allow(clippy::never_loop)
+    )]
     loop {
         let intent = match home::read_intent(&mut scene, &home_focus) {
             Ok(intent) => intent,
@@ -1400,7 +1406,12 @@ pub fn run() -> i32 {
         if let Err(code) = home::return_home(&mut scene, &home_focus) {
             return code;
         }
-        #[cfg(feature = "desktop-session-boot-test")]
+        // #138 re-check 4: the permission boots go on to a new Arthur after
+        // his exit; they end at their last unlock (`lock::test::UNLOCKS`).
+        #[cfg(all(
+            feature = "desktop-session-boot-test",
+            not(feature = "arthur-actions-test")
+        ))]
         return 0;
     }
 }
@@ -1549,6 +1560,181 @@ impl Link {
             && self.recv_control(channel, b'R')
             && self.retry(|| libneo::sys_try_grant(channel, handle, rights)) == 0
             && self.recv_control(channel, b'A')
+    }
+}
+
+/// A reply to Arthur is never a wait: with the client table (PR #15 review
+/// item 3), and in image A without it (#138 re-check 3, Chad). While his
+/// session is armed, a reply on his surface channel is a try; if he isn't
+/// parked in his receive, it is owed, and the session loop retries it each
+/// pass and takes no request of his meanwhile, while it keeps serving the lock
+/// and the input. One implementation; the builds differ only in the bound
+/// [`flush`] is given.
+mod arthur_reply {
+    use super::monotonic_ns;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use libneo::atrium_protocol::REPLY_LEN;
+    use libneo::{EAGAIN, ENOSYS, Handle};
+
+    #[derive(Clone, Copy)]
+    struct Pending {
+        bytes: [u8; REPLY_LEN],
+        since: u64,
+    }
+
+    /// The reply owed to Arthur. Only the session loop's thread touches it;
+    /// the flag makes that a checked claim rather than an assumption.
+    struct ArthurOwed {
+        busy: AtomicBool,
+        reply: UnsafeCell<Option<Pending>>,
+    }
+
+    // SAFETY: `reply` is only reached through `with`, which holds `busy`.
+    unsafe impl Sync for ArthurOwed {}
+
+    impl ArthurOwed {
+        fn with<R>(&self, f: impl FnOnce(&mut Option<Pending>) -> R) -> R {
+            while self.busy.swap(true, Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // SAFETY: `busy` is held: no other reference to `reply` exists.
+            let r = f(unsafe { &mut *self.reply.get() });
+            self.busy.store(false, Ordering::Release);
+            r
+        }
+    }
+
+    static ARTHUR_OWED: ArthurOwed = ArthurOwed {
+        busy: AtomicBool::new(false),
+        reply: UnsafeCell::new(None),
+    };
+    /// Arthur's surface channel while his replies are tries (`u32::MAX`: off).
+    static ARTHUR_SURFACE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// Arthur's replies on `surface` become tries from here on.
+    pub fn arm(surface: Handle) {
+        ARTHUR_OWED.with(|owed| *owed = None);
+        ARTHUR_SURFACE.store(surface.0, Ordering::Relaxed);
+    }
+
+    /// Arthur's session ended: his replies (and any owed one) are gone.
+    pub fn disarm() {
+        ARTHUR_SURFACE.store(u32::MAX, Ordering::Relaxed);
+        ARTHUR_OWED.with(|owed| *owed = None);
+    }
+
+    /// Image A: armed for one Arthur session, disarmed when it ends.
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    pub struct Armed;
+
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    impl Armed {
+        pub fn new(surface: Handle) -> Self {
+            arm(surface);
+            Armed
+        }
+    }
+
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            disarm();
+        }
+    }
+
+    /// `super::reply_send` for Arthur's surface channel: `None` for any other
+    /// channel, or a kernel without the try-send (the blocking send, as
+    /// before). A try that finds him parked delivers it; `EAGAIN` makes it
+    /// owed (true: the loop retries it); anything else is his channel
+    /// failing (false).
+    pub fn defer(channel: Handle, bytes: &[u8; REPLY_LEN]) -> Option<bool> {
+        if ARTHUR_SURFACE.load(Ordering::Relaxed) != channel.0 {
+            return None;
+        }
+        // One request in flight: the loop takes no request of his while a
+        // reply is owed, so there is never a second one to queue.
+        if ARTHUR_OWED.with(|owed| owed.is_some()) {
+            return Some(false);
+        }
+        match libneo::sys_try_send(channel, bytes) {
+            r if r == REPLY_LEN as i64 => Some(true),
+            ENOSYS => None,
+            EAGAIN => {
+                ARTHUR_OWED.with(|owed| {
+                    *owed = Some(Pending {
+                        bytes: *bytes,
+                        since: monotonic_ns(),
+                    })
+                });
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// Whether a reply to Arthur is still owed (his next request waits).
+    pub fn owed() -> bool {
+        ARTHUR_OWED.with(|owed| owed.is_some())
+    }
+
+    /// Proof that nothing is owed to Arthur (#138 re-check 4, Dexter 515).
+    /// A step that leaves his session loop and can wait on him (Home's
+    /// resume, the wait for his exit) takes one, so it can't start with his
+    /// reply still owed: only [`settle`] makes it.
+    pub struct Settled(());
+
+    /// The image-A bound on an owed reply before a step that leaves the loop:
+    /// past it, Arthur is hung (his failure).
+    #[cfg(not(feature = "atrium-apps"))]
+    pub const SETTLE_NS: u64 = 5_000_000_000;
+
+    /// Deliver the reply owed to Arthur, if any, before a step that leaves
+    /// his session loop. Between tries it runs `between`, which serves the
+    /// lock and the input. `Ok(Err(why))`: owed past `bound` ("hung") or his
+    /// channel gone ("gone"); the reply is dropped and the caller ends his
+    /// session. `Err(code)`: `between` failed (the WM's own failure).
+    pub fn settle(
+        bound: u64,
+        mut between: impl FnMut() -> Result<(), i32>,
+    ) -> Result<Result<Settled, &'static [u8]>, i32> {
+        loop {
+            if let Err(why) = flush(Some(bound)) {
+                ARTHUR_OWED.with(|owed| *owed = None);
+                return Ok(Err(why));
+            }
+            if !owed() {
+                return Ok(Ok(Settled(())));
+            }
+            between()?;
+        }
+    }
+
+    /// Retry the reply owed to Arthur: delivered, still owed, or his channel
+    /// gone (`Err`). `bound`: with the client table, owed past it is Arthur
+    /// hung, his failure, contained. Image A has no bound (`None`): an Arthur
+    /// that never takes his reply stalls only his own requests, never the WM,
+    /// whose loop keeps serving the lock and the input.
+    pub fn flush(bound: Option<u64>) -> Result<(), &'static [u8]> {
+        let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
+        ARTHUR_OWED.with(|owed| {
+            let Some(pending) = *owed else {
+                return Ok(());
+            };
+            match libneo::sys_try_send(surface, &pending.bytes) {
+                r if r == REPLY_LEN as i64 => {
+                    *owed = None;
+                    Ok(())
+                }
+                EAGAIN
+                    if bound.is_none_or(|ns| monotonic_ns().saturating_sub(pending.since) < ns) =>
+                {
+                    Ok(())
+                }
+                EAGAIN => Err(&b"hung"[..]),
+                _ => Err(&b"gone"[..]),
+            }
+        })
     }
 }
 
@@ -1892,6 +2078,64 @@ fn arthur_session(
     code
 }
 
+/// Image A's [`arthur_reply::settle`] (#138 re-check 4, Dexter 515): the
+/// reply owed to Arthur is delivered before a step that leaves his session
+/// loop, and between tries the lock and the pointer are served as the loop
+/// serves them. `Ok(None)`: owed past [`arthur_reply::SETTLE_NS`], or his
+/// channel gone (logged; his failure).
+#[cfg(not(feature = "atrium-apps"))]
+#[inline(never)]
+fn settle_arthur_a(
+    scene: &mut Scene,
+    #[cfg(feature = "desktop-pointer")] input: (Handle, &home::HomeFocus, &mut bool),
+) -> Result<Option<arthur_reply::Settled>, i32> {
+    #[cfg(feature = "desktop-pointer")]
+    let (activator, home_focus, escaped) = input;
+    match arthur_reply::settle(arthur_reply::SETTLE_NS, || {
+        #[cfg(feature = "login")]
+        lock::service(scene)?;
+        #[cfg(feature = "desktop-pointer")]
+        scene.pointer_tick(activator, home_focus, escaped)?;
+        #[cfg(not(any(feature = "login", feature = "desktop-pointer")))]
+        let _ = &scene;
+        libneo::sys_sched_yield();
+        Ok(())
+    })? {
+        Ok(settled) => Ok(Some(settled)),
+        Err(why) => {
+            Line::new()
+                .s(b"DESKTOP arthur reply ")
+                .s(why)
+                .s(b" before leaving his session\n")
+                .emit();
+            Ok(None)
+        }
+    }
+}
+
+/// Image A: the wait for Arthur's exit, which can't start with his reply
+/// owed (he waits on it before he exits). Unbounded as before; OT-133
+/// bounds it.
+// Out of line: the log's buffer stays off the session's own frame.
+#[cfg(not(feature = "atrium-apps"))]
+#[inline(never)]
+fn wait_arthur(
+    process: libneo::ProcessHandle,
+    _settled: arthur_reply::Settled,
+) -> Result<i32, i64> {
+    let exit = sys_wait(process, 0);
+    #[cfg(feature = "arthur-actions-test")]
+    Line::new()
+        .s(b"DESKTOP arthur exited code=")
+        .n(match exit {
+            Ok(code) => code as u64,
+            Err(_) => u64::MAX,
+        })
+        .s(b"\n")
+        .emit();
+    exit
+}
+
 /// PR #15 re-check item 3: the codes of a session's start that are Arthur's
 /// failure, not the WM's: his handshake (but its channel creation `6` and the
 /// mapping checks `14`/`15`), its first commit (`50`-`52`), his `G`/`M`
@@ -2068,6 +2312,9 @@ fn arthur_session_turns(
     };
     #[cfg(feature = "atrium-apps")]
     apps::arm_arthur(surface);
+    // #138 re-check 3 (Chad): image A's replies to Arthur are tries too.
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    let _arthur_replies = arthur_reply::Armed::new(surface);
     log(b"DESKTOP session ready focus=arthur input=adr074-live wm_event_bytes=0\n");
     #[cfg(feature = "desktop-session-boot-test")]
     let mut damage_logged = false;
@@ -2098,6 +2345,9 @@ fn arthur_session_turns(
         if let Err(code) = lock::service(scene) {
             return code;
         }
+        // #138 review (Chad 5): nothing lent outlives the lock engaging.
+        #[cfg(feature = "arthur-actions")]
+        permission::revoke_if_locked(&mut permissions);
         // OT-88 A1a: Arthur's commits are presented only while he is in front.
         #[cfg(feature = "atrium-apps")]
         let arthur_shown = apps.front == ARTHUR;
@@ -2107,6 +2357,11 @@ fn arthur_session_turns(
         // stay live while Arthur is quiet.
         #[cfg(feature = "desktop-pointer")]
         let incoming = loop {
+            // #138 review (Chad 5): the lock engages, and is served until the
+            // unlock, from inside this loop (a tick below), so the check runs
+            // every pass, while the screen is still locked.
+            #[cfg(feature = "arthur-actions")]
+            permission::revoke_if_locked(&mut permissions);
             // OT-88 A1a: each other client's turn, then the keyboard and the
             // pointer go to whichever client is in front. PR #15 review item
             // 3: all of that comes before Arthur's request, every time, so a
@@ -2159,8 +2414,14 @@ fn arthur_session_turns(
             }
             #[cfg(feature = "atrium-apps")]
             let arthur_turn = !apps::arthur_owed();
+            // #138 re-check 3 (Chad): a reply he hasn't taken is retried
+            // here, and his next request waits for it; the lock and the input
+            // are served meanwhile, every pass.
             #[cfg(not(feature = "atrium-apps"))]
-            let arthur_turn = true;
+            let arthur_turn = match arthur_reply::flush(None) {
+                Ok(()) => !arthur_reply::owed(),
+                Err(_) => break 'serve Some(24),
+            };
             if arthur_turn {
                 match try_recv_request(surface) {
                     Ok(Some(incoming)) => break incoming,
@@ -2417,8 +2678,8 @@ fn arthur_session_turns(
                         escaped: &mut escaped,
                     },
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => break 'serve Some(24),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break 'serve Some(24),
                     Err(code) => return code,
                 }
                 break 'serve None;
@@ -2444,6 +2705,7 @@ fn arthur_session_turns(
                     Ok(answer) => answer,
                     Err(code) => return code,
                 };
+                #[cfg(feature = "atrium-apps")]
                 if !send_reply_status(
                     surface,
                     libneo::atrium_protocol::OP_PERMISSION,
@@ -2468,8 +2730,26 @@ fn arthur_session_turns(
                         escaped: &mut escaped,
                     },
                 ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break 'serve Some(24),
+                    Err(code) => return code,
+                }
+                // A0a: the path lent (the owner's pick) goes first.
+                #[cfg(feature = "atrium-apps")]
+                match apps::send_picked_arthur(
+                    scene,
+                    &mut apps,
+                    activator,
+                    client,
+                    surface,
+                    answer.picked(),
+                    apps::Input {
+                        home_focus,
+                        escaped: &mut escaped,
+                    },
+                ) {
                     Ok(true) => {}
-                    Ok(false) => break 'serve Some(24),
+                    Ok(false) => break 'serve Some(35),
                     Err(code) => return code,
                 }
                 #[cfg(feature = "atrium-apps")]
@@ -2489,9 +2769,51 @@ fn arthur_session_turns(
                     Ok(false) => break 'serve Some(35),
                     Err(code) => return code,
                 }
+                // #138 re-check 2 (Chad 4/5, Dexter D2): without the client
+                // table (image A), the reply, the path and the lend are each a
+                // bounded try, with the lock (and the pointer's SAK chords)
+                // served between: a stalled or closed Arthur ends this request,
+                // as a refusal with its record, never the session, and never
+                // holds the lock off.
                 #[cfg(not(feature = "atrium-apps"))]
-                if !permission::lend(surface, &answer) {
-                    break 'serve Some(35);
+                {
+                    let reply = encode_reply(Reply {
+                        opcode: libneo::atrium_protocol::OP_PERMISSION,
+                        request_id: header.request_id,
+                        status: answer.status,
+                        identity,
+                    });
+                    let mut between = || -> Result<(), i32> {
+                        #[cfg(feature = "login")]
+                        lock::service(scene)?;
+                        #[cfg(feature = "desktop-pointer")]
+                        scene.pointer_tick(activator, home_focus, &mut escaped)?;
+                        libneo::sys_sched_yield();
+                        Ok(())
+                    };
+                    let mut deliver = || -> Result<bool, i32> {
+                        use permission_lend::Lent;
+                        if !permission_lend::send(surface, &reply, &mut between)? {
+                            return Ok(false);
+                        }
+                        if let Some(picked) = answer.picked()
+                            && !permission_lend::send(surface, picked.as_bytes(), &mut between)?
+                        {
+                            return Ok(false);
+                        }
+                        Ok(match permission::lent(&answer) {
+                            Some((cap, rights)) => matches!(
+                                permission_lend::lend(surface, cap, rights, &mut between)?,
+                                Lent::Granted | Lent::Refused
+                            ),
+                            None => true,
+                        })
+                    };
+                    match deliver() {
+                        Ok(true) => {}
+                        Ok(false) => permission::undelivered(&mut permissions),
+                        Err(code) => return code,
+                    }
                 }
             }
             #[cfg(feature = "arthur-actions")]
@@ -2502,6 +2824,7 @@ fn arthur_session_turns(
                     0
                 } else {
                     log(b"PERMISSION done refused reason=identity\n");
+                    permission::refuse_done_identity();
                     libneo::atrium_protocol::ProtocolError::CapRequired.status()
                 };
                 if !send_reply_status(
@@ -2570,9 +2893,11 @@ fn arthur_session_turns(
                     break 'serve Some(32);
                 }
                 // Home's loop doesn't retry his reply, and its resume
-                // follows the reply on his session: deliver it first.
+                // follows the reply on his session: deliver it first, in
+                // both builds (#138 re-check 4, Dexter 515: image A left it
+                // owed and blocked in the resume). The resume takes the proof.
                 #[cfg(feature = "atrium-apps")]
-                match apps::settle_arthur(
+                let settled = match apps::settle_arthur(
                     scene,
                     &mut apps,
                     activator,
@@ -2582,10 +2907,20 @@ fn arthur_session_turns(
                         escaped: &mut escaped,
                     },
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => break 'serve Some(24),
+                    Ok(Some(settled)) => settled,
+                    Ok(None) => break 'serve Some(24),
                     Err(code) => return code,
-                }
+                };
+                #[cfg(not(feature = "atrium-apps"))]
+                let settled = match settle_arthur_a(
+                    scene,
+                    #[cfg(feature = "desktop-pointer")]
+                    (activator, home_focus, &mut escaped),
+                ) {
+                    Ok(Some(settled)) => settled,
+                    Ok(None) => break 'serve Some(24),
+                    Err(code) => return code,
+                };
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
@@ -2606,7 +2941,7 @@ fn arthur_session_turns(
                 // brings Arthur back).
                 #[cfg(feature = "desktop-workfield")]
                 scene.turn.begin(intent.as_bytes());
-                match home::resume(scene, activator, session, intent.as_bytes()) {
+                match home::resume(scene, activator, session, intent.as_bytes(), settled) {
                     Ok(()) => {}
                     // His intent send, or his discard ack: his failure.
                     Err(code @ (33 | 36)) => break 'serve Some(code),
@@ -2657,10 +2992,22 @@ fn arthur_session_turns(
 
     // Without the client table, a failure of Arthur's ends the session as
     // it always has (the kill-switch: no change off `atrium-apps`).
+    // #138 re-check 4 (Dexter 515): his destroy's reply is delivered before
+    // the wait for his exit, which takes the proof; he waits on that reply
+    // before he exits.
     #[cfg(not(feature = "atrium-apps"))]
-    if let Some(code) = fault {
-        return code;
-    }
+    let settled = match fault {
+        Some(code) => return code,
+        None => match settle_arthur_a(
+            scene,
+            #[cfg(feature = "desktop-pointer")]
+            (activator, home_focus, &mut escaped),
+        ) {
+            Ok(Some(settled)) => settled,
+            Ok(None) => return 24,
+            Err(code) => return code,
+        },
+    };
     // PR #15 re-check item 3: a failure of Arthur's is his alone. He is
     // ended; the other clients keep running and are served here until each
     // has exited (or failed), and then the session ends as his destroy would
@@ -2696,7 +3043,7 @@ fn arthur_session_turns(
         None => apps::reap_bounded(process),
     };
     #[cfg(not(feature = "atrium-apps"))]
-    let exit = sys_wait(process, 0);
+    let exit = wait_arthur(process, settled);
     // OT-127 I0: Arthur's client is gone: it leaves its Workfield.
     #[cfg(feature = "desktop-workfield")]
     if let Err(code) = workfield::released(
@@ -3153,8 +3500,7 @@ fn send_status(
 /// parked in a send to him. Any other channel, and every other build, sends
 /// as before.
 fn reply_send(channel: Handle, bytes: &[u8; REPLY_LEN]) -> bool {
-    #[cfg(feature = "atrium-apps")]
-    if let Some(sent) = apps::defer_arthur_reply(channel, bytes) {
+    if let Some(sent) = arthur_reply::defer(channel, bytes) {
         return sent;
     }
     sys_send(channel, bytes) == REPLY_LEN as i64
@@ -3225,8 +3571,7 @@ mod apps {
         ARTHUR, Client, Fault, Incoming, Line, Link, MAX_CLIENTS, Rect, Request, Scene,
         SharedPixels, connect, home, log_dropped, monotonic_ns, try_recv_request,
     };
-    use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
     use libneo::atrium_handoff::{HANDOFF, Steps, hand_over};
     use libneo::atrium_launch::{MODULE_PROBE_APP, STATUS_SPAWN_FAILED};
     use libneo::atrium_protocol::ProtocolError;
@@ -3260,106 +3605,33 @@ mod apps {
         generation: u32,
     }
 
-    /// PR #15 review item 3: the reply owed to Arthur, when he wasn't parked
-    /// in his receive. Only the session loop's thread touches it; the flag
-    /// makes that a checked claim rather than an assumption.
-    struct ArthurOwed {
-        busy: AtomicBool,
-        reply: UnsafeCell<Option<Pending>>,
-    }
-
-    // SAFETY: `reply` is only reached through `with`, which holds `busy`.
-    unsafe impl Sync for ArthurOwed {}
-
-    impl ArthurOwed {
-        fn with<R>(&self, f: impl FnOnce(&mut Option<Pending>) -> R) -> R {
-            while self.busy.swap(true, Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-            // SAFETY: `busy` is held: no other reference to `reply` exists.
-            let r = f(unsafe { &mut *self.reply.get() });
-            self.busy.store(false, Ordering::Release);
-            r
-        }
-    }
-
-    static ARTHUR_OWED: ArthurOwed = ArthurOwed {
-        busy: AtomicBool::new(false),
-        reply: UnsafeCell::new(None),
-    };
-    /// Arthur's surface channel while his replies are tries (`u32::MAX`: off).
-    static ARTHUR_SURFACE: AtomicU32 = AtomicU32::new(u32::MAX);
-
-    /// Arthur's replies on `surface` become tries from here on.
+    /// The reply owed to Arthur is the root's [`super::arthur_reply`] (one
+    /// implementation, with or without the client table); here it is bounded
+    /// by [`REPLY_NS`], Arthur's failure past it, contained.
     pub fn arm_arthur(surface: Handle) {
-        ARTHUR_OWED.with(|owed| *owed = None);
-        ARTHUR_SURFACE.store(surface.0, Ordering::Relaxed);
+        super::arthur_reply::arm(surface);
     }
 
     /// Arthur's session ended: his replies (and any owed one) are gone.
     pub fn disarm_arthur() {
-        ARTHUR_SURFACE.store(u32::MAX, Ordering::Relaxed);
-        ARTHUR_OWED.with(|owed| *owed = None);
-    }
-
-    /// [`super::reply_send`] for Arthur's surface channel: `None` for any
-    /// other channel. A try that finds him parked delivers it; `EAGAIN` makes
-    /// it owed (true: the session loop retries it); anything else is his
-    /// channel failing (false).
-    pub fn defer_arthur_reply(channel: Handle, bytes: &[u8; REPLY_LEN]) -> Option<bool> {
-        if ARTHUR_SURFACE.load(Ordering::Relaxed) != channel.0 {
-            return None;
-        }
-        // One request in flight: the loop takes no request of his while a
-        // reply is owed, so there is never a second one to queue.
-        if ARTHUR_OWED.with(|owed| owed.is_some()) {
-            return Some(false);
-        }
-        Some(match libneo::sys_try_send(channel, bytes) {
-            r if r == REPLY_LEN as i64 => true,
-            EAGAIN => {
-                ARTHUR_OWED.with(|owed| {
-                    *owed = Some(Pending {
-                        bytes: *bytes,
-                        since: monotonic_ns(),
-                        generation: 0,
-                    })
-                });
-                true
-            }
-            _ => false,
-        })
+        super::arthur_reply::disarm();
     }
 
     /// Whether a reply to Arthur is still owed (his next request waits).
     pub fn arthur_owed() -> bool {
-        ARTHUR_OWED.with(|owed| owed.is_some())
+        super::arthur_reply::owed()
     }
 
     /// Retry the reply owed to Arthur, as [`turns`] does for every other
     /// client: delivered, still within [`REPLY_NS`], or Arthur is hung or
     /// gone (`Err`, his session's failure, never the WM parked).
     pub fn flush_arthur() -> Result<(), &'static [u8]> {
-        let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
-        ARTHUR_OWED.with(|owed| {
-            let Some(pending) = *owed else {
-                return Ok(());
-            };
-            match libneo::sys_try_send(surface, &pending.bytes) {
-                r if r == REPLY_LEN as i64 => {
-                    *owed = None;
-                    Ok(())
-                }
-                EAGAIN if monotonic_ns().saturating_sub(pending.since) < REPLY_NS => Ok(()),
-                EAGAIN => Err(&b"hung"[..]),
-                _ => Err(&b"gone"[..]),
-            }
-        })
+        super::arthur_reply::flush(Some(REPLY_NS))
     }
 
     /// Deliver the reply owed to Arthur before a step that must follow it on
     /// his channel (his destroy's exit, a permission's lent cap). The other
-    /// clients keep their turns meanwhile; bounded by [`REPLY_NS`]. `Ok(false)`:
+    /// clients keep their turns meanwhile; bounded by [`REPLY_NS`]. `Ok(None)`:
     /// Arthur is hung or gone (his failure, contained by the caller); `Err` is
     /// the WM's own.
     pub fn settle_arthur(
@@ -3368,24 +3640,23 @@ mod apps {
         arthur_activator: Handle,
         arthur_pixels: &SharedPixels,
         input: Input,
-    ) -> Result<bool, i32> {
+    ) -> Result<Option<super::arthur_reply::Settled>, i32> {
         let Input {
             home_focus,
             escaped,
         } = input;
-        while arthur_owed() {
-            if let Err(why) = flush_arthur() {
-                log_client(why, ARTHUR, 0);
-                return Ok(false);
-            }
-            if !arthur_owed() {
-                break;
-            }
+        match super::arthur_reply::settle(REPLY_NS, || {
             turns(scene, apps, arthur_activator, arthur_pixels)?;
             serve_input(scene, apps, arthur_activator, home_focus, escaped)?;
             libneo::sys_sched_yield();
+            Ok(())
+        })? {
+            Ok(settled) => Ok(Some(settled)),
+            Err(why) => {
+                log_client(why, ARTHUR, 0);
+                Ok(None)
+            }
         }
-        Ok(true)
     }
 
     /// The WM's own input, for a wait that spans loop turns: the lock and
@@ -3433,61 +3704,67 @@ mod apps {
             home_focus,
             escaped,
         } = input;
-        use libneo::atrium_lend::{LendError, LendIo, Try, lend};
-        struct Io {
-            channel: Handle,
-            cap: Handle,
-            rights: libneo::CapRights,
-        }
-        fn tried(r: i64, done: i64) -> Try {
-            match r {
-                r if r == done => Try::Done,
-                EAGAIN => Try::NotReady,
-                _ => Try::Failed,
-            }
-        }
-        impl LendIo for Io {
-            fn try_offer(&mut self) -> Try {
-                tried(libneo::sys_try_send(self.channel, b"O"), 1)
-            }
-            fn try_control(&mut self, expected: u8) -> Try {
-                let mut byte = [0u8; 1];
-                match tried(libneo::sys_try_recv(self.channel, &mut byte), 1) {
-                    Try::Done if byte[0] != expected => Try::Failed,
-                    other => other,
-                }
-            }
-            fn try_grant(&mut self) -> Try {
-                tried(
-                    libneo::sys_try_grant(self.channel, self.cap, self.rights),
-                    0,
-                )
-            }
-        }
         let Some((cap, rights)) = lent else {
             return Ok(true);
         };
-        let mut io = Io {
-            channel: surface,
-            cap,
-            rights,
-        };
-        let deadline = monotonic_ns().saturating_add(REPLY_NS);
-        match lend(&mut io, deadline, monotonic_ns, || {
+        use super::permission_lend::{self, Lent};
+        match permission_lend::lend(surface, cap, rights, || -> Result<(), i32> {
             turns(scene, apps, arthur_activator, arthur_pixels)?;
             serve_input(scene, apps, arthur_activator, home_focus, escaped)?;
             libneo::sys_sched_yield();
             Ok(())
-        }) {
-            Ok(()) => Ok(true),
-            Err(LendError::Between(code)) => Err(code),
-            Err(LendError::TimedOut(step)) => {
+        })? {
+            Lent::Granted | Lent::Refused => Ok(true),
+            Lent::TimedOut(step) => {
                 log_lend(b"hung", step);
                 Ok(false)
             }
-            Err(LendError::Failed(step)) => {
+            Lent::Failed(step) => {
                 log_lend(b"failed", step);
                 Ok(false)
+            }
+        }
+    }
+
+    /// A0a: the path a permission lends (the owner's pick), sent to Arthur
+    /// after his reply and before the cap, as one raw message. Like
+    /// [`lend_arthur`], every try lets the other clients take their turns,
+    /// bounded by [`REPLY_NS`]; `Ok(false)`: Arthur didn't take it (his
+    /// failure, contained by the caller).
+    #[cfg(feature = "arthur-actions")]
+    pub fn send_picked_arthur(
+        scene: &mut Scene,
+        apps: &mut Apps,
+        arthur_activator: Handle,
+        arthur_pixels: &SharedPixels,
+        surface: Handle,
+        picked: Option<&str>,
+        input: Input,
+    ) -> Result<bool, i32> {
+        let Input {
+            home_focus,
+            escaped,
+        } = input;
+        let Some(picked) = picked else {
+            return Ok(true);
+        };
+        let deadline = monotonic_ns().saturating_add(REPLY_NS);
+        loop {
+            match libneo::sys_try_send(surface, picked.as_bytes()) {
+                r if r == picked.len() as i64 => return Ok(true),
+                EAGAIN if monotonic_ns() < deadline => {
+                    turns(scene, apps, arthur_activator, arthur_pixels)?;
+                    serve_input(scene, apps, arthur_activator, home_focus, escaped)?;
+                    libneo::sys_sched_yield();
+                }
+                EAGAIN => {
+                    log_client(b"picked hung", ARTHUR, 0);
+                    return Ok(false);
+                }
+                _ => {
+                    log_client(b"picked failed", ARTHUR, 0);
+                    return Ok(false);
+                }
             }
         }
     }
@@ -3699,7 +3976,7 @@ mod apps {
 
     /// OT-67 E2: the editor's launches this session (the test table's index).
     #[cfg(feature = "atrium-editor")]
-    static EDITOR_LAUNCHES: AtomicU32 = AtomicU32::new(0);
+    static EDITOR_LAUNCHES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     /// OT-67 E2: the file the editor just spawned is to be lent, once its
     /// handshake is done: `handle << 32 | rights`, or `u64::MAX` for none.
     #[cfg(feature = "atrium-editor")]
@@ -5152,6 +5429,141 @@ fn grant_over(chan: Handle, handle: Handle, rights: CapRights) -> bool {
         && recv_control(chan, b'R')
         && sys_grant(chan, handle, rights) == 0
         && recv_control(chan, b'A')
+}
+
+/// A permission's delivery to Arthur: its reply, the path picked, and the
+/// lend of its cap, each step a try bounded by [`permission_lend::STEP_NS`],
+/// with the WM's input (the lock first) served between tries (#138 re-check
+/// 2, Chad 4/5 and Dexter D2). The one implementation, with or without the
+/// client table: a stalled or closed Arthur ends the request, never holds the
+/// lock off, and never ends the session.
+#[cfg(feature = "arthur-actions")]
+mod permission_lend {
+    use super::monotonic_ns;
+    use libneo::atrium_lend::{DecidedGrantIo, Decision, LendError, LendIo, Step, Try};
+    use libneo::{CapRights, EAGAIN, Handle};
+
+    /// Each step's bound: the reply, the path, the whole lend.
+    pub const STEP_NS: u64 = 5_000_000_000;
+
+    fn tried(r: i64, done: i64) -> Try {
+        match r {
+            r if r == done => Try::Done,
+            EAGAIN => Try::NotReady,
+            _ => Try::Failed,
+        }
+    }
+
+    /// `bytes` sent as one message, tried until Arthur takes it or
+    /// [`STEP_NS`] passes, `between` run between tries. `Ok(false)`: not
+    /// taken (stalled or closed).
+    pub fn send<E>(
+        channel: Handle,
+        bytes: &[u8],
+        mut between: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let deadline = monotonic_ns().saturating_add(STEP_NS);
+        loop {
+            match tried(libneo::sys_try_send(channel, bytes), bytes.len() as i64) {
+                Try::Done => return Ok(true),
+                Try::NotReady if monotonic_ns() < deadline => between()?,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    struct Chan {
+        channel: Handle,
+        cap: Handle,
+        rights: CapRights,
+    }
+
+    struct Io {
+        chan: Chan,
+        decision: Decision,
+    }
+
+    // #138 re-check (Chad 3): the lock may engage at any retry since the
+    // owner's answer (each one serves it), and its transition revokes this
+    // cap; the grant step decides after it (`Decision`).
+    impl DecidedGrantIo for Chan {
+        fn may(&mut self) -> bool {
+            super::permission::may_grant(self.cap)
+        }
+        fn try_send(&mut self, byte: u8) -> Try {
+            tried(libneo::sys_try_send(self.channel, &[byte]), 1)
+        }
+        fn grant(&mut self) -> Try {
+            // `G` is out: Arthur is about to take the grant. Waited for here,
+            // bounded, with nothing between that serves the lock.
+            let deadline = monotonic_ns().saturating_add(STEP_NS);
+            loop {
+                match libneo::sys_try_grant(self.channel, self.cap, self.rights) {
+                    0 => return Try::Done,
+                    EAGAIN if monotonic_ns() < deadline => libneo::sys_sched_yield(),
+                    _ => return Try::Failed,
+                }
+            }
+        }
+    }
+
+    impl LendIo for Io {
+        fn try_offer(&mut self) -> Try {
+            tried(libneo::sys_try_send(self.chan.channel, b"O"), 1)
+        }
+        fn try_control(&mut self, expected: u8) -> Try {
+            let mut byte = [0u8; 1];
+            match tried(libneo::sys_try_recv(self.chan.channel, &mut byte), 1) {
+                Try::Done if byte[0] != expected => Try::Failed,
+                other => other,
+            }
+        }
+        fn try_grant(&mut self) -> Try {
+            self.decision.try_grant(&mut self.chan)
+        }
+    }
+
+    /// How a lend ended.
+    pub enum Lent {
+        Granted,
+        /// `N`: the lock engaged meanwhile; nothing granted (logged here).
+        Refused,
+        /// Arthur didn't take a step in the bound.
+        TimedOut(Step),
+        /// Arthur's channel failed, or he answered wrong.
+        Failed(Step),
+    }
+
+    /// The lend of `cap` over `channel` (`O`, `R`, the decision, the grant,
+    /// `A`), bounded by [`STEP_NS`] as a whole, `between` run between tries.
+    pub fn lend<E>(
+        channel: Handle,
+        cap: Handle,
+        rights: CapRights,
+        between: impl FnMut() -> Result<(), E>,
+    ) -> Result<Lent, E> {
+        let mut io = Io {
+            chan: Chan {
+                channel,
+                cap,
+                rights,
+            },
+            decision: Decision::default(),
+        };
+        let deadline = monotonic_ns().saturating_add(STEP_NS);
+        match libneo::atrium_lend::lend(&mut io, deadline, monotonic_ns, between) {
+            Ok(()) => Ok(Lent::Granted),
+            Err(LendError::Between(e)) => Err(e),
+            Err(LendError::Failed(_)) if io.decision.refused() => {
+                super::Line::new()
+                    .s(b"PERMISSION lend refused reason=locked\n")
+                    .emit();
+                Ok(Lent::Refused)
+            }
+            Err(LendError::TimedOut(step)) => Ok(Lent::TimedOut(step)),
+            Err(LendError::Failed(step)) => Ok(Lent::Failed(step)),
+        }
+    }
 }
 
 #[cfg(not(feature = "login"))]
@@ -6631,6 +7043,9 @@ mod home {
         activator: Handle,
         session: Handle,
         intent: &[u8],
+        // Nothing is owed to Arthur: his reply can't be stranded behind the
+        // intent this sends (#138 re-check 4).
+        _settled: super::arthur_reply::Settled,
     ) -> Result<(), i32> {
         hand_over(
             &mut Steps {

@@ -71,7 +71,7 @@ mod launcher_tests {
 /// merely mentions a verb or a path is not one.
 #[cfg(test)]
 mod desktop_action_tests {
-    use super::desktop_action_logic::{DesktopAction, LIST, READ, WRITE, parse};
+    use super::desktop_action_logic::{DesktopAction, LIST, READ, UNDO, WRITE, parse};
 
     #[test]
     fn explicit_commands_parse() {
@@ -102,6 +102,17 @@ mod desktop_action_tests {
         assert_eq!(parse("read /neofs/x").unwrap().path(), "/neofs/x");
     }
 
+    /// A0a: `undo` alone undoes Arthur's last write (the WM's copy names the
+    /// file, so the one byte sent is `/`).
+    #[test]
+    fn undo_alone_is_an_action() {
+        assert_eq!(parse("undo"), Some(DesktopAction::Undo));
+        assert_eq!(parse("  undo "), Some(DesktopAction::Undo));
+        assert_eq!(DesktopAction::Undo.kind(), UNDO);
+        assert_eq!(UNDO, 4);
+        assert_eq!(DesktopAction::Undo.path(), "/");
+    }
+
     #[test]
     fn chat_is_not_an_action() {
         for line in [
@@ -116,6 +127,10 @@ mod desktop_action_tests {
             "update /neofs/a x",
             "Read /neofs/a",
             "",
+            // A0a: `undo` only alone on its line.
+            "undo that",
+            "please undo",
+            "Undo",
         ] {
             assert_eq!(parse(line), None, "{line:?}");
         }

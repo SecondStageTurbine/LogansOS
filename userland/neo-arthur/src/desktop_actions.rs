@@ -5,12 +5,12 @@
 //! lends a cap for that one action; Arthur acts through that cap alone, then
 //! reports (`OP_PERMISSION_DONE`) and the WM revokes it.
 
-use crate::desktop_action_logic::{DesktopAction, LIST, READ};
+use crate::desktop_action_logic::{DesktopAction, LIST, READ, UNDO};
 use crate::showcase_surface::ArthurSurface;
 use alloc::vec::Vec;
 use libneo::atrium_protocol::{
-    STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED_ALWAYS, STATUS_PERMISSION_PATH,
-    STATUS_PERMISSION_READ_ONLY,
+    STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED_ALWAYS, STATUS_PERMISSION_NOTHING_TO_UNDO,
+    STATUS_PERMISSION_PATH, STATUS_PERMISSION_READ_ONLY, STATUS_PERMISSION_UNDONE,
 };
 use libneo::{CapRights, FileHandle, FileRights, meta_rights};
 
@@ -31,6 +31,7 @@ fn verb(kind: u16) -> &'static [u8] {
     match kind {
         READ => b"read",
         LIST => b"list",
+        UNDO => b"undo",
         _ => b"change",
     }
 }
@@ -57,11 +58,23 @@ pub fn respond(
     intent: &str,
     reply: &mut Vec<u8>,
 ) -> Result<(), i32> {
-    let (kind, path) = (action.kind(), action.path());
+    let (kind, asked) = (action.kind(), action.path());
     reply.clear();
-    let (status, cap) = surface.permission(kind, path, intent, rights(kind))?;
-    log_answer(kind, path, status);
-    let Some(cap) = cap else {
+    let (status, lent) = surface.permission(kind, asked, intent, rights(kind))?;
+    log_answer(kind, asked, status);
+    // A0a: an undo lends nothing; the WM did it (or had nothing to undo).
+    if action == DesktopAction::Undo {
+        reply.extend_from_slice(match status {
+            STATUS_PERMISSION_UNDONE => &b"Very good. I've put back what I last changed."[..],
+            STATUS_PERMISSION_NOTHING_TO_UNDO => b"There's nothing of mine to undo.",
+            STATUS_PERMISSION_READ_ONLY => b"I can only read for now, so there's nothing to undo.",
+            STATUS_PERMISSION_DENIED => b"Not while the screen is locked.",
+            _ => b"I couldn't undo that.",
+        });
+        return Ok(());
+    }
+    let Some((cap, picked)) = lent else {
+        let path = asked;
         reply.extend_from_slice(match status {
             STATUS_PERMISSION_READ_ONLY => b"I can only read for now, so I didn't change ",
             STATUS_PERMISSION_DENIED => b"You didn't allow that, so I left ",
@@ -72,6 +85,14 @@ pub fn respond(
         reply.push(b'.');
         return Ok(());
     };
+    // A0a: the owner picked the file in the WM's picker; it may not be the
+    // one asked for, and it is the one acted on and named in the reply.
+    let path = picked.as_str();
+    if path != asked {
+        crate::stage_b_log_bytes(b"DESKTOP arthur picked other path=");
+        crate::stage_b_log_bytes(path.as_bytes());
+        crate::stage_b_log_newline();
+    }
     let file = FileHandle(cap.0);
     let outcome = match action {
         DesktopAction::Read { .. } => {
@@ -108,7 +129,14 @@ pub fn respond(
             n
         }
         DesktopAction::Write { text, .. } => {
-            let n = libneo::sys_write(file.0, text.as_ptr(), text.len());
+            let mut n = libneo::sys_write(file.0, text.as_ptr(), text.len());
+            // "Replace the file with <text>": it ends where the text does.
+            if n >= 0 {
+                let cut = libneo::sys_ftruncate(file, n as u64);
+                if cut < 0 {
+                    n = cut;
+                }
+            }
             if n >= 0 {
                 reply.extend_from_slice(b"Wrote ");
                 push_num(reply, n as u64);
@@ -118,6 +146,8 @@ pub fn respond(
             }
             n
         }
+        // Answered above, before any cap.
+        DesktopAction::Undo => 0,
     };
     crate::stage_b_log_bytes(b"DESKTOP arthur action outcome=");
     crate::stage_b_log_i64(outcome);
@@ -170,6 +200,11 @@ fn log_answer(kind: u16, path: &str, status: u32) {
 /// after the header (the Super+Escape lands while the WM waits for it);
 /// `badidentity` names another surface (see [`bad_identity`]). `Some(0)`: handled (the
 /// reply in `reply`); `Some(code)`: the channel failed; `None`: not a probe.
+/// [`probe`]'s answer for `quithold`: the surface is destroyed, and Arthur
+/// ends his session (exit 0).
+#[cfg(feature = "desktop-actions-probe")]
+pub const PROBE_QUIT: i32 = i32::MIN;
+
 #[cfg(feature = "desktop-actions-probe")]
 pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Option<i32> {
     reply.clear();
@@ -227,6 +262,93 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
                 Err(code) => Some(code),
             }
         }
+        // #138 review (Chad 5): read todo.txt (lent from the record, no
+        // picker), keep the cap without sending DONE for 25 s (time for the
+        // script's Super+L and unlock), then read through it: the WM must
+        // have revoked it when the lock engaged.
+        "lockhold" => match lock_hold(surface) {
+            Ok(()) => {
+                reply.extend_from_slice(b"(lock hold probe answered)");
+                Some(0)
+            }
+            Err(code) => Some(code),
+        },
+        // #138 re-check (Chad 2): with a cap lent from the record and kept,
+        // the owner's Super+L, then a request whose path isn't UTF-8 (byte
+        // 0xff). The refusal must be recorded, and the kept cap dead.
+        "lockqueue" => match lock_queue(surface) {
+            Ok(()) => {
+                reply.extend_from_slice(b"(lock queue probe answered)");
+                Some(0)
+            }
+            Err(code) => Some(code),
+        },
+        // #138 re-check 2 (Dexter D3): after the owner's pick, Arthur holds
+        // the lend 3.5 s before taking the WM's `O` (inside the WM's 5 s
+        // bound); the script's Super+L lands meanwhile. The WM's decision must
+        // be `N`: nothing lent, Arthur's answer a denial.
+        "holdready" => {
+            crate::showcase_surface::HOLD_LEND_NS
+                .store(3_500_000_000, core::sync::atomic::Ordering::Relaxed);
+            let action = DesktopAction::Read {
+                path: "/neofs/escape.txt",
+            };
+            match respond(surface, action, "holdready", reply) {
+                Ok(()) => Some(0),
+                Err(code) => Some(code),
+            }
+        }
+        // #138 re-check 2 (Chad 5): a read of todo.txt (lent from the record)
+        // whose reply Arthur never takes, for 12 s. The WM must keep the lock
+        // live meanwhile and give the request up as undelivered.
+        "stallreply" => {
+            match surface.permission_unanswered("/neofs/todo.txt", "stallreply", 12_000_000_000) {
+                Ok(()) => {
+                    crate::stage_b_log_bytes(b"DESKTOP arthur reply stall done");
+                    crate::stage_b_log_newline();
+                    reply.extend_from_slice(b"(reply stall probe answered)");
+                    Some(0)
+                }
+                Err(code) => Some(code),
+            }
+        }
+        // #138 re-check 3 (Chad): a done whose reply Arthur takes only after
+        // 10 s. The WM must not wait on it: Super+L locks and draws meanwhile.
+        "donestall" => match surface.permission_done_late(0, 10_000_000_000) {
+            Ok(status) => {
+                crate::stage_b_log_bytes(b"DESKTOP arthur done stall status=");
+                crate::stage_b_log_u64(u64::from(status));
+                crate::stage_b_log_newline();
+                reply.extend_from_slice(b"(done stall probe answered)");
+                Some(0)
+            }
+            Err(code) => Some(code),
+        },
+        // #138 re-check 4 (Dexter 515): the next yield (the script's Esc)
+        // takes the WM's reply 4 s late (inside the WM's 5 s bound). The WM must
+        // deliver it before Home's resume, serving the lock meanwhile.
+        "yieldhold" => {
+            crate::showcase_surface::HOLD_ACK_NS
+                .store(4_000_000_000, core::sync::atomic::Ordering::Relaxed);
+            crate::stage_b_log_bytes(b"DESKTOP arthur yield hold armed");
+            crate::stage_b_log_newline();
+            reply.extend_from_slice(b"(yield hold armed)");
+            Some(0)
+        }
+        // The same for a destroy, sent now: Arthur takes its reply 4 s late,
+        // then exits. The WM must deliver it before it waits for his exit.
+        "quithold" => {
+            crate::showcase_surface::HOLD_ACK_NS
+                .store(4_000_000_000, core::sync::atomic::Ordering::Relaxed);
+            Some(match surface.destroy() {
+                Ok(()) => {
+                    crate::stage_b_log_bytes(b"DESKTOP arthur destroy acked");
+                    crate::stage_b_log_newline();
+                    PROBE_QUIT
+                }
+                Err(code) => code,
+            })
+        }
         "badidentity" => match bad_identity(surface) {
             Ok(()) => {
                 reply.extend_from_slice(b"(identity probe answered)");
@@ -236,6 +358,68 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
         },
         _ => None,
     }
+}
+
+#[cfg(feature = "desktop-actions-probe")]
+fn lock_hold(surface: &mut ArthurSurface) -> Result<(), i32> {
+    let path = "/neofs/todo.txt";
+    let (status, lent) = surface.permission(READ, path, "lockhold", rights(READ))?;
+    let Some((cap, _)) = lent else {
+        crate::stage_b_log_bytes(b"DESKTOP arthur lock hold status=");
+        crate::stage_b_log_u64(u64::from(status));
+        crate::stage_b_log_newline();
+        return Ok(());
+    };
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock hold armed");
+    crate::stage_b_log_newline();
+    let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+    let until = now().saturating_add(25_000_000_000);
+    while now() < until {
+        libneo::sys_sched_yield();
+    }
+    let file = FileHandle(cap.0);
+    let mut byte = [0u8; 1];
+    let read = libneo::sys_read(file, &mut byte);
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock hold read=");
+    crate::stage_b_log_i64(read);
+    crate::stage_b_log_newline();
+    let _ = surface.permission_done(0)?;
+    let _ = libneo::sys_close(file);
+    Ok(())
+}
+
+/// #138 re-check (Chad 2): a read of todo.txt lent from the record and
+/// kept; `DESKTOP arthur lock queue armed`; 6 s for the script's Super+L;
+/// then a read request for the one byte 0xff, sent behind the lock. Logs
+/// `DESKTOP arthur lock queue status=S read=N`: the refusal's status, and the
+/// kept cap's read (negative: the lock revoked it).
+#[cfg(feature = "desktop-actions-probe")]
+fn lock_queue(surface: &mut ArthurSurface) -> Result<(), i32> {
+    let (status, lent) = surface.permission(READ, "/neofs/todo.txt", "lockqueue", rights(READ))?;
+    let Some((cap, _)) = lent else {
+        crate::stage_b_log_bytes(b"DESKTOP arthur lock queue lend status=");
+        crate::stage_b_log_u64(u64::from(status));
+        crate::stage_b_log_newline();
+        return Ok(());
+    };
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock queue armed");
+    crate::stage_b_log_newline();
+    let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+    let until = now().saturating_add(6_000_000_000);
+    while now() < until {
+        libneo::sys_sched_yield();
+    }
+    let status = surface.permission_raw(&[0xff])?;
+    let file = FileHandle(cap.0);
+    let mut byte = [0u8; 1];
+    let read = libneo::sys_read(file, &mut byte);
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock queue status=");
+    crate::stage_b_log_u64(u64::from(status));
+    crate::stage_b_log_bytes(b" read=");
+    crate::stage_b_log_i64(read);
+    crate::stage_b_log_newline();
+    let _ = libneo::sys_close(file);
+    Ok(())
 }
 
 /// Dexter 213 item 4: a request, then a done, naming another surface. The
@@ -255,7 +439,7 @@ fn bad_identity(surface: &mut ArthurSurface) -> Result<(), i32> {
     crate::stage_b_log_bytes(if cap.is_some() { b" lent" } else { b"" });
     crate::stage_b_log_newline();
     let (status, cap) = surface.permission(READ, path, "badidentity", rights(READ))?;
-    let Some(cap) = cap else {
+    let Some((cap, _)) = cap else {
         crate::stage_b_log_bytes(b"DESKTOP arthur identity probe lend status=");
         crate::stage_b_log_u64(u64::from(status));
         crate::stage_b_log_newline();
