@@ -46,6 +46,8 @@
         feature = "user-copy-bounds-test",
         feature = "socket-teardown-test",
         feature = "exit-codes-test",
+        feature = "audio-playback-test",
+        feature = "audio-recovery-test",
         feature = "mount-authority-test",
         feature = "frame-audit-dirty-exit-test",
         feature = "arthur-store-test",
@@ -256,6 +258,16 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "exit-codes-test")]
 fn run_selected_scenario() -> i32 {
     exit_codes_tests::run()
+}
+
+#[cfg(feature = "audio-playback-test")]
+fn run_selected_scenario() -> i32 {
+    audio_playback_tests::run()
+}
+
+#[cfg(feature = "audio-recovery-test")]
+fn run_selected_scenario() -> i32 {
+    audio_recovery_tests::run()
 }
 
 #[cfg(feature = "mount-authority-test")]
@@ -2191,6 +2203,8 @@ mod gpu_glass_slice6_tests {
     feature = "user-copy-bounds-test",
     feature = "socket-teardown-test",
     feature = "exit-codes-test",
+    feature = "audio-playback-test",
+    feature = "audio-recovery-test",
     feature = "mount-authority-test",
     feature = "frame-audit-dirty-exit-test",
     feature = "arthur-store-test",
@@ -11440,5 +11454,504 @@ mod socket_teardown_tests {
         say(b"[ socket-teardown ] revoke: a copy's revoke keeps it, the original's frees it\n");
         say(b"[ socket-teardown ] PASS\n");
         0
+    }
+}
+
+/// OT-126 rung 1B: the playback fixture. It holds only the playback cap
+/// (found by kind), proves the ABI's refusals, plays the 2.000 s program
+/// through the public calls (the host oracle checks the captured WAV), and
+/// ends the stream by revoke. Each failing step returns its own code.
+#[cfg(feature = "audio-playback-test")]
+mod audio_playback_tests {
+    use super::*;
+    use libneo::audio_abi as abi;
+    use libneo::audio_fixture as fixture;
+    use libneo::{
+        CapRights, FileHandle, Handle, meta_rights, raw6, sys_audio_control, sys_audio_open,
+        sys_audio_query, sys_audio_write, sys_close, sys_derive, sys_revoke,
+    };
+
+    const EPERM: i64 = -1;
+    const EBADF: i64 = -9;
+    const EAGAIN: i64 = -11;
+    const EFAULT: i64 = -14;
+    const EBUSY: i64 = -16;
+    const EINVAL: i64 = -22;
+    const ENOTSUP: i64 = -95;
+
+    fn say(line: &str) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    /// The playback cap, found through the audio ABI itself (this kernel
+    /// has no `SYS_HANDLE_INFO`): a malformed config is EINVAL on the cap
+    /// and EBADF on any other kind of handle, and it opens nothing.
+    fn find_cap() -> Option<u32> {
+        let mut bad = config();
+        bad[0] = 0;
+        (0..64).find(|&i| sys_audio_open(i, &bad) == EINVAL)
+    }
+
+    fn config() -> [u8; abi::CONFIG_V1_SIZE] {
+        abi::encode_config(
+            abi::DIRECTION_PLAYBACK,
+            abi::Config {
+                rate_hz: 48_000,
+                channels: 2,
+                period_frames: 480,
+                period_count: 4,
+            },
+        )
+    }
+
+    fn expect(code: i32, got: i64, want: i64) -> Result<(), i32> {
+        if got == want {
+            Ok(())
+        } else {
+            let mut line = alloc::string::String::new();
+            let _ = core::fmt::write(
+                &mut line,
+                format_args!("audio-fixture: step {code} got {got} want {want}\n"),
+            );
+            say(&line);
+            Err(code)
+        }
+    }
+
+    fn refusals(cap: u32) -> Result<(), i32> {
+        let good = config();
+        let mut bad = good;
+        bad[0] = 2;
+        expect(10, sys_audio_open(cap, &bad), EINVAL)?;
+        let mut bad = good;
+        bad[8..12].copy_from_slice(&44_100u32.to_le_bytes());
+        expect(11, sys_audio_open(cap, &bad), ENOTSUP)?;
+        let mut bad = good;
+        bad[4] = abi::DIRECTION_CAPTURE;
+        expect(12, sys_audio_open(cap, &bad), ENOTSUP)?;
+        let mut bad = good;
+        bad[24] = 1;
+        expect(13, sys_audio_open(cap, &bad), EINVAL)?;
+        // SAFETY: the kernel reads 31 bytes of `good` at most (it refuses
+        // the length first); then a nonzero fourth argument; then a pointer
+        // into no mapping.
+        unsafe {
+            expect(
+                14,
+                raw6(
+                    abi::SYS_AUDIO_OPEN,
+                    cap as u64,
+                    good.as_ptr() as u64,
+                    31,
+                    0,
+                    0,
+                    0,
+                ),
+                EINVAL,
+            )?;
+            expect(
+                15,
+                raw6(
+                    abi::SYS_AUDIO_OPEN,
+                    cap as u64,
+                    good.as_ptr() as u64,
+                    32,
+                    1,
+                    0,
+                    0,
+                ),
+                EINVAL,
+            )?;
+            expect(
+                16,
+                raw6(abi::SYS_AUDIO_OPEN, cap as u64, 0x10, 32, 0, 0, 0),
+                EFAULT,
+            )?;
+            expect(
+                21,
+                raw6(
+                    abi::SYS_AUDIO_OPEN,
+                    cap as u64,
+                    good.as_ptr() as u64,
+                    32,
+                    0,
+                    0,
+                    7,
+                ),
+                EINVAL,
+            )?;
+        }
+        // No such handle; and a cap without SUBMIT.
+        expect(17, sys_audio_open(63, &good), EBADF)?;
+        let weak = sys_derive(
+            Handle(cap),
+            CapRights {
+                meta: meta_rights::USE | meta_rights::REVOKE,
+                semantic: abi::rights::QUERY,
+            },
+        )
+        .map_err(|_| 18)?;
+        expect(19, sys_audio_open(weak.0, &good), EPERM)?;
+        expect(20, sys_revoke(weak), 0)?;
+        Ok(())
+    }
+
+    fn stream_refusals(cap: u32, s: u32) -> Result<(), i32> {
+        expect(30, sys_audio_open(cap, &config()), EBUSY)?;
+        expect(31, sys_audio_query(s, abi::QUERY_STATE), 0)?;
+        expect(32, sys_audio_query(s, 9), EINVAL)?;
+        expect(33, sys_audio_control(s, 9), EINVAL)?;
+        expect(34, sys_audio_control(s, abi::ACTION_START), EAGAIN)?;
+        // The cap is not a stream, and a stream is not a cap.
+        expect(35, sys_audio_query(cap, abi::QUERY_STATE), EBADF)?;
+        expect(36, sys_audio_open(s, &config()), EBADF)?;
+        // SAFETY: a pointer into no mapping; then a frame count whose byte
+        // count can't be expressed (refused before any memory is read).
+        unsafe {
+            expect(
+                37,
+                raw6(abi::SYS_AUDIO_WRITE, s as u64, 0x10, 480, 0, 0, 0),
+                EFAULT,
+            )?;
+            expect(
+                38,
+                raw6(abi::SYS_AUDIO_WRITE, s as u64, 0x10, u64::MAX, 0, 0, 0),
+                EINVAL,
+            )?;
+        }
+        expect(39, sys_audio_write(s, &[]), 0)?;
+        // A child without CONTROL can't start or stop.
+        let weak = sys_derive(
+            Handle(s),
+            CapRights {
+                meta: meta_rights::USE | meta_rights::REVOKE,
+                semantic: abi::rights::SUBMIT | abi::rights::QUERY,
+            },
+        )
+        .map_err(|_| 40)?;
+        expect(41, sys_audio_control(weak.0, abi::ACTION_STOP), EPERM)?;
+        expect(42, sys_revoke(weak), 0)?;
+        // The stream still works after its child was revoked.
+        expect(43, sys_audio_query(s, abi::QUERY_STATE), 0)?;
+        Ok(())
+    }
+
+    /// `SYS_CLOSE` ends audio handles (relays 550 item 5, 551 F1): a
+    /// derived stream without REVOKE closes and leaves its parent playing;
+    /// closing the last handle frees the slot, so open, close, open works;
+    /// a derived cap without REVOKE closes too.
+    fn close_legs(cap: u32) -> Result<(), i32> {
+        let s = sys_audio_open(cap, &config());
+        if s < 0 {
+            return expect(80, s, 0);
+        }
+        let s = s as u32;
+        let child = sys_derive(
+            Handle(s),
+            CapRights {
+                meta: meta_rights::USE,
+                semantic: abi::rights::QUERY,
+            },
+        )
+        .map_err(|_| 81)?;
+        expect(82, sys_revoke(child), libneo::EPERM)?;
+        expect(83, sys_close(FileHandle(child.0)), 0)?;
+        expect(84, sys_audio_query(child.0, abi::QUERY_STATE), EBADF)?;
+        expect(85, sys_audio_query(s, abi::QUERY_STATE), 0)?;
+        expect(86, sys_audio_open(cap, &config()), EBUSY)?;
+        expect(87, sys_close(FileHandle(s)), 0)?;
+        expect(88, sys_audio_query(s, abi::QUERY_STATE), EBADF)?;
+        let again = sys_audio_open(cap, &config());
+        if again < 0 {
+            return expect(89, again, 0);
+        }
+        expect(90, sys_close(FileHandle(again as u32)), 0)?;
+        let weak_cap = sys_derive(
+            Handle(cap),
+            CapRights {
+                meta: meta_rights::USE,
+                semantic: abi::rights::SUBMIT,
+            },
+        )
+        .map_err(|_| 91)?;
+        expect(92, sys_close(FileHandle(weak_cap.0)), 0)?;
+        expect(93, sys_audio_open(weak_cap.0, &config()), EBADF)?;
+        Ok(())
+    }
+
+    /// Play the whole program: fill the queue, START once it is full, then
+    /// keep it fed; wait for every frame to complete, then STOP.
+    fn play(s: u32) -> Result<(), i32> {
+        let mut buf = [0u8; 1920];
+        let mut next: u32 = 0;
+        let mut started = false;
+        let mut spins: u64 = 0;
+        while next < fixture::FRAMES {
+            let want = ((fixture::FRAMES - next) as usize).min(480);
+            fixture::fill(next, &mut buf[..want * 4]);
+            let r = sys_audio_write(s, &buf[..want * 4]);
+            if r > 0 {
+                next += r as u32;
+                spins = 0;
+                continue;
+            }
+            if r != EAGAIN {
+                return expect(50, r, 1);
+            }
+            if !started {
+                expect(51, sys_audio_control(s, abi::ACTION_START), 0)?;
+                started = true;
+                continue;
+            }
+            if sys_audio_query(s, abi::QUERY_STATE) != abi::State::Running as i64 {
+                return expect(52, sys_audio_query(s, abi::QUERY_STATE), 1);
+            }
+            spins += 1;
+            if spins > 50_000_000 {
+                return Err(53);
+            }
+            libneo::sys_sched_yield();
+        }
+        // Every frame (the final silence included) completes; the ring then
+        // runs dry, which stops the stream as an underrun.
+        let mut spins: u64 = 0;
+        while sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES) < fixture::FRAMES as i64
+            || sys_audio_query(s, abi::QUERY_STATE) == abi::State::Running as i64
+        {
+            spins += 1;
+            if spins > 50_000_000 {
+                return Err(54);
+            }
+            libneo::sys_sched_yield();
+        }
+        expect(
+            55,
+            sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES),
+            fixture::FRAMES as i64,
+        )?;
+        expect(
+            56,
+            sys_audio_query(s, abi::QUERY_STATE),
+            abi::State::Xrun as i64,
+        )?;
+        expect(57, sys_audio_query(s, abi::QUERY_UNDERRUNS), 1)?;
+        expect(58, sys_audio_control(s, abi::ACTION_STOP), 0)?;
+        expect(59, sys_audio_query(s, abi::QUERY_STATE), 0)?;
+        Ok(())
+    }
+
+    fn run_inner() -> Result<(), i32> {
+        let cap = find_cap().ok_or(1)?;
+        refusals(cap)?;
+        let s = sys_audio_open(cap, &config());
+        if s < 0 {
+            return expect(2, s, 0);
+        }
+        let s = s as u32;
+        stream_refusals(cap, s)?;
+        play(s)?;
+        // Ending the stream's handle ends its authority at once.
+        expect(60, sys_revoke(Handle(s)), 0)?;
+        expect(61, sys_audio_query(s, abi::QUERY_STATE), EBADF)?;
+        close_legs(cap)?;
+        // A new stream (the old one is gone), granted to a second process
+        // without CONTROL; then revoke the cap above it: the stream dies in
+        // both processes.
+        let s2 = sys_audio_open(cap, &config());
+        if s2 < 0 {
+            return expect(62, s2, 0);
+        }
+        let s2 = s2 as u32;
+        expect(63, sys_audio_write(s2, &[0u8; 1920]), 480)?;
+        let (mine, theirs) = libneo::sys_chan_create().map_err(|_| 70)?;
+        let (_, worker) = libneo::sys_spawn("worker", &[theirs]).map_err(|_| 71)?;
+        expect(
+            72,
+            libneo::sys_grant(
+                mine,
+                Handle(s2),
+                CapRights {
+                    meta: meta_rights::USE | meta_rights::DERIVE,
+                    semantic: abi::rights::SUBMIT | abi::rights::QUERY,
+                },
+            ),
+            0,
+        )?;
+        let mut buf = [0u8; 8];
+        if libneo::sys_recv(mine, &mut buf) < 1 || buf[0] != b'1' {
+            return Err(73);
+        }
+        expect(64, sys_revoke(Handle(cap)), 0)?;
+        expect(65, sys_audio_query(s2, abi::QUERY_STATE), EBADF)?;
+        expect(66, sys_audio_write(s2, &[0u8; 1920]), EBADF)?;
+        if libneo::sys_send(mine, b"R") < 0 {
+            return Err(74);
+        }
+        match libneo::sys_wait(worker, 0) {
+            Ok(0) => {}
+            Ok(code) => return expect(75, code as i64, 0),
+            Err(e) => return expect(76, e, 0),
+        }
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        match run_inner() {
+            Ok(()) => {
+                say(
+                    "audio-fixture: refusals=ok program=96000 frames stop=ok revoke=ok close=ok cross-process=ok\n",
+                );
+                0
+            }
+            Err(code) => code,
+        }
+    }
+}
+
+/// OT-126 rung 1B, design §4.3 (underflow, STOP/restart, exit): program A
+/// plays whole and is starved into XRUN; an explicit START plays B, which
+/// is stopped mid-tone; C (a different program) plays whole and underruns;
+/// D is left running when this process exits. xtask matches the captured
+/// WAV against A, a prefix of B, C and a prefix of D, in that order, with
+/// nothing else but silence between them; the kernel checks the stream was
+/// torn down after the exit.
+#[cfg(feature = "audio-recovery-test")]
+mod audio_recovery_tests {
+    use super::*;
+    use libneo::audio_abi as abi;
+    use libneo::audio_fixture::{self as fixture, Program};
+    use libneo::{sys_audio_control, sys_audio_open, sys_audio_query, sys_audio_write};
+
+    const EAGAIN: i64 = -11;
+    const LIMIT: u64 = 50_000_000;
+
+    fn say(line: &str) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    fn config() -> [u8; abi::CONFIG_V1_SIZE] {
+        abi::encode_config(
+            abi::DIRECTION_PLAYBACK,
+            abi::Config {
+                rate_hz: 48_000,
+                channels: 2,
+                period_frames: 480,
+                period_count: 4,
+            },
+        )
+    }
+
+    fn find_cap() -> Option<u32> {
+        let mut bad = config();
+        bad[0] = 0;
+        (0..64).find(|&i| sys_audio_open(i, &bad) == -22)
+    }
+
+    fn q(s: u32, sel: u64) -> i64 {
+        sys_audio_query(s, sel)
+    }
+
+    fn check(code: i32, ok: bool) -> Result<(), i32> {
+        if ok { Ok(()) } else { Err(code) }
+    }
+
+    /// Write `p` from frame 0 up to `upto`, starting the stream once the
+    /// queue is full (or everything is written). Returns once all of it is
+    /// queued.
+    fn feed(s: u32, p: Program, upto: u32, code: i32) -> Result<(), i32> {
+        let mut buf = [0u8; 1920];
+        let mut next = 0;
+        let mut spins = 0;
+        let running = |s| q(s, abi::QUERY_STATE) == abi::State::Running as i64;
+        while next < upto {
+            let want = ((upto - next) as usize).min(480);
+            fixture::fill_program(p, next, &mut buf[..want * 4]);
+            let r = sys_audio_write(s, &buf[..want * 4]);
+            if r > 0 {
+                next += r as u32;
+                spins = 0;
+                continue;
+            }
+            check(code, r == EAGAIN)?;
+            if !running(s) {
+                check(code + 1, sys_audio_control(s, abi::ACTION_START) == 0)?;
+                continue;
+            }
+            spins += 1;
+            check(code + 2, spins < LIMIT)?;
+            libneo::sys_sched_yield();
+        }
+        if !running(s) {
+            check(code + 3, sys_audio_control(s, abi::ACTION_START) == 0)?;
+        }
+        Ok(())
+    }
+
+    fn wait(s: u32, code: i32, done: impl Fn(u32) -> bool) -> Result<(), i32> {
+        let mut spins = 0;
+        while !done(s) {
+            spins += 1;
+            check(code, spins < LIMIT)?;
+            libneo::sys_sched_yield();
+        }
+        Ok(())
+    }
+
+    fn run_inner() -> Result<(), i32> {
+        let cap = find_cap().ok_or(1)?;
+        let s = sys_audio_open(cap, &config());
+        check(2, s >= 0)?;
+        let s = s as u32;
+        let frames = fixture::SEGMENT_FRAMES as i64;
+
+        // A, whole, then nothing: the ring runs dry and the stream stops as
+        // an underrun.
+        feed(s, fixture::RECOVERY_A, fixture::SEGMENT_FRAMES, 10)?;
+        wait(s, 14, |s| q(s, abi::QUERY_STATE) == abi::State::Xrun as i64)?;
+        check(15, q(s, abi::QUERY_COMPLETED_FRAMES) == frames)?;
+        check(16, q(s, abi::QUERY_UNDERRUNS) == 1)?;
+        check(17, q(s, abi::QUERY_DISCONTINUITY) == 1)?;
+        // Stopped hardware stays stopped: XRUN needs an explicit START.
+        check(18, sys_audio_control(s, abi::ACTION_START) == EAGAIN)?;
+
+        // B: an explicit START, then STOP mid-tone.
+        feed(s, fixture::RECOVERY_B, fixture::RECOVERY_B_WRITTEN, 20)?;
+        wait(s, 24, |s| {
+            q(s, abi::QUERY_COMPLETED_FRAMES) >= frames + fixture::RECOVERY_B_STOP_AFTER as i64
+        })?;
+        check(25, sys_audio_control(s, abi::ACTION_STOP) == 0)?;
+        check(26, q(s, abi::QUERY_STATE) == abi::State::Stopped as i64)?;
+        let after_b = q(s, abi::QUERY_COMPLETED_FRAMES);
+        check(27, q(s, abi::QUERY_DISCONTINUITY) == 2)?;
+
+        // C, whole, then the second underrun. Nothing of B comes back.
+        feed(s, fixture::RECOVERY_C, fixture::SEGMENT_FRAMES, 30)?;
+        wait(s, 34, |s| q(s, abi::QUERY_STATE) == abi::State::Xrun as i64)?;
+        check(35, q(s, abi::QUERY_COMPLETED_FRAMES) == after_b + frames)?;
+        check(36, q(s, abi::QUERY_UNDERRUNS) == 2)?;
+        check(37, q(s, abi::QUERY_DISCONTINUITY) == 3)?;
+
+        // D: started, and left running when this process exits.
+        feed(s, fixture::RECOVERY_D, fixture::RECOVERY_D_WRITTEN, 40)?;
+        check(44, q(s, abi::QUERY_STATE) == abi::State::Running as i64)?;
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        match run_inner() {
+            Ok(()) => {
+                say("audio-recovery: a=underrun b=stopped c=underrun d=running-at-exit\n");
+                0
+            }
+            Err(code) => {
+                let mut line = alloc::string::String::new();
+                let _ = core::fmt::write(
+                    &mut line,
+                    format_args!("audio-recovery: failed step {code}\n"),
+                );
+                say(&line);
+                code
+            }
+        }
     }
 }
