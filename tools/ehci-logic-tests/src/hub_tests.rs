@@ -166,18 +166,15 @@ fn reset_is_done_only_when_connected_enabled_and_out_of_reset() {
 }
 
 #[test]
-fn ehci_drives_only_high_speed_children_directly() {
-    assert_eq!(
-        ehci_child_plan(ChildSpeed::High),
-        ChildPlan::Enumerate(ChildSpeed::High)
-    );
+fn ehci_reaches_slower_children_through_the_tt() {
+    assert_eq!(ehci_child_plan(ChildSpeed::High), ChildPlan::Direct);
     assert_eq!(
         ehci_child_plan(ChildSpeed::Full),
-        ChildPlan::NeedsSplit(ChildSpeed::Full)
+        ChildPlan::ThroughTt(ChildSpeed::Full)
     );
     assert_eq!(
         ehci_child_plan(ChildSpeed::Low),
-        ChildPlan::NeedsSplit(ChildSpeed::Low)
+        ChildPlan::ThroughTt(ChildSpeed::Low)
     );
     assert_eq!(ChildSpeed::Full.name(), "full-speed");
 }
@@ -311,7 +308,6 @@ mod walk {
         let r = walk_ports(
             hub,
             n,
-            ehci_child_plan,
             |h, p, _| {
                 h.ops.push(Op::Enumerate(p));
                 // The invariant: nobody else waits at the default address.
@@ -431,10 +427,10 @@ mod walk {
     }
 
     #[test]
-    fn slower_children_and_dead_resets_are_isolated() {
-        // A full-speed child (E2 doesn't drive it) and a reset that never
-        // enables: both isolated, and the high-speed child on port 3 is
-        // enumerated.
+    fn slower_children_are_enumerated_and_dead_resets_isolated() {
+        // E3: a full-speed child goes through the TT, so it is enumerated
+        // like any other. A reset that never enables is isolated, and the
+        // high-speed child on port 3 is enumerated.
         let mut hub = Hub::new(vec![
             Port {
                 full_speed: true,
@@ -448,16 +444,7 @@ mod walk {
         ]);
         let (r, outcomes) = run(&mut hub);
         assert_eq!(r, Ok(()));
-        assert_eq!(
-            outcomes[0],
-            (
-                1,
-                PortOutcome::NotDriven {
-                    speed: ChildSpeed::Full,
-                    isolated: true
-                }
-            )
-        );
+        assert_eq!(outcomes[0], (1, PortOutcome::Enumerated(ChildSpeed::Full)));
         assert!(matches!(
             outcomes[1],
             (2, PortOutcome::NotEnabled { isolated: true, .. })
@@ -484,5 +471,125 @@ mod walk {
             outcomes[0],
             (1, PortOutcome::ResetFailed { isolated: true })
         );
+    }
+}
+
+/// Relay 649 B1: CLEAR_TT_BUFFER after an interrupted split transaction.
+/// Values from USB 2.0 §11.24.2.3 (table 11-18), cross-checked against Linux
+/// `drivers/usb/core/hub.c` (master d14d00a5fea1, read for the bit layout):
+/// endpoint 3:0, device address 10:4, type 12:11, direction 15.
+mod tt_clear {
+    use super::*;
+
+    #[test]
+    fn the_request_bytes() {
+        // Bulk IN EP1 of device 7: 0x1 | 7 << 4 (0x70) | 2 << 11 (0x1000) |
+        // 1 << 15 (0x8000) = 0x9071.
+        assert_eq!(tt_buffer_value(7, 1, TT_EP_BULK, true), 0x9071);
+        // Bulk OUT EP2 of device 7: 0x2 | 0x70 | 0x1000 = 0x1072.
+        assert_eq!(tt_buffer_value(7, 2, TT_EP_BULK, false), 0x1072);
+        // Control EP0 of device 0x7f, IN: 0x7f << 4 = 0x7f0 | 0x8000 = 0x87f0.
+        assert_eq!(tt_buffer_value(0x7f, 0, TT_EP_CONTROL, true), 0x87f0);
+        // Out-of-range fields are masked, never spill into a neighbour.
+        assert_eq!(tt_buffer_value(0xff, 0x1f, 0x7, false), 0x1fff);
+        // UT_WRITE_CLASS_OTHER 0x23, UR_CLEAR_TT_BUFFER 0x08, wIndex 1 (a
+        // single TT), no data.
+        let r = clear_tt_buffer(0x9071);
+        assert_eq!(
+            (
+                r.bm_request_type,
+                r.b_request,
+                r.w_value,
+                r.w_index,
+                r.w_length
+            ),
+            (0x23, 0x08, 0x9071, 1, 0)
+        );
+    }
+
+    struct Fake {
+        accept: bool,
+        sent: Vec<Request>,
+    }
+
+    impl HubTransport for Fake {
+        fn request(&mut self, req: Request, _: &mut [u8]) -> Result<(), &'static str> {
+            self.sent.push(req);
+            if self.accept { Ok(()) } else { Err("stall") }
+        }
+        fn delay_ms(&mut self, _: u64) {}
+        fn now_ms(&mut self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_control_transfer_clears_both_directions() {
+        // Relay 656 input: FS device 7 behind single-TT hub 1,
+        // SET_CONFIGURATION(1) (no data stage; setup OUT, status IN). The
+        // old code sent only 0x0070 (OUT). Both: 0x0070 and 0x8070 (IN).
+        let (v, n) = tt_clear_values(7, 0, true, false);
+        assert_eq!(&v[..n], &[0x0070, 0x8070]);
+        // The setup direction doesn't matter for control: same pair.
+        let (v2, n2) = tt_clear_values(7, 0, true, true);
+        assert_eq!(&v2[..n2], &v[..n]);
+        // Bulk: its one direction (IN EP1 of device 7: 0x9071).
+        let (v, n) = tt_clear_values(7, 1, false, true);
+        assert_eq!(&v[..n], &[0x9071]);
+    }
+
+    /// A hub that accepts only the clears listed.
+    struct Picky {
+        accepts: Vec<u16>,
+        sent: Vec<u16>,
+    }
+
+    impl HubTransport for Picky {
+        fn request(&mut self, req: Request, _: &mut [u8]) -> Result<(), &'static str> {
+            self.sent.push(req.w_value);
+            if self.accepts.contains(&req.w_value) {
+                Ok(())
+            } else {
+                Err("stall")
+            }
+        }
+        fn delay_ms(&mut self, _: u64) {}
+        fn now_ms(&mut self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn both_control_clears_must_succeed() {
+        let (v, n) = tt_clear_values(7, 0, true, false);
+        let mut both = Picky {
+            accepts: vec![0x0070, 0x8070],
+            sent: Vec::new(),
+        };
+        assert!(clear_tt_all(&mut both, &v[..n]));
+        // Only the OUT one accepted: not cleared, so the TT gets blocked.
+        // Both are still sent.
+        let mut out_only = Picky {
+            accepts: vec![0x0070],
+            sent: Vec::new(),
+        };
+        assert!(!clear_tt_all(&mut out_only, &v[..n]));
+        assert_eq!(out_only.sent, vec![0x0070, 0x8070]);
+    }
+
+    #[test]
+    fn clear_tt_reports_whether_the_hub_accepted() {
+        let mut ok = Fake {
+            accept: true,
+            sent: Vec::new(),
+        };
+        assert!(clear_tt(&mut ok, 0x9071));
+        assert_eq!(ok.sent, vec![clear_tt_buffer(0x9071)]);
+        let mut refused = Fake {
+            accept: false,
+            sent: Vec::new(),
+        };
+        assert!(!clear_tt(&mut refused, 0x9071));
+        assert_eq!(refused.sent.len(), 1);
     }
 }

@@ -309,7 +309,8 @@ pub const fn qh_chars(c: EndpointChars) -> u32 {
 
 /// QH endpoint capabilities (dword 2): S-mask 7:0, C-mask 15:8, hub address
 /// 22:16, hub port 29:23, high-bandwidth multiplier 31:30 (1 transaction).
-/// E1 uses only high-speed endpoints on root ports: no hub, no C-mask.
+/// The hub fields name the high-speed hub whose transaction translator
+/// carries a full- or low-speed endpoint's split transactions (E3).
 pub const fn qh_caps(s_mask: u8, c_mask: u8, hub_addr: u8, hub_port: u8) -> u32 {
     s_mask as u32
         | ((c_mask as u32) << 8)
@@ -318,9 +319,251 @@ pub const fn qh_caps(s_mask: u8, c_mask: u8, hub_addr: u8, hub_port: u8) -> u32 
         | (1 << 30)
 }
 
+/// NAK reload for high-speed control and bulk queue heads.
+pub const ASYNC_NAK_RELOAD: u8 = 4;
+
+/// The endpoint a queue head serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueEndpoint {
+    /// EP0, at its first max packet for the target's speed.
+    Control,
+    Bulk {
+        endpoint: u8,
+        max_packet: u16,
+    },
+    Interrupt {
+        endpoint: u8,
+        max_packet: u16,
+    },
+}
+
+/// A queue head's static words and its schedule, computed in one place
+/// (relay 649 B2). The fields are private to this module, so the driver's
+/// `Queue::new` can only take what [`queue_params`] computed: a call site
+/// can't pass a hand-written caps word or the wrong schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueParams {
+    chars: u32,
+    caps: u32,
+    schedule: Schedule,
+    tt_hub: Option<u8>,
+}
+
+impl QueueParams {
+    pub const fn chars(self) -> u32 {
+        self.chars
+    }
+    pub const fn caps(self) -> u32 {
+        self.caps
+    }
+    pub const fn schedule(self) -> Schedule {
+        self.schedule
+    }
+    /// The high-speed hub whose TT carries this queue's split transactions
+    /// (`None` at high speed).
+    pub const fn tt_hub(self) -> Option<u8> {
+        self.tt_hub
+    }
+}
+
+/// The queue head for endpoint `ep` of the device at `address`, reached as
+/// `target` says: its characteristics word, its capabilities word (split
+/// fields and masks for a full/low-speed device behind a TT), and its schedule
+/// (interrupt endpoints on the periodic one, control and bulk on the async).
+pub const fn queue_params(target: Target, address: u8, ep: QueueEndpoint) -> QueueParams {
+    let (endpoint, max_packet, interrupt, toggle_from_qtd) = match ep {
+        QueueEndpoint::Control => (0, target.ep0_initial_max_packet(), false, true),
+        QueueEndpoint::Bulk {
+            endpoint,
+            max_packet,
+        } => (endpoint, max_packet, false, false),
+        QueueEndpoint::Interrupt {
+            endpoint,
+            max_packet,
+        } => (endpoint, max_packet, true, false),
+    };
+    QueueParams {
+        chars: qh_chars(EndpointChars {
+            address,
+            endpoint,
+            speed: target.speed,
+            toggle_from_qtd,
+            head_of_list: false,
+            max_packet: max_packet & 0x7ff,
+            nak_reload: target.nak_reload(interrupt, ASYNC_NAK_RELOAD),
+        }),
+        caps: target.endpoint_caps(interrupt),
+        schedule: if interrupt {
+            Schedule::Periodic
+        } else {
+            Schedule::Async
+        },
+        tt_hub: if target.split() {
+            Some(target.hub_addr)
+        } else {
+            None
+        },
+    }
+}
+
+/// What a control transfer's end needs (relay 656): reset the queue when work
+/// is still in flight or the wait timed out; recover the TT on a split queue
+/// whenever the transfer didn't simply succeed. That includes an error on the
+/// last (status) qTD, which retires cleanly with nothing left in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlEnd {
+    pub reset_queue: bool,
+    pub recover_tt: bool,
+}
+
+pub const fn control_end(
+    split: bool,
+    finished: bool,
+    in_flight: usize,
+    any_error: bool,
+) -> ControlEnd {
+    let reset_queue = !finished || in_flight != 0;
+    ControlEnd {
+        reset_queue,
+        recover_tt: split && (reset_queue || any_error),
+    }
+}
+
+/// Translators that may not be used: CLEAR_TT_BUFFER failed after an
+/// interrupted split transaction through them (relay 649 B1). Keyed by
+/// controller and hub address (every hub runs with a single TT). Fail
+/// closed: once the table is full, every translator reads as blocked.
+#[derive(Clone, Copy, Debug)]
+pub struct TtBlocks {
+    slots: [Option<(u8, u8)>; 16],
+    saturated: bool,
+}
+
+impl TtBlocks {
+    pub const fn new() -> Self {
+        TtBlocks {
+            slots: [None; 16],
+            saturated: false,
+        }
+    }
+
+    pub fn block(&mut self, ctrl: u8, hub: u8) {
+        if self.is_blocked(ctrl, hub) {
+            return;
+        }
+        match self.slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => *slot = Some((ctrl, hub)),
+            None => self.saturated = true,
+        }
+    }
+
+    pub fn is_blocked(&self, ctrl: u8, hub: u8) -> bool {
+        self.saturated || self.slots.contains(&Some((ctrl, hub)))
+    }
+}
+
+impl Default for TtBlocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The S-mask for a high-speed interrupt endpoint polled once per frame:
 /// microframe 0. (A poll interval below one frame is rounded up to a frame.)
 pub const HS_INTERRUPT_SMASK: u8 = 0x01;
+
+/// Split interrupt endpoints (E3, THINK E3 row): the start-split in
+/// microframe 0, the complete-splits in microframes 2, 3 and 4.
+pub const SPLIT_INTERRUPT_SMASK: u8 = 0x01;
+pub const SPLIT_INTERRUPT_CMASK: u8 = 0x1c;
+
+/// Where a device sits, as its queue heads need it: its speed and, for a
+/// full- or low-speed device, the high-speed hub and port whose TT it is
+/// reached through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub speed: Eps,
+    pub hub_addr: u8,
+    pub hub_port: u8,
+}
+
+impl Target {
+    /// A target from the host seam's view of a device (`usb::host::Link`):
+    /// its speed and, below high speed, its TT's hub address and port. A
+    /// full/low-speed device with no TT has nowhere to be reached on EHCI
+    /// without a companion controller; it maps to `None`.
+    pub const fn from_link(speed: Eps, tt: Option<(u8, u8)>) -> Option<Target> {
+        match (speed, tt) {
+            (Eps::High, _) => Some(Target::HIGH),
+            (_, Some((hub_addr, hub_port))) => Some(Target {
+                speed,
+                hub_addr,
+                hub_port,
+            }),
+            (_, None) => None,
+        }
+    }
+
+    /// A high-speed device (on a root port or behind a high-speed hub): no TT.
+    pub const HIGH: Target = Target {
+        speed: Eps::High,
+        hub_addr: 0,
+        hub_port: 0,
+    };
+
+    /// True when transfers to this device are split transactions.
+    pub const fn split(self) -> bool {
+        !matches!(self.speed, Eps::High)
+    }
+
+    /// EP0's max packet size before the device descriptor says otherwise
+    /// (USB 2.0 §5.5.3): 64 at high speed, 8 below it.
+    pub const fn ep0_initial_max_packet(self) -> u16 {
+        if self.split() { 8 } else { 64 }
+    }
+
+    /// NAK reload for one of this device's queue heads: `async_reload` for a
+    /// high-speed control or bulk endpoint, 0 for an interrupt endpoint and
+    /// for every split endpoint (NAK throttling applies to high-speed
+    /// transactions only; NetBSD `ehci.c` does the same, read for principle).
+    pub const fn nak_reload(self, interrupt: bool, async_reload: u8) -> u8 {
+        if interrupt || self.split() {
+            0
+        } else {
+            async_reload
+        }
+    }
+
+    /// The capabilities word for one of this device's endpoints. A high-speed
+    /// interrupt endpoint is polled in microframe 0; a split one starts in
+    /// microframe 0 and completes in 2–4. Async (control and bulk) endpoints
+    /// have zero masks; a split one still names its hub and port.
+    pub const fn endpoint_caps(self, interrupt: bool) -> u32 {
+        match (self.split(), interrupt) {
+            (false, false) => qh_caps(0, 0, 0, 0),
+            (false, true) => qh_caps(HS_INTERRUPT_SMASK, 0, 0, 0),
+            (true, false) => qh_caps(0, 0, self.hub_addr, self.hub_port),
+            (true, true) => qh_caps(
+                SPLIT_INTERRUPT_SMASK,
+                SPLIT_INTERRUPT_CMASK,
+                self.hub_addr,
+                self.hub_port,
+            ),
+        }
+    }
+}
+
+/// bMaxPacketSize0 from the first 8 bytes of a device descriptor, as EP0's
+/// max packet: 8, 16, 32 or 64 at full speed; always 8 at low speed (USB 2.0
+/// §5.5.3). Anything else is taken as 8.
+pub const fn ep0_max_packet(speed: Eps, b_max_packet_size0: u8) -> u16 {
+    match (speed, b_max_packet_size0) {
+        (Eps::Low, _) => 8,
+        (Eps::High, _) => 64,
+        (Eps::Full, 8 | 16 | 32 | 64) => b_max_packet_size0 as u16,
+        (Eps::Full, _) => 8,
+    }
+}
 
 /// Byte offsets inside a QH: horizontal link, characteristics, capabilities,
 /// current qTD, then the overlay (a qTD image) from 0x10.

@@ -21,6 +21,8 @@ pub const REQ_GET_STATUS: u8 = 0x00;
 pub const REQ_CLEAR_FEATURE: u8 = 0x01;
 pub const REQ_SET_FEATURE: u8 = 0x03;
 pub const REQ_GET_DESCRIPTOR: u8 = 0x06;
+/// CLEAR_TT_BUFFER (USB 2.0 §11.24.2.3; NetBSD and FreeBSD `UR_CLEAR_TT_BUFFER`).
+pub const REQ_CLEAR_TT_BUFFER: u8 = 0x08;
 
 /// Descriptor type of the hub descriptor.
 pub const DESC_HUB: u8 = 0x29;
@@ -234,22 +236,22 @@ impl PortStatus {
     }
 }
 
-/// What a hub driver does with a reset port's device.
+/// How an EHCI hub driver reaches a reset port's device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChildPlan {
-    /// Address and describe it.
-    Enumerate(ChildSpeed),
-    /// A full- or low-speed device behind a high-speed hub on EHCI: it needs
-    /// split transactions through the hub's TT (slice E3). Named, not driven.
-    NeedsSplit(ChildSpeed),
+    /// A high-speed device: addressed directly.
+    Direct,
+    /// A full- or low-speed device behind a high-speed hub: every transfer is
+    /// a split transaction through the hub's TT (slice E3).
+    ThroughTt(ChildSpeed),
 }
 
-/// The EHCI rule for a child of a high-speed hub: a high-speed child is driven
-/// directly; anything slower goes through the TT, which is E3.
+/// The EHCI rule for a child of a high-speed hub: a high-speed child is
+/// driven directly; anything slower goes through the hub's TT.
 pub fn ehci_child_plan(speed: ChildSpeed) -> ChildPlan {
     match speed {
-        ChildSpeed::High => ChildPlan::Enumerate(speed),
-        other => ChildPlan::NeedsSplit(other),
+        ChildSpeed::High => ChildPlan::Direct,
+        other => ChildPlan::ThroughTt(other),
     }
 }
 
@@ -306,11 +308,6 @@ pub enum PortOutcome {
         status: u16,
         isolated: bool,
     },
-    /// A child this controller can't drive here (E2: slower than high speed).
-    NotDriven {
-        speed: ChildSpeed,
-        isolated: bool,
-    },
     /// The child's enumeration failed.
     EnumerationFailed {
         isolated: bool,
@@ -325,7 +322,6 @@ impl PortOutcome {
         match self {
             PortOutcome::ResetFailed { isolated }
             | PortOutcome::NotEnabled { isolated, .. }
-            | PortOutcome::NotDriven { isolated, .. }
             | PortOutcome::EnumerationFailed { isolated } => isolated,
             _ => true,
         }
@@ -334,19 +330,18 @@ impl PortOutcome {
 
 /// Walk ports `1..=ports` (already powered): reset each connected one in
 /// turn and hand its device to `enumerate`, which addresses it (so it no
-/// longer answers at the default address). `plan` says which speeds are
-/// driven here. Every port given up on is isolated (`isolate_port`); if that
+/// longer answers at the default address); a slower child goes through the
+/// hub's TT (E3), so every speed is enumerated. Every port given up on is isolated (`isolate_port`); if that
 /// can't be confirmed the walk stops and returns `Err(port)`, before any
 /// later port is reset. `report` gets every port's outcome.
 pub fn walk_ports<T: HubTransport>(
     t: &mut T,
     ports: u8,
-    plan: impl Fn(ChildSpeed) -> ChildPlan,
     mut enumerate: impl FnMut(&mut T, u8, ChildSpeed) -> Result<(), &'static str>,
     mut report: impl FnMut(u8, PortOutcome),
 ) -> Result<(), u8> {
     for p in 1..=ports.min(MAX_PORTS) {
-        let outcome = walk_one(t, p, &plan, &mut enumerate);
+        let outcome = walk_one(t, p, &mut enumerate);
         report(p, outcome);
         if !outcome.may_continue() {
             return Err(p);
@@ -358,7 +353,6 @@ pub fn walk_ports<T: HubTransport>(
 fn walk_one<T: HubTransport>(
     t: &mut T,
     p: u8,
-    plan: &impl Fn(ChildSpeed) -> ChildPlan,
     enumerate: &mut impl FnMut(&mut T, u8, ChildSpeed) -> Result<(), &'static str>,
 ) -> PortOutcome {
     let status = match port_status(t, p) {
@@ -401,16 +395,91 @@ fn walk_one<T: HubTransport>(
         };
     };
     t.delay_ms(RESET_RECOVERY_MS);
-    match plan(speed) {
-        ChildPlan::NeedsSplit(speed) => PortOutcome::NotDriven {
-            speed,
+    match enumerate(t, p, speed) {
+        Ok(()) => PortOutcome::Enumerated(speed),
+        Err(_) => PortOutcome::EnumerationFailed {
             isolated: isolate_port(t, p),
         },
-        ChildPlan::Enumerate(speed) => match enumerate(t, p, speed) {
-            Ok(()) => PortOutcome::Enumerated(speed),
-            Err(_) => PortOutcome::EnumerationFailed {
-                isolated: isolate_port(t, p),
-            },
-        },
     }
+}
+
+// --- Transaction-translator recovery (relay 649 B1) ----------------------------
+//
+// A control or bulk split transaction that is interrupted (a timeout, or an
+// error the host saw) can leave the hub's TT buffer for that endpoint busy.
+// The host resets its own queue head, but only CLEAR_TT_BUFFER to the hub
+// frees the translator side; until then the TT is not reused.
+
+/// Endpoint types as CLEAR_TT_BUFFER encodes them (USB 2.0 table 9-13).
+pub const TT_EP_CONTROL: u8 = 0;
+pub const TT_EP_BULK: u8 = 2;
+
+/// CLEAR_TT_BUFFER's wValue (USB 2.0 §11.24.2.3, table 11-18): endpoint
+/// number 3:0, device address 10:4, endpoint type 12:11, direction 15 (1 =
+/// IN). Linux `drivers/usb/core/hub.c` (master d14d00a5fea1,
+/// `usb_hub_clear_tt_buffer`) builds the same bits. FreeBSD
+/// `sys/dev/usb/usb_request.c` (main 8b2291704128) shifts the type by 12,
+/// which disagrees with the table; we follow the table. For control (type 0)
+/// the two agree.
+pub const fn tt_buffer_value(address: u8, endpoint: u8, ep_type: u8, dir_in: bool) -> u16 {
+    (endpoint as u16 & 0xf)
+        | ((address as u16 & 0x7f) << 4)
+        | ((ep_type as u16 & 0x3) << 11)
+        | ((dir_in as u16) << 15)
+}
+
+/// CLEAR_TT_BUFFER: class, to "other" (bmRequestType 0x23), wIndex the TT
+/// port. That is 1: we never select a multi-TT hub's alternate setting, so
+/// every hub runs with a single TT (USB 2.0 §11.14.1.3; Linux and FreeBSD
+/// both send 1 for a single-TT hub).
+pub fn clear_tt_buffer(value: u16) -> Request {
+    Request {
+        bm_request_type: RT_WRITE_CLASS_OTHER,
+        b_request: REQ_CLEAR_TT_BUFFER,
+        w_value: value,
+        w_index: 1,
+        w_length: 0,
+    }
+}
+
+/// Send CLEAR_TT_BUFFER for `value`. True only if the hub accepted it.
+pub fn clear_tt<T: HubTransport>(t: &mut T, value: u16) -> bool {
+    t.request(clear_tt_buffer(value), &mut []).is_ok()
+}
+
+/// The CLEAR_TT_BUFFER values an interrupted split transfer needs (relay
+/// 656). A control transfer runs both ways (its status stage runs opposite
+/// to its data, or IN when there is none), so both of its buffers are
+/// cleared, OUT then IN, as Linux does for a control pipe. A bulk endpoint
+/// has one direction. Returns the values and how many are used.
+pub const fn tt_clear_values(
+    address: u8,
+    endpoint: u8,
+    control: bool,
+    dir_in: bool,
+) -> ([u16; 2], usize) {
+    if control {
+        (
+            [
+                tt_buffer_value(address, endpoint, TT_EP_CONTROL, false),
+                tt_buffer_value(address, endpoint, TT_EP_CONTROL, true),
+            ],
+            2,
+        )
+    } else {
+        (
+            [tt_buffer_value(address, endpoint, TT_EP_BULK, dir_in), 0],
+            1,
+        )
+    }
+}
+
+/// Send every clear in `values`; true only if the hub accepted all of them.
+/// All are sent even after a refusal, so each buffer gets its chance.
+pub fn clear_tt_all<T: HubTransport>(t: &mut T, values: &[u16]) -> bool {
+    let mut all = true;
+    for &v in values {
+        all &= clear_tt(t, v);
+    }
+    all
 }
