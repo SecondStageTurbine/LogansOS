@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -135,7 +136,7 @@ fn bind_inner(
         _claimed: claimed,
         int_in,
         report_buf: report_buf.clone(),
-        report_table: [const { None }; super::host::SLOT_TABLE],
+        report_table: Box::new([const { None }; super::host::SLOT_TABLE]),
         decoder: BootKeyboardDecoder::new(),
         #[cfg(feature = "atrium-input-routing")]
         event_decoder: BootKeyEventDecoder::new(),
@@ -257,7 +258,10 @@ struct Inner {
     _claimed: Claimed,
     int_in: Pipe,
     report_buf: Arc<DmaBuffer>,
-    report_table: [Option<usize>; super::host::SLOT_TABLE],
+    /// On the heap (B-30): a kilobyte inline made `Inner` 1,272 B, and the
+    /// by-value moves of it into the lock and the `Arc` gave `bind_inner` a
+    /// 14 KB frame on the 32 KiB kthread stack of the hotplug path.
+    report_table: Box<[Option<usize>; super::host::SLOT_TABLE]>,
     decoder: BootKeyboardDecoder,
     #[cfg(feature = "atrium-input-routing")]
     event_decoder: BootKeyEventDecoder,
