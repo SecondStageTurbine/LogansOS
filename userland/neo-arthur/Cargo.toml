@@ -103,6 +103,10 @@ atrium-apps-browser = ["desktop-home"]
 atrium-terminal = ["desktop-home", "libneo/atrium-terminal"]
 # OT-67 E2: the `open editor` line launches the editor (module 7).
 atrium-editor = ["desktop-home", "libneo/atrium-editor"]
+# A2: Home's `files` and `settings` intents (and `open files` / `open
+# settings`) are answered "not available yet" and launch nothing, until F1 and
+# S1 add those modules.
+atrium-launcher = ["desktop-home"]
 # PR #15 review item 3 boot test: once the probe app is open, Arthur commits
 # back to back for a while (each commit waits for its reply), so his channel
 # is never quiet; the probe app's turns must still come.

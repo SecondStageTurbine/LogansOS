@@ -91,7 +91,9 @@ desktop-pointer = ["desktop-home"]
 # beside Arthur. The probe app is launched through Arthur's LaunchCap, takes
 # its own turns, and Super+Tab moves the front between the clients. Off:
 # today's Arthur-only WM.
-atrium-apps = ["desktop-pointer"]
+# A2: the Spine's app chips (Terminal, Files, Settings) with their looks, a
+# click on a chip launching or switching to its app (neo-atrium's `app-chips`).
+atrium-apps = ["desktop-pointer", "neo-atrium/app-chips"]
 # OT-61 L5: the browser takes slot 2 of the client table (MODULE_BROWSER,
 # /modules/neo-browser), connected like the probe app.
 atrium-apps-browser = ["atrium-apps"]
@@ -101,7 +103,7 @@ atrium-apps-browser = ["atrium-apps"]
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §2, §6). Off, none of it is
 # compiled (§7).
 atrium-terminal = ["atrium-apps", "libneo/atrium-terminal"]
-# OT-67 E2: the text editor in the client table (module 7, slot 3), launched
+# OT-67 E2: the text editor in the client table (module 7, slot 4), launched
 # from Arthur's `open editor` line with the file `editor_launch` names (the
 # seam Files' "open with" and the Spine chip replace in E2b)
 # (docs/THINK-2026-10-29-ot67-editor.md §7). Off, none of it is compiled.
@@ -357,6 +359,10 @@ lock-park-test = ["lock-boot-test"]
 # `login_terminal_lock` (L1a.3): the lock with the terminal window in front
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §6).
 lock-terminal-test = ["lock-boot-test", "atrium-terminal"]
+# A2 (`login_switch_lock`): the terminal's first launch holds the SAK latch
+# for 2 s, so the scenario's Super+Tab and Super+L come out of one take: the
+# switch is due in the turn the lock engages, and is dropped (Muse, #98).
+lock-switch-test = ["lock-terminal-test"]
 # `login_settings_store` (OT-88 S1): the store's boot test. A setting's minute is
 # four seconds (the idle lock fires at the chosen time, scaled); the session
 # ends at the first unlock.
