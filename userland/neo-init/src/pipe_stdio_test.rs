@@ -86,6 +86,25 @@ fn yes(b: bool) -> &'static [u8] {
     if b { b"true" } else { b"false" }
 }
 
+/// `v` in decimal, appended to `out`.
+fn push_i64(out: &mut Vec<u8>, v: i64) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    let mut u = v.unsigned_abs();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[i..]);
+}
+
 fn say_i64(v: i64) {
     let mut buf = [0u8; 24];
     let mut i = buf.len();
@@ -204,17 +223,23 @@ fn leg_kill() -> bool {
     let in_epipe = sys_pipe_write(c.in_wr, b"x", PIPE_NONBLOCK) == EPIPE;
     close(c.in_wr);
     close(c.out_rd);
-    say(b"PIPE_STDIO kill parked=");
-    say(yes(parked));
-    say(b" kill=");
-    say_i64(kill);
-    say(b" reaped=");
-    say(yes(reaped));
-    say(b" out_eof=");
-    say(yes(out_eof));
-    say(b" in_epipe=");
-    say(yes(in_epipe));
-    say(b"\n");
+    // One write for the whole line: the kernel reports the kill's end from
+    // another CPU about now ("kill of pid=N completed"), and a line sent in
+    // pieces lets that land in the middle of this one, which the runner
+    // then cannot match (seen in CI on PR #273, four attempts of four).
+    let mut line = Vec::new();
+    line.extend_from_slice(b"PIPE_STDIO kill parked=");
+    line.extend_from_slice(yes(parked));
+    line.extend_from_slice(b" kill=");
+    push_i64(&mut line, kill);
+    line.extend_from_slice(b" reaped=");
+    line.extend_from_slice(yes(reaped));
+    line.extend_from_slice(b" out_eof=");
+    line.extend_from_slice(yes(out_eof));
+    line.extend_from_slice(b" in_epipe=");
+    line.extend_from_slice(yes(in_epipe));
+    line.push(b'\n');
+    say(&line);
     parked && kill == 0 && reaped && out_eof && in_epipe
 }
 

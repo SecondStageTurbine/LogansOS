@@ -1249,6 +1249,7 @@ pub fn phase2_perf_proxy_counters() -> Phase2PerfProxyCounters {
 /// kernel stack (0: it owns none).
 #[cfg(any(
     feature = "neo-test-kthread-stack-overflow",
+    feature = "neo-test-fatal-report-holding-serial",
     feature = "neo-test-sink-gate-panic"
 ))]
 pub fn current_stack_floor_for_test() -> u64 {

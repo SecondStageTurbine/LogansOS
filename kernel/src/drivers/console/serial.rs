@@ -552,6 +552,13 @@ pub fn enter_panic() {
 /// try-locks.
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
 fn print_panicking(args: fmt::Arguments) {
+    print_unlocked(args);
+    crate::log::write_fmt_panicking(args);
+}
+
+/// [`print_panicking`]'s screen and UART halves, without the log sink.
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
+fn print_unlocked(args: fmt::Arguments) {
     #[cfg(feature = "fb-progress-console")]
     crate::drivers::fb::progress::write_fmt(args);
     #[cfg(all(
@@ -587,7 +594,44 @@ fn print_panicking(args: fmt::Arguments) {
             None => {}
         }
     });
-    crate::log::write_fmt_panicking(args);
+}
+
+/// OT-134 F0a: the line of a **terminal NMI**. The NMI halts this CPU and
+/// the machine goes on, so this is not a fatal report for the machine: the
+/// log sink is not shut, and the line takes the ordinary log route, which on
+/// this CPU only stages (B-38's terminal mark, set before this), for another
+/// CPU to write out. What it shares with a fatal line: the screen and the
+/// UART never wait for `SERIAL`, which the interrupted code may hold, and a
+/// CPU that does not own a claimed panic halts at the gate.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn print_terminal(args: fmt::Arguments) {
+    #[cfg(serial_b0)]
+    let _ = gate(Entry::Print);
+    #[cfg(any(feature = "fb-progress-console", serial_b0))]
+    {
+        print_unlocked(args);
+        crate::log::write_fmt(args);
+    }
+    #[cfg(not(any(feature = "fb-progress-console", serial_b0)))]
+    _print(args);
+}
+
+/// OT-134 F0: a line of a fatal trap's report, printed where the trap was
+/// taken. Like a panic's lines it never waits for `SERIAL`, whose holder may
+/// be the very code that faulted; it claims nothing, so other CPUs go on
+/// printing. In a kernel with neither panic route (`serial-panic-blocking`)
+/// it is an ordinary print.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn print_fatal(args: fmt::Arguments) {
+    // If a panic is already claimed by another CPU, this CPU halts here,
+    // as it would at any print (B0's gate: one owner writes unlocked,
+    // CP-125). With no panic, or as its owner, the line goes out.
+    #[cfg(serial_b0)]
+    let _ = gate(Entry::Print);
+    #[cfg(any(feature = "fb-progress-console", serial_b0))]
+    print_panicking(args);
+    #[cfg(not(any(feature = "fb-progress-console", serial_b0)))]
+    _print(args);
 }
 
 /// `fb_panic_holding_serial` control: the panic path waits for `SERIAL` (the
@@ -607,6 +651,13 @@ pub fn panic_holding_lock_for_test() -> ! {
     let guard = SERIAL.lock();
     core::mem::forget(guard);
     panic!("fb_panic_holding_serial: panicked holding SERIAL");
+}
+
+/// `fatal_report_holding_serial`: take `SERIAL` and keep it, as code that
+/// faults in the middle of a print would.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+pub fn hold_lock_for_test() {
+    core::mem::forget(SERIAL.lock());
 }
 
 /// `ot90_stop_wedged`: take `SERIAL` (waiting for a holder to finish) and
@@ -665,6 +716,18 @@ pub fn _print(args: fmt::Arguments) {
     #[cfg(feature = "fb-progress-console")]
     if PANICKING.load(Ordering::Acquire) {
         print_panicking(args);
+        return;
+    }
+    // OT-134 F0: a test kernel's fatal trap does not panic; what it and the
+    // harness print afterwards must not wait for `SERIAL` either. (In the
+    // product the trap panics at once, and the panic's claim routes.)
+    #[cfg(all(
+        feature = "neo-test",
+        not(feature = "fatal-report-flushes"),
+        any(feature = "fb-progress-console", serial_b0)
+    ))]
+    if crate::log::fatal_report_begun() {
+        print_fatal(args);
         return;
     }
     #[cfg(feature = "power-stop-cpus")]
@@ -1167,6 +1230,23 @@ macro_rules! serial_println {
     () => { $crate::serial_print!("\n") };
     ($($arg:tt)*) => {
         $crate::drivers::console::serial::_print(format_args!("{}\n", format_args!($($arg)*)));
+    };
+}
+
+/// A line of a fatal trap's report (OT-134 F0): never waits for the serial
+/// lock. With the kill-switch `fatal-report-flushes` it is `serial_println!`.
+#[cfg(not(feature = "fatal-report-flushes"))]
+#[macro_export]
+macro_rules! fatal_println {
+    ($($arg:tt)*) => {
+        $crate::drivers::console::serial::print_fatal(format_args!("{}\n", format_args!($($arg)*)));
+    };
+}
+#[cfg(feature = "fatal-report-flushes")]
+#[macro_export]
+macro_rules! fatal_println {
+    ($($arg:tt)*) => {
+        $crate::serial_println!($($arg)*);
     };
 }
 

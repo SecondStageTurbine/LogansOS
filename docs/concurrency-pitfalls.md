@@ -5143,6 +5143,18 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   two). `panic_serial_other_cpu_halts`, `_isr` and `_bytes`: a live writer halts at that entry point's
   gate. `panic_serial_wedged_other`: a silent holder; the panic text arrives whole, and an NMI to the
   holder halts at the gate. Kill-switch `serial-panic-blocking`: the holding and wedged legs time out.
+- **Limits for a trap's own lines (OT-134 F0a, relay 1069 item 3).** The gate admits; it does not exclude. A
+  fatal trap's lines (`serial::print_fatal`) and a terminal NMI's line (`serial::print_terminal`) pass it like any
+  other writer, so two cases are open, both older than F0a:
+  - **A framebuffer build has no gate.** `serial_b0` is false with `fb-progress-console` (`kernel/build.rs`), so
+    the gate is compiled out there. With CPU A's panic claimed and printing, an NMI on CPU B is not halted: the
+    screen half returns on another owner, but the UART half still writes, by a try of `SERIAL` and then the
+    lock-free handle. Both CPUs can print.
+  - **In a serial-B0 build a claim can land after the gate's load.** CPU B reads "no panic" at the gate; CPU A then
+    claims; B goes on through its one section with no second check. If B holds `SERIAL`, A writes through the
+    lock-free handle while B writes.
+
+  Neither is closed here. OT-134 F0b gives every fatal report one shared claim, and that claim owns both.
 - **Source.** Ours (B0's relays 970, 976, 982, 994). Linux's 8250 console takes the same trade on oops: with
   `oops_in_progress` it only tries the port lock and writes either way. Read for the principle only.
 
@@ -5326,6 +5338,24 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     prints there would fault. #265's route (`stage_route::must_stage`, CP-127) closes it: such a handler marks GS
     unknown first (`held::enter_unknown_gs`), and with GS unknown the route stages without reading the bit. B-38
     adds nothing of its own here.
+  - **A flush called on a terminal CPU (OT-134 F0a, relay 1069 item 1).** The terminal mark stages that CPU's
+    prints, but a flush is not a print. Once the terminal NMI stopped setting the machine-wide fatal flag (so that
+    another CPU can still write its line out), nothing kept its CPU from `log::flush`: the test kernels' NMI tail
+    reaches one through `scenario::phase` and through `debug_exit`, takes the sink's two waiting locks, which the
+    interrupted code may hold, and writes the disk. So every route to the device asks
+    `block_sink::terminal_cpu_never_flushes` first, before any lock: `flush` (ahead of its waiting locks),
+    `flush_pending`, `panic_flush`, `flush_locked` (the lines stay staged for another CPU) and the degradation
+    marker. `scenario::phase` draws nothing on such a CPU either (the indicator waits for the framebuffer lock). No
+    product path flushes from an NMI; the rule is there so no later caller can. Discriminators:
+    `fatal_report_nmi_sink` (a sink installed and holding lines, the NMI's test tail, then an explicit `flush` and
+    `flush_pending`; pass: no flush reached the device) and `fatal_report_nmi_holding_fb` (the framebuffer lock
+    held; pass: the tail finishes). Control `fatal-report-terminal-flushes`: the first fails
+    `reason=nmi_tail_flushed`, the second times out at the indicator. Not exercised: the tail with the sink's lock
+    held (the same early return in `flush` covers it; the first control shows that return is what stops the call).
+    One more waiting call sat in the same tail (relay 1071): with `serial-timing`, the test exit prints its timing
+    summary by an ordinary print, which waits for the serial lock the interrupted code may hold. The exit skips
+    that summary on a terminal CPU. `fatal_report_nmi_timing`: the NMI with the serial lock held and
+    `serial-timing` on must reach the exit port; under the same control it times out after its PASS line.
 - **Where the lines go.** They stay in the one staging buffer with every other line (it is not per thread) and go
   out at the next flush after the gate is released: a print that fills the buffer, `flush_pending` (the admission
   path, the reaper), `log::flush`, or the panic path's drain. A thread that exits loses nothing. A panic while no

@@ -378,6 +378,13 @@ fn console_barrier() {
     drop(FB.lock());
 }
 
+/// `fatal_report_holding_fb`: take the framebuffer lock and keep it, as
+/// code that faults in the middle of a draw would.
+#[cfg(feature = "neo-test-fatal-report-holding-fb")]
+pub fn hold_lock_for_test() {
+    core::mem::forget(FB.lock());
+}
+
 /// Whether the framebuffer lock is held (panic takeover).
 #[cfg(feature = "fb-progress-console")]
 fn fb_locked() -> bool {

@@ -300,6 +300,38 @@ const SCENARIO: &str = "irq_xmm_preserve";
 #[cfg(feature = "neo-test-xsave-area-over-cap")]
 const SCENARIO: &str = "xsave_area_over_cap";
 #[cfg(all(
+    feature = "neo-test-fatal-report-holding-serial",
+    not(feature = "neo-test-fatal-report-no-flush"),
+    not(feature = "neo-test-fatal-report-nmi"),
+    not(feature = "neo-test-fatal-report-holding-fb")
+))]
+const SCENARIO: &str = "fatal_report_holding_serial";
+#[cfg(all(
+    feature = "neo-test-fatal-report-nmi",
+    not(feature = "neo-test-fatal-report-nmi-sink"),
+    not(feature = "neo-test-fatal-report-nmi-holding-fb"),
+    not(feature = "neo-test-fatal-report-nmi-timing")
+))]
+const SCENARIO: &str = "fatal_report_nmi";
+#[cfg(feature = "neo-test-fatal-report-nmi-timing")]
+const SCENARIO: &str = "fatal_report_nmi_timing";
+#[cfg(feature = "neo-test-fatal-report-nmi-sink")]
+const SCENARIO: &str = "fatal_report_nmi_sink";
+#[cfg(feature = "neo-test-fatal-report-nmi-holding-fb")]
+const SCENARIO: &str = "fatal_report_nmi_holding_fb";
+#[cfg(all(
+    feature = "neo-test-fatal-report-holding-fb",
+    not(feature = "neo-test-fatal-report-nmi-holding-fb")
+))]
+const SCENARIO: &str = "fatal_report_holding_fb";
+#[cfg(all(
+    feature = "neo-test-fatal-report-no-flush",
+    not(feature = "neo-test-fatal-report-holding-sink")
+))]
+const SCENARIO: &str = "fatal_report_no_flush";
+#[cfg(feature = "neo-test-fatal-report-holding-sink")]
+const SCENARIO: &str = "fatal_report_holding_sink";
+#[cfg(all(
     feature = "neo-test-user-top-page-refused",
     not(feature = "neo-test-user-top-page-belt")
 ))]
@@ -2277,8 +2309,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
     feature = "neo-test-usb-ehci-iommu",
-    feature = "neo-test-user-top-page-refused",
-    feature = "neo-test-kthread-stack-overflow"
+    feature = "neo-test-kthread-stack-overflow",
+    feature = "neo-test-fatal-report-holding-serial",
+    feature = "neo-test-user-top-page-refused"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -7317,6 +7350,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-usb-ehci-iommu")]
     run_usb_ehci_iommu();
 
+    #[cfg(feature = "neo-test-fatal-report-holding-serial")]
+    run_fatal_report();
     #[cfg(feature = "neo-test-user-top-page-refused")]
     run_user_top_page();
 
@@ -8130,7 +8165,9 @@ pub fn handle_page_fault(_sf: &InterruptStackFrame, err: PageFaultErrorCode) {
 }
 
 pub fn unexpected_trap(kind: &str) -> ! {
-    serial_println!(
+    // OT-134 F0: part of a fatal trap's report; the code that trapped may
+    // hold the serial lock.
+    crate::fatal_println!(
         "NEO_TEST/1 event=FAIL name={} reason=unexpected_trap trap={}",
         SCENARIO,
         kind
@@ -8139,6 +8176,8 @@ pub fn unexpected_trap(kind: &str) -> ! {
 }
 
 pub fn panic_failed(_info: &PanicInfo) -> ! {
+    #[cfg(feature = "neo-test-fatal-report-no-flush")]
+    fatal_report_no_flush_verdict();
     #[cfg(feature = "neo-test-fb-panic-holding-serial")]
     fb_panic_holding_serial_verdict();
     #[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
@@ -16242,6 +16281,248 @@ pub fn ring0_fault_reached_halt(vector: crate::user_fault_logic::Vector) {
         SCENARIO,
         vector.name(),
         RING0_FAULT_ARMED.load(Ordering::Acquire)
+    );
+    debug_exit(EXIT_FAILURE);
+}
+
+/// `fatal_report_*`: the fault below is the expected one.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+static FATAL_REPORT_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// `fatal_report_no_flush`: flushes that had reached the device before the
+/// fault.
+#[cfg(any(
+    feature = "neo-test-fatal-report-no-flush",
+    feature = "neo-test-fatal-report-nmi-sink"
+))]
+static FATAL_REPORT_FLUSHES_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// OT-134 F0. Ring 0 takes an invalid-opcode fault while it holds the
+/// serial lock, as code that faults in the middle of a print does.
+///
+/// - `fatal_report_holding_serial` (the test kernels' order: the trap
+///   prints its lines, then stops): the lines must come out although the
+///   lock is held, and [`fatal_report_printed`] is reached.
+/// - `fatal_report_no_flush` (the product's order: the trap panics): a log
+///   sink is installed on the disk with lines staged in it; the panic must
+///   finish without starting a write to that disk
+///   ([`fatal_report_no_flush_verdict`]).
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+fn run_fatal_report() -> ! {
+    #[cfg(any(
+        feature = "neo-test-fatal-report-no-flush",
+        feature = "neo-test-fatal-report-nmi-sink"
+    ))]
+    {
+        use crate::log::block_sink::{
+            BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE,
+        };
+        let Some(device) = crate::drivers::block::get_device(0) else {
+            fail("reason=no_sink_disk");
+        };
+        let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+            .unwrap_or_else(|_| fail("reason=sink_geometry"));
+        if sink.install().is_err() {
+            fail("reason=sink_install");
+        }
+        // Lines for the sink to hold staged: a flush would have work to do.
+        for line in 0..4 {
+            serial_println!("fatal_report: staged line {}", line);
+        }
+        let (_, flushes) = crate::log::block_sink::fatal_report_counts_for_test();
+        FATAL_REPORT_FLUSHES_BEFORE.store(flushes, Ordering::Release);
+    }
+    // The fault is taken on a kernel thread's own stack, whose range is
+    // known (the boot thread's is the loader's).
+    crate::sched::spawn("fatal-report", fatal_report_thread);
+    crate::arch::x86_64::enable_interrupts();
+    let start = crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    while crate::arch::x86_64::timer::TICKS
+        .load(Ordering::Acquire)
+        .wrapping_sub(start)
+        < 300
+    {
+        crate::sched::yield_now();
+        crate::arch::x86_64::enable_interrupts_and_halt();
+    }
+    fail("reason=the_fault_never_reported");
+}
+
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+extern "C" fn fatal_report_thread() -> ! {
+    serial_println!("fatal_report: taking the serial lock, then an invalid opcode in ring 0");
+    let floor = crate::sched::current_stack_floor_for_test();
+    if floor == 0 {
+        fail("reason=the_faulting_thread_owns_no_stack");
+    }
+    crate::arch::x86_64::disable_interrupts();
+    #[cfg(not(feature = "neo-test-fatal-report-holding-fb"))]
+    crate::drivers::console::serial::hold_lock_for_test();
+    #[cfg(feature = "neo-test-fatal-report-holding-fb")]
+    crate::drivers::fb::hold_lock_for_test();
+    #[cfg(feature = "neo-test-fatal-report-holding-sink")]
+    crate::log::block_sink::hold_sink_lock_for_test();
+    FATAL_REPORT_ARMED.store(true, Ordering::Release);
+    // What the report writes on this stack, by a fill and a scan: the
+    // fault's frame lands at this stack pointer and everything the report
+    // calls is below it. The fill starts above the stack's canary.
+    let rsp: u64;
+    // SAFETY: reads the stack pointer.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
+    let low = floor + crate::sched::stack_canary_logic::BYTES as u64;
+    if floor != 0 && rsp > low + 4096 {
+        let high = rsp - 512;
+        // SAFETY: `[low, high)` is this thread's own stack, below every live
+        // frame (interrupts are off) and above its canary.
+        unsafe { core::ptr::write_bytes(low as *mut u8, FATAL_REPORT_FILL, (high - low) as usize) };
+        FATAL_REPORT_FILLED.store(low, Ordering::Release);
+        FATAL_REPORT_FAULT_RSP.store(rsp, Ordering::Release);
+    }
+    #[cfg(feature = "neo-test-fatal-report-nmi")]
+    {
+        // The NMI is taken on its own stack (IST 1): nothing of it is on
+        // this one.
+        crate::arch::x86_64::apic::send_nmi_ipi(crate::arch::x86_64::per_cpu::current_cpu_id());
+        for _ in 0..200_000_000u64 {
+            core::hint::spin_loop();
+        }
+        // The serial lock is held: only the non-waiting route can say so.
+        crate::fatal_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=nmi_not_delivered",
+            SCENARIO
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    // SAFETY: the fault is the scenario; nothing after it runs.
+    #[cfg(not(feature = "neo-test-fatal-report-nmi"))]
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn))
+    }
+}
+
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+const FATAL_REPORT_FILL: u8 = 0xA5;
+/// The lowest filled address of the faulting thread's stack (0: no fill).
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+static FATAL_REPORT_FILLED: AtomicU64 = AtomicU64::new(0);
+/// The stack pointer the fault was taken at.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+static FATAL_REPORT_FAULT_RSP: AtomicU64 = AtomicU64::new(0);
+/// The double-fault stack (`gdt.rs`): a fatal report is specified to fit a
+/// fresh one.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+const FATAL_REPORT_STACK: u64 = 4096 * 5;
+
+/// Bytes of the faulting thread's stack the report has written so far,
+/// from the fault's stack pointer down (0: not measured). A measurement of
+/// one run, not a bound.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+fn fatal_report_stack_written() -> u64 {
+    let low = FATAL_REPORT_FILLED.load(Ordering::Acquire);
+    let rsp = FATAL_REPORT_FAULT_RSP.load(Ordering::Acquire);
+    if low == 0 {
+        return 0;
+    }
+    let mut at = low;
+    // SAFETY: the range `run_fatal_report` filled, on this same stack.
+    while at < rsp - 512
+        && unsafe { core::ptr::read_volatile(at as *const u8) } == FATAL_REPORT_FILL
+    {
+        at += 1;
+    }
+    rsp - at
+}
+
+/// `fatal_report_holding_serial`: the trap's two lines are out (called
+/// right after them). The verdict goes out the same way: the lock is still
+/// held.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+pub fn fatal_report_printed() {
+    if cfg!(feature = "neo-test-fatal-report-no-flush") {
+        return;
+    }
+    if !FATAL_REPORT_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let written = fatal_report_stack_written();
+    // The NMI's report is on the NMI's stack, not the filled one.
+    let measured = cfg!(not(feature = "neo-test-fatal-report-nmi"));
+    if measured && (written == 0 || written >= FATAL_REPORT_STACK) {
+        crate::fatal_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=report_stack_written written={} limit={}",
+            SCENARIO,
+            written,
+            FATAL_REPORT_STACK
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
+    // `fatal_report_nmi_sink` (relay 1069 item 1): the sink is installed
+    // and holds staged lines, the NMI's own among them. The phase hook
+    // above flushes; so do these, the test exit's call and the deferred
+    // one. None may reach the device from this CPU.
+    #[cfg(feature = "neo-test-fatal-report-nmi-sink")]
+    {
+        crate::log::flush();
+        crate::log::flush_pending();
+        let (_, flushes) = crate::log::block_sink::fatal_report_counts_for_test();
+        let before = FATAL_REPORT_FLUSHES_BEFORE.load(Ordering::Acquire);
+        if flushes != before {
+            crate::fatal_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=nmi_tail_flushed device_flushes_before={} after={}",
+                SCENARIO,
+                before,
+                flushes
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        crate::fatal_println!(
+            "fatal_report: device_flushes_before={} after={}",
+            before,
+            flushes
+        );
+    }
+    crate::fatal_println!(
+        "NEO_TEST/1 event=PASS name={} trap_lines=printed lock=held stack_written={} of={}",
+        SCENARIO,
+        written,
+        FATAL_REPORT_STACK
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
+/// `fatal_report_no_flush`: in the panic handler, after its flush step.
+/// The panic owns the serial route here, so ordinary prints do not wait.
+#[cfg(feature = "neo-test-fatal-report-no-flush")]
+fn fatal_report_no_flush_verdict() {
+    if !FATAL_REPORT_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let (skipped, flushes) = crate::log::block_sink::fatal_report_counts_for_test();
+    let before = FATAL_REPORT_FLUSHES_BEFORE.load(Ordering::Acquire);
+    serial_println!(
+        "fatal_report: panic_flushes_skipped={} device_flushes_before={} after={}",
+        skipped,
+        before,
+        flushes
+    );
+    let written = fatal_report_stack_written();
+    if skipped == 1 && flushes == before && written != 0 && written < FATAL_REPORT_STACK {
+        crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} panic_flushes_skipped=1 device_flushes_during_report=0 stack_written={} of={}",
+            SCENARIO,
+            written,
+            FATAL_REPORT_STACK
+        );
+        debug_exit(EXIT_SUCCESS);
+    }
+    serial_println!(
+        "NEO_TEST/1 event=FAIL name={} reason=the_fatal_report_wrote_the_log_sink_or_its_stack skipped={} flushes={} stack_written={}",
+        SCENARIO,
+        skipped,
+        flushes - before,
+        written
     );
     debug_exit(EXIT_FAILURE);
 }
@@ -50185,8 +50466,22 @@ pub(crate) fn login_cut_fired(step: u64, op: &[u8], lba: u64) -> ! {
 
 fn debug_exit(code: u32) -> ! {
     // Serial phase A: the run's print cost, before the exit.
+    // Relay 1071 item 1: not on a CPU in a terminal trap. The summary is
+    // an ordinary print, which waits for the serial lock, and a terminal
+    // NMI sets no fatal flag to route it: the code it interrupted may hold
+    // that lock for good, and the exit port below would never be written.
+    // (After a machine-fatal entry the flag routes every print, this one
+    // included, to the non-waiting path.) The line is given up there.
     #[cfg(feature = "serial-timing")]
-    crate::drivers::console::serial::timing::summary("exit");
+    {
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        let terminal = crate::log::terminal_cpu_never_flushes();
+        #[cfg(feature = "fatal-report-flushes")]
+        let terminal = false;
+        if !terminal {
+            crate::drivers::console::serial::timing::summary("exit");
+        }
+    }
     if code == EXIT_SUCCESS {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     } else if code == EXIT_FAILURE {

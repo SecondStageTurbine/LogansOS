@@ -899,6 +899,56 @@ neo-test-kthread-stack-overflow-switch = ["neo-test-kthread-stack-overflow"]
 # interrupt's own frames land below the stack (in memory the scenario owns).
 # The hand-over to the timer stack must still work and name the thread.
 neo-test-kthread-stack-overflow-exhausted = ["neo-test-kthread-stack-overflow"]
+# OT-134 F0, the fatal report's kill-switch: with it a fatal trap's panic
+# still tries to write the log sink to its disk, and the test kernels' trap
+# lines wait for the serial lock, as before. Never in an image.
+fatal-report-flushes = []
+# `fatal_report_holding_serial`: ring 0 takes an invalid-opcode fault while
+# it holds the serial lock; the trap's lines must come out and the report
+# finish. Control: NEO_TEST_EXTRA_FEATURES=fatal-report-flushes (the trap's
+# first line waits for the lock for ever: must FAIL by timeout).
+neo-test-fatal-report-holding-serial = ["neo-test"]
+# `fatal_report_no_flush`: the same fault in the product's order (panic
+# first), with a log sink installed on the virtio-blk disk and lines staged
+# in it. The panic must not start a write to that disk. Control: the same
+# kill-switch (the panic flushes: must FAIL).
+neo-test-fatal-report-no-flush = ["neo-test", "neo-test-fatal-report-holding-serial"]
+# `fatal_report_holding_sink`: the same, and the faulting code also holds
+# the log sink's lock (it faulted inside a print's sink section). The
+# report's lines are dropped from the sink after a bounded try, and the
+# test kernel's exit does not wait for the lock. Control: the same
+# kill-switch (the exit's flush waits for the lock for ever: must FAIL).
+neo-test-fatal-report-holding-sink = ["neo-test", "neo-test-fatal-report-no-flush"]
+# `fatal_report_nmi`: a terminal NMI arrives while this CPU holds the serial
+# lock; its line must come out. Control: the same kill-switch (the NMI's
+# print waits for the lock for ever: must FAIL by timeout).
+neo-test-fatal-report-nmi = ["neo-test", "neo-test-fatal-report-holding-serial", "neo-test-serial-b0-nmi"]
+# `fatal_report_holding_fb`: the fault is taken with the framebuffer lock
+# held (not the serial lock); the verdict must not wait for it. Control: the
+# same kill-switch (the phase indicator waits for the lock: must FAIL by
+# timeout).
+neo-test-fatal-report-holding-fb = ["neo-test", "neo-test-fatal-report-holding-serial"]
+# Relay 1069 item 1, the control for the two scenarios below: a CPU in a
+# terminal trap may start a flush and draw the phase indicator again, as
+# before the rule. Never in an image.
+fatal-report-terminal-flushes = []
+# `fatal_report_nmi_sink`: the terminal NMI with a log sink installed on the
+# virtio-blk disk and lines staged in it. The NMI sets no machine-wide flag,
+# so only its CPU's terminal mark stops the test tail's flushes (the phase
+# hook, an explicit flush, a deferred one). No flush may reach the device.
+# Control: NEO_TEST_EXTRA_FEATURES=fatal-report-terminal-flushes (the tail
+# flushes: must FAIL with reason=nmi_tail_flushed).
+neo-test-fatal-report-nmi-sink = ["neo-test", "neo-test-fatal-report-nmi"]
+# `fatal_report_nmi_holding_fb`: the terminal NMI arrives with the
+# framebuffer lock held; its test tail must not wait for it. Control: the
+# same (the phase indicator waits for the lock: must FAIL by timeout).
+neo-test-fatal-report-nmi-holding-fb = ["neo-test", "neo-test-fatal-report-nmi", "neo-test-fatal-report-holding-fb"]
+# `fatal_report_nmi_timing` (relay 1071): `fatal_report_nmi` with
+# `serial-timing`, whose exit summary is an ordinary, waiting print. The
+# serial lock is held for good, so the run must still reach the exit port.
+# Control: the same (the summary waits for the lock: must FAIL by timeout,
+# after the PASS line).
+neo-test-fatal-report-nmi-timing = ["neo-test", "neo-test-fatal-report-nmi", "serial-timing"]
 test-xsave-ebx-576 = ["xsave-fpu"]
 test-xsave-ebx-trusted = ["xsave-fpu"]
 # The XSAVE area cap's kill-switch: with it, an area larger than
