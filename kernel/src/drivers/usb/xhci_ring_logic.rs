@@ -465,3 +465,36 @@ mod cb2_endpoint_recovery_oracle {
         );
     }
 }
+
+/// A device's place on the bus, from its Slot Context (xHCI §6.2.2):
+/// `(USB device address, TT hub slot id, TT port)`. Dword 3 bits 7:0 hold the
+/// address the controller assigned; dword 2 bits 7:0 and 15:8 the TT hub's
+/// slot and port of a full/low-speed device behind a high-speed hub (0, 0
+/// otherwise). Values as FreeBSD `xhci.h` spells them (`XHCI_SCTX_3_DEV_ADDR`,
+/// `XHCI_SCTX_2_TT_HUB_SID`, `XHCI_SCTX_2_TT_PORT_NUM`; main `fa195426bdfa`,
+/// fetched raw).
+pub fn slot_link(dword2: u32, dword3: u32) -> (u8, u8, u8) {
+    (
+        (dword3 & 0xff) as u8,
+        (dword2 & 0xff) as u8,
+        ((dword2 >> 8) & 0xff) as u8,
+    )
+}
+
+#[cfg(test)]
+mod slot_link_oracle {
+    use super::slot_link;
+
+    #[test]
+    fn address_and_tt_come_from_the_slot_context() {
+        // A low-speed mouse at address 5 behind the HS hub in slot 2, port 4:
+        // dword2 = hub slot 0x02 | port 0x04 << 8 = 0x0000_0402;
+        // dword3 = slot state Addressed (2 << 27) | address 0x05.
+        assert_eq!(slot_link(0x0000_0402, 0x1000_0005), (5, 2, 4));
+        // A high-speed device on a root port: no TT (dword2 bits 15:0 zero;
+        // interrupter target in bits 31:22 ignored).
+        assert_eq!(slot_link(0x0040_0000, 0x1000_0001), (1, 0, 0));
+        // Only bits 7:0 of dword 3 are the address.
+        assert_eq!(slot_link(0, 0xFFFF_FF7F), (0x7F, 0, 0));
+    }
+}
