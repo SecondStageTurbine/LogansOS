@@ -591,6 +591,12 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
         scene.lock.unlocks += 1;
         if scene.lock.unlocks >= test::UNLOCKS {
             Line::new().s(b"LOCK boot test done\n").emit();
+            #[cfg(feature = "wm-stack-watermark")]
+            Line::new()
+                .s(b"WM stack high-water bytes=")
+                .n(crate::stack_watermark::high_water() as u64)
+                .s(b"\n")
+                .emit();
             // L1.3a: the session's Arthur is the product's, which never exits
             // by itself: end it, so the boot can.
             #[cfg(feature = "arthur-actions-test")]

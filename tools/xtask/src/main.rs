@@ -10050,7 +10050,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("lock-stall-test") => vec!["lock-stall-test", "desktop-busy"],
         Some("lock-park-test") => vec!["lock-park-test", "desktop-busy"],
         // L1a.3: the lock with the terminal window in the client table.
-        Some("lock-terminal-test") => vec!["lock-terminal-test", "desktop-busy"],
+        Some("lock-terminal-test") => {
+            vec!["lock-terminal-test", "desktop-busy", "wm-stack-watermark"]
+        }
         Some("lock-switch-test") => vec!["lock-switch-test", "desktop-busy"],
         Some("settings-boot-test") => vec!["settings-boot-test", "desktop-busy"],
         Some("settings-refused-test") => vec!["settings-refused-test", "desktop-busy"],

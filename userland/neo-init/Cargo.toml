@@ -416,6 +416,9 @@ lock-park-test = ["lock-boot-test"]
 # `login_terminal_lock` (L1a.3): the lock with the terminal window in front
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §6).
 lock-terminal-test = ["lock-boot-test", "atrium-terminal"]
+# Test only: the WM's stack is painted at start and its high-water logged at
+# the boot test's end (`login_terminal_lock` fails above its margin).
+wm-stack-watermark = ["lock-boot-test"]
 # A2 (`login_switch_lock`): the terminal's first launch holds the SAK latch
 # for 2 s, so the scenario's Super+Tab and Super+L come out of one take: the
 # switch is due in the turn the lock engages, and is dropped (Muse, #98).
