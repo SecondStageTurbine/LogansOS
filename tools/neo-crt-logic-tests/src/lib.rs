@@ -19,9 +19,13 @@
 #[path = "../../../userland/neo-crt/src/seqcond.rs"]
 mod seqcond;
 
+#[path = "../../../userland/neo-crt/src/thread_record.rs"]
+mod thread_record;
+
 #[cfg(test)]
 mod tests {
     use super::seqcond::{Cv, SeqCond};
+    use super::thread_record::{CondReturn, ThreadRecord};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::thread;
@@ -93,14 +97,15 @@ mod tests {
             m: &'a Mutex<u64>,
             g: MutexGuard<'a, u64>,
             d: Duration,
-        ) -> MutexGuard<'a, u64> {
+        ) -> (MutexGuard<'a, u64>, bool) {
             let f = self.register();
             drop(g);
             let w = f.woken.lock().unwrap();
             let (w, _) = f.cv.wait_timeout_while(w, d, |w| !*w).unwrap();
+            let timed_out = !*w;
             drop(w);
             self.queue.lock().unwrap().retain(|q| !Arc::ptr_eq(q, &f));
-            m.lock().unwrap()
+            (m.lock().unwrap(), timed_out)
         }
 
         fn notify_one(&self) {
@@ -221,7 +226,11 @@ mod tests {
         sc.cv.wait_until(|cv| cv.waiting() == 3);
         sc.broadcast();
         for w in woke {
-            assert!(!w.join().unwrap(), "no waiter times out");
+            assert_eq!(
+                w.join().unwrap(),
+                CondReturn::Woken,
+                "every waiter is woken"
+            );
         }
     }
 
@@ -236,8 +245,92 @@ mod tests {
             },
             Some(Instant::now()),
         );
-        assert_eq!(r, Ok(true));
+        assert_eq!(r, Ok(CondReturn::TimedOut));
         assert!(released);
+    }
+
+    // ── The condvar-to-record seam (#113's cross-family review, item 2) ──
+    //
+    // These run the real `SeqCond<std Condvar>` and feed its result to the
+    // real `ThreadRecord`, as `pthread.rs`'s `cond_wait` does. The signaller
+    // copies `SeqCond::signal`'s critical section (bump and notify under the
+    // sequence lock), but holds the lock across a chosen moment.
+
+    const DEADLINE: Duration = Duration::from_millis(200);
+
+    /// Wait on `sc` with `DEADLINE` from a second thread, and return how the
+    /// wait returned. `signaller` runs on this thread once the waiter is
+    /// parked (it can only lock the sequence after the waiter released it
+    /// inside the underlying wait).
+    fn race(signaller: impl FnOnce(&SeqCond<Condvar>)) -> CondReturn {
+        let sc = Arc::new(SeqCond::new(Condvar::new()));
+        let waiter = {
+            let sc = sc.clone();
+            thread::spawn(move || {
+                sc.wait(|| Ok::<(), ()>(()), Some(Instant::now() + DEADLINE))
+                    .unwrap()
+            })
+        };
+        // The waiter records the sequence and parks almost at once.
+        thread::sleep(Duration::from_millis(20));
+        signaller(&sc);
+        waiter.join().unwrap()
+    }
+
+    /// The review's interleaving: the waiter's timed wait expires while the
+    /// signaller holds the sequence lock, then the signal lands before the
+    /// waiter gets the lock back. Before the fix this returned "not timed
+    /// out" and the record counted a wake (`native timed_out=true, SeqCond
+    /// timed_out=false, wakes=1, timeouts=0`). Now: success for the caller,
+    /// counted as late, not a wake.
+    #[test]
+    fn a_signal_after_the_timeout_is_late_not_a_wake() {
+        let how = race(|sc| {
+            let mut g = sc.seq.lock().unwrap();
+            thread::sleep(DEADLINE * 2); // past the waiter's deadline
+            *g = g.wrapping_add(1);
+            sc.cv.notify_one();
+            drop(g);
+        });
+        assert_eq!(how, CondReturn::SignalledAfterTimeout);
+        assert!(
+            !how.timed_out(),
+            "the caller sees success: the signal isn't lost"
+        );
+        let r = ThreadRecord::new();
+        r.cond_returned(true, how);
+        let c = r.counts();
+        assert_eq!((c.wakes, c.timeouts, c.late), (0, 0, 1));
+    }
+
+    /// The case a clock check alone would get wrong: the signal arrives in
+    /// time, but the waiter can't take the lock back until after its
+    /// deadline. It was woken, so it is a wake.
+    #[test]
+    fn a_timely_signal_to_a_late_waiter_is_a_wake() {
+        let how = race(|sc| {
+            let mut g = sc.seq.lock().unwrap();
+            *g = g.wrapping_add(1);
+            sc.cv.notify_one();
+            thread::sleep(DEADLINE * 2); // the waiter runs late
+            drop(g);
+        });
+        assert_eq!(how, CondReturn::Woken);
+        let r = ThreadRecord::new();
+        r.cond_returned(true, how);
+        let c = r.counts();
+        assert_eq!((c.wakes, c.timeouts, c.late), (1, 0, 0));
+    }
+
+    /// No signal at all: a timeout, counted as one.
+    #[test]
+    fn no_signal_is_a_timeout() {
+        let how = race(|_| {});
+        assert_eq!(how, CondReturn::TimedOut);
+        let r = ThreadRecord::new();
+        r.cond_returned(true, how);
+        let c = r.counts();
+        assert_eq!((c.wakes, c.timeouts, c.late), (0, 1, 0));
     }
 
     #[test]
@@ -245,5 +338,83 @@ mod tests {
         let sc = SeqCond::new(Condvar::new());
         assert_eq!(sc.wait(|| Err::<(), i32>(1), None), Err(1));
         assert_eq!(*sc.seq.lock().unwrap(), 0);
+    }
+}
+
+/// OT-61 C3c-2: `thread_record.rs`, the counts the SpiderMonkey smoke's
+/// helper-thread checks read (THINK C3c-2 §4.1).
+#[cfg(test)]
+mod thread_record_tests {
+    use super::thread_record::{CondReturn, ThreadCounts, ThreadRecord};
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn starts_at_zero() {
+        assert_eq!(ThreadRecord::new().counts(), ThreadCounts::default());
+    }
+
+    #[test]
+    fn each_event_moves_its_own_count() {
+        let r = ThreadRecord::new();
+        r.created();
+        r.created();
+        r.exited();
+        r.joined();
+        let c = r.counts();
+        assert_eq!((c.created, c.exited, c.joined), (2, 1, 1));
+        assert_eq!((c.wakes, c.timeouts, c.late), (0, 0, 0));
+    }
+
+    /// The discriminator's split: a signalled return is a wake, a deadline
+    /// is a timeout, a signal after the timeout is late (never a wake:
+    /// CP-58), and a thread pthread_create didn't make isn't counted at all.
+    #[test]
+    fn condvar_returns_split_by_cause_and_owner() {
+        let r = ThreadRecord::new();
+        r.cond_returned(true, CondReturn::Woken);
+        r.cond_returned(true, CondReturn::TimedOut);
+        r.cond_returned(true, CondReturn::TimedOut);
+        r.cond_returned(true, CondReturn::SignalledAfterTimeout);
+        r.cond_returned(false, CondReturn::Woken);
+        r.cond_returned(false, CondReturn::TimedOut);
+        r.cond_returned(false, CondReturn::SignalledAfterTimeout);
+        let c = r.counts();
+        assert_eq!((c.wakes, c.timeouts, c.late), (1, 2, 1));
+        assert_eq!((c.created, c.exited, c.joined), (0, 0, 0));
+    }
+
+    /// Counts from several threads at once add up exactly.
+    #[test]
+    fn concurrent_updates_are_exact() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 10_000;
+        let r = Arc::new(ThreadRecord::new());
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let r = r.clone();
+                thread::spawn(move || {
+                    for i in 0..EACH {
+                        r.created();
+                        let how = match i % 4 {
+                            0 => CondReturn::TimedOut,
+                            1 => CondReturn::SignalledAfterTimeout,
+                            _ => CondReturn::Woken,
+                        };
+                        r.cond_returned(true, how);
+                        r.exited();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let c = r.counts();
+        assert_eq!(c.created, THREADS * EACH);
+        assert_eq!(c.exited, THREADS * EACH);
+        assert_eq!(c.timeouts, THREADS * EACH / 4);
+        assert_eq!(c.late, THREADS * EACH / 4);
+        assert_eq!(c.wakes, THREADS * EACH / 2);
     }
 }

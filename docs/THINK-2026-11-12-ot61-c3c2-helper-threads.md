@@ -55,26 +55,36 @@ What this rung borrows is **pattern only**:
 
 | Check | Reads | Passes when |
 |---|---|---|
-| 20 | `JS_GetGCParameter(JSGC_HELPER_THREAD_COUNT)` after `JS_NewContext`, and neo-crt's created count | Both equal, and ≥ 2. At `NEO_SMP=4` that's 4 if std's `available_parallelism` reports the CPUs, 2 if it reports 1; the smoke prints which |
+| 20 | neo-crt's created count after `JS_NewContext`, and `JS_GetGCParameter(JSGC_HELPER_THREAD_COUNT)` | At least 2 threads made (`max(cpus, 2)`, `HelperThreads.cpp:97-101`), and the GC's count between 1 and that. *(Corrected after the first gate run, #113: `JSGC_HELPER_THREAD_COUNT` is the GC's share of the pool for parallel work, `cpus × JSGC_HELPER_THREAD_RATIO` clamped, not the pool's size, so the first draft's "both equal" failed with 1 and 2. That run also showed std's `available_parallelism` returning `NotFound` on our target, so neo-crt's `sysconf` reports 1 CPU and SpiderMonkey sizes for one even at `NEO_SMP=4`; the smoke prints both.)* |
 | 21 | neo-crt's per-thread condvar wakes, summed over the helper threads, before shutdown | ≥ 1 after the compacting GC of §4.2. The pool only wakes a helper to run a task or to exit, and exit hasn't happened yet, so a wake means a task ran off the main thread |
 | 22 | neo-crt's joined and exited counts after `JS_ShutDown` returns | Both equal check 20's count; no helper thread is left |
 | 23 | The process's exit code and the kernel's frame count | 0, and every frame back (as C3c-1) |
 
 Check 21 is the one that tells "the pool started" apart from "the pool did work". A version where helper threads
-start but every task still runs on the main thread passes 20 and 22 and fails 21. **Control for it:** a smoke built
-with `JSGC_PARALLEL_MARKING_ENABLED` and compaction off, and an allocation pattern too small to need background
-sweeping, should show 0 wakes. If it doesn't, the wake count is measuring something else, and check 21 is redesigned
-before it's trusted (that's the falsification test for this discriminator).
+start but every task still runs on the main thread passes 20 and 22 and fails 21.
+
+**Check 26, the control for check 21** (an assertion in the scenario, not a printout). Parallel marking is
+**disabled** (`JSGC_PARALLEL_MARKING_ENABLED` = 0) and compaction is off (`JSGC_COMPACTING_ENABLED` = 0). The smoke
+then makes a hundred small objects, too few to start a GC, so no helper has a task. The scenario requires the
+helper-wake count to stay where it was: **0 new wakes**. Both counts are read once the thread record has stopped
+moving (no change over five reads 10 ms apart), so a helper still starting or settling can't land in the window.
+If check 26 fails, the wake count is measuring something other than tasks, and check 21 is redesigned before it's
+trusted (that's the falsification test for this discriminator). Both settings are restored afterwards. *(Corrected
+on review: the first draft said parallel marking "enabled", which would produce wakes.)*
 
 ### 4.2 The GC compacts
 
-1. Allocate about 8 MiB of objects, several chunks' worth, and keep every 16th (C3c-1's pattern, larger).
-2. Drop the references, then `PrepareForFullGC` + `NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API)`.
-3. **Check 24:** `JSGC_TOTAL_CHUNKS` after the shrinking GC is below its value after a normal GC of the same
-   heap, and `JSGC_UNUSED_CHUNKS` is 0 (Shrink releases empty chunks).
-4. **Check 25:** every survivor still has its index and string. Compaction moves objects and rewrites every pointer
+1. Allocate about 8 MiB of objects and strings and keep every 16th (C3c-1's pattern, larger). Nearly every arena
+   then holds a few survivors, so a normal GC frees few arenas: only compaction can pack them.
+2. Drop the rest, then a normal full GC (`PrepareForFullGC` + `NonIncrementalGC(cx, GCOptions::Normal, ...)`), then
+   a shrinking one (`GCOptions::Shrink`).
+3. **Check 27:** `JSGC_COMPACTING_ENABLED` reads 1 (SpiderMonkey's default). The check fails, not skips, if it's off.
+4. **Check 24:** `JSGC_BYTES` (the heap in use) after the shrinking GC is below its value after the normal GC, and
+   `JSGC_UNUSED_CHUNKS` is 0 (Shrink releases empty chunks). The chunk totals are printed too. *(The first draft
+   compared `JSGC_TOTAL_CHUNKS`. Heap bytes are the direct measure: with survivors in nearly every arena, only a GC
+   that moved them can free arenas, while chunk counts can also fall from empty-chunk expiry alone.)*
+5. **Check 25:** every survivor still has its index and string. Compaction moves objects and rewrites every pointer
    to them, so a wrong pointer update shows up as a wrong value, not a crash later.
-5. `JSGC_COMPACTING_ENABLED` is read and printed; the check fails, not skips, if it's off.
 
 Compaction is also the helper threads' main customer here: relocation and pointer updating run as parallel GC
 tasks, so §4.2 is what gives check 21 something to count.
@@ -95,13 +105,18 @@ The kernel-side check is the C2.2 budget check C3c-1 already makes (`used == bas
 
 | Class | C3c-2 | Guard / discriminator |
 |---|---|---|
-| CP-85, a process exit that retires only the calling thread | **Touched.** `exit(0)` after shutdown has one thread left; the OOM and crash variants exit with helper threads alive | CP-85's guard: with `browser-runtime`, `SYS_EXIT` from a process with more than one live thread retires them all (and CP-86's cross-CPU retire). Discriminator: §4.3's `any_user_process()` false and frames back with the pool running |
+| CP-85, a process exit that retires only the calling thread | **Touched by C3c-2b, not C3c-2a.** C3c-2a's smoke joins every helper (check 22) before `exit(0)`, so it exits with one thread and **does not exercise this guard**: with the group-exit hook removed, C3c-2a still passes (#113's review, item 1). The OOM and crash variants (C3c-2b, #116) are the ones that exit with helpers alive | CP-85's guard: with `browser-runtime`, `SYS_EXIT` from a process with more than one live thread retires them all (`kernel/src/arch/x86_64/syscall.rs:1667`, `kernel/src/sched/process.rs:5610`; and CP-86's cross-CPU retire). **Evidence: pending, C3c-2b's** §4.3 scenarios (`any_user_process()` false and frames back with the pool running). Until then the substrate evidence is the existing `std_threads` / `threads_exit_group` tests. Not credited to C3c-2a |
 | CP-107, a sequence condvar that wakes after dropping its lock | **Touched.** SpiderMonkey's `ConditionVariable` is neo-crt's `seqcond` (C3b), now with several real waiters | C3b's guard (wake under the sequence lock). Discriminator: check 22, a join that never completes hangs the scenario into its timeout |
 | CP-14, a lost wakeup | **Touched.** The pool parks idle helpers on a condvar and wakes them per task | Same as CP-107; check 21 also fails if wakes go missing and tasks fall back to the main thread |
-| CP-58, a periodic rescuer hides a missing wake | **Touched.** Helper waits use `pthread_cond_timedwait` (`CLOCK_MONOTONIC`, from the frozen `HAVE_CLOCK_MONOTONIC`) | Check 21 counts **wakes**, not timeouts; neo-crt records the two apart, and a wait that only ever times out counts 0 |
+| CP-58, a periodic rescuer hides a missing wake | **Touched, but not by the pool's idle wait.** *Corrected (#113's review):* the pool's idle helpers wait **untimed** (`InternalThreadPool.cpp:316` → `pthread_cond_wait`, `ConditionVariable_posix.cpp:91`), not `pthread_cond_timedwait`, so there is no periodic rescuer in the idle path. Timed waits elsewhere in the engine are still counted apart | Check 21 counts **wakes**, never timeouts. **The race policy** (`userland/neo-crt/src/seqcond.rs`, `thread_record.rs` `CondReturn`): a timed wait whose underlying wait timed out, then saw a late signal move the sequence, returns success to its caller (a `notify_one` meant for it isn't lost) but is counted as **`late`, not a wake**. The cause is the underlying wait's own result, not a clock read, so a timely signal to a waiter scheduled late stays a wake. *Fixed in #113:* before, `seqcond.rs` discarded the underlying timeout result and the review's interleaving counted one wake (`native timed_out=true … wakes=1`). Discriminator: the host seam tests `a_signal_after_the_timeout_is_late_not_a_wake` (fails with the old code), `a_timely_signal_to_a_late_waiter_is_a_wake` and `no_signal_is_a_timeout` (`tools/neo-crt-logic-tests`), which run the real `SeqCond<std Condvar>` into the real `ThreadRecord` |
 | CP-84, a single-thread fallback for per-thread state | **Touched.** `MOZ_THREAD_LOCAL` uses pthread keys, now on several threads | C3b items 23 and 29. Discriminator: check 25 runs on data the helpers touched |
 | CP-106, a C library's "unlocked until threads exist" streams | **Touched** if a helper prints (assertion text) | C3a's guard: neo-crt's streams always lock |
 | CP-111, a last reference dropped under a global lock, when its `Drop` waits | **Touched.** `mozjs`'s `JSEngine::drop` calls `JS_ShutDown()` (which joins the pool) while holding `ENGINE_STATE` (`mozjs/src/rust.rs:236-247`) | No helper thread takes `ENGINE_STATE` (it's Rust-side; helpers are C++), so the join can't wait on it. Stated, not proven; the cross-family lens checks it |
+| CP-3x, a wake-count test that barriers on "about to wait", not on parked | **Touched.** Check 26's control and check 21 read wake counts after `settled()` | **`settled()` (`smoke.rs:187`) is a 50 ms quiet-period heuristic, not a scheduling barrier**: it waits until five reads of the counts agree, which doesn't prove every helper has parked (one can be descheduled across all five reads and start later). Checks 21 and 26 don't rely on it for correctness: 21 needs one wake, and 26 a zero *delta* over a window with no work requested. A task-entry counter would be a more direct discriminator later (review, item 3) |
+| CP-13, a multi-word snapshot read as if atomic | **Touched.** `ThreadRecord::counts()` reads six independent counters | Not a transaction: each load is `SeqCst`, but the set isn't one snapshot. Check 22 reads it only after every counted writer has joined, so nothing moves under it there; checks 21 and 26 compare single fields |
+| CP-83, FS.base preserved per thread | **Exercised.** Helper threads each have their own TLS block | The kernel writes `IA32_FS_BASE` from the thread on every switch-in (existing guard, `threads_tls` checks 2, 3, 7, 8). Not changed by C3c-2 |
+| CP-90, two CPUs charging one memory account | **Exercised.** Helpers allocate concurrently under the process's 256 MiB budget | The existing CAS-per-level charge (`mem-quota`); check 23's frames-back equality covers the release side. Not changed by C3c-2 |
+| CP-112, state a child must see from its first instruction, published after it can run | **Touched** by the new record | `pthread.rs:175` counts `created` before `:184` releases the child's ready gate, and `:165` sets `OURS` before the C entry point runs, so a helper's first wait is already counted as ours (review, item 1) |
 | CP-11, a wrong atomic ordering | Upstream's own code; unchanged by us | Not re-proven here; it's Firefox's tested Linux path |
 | Kernel cross-CPU (scheduler, futex, reap) | **Exercised**, not changed: four CPUs of helper threads in one process | The existing kernel guards; any regression shows in the four-shard gate |
 
@@ -131,6 +146,6 @@ said.
 ## 8. What would prove this design wrong
 
 - Check 21's control (§4.1) showing wakes with no work to do: the wake count isn't a task count.
-- A shrinking GC on our target that never releases a chunk (check 24) while survivors are intact: compaction isn't
-  happening and something else (decommit) is giving memory back.
+- A shrinking GC on our target that leaves the heap's bytes where the normal GC left them (check 24), while
+  survivors are intact: compaction isn't happening.
 - `JS_ShutDown` returning with helper threads still counted live (check 22): the join isn't what we think it is.
