@@ -859,6 +859,16 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
     true
 }
 
+/// Test-only (the codec-identity check): a function's MSI message address
+/// and whether MSI Enable is set.
+#[cfg(all(feature = "audio-hda", feature = "neo-test"))]
+pub fn msi_address_readback(dev: Device) -> Option<(u32, bool)> {
+    let cap = find_capability(dev, PCI_CAP_ID_MSI)?;
+    let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
+    let address = config_read_u32(dev.bus, dev.device, dev.function, cap + 4);
+    Some((address, control & 1 != 0))
+}
+
 /// Turn a function's MSI off (clear MSI Enable in its capability), so it can
 /// signal no more messages. Returns whether the bit reads back clear (`true`
 /// too when the function has no MSI capability). OT-126: the HD Audio

@@ -1016,8 +1016,13 @@ const SCENARIO: &str = "ps2_mouse";
 const SCENARIO: &str = "rtl8125_absent";
 #[cfg(feature = "neo-test-rtl8125-vtd")]
 const SCENARIO: &str = "rtl8125_vtd";
-#[cfg(feature = "neo-test-audio-hda-codec-identity")]
+#[cfg(all(
+    feature = "neo-test-audio-hda-codec-identity",
+    not(feature = "neo-test-audio-hda-isr-unmasked")
+))]
 const SCENARIO: &str = "audio_hda_codec_identity";
+#[cfg(feature = "neo-test-audio-hda-isr-unmasked")]
+const SCENARIO: &str = "audio_hda_isr_unmasked";
 #[cfg(all(
     feature = "neo-test-audio-hda-playback",
     not(feature = "neo-test-audio-hda-playback-arena")
@@ -35389,43 +35394,116 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
     if report.irq_mode != IrqMode::Msi {
         fail("reason=audio_hda_irq_polled");
     }
-    if hda::irqs() == 0 || hda::masks() == 0 {
-        fail(&format!(
-            "reason=audio_hda_no_real_irq irqs={} masks={}",
-            hda::irqs(),
-            hda::masks()
-        ));
-    }
-
-    // The handler masks the controller on entry: right after a verb's
-    // response interrupt, INTCTL reads 0. The service may re-enable it
-    // within a tick, so look for the masked reading over several verbs.
-    let mut saw_masked = false;
+    // The codec-identity check (Plans/NOTE-2026-12-13-ot126-codec-identity-
+    // redesign.md). It attributes no interrupt to any response: the verbs may
+    // complete by polling alone. Real interrupts show only that a message
+    // arrived, that an entry executed the mask write and that the service
+    // re-armed afterwards; the handler's effect on INTCTL is judged once,
+    // with nothing else able to run or write it.
+    let control = cfg!(feature = "neo-test-audio-hda-isr-unmasked");
+    const VERBS: u32 = 4;
     let mut verbs = 0u32;
-    for _ in 0..50 {
-        let armed = audio_hda_wait(|| {
-            hda::report().is_some_and(|r| r.intctl_now == r.intctl_enabled && r.intctl_now != 0)
-        });
-        if !armed {
-            fail("reason=audio_hda_never_rearmed");
-        }
-        let irqs = hda::irqs();
+    for _ in 0..VERBS {
         match hda::debug_read_vendor(0) {
             Ok(v) if v == AUDIO_HDA_QEMU_CODEC => verbs += 1,
             Ok(v) => fail_with_hex("reason=audio_hda_vendor_reread got", v as u64),
             Err(stage) => fail(&format!("reason=audio_hda_verb stage={}", stage.label())),
         }
-        let now = hda::report().map(|r| r.intctl_now).unwrap_or(u32::MAX);
-        if hda::irqs() > irqs && now == 0 {
-            saw_masked = true;
-            break;
+    }
+    // Real-interrupt evidence, before the direct call. The control's handler
+    // skips the mask and its count, so only a real message is required there.
+    // First, bounded, the service's first Rearm decision (the message alone
+    // for the control): the verbs can finish by polling before the service
+    // has made its first pass, and reading the counts then judged nothing
+    // (PM, 2026-12-25). The condition judged below is unchanged; a service
+    // that never decides fails here, with its own reason.
+    if !audio_hda_wait(|| {
+        if control {
+            hda::irqs() > 0
+        } else {
+            hda::rearms() > 0
         }
+    }) {
+        fail(&format!(
+            "reason=audio_hda_no_first_rearm control={} irqs={} masks={} rearms={} passes={}",
+            control,
+            hda::irqs(),
+            hda::masks(),
+            hda::rearms(),
+            hda::service_passes()
+        ));
     }
-    if !saw_masked {
-        fail("reason=audio_hda_irq_never_masked_intctl");
+    let (irqs, masks, rearms) = (hda::irqs(), hda::masks(), hda::rearms());
+    let evidence_ok = if control {
+        irqs > 0
+    } else {
+        irqs > 0 && masks > 0 && rearms > 0
+    };
+    if !evidence_ok {
+        fail(&format!(
+            "reason=audio_hda_no_real_irq_evidence control={} irqs={} masks={} rearms={}",
+            control, irqs, masks, rearms
+        ));
     }
-    if hda::rearms() == 0 || hda::pending() > 32 {
-        fail("reason=audio_hda_service_never_rearmed");
+    // Step 1: pause the service, interrupts on, bounded.
+    hda::debug_pause_service(true);
+    if !audio_hda_wait(hda::debug_service_paused) {
+        fail("reason=audio_hda_pause_not_acknowledged");
+    }
+    // Steps 2-6, under the driver lock (interrupts off only while it is held).
+    let check = match hda::debug_isolated_mask_check() {
+        Ok(check) => check,
+        Err(reason) => fail(&format!("reason={}", reason)),
+    };
+    // Step 7: the lock is dropped; print, resume, require a service pass that
+    // re-arms (the direct call left a new entry for it to see).
+    let rearms_before = hda::rearms();
+    let passes_before = hda::service_passes();
+    hda::debug_pause_service(false);
+    let line = format!(
+        "control={} enabled={:#x} took={:#x} after={:#x} irqs_delta={} masks_delta={} verbs={} irqs={} masks={} rearms={}",
+        control,
+        check.enabled,
+        check.took,
+        check.after,
+        check.irqs_delta,
+        check.masks_delta,
+        verbs,
+        irqs,
+        masks,
+        rearms
+    );
+    serial_println!("[ kernel ] audio-hda isolated mask check: {}", line);
+    if check.enabled == 0 || check.took != check.enabled {
+        fail(&format!("reason=audio_hda_enable_did_not_take {}", line));
+    }
+    let verdict_ok = if control {
+        check.irqs_delta == 1 && check.masks_delta == 0 && check.after == check.enabled
+    } else {
+        check.irqs_delta == 1 && check.masks_delta == 1 && check.after == 0
+    };
+    if !verdict_ok {
+        let reason = if control {
+            "audio_hda_isr_unmasked_control_not_caught"
+        } else {
+            "audio_hda_handler_left_intctl"
+        };
+        fail(&format!("reason={} {}", reason, line));
+    }
+    // One service pass after resume (relay 1039): the service is parked
+    // between passes while paused, so the next pass count is a new pass, and
+    // its re-arm (from the direct call's entry) shows it completed.
+    if !audio_hda_wait(|| hda::service_passes() > passes_before && hda::rearms() > rearms_before) {
+        fail(&format!(
+            "reason=audio_hda_no_service_pass_after_check {}",
+            line
+        ));
+    }
+    if hda::pending() > 32 {
+        fail(&format!(
+            "reason=audio_hda_pending_unbounded pending={}",
+            hda::pending()
+        ));
     }
     if hda::recoveries() != 0 {
         fail("reason=audio_hda_unexpected_ring_recovery");
@@ -35493,8 +35571,13 @@ fn run_audio_hda_codec_identity() -> ! {
         fail("reason=audio_hda_admitted_sid_mismatch");
     }
     audio_hda_transport_irq_and_stop(&report);
+    #[cfg(not(feature = "neo-test-audio-hda-isr-unmasked"))]
     pass(
-        "audio_hda=codec_identity dma=iommu admitted=context_readback notice=none vendor=0x1af40022 transport=corb_rirb_dma irq=msi_counted intctl=masked_by_handler rearm=service bus_master=granted_once_after_admission stop=clean spans=released",
+        "audio_hda=codec_identity dma=iommu admitted=context_readback notice=none vendor=0x1af40022 transport=corb_rirb_dma irq=msi_counted intctl=masked_by_handler_isolated rearm=service bus_master=granted_once_after_admission stop=clean spans=released",
+    );
+    #[cfg(feature = "neo-test-audio-hda-isr-unmasked")]
+    pass(
+        "audio_hda=isr_unmasked control=handler_skips_mask caught_by=isolated_check intctl_after=enabled masks_delta=0",
     );
 }
 
