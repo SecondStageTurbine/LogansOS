@@ -424,6 +424,9 @@ lock-park-test = ["lock-boot-test"]
 # `login_terminal_lock` (L1a.3): the lock with the terminal window in front
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §6).
 lock-terminal-test = ["lock-boot-test", "atrium-terminal"]
+# Test only (`desktop_park_latch_boot`, audit H1): a Terminal chip click is
+# latched at Arthur's Yield; Home's parks are counted and logged.
+park-latch-test = ["atrium-apps", "desktop-park", "desktop-home-boot-test"]
 # Test only: the WM's stack is painted at start and its high-water logged at
 # the boot test's end (`login_terminal_lock` fails above its margin).
 wm-stack-watermark = ["lock-boot-test"]
