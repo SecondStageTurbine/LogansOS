@@ -97,12 +97,13 @@ static FB: Mutex<Option<FbState>> = Mutex::new(None);
 #[cfg(feature = "fb-progress-console")]
 static MODE: Mutex<Option<identity_logic::FbMode>> = Mutex::new(None);
 
-/// OT-123 (THINK §5 items 2(a), 5): print the `cpu:` and `fb:` identity
-/// lines. Called once the progress console mirrors, so a photo carries them.
+/// OT-123 (THINK §5 items 2(a), 5): print the `build:`, `cpu:` and `fb:`
+/// identity lines. Called once the progress console mirrors, so a photo
+/// carries them.
 #[cfg(feature = "fb-progress-console")]
 pub fn log_identity() {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
-    use identity_logic::{CpuLine, CpuWords, FbLine};
+    use identity_logic::{BuildLine, CpuLine, CpuWords, FbLine};
     let l0 = __cpuid(0);
     let l1 = __cpuid(1);
     let ext_max = __cpuid(0x8000_0000).eax;
@@ -112,6 +113,7 @@ pub fn log_identity() {
         leaf7_ebx: (l0.eax >= 7).then(|| __cpuid_count(7, 0).ebx),
         ext7_edx: (ext_max >= 0x8000_0007).then(|| __cpuid(0x8000_0007).edx),
     };
+    crate::serial_println!("[ kernel ] {}", BuildLine(env!("NEO_BUILD_ID")));
     crate::serial_println!("[ kernel ] {}", CpuLine(words));
     if let Some(mode) = *MODE.lock() {
         crate::serial_println!("[ kernel ] {}", FbLine(mode));
