@@ -30,6 +30,14 @@ THIRD-PARTY DEPENDENCIES  ->  retain their own upstream licenses
   any dependency cache directory (e.g., .cargo-home/) are NOT LogansOS code
   and are NOT covered by ./LICENSE.
 
+TEST VECTORS (NIST)  ->  the NIST software notice
+  third_party/acvp-vectors/  (OT-129 rung 0b)
+    ML-KEM-768 and ML-DSA-87 known-answer vectors from the National Institute
+    of Standards and Technology's ACVP-Server repository, commit c719d09b.
+    Used by host tests only; not linked into or shipped in any image.
+    Notice text: ./third_party/acvp-vectors/LICENSE-NIST.md; what was
+    extracted and how: ./third_party/acvp-vectors/README.md.
+
 VENDORED DEVICE FIRMWARE  ->  retains its upstream redistribution terms
   kernel/assets/firmware/mediatek/mt7601u.bin (Phase 7.5 BUILD-W1, ADR-054)
     MediaTek MT7601U WiFi MAC firmware, from the linux-firmware project
