@@ -287,8 +287,8 @@ fn algorithms_are_named_and_sized() {
     assert_eq!(id(dsa), suite::Algorithm::MlDsa87.id());
 }
 
-/// The kill-switch: `pq` is off by default, nothing in the workspace but this
-/// test crate turns it on, and with it off pq-core links nothing.
+/// The kill-switch: `pq` is off by default, only the crates listed below
+/// depend on pq-core, and with `pq` off it links nothing.
 #[test]
 fn pq_is_off_by_default_and_nothing_else_enables_it() {
     let root = repo_root();
@@ -314,16 +314,29 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
         })
         .map(|(name, _)| name)
         .collect();
+    // Rung 2a added the signed-manifest contract, its tests and the host
+    // signer. None is in an image; a new name here is a deliberate decision, made in this list.
     assert_eq!(
         dependents,
-        ["pq-logic-tests"],
-        "a crate other than the tests depends on pq-core"
+        [
+            "neo-sign",
+            "pq-logic-tests",
+            "signed-manifest-core",
+            "signed-manifest-tests"
+        ],
+        "an unlisted crate depends on pq-core"
     );
 }
 
 /// The workspace crates that exist for the post-quantum work. Everything
 /// else is "the other crates" below.
-const PQ_CRATES: [&str; 2] = ["pq-core", "pq-logic-tests"];
+const PQ_CRATES: [&str; 5] = [
+    "neo-sign",
+    "pq-core",
+    "pq-logic-tests",
+    "signed-manifest-core",
+    "signed-manifest-tests",
+];
 
 /// The features Cargo resolves for every package, as `name vX.Y.Z|a,b,c`
 /// lines, when the workspace is built without the crates in `exclude`.
