@@ -1724,3 +1724,60 @@ jobs:
           else
             [ "$green" = true ]
           fi
+
+  # Python type check (ty), its own job so it stays outside the blocking
+  # build-checks job (whose guard test refuses continue-on-error there).
+  python-typecheck:
+    name: Python type check (ty, non-blocking)
+    needs: nightly-skip
+    if: needs.nightly-skip.outputs.skip != 'true' && needs.nightly-skip.outputs.mode != 'bisect' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Assemble the batch tree (OT-58)
+        if: inputs.batch != '' || inputs.prefix != ''
+        uses: ./.github/actions/assemble-batch
+        with:
+          base: ${{ needs.nightly-skip.outputs.batch_base }}
+          members: ${{ needs.nightly-skip.outputs.batch_members }}
+          tree: ${{ needs.nightly-skip.outputs.batch_tree }}
+
+      # Python type check (ty, NON-BLOCKING; J.c., 2026-12-02). Our own Python is
+      # mostly byte-oracle generators (scripts/fonts, tools/*/oracle_gen, ...), and a
+      # wrong oracle passes green, so these scripts get checked too. ty is Astral's
+      # checker (MIT, github.com/astral-sh/ty). The release binary is pinned by
+      # version and by SHA-256 (the same digest as Astral's published .sha256).
+      # Findings show as warning annotations and never fail the job, until the
+      # existing ones are fixed and this is made blocking. Third-party imports
+      # (numpy, torch, fontTools, blake3) aren't installed here, so that rule is off;
+      # scripts/fonts is on the search path for the desktop oracles' area_oracle.
+      # The vendored SpiderMonkey tree under third_party/ is excluded.
+      - name: Python type check (ty 1.0.0, non-blocking)
+        continue-on-error: true
+        env:
+          TY_VERSION: "1.0.0"
+          TY_SHA256: ad58868bf4a0bf9655d21a310f9e5970f92cb22ba3d3202cd63f2de61a3046b2
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/ty"; mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/ty.tar.gz" \
+            "https://github.com/astral-sh/ty/releases/download/${TY_VERSION}/ty-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${TY_SHA256}  $d/ty.tar.gz" | sha256sum -c -
+          tar -xzf "$d/ty.tar.gz" -C "$d"
+          ty="$d/ty-x86_64-unknown-linux-gnu/ty"; "$ty" --version
+          mapfile -t files < <(git ls-files '*.py' | grep -v '^third_party/')
+          echo "checking ${#files[@]} Python files"
+          rc=0
+          "$ty" check --output-format concise --extra-search-path scripts/fonts \
+            --ignore import-not-found "${files[@]}" > "$d/out.txt" 2>&1 || rc=$?
+          cat "$d/out.txt"
+          # path:line:col: severity[rule] message  ->  a warning annotation per finding
+          grep -E '^[^:]+:[0-9]+:[0-9]+: ' "$d/out.txt" | while IFS= read -r l; do
+            f=${l%%:*}; r=${l#*:}; ln=${r%%:*}; r=${r#*:}; col=${r%%:*}; msg=${r#*: }
+            echo "::warning file=${f},line=${ln},col=${col},title=ty::${msg}"
+          done || true
+          exit "$rc"
