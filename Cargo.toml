@@ -63,6 +63,7 @@ members = [
     "tools/neofs-dir-ops-logic-tests",
     "tools/neofs-cache-logic-tests",
     "tools/fb-progress-logic-tests",
+    "tools/serial-logic-tests",
     "tools/apic-logic-tests",
     "tools/fpu-logic-tests",
     "tools/rng-logic-tests",

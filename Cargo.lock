@@ -2277,6 +2277,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "serial-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "settings-core"
 version = "0.0.1"
 dependencies = [

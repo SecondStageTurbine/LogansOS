@@ -7025,6 +7025,37 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md): no COM1 in
+    // QEMU (`-serial none`; the transcript is debugcon 0xE9). The probe says
+    // absent, COM1 is never programmed, and the `uart: com1 absent` line
+    // reaches the boot mirror and a sink on disk 0 installed after the probe.
+    // Control: NEO_TEST_EXTRA_FEATURES=neo-test-serial-probe-absent-control
+    // (no probe; must FAIL uart_programmed).
+    TestScenario {
+        name: "serial_probe_absent",
+        feature: "neo-test-serial-probe-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Serial phase A: QEMU's COM1 with the mirror on: the `uart: com1
+    // present` line exactly once on the UART, the mirror and the sink.
+    TestScenario {
+        name: "serial_probe_present",
+        feature: "neo-test-serial-probe-present",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Serial phase A: the sink degraded between install and the report's
+    // delivery: the attempt is recorded as failed (`probe_sink=failed`).
+    TestScenario {
+        name: "serial_probe_sink_failed",
+        feature: "neo-test-serial-probe-sink-failed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Key-eviction discriminator: real qemu-xhci + usb-kbd + usb-mouse driven by
     // HMP — `sendkey` per character with a `mouse_move` flood between every key —
     // while the in-kernel focused client is busy. Every keystroke must survive in
@@ -9683,6 +9714,11 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // PowerControl cap's alone. K6 stops only disks the write guard armed, so
     // the Zenbook's Windows NVMe is never touched.
     "power-cap",
+    // Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md): the COM1
+    // presence probe and its `uart: com1` line on the boot console, and what
+    // a print costs (the boot console's last line).
+    "serial-probe",
+    "serial-timing",
 ];
 
 /// The product image's kernel opt-level (Arthur latency NOTE, fix 1). The
@@ -19359,6 +19395,14 @@ fn configure_serial_for_scenario(
     scenario_name: &str,
     serial_log: &Path,
 ) -> Result<Option<SerialScriptPlan>, String> {
+    // Serial phase A: no COM1 at all; the kernel writes its transcript to
+    // QEMU's debug console (0xE9), captured where the serial log would be.
+    if scenario_name == "serial_probe_absent" {
+        qemu.arg("-serial").arg("none");
+        qemu.arg("-debugcon")
+            .arg(format!("file:{}", serial_log.display()));
+        return Ok(None);
+    }
     let Some(script) = serial_script_for_scenario(scenario_name) else {
         qemu.arg("-serial")
             .arg(format!("file:{}", serial_log.display()));
@@ -20444,6 +20488,9 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "ot90_stuck_disk"
         || scenario.name == "ot90_stuck_sink_off"
         || scenario.name == "ot90_stuck_sink_restart"
+        || scenario.name == "serial_probe_absent"
+        || scenario.name == "serial_probe_present"
+        || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -20693,7 +20740,12 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         return Ok(vec![a, b, c, d, e]);
     }
     // #267: the sealed log-sink disk alone, as disk 0.
-    if scenario_name == "ot90_stuck_sink_off" || scenario_name == "ot90_stuck_sink_restart" {
+    if scenario_name == "ot90_stuck_sink_off"
+        || scenario_name == "ot90_stuck_sink_restart"
+        || scenario_name == "serial_probe_absent"
+        || scenario_name == "serial_probe_present"
+        || scenario_name == "serial_probe_sink_failed"
+    {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
             prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
@@ -23584,6 +23636,194 @@ fn parse_test_serial(serial: &str, scenario_name: &str) -> ParsedSerial {
     }
 }
 
+/// Serial phase A: one `serial-timing:` line's fields, parsed (every value
+/// required, numbers numeric).
+#[derive(Debug, PartialEq, Eq)]
+struct SerialTiming {
+    at: String,
+    uart_n: u64,
+    uart_total: u64,
+    uart_worst: u64,
+    mirror_n: u64,
+    mirror_total: u64,
+    mirror_worst: u64,
+    tsc_hz: u64,
+    tsc_invariant: u64,
+    probe_mirror: String,
+    probe_sink: String,
+    summary_mirror_failed: u64,
+}
+
+fn parse_serial_timing(line: &str) -> Result<SerialTiming, String> {
+    let rest = line
+        .strip_prefix("serial-timing: ")
+        .ok_or_else(|| format!("not a timing line: `{line}`"))?;
+    // `uart` and `mirror` scope the following n/total/worst fields.
+    let mut scope = "";
+    let mut fields = std::collections::BTreeMap::new();
+    for word in rest.split_whitespace() {
+        if word == "uart" || word == "mirror" {
+            scope = word;
+            continue;
+        }
+        let (key, value) = word
+            .split_once('=')
+            .ok_or_else(|| format!("bad field `{word}` in `{line}`"))?;
+        let key = match key {
+            "n" | "total_us" | "worst_us" | "total_cycles" | "worst_cycles"
+                if !scope.is_empty() =>
+            {
+                let k = key.replace("_us", "").replace("_cycles", "");
+                format!("{scope}_{k}")
+            }
+            _ => key.to_string(),
+        };
+        if fields.insert(key.clone(), value.to_string()).is_some() {
+            return Err(format!("field `{key}` twice in `{line}`"));
+        }
+    }
+    let text = |k: &str| -> Result<String, String> {
+        fields
+            .get(k)
+            .cloned()
+            .ok_or_else(|| format!("no `{k}` in `{line}`"))
+    };
+    let num = |k: &str| -> Result<u64, String> {
+        text(k)?
+            .parse::<u64>()
+            .map_err(|_| format!("`{k}` is not a number in `{line}`"))
+    };
+    let t = SerialTiming {
+        at: text("at")?,
+        uart_n: num("uart_n")?,
+        uart_total: num("uart_total")?,
+        uart_worst: num("uart_worst")?,
+        mirror_n: num("mirror_n")?,
+        mirror_total: num("mirror_total")?,
+        mirror_worst: num("mirror_worst")?,
+        tsc_hz: num("tsc_hz")?,
+        tsc_invariant: num("tsc_invariant")?,
+        probe_mirror: text("probe_mirror")?,
+        probe_sink: text("probe_sink")?,
+        summary_mirror_failed: num("summary_mirror_failed")?,
+    };
+    if t.tsc_invariant > 1 {
+        return Err(format!("tsc_invariant is not 0 or 1 in `{line}`"));
+    }
+    for (k, v) in [
+        ("probe_mirror", &t.probe_mirror),
+        ("probe_sink", &t.probe_sink),
+    ] {
+        if !matches!(v.as_str(), "ok" | "failed" | "none") {
+            return Err(format!("`{k}={v}` is not ok/failed/none in `{line}`"));
+        }
+    }
+    if t.uart_worst > t.uart_total || t.mirror_worst > t.mirror_total {
+        return Err(format!("a worst exceeds its total in `{line}`"));
+    }
+    if (t.uart_n == 0) != (t.uart_total == 0) || (t.mirror_n == 0) != (t.mirror_total == 0) {
+        return Err(format!(
+            "a count and its total disagree about zero in `{line}`"
+        ));
+    }
+    Ok(t)
+}
+
+/// Serial phase A: the host-visible half of `serial_probe_*`.
+/// - the probe line on the UART: exactly one `present` line when present
+///   (the probe's own delivery; nothing replays it there), none in the
+///   absent scenario's debugcon transcript (only `_print` writes that);
+/// - the exit timing line, exactly once and parsed: the UART half counted
+///   only with a UART, the mirror half counted, the probe's mirror delivery
+///   `ok`, its sink delivery `ok` (`failed` in `serial_probe_sink_failed`),
+///   and the stopped-mirror summary counted once;
+/// - with a UART, exactly one `mirror=not-drawn summary_mirror_failed=1`.
+fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    let present = scenario != "serial_probe_absent";
+    let probe_lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("uart: com1 "))
+        .collect();
+    let exits: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("serial-timing: at=exit "))
+        .collect();
+    if exits.len() != 1 {
+        return Err(format!(
+            "{} `serial-timing: at=exit` lines (want 1)",
+            exits.len()
+        ));
+    }
+    let t = parse_serial_timing(exits[0])?;
+    // Every not-drawn notice on the transcript, and whether each is exactly
+    // the one expected (count 1).
+    let not_drawn_lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("serial-timing: mirror=not-drawn"))
+        .collect();
+    let not_drawn_exact = not_drawn_lines
+        .iter()
+        .all(|l| *l == "serial-timing: mirror=not-drawn summary_mirror_failed=1");
+    let not_drawn = not_drawn_lines.len();
+    if present {
+        if probe_lines.len() != 1 || !probe_lines[0].starts_with("uart: com1 present scr_ok=1 ") {
+            return Err(format!(
+                "{:?}: want exactly one `uart: com1 present scr_ok=1` line",
+                probe_lines
+            ));
+        }
+        if t.uart_n == 0 {
+            return Err(format!("the UART half was not counted: `{}`", exits[0]));
+        }
+        if not_drawn != 1 || !not_drawn_exact {
+            return Err(format!(
+                "`mirror=not-drawn` UART lines {not_drawn_lines:?} (want exactly one, with summary_mirror_failed=1)"
+            ));
+        }
+    } else {
+        if !probe_lines.is_empty() {
+            return Err(format!(
+                "{} `uart: com1` lines in the debugcon transcript (want 0: it is delivered directly)",
+                probe_lines.len()
+            ));
+        }
+        if t.uart_n != 0 || t.uart_total != 0 {
+            return Err(format!(
+                "a UART half was counted with no UART: `{}`",
+                exits[0]
+            ));
+        }
+        // The notice is UART-only and there is no UART, so the debugcon
+        // transcript has none; the kernel requires it once in the sink.
+        if not_drawn != 0 {
+            return Err(format!(
+                "`mirror=not-drawn` lines {not_drawn_lines:?} with no UART (want none on debugcon)"
+            ));
+        }
+    }
+    if t.mirror_n == 0 {
+        return Err(format!("the mirror half was not counted: `{}`", exits[0]));
+    }
+    if t.probe_mirror != "ok" {
+        return Err(format!("probe_mirror={} (want ok)", t.probe_mirror));
+    }
+    let want_sink = if scenario == "serial_probe_sink_failed" {
+        "failed"
+    } else {
+        "ok"
+    };
+    if t.probe_sink != want_sink {
+        return Err(format!("probe_sink={} (want {want_sink})", t.probe_sink));
+    }
+    if t.summary_mirror_failed != 1 {
+        return Err(format!(
+            "summary_mirror_failed={} (want 1: the stopped-mirror summary)",
+            t.summary_mirror_failed
+        ));
+    }
+    Ok(())
+}
+
 fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
     if observed.exit_status.code() != Some(qemu_debug_exit_status(TEST_EXIT_SUCCESS)) {
         return Err(format!(
@@ -23595,6 +23835,22 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     require_parked_by_default(scenario, observed)?;
     require_observed_terminal_pass(scenario, observed)?;
+    // Serial phase A: the probe line exactly once on each recipient that can
+    // be read from the host (the kernel checks the mirror and the sink).
+    if scenario.name == "serial_probe_present"
+        || scenario.name == "serial_probe_absent"
+        || scenario.name == "serial_probe_sink_failed"
+    {
+        let serial = fs::read_to_string(&observed.serial_log)
+            .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
+        check_serial_probe_transcript(scenario.name, &serial).map_err(|e| {
+            format!(
+                "`{}`: {e}; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            )
+        })?;
+    }
     // OT-90 P2: the kill-switch build has no power module, so boot logs no plan.
     if scenario.name == "ot90_kill_switch_off" {
         require_serial_absent(
@@ -32148,6 +32404,71 @@ mod tests {
 
     /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
     /// R1-4: the provisioning header goes only to a regular file.
+    #[test]
+    fn serial_probe_transcripts_are_parsed_and_counted_exactly() {
+        let exit = "serial-timing: at=exit uart n=40 total_us=100 worst_us=9 mirror n=9 total_us=50 worst_us=8 tsc_hz=1000 tsc_invariant=1 probe_mirror=ok probe_sink=ok summary_mirror_failed=1\n";
+        let nd = "serial-timing: mirror=not-drawn summary_mirror_failed=1\n";
+        let present = format!("uart: com1 present scr_ok=1 lsr=0x60\nx\n{nd}{exit}");
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_present", &present),
+            Ok(())
+        );
+        // Relay 944's bogus transcript.
+        let bogus = "uart: com1 present scr_ok=1 lsr=0x60\nserial-timing: at=exit uart n=bogus mirror n=bogus\n";
+        assert!(check_serial_probe_transcript("serial_probe_present", bogus).is_err());
+        // Missing fields, a non-number, a bad enum, worst above total.
+        for bad in [
+            exit.replace(" tsc_hz=1000", ""),
+            exit.replace("total_us=100", "total_us=x"),
+            exit.replace("probe_sink=ok", "probe_sink=maybe"),
+            exit.replace("worst_us=9", "worst_us=900"),
+            exit.replace(" summary_mirror_failed=1", " summary_mirror_failed=0"),
+        ] {
+            let t = format!("uart: com1 present scr_ok=1 lsr=0x60\n{nd}{bad}");
+            assert!(
+                check_serial_probe_transcript("serial_probe_present", &t).is_err(),
+                "{bad}"
+            );
+        }
+        // The probe line twice, or the not-drawn line missing.
+        let twice = format!(
+            "uart: com1 present scr_ok=1 lsr=0x60\nuart: com1 present scr_ok=1 lsr=0x60\n{nd}{exit}"
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &twice).is_err());
+        let no_nd = format!("uart: com1 present scr_ok=1 lsr=0x60\n{exit}");
+        assert!(check_serial_probe_transcript("serial_probe_present", &no_nd).is_err());
+        // Relay 962 3B: a notice with the wrong count, or two notices.
+        let ten = present.replace(
+            "mirror=not-drawn summary_mirror_failed=1",
+            "mirror=not-drawn summary_mirror_failed=10",
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &ten).is_err());
+        let two_notices = present.replace(
+            nd,
+            &format!("{nd}serial-timing: mirror=not-drawn summary_mirror_failed=2\n"),
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &two_notices).is_err());
+        // Absent: no probe line, no UART half.
+        let absent_exit = exit.replace(
+            "uart n=40 total_us=100 worst_us=9",
+            "uart n=0 total_us=0 worst_us=0",
+        );
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_absent", &absent_exit),
+            Ok(())
+        );
+        assert!(check_serial_probe_transcript("serial_probe_absent", exit).is_err());
+        let leaked = format!("uart: com1 absent scr_ok=0 lsr=0xff\n{absent_exit}");
+        assert!(check_serial_probe_transcript("serial_probe_absent", &leaked).is_err());
+        // Sink failed: only `probe_sink=failed` passes.
+        assert!(check_serial_probe_transcript("serial_probe_sink_failed", &present).is_err());
+        let failed = present.replace("probe_sink=ok", "probe_sink=failed");
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_sink_failed", &failed),
+            Ok(())
+        );
+    }
+
     #[test]
     fn log_sink_header_writes_only_regular_files() {
         let dir = std::env::temp_dir().join(format!("xtask-header-{}", std::process::id()));
