@@ -152,6 +152,22 @@ correct,' never 'the runner cooperated.'" A retry of the scenario's own FAIL mak
 once in four", which is the runner cooperating. It is also the test-weakening rule seen from the harness side: a
 budget that fails one run in eight is a marginal result the gate exists to show.
 
+## 5a. A host error in front of a host assertion: the rule and its limit
+
+Added with the visibility change (relays 1004 and 1012; PM ruling 2026-12-13).
+
+- **The rule.** The guest's own verdict (its FAIL status, or a FAIL frame) outranks everything. After it, a recorded
+  host error outranks a failed host assertion and the timeouts, because a failed attach can cause both: keys that
+  were never sent leave the guest waiting, or leave the output the host checks for unwritten.
+- **Its limit.** An attempt that has both a host error and a failed host assertion (or a timeout) is classed
+  `host-attach`, and under the proposed rule it is retried. The two may be unrelated, so this can retry a failure the
+  scenario owns. The classifier does not keep enough facts to tell the two cases apart.
+- **What exposes it.** The retry either passes, and is then listed as `pass-retried` with its first failure, or fails
+  again without the host error and is then final. The first-failure text of such an attempt names both facts:
+  `[host error: <message>; without it: host-assertion] <the failed check>`.
+- **This rule is revisited before the switch (`RETRY_ONLY_INFRASTRUCTURE`) is ever turned on.** While it is off,
+  every failed attempt is retried as before, so nothing about today's retries depends on it.
+
 ## 6. Not looked at
 
 - Whether each of the 28 scenarios' failures is a real defect, a too-tight budget or a harness race. The exit-35

@@ -61,6 +61,10 @@ mod persist_image;
 mod persist_scenarios;
 // OT-90 P2: QMP, QEMU's own report of why it stopped (power scenarios).
 mod qmp;
+// The one attempt loop, and what each failed attempt was.
+mod neo_test_retry;
+#[cfg(test)]
+mod neo_test_retry_tests;
 // OT-66 L1: the sign-in scenarios on the VM layout.
 mod login_scenarios;
 
@@ -14443,7 +14447,8 @@ fn take_qemu_runs() -> QemuTally {
 
 const TIMINGS_TSV_REL: &str = "target/neo-test/timings.tsv";
 const TIMINGS_SUMMARY_REL: &str = "target/neo-test/timings-summary.md";
-const TIMINGS_TSV_HEADER: &str = "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\n";
+const TIMINGS_TSV_HEADER: &str =
+    "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\tattempts\tfirst_failure\n";
 
 /// A scenario's outcome, as the timing table's `result` column records it
 /// (OT-58 THINK 2.5, the classification `batch-report` sorts by):
@@ -14452,6 +14457,10 @@ const TIMINGS_TSV_HEADER: &str = "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\t
 /// - `FAIL-build`: it failed before any QEMU run (its kernel, userland or
 ///   image build);
 /// - `FAIL-timeout`: its last QEMU run hit the scenario's timeout.
+///
+/// A pass that needed more than one attempt is `pass-retried`: still a pass,
+/// and counted and listed apart, with its first failure in the row's last
+/// column (`Plans/NOTE-2026-12-13-neo-test-retry-policy.md`).
 ///
 /// A row for a `--rerun-timeouts` re-run carries the same word after
 /// `rerun-` (`rerun-pass`, `rerun-FAIL-timeout`, ...).
@@ -14495,6 +14504,8 @@ struct ScenarioTiming {
     outcome: ScenarioOutcome,
     /// This row is a `--rerun-timeouts` re-run.
     rerun: bool,
+    /// Attempts the retry loop made, and the first failed one.
+    attempts: neo_test_retry::AttemptRecord,
 }
 
 impl ScenarioTiming {
@@ -14507,24 +14518,44 @@ impl ScenarioTiming {
         self.outcome == ScenarioOutcome::Pass
     }
 
+    /// Passed, and not on its first attempt.
+    fn passed_on_retry(&self) -> bool {
+        self.passed() && self.attempts.attempts > 1
+    }
+
     fn result(&self) -> String {
-        if self.rerun {
-            format!("rerun-{}", self.outcome.word())
+        let word = if self.passed_on_retry() {
+            "pass-retried"
         } else {
-            self.outcome.word().to_string()
+            self.outcome.word()
+        };
+        if self.rerun {
+            format!("rerun-{word}")
+        } else {
+            word.to_string()
+        }
+    }
+
+    /// The last column: the first failed attempt's class and message, or `-`.
+    fn first_failure(&self) -> String {
+        match &self.attempts.first_failure {
+            Some((class, message)) => format!("{}: {message}", class.word()),
+            None => "-".to_string(),
         }
     }
 }
 
 fn timings_tsv_row(t: &ScenarioTiming) -> String {
     format!(
-        "{}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\n",
+        "{}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\n",
         t.name,
         t.wall.as_secs_f64(),
         t.qemu.as_secs_f64(),
         t.build().as_secs_f64(),
         t.qemu_runs,
-        t.result()
+        t.result(),
+        t.attempts.attempts,
+        t.first_failure()
     )
 }
 
@@ -14536,35 +14567,65 @@ fn timings_summary(label: &str, rows: &[ScenarioTiming], markdown: bool) -> Stri
     let wall: Duration = rows.iter().map(|t| t.wall).sum();
     let qemu: Duration = rows.iter().map(|t| t.qemu).sum();
     let failed = rows.iter().filter(|t| !t.passed()).count();
+    let retried: Vec<&ScenarioTiming> = sorted
+        .iter()
+        .copied()
+        .filter(|t| t.passed_on_retry())
+        .collect();
     let mut out = String::new();
     if markdown {
         out.push_str(&format!(
-            "### neo-test timings, {label}\n\n{} scenario(s), {failed} failed; wall {:.0} s, QEMU {:.0} s, build and image {:.0} s\n\n\
-             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result |\n|---|---|---|---|---|---|\n",
+            "### neo-test timings, {label}\n\n{} scenario(s), {failed} failed, {} passed only after a retry; wall {:.0} s, QEMU {:.0} s, build and image {:.0} s\n\n",
             rows.len(),
+            retried.len(),
             wall.as_secs_f64(),
             qemu.as_secs_f64(),
             wall.saturating_sub(qemu).as_secs_f64(),
         ));
+        if !retried.is_empty() {
+            out.push_str("#### Passed only after a retry\n\n| Scenario | Attempts | First failure |\n|---|---|---|\n");
+            for t in &retried {
+                out.push_str(&format!(
+                    "| {} | {} | {} |\n",
+                    t.name,
+                    t.attempts.attempts,
+                    t.first_failure().replace('|', "\\|")
+                ));
+            }
+            out.push('\n');
+        }
+        out.push_str(
+            "| Scenario | Wall s | QEMU s | Build s | QEMU runs | Result | Attempts |\n|---|---|---|---|---|---|---|\n",
+        );
         for t in sorted {
             out.push_str(&format!(
-                "| {} | {:.1} | {:.1} | {:.1} | {} | {} |\n",
+                "| {} | {:.1} | {:.1} | {:.1} | {} | {} | {} |\n",
                 t.name,
                 t.wall.as_secs_f64(),
                 t.qemu.as_secs_f64(),
                 t.build().as_secs_f64(),
                 t.qemu_runs,
-                t.result()
+                t.result(),
+                t.attempts.attempts
             ));
         }
     } else {
         out.push_str(&format!(
-            "[xtask] neo-test timings, {label}: {} scenario(s), {failed} failed; wall {:.0}s qemu {:.0}s build+image {:.0}s\n",
+            "[xtask] neo-test timings, {label}: {} scenario(s), {failed} failed, {} passed only after a retry; wall {:.0}s qemu {:.0}s build+image {:.0}s\n",
             rows.len(),
+            retried.len(),
             wall.as_secs_f64(),
             qemu.as_secs_f64(),
             wall.saturating_sub(qemu).as_secs_f64(),
         ));
+        for t in &retried {
+            out.push_str(&format!(
+                "[xtask] passed only after a retry\t{}\tattempts={}\t{}\n",
+                t.name,
+                t.attempts.attempts,
+                t.first_failure()
+            ));
+        }
         for t in sorted {
             out.push_str("[xtask] timing\t");
             out.push_str(&timings_tsv_row(t));
@@ -14606,6 +14667,7 @@ fn run_scenarios_timed(
     let mut timed_out: Vec<TestScenario> = Vec::new();
     let mut timed_one = |scenario: TestScenario, rerun: bool, rows: &mut Vec<ScenarioTiming>| {
         let _ = take();
+        let _ = neo_test_retry::take_attempt_record();
         let start = Instant::now();
         let result = run(scenario);
         let tally = take();
@@ -14616,6 +14678,7 @@ fn run_scenarios_timed(
             qemu_runs: tally.runs,
             outcome: ScenarioOutcome::classify(result.is_ok(), tally),
             rerun,
+            attempts: neo_test_retry::take_attempt_record(),
         };
         if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&tsv_path) {
             let _ = f.write_all(timings_tsv_row(&row).as_bytes());
@@ -14861,58 +14924,25 @@ fn run_test_scenario_with_retries(
         return run_two_boot_scenario_with_retries(scenario, run_vm_one_disk_scenario);
     }
 
-    let mut previous_error = None;
-
-    let attempts = test_scenario_attempts();
-
-    for attempt in 1..=attempts {
-        match run_test_scenario(scenario, attempt, mode)
-            .and_then(|observed| require_observed_pass(scenario, &observed))
-            .and_then(|()| validate_bare_metal_qemu_log_sink(scenario, mode))
-            .and_then(|()| {
-                if scenario.name == "neofs_large_write" {
-                    host_check_neofs_large_write()
-                } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
-                    host_check_neofs_grow_write()
-                } else {
-                    Ok(())
-                }
-            }) {
-            Ok(()) => {
-                if attempt > 1 {
-                    eprintln!(
-                        "[xtask] neo-test: `{}` PASS after retry attempt {}/{}",
-                        scenario.name, attempt, attempts
-                    );
-                }
-                return Ok(());
-            }
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                print_serial_tail(&err);
-                eprintln!(
-                    "[xtask] neo-test: retrying `{}` after transient QEMU failure candidate",
-                    scenario.name
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => {
-                print_serial_tail(&err);
-                if let Some(previous) = previous_error {
-                    return Err(format!(
-                        "`{}` failed after {} attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, previous
-                    ));
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    unreachable!("attempt loop always returns")
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording::QEMU,
+        |attempt| {
+            run_test_scenario(scenario, attempt, mode)
+                .and_then(|observed| require_observed_pass(scenario, &observed))
+                .and_then(|()| validate_bare_metal_qemu_log_sink(scenario, mode))
+                .and_then(|()| {
+                    if scenario.name == "neofs_large_write" {
+                        host_check_neofs_large_write()
+                    } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
+                        host_check_neofs_grow_write()
+                    } else {
+                        Ok(())
+                    }
+                })
+        },
+        |_, err| print_serial_tail(err),
+    )
 }
 
 /// Lines of a failed attempt's serial log to print into the job log.
@@ -14986,105 +15016,48 @@ fn print_serial_tail(err: &str) {
 const SERIAL_WITNESS_LINES: usize = 150;
 
 fn run_aarch64_barrier_scenario_with_retries(scenario: TestScenario) -> Result<(), String> {
-    let mut previous_error = None;
-
-    let attempts = test_scenario_attempts();
-
-    for attempt in 1..=attempts {
-        match run_aarch64_barrier_scenario(scenario, attempt)
-            .and_then(|observed| require_observed_semihost_pass(scenario, &observed))
-        {
-            Ok(()) => {
-                if attempt > 1 {
-                    eprintln!(
-                        "[xtask] neo-test: `{}` aarch64 PASS after retry attempt {}/{}",
-                        scenario.name, attempt, attempts
-                    );
-                }
-                return Ok(());
-            }
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` aarch64 attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                eprintln!(
-                    "[xtask] neo-test: retrying `{}` after transient QEMU failure candidate",
-                    scenario.name
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => {
-                if let Some(previous) = previous_error {
-                    return Err(format!(
-                        "`{}` failed after {} aarch64 attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, previous
-                    ));
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    unreachable!("attempt loop always returns")
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording {
+            kind: " aarch64",
+            ..neo_test_retry::Wording::QEMU
+        },
+        |attempt| {
+            run_aarch64_barrier_scenario(scenario, attempt)
+                .and_then(|observed| require_observed_semihost_pass(scenario, &observed))
+        },
+        |_, err| print_serial_tail(err),
+    )
 }
 
 fn run_two_boot_scenario_with_retries(
     scenario: TestScenario,
     run: fn(TestScenario, usize) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut previous_error = None;
-
-    let attempts = test_scenario_attempts();
-
-    for attempt in 1..=attempts {
-        match run(scenario, attempt) {
-            Ok(()) => {
-                if attempt > 1 {
-                    eprintln!(
-                        "[xtask] neo-test: `{}` two-boot PASS after retry attempt {}/{}",
-                        scenario.name, attempt, attempts
-                    );
-                }
-                return Ok(());
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording {
+            kind: " two-boot",
+            retrying: "with a freshly seeded persistence disk",
+            ..neo_test_retry::Wording::QEMU
+        },
+        |attempt| run(scenario, attempt),
+        |attempt, err| {
+            if err.contains("serial=") {
+                print_serial_tail(err);
+            } else {
+                // A timeout names no log: the first boot's (a hang is
+                // usually there; best-effort).
+                let boot1 = scenario_serial_log(&format!(
+                    "{}{}.attempt{}.boot1.serial.log",
+                    scenario.name,
+                    neo_test_run_id_suffix(),
+                    attempt
+                ));
+                print_serial_tail(&format!("{err}; serial={}", boot1.display()));
             }
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` two-boot attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                if err.contains("serial=") {
-                    print_serial_tail(&err);
-                } else {
-                    // A timeout names no log: the first boot's (a hang is
-                    // usually there; best-effort).
-                    let boot1 = scenario_serial_log(&format!(
-                        "{}{}.attempt{}.boot1.serial.log",
-                        scenario.name,
-                        neo_test_run_id_suffix(),
-                        attempt
-                    ));
-                    print_serial_tail(&format!("{err}; serial={}", boot1.display()));
-                }
-                eprintln!(
-                    "[xtask] neo-test: retrying `{}` with a freshly seeded persistence disk",
-                    scenario.name
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => {
-                if let Some(previous) = previous_error {
-                    return Err(format!(
-                        "`{}` failed after {} two-boot attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, previous
-                    ));
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    unreachable!("attempt loop always returns")
+        },
+    )
 }
 
 fn test_scenario_attempts() -> usize {
@@ -15814,47 +15787,37 @@ fn run_arthur_memory_scenario_with_retries(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
-    let mut previous_error = None;
-    let attempts = test_scenario_attempts();
-    for attempt in 1..=attempts {
-        let result = run_test_scenario(scenario, attempt, mode)
-            .and_then(|observed| {
-                require_observed_pass(scenario, &observed)?;
-                require_serial_contains(
-                    scenario,
-                    &observed,
-                    "mode=on write=ok readback=ok corrupt=ephemeral",
-                    "Arthur memory feature-on boot must persist then fail-safe on corrupt input",
-                )
-            })
-            .and_then(|()| run_arthur_memory_off_boot(scenario, attempt, mode))
-            .and_then(|observed| {
-                require_observed_terminal_pass(scenario, &observed)?;
-                require_serial_contains(
-                    scenario,
-                    &observed,
-                    "mode=off no_persistence=true",
-                    "Arthur memory feature-off boot must remain ephemeral",
-                )
-            });
-        match result {
-            Ok(()) => return Ok(()),
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(previous_error.unwrap_or_else(|| {
-        format!(
-            "`{}` did not complete after {} attempt(s)",
-            scenario.name, attempts
-        )
-    }))
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording {
+            // As this loop always did: the last attempt's own error.
+            bare_last_error: true,
+            ..neo_test_retry::Wording::QEMU
+        },
+        |attempt| {
+            run_test_scenario(scenario, attempt, mode)
+                .and_then(|observed| {
+                    require_observed_pass(scenario, &observed)?;
+                    require_serial_contains(
+                        scenario,
+                        &observed,
+                        "mode=on write=ok readback=ok corrupt=ephemeral",
+                        "Arthur memory feature-on boot must persist then fail-safe on corrupt input",
+                    )
+                })
+                .and_then(|()| run_arthur_memory_off_boot(scenario, attempt, mode))
+                .and_then(|observed| {
+                    require_observed_terminal_pass(scenario, &observed)?;
+                    require_serial_contains(
+                        scenario,
+                        &observed,
+                        "mode=off no_persistence=true",
+                        "Arthur memory feature-off boot must remain ephemeral",
+                    )
+                })
+        },
+        |_, err| print_serial_tail(err),
+    )
 }
 
 fn run_arthur_memory_off_boot(
@@ -16480,30 +16443,12 @@ fn run_ot90_durability_scenario(scenario: TestScenario, attempt: usize) -> Resul
 }
 
 fn run_ot90_power_scenario_with_retries(scenario: TestScenario) -> Result<(), String> {
-    let attempts = test_scenario_attempts();
-    let mut previous = None;
-    for attempt in 1..=attempts {
-        match run_ot90_power_scenario(scenario, attempt) {
-            Ok(()) => return Ok(()),
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                previous = Some(err);
-            }
-            Err(err) => {
-                return Err(match previous {
-                    Some(p) => format!(
-                        "`{}` failed after {} attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, p
-                    ),
-                    None => err,
-                });
-            }
-        }
-    }
-    Err(format!("`{}`: no attempts ran", scenario.name))
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording::QEMU,
+        |attempt| run_ot90_power_scenario(scenario, attempt),
+        |_, err| print_serial_tail(err),
+    )
 }
 
 fn run_reboot_persistence_scenario(scenario: TestScenario, attempt: usize) -> Result<(), String> {
@@ -17554,7 +17499,18 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
     Ok(())
 }
 
+/// Build a scenario's kernel, userland and image. A failure is recorded as a
+/// build failure where it arises, whatever QEMU runs the attempt made before
+/// it (`neo_test_retry`).
 fn build_test_artifacts_for_scenario(
+    scenario: TestScenario,
+    mode: ScenarioBundleMode,
+) -> Result<(), String> {
+    build_test_artifacts_for_scenario_inner(scenario, mode)
+        .inspect_err(|_| neo_test_retry::record_build_failure())
+}
+
+fn build_test_artifacts_for_scenario_inner(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
@@ -17731,6 +17687,14 @@ fn is_desktop_session_scenario(scenario_name: &str) -> bool {
 }
 
 fn build_test_artifacts_for_arthur_memory_off(
+    scenario: TestScenario,
+    mode: ScenarioBundleMode,
+) -> Result<(), String> {
+    build_test_artifacts_for_arthur_memory_off_inner(scenario, mode)
+        .inspect_err(|_| neo_test_retry::record_build_failure())
+}
+
+fn build_test_artifacts_for_arthur_memory_off_inner(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
@@ -19455,11 +19419,11 @@ fn captures_for_scenario(scenario_name: &str) -> &'static [(usize, &'static [u8]
 }
 
 fn reserve_tcp_addr(label: &str) -> Result<SocketAddr, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("reserve {label} TCP port: {e}"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| neo_test_retry::host_error(format!("reserve {label} TCP port: {e}")))?;
     let addr = listener
         .local_addr()
-        .map_err(|e| format!("read {label} TCP addr: {e}"))?;
+        .map_err(|e| neo_test_retry::host_error(format!("read {label} TCP addr: {e}")))?;
     drop(listener);
     Ok(addr)
 }
@@ -19715,12 +19679,17 @@ fn drive_serial_script(plan: SerialScriptPlan) -> Result<(), String> {
             Err(_) if Instant::now() < connect_deadline => {
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("connect serial chardev {}: {e}", plan.addr)),
+            Err(e) => {
+                return Err(neo_test_retry::host_error(format!(
+                    "connect serial chardev {}: {e}",
+                    plan.addr
+                )));
+            }
         }
     };
     stream
         .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|e| format!("set serial chardev read timeout: {e}"))?;
+        .map_err(|e| neo_test_retry::host_error(format!("set serial chardev read timeout: {e}")))?;
     let _ = stream.set_nodelay(true);
     let mut target = connect_command_target(plan.target, connect_deadline)?;
     HMP_KEYS_SENT.with(|sent| sent.set(0));
@@ -19933,15 +19902,23 @@ fn connect_command_target(
                     Err(_) if Instant::now() < connect_deadline => {
                         thread::sleep(Duration::from_millis(25));
                     }
-                    Err(e) => return Err(format!("connect QEMU HMP monitor {}: {e}", addr)),
+                    Err(e) => {
+                        return Err(neo_test_retry::host_error(format!(
+                            "connect QEMU HMP monitor {addr}: {e}"
+                        )));
+                    }
                 }
             };
             stream
                 .set_read_timeout(Some(Duration::from_millis(100)))
-                .map_err(|e| format!("set QEMU HMP read timeout: {e}"))?;
+                .map_err(|e| {
+                    neo_test_retry::host_error(format!("set QEMU HMP read timeout: {e}"))
+                })?;
             stream
                 .set_write_timeout(Some(Duration::from_millis(500)))
-                .map_err(|e| format!("set QEMU HMP write timeout: {e}"))?;
+                .map_err(|e| {
+                    neo_test_retry::host_error(format!("set QEMU HMP write timeout: {e}"))
+                })?;
             let _ = drain_monitor(&mut stream, Duration::from_millis(200));
             Ok(CommandTargetState::HmpKeyboard {
                 stream,
@@ -20411,7 +20388,7 @@ fn start_virtio_accel_host(scenario_name: &str) -> Result<VirtioAccelHostProcess
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("launch {}: {e}", binary.display()))?;
+        .map_err(|e| neo_test_retry::host_error(format!("launch {}: {e}", binary.display())))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if socket.exists() {
@@ -20423,20 +20400,20 @@ fn start_virtio_accel_host(scenario_name: &str) -> Result<VirtioAccelHostProcess
         }
         if let Some(status) = child
             .try_wait()
-            .map_err(|e| format!("poll virtio-accel host: {e}"))?
+            .map_err(|e| neo_test_retry::host_error(format!("poll virtio-accel host: {e}")))?
         {
-            return Err(format!(
+            return Err(neo_test_retry::host_error(format!(
                 "virtio-accel host exited before socket ready: {status}"
-            ));
+            )));
         }
         thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err(format!(
+    Err(neo_test_retry::host_error(format!(
         "virtio-accel host did not create socket within 5s: {}",
         socket.display()
-    ))
+    )))
 }
 
 fn stop_virtio_accel_host(mut host: VirtioAccelHostProcess) {
@@ -23354,24 +23331,29 @@ fn run_with_timeout_and_dump(
     label: &str,
     dump_target: Option<&Path>,
 ) -> Result<ExitStatus, String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch QEMU for `{label}`: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        neo_test_retry::record_host_error();
+        format!("failed to launch QEMU for `{label}`: {e}")
+    })?;
     let start = Instant::now();
 
     loop {
-        if let Some(_status) = child
-            .try_wait()
-            .map_err(|e| format!("poll QEMU for `{label}`: {e}"))?
-        {
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("collect QEMU output for `{label}`: {e}"))?;
+        if let Some(_status) = child.try_wait().map_err(|e| {
+            neo_test_retry::record_host_error();
+            format!("poll QEMU for `{label}`: {e}")
+        })? {
+            let output = child.wait_with_output().map_err(|e| {
+                neo_test_retry::host_error(format!("collect QEMU output for `{label}`: {e}"))
+            })?;
             if !output.stderr.is_empty() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 eprintln!("[xtask] qemu stderr for `{label}`:\n{stderr}");
             }
             record_qemu_run(start.elapsed(), false);
+            neo_test_retry::record_qemu_end(match output.status.code() {
+                Some(code) => neo_test_retry::QemuEnd::Code(code),
+                None => neo_test_retry::QemuEnd::Signal,
+            });
             eprintln!(
                 "[xtask] neo-test: `{label}` qemu elapsed={:.1}s status={} budget={}s",
                 start.elapsed().as_secs_f64(),
@@ -23384,13 +23366,16 @@ fn run_with_timeout_and_dump(
         if start.elapsed() >= timeout {
             let elapsed = start.elapsed();
             record_qemu_run(elapsed, true);
+            neo_test_retry::record_qemu_end(neo_test_retry::QemuEnd::Timeout);
             if let Some(dump_path) = dump_target {
                 attempt_timeout_monitor_dump(label, dump_path);
             }
             let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("collect timed-out QEMU output for `{label}`: {e}"))?;
+            let output = child.wait_with_output().map_err(|e| {
+                neo_test_retry::host_error(format!(
+                    "collect timed-out QEMU output for `{label}`: {e}"
+                ))
+            })?;
             if !output.stderr.is_empty() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 eprintln!("[xtask] qemu stderr for timed-out `{label}`:\n{stderr}");
@@ -32698,6 +32683,7 @@ mod tests {
                 ScenarioOutcome::Fail
             },
             rerun: false,
+            attempts: neo_test_retry::AttemptRecord::default(),
         }
     }
 
@@ -32813,33 +32799,100 @@ mod tests {
     fn timings_rows_and_summary_match_hand_written_bytes() {
         assert_eq!(
             TIMINGS_TSV_HEADER,
-            "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\n"
+            "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\tattempts\tfirst_failure\n"
         );
-        let a = timing("alpha", 12_340, 4_000, 1, true);
-        let b = timing("beta", 30_050, 21_000, 2, false);
-        assert_eq!(timings_tsv_row(&a), "alpha\t12.3\t4.0\t8.3\t1\tpass\n");
-        assert_eq!(timings_tsv_row(&b), "beta\t30.1\t21.0\t9.1\t2\tFAIL\n");
+        let mut a = timing("alpha", 12_340, 4_000, 1, true);
+        a.attempts.attempts = 1;
+        let mut b = timing("beta", 30_050, 21_000, 2, false);
+        b.attempts = neo_test_retry::AttemptRecord {
+            attempts: 2,
+            first_failure: Some((
+                neo_test_retry::AttemptFailure::GuestFailStatus,
+                "`beta` emitted FAIL".to_string(),
+            )),
+        };
+        assert_eq!(
+            timings_tsv_row(&a),
+            "alpha\t12.3\t4.0\t8.3\t1\tpass\t1\t-\n"
+        );
+        assert_eq!(
+            timings_tsv_row(&b),
+            "beta\t30.1\t21.0\t9.1\t2\tFAIL\t2\tguest-fail-status: `beta` emitted FAIL\n"
+        );
         // QEMU longer than the wall (can't happen, but never underflows).
         assert_eq!(
             timings_tsv_row(&timing("odd", 1_000, 2_000, 1, true)),
-            "odd\t1.0\t2.0\t0.0\t1\tpass\n"
+            "odd\t1.0\t2.0\t0.0\t1\tpass\t0\t-\n"
         );
 
         let rows = [a, b];
         assert_eq!(
             timings_summary("shard 2/4", &rows, false),
-            "[xtask] neo-test timings, shard 2/4: 2 scenario(s), 1 failed; wall 42s qemu 25s build+image 17s\n\
-             [xtask] timing\tbeta\t30.1\t21.0\t9.1\t2\tFAIL\n\
-             [xtask] timing\talpha\t12.3\t4.0\t8.3\t1\tpass\n"
+            "[xtask] neo-test timings, shard 2/4: 2 scenario(s), 1 failed, 0 passed only after a retry; wall 42s qemu 25s build+image 17s\n\
+             [xtask] timing\tbeta\t30.1\t21.0\t9.1\t2\tFAIL\t2\tguest-fail-status: `beta` emitted FAIL\n\
+             [xtask] timing\talpha\t12.3\t4.0\t8.3\t1\tpass\t1\t-\n"
         );
         assert_eq!(
             timings_summary("shard 2/4", &rows, true),
             "### neo-test timings, shard 2/4\n\n\
-             2 scenario(s), 1 failed; wall 42 s, QEMU 25 s, build and image 17 s\n\n\
-             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result |\n\
-             |---|---|---|---|---|---|\n\
-             | beta | 30.1 | 21.0 | 9.1 | 2 | FAIL |\n\
-             | alpha | 12.3 | 4.0 | 8.3 | 1 | pass |\n"
+             2 scenario(s), 1 failed, 0 passed only after a retry; wall 42 s, QEMU 25 s, build and image 17 s\n\n\
+             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result | Attempts |\n\
+             |---|---|---|---|---|---|---|\n\
+             | beta | 30.1 | 21.0 | 9.1 | 2 | FAIL | 2 |\n\
+             | alpha | 12.3 | 4.0 | 8.3 | 1 | pass | 1 |\n"
+        );
+    }
+
+    /// A pass that needed a retry says so: its own result word, a count in
+    /// both summaries, its own line and table with the first failure, and
+    /// still a pass (`Plans/NOTE-2026-12-13-neo-test-retry-policy.md`).
+    #[test]
+    fn a_retried_pass_is_named_and_counted() {
+        let mut clean = timing("alpha", 12_340, 4_000, 1, true);
+        clean.attempts.attempts = 1;
+        let mut retried = timing("beta", 30_050, 21_000, 3, true);
+        retried.attempts = neo_test_retry::AttemptRecord {
+            attempts: 3,
+            first_failure: Some((
+                neo_test_retry::AttemptFailure::HostAssertion,
+                "over the budget | 130000 us".to_string(),
+            )),
+        };
+        assert!(retried.passed() && retried.passed_on_retry() && !clean.passed_on_retry());
+        assert_eq!(
+            timings_tsv_row(&retried),
+            "beta\t30.1\t21.0\t9.1\t3\tpass-retried\t3\thost-assertion: over the budget | 130000 us\n"
+        );
+        // A failure that was retried is a failure, not a retried pass.
+        let mut failed = timing("gamma", 1_000, 500, 4, false);
+        failed.attempts.attempts = 4;
+        assert!(!failed.passed_on_retry());
+        assert!(timings_tsv_row(&failed).contains("\tFAIL\t4\t"));
+        // A re-run row keeps its prefix.
+        let mut rerun = retried.clone();
+        rerun.rerun = true;
+        assert!(timings_tsv_row(&rerun).contains("\trerun-pass-retried\t3\t"));
+
+        let rows = [clean, retried];
+        assert_eq!(
+            timings_summary("shard 2/8", &rows, false),
+            "[xtask] neo-test timings, shard 2/8: 2 scenario(s), 0 failed, 1 passed only after a retry; wall 42s qemu 25s build+image 17s\n\
+             [xtask] passed only after a retry\tbeta\tattempts=3\thost-assertion: over the budget | 130000 us\n\
+             [xtask] timing\tbeta\t30.1\t21.0\t9.1\t3\tpass-retried\t3\thost-assertion: over the budget | 130000 us\n\
+             [xtask] timing\talpha\t12.3\t4.0\t8.3\t1\tpass\t1\t-\n"
+        );
+        assert_eq!(
+            timings_summary("shard 2/8", &rows, true),
+            "### neo-test timings, shard 2/8\n\n\
+             2 scenario(s), 0 failed, 1 passed only after a retry; wall 42 s, QEMU 25 s, build and image 17 s\n\n\
+             #### Passed only after a retry\n\n\
+             | Scenario | Attempts | First failure |\n\
+             |---|---|---|\n\
+             | beta | 3 | host-assertion: over the budget \\| 130000 us |\n\n\
+             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result | Attempts |\n\
+             |---|---|---|---|---|---|---|\n\
+             | beta | 30.1 | 21.0 | 9.1 | 3 | pass-retried | 3 |\n\
+             | alpha | 12.3 | 4.0 | 8.3 | 1 | pass | 1 |\n"
         );
     }
 
@@ -32942,11 +32995,11 @@ mod tests {
         row.outcome = ScenarioOutcome::BuildFail;
         assert_eq!(
             timings_tsv_row(&row),
-            "gamma\t5.0\t0.0\t5.0\t0\tFAIL-build\n"
+            "gamma\t5.0\t0.0\t5.0\t0\tFAIL-build\t0\t-\n"
         );
         row.outcome = ScenarioOutcome::Timeout;
         row.rerun = true;
-        assert!(timings_tsv_row(&row).ends_with("\trerun-FAIL-timeout\n"));
+        assert!(timings_tsv_row(&row).ends_with("\trerun-FAIL-timeout\t0\t-\n"));
     }
 
     /// OT-58 THINK 2.5 (Dexter #47 item 2.4): `--rerun-timeouts` re-runs each
