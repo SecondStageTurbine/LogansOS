@@ -840,7 +840,13 @@ fn assign_bar0(dev: crate::drivers::pci::Device, before: Bars, command: u16) -> 
             memmap += 1;
         }
     }
-    let phys_bits = core::arch::x86_64::__cpuid(0x8000_0008).eax & 0xFF;
+    // 36 bits, the x86 default, where the CPU has no leaf 0x8000_0008
+    // (OT-123 item 2(e)).
+    let phys_bits = if core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008 {
+        core::arch::x86_64::__cpuid(0x8000_0008).eax & 0xFF
+    } else {
+        36
+    };
     let ceiling = 1u64 << phys_bits.clamp(36, 52);
     say!(
         "i2c-hid: bar0 excluded ranges={} (bars={} windows={} memmap={} vmd={}) fw64=[{:#x},{:#x}) ceiling={:#x}",

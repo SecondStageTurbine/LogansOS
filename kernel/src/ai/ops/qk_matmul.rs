@@ -1168,6 +1168,12 @@ mod avx2 {
             return false;
         }
 
+        // OT-123 item 2(e): leaf 7 only where the CPU has it (max basic leaf
+        // >= 7). Above the max leaf, AMD returns zeros but Intel repeats the
+        // highest leaf, whose EBX could carry any bit.
+        if __cpuid(0).eax < 7 {
+            return false;
+        }
         let leaf7 = __cpuid_count(7, 0);
         leaf7.ebx & CPUID_EBX_AVX2 != 0
     }
