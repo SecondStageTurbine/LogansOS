@@ -1237,8 +1237,13 @@ const SCENARIO: &str = "vtd_fence";
 const SCENARIO: &str = "graphics_vtd_domain";
 #[cfg(feature = "neo-test-usb-storage-read")]
 const SCENARIO: &str = "usb_storage_read";
-#[cfg(feature = "neo-test-usb-ehci-hs")]
+#[cfg(all(
+    feature = "neo-test-usb-ehci-hs",
+    not(feature = "neo-test-usb-ehci-hs-6g")
+))]
 const SCENARIO: &str = "usb_ehci_hs";
+#[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+const SCENARIO: &str = "usb_ehci_hs_6g";
 #[cfg(feature = "neo-test-usb-ehci-hid")]
 const SCENARIO: &str = "usb_ehci_hid";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
@@ -6321,6 +6326,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-usb-storage-read")]
     run_usb_storage_read();
 
+    #[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+    check_ehci_arena_below_4g();
     #[cfg(feature = "neo-test-usb-ehci-hs")]
     run_usb_storage_read();
 
@@ -19256,6 +19263,35 @@ fn check_ehci_queue_heads(min_async: usize, min_periodic: usize) {
             n_periodic,
             bad
         );
+        debug_exit(EXIT_FAILURE);
+    }
+}
+
+/// Trap E6 at 6 GiB. The precondition: the frame allocator's memory starts at
+/// or above 4 GiB (QEMU q35 puts 2 GiB low and 4 GiB high), so its arena block
+/// would be out of the 32-bit EHCI's reach. The claim: the arena lies below
+/// 4 GiB anyway. The stick read that follows proves EHCI was driven.
+#[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+fn check_ehci_arena_below_4g() {
+    const G4: u64 = 1 << 32;
+    let (start, _) = crate::mm::with_frame_alloc(|fa| fa.primary_span());
+    let arena = crate::drivers::dma_arena::bounds();
+    serial_println!(
+        "USB_EHCI_6G allocator_start={:#x} arena={:?}",
+        start,
+        arena.map(|(b, l)| (b as *const u8, l))
+    );
+    let reason = if start < G4 {
+        Some("allocator_below_4g_precondition_not_met")
+    } else {
+        match arena {
+            None => Some("arena_unset"),
+            Some((b, l)) if b.checked_add(l).is_none_or(|end| end > G4) => Some("arena_above_4g"),
+            Some(_) => None,
+        }
+    };
+    if let Some(reason) = reason {
+        serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
         debug_exit(EXIT_FAILURE);
     }
 }

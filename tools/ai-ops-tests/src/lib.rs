@@ -4931,6 +4931,53 @@ mod tests {
         assert_eq!(trb.control & TRB_CYCLE, 1);
     }
 
+    /// The below-4-GiB spare block for the DMA arena (trap E6): the highest
+    /// aligned block below the ceiling, outside the allocator's span.
+    #[test]
+    fn dma_arena_pick_low_block() {
+        use super::dma_arena_logic::pick_low_block;
+        const G4: u64 = 0x1_0000_0000;
+        const MIB: u64 = 0x10_0000;
+        // QEMU q35 at 6 GiB: low RAM below 2 GiB, allocator above 4 GiB.
+        let regions = [(0x1000, 0x9_f000), (MIB, 0x7f00_0000), (G4, 2 * G4)];
+        let alloc = (G4, 2 * G4);
+        assert_eq!(pick_low_block(regions, alloc, 8, G4), Some(0x7ef0_0000));
+        // Block is 1 MiB, aligned, below the ceiling, outside the allocator.
+        let b = pick_low_block(regions, alloc, 8, G4).unwrap();
+        assert_eq!(b % MIB, 0);
+        assert!(b + MIB <= 0x7f00_0000);
+        // The allocator owns the only low region: only its untrimmed head
+        // (before the allocator span) is usable.
+        let regions = [(MIB, 0x7f00_0000)];
+        assert_eq!(
+            pick_low_block(regions, (0x400_0000, 0x7f00_0000), 8, G4),
+            Some(0x3f0_0000)
+        );
+        // Excluded span in the middle of a region: the higher piece wins.
+        assert_eq!(
+            pick_low_block([(0, 0x1000_0000)], (0x100_0000, 0x800_0000), 8, G4),
+            Some(0xff0_0000)
+        );
+        // A region straddling the ceiling is clipped to it.
+        assert_eq!(
+            pick_low_block([(G4 - 0x40_0000, G4 + MIB)], (0, 0), 8, G4),
+            Some(G4 - MIB)
+        );
+        // Too small, entirely excluded, or entirely above: none.
+        assert_eq!(pick_low_block([(0x1000, 0x9_f000)], (0, 0), 8, G4), None);
+        assert_eq!(
+            pick_low_block([(MIB, 0x8000_0000)], (0, 0x8000_0000), 8, G4),
+            None
+        );
+        assert_eq!(pick_low_block([(G4, 2 * G4)], (0, 0), 8, G4), None);
+        // Overflowing arithmetic is refused, not wrapped.
+        assert_eq!(pick_low_block([(0, u64::MAX)], (0, 0), 60, u64::MAX), None);
+        assert_eq!(
+            pick_low_block([(u64::MAX - 0x1000, u64::MAX)], (0, 0), 8, u64::MAX),
+            None
+        );
+    }
+
     /// Phase 7.5 BUILD-0 (ISC-2): the fenced-DMA-arena pure logic — the
     /// I-14(c1) validation truth table and the span allocator.
     #[test]
