@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Zlib OR Apache-2.0 OR MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "objc2-io-surface"
+version = "0.3.2"
+edition = "2021"
+license = "Zlib OR Apache-2.0 OR MIT"
+repository = "https://github.com/madsmtm/objc2"
+description = "LogansOS empty stand-in for objc2-io-surface 0.3.2 (never compiled for LogansOS)"
+
+[lib]
+name = "objc2_io_surface"
+path = "src/lib.rs"
+
+[features]
+"IOSurface" = []
+"IOSurfaceAPI" = []
+"IOSurfaceBase" = []
+"IOSurfaceRef" = ["bitflags"]
+"IOSurfaceTypes" = ["bitflags"]
+"ObjC" = ["objc2"]
+"alloc" = []
+"bitflags" = []
+"default" = ["std", "IOSurface", "IOSurfaceAPI", "IOSurfaceBase", "IOSurfaceRef", "IOSurfaceTypes", "bitflags", "libc", "objc2", "objc2-core-foundation", "objc2-foundation"]
+"libc" = []
+"objc2" = []
+"objc2-core-foundation" = []
+"objc2-foundation" = []
+"std" = ["alloc"]
+"unstable-darwin-objc" = []

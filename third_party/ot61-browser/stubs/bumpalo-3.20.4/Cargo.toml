@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "bumpalo"
+version = "3.20.4"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fitzgen/bumpalo"
+description = "LogansOS empty stand-in for bumpalo 3.20.4 (never compiled for LogansOS)"
+
+[lib]
+name = "bumpalo"
+path = "src/lib.rs"
+
+[features]
+"allocator_api" = []
+"bench_allocator_api" = ["allocator_api"]
+"boxed" = []
+"collections" = []
+"default" = []
+"serde" = []
+"std" = []
+"allocator-api2" = []

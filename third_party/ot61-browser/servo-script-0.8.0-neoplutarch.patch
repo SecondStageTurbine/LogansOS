@@ -1,0 +1,43 @@
+diff -ruN -I SPDX-License-Identifier -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-0.8.0/Cargo.toml patched/servo-script-0.8.0/Cargo.toml
+--- vendor/servo-script-0.8.0/Cargo.toml
++++ patched/servo-script-0.8.0/Cargo.toml
+@@ -462,6 +463,10 @@
+ 
+ [dependencies.webdriver]
+ version = "0.54.0"
++# LogansOS: the webdriver types named here need no WebDriver server; its
++# default `server` feature pulls tokio's `net` and warp onto a content process
++# that may never open a socket (as for 0.7.0, OT-61 L0).
++default-features = false
+ 
+ [dependencies.webgpu_traits]
+ version = "=0.8.0"
+diff -ruN -I SPDX-License-Identifier -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-0.8.0/dom/navigator/navigatorinfo.rs patched/servo-script-0.8.0/dom/navigator/navigatorinfo.rs
+--- vendor/servo-script-0.8.0/dom/navigator/navigatorinfo.rs
++++ patched/servo-script-0.8.0/dom/navigator/navigatorinfo.rs
+@@ -63,6 +64,25 @@
+     DOMString::from_static("iOS")
+ }
+ 
++// LogansOS: a fallback for every target_os the arms above don't name, so the
++// crate builds on any OS. It returns the empty string, which HTML allows when
++// no platform is named; every named target is unchanged. ADR-078 section 2.1:
++// a target-cfg patch, no DOM semantics changed; the PL chose the empty string
++// (2026-12-03). Carried locally and not offered upstream: Servo's AI-usage
++// policy forbids LLM-generated contributions (the PL, 2026-12-03).
++#[expect(non_snake_case)]
++#[cfg(not(any(
++    target_os = "windows",
++    target_os = "android",
++    target_os = "linux",
++    target_os = "freebsd",
++    target_os = "macos",
++    target_os = "ios"
++)))]
++pub(crate) fn Platform() -> DOMString {
++    DOMString::new()
++}
++
+ #[expect(non_snake_case)]
+ pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
+     DOMString::from(user_agent)
