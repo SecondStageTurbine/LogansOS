@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Host KATs for `kernel/src/drivers/dma_isolation_logic.rs` (OT-123): the
+//! device-isolation decision from the firmware tables, J.c.'s rule of
+//! 2026-12-04 (`CLAUDE.md` I-14). The real module is mounted through `#[path]`.
+//! Every row of the decision table is asserted, with and without `vtd`.
+
+#[cfg(test)]
+#[path = "../../../kernel/src/drivers/dma_isolation_logic.rs"]
+mod dma_isolation_logic;
+
+#[cfg(test)]
+mod tests {
+    use super::dma_isolation_logic::{
+        Child, Isolation, NOTICE, PCI_CLASS_SYSTEM, PCI_SUBCLASS_IOMMU, Tables, decide,
+        in_phys_range, tables_from,
+    };
+
+    const NONE: Tables = Tables {
+        dmar: false,
+        ivrs: false,
+    };
+    const DMAR: Tables = Tables {
+        dmar: true,
+        ivrs: false,
+    };
+    const IVRS: Tables = Tables {
+        dmar: false,
+        ivrs: true,
+    };
+    const BOTH: Tables = Tables {
+        dmar: true,
+        ivrs: true,
+    };
+
+    #[test]
+    fn the_decision_table() {
+        for vtd in [false, true] {
+            for pci in [false, true] {
+                // Unreadable tables never mean "no IOMMU".
+                assert_eq!(decide(None, pci, vtd), Isolation::Unreadable);
+                // An IVRS is an IOMMU we do not drive, DMAR or not.
+                assert_eq!(decide(Some(IVRS), pci, vtd), Isolation::NotDriven);
+                assert_eq!(decide(Some(BOTH), pci, vtd), Isolation::NotDriven);
+            }
+            // Only the absence of both tables and of an IOMMU PCI function is
+            // "no IOMMU", whatever the build.
+            assert_eq!(decide(Some(NONE), false, vtd), Isolation::NoIommu);
+            // Review 489: an IOMMU PCI function (08h/06h) alone is an IOMMU
+            // we don't drive, never "no IOMMU".
+            assert_eq!(decide(Some(NONE), true, vtd), Isolation::NotDriven);
+            assert_eq!(decide(Some(DMAR), true, vtd), Isolation::NotDriven);
+        }
+        // A DMAR is ours only when the VT-d driver is built (a compile-time
+        // fact, review 488).
+        assert_eq!(decide(Some(DMAR), false, true), Isolation::Remapping);
+        assert_eq!(decide(Some(DMAR), false, false), Isolation::NotDriven);
+        // PCI class 08h (base system peripheral) subclass 06h (IOMMU).
+        assert_eq!((PCI_CLASS_SYSTEM, PCI_SUBCLASS_IOMMU), (0x08, 0x06));
+    }
+
+    fn child(sig: &[u8; 4], intact: bool) -> Child {
+        Child {
+            signature: *sig,
+            intact,
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_unreadable_child_makes_the_tables_unreadable() {
+        // Review 489: a DMAR whose signature was damaged to "DMAX" fails its
+        // checksum (the checksum covers the signature), so it is a damaged
+        // child, not an unknown table: the machine is never "no IOMMU".
+        let damaged_dmar = [
+            child(b"FACP", true),
+            child(b"DMAX", false),
+            child(b"APIC", true),
+        ];
+        assert_eq!(tables_from(damaged_dmar), None);
+        assert_eq!(
+            decide(tables_from(damaged_dmar), false, true),
+            Isolation::Unreadable
+        );
+        // An entry that can't be read at all (outside the physical width, a
+        // header length out of range) is damaged the same way.
+        assert_eq!(tables_from([child(&[0; 4], false)]), None);
+        // A body-corrupt table that kept its "DMAR" signature: damaged too, not
+        // counted as present.
+        assert_eq!(
+            tables_from([child(b"FACP", true), child(b"DMAR", false)]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_child_outside_the_physical_width_is_never_read() {
+        // Review 489 re-check (Chad): a child entry of 1 << 51 on a CPU with
+        // 48 physical address bits is out of range before any byte is read,
+        // so the walk marks it damaged and the tables are unreadable.
+        assert!(!in_phys_range(1 << 51, 36, 48));
+        assert!(!in_phys_range((1 << 48) - 35, 36, 48)); // its last byte past the width
+        assert!(in_phys_range((1 << 48) - 36, 36, 48)); // ends exactly at the width
+        assert!(in_phys_range(0x7FE1_4000, 0x100, 48)); // a usual table address
+        assert!(!in_phys_range(0, 36, 48)); // zero is never a table
+        assert!(!in_phys_range(u64::MAX - 10, 36, 52)); // no overflow
+        // The walk's outcome for his XSDT: the out-of-width entry, then a valid FADT.
+        let walk = [child(&[0; 4], false), child(b"FACP", true)];
+        assert_eq!(tables_from(walk), None);
+        assert_eq!(
+            decide(tables_from(walk), false, true),
+            Isolation::Unreadable
+        );
+    }
+
+    #[test]
+    fn no_intact_fadt_means_unreadable() {
+        // The FADT is found in the same checked walk; a root without one (or
+        // with a damaged one) is not an ACPI system we can judge.
+        assert_eq!(tables_from([child(b"APIC", true)]), None);
+        assert_eq!(
+            tables_from([child(b"FACP", false), child(b"APIC", true)]),
+            None
+        );
+    }
+
+    #[test]
+    fn intact_children_say_which_iommu_tables_exist() {
+        let t = |c: &[Child]| tables_from(c.iter().copied());
+        assert_eq!(t(&[child(b"FACP", true), child(b"APIC", true)]), Some(NONE));
+        assert_eq!(t(&[child(b"FACP", true), child(b"DMAR", true)]), Some(DMAR));
+        assert_eq!(t(&[child(b"IVRS", true), child(b"FACP", true)]), Some(IVRS));
+        assert_eq!(
+            t(&[
+                child(b"DMAR", true),
+                child(b"IVRS", true),
+                child(b"FACP", true)
+            ]),
+            Some(BOTH)
+        );
+        // A DMAR the firmware cleanly left out of the root is absence: the
+        // firmware is in the trusted base (stated in the module docs).
+        assert_eq!(
+            decide(t(&[child(b"FACP", true)]), false, true),
+            Isolation::NoIommu
+        );
+    }
+
+    #[test]
+    fn only_no_iommu_allows_the_arena_alone_and_raises_the_notice() {
+        let all = [
+            Isolation::Unknown,
+            Isolation::Remapping,
+            Isolation::NoIommu,
+            Isolation::NotDriven,
+            Isolation::Unreadable,
+        ];
+        for s in all {
+            let no = s == Isolation::NoIommu;
+            assert_eq!(s.arena_only_allowed(), no, "{s:?}");
+            assert_eq!(s.needs_notice(), no, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn codes_round_trip_and_unknown_bytes_are_unknown() {
+        for s in [
+            Isolation::Unknown,
+            Isolation::Remapping,
+            Isolation::NoIommu,
+            Isolation::NotDriven,
+            Isolation::Unreadable,
+        ] {
+            assert_eq!(Isolation::from_code(s.code()), s);
+        }
+        assert_eq!(Isolation::from_code(0), Isolation::Unknown);
+        assert_eq!(Isolation::from_code(5), Isolation::Unknown);
+        assert_eq!(Isolation::from_code(0xff), Isolation::Unknown);
+        assert_eq!(Isolation::NoIommu.name(), "no-iommu");
+        assert_eq!(Isolation::NotDriven.name(), "iommu-not-driven");
+    }
+
+    #[test]
+    fn the_notice_says_it_plainly() {
+        assert!(NOTICE.starts_with("this machine can't isolate devices from memory"));
+        assert!(NOTICE.contains("fenced arena"));
+    }
+}

@@ -205,6 +205,26 @@ pub fn _print(args: fmt::Arguments) {
     crate::drivers::fb::progress::write_fmt(args);
 }
 
+/// `_print` without the progress-console mirror: the serial port and the log
+/// sink only. The no-IOMMU notice writes the console itself, through
+/// `progress::write_fmt_drawn`, so it can record that the line was drawn
+/// (review 488 on #171) without drawing it twice.
+#[cfg(all(feature = "dma-isolation", feature = "fb-progress-console"))]
+pub fn print_except_progress(args: fmt::Arguments) {
+    if PANICKING.load(Ordering::Acquire) {
+        _print(args);
+        return;
+    }
+    crate::arch::x86_64::without_interrupts(|| {
+        if let Some(port) = SERIAL.lock().as_mut() {
+            let _ = port.write_fmt(args);
+        }
+    });
+    #[cfg(feature = "neo-test")]
+    crate::sched::wake_trace::note_output();
+    crate::log::write_fmt(args);
+}
+
 /// Serial-ONLY formatted write, safe to call from an interrupt handler.
 ///
 /// `_print` also feeds `crate::log::write_fmt`, whose block-device sink takes a

@@ -618,6 +618,15 @@ pub fn log_usb_summary() {
     let census = CENSUS.lock().clone();
     let choice = *CHOICE.lock();
     crate::serial_println!("usb-summary: ---- USB input evidence ----");
+    // OT-123: the machine's device-isolation state (decided once at boot).
+    // USB DMA always runs in the fenced arena (I-14(c1)); this line says
+    // whether the machine adds an IOMMU on top, and is the evidence J.c.'s
+    // no-IOMMU rule asks for on photo-only targets.
+    #[cfg(feature = "dma-isolation")]
+    crate::serial_println!(
+        "usb-summary: machine dma isolation={}; usb dma uses the fenced arena",
+        crate::drivers::dma_isolation::state().name()
+    );
     crate::serial_println!(
         "usb-summary: xhci controllers={} chosen={}",
         census.len(),

@@ -15,6 +15,12 @@ pub mod block;
 pub mod console;
 /// Phase 7.5 BUILD-0 (ADR-045): the fenced DMA arena — the I-14(c1) guard.
 pub mod dma_arena;
+/// OT-123: the machine's device-isolation state (IOMMU or not), read once at
+/// boot; the no-IOMMU notice (J.c., 2026-12-04, CLAUDE.md I-14).
+#[cfg(feature = "dma-isolation")]
+pub mod dma_isolation;
+#[cfg(feature = "dma-isolation")]
+pub mod dma_isolation_logic;
 pub mod fb;
 /// OT-63 GPU P1 Slice 5 (ADR-077 §Slice-5 + amendment 5): the named GRAPHICS
 /// DMA arena — the contiguous region the graphics VT-d domain maps (all

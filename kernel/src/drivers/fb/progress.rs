@@ -27,6 +27,9 @@ struct Console {
     /// A row whose clear lost the framebuffer lock; retried before the next
     /// glyph on it, so the blank row under the newest line survives contention.
     pending_clear: Option<usize>,
+    /// Glyph cells not drawn since the count was last reset (the framebuffer
+    /// lock was busy, or the console stopped): what `write_fmt_drawn` checks.
+    undrawn: usize,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -47,6 +50,7 @@ pub fn start() {
         cursor: Cursor::new(cols, rows),
         scale,
         pending_clear: None,
+        undrawn: 0,
     });
     ACTIVE.store(true, Ordering::Release);
     crate::serial_println!(
@@ -167,6 +171,34 @@ impl Write for NewlineCounter {
     }
 }
 
+/// Write one line to the console and report whether every glyph of it was
+/// drawn (review 488 on #171: the no-IOMMU notice records its own delivery,
+/// not just that the console was on). Waits for a busy console lock up to
+/// `attempts` tries instead of dropping the line; false when the console is
+/// off, a panic owns the screen, the lock stayed busy, or any glyph cell was
+/// not drawn.
+#[cfg(feature = "dma-isolation")]
+pub fn write_fmt_drawn(args: fmt::Arguments, attempts: u32) -> bool {
+    if !ACTIVE.load(Ordering::Acquire) || panicking() {
+        return false;
+    }
+    for _ in 0..attempts {
+        if let Some(mut guard) = CONSOLE.try_lock() {
+            let Some(console) = guard.as_mut() else {
+                return false;
+            };
+            for _ in 0..LOST_NEWLINES.swap(0, Ordering::AcqRel) {
+                let _ = console.write_str("\n");
+            }
+            console.undrawn = 0;
+            let _ = console.write_fmt(args);
+            return console.undrawn == 0;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Mirror one formatted log write. Called by `serial::_print`.
 pub fn write_fmt(args: fmt::Arguments) {
     if !ACTIVE.load(Ordering::Acquire) {
@@ -212,7 +244,9 @@ impl Write for Console {
                         if self.pending_clear == Some(row) && col == 0 {
                             self.clear_row(row);
                         }
-                        draw_cell(row, col, byte, self.scale);
+                        if !draw_cell(row, col, byte, self.scale) {
+                            self.undrawn += 1;
+                        }
                         break;
                     }
                     Step::NewLine { clear_row } => {
@@ -230,15 +264,18 @@ impl Write for Console {
 }
 
 /// One glyph, drawn only while the console is still active, checked under
-/// the framebuffer lock (`stop`'s barrier relies on that).
-fn draw_cell(row: usize, col: usize, byte: u8, scale: usize) {
+/// the framebuffer lock (`stop`'s barrier relies on that). True when it was
+/// drawn.
+fn draw_cell(row: usize, col: usize, byte: u8, scale: usize) -> bool {
     let bitmap = font::glyph(byte as char);
     let x0 = col * GLYPH_W * scale;
     let y0 = row * GLYPH_H * scale;
+    let mut drew = false;
     try_with_fb(|fb| {
         if !ACTIVE.load(Ordering::Acquire) {
             return;
         }
+        drew = true;
         for (gy, bits) in bitmap.iter().enumerate() {
             for gx in 0..GLYPH_W {
                 let on = (bits >> (GLYPH_W - 1 - gx)) & 1 == 1;
@@ -256,6 +293,7 @@ fn draw_cell(row: usize, col: usize, byte: u8, scale: usize) {
             PANIC_CELLS.fetch_add(1, Ordering::AcqRel);
         }
     });
+    drew
 }
 
 /// `fb_panic_holding_serial`: glyph cells drawn after the panic took the

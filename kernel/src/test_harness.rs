@@ -1228,6 +1228,12 @@ const SCENARIO: &str = "accel_intel_blur_silicon";
 const SCENARIO: &str = "accel_intel_blur_silicon_narrowed";
 #[cfg(feature = "neo-test-kernel-rng-selftest")]
 const SCENARIO: &str = "kernel_rng_selftest";
+#[cfg(feature = "neo-test-dma-isolation-none")]
+const SCENARIO: &str = "dma_isolation_none";
+#[cfg(feature = "neo-test-dma-isolation-dmar")]
+const SCENARIO: &str = "dma_isolation_dmar";
+#[cfg(feature = "neo-test-dma-isolation-ivrs")]
+const SCENARIO: &str = "dma_isolation_ivrs";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
 const SCENARIO: &str = "ot90_s5_exits_qemu";
 #[cfg(feature = "neo-test-ot90-restart-second-boot")]
@@ -1889,7 +1895,10 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-interface-identity-select",
     feature = "neo-test-interface-cap-derive-revoke",
     feature = "neo-test-token-wake-ring-pressure",
-    feature = "neo-test-threads-cap-compose"
+    feature = "neo-test-threads-cap-compose",
+    feature = "neo-test-dma-isolation-none",
+    feature = "neo-test-dma-isolation-dmar",
+    feature = "neo-test-dma-isolation-ivrs"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6029,6 +6038,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     {
         run_kernel_rng_selftest();
     }
+
+    #[cfg(any(
+        feature = "neo-test-dma-isolation-none",
+        feature = "neo-test-dma-isolation-dmar",
+        feature = "neo-test-dma-isolation-ivrs"
+    ))]
+    run_dma_isolation();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -49807,4 +49823,67 @@ fn cap_graph_two_cpu_grant_leg() -> Result<(), &'static str> {
         "[ cap-graph ] two-CPU grant: the revoke on CPU 2 waited for the grant on CPU 1, then removed its child"
     );
     Ok(())
+}
+
+/// OT-123: the machine-wide device-isolation state, decided once at boot from
+/// the firmware tables (`drivers::dma_isolation`). QEMU q35 publishes no DMAR
+/// and no IVRS by default (`dma_isolation_none`); `-device intel-iommu` adds a
+/// DMAR (`_dmar`, and without `vtd` built that is an IOMMU we don't drive);
+/// `-device amd-iommu` adds an IVRS (`_ivrs`). The notice is raised exactly
+/// when the machine has no IOMMU.
+#[cfg(any(
+    feature = "neo-test-dma-isolation-none",
+    feature = "neo-test-dma-isolation-dmar",
+    feature = "neo-test-dma-isolation-ivrs"
+))]
+fn run_dma_isolation() -> ! {
+    use crate::drivers::dma_isolation;
+    use crate::drivers::dma_isolation_logic::Isolation;
+
+    #[cfg(feature = "neo-test-dma-isolation-none")]
+    let expected = Isolation::NoIommu;
+    #[cfg(feature = "neo-test-dma-isolation-dmar")]
+    let expected = Isolation::NotDriven;
+    #[cfg(feature = "neo-test-dma-isolation-ivrs")]
+    let expected = Isolation::NotDriven;
+
+    // A second init must not decide again or print the notice again.
+    dma_isolation::init(0);
+    let state = dma_isolation::state();
+    let notice = dma_isolation::notice_raised();
+    serial_println!(
+        "[ kernel ] dma-isolation scenario: state={} expected={} notice={} arena_only={}",
+        state.name(),
+        expected.name(),
+        notice,
+        state.arena_only_allowed()
+    );
+    // Every glyph of the notice's line was drawn on the progress console,
+    // as recorded by the console write itself (review 488: not just that the
+    // console was on). Built in `_none`, the only case with a notice.
+    let on_console = dma_isolation::notice_on_progress_console();
+    serial_println!(
+        "[ kernel ] dma-isolation scenario: notice_on_progress_console={}",
+        on_console
+    );
+    if on_console != expected.needs_notice() {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=notice_not_on_progress_console on_console={}",
+            SCENARIO,
+            on_console
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    if state != expected || notice != expected.needs_notice() {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=isolation_state state={} expected={} notice={}",
+            SCENARIO,
+            state.name(),
+            expected.name(),
+            notice
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
+    debug_exit(EXIT_SUCCESS);
 }
