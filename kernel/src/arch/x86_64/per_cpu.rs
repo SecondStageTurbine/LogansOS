@@ -40,6 +40,16 @@ pub struct PerCpu {
     pub current_thread_id: AtomicU64,
     pub pending_shootdown: AtomicPtr<ShootdownPayload>,
     pub tlb_shootdown_ready: AtomicBool,
+    /// The lowest address of the kernel stack of the thread this CPU last
+    /// switched in (0: it owns none), and that thread's name, for the
+    /// canary check in the timer interrupt (`sched::stack_canary`). Stored
+    /// under the scheduler lock at every switch; read lock-free.
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    pub current_stack_floor: AtomicU64,
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    pub current_name_ptr: AtomicPtr<u8>,
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    pub current_name_len: AtomicU64,
     /// OT-61 C1.3b: the pid of the thread this CPU last switched in, stored
     /// under its scheduler lock on every switch. A process retire reads it on
     /// every CPU to send the reschedule IPI to the ones running a sibling
@@ -102,6 +112,12 @@ impl PerCpu {
         current_thread_id: AtomicU64::new(u64::MAX),
         pending_shootdown: AtomicPtr::new(core::ptr::null_mut()),
         tlb_shootdown_ready: AtomicBool::new(false),
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        current_stack_floor: AtomicU64::new(0),
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        current_name_ptr: AtomicPtr::new(core::ptr::null_mut()),
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        current_name_len: AtomicU64::new(0),
         #[cfg(feature = "browser-runtime")]
         current_pid: AtomicU64::new(0),
         #[cfg(feature = "neo-test-instrumentation")]
@@ -186,6 +202,76 @@ pub fn set_current_thread_id(thread_id: u64) {
     current_per_cpu()
         .current_thread_id
         .store(thread_id, Ordering::Relaxed);
+}
+
+/// Publish the stack floor and name of the thread this CPU is switching in
+/// (`sched::stack_canary::at_switch`). The floor goes to 0 first and is
+/// stored last, so a reader that sees a floor sees that thread's name.
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+#[inline]
+pub fn set_current_stack(floor: u64, name: &'static str) {
+    let pc = current_per_cpu();
+    pc.current_stack_floor.store(0, Ordering::Relaxed);
+    pc.current_name_ptr
+        .store(name.as_ptr().cast_mut(), Ordering::Relaxed);
+    pc.current_name_len
+        .store(name.len() as u64, Ordering::Relaxed);
+    pc.current_stack_floor.store(floor, Ordering::Relaxed);
+}
+
+/// The running CPU's published stack floor (0: none).
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+#[inline]
+pub fn current_stack_floor() -> u64 {
+    current_per_cpu()
+        .current_stack_floor
+        .load(Ordering::Relaxed)
+}
+
+/// The name published with [`current_stack_floor`].
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+pub fn current_name() -> &'static str {
+    let pc = current_per_cpu();
+    let ptr = pc.current_name_ptr.load(Ordering::Relaxed);
+    let len = pc.current_name_len.load(Ordering::Relaxed) as usize;
+    if ptr.is_null() {
+        return "";
+    }
+    // SAFETY: the pair was stored from one `&'static str`. This CPU's own
+    // interrupt handler reads it, and the only writer is this CPU's
+    // scheduler with interrupts off, so the two words are never read
+    // between two stores of a different name.
+    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+}
+
+/// The id of the thread this CPU last switched in.
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+#[inline]
+pub fn current_thread_id_relaxed() -> u64 {
+    current_per_cpu().current_thread_id.load(Ordering::Relaxed)
+}
+
+/// `kthread_stack_overflow`: [`timer_stack_top`], or 0 with the canary's
+/// kill-switch on.
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+pub fn timer_stack_top_for_test() -> u64 {
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    let top = timer_stack_top();
+    #[cfg(feature = "kthread-stack-unchecked")]
+    let top = 0;
+    top
+}
+
+/// The top of this CPU's timer interrupt stack, or 0 before its TSS exists.
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+pub fn timer_stack_top() -> u64 {
+    let tss = current_per_cpu().tss_ptr.load(Ordering::Acquire);
+    if tss.is_null() {
+        return 0;
+    }
+    // SAFETY: a non-null `tss_ptr` is this CPU's TSS in static storage,
+    // written once at trap init and not changed in this field after.
+    unsafe { (*tss).interrupt_stack_table[super::gdt::TIMER_IST_INDEX as usize].as_u64() }
 }
 
 /// OT-61 C1.3b: publish the pid of the thread this CPU is switching in

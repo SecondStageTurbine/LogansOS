@@ -29,6 +29,10 @@ pub mod kthread;
 pub mod net_dial_cap_logic;
 pub mod process;
 pub mod scheduler;
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+pub mod stack_canary;
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+pub mod stack_canary_logic;
 pub mod stalled_kill_logic;
 pub mod thread;
 #[cfg(feature = "tick-sleep")]
@@ -49,6 +53,8 @@ pub mod wake_trace;
 pub use scheduler::ParkHold;
 #[cfg(feature = "neo-test-inference-preemptible-liveness")]
 pub use scheduler::context_switch_count_for_test;
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+pub use scheduler::current_stack_floor_for_test;
 #[cfg(feature = "neo-test-phase3-neofs-entries-park")]
 pub use scheduler::debug_token_parked_kill_protected;
 pub use scheduler::{

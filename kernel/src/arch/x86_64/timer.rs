@@ -343,6 +343,10 @@ unsafe extern "C" {
 /// callee-saved and we don't take its address).
 #[unsafe(no_mangle)]
 extern "C" fn timer_rust_handler(interrupted_cs: u64) {
+    // The running thread's stack canary, before anything else runs on that
+    // stack (`sched::stack_canary`): no lock, and silent unless damaged.
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    crate::sched::stack_canary::in_timer();
     // irq_xmm_preserve: the entry state this stub hands its body (CP-39/40/41).
     #[cfg(feature = "neo-test-irq-xmm-preserve")]
     {
