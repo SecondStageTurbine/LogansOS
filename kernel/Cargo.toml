@@ -1269,6 +1269,18 @@ neo-test-audio-hda-bringup = ["neo-test", "audio-bringup", "vtd"]
 # OT-126 rung 3: the bring-up step with its capture legs on QEMU (the path
 # only: QEMU's input is silence, D1); then both roots closed.
 neo-test-audio-hda-bringup-capture = ["neo-test", "audio-bringup-capture", "vtd"]
+# PM ruling on the capture cell: the controls (lost laps injected into the
+# playback bring-up; a period lost unaccounted, a phantom overrun counted).
+neo-test-audio-hda-bringup-laps1 = ["neo-test", "audio-bringup", "vtd"]
+neo-test-audio-hda-bringup-capture-lose = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture", "vtd"]
+# Relay 856 and the tightened cell: one capture lap lost (handled, and the
+# cell fails it); capture restarts over the bound; a canary left in a staged
+# period; an indicator/DMA ordering violation.
+neo-test-audio-hda-bringup-capture-lap = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-overbound = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-canary = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-order = ["neo-test", "audio-bringup-capture", "vtd"]
 # OT-126 rung 3: the capture cells. The fixture (`audio-capture-test`) reads
 # the microphone through the public calls; QEMU's input is digital silence
 # (its `none` backend), so the cells prove the path, the indicator and the
@@ -1276,6 +1288,9 @@ neo-test-audio-hda-bringup-capture = ["neo-test", "audio-bringup-capture", "vtd"
 neo-test-audio-hda-capture = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
 # The capture cap alone: START refused while the indicator isn't shown,
 # STOP's discard, and a revoke of the cap above a running stream.
+# OT-126 (relay 845 ruling): R3's raw overrun leg drains nothing with no
+# lap lost; the kernel must refuse that.
+neo-test-audio-hda-capture-empty = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
 neo-test-audio-hda-capture-privacy = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "ipc-try-send"]
 # OT-126 R3, Janus relay 712: the failure paths, kernel-side through the
 # real cap graph. stopfail (F1, and F2 at quarantine): every capture stop

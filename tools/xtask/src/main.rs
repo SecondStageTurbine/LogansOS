@@ -7237,6 +7237,58 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // PM ruling on the capture cell (2026-12-07): the controls. Each must
+    // still fail where the accounting catches a real fault.
+    TestScenario {
+        name: "audio_hda_bringup_laps1",
+        feature: "neo-test-audio-hda-bringup-laps1",
+        user_feature: Some("audio-bringup-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 856 and the tightened cell: the capture cell's further controls.
+    TestScenario {
+        name: "audio_hda_bringup_capture_lap",
+        feature: "neo-test-audio-hda-bringup-capture-lap",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_overbound",
+        feature: "neo-test-audio-hda-bringup-capture-overbound",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_canary",
+        feature: "neo-test-audio-hda-bringup-capture-canary",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_order",
+        feature: "neo-test-audio-hda-bringup-capture-order",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_lose",
+        feature: "neo-test-audio-hda-bringup-capture-lose",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_phantom",
+        feature: "neo-test-audio-hda-bringup-capture-phantom",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         // OT-126 rung 3: neo-init reads the microphone through the public
         // calls (QEMU's input is silence; the kernel's canary proves the
@@ -7244,6 +7296,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // kernel checks the indicator/DMA ordering record (PM decision D1).
         name: "audio_hda_capture",
         feature: "neo-test-audio-hda-capture",
+        user_feature: Some("audio-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 (relay 845 ruling): the control for R3's raw overrun leg.
+        // Its overrun also discards what was staged, with no lap lost; the
+        // fixture drains nothing and the kernel must call that out.
+        name: "audio_hda_capture_empty",
+        feature: "neo-test-audio-hda-capture-empty",
         user_feature: Some("audio-capture-test"),
         ignored: false,
         limine_kaslr: None,
@@ -19580,7 +19642,8 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         "audio_hda_playback"
         | "audio_hda_playback_arena"
         | "audio_hda_recovery"
-        | "audio_hda_bringup" => Some("shift=0,align=off,sleep=off"),
+        | "audio_hda_bringup"
+        | "audio_hda_bringup_laps1" => Some("shift=0,align=off,sleep=off"),
         _ => None,
     }
 }
@@ -19841,6 +19904,7 @@ fn run_qemu_test_invocation(
         || scenario.name == "audio_hda_playback_arena"
         || scenario.name == "audio_hda_recovery"
         || scenario.name == "audio_hda_bringup"
+        || scenario.name == "audio_hda_bringup_laps1"
     {
         // OT-126 rung 1B: the same controller and codec, recorded to a WAV
         // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
@@ -22406,7 +22470,15 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_bringup"
             | "audio_hda_capture"
             | "audio_hda_capture_privacy"
+            | "audio_hda_capture_empty"
             | "audio_hda_bringup_capture"
+            | "audio_hda_bringup_laps1"
+            | "audio_hda_bringup_capture_lose"
+            | "audio_hda_bringup_capture_lap"
+            | "audio_hda_bringup_capture_overbound"
+            | "audio_hda_bringup_capture_canary"
+            | "audio_hda_bringup_capture_order"
+            | "audio_hda_bringup_capture_phantom"
             | "audio_hda_capture_stopfail"
             | "audio_hda_capture_scrub_revoke"
             | "audio_hda_capture_scrub_kill"
@@ -36783,8 +36855,8 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
             suite.len()
         );
         let by_name = |name: &str| *suite.iter().find(|s| s.name == name).expect(name);
-        // 805.7 s in the table.
-        assert_eq!(scenario_shard_weight(by_name("install_stop_finish")), 806);
+        // 808.9 s in the table.
+        assert_eq!(scenario_shard_weight(by_name("install_stop_finish")), 809);
         assert_eq!(measured_shard_wall_s("no_such_scenario"), None);
         let unmeasured = TestScenario {
             name: "no_such_scenario",
