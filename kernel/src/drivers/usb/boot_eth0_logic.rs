@@ -100,6 +100,10 @@ pub struct Evidence {
     pub tx_complete: u64,
     /// DMA addresses the fence refused (must be 0).
     pub fence_refusals: u64,
+    /// Error completions on the adapter's bulk data pipes (B-23: a halted
+    /// pipe shows here even when its line has scrolled away). The
+    /// notification pipe's completions are not counted.
+    pub ep_errors: u64,
 }
 
 impl Evidence {
@@ -112,6 +116,7 @@ impl Evidence {
         acks: 0,
         tx_complete: 0,
         fence_refusals: 0,
+        ep_errors: 0,
     };
 }
 
@@ -224,8 +229,13 @@ impl fmt::Display for Count {
     }
 }
 
-/// `net-summary: eth0 status=… dhcp_attempts=…/… rx_frames=… offers=… acks=…
-/// tx_complete=… fence_refusals=…`
+/// The widest line the summary may print: 170 columns, the 1366-pixel
+/// screen of the Lenovo runbook at 8 pixels a glyph (relay 1004 (2): one
+/// line of all eight counters at their maxima was 201).
+pub const LINE_MAX: usize = 1366 / 8;
+
+/// `net-summary: eth0 status=… dhcp_attempts=…/… rx_frames=… offers=…
+/// acks=…`: at most 128 characters.
 pub struct StatusLine<'a>(pub &'a Evidence);
 
 impl fmt::Display for StatusLine<'_> {
@@ -233,15 +243,30 @@ impl fmt::Display for StatusLine<'_> {
         let e = self.0;
         write!(
             f,
-            "net-summary: eth0 status={} dhcp_attempts={}/{} rx_frames={} offers={} acks={} tx_complete={} fence_refusals={}",
+            "net-summary: eth0 status={} dhcp_attempts={}/{} rx_frames={} offers={} acks={}",
             status_word(e.status),
             Count(u64::from(e.attempts)),
             Count(u64::from(e.attempts_max)),
             Count(e.rx_frames),
             Count(e.offers),
             Count(e.acks),
+        )
+    }
+}
+
+/// `net-summary: eth0 tx_complete=… fence_refusals=… ep_errors=…`: the
+/// second status line, at most 90 characters.
+pub struct IoLine<'a>(pub &'a Evidence);
+
+impl fmt::Display for IoLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let e = self.0;
+        write!(
+            f,
+            "net-summary: eth0 tx_complete={} fence_refusals={} ep_errors={}",
             Count(e.tx_complete),
-            Count(e.fence_refusals)
+            Count(e.fence_refusals),
+            Count(e.ep_errors)
         )
     }
 }
@@ -280,7 +305,7 @@ impl fmt::Display for DeviceLine<'_> {
 }
 
 /// Emit the summary, one line per call of `emit`, in order:
-/// - the status line;
+/// - the two status lines;
 /// - the adapter (the device `cdc-ecm` claimed), if there is one;
 /// - when there is no adapter, every device kept (at most [`SEEN_SHOWN`]),
 ///   then one line counting the rest, or one line saying none was seen.
@@ -292,6 +317,7 @@ impl fmt::Display for DeviceLine<'_> {
 pub fn summary(evidence: &Evidence, seen: &SeenLog, mut emit: impl FnMut(&dyn fmt::Display)) {
     let total_seen = seen.total();
     emit(&StatusLine(evidence));
+    emit(&IoLine(evidence));
     if let Some(adapter) = seen.adapter() {
         emit(&DeviceLine {
             label: "adapter",

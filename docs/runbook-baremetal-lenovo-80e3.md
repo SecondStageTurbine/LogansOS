@@ -266,7 +266,7 @@ network lines on screen.
 
 **The `net-summary:` lines** (OT-123 C1) say how far the USB network adapter got:
 
-| First line, `net-summary: eth0 status=` | Meaning | Next line(s) |
+| First line, `net-summary: eth0 status=` | Meaning | After the two status lines |
 |---|---|---|
 | `lease` | The adapter bound and DHCP reached a lease within the attempts | `net-summary: adapter host=… port=… vid=… pid=… claimed=cdc-ecm` |
 | `no-lease` | The adapter bound and DHCP was tried, but no lease was taken within the attempts. DHCP is tried unless the adapter reported its link down **and** sent no frame while the link settled, so this does not show the link was up: an adapter that reported link down but had already delivered a frame ends here too. The counters show how far DHCP got (below); they don't say why no lease was taken | the `adapter` line |
@@ -277,13 +277,18 @@ network lines on screen.
 The adapter line is kept apart from the eight-device list, so it is printed however many devices enumerated
 before the adapter.
 
-The counters after it are the evidence for the next build:
+The status takes two lines (so neither is wider than the 170 columns of a 1366-pixel screen): the first ends at
+`acks=`, the second is `net-summary: eth0 tx_complete=… fence_refusals=… ep_errors=…`. The counters are the
+evidence for the next build:
 - `dhcp_attempts=N/4`: DHCP discovers sent, out of 4;
 - `rx_frames=`: frames received from the adapter, of any kind;
 - `offers=` and `acks=`: DHCP offers and acks among them. `offers=0` means none arrived, `offers` above `acks`
   means an offer arrived without a matching ack, whatever the cause;
 - `tx_complete=`: frames the adapter confirmed it sent;
 - `fence_refusals=`: DMA addresses the fence refused, which must be 0.
+- `ep_errors=`: error completions on the adapter's two bulk data pipes (frames in and out). The notification
+  pipe, which reports the link, is not counted, so 0 says nothing about it. Above 0 with `no-lease` usually means
+  a data pipe halted (B-23: not recovered yet); a second boot or a replug may clear it.
 
 The lines carry only these fields: decimal counts of at most ten digits (a larger count prints as `9999999999+`), the 4-digit `vid`/`pid`, the 2-digit `class`, the bus position,
 and words from fixed lists. A host test (`tools/boot-eth0-logic-tests`) holds every line to those shapes, and checks
