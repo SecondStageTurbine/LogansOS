@@ -32,6 +32,7 @@
 //! Exit 0 on a pass. A failed check prints `FAIL(n)` and exits `n`.
 
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -39,8 +40,8 @@ use mozjs::jsapi::{GCOptions, GCReason, JSGCParamKey, OnNewGlobalHookOption};
 use mozjs::jsval::UndefinedValue;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
-    JS_GC, JS_GetGCParameter, JS_NewGlobalObject, JS_SetGCParameter, NonIncrementalGC,
-    PrepareForFullGC,
+    JS_GC, JS_GetGCParameter, JS_IsThrowingOutOfMemory, JS_NewGlobalObject, JS_SetGCParameter,
+    NonIncrementalGC, PrepareForFullGC,
 };
 use mozjs::rust::{
     CompileOptionsWrapper, HandleObject, JSEngine, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS,
@@ -72,6 +73,14 @@ pub enum Mode {
     Pool,
     /// The pool switched off before the engine starts (the kill-switch).
     Single,
+    /// C3c-2b: the pool on, then JS allocates past the process's budget.
+    Oom,
+    /// C3c-2b: the pool on, then the engine's crash (`MOZ_CRASH`, which is
+    /// `__builtin_trap`, so `ud2`, on our target) with the helpers alive.
+    Crash,
+    /// C3c-2b: the pool on, then `SYS_EXIT(7)` with the helpers alive: the
+    /// group exit (`syscall.rs`'s SYS_EXIT hook), not a fault kill.
+    Exit,
 }
 
 /// (check, what, script, expected int32). Every script's value is an int32,
@@ -144,6 +153,10 @@ const FRAGMENT: &str = "var kept = []; var junk = [];
     }
     junk = null;
     kept.length";
+/// C3c-2b's hog: dense arrays of 64 Ki numbers until an allocation fails.
+const HOG: &str = "var hog = [];
+    for (;;) hog.push(new Array(65536).fill(hog.length));
+    hog.length";
 /// After the shrinking GC: every survivor (moved) still has its values.
 const MOVED: &str = "var ok = 0;
     for (var j = 0; j < kept.length; j++) {
@@ -213,11 +226,89 @@ fn full_gc(rt: &mut Runtime, options: GCOptions) {
     }
 }
 
+/// C3c-2b (THINK C3c-2 §4.3): the process dies with its helper threads
+/// alive, and the kernel must see only this process go, with every frame
+/// back. First the helpers are put to work (a shrinking GC of a fragmented
+/// heap), so the death finds them started and recently woken.
+fn end_with_helpers_alive(out: &Out, mode: Mode, rt: &mut Runtime, global: HandleObject) -> ! {
+    let tag = out.tag;
+    let kept = eval(rt, global, FRAGMENT);
+    full_gc(rt, GCOptions::Shrink);
+    let c = neo_crt::thread_counts();
+    println!(
+        "{tag}   helpers alive: kept {kept:?}; created {}, exited {}, wakes {}, late {}",
+        c.created, c.exited, c.wakes, c.late
+    );
+    // "Woken" counts signalled wakes only. A signal that landed after a wait
+    // had timed out is `late` (CP-58, #113's review) and doesn't count.
+    out.check(
+        28,
+        "the helper threads are alive and have worked (created, none exited, woken)",
+        kept == Some(5000) && c.created >= 2 && c.exited == 0 && c.wakes >= 1,
+    );
+    // A thread that is RUNNING in ring 3 on another CPU when the process
+    // dies (#116's review, F1). This scenario's kernel places every new
+    // thread on a CPU other than its creator's and logs it (`[ place ]`), so
+    // the pool's helpers are already remote, but they are parked at death.
+    // The spinner makes no syscall, so only the kernel's reschedule IPI
+    // (`kick_cpus_running`) can end it; the kernel requires that IPI to have
+    // gone to a remote CPU.
+    static SPINNING: AtomicBool = AtomicBool::new(false);
+    thread::spawn(|| {
+        SPINNING.store(true, Ordering::Release);
+        loop {
+            std::hint::spin_loop();
+        }
+    });
+    while !SPINNING.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    println!("{tag} a sibling spins in ring 3 on another CPU");
+    match mode {
+        Mode::Oom => {
+            // Dense arrays of 64 Ki doubles, 512 KiB each, until an
+            // allocation fails: past the 256 MiB spawn budget, the kernel
+            // refuses the frame (it counts each refusal), neo-crt's malloc
+            // returns null and SpiderMonkey reports out of memory (an
+            // uncatchable error, so the script ends and eval fails). An
+            // allocation SpiderMonkey can't fail softly crashes instead
+            // (132), and a Rust one aborts (134). The kernel accepts those
+            // three ends only with a quota refusal counted.
+            println!("{tag} allocating past the budget with the helpers alive");
+            let r = eval(rt, global, HOG);
+            let oom = unsafe { JS_IsThrowingOutOfMemory(rt.cx_no_gc()) };
+            println!("{tag}   check 30: the hog ended with {r:?}, out of memory: {oom}");
+            // A generic eval failure (an ordinary exception) isn't an OOM.
+            out.check(
+                30,
+                "an allocation past the budget ended in SpiderMonkey's out-of-memory error",
+                r.is_none() && oom,
+            );
+            println!("{tag} OOM reported after the hog; exiting with the helpers alive");
+            std::process::exit(0)
+        }
+        Mode::Exit => {
+            println!("{tag} SYS_EXIT(7) with the helpers alive");
+            std::process::exit(7)
+        }
+        _ => {
+            println!("{tag} MOZ_CRASH (ud2) with the helpers alive");
+            // What MOZ_CRASH compiles to on our target (`MOZ_REALLY_CRASH`
+            // is `__builtin_trap()` for __neoplutarch__, as for WASI): a
+            // ring-3 #UD, which the kernel turns into a kill (exit 132).
+            unsafe { core::arch::asm!("ud2", options(noreturn)) }
+        }
+    }
+}
+
 pub fn run(mode: Mode) -> ! {
     let out = Out {
         tag: match mode {
             Mode::Pool => "[ mozjs-smoke ]",
             Mode::Single => "[ mozjs-smoke-single ]",
+            Mode::Oom => "[ mozjs-smoke-oom ]",
+            Mode::Crash => "[ mozjs-smoke-crash ]",
+            Mode::Exit => "[ mozjs-smoke-exit ]",
         },
     };
     let tag = out.tag;
@@ -227,8 +318,8 @@ pub fn run(mode: Mode) -> ! {
     neo_crt::seed_stack_canary();
     neo_crt::init();
     let threads_note = match mode {
-        Mode::Pool => "helper threads on",
         Mode::Single => "helper threads off",
+        _ => "helper threads on",
     };
     println!("{tag} start: SpiderMonkey 153.6 (mozjs 0.26.14), interpreter, {threads_note}");
 
@@ -276,7 +367,7 @@ pub fn run(mode: Mode) -> ! {
         // Check 20: the pool's size, from SpiderMonkey and from neo-crt.
         let started = settled();
         match mode {
-            Mode::Pool => {
+            Mode::Pool | Mode::Oom | Mode::Crash | Mode::Exit => {
                 // JSGC_HELPER_THREAD_COUNT is the GC's share of the pool for
                 // parallel work (cpus x a ratio, clamped), not the pool's size.
                 let helpers = gc_param(&rt, JSGCParamKey::JSGC_HELPER_THREAD_COUNT);
@@ -302,6 +393,10 @@ pub fn run(mode: Mode) -> ! {
                     started.created == 0,
                 );
             }
+        }
+
+        if matches!(mode, Mode::Oom | Mode::Crash | Mode::Exit) {
+            end_with_helpers_alive(&out, mode, &mut rt, global.handle());
         }
 
         // Check 26, the control for check 21: no work for a helper, so no
@@ -401,7 +496,7 @@ pub fn run(mode: Mode) -> ! {
             before_shutdown.wakes, before_shutdown.timeouts, before_shutdown.late
         );
         match mode {
-            Mode::Pool => out.check(
+            Mode::Pool | Mode::Oom | Mode::Crash | Mode::Exit => out.check(
                 21,
                 "helper threads were woken for work before shutdown",
                 before_shutdown.wakes >= 1,
@@ -423,7 +518,7 @@ pub fn run(mode: Mode) -> ! {
         after.created, after.exited, after.joined, before_shutdown.created
     );
     match mode {
-        Mode::Pool => out.check(
+        Mode::Pool | Mode::Oom | Mode::Crash | Mode::Exit => out.check(
             22,
             "JS_ShutDown stopped and joined every helper thread",
             after.created == pool && after.exited == pool && after.joined == pool,

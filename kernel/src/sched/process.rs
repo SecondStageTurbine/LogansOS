@@ -5081,7 +5081,89 @@ pub fn on_thread_reap_threaded(pid: ProcessId, tid: u64) {
 /// (`BrowserRuntime`/THREAD_SPAWN) runs at the syscall layer.
 #[cfg(feature = "browser-runtime")]
 pub fn thread_create_for_current(entry: u64, arg: u64, stack_size: usize, guard: bool) -> i64 {
+    #[cfg(any(
+        feature = "neo-test-mozjs-smoke-oom",
+        feature = "neo-test-mozjs-smoke-crash",
+        feature = "neo-test-mozjs-smoke-exit"
+    ))]
+    return thread_create_for_current_placed(
+        entry,
+        arg,
+        stack_size,
+        guard,
+        death_test::place_remote,
+    );
+    #[cfg(not(any(
+        feature = "neo-test-mozjs-smoke-oom",
+        feature = "neo-test-mozjs-smoke-crash",
+        feature = "neo-test-mozjs-smoke-exit"
+    )))]
     thread_create_for_current_placed(entry, arg, stack_size, guard, scheduler::try_push_ready)
+}
+
+/// OT-61 C3c-2b, test-only (#116's review, F1): the death scenarios need
+/// threads of the dying process on CPUs other than the one it dies on. An
+/// ordinary create runs on the creator's CPU, and a futex wake requeues on
+/// the waiter's own CPU, so without this every SpiderMonkey helper would share
+/// the creator's CPU. Here each new thread is placed round-robin on an AP
+/// other than its creator's CPU (any other CPU if no AP qualifies), and the
+/// choice is logged. `kick_cpus_running` records the CPUs it interrupts; the
+/// harness requires a remote one.
+#[cfg(any(
+    feature = "neo-test-mozjs-smoke-oom",
+    feature = "neo-test-mozjs-smoke-crash",
+    feature = "neo-test-mozjs-smoke-exit"
+))]
+pub mod death_test {
+    use super::*;
+    use crate::arch::x86_64::per_cpu::{MAX_CPUS, current_cpu_id};
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    /// Threads placed on a CPU other than their creator's.
+    pub static REMOTE_PLACED: AtomicU32 = AtomicU32::new(0);
+    /// The CPUs `kick_cpus_running` sent a reschedule IPI to, as a mask.
+    pub static KICKED: AtomicU64 = AtomicU64::new(0);
+    /// Frame charges a budget refused (`Pmap::alloc_user_frame`).
+    pub static QUOTA_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+    fn pick(me: usize, skip_bsp: bool) -> Option<usize> {
+        for _ in 0..MAX_CPUS {
+            let cpu = NEXT.fetch_add(1, Ordering::Relaxed) % MAX_CPUS;
+            if cpu != me && !(skip_bsp && cpu == 0) && scheduler::cpu_scheduler_ready(cpu as u32) {
+                return Some(cpu);
+            }
+        }
+        None
+    }
+
+    pub fn place_remote(
+        thread: alloc::boxed::Box<Thread>,
+    ) -> Result<(), alloc::boxed::Box<Thread>> {
+        let me = current_cpu_id() as usize;
+        let (pid, tid) = (thread.pid.0, thread.id.0);
+        let Some(cpu) = pick(me, true).or_else(|| pick(me, false)) else {
+            serial_println!(
+                "[ place ] pid={} tid={} stays on cpu {} (no other CPU)",
+                pid,
+                tid,
+                me
+            );
+            return scheduler::try_push_ready(thread);
+        };
+        if let Err(e) = scheduler::place_thread_on_cpu(thread, cpu as u32) {
+            panic!("mozjs death test: place_thread_on_cpu({cpu}) failed: {e}");
+        }
+        REMOTE_PLACED.fetch_add(1, Ordering::Relaxed);
+        serial_println!(
+            "[ place ] pid={} tid={} on cpu {} (creator on cpu {})",
+            pid,
+            tid,
+            cpu,
+            me
+        );
+        Ok(())
+    }
 }
 
 /// OT-61 C1.2 test-only: `thread_create_for_current`, but the new thread starts
@@ -5851,6 +5933,20 @@ fn kick_cpus_running(pid: ProcessId) {
         }
         if crate::arch::x86_64::per_cpu::current_pid_of(cpu) == u64::from(pid.0) {
             crate::arch::x86_64::apic::send_reschedule_ipi(cpu as u32);
+            #[cfg(any(
+                feature = "neo-test-mozjs-smoke-oom",
+                feature = "neo-test-mozjs-smoke-crash",
+                feature = "neo-test-mozjs-smoke-exit"
+            ))]
+            {
+                death_test::KICKED.fetch_or(1 << cpu, Ordering::Relaxed);
+                crate::serial_println_isr!(
+                    "[ retire ] pid={} dies on cpu {}: IPI to cpu {}, running a sibling",
+                    pid.0,
+                    me,
+                    cpu
+                );
+            }
         }
     }
 }

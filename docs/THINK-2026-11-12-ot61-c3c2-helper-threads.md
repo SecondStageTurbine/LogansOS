@@ -89,23 +89,42 @@ on review: the first draft said parallel marking "enabled", which would produce 
 Compaction is also the helper threads' main customer here: relocation and pointer updating run as parallel GC
 tasks, so §4.2 is what gives check 21 something to count.
 
-### 4.3 OOM and crash kill only the content process
+### 4.3 OOM, crash and exit kill only the content process
 
-Each runs with the helper pool started (check 20 first), so a death has live threads to retire:
+Each runs with the helper pool started (check 20 first) and put to work (a shrinking GC of a fragmented heap; check
+28 requires the helpers created, none exited, and at least one woken), so a death has live, recently woken threads
+to retire.
+
+**Threads on other CPUs (#116's review, F1).** An ordinary thread create runs on its creator's CPU, and a futex wake
+requeues a waiter on its own CPU, so without help every helper would sit on the CPU the process dies on. These
+three scenarios' kernels (and only theirs: `process::death_test`, cfg'd on their features) place each new thread
+round-robin on an AP other than its creator's CPU, and log it (`[ place ] pid=… tid=… on cpu …`). The smoke then
+starts one more thread that spins in ring 3 and makes no syscall. At death, the helpers are **remote and parked**,
+and the spinner is **remote and running**. APs get no timer tick, so only the death's reschedule IPI
+(`kick_cpus_running`) ends the spinner. The kernel logs each IPI (`[ retire ] pid=… dies on cpu …: IPI to cpu …`)
+and requires one (`no_remote_running_sibling` otherwise). It also requires at least three threads placed off their
+creator's CPU. Needs `NEO_SMP>=2`; the gate runs 4.
 
 | Variant | How | Passes when |
 |---|---|---|
-| `mozjs_smoke_oom` | The smoke allocates JS objects in a loop past its 256 MiB spawn budget | Either SpiderMonkey reports a catchable OOM and the smoke exits with its own code, or the allocator aborts (exit 134). Both are fine for the C3 row; the scenario prints which. The kernel sees the process gone, every frame back, and **the scenario carries on** to a second spawn that passes |
-| `mozjs_smoke_crash` | `MOZ_CRASH` through a test hook in the smoke while a GC task is running | Exit 134 (neo-crt's `abort`); same kernel checks |
+| `mozjs_smoke_oom` | The smoke allocates dense 512 KiB arrays in a loop past its 256 MiB spawn budget | The budget refused a frame charge (`Pmap::alloc_user_frame`'s refusals, counted; `oom_without_quota_refusal` otherwise), **and** one of three ends: SpiderMonkey's out-of-memory error, proven by `JS_IsThrowingOutOfMemory` after the failed eval, then exit 0 (check 30); an allocation SpiderMonkey can't fail softly hits `MOZ_CRASH` (132); a Rust allocation aborts (134). A fault before any allocation, or an ordinary exception, no longer passes (#116's review, item 4) |
+| `mozjs_smoke_crash` | What `MOZ_CRASH` compiles to on our target, with the helpers alive: `MOZ_REALLY_CRASH` is `__builtin_trap()` for `__neoplutarch__` (patched `mfbt/Assertions.h`, as for WASI), so a ring-3 `ud2` | Exit 132 (#UD, SIGILL: OT-83's fault-kill). *(The first draft said 134, neo-crt's `abort`; `MOZ_CRASH` doesn't reach `abort` on our target.)* |
+| `mozjs_smoke_exit` | `SYS_EXIT(7)` with the helpers and the spinner alive (#116's review, F2): the **group exit**, the path a fault kill bypasses | Exit 7, exactly |
+
+
+After the first process is gone, the kernel spawns **a second SpiderMonkey process**, `mozjs-smoke-single` (helpers
+off), which must run every C3c-1 check to exit 0 with its frames back: the kernel, the scheduler, the spawn path and
+the memory accounts survived.
 
 The kernel-side check is the C2.2 budget check C3c-1 already makes (`used == baseline`, no underflows), plus
-`any_user_process()` false afterwards: no helper thread survives its process (CP-85).
+`any_user_process()` false afterwards: no helper thread survives its process (CP-85 for the exit leg; CP-86 and CP-30 for
+all three).
 
 ## 5. Concurrency: the CP table (pitfall bank consulted, CP-1…CP-112)
 
 | Class | C3c-2 | Guard / discriminator |
 |---|---|---|
-| CP-85, a process exit that retires only the calling thread | **Touched by C3c-2b, not C3c-2a.** C3c-2a's smoke joins every helper (check 22) before `exit(0)`, so it exits with one thread and **does not exercise this guard**: with the group-exit hook removed, C3c-2a still passes (#113's review, item 1). The OOM and crash variants (C3c-2b, #116) are the ones that exit with helpers alive | CP-85's guard: with `browser-runtime`, `SYS_EXIT` from a process with more than one live thread retires them all (`kernel/src/arch/x86_64/syscall.rs:1667`, `kernel/src/sched/process.rs:5610`; and CP-86's cross-CPU retire). **Evidence: pending, C3c-2b's** §4.3 scenarios (`any_user_process()` false and frames back with the pool running). Until then the substrate evidence is the existing `std_threads` / `threads_exit_group` tests. Not credited to C3c-2a |
+| CP-85, a process exit that retires only the calling thread | **Delivered by C3c-2b (#116), not C3c-2a.** C3c-2a's smoke joins every helper (check 22) before `exit(0)`, so it exits with one thread and **does not exercise this guard**: with the group-exit hook removed, C3c-2a still passes (#113's review, item 1) | The guard: with `browser-runtime`, `SYS_EXIT` from a process with more than one live thread retires them all (`kernel/src/arch/x86_64/syscall.rs:1667` → `process.rs` `exit_group_current`). **Evidence, narrowed (#116's review, items 3 and 8): only `mozjs_smoke_exit`** discriminates it. It calls `SYS_EXIT(7)` with the helpers and a ring-3 spinner alive on other CPUs; with the hook removed, `SYS_EXIT` retires only the caller, the others keep the process alive, and the scenario times out. `mozjs_smoke_crash` and an OOM that ends in 132 die by the fault kill, which doesn't go through this hook, so they are evidence for the shared retire tail (CP-86, CP-30), not for CP-85 |
 | CP-107, a sequence condvar that wakes after dropping its lock | **Touched.** SpiderMonkey's `ConditionVariable` is neo-crt's `seqcond` (C3b), now with several real waiters | C3b's guard (wake under the sequence lock). Discriminator: check 22, a join that never completes hangs the scenario into its timeout |
 | CP-14, a lost wakeup | **Touched.** The pool parks idle helpers on a condvar and wakes them per task | Same as CP-107; check 21 also fails if wakes go missing and tasks fall back to the main thread |
 | CP-58, a periodic rescuer hides a missing wake | **Touched, but not by the pool's idle wait.** *Corrected (#113's review):* the pool's idle helpers wait **untimed** (`InternalThreadPool.cpp:316` → `pthread_cond_wait`, `ConditionVariable_posix.cpp:91`), not `pthread_cond_timedwait`, so there is no periodic rescuer in the idle path. Timed waits elsewhere in the engine are still counted apart | Check 21 counts **wakes**, never timeouts. **The race policy** (`userland/neo-crt/src/seqcond.rs`, `thread_record.rs` `CondReturn`): a timed wait whose underlying wait timed out, then saw a late signal move the sequence, returns success to its caller (a `notify_one` meant for it isn't lost) but is counted as **`late`, not a wake**. The cause is the underlying wait's own result, not a clock read, so a timely signal to a waiter scheduled late stays a wake. *Fixed in #113:* before, `seqcond.rs` discarded the underlying timeout result and the review's interleaving counted one wake (`native timed_out=true … wakes=1`). Discriminator: the host seam tests `a_signal_after_the_timeout_is_late_not_a_wake` (fails with the old code), `a_timely_signal_to_a_late_waiter_is_a_wake` and `no_signal_is_a_timeout` (`tools/neo-crt-logic-tests`), which run the real `SeqCond<std Condvar>` into the real `ThreadRecord` |
@@ -115,13 +134,17 @@ The kernel-side check is the C2.2 budget check C3c-1 already makes (`used == bas
 | CP-3x, a wake-count test that barriers on "about to wait", not on parked | **Touched.** Check 26's control and check 21 read wake counts after `settled()` | **`settled()` (`smoke.rs:187`) is a 50 ms quiet-period heuristic, not a scheduling barrier**: it waits until five reads of the counts agree, which doesn't prove every helper has parked (one can be descheduled across all five reads and start later). Checks 21 and 26 don't rely on it for correctness: 21 needs one wake, and 26 a zero *delta* over a window with no work requested. A task-entry counter would be a more direct discriminator later (review, item 3) |
 | CP-13, a multi-word snapshot read as if atomic | **Touched.** `ThreadRecord::counts()` reads six independent counters | Not a transaction: each load is `SeqCst`, but the set isn't one snapshot. Check 22 reads it only after every counted writer has joined, so nothing moves under it there; checks 21 and 26 compare single fields |
 | CP-83, FS.base preserved per thread | **Exercised.** Helper threads each have their own TLS block | The kernel writes `IA32_FS_BASE` from the thread on every switch-in (existing guard, `threads_tls` checks 2, 3, 7, 8). Not changed by C3c-2 |
-| CP-90, two CPUs charging one memory account | **Exercised.** Helpers allocate concurrently under the process's 256 MiB budget | The existing CAS-per-level charge (`mem-quota`); check 23's frames-back equality covers the release side. Not changed by C3c-2 |
+| CP-90, two CPUs charging one memory account | **Possible, not shown.** The helpers now run on other CPUs (§4.3's placement), so the main thread and a helper can charge the process's account at once, but no check observes that two charges overlapped | The existing CAS-per-level charge (`mem-quota`); every scenario's frames-back equality covers the release side. *Corrected (#116's review, item 8):* the earlier row said helpers allocate concurrently across CPUs; nothing in this rung proves it. Not changed by C3c-2 |
 | CP-112, state a child must see from its first instruction, published after it can run | **Touched** by the new record | `pthread.rs:175` counts `created` before `:184` releases the child's ready gate, and `:165` sets `OURS` before the C entry point runs, so a helper's first wait is already counted as ours (review, item 1) |
 | CP-11, a wrong atomic ordering | Upstream's own code; unchanged by us | Not re-proven here; it's Firefox's tested Linux path |
-| Kernel cross-CPU (scheduler, futex, reap) | **Exercised**, not changed: four CPUs of helper threads in one process | The existing kernel guards; any regression shows in the four-shard gate |
+| CP-86, a process retire that never reaches a sibling running on another CPU | **Exercised by all three death scenarios** (#116's review, F1) | The guard: `kick_cpus_running` (`process.rs`) sends the reschedule IPI to every CPU running a thread of the dying process, and its ring-3 return retires it. **Discriminator:** the ring-3 spinner placed on an AP makes no syscall and APs get no timer tick, so with the IPI removed it never ends and the scenario times out; the kernel also requires the IPI to have been sent (`no_remote_running_sibling`). The late-park and in-kernel legs of CP-86 are **not** re-exercised here; their evidence stays `threads_exit_group`'s placed-thread roles (bank, CP-86 discriminator, roles 3–6) |
+| CP-30, a force-retired thread's kernel stack freed as raw memory, leaking an owned `Arc` | **Exercised.** The helpers are parked in an untimed futex wait when the process dies, and are zombified raw | The guard: the futex syscall drops its owned `Arc<Pmap>`/`Arc<Process>` before it parks (`syscall.rs` futex wait, `futex.rs` park). **Discriminator:** a leaked `Arc` strands the process and its `Pmap`, so `any_user_process()` stays true (the scenario times out) or the frames-back equality fails. Bounded to the futex-wait park; other blocking syscalls a helper never reaches here aren't covered |
+| CP-70, a ring-3 exception that halts the machine instead of killing the process | **Exercised** by `mozjs_smoke_crash` (and an OOM that ends in 132) | The guard: `ud2` in ring 3 takes `idt.rs`'s #UD handler to `contain_user_fault`, a fault kill with exit 132. **Discriminator:** a halt would end the run before the kernel's PASS line, and the second SpiderMonkey process must still run to exit 0 |
+| Kernel cross-CPU (scheduler, futex, reap) | **Exercised**: the helpers and the spinner run on APs other than their creator's CPU (§4.3), on a four-CPU gate | The existing kernel guards; any regression shows in the four-shard gate. *Corrected (#116's review, item 8):* the earlier row said "four CPUs of helper threads", which ordinary placement didn't give; the test-only placement does, and its `[ place ]` lines show where each thread ran |
 
-The kernel isn't modified, so the SMP-core rule (a cross-family lens for kernel concurrency) doesn't strictly
-trigger. **The seams that are new** (SpiderMonkey's pool on neo-crt's pthreads and futex condvar, thread exit under
+The kernel's behaviour isn't modified: C3c-2b adds only test-only code, compiled into its three scenarios' kernels
+(`process::death_test`: the placement, the IPI log, the refused-charge count). The SMP-core rule (a cross-family lens
+for kernel concurrency) still applies, because the test placement drives the cross-CPU retire paths. **The seams that are new** (SpiderMonkey's pool on neo-crt's pthreads and futex condvar, thread exit under
 `JS_ShutDown`, process exit with helpers alive) **still get a cross-family lens** before merge, as the C3c THINK
 said.
 

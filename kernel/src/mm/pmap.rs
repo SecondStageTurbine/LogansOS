@@ -489,7 +489,14 @@ impl Pmap {
     #[cfg(feature = "mem-quota")]
     pub fn alloc_user_frame(&self) -> Result<UnmappedFrame<'_>, PmapError> {
         if let Some(l) = &self.ledger {
-            l.charge(1).map_err(|_| PmapError::QuotaExceeded)?;
+            l.charge(1).map_err(|_| {
+                // #116's review: the OOM scenario's witness that the budget,
+                // not some other fault, ended the allocation.
+                #[cfg(feature = "neo-test-mozjs-smoke-oom")]
+                crate::sched::process::death_test::QUOTA_REFUSALS
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                PmapError::QuotaExceeded
+            })?;
         }
         // mem-quota: charged above.
         match with_frame_alloc(|fa| fa.allocate_frame()) {
