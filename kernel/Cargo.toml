@@ -531,6 +531,8 @@ neo-test-mozjs-smoke = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"
 neo-test-script-page-smoke = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]
 # OT-61 S2: the same host; the page script drives Servo's layout.
 neo-test-script-layout-smoke = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]
+# OT-61 S3a: the same host; the rendering loop draws a timer's change.
+neo-test-script-render-smoke = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]
 # OT-61 C3c-2: the same smoke with SpiderMonkey's helper threads off (the
 # kill-switch, patch 0006).
 neo-test-mozjs-smoke-single = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]

@@ -119,6 +119,15 @@ Two of L0's 0.7.0 patches are carried to the 0.8.0 versions S0 needs. `verify-pa
   S1b did that (the script-in-the-page THINK's D2 (a)), and the patches keep upstream's `intl` again. Like the
   others, it is carried locally and not offered upstream.
 
+- **`webrender` 0.70.1, the frame timestamp (OT-61 S3a):** the same two-file diff as
+  `third_party/ot61-swgl/webrender-0.70.0-frame-time.patch`, which L3-L5 draw with: `FrameStamp`'s time
+  becomes `UNIX_EPOCH` plus the monotonic time since the first frame on `target_os = "neoplutarch"` (std's
+  `SystemTime::now` aborts in the browser bundle, which has no wall clock), and `Profiler::update`'s "one second
+  ago" saturates. Servo 0.8.0's graph needs 0.70.1 (`servo-malloc-size-of` asks for `^0.70.1`), and S0-S2 only
+  compiled it; S3a is the first rung to draw with it. `internal_types.rs` and `profiler.rs` are byte-identical
+  in 0.70.0 and 0.70.1, so the diff carries over unchanged. Other targets are unchanged. It is carried
+  locally, as the 0.70.0 diff is.
+
 ## The stub: `windows-sys`
 
 `stubs/windows-sys-0.61.2/` is **not** the published crate. It is an empty crate (its `src/lib.rs` is one doc line)
@@ -964,6 +973,7 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | wasm-bindgen-shared (stub) | 0.2.130 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | wayland-sys (stub) | 0.31.11 | MIT | github.com/smithay/wayland-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | web-sys (stub) | 0.3.107 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| webrender (patched) | 0.70.1 | MPL-2.0 | github.com/servo/webrender | `d399b904fdce7bab553fb6514204790155a7fb07` | `b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca` |
 | winapi (stub) | 0.3.9 | MIT OR Apache-2.0 | github.com/retep998/winapi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | winapi-i686-pc-windows-gnu (stub) | 0.4.0 | MIT OR Apache-2.0 | github.com/retep998/winapi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | winapi-util (stub) | 0.1.11 | Unlicense OR MIT | github.com/BurntSushi/winapi-util | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |

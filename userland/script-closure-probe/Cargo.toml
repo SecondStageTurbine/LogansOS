@@ -36,6 +36,14 @@ path = "src/script_layout.rs"
 test = false
 bench = false
 
+# OT-61 S3a: the script thread's rendering loop, drawn by WebRender on SWGL
+# (src/script_render.rs; docs/THINK-2026-12-04-ot61-s3-render-loop.md).
+[[bin]]
+name = "script-render-probe"
+path = "src/script_render.rs"
+test = false
+bench = false
+
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
@@ -68,6 +76,14 @@ background_hang_monitor_api = { package = "servo-background-hang-monitor-api", v
 fonts = { package = "servo-fonts", version = "=0.8.0" }
 media = { package = "servo-media-thread", version = "=0.8.0" }
 crossbeam-channel = "=0.5.17"
+# S3a: L3's renderer, at the webrender Servo 0.8.0's graph has (0.70.1, patched
+# for the frame timestamp, third_party/ot61-browser/patched/webrender-0.70.1).
+webrender = { version = "=0.70.1", default-features = false, features = ["sw_compositor"] }
+swgl = "=0.70.0"
+gleam = "=0.15.1"
+# S3a: the renderer's worker pool, built here so its threads are counted out
+# (render.rs, CP-111); the same rayon webrender links.
+rayon = "=1.12.0"
 
 # OT-61 S1: the QEMU scenario stages script-page-probe as a boot module; with
 # debug info the ELF is ~950 MiB (mozjs-smoke strips it the same way).
@@ -194,6 +210,8 @@ gleam = { path = "../../third_party/ot61-swgl/vendor/gleam-0.15.1" }
 glifo = { path = "../../third_party/ot61-browser/vendor/glifo-0.3.0" }
 glob = { path = "../../third_party/ot61-browser/vendor/glob-0.3.4" }
 glow = { path = "../../third_party/ot61-browser/vendor/glow-0.17.0" }
+glsl = { path = "../../third_party/ot61-swgl/vendor/glsl-6.0.2" }
+glsl-to-cxx = { path = "../../third_party/ot61-swgl/vendor/glsl-to-cxx-0.70.0" }
 glslopt = { path = "../../third_party/ot61-swgl/vendor/glslopt-0.1.14" }
 guillotiere = { path = "../../third_party/ot61-browser/vendor/guillotiere-0.7.0" }
 harfbuzz-sys = { path = "../../third_party/ot61-browser/vendor/harfbuzz-sys-0.8.0" }
@@ -278,6 +296,7 @@ memchr = { path = "../../third_party/ot61-browser/vendor/memchr-2.8.3" }
 memmap2 = { path = "../../third_party/ot61-browser/vendor/memmap2-0.9.12" }
 mime = { path = "../../third_party/ot61-browser/vendor/mime-0.3.18" }
 mime_guess = { path = "../../third_party/ot61-browser/vendor/mime_guess-2.0.5" }
+minimal-lexical = { path = "../../third_party/ot61-swgl/vendor/minimal-lexical-0.2.1" }
 miniz_oxide = { path = "../../third_party/ot61-browser/vendor/miniz_oxide-0.8.9" }
 miniz_oxide_0_9_1 = { package = "miniz_oxide", path = "../../third_party/ot61-browser/vendor/miniz_oxide-0.9.1" }
 mio = { path = "../../third_party/ot61-browser/vendor/mio-1.2.5" }
@@ -300,7 +319,8 @@ multiversion = { path = "../../third_party/ot61-browser/vendor/multiversion-0.9.
 multiversion-macros = { path = "../../third_party/ot61-browser/vendor/multiversion-macros-0.9.2" }
 multiversion_no_op = { path = "../../third_party/ot61-browser/vendor/multiversion_no_op-1.0.0" }
 new_debug_unreachable = { path = "../../third_party/ot61-browser/vendor/new_debug_unreachable-1.0.6" }
-nom = { path = "../../third_party/ot61-browser/vendor/nom-8.0.0" }
+nom = { path = "../../third_party/ot61-swgl/vendor/nom-7.1.3" }
+nom_8_0_0 = { package = "nom", path = "../../third_party/ot61-browser/vendor/nom-8.0.0" }
 nom-language = { path = "../../third_party/ot61-browser/vendor/nom-language-0.1.0" }
 nom-rfc8288 = { path = "../../third_party/ot61-browser/vendor/nom-rfc8288-0.4.0" }
 num-complex = { path = "../../third_party/ot61-browser/vendor/num-complex-0.4.6" }
@@ -481,6 +501,7 @@ surfman = { path = "../../third_party/ot61-browser/vendor/surfman-0.14.0" }
 svg_fmt = { path = "../../third_party/ot61-swgl/vendor/svg_fmt-0.4.5" }
 svgtypes = { path = "../../third_party/ot61-browser/vendor/svgtypes-0.16.2" }
 swapper = { path = "../../third_party/ot61-browser/vendor/swapper-0.1.0" }
+swgl = { path = "../../third_party/ot61-swgl/patched/swgl-0.70.0" }
 syn = { path = "../../third_party/ot61-browser/vendor/syn-2.0.119" }
 syn_3_0_10 = { package = "syn", path = "../../third_party/ot61-browser/vendor/syn-3.0.10" }
 synstructure = { path = "../../third_party/ot61-browser/vendor/synstructure-0.13.2" }
@@ -549,7 +570,7 @@ wayland-sys = { path = "../../third_party/ot61-browser/stubs/wayland-sys-0.31.11
 web-sys = { path = "../../third_party/ot61-browser/stubs/web-sys-0.3.107" }
 web_atoms = { path = "../../third_party/ot61-browser/vendor/web_atoms-0.3.0" }
 webdriver = { path = "../../third_party/ot61-browser/vendor/webdriver-0.54.0" }
-webrender = { path = "../../third_party/ot61-browser/vendor/webrender-0.70.1" }
+webrender = { path = "../../third_party/ot61-browser/patched/webrender-0.70.1" }
 webrender_api = { path = "../../third_party/ot61-swgl/vendor/webrender_api-0.70.0" }
 webrender_build = { path = "../../third_party/ot61-swgl/vendor/webrender_build-0.70.0" }
 weezl = { path = "../../third_party/ot61-browser/vendor/weezl-0.1.12" }

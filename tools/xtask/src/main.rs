@@ -98,6 +98,8 @@ mod product_features_tests;
 #[cfg(test)]
 mod s2_check7_tests;
 #[cfg(test)]
+mod s3_teardown_tests;
+#[cfg(test)]
 mod vendored_table_tests;
 
 mod qwen35_llama_cpp_golden {
@@ -3415,6 +3417,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // script thread's own display reflow reaches paint.
         name: "script_layout_smoke",
         feature: "neo-test-script-layout-smoke",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-61 S3a: a setTimeout changes the page after the load; the
+        // script thread's rendering loop sends a new display list, and the
+        // frames before and after are drawn by WebRender on SWGL and probed.
+        name: "script_render_smoke",
+        feature: "neo-test-script-render-smoke",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -9312,6 +9324,7 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "mozjs_smoke" => &[MOZJS_BIN],
         "script_page_smoke" => &[SCRIPT_PAGE_BIN],
         "script_layout_smoke" => &[SCRIPT_LAYOUT_BIN],
+        "script_render_smoke" => &[SCRIPT_RENDER_BIN],
         "mozjs_smoke_single" => &[MOZJS_SINGLE_BIN],
         "mozjs_smoke_oom" => &[MOZJS_OOM_BIN, MOZJS_SINGLE_BIN],
         "mozjs_smoke_crash" => &[MOZJS_CRASH_BIN, MOZJS_SINGLE_BIN],
@@ -10581,6 +10594,10 @@ fn build_user_members(
         if std_real_staged_bins().contains(&SCRIPT_LAYOUT_BIN) {
             build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_LAYOUT_BIN], SCRIPT_PROBE_DIR)?;
         }
+        // OT-61 S3a: its fourth.
+        if std_real_staged_bins().contains(&SCRIPT_RENDER_BIN) {
+            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_RENDER_BIN], SCRIPT_PROBE_DIR)?;
+        }
         if std_real_staged_bins().contains(&WEBRENDER_BIN) {
             build_standalone_std_smoke(WEBRENDER_BIN, &[WEBRENDER_BIN], WEBRENDER_DIR)?;
         }
@@ -10644,6 +10661,8 @@ const SCRIPT_PROBE_DIR: &str = "userland/script-closure-probe";
 const SCRIPT_PAGE_BIN: &str = "script-page-probe";
 /// OT-61 S2: the page's script drives Servo's layout (the same crate).
 const SCRIPT_LAYOUT_BIN: &str = "script-layout-probe";
+/// OT-61 S3a: the rendering loop, drawn by WebRender on SWGL (the same crate).
+const SCRIPT_RENDER_BIN: &str = "script-render-probe";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -10689,7 +10708,9 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
         MOZJS_BIN | MOZJS_SINGLE_BIN | MOZJS_OOM_BIN | MOZJS_CRASH_BIN | MOZJS_EXIT_BIN => {
             Some(MOZJS_DIR)
         }
-        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN => Some(SCRIPT_PROBE_DIR),
+        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN | SCRIPT_RENDER_BIN => {
+            Some(SCRIPT_PROBE_DIR)
+        }
         _ => None,
     }
 }
@@ -11025,7 +11046,12 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
         // S1's script-page-probe and S2's script-layout-probe, one crate.
         [a] if a == "--script" => (
             SCRIPT_PROBE_BIN,
-            &[SCRIPT_PROBE_BIN, SCRIPT_PAGE_BIN, SCRIPT_LAYOUT_BIN],
+            &[
+                SCRIPT_PROBE_BIN,
+                SCRIPT_PAGE_BIN,
+                SCRIPT_LAYOUT_BIN,
+                SCRIPT_RENDER_BIN,
+            ],
             SCRIPT_PROBE_DIR,
         ),
         _ => {
@@ -17608,6 +17634,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "script_page_smoke"
             // OT-61 S2: and Servo's layout, under it.
             | "script_layout_smoke"
+            // OT-61 S3a: and WebRender on SWGL.
+            | "script_render_smoke"
     )
     // Desktop S1 onwards composes the same Arthur substrate (xsave-fpu, AVX2).
     || is_desktop_kernel_scenario(scenario_name)
@@ -18197,7 +18225,7 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | "mozjs_smoke_exit" => "1024M",
         // OT-61 S1: Servo's script + SpiderMonkey image as a boot module, its
         // copy in the process, and the process's 512 MiB budget.
-        "script_page_smoke" | "script_layout_smoke" => "2048M",
+        "script_page_smoke" | "script_layout_smoke" | "script_render_smoke" => "2048M",
         _ => "512M",
     }
 }
@@ -22602,6 +22630,30 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "Servo's layout must lay out script's DOM as the hand-computed rectangles say, and the script thread must send a display list",
+            )?;
+        }
+    }
+    if scenario.name == "script_render_smoke" {
+        for needle in [
+            "[ script-render ] ok(1) ScriptThread::create returned",
+            "[ script-render ] ok(2) SpawnPipeline with the srcdoc page was sent",
+            "[ script-render ] ok(3) the page's script ran (console.log \"ready\")",
+            "[ script-render ] ok(4) the load completed (LoadStatus::Complete)",
+            "[ script-render ] ok(5) F0, the first display list, is drawn by WebRender on SWGL",
+            "[ script-render ] ok(6) F0's probes == the hand-derived frame (#a red, outside white)",
+            "[ script-render ] ok(7) the setTimeout fired (console.log \"timer\")",
+            "[ script-render ] ok(8) a display list was sent after the timer's change, within 1 s, with nothing from the host in between (only the 20 ms rendering timer can have asked for it)",
+            "[ script-render ] ok(9) F1, the first display list after the timer, is drawn",
+            "[ script-render ] ok(10) F1's probes == the hand-derived frame (#a blue, outside white)",
+            "[ script-render ] ok(11) both frames' WebRender instances shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
+            "[ script-render ] ok(12) ExitScriptThread: the script thread joined, then the font service exited",
+            "[ script-render ] done",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "the script thread's rendering loop must send a display list after the timer's change, and WebRender on SWGL must draw both frames as the hand-derived probes say",
             )?;
         }
     }

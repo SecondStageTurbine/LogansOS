@@ -26,8 +26,11 @@ drawing is S3.
   blocker; only `UpdateTheRendering` is (`dom/window/window.rs:2715`). **Corrected after the first runs of #129's
   check-7 fix:** the blocker lifts when the page *source* finishes loading (`LoadType::PageSource` →
   `Window::allow_layout_if_necessary`, `dom/document/document.rs:2330`, `dom/window/window.rs:2991`), which runs
-  `update_the_rendering` synchronously, not at the load event. `LoadStatus::Complete` is sent later, from the
-  queued `fire_complete` task (`document.rs:1597`, `:3080`). This THINK first said the blocker waits for the load
+  `update_the_rendering` synchronously, not at the load event. `LoadStatus::Complete` is sent later: on a normal load
+  it is queued through `wait_for_load_blockers` and `fire_load_event` (`document.rs:2341-2348`, `:2544-2560`), and
+  updating readiness to Complete calls `notify_embedder_of_load_completion` (`:1650-1653`, `:1592-1597`). (This
+  first named the `fire_complete` task, which is the document-abort path, `:3071-3084`; Janus's re-check of #129,
+  item 4, corrected it.) This THINK first said the blocker waits for the load
   event; that was wrong.
 - **The user-agent stylesheets are compiled in.** `servo-layout` 0.8.0 `include_bytes!`s `user-agent.css`,
   `servo.css`, `presentational-hints.css`, `html-mode.css` and `quirks-mode.css` (`layout_impl.rs:126`, `:1854`).
