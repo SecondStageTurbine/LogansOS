@@ -1,0 +1,47 @@
+FilesTitle	Files
+FilesKindFolder	Folder
+FilesKindFile	File
+FilesKindModel	Model
+FilesKindLink	Link
+FilesSizeBytes	{} B
+FilesSizeKb	{} KB
+FilesSizeMb	{} MB
+FilesDecimalMark	.
+FilesItemsOne	1 item
+FilesItemsMany	{} items
+FilesEmpty	This folder is empty.
+FilesFolderFullNote	This folder holds {} items, the most it can.
+FilesNewFolderName	New folder
+FilesHintBrowse	Enter opens. Backspace goes up. N makes a folder. F2 renames.
+FilesHintBrowse2	Del deletes. C copies. V pastes.
+FilesRenameTitle	Rename
+FilesHintNaming	Type a name. Enter to save, Esc to cancel.
+FilesConfirmDeleteFile	Delete this file? This can't be undone.
+FilesConfirmDeleteFolder	Delete this empty folder?
+FilesConfirmHint	Enter to delete; any other key goes back.
+FilesNameEmpty	A name can't be empty.
+FilesNameTooLong	A name can be at most {} bytes long.
+FilesNameSlash	A name can't contain /.
+FilesNameControl	A name can't contain control characters.
+FilesNameDot	A name can't be . or ..
+FilesErrStale	That folder moved or was removed. Files opened the nearest folder above it.
+FilesErrExists	Something here already has that name.
+FilesErrNotEmpty	That folder isn't empty. Empty it first.
+FilesErrNoSpace	There isn't enough space on the disk.
+FilesErrRefused	That isn't allowed here.
+FilesErrFolderFull	This folder is full: {} items at most.
+FilesErrNotFound	That item is gone; the list is up to date now.
+FilesErrBusy	That item is in use by the system, so it can't be changed.
+FilesErrRetry	The disk was busy. Try again.
+FilesErrIo	The disk couldn't do that.
+FilesErrInvalid	That can't be done here; the disk may be full.
+FilesErrOther	That didn't work (error {}).
+FilesRootUnavailable	The Files app can't read its folders right now.
+FilesCopied	Copied. Open a folder and paste it there.
+FilesCopyTooBig	Only files up to {} KB copy for now. Nothing was copied.
+FilesCopyNotFile	Only files copy for now, not folders.
+FilesPasted	Pasted.
+FilesErrPasteLeftEmpty	The paste didn't finish. The empty file it left is selected; you can delete it.
+FilesNothingToPaste	Copy a file first.
+FilesNoApp	No app can open this.
+FilesModelArthur	Models are Arthur's; no app opens them.
