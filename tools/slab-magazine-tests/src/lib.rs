@@ -39,7 +39,6 @@ extern crate alloc;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // === Guard (red-zone) allocator — detects the OOB write deterministically =====
 //
@@ -52,34 +51,54 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 // tracked pointer and rebuilds the grown layout before freeing. Every other
 // allocation in the process is a plain, layout-consistent `System`
 // alloc/dealloc.
+//
+// B-16: the window and the record are THREAD-LOCAL, as the OT-32 Drop hooks
+// below already are. They used to be process-global atomics, so while the
+// window was open an allocation on another thread (the other test, libtest's
+// own threads) was grown and recorded too: measured under load, 18 of 4,800
+// runs captured 2-5 allocations in a window meant to hold one. The record's
+// pointer and size were two separate stores, so an interleaving could pair
+// one block's pointer with the other's size, and the red-zone check then read
+// a live block's own bytes and reported a false OUT OF BOUNDS (7 of 3,000
+// runs under load). `window_allocs()` now lets the test assert it captured
+// exactly one allocation.
 
 const GUARD_BYTES: usize = 128;
 const SENTINEL: u8 = 0xC7;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static TRACKED_PTR: AtomicUsize = AtomicUsize::new(0);
-static TRACKED_SIZE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static TRACKED_PTR: Cell<usize> = const { Cell::new(0) };
+    static TRACKED_SIZE: Cell<usize> = const { Cell::new(0) };
+    static WINDOW_ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
-/// Open the red-zone window (the next allocation is the tracked one).
+/// Open the red-zone window on this thread (its next allocation is the
+/// tracked one).
 pub fn track_on() {
-    TRACKED_PTR.store(0, Ordering::SeqCst);
-    TRACKED_SIZE.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    TRACKED_PTR.with(|c| c.set(0));
+    TRACKED_SIZE.with(|c| c.set(0));
+    WINDOW_ALLOCS.with(|c| c.set(0));
+    TRACKING.with(|c| c.set(true));
 }
 /// Close the window.
 pub fn track_off() {
-    TRACKING.store(false, Ordering::SeqCst);
+    TRACKING.with(|c| c.set(false));
 }
 /// The tracked allocation's address (0 = nothing captured). Lets tests assert
 /// the capture actually happened, so a missed window can't pass vacuously.
 pub fn tracked_ptr() -> usize {
-    TRACKED_PTR.load(Ordering::SeqCst)
+    TRACKED_PTR.with(|c| c.get())
+}
+/// Allocations this thread made while its window was open.
+pub fn window_allocs() -> usize {
+    WINDOW_ALLOCS.with(|c| c.get())
 }
 /// Verify the tracked allocation's red-zone in place. Returns true if it was
 /// overwritten (an out-of-bounds write past the buffer).
 pub fn tracked_guard_tripped() -> bool {
-    let p = TRACKED_PTR.load(Ordering::SeqCst);
-    let size = TRACKED_SIZE.load(Ordering::SeqCst);
+    let p = TRACKED_PTR.with(|c| c.get());
+    let size = TRACKED_SIZE.with(|c| c.get());
     if p == 0 {
         return false;
     }
@@ -170,7 +189,7 @@ unsafe impl GlobalAlloc for GuardAlloc {
             }
             return p;
         }
-        if !TRACKING.load(Ordering::SeqCst) {
+        if !TRACKING.with(|c| c.get()) {
             return unsafe { System.alloc(layout) };
         }
         let grown = match Layout::from_size_align(layout.size() + GUARD_BYTES, layout.align()) {
@@ -180,8 +199,9 @@ unsafe impl GlobalAlloc for GuardAlloc {
         let p = unsafe { System.alloc(grown) };
         if !p.is_null() {
             unsafe { core::ptr::write_bytes(p.add(layout.size()), SENTINEL, GUARD_BYTES) };
-            TRACKED_PTR.store(p as usize, Ordering::SeqCst);
-            TRACKED_SIZE.store(layout.size(), Ordering::SeqCst);
+            TRACKED_PTR.with(|c| c.set(p as usize));
+            TRACKED_SIZE.with(|c| c.set(layout.size()));
+            WINDOW_ALLOCS.with(|c| c.set(c.get() + 1));
         }
         p
     }
@@ -202,9 +222,9 @@ unsafe impl GlobalAlloc for GuardAlloc {
         // The tracked block was allocated GROWN (red-zone tail), but its owner
         // (`Magazine::Drop`) deallocs with the original ungrown layout — rebuild
         // the grown layout so the (ptr, layout) pair matches the allocation.
-        if ptr as usize == TRACKED_PTR.load(Ordering::SeqCst) {
-            TRACKED_PTR.store(0, Ordering::SeqCst);
-            TRACKED_SIZE.store(0, Ordering::SeqCst);
+        if ptr as usize == TRACKED_PTR.with(|c| c.get()) {
+            TRACKED_PTR.with(|c| c.set(0));
+            TRACKED_SIZE.with(|c| c.set(0));
             if let Ok(grown) = Layout::from_size_align(layout.size() + GUARD_BYTES, layout.align())
             {
                 unsafe { System.dealloc(ptr, grown) };
@@ -266,7 +286,7 @@ mod tests {
     use super::{
         drop_buffer_ptr, drop_check_off, drop_check_on, drop_freed_buffer, drop_freed_wrong,
         drop_reset, drop_track_off, drop_track_on, track_off, track_on, tracked_guard_tripped,
-        tracked_ptr,
+        tracked_ptr, window_allocs,
     };
 
     /// 24 bytes — larger than a pointer, so the OT-29 stride bug strides wide.
@@ -295,6 +315,13 @@ mod tests {
             tracked_ptr(),
             0,
             "the Magazine::new buffer alloc was not captured (vacuous test)"
+        );
+        // B-16: the window holds exactly `Magazine::new`'s one allocation, so
+        // the record names the magazine's buffer and nothing else.
+        assert_eq!(
+            window_allocs(),
+            1,
+            "the red-zone window captured more than the magazine buffer"
         );
 
         let ptrs: [*mut Big; 6] = [
