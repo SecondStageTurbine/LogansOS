@@ -1285,6 +1285,12 @@ neo-test-desktop-apps-arthur-yield-hang-boot = ["neo-test-desktop-pointer", "neo
 # client); kernel-identical to desktop_home_boot / desktop_pointer_boot, only
 # the userland build (`desktop-lens`) and the host-side capture checks differ.
 neo-test-desktop-lens-boot = ["neo-test-desktop-home"]
+# OT-127 I0: desktop_lens_boot's session with the Workfield drawn.
+neo-test-desktop-workfield-boot = ["neo-test-desktop-home"]
+# Jarvis #133 re-check: the Workfield session with the client table; the Lens
+# is killed once shown, then Arthur is contained (neo-init's
+# desktop-workfield-death-test). Kernel features as the Arthur-failure scenario.
+neo-test-desktop-workfield-death-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 neo-test-desktop-lens-pointer-boot = ["neo-test-desktop-pointer"]
 # Chad DS-1c F1: the keyboard Lens session with the first two blooms failing
 # late (WM boot-test fault injection); kernel-identical to desktop_home_boot.

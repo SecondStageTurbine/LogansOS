@@ -349,6 +349,9 @@ struct Scene {
     /// ([`apps::CHIP_ARTHUR`] or an app chip), for `apps::turns` to act on.
     #[cfg(feature = "atrium-apps")]
     chip_click: Option<usize>,
+    /// OT-127 I0: the turn the WM last handed Arthur, and what it saw of it.
+    #[cfg(feature = "desktop-workfield")]
+    turn: workfield::Turn,
 }
 
 impl Scene {
@@ -417,6 +420,8 @@ impl Scene {
             next_client: None,
             #[cfg(feature = "atrium-apps")]
             chip_click: None,
+            #[cfg(feature = "desktop-workfield")]
+            turn: workfield::Turn::default(),
         };
         // A2: the app chips are on the Spine wherever the client table is.
         #[cfg(feature = "atrium-apps")]
@@ -691,6 +696,9 @@ impl Scene {
         if !damage.is_empty() {
             self.present(true, damage).map_err(|c| 100 + c)?;
         }
+        // OT-127 I0: the Workfield followed the window.
+        #[cfg(feature = "desktop-workfield")]
+        workfield::sync(self)?;
         #[cfg(feature = "desktop-session-boot-test")]
         drag_perf::released(started);
         // After the present: the witness reads what was shown.
@@ -806,6 +814,8 @@ impl Scene {
         let c = self.geo.client;
         damage = damage.union(&self.take_client(client, Rect::new(0, 0, c.w, c.h)));
         self.present(true, damage).map_err(|c| Fault::Wm(100 + c))?;
+        #[cfg(feature = "desktop-workfield")]
+        workfield::sync(self).map_err(Fault::Wm)?;
         resize::log_applied(self, from, pending.serial, old, client);
         Ok(())
     }
@@ -834,7 +844,10 @@ impl Scene {
             self.chrome
                 .fill_glow_strided(glow.slice_mut(), self.glow_stride, self.focused);
         }
-        self.present(false, damage).map(|_| ()).map_err(|c| 100 + c)
+        self.present(false, damage).map_err(|c| 100 + c)?;
+        #[cfg(feature = "desktop-workfield")]
+        workfield::sync(self)?;
+        Ok(())
     }
 
     /// DI-1b / DL-1: what a frame change repaints, captured before it: the
@@ -1972,6 +1985,9 @@ fn arthur_session_turns(
     };
     #[cfg(not(feature = "desktop-clock"))]
     let k_msg = [b'K'];
+    // OT-127 I0: the intent Arthur is about to get is a turn.
+    #[cfg(feature = "desktop-workfield")]
+    scene.turn.begin(intent);
     // DS-1 (Chad DS-1a F1, `HANDOFF`): the route moves to Arthur, then
     // Arthur's first turn begins with its intent (it discards anything its
     // queue held before reading a key), then the focus light is shown.
@@ -2069,6 +2085,12 @@ fn arthur_session_turns(
     let mut idle_window = idle_witness::Window::start();
     *serving = true;
     let fault = 'serve: loop {
+        // Jarvis #133 re-check (2): without the pointer's poll, a dead Lens
+        // is noticed once per request of Arthur's.
+        #[cfg(all(feature = "desktop-lens", not(feature = "desktop-pointer")))]
+        if let Err(code) = lens::watch(scene, &mut lens) {
+            return code;
+        }
         // OT-66 L2 (AAG F2): the lock is served every turn, not only when
         // Arthur's channel is empty: a client flooding requests can't keep
         // it from engaging.
@@ -2090,6 +2112,16 @@ fn arthur_session_turns(
             // 3: all of that comes before Arthur's request, every time, so a
             // stream of his requests can't starve them; and his owed reply is
             // retried like theirs, his next request waiting until it's taken.
+            // Jarvis #133 re-check (2): a Lens that died is noticed while
+            // the WM polls, not at the session's end.
+            #[cfg(feature = "desktop-lens")]
+            match lens::watch(scene, &mut lens) {
+                // `desktop-workfield-death-test`: then Arthur fails too.
+                #[cfg(feature = "desktop-workfield-death-test")]
+                Ok(true) => break 'serve Some(DEATH_TEST_FAULT),
+                Ok(_) => {}
+                Err(code) => return code,
+            }
             #[cfg(feature = "atrium-apps")]
             {
                 if let Err(why) = apps::flush_arthur() {
@@ -2570,6 +2602,10 @@ fn arthur_session_turns(
                     Ok(intent) => intent,
                     Err(code) => return code,
                 };
+                // OT-127 I0: a named intent is a new turn (an empty one only
+                // brings Arthur back).
+                #[cfg(feature = "desktop-workfield")]
+                scene.turn.begin(intent.as_bytes());
                 match home::resume(scene, activator, session, intent.as_bytes()) {
                     Ok(()) => {}
                     // His intent send, or his discard ack: his failure.
@@ -2661,6 +2697,14 @@ fn arthur_session_turns(
     };
     #[cfg(not(feature = "atrium-apps"))]
     let exit = sys_wait(process, 0);
+    // OT-127 I0: Arthur's client is gone: it leaves its Workfield.
+    #[cfg(feature = "desktop-workfield")]
+    if let Err(code) = workfield::released(
+        scene,
+        neo_atrium::workfield::Surface::client(ARTHUR as u8, 0),
+    ) {
+        return code;
+    }
     #[cfg(feature = "desktop-home")]
     {
         // DS-1c: the Lens belongs to this session's intent; it ends with it.
@@ -2728,6 +2772,11 @@ fn arthur_session_turns(
         _ => 30,
     }
 }
+
+/// `desktop-workfield-death-test`: the fault Arthur is contained with once
+/// the killed Lens is noticed.
+#[cfg(feature = "desktop-workfield-death-test")]
+const DEATH_TEST_FAULT: i32 = 140;
 
 fn handle_commit(
     surface: Handle,
@@ -3476,6 +3525,13 @@ mod apps {
         apps.arthur_gone = true;
         let _ = libneo::sys_kill(process);
         let exit = reap_bounded(process);
+        // Jarvis #133 re-check (1): Arthur is gone now, not when the last
+        // other client ends: he leaves his Workfield, with his tether.
+        #[cfg(feature = "desktop-workfield")]
+        super::workfield::released(
+            scene,
+            neo_atrium::workfield::Surface::client(ARTHUR as u8, 0),
+        )?;
         let others = apps.others.iter().filter(|c| c.is_some()).count();
         // The wait's own result: his exit code, or an errno when the kill
         // already reaped him (it completes at his last reap).
@@ -4427,6 +4483,44 @@ mod apps {
             .find(|&index| index != ARTHUR && apps.others[index - 1].is_some())
     }
 
+    /// OT-127: the title band's name and trust cue for client `index` (the
+    /// table's slots: 1 the probe app, 2 the browser, 3 the terminal, 4 the
+    /// editor). The cue says what the client holds, as far as the WM lent
+    /// it: the editor one file by grant, the browser a page from the web.
+    pub fn title_for(index: usize) -> (&'static str, &'static str) {
+        match index {
+            ARTHUR => neo_atrium::scene::ARTHUR_TITLE,
+            2 => ("Browser", "\u{b7} web content"),
+            3 => ("Terminal", "\u{b7} owned"),
+            4 => ("Editor", "\u{b7} one file, lent"),
+            _ => ("App", "\u{b7} owned"),
+        }
+    }
+
+    /// Put client `index`'s title in the title band and present it (no-op if
+    /// it is already there). Home hides the title band, so nothing is
+    /// presented while Home shows; the base is repainted either way.
+    #[cfg_attr(not(feature = "desktop-workfield"), allow(unused_variables))]
+    fn retitle(scene: &mut Scene, apps: &Apps, index: usize) -> Result<(), i32> {
+        // OT-127 I0: only a member client is tethered; a directly launched
+        // app in front is not.
+        #[cfg(feature = "desktop-workfield")]
+        {
+            scene.chrome.set_front(index as u8, generation(apps, index));
+            super::workfield::sync(scene)?;
+        }
+        let (name, cue) = title_for(index);
+        let Some(label) = scene.chrome.set_title(name, cue) else {
+            return Ok(());
+        };
+        let damage = super::wm_rect(label);
+        scene.repaint_chrome(damage);
+        if scene.home.is_none() {
+            scene.present(true, damage).map_err(|code| 100 + code)?;
+        }
+        Ok(())
+    }
+
     /// The front after client `index` ended or failed its handoff: Arthur,
     /// or once he is gone the next live client (none: the session's
     /// `serve_others` ends and Home takes the route back).
@@ -4519,7 +4613,24 @@ mod apps {
         if index != ARTHUR && via == b"launch" {
             super::pointer::hold_sak();
         }
-        Ok(())
+        // OT-127: the title band names the client now in front (it said
+        // "Arthur · owned" whatever was in front). Last: the client already
+        // has the route, and this present must not delay anything the
+        // switch's witnesses order on.
+        retitle(scene, apps, index)
+    }
+
+    /// The generation of the client in slot `index`: how many clients the
+    /// slot has held (Arthur's slot holds one per session, generation 0).
+    /// OT-127 I0 keys a Workfield member by slot and generation, so a slot's
+    /// new client is never its old client's member.
+    #[cfg(feature = "desktop-workfield")]
+    pub fn generation(apps: &Apps, index: usize) -> u32 {
+        if index == ARTHUR {
+            0
+        } else {
+            apps.generation[index - 1]
+        }
     }
 
     /// L1a.3: an unlock gave the route back to the client in front
@@ -4588,6 +4699,12 @@ mod apps {
             return Ok(());
         };
         apps.pending[index - 1] = None;
+        // OT-127 I0: an ended client leaves its Workfield, with its tether.
+        #[cfg(feature = "desktop-workfield")]
+        super::workfield::released(
+            scene,
+            neo_atrium::workfield::Surface::client(index as u8, generation(apps, index)),
+        )?;
         let _ = libneo::sys_channel_close(client.session);
         apps.dying[index - 1] = Some(Dying {
             process: client.process,
@@ -4898,6 +5015,11 @@ mod launch {
                     scene.refit_pending_for_dock();
                     lens.session = Some(session);
                     lens.attempts.shown();
+                    // OT-127 I0: the turn opened the Lens: its Workfield.
+                    #[cfg(feature = "desktop-workfield")]
+                    super::workfield::opened(scene, b"opened Lens")?;
+                    #[cfg(feature = "desktop-workfield-death-test")]
+                    lens::kill_for_test(lens);
                     log_launch(b"granted", request.module_id, 0);
                     0
                 }
@@ -6133,16 +6255,44 @@ mod home {
 
     impl Scene {
         pub fn view_damage(&self) -> Rect {
-            self.chrome
-                .layout
-                .view_regions()
+            self.view_rects()
                 .iter()
-                .fold(Rect::default(), |acc, r| acc.union(&rect(*r)))
+                .fold(Rect::default(), |acc, r| acc.union(r))
         }
 
         /// DM-1: the view switch's regions, each a transition's damage.
+        #[cfg(not(feature = "desktop-workfield"))]
         pub fn view_rects(&self) -> [Rect; 7] {
             self.chrome.layout.view_regions().map(rect)
+        }
+
+        /// DM-1: the view switch's regions, each a transition's damage;
+        /// OT-127 I0: and the shown Workfield's three (the window view draws
+        /// it, Home does not), empty when none is shown.
+        #[cfg(feature = "desktop-workfield")]
+        pub fn view_rects(&self) -> [Rect; 10] {
+            let v = self.chrome.layout.view_regions();
+            let w = self.workfield_rects();
+            [
+                rect(v[0]),
+                rect(v[1]),
+                rect(v[2]),
+                rect(v[3]),
+                rect(v[4]),
+                rect(v[5]),
+                rect(v[6]),
+                w[0],
+                w[1],
+                w[2],
+            ]
+        }
+
+        /// OT-127 I0: the shown Workfield's regions (empty when none).
+        #[cfg(feature = "desktop-workfield")]
+        pub fn workfield_rects(&self) -> [Rect; 3] {
+            self.chrome
+                .workfield_geometry()
+                .map_or([Rect::default(); 3], |g| g.regions().map(rect))
         }
 
         /// DM-1: the focus light's regions (the four strips around the
@@ -6191,6 +6341,11 @@ mod home {
             for r in self.chrome.layout.view_regions() {
                 self.repaint_chrome(rect(r));
             }
+            // OT-127 I0: the Workfield's regions go back to Home's pixels.
+            #[cfg(feature = "desktop-workfield")]
+            for r in self.workfield_rects() {
+                self.repaint_chrome(r);
+            }
         }
 
         /// Switch the base to the window view (unfocused until the client's
@@ -6204,6 +6359,16 @@ mod home {
             for r in self.chrome.layout.view_regions() {
                 self.chrome
                     .paint_rect(self.base.slice_mut(), stride, self.focused, r);
+            }
+            // OT-127 I0: and the Workfield drawn around the window again.
+            #[cfg(feature = "desktop-workfield")]
+            for r in self.workfield_rects() {
+                self.chrome.paint_rect(
+                    self.base.slice_mut(),
+                    stride,
+                    self.focused,
+                    super::atrium_rect(r),
+                );
             }
         }
     }
@@ -8486,6 +8651,9 @@ mod lens {
     /// failed is logged, never fatal: an instrument's fault must not take
     /// the shell down. Only a failed present (fatal everywhere) is an error.
     pub fn end(scene: &mut Scene, lens: LensSession) -> Result<(), i32> {
+        // OT-127 I0: the Lens's Workfield ends with it.
+        #[cfg(feature = "desktop-workfield")]
+        super::workfield::closed(scene)?;
         scene.show_lens(false)?;
         let _ = sys_channel_close(lens.session);
         let exit = reaped(scene, sys_wait(lens.process, 0));
@@ -8495,6 +8663,49 @@ mod lens {
             other => log_failure(118, other),
         }
         Ok(())
+    }
+
+    /// Jarvis #133 re-check (2): a Lens that died on its own (killed, or it
+    /// failed after its bloom) is noticed here, polled without waiting: it
+    /// leaves its Workfield (Arthur keeps his, with his tether), it is
+    /// hidden, and what the WM held of it is released, as [`end`] does for
+    /// a Lens ended with its session. Returns whether it died.
+    pub fn watch(scene: &mut Scene, slot: &mut Slot) -> Result<bool, i32> {
+        let Some(live) = slot.session.as_ref() else {
+            return Ok(false);
+        };
+        let exit = match sys_wait(live.process, libneo::WAIT_FLAG_WNOHANG) {
+            Err(libneo::EAGAIN) => return Ok(false),
+            exit => exit,
+        };
+        let lens = slot.session.take().expect("checked above");
+        let code = reaped(scene, exit);
+        #[cfg(feature = "desktop-workfield")]
+        super::workfield::released(scene, neo_atrium::workfield::Surface::Lens)?;
+        scene.show_lens(false)?;
+        let _ = sys_channel_close(lens.session);
+        lens.release();
+        super::Line::new()
+            .s(b"DESKTOP lens died exit=")
+            .i(code)
+            .s(b" wait=")
+            .i(match exit {
+                Ok(code) => i64::from(code),
+                Err(e) => e,
+            })
+            .s(b"\n")
+            .emit();
+        Ok(true)
+    }
+
+    /// `desktop-workfield-death-test`: kill the Lens just shown, as a fault
+    /// of its own would end it; [`watch`] must notice.
+    #[cfg(feature = "desktop-workfield-death-test")]
+    pub fn kill_for_test(slot: &Slot) {
+        if let Some(live) = slot.session.as_ref() {
+            let _ = sys_kill(live.process);
+            log(b"DESKTOP lens killed by=test\n");
+        }
     }
 
     /// Read Home's choice while Arthur is held. When it is the Lens's chip,
@@ -8623,6 +8834,9 @@ mod lens {
                 return Err(119);
             }
             let shown = self.repaint_lens(if on { Kind::Bloom } else { Kind::Unbloom });
+            // OT-127 I0: a hidden Lens left its Workfield (`set_lens`).
+            #[cfg(feature = "desktop-workfield")]
+            let shown = shown.and_then(|()| super::workfield::sync(self));
             if shown.is_err() && on {
                 // A bloom whose present failed is refused: leave no Lens in
                 // the scene (the base keeps none either once repainted).
@@ -8651,6 +8865,188 @@ mod lens {
             // never cover (a no-op layer, but never base over it).
             self.transition(kind, rects[0], &rects, self.home.is_none(), &rects)
         }
+    }
+}
+
+/// OT-127 I0: the Workfield (`docs/THINK-2026-12-04-interface-gap-and-ladder.md`
+/// §2, J.c.'s Q1: ordinary windows tethered to the intent). The WM numbers
+/// each named intent it hands Arthur (a turn) and keeps the steps it performs
+/// for it; when the turn opens a window (I0: the Lens), the Workfield is drawn
+/// around Arthur's window and the Lens: the intent, a tether to each, and the
+/// trail. Its records are the WM's own until Seat L's view model lands (THINK
+/// §4.1); nothing here reads or writes the action log. Off
+/// (`desktop-workfield` not built), none of this exists.
+#[cfg(feature = "desktop-workfield")]
+mod workfield {
+    use super::{Line, Scene, wm_rect};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use neo_atrium::workfield::Surface;
+
+    /// The longest intent the heading shows (longer ones are cut, marked …).
+    const MAX_HEADING: usize = 60;
+
+    #[derive(Default)]
+    pub struct Turn {
+        /// 0 until the first named intent; then the session's turn count.
+        pub number: u32,
+        pub intent: String,
+        pub trail: Vec<String>,
+    }
+
+    impl Turn {
+        /// A named intent is handed to Arthur: a new turn, "asked". An empty
+        /// intent (Arthur brought back) is no turn.
+        pub fn begin(&mut self, intent: &[u8]) {
+            if intent.is_empty() {
+                return;
+            }
+            self.number += 1;
+            self.intent = heading(intent);
+            self.trail.clear();
+            self.trail.push(String::from("asked"));
+            Line::new()
+                .s(b"DESKTOP workfield turn=")
+                .n(u64::from(self.number))
+                .s(b" asked len=")
+                .n(intent.len() as u64)
+                .s(b"\n")
+                .emit();
+        }
+    }
+
+    /// The intent as the heading shows it: printable ASCII as typed (the
+    /// field only takes printable bytes), cut at [`MAX_HEADING`].
+    fn heading(intent: &[u8]) -> String {
+        let mut s: String = intent
+            .iter()
+            .take(MAX_HEADING)
+            .map(|&b| {
+                if (0x20..0x7f).contains(&b) {
+                    b as char
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        if intent.len() > MAX_HEADING {
+            s.push('\u{2026}');
+        }
+        s
+    }
+
+    /// The Workfield's window closed (I0: the Lens ended): its Workfield
+    /// ends; its regions are repainted and presented.
+    pub fn closed(scene: &mut Scene) -> Result<(), i32> {
+        let shown = scene.chrome.workfield().is_some();
+        scene.chrome.end_workfield(scene.turn.number);
+        sync(scene)?;
+        if shown {
+            Line::new()
+                .s(b"DESKTOP workfield turn=")
+                .n(u64::from(scene.turn.number))
+                .s(b" shown=0 reason=closed\n")
+                .emit();
+        }
+        Ok(())
+    }
+
+    /// `surface` is gone (its client ended or died): it leaves its
+    /// Workfield, with its tether.
+    pub fn released(scene: &mut Scene, surface: Surface) -> Result<(), i32> {
+        if scene.chrome.room().holder(surface).is_none() {
+            return Ok(());
+        }
+        scene.chrome.release_surface(surface);
+        sync(scene)?;
+        Line::new()
+            .s(b"DESKTOP workfield released member=")
+            .s(match surface {
+                Surface::Lens => b"lens".as_slice(),
+                Surface::Client { .. } => b"client".as_slice(),
+            })
+            .s(b" tethers=")
+            .n(scene
+                .chrome
+                .workfield_geometry()
+                .map_or(0, |g| g.ends.len() as u64))
+            .s(b"\n")
+            .emit();
+        Ok(())
+    }
+
+    /// Repaint the regions a Workfield change left (its old place and its
+    /// new: after a move, a resize, a Lens shown or hidden, a client
+    /// switch, a member gone) and, in the window view, present them.
+    pub fn sync(scene: &mut Scene) -> Result<(), i32> {
+        let damage = scene.chrome.take_workfield_damage();
+        if damage.is_empty() {
+            return Ok(());
+        }
+        let stride = scene.geo.screen.w;
+        for r in &damage {
+            if scene.home.is_some() {
+                scene.repaint_chrome(wm_rect(*r));
+            } else {
+                scene
+                    .chrome
+                    .paint_rect(scene.base.slice_mut(), stride, scene.focused, *r);
+            }
+        }
+        if scene.home.is_none() {
+            for r in &damage {
+                scene
+                    .present(false, wm_rect(*r))
+                    .map_err(|code| 100 + code)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The current turn performed `step` and opened a window: show (or
+    /// update) its Workfield around the window and the Lens, and present it.
+    /// A turn the WM never numbered, or no room on this output, shows none
+    /// (logged, never a failure of the bloom).
+    pub fn opened(scene: &mut Scene, step: &[u8]) -> Result<(), i32> {
+        if scene.turn.number == 0 {
+            return Ok(());
+        }
+        scene
+            .turn
+            .trail
+            .push(String::from_utf8_lossy(step).into_owned());
+        let wf = neo_atrium::workfield::Workfield {
+            turn: scene.turn.number,
+            intent: scene.turn.intent.clone(),
+            trail: scene.turn.trail.clone(),
+            undo_note: String::from("nothing to undo: read-only"),
+            // The turn's surfaces by identity: Arthur's client and the Lens.
+            members: alloc::vec![Surface::client(super::ARTHUR as u8, 0), Surface::Lens],
+        };
+        let shown = scene.chrome.open_workfield(wf);
+        sync(scene)?;
+        if !shown {
+            Line::new()
+                .s(b"DESKTOP workfield turn=")
+                .n(u64::from(scene.turn.number))
+                .s(b" shown=0 reason=no-room\n")
+                .emit();
+            return Ok(());
+        }
+        let members = scene
+            .chrome
+            .workfield_geometry()
+            .map_or(0, |g| g.ends.len());
+        Line::new()
+            .s(b"DESKTOP workfield turn=")
+            .n(u64::from(scene.turn.number))
+            .s(b" shown=1 members=")
+            .n(members as u64)
+            .s(b" trail=")
+            .n(scene.turn.trail.len() as u64)
+            .s(b"\n")
+            .emit();
+        Ok(())
     }
 }
 

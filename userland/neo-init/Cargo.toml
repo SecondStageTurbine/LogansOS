@@ -130,6 +130,15 @@ desktop-lens = ["desktop-home"]
 desktop-lens-pointer = ["desktop-lens", "desktop-pointer"]
 desktop-lens-boot-test = ["desktop-lens", "desktop-home-boot-test"]
 desktop-lens-pointer-boot-test = ["desktop-lens", "desktop-pointer-boot-test"]
+# OT-127 I0: the Workfield. A named intent is a turn; when the turn opens the
+# Lens, the WM draws the intent, a tether to Arthur's window and to the Lens,
+# and the turn's trail. Off: no code, the desktop-lens session bit for bit.
+desktop-workfield = ["desktop-lens", "neo-atrium/workfield"]
+desktop-workfield-boot-test = ["desktop-workfield", "desktop-lens-boot-test"]
+# Jarvis #133 re-check: desktop_workfield_boot with the client table and the
+# Lens killed once shown: the WM notices the death (the Lens leaves its
+# Workfield) and then contains Arthur (he leaves his at once).
+desktop-workfield-death-test = ["desktop-workfield-boot-test", "atrium-apps"]
 # Chad DS-1c F1 discriminator (boot test): the first two Lens blooms fail
 # late (after the Lens committed); the WM's handles and mappings must be back
 # at their baseline before the third, which shows the Lens.
