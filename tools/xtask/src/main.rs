@@ -97,6 +97,8 @@ mod ot83_tests;
 mod product_features_tests;
 #[cfg(test)]
 mod s2_check7_tests;
+#[cfg(test)]
+mod vendored_table_tests;
 
 mod qwen35_llama_cpp_golden {
     include!(concat!(
