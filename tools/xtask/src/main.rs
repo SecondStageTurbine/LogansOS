@@ -24353,20 +24353,36 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
         eprintln!("[xtask] {}: {line}", scenario.name);
         require_drag_outside(scenario, line, scenario.name == "desktop_drag_perf_boot")?;
-        // The budget (TCG, GitHub-hosted runners). With the fixes, gates
-        // 41480459303 and 41498408639 measured frames 30-44 ms mean, 40-60 ms
-        // max, and the release's move 1.40 s and 3.08 s on the same code (the
-        // runners differ by about 2.2x). Before any fix: 122 ms mean / 160 ms
-        // max, the move 2.3-5.7 s. The frame budget keeps about 2x over the
-        // worst fixed run; the move's catches a return of the old blur and
+        // The budget (TCG, GitHub-hosted runners) judges the MEAN frame, with
+        // a looser bound on the worst one. Measured over 51 passing CI runs
+        // (2026-12-06 to 12-13, the fixed code): mean 22.5-66.9 ms (median
+        // 38.75), worst frame 40-130 ms (130 once; the WM clock ticks every
+        // 10 ms, so single frames come in 20 ms steps), release move
+        // 1.32-3.46 s. Before any fix: 122 ms mean / 160 ms max, the move
+        // 2.3-5.7 s; the control (no fix) measures a 251 ms mean. One frame
+        // stalled by a shared runner moves the max, not the mean, so the mean
+        // is the verdict: 90 ms is 1.35x the worst measured mean and below
+        // the unfixed 122 ms. The worst frame keeps a bound against a
+        // genuine stall (a full-screen blur in one frame): 200 ms, about
+        // 1.5x the worst measured (relay 1001: 250 ms left more room for a
+        // regression to hide between the two bounds). The move's catches a return of the old blur and
         // repaint on a fast runner without failing the slow one.
         if scenario.name == "desktop_drag_perf_boot" {
-            const FRAME_US_MAX: u64 = 100_000;
+            const FRAME_US_MEAN_MAX: u64 = 90_000;
+            const FRAME_US_WORST_MAX: u64 = 200_000;
             const RELEASE_MOVE_US_MAX: u64 = 6_000_000;
-            let (frame_max, release) = (field("frame_us_max="), field("release_move_us="));
-            if frame_max > FRAME_US_MAX || release > RELEASE_MOVE_US_MAX {
+            let (mean, worst, release) = (
+                field("frame_us_mean="),
+                field("frame_us_max="),
+                field("release_move_us="),
+            );
+            if mean > FRAME_US_MEAN_MAX
+                || worst > FRAME_US_WORST_MAX
+                || release > RELEASE_MOVE_US_MAX
+            {
                 return Err(format!(
-                    "`{}`: over the drag budget (frame max {frame_max} us <= {FRAME_US_MAX}, \
+                    "`{}`: over the drag budget (frame mean {mean} us <= {FRAME_US_MEAN_MAX}, \
+                     worst frame {worst} us <= {FRAME_US_WORST_MAX}, \
                      release move {release} us <= {RELEASE_MOVE_US_MAX}): {line}",
                     scenario.name
                 ));
