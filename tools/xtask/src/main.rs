@@ -3074,6 +3074,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-61 S1: Servo's ScriptThread runs one srcdoc page in our
+        // process; the page's script edits the DOM and its outerHTML is
+        // compared with a hand-derived string.
+        name: "script_page_smoke",
+        feature: "neo-test-script-page-smoke",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-61 C3c-2: the helper-thread kill-switch. The same checks with
         // SpiderMonkey's pool switched off before the engine starts (patch
         // 0006): C3c-1's results, and no thread made.
@@ -8732,6 +8742,7 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "stylo_smoke" => &[STYLO_SMOKE_BIN],
         "cxx_runtime_smoke" => &[CXX_RUNTIME_BIN, CXX_TRAP_BIN],
         "mozjs_smoke" => &[MOZJS_BIN],
+        "script_page_smoke" => &[SCRIPT_PAGE_BIN],
         "mozjs_smoke_single" => &[MOZJS_SINGLE_BIN],
         "mozjs_smoke_oom" => &[MOZJS_OOM_BIN, MOZJS_SINGLE_BIN],
         "mozjs_smoke_crash" => &[MOZJS_CRASH_BIN, MOZJS_SINGLE_BIN],
@@ -9933,6 +9944,10 @@ fn build_user_members(
         if std_real_staged_bins().contains(&BROWSER_BIN) {
             build_standalone_std_smoke(LAYOUT_SMOKE_BIN, &[BROWSER_BIN], LAYOUT_SMOKE_DIR)?;
         }
+        // OT-61 S1: the script-closure-probe crate's second bin.
+        if std_real_staged_bins().contains(&SCRIPT_PAGE_BIN) {
+            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_PAGE_BIN], SCRIPT_PROBE_DIR)?;
+        }
         if std_real_staged_bins().contains(&WEBRENDER_BIN) {
             build_standalone_std_smoke(WEBRENDER_BIN, &[WEBRENDER_BIN], WEBRENDER_DIR)?;
         }
@@ -9989,6 +10004,11 @@ const SWGL_GRANT_COMPOSITOR_BIN: &str = "swgl-grant-compositor";
 /// OT-61 L0/L1: Servo's layout without script, and the bundled-font backend.
 const LAYOUT_SMOKE_BIN: &str = "layout-smoke";
 const LAYOUT_SMOKE_DIR: &str = "userland/layout-smoke";
+/// OT-61 S0: Servo 0.8.0's layout + script closure (its build is S0's gate).
+const SCRIPT_PROBE_BIN: &str = "script-closure-probe";
+const SCRIPT_PROBE_DIR: &str = "userland/script-closure-probe";
+/// OT-61 S1: Servo's ScriptThread runs one srcdoc page (the same crate).
+const SCRIPT_PAGE_BIN: &str = "script-page-probe";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -10034,6 +10054,7 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
         MOZJS_BIN | MOZJS_SINGLE_BIN | MOZJS_OOM_BIN | MOZJS_CRASH_BIN | MOZJS_EXIT_BIN => {
             Some(MOZJS_DIR)
         }
+        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN => Some(SCRIPT_PROBE_DIR),
         _ => None,
     }
 }
@@ -10047,6 +10068,7 @@ fn is_standalone_std_dir(subdir: &str) -> bool {
         || subdir == WEBRENDER_DIR
         || subdir == BROWSER_APP_DIR
         || subdir == MOZJS_DIR
+        || subdir == SCRIPT_PROBE_DIR
 }
 
 fn build_servo_closure_smoke() -> Result<(), String> {
@@ -10351,9 +10373,16 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
             LAYOUT_SMOKE_DIR,
         ),
         [a] if a == "--mozjs" => (MOZJS_BIN, MOZJS_BINS, MOZJS_DIR),
+        // `--script`: OT-61 S0's closure (Servo 0.8.0's layout + script) and
+        // S1's script-page-probe, one crate.
+        [a] if a == "--script" => (
+            SCRIPT_PROBE_BIN,
+            &[SCRIPT_PROBE_BIN, SCRIPT_PAGE_BIN],
+            SCRIPT_PROBE_DIR,
+        ),
         _ => {
             return Err(
-                "usage: cargo xtask ot61-closure-build [--stylo | --crt | --layout | --mozjs]"
+                "usage: cargo xtask ot61-closure-build [--stylo | --crt | --layout | --mozjs | --script]"
                     .to_string(),
             );
         }
@@ -10879,10 +10908,11 @@ fn build_member_at_opt_level(
     if subdir == SWGL_DIR || subdir == WEBRENDER_DIR {
         swgl_cc_env(&mut cmd)?;
     }
-    if subdir == LAYOUT_SMOKE_DIR {
+    if subdir == LAYOUT_SMOKE_DIR || subdir == SCRIPT_PROBE_DIR {
         layout_cc_env(&mut cmd)?;
     }
-    if subdir == MOZJS_DIR {
+    // OT-61 S0/S1's crate links SpiderMonkey as well as layout's C/C++.
+    if subdir == MOZJS_DIR || subdir == SCRIPT_PROBE_DIR {
         mozjs_cc_env(&mut cmd);
     }
     if is_standalone_std_dir(subdir) {
@@ -16644,6 +16674,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "mozjs_smoke_oom"
             | "mozjs_smoke_crash"
             | "mozjs_smoke_exit"
+            // OT-61 S1: the same SpiderMonkey, under Servo's script thread.
+            | "script_page_smoke"
     )
     // Desktop S1 onwards composes the same Arthur substrate (xsave-fpu, AVX2).
     || is_desktop_kernel_scenario(scenario_name)
@@ -17220,6 +17252,9 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | "mozjs_smoke_oom"
         | "mozjs_smoke_crash"
         | "mozjs_smoke_exit" => "1024M",
+        // OT-61 S1: Servo's script + SpiderMonkey image as a boot module, its
+        // copy in the process, and the process's 512 MiB budget.
+        "script_page_smoke" => "2048M",
         _ => "512M",
     }
 }
@@ -21475,6 +21510,24 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "Servo's layout must link without script and read the bundled font as the hand-read tables say",
+            )?;
+        }
+    }
+    if scenario.name == "script_page_smoke" {
+        for needle in [
+            "[ script-page ] ok(1) ScriptThread::create returned",
+            "[ script-page ] ok(2) SpawnPipeline with the srcdoc page was sent",
+            "[ script-page ] ok(3) the page's console.log arrived on the embedder channel",
+            "[ script-page ] ok(4) outerHTML == the hand-derived serialization (byte for byte)",
+            "[ script-page ] ok(5) the load completed (LoadStatus::Complete)",
+            "[ script-page ] ok(6) ExitScriptThread: the script thread joined, then the font service exited",
+            "[ script-page ] done",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "Servo's script thread must run the page's script and leave the hand-derived DOM",
             )?;
         }
     }
