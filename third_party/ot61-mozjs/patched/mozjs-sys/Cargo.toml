@@ -8,10 +8,14 @@
 # - No [build-dependencies]: build.rs is std only, and compiles the generator's
 #   frozen command lines (third_party/ot61-mozjs/generated/).
 # - The workspace fields are written out (MPL-2.0, edition 2021).
-# - jit, intl, debugmozjs, profilemozjs, jitspew and libz-rs each change
+# - jit, debugmozjs, profilemozjs, jitspew and libz-rs each change
 #   configure's options, and the frozen set is one configuration. They stay
 #   declared (src/ tests them with cfg) but are empty, and build.rs fails if
-#   one is on. Their optional dependencies are gone.
+#   one is on. libz-rs's optional dependency is gone.
+# - OT-61 S1b: the frozen set is configured with intl (D2 (a)), so `intl` is
+#   upstream's feature with upstream's dependencies, the glue crates being the
+#   product build's copies (../<crate>, like normalizer_glue), and build.rs
+#   fails if it is off.
 [package]
 name = "mozjs_sys"
 description = "System crate for the Mozilla SpiderMonkey JavaScript engine."
@@ -37,7 +41,13 @@ jit = []
 jitspew = []
 libz-sys = ["dep:libz-sys"]
 libz-rs = []
-intl = []
+intl = [
+  "dep:icu_capi",
+  "dep:mozjs_unicode_bidi_ffi",
+  "dep:mozjs_properties_glue",
+  "dep:mozjs_collator_glue",
+  "dep:mozjs_locale_glue",
+]
 crown = []
 oom_with_hook = []
 
@@ -45,7 +55,18 @@ oom_with_hook = []
 libc = "0.2"
 encoding_c = "0.9.8"
 encoding_c_mem = "0.2.6"
+# keep in sync with intl/icu_capi/Cargo.toml
+icu_capi = { version = "=2.1.2", default-features = false, features = [
+  "any_provider",
+  "compiled_data",
+  "segmenter",
+  "calendar",
+], optional = true }
+mozjs_unicode_bidi_ffi = { version = "=153.6.0", path = "../unicode_bidi_ffi", optional = true }
 mozjs_normalizer_glue = { version = "=153.6.0", path = "../normalizer_glue" }
+mozjs_properties_glue = { version = "=153.6.0", path = "../properties_glue", optional = true }
+mozjs_collator_glue = { version = "=153.6.0", path = "../collator_glue", optional = true }
+mozjs_locale_glue = { version = "=153.6.0", path = "../locale_glue", optional = true }
 libz-sys = { version = "1.1.19", default-features = false, features = [
   "libc",
   "stock-zlib",

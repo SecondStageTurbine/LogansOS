@@ -120,6 +120,48 @@ const CHECKS: &[(i32, &str, &str, i32)] = &[
         "var t = new Date(1700000000000); t.getUTCHours() * 10000 + t.getUTCMinutes() * 100 + t.getUTCSeconds()",
         221_320,
     ),
+    // OT-61 S1b: intl (D2 (a)). Each expected value is CLDR's English data
+    // as ECMA-402 formats it, written by hand, not taken from a run: ICU4C
+    // for numbers, dates and plurals (the filtered root/en data file), ICU4X
+    // for collation.
+    (
+        40,
+        "Intl: 1234.5 formats as '1,234.5' in en-US (NumberFormat and toLocaleString)",
+        "(new Intl.NumberFormat('en-US').format(1234.5) === '1,234.5' ? 10 : 0)
+         + ((1234.5).toLocaleString('en-US') === '1,234.5' ? 1 : 0)",
+        11,
+    ),
+    (
+        41,
+        "Intl: localeCompare orders 'a' before 'b' (-1, then 1)",
+        "'a'.localeCompare('b', 'en') * 10 + 'b'.localeCompare('a', 'en')",
+        -9,
+    ),
+    (
+        42,
+        "Intl: Date(1700000000000) formats as '11/14/2023' in en-US, UTC",
+        "new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(new Date(1700000000000)) === '11/14/2023' ? 1 : 0",
+        1,
+    ),
+    (
+        43,
+        "Intl: en-US plural categories of 1 and 2 are 'one' and 'other'",
+        "var p = new Intl.PluralRules('en-US'); (p.select(1) === 'one' ? 10 : 0) + (p.select(2) === 'other' ? 1 : 0)",
+        11,
+    ),
+    // The filter is in force: NumberFormat's available locales are ICU4C's
+    // (`uloc_getAvailable` over the data file's main tree, plus the
+    // last-ditch en-GB that SharedIntlData adds), and ECMA-402's lookup only
+    // drops subtags, never falls back to root. The filtered file has en and
+    // en_US and no de, fr or ja, so 0 * 10 + 1 = 1; Firefox's full file gives
+    // 3 * 10 + 1 = 31.
+    (
+        44,
+        "Intl: the filtered ICU data is in force (no de, fr or ja; en-US supported)",
+        "Intl.NumberFormat.supportedLocalesOf(['de', 'fr', 'ja']).length * 10
+         + Intl.NumberFormat.supportedLocalesOf(['en-US']).length",
+        1,
+    ),
 ];
 
 /// Allocates about 4 MiB of objects (each with a 64-byte string), more than

@@ -66,19 +66,32 @@ fn page() -> String {
 /// `SCRIPT` or `page()`, so an edit to the page can't carry the oracle along.
 const EXPECTED: &str = r#"<html><head></head><body><p id="a" class="x">one</p><script>const p=document.createElement("p");p.id="b";p.textContent="two";document.body.appendChild(p);document.getElementById("a").setAttribute("class","x");console.log(document.documentElement.outerHTML)</script><p id="b">two</p></body></html>"#;
 
-/// Whether `needle` occurs in `hay`, at compile time.
-const fn contains(hay: &str, needle: &str) -> bool {
-    let (h, n) = (hay.as_bytes(), needle.as_bytes());
-    if n.len() > h.len() {
+/// Whether `n` occurs in `h` at byte `at`, at compile time.
+const fn occurs_at(h: &[u8], at: usize, n: &[u8]) -> bool {
+    if at + n.len() > h.len() {
         return false;
     }
-    let mut i = 0;
-    while i + n.len() <= h.len() {
-        let mut j = 0;
-        while j < n.len() && h[i + j] == n[j] {
-            j += 1;
+    let mut j = 0;
+    while j < n.len() {
+        if h[at + j] != n[j] {
+            return false;
         }
-        if j == n.len() {
+        j += 1;
+    }
+    true
+}
+
+/// Whether `hay` contains `<script>`, then `body`, then `</script>`, with
+/// nothing between them, at compile time.
+const fn contains_script(hay: &str, body: &str) -> bool {
+    let (h, b) = (hay.as_bytes(), body.as_bytes());
+    let (open, close) = (b"<script>".as_slice(), b"</script>".as_slice());
+    let mut i = 0;
+    while i < h.len() {
+        if occurs_at(h, i, open)
+            && occurs_at(h, i + open.len(), b)
+            && occurs_at(h, i + open.len() + b.len(), close)
+        {
             return true;
         }
         i += 1;
@@ -87,10 +100,12 @@ const fn contains(hay: &str, needle: &str) -> bool {
 }
 
 // A script edit must fail the build here, not be followed by the oracle:
-// whoever changes `SCRIPT` re-derives `EXPECTED` by hand.
+// whoever changes `SCRIPT` re-derives `EXPECTED` by hand. The script element
+// must hold exactly `SCRIPT` (OT-61 S1b: a substring match alone would pass
+// with SCRIPT somewhere else in the page).
 const _: () = assert!(
-    contains(EXPECTED, SCRIPT),
-    "EXPECTED no longer contains SCRIPT verbatim: re-derive it by hand (THINK §4)"
+    contains_script(EXPECTED, SCRIPT),
+    "EXPECTED no longer has <script>SCRIPT</script> verbatim: re-derive it by hand (THINK §4)"
 );
 
 fn check(code: i32, what: &str, ok: bool) {

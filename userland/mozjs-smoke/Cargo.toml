@@ -52,7 +52,7 @@ bench = false
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
-mozjs = { path = "../../third_party/ot61-mozjs/patched/mozjs", default-features = false, features = ["libz-sys"] }
+mozjs = { path = "../../third_party/ot61-mozjs/patched/mozjs", default-features = false, features = ["libz-sys", "intl"] }
 # zlib from libz-sys's bundled sources (`static`), never a system probe; #81's
 # layout-smoke does the same.
 libz-sys = { version = "1.1.19", default-features = false, features = ["libc", "stock-zlib", "static"] }
@@ -117,6 +117,46 @@ zerofrom-derive = { path = "../../third_party/ot61-browser/vendor/zerofrom-deriv
 zerotrie = { path = "../../third_party/ot61-browser/vendor/zerotrie-0.2.5" }
 zerovec = { path = "../../third_party/ot61-browser/vendor/zerovec-0.11.9" }
 zerovec-derive = { path = "../../third_party/ot61-browser/vendor/zerovec-derive-0.11.7" }
+# OT-61 S1b: intl. icu_capi 2.1.2 (mozjs-sys's `intl`) pins ICU4X 2.1 with
+# `~` requirements while the rest of the closure is on 2.4, so the 2.1 copies
+# are patched in beside the 2.4 ones under their own keys. ot61-browser/stubs/ hold the
+# crates the lockfile names only as optional dependencies left off.
+core_maths = { path = "../../third_party/ot61-browser/vendor/core_maths-0.1.1" }
+libm = { path = "../../third_party/ot61-browser/vendor/libm-0.2.16" }
+syn_2 = { package = "syn", path = "../../third_party/ot61-browser/vendor/syn-2.0.119" }
+typenum = { path = "../../third_party/ot61-browser/vendor/typenum-1.20.1" }
+unicode-bidi = { path = "../../third_party/ot61-browser/vendor/unicode-bidi-0.3.18" }
+arraystring = { path = "../../third_party/ot61-browser/vendor/arraystring-0.3.0" }
+arrayvec = { path = "../../third_party/ot61-browser/vendor/arrayvec-0.7.9" }
+calendrical_calculations = { path = "../../third_party/ot61-browser/vendor/calendrical_calculations-0.2.4" }
+diplomat = { path = "../../third_party/ot61-browser/vendor/diplomat-0.14.0" }
+diplomat-runtime = { path = "../../third_party/ot61-browser/vendor/diplomat-runtime-0.14.0" }
+diplomat_core = { path = "../../third_party/ot61-browser/vendor/diplomat_core-0.14.0" }
+icu_calendar = { path = "../../third_party/ot61-browser/vendor/icu_calendar-2.1.1" }
+icu_calendar_data = { path = "../../third_party/ot61-browser/vendor/icu_calendar_data-2.1.1" }
+icu_capi = { path = "../../third_party/ot61-browser/vendor/icu_capi-2.1.2" }
+icu_casemap_21 = { package = "icu_casemap", path = "../../third_party/ot61-browser/vendor/icu_casemap-2.1.1" }
+icu_casemap_data = { path = "../../third_party/ot61-browser/vendor/icu_casemap_data-2.1.1" }
+icu_collections_21 = { package = "icu_collections", path = "../../third_party/ot61-browser/vendor/icu_collections-2.1.1" }
+icu_locale = { path = "../../third_party/ot61-browser/vendor/icu_locale-2.1.1" }
+icu_locale_data = { path = "../../third_party/ot61-browser/vendor/icu_locale_data-2.1.2" }
+icu_properties_21 = { package = "icu_properties", path = "../../third_party/ot61-browser/vendor/icu_properties-2.1.2" }
+icu_properties_data_21 = { package = "icu_properties_data", path = "../../third_party/ot61-browser/vendor/icu_properties_data-2.1.2" }
+icu_provider_adapters = { path = "../../third_party/ot61-browser/vendor/icu_provider_adapters-2.1.1" }
+icu_segmenter = { path = "../../third_party/ot61-browser/vendor/icu_segmenter-2.1.2" }
+icu_segmenter_data = { path = "../../third_party/ot61-browser/vendor/icu_segmenter_data-2.1.1" }
+icu_time = { path = "../../third_party/ot61-browser/vendor/icu_time-2.1.1" }
+icu_time_data = { path = "../../third_party/ot61-browser/vendor/icu_time_data-2.1.1" }
+ixdtf = { path = "../../third_party/ot61-browser/vendor/ixdtf-0.6.7" }
+strck = { path = "../../third_party/ot61-browser/vendor/strck-1.0.0" }
+icu_collator = { path = "../../third_party/ot61-browser/stubs/icu_collator-2.1.2" }
+icu_datetime = { path = "../../third_party/ot61-browser/stubs/icu_datetime-2.1.1" }
+icu_decimal = { path = "../../third_party/ot61-browser/stubs/icu_decimal-2.1.1" }
+icu_experimental = { path = "../../third_party/ot61-browser/stubs/icu_experimental-0.4.0" }
+icu_list = { path = "../../third_party/ot61-browser/stubs/icu_list-2.1.1" }
+icu_normalizer = { path = "../../third_party/ot61-browser/vendor/icu_normalizer-2.1.1" }
+icu_normalizer_data = { path = "../../third_party/ot61-browser/vendor/icu_normalizer_data-2.1.1" }
+icu_plurals = { path = "../../third_party/ot61-browser/stubs/icu_plurals-2.1.1" }
 
 # The frozen C++ flags carry -gdwarf-4, so an unstripped debug build is about
 # 165 MB, too big to stage as a boot module in the scenario's guest. Strip

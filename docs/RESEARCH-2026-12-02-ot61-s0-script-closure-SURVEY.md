@@ -50,7 +50,9 @@ older than ours, are what D1 avoids.
      licence we rely on.
    - `servo-script-bindings` 0.8.0 is `MPL-2.0 AND BSD-3-Clause`: its WebIDL code generator carries a BSD-3-Clause
      part. Both are on the list, and both licence texts are kept when it is vendored.
-2. **`intl` is Rust, not C++.** In SpiderMonkey 153.6, `intl` comes as ICU4X: `mozjs_icu_collator`,
+2. **Correction (S1b, 2026-12-03): `intl` is ICU4C *and* ICU4X, so D2 does add C++.** `--with-intl-api` builds
+   the in-tree ICU4C (`intl/icu/source`, 456 files, Unicode-3.0) and needs ICU's data file; see
+   `third_party/ot61-mozjs/VENDORED.md`, "S1b: intl". The original text follows. ~~**`intl` is Rust, not C++.**~~ In SpiderMonkey 153.6, `intl` comes as ICU4X: `mozjs_icu_collator`,
    `mozjs_icu_normalizer` and the other `mozjs_*_glue` crates (153.6.0), over `icu_*` 2.1 (Unicode-3.0). D2 adds no
    C++ library. It does change `mozjs-sys`'s configure, and our `mozjs-sys` compiles the generator's frozen command
    lines (`third_party/ot61-mozjs/VENDORED.md`). So **D2 means a generator re-run** with `--enable-intl`: the

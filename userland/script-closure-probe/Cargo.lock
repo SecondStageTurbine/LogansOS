@@ -53,6 +53,13 @@ name = "arrayref"
 version = "0.3.9"
 
 [[package]]
+name = "arraystring"
+version = "0.3.0"
+dependencies = [
+ "typenum",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 
@@ -163,6 +170,14 @@ name = "bytes"
 version = "1.12.2"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "calendrical_calculations"
+version = "0.2.4"
+dependencies = [
+ "core_maths",
+ "displaydoc",
 ]
 
 [[package]]
@@ -453,6 +468,32 @@ version = "0.10.7"
 dependencies = [
  "block-buffer",
  "crypto-common",
+]
+
+[[package]]
+name = "diplomat"
+version = "0.14.0"
+dependencies = [
+ "diplomat_core",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "diplomat-runtime"
+version = "0.14.0"
+
+[[package]]
+name = "diplomat_core"
+version = "0.14.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "smallvec",
+ "strck",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -899,8 +940,54 @@ name = "iana-time-zone"
 version = "0.1.65"
 
 [[package]]
+name = "icu_calendar"
+version = "2.1.1"
+dependencies = [
+ "calendrical_calculations",
+ "displaydoc",
+ "icu_calendar_data",
+ "icu_locale",
+ "icu_locale_core",
+ "icu_provider",
+ "ixdtf",
+ "serde",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_calendar_data"
+version = "2.1.1"
+
+[[package]]
+name = "icu_capi"
+version = "2.1.2"
+dependencies = [
+ "diplomat",
+ "diplomat-runtime",
+ "icu_calendar",
+ "icu_casemap",
+ "icu_collator",
+ "icu_datetime",
+ "icu_decimal",
+ "icu_experimental",
+ "icu_list",
+ "icu_locale",
+ "icu_locale_core",
+ "icu_normalizer",
+ "icu_plurals",
+ "icu_properties",
+ "icu_provider",
+ "icu_provider_adapters",
+ "icu_segmenter",
+ "icu_time",
+ "tinystr",
+ "writeable",
+]
+
+[[package]]
 name = "icu_casemap"
-version = "2.4.0"
+version = "2.1.1"
 dependencies = [
  "icu_casemap_data",
  "icu_collections",
@@ -914,18 +1001,50 @@ dependencies = [
 
 [[package]]
 name = "icu_casemap_data"
-version = "2.4.0"
+version = "2.1.1"
+
+[[package]]
+name = "icu_collator"
+version = "2.1.2"
 
 [[package]]
 name = "icu_collections"
-version = "2.4.0"
+version = "2.1.1"
 dependencies = [
  "displaydoc",
  "potential_utf",
  "serde",
- "utf8_iter",
  "yoke",
  "zerofrom",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_datetime"
+version = "2.1.1"
+
+[[package]]
+name = "icu_decimal"
+version = "2.1.1"
+
+[[package]]
+name = "icu_experimental"
+version = "0.4.0"
+
+[[package]]
+name = "icu_list"
+version = "2.1.1"
+
+[[package]]
+name = "icu_locale"
+version = "2.1.1"
+dependencies = [
+ "icu_collections",
+ "icu_locale_core",
+ "icu_locale_data",
+ "icu_provider",
+ "potential_utf",
+ "tinystr",
  "zerovec",
 ]
 
@@ -942,24 +1061,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "icu_locale_fallback"
-version = "2.4.0"
-dependencies = [
- "icu_locale_core",
- "icu_locale_fallback_data",
- "icu_provider",
- "potential_utf",
- "tinystr",
- "zerovec",
-]
-
-[[package]]
-name = "icu_locale_fallback_data"
-version = "2.4.0"
+name = "icu_locale_data"
+version = "2.1.2"
 
 [[package]]
 name = "icu_normalizer"
-version = "2.4.0"
+version = "2.1.1"
 dependencies = [
  "icu_collections",
  "icu_normalizer_data",
@@ -971,24 +1078,29 @@ dependencies = [
 
 [[package]]
 name = "icu_normalizer_data"
-version = "2.4.0"
+version = "2.1.1"
+
+[[package]]
+name = "icu_plurals"
+version = "2.1.1"
 
 [[package]]
 name = "icu_properties"
-version = "2.4.0"
+version = "2.1.2"
 dependencies = [
- "displaydoc",
  "icu_collections",
  "icu_locale_core",
  "icu_properties_data",
  "icu_provider",
+ "serde",
+ "unicode-bidi",
  "zerotrie",
  "zerovec",
 ]
 
 [[package]]
 name = "icu_properties_data"
-version = "2.4.0"
+version = "2.1.2"
 
 [[package]]
 name = "icu_provider"
@@ -1006,24 +1118,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_provider_adapters"
+version = "2.1.1"
+dependencies = [
+ "icu_locale",
+ "icu_provider",
+]
+
+[[package]]
 name = "icu_segmenter"
-version = "2.4.0"
+version = "2.1.2"
 dependencies = [
  "core_maths",
  "icu_collections",
- "icu_locale_fallback",
+ "icu_locale",
  "icu_provider",
  "icu_segmenter_data",
  "potential_utf",
- "smallvec",
  "utf8_iter",
- "zerotrie",
  "zerovec",
 ]
 
 [[package]]
 name = "icu_segmenter_data"
-version = "2.4.0"
+version = "2.1.1"
+
+[[package]]
+name = "icu_time"
+version = "2.1.1"
+dependencies = [
+ "calendrical_calculations",
+ "displaydoc",
+ "icu_calendar",
+ "icu_locale_core",
+ "icu_provider",
+ "icu_time_data",
+ "ixdtf",
+ "serde",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_time_data"
+version = "2.1.1"
 
 [[package]]
 name = "ident_case"
@@ -1040,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "idna_adapter"
-version = "1.2.2"
+version = "1.2.1"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
@@ -1132,6 +1270,10 @@ dependencies = [
 [[package]]
 name = "itoa"
 version = "1.0.19"
+
+[[package]]
+name = "ixdtf"
+version = "0.6.7"
 
 [[package]]
 name = "jiff"
@@ -1317,12 +1459,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "mozjs_collator_glue"
+version = "153.6.0"
+dependencies = [
+ "arraystring",
+ "arrayvec",
+ "icu_locale_core",
+ "mozjs_icu_collator",
+ "tinystr",
+ "writeable",
+]
+
+[[package]]
+name = "mozjs_icu_collator"
+version = "153.6.0"
+dependencies = [
+ "displaydoc",
+ "icu_locale",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
+ "mozjs_icu_collator_data",
+ "mozjs_icu_collections",
+ "mozjs_icu_normalizer",
+ "mozjs_utf16_iter",
+ "mozjs_utf8_iter",
+ "smallvec",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
+name = "mozjs_icu_collator_data"
+version = "153.6.0"
+
+[[package]]
 name = "mozjs_icu_collections"
 version = "153.6.0"
 dependencies = [
  "displaydoc",
  "icu_casemap",
  "potential_utf",
+ "serde",
  "yoke",
  "zerofrom",
  "zerovec",
@@ -1349,6 +1527,13 @@ name = "mozjs_icu_normalizer_data"
 version = "153.6.0"
 
 [[package]]
+name = "mozjs_locale_glue"
+version = "153.6.0"
+dependencies = [
+ "icu_locale",
+]
+
+[[package]]
 name = "mozjs_normalizer_glue"
 version = "153.6.0"
 dependencies = [
@@ -1359,14 +1544,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "mozjs_properties_glue"
+version = "153.6.0"
+dependencies = [
+ "icu_casemap",
+ "icu_properties",
+ "mozjs_icu_collections",
+]
+
+[[package]]
 name = "mozjs_sys"
 version = "153.6.0-2"
 dependencies = [
  "encoding_c",
  "encoding_c_mem",
+ "icu_capi",
  "libc",
  "libz-sys",
+ "mozjs_collator_glue",
+ "mozjs_locale_glue",
  "mozjs_normalizer_glue",
+ "mozjs_properties_glue",
+ "mozjs_unicode_bidi_ffi",
+]
+
+[[package]]
+name = "mozjs_unicode_bidi_ffi"
+version = "153.6.0"
+dependencies = [
+ "icu_properties",
+ "unicode-bidi",
 ]
 
 [[package]]
@@ -3231,6 +3438,13 @@ name = "static_assertions"
 version = "1.1.0"
 
 [[package]]
+name = "strck"
+version = "1.0.0"
+dependencies = [
+ "unicode-ident",
+]
+
+[[package]]
 name = "strength_reduce"
 version = "0.2.4"
 
@@ -3784,6 +3998,9 @@ version = "2.10.0"
 [[package]]
 name = "unicode-bidi"
 version = "0.3.18"
+dependencies = [
+ "smallvec",
+]
 
 [[package]]
 name = "unicode-ident"
@@ -4283,6 +4500,14 @@ version = "0.5.15"
 dependencies = [
  "zune-core",
 ]
+
+[[patch.unused]]
+name = "mozjs_icu_collator"
+version = "153.6.0"
+
+[[patch.unused]]
+name = "mozjs_icu_collator_data"
+version = "153.6.0"
 
 [[patch.unused]]
 name = "mozjs_icu_collections"

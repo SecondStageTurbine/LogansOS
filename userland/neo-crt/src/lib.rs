@@ -321,6 +321,32 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int
     0
 }
 
+/// `struct timeval`.
+#[repr(C)]
+pub struct Timeval {
+    pub tv_sec: i64,
+    pub tv_usec: c_long,
+}
+
+/// `gettimeofday` (OT-61 S1b: ICU4C's `uprv_getRawUTCtime`): the
+/// `CLOCK_REALTIME` reading above, in microseconds, with the same caveat (the
+/// date reads as 1970 plus the process's running time). The time zone
+/// argument is obsolete; it is left untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gettimeofday(tv: *mut Timeval, _tz: *mut core::ffi::c_void) -> c_int {
+    if tv.is_null() {
+        return 0;
+    }
+    let d = monotonic_epoch().elapsed();
+    unsafe {
+        tv.write(Timeval {
+            tv_sec: d.as_secs() as i64,
+            tv_usec: d.subsec_micros() as c_long,
+        });
+    }
+    0
+}
+
 // ── stdio stream locks ───────────────────────────────────────────────────
 
 /// Which thread holds each locked `FILE`, by the stream's address.
@@ -618,4 +644,20 @@ pub extern "C" fn __cxa_pure_virtual() -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn __cxa_deleted_virtual() -> ! {
     die("neo-crt: deleted virtual function called\n")
+}
+
+// RTTI (OT-61 S1b): ICU4C is built with -frtti (Firefox's
+// config/external/icu/defs.mozbuild), so a failed `dynamic_cast` on a
+// reference and `typeid(*null)` call these. With exceptions off there is
+// nothing to throw: both abort, as libc++abi's no-exceptions build does.
+// `__dynamic_cast` and the type_info classes are libc++abi's own
+// (third_party/ot61-crt/vendor/libcxxabi, compiled by build.rs with RTTI).
+#[unsafe(no_mangle)]
+pub extern "C" fn __cxa_bad_cast() -> ! {
+    die("neo-crt: bad dynamic_cast\n")
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __cxa_bad_typeid() -> ! {
+    die("neo-crt: typeid of a null pointer\n")
 }

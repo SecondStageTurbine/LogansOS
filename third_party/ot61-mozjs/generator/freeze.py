@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 
 WRAPPER = (
@@ -41,7 +42,10 @@ WRAPPER = (
 )
 
 # Generated files the compiles read: headers, includes, unified sources.
-GENERATED_SUFFIXES = (".h", ".inc", ".cpp", ".c", ".cc")
+GENERATED_SUFFIXES = (".h", ".inc", ".cpp", ".c", ".cc", ".S")
+SPDX_RS = "// SPDX-License-Identifier: MPL-2.0\n"
+# S1b (intl): ICU's data, as the object directory's generated assembly.
+ICU_DATA_S = "config/external/icu/data/icu_data_hashed.S"
 # Object-directory paths that are build plumbing, not compile inputs.
 SKIP_PREFIXES = (
     "dist/",
@@ -84,10 +88,49 @@ def main():
 
     # The compile database.
     db = json.load(open(os.path.join(obj, "clangd", "compile_commands.json")))
+    # S1b (intl): ICU's data, config/external/icu/data/icu_data_hashed.S, is
+    # assembled, so mozbuild's clangd database doesn't list it. The generator
+    # job saves make's own recipe for its object (make -n) as
+    # icu_data_asm.cmd; it becomes one more entry, with the data file it
+    # .incbin's moved to the frozen copy (icu/icudt78l.dat, the filtered
+    # data the generator built) instead of the source tree's.
+    icu_cmd = os.path.join(obj, "icu_data_asm.cmd")
+    icu_dat = os.path.join(src, "config/external/icu/data/icudt78l.dat")
+    if os.path.exists(icu_cmd):
+        recipe = open(icu_cmd, encoding="utf-8").read().splitlines()
+
+        def compiles(line):
+            try:
+                t = shlex.split(line)
+            except ValueError:
+                return False
+            return (
+                "-c" in t
+                and any(a.endswith("icu_data_hashed.S") for a in t)
+                and any(a.endswith("icu_data_hashed.o") for a in t)
+            )
+
+        lines = [l for l in recipe if compiles(l)]
+        if len(lines) != 1:
+            print("\n".join(recipe))
+            sys.exit(f"icu_data_asm.cmd: want one compile of icu_data_hashed.S, found {len(lines)}")
+        db.append({
+            "directory": os.path.join(obj, "config/external/icu/data"),
+            "command": lines[0],
+            "file": "icu_data_hashed.S",
+        })
+        os.makedirs(os.path.join(out, "icu"), exist_ok=True)
+        shutil.copyfile(icu_dat, os.path.join(out, "icu", "icudt78l.dat"))
+    frozen_dat = os.path.join(repo, "third_party/ot61-mozjs/generated/icu/icudt78l.dat")
+
     entries = []
     for e in db:
         d = e["directory"]
         args = shlex.split(e["command"]) if "command" in e else list(e["arguments"])
+        args = [
+            a.replace(icu_dat, frozen_dat) if a.startswith("-DICU_DATA_FILE=") else a
+            for a in args
+        ]
         kept = []
         i = 0
         while i < len(args):
@@ -112,6 +155,8 @@ def main():
                 continue
             if i == 0 or os.path.isabs(a):
                 kept.append(token(a))
+            elif a.startswith("-D") and "/" in a:
+                kept.append(tokenise_text(a))
             elif not a.startswith("-") and os.path.exists(os.path.join(d, a)):
                 kept.append(token(os.path.join(d, a)))
             else:
@@ -171,7 +216,11 @@ def main():
         rel_dir = os.path.relpath(dirpath, obj)
         for name in sorted(filenames):
             rel = os.path.normpath(os.path.join(rel_dir, name))
-            if rel.startswith(SKIP_PREFIXES) or not name.endswith(GENERATED_SUFFIXES):
+            # config/ is build plumbing, except ICU's generated data source
+            # (S1b), which the product build assembles.
+            if rel != ICU_DATA_S and (
+                rel.startswith(SKIP_PREFIXES) or not name.endswith(GENERATED_SUFFIXES)
+            ):
                 continue
             path = os.path.join(dirpath, name)
             # conftest*: configure's probes; flag_check*: cc-rs's (the
@@ -213,8 +262,10 @@ def main():
         if not os.path.exists(path):
             sys.exit(f"{name} is missing: run the bindgen step before freezing")
         text = tokenise_text(open(path, encoding="utf-8").read())
+        # Bindgen's output from SpiderMonkey's MPL-2.0 headers: the frozen
+        # copy carries the SPDX line the repository's .rs files do.
         with open(os.path.join(out, "bindings", name), "w", encoding="utf-8") as fh:
-            fh.write(text)
+            fh.write(SPDX_RS + text)
 
     # The files our patches touch, whole and as patched.
     if patched_root:
@@ -312,12 +363,14 @@ def main():
     with open(os.path.join(out, "system_wrappers.txt"), "w") as fh:
         fh.write("\n".join(names) + "\n")
 
+    # Every frozen file is text except ICU's data (S1b), which is read as
+    # bytes: it holds no path, but the check covers it all the same.
     leaks = [
         os.path.join(dp, f)
         for dp, _, fs in os.walk(out)
         for f in fs
         if any(
-            r in open(os.path.join(dp, f), encoding="utf-8").read()
+            r.encode() in open(os.path.join(dp, f), "rb").read()
             for r in [r for r, _ in roots] + ["/home/runner/", "/tmp/"]
         )
     ]

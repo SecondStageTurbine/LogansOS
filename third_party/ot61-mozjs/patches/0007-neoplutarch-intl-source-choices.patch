@@ -1,0 +1,69 @@
+diff --git a/mozjs-sys/mozjs/intl/icu/source/common/putilimp.h b/mozjs-sys/mozjs/intl/icu/source/common/putilimp.h
+index 03f588a..34db989 100644
+--- a/mozjs-sys/mozjs/intl/icu/source/common/putilimp.h
++++ b/mozjs-sys/mozjs/intl/icu/source/common/putilimp.h
+@@ -107,7 +107,7 @@ typedef size_t uintptr_t;
+    /* not defined */
+ #elif U_PLATFORM == U_PF_HAIKU
+    /* not defined */
+-#elif defined(__wasi__)
++#elif defined(__wasi__) || defined(__neoplutarch__)
+    /* not defined */
+ #else
+ #   define U_TZSET tzset
+@@ -134,7 +134,7 @@ typedef size_t uintptr_t;
+    /* not defined */
+ #elif U_PLATFORM == U_PF_IPHONE
+    /* not defined */
+-#elif defined(__wasi__)
++#elif defined(__wasi__) || defined(__neoplutarch__)
+    /* not defined */
+ #else
+ #   define U_TIMEZONE timezone
+@@ -151,7 +151,7 @@ typedef size_t uintptr_t;
+    /* not defined */
+ #elif U_PLATFORM == U_PF_HAIKU
+     /* not defined, (well it is but a loop back to icu) */
+-#elif defined(__wasi__)
++#elif defined(__wasi__) || defined(__neoplutarch__)
+    /* not defined */
+ #else
+ #   define U_TZNAME tzname
+diff --git a/mozjs-sys/mozjs/intl/icu/source/common/umapfile.h b/mozjs-sys/mozjs/intl/icu/source/common/umapfile.h
+index 0c9d193..6967d82 100644
+--- a/mozjs-sys/mozjs/intl/icu/source/common/umapfile.h
++++ b/mozjs-sys/mozjs/intl/icu/source/common/umapfile.h
+@@ -40,7 +40,7 @@ U_CFUNC void  uprv_unmapFile(UDataMemory *pData);
+ 
+ #if UCONFIG_NO_FILE_IO
+ #   define MAP_IMPLEMENTATION MAP_NONE
+-#elif defined(__wasi__)
++#elif defined(__wasi__) || defined(__neoplutarch__)
+ #   define MAP_IMPLEMENTATION MAP_STDIO
+ #elif U_PLATFORM_USES_ONLY_WIN32_API
+ #   define MAP_IMPLEMENTATION MAP_WIN32
+diff --git a/mozjs-sys/mozjs/js/src/vm/DateTime.cpp b/mozjs-sys/mozjs/js/src/vm/DateTime.cpp
+index af5cbb6..af4c36f 100644
+--- a/mozjs-sys/mozjs/js/src/vm/DateTime.cpp
++++ b/mozjs-sys/mozjs/js/src/vm/DateTime.cpp
+@@ -756,6 +756,12 @@ static bool ReadTimeZoneLink(std::string_view tz,
+   MOZ_ASSERT(!tz.empty());
+   MOZ_ASSERT(result.empty());
+ 
++#  ifdef __neoplutarch__
++  // No files to follow (no readlink, no zoneinfo): an absolute TZ path
++  // names no time zone here, which is the empty-result case above.
++  return true;
++#  else
++
+   // The resolved link name can have different paths depending on the OS.
+   // Follow ICU and only search for "/zoneinfo/"; see $ICU/common/putil.cpp.
+   static constexpr char ZoneInfoPath[] = "/zoneinfo/";
+@@ -847,6 +853,7 @@ static bool ReadTimeZoneLink(std::string_view tz,
+     return true;
+   }
+   return result.append(timeZone.data(), timeZone.length());
++#  endif
+ }
+ #  endif /* defined(XP_WIN) */
+ #endif   /* JS_HAS_INTL_API */

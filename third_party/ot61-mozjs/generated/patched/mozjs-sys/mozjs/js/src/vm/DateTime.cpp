@@ -756,6 +756,12 @@ static bool ReadTimeZoneLink(std::string_view tz,
   MOZ_ASSERT(!tz.empty());
   MOZ_ASSERT(result.empty());
 
+#  ifdef __neoplutarch__
+  // No files to follow (no readlink, no zoneinfo): an absolute TZ path
+  // names no time zone here, which is the empty-result case above.
+  return true;
+#  else
+
   // The resolved link name can have different paths depending on the OS.
   // Follow ICU and only search for "/zoneinfo/"; see $ICU/common/putil.cpp.
   static constexpr char ZoneInfoPath[] = "/zoneinfo/";
@@ -847,6 +853,7 @@ static bool ReadTimeZoneLink(std::string_view tz,
     return true;
   }
   return result.append(timeZone.data(), timeZone.length());
+#  endif
 }
 #  endif /* defined(XP_WIN) */
 #endif   /* JS_HAS_INTL_API */

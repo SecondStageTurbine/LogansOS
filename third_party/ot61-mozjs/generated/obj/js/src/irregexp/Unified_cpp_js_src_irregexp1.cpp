@@ -1,4 +1,13 @@
 #define MOZ_UNIFIED_BUILD
+#include "@SRC@/js/src/irregexp/imported/regexp-dotprinter.cc"
+#ifdef PL_ARENA_CONST_ALIGN_MASK
+#error "@SRC@/js/src/irregexp/imported/regexp-dotprinter.cc uses PL_ARENA_CONST_ALIGN_MASK, so it cannot be built in unified mode."
+#undef PL_ARENA_CONST_ALIGN_MASK
+#endif
+#ifdef INITGUID
+#error "@SRC@/js/src/irregexp/imported/regexp-dotprinter.cc defines INITGUID, so it cannot be built in unified mode."
+#undef INITGUID
+#endif
 #include "@SRC@/js/src/irregexp/imported/regexp-interpreter.cc"
 #ifdef PL_ARENA_CONST_ALIGN_MASK
 #error "@SRC@/js/src/irregexp/imported/regexp-interpreter.cc uses PL_ARENA_CONST_ALIGN_MASK, so it cannot be built in unified mode."
@@ -42,14 +51,5 @@
 #endif
 #ifdef INITGUID
 #error "@SRC@/js/src/irregexp/imported/regexp-printer.cc defines INITGUID, so it cannot be built in unified mode."
-#undef INITGUID
-#endif
-#include "@SRC@/js/src/irregexp/imported/regexp-stack.cc"
-#ifdef PL_ARENA_CONST_ALIGN_MASK
-#error "@SRC@/js/src/irregexp/imported/regexp-stack.cc uses PL_ARENA_CONST_ALIGN_MASK, so it cannot be built in unified mode."
-#undef PL_ARENA_CONST_ALIGN_MASK
-#endif
-#ifdef INITGUID
-#error "@SRC@/js/src/irregexp/imported/regexp-stack.cc defines INITGUID, so it cannot be built in unified mode."
 #undef INITGUID
 #endif

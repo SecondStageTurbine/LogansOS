@@ -3,7 +3,7 @@
 
 Usage: check_patched_crates.py REPO
 
-`third_party/ot61-mozjs/patched/` holds mozjs, mozjs-sys and normalizer_glue
+`third_party/ot61-mozjs/patched/` holds mozjs, mozjs-sys and the glue crates
 for the product build (docs/THINK-2026-11-08-ot61-c3c1-product-build.md §2).
 They may differ from the vendored upstream crates only in their manifests and
 mozjs-sys's build.rs. This checks that:
@@ -30,16 +30,14 @@ CRATES = {
     "mozjs-sys": (
         "mozjs-sys",
         {"Cargo.toml", "build.rs"},
-        {
-            "icu_capi",
-            "mozjs_unicode_bidi_ffi",
-            "mozjs_properties_glue",
-            "mozjs_collator_glue",
-            "mozjs_locale_glue",
-            "libz-rs-sys",
-        },
+        {"libz-rs-sys"},
     ),
     "normalizer_glue": ("mozjs-extracted-crates/normalizer_glue", {"Cargo.toml"}, set()),
+    # OT-61 S1b: the glue crates mozjs-sys's `intl` needs.
+    "collator_glue": ("mozjs-extracted-crates/collator_glue", {"Cargo.toml"}, set()),
+    "properties_glue": ("mozjs-extracted-crates/properties_glue", {"Cargo.toml"}, set()),
+    "locale_glue": ("mozjs-extracted-crates/locale_glue", {"Cargo.toml"}, set()),
+    "unicode_bidi_ffi": ("mozjs-extracted-crates/unicode_bidi_ffi", {"Cargo.toml"}, set()),
 }
 
 

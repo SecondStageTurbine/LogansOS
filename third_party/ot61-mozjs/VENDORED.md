@@ -86,8 +86,11 @@ it uses live there. It is now copied unmodified: 204 files, each checked against
 - **Built for C3c-1:** only `normalizer_glue` and what it uses (`icu_normalizer` and its data, `icu_collections`,
   `utf16_iter`). The rest are intl-only.
 
-`normalizer_glue.h`, which upstream's `build.rs` writes with cbindgen, is in `generator/include/`. It's written by
-hand from the crate's `lib.rs` and `cbindgen.toml` until the generator produces it and checks the two match.
+The glue headers upstream's `build.rs` writes with cbindgen are in `generator/include/`: `normalizer_glue.h`, and
+since S1b (intl) `collator_glue.h`, `properties_glue.h`, `locale_glue.h` and `unicode_bidi_ffi_generated.h`. The
+generator writes all five with cbindgen 0.29.4, network off, before configure, and fails if a committed one differs
+(comments and blank lines aside). `unicode_bidi_ffi`'s `cbindgen.toml` parses the `unicode-bidi` crate, so its header
+is made from a copy of the crate whose dependencies resolve, offline, to `third_party/ot61-browser/vendor/`.
 
 ## libc++ with localization
 
@@ -101,16 +104,19 @@ This is what the product build reads instead of running `configure`: option (c),
 (`generator/freeze.py`) after `configure` and `make export` for `x86_64-unknown-neoplutarch`, with the network off.
 Every generator run freezes the outputs afresh, diffs them against this copy, and fails on any difference. A change
 to the vendored tree, the patches, `neo-cc` or neo-crt's symbols therefore has to come with a matching `generated/`.
-- **`compile_commands.json`:** one entry per object. There are 167: 81 unified files and the sources no unified
-  file includes, the same set `make` compiled in the probe. Each entry carries its directory, source and compiler
+- **`compile_commands.json`:** one entry per object. There are 548 since S1b (167 before intl): 93 unified files, the
+  sources no unified file includes (the same set `make` compiled in the probe), and ICU's data, assembled from
+  `icu_data_hashed.S`, whose entry is make's own recipe. Each entry carries its directory, source and compiler
   arguments.
-- **`obj/`:** the generated headers and unified sources, 96 files. Among them are `js-confdefs.h`, `js-config.h`,
+- **`obj/`:** the generated headers and unified sources, 109 files (96 before intl). Among them are `js-confdefs.h`, `js-config.h`,
   `selfhosted.out.h` and the `jit/*Generated.h` tables.
-- **`dist_include.txt`:** the 396 links of `dist/include`, as `name -> source`.
+- **`dist_include.txt`:** the 639 links of `dist/include` (396 before intl), as `name -> source`.
+- **`icu/icudt78l.dat`** (S1b): ICU's data, filtered to root and en (1,537,008 bytes, sha256
+  `74f666359387226264b16717af6aabf05140d02a5e0d6ce9e478053b82a0aa95`); "S1b: intl" below says how it is built.
 - **`bindings/`:** bindgen's `jsapi.rs` and `gluebindings.rs` for our target. The generator's bindgen step makes them
   by running upstream `mozjs-sys`'s own `build_bindings`, with libclang from the runner's `clang` and `neo-cc`'s target
   flags. The step fails if `jsapi.rs` lacks `wasiRecursionDepth` (trap B1).
-- **`patched/`:** the 30 files patches 0001–0006 change, whole and as patched, at their paths under the vendored
+- **`patched/`:** the 32 files patches 0001–0007 change, whole and as patched, at their paths under the vendored
   crate root. `patched/deleted.txt` names the one file they delete (`MoveOnlyFunction.h`). The product build lays
   these over the vendored tree instead of running `git apply`. The drift check proves they equal vendor plus
   patches.
@@ -120,10 +126,12 @@ to the vendored tree, the patches, `neo-cc` or neo-crt's symbols therefore has t
 - **`system_wrappers.txt`:** the 1,061 names in `dist/system_wrappers`. Each wrapper is the same four lines
   (`#pragma GCC system_header`, `visibility push(default)`, `#include_next`, `visibility pop`).
 
-Paths are `@SRC@` (the patched source root), `@OBJ@`, `@REPO@` and `@CRATES@` (the patched copy's crate root). The current copy is from run 42541535589 at
-`3fc087fb` (pinned clang 19, with `glue_commands.json`): a gzip'd tar with sha256
-`5f0ec159242234e9458f3549269cb1412f25c828c01a57029a1aa88df7c28b3e`, taken from
-the job log and checked against that hash. The first copy was run 42518384967. Moving from the runner's clang 21 to the pinned 19 changed exactly two files: clang 19 rejects `-Wno-character-conversion`, so configure dropped it from all 167 compile entries, and `jsapi.rs` changed with libclang. That is the drift the pin now prevents.
+Paths are `@SRC@` (the patched source root), `@OBJ@`, `@REPO@` and `@CRATES@` (the patched copy's crate root). The current copy is from run 47186106148 at
+`a7522876` (S1b: intl on, ICU's data filtered in every tree): a gzip'd tar with sha256
+`d2d36962e411d63cfcf376bb25a961b7ce30bf842959bdcb35609f2d21eb1a9b`, taken from
+the job log. Against the copy before it (run 47124485982 at `beccae00`, whose filter left the main locale tree
+whole) exactly two files changed: `icu/icudt78l.dat` (3,427,680 to 1,537,008 bytes) and the hash-stamped
+`icu_data_hashed.S`. The copy before those (no intl) was run 42541535589 at `3fc087fb`. The first copy was run 42518384967. Moving from the runner's clang 21 to the pinned 19 changed exactly two files: clang 19 rejects `-Wno-character-conversion`, so configure dropped it from all 167 compile entries, and `jsapi.rs` changed with libclang. That is the drift the pin now prevents.
 
 ## The product build's crates: `patched/`
 
@@ -154,6 +162,85 @@ other closure had. Each is the crates.io release as `cargo vendor` wrote it, wit
 | `multiversion`, `multiversion-macros` | 0.9.2 | MIT OR Apache-2.0 | `encoding_rs`'s SIMD dispatch |
 | `write16` | 1.0.0 | Apache-2.0 OR MIT | `normalizer_glue` |
 
+## S1b: intl
+
+D2 (a), the PL's decision on the script-in-the-page THINK: SpiderMonkey's `intl` is on. In this mozjs that is
+**ICU4C as well as ICU4X**: `--with-intl-api` builds the in-tree ICU4C (`intl/icu/source`, Firefox's trimmed source
+list: 202 `common` and 254 `i18n` files, Unicode-3.0) beside the ICU4X crates. S0's survey said "D2 adds no C++";
+that was wrong, and this section is the correction.
+
+**ICU's data, filtered.** ICU4C reads its data from `icudt78l.dat`, linked into the binary by
+`config/external/icu/data/icu_data.S` (`.incbin`). Firefox's prebuilt file (12,879,600 bytes, every locale) is left
+out of the vendor copy, as before. Instead (the PM's condition, 2026-12-03):
+- `vendor/icu-21d1eb0f/icu4c/` holds ICU's own `source/data` (the data sources, `.txt`) and `source/tools` (`genrb`,
+  `icupkg` and the rest), and its `LICENSE`, unmodified from ICU's commit `21d1eb0f306e1141c10931e914dfc038c06121da`
+  (`maint/maint-78`, 2026-03-16, ICU 78.3 with CLDR 48.2): the commit `intl/icu/GIT-INFO` names, so data and code are
+  one release. Fetched with `git` (sparse checkout of those paths), 5,015 files, 105 MB (17 MiB gzipped). Licence:
+  Unicode-3.0 (`LICENSE`); a sweep for GPL text found none.
+- The generator job builds ICU's tools for the runner from mozjs's `intl/icu/source` plus that copy, and runs ICU's
+  data build with `ICU_DATA_FILTER_FILE=generator/icu-data-filter.json`: Firefox's `intl/icu/data_filter.json`, plus a
+  locale filter for `en` and `en_US` (root is always kept), and without two of Firefox's tree overrides, so those trees follow the locale filter
+  too: `rbnf_tree` (ja and zh) and `locales_tree` (every locale but `en_US_POSIX`). A tree's `featureFilters` entry
+  replaces the locale filter for that tree, so with `locales_tree` kept the main tree held all 988 locale files
+  (the PM, on the cross-family review of #128: check 44 now proves the filter is in force). Network off. mozjs drops ICU's autoconf helpers and test tree, so in the job's
+  own copy configure runs mozjs's `build/autoconf/config.sub` and `config.guess`, the `test/` makefile templates are
+  empty, and `test/testdata/rules.mk` is written empty (with `--disable-tests` nothing builds there).
+- The result is `generated/icu/icudt78l.dat`, frozen with the rest of `generated/`, so the drift check covers it.
+  `freeze.py` adds `icu_data_hashed.S`'s compile entry (make's own recipe; the clangd database lacks assembly) and
+  points its `ICU_DATA_FILE` at the frozen copy.
+
+**neo-crt, for ICU4C** (`third_party/ot61-crt/VENDORED.md`): libc++abi's RTTI ABI (Firefox builds ICU with `-frtti`),
+`gettimeofday`, and `fseek`/`ftell` refusals. Patch `0007-neoplutarch-intl-source-choices.patch` gives our target
+WASI's branches for ICU's `tzset`/`tzname`/`timezone` and its data mapping (stdio, not `mmap`), and makes
+`ReadTimeZoneLink` (SpiderMonkey's `TZ`-path resolver) return no time zone: there is no `readlink` and no zoneinfo.
+
+**The product build's crates.** `patched/` gains `collator_glue`, `properties_glue`, `locale_glue` and
+`unicode_bidi_ffi`, made like `normalizer_glue` (manifest only, `build = false`, the header frozen in
+`generator/include/`). `patched/mozjs-sys` has upstream's `intl` feature and dependencies again, and its `build.rs`
+now fails if `intl` is **off**: the frozen set is configured with it.
+
+**Crates intl adds to the closure** (`userland/mozjs-smoke`'s lockfile). `icu_capi` 2.1.2 pins ICU4X 2.1 with `~`
+requirements while the rest of the closure is on 2.4, so the 2.1 copies sit beside the 2.4 ones under their own
+`[patch]` keys. None is vendored here: S0 already vendored every one of them, unchanged from crates.io, in
+`third_party/ot61-browser/vendor/`, and mozjs-smoke's `[patch]`
+table points at those copies. The licence, release and freshness columns are S0's survey's
+(`docs/RESEARCH-2026-12-02-ot61-s0-script-closure-SURVEY.md` §4), re-read from each crate's own manifest.
+`arraystring` (last commit 2022-12-28) and `strck` (2024-09-18) fall under the abandoned-project rule: **Seat D
+maintains our copies.**
+
+| Crate | Version | Licence | Released | Upstream, last commit (S0's survey) |
+|---|---|---|---|---|
+| `arraystring` | 0.3.0 | MIT OR Apache-2.0 | 2019-01-21 | github.com/paulocsanz/arraystring `ebd7d8b` 2022-12-28 |
+| `arrayvec` | 0.7.9 | MIT OR Apache-2.0 | 2026-11-28 | github.com/bluss/arrayvec `f1a5753` 2026-11-28 |
+| `calendrical_calculations` | 0.2.4 | Apache-2.0 | 2026-04-01 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `diplomat` | 0.14.0 | MIT OR Apache-2.0 | 2025-10-27 | github.com/rust-diplomat/diplomat `c758256` 2026-11-30 |
+| `diplomat-runtime` | 0.14.0 | MIT OR Apache-2.0 | 2025-10-27 | github.com/rust-diplomat/diplomat `c758256` 2026-11-30 |
+| `diplomat_core` | 0.14.0 | MIT OR Apache-2.0 | 2025-10-27 | github.com/rust-diplomat/diplomat `c758256` 2026-11-30 |
+| `icu_calendar` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_calendar_data` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_capi` | 2.1.2 | Unicode-3.0 | 2026-02-09 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_casemap` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_casemap_data` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_collections` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_locale` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_locale_data` | 2.1.2 | Unicode-3.0 | 2026-01-12 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_properties` | 2.1.2 | Unicode-3.0 | 2025-12-09 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_properties_data` | 2.1.2 | Unicode-3.0 | 2025-12-09 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_provider_adapters` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_segmenter` | 2.1.2 | Unicode-3.0 | 2025-12-22 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_segmenter_data` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_time` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `icu_time_data` | 2.1.1 | Unicode-3.0 | 2025-10-28 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `ixdtf` | 0.6.7 | Unicode-3.0 | 2026-10-22 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
+| `strck` | 1.0.0 | MIT | 2024-10-14 | github.com/QnnOkabayashi/strck `b376e8a` 2024-09-18 |
+
+**Not vendored here.** `icu_capi` 2.1.2 names `icu_collator` 2.1.2, `icu_datetime` 2.1.1, `icu_decimal` 2.1.1,
+`icu_experimental` 0.4.0, `icu_list` 2.1.1, `icu_normalizer` 2.1.1 and `icu_plurals` 2.1.1 only as optional
+dependencies of features mozjs-sys leaves off, so no LogansOS build compiles them (`cargo tree -i` on mozjs-smoke
+prints nothing for them). The lockfile still names them. They resolve to S0's copies in `ot61-browser/`: six stubs in
+`stubs/`, and the real `icu_normalizer` 2.1.1 and `icu_normalizer_data` 2.1.1 in `vendor/`. That keeps out about
+75 MB of published sources (`icu_experimental_data` alone is 47 MB).
+
 ## Left out of the copy
 
 | Path | Why |
@@ -165,7 +252,7 @@ other closure had. Each is the crates.io release as `cargo vendor` wrote it, wit
 | `.gitattributes` (the repository's own) | Git metadata. It sets `text=auto eol=lf`, but upstream stores four files with CRLF in its own index. Our `vendor/.gitattributes` (`* -text`) keeps every blob byte-identical to upstream's |
 | `android-build`, `Cross.toml`, `shell.nix`, `publish_crates_io.py`, `PULL_REQUEST_TEMPLATE.md` | Upstream's release and CI tooling |
 | GPL- and LGPL-licensed files (Dexter's #10 design read, then a sweep of the whole copy): `third_party/python/yamllint` (GPL-3.0), `third_party/python/pylru` (GPL-2.0+), `python/mozbuild/mozbuild/action/tooltool.py` (GPL-2.0), `js/src/util/make_unicode.py` and `js/src/devtools/rootAnalysis/run_complete` (GPL-3.0), `third_party/python/setuptools/setuptools/_vendor/autocommand` and its `autocommand-2.2.2.dist-info` (LGPL-3.0; the dist-info's `LICENSE` and `METADATA` carry the text), ICU's unused autoconf files `intl/icu/source/config.sub`, `config.guess`, `aclocal.m4` (GPL with the autoconf exception), and two PGO benchmark pages, `build/pgo/js-input/3d-thingy.html` and `sunspider/date-format-xparb.html` (LGPL-2.1; PGO is off). A final sweep of every file type finds no other GPL/LGPL grant. `build/pgo/blueprint/` is dual MIT/GPL and is taken as MIT; `test_ccachestats.py` only quotes GPL text as test data | CLAUDE.md: GPL/LGPL code is never copied. None is on the generator's path: mach's site files list `yamllint` and `pylru` as `.pth` entries, which Python skips when the directory is absent, and `tooltool` and `autocommand` serve commands we never run |
-| 11 binaries: setuptools' Windows launchers (`*.exe`), `config/external/icu/data/icudt78l.dat` (ICU data; intl is off), `config/tests/test.manifest.jar`, and `python/mozperftest/mozperftest/tests/fetched_artifact.zip` | Executables or data we don't run or link |
+| 11 binaries: setuptools' Windows launchers (`*.exe`), `config/external/icu/data/icudt78l.dat` (Firefox's full ICU data; S1b builds a filtered one, "S1b: intl"), `config/tests/test.manifest.jar`, and `python/mozperftest/mozperftest/tests/fetched_artifact.zip` | Executables or data we don't run or link |
 
 **Kept, and flagged for the PM:** `build/autoconf/config.sub` and `config.guess` are GPL-3.0 **with the autoconf
 exception**, which permits them in a configure system under any licence. configure runs them on the CI runners to
