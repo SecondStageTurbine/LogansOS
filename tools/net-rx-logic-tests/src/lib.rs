@@ -9,6 +9,15 @@ pub mod rx_logic;
 #[path = "../../../kernel/src/net/egress_logic.rs"]
 pub mod egress_logic;
 
+// S3 of Plans/PLAN-2026-12-02-robustness-survey.md: DNS name decoding.
+extern crate alloc;
+
+#[path = "../../../kernel/src/net/dns_name_logic.rs"]
+pub mod dns_name_logic;
+
+#[cfg(test)]
+mod dns_name_tests;
+
 pub mod frames;
 
 pub mod hardening_frames;

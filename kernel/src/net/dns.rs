@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use spin::{Lazy, Mutex};
 
 use crate::net::dhcpv4;
+use crate::net::dns_name_logic;
 use crate::net::icmpv6;
 use crate::net::socket::{AF_INET, AF_INET6, AddressFamily, SOCK_DGRAM, Socket, SocketAddr};
 use crate::sched::process::ProcessId;
@@ -21,7 +22,7 @@ pub const TYPE_AAAA: u16 = 28;
 pub const CLASS_IN: u16 = 1;
 pub const TYPE_OPT: u16 = 41;
 pub const EDNS_UDP_PAYLOAD: u16 = 1232;
-pub const MAX_NAME_LEN: usize = 253;
+pub const MAX_NAME_LEN: usize = dns_name_logic::MAX_NAME_LEN;
 pub const MAX_DNS_PACKET: usize = 1232;
 pub const MAX_CANDIDATES: usize = 8;
 pub const MAX_NAME_SERVERS: usize = 8;
@@ -491,82 +492,27 @@ fn parse_response(packet: &[u8]) -> Result<ParsedResponse, DnsError> {
     })
 }
 
+// Name encoding and decoding live in `dns_name_logic` so the host KATs can
+// mount them (`tools/net-rx-logic-tests`).
+impl From<dns_name_logic::NameError> for DnsError {
+    fn from(err: dns_name_logic::NameError) -> Self {
+        match err {
+            dns_name_logic::NameError::Invalid => DnsError::Invalid,
+            dns_name_logic::NameError::BufferTooSmall => DnsError::BufferTooSmall,
+        }
+    }
+}
+
 fn validate_name(name: &str) -> Result<(), DnsError> {
-    if name.is_empty() || name.len() > MAX_NAME_LEN || name.as_bytes().contains(&0) {
-        return Err(DnsError::Invalid);
-    }
-    for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(DnsError::Invalid);
-        }
-    }
-    Ok(())
+    Ok(dns_name_logic::validate_name(name)?)
 }
 
-fn encode_name(name: &str, out: &mut [u8], mut off: usize) -> Result<usize, DnsError> {
-    validate_name(name)?;
-    for label in name.split('.') {
-        if off + 1 + label.len() > out.len() {
-            return Err(DnsError::BufferTooSmall);
-        }
-        out[off] = label.len() as u8;
-        off += 1;
-        out[off..off + label.len()].copy_from_slice(label.as_bytes());
-        off += label.len();
-    }
-    if off >= out.len() {
-        return Err(DnsError::BufferTooSmall);
-    }
-    out[off] = 0;
-    Ok(off + 1)
+fn encode_name(name: &str, out: &mut [u8], off: usize) -> Result<usize, DnsError> {
+    Ok(dns_name_logic::encode_name(name, out, off)?)
 }
 
-fn read_name(packet: &[u8], mut off: usize) -> Result<(String, usize), DnsError> {
-    let mut labels: Vec<String> = Vec::new();
-    let mut end = None;
-    let mut visited = [usize::MAX; 16];
-    let mut depth = 0usize;
-    loop {
-        if off >= packet.len() || depth >= visited.len() {
-            return Err(DnsError::Invalid);
-        }
-        if visited[..depth].contains(&off) {
-            return Err(DnsError::Invalid);
-        }
-        visited[depth] = off;
-        depth += 1;
-        let len = packet[off];
-        if len & 0xc0 == 0xc0 {
-            if off + 1 >= packet.len() {
-                return Err(DnsError::Invalid);
-            }
-            let ptr = (((len & 0x3f) as usize) << 8) | packet[off + 1] as usize;
-            if ptr >= packet.len() {
-                return Err(DnsError::Invalid);
-            }
-            if end.is_none() {
-                end = Some(off + 2);
-            }
-            off = ptr;
-            continue;
-        }
-        if len & 0xc0 != 0 {
-            return Err(DnsError::Invalid);
-        }
-        off += 1;
-        if len == 0 {
-            let name = labels.join(".");
-            validate_name(&name)?;
-            return Ok((name, end.unwrap_or(off)));
-        }
-        let len = len as usize;
-        if len > 63 || off + len > packet.len() {
-            return Err(DnsError::Invalid);
-        }
-        let label = core::str::from_utf8(&packet[off..off + len]).map_err(|_| DnsError::Invalid)?;
-        labels.push(String::from(label));
-        off += len;
-    }
+fn read_name(packet: &[u8], off: usize) -> Result<(String, usize), DnsError> {
+    Ok(dns_name_logic::read_name(packet, off)?)
 }
 
 #[cfg(test)]
