@@ -4311,6 +4311,79 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-tick-preempt-ring3")]
     {
         let exit_code = _ipc_smoke();
+        // The limit (neo-init's `tick_preempt::MAX_GAP_NS`) is computed for a
+        // rotation of exactly the three ring-3 processes on the BSP. The window
+        // is the scenario's own (neo-init marks the start, C the end); the
+        // kernel counted every BSP tick in it (`tick_preempt_phase`). Each
+        // check fails by name, before the gap verdict.
+        use crate::sched::scheduler::tick_preempt_phase as phase;
+        let w = phase::summary();
+        serial_println!(
+            "TICKPRE window starts={} ends={} ticks={} delivered={} pids={:?} closer={} close_refused={} ran={:?} marker_ticks={} foreign_ticks={} foreign_pid={} over_ticks={}",
+            w.starts,
+            w.ends,
+            w.ticks,
+            w.delivered,
+            w.pids,
+            w.closer,
+            w.close_refused,
+            w.ran,
+            w.marker_ticks,
+            w.foreign_ticks,
+            w.foreign_pid,
+            w.over_ticks
+        );
+        let fail_named = |reason: &str| -> ! {
+            serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
+            debug_exit(EXIT_FAILURE);
+        };
+        // One window, opened and closed by the scenario, three members.
+        if w.starts != 1 || w.ends != 1 || w.pids.contains(&0) {
+            fail_named("tick_preempt_ring3_no_phase");
+        }
+        // Relay 960 item 1: closed by the measuring process it named, and by
+        // no one else.
+        if w.close_refused != 0 || !w.pids.contains(&w.closer) {
+            fail_named("tick_preempt_ring3_window_closed_by_other");
+        }
+        if w.ticks < phase::MIN_TICKS {
+            fail_named("tick_preempt_ring3_phase_short");
+        }
+        if w.ticks > phase::LOG_TICKS as u64 {
+            fail_named("tick_preempt_ring3_phase_long");
+        }
+        // Relay 960 item 2: every tick delivered in the window was counted.
+        if w.ticks.abs_diff(w.delivered) > phase::EDGE_SLACK {
+            fail_named("tick_preempt_ring3_tick_count_mismatch");
+        }
+        // Nothing but the three (and, briefly, the marker on its way to
+        // blocking) held the BSP or was runnable beside them.
+        if w.foreign_ticks != 0
+            || w.marker_ticks > phase::MARKER_ALLOWANCE
+            || w.over_ticks > phase::MARKER_ALLOWANCE
+        {
+            fail_named("tick_preempt_ring3_runnable_set");
+        }
+        // Relay 960 item 3: each of the three got at least 1/5 of the ticks of
+        // each fifth of the window. Fair is 1/3; a one-tick overrun (C, A, A,
+        // B) still leaves 1/4. A ratio of one clock's ticks: no tick duration
+        // or sampling enters it. Starvation for a whole segment (about 100
+        // ticks) fails wherever in the window it falls.
+        let n = w.ticks as usize;
+        for seg in 0..phase::SEGMENTS {
+            let (ran, len) = phase::segment(n, seg);
+            serial_println!("TICKPRE segment {} len={} ran={:?}", seg, len, ran);
+            if ran.iter().any(|&r| r * phase::SHARE_DEN < len) {
+                fail_named("tick_preempt_ring3_thread_starved");
+            }
+        }
+        // The marker-linger control is vacuous unless the lingering marker
+        // showed as a fourth runnable thread at more ticks than a plain run's
+        // one (the marker still in the ready ring at the window's first tick).
+        #[cfg(feature = "neo-test-tick-preempt-ring3-marker-linger")]
+        if w.marker_ticks + w.over_ticks <= 1 {
+            fail_named("tick_preempt_ring3_control_vacuous");
+        }
         if exit_code == 0 {
             pass("tick_preempt_ring3=ok spinners=2 compute_worst_gap<=40ms");
         }

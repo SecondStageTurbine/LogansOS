@@ -2707,18 +2707,37 @@ mod tick_preempt {
     /// Three runnable processes share the BSP and a fair rotation gives each
     /// one tick (10 ms) in three. The worker reads the monotonic clock, which
     /// counts 100 Hz ticks, so a gap is measured in whole ticks:
-    /// - 2 other slices: the compute process's last read is in its own tick
-    ///   T, and the two spinners run in T+1 and T+2;
-    /// - + 1 tick of read quantization: its next read is in tick T+3, so the
+    /// - the other RUNNABLE - 1 = 2 slices: the compute process's last read is
+    ///   in its own tick T, and the two spinners run in T+1 and T+2;
+    /// - one tick of read quantization: its next read is in tick T+3, so the
     ///   steady state reads 30 ms;
-    /// - + 1 tick of slack = 40 ms.
+    /// - one tick of slack, for 40 ms in all.
     ///
-    /// This used to be 30 ms, which sat on the steady state with no slack:
-    /// one late tick on a slow runner read 40 ms and failed (the shard-5 reds
-    /// of 2026-12-06). A starved rotation still fails: a fourth runnable
-    /// thread reads 50 ms. A host that stalls the guest for two ticks or more
-    /// can still exceed the limit; that is the residual of an emulated clock.
-    pub const MAX_GAP_NS: u64 = 40_000_000;
+    /// The kernel checks that the BSP's runnable set really was these
+    /// RUNNABLE processes and no kernel thread (`tick_preempt_ring3_runnable_set`):
+    /// until 2026-12-13 the boot thread's yield loop was a fourth, unmodelled,
+    /// at every sample, which left no slack and made the verdict follow the
+    /// runner's speed (30 ms locally, 40 ms on #213's run, 60 ms on #218's).
+    /// A host that stalls the guest for two ticks or more can still exceed
+    /// the limit; that is the residual of an emulated clock.
+    ///
+    /// **The contract, precisely** (relays 927, 939 and 960): the scenario
+    /// bounds how long the compute process waits for the BSP, and the kernel
+    /// requires each of the three to hold the BSP for at least 1/5 of the
+    /// ticks of each fifth of the window this scenario declares
+    /// (`tick_preempt_ring3_thread_starved`; fair is 1/3). What that floor
+    /// still cannot see: starvation shorter than a segment (about 100 ticks of
+    /// a 500-tick window), and an uneven split inside a segment that still
+    /// leaves each member a fifth of it. It does not bound each slice: a
+    /// spinner that overruns its slice by one tick (C, A, A, B: a 40 ms gap) is
+    /// within the one tick of slack and passes. Pinning every slice to one tick
+    /// would make the verdict follow the runner's tick timing again, which is
+    /// what this limit's derivation removes.
+    pub const RUNNABLE: u64 = 3;
+    pub const TICK_NS: u64 = 10_000_000;
+    pub const MAX_GAP_NS: u64 = (RUNNABLE - 1 + 2) * TICK_NS;
+    /// `tick_preempt_ring3` kernels only (`kernel/src/arch/x86_64/syscall.rs`).
+    const SYS_TEST_TICK_PHASE: u64 = 0xF10;
 
     fn say(m: &[u8]) {
         let _ = sys_write(1, m.as_ptr(), m.len());
@@ -2750,6 +2769,14 @@ mod tick_preempt {
         let Ok((_, a)) = worker(1) else { return 10 };
         let Ok((_, b)) = worker(1) else { return 11 };
         let Ok((chan, c)) = worker(2) else { return 12 };
+        // The measurement window (relay 939): A, B and C exist; the kernel
+        // takes them as its set (every live user process but this one) and
+        // counts every BSP tick until C closes the window.
+        // SAFETY: SYS_TEST_TICK_PHASE takes scalars only.
+        if unsafe { libneo::raw3(SYS_TEST_TICK_PHASE, 0, 0, 0) } != 0 {
+            say(b"TICKPRE window start refused\n");
+            return 14;
+        }
         let mut result = [0u8; 16];
         let got = sys_recv(chan, &mut result);
         let _ = sys_kill(a);

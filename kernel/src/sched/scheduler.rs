@@ -887,6 +887,29 @@ fn rotate_compute(
     dest: WhichQueue,
 ) -> Option<SwitchParams> {
     let sched = current_scheduler();
+    // `tick_preempt_ring3`'s starved-spinner controls: the second spinner
+    // (pid 3: neo-init is 1, the spinners 2 and 3, the compute process 4)
+    // stays ready but is passed over whenever anything else is ready: from
+    // the start (`-starve-spinner`), or from the window's 300th tick on, as if
+    // it were parked late (`-starve-late`, relay 960's schedule: its whole
+    // share stays at 1/5, its last two segments get none).
+    #[cfg(any(
+        feature = "neo-test-tick-preempt-ring3-starve-spinner",
+        feature = "neo-test-tick-preempt-ring3-starve-late"
+    ))]
+    if s.ready.len() > 1
+        && (cfg!(feature = "neo-test-tick-preempt-ring3-starve-spinner")
+            || tick_preempt_phase::window_ticks() >= 300)
+        && let Some(first) = s.ready.pop_front()
+    {
+        // The pop just freed a slot, so the push back can't fail.
+        let pushed = if first.pid.0 == 3 {
+            s.ready.push_back(first)
+        } else {
+            s.ready.push_front(first)
+        };
+        assert!(pushed.is_ok(), "starve-spinner control: ready ring push");
+    }
     let next = match s.ready.pop_front() {
         Some(next) => next,
         None => match dest {
@@ -1442,6 +1465,12 @@ fn yield_now_recording(kind: YieldKind) {
 /// `yield_now` wraps in `without_interrupts` defensively.
 pub fn on_tick() {
     crate::observability::record_scheduler_tick();
+    // `tick_preempt_ring3`: every BSP tick delivered inside the declared
+    // window, before the early returns below (relay 960 item 2).
+    #[cfg(feature = "neo-test-tick-preempt-ring3")]
+    if per_cpu::current_cpu_id() == 0 {
+        tick_preempt_phase::on_bsp_tick();
+    }
     #[cfg(feature = "neo-test")]
     if current_is_idle() {
         IDLE_TICKS[per_cpu::current_cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
@@ -1456,6 +1485,15 @@ pub fn on_tick() {
     }
     if consume_preempt_defer() {
         return;
+    }
+    // `tick_preempt_ring3`'s slow-preemption control: a ring-3 thread is
+    // preempted on every second tick only, so each slice doubles.
+    #[cfg(feature = "neo-test-tick-preempt-ring3-slow-preempt")]
+    {
+        static SKIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if current_pid().0 != 0 && SKIP.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+            return;
+        }
     }
     yield_now_recording(YieldKind::TimerPreemption);
 }
@@ -1516,6 +1554,206 @@ pub(crate) fn tick_diag_dump(now: u64) {
         }
         if snap.omitted != 0 {
             crate::serial_println_isr!("TICKDIAG t={} cpu={} omitted={}", now, idx, snap.omitted);
+        }
+    }
+}
+
+/// `tick_preempt_ring3` (test only, its own feature): what the BSP ran during
+/// the scenario's measurement window (relay 939). The scenario **declares**
+/// the window: neo-init marks the start (`SYS_TEST_TICK_PHASE` op 0) once the
+/// spinners A and B and the compute process C exist, and the kernel takes the
+/// set as every live user process but the caller (by pid, exactly three); C
+/// marks the end (op 1) when its own measurement ends. One interval by
+/// construction, membership by pid, nothing taken from sample timing.
+///
+/// On every BSP tick inside the window, [`on_bsp_tick`] reads, without a lock,
+/// the pid the BSP last switched in (`per_cpu::current_pid_of`, published at
+/// the switch) and the ready-ring length the scheduler mirrors at each rotate
+/// (`wake_trace::ready_len_mirror`), and counts which of the three ran,
+/// whether the marker (neo-init, on its way to blocking) or anything else
+/// held the CPU, and whether more than three threads were runnable.
+#[cfg(feature = "neo-test-tick-preempt-ring3")]
+pub mod tick_preempt_phase {
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+    use crate::arch::x86_64::timer::TICKS as DELIVERED;
+
+    /// The window's members: two spinners and the compute process.
+    pub const USERS: usize = 3;
+    /// Ticks the marker may still hold the BSP, or add a fourth runnable
+    /// thread, between its start mark and its blocking receive: once in the
+    /// ready ring it runs again within one rotation of the three (USERS
+    /// ticks), plus the ready-length mirror's one tick of lag (it is stamped
+    /// at the rotate before the tick), plus one tick of slack, as the gap
+    /// limit has. A thread runnable beside the three for longer than that
+    /// fails `runnable_set`; the old yield loop shows at every tick.
+    pub const MARKER_ALLOWANCE: u64 = USERS as u64 + 2;
+    /// The shortest window that counts. C measures 5 s of its own tick clock
+    /// (500 ticks); this only catches a window that never ran.
+    pub const MIN_TICKS: u64 = 100;
+    /// The window is judged in this many equal segments (relay 960 item 3).
+    pub const SEGMENTS: usize = 5;
+    /// Each member's share of each segment must be at least 1/SHARE_DEN.
+    pub const SHARE_DEN: u64 = 5;
+    /// The longest window recorded tick by tick (C's is 500).
+    pub const LOG_TICKS: usize = 2048;
+    /// Ticks delivered and ticks counted may differ by one at each edge: a
+    /// tick can land between the open's (or close's) flag and its read of the
+    /// tick counter when the mark runs on another CPU.
+    pub const EDGE_SLACK: u64 = 2;
+
+    /// What held the BSP at one tick: members 1..=3, the marker 4, else 5.
+    const MARKER_CODE: u8 = 4;
+    const FOREIGN_CODE: u8 = 5;
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    static ENDS: AtomicU64 = AtomicU64::new(0);
+    static MARKER: AtomicU64 = AtomicU64::new(0);
+    static CLOSER: AtomicU64 = AtomicU64::new(0);
+    static CLOSE_REFUSED: AtomicU64 = AtomicU64::new(0);
+    static PIDS: [AtomicU64; USERS] = [const { AtomicU64::new(0) }; USERS];
+    static RAN: [AtomicU64; USERS] = [const { AtomicU64::new(0) }; USERS];
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    static START_TICK: AtomicU64 = AtomicU64::new(0);
+    static END_TICK: AtomicU64 = AtomicU64::new(0);
+    static MARKER_TICKS: AtomicU64 = AtomicU64::new(0);
+    static FOREIGN_TICKS: AtomicU64 = AtomicU64::new(0);
+    static FOREIGN_PID: AtomicU64 = AtomicU64::new(u64::MAX);
+    static OVER_TICKS: AtomicU64 = AtomicU64::new(0);
+    static LOG: [AtomicU8; LOG_TICKS] = [const { AtomicU8::new(0) }; LOG_TICKS];
+
+    fn member(pid: u64) -> bool {
+        PIDS.iter().any(|p| p.load(Ordering::Relaxed) == pid)
+    }
+
+    /// Op 0: open the window with `pids` (every live user process but the
+    /// marker). Once per boot, with exactly [`USERS`] members, and the closer
+    /// (if it has claimed already) among them.
+    pub fn start(marker: u64, pids: &[u64]) -> i64 {
+        if pids.len() != USERS || STARTS.fetch_add(1, Ordering::AcqRel) != 0 {
+            return crate::errno::EINVAL;
+        }
+        let closer = CLOSER.load(Ordering::Acquire);
+        if closer != 0 && !pids.contains(&closer) {
+            return crate::errno::EINVAL;
+        }
+        MARKER.store(marker, Ordering::Relaxed);
+        for (slot, pid) in PIDS.iter().zip(pids) {
+            slot.store(*pid, Ordering::Relaxed);
+        }
+        ACTIVE.store(true, Ordering::Release);
+        START_TICK.store(DELIVERED.load(Ordering::Relaxed), Ordering::Relaxed);
+        0
+    }
+
+    /// Op 2: the measuring process names itself the only closer (relay 960
+    /// item 1), once, before or after the open (a member, if after).
+    pub fn claim(pid: u64) -> i64 {
+        if STARTS.load(Ordering::Acquire) != 0 && !member(pid) {
+            return crate::errno::EINVAL;
+        }
+        match CLOSER.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => 0,
+            Err(_) => crate::errno::EINVAL,
+        }
+    }
+
+    /// Op 1: close the window: the claimed closer only, once.
+    pub fn end(caller: u64) -> i64 {
+        if caller != CLOSER.load(Ordering::Acquire) {
+            CLOSE_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return crate::errno::EPERM;
+        }
+        if !ACTIVE.swap(false, Ordering::AcqRel) {
+            return crate::errno::EINVAL;
+        }
+        END_TICK.store(DELIVERED.load(Ordering::Relaxed), Ordering::Relaxed);
+        ENDS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    /// The window's tick count so far (the starve-late control's clock).
+    pub fn window_ticks() -> u64 {
+        TICKS.load(Ordering::Relaxed)
+    }
+
+    /// One BSP timer tick, every one delivered (it is called before any of
+    /// `on_tick`'s early returns, relay 960 item 2). No lock: two atomic loads
+    /// and counters.
+    pub fn on_bsp_tick() {
+        if !ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let n = TICKS.fetch_add(1, Ordering::Relaxed) as usize;
+        let pid = crate::arch::x86_64::per_cpu::current_pid_of(0);
+        let code = if let Some(i) = PIDS.iter().position(|p| p.load(Ordering::Relaxed) == pid) {
+            RAN[i].fetch_add(1, Ordering::Relaxed);
+            i as u8 + 1
+        } else if pid == MARKER.load(Ordering::Relaxed) {
+            MARKER_TICKS.fetch_add(1, Ordering::Relaxed);
+            MARKER_CODE
+        } else {
+            // A kernel thread (pid 0), the idle thread (nothing of the three
+            // runnable), or another process.
+            FOREIGN_TICKS.fetch_add(1, Ordering::Relaxed);
+            FOREIGN_PID.store(pid, Ordering::Relaxed);
+            FOREIGN_CODE
+        };
+        if let Some(slot) = LOG.get(n) {
+            slot.store(code, Ordering::Relaxed);
+        }
+        // The current thread plus the ready ring: more than the three.
+        if crate::sched::wake_trace::ready_len_mirror(0) + 1 > USERS as u64 {
+            OVER_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Each member's ticks in segment `seg` of [`SEGMENTS`] equal segments of
+    /// the first `n` window ticks, and the segment's length.
+    pub fn segment(n: usize, seg: usize) -> ([u64; USERS], u64) {
+        let (lo, hi) = (seg * n / SEGMENTS, (seg + 1) * n / SEGMENTS);
+        let mut ran = [0u64; USERS];
+        for slot in &LOG[lo..hi] {
+            let code = slot.load(Ordering::Relaxed);
+            if (1..=USERS as u8).contains(&code) {
+                ran[usize::from(code - 1)] += 1;
+            }
+        }
+        (ran, (hi - lo) as u64)
+    }
+
+    /// What the window measured.
+    pub struct Summary {
+        pub starts: u64,
+        pub ends: u64,
+        pub ticks: u64,
+        pub delivered: u64,
+        pub pids: [u64; USERS],
+        pub closer: u64,
+        pub close_refused: u64,
+        pub ran: [u64; USERS],
+        pub marker_ticks: u64,
+        pub foreign_ticks: u64,
+        pub foreign_pid: u64,
+        pub over_ticks: u64,
+    }
+
+    pub fn summary() -> Summary {
+        let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        Summary {
+            starts: r(&STARTS),
+            ends: r(&ENDS),
+            ticks: r(&TICKS),
+            delivered: r(&END_TICK).saturating_sub(r(&START_TICK)),
+            pids: core::array::from_fn(|i| r(&PIDS[i])),
+            closer: r(&CLOSER),
+            close_refused: r(&CLOSE_REFUSED),
+            ran: core::array::from_fn(|i| r(&RAN[i])),
+            marker_ticks: r(&MARKER_TICKS),
+            foreign_ticks: r(&FOREIGN_TICKS),
+            foreign_pid: r(&FOREIGN_PID),
+            over_ticks: r(&OVER_TICKS),
         }
     }
 }
