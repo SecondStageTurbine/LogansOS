@@ -809,6 +809,25 @@ neo-test-xsave-ebx-understated-control = ["neo-test-xsave-ebx-understated", "tes
 # `-trusted`: the area is sized from EBX alone, as before the fix (the
 # controls); it injects nothing, so it pairs with `-576` or with an emulator
 # that answers 576 (the `cpu-*` modes). Never in an image.
+# The top page of the user half (`mm::pmap::USER_SPACE_END`): two halves,
+# each with its kill-switch. With both on the kernel is byte for byte the one
+# before. Never in an image.
+# - `user-top-page-mappable`: the program loader and the thread-entry checks
+#   use the old limit (2^47), so a segment may end at the canonical boundary.
+# - `user-return-rip-unchecked`: no path back to ring 3 looks at the return
+#   address it is about to `iretq` to.
+user-top-page-mappable = []
+user-return-rip-unchecked = []
+# `user_top_page_refused`: a program whose only page is the last page of the
+# user half is refused by the loader, by name, and the machine goes on.
+# Control: NEO_TEST_EXTRA_FEATURES=user-top-page-mappable (must FAIL).
+neo-test-user-top-page-refused = ["neo-test"]
+# `user_top_page_belt`: the same program gets past the loader (this scenario
+# turns the loader half off), makes a syscall from the last two bytes of the
+# user half, and the return path must kill the process before `iretq`, with
+# the machine alive. Control: NEO_TEST_EXTRA_FEATURES=user-return-rip-unchecked
+# (QEMU's own ring-3 fault kills it instead: must FAIL).
+neo-test-user-top-page-belt = ["neo-test-user-top-page-refused", "user-top-page-mappable"]
 # The kernel thread stack canary's kill-switch (`sched::stack_canary`): with
 # it no canary is written and neither check exists, and the kernel is byte
 # for byte the one before the canary. Never in an image.

@@ -189,6 +189,9 @@ timer_isr_entry:
     # If source was ring 0, leave GS alone (we never swapped in).
     test byte ptr [rsp + 8], 3
     jz 3f
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     swapgs                             # restore user GS state
 3:
     # iretq pops the 5-qword frame. For ring-3 source the saved RSP slot
@@ -324,6 +327,9 @@ timer_isr_entry:
     # If source was ring 0, leave GS alone (we never swapped in).
     test byte ptr [rsp + 8], 3
     jz 3f
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     swapgs                             # restore user GS state
 3:
     iretq

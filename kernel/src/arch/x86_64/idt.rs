@@ -604,6 +604,9 @@ global_asm!(concat!(
     # saved-CS.RPL=3 branch above, so it needs the symmetric swapgs exit.
     cmp qword ptr [rsp], 0
     je 3f
+"#,
+    user_return_rip_check!("rsp + 12", "user_return_rip_refused_skip8"),
+    r#"
     swapgs
 3:
     add rsp, 8

@@ -9451,6 +9451,28 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // The top page of the user half (`mm::pmap::USER_SPACE_END`). A program
+    // whose last two bytes, at the canonical boundary, are `syscall` is
+    // refused by the loader, by name. Control:
+    // NEO_TEST_EXTRA_FEATURES=user-top-page-mappable (must FAIL).
+    TestScenario {
+        name: "user_top_page_refused",
+        feature: "neo-test-user-top-page-refused",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // ...and with the loader half off, the syscall's return path refuses
+    // the non-canonical return address and kills the process before `iretq`.
+    // Control: NEO_TEST_EXTRA_FEATURES=user-return-rip-unchecked (the
+    // emulator's own ring-3 fault kills it instead: must FAIL).
+    TestScenario {
+        name: "user_top_page_belt",
+        feature: "neo-test-user-top-page-belt",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
