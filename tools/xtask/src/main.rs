@@ -4638,6 +4638,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     },
     // Same discriminator on qemu64: the xsave-fpu stub's FXSAVE fallback and
     // the CP-39 DF leg (the XSAVE branch clears DF by itself under -cpu max).
+    // The XSAVE area cap: CPUID.(0DH,0):EBX answers 16,384 under `-cpu max`.
+    // The boot CPU refuses the area, saves with FXSAVE and turns AVX off;
+    // `irq_xmm_preserve`'s legs run on that fallback. Control:
+    // NEO_TEST_EXTRA_FEATURES=xsave-area-uncapped (the kill-switch: the
+    // area is published as before, and the scenario must FAIL).
+    TestScenario {
+        name: "xsave_area_over_cap",
+        feature: "neo-test-xsave-area-over-cap",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "irq_xmm_preserve_fxsave",
         feature: "neo-test-irq-xmm-preserve-fxsave",
@@ -18638,6 +18650,7 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "xsave_ymm_context_switch"
             | "xsave_ebx_understated"
             | "xsave_ap_policy"
+            | "xsave_area_over_cap"
             // CP-38: without AVX/XSAVE (qemu64) the xsave-fpu stub silently takes
             // the FXSAVE fallback; `-cpu max` exercises the real XSAVE/XRSTOR path.
             | "irq_xmm_preserve"
@@ -26470,6 +26483,19 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "BOOTMOD admitted guaranteed_order=9",
             "the admitted zone must supply the order its span guarantees",
         )?;
+    }
+    if scenario.name == "xsave_area_over_cap" {
+        for needle in [
+            "[ kernel ] cpu: XSAVE area over cap: cpuid asks 16384 bytes for x87|SSE|AVX, the cap is 832; saving with FXSAVE, AVX and OSXSAVE off",
+            "xsave_area_over_cap: refused=16384 xsave=false area=512 mask=0x3 cpus=4 osxsave_cr4=0 osxsave_cpuid=0 bsp_now_cr4=false bsp_now_cpuid=false",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "an XSAVE area over the cap must be refused by name, and every CPU must end with FXSAVE and OSXSAVE off (NEO_SMP=4)",
+            )?;
+        }
     }
     if scenario.name == "inference_stack_overflow" {
         for needle in [

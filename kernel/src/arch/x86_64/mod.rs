@@ -212,6 +212,10 @@ pub unsafe fn enable_sse() -> bool {
         }
     }
 
+    // `xsave_area_over_cap`: this CPU's OSXSAVE state, now that it is final.
+    #[cfg(feature = "neo-test-xsave-area-over-cap")]
+    fpu::note_osxsave_for_test();
+
     // Don't trust the bootloader (BSP) or the AP trampoline to hand over the
     // power-on x87/MXCSR state: the adopted boot thread (and, without
     // `xsave-fpu`, every kernel thread) runs on whatever is live here. With

@@ -103,6 +103,56 @@ mod tests {
         );
     }
 
+    /// The cap on the published area: x87|SSE|AVX's 832 bytes and no more.
+    mod area_cap {
+        use super::super::fpu_logic::{XSAVE_AREA_CAP, area_within_cap, xsave_area_size};
+        use super::AVX;
+
+        #[test]
+        fn the_cap_is_the_area_the_enabled_mask_needs() {
+            // What a correct CPUID gives for x87|SSE|AVX, sized as the
+            // kernel sizes it.
+            assert_eq!(xsave_area_size(832, [AVX]), XSAVE_AREA_CAP);
+            assert_eq!(XSAVE_AREA_CAP, 512 + 64 + 256);
+        }
+
+        #[test]
+        fn exactly_the_cap_is_published() {
+            assert!(area_within_cap(832));
+            // WHPX's understated answer still sizes to the cap.
+            assert!(area_within_cap(xsave_area_size(576, [AVX])));
+            // FXSAVE's area, for completeness.
+            assert!(area_within_cap(512));
+        }
+
+        #[test]
+        fn one_alignment_step_over_is_refused() {
+            assert!(!area_within_cap(896));
+            // An EBX one byte over rounds up to that.
+            assert_eq!(xsave_area_size(833, [AVX]), 896);
+            assert!(!area_within_cap(xsave_area_size(833, [AVX])));
+        }
+
+        #[test]
+        fn a_misreported_sixteen_kib_is_refused() {
+            // The reviewer's input (relay 1030, g): EBX = 16,384 with a
+            // correct AVX component.
+            assert_eq!(xsave_area_size(16_384, [AVX]), 16_384);
+            assert!(!area_within_cap(16_384));
+        }
+
+        #[test]
+        fn a_component_that_ends_past_the_cap_is_refused() {
+            // EBX right, a component leaf wrong.
+            use super::super::fpu_logic::Component;
+            let far = Component {
+                size: 256,
+                offset: 4096,
+            };
+            assert!(!area_within_cap(xsave_area_size(832, [far])));
+        }
+    }
+
     mod ap_policy {
         use super::super::fpu_logic::{ApVerdict, ApXsave, Policy, ap_verdict};
 
