@@ -899,6 +899,8 @@ const SCENARIO: &str = "usb_hotplug";
 const SCENARIO: &str = "ps2_keyboard";
 #[cfg(feature = "neo-test-ps2-key-repeat")]
 const SCENARIO: &str = "ps2_key_repeat";
+#[cfg(feature = "neo-test-ps2-mouse")]
+const SCENARIO: &str = "ps2_mouse";
 #[cfg(feature = "neo-test-rtl8125-absent")]
 const SCENARIO: &str = "rtl8125_absent";
 #[cfg(feature = "neo-test-rtl8125-vtd")]
@@ -1733,6 +1735,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-storage-unplug",
     feature = "neo-test-ps2-keyboard",
     feature = "neo-test-ps2-key-repeat",
+    feature = "neo-test-ps2-mouse",
     feature = "neo-test-rtl8125-absent",
     feature = "neo-test-rtl8125-vtd",
     feature = "neo-test-audio-hda-codec-identity",
@@ -2142,6 +2145,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-storage-unplug",
         feature = "neo-test-ps2-keyboard",
         feature = "neo-test-ps2-key-repeat",
+        feature = "neo-test-ps2-mouse",
         feature = "neo-test-rtl8125-absent",
         feature = "neo-test-rtl8125-vtd",
         feature = "neo-test-audio-hda-codec-identity",
@@ -5737,6 +5741,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_ps2_keyboard();
     #[cfg(feature = "neo-test-ps2-key-repeat")]
     run_ps2_key_repeat();
+    #[cfg(feature = "neo-test-ps2-mouse")]
+    run_ps2_mouse();
     #[cfg(feature = "neo-test-rtl8125-absent")]
     run_rtl8125_absent();
     #[cfg(feature = "neo-test-rtl8125-vtd")]
@@ -32025,6 +32031,78 @@ fn run_ps2_keyboard() -> ! {
 /// 490 ms and a run 30 ms apart. Adjacent repeats are not held to 33 ms each,
 /// because the clock is the 10 ms tick: correct repeats land on tick edges,
 /// 30 or 40 ms apart. Escape and 'x' must give exactly a press and a release.
+/// OT-123 item 2(c): QEMU's own PS/2 mouse (q35's i8042 AUX port; no USB
+/// mouse is attached, so HMP `mouse_move`/`mouse_button` reach it) must come
+/// up through the AUX bring-up and deliver, through IRQ12 on the shared
+/// i8042 vector, the scripted motion and a left click. xtask sends
+/// `mouse_move 7 3`, `mouse_button 1`, `mouse_button 0` after
+/// `PS2MOUSE ready`. QEMU may split or merge motion packets, so the motion
+/// is checked as a sum; the click as a press then a release.
+#[cfg(feature = "neo-test-ps2-mouse")]
+fn run_ps2_mouse() -> ! {
+    use crate::drivers::ps2::i8042;
+    use crate::drivers::ps2::i8042_logic::MouseEvent;
+    use alloc::vec::Vec;
+
+    const TICK_HZ: u64 = 100;
+    let ticks = || crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    // SAFETY: RDTSC has no side effect.
+    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    // The IF=1 window between passes (CP-73; see `run_ps2_keyboard`).
+    let window = || {
+        for _ in 0..2_000 {
+            core::hint::spin_loop();
+        }
+    };
+    let sums = |got: &[MouseEvent]| -> (i32, i32) {
+        (
+            got.iter().map(|e| i32::from(e.dx)).sum(),
+            got.iter().map(|e| i32::from(e.dy)).sum(),
+        )
+    };
+    let clicked = |got: &[MouseEvent]| -> bool {
+        got.iter()
+            .position(|e| e.buttons & 1 != 0)
+            .is_some_and(|p| got[p..].iter().any(|e| e.buttons & 1 == 0))
+    };
+
+    serial_println!("PS2MOUSE ready");
+    let mut got: Vec<MouseEvent> = Vec::new();
+    let deadline = ticks() + 20 * TICK_HZ;
+    let tsc_deadline = tsc() + 40_000_000_000;
+    while !(sums(&got) == (7, 3) && clicked(&got)) && ticks() < deadline && tsc() < tsc_deadline {
+        i8042::drain_mouse_events(&mut got);
+        window();
+        crate::sched::yield_now();
+    }
+    let (bytes, packets, dropped, resyncs, overflows) = i8042::mouse_counters();
+    let (dx, dy) = sums(&got);
+    serial_println!(
+        "PS2MOUSE events={} dx={} dy={} buttons={:?} aux_bytes={} packets={} dropped={} resyncs={} overflows={}",
+        got.len(),
+        dx,
+        dy,
+        got.iter().map(|e| e.buttons).collect::<Vec<u8>>(),
+        bytes,
+        packets,
+        dropped,
+        resyncs,
+        overflows
+    );
+    if bytes == 0 {
+        fail("ps2_mouse_no_aux_bytes");
+    }
+    if (dx, dy) != (7, 3) || !clicked(&got) {
+        fail(&alloc::format!(
+            "ps2_mouse_mismatch dx={} dy={} events={}",
+            dx,
+            dy,
+            got.len()
+        ));
+    }
+    pass("ps2 mouse: motion (+7,+3) and a left click through IRQ12");
+}
+
 #[cfg(feature = "neo-test-ps2-key-repeat")]
 fn run_ps2_key_repeat() -> ! {
     use crate::atrium::input_logic::{InputEventV1, KEY_PRESSED};

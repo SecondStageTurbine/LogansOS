@@ -351,3 +351,229 @@ fn boot_keys_never_reach_the_first_route() {
     );
     assert!(!fresh.any_held());
 }
+
+/// OT-123 item 2(c): the AUX port's configuration transforms and the
+/// standard PS/2 mouse packet decoder. Packets laid out by hand from the
+/// PS/2 mouse packet format (byte 0: L R M 1 Xs Ys Xo Yo, LSB first; bytes
+/// 1 and 2: the low 8 bits of X and Y, Y positive up).
+mod ps2_mouse {
+    use super::i8042_logic::{
+        AuxBus, BringUp, CONFIG_PORT1_IRQ, CONFIG_PORT2_CLOCK_OFF, CONFIG_PORT2_IRQ,
+        CONFIG_TRANSLATE, MouseDecoder, MouseEvent, ProbeByte, aux_bring_up_with, config_aux_off,
+        config_quiesced, config_running_with_aux, probe_byte, take_aux_reply,
+    };
+
+    // Status bytes laid out by hand from the 8042 status register: bit 0 OBF,
+    // bit 5 AUX, bit 6 timeout, bit 7 parity.
+    const KBD: u8 = 0x01; // OBF
+    const AUX: u8 = 0x21; // OBF | AUX
+    const KBD_TIMEOUT: u8 = 0x41; // OBF | timeout
+    const AUX_PARITY: u8 = 0xA1; // OBF | AUX | parity
+
+    /// Review #143 item 1: a key typed while the driver waits for the mouse's
+    /// reset reply. Set-1 (translated) `A` make 0x1E arrives before the AUX
+    /// self-test byte 0xAA, its break 0x9E after it, then the AUX ID 0x00.
+    #[test]
+    fn a_key_during_the_aux_reset_reaches_the_keyboard() {
+        let stream = [(KBD, 0x1E), (AUX, 0xAA), (KBD, 0x9E), (AUX, 0x00)];
+        let mut reads = stream.into_iter();
+        let mut keys = Vec::new();
+        let mut discarded = 0;
+        let self_test = take_aux_reply(&mut reads, |k| keys.push(k), || discarded += 1);
+        assert_eq!(self_test, Some(0xAA));
+        assert_eq!(keys, [0x1E]);
+        // The wait stops at its reply: the next byte is the next wait's.
+        let id = take_aux_reply(&mut reads, |k| keys.push(k), || discarded += 1);
+        assert_eq!(id, Some(0x00));
+        assert_eq!(keys, [0x1E, 0x9E]);
+        assert_eq!(discarded, 0);
+        assert!(reads.next().is_none());
+    }
+
+    #[test]
+    fn errors_are_dropped_and_counted_keys_kept_in_order() {
+        let stream = [
+            (KBD, 0x2A),
+            (KBD_TIMEOUT, 0x00),
+            (AUX_PARITY, 0x55),
+            (KBD, 0x1E),
+            (AUX, 0xFA),
+        ];
+        let mut keys = Vec::new();
+        let mut discarded = 0;
+        let reply = take_aux_reply(stream, |k| keys.push(k), || discarded += 1);
+        assert_eq!(reply, Some(0xFA));
+        assert_eq!(keys, [0x2A, 0x1E]);
+        assert_eq!(discarded, 2);
+    }
+
+    #[test]
+    fn a_wait_that_runs_out_still_hands_over_every_key() {
+        let stream = [(KBD, 0x1E), (KBD, 0x9E), (KBD, 0x30)];
+        let mut keys = Vec::new();
+        let reply = take_aux_reply(stream, |k| keys.push(k), || panic!("no error byte"));
+        assert_eq!(reply, None);
+        assert_eq!(keys, [0x1E, 0x9E, 0x30]);
+    }
+
+    /// The controller around the AUX probe, scripted: records every call.
+    struct Bus {
+        inhibit_ok: bool,
+        calls: Vec<&'static str>,
+    }
+    impl AuxBus for Bus {
+        fn inhibit_port1(&mut self) -> bool {
+            self.calls.push("inhibit");
+            self.inhibit_ok
+        }
+        fn release_port1(&mut self) {
+            self.calls.push("release");
+        }
+        fn flush(&mut self) {
+            self.calls.push("flush");
+        }
+    }
+
+    /// Review #143 re-check (Janus): the `0xAD` inhibit never gets through
+    /// (IBF stuck). The probe must not run, since its controller replies would
+    /// be read with the keyboard live, and port 1 must be restored.
+    #[test]
+    fn a_failed_port1_inhibit_skips_the_probe_and_restores_port1() {
+        let mut bus = Bus {
+            inhibit_ok: false,
+            calls: Vec::new(),
+        };
+        let r = aux_bring_up_with(&mut bus, |b| {
+            b.calls.push("probe");
+            "live"
+        });
+        assert_eq!(r, BringUp::PortNotInhibited);
+        assert_eq!(bus.calls, ["inhibit", "flush", "release", "flush"]);
+    }
+
+    #[test]
+    fn a_held_port1_is_probed_then_released() {
+        let mut bus = Bus {
+            inhibit_ok: true,
+            calls: Vec::new(),
+        };
+        let r = aux_bring_up_with(&mut bus, |b| {
+            b.calls.push("probe");
+            "live"
+        });
+        assert_eq!(r, BringUp::Probed("live"));
+        assert_eq!(bus.calls, ["inhibit", "flush", "probe", "release", "flush"]);
+    }
+
+    #[test]
+    fn probe_byte_classifies_by_status() {
+        assert_eq!(probe_byte(KBD, 0x1E), ProbeByte::Keyboard(0x1E));
+        assert_eq!(probe_byte(AUX, 0xAA), ProbeByte::AuxReply(0xAA));
+        assert_eq!(probe_byte(KBD_TIMEOUT, 0x1E), ProbeByte::Discard);
+        assert_eq!(probe_byte(AUX_PARITY, 0xAA), ProbeByte::Discard);
+    }
+
+    fn decode(bytes: &[u8]) -> (Vec<MouseEvent>, MouseDecoder) {
+        let mut d = MouseDecoder::new();
+        let out = bytes.iter().filter_map(|&b| d.feed(b)).collect();
+        (out, d)
+    }
+
+    #[test]
+    fn config_with_aux_turns_on_its_clock_and_irq() {
+        // Firmware left both clocks off and both IRQs on, translation on.
+        let quiesced = config_quiesced(0x73);
+        let running = config_running_with_aux(quiesced);
+        assert_eq!(running & CONFIG_PORT1_IRQ, CONFIG_PORT1_IRQ);
+        assert_eq!(running & CONFIG_PORT2_IRQ, CONFIG_PORT2_IRQ);
+        assert_eq!(running & CONFIG_PORT2_CLOCK_OFF, 0);
+        assert_eq!(running & CONFIG_TRANSLATE, CONFIG_TRANSLATE);
+        // Hand-computed: 0x73 = 0111_0011; quiesced clears bits 0, 1, 4 and
+        // sets 6 -> 0110_0000 = 0x60; running with AUX sets 0 and 1 and
+        // clears 5 -> 0100_0011 = 0x43.
+        assert_eq!(quiesced, 0x60);
+        assert_eq!(running, 0x43);
+        assert_eq!(config_aux_off(running), 0x61);
+    }
+
+    #[test]
+    fn right_and_down() {
+        // byte0 = 0x08 (always-one), +7 X, -3 Y (Y up is positive, so -3 is
+        // 3 down): byte0 gets Ys (0x20) and byte2 = 0xFD.
+        let (ev, _) = decode(&[0x28, 0x07, 0xFD]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: 7,
+                dy: 3,
+                buttons: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn left_and_up_with_the_left_button() {
+        // L (0x01) | 1 (0x08) | Xs (0x10) = 0x19; X = -2 -> 0xFE; Y = +5.
+        let (ev, _) = decode(&[0x19, 0xFE, 0x05]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: -2,
+                dy: -5,
+                buttons: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn button_bits_map_to_hid_order() {
+        // R = bit 1, M = bit 2, as the HID boot report.
+        let (ev, _) = decode(&[0x0A, 0, 0, 0x0C, 0, 0, 0x0F, 0, 0]);
+        let buttons: Vec<u8> = ev.iter().map(|e| e.buttons).collect();
+        assert_eq!(buttons, vec![0b010, 0b100, 0b111]);
+    }
+
+    #[test]
+    fn extremes_of_the_9_bit_range() {
+        // X = -256 (sign set, 0x00), Y = +255.
+        let (ev, _) = decode(&[0x18, 0x00, 0xFF]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: -256,
+                dy: -255,
+                buttons: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_byte_without_bit_3_resyncs() {
+        // A stray 0x07 (bit 3 clear) where byte 0 is due is dropped; the next
+        // packet decodes.
+        let (ev, d) = decode(&[0x07, 0x08, 0x01, 0x00]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: 1,
+                dy: 0,
+                buttons: 0
+            }]
+        );
+        assert_eq!(d.resyncs, 1);
+    }
+
+    #[test]
+    fn an_overflow_packet_is_dropped() {
+        let (ev, d) = decode(&[0x48, 0x10, 0x00, 0x08, 0x02, 0x02]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: 2,
+                dy: -2,
+                buttons: 0
+            }]
+        );
+        assert_eq!(d.overflows, 1);
+    }
+}
