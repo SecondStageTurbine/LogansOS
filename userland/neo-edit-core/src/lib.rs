@@ -26,7 +26,7 @@ pub mod wrap;
 mod tests;
 
 pub use cursor::Selection;
-pub use document::{Document, LineChange, Motion};
+pub use document::{Document, LineChange, Motion, TooLarge};
 pub use format::{Format, LineEnding, MAX_FILE_BYTES, NotText};
 pub use history::{HISTORY_BYTES, History};
 pub use wrap::{Measure, WrapCache};

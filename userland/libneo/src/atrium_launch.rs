@@ -69,6 +69,8 @@ pub const fn module_name(module_id: u32) -> Option<&'static str> {
         MODULE_BROWSER => Some("browser"),
         #[cfg(feature = "atrium-terminal")]
         MODULE_TERMINAL => Some("worker"),
+        #[cfg(feature = "atrium-editor")]
+        MODULE_EDITOR => Some("worker"),
         _ => None,
     }
 }
@@ -233,5 +235,104 @@ impl LaunchBroker {
             return Err(LaunchRefusal::NotPermitted);
         }
         module_name(request.module_id).ok_or(LaunchRefusal::NotPermitted)
+    }
+}
+
+// OT-67 E2: the editor's module. Off (`atrium-editor`), none of it exists, and
+// it sits last in the file so nothing before it moves.
+
+/// OT-67 E2: the text editor, `neo-worker` built with `editor-app`
+/// (`docs/THINK-2026-10-29-ot67-editor.md` §7, the app model's §6.1). Its
+/// spawn name is `worker` only with libneo's `atrium-editor`: off, the id
+/// names nothing, so the broker refuses it (the kill-switch).
+#[cfg(feature = "atrium-editor")]
+pub const MODULE_EDITOR: u32 = 7;
+/// The editor's surface namespace and buffer provenance ("EDIT" and
+/// "EDITBU").
+#[cfg(feature = "atrium-editor")]
+pub const EDITOR_NAMESPACE: u64 = 0x4544_4954_0000_0001;
+#[cfg(feature = "atrium-editor")]
+pub const EDITOR_BUFFER_PROVENANCE: u64 = 0x4544_4954_4255_0001;
+/// The editor's launch: its session channel (handle 0) and, at spawn, a
+/// read-only note holding its file's name (handle 1, [`encode_name_note`]).
+/// The file itself never comes at spawn (the kernel lets a spawn inherit no
+/// plain file handle): the WM lends it over the session channel right after
+/// the handshake, as a cap lend (`atrium_lend`: `O`, `R`, the grant, `A`),
+/// with the rights the launch names. Today the WM opens both for a test
+/// launch; in E2b they come from Files' "open with" (app-model THINK §4.3),
+/// and a launch from the Spine chip (A2) lends no file.
+#[cfg(feature = "atrium-editor")]
+pub const EDITOR_NAME_HANDLE: u32 = 1;
+/// The name note's size: one length byte, then at most 63 bytes of UTF-8.
+#[cfg(feature = "atrium-editor")]
+pub const NAME_NOTE_BYTES: usize = 64;
+
+/// The name note's bytes: `[len, name...]`, a name cut to 63 bytes at a
+/// char boundary.
+#[cfg(feature = "atrium-editor")]
+pub fn encode_name_note(name: &str) -> [u8; NAME_NOTE_BYTES] {
+    let mut end = name.len().min(NAME_NOTE_BYTES - 1);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = [0u8; NAME_NOTE_BYTES];
+    out[0] = end as u8;
+    out[1..1 + end].copy_from_slice(&name.as_bytes()[..end]);
+    out
+}
+
+/// The name a note holds, if it is well formed.
+#[cfg(feature = "atrium-editor")]
+pub fn decode_name_note(note: &[u8]) -> Option<&str> {
+    let len = usize::from(*note.first()?);
+    if len >= NAME_NOTE_BYTES || note.len() < 1 + len {
+        return None;
+    }
+    core::str::from_utf8(&note[1..1 + len]).ok()
+}
+
+/// Whether a module takes a file at launch (Files' "open with", E2b: the
+/// broker refuses any other target, app-model THINK §4.3).
+#[cfg(feature = "atrium-editor")]
+pub const fn accepts_files(module_id: u32) -> bool {
+    module_id == MODULE_EDITOR
+}
+
+/// OT-67 E2 (THINK §4.2, #191 §5): Reduce Motion's state, as the WM tells the
+/// editor on its session channel. One byte: [`MOTION_REDUCED`] when the
+/// setting is Reduced or Off (a steady caret), [`MOTION_FULL`] when it is
+/// Full (the caret blinks). The WM sends it, try-only, once right after the
+/// file lend and again whenever the setting changes while the editor runs
+/// ([`motion_note_due`]). Only the editor gets it today: a settings note to
+/// every A1a client is the seam this is the first message of.
+#[cfg(feature = "atrium-editor")]
+pub const MOTION_REDUCED: u8 = b'M';
+/// Reduce Motion off (Full): the caret blinks.
+#[cfg(feature = "atrium-editor")]
+pub const MOTION_FULL: u8 = b'm';
+
+/// The note's byte for Reduce Motion on (`true`) or off.
+#[cfg(feature = "atrium-editor")]
+pub const fn motion_note(reduce: bool) -> u8 {
+    if reduce { MOTION_REDUCED } else { MOTION_FULL }
+}
+
+/// The state a note byte carries, or `None` for a byte that is no note.
+#[cfg(feature = "atrium-editor")]
+pub const fn read_motion_note(byte: u8) -> Option<bool> {
+    match byte {
+        MOTION_REDUCED => Some(true),
+        MOTION_FULL => Some(false),
+        _ => None,
+    }
+}
+
+/// The note the WM owes the editor, if any: `sent` is the state the editor
+/// last got (`None` before the first), `now` the setting in force.
+#[cfg(feature = "atrium-editor")]
+pub const fn motion_note_due(sent: Option<bool>, now: bool) -> Option<u8> {
+    match sent {
+        Some(s) if s == now => None,
+        _ => Some(motion_note(now)),
     }
 }

@@ -1205,6 +1205,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-editor"
+version = "0.0.1"
+dependencies = [
+ "neo-edit-core",
+ "neo-text",
+]
+
+[[package]]
 name = "neo-extract-log"
 version = "0.0.1"
 
@@ -1284,6 +1292,8 @@ name = "neo-worker"
 version = "0.0.1"
 dependencies = [
  "libneo",
+ "neo-edit-core",
+ "neo-editor",
  "neo-term-core",
  "neo-terminal",
  "neo-text",

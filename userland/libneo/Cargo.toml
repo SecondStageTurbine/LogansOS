@@ -46,6 +46,9 @@ atrium-damage = []
 # L1a.3: MODULE_TERMINAL names a spawn (`docs/THINK-2026-10-31-l1a-terminal-window.md`
 # §7: off, the terminal's module id names nothing).
 atrium-terminal = ["atrium-launch"]
+# OT-67 E2: MODULE_EDITOR names a spawn (off, the editor's module id names
+# nothing: the kill-switch).
+atrium-editor = ["atrium-launch"]
 # DI-1b resize: the WM-to-client configure mailbox; the client acks with
 # OP_CONFIGURE (from dw2-scene-policy), and damage is bounded by the
 # configured size.

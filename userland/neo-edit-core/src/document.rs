@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::cursor::{self, Selection};
-use crate::format::{self, Format, NotText};
+use crate::format::{self, Format, LineEnding, MAX_FILE_BYTES, NotText};
 use crate::gap::GapBuffer;
 use crate::history::{Edit, History, Kind};
 use crate::lines::LineIndex;
@@ -33,6 +33,14 @@ pub struct LineChange {
     pub first: usize,
     pub old: usize,
     pub new: usize,
+}
+
+/// D7 (THINK §3.3, J.c. 2026-12-02): an edit that would take the file past
+/// [`MAX_FILE_BYTES`] is refused whole, before the document changes. It
+/// carries the size the file would have serialized to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge {
+    pub would_be: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -219,8 +227,80 @@ impl Document {
         }
     }
 
+    /// The bytes [`Document::save_bytes`] would write, counted without
+    /// building them: the text, plus a CR per line end in a CRLF file, plus
+    /// the BOM if the file had one (THINK §3.3: the cap is on what the file
+    /// serializes to).
+    pub fn serialized_len(&self) -> usize {
+        self.serialized_len_after(0..0, "")
+    }
+
+    /// [`Document::serialized_len`] after `range` is replaced by `insert`
+    /// (editor text: its line ends already LF), without changing anything.
+    pub fn serialized_len_after(&self, range: Range<usize>, insert: &str) -> usize {
+        let format = self.format();
+        let bom = if format.bom { 3 } else { 0 };
+        // The line ends in `range`: one per line boundary it crosses.
+        let removed_ends = self.lines.line_of(range.end) - self.lines.line_of(range.start);
+        let ends =
+            self.lines.count() - 1 - removed_ends + insert.bytes().filter(|&b| b == b'\n').count();
+        let crs = match format.ending {
+            LineEnding::Crlf => ends,
+            LineEnding::Lf => 0,
+        };
+        bom + self.len() - range.len() + insert.len() + crs
+    }
+
+    /// The one cap check (D7), shared by the core's checked edits and the
+    /// app: `Err` when replacing `range` with `insert` would serialize past
+    /// [`MAX_FILE_BYTES`].
+    pub fn check_cap(&self, range: Range<usize>, insert: &str) -> Result<(), TooLarge> {
+        let would_be = self.serialized_len_after(range, insert);
+        if would_be > MAX_FILE_BYTES {
+            Err(TooLarge { would_be })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Typed text replacing the selection (a typing run is one undo step),
+    /// refused whole (nothing changes, not even the typing run) when the result
+    /// would pass the cap. With [`Document::try_paste`], the only public way to
+    /// grow a document: the unchecked primitives don't compile outside the
+    /// crate (D7, review 418).
+    ///
+    /// ```
+    /// let mut doc = neo_edit_core::Document::load(b"ab").unwrap();
+    /// assert!(doc.try_type_text("x").is_ok());
+    /// assert!(doc.try_paste("y").is_ok());
+    /// ```
+    ///
+    /// ```compile_fail,E0624
+    /// let mut doc = neo_edit_core::Document::load(b"ab").unwrap();
+    /// doc.type_text("x"); // private: the unchecked growth path
+    /// ```
+    ///
+    /// ```compile_fail,E0624
+    /// let mut doc = neo_edit_core::Document::load(b"ab").unwrap();
+    /// doc.paste("x"); // private: the unchecked growth path
+    /// ```
+    pub fn try_type_text(&mut self, text: &str) -> Result<LineChange, TooLarge> {
+        let text = format::normalize(text);
+        self.check_cap(self.sel.start()..self.sel.end(), &text)?;
+        Ok(self.type_text(&text))
+    }
+
+    /// [`Document::paste`], refused whole when the result would pass the cap.
+    pub fn try_paste(&mut self, text: &str) -> Result<LineChange, TooLarge> {
+        let text = format::normalize(text);
+        self.check_cap(self.sel.start()..self.sel.end(), &text)?;
+        Ok(self.paste(&text))
+    }
+
     /// Typed text replaces the selection; a typing run is one undo step.
-    pub fn type_text(&mut self, text: &str) -> LineChange {
+    /// Unchecked: crate-private, so the only public way to grow a document is
+    /// [`Document::try_type_text`] or [`Document::try_paste`] (D7, review 418).
+    pub(crate) fn type_text(&mut self, text: &str) -> LineChange {
         let kind = if self.sel.is_empty() {
             Kind::Typing
         } else {
@@ -229,8 +309,9 @@ impl Document {
         self.replace_selection(&format::normalize(text), kind)
     }
 
-    /// Pasted text replaces the selection as one undo step.
-    pub fn paste(&mut self, text: &str) -> LineChange {
+    /// Pasted text replaces the selection as one undo step. Unchecked and
+    /// crate-private, as [`Document::type_text`].
+    pub(crate) fn paste(&mut self, text: &str) -> LineChange {
         self.replace_selection(&format::normalize(text), Kind::Other)
     }
 

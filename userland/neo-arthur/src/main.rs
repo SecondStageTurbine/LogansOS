@@ -1278,6 +1278,18 @@ fn run_desktop_session(
                 let terminal = &input[..input_len] == b"open terminal";
                 #[cfg(not(feature = "atrium-terminal"))]
                 let terminal = false;
+                // OT-67 E2: the Home intent that opens the editor (the boot
+                // tests' path; Files' "open with" and the Spine chip are E2b).
+                // It is handled here and counts as no answer; off, none of
+                // this exists (the kill-switch: the off build is main's).
+                #[cfg(feature = "atrium-editor")]
+                let editor = &input[..input_len] == b"open editor";
+                #[cfg(feature = "atrium-editor")]
+                if editor {
+                    open_editor(surface, launch_cap);
+                }
+                #[cfg(feature = "atrium-editor")]
+                let handled = handled || editor;
                 if handled {
                 } else if probe_app {
                     #[cfg(feature = "atrium-apps-probe")]
@@ -1344,6 +1356,15 @@ fn run_desktop_session(
                 #[cfg(all(feature = "desktop-home", feature = "desktop-session-boot-test"))]
                 if !probe_app && !browser && !terminal {
                     answers += 1;
+                }
+                // OT-67 E2: opening the editor is not an answer either.
+                #[cfg(all(
+                    feature = "desktop-home",
+                    feature = "desktop-session-boot-test",
+                    feature = "atrium-editor"
+                ))]
+                if editor {
+                    answers -= 1;
                 }
                 #[cfg(all(
                     feature = "desktop-home",
@@ -6556,4 +6577,22 @@ fn push_hex_u32(reply: &mut Vec<u8>, mut value: u32) -> Result<(), ConversationE
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     sys_exit(253);
+}
+
+/// OT-67 E2: launch the editor through the LaunchCap. The WM brings it to the
+/// front before it answers, so the next keys are the editor's.
+#[cfg(feature = "atrium-editor")]
+fn open_editor(surface: &mut showcase_surface::ArthurSurface, cap: libneo::Handle) {
+    const TOKEN: u64 = 0x4544_4954_4F50_4E54;
+    let module = libneo::atrium_launch::MODULE_EDITOR;
+    match surface.launch(cap, module, TOKEN, Some(TOKEN)) {
+        Ok(()) => {
+            stage_b_log_line(b"DESKTOP arthur editor opened");
+            surface.write_text(b"I opened the editor.");
+        }
+        Err(_) => {
+            stage_b_log_line(b"DESKTOP arthur editor refused");
+            surface.write_text(b"I could not open the editor.");
+        }
+    }
 }

@@ -1233,6 +1233,18 @@ neo-test-desktop-apps-fault-boot = ["neo-test-desktop-pointer", "ipc-try-send", 
 neo-test-desktop-terminal-shell-boot = ["neo-test-desktop-pointer", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-terminal-echo-boot = ["neo-test-desktop-pointer", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-terminal-flood-boot = ["neo-test-desktop-pointer", "ipc-try-send", "close-object-handles", "pipe"]
+# OT-67 E2: the DS-1 session with the editor as a second client
+# (docs/THINK-2026-10-29-ot67-editor.md §7): the apps kernel plus W1's
+# SYS_FILE_REPLACE (every save goes through it), cap-rooted-open as in the
+# product kernel (file caps, so the WM can lend the editor its file by grant,
+# since a spawn inherits no plain file; SYS_HANDLE_INFO, the editor's read of
+# its handle's rights for D6; and no ambient root opens, so the editor holds
+# no directory) and the boot NeoFS volume
+# xtask lays out with the editor's files. Only the userland differs between
+# the two: open, type, save, the prompt and the read-back; and the refusals
+# (not text, a read-only view, the cap).
+neo-test-desktop-editor-boot = ["neo-test-desktop-pointer", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open"]
+neo-test-desktop-editor-refusals-boot = ["neo-test-desktop-pointer", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open"]
 # The WM-liveness legs (app-model THINK §2.3 items 7, 8): a probe app that
 # never receives its reply, one that never finishes its handshake, and one
 # that exits between a request and the reply. A0k's tries keep

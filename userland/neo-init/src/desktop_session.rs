@@ -3611,8 +3611,270 @@ mod apps {
             // L1a.3: the terminal (THINK-2026-10-31-l1a §2).
             #[cfg(feature = "atrium-terminal")]
             libneo::atrium_launch::MODULE_TERMINAL => Some(2),
+            // OT-67 E2: the editor (THINK-2026-10-29-ot67 §7).
+            #[cfg(feature = "atrium-editor")]
+            libneo::atrium_launch::MODULE_EDITOR => Some(3),
             _ => None,
         }
+    }
+
+    /// OT-67 E2: the editor's launches this session (the test table's index).
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_LAUNCHES: AtomicU32 = AtomicU32::new(0);
+    /// OT-67 E2: the file the editor just spawned is to be lent, once its
+    /// handshake is done: `handle << 32 | rights`, or `u64::MAX` for none.
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_FILE: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(u64::MAX);
+
+    /// OT-67 E2: the name note prepared for the next editor spawn:
+    /// `note << 32 | note_full`, or `u64::MAX` for none.
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_NOTE: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(u64::MAX);
+
+    /// #121 item 2: the Reduce Motion state the running editor last got
+    /// (0 full, 1 reduced), or [`MOTION_UNSENT`] before its first note.
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_MOTION_SENT: core::sync::atomic::AtomicU8 =
+        core::sync::atomic::AtomicU8::new(MOTION_UNSENT);
+    #[cfg(feature = "atrium-editor")]
+    const MOTION_UNSENT: u8 = 2;
+
+    /// #121 item 2: whether Reduce Motion is on now, as the WM itself applies
+    /// it: the motion engine's profile (the build feature, the boot
+    /// preference, or the settings store, which `settings::apply` keeps it
+    /// in step with), else the settings store's value. Reduced and Off both
+    /// hold the caret steady. A WM with neither has no setting: off.
+    #[cfg(feature = "atrium-editor")]
+    fn reduce_motion_now(scene: &Scene) -> bool {
+        #[cfg(feature = "desktop-motion")]
+        {
+            scene.motion_profile != neo_atrium::motion::Profile::Full
+        }
+        #[cfg(all(not(feature = "desktop-motion"), feature = "atrium-settings-store"))]
+        {
+            let _ = scene;
+            super::settings::current().reduce_motion != settings_core::Motion::Full
+        }
+        #[cfg(not(any(feature = "desktop-motion", feature = "atrium-settings-store")))]
+        {
+            let _ = scene;
+            false
+        }
+    }
+
+    /// #121 item 2: tell the running editor Reduce Motion's state when it
+    /// hasn't had it yet, or the setting changed since (`motion_note_due`).
+    /// Try-only, like the WM's other sends to a client: a channel is a
+    /// rendezvous, so the note meets an editor parked in its `recv` (out of
+    /// front, where it is whenever another client, Settings or Arthur, has
+    /// the keyboard to change the setting); otherwise it stays owed and a
+    /// later pass of [`turns`] sends it. Returns whether nothing is owed.
+    /// Only the editor gets the note; a settings note to every client is the
+    /// seam (libneo `atrium_launch::MOTION_REDUCED`).
+    #[cfg(feature = "atrium-editor")]
+    fn sync_editor_motion(scene: &Scene, session: Handle) -> bool {
+        let sent = match EDITOR_MOTION_SENT.load(Ordering::Relaxed) {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        let now = reduce_motion_now(scene);
+        let Some(note) = libneo::atrium_launch::motion_note_due(sent, now) else {
+            return true;
+        };
+        if libneo::sys_try_send(session, &[note]) != 1 {
+            return false;
+        }
+        EDITOR_MOTION_SENT.store(u8::from(now), Ordering::Relaxed);
+        Line::new()
+            .s(b"DESKTOP apps editor motion reduce=")
+            .n(u64::from(now))
+            .s(b"\n")
+            .emit();
+        true
+    }
+
+    /// #121 item 2: a new editor's first note, before the handoff's `K` (in
+    /// front, it never parks on its session channel). Tried until the editor
+    /// is back in its `recv` after the lend, bounded like the lend
+    /// ([`DISCARD_NS`]); missed, it stays owed for [`turns`].
+    #[cfg(feature = "atrium-editor")]
+    fn first_editor_motion(scene: &Scene, session: Handle) {
+        EDITOR_MOTION_SENT.store(MOTION_UNSENT, Ordering::Relaxed);
+        let deadline = monotonic_ns().saturating_add(DISCARD_NS);
+        while !sync_editor_motion(scene, session) && monotonic_ns() < deadline {
+            libneo::sys_sched_yield();
+        }
+    }
+
+    /// OT-67 E2: this launch's file and name note, made *before* the
+    /// handshake's deadline starts (`open` calls it ahead of `connect`): the
+    /// WM's own work (the open, the note, the boot tests' read-back) must not
+    /// spend the new client's [`HANDSHAKE_NS`]. Leaves them in [`EDITOR_FILE`]
+    /// and [`EDITOR_NOTE`] for [`spawn_editor`].
+    #[cfg(feature = "atrium-editor")]
+    fn prepare_editor() {
+        use super::editor_launch;
+        let n = EDITOR_LAUNCHES.fetch_add(1, Ordering::Relaxed) as usize;
+        let launch = editor_launch::for_launch(n);
+        #[cfg(any(feature = "editor-boot-test", feature = "editor-refusals-test"))]
+        if let Some(launch) = &launch {
+            editor_launch::log_file(n, launch);
+        }
+        let opened = launch.and_then(|launch| match editor_launch::open(&launch) {
+            Ok(opened) => Some((opened, launch.rights)),
+            Err(errno) => {
+                Line::new()
+                    .s(b"DESKTOP apps editor file open errno=")
+                    .i(errno)
+                    .s(b"\n")
+                    .emit();
+                None
+            }
+        });
+        Line::new()
+            .s(b"DESKTOP apps editor prepared n=")
+            .n(n as u64)
+            .s(if opened.is_some() {
+                b" file=yes\n"
+            } else {
+                b" file=no\n"
+            })
+            .emit();
+        if let Some((opened, rights)) = opened {
+            EDITOR_FILE.store(
+                u64::from(opened.file.0) << 32 | u64::from(rights.bits()),
+                Ordering::Relaxed,
+            );
+            if let (Some(note), Some(full)) = (opened.note, opened.note_full) {
+                EDITOR_NOTE.store(
+                    u64::from(note.0) << 32 | u64::from(full.0),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    /// Close the prepared name note's handles (the spawn has its own copy,
+    /// or there was no spawn).
+    #[cfg(feature = "atrium-editor")]
+    fn close_editor_note() {
+        let packed = EDITOR_NOTE.swap(u64::MAX, Ordering::Relaxed);
+        if packed != u64::MAX {
+            for h in [(packed >> 32) as u32, packed as u32] {
+                let _ = libneo::sys_close(libneo::FileHandle(h));
+            }
+        }
+    }
+
+    /// Close a prepared file the editor never took.
+    #[cfg(feature = "atrium-editor")]
+    fn close_editor_file() {
+        let packed = EDITOR_FILE.swap(u64::MAX, Ordering::Relaxed);
+        if packed != u64::MAX {
+            let _ = libneo::sys_close(libneo::FileHandle((packed >> 32) as u32));
+        }
+    }
+
+    /// OT-67 E2: the editor, `neo-worker` built with `editor-app`, spawned
+    /// with its session channel and, when this launch has a file, a
+    /// read-only note with the file's name ([`prepare_editor`] made both;
+    /// `editor_launch` is the seam Files' "open with" and the Spine chip
+    /// replace in E2b). The file itself is lent after the handshake
+    /// ([`lend_editor_file`]): a spawn inherits no plain file handle. Never a
+    /// directory cap: plain `sys_spawn`, not `sys_spawn_client`, so under K1b
+    /// it gets no RootDirCap and its root-form opens reach nothing (app-model
+    /// THINK §2.4).
+    #[cfg(feature = "atrium-editor")]
+    fn spawn_editor(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
+        let note = EDITOR_NOTE.load(Ordering::Relaxed);
+        let spawned = if note == u64::MAX {
+            libneo::sys_spawn("worker", &[session_client])
+        } else {
+            libneo::sys_spawn("worker", &[session_client, Handle((note >> 32) as u32)])
+        };
+        let file = EDITOR_FILE.load(Ordering::Relaxed) != u64::MAX;
+        let line = Line::new().s(b"DESKTOP apps editor spawn n=").n(u64::from(
+            EDITOR_LAUNCHES.load(Ordering::Relaxed).saturating_sub(1),
+        ));
+        let line = line.s(if file { b" file=yes" } else { b" file=no" });
+        match spawned {
+            Ok(_) => line.s(b"\n").emit(),
+            Err(errno) => line.s(b" errno=").i(errno).s(b"\n").emit(),
+        }
+        close_editor_note();
+        if spawned.is_err() {
+            close_editor_file();
+        }
+        spawned.map(|(_pid, process)| process).map_err(|_| 61)
+    }
+
+    /// OT-67 E2: lend the just-connected editor its file over its session
+    /// channel (`atrium_lend`, every step a try, bounded by [`DISCARD_NS`]),
+    /// with the launch's rights (D6: without WRITE, a read-only view). The
+    /// editor, out of front, is parked in its session receive and takes the
+    /// offer before the handoff's `K`. A lend it doesn't take leaves it with
+    /// no file (its window says so); the WM's copy is closed either way.
+    #[cfg(feature = "atrium-editor")]
+    fn lend_editor_file(session: Handle) {
+        use libneo::atrium_lend::{LendIo, Try, lend};
+        let packed = EDITOR_FILE.swap(u64::MAX, Ordering::Relaxed);
+        if packed == u64::MAX {
+            return;
+        }
+        let file = Handle((packed >> 32) as u32);
+        let rights = libneo::CapRights::new(libneo::meta_rights::USE, packed as u8);
+        struct Io {
+            channel: Handle,
+            cap: Handle,
+            rights: libneo::CapRights,
+        }
+        fn tried(r: i64, done: i64) -> Try {
+            match r {
+                r if r == done => Try::Done,
+                EAGAIN => Try::NotReady,
+                _ => Try::Failed,
+            }
+        }
+        impl LendIo for Io {
+            fn try_offer(&mut self) -> Try {
+                tried(libneo::sys_try_send(self.channel, b"O"), 1)
+            }
+            fn try_control(&mut self, expected: u8) -> Try {
+                let mut byte = [0u8; 1];
+                match tried(libneo::sys_try_recv(self.channel, &mut byte), 1) {
+                    Try::Done if byte[0] != expected => Try::Failed,
+                    other => other,
+                }
+            }
+            fn try_grant(&mut self) -> Try {
+                tried(
+                    libneo::sys_try_grant(self.channel, self.cap, self.rights),
+                    0,
+                )
+            }
+        }
+        let mut io = Io {
+            channel: session,
+            cap: file,
+            rights,
+        };
+        let deadline = monotonic_ns().saturating_add(DISCARD_NS);
+        let lent = lend(&mut io, deadline, monotonic_ns, || {
+            libneo::sys_sched_yield();
+            Ok::<(), ()>(())
+        });
+        let _ = libneo::sys_close(libneo::FileHandle(file.0));
+        Line::new()
+            .s(match lent {
+                Ok(()) => b"DESKTOP apps editor file lent rights=".as_slice(),
+                Err(_) => b"DESKTOP apps editor file not lent rights=".as_slice(),
+            })
+            .n(u64::from(packed as u8))
+            .s(b"\n")
+            .emit();
     }
 
     fn spawn_probe_app(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
@@ -3710,6 +3972,14 @@ mod apps {
                 // itself.
                 spawn_probe_app,
             )),
+            #[cfg(feature = "atrium-editor")]
+            libneo::atrium_launch::MODULE_EDITOR => Some((
+                super::ClientIds {
+                    namespace: libneo::atrium_launch::EDITOR_NAMESPACE,
+                    buffer_provenance: libneo::atrium_launch::EDITOR_BUFFER_PROVENANCE,
+                },
+                spawn_editor,
+            )),
             _ => None,
         }
     }
@@ -3743,6 +4013,11 @@ mod apps {
             )?;
             return Ok(0);
         }
+        // The editor's file and name note, before the deadline starts.
+        #[cfg(feature = "atrium-editor")]
+        if module == libneo::atrium_launch::MODULE_EDITOR {
+            prepare_editor();
+        }
         let mut spawned = None;
         match connect(
             scene,
@@ -3754,6 +4029,13 @@ mod apps {
             &mut spawned,
         ) {
             Ok(client) => {
+                #[cfg(feature = "atrium-editor")]
+                if module == libneo::atrium_launch::MODULE_EDITOR {
+                    lend_editor_file(client.session);
+                    // #121 item 2: Reduce Motion's state, before the
+                    // handoff's `K` (a new editor has had none).
+                    first_editor_motion(scene, client.session);
+                }
                 apps.others[index - 1] = Some(client);
                 apps.pending[index - 1] = None;
                 apps.generation[index - 1] = apps.generation[index - 1].wrapping_add(1);
@@ -3770,6 +4052,12 @@ mod apps {
                 Ok(0)
             }
             Err(code) => {
+                // A file the failed editor never took: closed, not kept.
+                #[cfg(feature = "atrium-editor")]
+                if module == libneo::atrium_launch::MODULE_EDITOR {
+                    close_editor_note();
+                    close_editor_file();
+                }
                 log_client(b"failed", index, code as u64);
                 // `connect` has closed its session and killed it; it is
                 // reaped like any ended client, without waiting on it.
@@ -3804,6 +4092,13 @@ mod apps {
         #[cfg(all(feature = "atrium-terminal", feature = "login"))]
         if super::lock::take_resumed() && apps.front != ARTHUR {
             resume_front(scene, apps, arthur_activator, arthur_pixels)?;
+        }
+        // #121 item 2: a Reduce Motion change reaches the running editor.
+        #[cfg(feature = "atrium-editor")]
+        if let Some(Some(editor)) = index_of(libneo::atrium_launch::MODULE_EDITOR)
+            .and_then(|index| apps.others.get(index - 1))
+        {
+            let _ = sync_editor_motion(scene, editor.session);
         }
         let n = apps.others.len();
         apps.start = (apps.start + 1) % n.max(1);
@@ -4317,6 +4612,9 @@ mod launch {
         // L1a.3: and to the terminal (off, its id is never allowed: §7).
         #[cfg(feature = "atrium-terminal")]
         let allowed = allowed | allow(libneo::atrium_launch::MODULE_TERMINAL);
+        // OT-67 E2: and to the editor (off, its id is never allowed).
+        #[cfg(feature = "atrium-editor")]
+        let allowed = allowed | allow(libneo::atrium_launch::MODULE_EDITOR);
         if !broker.mint(surface_cap, allowed) {
             return Err(81);
         }
@@ -5591,6 +5889,9 @@ mod settings;
 /// L2.1: the WM's hash-chained action log.
 #[cfg(feature = "arthur-action-log")]
 mod action_log;
+/// OT-67 E2: the file the editor is launched with (the E2b seam).
+#[cfg(feature = "atrium-editor")]
+mod editor_launch;
 
 /// DS-1 Home: the intent field. The WM holds its OWN input focus while Home
 /// is shown and reads only those keys — never a client's (the WM-blind
