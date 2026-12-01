@@ -35,7 +35,41 @@ correct attribution, not burn an hour and cancel.
   the heaviest shard (shard 4, 65 scenarios) tipped past the then-current 70-min
   job timeout.
 
-## Current fleet (2026-10-26): read this first
+## Current state (2026-12-01): read this first
+
+**The public repo (`SecondStageTurbine/LogansOS`) has no self-hosted runners.** The fleet is still registered to
+the old private repo; it was never moved when the work went public. Checked on 2026-12-01:
+
+- **The old repo's Runners page** (J.c.'s screenshot) lists three runners, all online and idle:
+
+  | Runner | Labels |
+  |---|---|
+  | `m910q-1` | self-hosted, Linux, X64, **m910q-ops** (no `light`, no `qemu-shard`) |
+  | `ryzen-1` | self-hosted, Linux, X64, qemu-shard, light |
+  | `ryzen-2` | self-hosted, Linux, X64, qemu-shard, light |
+
+  **`m75q-1` and `m75q-2` are not registered.** The M75q is not a runner today, in either repo.
+- **Two probe jobs on the public repo found no runner.** Run `46705837151` (three `[self-hosted, light]` jobs and one
+  `[self-hosted, qemu-shard]`) and run `46706949965` (bare `self-hosted`) sat queued until cancelled. The probe
+  workflow was removed again in the commit that adds this section.
+- **Every public CI job runs on GitHub-hosted `ubuntu-latest`.** Of the jobs in the last 100 public runs
+  (2026-11-12 to 11-30), 680 ran on hosted machines and none on a self-hosted one. That works because
+  `CI_RUNNER_LABELS` and `QEMU_RUNNER_LABELS` fall back to `ubuntu-latest` when unset.
+
+**Before any runner is registered to the public repo:**
+1. It is J.c.'s call. The standing rule has been not to attach self-hosted runners to the public repo, because a
+   public repo's pull requests can come from anyone.
+2. **`nightly-skip` has no fork-PR guard.** It runs on `CI_RUNNER_LABELS`, so setting that variable to a self-hosted
+   list would put fork-PR jobs on our machines. Add the same `head.repo.full_name == github.repository` condition
+   the other jobs carry, or keep `nightly-skip` on `ubuntu-latest`.
+3. In GitHub → Settings → Actions → General, require approval before workflows run for outside contributors.
+4. Re-register each runner with a token for `SecondStageTurbine/LogansOS`, keep its labels, then set the two
+   variables. Only `[self-hosted, light]` and `[self-hosted, qemu-shard]` lists, never a bare `self-hosted`.
+
+The "Current fleet (2026-10-26)" section below describes the fleet as it was set up for the private repo.
+Treat its runner names as history until runners are registered here.
+
+## Current fleet (2026-10-26): superseded, see above
 
 This section supersedes the fleet tables below. Older sections name runners that are gone
 (`ryzen-3/4`, and `ryzen-5/6` on the M75q under Docker/WSL2).
