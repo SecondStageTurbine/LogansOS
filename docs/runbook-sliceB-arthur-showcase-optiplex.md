@@ -138,7 +138,7 @@ not require every token to start on a fresh line.
 | 9 | `SHOWCASE greeting composited surface=arthur` | The complete non-silicon render seam is live. |
 | 10 | `SHOWCASE memory stage=surface_resident ... used_bytes=...` | First OOM discriminator before the model becomes resident. |
 | 11 | `vocab_load tokens=151936`, `model_open ... size=485489152`, `model_load_resident bytes=485489152` | Real vocab and exact real model loaded from NeoFS. |
-| 12 | `SHOWCASE memory stage=model_resident ... used_bytes=...` and `SHOWCASE footprint discriminator=model-485MB-plus-compositor` | Named high-water resident combination exists. |
+| 12 | `SHOWCASE memory stage=model_resident ... used_bytes=...` and `SHOWCASE footprint discriminator=model-plus-compositor source=qwen2.5-0.5b` (renamed from `model-485MB-plus-compositor` in #117; older run logs carry the old name) | Named high-water resident combination exists. |
 | 13 | `SHOWCASE model resident with_compositor=true`, `SHOWCASE focus activated surface=arthur no_snoop=true`, `SHOWCASE input focus=active client=arthur` | Model, compositor, and the split ACTIVATE/RECEIVE focus authority coexist. |
 | 14 | `SHOWCASE keyboard loop=armed source=physical-usb-hid` | Silicon-only boundary is armed. In QEMU the same line ends with `qemu=unsupported fail_closed=wait-for-hid`; stop the smoke there. |
 | 15 | One or more `SHOWCASE keystroke ascii=<n>` lines | Arthur itself received the decoded byte through `InputFocus`; this is both the per-key receive and route proof. |

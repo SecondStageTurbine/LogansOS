@@ -53,7 +53,7 @@ Slice A therefore performs an adversarial in-session regression before importing
 
 The named risk is **`model-485MB-plus-compositor`**: the approximately 485 MB Qwen2.5-0.5B `.neom`, its 151,936-token vocabulary, the 1,024,000-byte client surface, framebuffer/compositor state, USB rings and reports, generation state, KV/scratch allocations, and kernel/userspace heaps coexist. OT-28 proved the model alone; Slice A proves the never-before-combined resident set in a 4096 MB QEMU guest, and Slice B repeats it on the OptiPlex.
 
-Arthur records `sys_sysstat` memory/frame counts at `surface_resident` and `model_resident`, followed by `SHOWCASE footprint discriminator=model-485MB-plus-compositor`. Missing either breadcrumb, model-load failure, allocation failure, or a nonzero client exit is red. The bare-metal proof must retain those values in serial and the NVMe sink so an OOM can be separated from a later inference stall.
+Arthur records `sys_sysstat` memory/frame counts at `surface_resident` and `model_resident`, followed by `SHOWCASE footprint discriminator=model-plus-compositor source=qwen2.5-0.5b` (named `model-485MB-plus-compositor` until #117, 2026-11-18). Missing either breadcrumb, model-load failure, allocation failure, or a nonzero client exit is red. The bare-metal proof must retain those values in serial and the NVMe sink so an OOM can be separated from a later inference stall.
 
 ## Model staging and fail-closed policy (ISC-2)
 
