@@ -13,13 +13,9 @@ on:
 permissions: {}
 
 jobs:
-  light:
-    name: light probe ${{ matrix.n }}
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3]
-    runs-on: [self-hosted, light]
+  any:
+    name: any self-hosted runner
+    runs-on: self-hosted
     timeout-minutes: 5
     steps:
       - name: Runner facts
@@ -30,15 +26,3 @@ jobs:
           echo "mem=$(awk '/MemTotal/{print int($2/1024)" MiB"}' /proc/meminfo)"
           echo "os=$(. /etc/os-release && echo "$PRETTY_NAME") kernel=$(uname -r)"
           echo "docker=$(docker version --format '{{.Server.Version}}' 2>&1 | head -1)"
-          sleep 60
-
-  qemu-shard:
-    name: qemu-shard probe
-    runs-on: [self-hosted, qemu-shard]
-    timeout-minutes: 5
-    steps:
-      - name: Runner facts
-        run: |
-          echo "runner=${RUNNER_NAME} user=$(id -un)"
-          echo "cpu=$(nproc) threads,$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
-          echo "mem=$(awk '/MemTotal/{print int($2/1024)" MiB"}' /proc/meminfo)"
