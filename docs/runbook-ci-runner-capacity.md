@@ -37,8 +37,10 @@ correct attribution, not burn an hour and cancel.
 
 ## Current state (2026-12-01): read this first
 
-**The public repo (`SecondStageTurbine/LogansOS`) has no self-hosted runners.** The fleet is still registered to
-the old private repo; it was never moved when the work went public. Checked on 2026-12-01:
+**The public repo (`SecondStageTurbine/LogansOS`) has no self-hosted runners, on purpose.** J.c. kept the fleet
+registered to the old private repo when the work went public, so that outside contributors can't run code on his
+machines (J.c., 2026-12-01). Public CI runs on GitHub-hosted runners, which are free for public repos. Don't move
+a runner here unless J.c. decides to, and then only after the steps below. Checked on 2026-12-01:
 
 - **The old repo's Runners page** (J.c.'s screenshot) lists three runners, all online and idle:
 
