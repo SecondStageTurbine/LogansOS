@@ -1,6 +1,12 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # NOTE: QEMU capacity trials on the M75q and M910q (2026-10-26)
 
+> **Correction (2026-12-01): the "M910q" is a ThinkCentre M710q.** Read on the box itself: firmware model
+> `ThinkCentre M710q`, machine type 10MQ, i5-6500T (4 cores), 15 GB, Samsung SSD 850 EVO 250 GB on SATA. The
+> hostname (`m910q`) and the runner name (`m910q-1`) were given when it was set up as the always-on box; there is
+> no M910q. It is the same machine as the Gen9 GPU target in `docs/runbook-baremetal-m710q-gen9-eu.md`. Names
+> below are kept as they were, since `m910q-1`, the `m910q-ops` label and the workflow still use them.
+
 Both trials ran `.github/workflows/qemu-trial.yml` (non-gating) at main `9a81203c`. The report came from
 `scripts/qemu-trial-report.py` before #146. Each report's one `FAIL: expect_pass_but_fail` is xtask's deliberate-failure
 meta-test, and both logs print `neo-test meta: deliberate failure was detected`, so it isn't a real failure.

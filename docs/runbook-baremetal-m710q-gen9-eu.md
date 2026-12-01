@@ -1,6 +1,12 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Runbook: bare-metal M710q (Gen9 EU) — Slice-4 GPU silicon target
 
+> **Update (2026-12-01): this box is in service as the always-on box and CI runner `m910q-1`** (hostname
+> `m910q`; confirmed on the box: model ThinkCentre M710q, the Samsung 850 EVO, the runner service). It now runs an
+> installed Ubuntu 24.04 on the Samsung SSD, not the live USB of §0, and SSH uses a different account (in J.c.'s
+> notes). A GPU run writes its image over that SSD, so each run means taking the runner and the relay box out of
+> service and re-installing afterwards, or moving the run to a spare disk. §0–§3 describe the July live-USB setup.
+
 **Status:** authoritative for any bare-metal run on the **M710q** (the designated Gen9 EU GPU target). Sibling to `docs/runbook-baremetal-arthur-optiplex.md` (the Arthur archetype) — the *methodology* is identical; this doc supplies the M710q's concrete params. A bare-metal M710q dispatch references THIS runbook the way an Arthur dispatch references the OptiPlex one.
 
 **Why this box exists:** it is the spare Gen9 iGPU (Intel HD 530, Gen9 — same EU-ISA family as the OptiPlex UHD 630) that we can afford to brick, so blind from-scratch EU bring-up (Slice-4 byte-equality) never risks the OptiPlex that carries Arthur + WiFi. Verified up 2026-07-27.
