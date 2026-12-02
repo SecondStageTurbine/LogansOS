@@ -240,6 +240,10 @@ jobs:
             fi
             echo "$plan"
             tier="$(sed -n 's/^tier=//p' <<<"$plan" | tail -n 1)"
+            # PROBE BRANCH ONLY (OT-61 S1, never merged): one QEMU job for
+            # script_page_smoke. gate-plan can't read this branch's diff (a
+            # vendored file isn't UTF-8) and would ask for the 4 shards.
+            [ "${{ github.ref_name }}" = claude/ot61-s1-probe ] && tier=quick
             if [ "$tier" = quick ]; then
               full=false
             else
@@ -585,6 +589,11 @@ jobs:
             neo \
             bash -c '
               set -e
+              if [ "$SHARD" = quick ] && [ "${{ github.ref_name }}" = claude/ot61-s1-probe ]; then
+                # PROBE BRANCH ONLY (OT-61 S1): just the new scenario.
+                mkdir -p target/neo-test
+                exec cargo neo-test script_page_smoke --keep-going
+              fi
               if [ "$SHARD" = quick ]; then
                 mkdir -p target/neo-test
                 git config --global --add safe.directory /workspace
