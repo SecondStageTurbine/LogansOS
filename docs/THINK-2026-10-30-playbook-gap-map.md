@@ -114,11 +114,26 @@ Intent acting "across apps" needs (1) and (2); apps exposing actions to Arthur i
 
 It depends on L4 (1) for a window.
 
-**L6. Compatibility rooms (the deepest; a strategy decision first).** It covers principle 5. Two shapes:
+**L6. Compatibility rooms (the deepest; a strategy decision first).** It covers principle 5. Three shapes:
 - **(a) A Linux-binary personality** (ADR-023). Syscall translation in a sealed process, on our quotas and caps.
   Deep and many-cycle, with an endless surface.
 - **(b) A hypervisor room.** VT-x/EPT running an unmodified guest, with virtio devices we already speak, and a
   removable disk image. New and deep, but bounded by hardware.
+- **(c) A Linux kernel as a sandboxed WebAssembly program** (added 2026-12-02, at J.c.'s request). The precedent is
+  unkernel (`github.com/pithings/unkernel`, commit `c17c6b7`, 2026-12-02). It builds Linux 7.x as one wasm module with
+  a real MMU (`arch/wasm`, Sv48 page tables) and runs unmodified aarch64 Linux programs through a built-in emulator
+  with a JIT. It reports reaching `/init` in about 70 ms and syscalls close to native cost, with CPU-heavy work well
+  behind native.
+  - **For us:** real Linux behaviour without writing a syscall translator (a), and without VT-x (b). The room is one
+    sealed process on our quotas and caps, like (a).
+  - **Prerequisite:** a WebAssembly runtime in LogansOS, plus the host side unkernel expects (its SDK is JavaScript
+    over Node or a browser). We have neither; the browser's SpiderMonkey runs no JIT (A1 reserved).
+  - **Licensing:** the kernel and emulator are GPL (its README says GPL-2.0-or-later; `package.json` says
+    GPL-2.0-only); only `js/` and `web/` are MIT. So it can never be copied into our tree. Shipping it as a separate
+    program in the image is aggregation, but it carries GPL obligations for that program (its source offered, as kiri
+    does for its guest kernel). That needs J.c.'s call.
+  - **Cost shape:** new and deep (the wasm runtime is the bulk), with a wide surface, since programs see all of Linux.
+    Its performance is bounded by emulation, not by hardware.
 
 **Decision for J.c.** Either way, the room is a sandboxed app (L4) with a declared cap set, a budget (quotas) and a
 "remove" button. The browser (Servo C2.3b) is its own track, on the std overlay.
@@ -132,6 +147,6 @@ It depends on L4 (1) for a window.
 
 1. **Lane order.** The PM recommends L1 → L2 → L7 now (all three reuse built pieces), then L3 and L4 in parallel.
 2. **The update signing root and slot model** (L3).
-3. **The compatibility strategy** (L6): a Linux personality or a hypervisor room.
+3. **The compatibility strategy** (L6): a Linux personality, a hypervisor room, or (added 2026-12-02) a Linux kernel as a WebAssembly program.
 4. **Arthur's agentic actions in image A** (L1 (3)): ship with a prompt on every consequential action, or start with
    read-only actions only.
