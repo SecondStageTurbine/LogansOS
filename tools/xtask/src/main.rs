@@ -9898,6 +9898,10 @@ fn build_user_members(
         if std_real_staged_bins().contains(&BROWSER_BIN) {
             build_standalone_std_smoke(LAYOUT_SMOKE_BIN, &[BROWSER_BIN], LAYOUT_SMOKE_DIR)?;
         }
+        // OT-61 S1 (probe branch): the script-closure-probe crate's second bin.
+        if std_real_staged_bins().contains(&SCRIPT_PAGE_BIN) {
+            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_PAGE_BIN], SCRIPT_PROBE_DIR)?;
+        }
         if std_real_staged_bins().contains(&WEBRENDER_BIN) {
             build_standalone_std_smoke(WEBRENDER_BIN, &[WEBRENDER_BIN], WEBRENDER_DIR)?;
         }
