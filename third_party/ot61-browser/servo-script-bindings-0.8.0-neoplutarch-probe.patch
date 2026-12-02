@@ -1,12 +1,15 @@
-diff -ruN -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-bindings-0.8.0/Cargo.toml patched/servo-script-bindings-0.8.0/Cargo.toml
---- vendor/servo-script-bindings-0.8.0/Cargo.toml
-+++ patched/servo-script-bindings-0.8.0/Cargo.toml
-@@ -82,7 +82,7 @@
+--- servo-script-bindings-0.8.0/Cargo.toml (the published crate)
++++ servo-script-bindings-0.8.0/Cargo.toml (probe branch: mozjs 0.26.14, no intl)
+@@ -82,9 +82,10 @@
  features = ["std"]
  
  [dependencies.js]
 -version = "=0.26.13"
++# PROBE BRANCH ONLY: no `intl` until mozjs-sys is re-generated with it (D2,
++# after #113/#116); the frozen configuration refuses the feature.
 +version = "=0.26.14"
  features = [
-     "intl",
+-    "intl",
      "libz-sys",
+ ]
+ default-features = false

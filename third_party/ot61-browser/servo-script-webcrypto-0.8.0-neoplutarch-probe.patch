@@ -1,12 +1,15 @@
-diff -ruN -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-webcrypto-0.8.0/Cargo.toml patched/servo-script-webcrypto-0.8.0/Cargo.toml
---- vendor/servo-script-webcrypto-0.8.0/Cargo.toml
-+++ patched/servo-script-webcrypto-0.8.0/Cargo.toml
-@@ -187,7 +187,7 @@
+--- servo-script-webcrypto-0.8.0/Cargo.toml (the published crate)
++++ servo-script-webcrypto-0.8.0/Cargo.toml (probe branch: mozjs 0.26.14, no intl)
+@@ -187,9 +187,10 @@
  optional = true
  
  [dependencies.js]
 -version = "=0.26.13"
++# PROBE BRANCH ONLY: no `intl` until mozjs-sys is re-generated with it (D2,
++# after #113/#116); the frozen configuration refuses the feature.
 +version = "=0.26.14"
  features = [
-     "intl",
+-    "intl",
      "libz-sys",
+ ]
+ default-features = false

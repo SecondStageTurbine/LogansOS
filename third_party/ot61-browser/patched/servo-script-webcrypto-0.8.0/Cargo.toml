@@ -187,9 +187,10 @@ version = "0.15"
 optional = true
 
 [dependencies.js]
+# PROBE BRANCH ONLY: no `intl` until mozjs-sys is re-generated with it (D2,
+# after #113/#116); the frozen configuration refuses the feature.
 version = "=0.26.14"
 features = [
-    "intl",
     "libz-sys",
 ]
 default-features = false
