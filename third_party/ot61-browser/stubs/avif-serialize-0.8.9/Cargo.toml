@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "avif-serialize"
+version = "0.8.9"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/kornelski/avif-serialize"
+description = "LogansOS empty stand-in for avif-serialize 0.8.9 (never compiled for LogansOS)"
+
+[lib]
+name = "avif_serialize"
+path = "src/lib.rs"
+
+[features]

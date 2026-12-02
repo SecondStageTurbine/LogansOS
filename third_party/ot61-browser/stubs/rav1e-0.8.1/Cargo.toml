@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "rav1e"
+version = "0.8.1"
+edition = "2021"
+license = "BSD-2-Clause"
+repository = "https://github.com/xiph/rav1e/"
+description = "LogansOS empty stand-in for rav1e 0.8.1 (never compiled for LogansOS)"
+
+[lib]
+name = "rav1e"
+path = "src/lib.rs"
+
+[features]
+"asm" = []
+"bench" = []
+"binaries" = []
+"capi" = []
+"channel-api" = []
+"check_asm" = []
+"decode_test" = []
+"decode_test_dav1d" = []
+"default" = ["binaries", "asm", "threading", "signal_support", "git_version"]
+"desync_finder" = []
+"dump_ivf" = []
+"dump_lookahead_data" = []
+"git_version" = []
+"quick_test" = []
+"serialize" = []
+"signal_support" = []
+"threading" = []
+"tracing" = []
+"unstable" = []
+"wasm" = []
+"aom-sys" = []
+"av-metrics" = []
+"backtrace" = []
+"byteorder" = []
+"cc" = []
+"clap" = []
+"clap_complete" = []
+"console" = []
+"crossbeam" = []
+"dav1d-sys" = []
+"fern" = []
+"image" = []
+"ivf" = []
+"nasm-rs" = []
+"nom" = []
+"scan_fmt" = []
+"serde" = []
+"serde-big-array" = []
+"signal-hook" = []
+"toml" = []
+"tracing-chrome" = []
+"tracing-subscriber" = []
+"wasm-bindgen" = []
+"y4m" = []

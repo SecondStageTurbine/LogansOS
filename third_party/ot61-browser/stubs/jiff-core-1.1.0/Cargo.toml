@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Unlicense OR MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "jiff-core"
+version = "1.1.0"
+edition = "2024"
+license = "Unlicense OR MIT"
+repository = "https://github.com/BurntSushi/jiff"
+description = "LogansOS empty stand-in for jiff-core 1.1.0 (never compiled for LogansOS)"
+
+[lib]
+name = "jiff_core"
+path = "src/lib.rs"
+
+[features]
+"alloc" = []
+"arbitrary" = ["std"]
+"default" = ["std", "tz-fat"]
+"defmt" = []
+"logging" = []
+"std" = ["alloc"]
+"tz-fat" = []

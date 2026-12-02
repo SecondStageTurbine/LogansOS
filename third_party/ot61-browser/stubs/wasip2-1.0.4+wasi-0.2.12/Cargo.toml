@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "wasip2"
+version = "1.0.4+wasi-0.2.12"
+edition = "2021"
+license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+repository = "https://github.com/bytecodealliance/wasi-rs"
+description = "LogansOS empty stand-in for wasip2 1.0.4+wasi-0.2.12 (never compiled for LogansOS)"
+
+[lib]
+name = "wasip2"
+path = "src/lib.rs"
+
+[features]
+"bitflags" = []
+"default" = ["std", "bitflags"]
+"rustc-dep-of-std" = []
+"std" = []
+"alloc" = []
+"core" = []

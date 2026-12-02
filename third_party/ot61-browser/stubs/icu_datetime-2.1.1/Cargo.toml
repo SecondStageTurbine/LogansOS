@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Unicode-3.0
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "icu_datetime"
+version = "2.1.1"
+edition = "2021"
+license = "Unicode-3.0"
+repository = "https://github.com/unicode-org/icu4x"
+description = "LogansOS empty stand-in for icu_datetime 2.1.1 (never compiled for LogansOS)"
+
+[lib]
+name = "icu_datetime"
+path = "src/lib.rs"
+
+[features]
+"compiled_data" = []
+"datagen" = ["serde"]
+"default" = ["compiled_data", "ixdtf"]
+"experimental" = []
+"ixdtf" = []
+"logging" = []
+"serde" = []

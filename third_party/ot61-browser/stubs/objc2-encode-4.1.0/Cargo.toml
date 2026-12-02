@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "objc2-encode"
+version = "4.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/madsmtm/objc2"
+description = "LogansOS empty stand-in for objc2-encode 4.1.0 (never compiled for LogansOS)"
+
+[lib]
+name = "objc2_encode"
+path = "src/lib.rs"
+
+[features]
+"alloc" = []
+"default" = ["std"]
+"std" = ["alloc"]

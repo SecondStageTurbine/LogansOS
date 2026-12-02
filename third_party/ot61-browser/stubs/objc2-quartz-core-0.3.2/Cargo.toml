@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Zlib OR Apache-2.0 OR MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "objc2-quartz-core"
+version = "0.3.2"
+edition = "2021"
+license = "Zlib OR Apache-2.0 OR MIT"
+repository = "https://github.com/madsmtm/objc2"
+description = "LogansOS empty stand-in for objc2-quartz-core 0.3.2 (never compiled for LogansOS)"
+
+[lib]
+name = "objc2_quartz_core"
+path = "src/lib.rs"
+
+[features]
+"CAAnimation" = []
+"CABase" = []
+"CAConstraintLayoutManager" = []
+"CADisplayLink" = []
+"CAEAGLLayer" = []
+"CAEDRMetadata" = []
+"CAEmitterCell" = []
+"CAEmitterLayer" = []
+"CAFrameRateRange" = []
+"CAGradientLayer" = []
+"CALayer" = ["bitflags"]
+"CAMediaTiming" = []
+"CAMediaTimingFunction" = []
+"CAMetalDisplayLink" = []
+"CAMetalLayer" = []
+"CAOpenGLLayer" = []
+"CARemoteLayerClient" = []
+"CARemoteLayerServer" = []
+"CARenderer" = []
+"CAReplicatorLayer" = []
+"CAScrollLayer" = []
+"CAShapeLayer" = []
+"CATextLayer" = []
+"CATiledLayer" = []
+"CATransaction" = []
+"CATransform3D" = []
+"CATransformLayer" = []
+"CAValueFunction" = []
+"CoreAnimation" = []
+"alloc" = []
+"bitflags" = []
+"block2" = []
+"default" = ["std", "CAAnimation", "CABase", "CAConstraintLayoutManager", "CADisplayLink", "CAEAGLLayer", "CAEDRMetadata", "CAEmitterCell", "CAEmitterLayer", "CAFrameRateRange", "CAGradientLayer", "CALayer", "CAMediaTiming", "CAMediaTimingFunction", "CAMetalDisplayLink", "CAMetalLayer", "CAOpenGLLayer", "CARemoteLayerClient", "CARemoteLayerServer", "CARenderer", "CAReplicatorLayer", "CAScrollLayer", "CAShapeLayer", "CATextLayer", "CATiledLayer", "CATransaction", "CATransform3D", "CATransformLayer", "CAValueFunction", "CoreAnimation", "bitflags", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-video", "objc2-metal"]
+"gnustep-1-7" = []
+"gnustep-1-8" = []
+"gnustep-1-9" = []
+"gnustep-2-0" = []
+"gnustep-2-1" = []
+"libc" = []
+"objc2-core-foundation" = []
+"objc2-core-graphics" = []
+"objc2-core-video" = []
+"objc2-metal" = []
+"objc2-open-gl" = []
+"std" = ["alloc"]
+"unstable-darwin-objc" = []
