@@ -173,6 +173,8 @@ const SCENARIO: &str = "servo_closure_smoke_avx";
 const SCENARIO: &str = "cxx_runtime_smoke";
 #[cfg(feature = "neo-test-mozjs-smoke")]
 const SCENARIO: &str = "mozjs_smoke";
+#[cfg(feature = "neo-test-script-page-smoke")]
+const SCENARIO: &str = "script_page_smoke";
 #[cfg(feature = "neo-test-swgl-smoke")]
 const SCENARIO: &str = "swgl_smoke";
 #[cfg(feature = "neo-test-layout-smoke")]
@@ -1402,6 +1404,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-stylo-smoke",
     feature = "neo-test-cxx-runtime-smoke",
     feature = "neo-test-mozjs-smoke",
+    feature = "neo-test-script-page-smoke",
     feature = "neo-test-swgl-smoke",
     feature = "neo-test-layout-smoke",
     feature = "neo-test-webrender-smoke",
@@ -3538,6 +3541,59 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }
         pass(
             "mozjs_smoke=ran exit=0 mozjs=0.26.14 spidermonkey=153.6 eval=ok regexp=ok normalize=ok date=utc gc=ok frames_returned=1",
+        );
+    }
+
+    // OT-61 S1 (probe branch): script-page-probe starts Servo's ScriptThread,
+    // loads one srcdoc page whose inline script edits the DOM, and compares
+    // the outerHTML it logs with a hand-derived string. It exits 0 only if
+    // every check passed, and every frame must come back.
+    #[cfg(feature = "neo-test-script-page-smoke")]
+    {
+        use crate::sched::{self, process};
+        const PAGE_FRAMES: u64 = 512 * 256; // 512 MiB
+        let fail_with = |why: &str, a: i64, b: i64| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=script_page_{} a={} b={}",
+                SCENARIO,
+                why,
+                a,
+                b
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        let handles = [process::InheritedHandle {
+            handle: process::root_browser_runtime_cap(),
+            parent: None,
+        }];
+        let root = process::root_mem_account();
+        let baseline = root.used();
+        let page = process::spawn_user_by_name_budgeted("script-page-probe", &handles, PAGE_FRAMES)
+            .unwrap_or_else(|_| fail_with("spawn", 0, 0));
+        serial_println!(
+            "[ kernel ] proc: script-page-probe pid={} (512 MiB)",
+            page.0
+        );
+        while process::any_user_process() {
+            sched::yield_now();
+            sched::reap();
+        }
+        let code = process::take_spawned_exit_code(page).unwrap_or(255);
+        let (used, underflows) = (root.used(), root.underflows());
+        serial_println!(
+            "[ kernel ] proc: script-page-probe exit {}, root used {} (baseline {})",
+            code,
+            used,
+            baseline
+        );
+        if code != 0 {
+            fail_with("exit", code as i64, 0);
+        }
+        if used != baseline || underflows != 0 {
+            fail_with("frames_not_returned", used as i64, baseline as i64);
+        }
+        pass(
+            "script_page_smoke=ran exit=0 servo_script=0.8.0 page=srcdoc outer_html=exact frames_returned=1",
         );
     }
 

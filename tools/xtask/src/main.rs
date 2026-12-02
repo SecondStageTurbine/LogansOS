@@ -3074,6 +3074,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-61 S1 (probe branch): Servo's ScriptThread runs one srcdoc page
+        // in our process; the page's script edits the DOM and its outerHTML
+        // is compared with a hand-derived string.
+        name: "script_page_smoke",
+        feature: "neo-test-script-page-smoke",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-61 C3a: the browser bundle's private C/C++ runtime (neo-crt:
         // musl's portable C over a std bottom half) in a real-std process.
         name: "cxx_runtime_smoke",
@@ -8691,6 +8701,7 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "stylo_smoke" => &[STYLO_SMOKE_BIN],
         "cxx_runtime_smoke" => &[CXX_RUNTIME_BIN, CXX_TRAP_BIN],
         "mozjs_smoke" => &[MOZJS_BIN],
+        "script_page_smoke" => &[SCRIPT_PAGE_BIN],
         "swgl_smoke" => &[SWGL_BIN],
         "layout_smoke" => &[LAYOUT_SMOKE_BIN],
         "webrender_smoke" => &[WEBRENDER_BIN],
@@ -16468,6 +16479,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             // OT-61 C3c-1: the smoke seeds its stack canary from the CSPRNG
             // (SpiderMonkey is built with the stack protector).
             | "mozjs_smoke"
+            // OT-61 S1: the same SpiderMonkey, under Servo's script thread.
+            | "script_page_smoke"
     )
     // Desktop S1 onwards composes the same Arthur substrate (xsave-fpu, AVX2).
     || is_desktop_kernel_scenario(scenario_name)
@@ -17040,6 +17053,9 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // OT-61 C3c-1: SpiderMonkey's image (tens of MiB) as a boot module,
         // its copy in the process, and the process's 256 MiB budget.
         "mozjs_smoke" => "1024M",
+        // OT-61 S1: Servo's script + SpiderMonkey image as a boot module, its
+        // copy in the process, and the process's 512 MiB budget.
+        "script_page_smoke" => "2048M",
         _ => "512M",
     }
 }
@@ -21295,6 +21311,23 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "Servo's layout must link without script and read the bundled font as the hand-read tables say",
+            )?;
+        }
+    }
+    if scenario.name == "script_page_smoke" {
+        for needle in [
+            "[ script-page ] ok(1) ScriptThread::create returned",
+            "[ script-page ] ok(2) SpawnPipeline with the srcdoc page was sent",
+            "[ script-page ] ok(3) the page's console.log arrived on the embedder channel",
+            "[ script-page ] ok(4) outerHTML == the hand-derived serialization (byte for byte)",
+            "[ script-page ] ok(6) ExitScriptThread: the script thread joined",
+            "[ script-page ] done",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "Servo's script thread must run the page's script and leave the hand-derived DOM",
             )?;
         }
     }
