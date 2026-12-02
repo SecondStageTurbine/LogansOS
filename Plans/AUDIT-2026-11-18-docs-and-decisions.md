@@ -70,7 +70,7 @@ Most urgent first. The first one blocks the MVP.
    - the update signing root and slot model (L3);
    - the compatibility strategy (L6: a Linux personality, or a hypervisor room);
    - sleep/wake D1–D3 (`docs/THINK-2026-10-30-l7.3-s0ix-sleep-wake.md`).
-6. **The browser's trust store** (OT-111): Mozilla `certdata.txt` or `webpki-roots`, and what to do about
+6. **DECIDED 2026-12-02: `certdata.txt`, generated (OT-111).** **The browser's trust store** (OT-111): Mozilla `certdata.txt` or `webpki-roots`, and what to do about
    `rustls-rustcrypto` being unmaintained. Blocks the browser's real-site battery, which is 1.0.
 7. **aarch64** (OT-112): keep the bible's promise, or re-word it.
 8. **OT-82**: close it, since image A answers it now, or keep the original question open.
