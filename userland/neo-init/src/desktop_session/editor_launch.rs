@@ -167,6 +167,9 @@ fn close_handle(h: Handle) {
 /// launch that opens it (so the previous launch's save is what's read). Up to
 /// 64 bytes as hex; the scenario compares them with its own literal bytes.
 #[cfg(any(feature = "editor-boot-test", feature = "editor-refusals-test"))]
+const READ_BACK_MAX: u64 = 64 * 1024;
+
+#[cfg(any(feature = "editor-boot-test", feature = "editor-refusals-test"))]
 pub fn log_file(n: usize, launch: &LaunchFile) {
     let mut line = super::Line::new()
         .s(b"DESKTOP editor launch n=")
@@ -184,7 +187,10 @@ pub fn log_file(n: usize, launch: &LaunchFile) {
             let mut total = 0u64;
             let mut shown = 0usize;
             let mut chunk = [0u8; 4096];
-            loop {
+            // At most 64 KiB: this runs inside the launch's handshake
+            // deadline, and the editor's own `ready` line gives a big file's
+            // size and hash.
+            while total <= READ_BACK_MAX {
                 let n = libneo::sys_read(file, &mut chunk);
                 if n <= 0 {
                     break;
@@ -196,7 +202,12 @@ pub fn log_file(n: usize, launch: &LaunchFile) {
                 total += n as u64;
             }
             let _ = libneo::sys_close(file);
-            line = line.s(b" bytes=").n(total).s(b" hex=");
+            line = if total > READ_BACK_MAX {
+                line.s(b" bytes>").n(READ_BACK_MAX)
+            } else {
+                line.s(b" bytes=").n(total)
+            }
+            .s(b" hex=");
             for &b in &head[..shown] {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 line = line.s(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);

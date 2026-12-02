@@ -45,11 +45,16 @@ pub const HEAP_SIZE: usize = if POLICY_HEAP_SIZE > HEAP_FLOOR {
 /// large-write scenario holds its 9 MiB file in RAM to write it. OT-87 R4.3:
 /// the installer holds the claim's 2 MiB of expected windows, its write
 /// chunks and a NeoFS mount of the whole target partition (whose live set is
-/// one byte per 4 KiB block) at once. Neither feature: no floor, the policy's
-/// size bit for bit.
+/// one byte per 4 KiB block) at once. OT-67 E2: the editor's refusals
+/// scenario mounts a volume holding a file at the editor's 4 MiB cap, which
+/// the mount reads whole (the product kernel's model-tier heap is far larger
+/// than this). None of these features: no floor, the policy's size bit for
+/// bit.
 const HEAP_FLOOR: usize = if cfg!(feature = "installer") {
     64 * 1024 * 1024
-} else if cfg!(feature = "neo-test-neofs-large-write") {
+} else if cfg!(feature = "neo-test-neofs-large-write")
+    || cfg!(feature = "neo-test-desktop-editor-refusals-boot")
+{
     32 * 1024 * 1024
 } else {
     0

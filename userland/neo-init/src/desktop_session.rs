@@ -3662,7 +3662,11 @@ mod apps {
         let line = Line::new()
             .s(b"DESKTOP apps editor spawn n=")
             .n(n as u64)
-            .s(if opened.is_some() { b" file=yes" } else { b" file=no" });
+            .s(if opened.is_some() {
+                b" file=yes"
+            } else {
+                b" file=no"
+            });
         match spawned {
             Ok(_) => line.s(b"\n").emit(),
             Err(errno) => line.s(b" errno=").i(errno).s(b"\n").emit(),
@@ -3720,7 +3724,10 @@ mod apps {
                 }
             }
             fn try_grant(&mut self) -> Try {
-                tried(libneo::sys_try_grant(self.channel, self.cap, self.rights), 0)
+                tried(
+                    libneo::sys_try_grant(self.channel, self.cap, self.rights),
+                    0,
+                )
             }
         }
         let mut io = Io {
