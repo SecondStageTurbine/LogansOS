@@ -28,7 +28,8 @@ build-*.txt
 
 # Tool config directories for AI coders / IDE assistants
 .qwen/
-.claude/
+.claude/*
+!.claude/settings.json
 
 # Accidental capture from agent processes that did not expand $HOME correctly.
 # Contains Claude Code PAI memory state belonging to the user account, not the repo.
