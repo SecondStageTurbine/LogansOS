@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::cursor::{self, Selection};
-use crate::format::{self, Format, NotText};
+use crate::format::{self, Format, LineEnding, MAX_FILE_BYTES, NotText};
 use crate::gap::GapBuffer;
 use crate::history::{Edit, History, Kind};
 use crate::lines::LineIndex;
@@ -33,6 +33,14 @@ pub struct LineChange {
     pub first: usize,
     pub old: usize,
     pub new: usize,
+}
+
+/// D7 (THINK §3.3, J.c. 2026-12-02): an edit that would take the file past
+/// [`MAX_FILE_BYTES`] is refused whole, before the document changes. It
+/// carries the size the file would have serialized to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge {
+    pub would_be: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,6 +225,57 @@ impl Document {
             Motion::DocStart => 0,
             Motion::DocEnd => self.len(),
         }
+    }
+
+    /// The bytes [`Document::save_bytes`] would write, counted without
+    /// building them: the text, plus a CR per line end in a CRLF file, plus
+    /// the BOM if the file had one (THINK §3.3: the cap is on what the file
+    /// serializes to).
+    pub fn serialized_len(&self) -> usize {
+        self.serialized_len_after(0..0, "")
+    }
+
+    /// [`Document::serialized_len`] after `range` is replaced by `insert`
+    /// (editor text: its line ends already LF), without changing anything.
+    pub fn serialized_len_after(&self, range: Range<usize>, insert: &str) -> usize {
+        let format = self.format();
+        let bom = if format.bom { 3 } else { 0 };
+        // The line ends in `range`: one per line boundary it crosses.
+        let removed_ends = self.lines.line_of(range.end) - self.lines.line_of(range.start);
+        let ends = self.lines.count() - 1 - removed_ends
+            + insert.bytes().filter(|&b| b == b'\n').count();
+        let crs = match format.ending {
+            LineEnding::Crlf => ends,
+            LineEnding::Lf => 0,
+        };
+        bom + self.len() - range.len() + insert.len() + crs
+    }
+
+    /// The one cap check (D7), shared by the core's checked edits and the
+    /// app: `Err` when replacing `range` with `insert` would serialize past
+    /// [`MAX_FILE_BYTES`].
+    pub fn check_cap(&self, range: Range<usize>, insert: &str) -> Result<(), TooLarge> {
+        let would_be = self.serialized_len_after(range, insert);
+        if would_be > MAX_FILE_BYTES {
+            Err(TooLarge { would_be })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`Document::type_text`], refused whole (nothing changes, not even the
+    /// typing run) when the result would pass the cap.
+    pub fn try_type_text(&mut self, text: &str) -> Result<LineChange, TooLarge> {
+        let text = format::normalize(text);
+        self.check_cap(self.sel.start()..self.sel.end(), &text)?;
+        Ok(self.type_text(&text))
+    }
+
+    /// [`Document::paste`], refused whole when the result would pass the cap.
+    pub fn try_paste(&mut self, text: &str) -> Result<LineChange, TooLarge> {
+        let text = format::normalize(text);
+        self.check_cap(self.sel.start()..self.sel.end(), &text)?;
+        Ok(self.paste(&text))
     }
 
     /// Typed text replaces the selection; a typing run is one undo step.
