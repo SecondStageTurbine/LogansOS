@@ -36,6 +36,8 @@ PATCHED_CRATE_SHA256 = {
     # .cargo-checksum.json "package".
     "servo-embedder-traits-0.8.0": "76d97f10b2d5979cd0ff330ab257a69addcf08e853811f6f97ff12db5f7468af",
     "servo-script-0.8.0": "b6c3e52be4165b3f98b992f384156b049d30b769004a96cf52903ea27cd32f9b",
+    "servo-allocator-0.8.0": "f048cc67956d7ec4f65a2b510b5a60443d3f4eb582218a55b3a736822cc2a5a2",
+    "stylo-0.23.0": "84fe6be1e185e318b93be8f1e025667c196584a9bc9d5b7aca34bba4a07fb488",
 }
 
 here = os.path.dirname(os.path.abspath(__file__))
