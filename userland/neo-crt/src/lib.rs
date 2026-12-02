@@ -28,6 +28,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 #![feature(random)]
+#![feature(linkage)]
 
 pub mod pthread;
 mod seqcond;
@@ -594,7 +595,13 @@ fn die(msg: &str) -> ! {
     std::process::abort()
 }
 
+// Weak: SpiderMonkey defines its own (`build/pure_virtual/pure_virtual.c`,
+// hidden, crashing through `MOZ_CRASH`). Once a binary links both SpiderMonkey
+// and other C++ (OT-61 S0's probe: HarfBuzz, OTS), both objects are pulled in
+// and a strong definition here is a duplicate symbol. Weak, SpiderMonkey's wins
+// where it's linked and this one serves everything else. Both abort.
 #[unsafe(no_mangle)]
+#[linkage = "weak"]
 pub extern "C" fn __cxa_pure_virtual() -> ! {
     die("neo-crt: pure virtual function called\n")
 }
