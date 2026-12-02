@@ -14,8 +14,10 @@ limit=$((limit_mib * 1024 * 1024))
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "The ten largest files under third_party/:"
-find "$root/third_party" -type f -printf '%s %P\n' | sort -rn | head -10 |
-  awk '{ printf "  %6.1f MiB  third_party/%s\n", $1 / 1048576, $2 }'
+# awk, not head, takes the first ten: head closing the pipe early would make
+# sort fail with SIGPIPE under pipefail.
+find "$root/third_party" -type f -printf '%s %P\n' | sort -rn |
+  awk 'NR <= 10 { printf "  %6.1f MiB  third_party/%s\n", $1 / 1048576, $2 }'
 
 over=$(find "$root/third_party" -type f -size +"${limit}"c -printf 'third_party/%P\n')
 if [ -n "$over" ]; then
