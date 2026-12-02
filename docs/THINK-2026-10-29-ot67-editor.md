@@ -4,7 +4,7 @@
 **Date:** 2026-10-29 · **Author:** S1 · **Asked by:** the PM (2026-10-29, while #191 waits on its cross-family read) ·
 **Status:** design only, no code. A cross-family read comes before the merge.
 
-> **Status update (2026-11-18 audit):** E1 (`userland/neo-edit-core`) and W1 (`neofs-file-replace`) are built. E2 is the last rung of the MVP path, and it waits on D6 and D7 (§8), which are still open. Tracked as OT-67.
+> **Status update (2026-11-18 audit):** E1 (`userland/neo-edit-core`) and W1 (`neofs-file-replace`) are built. E2 is the last rung of the MVP path. D6 and D7 (§8) were decided on 2026-12-02 (a read-only view; refuse an over-cap edit whole), and E2 was dispatched the same day. Tracked as OT-67.
 
 The MVP (0.5) needs a text editor (`Plans/DECISION-2026-10-27-release-tiers-mvp.md:10, :20`). OT-67's row
 (`docs/OPEN-THREADS.md:77`) says "text-engine THINK first (it gates the app)". This THINK answers:
@@ -436,9 +436,9 @@ before J.c.'s decisions on #191**, because neither depends on D1-D5.
   covers the normal case.
 
 **Open after Janus #145 (item 8), for J.c.:** two behaviours D1–D5 don't settle.
-- **D6. Opening a file through a handle without WRITE: a read-only view, or refused?** **Recommend a read-only view**,
+- **D6. Opening a file through a handle without WRITE: a read-only view, or refused?** **Recommend a read-only view**. **Decided (J.c., 2026-12-02): a read-only view.**
   labelled "read-only" in the title band, with Save unavailable. Refusing would hide a file the user can read.
-- **D7. An edit that would make the file larger than the cap (§3.3):** **recommend refusing the edit whole**, with a
+- **D7. An edit that would make the file larger than the cap (§3.3):** **recommend refusing the edit whole**. **Decided (J.c., 2026-12-02): refuse the edit whole**, with a
   status-line message, rather than allowing an unsavable document.
 
 ## 9. Which prior-art rules apply
