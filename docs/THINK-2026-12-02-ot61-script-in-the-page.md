@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: OT-61, script in the page (Servo's `script` on our target, after C3c)
 
-**Seat:** D. **Date:** 2026-12-02. **Status:** design for review, no code yet. **Ladder:**
+**Seat:** D. **Date:** 2026-12-02. **Status:** design; §7 decided by the PL (2026-12-02); S0 next. **Ladder:**
 `Plans/DISPATCH-2026-10-30-seat-d-browser.md`, the rung after C3 (SpiderMonkey). **Builds on:** C3c-1 (#107),
 C3c-2a/2b (#113, #116, in review), the L0-L5 static page (`docs/THINK-2026-11-01-ot61-first-page-layout.md`,
 option A; `docs/THINK-2026-11-08-ot61-first-page-window.md`) and ADR-078 §2.1.
@@ -85,7 +85,15 @@ The kernel isn't changed. S1's PR carries a CP table (the bank, CP-1 onward), wi
 CP-85, CP-107 and CP-111 from C3c-2's table, plus the channel-shutdown order of the script thread (a thread blocked
 on a channel whose sender is gone at process exit). It gets a cross-family AAG lens, as C3c-2 does.
 
-## 7. Decisions for J.c.
+## 7. Decisions for the PL
+
+> **Decided (the PL, 2026-12-02), all as recommended:**
+> - **D1: (b).** The browser stack moves to Servo **0.8.0** (layout, script, Stylo 0.23). S0 measures 0.8.0's
+>   closure first and reports 0.7.0's alongside it.
+> - **D2: (a).** `mozjs`'s `intl` goes on (ICU, Unicode-3.0). S0 measures the size cost and lists which `Intl`
+>   paths script reaches.
+> - **D3: (a).** `neo-layout-dom` stays as the kill-switch's static DOM until S4 is accepted; a consolidation build
+>   decides after.
 
 - **D1: which Servo release.** (a) Stay on 0.7.0 and patch `servo-script`'s `mozjs =0.26.4` pin to our 0.26.14
   (engine 153.3 → 153.6 under bindings generated for 153.3), and build `aws-lc-sys` (C) over neo-crt; or (b) move the
@@ -102,5 +110,4 @@ on a channel whose sender is gone at process exit). It gets a cross-family AAG l
   once S2 is green and make `browser-script` the only build. **Recommendation: (a)** until S4's acceptance, then
   a consolidation build decides.
 
-Until D1 is decided, S0 can start on (b)'s measurement without vendoring anything to `main`: the probe runs in the
-closure CI job on a branch.
+S0 runs on `claude/ot61-s0-script-closure`, cut from `main`; its gate is the closure CI job.
