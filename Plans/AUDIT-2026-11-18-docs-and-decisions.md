@@ -67,7 +67,7 @@ Most urgent first. The first one blocks the MVP.
 4. **Arthur write mode** (`docs/THINK-2026-10-30-playbook-gap-map.md` decision 4). Arthur ships read-only today;
    that default is safe.
 5. **The 1.0 lanes that wait on you** (OT-121):
-   - the update signing root and slot model (L3);
+   - the update signing root and slot model (L3): **DECIDED 2026-12-02** (OT-121);
    - the compatibility strategy (L6: a Linux personality, or a hypervisor room);
    - sleep/wake D1–D3 (`docs/THINK-2026-10-30-l7.3-s0ix-sleep-wake.md`).
 6. **DECIDED 2026-12-02: `certdata.txt`, generated (OT-111).** **The browser's trust store** (OT-111): Mozilla `certdata.txt` or `webpki-roots`, and what to do about

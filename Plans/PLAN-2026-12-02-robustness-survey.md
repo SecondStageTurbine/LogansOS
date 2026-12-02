@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # LogansOS robustness survey and integration plan (proposal, 2026-12-02)
 
-**Status:** APPROVED by J.c. 2026-12-02, with two rulings: 0BSD is allowed (now in CLAUDE.md's allowlist), and the trust store is generated from Mozilla `certdata.txt` (S10). The update-lane decisions in §6 item 3 are still open.
+**Status:** APPROVED by J.c. 2026-12-02, with two rulings: 0BSD is allowed (now in CLAUDE.md's allowlist), and the trust store is generated from Mozilla `certdata.txt` (S10). The update-lane decisions in §6 item 3 were taken as recommended the same day (OT-121).
 **Scope (J.c.):** testing and verification; crash safety and recovery; signed updates and rollback; network and parser
 hardening. The pasted template's Django/Python/PostgreSQL stack doesn't apply, so the survey uses ours: Rust, mostly
 `no_std`, an MPL-2.0 tree. Vendored code must be MIT, Apache-2.0, BSD, ISC, zlib, MPL-2.0, Unicode-3.0 or CC0, and
@@ -132,7 +132,7 @@ are mostly borrowed designs implemented in our code, because nothing that exists
    - add **0BSD** to the allowlist (smoltcp is already in use);
    - add **CDLA-Permissive-2.0**, or have the trust store generated from `certdata.txt` instead (recommended);
    - MIT-0 isn't needed.
-3. **The update lane (OT-121):**
+3. **The update lane (OT-121). DECIDED 2026-12-02, as recommended:** (a) J.c. holds an offline root key that signs a replaceable release key; (b) 3 tries, good = desktop or login reached with NeoFS mounted; (c) Limine ≥11.4 plus a UEFI-variable writer; (d) binary manifest; (e) counter on NeoFS, TPM later. The options were:
    - (a) the signing root: who holds it, the threshold, offline storage, rotation;
    - (b) the slot model and the health check;
    - (c) a Limine upgrade plus a UEFI variable writer, or kernel-side boot counting;
