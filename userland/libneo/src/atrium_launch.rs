@@ -51,6 +51,53 @@ pub const MODULE_TERMINAL: u32 = 4;
 /// The terminal's surface namespace and buffer provenance.
 pub const TERMINAL_NAMESPACE: u64 = 0x5445_524D_0000_0001;
 pub const TERMINAL_BUFFER_PROVENANCE: u64 = 0x5445_524D_4255_0001;
+/// OT-67 E2: the text editor, `neo-worker` built with `editor-app`
+/// (`docs/THINK-2026-10-29-ot67-editor.md` §7, the app model's §6.1). Its
+/// spawn name is `worker` only with libneo's `atrium-editor`: off, the id
+/// names nothing, so the broker refuses it (the kill-switch).
+pub const MODULE_EDITOR: u32 = 7;
+/// The editor's surface namespace and buffer provenance ("EDIT" and
+/// "EDITBU").
+pub const EDITOR_NAMESPACE: u64 = 0x4544_4954_0000_0001;
+pub const EDITOR_BUFFER_PROVENANCE: u64 = 0x4544_4954_4255_0001;
+/// The editor's launch handles, after its session channel (handle 0): the
+/// file it edits, and a read-only note holding that file's name
+/// ([`encode_name_note`]). Today the WM opens both for a test launch; in E2b
+/// they come from Files' "open with" (app-model THINK §4.3), and a launch from
+/// the Spine chip (A2) passes neither.
+pub const EDITOR_FILE_HANDLE: u32 = 1;
+pub const EDITOR_NAME_HANDLE: u32 = 2;
+/// The name note's size: one length byte, then at most 63 bytes of UTF-8.
+pub const NAME_NOTE_BYTES: usize = 64;
+
+/// The name note's bytes: `[len, name...]`, a name cut to 63 bytes at a
+/// char boundary.
+pub fn encode_name_note(name: &str) -> [u8; NAME_NOTE_BYTES] {
+    let mut end = name.len().min(NAME_NOTE_BYTES - 1);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = [0u8; NAME_NOTE_BYTES];
+    out[0] = end as u8;
+    out[1..1 + end].copy_from_slice(&name.as_bytes()[..end]);
+    out
+}
+
+/// The name a note holds, if it is well formed.
+pub fn decode_name_note(note: &[u8]) -> Option<&str> {
+    let len = usize::from(*note.first()?);
+    if len >= NAME_NOTE_BYTES || note.len() < 1 + len {
+        return None;
+    }
+    core::str::from_utf8(&note[1..1 + len]).ok()
+}
+
+/// Whether a module takes a file at launch (Files' "open with", E2b: the
+/// broker refuses any other target, app-model THINK §4.3).
+pub const fn accepts_files(module_id: u32) -> bool {
+    module_id == MODULE_EDITOR
+}
+
 /// The probe app's surface namespace and buffer provenance (the WM's
 /// registry for it, and the import it accepts, are keyed by these).
 pub const PROBE_APP_NAMESPACE: u64 = 0x5052_4F42_4150_0001;
@@ -69,6 +116,8 @@ pub const fn module_name(module_id: u32) -> Option<&'static str> {
         MODULE_BROWSER => Some("browser"),
         #[cfg(feature = "atrium-terminal")]
         MODULE_TERMINAL => Some("worker"),
+        #[cfg(feature = "atrium-editor")]
+        MODULE_EDITOR => Some("worker"),
         _ => None,
     }
 }

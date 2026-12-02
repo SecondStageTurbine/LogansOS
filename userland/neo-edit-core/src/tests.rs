@@ -848,7 +848,12 @@ fn an_edit_past_the_cap_is_refused_whole() {
     assert_eq!(doc.selection(), sel);
     assert!(!doc.is_dirty());
     assert_eq!(doc.history().undo_depth(), 0);
-    assert_eq!(doc.try_paste("yz"), Err(TooLarge { would_be: MAX_FILE_BYTES + 2 }));
+    assert_eq!(
+        doc.try_paste("yz"),
+        Err(TooLarge {
+            would_be: MAX_FILE_BYTES + 2
+        })
+    );
     assert_eq!(doc.text(), before);
     // A same-size replace at the cap is allowed; a shrink always is.
     doc.motion(Motion::Left, true);

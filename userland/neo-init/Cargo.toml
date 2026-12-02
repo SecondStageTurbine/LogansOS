@@ -101,6 +101,15 @@ atrium-apps-browser = ["atrium-apps"]
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §2, §6). Off, none of it is
 # compiled (§7).
 atrium-terminal = ["atrium-apps", "libneo/atrium-terminal"]
+# OT-67 E2: the text editor in the client table (module 7, slot 3), launched
+# from Arthur's `open editor` line with the file `editor_launch` names (the
+# seam Files' "open with" and the Spine chip replace in E2b)
+# (docs/THINK-2026-10-29-ot67-editor.md §7). Off, none of it is compiled.
+atrium-editor = ["atrium-apps", "libneo/atrium-editor"]
+# The editor scenarios' launch tables (`editor_launch`): the files on the
+# volume xtask lays out, one per `open editor`.
+editor-boot-test = ["atrium-editor", "desktop-home-boot-test"]
+editor-refusals-test = ["atrium-editor", "desktop-home-boot-test"]
 desktop-pointer-boot-test = ["desktop-pointer", "desktop-home-boot-test"]
 # F7 (drag smoothness) control: a drag frame recomposes the bounding box of
 # the old and new outlines (the behaviour before the fix), for the

@@ -60,6 +60,7 @@
         feature = "installer-probe",
         feature = "record-guard-probe",
         feature = "terminal-app",
+        feature = "editor-app",
     ),
     allow(dead_code)
 )]
@@ -114,6 +115,8 @@ const SEND_FAIL: &[u8] = b"[ neo-worker ] sys_send FAILED\n";
 
 const MAIN: Handle = Handle(0);
 
+#[cfg(feature = "editor-app")]
+mod editor_app;
 #[cfg(feature = "installer-probe")]
 mod installer_probe;
 #[cfg(feature = "desktop-lens")]
@@ -464,6 +467,13 @@ pub extern "C" fn _start() -> ! {
         sys_exit(terminal_app::run());
     }
 
+    // OT-67 E2: spawned by the WM with its session channel (and a file and
+    // its name), the editor window.
+    #[cfg(feature = "editor-app")]
+    {
+        sys_exit(editor_app::run());
+    }
+
     #[cfg(feature = "pipe-stdio-test")]
     {
         sys_exit(stdio_probe::run());
@@ -675,7 +685,8 @@ pub extern "C" fn _start() -> ! {
         feature = "record-guard-probe",
         feature = "probe-app",
         feature = "pipe-stdio-test",
-        feature = "terminal-app"
+        feature = "terminal-app",
+        feature = "editor-app"
     )))]
     {
         default_worker_main();

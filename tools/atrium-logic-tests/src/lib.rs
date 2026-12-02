@@ -1582,6 +1582,60 @@ mod tests {
         assert_eq!(broker.judge(req, surface, Some(9)), Ok("worker"));
     }
 
+    /// OT-67 E2: the editor's module id is 7 (app-model THINK §2.3 item 5),
+    /// names `worker` with `atrium-editor`, is launched only when its bit is
+    /// allowed, and is the one module that takes a file ("open with", E2b).
+    #[test]
+    fn launch_editor_module_is_allowlisted_worker_and_takes_files() {
+        use super::atrium_launch::*;
+        assert_eq!(MODULE_EDITOR, 7);
+        assert_eq!(module_name(MODULE_EDITOR), Some("worker"));
+        assert_eq!(allow(MODULE_EDITOR), 0b1000_0000);
+        assert!(accepts_files(MODULE_EDITOR));
+        for other in [
+            MODULE_ARTHUR,
+            MODULE_PROBE,
+            MODULE_LENS,
+            MODULE_TERMINAL,
+            MODULE_PROBE_APP,
+        ] {
+            assert!(!accepts_files(other));
+        }
+        let a = identity();
+        let surface = a.surface_cap_provenance;
+        let req = protocol::LaunchRequest {
+            identity: a,
+            module_id: MODULE_EDITOR,
+            launch_token: 3,
+        };
+        let mut broker = LaunchBroker::new();
+        assert!(broker.mint(surface, allow(MODULE_PROBE) | allow(MODULE_TERMINAL)));
+        assert!(broker.judge(req, surface, Some(3)).is_err());
+        let mut broker = LaunchBroker::new();
+        assert!(broker.mint(surface, allow(MODULE_EDITOR)));
+        assert_eq!(broker.judge(req, surface, Some(3)), Ok("worker"));
+    }
+
+    /// The editor's name note, byte for byte: `[len, name...]`, zero after.
+    #[test]
+    fn editor_name_note_bytes() {
+        use super::atrium_launch::*;
+        let note = encode_name_note("notes.txt");
+        assert_eq!(&note[..10], b"\x09notes.txt");
+        assert!(note[10..].iter().all(|&b| b == 0));
+        assert_eq!(decode_name_note(&note), Some("notes.txt"));
+        // A long name is cut at a char boundary, under 64 bytes.
+        let long: String = core::iter::repeat_n('\u{e9}', 40).collect();
+        let note = encode_name_note(&long);
+        assert_eq!(note[0], 62);
+        assert_eq!(decode_name_note(&note).map(str::len), Some(62));
+        // Malformed notes name nothing.
+        assert_eq!(decode_name_note(&[64]), None);
+        assert_eq!(decode_name_note(&[3, b'a']), None);
+        assert_eq!(decode_name_note(&[2, 0xff, 0xfe]), None);
+        assert_eq!(decode_name_note(&[]), None);
+    }
+
     /// The broker's LaunchCap rules: bound to one surface, possession proven
     /// by the token sent on the cap, allowlisted, revoked with its client.
     #[test]

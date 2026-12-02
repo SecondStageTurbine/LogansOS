@@ -242,8 +242,8 @@ impl Document {
         let bom = if format.bom { 3 } else { 0 };
         // The line ends in `range`: one per line boundary it crosses.
         let removed_ends = self.lines.line_of(range.end) - self.lines.line_of(range.start);
-        let ends = self.lines.count() - 1 - removed_ends
-            + insert.bytes().filter(|&b| b == b'\n').count();
+        let ends =
+            self.lines.count() - 1 - removed_ends + insert.bytes().filter(|&b| b == b'\n').count();
         let crs = match format.ending {
             LineEnding::Crlf => ends,
             LineEnding::Lf => 0,

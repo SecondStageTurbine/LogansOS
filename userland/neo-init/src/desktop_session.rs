@@ -3611,8 +3611,67 @@ mod apps {
             // L1a.3: the terminal (THINK-2026-10-31-l1a §2).
             #[cfg(feature = "atrium-terminal")]
             libneo::atrium_launch::MODULE_TERMINAL => Some(2),
+            // OT-67 E2: the editor (THINK-2026-10-29-ot67 §7).
+            #[cfg(feature = "atrium-editor")]
+            libneo::atrium_launch::MODULE_EDITOR => Some(3),
             _ => None,
         }
+    }
+
+    /// OT-67 E2: the editor's launches this session (the test table's index).
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_LAUNCHES: AtomicU32 = AtomicU32::new(0);
+
+    /// OT-67 E2: the editor, `neo-worker` built with `editor-app`, spawned
+    /// with its session channel and, when this launch has one, the file it
+    /// edits and a read-only note with its name (`editor_launch`, the seam
+    /// Files' "open with" and the Spine chip replace in E2b). Never a
+    /// directory cap: plain `sys_spawn`, not `sys_spawn_client`, so under K1b
+    /// it gets no RootDirCap and its root-form opens reach nothing (app-model
+    /// THINK §2.4). Our copies are closed after the spawn.
+    #[cfg(feature = "atrium-editor")]
+    fn spawn_editor(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
+        use super::editor_launch;
+        let n = EDITOR_LAUNCHES.fetch_add(1, Ordering::Relaxed) as usize;
+        let launch = editor_launch::for_launch(n);
+        #[cfg(any(feature = "editor-boot-test", feature = "editor-refusals-test"))]
+        if let Some(launch) = &launch {
+            editor_launch::log_file(n, launch);
+        }
+        let opened = launch.and_then(|launch| match editor_launch::open(&launch) {
+            Ok(opened) => Some(opened),
+            Err(errno) => {
+                Line::new()
+                    .s(b"DESKTOP apps editor file open errno=")
+                    .i(errno)
+                    .s(b"\n")
+                    .emit();
+                None
+            }
+        });
+        let spawned = match &opened {
+            Some(o) => match o.note {
+                Some(note) => {
+                    libneo::sys_spawn("worker", &[session_client, Handle(o.file.0), note])
+                }
+                None => libneo::sys_spawn("worker", &[session_client, Handle(o.file.0)]),
+            },
+            None => libneo::sys_spawn("worker", &[session_client]),
+        };
+        Line::new()
+            .s(b"DESKTOP apps editor spawn n=")
+            .n(n as u64)
+            .s(if opened.is_some() {
+                b" file=yes"
+            } else {
+                b" file=no"
+            })
+            .s(b"\n")
+            .emit();
+        if let Some(opened) = opened {
+            editor_launch::close(opened);
+        }
+        spawned.map(|(_pid, process)| process).map_err(|_| 61)
     }
 
     fn spawn_probe_app(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
@@ -3709,6 +3768,14 @@ mod apps {
                 // the probe app is; it makes its child's pipes and term page
                 // itself.
                 spawn_probe_app,
+            )),
+            #[cfg(feature = "atrium-editor")]
+            libneo::atrium_launch::MODULE_EDITOR => Some((
+                super::ClientIds {
+                    namespace: libneo::atrium_launch::EDITOR_NAMESPACE,
+                    buffer_provenance: libneo::atrium_launch::EDITOR_BUFFER_PROVENANCE,
+                },
+                spawn_editor,
             )),
             _ => None,
         }
@@ -4317,6 +4384,9 @@ mod launch {
         // L1a.3: and to the terminal (off, its id is never allowed: §7).
         #[cfg(feature = "atrium-terminal")]
         let allowed = allowed | allow(libneo::atrium_launch::MODULE_TERMINAL);
+        // OT-67 E2: and to the editor (off, its id is never allowed).
+        #[cfg(feature = "atrium-editor")]
+        let allowed = allowed | allow(libneo::atrium_launch::MODULE_EDITOR);
         if !broker.mint(surface_cap, allowed) {
             return Err(81);
         }
@@ -5591,6 +5661,9 @@ mod settings;
 /// L2.1: the WM's hash-chained action log.
 #[cfg(feature = "arthur-action-log")]
 mod action_log;
+/// OT-67 E2: the file the editor is launched with (the E2b seam).
+#[cfg(feature = "atrium-editor")]
+mod editor_launch;
 
 /// DS-1 Home: the intent field. The WM holds its OWN input focus while Home
 /// is shown and reads only those keys — never a client's (the WM-blind
