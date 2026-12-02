@@ -11,6 +11,7 @@ members = [
     "userland/neo-atrium",
     "userland/neo-text",
     "userland/neo-edit-core",
+    "userland/neo-editor",
     "userland/neo-term-core",
     "userland/neo-terminal",
     "userland/vault-core",
