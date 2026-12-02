@@ -38,6 +38,11 @@ PATCHED_CRATE_SHA256 = {
     "servo-script-0.8.0": "b6c3e52be4165b3f98b992f384156b049d30b769004a96cf52903ea27cd32f9b",
     "servo-allocator-0.8.0": "f048cc67956d7ec4f65a2b510b5a60443d3f4eb582218a55b3a736822cc2a5a2",
     "stylo-0.23.0": "84fe6be1e185e318b93be8f1e025667c196584a9bc9d5b7aca34bba4a07fb488",
+    "servo-base-0.8.0": "3ae14af89f9aef3679d7d4249f29043507c06a5c88eeb0724d873731b7ca1b1a",
+    "servo-fonts-0.8.0": "908148cafdbb232f4ac59b6e0fb0ac8b31f97c80f1ad98beeddb4ed689cddae0",
+    "servo-fonts-traits-0.8.0": "6ee68596af5e88e51cf5e9b8deda7243f706f7a0c6b697c5cd0231341dd1ffcf",
+    "servo-paint-api-0.8.0": "facd09d6c26721642286d9323f52aa06f2c70494a4b237e68866f131b06e33c1",
+    "servo-url-0.8.0": "32ded84830b695220e51ca050dfa7d142ccf6856131208a8bf3cbb3edf20b045",
 }
 
 here = os.path.dirname(os.path.abspath(__file__))
