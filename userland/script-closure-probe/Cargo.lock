@@ -2053,14 +2053,33 @@ version = "1.2.0"
 name = "script-closure-probe"
 version = "0.0.1"
 dependencies = [
+ "crossbeam-channel",
+ "euclid",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "ipc-channel",
  "libz-sys",
  "neo-crt",
  "neo-std-pal",
+ "servo-background-hang-monitor-api",
+ "servo-base",
+ "servo-constellation-traits",
+ "servo-embedder-traits",
+ "servo-fonts",
  "servo-layout",
+ "servo-layout-api",
+ "servo-malloc-size-of",
+ "servo-media-thread",
+ "servo-net-traits",
+ "servo-paint-api",
+ "servo-pixels",
+ "servo-profile-traits",
  "servo-script",
+ "servo-script-traits",
+ "servo-storage-traits",
+ "servo-url",
+ "uuid 1.29.3",
+ "webrender_api",
 ]
 
 [[package]]

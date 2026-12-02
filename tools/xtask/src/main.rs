@@ -9946,6 +9946,8 @@ const LAYOUT_SMOKE_DIR: &str = "userland/layout-smoke";
 /// OT-61 S0 (probe branch only): Servo 0.8.0's layout + script closure.
 const SCRIPT_PROBE_BIN: &str = "script-closure-probe";
 const SCRIPT_PROBE_DIR: &str = "userland/script-closure-probe";
+/// OT-61 S1 (probe branch): Servo's ScriptThread runs one srcdoc page.
+const SCRIPT_PAGE_BIN: &str = "script-page-probe";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -9974,7 +9976,7 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
         WEBRENDER_BIN => Some(WEBRENDER_DIR),
         BROWSER_IO_BIN | BROWSER_IO_PEER_BIN => Some(BROWSER_APP_DIR),
         MOZJS_BIN => Some(MOZJS_DIR),
-        SCRIPT_PROBE_BIN => Some(SCRIPT_PROBE_DIR),
+        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN => Some(SCRIPT_PROBE_DIR),
         _ => None,
     }
 }
@@ -10295,7 +10297,11 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
         [a] if a == "--mozjs" => (MOZJS_BIN, &[MOZJS_BIN], MOZJS_DIR),
         // `--script`: OT-61 S0's probe, Servo 0.8.0's layout + script
         // closure (probe branch only).
-        [a] if a == "--script" => (SCRIPT_PROBE_BIN, &[SCRIPT_PROBE_BIN], SCRIPT_PROBE_DIR),
+        [a] if a == "--script" => (
+            SCRIPT_PROBE_BIN,
+            &[SCRIPT_PROBE_BIN, SCRIPT_PAGE_BIN],
+            SCRIPT_PROBE_DIR,
+        ),
         _ => {
             return Err(
                 "usage: cargo xtask ot61-closure-build [--stylo | --crt | --layout | --mozjs | --script]"
