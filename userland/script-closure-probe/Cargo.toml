@@ -133,10 +133,6 @@ fontsan = { path = "../../third_party/ot61-browser/vendor/fontsan-0.7.0" }
 form_urlencoded = { path = "../../third_party/ot61-browser/vendor/form_urlencoded-1.2.3" }
 freetype = { path = "../../third_party/ot61-browser/stubs/freetype-0.8.0" }
 freetype-sys = { path = "../../third_party/ot61-browser/stubs/freetype-sys-0.23.0" }
-futures-core = { path = "../../third_party/ot61-browser/vendor/futures-core-0.3.34" }
-futures-sink = { path = "../../third_party/ot61-browser/vendor/futures-sink-0.3.34" }
-futures-task = { path = "../../third_party/ot61-browser/vendor/futures-task-0.3.34" }
-futures-util = { path = "../../third_party/ot61-browser/vendor/futures-util-0.3.34" }
 generic-array = { path = "../../third_party/ot61-browser/vendor/generic-array-0.14.7" }
 getrandom = { path = "../../third_party/ot61-browser/vendor/getrandom-0.2.17" }
 getrandom_0_4_3 = { package = "getrandom", path = "../../third_party/ot61-swgl/vendor/getrandom-0.4.3" }
@@ -163,7 +159,6 @@ hex = { path = "../../third_party/ot61-browser/stubs/hex-0.4.3" }
 html5ever = { path = "../../third_party/ot61-browser/vendor/html5ever-0.40.1" }
 http = { path = "../../third_party/ot61-browser/vendor/http-1.6.0" }
 http-body = { path = "../../third_party/ot61-browser/vendor/http-body-1.1.0" }
-http-body-util = { path = "../../third_party/ot61-browser/vendor/http-body-util-0.1.5" }
 httparse = { path = "../../third_party/ot61-browser/vendor/httparse-1.10.1" }
 httpdate = { path = "../../third_party/ot61-browser/vendor/httpdate-1.0.3" }
 hyper = { path = "../../third_party/ot61-browser/vendor/hyper-1.13.0" }
@@ -268,8 +263,6 @@ phf_generator = { path = "../../third_party/ot61-browser/vendor/phf_generator-0.
 phf_macros = { path = "../../third_party/ot61-browser/vendor/phf_macros-0.14.0" }
 phf_shared = { path = "../../third_party/ot61-browser/vendor/phf_shared-0.14.0" }
 pico-args = { path = "../../third_party/ot61-browser/vendor/pico-args-0.5.0" }
-pin-project = { path = "../../third_party/ot61-browser/vendor/pin-project-1.2.0" }
-pin-project-internal = { path = "../../third_party/ot61-browser/vendor/pin-project-internal-1.2.0" }
 pin-project-lite = { path = "../../third_party/ot61-browser/vendor/pin-project-lite-0.2.19" }
 pkg-config = { path = "../../third_party/ot61-browser/vendor/pkg-config-0.3.34" }
 plane-split = { path = "../../third_party/ot61-swgl/vendor/plane-split-0.18.0" }
@@ -316,11 +309,9 @@ rustls = { path = "../../third_party/ot61-browser/vendor/rustls-0.23.47" }
 rustls-pki-types = { path = "../../third_party/ot61-browser/vendor/rustls-pki-types-1.16.0" }
 rustls-webpki = { path = "../../third_party/ot61-browser/vendor/rustls-webpki-0.103.17" }
 rustversion = { path = "../../third_party/ot61-browser/vendor/rustversion-1.0.23" }
-ryu = { path = "../../third_party/ot61-browser/vendor/ryu-1.0.23" }
 same-file = { path = "../../third_party/ot61-browser/vendor/same-file-1.0.6" }
 schemars = { path = "../../third_party/ot61-browser/stubs/schemars-0.9.0" }
 schemars_1_2_3 = { package = "schemars", path = "../../third_party/ot61-browser/stubs/schemars-1.2.3" }
-scoped-tls = { path = "../../third_party/ot61-browser/vendor/scoped-tls-1.0.1" }
 scopeguard = { path = "../../third_party/ot61-browser/vendor/scopeguard-1.2.0" }
 selectors = { path = "../../third_party/ot61-browser/vendor/selectors-0.42.0" }
 serde = { path = "../../third_party/ot61-browser/vendor/serde-1.0.229" }
@@ -329,7 +320,6 @@ serde_core = { path = "../../third_party/ot61-browser/vendor/serde_core-1.0.229"
 serde_derive = { path = "../../third_party/ot61-browser/vendor/serde_derive-1.0.229" }
 serde_json = { path = "../../third_party/ot61-browser/vendor/serde_json-1.0.154" }
 serde_spanned = { path = "../../third_party/ot61-browser/vendor/serde_spanned-1.1.3" }
-serde_urlencoded = { path = "../../third_party/ot61-browser/vendor/serde_urlencoded-0.7.1" }
 serde_with = { path = "../../third_party/ot61-browser/vendor/serde_with-3.25.0" }
 serde_with_macros = { path = "../../third_party/ot61-browser/vendor/serde_with_macros-3.25.0" }
 servo-allocator = { path = "../../third_party/ot61-browser/vendor/servo-allocator-0.8.0" }
@@ -341,7 +331,7 @@ servo-config-macro = { path = "../../third_party/ot61-browser/vendor/servo-confi
 servo-constellation-traits = { path = "../../third_party/ot61-browser/vendor/servo-constellation-traits-0.8.0" }
 servo-deny-public-fields = { path = "../../third_party/ot61-browser/vendor/servo-deny-public-fields-0.8.0" }
 servo-dom-struct = { path = "../../third_party/ot61-browser/vendor/servo-dom-struct-0.8.0" }
-servo-embedder-traits = { path = "../../third_party/ot61-browser/vendor/servo-embedder-traits-0.8.0" }
+servo-embedder-traits = { path = "../../third_party/ot61-browser/patched/servo-embedder-traits-0.8.0" }
 servo-fonts = { path = "../../third_party/ot61-browser/vendor/servo-fonts-0.8.0" }
 servo-fonts-traits = { path = "../../third_party/ot61-browser/vendor/servo-fonts-traits-0.8.0" }
 servo-geometry = { path = "../../third_party/ot61-browser/vendor/servo-geometry-0.8.0" }
@@ -379,7 +369,6 @@ sha1 = { path = "../../third_party/ot61-browser/vendor/sha1-0.10.7" }
 sha1_smol = { path = "../../third_party/ot61-browser/vendor/sha1_smol-1.0.1" }
 sha2 = { path = "../../third_party/ot61-browser/vendor/sha2-0.10.9" }
 shlex = { path = "../../third_party/ot61-swgl/vendor/shlex-2.0.1" }
-signal-hook-registry = { path = "../../third_party/ot61-browser/stubs/signal-hook-registry-1.4.8" }
 simd-adler32 = { path = "../../third_party/ot61-browser/vendor/simd-adler32-0.3.10" }
 simdutf8 = { path = "../../third_party/ot61-browser/vendor/simdutf8-0.1.5" }
 simplecss = { path = "../../third_party/ot61-browser/vendor/simplecss-0.2.2" }
@@ -389,7 +378,6 @@ skrifa_0_49_0 = { package = "skrifa", path = "../../third_party/ot61-swgl/vendor
 slotmap = { path = "../../third_party/ot61-browser/vendor/slotmap-1.1.1" }
 smallbitvec = { path = "../../third_party/ot61-browser/vendor/smallbitvec-2.6.1" }
 smallvec = { path = "../../third_party/ot61-browser/vendor/smallvec-1.16.6" }
-socket2 = { path = "../../third_party/ot61-browser/vendor/socket2-0.6.5" }
 speexdsp-resampler = { path = "../../third_party/ot61-browser/vendor/speexdsp-resampler-0.1.0" }
 stable_deref_trait = { path = "../../third_party/ot61-browser/vendor/stable_deref_trait-1.2.1" }
 static_assertions = { path = "../../third_party/ot61-browser/vendor/static_assertions-1.1.0" }
@@ -436,17 +424,12 @@ tinyvec = { path = "../../third_party/ot61-browser/vendor/tinyvec-1.13.3" }
 to_shmem = { path = "../../third_party/ot61-browser/vendor/to_shmem-0.7.0" }
 to_shmem_derive = { path = "../../third_party/ot61-browser/vendor/to_shmem_derive-0.3.0" }
 tokio = { path = "../../third_party/ot61-browser/vendor/tokio-1.54.1" }
-tokio-macros = { path = "../../third_party/ot61-browser/vendor/tokio-macros-2.7.2" }
-tokio-util = { path = "../../third_party/ot61-browser/vendor/tokio-util-0.7.20" }
 toml = { path = "../../third_party/ot61-browser/vendor/toml-1.2.3+spec-1.1.0" }
 toml_datetime = { path = "../../third_party/ot61-browser/vendor/toml_datetime-1.1.3+spec-1.1.0" }
 toml_edit = { path = "../../third_party/ot61-browser/vendor/toml_edit-0.25.21+spec-1.1.0" }
 toml_parser = { path = "../../third_party/ot61-browser/vendor/toml_parser-1.1.7+spec-1.1.0" }
 toml_writer = { path = "../../third_party/ot61-browser/vendor/toml_writer-1.2.0+spec-1.1.0" }
 topological-sort = { path = "../../third_party/ot61-swgl/vendor/topological-sort-0.1.0" }
-tower-service = { path = "../../third_party/ot61-browser/vendor/tower-service-0.3.3" }
-tracing = { path = "../../third_party/ot61-browser/vendor/tracing-0.1.44" }
-tracing-core = { path = "../../third_party/ot61-browser/vendor/tracing-core-0.1.36" }
 tracy-rs = { path = "../../third_party/ot61-swgl/vendor/tracy-rs-0.1.2" }
 trait-set = { path = "../../third_party/ot61-browser/vendor/trait-set-0.5.0" }
 transpose = { path = "../../third_party/ot61-browser/vendor/transpose-0.2.3" }
@@ -479,7 +462,6 @@ vello_cpu = { path = "../../third_party/ot61-browser/vendor/vello_cpu-0.2.0" }
 version_check = { path = "../../third_party/ot61-browser/vendor/version_check-0.9.5" }
 void = { path = "../../third_party/ot61-browser/vendor/void-1.0.2" }
 walkdir = { path = "../../third_party/ot61-browser/vendor/walkdir-2.5.1" }
-warp = { path = "../../third_party/ot61-browser/vendor/warp-0.4.4" }
 wasi = { path = "../../third_party/ot61-browser/stubs/wasi-0.11.1+wasi-snapshot-preview1" }
 wasm-bindgen = { path = "../../third_party/ot61-browser/stubs/wasm-bindgen-0.2.130" }
 web-sys = { path = "../../third_party/ot61-browser/stubs/web-sys-0.3.107" }
