@@ -42,6 +42,7 @@ on:
       - 'userland/x86_64-unknown-neoplutarch.json'
       - '.github/workflows/ot61-closure.yml'
       - 'scripts/ci-disk-guard.sh'
+      - 'scripts/check-vendored-file-size.sh'
       - 'tools/xtask/**'
       - 'rust-toolchain.toml'
       - 'Dockerfile'
@@ -75,6 +76,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      # OT-61 S0: GitHub warns on a file over 50 MiB and refuses one over
+      # 100 MiB; no vendored file may pass 50.
+      - name: No vendored file over 50 MiB
+        run: bash scripts/check-vendored-file-size.sh 50
 
       # The disk bound (Janus #214): a free-space floor before the build, a
       # budget for what it writes after, and the build dirs removed at the

@@ -1,0 +1,52 @@
+[workspace]
+members = ["crates/rtsan-standalone-sys", "tests/detection-tests"]
+resolver = "2"
+
+[workspace.package]
+authors = ["Stephan Eckes <stephan@neodsp.com>"]
+categories = ["development-tools"]
+edition = "2021"
+keywords = ["aerospace", "audio", "real-time", "robotics", "sanitizer"]
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/realtime-sanitizer/rtsan-standalone-rs"
+rust-version = "1.77.0"
+version = "0.3.0"
+
+[workspace.dependencies]
+rtsan-standalone = { path = "." }
+rtsan-standalone-macros = { version = "0.3.0", path = "crates/rtsan-standalone-macros" }
+rtsan-standalone-sys = { version = "0.3.0", path = "crates/rtsan-standalone-sys" }
+
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "Standalone RealtimeSanitizer for Rust"
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "rtsan-standalone"
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+rtsan-standalone-macros = { workspace = true }
+rtsan-standalone-sys = { workspace = true }
+
+[dev-dependencies]
+criterion = "0.5.1"
+libtest-mimic = "0.8.1"
+
+[features]
+default = ["prebuilt-libs"]
+prebuilt-libs = ["rtsan-standalone-sys/prebuilt-libs"]
+
+[[bench]]
+harness = false
+name = "rtsan_bench"
+
+[[test]]
+harness = false
+name = "detection_tests"
