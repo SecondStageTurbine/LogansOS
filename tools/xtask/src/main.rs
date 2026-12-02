@@ -9974,6 +9974,7 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
         WEBRENDER_BIN => Some(WEBRENDER_DIR),
         BROWSER_IO_BIN | BROWSER_IO_PEER_BIN => Some(BROWSER_APP_DIR),
         MOZJS_BIN => Some(MOZJS_DIR),
+        SCRIPT_PROBE_BIN => Some(SCRIPT_PROBE_DIR),
         _ => None,
     }
 }
@@ -9987,6 +9988,7 @@ fn is_standalone_std_dir(subdir: &str) -> bool {
         || subdir == WEBRENDER_DIR
         || subdir == BROWSER_APP_DIR
         || subdir == MOZJS_DIR
+        || subdir == SCRIPT_PROBE_DIR
 }
 
 fn build_servo_closure_smoke() -> Result<(), String> {
@@ -10822,10 +10824,11 @@ fn build_member_at_opt_level(
     if subdir == SWGL_DIR || subdir == WEBRENDER_DIR {
         swgl_cc_env(&mut cmd)?;
     }
-    if subdir == LAYOUT_SMOKE_DIR {
+    if subdir == LAYOUT_SMOKE_DIR || subdir == SCRIPT_PROBE_DIR {
         layout_cc_env(&mut cmd)?;
     }
-    if subdir == MOZJS_DIR {
+    // OT-61 S0's probe links SpiderMonkey as well as layout's C/C++.
+    if subdir == MOZJS_DIR || subdir == SCRIPT_PROBE_DIR {
         mozjs_cc_env(&mut cmd);
     }
     if is_standalone_std_dir(subdir) {
