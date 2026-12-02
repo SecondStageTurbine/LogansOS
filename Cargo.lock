@@ -1292,6 +1292,8 @@ name = "neo-worker"
 version = "0.0.1"
 dependencies = [
  "libneo",
+ "neo-edit-core",
+ "neo-editor",
  "neo-term-core",
  "neo-terminal",
  "neo-text",
