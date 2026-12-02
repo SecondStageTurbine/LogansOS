@@ -92,6 +92,8 @@ on a channel whose sender is gone at process exit). It gets a cross-family AAG l
 >   closure first and reports 0.7.0's alongside it.
 > - **D2: (a).** `mozjs`'s `intl` goes on (ICU, Unicode-3.0). S0 measures the size cost and lists which `Intl`
 >   paths script reaches.
+> - *S0's first count (2026-12-02):* in SpiderMonkey 153.6 `intl` is **Rust ICU4X** (`mozjs_icu_*` 153.6.0 and
+>   `icu_*` 2.1, Unicode-3.0), not C++ ICU4C, so D2 adds no new C++.
 > - **D3: (a).** `neo-layout-dom` stays as the kill-switch's static DOM until S4 is accepted; a consolidation build
 >   decides after.
 
