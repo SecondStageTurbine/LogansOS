@@ -107,6 +107,9 @@ Two of L0's 0.7.0 patches are carried to the 0.8.0 versions S0 needs. `verify-pa
   patches, applied unchanged (one hunk of `servo-paint-api`'s with fuzz, at the same `surfman` dependency). Each
   patch is the same size as its 0.7.0 original. `servo-layout`'s 0.7.0 patch is **not** carried: it is option A
   (layout without `servo-script`), which this rung replaces.
+- **`servo-script` 0.8.0, `navigator.platform`:** upstream defines `navigatorinfo::Platform()` only for Windows,
+  Linux/Android/FreeBSD, macOS and iOS, so the crate doesn't build for us. The patch adds a `neoplutarch` arm that
+  returns the empty string, which HTML allows. Which string LogansOS should report is left to the PL.
 
 ## The stub: `windows-sys`
 

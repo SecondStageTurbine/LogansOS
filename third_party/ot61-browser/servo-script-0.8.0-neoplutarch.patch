@@ -12,3 +12,23 @@ diff -ruN -I SPDX-License-Identifier -x .cargo-checksum.json -x .cargo-ok vendor
  
  [dependencies.webgpu_traits]
  version = "=0.8.0"
+diff -ruN -I SPDX-License-Identifier -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-0.8.0/dom/navigator/navigatorinfo.rs patched/servo-script-0.8.0/dom/navigator/navigatorinfo.rs
+--- vendor/servo-script-0.8.0/dom/navigator/navigatorinfo.rs
++++ patched/servo-script-0.8.0/dom/navigator/navigatorinfo.rs
+@@ -63,6 +64,16 @@
+     DOMString::from_static("iOS")
+ }
+ 
++// LogansOS: `navigator.platform` on target_os = "neoplutarch". HTML lets it be
++// the empty string or a string naming the platform; the empty string names
++// nothing a page can sniff. Which string LogansOS reports is the PL's call
++// (OT-61 S0 RETURN); until then it's empty.
++#[expect(non_snake_case)]
++#[cfg(target_os = "neoplutarch")]
++pub(crate) fn Platform() -> DOMString {
++    DOMString::new()
++}
++
+ #[expect(non_snake_case)]
+ pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
+     DOMString::from(user_agent)
