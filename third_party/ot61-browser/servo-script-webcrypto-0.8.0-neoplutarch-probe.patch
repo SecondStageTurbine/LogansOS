@@ -1,0 +1,12 @@
+diff -ruN -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-webcrypto-0.8.0/Cargo.toml patched/servo-script-webcrypto-0.8.0/Cargo.toml
+--- vendor/servo-script-webcrypto-0.8.0/Cargo.toml
++++ patched/servo-script-webcrypto-0.8.0/Cargo.toml
+@@ -187,7 +187,7 @@
+ optional = true
+ 
+ [dependencies.js]
+-version = "=0.26.13"
++version = "=0.26.14"
+ features = [
+     "intl",
+     "libz-sys",

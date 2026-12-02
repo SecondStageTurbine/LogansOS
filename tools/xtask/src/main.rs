@@ -9943,6 +9943,9 @@ const SWGL_GRANT_COMPOSITOR_BIN: &str = "swgl-grant-compositor";
 /// OT-61 L0/L1: Servo's layout without script, and the bundled-font backend.
 const LAYOUT_SMOKE_BIN: &str = "layout-smoke";
 const LAYOUT_SMOKE_DIR: &str = "userland/layout-smoke";
+/// OT-61 S0 (probe branch only): Servo 0.8.0's layout + script closure.
+const SCRIPT_PROBE_BIN: &str = "script-closure-probe";
+const SCRIPT_PROBE_DIR: &str = "userland/script-closure-probe";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -10288,9 +10291,12 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
             LAYOUT_SMOKE_DIR,
         ),
         [a] if a == "--mozjs" => (MOZJS_BIN, &[MOZJS_BIN], MOZJS_DIR),
+        // `--script`: OT-61 S0's probe, Servo 0.8.0's layout + script
+        // closure (probe branch only).
+        [a] if a == "--script" => (SCRIPT_PROBE_BIN, &[SCRIPT_PROBE_BIN], SCRIPT_PROBE_DIR),
         _ => {
             return Err(
-                "usage: cargo xtask ot61-closure-build [--stylo | --crt | --layout | --mozjs]"
+                "usage: cargo xtask ot61-closure-build [--stylo | --crt | --layout | --mozjs | --script]"
                     .to_string(),
             );
         }

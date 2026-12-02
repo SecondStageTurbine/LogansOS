@@ -1,0 +1,11 @@
+--- patched/servo-script-0.8.0/Cargo.toml (S0, the webdriver patch)
++++ patched/servo-script-0.8.0/Cargo.toml (probe branch, the mozjs pin)
+@@ -210,7 +210,7 @@
+ version = "0.15"
+ 
+ [dependencies.js]
+-version = "=0.26.13"
++version = "=0.26.14"
+ features = [
+     "intl",
+     "libz-sys",
