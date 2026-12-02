@@ -247,3 +247,4 @@ ran, or was meant to, and pushed no RETURN.
   **409** (Jarvis, the C3c-2 THINK design read), to re-queue when the PM resumes, folded into #113/#116's
   cross-family lens.
 RELAY 414 | jarvis | GPT-6-Luna | high | Plans/DISPATCH-2026-11-18-relay-414-pr117-consolidation-review.md | #117 consolidation code review at `474c19e7`; RETURN `Plans/RETURN-2026-11-18-pr117-review-jarvis.md` on `codex/pr117-review-jarvis` **RETURNED 2026-11-18** (`23b8529e` on `codex/pr117-review-jarvis`, banked 2026-12-01): all pass except one doc FAIL, the Slice B runbook's old footprint label; fixed on main in the same commit.
+RELAY 415 | janus | GPT-6-Luna | high | Plans/DISPATCH-2026-12-02-relay-415-pr119-dns-review.md | #119 DNS name fix (S3) code review at `ee552fe5`; RETURN `Plans/RETURN-2026-12-02-pr119-review-janus.md` on `codex/pr119-review-janus`
