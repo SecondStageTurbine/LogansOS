@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "neo-editor"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "OT-67 E2: the text editor app's logic, text layer and drawing (no_std + alloc); neo-worker's editor-app runs it"
+
+[lib]
+name = "neo_editor"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+# E1: the gap buffer, undo, cursor moves, find, line endings, the wrap cache.
+neo-edit-core = { path = "../neo-edit-core" }
+# T0: Inter (D2), drawn behind the TextLayer trait (THINK §4.1).
+neo-text = { path = "../neo-text", features = ["inter"] }
