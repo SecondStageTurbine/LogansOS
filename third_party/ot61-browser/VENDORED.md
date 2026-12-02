@@ -94,6 +94,16 @@ Each patch adds `default-features = false` to that one dependency, the same chan
 `servo-embedder-traits` 0.7.0. Both crates use only `webdriver`'s types. `verify-patches.sh` reproduces both
 copies from the published `.crate`.
 
+Two of L0's 0.7.0 patches are carried to the 0.8.0 versions S0 needs. `verify-patches.sh` reproduces both copies.
+
+- **`servo-allocator` 0.8.0:** neo-std-pal's `SyscallHeap` as the allocator on `target_os = "neoplutarch"`, as
+  for 0.7.0. 0.8.0 chooses its `libc` arm with a `jemalloc_enabled` cfg, so the arm gains
+  `not(target_os = "neoplutarch")`. It also needs one new item, `libc_compat`: the C `malloc`, `free` and
+  `realloc` that `servo-fonts`' FreeType handle allocates with. On our target those are neo-crt's, declared
+  `extern "C"`.
+- **`stylo` 0.23.0:** the same two changes as 0.22.0's patch (`PlatformThreadHandle`'s no-op branch, and no
+  `build.py` copy outside `OUT_DIR`), with an SPDX line on every `.rs` and `.toml` file, as 0.22.0's copy has.
+
 ## The stub: `windows-sys`
 
 `stubs/windows-sys-0.61.2/` is **not** the published crate. It is an empty crate (its `src/lib.rs` is one doc line)
@@ -904,6 +914,7 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | schemars (stub) | 0.9.0 | MIT | github.com/GREsau/schemars | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | schemars (stub) | 1.2.3 | MIT | github.com/GREsau/schemars | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | servo-allocator (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `380a2edcbdd9d91d59149f96433a7f1b2d3b128cd0c4055474bca1b76cb22fc1` |
+| servo-allocator (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `f048cc67956d7ec4f65a2b510b5a60443d3f4eb582218a55b3a736822cc2a5a2` |
 | servo-base (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `c1bbfbafceeefb49538b928ea7a31c798d15c058ef90d9e2af233f54a4d15fa6` |
 | servo-embedder-traits (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `5f14bbb2593cb2ee9d076b53672703064f30593d6bdb4fab34cd5c0dc6d6da5c` |
 | servo-embedder-traits (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `76d97f10b2d5979cd0ff330ab257a69addcf08e853811f6f97ff12db5f7468af` |
@@ -917,6 +928,7 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | signal-hook-registry (stub) | 1.4.8 | MIT OR Apache-2.0 | github.com/vorner/signal-hook | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | simd_helpers (stub) | 0.1.1 | MIT | github.com/lu-zero/simd_helpers | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | stylo (patched) | 0.22.0 | MPL-2.0 | github.com/servo/stylo | `34d25f741765a0bdb894f8271852e633299352d8` | `7a255e46af2478628c48daab3774090caabd7812b1dd3ca98801c2b9c53491ed` |
+| stylo (patched) | 0.23.0 | MPL-2.0 | github.com/servo/stylo | `2dca34592ced37c6aa01733e94206a767194cf9d` | `84fe6be1e185e318b93be8f1e025667c196584a9bc9d5b7aca34bba4a07fb488` |
 | surfman (stub) | 0.14.0 | MIT OR Apache-2.0 OR MPL-2.0 | github.com/servo/surfman | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | target-features (stub) | 0.1.6 | MIT OR Apache-2.0 | github.com/calebzulawski/target-features | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | tempfile (stub) | 3.27.0 | MIT OR Apache-2.0 | github.com/Stebalien/tempfile | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
@@ -969,6 +981,8 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | zlib-rs (stub) | 0.6.8 | Zlib | github.com/trifectatechfoundation/zlib-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | zlib-rs (stub) | 0.6.9 | Zlib | github.com/trifectatechfoundation/zlib-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | zune-inflate (stub) | 0.2.54 | MIT OR Apache-2.0 OR Zlib | — | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+
+¹ Published without `.cargo_vcs_info.json` (precomputed-hash 0.1.1, swapper 0.1.0, unicode_categories 0.1.1, void 1.0.2); its integrity is the crates.io checksum.
 
 ¹ Published without `.cargo_vcs_info.json` (precomputed-hash 0.1.1, swapper 0.1.0, unicode_categories 0.1.1, void 1.0.2); its integrity is the crates.io checksum.
 
