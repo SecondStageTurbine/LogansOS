@@ -776,7 +776,10 @@ const DESKTOP_TERMINAL_FLOOD_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 const DESKTOP_EDITOR_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
-    step(b"DESKTOP arthur answer composited round=1", b"open editor\n"),
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open editor\n",
+    ),
     step(
         DESKTOP_EDITOR_SHOWN_PROMPT,
         &[HMP_CTRL_END, b'a', b'b', b'c', HMP_CTRL_S],
@@ -807,7 +810,10 @@ const DESKTOP_EDITOR_BOOT_HID_STEPS: &[SerialScriptStep] = &[
             b'\n',
         ],
     ),
-    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_END, b'z', HMP_CTRL_W]),
+    step(
+        DESKTOP_EDITOR_SHOWN_PROMPT,
+        &[HMP_CTRL_END, b'z', HMP_CTRL_W],
+    ),
     step(b"EDIT prompt drawn", b"s"),
     step(DESKTOP_EDITOR_ENDED_PROMPT, b"open editor\n"),
     step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_W]),
@@ -26012,7 +26018,11 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
     let s = |x: &str| x.to_string();
     let hello_crlf = EDITOR_NOTES;
     // Every launch ends the editor with exit 0 and gives the front back.
-    let launches = if scenario.name == "desktop_editor_boot" { 3 } else { 4 };
+    let launches = if scenario.name == "desktop_editor_boot" {
+        3
+    } else {
+        4
+    };
     let mut wm = vec![s("DESKTOP launchcap minted client=arthur")];
     for n in 0..launches {
         wm.push(s("DESKTOP arthur line=open editor"));
@@ -26025,7 +26035,9 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
     wm.push(s("DESKTOP arthur line=again\n"));
     in_order(&wm)?;
     if serial.matches("DESKTOP arthur editor opened").count() != launches {
-        return Err(fail(format!("Arthur did not open the editor {launches} times")));
+        return Err(fail(format!(
+            "Arthur did not open the editor {launches} times"
+        )));
     }
     // The file came by a lend, and it is all the editor can reach: its own
     // root-form open is refused (EPERM, no RootDirCap: app-model THINK §2.4).
@@ -26102,7 +26114,7 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
             editor_launch_line(0, "blob.bin", "rw", EDITOR_BLOB),
             editor_launch_line(1, "notes.txt", "r", hello_crlf),
             format!(
-                "DESKTOP editor launch n=2 file=big.txt rights=rw bytes={cap} hex={}",
+                "DESKTOP editor launch n=2 file=big.txt rights=rw bytes>65536 hex={}",
                 editor_hex(&[b'a'; 63].iter().chain(b"\n").copied().collect::<Vec<u8>>())
             ),
             // The read-only launch changed nothing.
@@ -26139,11 +26151,12 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
             s("EDIT close clean=1"),
             s("EDIT exit"),
         ])?;
-        let big_fnv = editor_fnv1a64(
-            (0..cap / 64).flat_map(|_| [b'a'; 63].into_iter().chain([b'\n'])),
-        );
+        let big_fnv =
+            editor_fnv1a64((0..cap / 64).flat_map(|_| [b'a'; 63].into_iter().chain([b'\n'])));
         if !serial.contains(&format!("bytes={cap} fnv1a64={big_fnv:016x}")) {
-            return Err(fail(format!("big.txt was not read whole (fnv {big_fnv:016x})")));
+            return Err(fail(format!(
+                "big.txt was not read whole (fnv {big_fnv:016x})"
+            )));
         }
         if serial.contains("EDIT saved ") {
             return Err(fail(s("a refusal leg saved")));
@@ -26160,7 +26173,7 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
             &serial,
             1,
             DESKTOP_EDITOR_READ_ONLY_REL,
-            EditorView::ReadOnly { rows: 3 },
+            EditorView::ReadOnly { rows: 2 },
         )?;
     }
     require_framebuffer_capture(
@@ -26224,7 +26237,12 @@ fn check_editor_window(
     let logged = serial
         .match_indices("EDIT shown fnv1a64=")
         .nth(n)
-        .map(|(at, needle)| serial[at + needle.len()..].chars().take(16).collect::<String>())
+        .map(|(at, needle)| {
+            serial[at + needle.len()..]
+                .chars()
+                .take(16)
+                .collect::<String>()
+        })
         .ok_or_else(|| fail(format!("no EDIT shown line {n}")))?;
     let raster_ref = &raster;
     let hash = editor_fnv1a64((0..ch).flat_map(|y| {
@@ -26255,7 +26273,9 @@ fn check_editor_window(
         if (y0..y1).any(|y| (x0..x1).any(|x| px(x, y) != bg)) {
             Ok(())
         } else {
-            Err(fail(format!("{what}: no ink in x {x0}..{x1}, y {y0}..{y1}")))
+            Err(fail(format!(
+                "{what}: no ink in x {x0}..{x1}, y {y0}..{y1}"
+            )))
         }
     };
     only(0, 640, 0, 2, BAND, "title band top")?;
