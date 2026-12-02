@@ -940,6 +940,15 @@ trap-mining rule, the concurrency pitfall bank, and this survey rule:
   is present, and its claims hold (licenses and dates, CP classes and discriminators, or traps and their
   discriminators). A missing section is a FAIL of that item.
 
+**Every cross-family review relay also asks whether anything was weakened (PL standing rule, 2026-12-02).** One
+checklist item, in every review of a build: *did this change weaken any test, budget, timeout or guard?* The
+reviewer lists each one it finds, pass or fail: a test ignored or deleted, an assert loosened, a time limit or size
+budget raised, a check made non-blocking, a guard bypassed. Weakening with a stated reason in the PR body can pass;
+silent weakening fails. Why: AI-written changes can reach green by cutting corners that ordinary tests don't see
+(J.c., 2026-12-02, after a field report). Hard checks beat good prompts, and a second model checking for exactly
+this is one of them. Mechanical guards for the same thing are steps S16–S21 of
+`Plans/PLAN-2026-12-02-robustness-survey.md`.
+
 ## NeoPlutarch RAG — Semantic Code Search
 
 A local semantic-search index of this repo is available at http://127.0.0.1:8404. Coders run
