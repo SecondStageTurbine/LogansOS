@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "9aa5b7d0556ccdb6cb679c91277cc962dfa3c094"
+  },
+  "path_in_vcs": "crates/rtsan-standalone-sys"
+}
