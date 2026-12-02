@@ -180,6 +180,14 @@ name = "cfg-if"
 version = "1.0.5"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+
+[[package]]
+name = "cgl"
+version = "0.3.2"
+
+[[package]]
 name = "chacha20"
 version = "0.10.2"
 dependencies = [
@@ -200,6 +208,14 @@ dependencies = [
 [[package]]
 name = "chrono"
 version = "0.4.45"
+dependencies = [
+ "iana-time-zone",
+ "js-sys",
+ "num-traits",
+ "serde",
+ "wasm-bindgen",
+ "windows-link",
+]
 
 [[package]]
 name = "cobs"
@@ -519,6 +535,10 @@ dependencies = [
 [[package]]
 name = "equivalent"
 version = "1.0.3"
+
+[[package]]
+name = "errno"
+version = "0.3.15"
 
 [[package]]
 name = "etagere"
@@ -875,6 +895,10 @@ name = "hyper-util"
 version = "0.1.21"
 
 [[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+
+[[package]]
 name = "icu_casemap"
 version = "2.4.0"
 dependencies = [
@@ -1182,6 +1206,10 @@ version = "0.1.1"
 [[package]]
 name = "linked_list_allocator"
 version = "0.10.6"
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
 
 [[package]]
 name = "litemap"
@@ -1495,6 +1523,10 @@ name = "objc2"
 version = "0.6.5"
 
 [[package]]
+name = "objc2-app-kit"
+version = "0.3.2"
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 
@@ -1504,6 +1536,26 @@ version = "0.3.2"
 
 [[package]]
 name = "objc2-core-text"
+version = "0.3.2"
+
+[[package]]
+name = "objc2-core-video"
+version = "0.3.2"
+
+[[package]]
+name = "objc2-foundation"
+version = "0.3.2"
+
+[[package]]
+name = "objc2-io-surface"
+version = "0.3.2"
+
+[[package]]
+name = "objc2-metal"
+version = "0.3.2"
+
+[[package]]
+name = "objc2-quartz-core"
 version = "0.3.2"
 
 [[package]]
@@ -1919,6 +1971,9 @@ version = "2.1.3"
 [[package]]
 name = "rustc_version"
 version = "0.4.1"
+dependencies = [
+ "semver",
+]
 
 [[package]]
 name = "rustfft"
@@ -1930,6 +1985,17 @@ dependencies = [
  "primal-check",
  "strength_reduce",
  "transpose",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.6"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
 ]
 
 [[package]]
@@ -2014,6 +2080,10 @@ dependencies = [
  "to_shmem",
  "to_shmem_derive",
 ]
+
+[[package]]
+name = "semver"
+version = "1.0.28"
 
 [[package]]
 name = "serde"
@@ -3330,6 +3400,30 @@ version = "2.6.1"
 [[package]]
 name = "surfman"
 version = "0.14.0"
+dependencies = [
+ "bitflags",
+ "cfg_aliases",
+ "cgl",
+ "euclid",
+ "fnv",
+ "gl_generator",
+ "glow",
+ "libc",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-io-surface",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "raw-window-handle",
+ "wayland-sys",
+ "winapi",
+ "wio",
+ "x11-dl",
+]
 
 [[package]]
 name = "svg_fmt"
@@ -3402,6 +3496,13 @@ dependencies = [
 [[package]]
 name = "tempfile"
 version = "3.27.0"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix",
+ "windows-sys",
+]
 
 [[package]]
 name = "tendril"
@@ -3827,6 +3928,10 @@ name = "wasm-bindgen"
 version = "0.2.130"
 
 [[package]]
+name = "wayland-sys"
+version = "0.31.11"
+
+[[package]]
 name = "web-sys"
 version = "0.3.107"
 
@@ -3929,6 +4034,9 @@ version = "0.3.9"
 [[package]]
 name = "winapi-util"
 version = "0.1.11"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "windows"
@@ -3947,6 +4055,13 @@ name = "winnow"
 version = "1.0.5"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "wio"
+version = "0.2.2"
+dependencies = [
+ "winapi",
 ]
 
 [[package]]
@@ -4007,6 +4122,10 @@ version = "0.2.0"
 dependencies = [
  "wuff",
 ]
+
+[[package]]
+name = "x11-dl"
+version = "2.21.0"
 
 [[package]]
 name = "xml"

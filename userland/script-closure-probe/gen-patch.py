@@ -11,6 +11,12 @@ patched mozjs crates (the product build's), ot61-browser's patched/, stubs/
 and vendor/, ot61-swgl's patched/ and vendor/, ot61-mozjs's vendor/. With a
 Cargo.lock (resolved against the full table first), only the packages in it
 are listed, so the build prints no "patch was not used" warnings.
+
+vendor/ wins over stubs/ here, unlike layout-smoke's table: S0 vendored the
+real chrono, rustc_version and tempfile because the 0.8.0 graph compiles them
+(tempfile also in a build script), where L0's graph did not. The exception is
+hyper-util, whose stub is L0's hand-written one (the one type servo-net-traits
+names, without the client's sockets).
 """
 import os
 import sys
@@ -21,12 +27,14 @@ tp = os.path.normpath(os.path.join(here, "..", "..", "third_party"))
 ORDER = [
     "ot61-mozjs/patched",
     "ot61-browser/patched",
-    "ot61-browser/stubs",
     "ot61-browser/vendor",
+    "ot61-browser/stubs",
     "ot61-swgl/patched",
     "ot61-swgl/vendor",
     "ot61-mozjs/vendor",
 ]
+
+STUB_WINS = {"hyper-util"}
 
 keep = None
 if len(sys.argv) > 1:
@@ -47,6 +55,9 @@ for tree in ORDER:
         if not pkg or not isinstance(pkg.get("version"), str):
             continue
         key = (pkg["name"], pkg["version"])
+        if tree == "ot61-browser/stubs" and pkg["name"] in STUB_WINS:
+            found[key] = os.path.relpath(os.path.join(root, d), here)
+            continue
         if keep is not None and key not in keep:
             continue
         found.setdefault(key, os.path.relpath(os.path.join(root, d), here))
