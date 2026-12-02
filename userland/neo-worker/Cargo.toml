@@ -24,6 +24,9 @@ neo-text = { path = "../neo-text", features = ["inter"], optional = true }
 # L1a.3: the terminal window's session and renderer, and the term page.
 neo-terminal = { path = "../neo-terminal", optional = true }
 neo-term-core = { path = "../neo-term-core", optional = true }
+# OT-67 E2: the editor window's logic and drawing, and its text core.
+neo-editor = { path = "../neo-editor", optional = true }
+neo-edit-core = { path = "../neo-edit-core", optional = true }
 
 [features]
 default = []
@@ -56,6 +59,20 @@ terminal-app = [
     "libneo/atrium-launch",
     "libneo/atrium-terminal",
 ]
+# OT-67 E2: the text editor window (src/editor_app.rs), a client of the WM's
+# table (MODULE_EDITOR = 7). It edits the one file handle the WM hands it and
+# saves through W1 (SYS_FILE_REPLACE)
+# (docs/THINK-2026-10-29-ot67-editor.md §2-§5, §7).
+editor-app = [
+    "dep:neo-editor",
+    "dep:neo-edit-core",
+    "libneo/atrium-damage",
+    "libneo/atrium-launch",
+    "libneo/atrium-editor",
+]
+# The editor's buffer is the one a WM with `desktop-resize` imports (1280 x
+# 800, the window at its top left); off, it is exactly the window.
+editor-desktop-resize = ["editor-app"]
 # The terminal parks in SYS_WAIT_ANY between wakes (for an image whose WM and
 # Arthur park too, `desktop-park`); off, it scans and yields each pass.
 terminal-park = ["terminal-app"]
