@@ -85,6 +85,15 @@ Upstreamable as an opt-out.
 Each source file of the copy also starts with its SPDX line (`MPL-2.0`, the crate's licence and the notice every
 file already carries), as `parking_lot_core`'s do: a patched crate is checked like first-party code.
 
+## The patches: no WebDriver server in the content process (OT-61 S0)
+
+`servo-embedder-traits` 0.8.0 and `servo-script` 0.8.0 depend on `webdriver` 0.54.0 with its default features. The
+default `server` feature builds a WebDriver HTTP server on `warp`, which turns on tokio's `net` and so compiles
+`mio` and `socket2`. Neither has a `neoplutarch` backend, and a content process must never open a socket (C2).
+Each patch adds `default-features = false` to that one dependency, the same change L0 made to
+`servo-embedder-traits` 0.7.0. Both crates use only `webdriver`'s types. `verify-patches.sh` reproduces both
+copies from the published `.crate`.
+
 ## The stub: `windows-sys`
 
 `stubs/windows-sys-0.61.2/` is **not** the published crate. It is an empty crate (its `src/lib.rs` is one doc line)
@@ -897,11 +906,13 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | servo-allocator (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `380a2edcbdd9d91d59149f96433a7f1b2d3b128cd0c4055474bca1b76cb22fc1` |
 | servo-base (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `c1bbfbafceeefb49538b928ea7a31c798d15c058ef90d9e2af233f54a4d15fa6` |
 | servo-embedder-traits (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `5f14bbb2593cb2ee9d076b53672703064f30593d6bdb4fab34cd5c0dc6d6da5c` |
+| servo-embedder-traits (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `76d97f10b2d5979cd0ff330ab257a69addcf08e853811f6f97ff12db5f7468af` |
 | servo-fonts (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `871ff64ee0d5269a3caeae5c0e758d8e0579987e0187edf86ae0307103359051` |
 | servo-fonts-traits (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `d15da891032b58554795f50b914877cc166eb54665b469cc2df4579307e98d6a` |
 | servo-layout (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `675bf3cb0127b58dde2d072f783c2c57d92c271abd037bc76c781a778af285f4` |
 | servo-paint-api (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `fe5e606d34334b4baccb14d912172e997a3d7dd1c0d19cb2bbd2bb38e5a6c369` |
 | servo-script (stub) | 0.7.0 | MPL-2.0 | github.com/servo/servo | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| servo-script (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `b6c3e52be4165b3f98b992f384156b049d30b769004a96cf52903ea27cd32f9b` |
 | servo-url (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `0b34391568393f40ab8a3b3b7cf41d1fff397ece39e7b0c651a3b513852bb6f5` |
 | signal-hook-registry (stub) | 1.4.8 | MIT OR Apache-2.0 | github.com/vorner/signal-hook | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | simd_helpers (stub) | 0.1.1 | MIT | github.com/lu-zero/simd_helpers | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
@@ -958,6 +969,8 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | zlib-rs (stub) | 0.6.8 | Zlib | github.com/trifectatechfoundation/zlib-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | zlib-rs (stub) | 0.6.9 | Zlib | github.com/trifectatechfoundation/zlib-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | zune-inflate (stub) | 0.2.54 | MIT OR Apache-2.0 OR Zlib | — | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+
+¹ Published without `.cargo_vcs_info.json` (precomputed-hash 0.1.1, swapper 0.1.0, unicode_categories 0.1.1, void 1.0.2); its integrity is the crates.io checksum.
 
 ¹ Published without `.cargo_vcs_info.json` (precomputed-hash 0.1.1, swapper 0.1.0, unicode_categories 0.1.1, void 1.0.2); its integrity is the crates.io checksum.
 
