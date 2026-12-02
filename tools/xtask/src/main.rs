@@ -275,6 +275,13 @@ const DESKTOP_APPS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_TERMINAL_SHELL_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_shell_boot.ppm";
 const DESKTOP_TERMINAL_ECHO_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_echo_boot.ppm";
 const DESKTOP_TERMINAL_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_flood_boot.ppm";
+// OT-67 E2: the editor scenarios' end views, and their window captures.
+const DESKTOP_EDITOR_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_editor_boot.ppm";
+const DESKTOP_EDITOR_REOPEN_REL: &str = "target/neo-test/desktop_editor_reopen.ppm";
+const DESKTOP_EDITOR_REFUSALS_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_editor_refusals_boot.ppm";
+const DESKTOP_EDITOR_NOT_TEXT_REL: &str = "target/neo-test/desktop_editor_not_text.ppm";
+const DESKTOP_EDITOR_READ_ONLY_REL: &str = "target/neo-test/desktop_editor_read_only.ppm";
 const DESKTOP_APPS_HANG_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_hang_boot.ppm";
 const DESKTOP_APPS_STALL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_stall_boot.ppm";
 const DESKTOP_APPS_DROP_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_drop_boot.ppm";
@@ -756,6 +763,101 @@ const DESKTOP_TERMINAL_FLOOD_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"TERM child ended", &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
+/// OT-67 E2, `desktop_editor_boot`: Arthur's `open editor` launches the
+/// editor on `notes.txt` (`Hello\r\nworld\r\n`, laid on the volume by
+/// [`editor_fixture_files`]). Ctrl+End, `abc`, Ctrl+S saves through W1. A
+/// click at the screen centre (where the pointer starts: client (278, 169),
+/// below the text) puts the cursor at the end of the last line; `!` and
+/// Ctrl+W ask; Esc cancels; Ctrl+W and `d` close without saving. The second
+/// `open editor` (the pointer moved off the window first) reads the saved
+/// file back: its window is captured, and Ctrl+End, `z`, Ctrl+W and `s` save
+/// and close. The third shows the WM's read-back of that save, and Ctrl+W
+/// closes it at once (nothing unsaved).
+const DESKTOP_EDITOR_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP arthur answer composited round=1", b"open editor\n"),
+    step(
+        DESKTOP_EDITOR_SHOWN_PROMPT,
+        &[HMP_CTRL_END, b'a', b'b', b'c', HMP_CTRL_S],
+    ),
+    step(
+        b"EDIT saved ret=0 bytes=17",
+        &[HMP_CTRL_HOME, HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(b"EDIT pointer press line=3 col=4", &[b'!', HMP_CTRL_W]),
+    step(b"EDIT prompt drawn", b"\x1b"),
+    step(b"EDIT prompt answer=cancel", &[HMP_CTRL_W]),
+    step(b"EDIT prompt drawn", b"d"),
+    step(
+        DESKTOP_EDITOR_ENDED_PROMPT,
+        &[
+            HMP_POINTER_OFF_WINDOW,
+            b'o',
+            b'p',
+            b'e',
+            b'n',
+            b' ',
+            b'e',
+            b'd',
+            b'i',
+            b't',
+            b'o',
+            b'r',
+            b'\n',
+        ],
+    ),
+    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_END, b'z', HMP_CTRL_W]),
+    step(b"EDIT prompt drawn", b"s"),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, b"open editor\n"),
+    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_W]),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, b"again\n"),
+];
+/// OT-67 E2, `desktop_editor_refusals_boot`: four launches, each closed with
+/// Ctrl+W once its window is up. `blob.bin` (a NUL byte) is refused ("this
+/// isn't a text file", §3.4), and a key and Ctrl+S do nothing. `notes.txt`
+/// through a handle without WRITE is a read-only view (D6): `x` is refused,
+/// Ctrl+S is unavailable. `big.txt`, exactly 4 MiB, opens, and `x` is refused
+/// whole (D7). The last launch is the notes again: the WM's read-back shows
+/// the read-only launch changed nothing.
+const DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            HMP_POINTER_OFF_WINDOW,
+            b'o',
+            b'p',
+            b'e',
+            b'n',
+            b' ',
+            b'e',
+            b'd',
+            b'i',
+            b't',
+            b'o',
+            b'r',
+            b'\n',
+        ],
+    ),
+    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[b'x', HMP_CTRL_S, HMP_CTRL_W]),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, b"open editor\n"),
+    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[b'x', HMP_CTRL_S]),
+    step(b"EDIT save unavailable reason=read-only", &[HMP_CTRL_W]),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, b"open editor\n"),
+    step(DESKTOP_EDITOR_SHOWN_PROMPT, b"x"),
+    step(b"EDIT edit refused reason=cap", &[HMP_CTRL_W]),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, b"open editor\n"),
+    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_W]),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, b"again\n"),
+];
+/// The editor's line once its first frame after reading the file is with
+/// the WM (the commit's reply came back).
+const DESKTOP_EDITOR_SHOWN_PROMPT: &[u8] = b"EDIT shown fnv1a64=";
+/// The WM's line once an ended editor is reaped: only then may the next
+/// `open editor` launch one (one instance per app).
+const DESKTOP_EDITOR_ENDED_PROMPT: &[u8] = b"DESKTOP apps client ended client=3";
 /// OT-88 A1a, per-client faults: the probe app exits 7 after its first key.
 /// The WM ends that client alone and gives the front back to Arthur, whose
 /// next line is exactly `again`.
@@ -1043,7 +1145,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 54] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 56] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1223,6 +1325,32 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 54] = [
         DESKTOP_TERMINAL_FLOOD_BOOT_CAPTURE_REL,
         b"again\n",
     ),
+    // OT-67 E2: the editor. Its window is captured when the reopened file's
+    // first frame is up (step 10); the refusals' when the not-text notice
+    // and the read-only view are (steps 3 and 5).
+    DesktopScenario {
+        long_timeout: true,
+        captures: &[(10, DESKTOP_EDITOR_SHOWN_PROMPT, DESKTOP_EDITOR_REOPEN_REL)],
+        ..desktop(
+            "desktop_editor_boot",
+            DESKTOP_EDITOR_BOOT_HID_STEPS,
+            DESKTOP_EDITOR_BOOT_CAPTURE_REL,
+            b"again\n",
+        )
+    },
+    DesktopScenario {
+        long_timeout: true,
+        captures: &[
+            (3, DESKTOP_EDITOR_SHOWN_PROMPT, DESKTOP_EDITOR_NOT_TEXT_REL),
+            (5, DESKTOP_EDITOR_SHOWN_PROMPT, DESKTOP_EDITOR_READ_ONLY_REL),
+        ],
+        ..desktop(
+            "desktop_editor_refusals_boot",
+            DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS,
+            DESKTOP_EDITOR_REFUSALS_BOOT_CAPTURE_REL,
+            b"again\n",
+        )
+    },
     desktop(
         "desktop_apps_hang_boot",
         DESKTOP_APPS_HANG_BOOT_HID_STEPS,
@@ -4431,6 +4559,23 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_terminal_flood_boot",
         feature: "neo-test-desktop-terminal-flood-boot",
         user_feature: Some("desktop-terminal-flood-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-67 E2: the editor on a file it was handed: type, save through
+        // W1, the close prompt's three answers, the reopen read back.
+        name: "desktop_editor_boot",
+        feature: "neo-test-desktop-editor-boot",
+        user_feature: Some("desktop-editor-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-67 E2: not text refused, a read-only view (D6), the cap (D7).
+        name: "desktop_editor_refusals_boot",
+        feature: "neo-test-desktop-editor-refusals-boot",
+        user_feature: Some("desktop-editor-refusals-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9182,6 +9327,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-terminal-flood-boot-test") => {
             vec!["atrium-terminal", "desktop-home-boot-test"]
         }
+        // OT-67 E2: Home's WM with the editor in its client table, and the
+        // scenario's launch table (`editor_launch`).
+        Some("desktop-editor-boot-test") => vec!["editor-boot-test"],
+        Some("desktop-editor-refusals-boot-test") => vec!["editor-refusals-test"],
         // M2: neo-init drives the encrypted scenario, so it needs the marker
         // feature that selects the falsifiable driver (arthur_memory_encrypted_tests).
         // Previously this was empty, so the M2 scenario ran the default no-op driver
@@ -9342,6 +9491,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // terminal's buffer is the size it imports.
         Some("lock-terminal-test") => vec!["terminal-test-echo", "desktop-resize"],
         Some("desktop-terminal-flood-boot-test") => vec!["terminal-test-flood"],
+        // OT-67 E2: the worker is the editor.
+        Some("desktop-editor-boot-test") | Some("desktop-editor-refusals-boot-test") => {
+            vec!["editor-app"]
+        }
         Some("desktop-apps-hang-boot-test") => vec!["probe-app-hang-reply"],
         Some("desktop-apps-stall-boot-test") => vec!["probe-app-stall-handshake"],
         Some("desktop-apps-drop-boot-test") => vec!["probe-app-drop-reply"],
@@ -9525,6 +9678,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-terminal",
+        ],
+        // OT-67 E2: Home's Arthur, who opens the editor on `open editor`.
+        Some("desktop-editor-boot-test") | Some("desktop-editor-refusals-boot-test") => vec![
+            "desktop-session-boot-test",
+            "desktop-home",
+            "atrium-editor",
         ],
         Some("desktop-apps-flood-boot-test") => vec![
             "desktop-session-boot-test",
@@ -17946,6 +18105,14 @@ const HMP_SUPER_TAB: u8 = 0x9D;
 /// L1a.3: the terminal's End process (Ctrl+Shift+C) and Ctrl+D.
 const HMP_CTRL_SHIFT_C: u8 = 0xB0;
 const HMP_CTRL_D: u8 = 0xB1;
+/// OT-67 E2: the editor's Save, Close, document start and end, and a move
+/// of the pointer off the editor's window (from the screen centre to
+/// (560, 540), left of the frame at x 674).
+const HMP_CTRL_S: u8 = 0xB2;
+const HMP_CTRL_W: u8 = 0xB3;
+const HMP_CTRL_HOME: u8 = 0xB4;
+const HMP_CTRL_END: u8 = 0xB5;
+const HMP_POINTER_OFF_WINDOW: u8 = 0xB6;
 
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
@@ -17987,6 +18154,11 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
         HMP_SUPER_TAB => Some("sendkey meta_l-tab\n"),
         HMP_CTRL_SHIFT_C => Some("sendkey ctrl-shift-c\n"),
         HMP_CTRL_D => Some("sendkey ctrl-d\n"),
+        HMP_CTRL_S => Some("sendkey ctrl-s\n"),
+        HMP_CTRL_W => Some("sendkey ctrl-w\n"),
+        HMP_CTRL_HOME => Some("sendkey ctrl-home\n"),
+        HMP_CTRL_END => Some("sendkey ctrl-end\n"),
+        HMP_POINTER_OFF_WINDOW => Some("mouse_move -400 0\n"),
         0x03 => Some("mouse_button 1\n"),
         0x04 => Some("mouse_button 0\n"),
         0x05 => Some("mouse_move 7 3\n"),
@@ -18282,6 +18454,9 @@ fn virtio_accel_host_binary() -> PathBuf {
 
 fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
     scenario.name.starts_with("phase3_")
+        // OT-67 E2: the boot NeoFS volume with the editor's files.
+        || scenario.name == "desktop_editor_boot"
+        || scenario.name == "desktop_editor_refusals_boot"
         || scenario.name == "ot90_stuck_disk"
         || scenario.name == "ot90_stuck_sink_off"
         || scenario.name == "ot90_stuck_sink_restart"
@@ -18858,6 +19033,21 @@ fn prepare_storage_disk(scenario_name: &str) -> Result<PathBuf, String> {
                 ],
             );
         }
+        if scenario_name == "desktop_editor_boot" || scenario_name == "desktop_editor_refusals_boot"
+        {
+            let files = editor_fixture_files(scenario_name)?;
+            let files: Vec<(&str, &Path)> = files
+                .iter()
+                .map(|(name, path)| (*name, path.as_path()))
+                .collect();
+            return prepare_neofs_storage_disk_with_payload_files(
+                &path,
+                variant,
+                None,
+                &[],
+                &files,
+            );
+        }
         if scenario_name == "infer_embedding_oob_rejected" {
             let model = prepare_valid_neomc_fixture_mkdir(scenario_name, "valid_embedding.neom")?;
             return prepare_neofs_storage_disk_with_model(&path, variant, Some(&model));
@@ -19269,6 +19459,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "neofs_rejects_doubled_block" => Some("doubled-block"),
         NEOFS_GROW_WRITE_SCENARIO => Some("normal"),
         "neofs_file_replace" => Some("normal"),
+        "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
         "neofs_dir_ops" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
@@ -19957,6 +20148,44 @@ fn prepare_agentic_action_oracle_model() -> Result<PathBuf, String> {
     validate_agentic_action_oracle_model(&model)?;
     Ok(model)
 }
+
+/// OT-67 E2: the editor's files, laid by hand (independent of the editor):
+/// `notes.txt` (CRLF line ends, kept byte for byte), `blob.bin` (a NUL byte:
+/// not text, THINK §3.4) and `big.txt` (65 536 lines of 63 `a`s and LF:
+/// exactly the 4 MiB cap, D7).
+fn editor_fixture_files(scenario_name: &str) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let dir = workspace_root()
+        .join(TEST_OUTPUT_REL)
+        .join(format!("{scenario_name}_files"));
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut big = Vec::with_capacity(EDITOR_CAP);
+    for _ in 0..EDITOR_CAP / 64 {
+        big.extend_from_slice(&[b'a'; 63]);
+        big.push(b'\n');
+    }
+    let mut out = Vec::new();
+    let mut put = |name: &'static str, bytes: &[u8]| -> Result<(), String> {
+        let path = dir.join(name);
+        fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+        out.push((name, path));
+        Ok(())
+    };
+    put("notes.txt", EDITOR_NOTES)?;
+    if scenario_name == "desktop_editor_refusals_boot" {
+        put("blob.bin", EDITOR_BLOB)?;
+        put("big.txt", &big)?;
+    }
+    Ok(out)
+}
+
+/// OT-67 E2's files and the bytes each save must leave, by hand.
+const EDITOR_NOTES: &[u8] = b"Hello\r\nworld\r\n";
+const EDITOR_BLOB: &[u8] = b"\x7fELF\x02\x01\x01\x00not text\x00\x00\xff";
+const EDITOR_CAP: usize = 4 * 1024 * 1024;
+/// After `abc` at the end and Ctrl+S: the CRLFs kept, no line end added.
+const EDITOR_SAVED_1: &[u8] = b"Hello\r\nworld\r\nabc";
+/// After the reopen's `z` at the end and the prompt's Save.
+const EDITOR_SAVED_2: &[u8] = b"Hello\r\nworld\r\nabcz";
 
 fn prepare_agentic_danger_key_fixture() -> Result<PathBuf, String> {
     let fixture_dir = workspace_root()
@@ -22598,6 +22827,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             | "desktop_terminal_flood_boot"
     ) {
         require_terminal_pass(scenario, observed)?;
+    }
+    if matches!(
+        scenario.name,
+        "desktop_editor_boot" | "desktop_editor_refusals_boot"
+    ) {
+        require_editor_pass(scenario, observed)?;
     }
     if scenario.name == "desktop_scroll_boot" {
         let serial = read_serial(observed)?;
@@ -25717,6 +25952,329 @@ fn require_terminal_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         scenario,
         desktop_scenario(scenario.name).map_or(DESKTOP_HOME_BOOT_CAPTURE_REL, |d| d.capture),
     )
+}
+
+/// FNV-1a 64 over bytes (the editor's file and frame hashes, recomputed here
+/// from xtask's own literals and captures).
+fn editor_fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn editor_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The WM's read-back of a launch's file (`editor_launch::log_file`): its
+/// size, and its first 64 bytes as hex.
+fn editor_launch_line(n: usize, file: &str, rights: &str, bytes: &[u8]) -> String {
+    format!(
+        "DESKTOP editor launch n={n} file={file} rights={rights} bytes={} hex={}",
+        bytes.len(),
+        editor_hex(&bytes[..bytes.len().min(64)])
+    )
+}
+
+/// The editor's `ready` line for a file it opened as text.
+fn editor_ready_line(name: &str, access: &str, bytes: &[u8], lines: usize, ending: &str) -> String {
+    format!(
+        "EDIT ready name={name} access={access} bytes={} fnv1a64={:016x} lines={lines} ending={ending}",
+        bytes.len(),
+        editor_fnv1a64(bytes.iter().copied())
+    )
+}
+
+/// OT-67 E2: the editor scenarios' witness. The WM's lines (its launches,
+/// each with its read-back of the file before the launch, the client's
+/// connection, front and end), the editor's own (what it opened, what it
+/// saved, the prompt's answers, the refusals), every file byte against
+/// xtask's literals, and the window captures against the editor's frame hash
+/// and the layout worked by hand.
+fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let detail = "OT-67 E2: the editor";
+    let serial = read_serial(observed)?;
+    let fail = |what: String| format!("`{}` {what} ({detail})", scenario.name);
+    // Lines in order, each found after the one before.
+    let in_order = |needles: &[String]| -> Result<(), String> {
+        let mut from = 0usize;
+        for needle in needles {
+            match serial[from..].find(needle.as_str()) {
+                Some(at) => from += at + needle.len(),
+                None => return Err(fail(format!("missing, or out of order: `{needle}`"))),
+            }
+        }
+        Ok(())
+    };
+    let s = |x: &str| x.to_string();
+    let hello_crlf = EDITOR_NOTES;
+    // Every launch ends the editor with exit 0 and gives the front back.
+    let launches = if scenario.name == "desktop_editor_boot" { 3 } else { 4 };
+    let mut wm = vec![s("DESKTOP launchcap minted client=arthur")];
+    for n in 0..launches {
+        wm.push(s("DESKTOP arthur line=open editor"));
+        wm.push(format!("DESKTOP apps editor spawn n={n} file=yes"));
+        wm.push(s("DESKTOP apps client connected client=3"));
+        wm.push(s("DESKTOP apps front client=3 via=launch"));
+        wm.push(s("DESKTOP apps front client=0"));
+        wm.push(s("DESKTOP apps client ended client=3 value=0"));
+    }
+    wm.push(s("DESKTOP arthur line=again\n"));
+    in_order(&wm)?;
+    if serial.matches("DESKTOP arthur editor opened").count() != launches {
+        return Err(fail(format!("Arthur did not open the editor {launches} times")));
+    }
+
+    if scenario.name == "desktop_editor_boot" {
+        // The WM's read-back before each launch: the hand-laid file, then
+        // each save's bytes exactly.
+        in_order(&[
+            editor_launch_line(0, "notes.txt", "rw", hello_crlf),
+            editor_launch_line(1, "notes.txt", "rw", EDITOR_SAVED_1),
+            editor_launch_line(2, "notes.txt", "rw", EDITOR_SAVED_2),
+        ])?;
+        let saved = |bytes: &[u8]| {
+            format!(
+                "EDIT saved ret=0 bytes={} fnv1a64={:016x}",
+                bytes.len(),
+                editor_fnv1a64(bytes.iter().copied())
+            )
+        };
+        in_order(&[
+            // Launch 0: open, type, save, the click, the prompt's Cancel and
+            // Don't save.
+            editor_ready_line("notes.txt", "read-write", hello_crlf, 3, "crlf"),
+            s("EDIT row=0 |Hello|"),
+            s("EDIT row=1 |world|"),
+            s("EDIT shown fnv1a64="),
+            saved(EDITOR_SAVED_1),
+            s("EDIT pointer press line=3 col=4"),
+            s("EDIT prompt shown"),
+            s("EDIT prompt drawn"),
+            s("EDIT prompt answer=cancel"),
+            s("EDIT prompt shown"),
+            s("EDIT prompt answer=dont-save"),
+            s("EDIT exit"),
+            // Launch 1: the save read back (the `!` never saved), then the
+            // prompt's Save.
+            editor_ready_line("notes.txt", "read-write", EDITOR_SAVED_1, 3, "crlf"),
+            s("EDIT row=2 |abc|"),
+            s("EDIT shown fnv1a64="),
+            s("EDIT prompt shown"),
+            s("EDIT prompt answer=save"),
+            saved(EDITOR_SAVED_2),
+            s("EDIT exit"),
+            // Launch 2: the second save read back; nothing unsaved.
+            editor_ready_line("notes.txt", "read-write", EDITOR_SAVED_2, 3, "crlf"),
+            s("EDIT close clean=1"),
+            s("EDIT exit"),
+        ])?;
+        if serial.matches("EDIT saved ").count() != 2 {
+            return Err(fail(s("expected exactly two saves")));
+        }
+        check_editor_window(
+            scenario,
+            &serial,
+            1,
+            DESKTOP_EDITOR_REOPEN_REL,
+            EditorView::Text { rows: 3 },
+        )?;
+    } else {
+        let cap = EDITOR_CAP;
+        in_order(&[
+            editor_launch_line(0, "blob.bin", "rw", EDITOR_BLOB),
+            editor_launch_line(1, "notes.txt", "r", hello_crlf),
+            format!(
+                "DESKTOP editor launch n=2 file=big.txt rights=rw bytes={cap} hex={}",
+                editor_hex(&[b'a'; 63].iter().chain(b"\n").copied().collect::<Vec<u8>>())
+            ),
+            // The read-only launch changed nothing.
+            editor_launch_line(3, "notes.txt", "rw", hello_crlf),
+        ])?;
+        in_order(&[
+            // Not text (§3.4): refused, the key and Ctrl+S did nothing.
+            format!(
+                "EDIT ready name=blob.bin access=read-write bytes={} fnv1a64={:016x} refused=not-text",
+                EDITOR_BLOB.len(),
+                editor_fnv1a64(EDITOR_BLOB.iter().copied())
+            ),
+            s("EDIT shown fnv1a64="),
+            s("EDIT close clean=1"),
+            s("EDIT exit"),
+            // D6: a read-only view: the key refused, Save unavailable.
+            editor_ready_line("notes.txt", "read-only", hello_crlf, 3, "crlf"),
+            s("EDIT shown fnv1a64="),
+            s("EDIT edit refused reason=read-only"),
+            s("EDIT save unavailable reason=read-only"),
+            s("EDIT close clean=1"),
+            s("EDIT exit"),
+            // D7: at the cap, the key is refused whole; nothing unsaved.
+            format!("EDIT ready name=big.txt access=read-write bytes={cap} fnv1a64="),
+            s("lines=65537 ending=lf"),
+            s("EDIT shown fnv1a64="),
+            format!(
+                "EDIT edit refused reason=cap would_be={} len={cap}",
+                cap + 1
+            ),
+            s("EDIT close clean=1"),
+            s("EDIT exit"),
+            editor_ready_line("notes.txt", "read-write", hello_crlf, 3, "crlf"),
+            s("EDIT close clean=1"),
+            s("EDIT exit"),
+        ])?;
+        let big_fnv = editor_fnv1a64(
+            (0..cap / 64).flat_map(|_| [b'a'; 63].into_iter().chain([b'\n'])),
+        );
+        if !serial.contains(&format!("bytes={cap} fnv1a64={big_fnv:016x}")) {
+            return Err(fail(format!("big.txt was not read whole (fnv {big_fnv:016x})")));
+        }
+        if serial.contains("EDIT saved ") {
+            return Err(fail(s("a refusal leg saved")));
+        }
+        check_editor_window(
+            scenario,
+            &serial,
+            0,
+            DESKTOP_EDITOR_NOT_TEXT_REL,
+            EditorView::Notice,
+        )?;
+        check_editor_window(
+            scenario,
+            &serial,
+            1,
+            DESKTOP_EDITOR_READ_ONLY_REL,
+            EditorView::ReadOnly { rows: 3 },
+        )?;
+    }
+    require_framebuffer_capture(
+        scenario,
+        desktop_scenario(scenario.name).map_or(DESKTOP_HOME_BOOT_CAPTURE_REL, |d| d.capture),
+    )
+}
+
+/// What a captured editor window shows.
+#[derive(Clone, Copy)]
+enum EditorView {
+    /// A document of `rows` short lines, the cursor at its start.
+    Text { rows: usize },
+    /// The same, through a handle without WRITE: "read-only" in the title.
+    ReadOnly { rows: usize },
+    /// A refusal: no document, the notice on row 5.
+    Notice,
+}
+
+/// The editor's window on the 640 x 400 client at (682, 371) (worked as
+/// [`BROWSER_CLIENT`] is), against its layout worked by hand from
+/// `userland/neo-editor/src/view.rs`'s module doc and palette, never its
+/// drawing code:
+/// - the title band, y 0..27, `#181d36`, its rule at y 27 (`#2a3152`): ink
+///   only left of x 300 (the name; with "read-only" after it, ink past x 100);
+/// - the text, `#101426`, from y 28 to the status line's rule at y 374: the
+///   first `rows` rows of 20 px from y 36 have ink from x 16, every row after
+///   them none; the cursor at the document's start is the 2 px bar at
+///   x 15..16, white, y 38..53 of row 0;
+/// - the status line, y 375..399, `#181d36`, ink at the left (the name) and
+///   the right ("Ln 1, Col 1"), none between x 300 and 450.
+///
+/// And the bytes: FNV-1a 64 of the client rect's RGB, row by row, equals the
+/// hash the editor logged over its own buffer for that launch (the `n`th
+/// `EDIT shown`), so what the WM presented is the editor's frame exactly.
+fn check_editor_window(
+    scenario: TestScenario,
+    serial: &str,
+    n: usize,
+    capture_rel: &str,
+    view: EditorView,
+) -> Result<(), String> {
+    const BG: u32 = 0x10_1426;
+    const BAND: u32 = 0x18_1d36;
+    const RULE: u32 = 0x2a_3152;
+    const CARET: u32 = 0xff_ffff;
+    let (capture, raster) = load_capture(
+        scenario,
+        capture_rel,
+        ("editor capture", "editor capture", ", not 1920x1080"),
+    )?;
+    let (cx, cy, cw, ch) = BROWSER_CLIENT;
+    let px = |x: usize, y: usize| rgb(&raster, cx + x, cy + y);
+    let fail = |what: String| {
+        format!(
+            "`{}` editor window: {what}; capture={}",
+            scenario.name,
+            capture.display()
+        )
+    };
+    let logged = serial
+        .match_indices("EDIT shown fnv1a64=")
+        .nth(n)
+        .map(|(at, needle)| serial[at + needle.len()..].chars().take(16).collect::<String>())
+        .ok_or_else(|| fail(format!("no EDIT shown line {n}")))?;
+    let raster_ref = &raster;
+    let hash = editor_fnv1a64((0..ch).flat_map(|y| {
+        (0..cw).flat_map(move |x| {
+            let p = rgb(raster_ref, cx + x, cy + y);
+            [(p >> 16) as u8, (p >> 8) as u8, p as u8]
+        })
+    }));
+    if logged != format!("{hash:016x}") {
+        return Err(fail(format!(
+            "the client rect hashes {hash:016x}, the editor's buffer {logged}"
+        )));
+    }
+    let only = |x0: usize, x1: usize, y0: usize, y1: usize, colour: u32, what: &str| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if px(x, y) != colour {
+                    return Err(fail(format!(
+                        "{what}: client ({x},{y}) is {:06x}, want {colour:06x}",
+                        px(x, y)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    let ink = |x0: usize, x1: usize, y0: usize, y1: usize, bg: u32, what: &str| {
+        if (y0..y1).any(|y| (x0..x1).any(|x| px(x, y) != bg)) {
+            Ok(())
+        } else {
+            Err(fail(format!("{what}: no ink in x {x0}..{x1}, y {y0}..{y1}")))
+        }
+    };
+    only(0, 640, 0, 2, BAND, "title band top")?;
+    only(300, 640, 0, 27, BAND, "title band right of the name")?;
+    only(0, 640, 27, 28, RULE, "title rule")?;
+    ink(16, 90, 2, 26, BAND, "the name")?;
+    if matches!(view, EditorView::ReadOnly { .. }) {
+        ink(100, 220, 2, 26, BAND, "read-only in the title")?;
+    }
+    only(0, 640, 28, 36, BG, "above the text")?;
+    match view {
+        EditorView::Text { rows } | EditorView::ReadOnly { rows } => {
+            for r in 0..rows {
+                let y = 36 + r * 20;
+                ink(16, 200, y, y + 20, BG, "a text row")?;
+                only(0, 14, y, y + 20, BG, "the left margin")?;
+                only(400, 640, y, y + 20, BG, "right of a short row")?;
+            }
+            only(15, 17, 38, 54, CARET, "the cursor at the start")?;
+            only(0, 640, 36 + rows * 20, 374, BG, "below the text")?;
+        }
+        EditorView::Notice => {
+            only(0, 640, 36, 136, BG, "above the notice (no document)")?;
+            ink(160, 480, 136, 156, BG, "the notice")?;
+            only(0, 640, 156, 374, BG, "below the notice")?;
+        }
+    }
+    only(0, 640, 374, 375, RULE, "status rule")?;
+    only(0, 640, 397, 400, BAND, "status band bottom")?;
+    ink(16, 120, 375, 397, BAND, "the status name")?;
+    ink(520, 625, 375, 397, BAND, "the status right")?;
+    only(300, 450, 375, 397, BAND, "no status message")?;
+    Ok(())
 }
 
 /// `terminal_output_flood` (THINK §3.3): End process was served while the
