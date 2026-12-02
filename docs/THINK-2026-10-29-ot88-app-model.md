@@ -735,6 +735,13 @@ How the facts were gathered:
 | **COSMIC Files** (`pop-os/cosmic-files`) | GPL-3.0 | 2026-10-21, `4efe802ede04` | A full Rust file manager on iced. | **Principle only.** Reference for behaviour (folders first, confirm delete); far beyond the MVP. |
 | **COSMIC Settings** (`pop-os/cosmic-settings`) | GPL-3.0 | 2026-10-26, `5793cbb5205a` | Settings pages for the COSMIC desktop. | **Principle only.** Grouping of pages. |
 
+**Files app candidates** (added 2026-12-02 at J.c.'s request, from the curated list `jaywcjlove/awesome-rust-apps` @ `a6219f5`). **Not verified yet:** each one's license is read from its own files and its last commit checked when this lane starts (CLAUDE.md survey rule); the list's descriptions aren't proof. Whole apps rarely port (they're built on Tauri, GPUI, iced or GTK); the value is in the parts named.
+
+| Candidate | Repo | What to evaluate |
+|---|---|---|
+| Cmdr | `github.com/vdavid/cmdr` | A keyboard-driven two-pane file manager: navigation and key-map ideas for F1b and later |
+| Shuffle | `github.com/WizenPainter/shuffle` | A GPU-drawn file manager: UX ideas only |
+
 ### 9.3 Terminal
 
 From the survey, with the heads re-checked on 2026-10-29:

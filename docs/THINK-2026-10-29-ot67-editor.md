@@ -395,6 +395,12 @@ How the facts were gathered:
 - Depend on `unicode-segmentation`.
 - Leave cosmic-text and parley to the T2 decision.
 
+**Candidates for after the MVP editor** (added 2026-12-02 at J.c.'s request, from the curated list `jaywcjlove/awesome-rust-apps` @ `a6219f5`). **Not verified yet:** each one's license is read from its own files and its last commit checked when this lane starts (CLAUDE.md survey rule); the list's descriptions aren't proof. Whole apps rarely port (they're built on Tauri, GPUI, iced or GTK); the value is in the parts named.
+
+| Candidate | Repo | What to evaluate |
+|---|---|---|
+| Lapce | `github.com/lapce/lapce` | Its editor core and text handling (syntax highlighting, language-server support), as a design or a crate, for the editor past E3 |
+
 ## 7. Rungs
 
 The units are dependencies, iteration cycles and gates (CLAUDE.md).

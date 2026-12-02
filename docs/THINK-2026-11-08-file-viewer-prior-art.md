@@ -203,6 +203,13 @@ branch's tip, cloned on 2026-11-08. **`no_std`** means the crate's `src/lib.rs` 
   `zune-png` from the same project is `no_std` and has the same licence. It's worth comparing with writing a new
   backend before V1.
 
+**More Markdown-rendering candidates** (added 2026-12-02 at J.c.'s request, from the curated list `jaywcjlove/awesome-rust-apps` @ `a6219f5`). **Not verified yet:** each one's license is read from its own files and its last commit checked when this lane starts (CLAUDE.md survey rule); the list's descriptions aren't proof. Whole apps rarely port (they're built on Tauri, GPUI, iced or GTK); the value is in the parts named.
+
+| Candidate | Repo | What to evaluate |
+|---|---|---|
+| Markview | `github.com/szdytom/markview` | A native Markdown reader that renders math, code and tables with no web view: its rendering approach for a Markdown viewer |
+| MDowser | `github.com/MDowser/MDowser` | A Markdown browser over HTTPS and local files, drawn natively with no JavaScript: the same, plus how it fetches |
+
 ## 5. The design this points to
 
 ### 5.1 Picking a viewer: the first bytes, then the name

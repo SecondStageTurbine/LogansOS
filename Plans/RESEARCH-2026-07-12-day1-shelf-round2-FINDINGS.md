@@ -201,6 +201,13 @@ Library route. Wire into Arthur: "extract this archive" → Arthur detects forma
 
 ---
 
+**More media-player candidates** (added 2026-12-02 at J.c.'s request, from the curated list `jaywcjlove/awesome-rust-apps` @ `a6219f5`). **Not verified yet:** each one's license is read from its own files and its last commit checked when this lane starts (CLAUDE.md survey rule); the list's descriptions aren't proof. Whole apps rarely port (they're built on Tauri, GPUI, iced or GTK); the value is in the parts named.
+
+| Candidate | Repo | What to evaluate |
+|---|---|---|
+| BoxPlayer | `github.com/gaozhangmin/boxplayer` | A media library and player for local files and media servers: library and playback design. Check how it decodes; FFmpeg is LGPL or GPL depending on its build |
+| Frame Player | `github.com/risenxxx/frame-player` | A video player for local files and links: the same FFmpeg check |
+
 ### 5. Office suite — **SPLIT: Library interop (near-term) + App gap**
 
 #### Format interop libraries (verified from Cargo.toml)
@@ -228,6 +235,12 @@ Library route. Wire into Arthur: "extract this archive" → Arthur detects forma
 **App gaps:** Spreadsheet and presentation apps are candid, multi-year gaps. Document the gap honestly. For day-1, the library route covers "not being a dead end when sent an .xlsx" (can read). The .docx read gap remains — Arthur can extract text from docx via its ZIP+XML structure using `zip` + `quick-xml` even without docx-rs's reader.
 
 ---
+
+**A spreadsheet candidate** (added 2026-12-02 at J.c.'s request, from the curated list `jaywcjlove/awesome-rust-apps` @ `a6219f5`). **Not verified yet:** each one's license is read from its own files and its last commit checked when this lane starts (CLAUDE.md survey rule); the list's descriptions aren't proof. Whole apps rarely port (they're built on Tauri, GPUI, iced or GTK); the value is in the parts named.
+
+| Candidate | Repo | What to evaluate |
+|---|---|---|
+| VisiGrid | `github.com/VisiGrid/VisiGrid` | A keyboard-first spreadsheet whose formula engine also ships as a separate CLI: that engine, for the office lane |
 
 ### 6. Web browser — **ELEVATED to OT-61, day-1 floor assessed**
 
