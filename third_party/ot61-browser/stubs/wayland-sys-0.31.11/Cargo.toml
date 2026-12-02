@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "wayland-sys"
+version = "0.31.11"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/smithay/wayland-rs"
+description = "LogansOS empty stand-in for wayland-sys 0.31.11 (never compiled for LogansOS)"
+
+[lib]
+name = "wayland_sys"
+path = "src/lib.rs"
+
+[features]
+"client" = []
+"cursor" = ["client"]
+"dlopen" = []
+"egl" = ["client"]
+"libwayland_client_1_23" = []
+"libwayland_server_1_22" = []
+"libwayland_server_1_23" = ["libwayland_server_1_22"]
+"server" = []
+"libc" = []
+"memoffset" = []
+"once_cell" = []

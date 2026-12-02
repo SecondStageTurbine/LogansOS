@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Zlib OR Apache-2.0 OR MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "dispatch2"
+version = "0.3.1"
+edition = "2021"
+license = "Zlib OR Apache-2.0 OR MIT"
+repository = "https://github.com/madsmtm/objc2"
+description = "LogansOS empty stand-in for dispatch2 0.3.1 (never compiled for LogansOS)"
+
+[lib]
+name = "dispatch2"
+path = "src/lib.rs"
+
+[features]
+"alloc" = []
+"block2" = []
+"default" = ["std", "block2", "libc", "objc2"]
+"libc" = []
+"objc2" = []
+"std" = ["alloc"]

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "redox_syscall"
+version = "0.5.18"
+edition = "2021"
+license = "MIT"
+repository = "https://gitlab.redox-os.org/redox-os/syscall"
+description = "LogansOS empty stand-in for redox_syscall 0.5.18 (never compiled for LogansOS)"
+
+[lib]
+name = "syscall"
+path = "src/lib.rs"
+
+[features]
+"default" = ["userspace"]
+"rustc-dep-of-std" = []
+"std" = []
+"userspace" = []
+"core" = []
