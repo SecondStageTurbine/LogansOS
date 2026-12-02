@@ -26027,6 +26027,18 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
     if serial.matches("DESKTOP arthur editor opened").count() != launches {
         return Err(fail(format!("Arthur did not open the editor {launches} times")));
     }
+    // The file came by a lend, and it is all the editor can reach: its own
+    // root-form open is refused (EPERM, no RootDirCap: app-model THINK §2.4).
+    for (needle, want) in [
+        ("DESKTOP apps editor file lent rights=", launches),
+        ("EDIT file lent", launches),
+        ("EDIT ambient open errno=-1\n", launches),
+    ] {
+        let got = serial.matches(needle).count();
+        if got != want {
+            return Err(fail(format!("`{needle}` seen {got} times, want {want}")));
+        }
+    }
 
     if scenario.name == "desktop_editor_boot" {
         // The WM's read-back before each launch: the hand-laid file, then
@@ -26064,8 +26076,10 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
             s("EDIT row=2 |abc|"),
             s("EDIT shown fnv1a64="),
             s("EDIT prompt shown"),
-            s("EDIT prompt answer=save"),
+            // The app logs the save as it makes it, before the answer the
+            // editor queued for the same pass.
             saved(EDITOR_SAVED_2),
+            s("EDIT prompt answer=save"),
             s("EDIT exit"),
             // Launch 2: the second save read back; nothing unsaved.
             editor_ready_line("notes.txt", "read-write", EDITOR_SAVED_2, 3, "crlf"),
