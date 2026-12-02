@@ -1384,6 +1384,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-font-store"
+version = "0.1.0"
+
+[[package]]
 name = "neo-std-pal"
 version = "0.0.1"
 dependencies = [
@@ -2098,6 +2102,7 @@ name = "servo-allocator"
 version = "0.8.0"
 dependencies = [
  "libc",
+ "neo-std-pal",
  "windows-sys",
 ]
 
@@ -2286,6 +2291,7 @@ dependencies = [
  "log",
  "malloc_size_of_derive",
  "memmap2",
+ "neo-font-store",
  "num-traits",
  "objc2",
  "objc2-core-foundation",
@@ -2331,6 +2337,7 @@ dependencies = [
  "log",
  "malloc_size_of_derive",
  "memmap2",
+ "neo-font-store",
  "num-derive",
  "num-traits",
  "parking_lot",
