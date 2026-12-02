@@ -5,6 +5,7 @@ pub mod arp;
 pub mod device;
 pub mod dhcpv4;
 pub mod dns;
+pub mod dns_name_logic;
 #[cfg(feature = "net-tick")]
 pub mod egress_logic;
 pub mod happy_eyeballs;
