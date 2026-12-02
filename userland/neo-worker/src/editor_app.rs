@@ -87,8 +87,9 @@ const BUFFER_BYTES: u64 = (BUFFER_W * BUFFER_H * 4) as u64;
 
 /// Focus events served per pass (a focus queue holds at most 64).
 const EVENTS_PER_PASS: usize = 64;
-/// A file is read in chunks of this, up to one byte past the cap.
-const READ_CHUNK: usize = 64 * 1024;
+/// A file is read in chunks of this (the kernel's most for one `SYS_READ`,
+/// `MAX_FILE_IO`), up to one byte past the cap.
+const READ_CHUNK: usize = 4096;
 
 pub fn run() -> i32 {
     let mut request_id = 0u64;
@@ -251,6 +252,8 @@ pub fn run() -> i32 {
                     Ok(h) => {
                         file = Some(FileHandle(h.0));
                         log_line(b"EDIT file lent\n");
+                        // Still out of front: park for the handoff's `K`.
+                        continue;
                     }
                     Err(code) => return 50 + code,
                 },
@@ -399,17 +402,11 @@ fn open_editor(file: Option<FileHandle>) -> Option<Editor> {
         Some(editor_logic::Access::ReadOnly) => b" access=read-only",
         None => b" access=none",
     });
-    match &bytes {
-        Ok(b) => {
-            line.extend_from_slice(b" bytes=");
-            push_dec(&mut line, b.len() as u64);
-            line.extend_from_slice(b" fnv1a64=");
-            push_hex(&mut line, view::bytes_fnv1a64(b));
-        }
-        Err(r) => {
-            line.extend_from_slice(b" refused=");
-            line.extend_from_slice(r.reason().as_bytes());
-        }
+    if let Ok(b) = &bytes {
+        line.extend_from_slice(b" bytes=");
+        push_dec(&mut line, b.len() as u64);
+        line.extend_from_slice(b" fnv1a64=");
+        push_hex(&mut line, view::bytes_fnv1a64(b));
     }
     let editor = Editor::open(&name, access, bytes.as_deref().map_err(|r| *r))?;
     if let Some(r) = editor.refusal() {
@@ -426,6 +423,27 @@ fn open_editor(file: Option<FileHandle>) -> Option<Editor> {
     }
     line.push(b'\n');
     log_line(&line);
+    // App-model THINK §2.4: the editor holds no directory. Under K1b
+    // (`cap-rooted-open`, the product's) it was spawned with no RootDirCap,
+    // so a root-form open of its own file is refused; the lent handle is all
+    // it can reach.
+    let mut probe: Vec<u8> = Vec::from(&b"EDIT ambient open errno="[..]);
+    match libneo::sys_open(
+        "/neofs/notes.txt",
+        libneo::OPEN_ROOT_TEMPORARY,
+        libneo::FileRights::READ,
+    ) {
+        Ok(h) => {
+            let _ = libneo::sys_close(h);
+            probe.extend_from_slice(b"0 (opened)");
+        }
+        Err(e) => {
+            probe.push(b'-');
+            push_dec(&mut probe, e.unsigned_abs());
+        }
+    }
+    probe.push(b'\n');
+    log_line(&probe);
     Some(editor)
 }
 
@@ -442,7 +460,15 @@ fn read_file(file: FileHandle) -> Result<Vec<u8>, Refusal> {
                     return Err(Refusal::TooLarge);
                 }
             }
-            _ => return Err(Refusal::Unreadable),
+            errno => {
+                let mut line: Vec<u8> = Vec::from(&b"EDIT read failed errno=-"[..]);
+                push_dec(&mut line, errno.unsigned_abs());
+                line.extend_from_slice(b" at=");
+                push_dec(&mut line, out.len() as u64);
+                line.push(b'\n');
+                log_line(&line);
+                return Err(Refusal::Unreadable);
+            }
         }
     }
 }

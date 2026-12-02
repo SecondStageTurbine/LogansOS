@@ -108,8 +108,9 @@ atrium-terminal = ["atrium-apps", "libneo/atrium-terminal"]
 atrium-editor = ["atrium-apps", "libneo/atrium-editor"]
 # The editor scenarios' launch tables (`editor_launch`): the files on the
 # volume xtask lays out, one per `open editor`.
-editor-boot-test = ["atrium-editor", "desktop-home-boot-test"]
-editor-refusals-test = ["atrium-editor", "desktop-home-boot-test"]
+# Their kernels are cap-rooted-open, as the product's.
+editor-boot-test = ["atrium-editor", "desktop-home-boot-test", "cap-rooted-open"]
+editor-refusals-test = ["atrium-editor", "desktop-home-boot-test", "cap-rooted-open"]
 desktop-pointer-boot-test = ["desktop-pointer", "desktop-home-boot-test"]
 # F7 (drag smoothness) control: a drag frame recomposes the bounding box of
 # the old and new outlines (the behaviour before the fix), for the
