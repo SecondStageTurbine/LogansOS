@@ -32,6 +32,10 @@ PATCHED_CRATE_SHA256 = {
     "servo-layout-0.7.0": "675bf3cb0127b58dde2d072f783c2c57d92c271abd037bc76c781a778af285f4",
     "servo-paint-api-0.7.0": "fe5e606d34334b4baccb14d912172e997a3d7dd1c0d19cb2bbd2bb38e5a6c369",
     "servo-url-0.7.0": "0b34391568393f40ab8a3b3b7cf41d1fff397ece39e7b0c651a3b513852bb6f5",
+    # OT-61 S0: the published .crate's SHA-256, from the vendored copy's
+    # .cargo-checksum.json "package".
+    "servo-embedder-traits-0.8.0": "76d97f10b2d5979cd0ff330ab257a69addcf08e853811f6f97ff12db5f7468af",
+    "servo-script-0.8.0": "b6c3e52be4165b3f98b992f384156b049d30b769004a96cf52903ea27cd32f9b",
 }
 
 here = os.path.dirname(os.path.abspath(__file__))

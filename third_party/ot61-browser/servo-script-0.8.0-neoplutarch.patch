@@ -1,0 +1,14 @@
+diff -ruN -I SPDX-License-Identifier -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-0.8.0/Cargo.toml patched/servo-script-0.8.0/Cargo.toml
+--- vendor/servo-script-0.8.0/Cargo.toml
++++ patched/servo-script-0.8.0/Cargo.toml
+@@ -462,6 +463,10 @@
+ 
+ [dependencies.webdriver]
+ version = "0.54.0"
++# LogansOS: the webdriver types named here need no WebDriver server; its
++# default `server` feature pulls tokio's `net` and warp onto a content process
++# that may never open a socket (as for 0.7.0, OT-61 L0).
++default-features = false
+ 
+ [dependencies.webgpu_traits]
+ version = "=0.8.0"
