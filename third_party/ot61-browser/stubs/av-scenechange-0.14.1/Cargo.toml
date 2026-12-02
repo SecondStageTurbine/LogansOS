@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "av-scenechange"
+version = "0.14.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/rust-av/av-scenechange"
+description = "LogansOS empty stand-in for av-scenechange 0.14.1 (never compiled for LogansOS)"
+
+[lib]
+name = "av_scenechange"
+path = "src/lib.rs"
+
+[features]
+"asm" = ["libc"]
+"binary" = ["serialize"]
+"default" = ["binary", "asm"]
+"devel" = []
+"ffmpeg" = []
+"libc" = []
+"serialize" = []
+"tracing" = []
+"cc" = []
+"clap" = []
+"console" = []
+"fern" = []
+"ffmpeg-the-third" = []
+"nasm-rs" = []
+"serde" = []
+"serde_json" = []
+"tracing-chrome" = []
+"tracing-subscriber" = []
+"vapoursynth" = []

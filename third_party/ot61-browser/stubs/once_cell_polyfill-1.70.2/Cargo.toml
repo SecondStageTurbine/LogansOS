@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "once_cell_polyfill"
+version = "1.70.2"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/polyfill-rs/once_cell_polyfill"
+description = "LogansOS empty stand-in for once_cell_polyfill 1.70.2 (never compiled for LogansOS)"
+
+[lib]
+name = "once_cell_polyfill"
+path = "src/lib.rs"
+
+[features]
+"default" = []

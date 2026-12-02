@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+# LogansOS stub, not the published crate (third_party/ot61-browser/VENDORED.md,
+# "The stubs for other platforms"). It exists only so Cargo can resolve the
+# lockfile: no LogansOS build compiles it (its dependents reach it only under
+# other targets' cfgs, or as dev/fuzz tooling), and if one ever did, the empty
+# crate would fail to compile rather than build wrong.
+[package]
+name = "wit-bindgen"
+version = "0.57.1"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+repository = "https://github.com/bytecodealliance/wit-bindgen"
+description = "LogansOS empty stand-in for wit-bindgen 0.57.1 (never compiled for LogansOS)"
+
+[lib]
+name = "wit_bindgen"
+path = "src/lib.rs"
+
+[features]
+"async" = []
+"async-spawn" = ["async", "std"]
+"bitflags" = []
+"default" = ["macros", "realloc", "async", "std", "bitflags", "macro-string"]
+"futures-stream" = ["async"]
+"inter-task-wakeup" = ["async"]
+"macro-string" = []
+"macros" = []
+"realloc" = []
+"rustc-dep-of-std" = []
+"std" = []
