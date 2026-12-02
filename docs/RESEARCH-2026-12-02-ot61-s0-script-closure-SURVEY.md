@@ -34,6 +34,10 @@ freshness of every crate it adds to `third_party/`. The second half vendors the 
 | `mozjs` pin | `=0.26.13` (`mozjs_sys 153.6.0-1`) | `=0.26.4` (`mozjs_sys 153.3.0-1`) |
 | Stylo | 0.23.0 | 0.22.0 (what #4 vendored) |
 
+**Plus one, found by the probe's resolution:** `icu_casemap_data` 2.4.0 (Unicode-3.0). It is reached through our
+patched `mozjs` (`third_party/ot61-mozjs`), whose `icu_casemap` 2.4.0 the crates.io `mozjs_sys` doesn't use, so the
+Linux count above can't see it. It is in §4's table.
+
 0.7.0 adds fewer crates only because our tree is 0.7.0-era. Its extra C library, and an engine two point releases
 older than ours, are what D1 avoids.
 
@@ -80,7 +84,7 @@ older than ours, are what D1 avoids.
    on a security boundary on its own. `encoding_c_mem` is `unsafe` FFI under `mozjs_sys`, so the AAG's
    memory-safety lens should see it.
 
-## 4. Every crate S0 adds (237)
+## 4. Every crate S0's survey covers (237, plus `icu_casemap_data` 2.4.0)
 
 "Version move" means `third_party/` has an older version of the same crate. "Released" is that version's
 publication. "Last commit" is the repository's head on 2026-12-02.
@@ -153,6 +157,7 @@ publication. "Last commit" is the repository's head on 2026-12-02.
 | `icu_capi` | 2.1.2 | Unicode-3.0 | 2026-02-09 | new | github.com/unicode-org/icu4x | `d8653c2` 2026-12-02 |
 | `icu_casemap` | 2.1.1 | Unicode-3.0 | 2025-10-28 | new | github.com/unicode-org/icu4x | `d8653c2` 2026-12-02 |
 | `icu_casemap_data` | 2.1.1 | Unicode-3.0 | 2025-10-28 | new | github.com/unicode-org/icu4x | `d8653c2` 2026-12-02 |
+| `icu_casemap_data` | 2.4.0 | Unicode-3.0 | 2026-10-22 | version move | github.com/unicode-org/icu4x | `d8653c2` 2026-12-02 |
 | `icu_collections` | 2.1.1 | Unicode-3.0 | 2025-10-28 | version move | github.com/unicode-org/icu4x | `d8653c2` 2026-12-02 |
 | `icu_locale` | 2.1.1 | Unicode-3.0 | 2025-10-28 | new | github.com/unicode-org/icu4x | `d8653c2` 2026-12-02 |
 | `icu_locale_data` | 2.1.2 | Unicode-3.0 | 2026-01-12 | new | github.com/unicode-org/icu4x | `d8653c2` 2026-12-02 |

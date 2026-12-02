@@ -205,7 +205,7 @@ survey's §4. Every licence is MPL-2.0, MIT, Apache-2.0, Unlicense-or-MIT, BSD-3
 licence of `icu4x` and `unicode-ident`; on CLAUDE.md's vendoring list by J.c.'s decision of 2026-10-31, `69550a3c`).
 OT-61 L0's 195 crates (`userland/layout-smoke`, #55) add ISC, Zlib, BSD-2-Clause and 0BSD (each as the crate's
 only licence or one choice of several), all on CLAUDE.md's list. No GPL, LGPL or AGPL.
-OT-61 S0's 224 crates (Servo 0.8.0's layout + script closure, beside 0.7.0's until a consolidation build retires
+OT-61 S0's 225 crates (Servo 0.8.0's layout + script closure, beside 0.7.0's until a consolidation build retires
 the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AND BSD-3-Clause`
 (`servo-script-bindings`); `ryu` 1.0.23 (`Apache-2.0 OR BSL-1.0`) is taken under Apache-2.0. Their survey is
 `docs/RESEARCH-2026-12-02-ot61-s0-script-closure-SURVEY.md`.
@@ -362,6 +362,7 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | icu_capi | 2.1.2 | Unicode-3.0 | github.com/unicode-org/icu4x | `30120d6a07fc5bb03a6c7647077bd2658b2559de` | `7140802b4439ce1108ca1411bf68d7839462eea0e32cf757ff28e43210a8b4c3` |
 | icu_casemap | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | `38a49da495248dd1ded84cf306e4ca42e64d5bb3` | `d4ca9983e8bf51223c2f89014fa4eaa9e9b336c47f3af0d000538f86f841fba1` |
 | icu_casemap_data | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | `38a49da495248dd1ded84cf306e4ca42e64d5bb3` | `98d4663d0f99b301033a19e0acf94e9d2fa4b107638580165e5a6ccc49ad1450` |
+| icu_casemap_data | 2.4.0 | Unicode-3.0 | github.com/unicode-org/icu4x | `031d9e89f6a3fd26a14491e090729d46094328fd` | `71a5c321208537711696af55bc2ab5dad939e4f6e0aef92dd6a2555deceedf3a` |
 | icu_collections | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | `38a49da495248dd1ded84cf306e4ca42e64d5bb3` | `4c6b649701667bbe825c3b7e6388cb521c23d88644678e83c0c4d0a621a34b43` |
 | icu_collections | 2.4.0 | Unicode-3.0 | github.com/unicode-org/icu4x | `031d9e89f6a3fd26a14491e090729d46094328fd` | `fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd` |
 | icu_locale | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | `38a49da495248dd1ded84cf306e4ca42e64d5bb3` | `532b11722e350ab6bf916ba6eb0efe3ee54b932666afec989465f9243fe6dd60` |
@@ -769,37 +770,127 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib | github.com/etemesi254/zune-image | `de5dfc800cfa063116eb695edb6ccd01cb96ea7a` | `d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b` |
 | zune-core | 0.5.4 | MIT OR Apache-2.0 OR Zlib | github.com/etemesi254/zune-image | `e9eb00020a0d91a8cb1a2c009d79303abfa5de7d` | `c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18` |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg | `31d81fed7551c8ccea456d9d8e2b1fd8bebb6995` | `27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296` |
+| aligned (stub) | 0.4.3 | MIT OR Apache-2.0 | github.com/rust-embedded-community/aligned | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| aligned-vec (stub) | 0.6.4 | MIT | github.com/sarah-ek/aligned-vec | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| android_system_properties (stub) | 0.1.6 | MIT OR Apache-2.0 | github.com/nical/android_system_properties | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| anstyle-wincon (stub) | 3.0.12 | MIT OR Apache-2.0 | github.com/rust-cli/anstyle | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| anyhow (stub) | 1.0.105 | MIT OR Apache-2.0 | github.com/dtolnay/anyhow | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| arbitrary (stub) | 1.5.0 | MIT OR Apache-2.0 | github.com/rust-fuzz/arbitrary | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| arg_enum_proc_macro (stub) | 0.3.4 | MIT | github.com/lu-zero/arg_enum_proc_macro | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| as-slice (stub) | 0.2.1 | MIT OR Apache-2.0 | github.com/japaric/as-slice | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| av-scenechange (stub) | 0.14.1 | MIT | github.com/rust-av/av-scenechange | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| av1-grain (stub) | 0.2.5 | BSD-2-Clause | github.com/rust-av/av1-grain | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| avif-serialize (stub) | 0.8.9 | BSD-3-Clause | github.com/kornelski/avif-serialize | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| bit_field (stub) | 0.10.4 | MIT OR Apache-2.0 | github.com/phil-opp/rust-bit-field | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| bitstream-io (stub) | 4.10.0 | MIT OR Apache-2.0 | github.com/tuffy/bitstream-io | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| block2 (stub) | 0.6.2 | MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | bs58 (stub) | 0.5.1 | MIT OR Apache-2.0 | github.com/Nullus157/bs58-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| built (stub) | 0.8.1 | MIT | github.com/lukaslueg/built | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| bumpalo (stub) | 3.20.4 | MIT OR Apache-2.0 | github.com/fitzgen/bumpalo | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| cgl (stub) | 0.3.2 | MIT OR Apache-2.0 | github.com/servo/cgl-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | chrono (stub) | 0.4.45 | MIT OR Apache-2.0 | github.com/chronotope/chrono | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | core-foundation (stub) | 0.9.4 | MIT OR Apache-2.0 | github.com/servo/core-foundation-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | core-graphics (stub) | 0.23.2 | MIT OR Apache-2.0 | github.com/servo/core-foundation-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | core-text (stub) | 20.1.0 | MIT OR Apache-2.0 | github.com/servo/core-foundation-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| crunchy (stub) | 0.2.4 | MIT | github.com/eira-fransham/crunchy | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| dispatch2 (stub) | 0.3.1 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| dlib (stub) | 0.5.3 | MIT | github.com/elinorbgr/dlib | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | dwrote (stub) | 0.11.5 | MPL-2.0 | github.com/servo/dwrote-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| dyn-clone (stub) | 1.0.20 | MIT OR Apache-2.0 | github.com/dtolnay/dyn-clone | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | embedded-io (stub) | 0.4.0 | MIT OR Apache-2.0 | github.com/embassy-rs/embedded-io | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | embedded-io (stub) | 0.6.1 | MIT OR Apache-2.0 | github.com/rust-embedded/embedded-hal | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| equator (stub) | 0.4.2 | MIT | github.com/sarah-ek/equator | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| equator-macro (stub) | 0.4.2 | MIT | github.com/sarah-ek/equator | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| errno (stub) | 0.3.15 | MIT OR Apache-2.0 | github.com/lambda-fairy/rust-errno | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | exr (stub) | 1.74.2 | BSD-3-Clause | github.com/johannesvollmer/exrs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| exr (stub) | 1.74.3 | BSD-3-Clause | github.com/johannesvollmer/exrs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| fixed_decimal (stub) | 0.7.3 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | fontconfig-parser (stub) | 0.5.8 | MIT | github.com/Riey/fontconfig-parser | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | freetype (stub) | 0.8.0 | MIT OR Apache-2.0 | github.com/servo/rust-freetype | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | freetype-sys (stub) | 0.23.0 | MIT | github.com/PistonDevelopers/freetype-sys | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| getrandom (stub) | 0.3.4 | MIT OR Apache-2.0 | github.com/rust-random/getrandom | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| half (stub) | 2.7.1 | MIT OR Apache-2.0 | github.com/VoidStarKat/half-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| hashbrown (stub) | 0.12.3 | MIT OR Apache-2.0 | github.com/rust-lang/hashbrown | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | hermit-abi (stub) | 0.5.3 | MIT OR Apache-2.0 | github.com/hermit-os/hermit-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | hex (stub) | 0.4.3 | MIT OR Apache-2.0 | github.com/KokaKiwi/rust-hex | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | hyper-util (stub) | 0.1.21 | MIT | github.com/hyperium/hyper-util | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| iana-time-zone (stub) | 0.1.65 | MIT OR Apache-2.0 | github.com/strawlab/iana-time-zone | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| iana-time-zone-haiku (stub) | 0.1.2 | MIT OR Apache-2.0 | github.com/strawlab/iana-time-zone | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_collator (stub) | 2.1.2 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_collator_data (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_datetime (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_datetime_data (stub) | 2.1.2 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_decimal (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_decimal_data (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_experimental (stub) | 0.4.0 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_experimental_data (stub) | 0.4.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_list (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_list_data (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_pattern (stub) | 0.4.2 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_plurals (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| icu_plurals_data (stub) | 2.1.1 | Unicode-3.0 | github.com/unicode-org/icu4x | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| imgref (stub) | 1.12.3 | CC0-1.0 OR Apache-2.0 | github.com/kornelski/imgref | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | indexmap (stub) | 1.9.3 | Apache-2.0 OR MIT | github.com/bluss/indexmap | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| interpolate_name (stub) | 0.2.4 | MIT | github.com/lu-zero/interpolate_name | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | jiff (stub) | 0.2.39 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff (stub) | 0.2.46 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff (stub) | 1.1.0 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-core (stub) | 0.1.8 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-core (stub) | 1.1.0 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-static (stub) | 0.2.46 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-static (stub) | 1.1.0 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-tzdb (stub) | 0.1.10 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-tzdb (stub) | 1.0.0 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-tzdb-platform (stub) | 0.1.3 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| jiff-tzdb-platform (stub) | 1.0.0 | Unlicense OR MIT | github.com/BurntSushi/jiff | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | js-sys (stub) | 0.3.107 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| lebe (stub) | 0.5.3 | BSD-3-Clause | github.com/johannesvollmer/lebe | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | libc (patched) | 0.2.191 | MIT OR Apache-2.0 | github.com/rust-lang/libc | `ccc2ff4aaab962f7fde7b8edda7379c045b1ca12` | `65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a` |
+| libfuzzer-sys (stub) | 0.4.13 | (MIT OR Apache-2.0) AND NCSA | github.com/rust-fuzz/libfuzzer | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| loop9 (stub) | 0.1.5 | MIT | gitlab.com/kornelski/loop9 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | mach2 (stub) | 0.7.0 | BSD-2-Clause OR MIT OR Apache-2.0 | github.com/JohnTitor/mach2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| maybe-rayon (stub) | 0.1.1 | MIT | github.com/shssoichiro/maybe-rayon | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | mio (stub) | 1.2.4 | MIT | github.com/tokio-rs/mio | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| multiversion (stub) | 0.8.1 | MIT OR Apache-2.0 | github.com/calebzulawski/multiversion | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| multiversion-macros (stub) | 0.8.1 | MIT OR Apache-2.0 | github.com/calebzulawski/multiversion | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| no_std_io2 (stub) | 0.9.4 | Apache-2.0 OR MIT | github.com/wcampbell0x2a/no-std-io2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| noop_proc_macro (stub) | 0.3.0 | MIT | github.com/lu-zero/noop_proc_macro | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| num-bigint (stub) | 0.4.8 | MIT OR Apache-2.0 | github.com/rust-num/num-bigint | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| num-rational (stub) | 0.4.2 | MIT OR Apache-2.0 | github.com/rust-num/num-rational | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | num_threads (stub) | 0.1.8 | MIT OR Apache-2.0 | github.com/jhpratt/num_threads | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | objc (stub) | 0.2.7 | MIT | github.com/SSheldon/rust-objc | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | objc2 (stub) | 0.6.5 | MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| objc2-app-kit (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | objc2-core-foundation (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | objc2-core-graphics (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | objc2-core-text (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| objc2-core-video (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| objc2-encode (stub) | 4.1.0 | MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| objc2-foundation (stub) | 0.3.2 | MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| objc2-io-surface (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| objc2-metal (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| objc2-quartz-core (stub) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | github.com/madsmtm/objc2 | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| once_cell_polyfill (stub) | 1.70.2 | MIT OR Apache-2.0 | github.com/polyfill-rs/once_cell_polyfill | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | parking_lot_core (patched) | 0.9.12 | MIT OR Apache-2.0 | github.com/Amanieu/parking_lot | `d7828fff7b5d6327ae608e82db45f888b344449a` | `2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1` |
+| paste (stub) | 1.0.15 | MIT OR Apache-2.0 | github.com/dtolnay/paste | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| pastey (stub) | 0.1.1 | MIT OR Apache-2.0 | github.com/as1100k/pastey | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| portable-atomic (stub) | 1.15.0 | Apache-2.0 OR MIT | github.com/taiki-e/portable-atomic | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| portable-atomic-util (stub) | 0.2.8 | Apache-2.0 OR MIT | github.com/taiki-e/portable-atomic-util | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| ppv-lite86 (stub) | 0.2.21 | MIT OR Apache-2.0 | github.com/cryptocorrosion/cryptocorrosion | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| profiling (stub) | 1.0.18 | MIT OR Apache-2.0 | github.com/aclysma/profiling | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| profiling-procmacros (stub) | 1.0.18 | MIT OR Apache-2.0 | github.com/aclysma/profiling | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| r-efi (stub) | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | github.com/r-efi/r-efi | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | r-efi (stub) | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | github.com/r-efi/r-efi | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| rand (stub) | 0.9.5 | MIT OR Apache-2.0 | github.com/rust-random/rand | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| rand_chacha (stub) | 0.9.0 | MIT OR Apache-2.0 | github.com/rust-random/rand | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| rand_core (stub) | 0.9.5 | MIT OR Apache-2.0 | github.com/rust-random/rand | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| rav1e (stub) | 0.8.1 | BSD-2-Clause | github.com/xiph/rav1e | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | ravif (stub) | 0.13.0 | BSD-3-Clause | github.com/kornelski/cavif-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| redox_syscall (stub) | 0.5.18 | MIT | gitlab.redox-os.org/redox-os/syscall | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| ref-cast (stub) | 1.0.27 | MIT OR Apache-2.0 | github.com/dtolnay/ref-cast | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| ref-cast-impl (stub) | 1.0.27 | MIT OR Apache-2.0 | github.com/dtolnay/ref-cast | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | ring (stub) | 0.17.14 | Apache-2.0 AND ISC | github.com/briansmith/ring | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| roxmltree (stub) | 0.20.0 | MIT OR Apache-2.0 | github.com/RazrFalcon/roxmltree | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | rustc_version (stub) | 0.4.1 | MIT OR Apache-2.0 | github.com/djc/rustc-version-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | schemars (stub) | 0.9.0 | MIT | github.com/GREsau/schemars | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | schemars (stub) | 1.2.3 | MIT | github.com/GREsau/schemars | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
@@ -812,19 +903,63 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | servo-paint-api (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `fe5e606d34334b4baccb14d912172e997a3d7dd1c0d19cb2bbd2bb38e5a6c369` |
 | servo-script (stub) | 0.7.0 | MPL-2.0 | github.com/servo/servo | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | servo-url (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `0b34391568393f40ab8a3b3b7cf41d1fff397ece39e7b0c651a3b513852bb6f5` |
+| signal-hook-registry (stub) | 1.4.8 | MIT OR Apache-2.0 | github.com/vorner/signal-hook | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| simd_helpers (stub) | 0.1.1 | MIT | github.com/lu-zero/simd_helpers | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | stylo (patched) | 0.22.0 | MPL-2.0 | github.com/servo/stylo | `34d25f741765a0bdb894f8271852e633299352d8` | `7a255e46af2478628c48daab3774090caabd7812b1dd3ca98801c2b9c53491ed` |
 | surfman (stub) | 0.14.0 | MIT OR Apache-2.0 OR MPL-2.0 | github.com/servo/surfman | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| target-features (stub) | 0.1.6 | MIT OR Apache-2.0 | github.com/calebzulawski/target-features | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | tempfile (stub) | 3.27.0 | MIT OR Apache-2.0 | github.com/Stebalien/tempfile | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| utf16_iter (stub) | 1.1.0 | Apache-2.0 OR MIT | github.com/hsivonen/utf16_iter | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| v_frame (stub) | 0.3.9 | BSD-2-Clause | github.com/rust-av/v_frame | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | wasi (stub) | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | github.com/bytecodealliance/wasi | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| wasip2 (stub) | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | github.com/bytecodealliance/wasi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | wasm-bindgen (stub) | 0.2.130 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| wasm-bindgen-macro (stub) | 0.2.130 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| wasm-bindgen-macro-support (stub) | 0.2.130 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| wasm-bindgen-shared (stub) | 0.2.130 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| wayland-sys (stub) | 0.31.11 | MIT | github.com/smithay/wayland-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | web-sys (stub) | 0.3.107 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | winapi (stub) | 0.3.9 | MIT OR Apache-2.0 | github.com/retep998/winapi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| winapi-i686-pc-windows-gnu (stub) | 0.4.0 | MIT OR Apache-2.0 | github.com/retep998/winapi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | winapi-util (stub) | 0.1.11 | Unlicense OR MIT | github.com/BurntSushi/winapi-util | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| winapi-x86_64-pc-windows-gnu (stub) | 0.4.0 | MIT OR Apache-2.0 | github.com/retep998/winapi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | windows (stub) | 0.62.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-collections (stub) | 0.3.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-core (stub) | 0.62.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-future (stub) | 0.3.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-implement (stub) | 0.60.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-interface (stub) | 0.59.3 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-link (stub) | 0.101.0 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-link (stub) | 0.2.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-numerics (stub) | 0.3.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-result (stub) | 0.4.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-strings (stub) | 0.5.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-sys (stub) | 0.101.0 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-sys (stub) | 0.52.0 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | windows-sys (stub) | 0.61.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-targets (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows-threading (stub) | 0.2.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_aarch64_gnullvm (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_aarch64_msvc (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_i686_gnu (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_i686_gnullvm (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_i686_msvc (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_x86_64_gnu (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_x86_64_gnullvm (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| windows_x86_64_msvc (stub) | 0.52.6 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| wit-bindgen (stub) | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | github.com/bytecodealliance/wit-bindgen | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| x11-dl (stub) | 2.21.0 | MIT | github.com/AltF02/x11-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | xml (stub) | 1.4.0 | MIT | github.com/kornelski/xml-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| y4m (stub) | 0.8.0 | MIT | github.com/image-rs/y4m | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | yeslogic-fontconfig-sys (stub) | 6.0.1 | MIT | github.com/yeslogic/fontconfig-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| yeslogic-fontconfig-sys (stub) | 6.0.2 | MIT | github.com/yeslogic/fontconfig-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| zerocopy (stub) | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | github.com/google/zerocopy | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| zerocopy-derive (stub) | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | github.com/google/zerocopy | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | zlib-rs (stub) | 0.6.8 | Zlib | github.com/trifectatechfoundation/zlib-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| zlib-rs (stub) | 0.6.9 | Zlib | github.com/trifectatechfoundation/zlib-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| zune-inflate (stub) | 0.2.54 | MIT OR Apache-2.0 OR Zlib | — | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+
+¹ Published without `.cargo_vcs_info.json` (precomputed-hash 0.1.1, swapper 0.1.0, unicode_categories 0.1.1, void 1.0.2); its integrity is the crates.io checksum.
 
 ¹ Published without `.cargo_vcs_info.json` (precomputed-hash 0.1.1, swapper 0.1.0, unicode_categories 0.1.1, void 1.0.2); its integrity is the crates.io checksum.
 
