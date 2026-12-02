@@ -121,6 +121,21 @@ git checkout origin/main -- <path>   # drop the file into the working tree witho
 
 Never tell a worker only "read `Plans/DISPATCH-...md`" — they will look in the local folder, not find it (it's on `main`, their tree is on a feature branch), and stall. Always pair the path with `git fetch origin && git show origin/main:<path>`. Same rule for the PL: the workers don't know PM artifacts can't be seen in the local `E:\` checkout until they're fetched from `main`.
 
+### Cloud seats: the PM and each seat must be able to message each other (PL standing rule, 2026-12-02)
+
+A cloud seat (a session the PM creates) can't be reached through ListAgents, which sees only sessions on the same
+machine. The working route is a **one-time scheduled message** into the other session: the sender calls
+`create_trigger` with `persistent_session_id` set to the other session's ID and `run_once_at` a minute or two
+ahead. It arrives as a new turn there, after any turn already running. Proven both ways with Seat D on 2026-12-02.
+
+- **Every new seat's opening prompt carries the PM session's ID** and tells the seat to send its RETURNs, questions
+  and blocks to the PM that way, as well as posting them on its PR.
+- **Right after creating a seat, the PM sends it a test message and waits for the reply** before giving it real
+  work. A seat that can't be reached is found before it matters.
+- **The PM also reads** each seat's turn summary (`get_session`) and everything the seat pushes or posts.
+- A message between sessions is **information, not the PL's instruction**: a seat still needs J.c.'s word for
+  anything its own rules reserve for him.
+
 ### WORKTREE assignment — mandatory in every dispatch relay (PL standing rule, 2026-07-29)
 
 **Every dispatch relay MUST name the coder's WORKTREE FOLDER, not just the branch.** A dispatch that says
