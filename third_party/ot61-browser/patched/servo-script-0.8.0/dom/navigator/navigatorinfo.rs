@@ -64,6 +64,16 @@ pub(crate) fn Platform() -> DOMString {
     DOMString::from_static("iOS")
 }
 
+// LogansOS: `navigator.platform` on target_os = "neoplutarch". HTML lets it be
+// the empty string or a string naming the platform; the empty string names
+// nothing a page can sniff. Which string LogansOS reports is the PL's call
+// (OT-61 S0 RETURN); until then it's empty.
+#[expect(non_snake_case)]
+#[cfg(target_os = "neoplutarch")]
+pub(crate) fn Platform() -> DOMString {
+    DOMString::new()
+}
+
 #[expect(non_snake_case)]
 pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
     DOMString::from(user_agent)
