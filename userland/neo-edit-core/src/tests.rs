@@ -756,3 +756,147 @@ fn wrap_cache_forgets_only_the_edited_lines() {
     cache.set_width(3.0);
     assert!(!cache.is_cached(0));
 }
+
+// D7 (J.c., 2026-12-02; THINK §3.3): the cap is on the serialized bytes
+// (CR per line end in a CRLF file, the BOM), checked before the document
+// changes, and an over-cap edit is refused whole.
+
+use crate::document::TooLarge;
+use crate::format::MAX_FILE_BYTES;
+
+/// A text file of exactly `len` bytes: 63-byte lines and `\n` (or `\r\n`).
+fn filler(len: usize, crlf: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    if bom {
+        out.extend_from_slice(b"\xEF\xBB\xBF");
+    }
+    let end: &[u8] = if crlf { b"\r\n" } else { b"\n" };
+    while out.len() + 64 + end.len() <= len {
+        out.extend(core::iter::repeat_n(b'a', 63));
+        out.extend_from_slice(end);
+    }
+    while out.len() < len {
+        out.push(b'b');
+    }
+    out
+}
+
+#[test]
+fn serialized_len_by_hand() {
+    // "a\r\nb": 4 bytes on disk, 3 in the editor.
+    let doc = Document::load(b"a\r\nb").unwrap();
+    assert_eq!(doc.len(), 3);
+    assert_eq!(doc.serialized_len(), 4);
+    // BOM + "x\r\ny\r\n": 3 + 6 = 9; editor text "x\ny\n" is 4.
+    let doc = Document::load(b"\xEF\xBB\xBFx\r\ny\r\n").unwrap();
+    assert_eq!(doc.len(), 4);
+    assert_eq!(doc.serialized_len(), 9);
+    // Replacing "\ny" with "zz\n\n" gives "xzz\n\n\n": 6 bytes, 3 line
+    // ends (3 CRs), and the BOM: 6 + 3 + 3.
+    assert_eq!(doc.serialized_len_after(1..3, "zz\n\n"), 12);
+    // A mixed file saves as LF: no CRs counted.
+    let doc = Document::load(b"a\r\nb\nc").unwrap();
+    assert!(doc.format().mixed);
+    assert_eq!(doc.serialized_len(), 5);
+    assert_eq!(doc.save_bytes().len(), 5);
+}
+
+#[test]
+fn serialized_len_matches_the_writer_over_random_edits() {
+    for (seed, file) in [
+        (1u64, &b"line one\r\nline two\r\n"[..]),
+        (2, b"\xEF\xBB\xBFa\r\nb\r\nc"),
+        (3, b"plain\nlf\nfile\n"),
+        (4, b"mixed\r\nends\nhere"),
+    ] {
+        let mut doc = Document::load(file).unwrap();
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..300 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let at = (rng as usize) % (doc.len() + 1);
+            let to = at + ((rng >> 20) as usize % 4).min(doc.len() - at);
+            let a = doc.snap(at);
+            let b = doc.snap(to).max(a);
+            let insert = ["", "x", "\n", "\u{e9}\n\n", "\r\n"][(rng >> 40) as usize % 5];
+            let predicted = doc.serialized_len_after(a..b, &format::normalize(insert));
+            doc.set_head(a, false);
+            doc.set_head(b, true);
+            doc.try_type_text(insert).unwrap();
+            assert_eq!(doc.serialized_len(), doc.save_bytes().len());
+            assert_eq!(predicted, doc.save_bytes().len(), "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn an_edit_past_the_cap_is_refused_whole() {
+    let mut doc = Document::load(&filler(MAX_FILE_BYTES, false, false)).unwrap();
+    assert_eq!(doc.serialized_len(), MAX_FILE_BYTES);
+    doc.motion(Motion::DocEnd, false);
+    let before = doc.text();
+    let sel = doc.selection();
+    assert_eq!(
+        doc.try_type_text("x"),
+        Err(TooLarge {
+            would_be: MAX_FILE_BYTES + 1
+        })
+    );
+    // Nothing changed: the text, the selection, the history.
+    assert_eq!(doc.text(), before);
+    assert_eq!(doc.selection(), sel);
+    assert!(!doc.is_dirty());
+    assert_eq!(doc.history().undo_depth(), 0);
+    assert_eq!(doc.try_paste("yz"), Err(TooLarge { would_be: MAX_FILE_BYTES + 2 }));
+    assert_eq!(doc.text(), before);
+    // A same-size replace at the cap is allowed; a shrink always is.
+    doc.motion(Motion::Left, true);
+    assert!(doc.try_type_text("q").is_ok());
+    assert_eq!(doc.serialized_len(), MAX_FILE_BYTES);
+    assert!(doc.backspace().is_some());
+    assert_eq!(doc.serialized_len(), MAX_FILE_BYTES - 1);
+    assert!(doc.try_type_text("x").is_ok());
+    assert_eq!(doc.serialized_len(), MAX_FILE_BYTES);
+    assert!(doc.try_type_text("x").is_err());
+}
+
+#[test]
+fn the_cap_counts_crlf_and_the_bom() {
+    // CRLF + BOM, 2 bytes under the cap: Enter costs 2 (CR LF), so it fits;
+    // 1 byte under, it doesn't, though the editor text grows by 1 either way.
+    for (room, fits) in [(2usize, true), (1, false)] {
+        let mut doc = Document::load(&filler(MAX_FILE_BYTES - room, true, true)).unwrap();
+        assert!(doc.format().bom);
+        assert_eq!(doc.format().ending, LineEnding::Crlf);
+        assert_eq!(doc.serialized_len(), MAX_FILE_BYTES - room);
+        doc.motion(Motion::DocEnd, false);
+        let len = doc.len();
+        assert_eq!(doc.try_type_text("\n").is_ok(), fits, "room {room}");
+        assert_eq!(doc.len(), if fits { len + 1 } else { len });
+        if fits {
+            assert_eq!(doc.save_bytes().len(), MAX_FILE_BYTES);
+        }
+    }
+}
+
+#[test]
+fn undo_and_redo_never_pass_the_cap() {
+    // Every state undo or redo returns to was reached through a checked edit
+    // (or the open), so neither can pass the cap.
+    let mut doc = Document::load(&filler(MAX_FILE_BYTES - 3, false, false)).unwrap();
+    doc.motion(Motion::DocEnd, false);
+    for _ in 0..3 {
+        doc.try_type_text("x").unwrap();
+        let head = doc.selection().head;
+        doc.set_head(head, false);
+    }
+    assert!(doc.try_type_text("x").is_err());
+    while doc.undo().is_some() {
+        assert!(doc.serialized_len() <= MAX_FILE_BYTES);
+    }
+    while doc.redo().is_some() {
+        assert!(doc.serialized_len() <= MAX_FILE_BYTES);
+    }
+    assert_eq!(doc.serialized_len(), MAX_FILE_BYTES);
+}
