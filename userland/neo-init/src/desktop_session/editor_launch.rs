@@ -3,10 +3,10 @@
 //! (`docs/THINK-2026-10-29-ot67-editor.md` §7's E2 row; the app model's §2.4,
 //! §4.3, §6.1).
 //!
-//! The editor holds no directory: the one file it edits arrives as a handle
-//! at launch, beside a read-only note with its name (libneo
-//! `atrium_launch::EDITOR_FILE_HANDLE`, `EDITOR_NAME_HANDLE`). This module
-//! is where that handle comes from, and it is the seam E2b replaces:
+//! The editor holds no directory: the one file it edits is lent to it right
+//! after its handshake, and a read-only note with its name comes at spawn
+//! (libneo `atrium_launch::EDITOR_NAME_HANDLE`). This module is where the
+//! file comes from, and it is the seam E2b replaces:
 //!
 //! - **Files' "open with" (E2b, after #114):** Files opens the selected name
 //!   from its own directory cap with the rights the editor's manifest names
@@ -143,7 +143,15 @@ fn name_note(name: &str) -> Option<(Handle, Handle)> {
     }
 }
 
-/// Close this process's copies once the spawn has its own.
+/// Close the name note's copies once the spawn has its own (the file stays
+/// open until it is lent).
+pub fn close_notes(opened: &Opened) {
+    for h in [opened.note, opened.note_full].into_iter().flatten() {
+        close_handle(h);
+    }
+}
+
+/// Close this process's copies (a launch that didn't spawn).
 pub fn close(opened: Opened) {
     let _ = libneo::sys_close(opened.file);
     for h in [opened.note, opened.note_full].into_iter().flatten() {

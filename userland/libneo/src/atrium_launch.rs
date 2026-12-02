@@ -60,13 +60,15 @@ pub const MODULE_EDITOR: u32 = 7;
 /// "EDITBU").
 pub const EDITOR_NAMESPACE: u64 = 0x4544_4954_0000_0001;
 pub const EDITOR_BUFFER_PROVENANCE: u64 = 0x4544_4954_4255_0001;
-/// The editor's launch handles, after its session channel (handle 0): the
-/// file it edits, and a read-only note holding that file's name
-/// ([`encode_name_note`]). Today the WM opens both for a test launch; in E2b
-/// they come from Files' "open with" (app-model THINK §4.3), and a launch from
-/// the Spine chip (A2) passes neither.
-pub const EDITOR_FILE_HANDLE: u32 = 1;
-pub const EDITOR_NAME_HANDLE: u32 = 2;
+/// The editor's launch: its session channel (handle 0) and, at spawn, a
+/// read-only note holding its file's name (handle 1, [`encode_name_note`]).
+/// The file itself never comes at spawn (the kernel lets a spawn inherit no
+/// plain file handle): the WM lends it over the session channel right after
+/// the handshake, as a cap lend (`atrium_lend`: `O`, `R`, the grant, `A`),
+/// with the rights the launch names. Today the WM opens both for a test
+/// launch; in E2b they come from Files' "open with" (app-model THINK §4.3),
+/// and a launch from the Spine chip (A2) lends no file.
+pub const EDITOR_NAME_HANDLE: u32 = 1;
 /// The name note's size: one length byte, then at most 63 bytes of UTF-8.
 pub const NAME_NOTE_BYTES: usize = 64;
 

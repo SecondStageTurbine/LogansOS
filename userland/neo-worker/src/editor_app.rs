@@ -3,11 +3,12 @@
 //! §2-§5, §7's E2 row), `neo-worker` built with `editor-app`.
 //!
 //! The WM (neo-init's client table) spawns it with its session channel
-//! (`MAIN`), and, for a file, two more handles (libneo `atrium_launch`):
-//! - [`EDITOR_FILE_HANDLE`]: the one file it edits, with READ and, unless it
-//!   is a read-only view (D6), WRITE. It holds no directory (app-model THINK
-//!   §2.4): this handle is all it can open or save.
-//! - [`EDITOR_NAME_HANDLE`]: a read-only note with the file's name.
+//! (`MAIN`) and, for a file, a read-only note with the file's name
+//! ([`EDITOR_NAME_HANDLE`]). The file itself is lent to it over `MAIN` right
+//! after the handshake (`O`, `R`, the grant, `A`; a spawn inherits no plain
+//! file): the one file it edits, with READ and, unless it is a read-only
+//! view (D6), WRITE. It holds no directory (app-model THINK §2.4): that
+//! handle is all it can open or save.
 //!
 //! Today the WM opens both itself, for the scenarios' launches from Arthur
 //! (`apps::open`'s path). E2b replaces that seam with Files' "open with"
@@ -31,8 +32,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use libneo::atrium_launch::{
-    EDITOR_BUFFER_PROVENANCE, EDITOR_FILE_HANDLE, EDITOR_NAME_HANDLE, EDITOR_NAMESPACE,
-    NAME_NOTE_BYTES, decode_name_note,
+    EDITOR_BUFFER_PROVENANCE, EDITOR_NAME_HANDLE, EDITOR_NAMESPACE, NAME_NOTE_BYTES,
+    decode_name_note,
 };
 use libneo::atrium_protocol::{
     CommitDamage, CreateSurface, FOCUS_REASON_USER_ACTIVATION, FocusRequest, Identity,
@@ -221,7 +222,8 @@ pub fn run() -> i32 {
     log_line(b"EDIT handshake done\n");
 
     let mut editor: Option<Editor> = None;
-    let file = FileHandle(EDITOR_FILE_HANDLE);
+    // The file the WM lends, if it lends one.
+    let mut file: Option<FileHandle> = None;
     let mut in_front = false;
     let mut turns = 0u64;
     let mut dumped: Vec<Option<String>> = vec![None; view::ROWS];
@@ -244,6 +246,14 @@ pub fn run() -> i32 {
                     in_front = true;
                     log_pair(b"EDIT turn n=", turns, b" discarded=", discarded);
                 }
+                // The WM lends the file (once, before the first turn).
+                1 if byte[0] == b'O' && file.is_none() => match take_grant(MAIN) {
+                    Ok(h) => {
+                        file = Some(FileHandle(h.0));
+                        log_line(b"EDIT file lent\n");
+                    }
+                    Err(code) => return 50 + code,
+                },
                 1 => return 33,
                 EPIPE => return 0,
                 _ => return 34,
@@ -252,7 +262,7 @@ pub fn run() -> i32 {
 
         // The first turn in front: read the file and draw the document.
         if editor.is_none() {
-            let Some(mut opened) = open_editor() else {
+            let Some(mut opened) = open_editor(file) else {
                 return 40;
             };
             if let Some(band) = opened.render(pixels, BUFFER_W) {
@@ -317,8 +327,12 @@ pub fn run() -> i32 {
             };
             let effect = match effect {
                 Effect::Save(bytes) => {
-                    // W1: the file's whole content, in one commit.
-                    let ret = sys_file_replace(file, &bytes);
+                    // W1: the file's whole content, in one commit. (A view
+                    // with no file never asks: it is read-only.)
+                    let ret = match file {
+                        Some(file) => sys_file_replace(file, &bytes),
+                        None => libneo::EBADF,
+                    };
                     log_saved(ret, &bytes);
                     ed.save_done(ret)
                 }
@@ -362,13 +376,14 @@ pub fn run() -> i32 {
 /// The window for the file it was given: D6 from the handle's rights, the
 /// bytes up to one past the cap (§3.3: a bigger file is refused, never
 /// partly loaded), and the name from its note.
-fn open_editor() -> Option<Editor> {
+fn open_editor(file: Option<FileHandle>) -> Option<Editor> {
     let name = read_name().unwrap_or_else(|| String::from("Untitled"));
-    let (access, bytes) = match sys_handle_info(EDITOR_FILE_HANDLE) {
-        Ok(info) if info.kind == HandleKind::File => {
+    let info = file.and_then(|f| sys_handle_info(f.0).ok());
+    let (access, bytes) = match (file, info) {
+        (Some(file), Some(info)) if info.kind == HandleKind::File => {
             let access = editor_logic::access(info.file_rights);
             let bytes = match access {
-                Some(_) => read_file(FileHandle(EDITOR_FILE_HANDLE)),
+                Some(_) => read_file(file),
                 None => Err(Refusal::Unreadable),
             };
             (access, bytes)
@@ -540,6 +555,11 @@ fn recv_grant(chan: Handle) -> Result<Handle, i32> {
     if sys_recv(chan, &mut byte) != 1 || byte[0] != b'O' {
         return Err(1);
     }
+    take_grant(chan)
+}
+
+/// The rest of a grant once its `O` is in: `R`, the grant, `A`.
+fn take_grant(chan: Handle) -> Result<Handle, i32> {
     if sys_send(chan, b"R") != 1 {
         return Err(2);
     }

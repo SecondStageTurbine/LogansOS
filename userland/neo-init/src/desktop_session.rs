@@ -3621,14 +3621,20 @@ mod apps {
     /// OT-67 E2: the editor's launches this session (the test table's index).
     #[cfg(feature = "atrium-editor")]
     static EDITOR_LAUNCHES: AtomicU32 = AtomicU32::new(0);
+    /// OT-67 E2: the file the editor just spawned is to be lent, once its
+    /// handshake is done: `handle << 32 | rights`, or `u64::MAX` for none.
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_FILE: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(u64::MAX);
 
     /// OT-67 E2: the editor, `neo-worker` built with `editor-app`, spawned
-    /// with its session channel and, when this launch has one, the file it
-    /// edits and a read-only note with its name (`editor_launch`, the seam
-    /// Files' "open with" and the Spine chip replace in E2b). Never a
-    /// directory cap: plain `sys_spawn`, not `sys_spawn_client`, so under K1b
-    /// it gets no RootDirCap and its root-form opens reach nothing (app-model
-    /// THINK §2.4). Our copies are closed after the spawn.
+    /// with its session channel and, when this launch has a file, a
+    /// read-only note with the file's name (`editor_launch`, the seam Files'
+    /// "open with" and the Spine chip replace in E2b). The file itself is
+    /// lent after the handshake ([`lend_editor_file`]): a spawn inherits no
+    /// plain file handle. Never a directory cap: plain `sys_spawn`, not
+    /// `sys_spawn_client`, so under K1b it gets no RootDirCap and its
+    /// root-form opens reach nothing (app-model THINK §2.4).
     #[cfg(feature = "atrium-editor")]
     fn spawn_editor(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
         use super::editor_launch;
@@ -3639,7 +3645,7 @@ mod apps {
             editor_launch::log_file(n, launch);
         }
         let opened = launch.and_then(|launch| match editor_launch::open(&launch) {
-            Ok(opened) => Some(opened),
+            Ok(opened) => Some((opened, launch.rights)),
             Err(errno) => {
                 Line::new()
                     .s(b"DESKTOP apps editor file open errno=")
@@ -3649,29 +3655,93 @@ mod apps {
                 None
             }
         });
-        let spawned = match &opened {
-            Some(o) => match o.note {
-                Some(note) => {
-                    libneo::sys_spawn("worker", &[session_client, Handle(o.file.0), note])
-                }
-                None => libneo::sys_spawn("worker", &[session_client, Handle(o.file.0)]),
-            },
+        let spawned = match opened.as_ref().and_then(|(o, _)| o.note) {
+            Some(note) => libneo::sys_spawn("worker", &[session_client, note]),
             None => libneo::sys_spawn("worker", &[session_client]),
         };
-        Line::new()
+        let line = Line::new()
             .s(b"DESKTOP apps editor spawn n=")
             .n(n as u64)
-            .s(if opened.is_some() {
-                b" file=yes"
+            .s(if opened.is_some() { b" file=yes" } else { b" file=no" });
+        match spawned {
+            Ok(_) => line.s(b"\n").emit(),
+            Err(errno) => line.s(b" errno=").i(errno).s(b"\n").emit(),
+        }
+        if let Some((opened, rights)) = opened {
+            if spawned.is_ok() {
+                EDITOR_FILE.store(
+                    u64::from(opened.file.0) << 32 | u64::from(rights.bits()),
+                    Ordering::Relaxed,
+                );
+                editor_launch::close_notes(&opened);
             } else {
-                b" file=no"
-            })
-            .s(b"\n")
-            .emit();
-        if let Some(opened) = opened {
-            editor_launch::close(opened);
+                editor_launch::close(opened);
+            }
         }
         spawned.map(|(_pid, process)| process).map_err(|_| 61)
+    }
+
+    /// OT-67 E2: lend the just-connected editor its file over its session
+    /// channel (`atrium_lend`, every step a try, bounded by [`DISCARD_NS`]),
+    /// with the launch's rights (D6: without WRITE, a read-only view). The
+    /// editor, out of front, is parked in its session receive and takes the
+    /// offer before the handoff's `K`. A lend it doesn't take leaves it with
+    /// no file (its window says so); the WM's copy is closed either way.
+    #[cfg(feature = "atrium-editor")]
+    fn lend_editor_file(session: Handle) {
+        use libneo::atrium_lend::{LendIo, Try, lend};
+        let packed = EDITOR_FILE.swap(u64::MAX, Ordering::Relaxed);
+        if packed == u64::MAX {
+            return;
+        }
+        let file = Handle((packed >> 32) as u32);
+        let rights = libneo::CapRights::new(libneo::meta_rights::USE, packed as u8);
+        struct Io {
+            channel: Handle,
+            cap: Handle,
+            rights: libneo::CapRights,
+        }
+        fn tried(r: i64, done: i64) -> Try {
+            match r {
+                r if r == done => Try::Done,
+                EAGAIN => Try::NotReady,
+                _ => Try::Failed,
+            }
+        }
+        impl LendIo for Io {
+            fn try_offer(&mut self) -> Try {
+                tried(libneo::sys_try_send(self.channel, b"O"), 1)
+            }
+            fn try_control(&mut self, expected: u8) -> Try {
+                let mut byte = [0u8; 1];
+                match tried(libneo::sys_try_recv(self.channel, &mut byte), 1) {
+                    Try::Done if byte[0] != expected => Try::Failed,
+                    other => other,
+                }
+            }
+            fn try_grant(&mut self) -> Try {
+                tried(libneo::sys_try_grant(self.channel, self.cap, self.rights), 0)
+            }
+        }
+        let mut io = Io {
+            channel: session,
+            cap: file,
+            rights,
+        };
+        let deadline = monotonic_ns().saturating_add(DISCARD_NS);
+        let lent = lend(&mut io, deadline, monotonic_ns, || {
+            libneo::sys_sched_yield();
+            Ok::<(), ()>(())
+        });
+        let _ = libneo::sys_close(libneo::FileHandle(file.0));
+        Line::new()
+            .s(match lent {
+                Ok(()) => b"DESKTOP apps editor file lent rights=".as_slice(),
+                Err(_) => b"DESKTOP apps editor file not lent rights=".as_slice(),
+            })
+            .n(u64::from(packed as u8))
+            .s(b"\n")
+            .emit();
     }
 
     fn spawn_probe_app(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
@@ -3821,6 +3891,10 @@ mod apps {
             &mut spawned,
         ) {
             Ok(client) => {
+                #[cfg(feature = "atrium-editor")]
+                if module == libneo::atrium_launch::MODULE_EDITOR {
+                    lend_editor_file(client.session);
+                }
                 apps.others[index - 1] = Some(client);
                 apps.pending[index - 1] = None;
                 apps.generation[index - 1] = apps.generation[index - 1].wrapping_add(1);
@@ -3837,6 +3911,14 @@ mod apps {
                 Ok(0)
             }
             Err(code) => {
+                // A file the failed editor never took: closed, not kept.
+                #[cfg(feature = "atrium-editor")]
+                if module == libneo::atrium_launch::MODULE_EDITOR {
+                    let packed = EDITOR_FILE.swap(u64::MAX, Ordering::Relaxed);
+                    if packed != u64::MAX {
+                        let _ = libneo::sys_close(libneo::FileHandle((packed >> 32) as u32));
+                    }
+                }
                 log_client(b"failed", index, code as u64);
                 // `connect` has closed its session and killed it; it is
                 // reaped like any ended client, without waiting on it.
