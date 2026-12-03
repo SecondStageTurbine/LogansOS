@@ -113,6 +113,12 @@ Two of L0's 0.7.0 patches are carried to the 0.8.0 versions S0 needs. `verify-pa
   (the PL's choice, 2026-12-03). It is a target-cfg patch that leaves every named target unchanged (ADR-078 §2.1).
   It is **carried locally and not offered upstream**: Servo's AI-usage policy forbids LLM-generated code, PR text
   and issue text (the PL, 2026-12-03). `verify-patches.sh` re-checks it on every bump.
+- **`servo-script`, `servo-script-bindings` and `servo-script-webcrypto` 0.8.0, the `js` dependency (OT-61 S1):**
+  upstream pins `mozjs =0.26.13` with `intl`. Our mozjs is 0.26.14 (`third_party/ot61-mozjs`), and its frozen
+  configuration has no `intl` until mozjs-sys is re-generated with it (the script-in-the-page THINK's D2). So the
+  three patches move the pin to `=0.26.14` and drop `intl`. **An interim:** a page that calls `Intl.*`,
+  `toLocaleString` or `localeCompare` doesn't work until D2 lands, and the patches then put `intl` back. Like the
+  others, it is carried locally and not offered upstream.
 
 ## The stub: `windows-sys`
 
@@ -938,6 +944,8 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | servo-paint-api (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `facd09d6c26721642286d9323f52aa06f2c70494a4b237e68866f131b06e33c1` |
 | servo-script (stub) | 0.7.0 | MPL-2.0 | github.com/servo/servo | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | servo-script (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `b6c3e52be4165b3f98b992f384156b049d30b769004a96cf52903ea27cd32f9b` |
+| servo-script-bindings (patched) | 0.8.0 | MPL-2.0 AND BSD-3-Clause | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `75f9bbcb6eb03e96610c1cbd9e71a26869874178e4f109a9a1c3f810bce88f81` |
+| servo-script-webcrypto (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `c57ab02cc56817713f0a8a18a125c90604f66d20479a2cd6e572874b2b5c4d7b` |
 | servo-url (patched) | 0.7.0 | MPL-2.0 | github.com/servo/servo | `aac43a3f31a259f04a574f5ec4e959c943ad7cc7` | `0b34391568393f40ab8a3b3b7cf41d1fff397ece39e7b0c651a3b513852bb6f5` |
 | servo-url (patched) | 0.8.0 | MPL-2.0 | github.com/servo/servo | `4e136d8ef31b7c4748fbfac606ca463f3efd7537` | `32ded84830b695220e51ca050dfa7d142ccf6856131208a8bf3cbb3edf20b045` |
 | signal-hook-registry (stub) | 1.4.8 | MIT OR Apache-2.0 | github.com/vorner/signal-hook | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |

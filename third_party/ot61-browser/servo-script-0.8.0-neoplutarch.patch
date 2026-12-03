@@ -1,7 +1,21 @@
 diff -ruN -I SPDX-License-Identifier -x .cargo-checksum.json -x .cargo-ok vendor/servo-script-0.8.0/Cargo.toml patched/servo-script-0.8.0/Cargo.toml
 --- vendor/servo-script-0.8.0/Cargo.toml
 +++ patched/servo-script-0.8.0/Cargo.toml
-@@ -462,6 +463,10 @@
+@@ -209,9 +210,11 @@
+ version = "0.15"
+ 
+ [dependencies.js]
+-version = "=0.26.13"
++# LogansOS: our mozjs is 0.26.14 (third_party/ot61-mozjs), and its frozen
++# configuration builds without `intl` until mozjs-sys is re-generated with it
++# (the script-in-the-page THINK's D2). A page that calls Intl doesn't work yet.
++version = "=0.26.14"
+ features = [
+-    "intl",
+     "libz-sys",
+ ]
+ default-features = false
+@@ -462,6 +465,10 @@
  
  [dependencies.webdriver]
  version = "0.54.0"
