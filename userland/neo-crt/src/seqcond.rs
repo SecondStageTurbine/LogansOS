@@ -19,16 +19,20 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::thread_record::CondReturn;
+
 /// What `SeqCond` needs from a condvar: std's in production, a model in the
 /// host KATs (one that wakes in a chosen order).
 pub trait Cv {
     fn wait<'a>(&self, m: &'a Mutex<u64>, g: MutexGuard<'a, u64>) -> MutexGuard<'a, u64>;
+    /// Also returns whether the wait itself timed out (as opposed to being
+    /// woken): the race policy needs it (`thread_record.rs`, `CondReturn`).
     fn wait_timeout<'a>(
         &self,
         m: &'a Mutex<u64>,
         g: MutexGuard<'a, u64>,
         d: Duration,
-    ) -> MutexGuard<'a, u64>;
+    ) -> (MutexGuard<'a, u64>, bool);
     fn notify_one(&self);
     fn notify_all(&self);
 }
@@ -43,10 +47,9 @@ impl Cv for Condvar {
         _m: &'a Mutex<u64>,
         g: MutexGuard<'a, u64>,
         d: Duration,
-    ) -> MutexGuard<'a, u64> {
-        Condvar::wait_timeout(self, g, d)
-            .unwrap_or_else(|e| e.into_inner())
-            .0
+    ) -> (MutexGuard<'a, u64>, bool) {
+        let (g, r) = Condvar::wait_timeout(self, g, d).unwrap_or_else(|e| e.into_inner());
+        (g, r.timed_out())
     }
 
     fn notify_one(&self) {
@@ -77,29 +80,49 @@ impl<C: Cv> SeqCond<C> {
 
     /// Record the sequence number, then call `release` (it unlocks the
     /// caller's mutex) with the sequence lock still held, then sleep until
-    /// the number changes or `until` passes. `Ok(true)` if it timed out.
+    /// the number changes or `until` passes. Returns how it returned
+    /// ([`CondReturn`]); only `TimedOut` means the caller sees `ETIMEDOUT`.
     /// The caller re-locks its own mutex afterwards.
+    ///
+    /// The race policy (#113's review, item 2): if the last underlying wait
+    /// timed out but the sequence moved before this thread got the sequence
+    /// lock back, a signal arrived after the timeout. It returns success, so
+    /// a `notify_one` meant for this waiter isn't lost, but as
+    /// `SignalledAfterTimeout`, so it is never counted as a wake. The cause is
+    /// the underlying wait's own result, never a clock read here: a signal
+    /// that arrived in time to a waiter scheduled late stays `Woken`.
     pub fn wait<E>(
         &self,
         release: impl FnOnce() -> Result<(), E>,
         until: Option<Instant>,
-    ) -> Result<bool, E> {
+    ) -> Result<CondReturn, E> {
         let mut g = lock(&self.seq);
         let seen = *g;
         release()?;
+        // Whether the last underlying wait timed out.
+        let mut wait_timed_out = false;
         while *g == seen {
             g = match until {
-                None => self.cv.wait(&self.seq, g),
+                None => {
+                    wait_timed_out = false;
+                    self.cv.wait(&self.seq, g)
+                }
                 Some(t) => {
                     let now = Instant::now();
                     if now >= t {
-                        return Ok(true);
+                        return Ok(CondReturn::TimedOut);
                     }
-                    self.cv.wait_timeout(&self.seq, g, t - now)
+                    let (g, timed_out) = self.cv.wait_timeout(&self.seq, g, t - now);
+                    wait_timed_out = timed_out;
+                    g
                 }
             };
         }
-        Ok(false)
+        Ok(if wait_timed_out {
+            CondReturn::SignalledAfterTimeout
+        } else {
+            CondReturn::Woken
+        })
     }
 
     /// Wake at least one thread waiting at the time of the call.

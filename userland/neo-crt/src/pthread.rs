@@ -600,18 +600,18 @@ unsafe fn cond_wait(c: *mut PthreadCond, m: *mut PthreadMutex, until: Option<Ins
         0 => Ok(()),
         r => Err(r),
     };
-    let timed_out = match s.sc.wait(release, until) {
-        Ok(t) => t,
+    let how = match s.sc.wait(release, until) {
+        Ok(how) => how,
         Err(r) => return r,
     };
     // `try_with`: a key destructor can wait on a condvar after this thread's
     // std TLS is gone; such a wait just isn't counted.
-    THREADS.cond_returned(OURS.try_with(Cell::get).unwrap_or(false), timed_out);
+    THREADS.cond_returned(OURS.try_with(Cell::get).unwrap_or(false), how);
     let r = unsafe { pthread_mutex_lock(m) };
     if r != 0 {
         return r;
     }
-    if timed_out { ETIMEDOUT } else { 0 }
+    if how.timed_out() { ETIMEDOUT } else { 0 }
 }
 
 #[unsafe(no_mangle)]

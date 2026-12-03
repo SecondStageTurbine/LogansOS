@@ -184,6 +184,11 @@ fn gc_param(rt: &Runtime, key: JSGCParamKey) -> u32 {
 /// The thread record once it has stopped moving: no change across five reads
 /// 10 ms apart. A helper that is still starting, or still settling after its
 /// last task, would otherwise land its wake inside the next measurement.
+///
+/// A 50 ms quiet-period heuristic, **not a scheduling barrier** (pitfall
+/// CP-3x; #113's review): it doesn't prove every helper has parked, since one
+/// can be descheduled across all five reads and start later. Checks 21 and 26
+/// don't depend on it for correctness (THINK C3c-2 §5).
 fn settled() -> neo_crt::ThreadCounts {
     let mut last = neo_crt::thread_counts();
     let mut same = 0;
@@ -389,9 +394,11 @@ pub fn run(mode: Mode) -> ! {
         // Check 21: helper threads were handed work (the compacting GC's
         // parallel tasks, background sweeping and freeing).
         before_shutdown = settled();
+        // `late` (a signal that landed after the wait had timed out) is
+        // shown but never counted as a wake (CP-58; neo-crt `thread_record.rs`).
         println!(
-            "{tag}   check 21: helper wakes {}, timeouts {} before shutdown",
-            before_shutdown.wakes, before_shutdown.timeouts
+            "{tag}   check 21: helper wakes {}, timeouts {}, late {} before shutdown",
+            before_shutdown.wakes, before_shutdown.timeouts, before_shutdown.late
         );
         match mode {
             Mode::Pool => out.check(
