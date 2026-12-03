@@ -64,12 +64,21 @@ pub(crate) fn Platform() -> DOMString {
     DOMString::from_static("iOS")
 }
 
-// LogansOS: `navigator.platform` on target_os = "neoplutarch". HTML lets it be
-// the empty string or a string naming the platform; the empty string names
-// nothing a page can sniff. Which string LogansOS reports is the PL's call
-// (OT-61 S0 RETURN); until then it's empty.
+// LogansOS: a fallback for every target_os the arms above don't name, so the
+// crate builds on any OS. It returns the empty string, which HTML allows when
+// no platform is named; every named target is unchanged. ADR-078 section 2.1:
+// a target-cfg patch, no DOM semantics changed; the PL chose the empty string
+// (2026-12-03). Carried locally and not offered upstream: Servo's AI-usage
+// policy forbids LLM-generated contributions (the PL, 2026-12-03).
 #[expect(non_snake_case)]
-#[cfg(target_os = "neoplutarch")]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "android",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "ios"
+)))]
 pub(crate) fn Platform() -> DOMString {
     DOMString::new()
 }
