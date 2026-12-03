@@ -108,8 +108,11 @@ Two of L0's 0.7.0 patches are carried to the 0.8.0 versions S0 needs. `verify-pa
   patch is the same size as its 0.7.0 original. `servo-layout`'s 0.7.0 patch is **not** carried: it is option A
   (layout without `servo-script`), which this rung replaces.
 - **`servo-script` 0.8.0, `navigator.platform`:** upstream defines `navigatorinfo::Platform()` only for Windows,
-  Linux/Android/FreeBSD, macOS and iOS, so the crate doesn't build for us. The patch adds a `neoplutarch` arm that
-  returns the empty string, which HTML allows. Which string LogansOS should report is left to the PL.
+  Linux/Android/FreeBSD, macOS and iOS, and has no fallback or pref for it, so the crate doesn't build for us. The
+  patch adds a fallback for every `target_os` those arms don't name, returning the empty string, which HTML allows
+  (the PL's choice, 2026-12-03). It is a target-cfg patch that leaves every named target unchanged (ADR-078 §2.1).
+  It is **carried locally and not offered upstream**: Servo's AI-usage policy forbids LLM-generated code, PR text
+  and issue text (the PL, 2026-12-03). `verify-patches.sh` re-checks it on every bump.
 
 ## The stub: `windows-sys`
 
