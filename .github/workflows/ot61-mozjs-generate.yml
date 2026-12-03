@@ -118,9 +118,18 @@ jobs:
           for f in $(sed -n 's/^ac_config_files="\$ac_config_files \(.*\)"$/\1/p' "$icu/source/configure"); do
             [ -e "$icu/source/$f.in" ] || { mkdir -p "$(dirname "$icu/source/$f.in")"; : > "$icu/source/$f.in"; echo "empty template: $f.in"; }
           done
-          # configure also runs ICU's data builder over test/testdata; its
-          # rules there are none.
-          printf 'def generate(config, io, common_vars):\n    return []\n' > "$icu/source/test/testdata/BUILDRULES.py"
+          # configure also runs ICU's data builder over test/testdata, which
+          # isn't here either; this copy writes that rules.mk empty, as
+          # configure itself does when there is no Python.
+          python3 -I - "$icu/source/configure" <<'PY'
+          import sys
+          p = sys.argv[1]
+          t = open(p).read()
+          a = t.index('    echo "Spawning Python to generate test/testdata/rules.mk..."')
+          b = t.index("    fi\n", t.index('--src_dir "$srcdir/test/testdata"', a)) + len("    fi\n")
+          t = t[:a] + '    echo "" > test/testdata/rules.mk\n' + t[b:]
+          open(p, "w").write(t)
+          PY
           chmod +x "$icu/source/configure" "$icu/source/runConfigureICU" \
                    "$icu/source/config.sub" "$icu/source/config.guess" "$icu/source/install-sh" \
                    "$icu/source/mkinstalldirs"
