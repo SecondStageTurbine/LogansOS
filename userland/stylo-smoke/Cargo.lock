@@ -187,7 +187,7 @@ version = "1.0.7"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "percent-encoding",
 ]
@@ -979,7 +979,7 @@ version = "1.0.27"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 dependencies = [
  "form_urlencoded",
  "idna",

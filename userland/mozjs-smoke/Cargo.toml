@@ -80,7 +80,7 @@ icu_properties = { path = "../../third_party/ot61-browser/vendor/icu_properties-
 icu_properties_data = { path = "../../third_party/ot61-browser/vendor/icu_properties_data-2.4.0" }
 icu_provider = { path = "../../third_party/ot61-browser/vendor/icu_provider-2.4.0" }
 libc = { path = "../../third_party/ot61-browser/patched/libc-0.2.191" }
-libz-sys = { path = "../../third_party/ot61-browser/vendor/libz-sys-1.1.31" }
+libz-sys = { path = "../../third_party/ot61-browser/vendor/libz-sys-1.1.33" }
 linked_list_allocator = { path = "../../third_party/ot61-swgl/vendor/linked_list_allocator-0.10.6" }
 litemap = { path = "../../third_party/ot61-browser/vendor/litemap-0.8.3" }
 log = { path = "../../third_party/ot61-browser/vendor/log-0.4.35" }

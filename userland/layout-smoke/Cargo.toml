@@ -34,7 +34,7 @@ app_units = "=0.7.8"
 fonts = { package = "servo-fonts", version = "=0.7.0" }
 fonts_traits = { package = "servo-fonts-traits", version = "=0.7.0" }
 style = { package = "stylo", version = "=0.22.0" }
-url = "=2.5.8"
+url = "=2.5.9"
 layout = { package = "servo-layout", version = "=0.7.0" }
 neo-layout-dom = { path = "../neo-layout-dom" }
 # OT-61 L3: the page's display list rendered by WebRender 0.70 on SWGL (#25's
@@ -141,7 +141,7 @@ foldhash = { path = "../../third_party/ot61-browser/vendor/foldhash-0.1.5" }
 fontconfig-parser = { path = "../../third_party/ot61-browser/stubs/fontconfig-parser-0.5.8" }
 fontdb = { path = "../../third_party/ot61-browser/vendor/fontdb-0.24.0" }
 fontsan = { path = "../../third_party/ot61-browser/vendor/fontsan-0.7.0" }
-form_urlencoded = { path = "../../third_party/ot61-browser/vendor/form_urlencoded-1.2.2" }
+form_urlencoded = { path = "../../third_party/ot61-browser/vendor/form_urlencoded-1.2.3" }
 freetype = { path = "../../third_party/ot61-browser/stubs/freetype-0.8.0" }
 freetype-sys = { path = "../../third_party/ot61-browser/stubs/freetype-sys-0.23.0" }
 generic-array = { path = "../../third_party/ot61-browser/vendor/generic-array-0.14.7" }
@@ -196,7 +196,7 @@ keyboard-types = { path = "../../third_party/ot61-browser/vendor/keyboard-types-
 kurbo = { path = "../../third_party/ot61-browser/vendor/kurbo-0.13.1" }
 libc = { path = "../../third_party/ot61-browser/patched/libc-0.2.191" }
 libm = { path = "../../third_party/ot61-browser/vendor/libm-0.2.16" }
-libz-sys = { path = "../../third_party/ot61-browser/vendor/libz-sys-1.1.31" }
+libz-sys = { path = "../../third_party/ot61-browser/vendor/libz-sys-1.1.33" }
 linebender_resource_handle = { path = "../../third_party/ot61-browser/vendor/linebender_resource_handle-0.1.1" }
 litemap = { path = "../../third_party/ot61-browser/vendor/litemap-0.8.3" }
 lock_api = { path = "../../third_party/ot61-browser/vendor/lock_api-0.4.14" }
@@ -403,7 +403,7 @@ unicode-segmentation = { path = "../../third_party/ot61-browser/vendor/unicode-s
 unicode-vo = { path = "../../third_party/ot61-browser/vendor/unicode-vo-0.1.0" }
 unicode_categories = { path = "../../third_party/ot61-browser/vendor/unicode_categories-0.1.1" }
 untrusted = { path = "../../third_party/ot61-browser/vendor/untrusted-0.9.0" }
-url = { path = "../../third_party/ot61-browser/vendor/url-2.5.8" }
+url = { path = "../../third_party/ot61-browser/vendor/url-2.5.9" }
 urlpattern = { path = "../../third_party/ot61-browser/vendor/urlpattern-0.3.0" }
 usvg = { path = "../../third_party/ot61-browser/vendor/usvg-0.48.1" }
 utf8_iter = { path = "../../third_party/ot61-browser/vendor/utf8_iter-1.1.0" }
