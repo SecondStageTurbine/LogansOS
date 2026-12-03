@@ -876,7 +876,7 @@ const DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 const DESKTOP_EDITOR_SHOWN_PROMPT: &[u8] = b"EDIT shown fnv1a64=";
 /// The WM's line once an ended editor is reaped: only then may the next
 /// `open editor` launch one (one instance per app).
-const DESKTOP_EDITOR_ENDED_PROMPT: &[u8] = b"DESKTOP apps client ended client=3";
+const DESKTOP_EDITOR_ENDED_PROMPT: &[u8] = b"DESKTOP apps client ended client=4";
 /// A2, `desktop_launch_chip_boot`: clicks on the Spine's chips. Each capture
 /// is taken with the cursor parked clear of the Spine:
 /// - cap0: Arthur in front, no app running (every app chip not running);
@@ -26347,10 +26347,10 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
     for n in 0..launches {
         wm.push(s("DESKTOP arthur line=open editor"));
         wm.push(format!("DESKTOP apps editor spawn n={n} file=yes"));
-        wm.push(s("DESKTOP apps client connected client=3"));
-        wm.push(s("DESKTOP apps front client=3 via=launch"));
+        wm.push(s("DESKTOP apps client connected client=4"));
+        wm.push(s("DESKTOP apps front client=4 via=launch"));
         wm.push(s("DESKTOP apps front client=0"));
-        wm.push(s("DESKTOP apps client ended client=3 value=0"));
+        wm.push(s("DESKTOP apps client ended client=4 value=0"));
     }
     wm.push(s("DESKTOP arthur line=again\n"));
     in_order(&wm)?;
