@@ -282,6 +282,10 @@ fn host() -> i32 {
     // opaque one: the page is same-origin with nothing.
     load_data.load_origin =
         LoadOrigin::Script(MutableOrigin::new(ImmutableOrigin::new_opaque()).snapshot());
+    // And an about base URL, which a srcdoc document takes from its parent
+    // (`document.rs:1292`, the fourth run's panic). The page has no relative
+    // URL, so about:blank: it resolves nothing anywhere.
+    load_data.about_base_url = Some(ServoUrl::parse("about:blank").expect("url"));
     let viewport = ViewportDetails {
         size: Size2D::new(800.0, 600.0),
         hidpi_scale_factor: Scale::new(1.0),
