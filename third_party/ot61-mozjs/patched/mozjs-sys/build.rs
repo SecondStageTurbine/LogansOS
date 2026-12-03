@@ -47,6 +47,8 @@ const GENERATOR: &str = "third_party/ot61-mozjs/generator";
 const SOURCE_DIRS: &[&str] = &[
     "mozjs-sys/mozjs/build",
     "mozjs-sys/mozjs/config",
+    // OT-61 S1b: intl (ICU4C, intl/components, ICU4X's C headers).
+    "mozjs-sys/mozjs/intl",
     "mozjs-sys/mozjs/js/public",
     "mozjs-sys/mozjs/js/src",
     "mozjs-sys/mozjs/memory",
