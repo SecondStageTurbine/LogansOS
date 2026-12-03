@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! OT-61 S1 (probe branch): Servo's own `ScriptThread` runs one inline script
+//! OT-61 S1: Servo's own `ScriptThread` runs one inline script
 //! in our process, with no layout (docs/THINK-2026-12-02-ot61-s1-script-thread.md).
 //!
 //! The page arrives as `about:srcdoc` inside the one `SpawnPipeline` message

@@ -1,8 +1,9 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: OT-61 S1, a script thread runs one inline script (no layout)
 
-**Seat:** D. **Date:** 2026-12-02. **Status:** design, on the probe branch `claude/ot61-s1-probe`. It moves to a
-branch cut from `main` once #123 (S0) lands, as the PM asked. **Ladder:** `docs/THINK-2026-12-02-ot61-script-in-the-page.md`
+**Seat:** D. **Date:** 2026-12-02. **Status:** built and green on the probe branch `claude/ot61-s1-probe`
+(checks 1-6); carried to `claude/ot61-s1-script-thread`, cut from `main` after #123 (S0) landed. Until D2's
+mozjs-sys re-generation, servo-script builds against our mozjs 0.26.14 without `intl` (VENDORED.md). **Ladder:** `docs/THINK-2026-12-02-ot61-script-in-the-page.md`
 §3, rung S1. **Builds on:** S0 (#123: Servo 0.8.0's layout + script closure builds and links for our target).
 
 ## 1. What S1 has to show

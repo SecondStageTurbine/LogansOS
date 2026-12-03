@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 # Standalone (excluded from the root workspace): OT-61 S0, the closure probe for
 # Servo 0.8.0's layout + script (docs/THINK-2026-12-02-ot61-script-in-the-page.md
-# §3, docs/RESEARCH-2026-12-02-ot61-s0-script-closure-SURVEY.md). PROBE BRANCH
-# ONLY: servo-script's `mozjs =0.26.13` pin is moved to our 0.26.14
-# (third_party/ot61-browser/patched/servo-script*-0.8.0, one line each) until
-# mozjs is re-vendored after #113/#116. Never merged to main.
+# §3, docs/RESEARCH-2026-12-02-ot61-s0-script-closure-SURVEY.md), and the S1
+# host that runs Servo's ScriptThread. servo-script's `mozjs =0.26.13` pin is
+# moved to our 0.26.14, without `intl` until D2's mozjs-sys re-generation
+# (third_party/ot61-browser/patched/servo-script*-0.8.0; VENDORED.md says why).
 [workspace]
 
 [package]
@@ -20,7 +20,7 @@ path = "src/main.rs"
 test = false
 bench = false
 
-# OT-61 S1 (probe branch): Servo's ScriptThread runs one srcdoc page
+# OT-61 S1: Servo's ScriptThread runs one srcdoc page
 # (src/script_page.rs; docs/THINK-2026-12-02-ot61-s1-script-thread.md).
 [[bin]]
 name = "script-page-probe"
