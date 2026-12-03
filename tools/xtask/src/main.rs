@@ -13113,7 +13113,9 @@ impl FileDiff {
 /// Parse `git diff --no-color -U0 --no-renames` output. `---`/`+++` are file
 /// headers only between `diff --git` and the file's first `@@`, so a removed
 /// line whose text starts with `-- ` is not taken for one. A deleted file's
-/// path is its old path; every other file's is its new path.
+/// path is its old path; every other file's is its new path. Header paths are
+/// decoded from git's quoting (`header_path`); one that can't be is kept raw,
+/// and `git_diff_files_in` then refuses the diff.
 fn parse_unified_diff(diff: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     let mut in_header = false;
@@ -13123,7 +13125,10 @@ fn parse_unified_diff(diff: &str) -> Vec<FileDiff> {
             in_header = true;
             old_path.clear();
             // Fallback for a binary or mode-only change, which has no `+++`.
-            let path = rest.rsplit(" b/").next().unwrap_or_default().to_string();
+            let path = match rest.rfind(" \"b/") {
+                Some(i) if rest.ends_with('"') => header_path(&rest[i + 1..], "b/"),
+                _ => rest.rsplit(" b/").next().unwrap_or_default().to_string(),
+            };
             files.push(FileDiff {
                 path,
                 hunks: Vec::new(),
@@ -13138,12 +13143,12 @@ fn parse_unified_diff(diff: &str) -> Vec<FileDiff> {
             file.hunks.push(Hunk::default());
         } else if in_header {
             if let Some(p) = line.strip_prefix("--- ") {
-                old_path = p.strip_prefix("a/").unwrap_or(p).to_string();
+                old_path = header_path(p, "a/");
             } else if let Some(p) = line.strip_prefix("+++ ") {
                 file.path = if p == "/dev/null" {
                     old_path.clone()
                 } else {
-                    p.strip_prefix("b/").unwrap_or(p).to_string()
+                    header_path(p, "b/")
                 };
             }
         } else if let Some(hunk) = file.hunks.last_mut() {
@@ -13155,6 +13160,64 @@ fn parse_unified_diff(diff: &str) -> Vec<FileDiff> {
         }
     }
     files
+}
+
+/// A `---`/`+++` (or `diff --git`) path as git wrote it, without its `a/` or
+/// `b/` prefix. git ends a path that holds a space with a tab, and C-quotes a
+/// path with a byte outside printable ASCII (`"b/caf\303\251.rs"`). A quoted
+/// path that doesn't decode to UTF-8 is returned as written.
+fn header_path(p: &str, prefix: &str) -> String {
+    let p = p.strip_suffix('\t').unwrap_or(p);
+    let p = match p.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+        Some(q) => match c_unquote(q) {
+            Some(u) => u,
+            None => return p.to_string(),
+        },
+        None => p.to_string(),
+    };
+    match p.strip_prefix(prefix) {
+        Some(rest) => rest.to_string(),
+        None => p,
+    }
+}
+
+/// The inside of a git C-quoted path: `\\`, `\"`, `\a \b \t \n \v \f \r`
+/// and three-digit octal bytes. `None` for an escape git doesn't write, or bytes
+/// that aren't UTF-8.
+fn c_unquote(q: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(q.len());
+    let mut bytes = q.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let e = bytes.next()?;
+        out.push(match e {
+            b'\\' => b'\\',
+            b'"' => b'"',
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 0x0b,
+            b'f' => 0x0c,
+            b'r' => b'\r',
+            b'0'..=b'3' => {
+                let mut v = u32::from(e - b'0');
+                for _ in 0..2 {
+                    let d = bytes.next()?;
+                    if !(b'0'..=b'7').contains(&d) {
+                        return None;
+                    }
+                    v = v * 8 + u32::from(d - b'0');
+                }
+                u8::try_from(v).ok()?
+            }
+            _ => return None,
+        });
+    }
+    String::from_utf8(out).ok()
 }
 
 fn is_comment_or_blank(line: &str) -> bool {
@@ -13335,20 +13398,64 @@ fn git_diff_files(base: &str, head: &str) -> Result<Vec<FileDiff>, String> {
     git_diff_files_in(&workspace_root(), base, head)
 }
 
-/// `base...head` in the repository at `dir`, parsed. The diff is read as bytes
-/// and decoded lossily (`diff_text`): a vendored file need not be UTF-8, and a
-/// strict decode made the whole plan fall back to full-alone ("invalid utf-8
-/// sequence"; OT-61 S0, #123).
+/// `base...head` in the repository at `dir`, parsed.
+///
+/// Paths and content are read apart, so that only content is ever lossy:
+/// - **Paths** come from `git diff --name-only -z`, NUL-separated and never
+///   quoted. A path that isn't UTF-8 is an error, which `gate-plan` turns into
+///   full-alone. Each parsed file's header path must equal its path there, in
+///   order, or the diff is refused the same way, so a path the header parser
+///   misreads can never be classified.
+/// - **Content** is the `-U0` diff with `core.quotePath` forced on, so every
+///   header line is ASCII. It's decoded lossily (`diff_text`): a vendored file
+///   need not be UTF-8, and a strict decode sent every such PR to full-alone
+///   ("invalid utf-8 sequence"; OT-61 S0, #123).
 fn git_diff_files_in(dir: &Path, base: &str, head: &str) -> Result<Vec<FileDiff>, String> {
     let range = format!("{base}...{head}");
-    let diff = git_bytes_in(dir, &["diff", "--no-color", "-U0", "--no-renames", &range])?;
-    Ok(parse_unified_diff(&diff_text(&diff)))
+    let quoted = ["-c", "core.quotePath=true"];
+    let names = git_bytes_in(
+        dir,
+        &[
+            &quoted[..],
+            &["diff", "--no-renames", "--name-only", "-z", &range],
+        ]
+        .concat(),
+    )?;
+    let paths = names
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            String::from_utf8(p.to_vec())
+                .map_err(|_| format!("path isn't UTF-8: {}", String::from_utf8_lossy(p)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let diff = git_bytes_in(
+        dir,
+        &[
+            &quoted[..],
+            &["diff", "--no-color", "-U0", "--no-renames", &range],
+        ]
+        .concat(),
+    )?;
+    let files = parse_unified_diff(&diff_text(&diff));
+    if files.len() != paths.len() {
+        return Err(format!(
+            "the diff has {} files, --name-only lists {}",
+            files.len(),
+            paths.len()
+        ));
+    }
+    for (f, p) in files.iter().zip(&paths) {
+        if &f.path != p {
+            return Err(format!("header path {:?} isn't {p:?}", f.path));
+        }
+    }
+    Ok(files)
 }
 
 /// A diff's bytes as text. Bytes that aren't UTF-8 become U+FFFD in that
-/// line's text only. Paths stay exact: git quotes a path that isn't plain
-/// ASCII (`core.quotePath`), and the plan reads added lines only for scenario
-/// and feature names, which are ASCII.
+/// line's text only. Header lines are ASCII (`core.quotePath` is on), and the
+/// plan reads added lines only for scenario and feature names, which are ASCII.
 fn diff_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -28363,30 +28470,33 @@ mod tests {
         assert_eq!(files[1].hunks[0].added, vec!["fn k() {}".to_string()]);
     }
 
-    /// The failure itself, end to end: a real `git diff` over a commit that
-    /// adds a file that isn't UTF-8. Before, `gate-plan` read this as "diff
-    /// unavailable: ... invalid utf-8 sequence" and went full-alone.
-    #[test]
-    fn git_diff_files_reads_a_commit_that_adds_non_utf8_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "gate-plan-non-utf8-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| {
+    /// A throwaway git repository with one base commit; `commit` adds files
+    /// (path bytes, content bytes) on top and returns the base.
+    struct TempRepo(PathBuf);
+
+    impl TempRepo {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "gate-plan-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let r = TempRepo(dir);
+            r.git(&["init", "-q"]);
+            fs::write(r.0.join("README.md"), "base\n").unwrap();
+            r.git(&["add", "."]);
+            r.git(&["commit", "-q", "-m", "base"]);
+            r
+        }
+
+        fn git(&self, args: &[&str]) -> String {
             let st = Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
-                .current_dir(&dir)
+                .current_dir(&self.0)
                 .output()
                 .unwrap();
             assert!(
@@ -28395,23 +28505,122 @@ mod tests {
                 String::from_utf8_lossy(&st.stderr)
             );
             String::from_utf8_lossy(&st.stdout).trim().to_string()
-        };
-        git(&["init", "-q"]);
-        fs::write(dir.join("README.md"), "base\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "base"]);
-        let base = git(&["rev-parse", "HEAD"]);
-        fs::create_dir_all(dir.join("third_party/x")).unwrap();
-        // Text git treats as text (no NUL), with bytes that aren't UTF-8.
-        fs::write(dir.join("third_party/x/latin1.txt"), b"caf\xe9\n").unwrap();
-        fs::write(dir.join("README.md"), "base\nmore\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "non-utf8"]);
-        let files = git_diff_files_in(&dir, &base, "HEAD").expect("the diff is read");
-        let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        paths.sort();
+        }
+
+        #[cfg(unix)]
+        fn commit(&self, files: &[(&[u8], &[u8])]) -> String {
+            use std::os::unix::ffi::OsStrExt;
+            let base = self.git(&["rev-parse", "HEAD"]);
+            for (path, content) in files {
+                let p = self.0.join(std::ffi::OsStr::from_bytes(path));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, content).unwrap();
+            }
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", "change"]);
+            base
+        }
+
+        fn diff(&self, base: &str) -> Result<Vec<FileDiff>, String> {
+            git_diff_files_in(&self.0, base, "HEAD")
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The failure itself, end to end: a real `git diff` over a commit that
+    /// adds a file that isn't UTF-8. Before, `gate-plan` read this as "diff
+    /// unavailable: ... invalid utf-8 sequence" and went full-alone.
+    #[cfg(unix)]
+    #[test]
+    fn git_diff_files_reads_a_commit_that_adds_non_utf8_bytes() {
+        let repo = TempRepo::new("latin1");
+        let base = repo.commit(&[
+            (b"third_party/x/latin1.txt", b"caf\xe9\n"),
+            (b"README.md", b"base\nmore\n"),
+        ]);
+        let files = repo.diff(&base).expect("the diff is read");
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["README.md", "third_party/x/latin1.txt"]);
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #124's review, item 2: a core file with a non-ASCII name (git quotes
+    /// it) beside a Latin-1 vendored file. Before the path fix, the quoted
+    /// path matched no core directory and the plan said Quick.
+    #[cfg(unix)]
+    #[test]
+    fn a_quoted_core_path_beside_non_utf8_content_is_full_alone() {
+        let repo = TempRepo::new("mixed");
+        let base = repo.commit(&[
+            (
+                "kernel/src/sched/café.rs".as_bytes(),
+                b"pub fn scheduling_change() {}\n",
+            ),
+            (b"third_party/x/latin1.txt", b"caf\xe9\n"),
+        ]);
+        let files = repo.diff(&base).expect("the diff is read");
+        assert_eq!(files[0].path, "kernel/src/sched/café.rs");
+        assert_eq!(
+            classify_gate_tier(&files),
+            GateTier::FullAlone(vec!["core path kernel/src/sched/café.rs".into()])
+        );
+    }
+
+    /// Exact paths: one with a space (git ends its header path with a tab),
+    /// one non-ASCII, and one with a quote and a backslash (C-escaped), each
+    /// with content that isn't UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn git_diff_files_returns_exact_spaced_and_quoted_paths() {
+        let repo = TempRepo::new("paths");
+        let names = [
+            "kernel/src/sched/name space.rs",
+            "kernel/src/sched/naïve.rs",
+            "docs/a \"q\" b\\c.md",
+        ];
+        let files: Vec<(&[u8], &[u8])> = names
+            .iter()
+            .map(|n| (n.as_bytes(), &b"// caf\xe9\n"[..]))
+            .collect();
+        let base = repo.commit(&files);
+        let got = repo.diff(&base).expect("the diff is read");
+        let mut paths: Vec<&str> = got.iter().map(|f| f.path.as_str()).collect();
+        paths.sort();
+        let mut want = names.to_vec();
+        want.sort();
+        assert_eq!(paths, want);
+        assert!(got.iter().all(|f| f.hunks[0].added == ["// caf\u{fffd}"]));
+    }
+
+    /// A path whose bytes aren't UTF-8 can't be named exactly, so the diff is
+    /// refused, and `gate-plan` takes full-alone ("diff unavailable").
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_refuses_the_diff() {
+        let repo = TempRepo::new("badpath");
+        let base = repo.commit(&[(b"kernel/src/sched/caf\xe9.rs", b"// x\n")]);
+        let err = repo.diff(&base).expect_err("a non-UTF-8 path is refused");
+        assert!(err.contains("isn't UTF-8"), "{err}");
+    }
+
+    /// git's C-quoting, decoded; escapes git doesn't write, and octal bytes
+    /// that aren't UTF-8, are refused.
+    #[test]
+    fn header_path_decodes_git_quoting() {
+        assert_eq!(header_path("b/plain.rs", "b/"), "plain.rs");
+        assert_eq!(header_path("b/name space.rs\t", "b/"), "name space.rs");
+        assert_eq!(header_path(r#""b/caf\303\251.rs""#, "b/"), "café.rs");
+        assert_eq!(
+            header_path(r#""a/x \"q\" \\ \t.rs""#, "a/"),
+            "x \"q\" \\ \t.rs"
+        );
+        assert_eq!(c_unquote(r"caf\351"), None);
+        assert_eq!(c_unquote(r"\q"), None);
+        assert_eq!(c_unquote(r"\40"), None);
     }
 
     /// THINK 2.3: the tier for fixture diffs, including the scenario-only
