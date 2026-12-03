@@ -42,6 +42,13 @@ path = "src/bin/mozjs-smoke-crash.rs"
 test = false
 bench = false
 
+# #116's review, F2: SYS_EXIT with the helpers alive (the group-exit hook).
+[[bin]]
+name = "mozjs-smoke-exit"
+path = "src/bin/mozjs-smoke-exit.rs"
+test = false
+bench = false
+
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }

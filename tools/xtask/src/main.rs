@@ -3104,6 +3104,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-61 C3c-2b (#116's review, F2): SYS_EXIT(7) with the helper
+        // threads and a ring-3 spinner alive on other CPUs: the group exit,
+        // which a fault kill bypasses. Then a second SpiderMonkey process
+        // runs to exit 0.
+        name: "mozjs_smoke_exit",
+        feature: "neo-test-mozjs-smoke-exit",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-61 C3a: the browser bundle's private C/C++ runtime (neo-crt:
         // musl's portable C over a std bottom half) in a real-std process.
         name: "cxx_runtime_smoke",
@@ -8724,6 +8735,7 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "mozjs_smoke_single" => &[MOZJS_SINGLE_BIN],
         "mozjs_smoke_oom" => &[MOZJS_OOM_BIN, MOZJS_SINGLE_BIN],
         "mozjs_smoke_crash" => &[MOZJS_CRASH_BIN, MOZJS_SINGLE_BIN],
+        "mozjs_smoke_exit" => &[MOZJS_EXIT_BIN, MOZJS_SINGLE_BIN],
         "swgl_smoke" => &[SWGL_BIN],
         "layout_smoke" => &[LAYOUT_SMOKE_BIN],
         "webrender_smoke" => &[WEBRENDER_BIN],
@@ -9994,8 +10006,15 @@ const MOZJS_SINGLE_BIN: &str = "mozjs-smoke-single";
 /// MOZ_CRASH, each with the helper threads alive.
 const MOZJS_OOM_BIN: &str = "mozjs-smoke-oom";
 const MOZJS_CRASH_BIN: &str = "mozjs-smoke-crash";
+const MOZJS_EXIT_BIN: &str = "mozjs-smoke-exit";
 /// Every binary `userland/mozjs-smoke` builds.
-const MOZJS_BINS: &[&str] = &[MOZJS_BIN, MOZJS_SINGLE_BIN, MOZJS_OOM_BIN, MOZJS_CRASH_BIN];
+const MOZJS_BINS: &[&str] = &[
+    MOZJS_BIN,
+    MOZJS_SINGLE_BIN,
+    MOZJS_OOM_BIN,
+    MOZJS_CRASH_BIN,
+    MOZJS_EXIT_BIN,
+];
 const MOZJS_DIR: &str = "userland/mozjs-smoke";
 
 /// The std crates with their own target dir that build std as a known target
@@ -10012,7 +10031,9 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
         LAYOUT_SMOKE_BIN | BROWSER_BIN => Some(LAYOUT_SMOKE_DIR),
         WEBRENDER_BIN => Some(WEBRENDER_DIR),
         BROWSER_IO_BIN | BROWSER_IO_PEER_BIN => Some(BROWSER_APP_DIR),
-        MOZJS_BIN | MOZJS_SINGLE_BIN | MOZJS_OOM_BIN | MOZJS_CRASH_BIN => Some(MOZJS_DIR),
+        MOZJS_BIN | MOZJS_SINGLE_BIN | MOZJS_OOM_BIN | MOZJS_CRASH_BIN | MOZJS_EXIT_BIN => {
+            Some(MOZJS_DIR)
+        }
         _ => None,
     }
 }
@@ -16498,6 +16519,7 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "mozjs_smoke_single"
             | "mozjs_smoke_oom"
             | "mozjs_smoke_crash"
+            | "mozjs_smoke_exit"
     )
     // Desktop S1 onwards composes the same Arthur substrate (xsave-fpu, AVX2).
     || is_desktop_kernel_scenario(scenario_name)
@@ -17069,7 +17091,11 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         "arthur_real_brain_boot_qwen35" => "6144M",
         // OT-61 C3c-1: SpiderMonkey's image (tens of MiB) as a boot module,
         // its copy in the process, and the process's 256 MiB budget.
-        "mozjs_smoke" | "mozjs_smoke_single" | "mozjs_smoke_oom" | "mozjs_smoke_crash" => "1024M",
+        "mozjs_smoke"
+        | "mozjs_smoke_single"
+        | "mozjs_smoke_oom"
+        | "mozjs_smoke_crash"
+        | "mozjs_smoke_exit" => "1024M",
         _ => "512M",
     }
 }
@@ -21378,15 +21404,28 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             )?;
         }
     }
-    if scenario.name == "mozjs_smoke_oom" || scenario.name == "mozjs_smoke_crash" {
+    if matches!(
+        scenario.name,
+        "mozjs_smoke_oom" | "mozjs_smoke_crash" | "mozjs_smoke_exit"
+    ) {
         // OT-61 C3c-2b: the first process started its helper pool, put it to
-        // work and died with it alive (the kernel's PASS line says how, and
-        // that every frame came back); the second, helpers off, passed.
-        let oom = scenario.name == "mozjs_smoke_oom";
-        let tag = if oom {
-            "[ mozjs-smoke-oom ]"
-        } else {
-            "[ mozjs-smoke-crash ]"
+        // work, started a ring-3 spinner, and died with them all alive (the
+        // kernel's PASS line says how, that a remote CPU was interrupted, and
+        // that every frame came back); the second, helpers off, passed. The
+        // kernel placed the threads off their creator's CPU (`[ place ]`).
+        let (tag, death) = match scenario.name {
+            "mozjs_smoke_oom" => (
+                "[ mozjs-smoke-oom ]",
+                // Printed before the hog runs, so it proves nothing about
+                // the end: the kernel's refused-charge count does (#116's
+                // review, item 4), and check 30 for an exit-0 end.
+                "allocating past the budget with the helpers alive",
+            ),
+            "mozjs_smoke_exit" => ("[ mozjs-smoke-exit ]", "SYS_EXIT(7) with the helpers alive"),
+            _ => (
+                "[ mozjs-smoke-crash ]",
+                "MOZ_CRASH (ud2) with the helpers alive",
+            ),
         };
         for needle in [
             format!(
@@ -21395,18 +21434,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             format!(
                 "{tag} ok(28) the helper threads are alive and have worked (created, none exited, woken)"
             ),
-            if oom {
-                format!("{tag} OOM past the budget")
-            } else {
-                format!("{tag} MOZ_CRASH (ud2) with the helpers alive")
-            },
+            format!("{tag} a sibling spins in ring 3 on another CPU"),
+            format!("{tag} {death}"),
+            "[ place ] pid=".to_string(),
+            "[ retire ] pid=".to_string(),
             "[ mozjs-smoke-single ] PASS".to_string(),
         ] {
             require_serial_contains(
                 scenario,
                 observed,
                 &needle,
-                "SpiderMonkey must die alone with its helper threads alive, and a second SpiderMonkey process must then pass",
+                "SpiderMonkey must die alone with its helper threads alive and a sibling running on another CPU, and a second SpiderMonkey process must then pass",
             )?;
         }
     }

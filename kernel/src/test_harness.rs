@@ -179,6 +179,8 @@ const SCENARIO: &str = "mozjs_smoke_single";
 const SCENARIO: &str = "mozjs_smoke_oom";
 #[cfg(feature = "neo-test-mozjs-smoke-crash")]
 const SCENARIO: &str = "mozjs_smoke_crash";
+#[cfg(feature = "neo-test-mozjs-smoke-exit")]
+const SCENARIO: &str = "mozjs_smoke_exit";
 #[cfg(feature = "neo-test-swgl-smoke")]
 const SCENARIO: &str = "swgl_smoke";
 #[cfg(feature = "neo-test-layout-smoke")]
@@ -1411,6 +1413,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-mozjs-smoke-single",
     feature = "neo-test-mozjs-smoke-oom",
     feature = "neo-test-mozjs-smoke-crash",
+    feature = "neo-test-mozjs-smoke-exit",
     feature = "neo-test-swgl-smoke",
     feature = "neo-test-layout-smoke",
     feature = "neo-test-webrender-smoke",
@@ -3569,22 +3572,34 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }
     }
 
-    // OT-61 C3c-2b: OOM and crash kill only the content process. The smoke
-    // starts SpiderMonkey's helper pool, puts it to work, then dies with the
-    // helpers alive: past its 256 MiB budget (OOM: SpiderMonkey's own error,
-    // exit 0; or MOZ_CRASH, 132; or a Rust abort, 134), or by MOZ_CRASH (ud2,
-    // 132). Every thread must go with it (CP-85) and every frame come back.
-    // Then a SECOND SpiderMonkey process, helper threads off, must run to
-    // exit 0 with its frames back: the kernel, the scheduler, the spawn path
-    // and the memory accounts all survived.
+    // OT-61 C3c-2b: OOM, crash and exit kill only the content process. The
+    // smoke starts SpiderMonkey's helper pool, puts it to work, starts a
+    // sibling spinning in ring 3, then dies with all of them alive:
+    // - OOM: past its 256 MiB budget. SpiderMonkey's own error (exit 0),
+    //   MOZ_CRASH (132) or a Rust abort (134), each accepted only with a
+    //   frame charge the budget refused (#116's review, item 4);
+    // - crash: MOZ_CRASH (ud2), 132, the fault kill;
+    // - exit: SYS_EXIT(7), the group exit (#116's review, F2: a fault kill
+    //   bypasses SYS_EXIT's hook, so this leg is the one that needs it).
+    // This kernel places every new thread off its creator's CPU (F1), so the
+    // helpers are remote and parked, and the spinner is remote and running:
+    // the death must interrupt a remote CPU (`kick_cpus_running`), or the
+    // spinner never ends. Every thread must go (CP-85, CP-86) and every
+    // frame come back. Then a SECOND SpiderMonkey process, helper threads
+    // off, must run to exit 0 with its frames back: the kernel, the
+    // scheduler, the spawn path and the memory accounts all survived.
+    // Needs NEO_SMP>=2 (the gate runs 4).
     #[cfg(any(
         feature = "neo-test-mozjs-smoke-oom",
-        feature = "neo-test-mozjs-smoke-crash"
+        feature = "neo-test-mozjs-smoke-crash",
+        feature = "neo-test-mozjs-smoke-exit"
     ))]
     {
-        use crate::sched::{self, process};
+        use crate::sched::{self, process, process::death_test};
+        use core::sync::atomic::Ordering;
         const SMOKE_FRAMES: u64 = 256 * 256; // 256 MiB
         const OOM: bool = cfg!(feature = "neo-test-mozjs-smoke-oom");
+        const EXIT: bool = cfg!(feature = "neo-test-mozjs-smoke-exit");
         let fail_with = |why: &str, a: i64, b: i64| -> ! {
             serial_println!(
                 "NEO_TEST/1 event=FAIL name={} reason=mozjs_{} a={} b={}",
@@ -3625,16 +3640,48 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         };
         let first = if OOM {
             "mozjs-smoke-oom"
+        } else if EXIT {
+            "mozjs-smoke-exit"
         } else {
             "mozjs-smoke-crash"
         };
         let code = run(first);
-        // 0: SpiderMonkey reported the OOM; 132: MOZ_CRASH (#UD, SIGILL);
-        // 134: abort (a Rust allocation failed).
-        let outcome = match (OOM, code) {
-            (true, 0) => "oom_reported",
-            (true, 134) => "oom_abort",
-            (_, 132) => "moz_crash",
+        // F1: the helpers and the spinner were placed off the creator's CPU,
+        // and the death interrupted a remote CPU running a sibling.
+        let placed = death_test::REMOTE_PLACED.load(Ordering::Relaxed);
+        let kicked = death_test::KICKED.load(Ordering::Relaxed);
+        serial_println!(
+            "[ kernel ] mozjs: {} threads placed off their creator's CPU; the death sent IPIs to cpu mask {:#x}",
+            placed,
+            kicked
+        );
+        // Two helpers (check 20) and the spinner, at least.
+        if placed < 3 {
+            fail_with("threads_not_remote", placed as i64, 3);
+        }
+        if kicked == 0 {
+            fail_with("no_remote_running_sibling", 0, 0);
+        }
+        // Item 4: the OOM leg's end counts only with a refused charge.
+        let refusals = death_test::QUOTA_REFUSALS.load(Ordering::Relaxed);
+        if OOM {
+            serial_println!(
+                "[ kernel ] mozjs: the budget refused {} frame charges",
+                refusals
+            );
+            if refusals == 0 {
+                fail_with("oom_without_quota_refusal", code as i64, 0);
+            }
+        }
+        // OOM: 0 SpiderMonkey reported it (check 30 proved it was an OOM),
+        // 132 MOZ_CRASH (#UD, SIGILL), 134 abort (a Rust allocation failed).
+        // Crash: 132 only. Exit: 7 only.
+        let outcome = match (OOM, EXIT, code) {
+            (true, _, 0) => "oom_reported",
+            (true, _, 134) => "oom_abort",
+            (true, _, 132) => "oom_moz_crash",
+            (false, false, 132) => "moz_crash",
+            (false, true, 7) => "sys_exit",
             _ => fail_with("first_exit", code as i64, 0),
         };
         let second = run("mozjs-smoke-single");
@@ -3648,11 +3695,15 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         );
         if OOM {
             pass(
-                "mozjs_smoke_oom=ran helpers=alive first=died_alone second=mozjs-smoke-single,exit0 frames_returned=1",
+                "mozjs_smoke_oom=ran helpers=alive,remote spinner=remote,kicked quota=refused first=died_alone second=mozjs-smoke-single,exit0 frames_returned=1",
+            );
+        } else if EXIT {
+            pass(
+                "mozjs_smoke_exit=ran helpers=alive,remote spinner=remote,kicked first=sys_exit,7 second=mozjs-smoke-single,exit0 frames_returned=1",
             );
         } else {
             pass(
-                "mozjs_smoke_crash=ran helpers=alive first=moz_crash,132 second=mozjs-smoke-single,exit0 frames_returned=1",
+                "mozjs_smoke_crash=ran helpers=alive,remote spinner=remote,kicked first=moz_crash,132 second=mozjs-smoke-single,exit0 frames_returned=1",
             );
         }
     }
