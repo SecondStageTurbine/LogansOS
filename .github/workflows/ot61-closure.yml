@@ -666,3 +666,16 @@ jobs:
       # outside its allowed list.
       - name: xtask ot61-closure-build --mozjs (overlay std + neo-crt + SpiderMonkey + A4 checks)
         run: cargo run -p xtask -- ot61-closure-build --mozjs
+
+      # OT-61 S1b: what the SpiderMonkey content binaries weigh, for a PR that
+      # grows them to say by how much (the ELF as built, debug info stripped, and
+      # its loadable sections).
+      - name: SpiderMonkey binary sizes
+        working-directory: userland/mozjs-smoke
+        run: |
+          set -e
+          for b in target/x86_64-unknown-neoplutarch/debug/mozjs-smoke target/x86_64-unknown-neoplutarch/debug/mozjs-smoke-single; do
+            test -f "$b" || { echo "ERROR: $b was not built"; exit 1; }
+            echo "size: $(basename "$b") $(stat -c %s "$b") bytes as built"
+            "llvm-size-${NEO_CRT_CLANG_MAJOR}" "$b" | sed 's/^/size: /'
+          done
