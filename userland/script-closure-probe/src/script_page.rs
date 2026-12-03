@@ -29,7 +29,7 @@ use net_traits::image_cache::{
 };
 use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, ResourceThreads};
-use paint_api::CrossProcessPaintApi;
+use paint_api::{CrossProcessPaintApi, PaintMessage};
 use pixels::RasterImage;
 use profile_traits::mem::Report;
 use script_traits::{
@@ -45,7 +45,7 @@ use servo_malloc_size_of::MallocSizeOfOps;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use uuid::Uuid;
-use webrender_api::ImageKey;
+use webrender_api::{FontInstanceKey, FontKey, IdNamespace, ImageKey};
 use webrender_api::units::DeviceIntSize;
 
 const TAG: &str = "[ script-page ]";
@@ -225,9 +225,34 @@ fn host() -> i32 {
     // does the same once).
     let _js = script::init();
 
-    // Paint: the type is required; S1 paints nothing. Messages are counted.
+    // Paint: S1 paints nothing, but the font service and the image cache ask
+    // paint for keys and block on the reply (`paint-api` `lib.rs:507`; the
+    // fifth run's panic, after the oracle passed, came from dropping those
+    // replies). Fresh keys answer them, as L2's paint host does; everything
+    // else is dropped.
+    let mut next_key = 0u32;
     let paint_api = CrossProcessPaintApi::new(
-        GenericCallback::new(|_msg| {}).expect("an in-process callback"),
+        GenericCallback::new(move |msg| {
+            const NAMESPACE: IdNamespace = IdNamespace(1);
+            let mut key = || {
+                next_key += 1;
+                next_key
+            };
+            match msg {
+                Ok(PaintMessage::GenerateFontKeys(fonts, instances, reply, _painter)) => {
+                    let f = (0..fonts).map(|_| FontKey::new(NAMESPACE, key())).collect();
+                    let i = (0..instances)
+                        .map(|_| FontInstanceKey::new(NAMESPACE, key()))
+                        .collect();
+                    let _ = reply.send((f, i));
+                },
+                Ok(PaintMessage::GenerateImageKey(_webview, reply)) => {
+                    let _ = reply.send(ImageKey::new(NAMESPACE, key()));
+                },
+                _ => {},
+            }
+        })
+        .expect("an in-process callback"),
     );
     let (memory_sender, _memory_port) = generic_channel::channel().expect("a channel");
     let memory_profiler = profile_traits::mem::ProfilerChan(memory_sender);
