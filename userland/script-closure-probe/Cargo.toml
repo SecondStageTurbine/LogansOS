@@ -28,9 +28,19 @@ path = "src/script_page.rs"
 test = false
 bench = false
 
+# OT-61 S2: the script drives Servo's layout over script's DOM
+# (src/script_layout.rs; docs/THINK-2026-12-03-ot61-s2-script-drives-layout.md).
+[[bin]]
+name = "script-layout-probe"
+path = "src/script_layout.rs"
+test = false
+bench = false
+
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
+# S2: the paint host checks an added font's name against the bundle.
+neo-font-store = { path = "../neo-font-store" }
 layout = { package = "servo-layout", version = "=0.8.0" }
 script = { package = "servo-script", version = "=0.8.0" }
 # Cross-process channels in-process, as in layout-smoke.

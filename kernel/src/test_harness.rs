@@ -175,6 +175,8 @@ const SCENARIO: &str = "cxx_runtime_smoke";
 const SCENARIO: &str = "mozjs_smoke";
 #[cfg(feature = "neo-test-script-page-smoke")]
 const SCENARIO: &str = "script_page_smoke";
+#[cfg(feature = "neo-test-script-layout-smoke")]
+const SCENARIO: &str = "script_layout_smoke";
 #[cfg(feature = "neo-test-mozjs-smoke-single")]
 const SCENARIO: &str = "mozjs_smoke_single";
 #[cfg(feature = "neo-test-mozjs-smoke-oom")]
@@ -1437,6 +1439,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-mozjs-smoke-crash",
     feature = "neo-test-mozjs-smoke-exit",
     feature = "neo-test-script-page-smoke",
+    feature = "neo-test-script-layout-smoke",
     feature = "neo-test-swgl-smoke",
     feature = "neo-test-layout-smoke",
     feature = "neo-test-webrender-smoke",
@@ -3733,11 +3736,24 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     // OT-61 S1: script-page-probe starts Servo's ScriptThread,
     // loads one srcdoc page whose inline script edits the DOM, and compares
-    // the outerHTML it logs with a hand-derived string. It exits 0 only if
-    // every check passed, and every frame must come back.
-    #[cfg(feature = "neo-test-script-page-smoke")]
+    // the outerHTML it logs with a hand-derived string. OT-61 S2:
+    // script-layout-probe's page script makes Servo's layout lay out script's
+    // DOM and compares the rectangles with hand-computed ones. Each exits 0
+    // only if every check passed, and every frame must come back.
+    #[cfg(any(
+        feature = "neo-test-script-page-smoke",
+        feature = "neo-test-script-layout-smoke"
+    ))]
     {
         use crate::sched::{self, process};
+        #[cfg(feature = "neo-test-script-page-smoke")]
+        const PROBE: &str = "script-page-probe";
+        #[cfg(feature = "neo-test-script-page-smoke")]
+        const PASS: &str = "script_page_smoke=ran exit=0 servo_script=0.8.0 page=srcdoc outer_html=exact frames_returned=1";
+        #[cfg(feature = "neo-test-script-layout-smoke")]
+        const PROBE: &str = "script-layout-probe";
+        #[cfg(feature = "neo-test-script-layout-smoke")]
+        const PASS: &str = "script_layout_smoke=ran exit=0 servo_script=0.8.0 servo_layout=0.8.0 rects=exact display_list=1 frames_returned=1";
         const PAGE_FRAMES: u64 = 512 * 256; // 512 MiB
         let fail_with = |why: &str, a: i64, b: i64| -> ! {
             serial_println!(
@@ -3755,12 +3771,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }];
         let root = process::root_mem_account();
         let baseline = root.used();
-        let page = process::spawn_user_by_name_budgeted("script-page-probe", &handles, PAGE_FRAMES)
+        let page = process::spawn_user_by_name_budgeted(PROBE, &handles, PAGE_FRAMES)
             .unwrap_or_else(|_| fail_with("spawn", 0, 0));
-        serial_println!(
-            "[ kernel ] proc: script-page-probe pid={} (512 MiB)",
-            page.0
-        );
+        serial_println!("[ kernel ] proc: {} pid={} (512 MiB)", PROBE, page.0);
         while process::any_user_process() {
             sched::yield_now();
             sched::reap();
@@ -3768,7 +3781,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         let code = process::take_spawned_exit_code(page).unwrap_or(255);
         let (used, underflows) = (root.used(), root.underflows());
         serial_println!(
-            "[ kernel ] proc: script-page-probe exit {}, root used {} (baseline {})",
+            "[ kernel ] proc: {} exit {}, root used {} (baseline {})",
+            PROBE,
             code,
             used,
             baseline
@@ -3779,9 +3793,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if used != baseline || underflows != 0 {
             fail_with("frames_not_returned", used as i64, baseline as i64);
         }
-        pass(
-            "script_page_smoke=ran exit=0 servo_script=0.8.0 page=srcdoc outer_html=exact frames_returned=1",
-        );
+        pass(PASS);
     }
 
     // OT-83: a ring-3 exception kills only its process. Spawn the probe for

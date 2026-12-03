@@ -69,6 +69,16 @@ of the hmtx advances. Servo rounds each glyph advance to app units (1/60 px), wh
 17 × 1/120 px ≈ 0.14 px; the band is ±0.5 px. Its y and height depend on the font's ascent and descent inside the
 40 px line, which this oracle doesn't derive, so they aren't checked.
 
+**The width's derivation** (the PM's condition: from the font file, not a run). The string is `Hello, LogansOS 0`
+(17 characters). Each advance is Roboto Slab's `hmtx` value in font units, from L4's `GLYPHS` table
+(`userland/layout-smoke/src/main.rs`, read from `RobotoSlab-wght.ttf` by `userland/layout-smoke/oracle/font_tables.py`):
+
+| Char | H | e | l | l | o | , | space | L | o | g | a | n | s | O | S | space | 0 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Units | 1578 | 1059 | 653 | 653 | 1124 | 404 | 509 | 1210 | 1124 | 1157 | 1132 | 1343 | 1022 | 1351 | 1206 | 509 | 1168 |
+
+Sum: 17,202 units. At 16 px with 2048 units per em: 17,202 × 16 / 2048 = 134.390625 px.
+
 The geometry is layout's (Rust); the script only reads it and prints it. So the script doesn't vouch for itself,
 which is the same argument as S1's serializer.
 
@@ -82,7 +92,7 @@ which is the same argument as S1's serializer.
 | 5 | `#s`'s x is 0 and its width is within 134.390625 ± 0.5 |
 | 6 | The load event is reported |
 | 7 | **After the load event, a `SendDisplayList` for the pipeline reaches the paint host** (the script thread's own `UpdateTheRendering` reflow). The host logs how long after the load it came |
-| 8 | Layout added only bundled fonts (the host lists every `AddFont` and fails on one that isn't Roboto Slab) |
+| 8 | Every font layout added is a bundled one (an `AddSystemFont` whose name `neo-font-store` has; an `AddFont` of raw bytes or an unbundled name fails), and the face of `#s`'s font instance is Roboto Slab. `#s` is the page's only text, so every font instance layout adds is for it; the host maps each instance's font key to its font's name and logs it. A default-font load beside it (the UA's serif, or Inter) passes; a fallback for `#s` (T4) fails |
 | 9 | `ExitScriptThread`: the thread joins, the font service exits, and the process exits 0 with every frame back |
 
 ## 4. Prior art and traps
@@ -96,7 +106,7 @@ and our L2/L4 oracles (the method and the font table). Licences are unchanged fr
 | T1. Display reflows are held back until the load event (the layout blocker) | Checks 4-5 run before the load event through query reflows, which aren't blocked; check 7 is after it. If 7 fails while 4-5 pass, the host's log says whether the load event came (check 6) |
 | T2. The display reflow waits on a 20 ms timer in the script thread's event loop: a timed channel wait over neo-crt's clock and `parking_lot_core`'s futex parker | Check 7 logs the delay. No display list within the scenario's budget, with check 6 passed, names the rendering-opportunity timer. A delay far over 20 ms points at the timed wait (CP-58's "a periodic rescuer ends the wait" shape) |
 | T3. Paint blocks on replies the host doesn't send (S1's fifth run: dropped `GenerateFontKeys` replies) | The host answers every reply-carrying `PaintMessage` and logs each message kind it sees; a new one that needs a reply shows up as a hang whose last log line names it |
-| T4. The font isn't the one the oracle assumes: a family-name mismatch falls back to another font | Check 8 lists the fonts layout added; a width outside the band with check 8 passing points at shaping, not the font |
+| T4. The font isn't the one the oracle assumes: a family-name mismatch falls back to another font | Check 8 names the face of `#s`'s font instance; a width outside the band with check 8 passing points at shaping, not the font |
 | T5. Shaping moves the width: kerning (Roboto Slab has GPOS kerning) or a ligature | The page turns both off. If check 5 fails, the host prints the width; L4's ±1 px kerning allowance isn't used, so a miss is visible |
 | T6. UA-sheet defaults: `body`'s 8 px margin, `p`'s 1em margins, `script`'s `display: none` | The page zeroes `html`, `body` and `p` margins; the `#b` row depends on `script` being `display: none`, so a wrong UA sheet fails check 4 with `#b`'s y |
 | T7. The query runs mid-parse: `#t` and the script element exist, `</body>` hasn't been seen | `Window::reflow` flushes on a partial tree; the expected rows are for exactly that tree. `#b` is the last box either way |
