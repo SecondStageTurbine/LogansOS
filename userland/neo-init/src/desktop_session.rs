@@ -3627,16 +3627,19 @@ mod apps {
     static EDITOR_FILE: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(u64::MAX);
 
-    /// OT-67 E2: the editor, `neo-worker` built with `editor-app`, spawned
-    /// with its session channel and, when this launch has a file, a
-    /// read-only note with the file's name (`editor_launch`, the seam Files'
-    /// "open with" and the Spine chip replace in E2b). The file itself is
-    /// lent after the handshake ([`lend_editor_file`]): a spawn inherits no
-    /// plain file handle. Never a directory cap: plain `sys_spawn`, not
-    /// `sys_spawn_client`, so under K1b it gets no RootDirCap and its
-    /// root-form opens reach nothing (app-model THINK §2.4).
+    /// OT-67 E2: the name note prepared for the next editor spawn:
+    /// `note << 32 | note_full`, or `u64::MAX` for none.
     #[cfg(feature = "atrium-editor")]
-    fn spawn_editor(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
+    static EDITOR_NOTE: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(u64::MAX);
+
+    /// OT-67 E2: this launch's file and name note, made *before* the
+    /// handshake's deadline starts (`open` calls it ahead of `connect`): the
+    /// WM's own work (the open, the note, the boot tests' read-back) must not
+    /// spend the new client's [`HANDSHAKE_NS`]. Leaves them in [`EDITOR_FILE`]
+    /// and [`EDITOR_NOTE`] for [`spawn_editor`].
+    #[cfg(feature = "atrium-editor")]
+    fn prepare_editor() {
         use super::editor_launch;
         let n = EDITOR_LAUNCHES.fetch_add(1, Ordering::Relaxed) as usize;
         let launch = editor_launch::for_launch(n);
@@ -3655,32 +3658,79 @@ mod apps {
                 None
             }
         });
-        let spawned = match opened.as_ref().and_then(|(o, _)| o.note) {
-            Some(note) => libneo::sys_spawn("worker", &[session_client, note]),
-            None => libneo::sys_spawn("worker", &[session_client]),
-        };
-        let line = Line::new()
-            .s(b"DESKTOP apps editor spawn n=")
+        Line::new()
+            .s(b"DESKTOP apps editor prepared n=")
             .n(n as u64)
             .s(if opened.is_some() {
-                b" file=yes"
+                b" file=yes\n"
             } else {
-                b" file=no"
-            });
+                b" file=no\n"
+            })
+            .emit();
+        if let Some((opened, rights)) = opened {
+            EDITOR_FILE.store(
+                u64::from(opened.file.0) << 32 | u64::from(rights.bits()),
+                Ordering::Relaxed,
+            );
+            if let (Some(note), Some(full)) = (opened.note, opened.note_full) {
+                EDITOR_NOTE.store(
+                    u64::from(note.0) << 32 | u64::from(full.0),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    /// Close the prepared name note's handles (the spawn has its own copy,
+    /// or there was no spawn).
+    #[cfg(feature = "atrium-editor")]
+    fn close_editor_note() {
+        let packed = EDITOR_NOTE.swap(u64::MAX, Ordering::Relaxed);
+        if packed != u64::MAX {
+            for h in [(packed >> 32) as u32, packed as u32] {
+                let _ = libneo::sys_close(libneo::FileHandle(h));
+            }
+        }
+    }
+
+    /// Close a prepared file the editor never took.
+    #[cfg(feature = "atrium-editor")]
+    fn close_editor_file() {
+        let packed = EDITOR_FILE.swap(u64::MAX, Ordering::Relaxed);
+        if packed != u64::MAX {
+            let _ = libneo::sys_close(libneo::FileHandle((packed >> 32) as u32));
+        }
+    }
+
+    /// OT-67 E2: the editor, `neo-worker` built with `editor-app`, spawned
+    /// with its session channel and, when this launch has a file, a
+    /// read-only note with the file's name ([`prepare_editor`] made both;
+    /// `editor_launch` is the seam Files' "open with" and the Spine chip
+    /// replace in E2b). The file itself is lent after the handshake
+    /// ([`lend_editor_file`]): a spawn inherits no plain file handle. Never a
+    /// directory cap: plain `sys_spawn`, not `sys_spawn_client`, so under K1b
+    /// it gets no RootDirCap and its root-form opens reach nothing (app-model
+    /// THINK §2.4).
+    #[cfg(feature = "atrium-editor")]
+    fn spawn_editor(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
+        let note = EDITOR_NOTE.load(Ordering::Relaxed);
+        let spawned = if note == u64::MAX {
+            libneo::sys_spawn("worker", &[session_client])
+        } else {
+            libneo::sys_spawn("worker", &[session_client, Handle((note >> 32) as u32)])
+        };
+        let file = EDITOR_FILE.load(Ordering::Relaxed) != u64::MAX;
+        let line = Line::new().s(b"DESKTOP apps editor spawn n=").n(u64::from(
+            EDITOR_LAUNCHES.load(Ordering::Relaxed).saturating_sub(1),
+        ));
+        let line = line.s(if file { b" file=yes" } else { b" file=no" });
         match spawned {
             Ok(_) => line.s(b"\n").emit(),
             Err(errno) => line.s(b" errno=").i(errno).s(b"\n").emit(),
         }
-        if let Some((opened, rights)) = opened {
-            if spawned.is_ok() {
-                EDITOR_FILE.store(
-                    u64::from(opened.file.0) << 32 | u64::from(rights.bits()),
-                    Ordering::Relaxed,
-                );
-                editor_launch::close_notes(&opened);
-            } else {
-                editor_launch::close(opened);
-            }
+        close_editor_note();
+        if spawned.is_err() {
+            close_editor_file();
         }
         spawned.map(|(_pid, process)| process).map_err(|_| 61)
     }
@@ -3887,6 +3937,11 @@ mod apps {
             )?;
             return Ok(0);
         }
+        // The editor's file and name note, before the deadline starts.
+        #[cfg(feature = "atrium-editor")]
+        if module == libneo::atrium_launch::MODULE_EDITOR {
+            prepare_editor();
+        }
         let mut spawned = None;
         match connect(
             scene,
@@ -3921,10 +3976,8 @@ mod apps {
                 // A file the failed editor never took: closed, not kept.
                 #[cfg(feature = "atrium-editor")]
                 if module == libneo::atrium_launch::MODULE_EDITOR {
-                    let packed = EDITOR_FILE.swap(u64::MAX, Ordering::Relaxed);
-                    if packed != u64::MAX {
-                        let _ = libneo::sys_close(libneo::FileHandle((packed >> 32) as u32));
-                    }
+                    close_editor_note();
+                    close_editor_file();
                 }
                 log_client(b"failed", index, code as u64);
                 // `connect` has closed its session and killed it; it is
