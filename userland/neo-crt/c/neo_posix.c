@@ -72,6 +72,23 @@ int fclose(FILE *f)
 	return fflush(f);
 }
 
+/* OT-61 S1b: ICU4C's stdio data mapping (umapfile.cpp) links these. The
+ * standard streams aren't seekable, as for a pipe; ICU only calls them after
+ * an fopen, which always fails here. */
+int fseek(FILE *f, long off, int whence)
+{
+	(void)f; (void)off; (void)whence;
+	errno = ESPIPE;
+	return -1;
+}
+
+long ftell(FILE *f)
+{
+	(void)f;
+	errno = ESPIPE;
+	return -1;
+}
+
 /* No file descriptors beyond the standard streams' numbers, which aren't
  * open files either: these refuse every descriptor. */
 int fstat(int fd, struct stat *st)

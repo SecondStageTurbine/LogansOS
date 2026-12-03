@@ -252,10 +252,38 @@ fn main() {
         .include(musl.join("arch/generic"))
         .include(musl.join("include"))
         .flag("-isystem")
-        .flag(builtin.to_str().unwrap())
-        .file(libcxxabi.join("src/private_typeinfo.cpp"))
-        .file(manifest.join("cxx/neo_typeinfo.cpp"));
-    rtti.compile("neo_crt_rtti");
+        .flag(builtin.to_str().unwrap());
+    // A consumer's CXXFLAGS (layout's and mozjs's builds pass
+    // `-fno-exceptions -fno-rtti`) come after a Build's own flags, so they
+    // would switch RTTI back off. These two objects are compiled with the
+    // Build's compiler and arguments, less any -fno-rtti, then archived.
+    let compiler = rtti.get_compiler();
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let mut objects = Vec::new();
+    for (src, name) in [
+        (libcxxabi.join("src/private_typeinfo.cpp"), "rtti_private_typeinfo.o"),
+        (manifest.join("cxx/neo_typeinfo.cpp"), "rtti_neo_typeinfo.o"),
+    ] {
+        let obj = out_dir.join(name);
+        let mut cmd = std::process::Command::new(compiler.path());
+        cmd.args(compiler.args().iter().filter(|a| a.to_str() != Some("-fno-rtti")))
+            .arg("-frtti")
+            .arg("-c")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj);
+        for (k, v) in compiler.env() {
+            cmd.env(k, v);
+        }
+        let status = cmd.status().expect("neo-crt: run the C++ compiler");
+        assert!(status.success(), "neo-crt: compiling {} failed", src.display());
+        println!("cargo:rerun-if-changed={}", src.display());
+        objects.push(obj);
+    }
+    let mut archive = cc::Build::new();
+    target_flags(&mut archive, &clang);
+    archive.cpp(true).cpp_link_stdlib(None).objects(&objects);
+    archive.compile("neo_crt_rtti");
 
     // Consumers compiling their own C/C++ against neo-crt read these.
     println!("cargo:include={}", musl.join("include").display());
