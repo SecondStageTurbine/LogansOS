@@ -26252,8 +26252,12 @@ fn check_editor_window(
     let launch = &serial[at..];
     let launch = &launch[..launch.find("EDIT exit").unwrap_or(launch.len())];
     let hex_after = |text: &str, needle: &str| -> Option<String> {
-        text.find(needle)
-            .map(|i| text[i + needle.len()..].chars().take(16).collect::<String>())
+        text.find(needle).map(|i| {
+            text[i + needle.len()..]
+                .chars()
+                .take(16)
+                .collect::<String>()
+        })
     };
     let logged = hex_after(launch, needle).unwrap_or_default();
     let logged_off = hex_after(launch, "EDIT caret on=0 fnv1a64=");

@@ -26,8 +26,8 @@ use neo_edit_core::{Document, LineChange, Motion, WrapCache};
 use neo_text::{Canvas, Rect};
 
 use crate::editor_logic::{
-    self, Access, Answer, Blink, Clicks, Close, Closer, Command, FindKey, Message, Move, PROMPT_BUTTONS,
-    Refusal, StatusLine,
+    self, Access, Answer, Blink, Clicks, Close, Closer, Command, FindKey, Message, Move,
+    PROMPT_BUTTONS, Refusal, StatusLine,
 };
 use crate::layer::{ROW_H, T0Layer, TextLayer};
 
