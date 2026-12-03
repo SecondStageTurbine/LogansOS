@@ -207,10 +207,12 @@ pub extern "C" fn _start() -> ! {
     // The first QEMU run faulted ~205 KiB below the initial stack's top, the
     // same rip every attempt: the boot thread's stack is too small for
     // Servo's set-up in a debug build. The host runs on a thread with a
-    // 64 MiB stack instead (Servo's script thread asks for 8 MiB).
+    // 15 MiB stack instead (Servo's script thread asks for 8 MiB; the kernel
+    // caps one stack at MAX_MAP_REGION_SIZE, 16 MiB, and 64 MiB was refused
+    // with EINVAL).
     let host = std::thread::Builder::new()
         .name("script-page-host".into())
-        .stack_size(64 << 20)
+        .stack_size(15 << 20)
         .spawn(host)
         .expect("the host thread");
     let code = host.join().unwrap_or(101);
