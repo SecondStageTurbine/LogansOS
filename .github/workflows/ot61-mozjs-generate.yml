@@ -97,7 +97,7 @@ jobs:
       # - normalizer, collator, properties and locale glue: over src/lib.rs;
       # - unicode_bidi_ffi (S1b, intl): its cbindgen.toml parses the
       #   unicode-bidi crate, so it runs over the crate, in a copy whose
-      #   build-dependency is dropped and whose crates come from our vendored
+      #   build-dependency and `links` key are dropped and whose crates come from our vendored
       #   closure (third_party/ot61-browser/vendor), offline.
       # A header that is missing or differs (comments and blank lines aside)
       # is printed and installed for this run, so the compiles go on, and
@@ -122,6 +122,7 @@ jobs:
           p = sys.argv[1]
           t = open(p).read()
           t = re.sub(r"\n\[build-dependencies[^\n]*\][^\[]*", "\n", t)
+          t = re.sub(r"(?m)^links = .*\n", "", t)
           open(p, "w").write(t)
           PY
           mkdir -p "$bidi/.cargo"
