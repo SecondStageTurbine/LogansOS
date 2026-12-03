@@ -242,6 +242,18 @@ version = "2.1.2"
 [[package]]
 name = "icu_normalizer"
 version = "2.1.1"
+dependencies = [
+ "icu_collections",
+ "icu_normalizer_data",
+ "icu_properties",
+ "icu_provider",
+ "smallvec",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_normalizer_data"
+version = "2.1.1"
 
 [[package]]
 name = "icu_plurals"

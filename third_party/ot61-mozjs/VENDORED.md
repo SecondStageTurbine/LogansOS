@@ -195,10 +195,11 @@ WASI's branches for ICU's `tzset`/`tzname`/`timezone` and its data mapping (stdi
 `generator/include/`). `patched/mozjs-sys` has upstream's `intl` feature and dependencies again, and its `build.rs`
 now fails if `intl` is **off**: the frozen set is configured with it.
 
-**Crates new for intl** (`userland/mozjs-smoke`'s lockfile, resolved against crates.io, then pinned). `icu_capi`
-2.1.2 pins ICU4X 2.1 with `~` requirements while the rest of the closure is on 2.4, so the 2.1 copies sit beside the
-2.4 ones under their own `[patch]` keys. Each is the crates.io release as `cargo vendor` wrote it, with its
-`.cargo-checksum.json`. The licence, release and freshness columns are S0's survey's
+**Crates intl adds to the closure** (`userland/mozjs-smoke`'s lockfile). `icu_capi` 2.1.2 pins ICU4X 2.1 with `~`
+requirements while the rest of the closure is on 2.4, so the 2.1 copies sit beside the 2.4 ones under their own
+`[patch]` keys. None is vendored here: S0 already vendored every one of them, unchanged from crates.io, in
+`third_party/ot61-browser/vendor/`, and mozjs-smoke's `[patch]`
+table points at those copies. The licence, release and freshness columns are S0's survey's
 (`docs/RESEARCH-2026-12-02-ot61-s0-script-closure-SURVEY.md` §4), re-read from each crate's own manifest.
 `arraystring` (last commit 2022-12-28) and `strck` (2024-09-18) fall under the abandoned-project rule: **Seat D
 maintains our copies.**
@@ -229,11 +230,12 @@ maintains our copies.**
 | `ixdtf` | 0.6.7 | Unicode-3.0 | 2026-10-22 | github.com/unicode-org/icu4x `d8653c2` 2026-12-02 |
 | `strck` | 1.0.0 | MIT | 2024-10-14 | github.com/QnnOkabayashi/strck `b376e8a` 2024-09-18 |
 
-**Stubs** (`stubs/`): `icu_collator` 2.1.2, `icu_datetime` 2.1.1, `icu_decimal` 2.1.1, `icu_experimental` 0.4.0,
-`icu_list` 2.1.1, `icu_normalizer` 2.1.1 and `icu_plurals` 2.1.1 (all Unicode-3.0), as L0's `ot61-browser/stubs/`:
-empty crates with the published name, version, licence and feature names, so the lockfile resolves. `icu_capi` names
-them only as optional dependencies of features mozjs-sys leaves off; no LogansOS build compiles them. Stubbing them
-keeps out about 75 MB of published sources (`icu_experimental_data` alone is 47 MB).
+**Not vendored here.** `icu_capi` 2.1.2 names `icu_collator` 2.1.2, `icu_datetime` 2.1.1, `icu_decimal` 2.1.1,
+`icu_experimental` 0.4.0, `icu_list` 2.1.1, `icu_normalizer` 2.1.1 and `icu_plurals` 2.1.1 only as optional
+dependencies of features mozjs-sys leaves off, so no LogansOS build compiles them (`cargo tree -i` on mozjs-smoke
+prints nothing for them). The lockfile still names them. They resolve to S0's copies in `ot61-browser/`: six stubs in
+`stubs/`, and the real `icu_normalizer` 2.1.1 and `icu_normalizer_data` 2.1.1 in `vendor/`. That keeps out about
+75 MB of published sources (`icu_experimental_data` alone is 47 MB).
 
 ## Left out of the copy
 
