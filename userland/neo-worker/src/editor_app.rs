@@ -33,7 +33,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use libneo::atrium_launch::{
     EDITOR_BUFFER_PROVENANCE, EDITOR_NAME_HANDLE, EDITOR_NAMESPACE, NAME_NOTE_BYTES,
-    decode_name_note,
+    decode_name_note, read_motion_note,
 };
 use libneo::atrium_protocol::{
     CommitDamage, CreateSurface, FOCUS_REASON_USER_ACTIVATION, FocusRequest, Identity,
@@ -233,6 +233,9 @@ pub fn run() -> i32 {
     // is one the window may show).
     let mut caret_drawn = true;
     let mut blinks_logged = 0u32;
+    // #121 item 2: Reduce Motion as the WM last said (`M`/`m` on MAIN, once
+    // after the lend and on every change): on, the caret holds steady.
+    let mut reduce_motion = false;
     loop {
         if !in_front {
             let mut byte = [0u8; 1];
@@ -262,6 +265,16 @@ pub fn run() -> i32 {
                     }
                     Err(code) => return 50 + code,
                 },
+                // Reduce Motion's state (before the first turn, or while
+                // another client is in front).
+                1 if read_motion_note(byte[0]).is_some() => {
+                    reduce_motion = byte[0] == libneo::atrium_launch::MOTION_REDUCED;
+                    if let Some(ed) = editor.as_mut() {
+                        ed.set_reduce_motion(reduce_motion);
+                    }
+                    log_motion(reduce_motion);
+                    continue;
+                }
                 1 => return 33,
                 EPIPE => return 0,
                 _ => return 34,
@@ -273,10 +286,10 @@ pub fn run() -> i32 {
             let Some(mut opened) = open_editor(file) else {
                 return 40;
             };
-            // The blink runs on the monotonic clock the WM animates with.
-            // Reduce Motion isn't readable by a client yet (the WM keeps the
-            // setting; no protocol carries it): the caret blinks.
+            // The blink runs on the monotonic clock the WM animates with,
+            // and holds steady under Reduce Motion (the WM's note).
             opened.set_time(now_ns() / 1_000_000);
+            opened.set_reduce_motion(reduce_motion);
             if let Some(band) = opened.render(pixels, BUFFER_W) {
                 serial += 1;
                 if commit(surface, buffer, identity, next_id(), serial, band).is_err() {
@@ -393,9 +406,21 @@ pub fn run() -> i32 {
             dump_rows(ed, &mut dumped);
         }
 
-        // The session ending closes MAIN (EPIPE).
-        if sys_try_recv(MAIN, &mut [0u8; 1]) == EPIPE {
-            return 0;
+        // The session ending closes MAIN (EPIPE). (The WM's Reduce Motion
+        // note is try-only, so it meets this editor parked out of front, in
+        // the `recv` above; one that a waiting sender ever brings here is
+        // applied too.)
+        let mut note = [0u8; 1];
+        match sys_try_recv(MAIN, &mut note) {
+            EPIPE => return 0,
+            1 => {
+                if let Some(on) = read_motion_note(note[0]) {
+                    reduce_motion = on;
+                    ed.set_reduce_motion(on);
+                    log_motion(on);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -656,6 +681,15 @@ fn log_hex(prefix: &[u8], value: u64) {
     push_hex(&mut line, value);
     line.push(b'\n');
     log_line(&line);
+}
+
+/// #121 item 2: the note as the editor applied it (the scenarios' check).
+fn log_motion(reduce: bool) {
+    log_line(if reduce {
+        b"EDIT motion reduce=1\n"
+    } else {
+        b"EDIT motion reduce=0\n"
+    });
 }
 
 fn log_line(bytes: &[u8]) {

@@ -859,7 +859,11 @@ const DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(DESKTOP_EDITOR_SHOWN_PROMPT, b"x"),
     step(b"EDIT edit refused reason=cap", &[HMP_CTRL_W]),
     step(DESKTOP_EDITOR_ENDED_PROMPT, b"open editor\n"),
-    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_W]),
+    // #121 item 2: two idle seconds under Reduce Motion: the caret holds.
+    step(
+        DESKTOP_EDITOR_SHOWN_PROMPT,
+        &[HMP_PAUSE_1S, HMP_PAUSE_1S, HMP_CTRL_W],
+    ),
     step(DESKTOP_EDITOR_ENDED_PROMPT, b"again\n"),
 ];
 /// The editor's line once its first frame after reading the file is with
@@ -9340,7 +9344,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-67 E2: Home's WM with the editor in its client table, and the
         // scenario's launch table (`editor_launch`).
         Some("desktop-editor-boot-test") => vec!["editor-boot-test"],
-        Some("desktop-editor-refusals-boot-test") => vec!["editor-refusals-test"],
+        // #121 item 2: and Reduce Motion on (the build feature, the motion
+        // engine's Reduced profile), so the WM's note holds the caret steady.
+        Some("desktop-editor-refusals-boot-test") => vec!["editor-refusals-test", "reduce-motion"],
         // M2: neo-init drives the encrypted scenario, so it needs the marker
         // feature that selects the falsifiable driver (arthur_memory_encrypted_tests).
         // Previously this was empty, so the M2 scenario ran the default no-op driver
@@ -26043,12 +26049,20 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
             "Arthur did not open the editor {launches} times"
         )));
     }
+    // #121 item 2: every launch got Reduce Motion's state from the WM, and
+    // applied it: off in the boot scenario (the caret blinks), on in the
+    // refusals one (built with `reduce-motion`).
+    let reduce = u8::from(scenario.name != "desktop_editor_boot");
+    let wm_motion = format!("DESKTOP apps editor motion reduce={reduce}\n");
+    let app_motion = format!("EDIT motion reduce={reduce}\n");
     // The file came by a lend, and it is all the editor can reach: its own
     // root-form open is refused (EPERM, no RootDirCap: app-model THINK §2.4).
     for (needle, want) in [
         ("DESKTOP apps editor file lent rights=", launches),
         ("EDIT file lent", launches),
         ("EDIT ambient open errno=-1\n", launches),
+        (wm_motion.as_str(), launches),
+        (app_motion.as_str(), launches),
     ] {
         let got = serial.matches(needle).count();
         if got != want {
@@ -26168,6 +26182,15 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
         }
         if serial.contains("EDIT saved ") {
             return Err(fail(s("a refusal leg saved")));
+        }
+        // #121 item 2: Reduce Motion is on (the WM's own profile says so), so
+        // the caret never blinks off: not in any launch, and not over the
+        // last one's two idle seconds (more than one 530 ms on-phase).
+        if !serial.contains("DESKTOP motion profile=reduced cause=build-feature") {
+            return Err(fail(s("the WM did not run with Reduce Motion on")));
+        }
+        if serial.contains("EDIT caret on=0") {
+            return Err(fail(s("the caret blinked under Reduce Motion")));
         }
         check_editor_window(
             scenario,

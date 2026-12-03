@@ -1636,6 +1636,31 @@ mod tests {
         assert_eq!(decode_name_note(&[]), None);
     }
 
+    /// #121 item 2: Reduce Motion's note to the editor, byte for byte (0x4D
+    /// `M` reduced, 0x6D `m` full), and when the WM owes one: the first time,
+    /// and on every change, never twice for the same state.
+    #[test]
+    fn editor_motion_note_bytes() {
+        use super::atrium_launch::*;
+        assert_eq!(motion_note(true), 0x4D);
+        assert_eq!(motion_note(false), 0x6D);
+        assert_eq!(read_motion_note(0x4D), Some(true));
+        assert_eq!(read_motion_note(0x6D), Some(false));
+        // The bytes the session channel already carries are no note.
+        for other in [b'K', b'O', b'R', b'A', b'D', 0, 0xFF] {
+            assert_eq!(read_motion_note(other), None);
+        }
+        // Launch: the editor has had none, so the state in force is due.
+        assert_eq!(motion_note_due(None, true), Some(0x4D));
+        assert_eq!(motion_note_due(None, false), Some(0x6D));
+        // Unchanged: nothing is sent again.
+        assert_eq!(motion_note_due(Some(true), true), None);
+        assert_eq!(motion_note_due(Some(false), false), None);
+        // Changed while the editor runs: the new state.
+        assert_eq!(motion_note_due(Some(false), true), Some(0x4D));
+        assert_eq!(motion_note_due(Some(true), false), Some(0x6D));
+    }
+
     /// The broker's LaunchCap rules: bound to one surface, possession proven
     /// by the token sent on the cap, allowlisted, revoked with its client.
     #[test]

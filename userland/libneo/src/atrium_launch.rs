@@ -297,3 +297,42 @@ pub fn decode_name_note(note: &[u8]) -> Option<&str> {
 pub const fn accepts_files(module_id: u32) -> bool {
     module_id == MODULE_EDITOR
 }
+
+/// OT-67 E2 (THINK §4.2, #191 §5): Reduce Motion's state, as the WM tells the
+/// editor on its session channel. One byte: [`MOTION_REDUCED`] when the
+/// setting is Reduced or Off (a steady caret), [`MOTION_FULL`] when it is
+/// Full (the caret blinks). The WM sends it, try-only, once right after the
+/// file lend and again whenever the setting changes while the editor runs
+/// ([`motion_note_due`]). Only the editor gets it today: a settings note to
+/// every A1a client is the seam this is the first message of.
+#[cfg(feature = "atrium-editor")]
+pub const MOTION_REDUCED: u8 = b'M';
+/// Reduce Motion off (Full): the caret blinks.
+#[cfg(feature = "atrium-editor")]
+pub const MOTION_FULL: u8 = b'm';
+
+/// The note's byte for Reduce Motion on (`true`) or off.
+#[cfg(feature = "atrium-editor")]
+pub const fn motion_note(reduce: bool) -> u8 {
+    if reduce { MOTION_REDUCED } else { MOTION_FULL }
+}
+
+/// The state a note byte carries, or `None` for a byte that is no note.
+#[cfg(feature = "atrium-editor")]
+pub const fn read_motion_note(byte: u8) -> Option<bool> {
+    match byte {
+        MOTION_REDUCED => Some(true),
+        MOTION_FULL => Some(false),
+        _ => None,
+    }
+}
+
+/// The note the WM owes the editor, if any: `sent` is the state the editor
+/// last got (`None` before the first), `now` the setting in force.
+#[cfg(feature = "atrium-editor")]
+pub const fn motion_note_due(sent: Option<bool>, now: bool) -> Option<u8> {
+    match sent {
+        Some(s) if s == now => None,
+        _ => Some(motion_note(now)),
+    }
+}

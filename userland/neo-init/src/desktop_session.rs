@@ -3633,6 +3633,82 @@ mod apps {
     static EDITOR_NOTE: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(u64::MAX);
 
+    /// #121 item 2: the Reduce Motion state the running editor last got
+    /// (0 full, 1 reduced), or [`MOTION_UNSENT`] before its first note.
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_MOTION_SENT: core::sync::atomic::AtomicU8 =
+        core::sync::atomic::AtomicU8::new(MOTION_UNSENT);
+    #[cfg(feature = "atrium-editor")]
+    const MOTION_UNSENT: u8 = 2;
+
+    /// #121 item 2: whether Reduce Motion is on now, as the WM itself applies
+    /// it: the motion engine's profile (the build feature, the boot
+    /// preference, or the settings store, which `settings::apply` keeps it
+    /// in step with), else the settings store's value. Reduced and Off both
+    /// hold the caret steady. A WM with neither has no setting: off.
+    #[cfg(feature = "atrium-editor")]
+    fn reduce_motion_now(scene: &Scene) -> bool {
+        #[cfg(feature = "desktop-motion")]
+        {
+            scene.motion_profile != neo_atrium::motion::Profile::Full
+        }
+        #[cfg(all(not(feature = "desktop-motion"), feature = "atrium-settings-store"))]
+        {
+            let _ = scene;
+            super::settings::current().reduce_motion != settings_core::Motion::Full
+        }
+        #[cfg(not(any(feature = "desktop-motion", feature = "atrium-settings-store")))]
+        {
+            let _ = scene;
+            false
+        }
+    }
+
+    /// #121 item 2: tell the running editor Reduce Motion's state when it
+    /// hasn't had it yet, or the setting changed since (`motion_note_due`).
+    /// Try-only, like the WM's other sends to a client: a channel is a
+    /// rendezvous, so the note meets an editor parked in its `recv` (out of
+    /// front, where it is whenever another client, Settings or Arthur, has
+    /// the keyboard to change the setting); otherwise it stays owed and a
+    /// later pass of [`turns`] sends it. Returns whether nothing is owed.
+    /// Only the editor gets the note; a settings note to every client is the
+    /// seam (libneo `atrium_launch::MOTION_REDUCED`).
+    #[cfg(feature = "atrium-editor")]
+    fn sync_editor_motion(scene: &Scene, session: Handle) -> bool {
+        let sent = match EDITOR_MOTION_SENT.load(Ordering::Relaxed) {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        let now = reduce_motion_now(scene);
+        let Some(note) = libneo::atrium_launch::motion_note_due(sent, now) else {
+            return true;
+        };
+        if libneo::sys_try_send(session, &[note]) != 1 {
+            return false;
+        }
+        EDITOR_MOTION_SENT.store(u8::from(now), Ordering::Relaxed);
+        Line::new()
+            .s(b"DESKTOP apps editor motion reduce=")
+            .n(u64::from(now))
+            .s(b"\n")
+            .emit();
+        true
+    }
+
+    /// #121 item 2: a new editor's first note, before the handoff's `K` (in
+    /// front, it never parks on its session channel). Tried until the editor
+    /// is back in its `recv` after the lend, bounded like the lend
+    /// ([`DISCARD_NS`]); missed, it stays owed for [`turns`].
+    #[cfg(feature = "atrium-editor")]
+    fn first_editor_motion(scene: &Scene, session: Handle) {
+        EDITOR_MOTION_SENT.store(MOTION_UNSENT, Ordering::Relaxed);
+        let deadline = monotonic_ns().saturating_add(DISCARD_NS);
+        while !sync_editor_motion(scene, session) && monotonic_ns() < deadline {
+            libneo::sys_sched_yield();
+        }
+    }
+
     /// OT-67 E2: this launch's file and name note, made *before* the
     /// handshake's deadline starts (`open` calls it ahead of `connect`): the
     /// WM's own work (the open, the note, the boot tests' read-back) must not
@@ -3956,6 +4032,9 @@ mod apps {
                 #[cfg(feature = "atrium-editor")]
                 if module == libneo::atrium_launch::MODULE_EDITOR {
                     lend_editor_file(client.session);
+                    // #121 item 2: Reduce Motion's state, before the
+                    // handoff's `K` (a new editor has had none).
+                    first_editor_motion(scene, client.session);
                 }
                 apps.others[index - 1] = Some(client);
                 apps.pending[index - 1] = None;
@@ -4013,6 +4092,13 @@ mod apps {
         #[cfg(all(feature = "atrium-terminal", feature = "login"))]
         if super::lock::take_resumed() && apps.front != ARTHUR {
             resume_front(scene, apps, arthur_activator, arthur_pixels)?;
+        }
+        // #121 item 2: a Reduce Motion change reaches the running editor.
+        #[cfg(feature = "atrium-editor")]
+        if let Some(Some(editor)) = index_of(libneo::atrium_launch::MODULE_EDITOR)
+            .and_then(|index| apps.others.get(index - 1))
+        {
+            let _ = sync_editor_motion(scene, editor.session);
         }
         let n = apps.others.len();
         apps.start = (apps.start + 1) % n.max(1);
