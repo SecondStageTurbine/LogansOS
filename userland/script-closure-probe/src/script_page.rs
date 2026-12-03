@@ -40,9 +40,9 @@ use servo_base::id::{
     PipelineId, PipelineNamespaceId, ScriptEventLoopId, TEST_BROWSING_CONTEXT_ID,
     TEST_PIPELINE_ID, TEST_WEBVIEW_ID,
 };
-use servo_constellation_traits::{LoadData, TargetSnapshotParams};
+use servo_constellation_traits::{LoadData, LoadOrigin, TargetSnapshotParams};
 use servo_malloc_size_of::MallocSizeOfOps;
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use uuid::Uuid;
 use webrender_api::ImageKey;
@@ -277,6 +277,11 @@ fn host() -> i32 {
     let mut load_data =
         LoadData::new_for_new_unrelated_webview(ServoUrl::parse("about:srcdoc").expect("url"));
     load_data.srcdoc = page();
+    // HTML asserts about:srcdoc has a source origin (`navigation.rs:303`, the
+    // third QEMU run's panic). Ours embeds in nothing, so the load carries an
+    // opaque one: the page is same-origin with nothing.
+    load_data.load_origin =
+        LoadOrigin::Script(MutableOrigin::new(ImmutableOrigin::new_opaque()).snapshot());
     let viewport = ViewportDetails {
         size: Size2D::new(800.0, 600.0),
         hidpi_scale_factor: Scale::new(1.0),
