@@ -92,7 +92,7 @@ pub fn for_launch(n: usize) -> Option<LaunchFile> {
 
 /// The handles one launch hands the editor: the file, and the name note
 /// (read-only, `MAP_READ` only, plus the GRANT a spawn needs to pass it).
-/// The caller spawns with them and then [`close`]s its copies.
+/// The WM keeps them until the spawn (`prepare_editor`, `spawn_editor`).
 pub struct Opened {
     pub file: FileHandle,
     pub note: Option<Handle>,
@@ -140,22 +140,6 @@ fn name_note(name: &str) -> Option<(Handle, Handle)> {
             close_handle(full);
             None
         }
-    }
-}
-
-/// Close the name note's copies once the spawn has its own (the file stays
-/// open until it is lent).
-pub fn close_notes(opened: &Opened) {
-    for h in [opened.note, opened.note_full].into_iter().flatten() {
-        close_handle(h);
-    }
-}
-
-/// Close this process's copies (a launch that didn't spawn).
-pub fn close(opened: Opened) {
-    let _ = libneo::sys_close(opened.file);
-    for h in [opened.note, opened.note_full].into_iter().flatten() {
-        close_handle(h);
     }
 }
 
