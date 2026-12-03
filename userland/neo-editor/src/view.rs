@@ -26,7 +26,7 @@ use neo_edit_core::{Document, LineChange, Motion, WrapCache};
 use neo_text::{Canvas, Rect};
 
 use crate::editor_logic::{
-    self, Access, Answer, Clicks, Close, Closer, Command, FindKey, Message, Move, PROMPT_BUTTONS,
+    self, Access, Answer, Blink, Clicks, Close, Closer, Command, FindKey, Message, Move, PROMPT_BUTTONS,
     Refusal, StatusLine,
 };
 use crate::layer::{ROW_H, T0Layer, TextLayer};
@@ -98,6 +98,9 @@ pub struct Editor<L: TextLayer = T0Layer> {
     message: Option<Message>,
     closer: Closer,
     clicks: Clicks,
+    /// THINK §4.2: the caret's blink, and the clock it reads.
+    blink: Blink,
+    now_ms: u64,
     dragging: bool,
     trimmed_seen: bool,
     /// The signature each band was last drawn with (`None`: never drawn).
@@ -148,6 +151,8 @@ impl<L: TextLayer> Editor<L> {
             message,
             closer: Closer::default(),
             clicks: Clicks::default(),
+            blink: Blink::new(0, false),
+            now_ms: 0,
             dragging: false,
             trimmed_seen: false,
             drawn_title: None,
@@ -224,9 +229,34 @@ impl<L: TextLayer> Editor<L> {
 
     // --- Input ----------------------------------------------------------
 
+    /// The clock (ms, monotonic) for the caret's blink: the app sets it
+    /// before each pass. The first call starts the blink's on-phase.
+    pub fn set_time(&mut self, now_ms: u64) {
+        if self.now_ms == 0 {
+            self.blink.reset(now_ms);
+        }
+        self.now_ms = now_ms;
+    }
+
+    /// Reduce Motion (#191 §5): a steady caret.
+    pub fn set_reduce_motion(&mut self, on: bool) {
+        self.blink = Blink::new(self.now_ms, on);
+    }
+
+    /// Whether the caret is drawn now (it blinks; input shows it).
+    pub fn caret_visible(&self) -> bool {
+        self.blink.visible(self.now_ms)
+    }
+
+    /// When the caret next changes (the app's wait), if it ever does.
+    pub fn next_blink_ms(&self) -> Option<u64> {
+        self.blink.next_change(self.now_ms)
+    }
+
     /// A key press.
     pub fn key(&mut self, usage: u8, mods: u8) -> Effect {
         self.message = None;
+        self.blink.reset(self.now_ms);
         if self.refusal.is_some() {
             return match editor_logic::map_key(usage, mods) {
                 Command::Close => {
@@ -466,6 +496,8 @@ impl<L: TextLayer> Editor<L> {
     /// A forwarded pointer event (kind 3): `buttons` bit 0 is the primary
     /// button, `(x, y)` client-local.
     pub fn pointer(&mut self, buttons: u8, phase: u16, x: i32, y: i32, now_ms: u64) -> Effect {
+        self.now_ms = self.now_ms.max(now_ms);
+        self.blink.reset(self.now_ms);
         if self.refusal.is_some() {
             return Effect::None;
         }
@@ -519,6 +551,7 @@ impl<L: TextLayer> Editor<L> {
     /// A wheel notch (positive away from the user: up). Moves the view, not
     /// the cursor.
     pub fn wheel(&mut self, delta: i16) {
+        self.blink.reset(self.now_ms);
         if self.refusal.is_none() {
             self.scroll(-isize::from(delta.signum()) * WHEEL_ROWS);
         }
@@ -692,7 +725,7 @@ impl<L: TextLayer> Editor<L> {
         let prompt = self.closer.asking();
         let shown = self.visible();
         let sel = self.doc.selection();
-        let caret_on = self.refusal.is_none() && !prompt;
+        let caret_on = self.refusal.is_none() && !prompt && self.blink.visible(self.now_ms);
         let mut redrawn_under_prompt = false;
         for r in 0..ROWS {
             let y = TEXT_Y + r as i32 * ROW_H;

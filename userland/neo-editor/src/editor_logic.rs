@@ -532,3 +532,59 @@ impl Clicks {
         self.count
     }
 }
+
+/// THINK §4.2: the caret blinks on the WM's clock (the monotonic clock the
+/// WM animates with: there is no other clock a client shares with it), on
+/// for [`BLINK_ON_MS`], off for [`BLINK_OFF_MS`], and is shown steady again
+/// from any input (a key, a press, a scroll) so it never vanishes while the
+/// user works. Under Reduce Motion (#191 §5) it doesn't blink at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blink {
+    reduce_motion: bool,
+    /// When the current on-phase started (the last input, or the open).
+    since_ms: u64,
+}
+
+pub const BLINK_ON_MS: u64 = 530;
+pub const BLINK_OFF_MS: u64 = 530;
+
+impl Blink {
+    pub const fn new(now_ms: u64, reduce_motion: bool) -> Self {
+        Self {
+            reduce_motion,
+            since_ms: now_ms,
+        }
+    }
+
+    /// Input: the caret is shown, and its on-phase starts over.
+    pub fn reset(&mut self, now_ms: u64) {
+        self.since_ms = now_ms;
+    }
+
+    /// Whether the caret is drawn at `now_ms`. A clock that reads earlier
+    /// than the last reset (it never should) shows it.
+    pub fn visible(&self, now_ms: u64) -> bool {
+        if self.reduce_motion {
+            return true;
+        }
+        let into = now_ms.saturating_sub(self.since_ms) % (BLINK_ON_MS + BLINK_OFF_MS);
+        into < BLINK_ON_MS
+    }
+
+    /// When the caret next changes, for the app's wait; `None` when it never
+    /// does (Reduce Motion).
+    pub fn next_change(&self, now_ms: u64) -> Option<u64> {
+        if self.reduce_motion {
+            return None;
+        }
+        let period = BLINK_ON_MS + BLINK_OFF_MS;
+        let elapsed = now_ms.saturating_sub(self.since_ms);
+        let into = elapsed % period;
+        let to = if into < BLINK_ON_MS {
+            BLINK_ON_MS - into
+        } else {
+            period - into
+        };
+        Some(now_ms.max(self.since_ms) + to)
+    }
+}

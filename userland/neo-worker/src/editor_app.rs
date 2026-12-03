@@ -228,6 +228,11 @@ pub fn run() -> i32 {
     let mut in_front = false;
     let mut turns = 0u64;
     let mut dumped: Vec<Option<String>> = vec![None; view::ROWS];
+    // THINK §4.2: the caret as last committed, and how many of its blink
+    // commits have been logged (the scenarios' oracle: each logged frame hash
+    // is one the window may show).
+    let mut caret_drawn = true;
+    let mut blinks_logged = 0u32;
     loop {
         if !in_front {
             let mut byte = [0u8; 1];
@@ -268,6 +273,10 @@ pub fn run() -> i32 {
             let Some(mut opened) = open_editor(file) else {
                 return 40;
             };
+            // The blink runs on the monotonic clock the WM animates with.
+            // Reduce Motion isn't readable by a client yet (the WM keeps the
+            // setting; no protocol carries it): the caret blinks.
+            opened.set_time(now_ns() / 1_000_000);
             if let Some(band) = opened.render(pixels, BUFFER_W) {
                 serial += 1;
                 if commit(surface, buffer, identity, next_id(), serial, band).is_err() {
@@ -287,6 +296,7 @@ pub fn run() -> i32 {
             return 40;
         };
 
+        ed.set_time(now_ns() / 1_000_000);
         // Poll the focus, as the terminal does beside a WM that spins.
         let items = [WaitItem {
             handle: focus.0,
@@ -358,10 +368,24 @@ pub fn run() -> i32 {
             return 0;
         }
 
+        ed.set_time(now_ns() / 1_000_000);
         if let Some(band) = ed.render(pixels, BUFFER_W) {
             serial += 1;
             if commit(surface, buffer, identity, next_id(), serial, band).is_err() {
                 return 36;
+            }
+            let shown = ed.caret_visible();
+            if shown != caret_drawn {
+                caret_drawn = shown;
+                if blinks_logged < 6 {
+                    blinks_logged += 1;
+                    let mut line: Vec<u8> = Vec::from(&b"EDIT caret on="[..]);
+                    line.push(if shown { b'1' } else { b'0' });
+                    line.extend_from_slice(b" fnv1a64=");
+                    push_hex(&mut line, view::frame_fnv1a64(pixels, BUFFER_W));
+                    line.push(b'\n');
+                    log_line(&line);
+                }
             }
             if ed.prompt_shown() {
                 log_line(b"EDIT prompt drawn\n");

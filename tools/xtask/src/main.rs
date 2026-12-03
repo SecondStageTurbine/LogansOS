@@ -816,7 +816,11 @@ const DESKTOP_EDITOR_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     ),
     step(b"EDIT prompt drawn", b"s"),
     step(DESKTOP_EDITOR_ENDED_PROMPT, b"open editor\n"),
-    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_W]),
+    // THINK §4.2: two idle seconds, so the caret blinks off and on again.
+    step(
+        DESKTOP_EDITOR_SHOWN_PROMPT,
+        &[HMP_PAUSE_1S, HMP_PAUSE_1S, HMP_CTRL_W],
+    ),
     step(DESKTOP_EDITOR_ENDED_PROMPT, b"again\n"),
 ];
 /// OT-67 E2, `desktop_editor_refusals_boot`: four launches, each closed with
@@ -25816,8 +25820,12 @@ fn require_editor_pass(scenario: TestScenario, observed: &ObservedTest) -> Resul
             saved(EDITOR_SAVED_2),
             s("EDIT prompt answer=save"),
             s("EDIT exit"),
-            // Launch 2: the second save read back; nothing unsaved.
+            // Launch 2: the second save read back; nothing unsaved. Idle for
+            // two seconds, the caret blinks off and on (THINK §4.2).
             editor_ready_line("notes.txt", "read-write", EDITOR_SAVED_2, 3, "crlf"),
+            s("EDIT shown fnv1a64="),
+            s("EDIT caret on=0 fnv1a64="),
+            s("EDIT caret on=1 fnv1a64="),
             s("EDIT close clean=1"),
             s("EDIT exit"),
         ])?;
@@ -25957,16 +25965,21 @@ fn check_editor_window(
             capture.display()
         )
     };
-    let logged = serial
+    // The frames the window may show at the capture (THINK §4.2: the caret
+    // blinks): the first one (`EDIT shown`, caret on), and the first
+    // caret-off frame the editor logged after it, in the same launch.
+    let (at, needle) = serial
         .match_indices("EDIT shown fnv1a64=")
         .nth(n)
-        .map(|(at, needle)| {
-            serial[at + needle.len()..]
-                .chars()
-                .take(16)
-                .collect::<String>()
-        })
         .ok_or_else(|| fail(format!("no EDIT shown line {n}")))?;
+    let launch = &serial[at..];
+    let launch = &launch[..launch.find("EDIT exit").unwrap_or(launch.len())];
+    let hex_after = |text: &str, needle: &str| -> Option<String> {
+        text.find(needle)
+            .map(|i| text[i + needle.len()..].chars().take(16).collect::<String>())
+    };
+    let logged = hex_after(launch, needle).unwrap_or_default();
+    let logged_off = hex_after(launch, "EDIT caret on=0 fnv1a64=");
     let raster_ref = &raster;
     let hash = editor_fnv1a64((0..ch).flat_map(|y| {
         (0..cw).flat_map(move |x| {
@@ -25974,11 +25987,17 @@ fn check_editor_window(
             [(p >> 16) as u8, (p >> 8) as u8, p as u8]
         })
     }));
-    if logged != format!("{hash:016x}") {
+    let hash = format!("{hash:016x}");
+    let caret_shown = if hash == logged {
+        true
+    } else if logged_off.as_deref() == Some(hash.as_str()) {
+        false
+    } else {
         return Err(fail(format!(
-            "the client rect hashes {hash:016x}, the editor's buffer {logged}"
+            "the client rect hashes {hash}, the editor's buffer {logged} (caret on) or {} (caret off)",
+            logged_off.as_deref().unwrap_or("none logged")
         )));
-    }
+    };
     let only = |x0: usize, x1: usize, y0: usize, y1: usize, colour: u32, what: &str| {
         for y in y0..y1 {
             for x in x0..x1 {
@@ -26017,7 +26036,13 @@ fn check_editor_window(
                 only(0, 14, y, y + 20, BG, "the left margin")?;
                 only(400, 640, y, y + 20, BG, "right of a short row")?;
             }
-            only(15, 17, 38, 54, CARET, "the cursor at the start")?;
+            // The 2 px bar at the start, or its row's background in the
+            // blink's off-phase (whichever frame the hash matched).
+            if caret_shown {
+                only(15, 17, 38, 54, CARET, "the cursor at the start")?;
+            } else {
+                only(15, 17, 38, 54, BG, "the cursor's off-phase")?;
+            }
             only(0, 640, 36 + rows * 20, 374, BG, "below the text")?;
         }
         EditorView::Notice => {
