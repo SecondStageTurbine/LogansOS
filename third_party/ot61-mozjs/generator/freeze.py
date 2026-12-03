@@ -354,12 +354,14 @@ def main():
     with open(os.path.join(out, "system_wrappers.txt"), "w") as fh:
         fh.write("\n".join(names) + "\n")
 
+    # Every frozen file is text except ICU's data (S1b), which is read as
+    # bytes: it holds no path, but the check covers it all the same.
     leaks = [
         os.path.join(dp, f)
         for dp, _, fs in os.walk(out)
         for f in fs
         if any(
-            r in open(os.path.join(dp, f), encoding="utf-8").read()
+            r.encode() in open(os.path.join(dp, f), "rb").read()
             for r in [r for r, _ in roots] + ["/home/runner/", "/tmp/"]
         )
     ]
