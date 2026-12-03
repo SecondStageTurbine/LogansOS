@@ -94,11 +94,22 @@ def main():
     icu_cmd = os.path.join(obj, "icu_data_asm.cmd")
     icu_dat = os.path.join(src, "config/external/icu/data/icudt78l.dat")
     if os.path.exists(icu_cmd):
-        lines = [
-            l for l in open(icu_cmd, encoding="utf-8").read().splitlines()
-            if "icu_data_hashed.S" in l and not l.lstrip().startswith(("#", "echo", "mkdir"))
-        ]
+        recipe = open(icu_cmd, encoding="utf-8").read().splitlines()
+
+        def compiles(line):
+            try:
+                t = shlex.split(line)
+            except ValueError:
+                return False
+            return (
+                "-c" in t
+                and any(a.endswith("icu_data_hashed.S") for a in t)
+                and any(a.endswith("icu_data_hashed.o") for a in t)
+            )
+
+        lines = [l for l in recipe if compiles(l)]
         if len(lines) != 1:
+            print("\n".join(recipe))
             sys.exit(f"icu_data_asm.cmd: want one compile of icu_data_hashed.S, found {len(lines)}")
         db.append({
             "directory": os.path.join(obj, "config/external/icu/data"),

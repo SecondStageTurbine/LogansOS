@@ -392,6 +392,7 @@ jobs:
           # icu_data_hashed.S is assembled, so the clangd database lacks it;
           # make's own recipe for its object goes to freeze.py (S1b).
           make -C "$obj/config/external/icu/data" -n -B icu_data_hashed.o > "$obj/icu_data_asm.cmd"
+          echo "== make's recipe for icu_data_hashed.o"; cut -c1-400 "$obj/icu_data_asm.cmd"
           python3 -I "$gen/freeze.py" "$obj" "$MOZJS_SRC/mozjs-sys/mozjs" "$GITHUB_WORKSPACE" "$frozen" \
             "$MOZJS_SRC" "$GITHUB_WORKSPACE/third_party/ot61-mozjs/patches"
           committed="$GITHUB_WORKSPACE/third_party/ot61-mozjs/generated"
