@@ -177,8 +177,10 @@ out of the vendor copy, as before. Instead (the PM's condition, 2026-12-03):
   Unicode-3.0 (`LICENSE`); a sweep for GPL text found none.
 - The generator job builds ICU's tools for the runner from mozjs's `intl/icu/source` plus that copy, and runs ICU's
   data build with `ICU_DATA_FILTER_FILE=generator/icu-data-filter.json`: Firefox's `intl/icu/data_filter.json`, plus a
-  locale filter for `en` and `en_US` (root is always kept), and without Firefox's `rbnf_tree` override (ja and zh), so
-  RBNF follows the locale filter too. Network off. mozjs drops ICU's autoconf helpers and test tree, so in the job's
+  locale filter for `en` and `en_US` (root is always kept), and without two of Firefox's tree overrides, so those trees follow the locale filter
+  too: `rbnf_tree` (ja and zh) and `locales_tree` (every locale but `en_US_POSIX`). A tree's `featureFilters` entry
+  replaces the locale filter for that tree, so with `locales_tree` kept the main tree held all 988 locale files
+  (the PM, on the cross-family review of #128: check 44 now proves the filter is in force). Network off. mozjs drops ICU's autoconf helpers and test tree, so in the job's
   own copy configure runs mozjs's `build/autoconf/config.sub` and `config.guess`, the `test/` makefile templates are
   empty, and `test/testdata/rules.mk` is written empty (with `--disable-tests` nothing builds there).
 - The result is `generated/icu/icudt78l.dat`, frozen with the rest of `generated/`, so the drift check covers it.

@@ -22,11 +22,6 @@
                 "ibm-1047_P100-1995"
             ]
         },
-        "locales_tree": {
-            "excludelist": [
-                "en_US_POSIX"
-            ]
-        },
         "misc": {
             "excludelist": [
                 "currencyNumericCodes",
