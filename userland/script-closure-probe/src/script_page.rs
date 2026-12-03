@@ -32,13 +32,17 @@ use net_traits::{FetchResponseMsg, ResourceThreads};
 use paint_api::{CrossProcessPaintApi, PaintMessage};
 use pixels::RasterImage;
 use profile_traits::mem::Report;
-use script_traits::{InitialScriptState, NewPipelineInfo, ScriptThreadMessage, WebViewState};
+use script_traits::{
+    DocumentActivity, InitialScriptState, NewPipelineInfo, ScriptThreadMessage, WebViewState,
+};
 use servo_base::generic_channel::{self, GenericCallback};
 use servo_base::id::{
     PipelineId, PipelineNamespaceId, ScriptEventLoopId, TEST_BROWSING_CONTEXT_ID, TEST_PIPELINE_ID,
     TEST_WEBVIEW_ID,
 };
-use servo_constellation_traits::{LoadData, LoadOrigin, TargetSnapshotParams};
+use servo_constellation_traits::{
+    LoadData, LoadOrigin, ScriptToConstellationMessage, TargetSnapshotParams,
+};
 use servo_malloc_size_of::MallocSizeOfOps;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
@@ -354,8 +358,21 @@ fn host() -> i32 {
     let mut requests: Vec<String> = Vec::new();
     while Instant::now() < deadline && (console.is_none() || !complete) {
         while let Ok(msg) = constellation_port.try_recv() {
-            let (_webview, _pipeline, msg) = msg;
+            let (_webview, pipeline, msg) = msg;
             println!("{TAG} script->constellation: {msg:?}");
+            // The constellation's answer to ActivateDocument: the document
+            // becomes the active one and is told it is fully active
+            // (`change_session_history` -> `update_activity` ->
+            // SetDocumentActivity). Until then the script thread holds back
+            // the document's queued tasks, the load event among them (the
+            // eighth QEMU run: statuses [Started, HeadParsed], no fetches).
+            if matches!(msg, ScriptToConstellationMessage::ActivateDocument) {
+                let _ = to_script.send(ScriptThreadMessage::SetDocumentActivity(
+                    pipeline,
+                    DocumentActivity::FullyActive,
+                ));
+                println!("{TAG} constellation->script: SetDocumentActivity(FullyActive)");
+            }
         }
         while let Ok(msg) = core_resource_port.try_recv() {
             let mut m = format!("{msg:?}");
