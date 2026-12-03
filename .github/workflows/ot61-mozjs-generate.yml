@@ -90,6 +90,59 @@ jobs:
           (command -v unshare && unshare --version) || echo "no unshare"
           (command -v ld.lld && ld.lld --version) || echo "no ld.lld"
 
+      # The glue headers. Upstream's build.rs writes them with cbindgen; ours
+      # are committed in generator/include/, which neo-cc puts on the include
+      # path. cbindgen 0.29.4 (the crates' own build-dependency) is installed
+      # with the network on, then runs with it off:
+      # - normalizer, collator, properties and locale glue: over src/lib.rs;
+      # - unicode_bidi_ffi (S1b, intl): its cbindgen.toml parses the
+      #   unicode-bidi crate, so it runs over the crate, in a copy whose
+      #   build-dependency is dropped and whose crates come from our vendored
+      #   closure (third_party/ot61-browser/vendor), offline.
+      # A header that is missing or differs (comments and blank lines aside)
+      # is printed and installed for this run, so the compiles go on, and
+      # the job fails at the end ("glue headers" below).
+      - name: glue headers against cbindgen (network off)
+        run: |
+          set -euo pipefail
+          cargo install cbindgen --version 0.29.4 --locked --root "$RUNNER_TEMP/cbindgen" -q
+          cb="$RUNNER_TEMP/cbindgen/bin/cbindgen"
+          crates="$MOZJS_SRC/mozjs-extracted-crates"
+          inc="$GITHUB_WORKSPACE/third_party/ot61-mozjs/generator/include"
+          out="$RUNNER_TEMP/glue"
+          rm -rf "$out" && mkdir -p "$out"
+          off() { sudo unshare -n -- sudo -u "$(id -un)" env PATH="$PATH" HOME="$HOME" CARGO_NET_OFFLINE=true "$@"; }
+          for c in normalizer_glue collator_glue properties_glue locale_glue; do
+            off "$cb" --config "$crates/$c/cbindgen.toml" --output "$out/$c.h" "$crates/$c/src/lib.rs"
+          done
+          bidi="$RUNNER_TEMP/bidi-crate"
+          rm -rf "$bidi" && cp -a "$crates/unicode_bidi_ffi" "$bidi" && rm -f "$bidi/build.rs"
+          python3 -I - "$bidi/Cargo.toml" <<'PY'
+          import re, sys
+          p = sys.argv[1]
+          t = open(p).read()
+          t = re.sub(r"\n\[build-dependencies[^\n]*\][^\[]*", "\n", t)
+          open(p, "w").write(t)
+          PY
+          mkdir -p "$bidi/.cargo"
+          printf '[source.crates-io]\nreplace-with = "v"\n[source.v]\ndirectory = "%s"\n' \
+            "$GITHUB_WORKSPACE/third_party/ot61-browser/vendor" > "$bidi/.cargo/config.toml"
+          (cd "$bidi" && off cargo generate-lockfile --offline -q)
+          (cd "$bidi" && off "$cb" --config cbindgen.toml --output "$out/unicode_bidi_ffi_generated.h" .)
+          strip() {
+            python3 -I -c 'import re,sys; t=open(sys.argv[1]).read(); t=re.sub(r"/\*.*?\*/", "", t, flags=re.S); t=re.sub(r"//[^\n]*", "", t); print("\n".join(l.rstrip() for l in t.splitlines() if l.strip()))' "$1"
+          }
+          for h in normalizer_glue.h collator_glue.h properties_glue.h locale_glue.h unicode_bidi_ffi_generated.h; do
+            if [ -f "$inc/$h" ] && diff <(strip "$out/$h") <(strip "$inc/$h") >/dev/null; then
+              echo "$h matches cbindgen's"
+            else
+              echo "GLUE-DRIFT: $h is missing or differs; cbindgen wrote:"
+              echo "GLUE-BEGIN $h"; cat "$out/$h"; echo "GLUE-END $h"
+              cp "$out/$h" "$inc/$h"
+              echo "$h" >> "$RUNNER_TEMP/glue-drift"
+            fi
+          done
+
       # Trap T7/T8: no download, no pip. `unshare -n` gives configure a network
       # namespace with no interfaces; any fetch fails the step.
       - name: configure (C3c-1 options, network off)
@@ -307,35 +360,19 @@ jobs:
             emit
           fi
 
-      # normalizer_glue.h: upstream's build.rs writes it with cbindgen; ours is
-      # written by hand (generator/include/). cbindgen 0.29.4 (the crate's own
-      # build-dependency) is installed from crates.io with the network on,
-      # then run over the crate's lib.rs with the network off, and the two
-      # headers must agree once comments and blank lines are set aside.
-      - name: normalizer_glue.h against cbindgen
-        run: |
-          set -euo pipefail
-          cargo install cbindgen --version 0.29.4 --locked --root "$RUNNER_TEMP/cbindgen" -q
-          crate="$MOZJS_SRC/mozjs-extracted-crates/normalizer_glue"
-          out="$RUNNER_TEMP/normalizer_glue.h"
-          sudo unshare -n -- sudo -u "$(id -un)" env PATH="$PATH" HOME="$HOME" \
-            "$RUNNER_TEMP/cbindgen/bin/cbindgen" --config "$crate/cbindgen.toml" \
-              --output "$out" "$crate/src/lib.rs"
-          strip() {
-            python3 -I -c 'import re,sys; t=open(sys.argv[1]).read(); t=re.sub(r"/\*.*?\*/", "", t, flags=re.S); t=re.sub(r"//[^\n]*", "", t); print("\n".join(l.rstrip() for l in t.splitlines() if l.strip()))' "$1"
-          }
-          if diff <(strip "$out") <(strip third_party/ot61-mozjs/generator/include/normalizer_glue.h); then
-            echo "normalizer_glue.h matches cbindgen's"
-          else
-            echo "normalizer_glue.h differs from cbindgen's; cbindgen wrote:"; cat "$out"
-            exit 1
-          fi
-
       # The product build's patched copies (third_party/ot61-mozjs/patched/)
       # may differ from the vendored crates only in their manifests and
       # mozjs-sys's build.rs (THINK 2026-11-08 §2).
       - name: patched crate copies against upstream
         run: python3 -I third_party/ot61-mozjs/generator/check_patched_crates.py .
+
+      - name: glue headers
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/glue-drift" ]; then
+            echo "these glue headers differ from cbindgen's (printed in the step above):"; cat "$RUNNER_TEMP/glue-drift"; exit 1
+          fi
+          echo "the glue headers match cbindgen's"
 
       - name: What came out (unified files, defines, source lists)
         if: always()

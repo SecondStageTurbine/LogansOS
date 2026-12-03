@@ -226,6 +226,37 @@ fn main() {
         .files(LIBCXX_SOURCES.iter().map(|f| libcxx.join("src").join(f)));
     cxx.compile("neo_crt_cxx");
 
+    // RTTI (OT-61 S1b): ICU4C is built with -frtti, so its objects need
+    // libc++abi's __dynamic_cast and the __class_type_info family, and
+    // std::type_info's own vtable. These two files, and only these, are
+    // built with RTTI; the rest of libc++ stays -fno-rtti.
+    let libcxxabi = third.join("libcxxabi");
+    let mut rtti = cc::Build::new();
+    target_flags(&mut rtti, &clang);
+    rtti.cpp(true)
+        .cpp_link_stdlib(None)
+        .flag("-std=c++23")
+        .flag("-nostdinc")
+        .flag("-nostdinc++")
+        .flag("-fno-exceptions")
+        .flag("-frtti")
+        .flag("-Wno-everything")
+        .define("_GNU_SOURCE", None)
+        .define("_LIBCPP_REMOVE_TRANSITIVE_INCLUDES", None)
+        .define("_LIBCXXABI_BUILDING_LIBRARY", None)
+        .include(libcxxabi.join("include"))
+        .include(&cxx_config)
+        .include(libcxx.join("include"))
+        .include(&generated)
+        .include(musl.join("arch/x86_64"))
+        .include(musl.join("arch/generic"))
+        .include(musl.join("include"))
+        .flag("-isystem")
+        .flag(builtin.to_str().unwrap())
+        .file(libcxxabi.join("src/private_typeinfo.cpp"))
+        .file(manifest.join("cxx/neo_typeinfo.cpp"));
+    rtti.compile("neo_crt_rtti");
+
     // Consumers compiling their own C/C++ against neo-crt read these.
     println!("cargo:include={}", musl.join("include").display());
     println!("cargo:include_arch={}", musl.join("arch/x86_64").display());
