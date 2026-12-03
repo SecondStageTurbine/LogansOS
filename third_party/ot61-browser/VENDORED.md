@@ -117,7 +117,8 @@ Two of L0's 0.7.0 patches are carried to the 0.8.0 versions S0 needs. `verify-pa
   upstream pins `mozjs =0.26.13` with `intl`. Our mozjs is 0.26.14 (`third_party/ot61-mozjs`), and its frozen
   configuration has no `intl` until mozjs-sys is re-generated with it (the script-in-the-page THINK's D2). So the
   three patches move the pin to `=0.26.14` and drop `intl`. **An interim:** a page that calls `Intl.*`,
-  `toLocaleString` or `localeCompare` doesn't work until D2 lands, and the patches then put `intl` back. Like the
+  `toLocaleString` or `localeCompare` doesn't work until then. S1b, the next browser rung after S1 and before S2,
+  re-generates mozjs-sys with `intl` and puts it back in these patches (the PM, 2026-12-03). Like the
   others, it is carried locally and not offered upstream.
 
 ## The stub: `windows-sys`
