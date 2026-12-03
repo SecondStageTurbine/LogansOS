@@ -21827,6 +21827,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "ok(41) Intl: localeCompare orders 'a' before 'b' (-1, then 1)",
             "ok(42) Intl: Date(1700000000000) formats as '11/14/2023' in en-US, UTC",
             "ok(43) Intl: en-US plural categories of 1 and 2 are 'one' and 'other'",
+            "ok(44) Intl: the filtered ICU data is in force (no de, fr or ja; en-US supported)",
             "ok(7) about 4 MiB allocated (past one chunk), 2500 kept",
             "ok(8) after a forced GC every survivor is intact",
             "ok(27) compacting GC is enabled (JSGC_COMPACTING_ENABLED)",
