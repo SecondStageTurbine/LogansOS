@@ -694,3 +694,76 @@ fn t0_wraps_at_the_window_width_by_grapheme() {
     assert!(rows.windows(2).all(|w| w[0].end == w[1].start));
     assert_eq!(rows.last().unwrap().end, para.len());
 }
+
+// --- The caret's blink (THINK §4.2) ----------------------------------------
+
+#[test]
+fn blink_timing_by_hand() {
+    use editor_logic::{BLINK_OFF_MS, BLINK_ON_MS, Blink};
+    assert_eq!((BLINK_ON_MS, BLINK_OFF_MS), (530, 530));
+    let b = Blink::new(1000, false);
+    // (now, visible, next change)
+    for (now, on, next) in [
+        (1000, true, 1530),
+        (1529, true, 1530),
+        (1530, false, 2060),
+        (2059, false, 2060),
+        (2060, true, 2590),
+        (1000 + 10 * 1060 + 600, false, 1000 + 11 * 1060),
+        // A clock behind the reset shows the caret.
+        (900, true, 1530),
+    ] {
+        assert_eq!(b.visible(now), on, "visible at {now}");
+        assert_eq!(b.next_change(now), Some(next), "next at {now}");
+    }
+    // Input starts the on-phase over.
+    let mut b = Blink::new(0, false);
+    assert!(!b.visible(700));
+    b.reset(700);
+    assert!(b.visible(700) && b.visible(1229) && !b.visible(1230));
+    // Reduce Motion: steady, and no wake needed.
+    let b = Blink::new(0, true);
+    assert!((0..5000).step_by(97).all(|t| b.visible(t)));
+    assert_eq!(b.next_change(123), None);
+}
+
+#[test]
+fn the_window_blinks_and_input_shows_the_caret() {
+    let mut e = editor(b"one\ntwo\n", Access::ReadWrite);
+    let mut px = vec![0u32; view::WIDTH * view::HEIGHT];
+    let caret = |px: &[u32]| px[(view::TEXT_Y as usize + 10) * view::WIDTH + 16];
+    e.set_time(10_000);
+    e.render(&mut px, view::WIDTH).unwrap();
+    assert_eq!(caret(&px), view::CARET);
+    assert_eq!(e.next_blink_ms(), Some(10_530));
+    // Off: only the caret's row is redrawn.
+    e.set_time(10_530);
+    assert!(!e.caret_visible());
+    let band = e.render(&mut px, view::WIDTH).unwrap();
+    assert_eq!(band, (view::TEXT_Y as u16, ROW_H as u16));
+    assert_eq!(caret(&px), view::BG);
+    // Nothing changes until the next phase.
+    e.set_time(10_900);
+    assert_eq!(e.render(&mut px, view::WIDTH), None);
+    // A key shows it at once (and moves it).
+    e.key(RIGHT, 0);
+    assert!(e.caret_visible());
+    e.render(&mut px, view::WIDTH).unwrap();
+    assert_eq!(px[(view::TEXT_Y as usize + 10) * view::WIDTH + 24], view::CARET);
+    // So does a press, and a wheel notch.
+    e.set_time(11_500);
+    assert!(!e.caret_visible());
+    e.pointer(1, view::PHASE_DOWN, view::TEXT_X, view::TEXT_Y + 5, 11_500);
+    assert!(e.caret_visible());
+    e.set_time(12_100);
+    assert!(!e.caret_visible());
+    e.wheel(1);
+    assert!(e.caret_visible());
+    // Reduce Motion: steady.
+    e.set_reduce_motion(true);
+    for t in [12_100, 12_700, 13_300] {
+        e.set_time(t);
+        assert!(e.caret_visible());
+    }
+    assert_eq!(e.next_blink_ms(), None);
+}
