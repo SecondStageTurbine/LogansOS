@@ -43,31 +43,49 @@ ADDED = [
 
 
 def code_lines(path, lines):
-    """The lines with comments removed: Rust `//` and `/* ... */` (block state is
-    carried across the file's lines in diff order), or a leading `#` elsewhere."""
-    out, in_block = [], False
+    """The lines with comments removed. Rust: `//` to end of line and `/* ... */`
+    (nested, as Rust allows; the depth is carried across the file's lines in diff
+    order), never inside a string or char literal. Elsewhere: a leading `#`."""
+    if not path.endswith(".rs"):
+        return [l for l in lines if not l.strip().startswith("#")]
+    out, depth = [], 0
     for line in lines:
-        if not path.endswith(".rs"):
-            if not line.strip().startswith("#"):
-                out.append(line)
-            continue
-        code, i = "", 0
-        while i < len(line):
-            if in_block:
-                j = line.find("*/", i)
-                if j < 0:
-                    i = len(line)
+        code, i, n = [], 0, len(line)
+        while i < n:
+            if depth:
+                if line.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif line.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
                 else:
-                    in_block, i = False, j + 2
-            elif line.startswith("/*", i):
-                in_block, i = True, i + 2
-            elif line.startswith("//", i):
+                    i += 1
+                continue
+            if line.startswith("/*", i):
+                depth, i = 1, i + 2
+                continue
+            if line.startswith("//", i):
                 break
-            else:
-                code += line[i]
-                i += 1
-        if code.strip():
-            out.append(code)
+            m = re.compile(r'b?r(#*)"').match(line, i)
+            if m and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+                end = line.find('"' + m.group(1), m.end())
+                j = n if end < 0 else end + 1 + len(m.group(1))
+                code.append(line[i:j]); i = j
+                continue
+            if line[i] == '"':
+                j = i + 1
+                while j < n and line[j] != '"':
+                    j += 2 if line[j] == "\\" else 1
+                j = min(j + 1, n)
+                code.append(line[i:j]); i = j
+                continue
+            m = re.compile(r"'(?:\\.[^']*|[^'\\])'").match(line, i)
+            if m:
+                code.append(m.group(0)); i = m.end()
+                continue
+            code.append(line[i]); i += 1
+        text = "".join(code)
+        if text.strip():
+            out.append(text)
     return out
 
 
@@ -167,7 +185,7 @@ def named_in_body(body):
 
 def names(section, path):
     """True if `path` appears in the section as a whole path, not inside a longer one."""
-    return re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-])", section) is not None
+    return re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-]|\.\w)", section) is not None
 
 
 def unexplained(found, body):
@@ -248,6 +266,8 @@ def self_test():
         ("comment assert removed", _diff("kernel/src/a.rs", removed=["    // assert!(x);"])),
         ("rust block comment", _diff("kernel/src/lib.rs", added=["/* #[ignore] */", "/* a", "   #![allow(unused)]", "*/"])),
         ("block comment assert removed", _diff("kernel/src/a.rs", removed=["/*", "    assert!(x);", "*/"])),
+        ("nested block comment", _diff("kernel/src/a.rs", added=["/* outer /* inner */", "#[ignore]", "*/"])),
+        ("comment markers in strings", _diff("kernel/src/a.rs", added=['let u = "http://x"; let q = \'"\';', "#[test]"])),
         ("new test", _diff("tools/x/src/t.rs", added=["#[test]", "fn t() { assert!(true); }"])),
     ]
     for name, diff in clean:
@@ -275,6 +295,21 @@ def self_test():
     if unexplained(sh, "**Weakened:**\n- scripts/check.sh: a report, not a check.\n") != []:
         print("FAIL a bare path ending in punctuation should name the file")
         ok = False
+    if unexplained(sh, "## Weakened:\n- `scripts/check.sh.bak`: unrelated backup\n") != sh:
+        print("FAIL a path with a longer extension should not name the file")
+        ok = False
+    if unexplained(sh, "## Weakened:\n- The report step in scripts/check.sh.\n") != []:
+        print("FAIL a path ending a sentence should name the file")
+        ok = False
+    for name, line in [("// in a string", '    let url = "https://example.org"; assert!(ok);'),
+                       ("/* in a string", '    let p = "/*"; assert!(ok);'),
+                       ("raw string", '    let r = r#"a // b"#; assert!(ok);'),
+                       ("escaped quote", r'    let e = "a\" // b"; assert!(ok);'),
+                       ("quote char", r"""    let c = '"'; let u = "//"; assert!(ok);""")]:
+        got = findings(_diff("kernel/src/a.rs", removed=[line]))
+        if "asserts-removed" not in [k for _, k, _ in got]:
+            print(f"FAIL a removed assert with {name} should be counted")
+            ok = False
     still = findings(_diff("kernel/src/a.rs", added=["let a = 1; /* note */ #[ignore]"]))
     if "ignored-test" not in [k for _, k, _ in still]:
         print("FAIL code after a closed block comment should still be checked")
