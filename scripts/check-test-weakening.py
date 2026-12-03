@@ -42,11 +42,33 @@ ADDED = [
 ]
 
 
-def is_comment(path, line):
-    t = line.strip()
-    if path.endswith(".rs"):
-        return t.startswith("//")
-    return t.startswith("#")
+def code_lines(path, lines):
+    """The lines with comments removed: Rust `//` and `/* ... */` (block state is
+    carried across the file's lines in diff order), or a leading `#` elsewhere."""
+    out, in_block = [], False
+    for line in lines:
+        if not path.endswith(".rs"):
+            if not line.strip().startswith("#"):
+                out.append(line)
+            continue
+        code, i = "", 0
+        while i < len(line):
+            if in_block:
+                j = line.find("*/", i)
+                if j < 0:
+                    i = len(line)
+                else:
+                    in_block, i = False, j + 2
+            elif line.startswith("/*", i):
+                in_block, i = True, i + 2
+            elif line.startswith("//", i):
+                break
+            else:
+                code += line[i]
+                i += 1
+        if code.strip():
+            out.append(code)
+    return out
 
 
 # Kinds reported for the reviewer (S17) but never failing the check: they are
@@ -107,8 +129,8 @@ def findings(diff_text):
     for path, lines in parse_diff(diff_text).items():
         if skipped(path):
             continue
-        added = [l for s, l in lines if s == "+" and not is_comment(path, l)]
-        removed = [l for s, l in lines if s == "-" and not is_comment(path, l)]
+        added = code_lines(path, [l for s, l in lines if s == "+"])
+        removed = code_lines(path, [l for s, l in lines if s == "-"])
         for line in added:
             for kind, pat, langs in ADDED:
                 if path.endswith(langs) and pat.search(line):
@@ -136,14 +158,21 @@ def findings(diff_text):
 
 
 def named_in_body(body):
-    """The text of the PR body's "Weakened:" section (to the next heading)."""
-    m = re.search(r"^\s*(?:#+\s*)?\**Weakened:?\**:?(.*?)(?=^\s*#+\s|\Z)", body, re.M | re.S | re.I)
+    """The text of the PR body's "Weakened:" section, up to the next heading: a
+    `#` heading, or a line that is only bold text (`**Tests**`, `**Tests:**`)."""
+    m = re.search(r"^\s*(?:#+\s*)?\**Weakened:?\**:?(.*?)(?=^\s*#+\s|^\s*\*\*[^*\n]+\*\*\s*$|\Z)",
+                  body, re.M | re.S | re.I)
     return m.group(0) if m else ""
+
+
+def names(section, path):
+    """True if `path` appears in the section as a whole path, not inside a longer one."""
+    return re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-])", section) is not None
 
 
 def unexplained(found, body):
     section = named_in_body(body)
-    return [f for f in found if f[1] not in NOTICE_KINDS and f[0] not in section]
+    return [f for f in found if f[1] not in NOTICE_KINDS and not names(section, f[0])]
 
 
 def main(argv):
@@ -191,6 +220,7 @@ def self_test():
          "ignored-test-with-reason"),
         ("non-blocking", _diff(".github/workflows/ci.yml", added=["        continue-on-error: true"]), "non-blocking"),
         ("swallowed", _diff("scripts/x.sh", added=["cargo test || true"]), "error-swallowed"),
+        ("skip ci", _diff("scripts/release.sh", added=['git commit -m "bump [skip ci]"']), "skip-ci"),
         ("assert dropped", _diff("kernel/src/a.rs", removed=["    assert_eq!(a, b);"]), "asserts-removed"),
         ("test deleted", _diff("tools/x/src/t.rs", removed=["#[test]", "fn t() {}"]), "tests-removed"),
         ("timeout raised", _diff(".github/workflows/ci.yml", removed=["    timeout-minutes: 60"],
@@ -216,6 +246,8 @@ def self_test():
         ("yaml comment", _diff(".github/workflows/ci.yml", added=["  # a step may use continue-on-error: true || true"])),
         ("rust comment", _diff("kernel/src/a.rs", added=["    // #[ignore] was here", "    // assert!(x) is checked above"])),
         ("comment assert removed", _diff("kernel/src/a.rs", removed=["    // assert!(x);"])),
+        ("rust block comment", _diff("kernel/src/lib.rs", added=["/* #[ignore] */", "/* a", "   #![allow(unused)]", "*/"])),
+        ("block comment assert removed", _diff("kernel/src/a.rs", removed=["/*", "    assert!(x);", "*/"])),
         ("new test", _diff("tools/x/src/t.rs", added=["#[test]", "fn t() { assert!(true); }"])),
     ]
     for name, diff in clean:
@@ -232,6 +264,20 @@ def self_test():
         ok = False
     if unexplained(found, "## Weakened:\n- `other.rs`\n## Tests\n`tools/x/src/a.rs` passes\n") != found:
         print("FAIL a file named only outside the Weakened section should fail")
+        ok = False
+    if unexplained(found, "## Weakened:\n- `other.rs`\n**Tests**\n- `tools/x/src/a.rs`\n") != found:
+        print("FAIL a bold heading should end the Weakened section")
+        ok = False
+    sh = findings(_diff("scripts/check.sh", added=["false || true"]))
+    if unexplained(sh, "## Weakened:\n- `docs/scripts/check.sh`: unrelated\n") != sh:
+        print("FAIL a longer path containing the file's path should not name it")
+        ok = False
+    if unexplained(sh, "**Weakened:**\n- scripts/check.sh: a report, not a check.\n") != []:
+        print("FAIL a bare path ending in punctuation should name the file")
+        ok = False
+    still = findings(_diff("kernel/src/a.rs", added=["let a = 1; /* note */ #[ignore]"]))
+    if "ignored-test" not in [k for _, k, _ in still]:
+        print("FAIL code after a closed block comment should still be checked")
         ok = False
     notice = findings(_diff("kernel/src/a.rs", added=["#[allow(dead_code)]", '#[ignore = "report"]']))
     if unexplained(notice, "") != []:
