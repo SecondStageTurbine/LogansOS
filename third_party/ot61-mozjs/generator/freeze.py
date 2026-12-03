@@ -43,6 +43,7 @@ WRAPPER = (
 
 # Generated files the compiles read: headers, includes, unified sources.
 GENERATED_SUFFIXES = (".h", ".inc", ".cpp", ".c", ".cc", ".S")
+SPDX_RS = "// SPDX-License-Identifier: MPL-2.0\n"
 # S1b (intl): ICU's data, as the object directory's generated assembly.
 ICU_DATA_S = "config/external/icu/data/icu_data_hashed.S"
 # Object-directory paths that are build plumbing, not compile inputs.
@@ -261,8 +262,10 @@ def main():
         if not os.path.exists(path):
             sys.exit(f"{name} is missing: run the bindgen step before freezing")
         text = tokenise_text(open(path, encoding="utf-8").read())
+        # Bindgen's output from SpiderMonkey's MPL-2.0 headers: the frozen
+        # copy carries the SPDX line the repository's .rs files do.
         with open(os.path.join(out, "bindings", name), "w", encoding="utf-8") as fh:
-            fh.write(text)
+            fh.write(SPDX_RS + text)
 
     # The files our patches touch, whole and as patched.
     if patched_root:
