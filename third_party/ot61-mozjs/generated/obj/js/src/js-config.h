@@ -37,7 +37,7 @@
 /* #undef JS_TRACE_LOGGING */
 
 /* Define to 1 if SpiderMonkey should include support for the Intl API. */
-/* #undef JS_HAS_INTL_API */
+#define JS_HAS_INTL_API 1
 
 /* Define to 1 if SpiderMonkey should include a breakpoint function for
  * artificial OOMs. */

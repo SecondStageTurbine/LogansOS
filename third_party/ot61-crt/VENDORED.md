@@ -11,6 +11,7 @@ licence).
 |---|---|---|---|---|
 | musl 1.2.5 | MIT (`vendor/musl/COPYRIGHT`) | git://git.musl-libc.org/musl, fetched from the GitHub mirrors github.com/kraj/musl and github.com/ifduyue/musl, which agree on the tag | `v1.2.5` = `0784374d561435f7c787a555aeab8ede699ed298` (2024-02-29) | active: master `7813e911` 2026-10-14 |
 | libc++ 18.1.8 | Apache-2.0 WITH LLVM-exception (`vendor/libcxx/LICENSE.TXT`) | https://github.com/llvm/llvm-project (`libcxx/`) | `llvmorg-18.1.8` = `3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff` (2024-06-15) | llvm-project main `29474e1a` 2026-10-30; release 18 itself is closed, so seat D maintains this copy, and the pin moves with the toolchain's clang |
+| libc++abi 18.1.8 (OT-61 S1b) | Apache-2.0 WITH LLVM-exception (`vendor/libcxxabi/LICENSE.TXT`) | https://github.com/llvm/llvm-project (`libcxxabi/`) | `llvmorg-18.1.8` = `3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff` (2024-06-15), the same tag as libc++ | as libc++'s row; seat D maintains this copy |
 
 ## musl: what is copied
 
@@ -36,6 +37,16 @@ sed -n -e s/__NR_/SYS_/p < arch/x86_64/bits/syscall.h.in >> bits/syscall.h
 
 (`bits/syscall.h` is only there because musl's internal `syscall.h` includes it;
 no compiled file issues a syscall.)
+
+## libc++abi: what is copied, and what is compiled (OT-61 S1b)
+
+`libcxxabi/include/`, `libcxxabi/src/`, `LICENSE.TXT` and `CREDITS.TXT` from the tag above (a sparse checkout of those
+paths), unmodified. Only `src/private_typeinfo.cpp` is compiled: `__dynamic_cast` and the `__class_type_info` family,
+which ICU4C needs because Firefox builds it with `-frtti` (`config/external/icu/defs.mozbuild`). It and
+`userland/neo-crt/cxx/neo_typeinfo.cpp` (std::type_info's destructor, derived from `src/stdlib_typeinfo.cpp`, same
+licence) are the only files built with RTTI; `build.rs` compiles them past any `-fno-rtti` a consumer's `CXXFLAGS`
+adds. The rest of libc++abi (exceptions, the guards, the demangler) isn't compiled: exceptions are off, and
+`__cxa_bad_cast`/`__cxa_bad_typeid` abort (`src/lib.rs`).
 
 ## libc++: what is copied
 

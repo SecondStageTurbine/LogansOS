@@ -78,11 +78,16 @@ struct Job {
 
 fn main() {
     // Upstream's other features change configure's options. The frozen set is
-    // one configuration: no JIT, no intl, release, zlib from libz-sys.
-    for f in ["JIT", "INTL", "DEBUGMOZJS", "PROFILEMOZJS", "JITSPEW", "LIBZ_RS"] {
+    // one configuration: no JIT, intl on (OT-61 S1b), release, zlib from
+    // libz-sys. Its bindings and objects assume intl, so a build without it
+    // would link the wrong layout.
+    for f in ["JIT", "DEBUGMOZJS", "PROFILEMOZJS", "JITSPEW", "LIBZ_RS"] {
         if env::var_os(format!("CARGO_FEATURE_{f}")).is_some() {
             panic!("mozjs-sys: feature {f} isn't in the frozen configuration");
         }
+    }
+    if env::var_os("CARGO_FEATURE_INTL").is_none() {
+        panic!("mozjs-sys: the frozen configuration has intl; turn on mozjs's `intl` feature");
     }
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
