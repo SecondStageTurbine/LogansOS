@@ -104,7 +104,7 @@ jobs:
             python3 "$MOZJS_SRC/mozjs-sys/mozjs/configure.py" \
               --enable-project=js \
               --disable-jit \
-              --without-intl-api \
+              --with-intl-api \
               --disable-jemalloc \
               --disable-js-shell \
               --disable-export-js \
@@ -162,7 +162,7 @@ jobs:
               --target=x86_64-unknown-neoplutarch \
               --enable-project=js \
               --disable-jit \
-              --without-intl-api \
+              --with-intl-api \
               --disable-jemalloc \
               --disable-js-shell \
               --disable-export-js \
