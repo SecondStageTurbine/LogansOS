@@ -204,6 +204,20 @@ impl embedder_traits::EventLoopWaker for NoWaker {
 pub extern "C" fn _start() -> ! {
     neo_crt::init();
     println!("{TAG} start: servo-script 0.8.0's ScriptThread, one srcdoc page, no layout");
+    // The first QEMU run faulted ~205 KiB below the initial stack's top, the
+    // same rip every attempt: the boot thread's stack is too small for
+    // Servo's set-up in a debug build. The host runs on a thread with a
+    // 64 MiB stack instead (Servo's script thread asks for 8 MiB).
+    let host = std::thread::Builder::new()
+        .name("script-page-host".into())
+        .stack_size(64 << 20)
+        .spawn(host)
+        .expect("the host thread");
+    let code = host.join().unwrap_or(101);
+    std::process::exit(code)
+}
+
+fn host() -> i32 {
 
     // SpiderMonkey for this process, kept alive for the run (Servo's embedder
     // does the same once).
@@ -321,5 +335,5 @@ pub extern "C" fn _start() -> ! {
     let joined = handle.join().is_ok();
     check(6, "ExitScriptThread: the script thread joined", joined);
     println!("{TAG} done");
-    std::process::exit(0)
+    0
 }
