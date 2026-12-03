@@ -43,6 +43,8 @@ WRAPPER = (
 
 # Generated files the compiles read: headers, includes, unified sources.
 GENERATED_SUFFIXES = (".h", ".inc", ".cpp", ".c", ".cc", ".S")
+# S1b (intl): ICU's data, as the object directory's generated assembly.
+ICU_DATA_S = "config/external/icu/data/icu_data_hashed.S"
 # Object-directory paths that are build plumbing, not compile inputs.
 SKIP_PREFIXES = (
     "dist/",
@@ -213,7 +215,11 @@ def main():
         rel_dir = os.path.relpath(dirpath, obj)
         for name in sorted(filenames):
             rel = os.path.normpath(os.path.join(rel_dir, name))
-            if rel.startswith(SKIP_PREFIXES) or not name.endswith(GENERATED_SUFFIXES):
+            # config/ is build plumbing, except ICU's generated data source
+            # (S1b), which the product build assembles.
+            if rel != ICU_DATA_S and (
+                rel.startswith(SKIP_PREFIXES) or not name.endswith(GENERATED_SUFFIXES)
+            ):
                 continue
             path = os.path.join(dirpath, name)
             # conftest*: configure's probes; flag_check*: cc-rs's (the
