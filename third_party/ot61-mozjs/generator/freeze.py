@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 
 WRAPPER = (
@@ -41,7 +42,7 @@ WRAPPER = (
 )
 
 # Generated files the compiles read: headers, includes, unified sources.
-GENERATED_SUFFIXES = (".h", ".inc", ".cpp", ".c", ".cc")
+GENERATED_SUFFIXES = (".h", ".inc", ".cpp", ".c", ".cc", ".S")
 # Object-directory paths that are build plumbing, not compile inputs.
 SKIP_PREFIXES = (
     "dist/",
@@ -84,10 +85,38 @@ def main():
 
     # The compile database.
     db = json.load(open(os.path.join(obj, "clangd", "compile_commands.json")))
+    # S1b (intl): ICU's data, config/external/icu/data/icu_data_hashed.S, is
+    # assembled, so mozbuild's clangd database doesn't list it. The generator
+    # job saves make's own recipe for its object (make -n) as
+    # icu_data_asm.cmd; it becomes one more entry, with the data file it
+    # .incbin's moved to the frozen copy (icu/icudt78l.dat, the filtered
+    # data the generator built) instead of the source tree's.
+    icu_cmd = os.path.join(obj, "icu_data_asm.cmd")
+    icu_dat = os.path.join(src, "config/external/icu/data/icudt78l.dat")
+    if os.path.exists(icu_cmd):
+        lines = [
+            l for l in open(icu_cmd, encoding="utf-8").read().splitlines()
+            if "icu_data_hashed.S" in l and not l.lstrip().startswith(("#", "echo", "mkdir"))
+        ]
+        if len(lines) != 1:
+            sys.exit(f"icu_data_asm.cmd: want one compile of icu_data_hashed.S, found {len(lines)}")
+        db.append({
+            "directory": os.path.join(obj, "config/external/icu/data"),
+            "command": lines[0],
+            "file": "icu_data_hashed.S",
+        })
+        os.makedirs(os.path.join(out, "icu"), exist_ok=True)
+        shutil.copyfile(icu_dat, os.path.join(out, "icu", "icudt78l.dat"))
+    frozen_dat = os.path.join(repo, "third_party/ot61-mozjs/generated/icu/icudt78l.dat")
+
     entries = []
     for e in db:
         d = e["directory"]
         args = shlex.split(e["command"]) if "command" in e else list(e["arguments"])
+        args = [
+            a.replace(icu_dat, frozen_dat) if a.startswith("-DICU_DATA_FILE=") else a
+            for a in args
+        ]
         kept = []
         i = 0
         while i < len(args):
@@ -112,6 +141,8 @@ def main():
                 continue
             if i == 0 or os.path.isabs(a):
                 kept.append(token(a))
+            elif a.startswith("-D") and "/" in a:
+                kept.append(tokenise_text(a))
             elif not a.startswith("-") and os.path.exists(os.path.join(d, a)):
                 kept.append(token(os.path.join(d, a)))
             else:

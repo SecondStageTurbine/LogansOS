@@ -90,6 +90,46 @@ jobs:
           (command -v unshare && unshare --version) || echo "no unshare"
           (command -v ld.lld && ld.lld --version) || echo "no ld.lld"
 
+      # S1b (intl): ICU's data, filtered. Our mozjs copy has only Firefox's
+      # prebuilt icudt78l.dat (12,879,600 bytes, left out of vendor/), not
+      # ICU's data sources or tools; those are vendored from ICU's own commit
+      # (vendor/icu-21d1eb0f, the one intl/icu/GIT-INFO names). ICU's tools
+      # are built for the runner from mozjs's ICU sources plus that copy, and
+      # ICU's data build runs with ICU_DATA_FILTER_FILE: Firefox's
+      # data_filter.json for root and en only (generator/icu-data-filter.json).
+      # Network off. The result goes where configure's export reads it, in
+      # this job's copy of the tree (never vendor/), and freeze.py copies it
+      # to generated/icu/, which the product build embeds.
+      - name: ICU data, filtered (network off)
+        run: |
+          set -euo pipefail
+          icu="$RUNNER_TEMP/icu"
+          rm -rf "$icu" && mkdir -p "$icu/build"
+          cp -a "$MOZJS_SRC/mozjs-sys/mozjs/intl/icu/source" "$icu/source"
+          cp -a third_party/ot61-mozjs/vendor/icu-21d1eb0f/icu4c/source/data \
+                third_party/ot61-mozjs/vendor/icu-21d1eb0f/icu4c/source/tools "$icu/source/"
+          # The mozjs copy drops ICU's autoconf helpers; configure runs
+          # mozjs's own (build/autoconf, kept and flagged in VENDORED.md).
+          cp "$MOZJS_SRC/mozjs-sys/mozjs/build/autoconf/config.sub" \
+             "$MOZJS_SRC/mozjs-sys/mozjs/build/autoconf/config.guess" "$icu/source/"
+          chmod +x "$icu/source/configure" "$icu/source/runConfigureICU" \
+                   "$icu/source/config.sub" "$icu/source/config.guess" "$icu/source/install-sh" \
+                   "$icu/source/mkinstalldirs"
+          cd "$icu/build"
+          sudo unshare -n -- sudo -u "$(id -un)" env PATH="$PATH" HOME="$HOME" \
+            CC="$NEO_LLVM_BIN/clang" CXX="$NEO_LLVM_BIN/clang++" \
+            ICU_DATA_FILTER_FILE="$GITHUB_WORKSPACE/third_party/ot61-mozjs/generator/icu-data-filter.json" \
+            sh -c '"$1/source/runConfigureICU" Linux --disable-tests --disable-samples \
+                     --disable-extras --disable-icuio --disable-layoutex \
+                     --with-data-packaging=archive > configure.log 2>&1 \
+                   && make -j"$(nproc)" > make.log 2>&1' sh "$icu" \
+            || { tail -60 configure.log; tail -80 make.log 2>/dev/null; exit 1; }
+          dat="$icu/build/data/out/icudt78l.dat"
+          ls -la "$dat"
+          echo "ICU data, filtered: $(stat -c %s "$dat") bytes, sha256 $(sha256sum "$dat" | cut -d' ' -f1)"
+          echo "ICU data, Firefox's full file: 12879600 bytes"
+          cp "$dat" "$MOZJS_SRC/mozjs-sys/mozjs/config/external/icu/data/icudt78l.dat"
+
       # The glue headers. Upstream's build.rs writes them with cbindgen; ours
       # are committed in generator/include/, which neo-cc puts on the include
       # path. cbindgen 0.29.4 (the crates' own build-dependency) is installed
@@ -331,6 +371,9 @@ jobs:
           gen="$GITHUB_WORKSPACE/third_party/ot61-mozjs/generator"
           frozen="$RUNNER_TEMP/frozen"
           rm -rf "$frozen"
+          # icu_data_hashed.S is assembled, so the clangd database lacks it;
+          # make's own recipe for its object goes to freeze.py (S1b).
+          make -C "$obj/config/external/icu/data" -n -B icu_data_hashed.o > "$obj/icu_data_asm.cmd"
           python3 -I "$gen/freeze.py" "$obj" "$MOZJS_SRC/mozjs-sys/mozjs" "$GITHUB_WORKSPACE" "$frozen" \
             "$MOZJS_SRC" "$GITHUB_WORKSPACE/third_party/ot61-mozjs/patches"
           committed="$GITHUB_WORKSPACE/third_party/ot61-mozjs/generated"
