@@ -113,12 +113,10 @@ Two of L0's 0.7.0 patches are carried to the 0.8.0 versions S0 needs. `verify-pa
   (the PL's choice, 2026-12-03). It is a target-cfg patch that leaves every named target unchanged (ADR-078 §2.1).
   It is **carried locally and not offered upstream**: Servo's AI-usage policy forbids LLM-generated code, PR text
   and issue text (the PL, 2026-12-03). `verify-patches.sh` re-checks it on every bump.
-- **`servo-script`, `servo-script-bindings` and `servo-script-webcrypto` 0.8.0, the `js` dependency (OT-61 S1):**
-  upstream pins `mozjs =0.26.13` with `intl`. Our mozjs is 0.26.14 (`third_party/ot61-mozjs`), and its frozen
-  configuration has no `intl` until mozjs-sys is re-generated with it (the script-in-the-page THINK's D2). So the
-  three patches move the pin to `=0.26.14` and drop `intl`. **An interim:** a page that calls `Intl.*`,
-  `toLocaleString` or `localeCompare` doesn't work until then. S1b, the next browser rung after S1 and before S2,
-  re-generates mozjs-sys with `intl` and puts it back in these patches (the PM, 2026-12-03). Like the
+- **`servo-script`, `servo-script-bindings` and `servo-script-webcrypto` 0.8.0, the `js` dependency (OT-61 S1,
+  S1b):** upstream pins `mozjs =0.26.13` with `intl`. Our mozjs is 0.26.14 (`third_party/ot61-mozjs`), so the three
+  patches move the pin to `=0.26.14`. S1 dropped `intl` for an interim, until mozjs-sys was re-generated with it;
+  S1b did that (the script-in-the-page THINK's D2 (a)), and the patches keep upstream's `intl` again. Like the
   others, it is carried locally and not offered upstream.
 
 ## The stub: `windows-sys`

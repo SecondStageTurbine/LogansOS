@@ -3,7 +3,7 @@
 # Servo 0.8.0's layout + script (docs/THINK-2026-12-02-ot61-script-in-the-page.md
 # §3, docs/RESEARCH-2026-12-02-ot61-s0-script-closure-SURVEY.md), and the S1
 # host that runs Servo's ScriptThread. servo-script's `mozjs =0.26.13` pin is
-# moved to our 0.26.14, without `intl` until D2's mozjs-sys re-generation
+# moved to our 0.26.14, which keeps `intl` (OT-61 S1b)
 # (third_party/ot61-browser/patched/servo-script*-0.8.0; VENDORED.md says why).
 [workspace]
 
@@ -76,6 +76,7 @@ alloc-no-stdlib = { path = "../../third_party/ot61-browser/vendor/alloc-no-stdli
 allocator-api2 = { path = "../../third_party/ot61-browser/vendor/allocator-api2-0.2.22" }
 app_units = { path = "../../third_party/ot61-browser/vendor/app_units-0.7.8" }
 arrayref = { path = "../../third_party/ot61-browser/vendor/arrayref-0.3.9" }
+arraystring = { path = "../../third_party/ot61-browser/vendor/arraystring-0.3.0" }
 arrayvec = { path = "../../third_party/ot61-browser/vendor/arrayvec-0.7.9" }
 atomic_refcell = { path = "../../third_party/ot61-browser/vendor/atomic_refcell-0.1.14" }
 autocfg = { path = "../../third_party/ot61-browser/vendor/autocfg-1.5.1" }
@@ -95,6 +96,7 @@ bytemuck_derive = { path = "../../third_party/ot61-swgl/vendor/bytemuck_derive-1
 byteorder = { path = "../../third_party/ot61-browser/vendor/byteorder-1.5.1" }
 byteorder-lite = { path = "../../third_party/ot61-browser/vendor/byteorder-lite-0.1.0" }
 bytes = { path = "../../third_party/ot61-browser/vendor/bytes-1.12.2" }
+calendrical_calculations = { path = "../../third_party/ot61-browser/vendor/calendrical_calculations-0.2.4" }
 cc = { path = "../../third_party/ot61-swgl/vendor/cc-1.2.63" }
 cfg-if = { path = "../../third_party/ot61-browser/vendor/cfg-if-1.0.5" }
 cfg_aliases = { path = "../../third_party/ot61-browser/vendor/cfg_aliases-0.2.2" }
@@ -134,6 +136,9 @@ deranged = { path = "../../third_party/ot61-browser/vendor/deranged-0.5.9" }
 derive_more = { path = "../../third_party/ot61-browser/vendor/derive_more-2.1.1" }
 derive_more-impl = { path = "../../third_party/ot61-browser/vendor/derive_more-impl-2.1.1" }
 digest = { path = "../../third_party/ot61-browser/vendor/digest-0.10.7" }
+diplomat = { path = "../../third_party/ot61-browser/vendor/diplomat-0.14.0" }
+diplomat-runtime = { path = "../../third_party/ot61-browser/vendor/diplomat-runtime-0.14.0" }
+diplomat_core = { path = "../../third_party/ot61-browser/vendor/diplomat_core-0.14.0" }
 displaydoc = { path = "../../third_party/ot61-browser/vendor/displaydoc-0.2.7" }
 dpi = { path = "../../third_party/ot61-browser/vendor/dpi-0.1.2" }
 dtoa = { path = "../../third_party/ot61-browser/vendor/dtoa-1.0.11" }
@@ -200,22 +205,34 @@ httpdate = { path = "../../third_party/ot61-browser/vendor/httpdate-1.0.3" }
 hyper = { path = "../../third_party/ot61-browser/vendor/hyper-1.13.0" }
 hyper-util = { path = "../../third_party/ot61-browser/stubs/hyper-util-0.1.21" }
 iana-time-zone = { path = "../../third_party/ot61-browser/stubs/iana-time-zone-0.1.65" }
-icu_casemap = { path = "../../third_party/ot61-mozjs/vendor/icu_casemap-2.4.0" }
-icu_casemap_data = { path = "../../third_party/ot61-browser/vendor/icu_casemap_data-2.4.0" }
-icu_collections = { path = "../../third_party/ot61-browser/vendor/icu_collections-2.4.0" }
+icu_calendar = { path = "../../third_party/ot61-browser/vendor/icu_calendar-2.1.1" }
+icu_calendar_data = { path = "../../third_party/ot61-browser/vendor/icu_calendar_data-2.1.1" }
+icu_capi = { path = "../../third_party/ot61-browser/vendor/icu_capi-2.1.2" }
+icu_casemap = { path = "../../third_party/ot61-browser/vendor/icu_casemap-2.1.1" }
+icu_casemap_data = { path = "../../third_party/ot61-browser/vendor/icu_casemap_data-2.1.1" }
+icu_collator = { path = "../../third_party/ot61-browser/stubs/icu_collator-2.1.2" }
+icu_collections = { path = "../../third_party/ot61-browser/vendor/icu_collections-2.1.1" }
+icu_datetime = { path = "../../third_party/ot61-browser/stubs/icu_datetime-2.1.1" }
+icu_decimal = { path = "../../third_party/ot61-browser/stubs/icu_decimal-2.1.1" }
+icu_experimental = { path = "../../third_party/ot61-browser/stubs/icu_experimental-0.4.0" }
+icu_list = { path = "../../third_party/ot61-browser/stubs/icu_list-2.1.1" }
+icu_locale = { path = "../../third_party/ot61-browser/vendor/icu_locale-2.1.1" }
 icu_locale_core = { path = "../../third_party/ot61-browser/vendor/icu_locale_core-2.4.0" }
-icu_locale_fallback = { path = "../../third_party/ot61-browser/vendor/icu_locale_fallback-2.4.0" }
-icu_locale_fallback_data = { path = "../../third_party/ot61-browser/vendor/icu_locale_fallback_data-2.4.0" }
-icu_normalizer = { path = "../../third_party/ot61-browser/vendor/icu_normalizer-2.4.0" }
-icu_normalizer_data = { path = "../../third_party/ot61-browser/vendor/icu_normalizer_data-2.4.0" }
-icu_properties = { path = "../../third_party/ot61-browser/vendor/icu_properties-2.4.0" }
-icu_properties_data = { path = "../../third_party/ot61-browser/vendor/icu_properties_data-2.4.0" }
+icu_locale_data = { path = "../../third_party/ot61-browser/vendor/icu_locale_data-2.1.2" }
+icu_normalizer = { path = "../../third_party/ot61-browser/vendor/icu_normalizer-2.1.1" }
+icu_normalizer_data = { path = "../../third_party/ot61-browser/vendor/icu_normalizer_data-2.1.1" }
+icu_plurals = { path = "../../third_party/ot61-browser/stubs/icu_plurals-2.1.1" }
+icu_properties = { path = "../../third_party/ot61-browser/vendor/icu_properties-2.1.2" }
+icu_properties_data = { path = "../../third_party/ot61-browser/vendor/icu_properties_data-2.1.2" }
 icu_provider = { path = "../../third_party/ot61-browser/vendor/icu_provider-2.4.0" }
-icu_segmenter = { path = "../../third_party/ot61-browser/vendor/icu_segmenter-2.4.0" }
-icu_segmenter_data = { path = "../../third_party/ot61-browser/vendor/icu_segmenter_data-2.4.0" }
+icu_provider_adapters = { path = "../../third_party/ot61-browser/vendor/icu_provider_adapters-2.1.1" }
+icu_segmenter = { path = "../../third_party/ot61-browser/vendor/icu_segmenter-2.1.2" }
+icu_segmenter_data = { path = "../../third_party/ot61-browser/vendor/icu_segmenter_data-2.1.1" }
+icu_time = { path = "../../third_party/ot61-browser/vendor/icu_time-2.1.1" }
+icu_time_data = { path = "../../third_party/ot61-browser/vendor/icu_time_data-2.1.1" }
 ident_case = { path = "../../third_party/ot61-browser/vendor/ident_case-1.0.1" }
 idna = { path = "../../third_party/ot61-browser/vendor/idna-1.1.0" }
-idna_adapter = { path = "../../third_party/ot61-browser/vendor/idna_adapter-1.2.2" }
+idna_adapter = { path = "../../third_party/ot61-browser/vendor/idna_adapter-1.2.1" }
 image = { path = "../../third_party/ot61-browser/vendor/image-0.25.10" }
 image-webp = { path = "../../third_party/ot61-browser/vendor/image-webp-0.2.5" }
 imagesize = { path = "../../third_party/ot61-browser/vendor/imagesize-0.15.0" }
@@ -226,6 +243,7 @@ ipc-channel = { path = "../../third_party/ot61-browser/vendor/ipc-channel-0.23.1
 itertools = { path = "../../third_party/ot61-browser/vendor/itertools-0.14.0" }
 itertools_0_15_0 = { package = "itertools", path = "../../third_party/ot61-browser/vendor/itertools-0.15.0" }
 itoa = { path = "../../third_party/ot61-browser/vendor/itoa-1.0.19" }
+ixdtf = { path = "../../third_party/ot61-browser/vendor/ixdtf-0.6.7" }
 jiff = { path = "../../third_party/ot61-browser/stubs/jiff-0.2.46" }
 jiff_1_1_0 = { package = "jiff", path = "../../third_party/ot61-browser/stubs/jiff-1.1.0" }
 jobserver = { path = "../../third_party/ot61-swgl/vendor/jobserver-0.1.35" }
@@ -255,11 +273,17 @@ miniz_oxide_0_9_1 = { package = "miniz_oxide", path = "../../third_party/ot61-br
 mio = { path = "../../third_party/ot61-browser/vendor/mio-1.2.5" }
 moxcms = { path = "../../third_party/ot61-browser/vendor/moxcms-0.8.1" }
 mozjs = { path = "../../third_party/ot61-mozjs/patched/mozjs" }
+mozjs_collator_glue = { path = "../../third_party/ot61-mozjs/patched/collator_glue" }
+mozjs_icu_collator = { path = "../../third_party/ot61-browser/vendor/mozjs_icu_collator-153.6.0" }
+mozjs_icu_collator_data = { path = "../../third_party/ot61-browser/vendor/mozjs_icu_collator_data-153.6.0" }
 mozjs_icu_collections = { path = "../../third_party/ot61-browser/vendor/mozjs_icu_collections-153.6.0" }
 mozjs_icu_normalizer = { path = "../../third_party/ot61-browser/vendor/mozjs_icu_normalizer-153.6.0" }
 mozjs_icu_normalizer_data = { path = "../../third_party/ot61-browser/vendor/mozjs_icu_normalizer_data-153.6.0" }
+mozjs_locale_glue = { path = "../../third_party/ot61-mozjs/patched/locale_glue" }
 mozjs_normalizer_glue = { path = "../../third_party/ot61-mozjs/patched/normalizer_glue" }
+mozjs_properties_glue = { path = "../../third_party/ot61-mozjs/patched/properties_glue" }
 mozjs_sys = { path = "../../third_party/ot61-mozjs/patched/mozjs-sys" }
+mozjs_unicode_bidi_ffi = { path = "../../third_party/ot61-mozjs/patched/unicode_bidi_ffi" }
 mozjs_utf16_iter = { path = "../../third_party/ot61-browser/vendor/mozjs_utf16_iter-153.6.0" }
 mozjs_utf8_iter = { path = "../../third_party/ot61-browser/vendor/mozjs_utf8_iter-153.6.0" }
 multiversion = { path = "../../third_party/ot61-browser/vendor/multiversion-0.9.2" }
@@ -427,6 +451,7 @@ smallvec = { path = "../../third_party/ot61-browser/vendor/smallvec-1.16.6" }
 speexdsp-resampler = { path = "../../third_party/ot61-browser/vendor/speexdsp-resampler-0.1.0" }
 stable_deref_trait = { path = "../../third_party/ot61-browser/vendor/stable_deref_trait-1.2.1" }
 static_assertions = { path = "../../third_party/ot61-browser/vendor/static_assertions-1.1.0" }
+strck = { path = "../../third_party/ot61-browser/vendor/strck-1.0.0" }
 strength_reduce = { path = "../../third_party/ot61-browser/vendor/strength_reduce-0.2.4" }
 strict-num = { path = "../../third_party/ot61-browser/vendor/strict-num-0.1.1" }
 string_cache = { path = "../../third_party/ot61-browser/vendor/string_cache-0.11.0" }

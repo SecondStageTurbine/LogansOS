@@ -3,7 +3,7 @@
 # Servo 0.8.0's layout + script (docs/THINK-2026-12-02-ot61-script-in-the-page.md
 # §3, docs/RESEARCH-2026-12-02-ot61-s0-script-closure-SURVEY.md), and the S1
 # host that runs Servo's ScriptThread. servo-script's `mozjs =0.26.13` pin is
-# moved to our 0.26.14, without `intl` until D2's mozjs-sys re-generation
+# moved to our 0.26.14, which keeps `intl` (OT-61 S1b)
 # (third_party/ot61-browser/patched/servo-script*-0.8.0; VENDORED.md says why).
 [workspace]
 

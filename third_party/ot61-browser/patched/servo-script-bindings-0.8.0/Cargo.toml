@@ -83,11 +83,11 @@ version = "2.14.0"
 features = ["std"]
 
 [dependencies.js]
-# LogansOS: our mozjs is 0.26.14 (third_party/ot61-mozjs), and its frozen
-# configuration builds without `intl` until mozjs-sys is re-generated with it
-# (the script-in-the-page THINK's D2). A page that calls Intl doesn't work yet.
+# LogansOS: our mozjs is 0.26.14 (third_party/ot61-mozjs), with `intl`
+# (OT-61 S1b re-generated mozjs-sys with it).
 version = "=0.26.14"
 features = [
+    "intl",
     "libz-sys",
 ]
 default-features = false
