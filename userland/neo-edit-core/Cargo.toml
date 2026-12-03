@@ -10,7 +10,9 @@ description = "OT-67 E1: the text editor's core (gap buffer, line index, undo, c
 [lib]
 name = "neo_edit_core"
 path = "src/lib.rs"
-doctest = false
+# D7 (review 418): doc-tests prove the unchecked growth calls don't compile
+# outside the crate (`compile_fail,E0624` on `try_type_text`).
+doctest = true
 
 [dependencies]
 # UAX #29 grapheme and word boundaries: cursor stops never fall inside a

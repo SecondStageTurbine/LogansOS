@@ -263,8 +263,27 @@ impl Document {
         }
     }
 
-    /// [`Document::type_text`], refused whole (nothing changes, not even the
-    /// typing run) when the result would pass the cap.
+    /// Typed text replacing the selection (a typing run is one undo step),
+    /// refused whole (nothing changes, not even the typing run) when the result
+    /// would pass the cap. With [`Document::try_paste`], the only public way to
+    /// grow a document: the unchecked primitives don't compile outside the
+    /// crate (D7, review 418).
+    ///
+    /// ```
+    /// let mut doc = neo_edit_core::Document::load(b"ab").unwrap();
+    /// assert!(doc.try_type_text("x").is_ok());
+    /// assert!(doc.try_paste("y").is_ok());
+    /// ```
+    ///
+    /// ```compile_fail,E0624
+    /// let mut doc = neo_edit_core::Document::load(b"ab").unwrap();
+    /// doc.type_text("x"); // private: the unchecked growth path
+    /// ```
+    ///
+    /// ```compile_fail,E0624
+    /// let mut doc = neo_edit_core::Document::load(b"ab").unwrap();
+    /// doc.paste("x"); // private: the unchecked growth path
+    /// ```
     pub fn try_type_text(&mut self, text: &str) -> Result<LineChange, TooLarge> {
         let text = format::normalize(text);
         self.check_cap(self.sel.start()..self.sel.end(), &text)?;
@@ -279,7 +298,9 @@ impl Document {
     }
 
     /// Typed text replaces the selection; a typing run is one undo step.
-    pub fn type_text(&mut self, text: &str) -> LineChange {
+    /// Unchecked: crate-private, so the only public way to grow a document is
+    /// [`Document::try_type_text`] or [`Document::try_paste`] (D7, review 418).
+    pub(crate) fn type_text(&mut self, text: &str) -> LineChange {
         let kind = if self.sel.is_empty() {
             Kind::Typing
         } else {
@@ -288,8 +309,9 @@ impl Document {
         self.replace_selection(&format::normalize(text), kind)
     }
 
-    /// Pasted text replaces the selection as one undo step.
-    pub fn paste(&mut self, text: &str) -> LineChange {
+    /// Pasted text replaces the selection as one undo step. Unchecked and
+    /// crate-private, as [`Document::type_text`].
+    pub(crate) fn paste(&mut self, text: &str) -> LineChange {
         self.replace_selection(&format::normalize(text), Kind::Other)
     }
 
