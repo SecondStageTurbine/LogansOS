@@ -62,11 +62,36 @@ fn page() -> String {
 }
 
 /// THINK §4's expected string, derived by hand from HTML's serialization.
-fn expected() -> String {
-    format!(
-        r#"<html><head></head><body><p id="a" class="x">one</p><script>{SCRIPT}</script><p id="b">two</p></body></html>"#
-    )
+/// One fixed literal, script text spelled out: it shares nothing with
+/// `SCRIPT` or `page()`, so an edit to the page can't carry the oracle along.
+const EXPECTED: &str = r#"<html><head></head><body><p id="a" class="x">one</p><script>const p=document.createElement("p");p.id="b";p.textContent="two";document.body.appendChild(p);document.getElementById("a").setAttribute("class","x");console.log(document.documentElement.outerHTML)</script><p id="b">two</p></body></html>"#;
+
+/// Whether `needle` occurs in `hay`, at compile time.
+const fn contains(hay: &str, needle: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        while j < n.len() && h[i + j] == n[j] {
+            j += 1;
+        }
+        if j == n.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
+
+// A script edit must fail the build here, not be followed by the oracle:
+// whoever changes `SCRIPT` re-derives `EXPECTED` by hand.
+const _: () = assert!(
+    contains(EXPECTED, SCRIPT),
+    "EXPECTED no longer contains SCRIPT verbatim: re-derive it by hand (THINK §4)"
+);
 
 fn check(code: i32, what: &str, ok: bool) {
     if ok {
@@ -405,7 +430,7 @@ fn host() -> i32 {
         console.is_some(),
     );
     let got = console.unwrap_or_default();
-    let want = expected();
+    let want = EXPECTED;
     if got != want {
         println!("{TAG} want: {want}");
         println!("{TAG} got:  {got}");
