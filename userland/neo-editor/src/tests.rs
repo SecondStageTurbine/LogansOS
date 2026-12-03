@@ -749,7 +749,10 @@ fn the_window_blinks_and_input_shows_the_caret() {
     e.key(RIGHT, 0);
     assert!(e.caret_visible());
     e.render(&mut px, view::WIDTH).unwrap();
-    assert_eq!(px[(view::TEXT_Y as usize + 10) * view::WIDTH + 24], view::CARET);
+    assert_eq!(
+        px[(view::TEXT_Y as usize + 10) * view::WIDTH + 24],
+        view::CARET
+    );
     // So does a press, and a wheel notch.
     e.set_time(11_500);
     assert!(!e.caret_visible());
