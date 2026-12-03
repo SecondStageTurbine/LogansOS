@@ -111,8 +111,8 @@ to the vendored tree, the patches, `neo-cc` or neo-crt's symbols therefore has t
 - **`obj/`:** the generated headers and unified sources, 109 files (96 before intl). Among them are `js-confdefs.h`, `js-config.h`,
   `selfhosted.out.h` and the `jit/*Generated.h` tables.
 - **`dist_include.txt`:** the 639 links of `dist/include` (396 before intl), as `name -> source`.
-- **`icu/icudt78l.dat`** (S1b): ICU's data, filtered to root and en (3,427,680 bytes, sha256
-  `74ea4f4ea60b803608b1a09a0a6b15578bbc5d59917afb8f279e768ac8623684`); "S1b: intl" below says how it is built.
+- **`icu/icudt78l.dat`** (S1b): ICU's data, filtered to root and en (1,537,008 bytes, sha256
+  `74f666359387226264b16717af6aabf05140d02a5e0d6ce9e478053b82a0aa95`); "S1b: intl" below says how it is built.
 - **`bindings/`:** bindgen's `jsapi.rs` and `gluebindings.rs` for our target. The generator's bindgen step makes them
   by running upstream `mozjs-sys`'s own `build_bindings`, with libclang from the runner's `clang` and `neo-cc`'s target
   flags. The step fails if `jsapi.rs` lacks `wasiRecursionDepth` (trap B1).
@@ -126,10 +126,12 @@ to the vendored tree, the patches, `neo-cc` or neo-crt's symbols therefore has t
 - **`system_wrappers.txt`:** the 1,061 names in `dist/system_wrappers`. Each wrapper is the same four lines
   (`#pragma GCC system_header`, `visibility push(default)`, `#include_next`, `visibility pop`).
 
-Paths are `@SRC@` (the patched source root), `@OBJ@`, `@REPO@` and `@CRATES@` (the patched copy's crate root). The current copy is from run 47124485982 at
-`beccae00` (S1b: intl on, ICU's data filtered): a gzip'd tar with sha256
-`fa66796bc2a791e9d834f97d6465d3e43ff0c440a7ae2c1f1dd01d996a1e2ac3`, taken from
-the job log and checked against that hash. The copy before it (no intl) was run 42541535589 at `3fc087fb`. The first copy was run 42518384967. Moving from the runner's clang 21 to the pinned 19 changed exactly two files: clang 19 rejects `-Wno-character-conversion`, so configure dropped it from all 167 compile entries, and `jsapi.rs` changed with libclang. That is the drift the pin now prevents.
+Paths are `@SRC@` (the patched source root), `@OBJ@`, `@REPO@` and `@CRATES@` (the patched copy's crate root). The current copy is from run 47186106148 at
+`a7522876` (S1b: intl on, ICU's data filtered in every tree): a gzip'd tar with sha256
+`d2d36962e411d63cfcf376bb25a961b7ce30bf842959bdcb35609f2d21eb1a9b`, taken from
+the job log. Against the copy before it (run 47124485982 at `beccae00`, whose filter left the main locale tree
+whole) exactly two files changed: `icu/icudt78l.dat` (3,427,680 to 1,537,008 bytes) and the hash-stamped
+`icu_data_hashed.S`. The copy before those (no intl) was run 42541535589 at `3fc087fb`. The first copy was run 42518384967. Moving from the runner's clang 21 to the pinned 19 changed exactly two files: clang 19 rejects `-Wno-character-conversion`, so configure dropped it from all 167 compile entries, and `jsapi.rs` changed with libclang. That is the drift the pin now prevents.
 
 ## The product build's crates: `patched/`
 

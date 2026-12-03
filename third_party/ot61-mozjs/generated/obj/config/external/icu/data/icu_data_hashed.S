@@ -1,4 +1,4 @@
-#define ICU_DATA_HASH "74ea4f4ea60b803608b1a09a0a6b15578bbc5d59917afb8f279e768ac8623684"
+#define ICU_DATA_HASH "74f666359387226264b16717af6aabf05140d02a5e0d6ce9e478053b82a0aa95"
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
