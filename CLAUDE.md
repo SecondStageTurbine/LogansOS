@@ -939,7 +939,11 @@ feature new to this codebase**: an app (editor, file manager, terminal), a forma
    - **An abandoned project** (no commits in roughly two years, or archived, or with unmerged security fixes) may
      still be read. If its code is vendored, the PR says who maintains our copy.
    - When nothing fits, say so in the survey; then writing it ourselves is justified.
-5. **Exact bytes still come from the raw source.** Any test vector, format layout or table taken from a project is
+5. **Check the project's AI-contribution policy before offering anything upstream.** Some projects forbid code,
+   PR text or issue text written by AI (Servo does: `book/src/policy/ai-usage.md`, read 2026-12-03). For those, the
+   change is carried as a local patch and no seat files it upstream (J.c., 2026-12-03). Read the policy at its raw
+   source, and record what it says in the survey.
+6. **Exact bytes still come from the raw source.** Any test vector, format layout or table taken from a project is
    fetched with `git`/`curl`, never through a summarizing fetch (the byte-oracle rule).
 
 **The survey goes in the THINK or dispatch, and its table goes in the RETURN or PR body**, so the PM and the
