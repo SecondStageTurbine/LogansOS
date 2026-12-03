@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Unicode-3.0
+# LogansOS stub, not the published crate (third_party/ot61-mozjs/VENDORED.md,
+# "Stubs"). OT-61 S1b: it exists only so Cargo can resolve the lockfile. It is
+# in the lock only as an optional dependency intl's features leave off (icu_capi
+# 2.1.2's), so no LogansOS build compiles it; if one ever did, the empty crate
+# would fail to compile rather than build wrong.
+[package]
+name = "icu_normalizer"
+version = "2.1.1"
+edition = "2021"
+license = "Unicode-3.0"
+repository = "https://github.com/unicode-org/icu4x"
+description = "LogansOS empty stand-in for icu_normalizer 2.1.1 (never compiled for LogansOS)"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+"compiled_data" = []
+"datagen" = ["serde", "icu_properties"]
+"default" = ["compiled_data", "utf8_iter", "utf16_iter"]
+"experimental" = []
+"icu_properties" = []
+"serde" = []
+"utf16_iter" = []
+"utf8_iter" = []
+"write16" = []
