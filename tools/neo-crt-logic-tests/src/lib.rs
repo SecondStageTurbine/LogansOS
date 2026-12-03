@@ -226,7 +226,11 @@ mod tests {
         sc.cv.wait_until(|cv| cv.waiting() == 3);
         sc.broadcast();
         for w in woke {
-            assert_eq!(w.join().unwrap(), CondReturn::Woken, "every waiter is woken");
+            assert_eq!(
+                w.join().unwrap(),
+                CondReturn::Woken,
+                "every waiter is woken"
+            );
         }
     }
 
@@ -289,7 +293,10 @@ mod tests {
             drop(g);
         });
         assert_eq!(how, CondReturn::SignalledAfterTimeout);
-        assert!(!how.timed_out(), "the caller sees success: the signal isn't lost");
+        assert!(
+            !how.timed_out(),
+            "the caller sees success: the signal isn't lost"
+        );
         let r = ThreadRecord::new();
         r.cond_returned(true, how);
         let c = r.counts();
