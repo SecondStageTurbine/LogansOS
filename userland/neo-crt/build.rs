@@ -228,7 +228,8 @@ fn main() {
 
     // RTTI (OT-61 S1b): ICU4C is built with -frtti, so its objects need
     // libc++abi's __dynamic_cast and the __class_type_info family, and
-    // std::type_info's own vtable. These two files, and only these, are
+    // std::type_info's own vtable and type_info. libc++abi's
+    // private_typeinfo.cpp and libc++'s typeinfo.cpp, and only these, are
     // built with RTTI; the rest of libc++ stays -fno-rtti.
     let libcxxabi = third.join("libcxxabi");
     let mut rtti = cc::Build::new();
@@ -262,7 +263,10 @@ fn main() {
     let mut objects = Vec::new();
     for (src, name) in [
         (libcxxabi.join("src/private_typeinfo.cpp"), "rtti_private_typeinfo.o"),
-        (manifest.join("cxx/neo_typeinfo.cpp"), "rtti_neo_typeinfo.o"),
+        // std::type_info's destructor, its key function: built here, with
+        // RTTI, so type_info's own type_info is emitted (libc++abi's
+        // __class_type_info family derives from it). Not in LIBCXX_SOURCES.
+        (libcxx.join("src/typeinfo.cpp"), "rtti_typeinfo.o"),
     ] {
         let obj = out_dir.join(name);
         let mut cmd = std::process::Command::new(compiler.path());
@@ -347,7 +351,6 @@ const LIBCXX_SOURCES: &[&str] = &[
     "stdexcept.cpp",
     "string.cpp",
     "system_error.cpp",
-    "typeinfo.cpp",
     "valarray.cpp",
     "variant.cpp",
     "vector.cpp",

@@ -42,10 +42,10 @@ no compiled file issues a syscall.)
 
 `libcxxabi/include/`, `libcxxabi/src/`, `LICENSE.TXT` and `CREDITS.TXT` from the tag above (a sparse checkout of those
 paths), unmodified. Only `src/private_typeinfo.cpp` is compiled: `__dynamic_cast` and the `__class_type_info` family,
-which ICU4C needs because Firefox builds it with `-frtti` (`config/external/icu/defs.mozbuild`). It and
-`userland/neo-crt/cxx/neo_typeinfo.cpp` (std::type_info's destructor, derived from `src/stdlib_typeinfo.cpp`, same
-licence) are the only files built with RTTI; `build.rs` compiles them past any `-fno-rtti` a consumer's `CXXFLAGS`
-adds. The rest of libc++abi (exceptions, the guards, the demangler) isn't compiled: exceptions are off, and
+which ICU4C needs because Firefox builds it with `-frtti` (`config/external/icu/defs.mozbuild`). It and libc++'s
+`src/typeinfo.cpp` (std::type_info's destructor, its key function, so type_info's own type_info is emitted there) are
+the only files built with RTTI; `typeinfo.cpp` leaves libc++'s no-RTTI list for that. `build.rs` compiles them past any
+`-fno-rtti` a consumer's `CXXFLAGS` adds. The rest of libc++abi (exceptions, the guards, the demangler) isn't compiled: exceptions are off, and
 `__cxa_bad_cast`/`__cxa_bad_typeid` abort (`src/lib.rs`).
 
 ## libc++: what is copied

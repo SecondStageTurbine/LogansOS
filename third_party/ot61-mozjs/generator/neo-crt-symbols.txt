@@ -10,7 +10,7 @@
 # symbols left out; brought to main's neo-crt (#88 landed, 491a24f2), whose only
 # new C export since 1d77e6cb is pthread_getname_np. Regenerate when neo-crt changes.
 # OT-61 S1b adds neo-crt's RTTI ABI (libc++abi's private_typeinfo.cpp and
-# cxx/neo_typeinfo.cpp, llvm-nm of the two objects built with neo-crt's flags),
+# libc++'s typeinfo.cpp built with RTTI, llvm-nm of the two objects),
 # __cxa_bad_cast, __cxa_bad_typeid, gettimeofday, and fseek/ftell (refusals).
 
 _Exit
