@@ -232,9 +232,11 @@ fn end_with_helpers_alive(out: &Out, mode: Mode, rt: &mut Runtime, global: Handl
     full_gc(rt, GCOptions::Shrink);
     let c = neo_crt::thread_counts();
     println!(
-        "{tag}   helpers alive: kept {kept:?}; created {}, exited {}, wakes {}",
-        c.created, c.exited, c.wakes
+        "{tag}   helpers alive: kept {kept:?}; created {}, exited {}, wakes {}, late {}",
+        c.created, c.exited, c.wakes, c.late
     );
+    // "Woken" counts signalled wakes only. A signal that landed after a wait
+    // had timed out is `late` (CP-58, #113's review) and doesn't count.
     out.check(
         28,
         "the helper threads are alive and have worked (created, none exited, woken)",
