@@ -10381,6 +10381,19 @@ const MOZJS_BUILD_SCRIPTS: &[&str] = &[
     "proc-macro2",
     "quote",
     "rustversion",
+    // OT-61 S1b (intl). The ICU4X data crates' scripts print one cfg (and
+    // read ICU4X_DATA_DIR, which nothing sets); libm's prints cfgs; serde's
+    // and serde_core's probe `rustc --version` and write a private module.
+    "icu_calendar_data",
+    "icu_casemap_data",
+    "icu_locale_data",
+    "icu_properties_data",
+    "icu_segmenter_data",
+    "icu_time_data",
+    "libm",
+    "mozjs_icu_collator_data",
+    "serde",
+    "serde_core",
 ];
 
 /// Lists the packages whose build script ran for the smoke (each run leaves
