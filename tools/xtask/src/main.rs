@@ -21324,7 +21324,8 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "[ script-page ] ok(2) SpawnPipeline with the srcdoc page was sent",
             "[ script-page ] ok(3) the page's console.log arrived on the embedder channel",
             "[ script-page ] ok(4) outerHTML == the hand-derived serialization (byte for byte)",
-            "[ script-page ] ok(6) ExitScriptThread: the script thread joined",
+            "[ script-page ] ok(5) the load completed (LoadStatus::Complete)",
+            "[ script-page ] ok(6) ExitScriptThread: the script thread joined, then the font service exited",
             "[ script-page ] done",
         ] {
             require_serial_contains(

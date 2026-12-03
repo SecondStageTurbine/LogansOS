@@ -20,7 +20,7 @@ use background_hang_monitor_api::{
     BackgroundHangMonitor, BackgroundHangMonitorClone, BackgroundHangMonitorExitSignal,
     BackgroundHangMonitorRegister, HangAnnotation, MonitoredComponentId,
 };
-use embedder_traits::{EmbedderMsg, ScriptToEmbedderChan, Theme, ViewportDetails};
+use embedder_traits::{EmbedderMsg, LoadStatus, ScriptToEmbedderChan, Theme, ViewportDetails};
 use euclid::{Scale, Size2D};
 use layout_api::ScriptThreadFactory;
 use net_traits::image_cache::{
@@ -32,21 +32,19 @@ use net_traits::{FetchResponseMsg, ResourceThreads};
 use paint_api::{CrossProcessPaintApi, PaintMessage};
 use pixels::RasterImage;
 use profile_traits::mem::Report;
-use script_traits::{
-    InitialScriptState, NewPipelineInfo, ScriptThreadMessage, WebViewState,
-};
+use script_traits::{InitialScriptState, NewPipelineInfo, ScriptThreadMessage, WebViewState};
 use servo_base::generic_channel::{self, GenericCallback};
 use servo_base::id::{
-    PipelineId, PipelineNamespaceId, ScriptEventLoopId, TEST_BROWSING_CONTEXT_ID,
-    TEST_PIPELINE_ID, TEST_WEBVIEW_ID,
+    PipelineId, PipelineNamespaceId, ScriptEventLoopId, TEST_BROWSING_CONTEXT_ID, TEST_PIPELINE_ID,
+    TEST_WEBVIEW_ID,
 };
 use servo_constellation_traits::{LoadData, LoadOrigin, TargetSnapshotParams};
 use servo_malloc_size_of::MallocSizeOfOps;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use uuid::Uuid;
-use webrender_api::{FontInstanceKey, FontKey, IdNamespace, ImageKey};
 use webrender_api::units::DeviceIntSize;
+use webrender_api::{FontInstanceKey, FontKey, IdNamespace, ImageKey};
 
 const TAG: &str = "[ script-page ]";
 
@@ -54,7 +52,9 @@ const TAG: &str = "[ script-page ]";
 const SCRIPT: &str = r#"const p=document.createElement("p");p.id="b";p.textContent="two";document.body.appendChild(p);document.getElementById("a").setAttribute("class","x");console.log(document.documentElement.outerHTML)"#;
 
 fn page() -> String {
-    format!("<!doctype html><html><head></head><body><p id=a>one</p><script>{SCRIPT}</script></body></html>")
+    format!(
+        "<!doctype html><html><head></head><body><p id=a>one</p><script>{SCRIPT}</script></body></html>"
+    )
 }
 
 /// THINK §4's expected string, derived by hand from HTML's serialization.
@@ -220,7 +220,6 @@ pub extern "C" fn _start() -> ! {
 }
 
 fn host() -> i32 {
-
     // SpiderMonkey for this process, kept alive for the run (Servo's embedder
     // does the same once).
     let _js = script::init();
@@ -245,11 +244,11 @@ fn host() -> i32 {
                         .map(|_| FontInstanceKey::new(NAMESPACE, key()))
                         .collect();
                     let _ = reply.send((f, i));
-                },
+                }
                 Ok(PaintMessage::GenerateImageKey(_webview, reply)) => {
                     let _ = reply.send(ImageKey::new(NAMESPACE, key()));
-                },
-                _ => {},
+                }
+                _ => {}
             }
         })
         .expect("an in-process callback"),
@@ -257,6 +256,10 @@ fn host() -> i32 {
     let (memory_sender, _memory_port) = generic_channel::channel().expect("a channel");
     let memory_profiler = profile_traits::mem::ProfilerChan(memory_sender);
     let font_service = fonts::SystemFontService::spawn(paint_api.clone(), memory_profiler.clone());
+    // The host keeps a proxy so it can stop the service, as Servo's
+    // constellation does at shutdown. Without it the service thread panics on a
+    // dropped channel while the process exits (the sixth QEMU run, exit 134).
+    let font_proxy = font_service.to_proxy();
 
     // Stubs that refuse: nobody answers these channels (THINK §3).
     let (core_resource, _core_resource_port) = generic_channel::channel().expect("a channel");
@@ -332,14 +335,18 @@ fn host() -> i32 {
         target_snapshot_params: TargetSnapshotParams::default(),
         frame_name: None,
     };
-    let sent = to_script.send(ScriptThreadMessage::SpawnPipeline(info)).is_ok();
+    let sent = to_script
+        .send(ScriptThreadMessage::SpawnPipeline(info))
+        .is_ok();
     check(2, "SpawnPipeline with the srcdoc page was sent", sent);
 
     // Play the constellation and the embedder for one pipeline, logging every
-    // message, until the console line arrives (or 60 s pass).
+    // message, until the console line and the load's completion arrive (or
+    // 60 s pass).
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut console = None;
-    while Instant::now() < deadline && console.is_none() {
+    let mut complete = false;
+    while Instant::now() < deadline && (console.is_none() || !complete) {
         while let Ok(msg) = constellation_port.try_recv() {
             let (_webview, _pipeline, msg) = msg;
             println!("{TAG} script->constellation: {msg:?}");
@@ -352,24 +359,45 @@ fn host() -> i32 {
                 EmbedderMsg::ShowConsoleApiMessage(_, level, text) => {
                     println!("{TAG} console.{level:?}: {text}");
                     console = Some(text);
-                },
+                }
+                EmbedderMsg::NotifyLoadStatusChanged(_, status) => {
+                    println!("{TAG} script->embedder: NotifyLoadStatusChanged({status:?})");
+                    complete |= status == LoadStatus::Complete;
+                }
                 other => println!("{TAG} script->embedder: {other:?}"),
             }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    check(3, "the page's console.log arrived on the embedder channel", console.is_some());
+    check(
+        3,
+        "the page's console.log arrived on the embedder channel",
+        console.is_some(),
+    );
     let got = console.unwrap_or_default();
     let want = expected();
     if got != want {
         println!("{TAG} want: {want}");
         println!("{TAG} got:  {got}");
     }
-    check(4, "outerHTML == the hand-derived serialization (byte for byte)", got == want);
+    check(
+        4,
+        "outerHTML == the hand-derived serialization (byte for byte)",
+        got == want,
+    );
+
+    check(5, "the load completed (LoadStatus::Complete)", complete);
 
     let _ = to_script.send(ScriptThreadMessage::ExitScriptThread);
     let joined = handle.join().is_ok();
-    check(6, "ExitScriptThread: the script thread joined", joined);
+    // Then the font service, last, as the constellation does: `exit` sends
+    // Exit and waits for the service's reply.
+    font_proxy.exit();
+    check(
+        6,
+        "ExitScriptThread: the script thread joined, then the font service exited",
+        joined,
+    );
     println!("{TAG} done");
     0
 }
