@@ -262,7 +262,7 @@ fn host() -> i32 {
     let font_proxy = font_service.to_proxy();
 
     // Stubs that refuse: nobody answers these channels (THINK §3).
-    let (core_resource, _core_resource_port) = generic_channel::channel().expect("a channel");
+    let (core_resource, core_resource_port) = generic_channel::channel().expect("a channel");
     let (client_storage, _p1) = generic_channel::channel().expect("a channel");
     let (idb, _p2) = generic_channel::channel().expect("a channel");
     let (web_storage, _p3) = generic_channel::channel().expect("a channel");
@@ -346,10 +346,22 @@ fn host() -> i32 {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut console = None;
     let mut complete = false;
+    // Check 5's discriminator: every load status, and every request that
+    // reached the refusing resource stub (a fetch nobody answers would block
+    // the load event). Printed again after the wait, so a kernel trace dump
+    // during it can't push them out of the log.
+    let mut statuses = Vec::new();
+    let mut requests: Vec<String> = Vec::new();
     while Instant::now() < deadline && (console.is_none() || !complete) {
         while let Ok(msg) = constellation_port.try_recv() {
             let (_webview, _pipeline, msg) = msg;
             println!("{TAG} script->constellation: {msg:?}");
+        }
+        while let Ok(msg) = core_resource_port.try_recv() {
+            let mut m = format!("{msg:?}");
+            m.truncate(240);
+            println!("{TAG} resource request: {m}");
+            requests.push(m);
         }
         while let Ok(msg) = namespace_port.try_recv() {
             println!("{TAG} namespace request: {msg:?}");
@@ -363,6 +375,7 @@ fn host() -> i32 {
                 EmbedderMsg::NotifyLoadStatusChanged(_, status) => {
                     println!("{TAG} script->embedder: NotifyLoadStatusChanged({status:?})");
                     complete |= status == LoadStatus::Complete;
+                    statuses.push(status);
                 }
                 other => println!("{TAG} script->embedder: {other:?}"),
             }
@@ -386,6 +399,11 @@ fn host() -> i32 {
         got == want,
     );
 
+    println!("{TAG} load statuses: {statuses:?}");
+    println!("{TAG} resource requests: {}", requests.len());
+    for r in &requests {
+        println!("{TAG}   {r}");
+    }
     check(5, "the load completed (LoadStatus::Complete)", complete);
 
     let _ = to_script.send(ScriptThreadMessage::ExitScriptThread);
