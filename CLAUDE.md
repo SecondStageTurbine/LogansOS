@@ -138,6 +138,20 @@ the cross-family review runs after the merge, and a confirmed FAIL from it is ha
 contract). Precedent: the 2026-10-23 handoff's "NO MERGE without J.c." on ACPI (OT-86) was the outgoing PM's caution,
 not J.c.'s; #107 merged on his clarification.
 
+### Decisions the PM takes on the recommendation (PL standing rule, 2026-12-04)
+
+**J.c.:** *"For those upcoming later questions, don't ask me. Just go with the recommendations. Just remember our
+vision: … future-proof, a computer that, basically, I can say, 'Computer, wake up,' and it does."*
+
+- **Scope:** the decisions the post-quantum research (OT-129) brings back: the security level, the signature pair
+  for updates, what to do with a server that lacks the hybrid exchange, and the OS-shape choices in its section 7a.
+  The PM takes the research's recommendation, checks it against the vision below, records the choice and its reason
+  on the OT row, and tells J.c. afterwards in one line each. It doesn't stop to ask.
+- **Still J.c.'s:** anything that relaxes an invariant (as the I-14 change was), spends money, publishes a release,
+  or can't be undone. Those are asked, once, with a recommendation.
+- **The vision to decide by:** an operating system built to last, where the owner speaks and the computer acts.
+  When two options are close, take the one that holds up longest and that keeps Arthur able to act for the owner.
+
 ## Worker dispatch relays (PM seat — standing rule)
 
 Every "What to tell Jarvis" / "What to tell Prometheus" relay block the PM writes MUST include the path to the authoritative dispatch file on `main` (e.g. `Plans/DISPATCH-<date>-<slug>.md`) and the feature branch name. The chat summary is only a preview; the worker is pointed at the committed dispatch for the full task. Do not emit a relay block without the dispatch path.
