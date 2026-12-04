@@ -1,11 +1,11 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# DISPATCH — relay 479 (Jarvis): Wi-Fi on the Zenbook, the Intel BE211, research (OT-131, research only, no code)
+# DISPATCH — relay 479 (Prometheus, J.c.'s local Qwen model): Wi-Fi on the Zenbook, the Intel BE211, research (OT-131, research only, no code)
 
-MODEL: GPT-6.1-Sol. EFFORT: high. A research job on a large firmware-driven driver, its licences, its protocol
+MODEL: J.c.'s local Qwen (35B, mixture of experts), run in OpenCode on his PC. (Re-assigned from Jarvis on J.c.'s word, 2026-12-04.) A research job on a large firmware-driven driver, its licences, its protocol
 and our network stack. It needs exact reading of source and specifications.
 
-WORKTREE: your own worker folder (never another coder's, never the repo root).
-BRANCH:   `codex/zenbook-wifi-research-jarvis` (`git fetch origin && git checkout -B codex/zenbook-wifi-research-jarvis origin/main`)
+WORKTREE: `E:\AI Automation\workers\prometheus` (yours alone; never another coder's folder, never the repo root).
+BRANCH:   `prometheus/zenbook-wifi-research` (`git fetch origin && git checkout -B prometheus/zenbook-wifi-research origin/main`)
 READ:     `git fetch origin && git show origin/main:Plans/DISPATCH-2026-12-04-relay-479-zenbook-wifi-research.md`
 
 ## Why
@@ -92,4 +92,4 @@ Research only: no code, no dependency changes. No names or personal details. No 
 Exact bytes and identifiers come from the raw source.
 
 ## RETURN
-Commit the findings on your branch, push, and reply with the commit SHA.
+Commit the findings on your branch, push, and reply with the commit SHA. Commit and push at every natural checkpoint too (a section done), so a crash loses nothing. If a source is too large to read whole, read the parts you need and say which you read.
