@@ -272,6 +272,7 @@ Before it, only Limine's own screens are.
 | T13 | **Low or odd memory map** | `mm:` lines; an allocation panic | 1 GiB carve-out; a non-contiguous low map | Present: `mm::init` logs the map summary. Expect about 5 GiB usable |
 | T14 | **Internal disk writes** | `block: WRITE REFUSED … table=gpt` lines | The write guard protecting the existing Windows/GPT disk | Expected until the installer run (§3.4) |
 | T15 | **Reset/power-off** | Power-off or restart doesn't happen | FADT reset is an SMI port (0xB0/0xFB) | Fallbacks 0xCF9 and 0xFE exist (`acpi/power.rs`). Hold the power button |
+| T16 | **The jitter source fails its health tests on the real machine** (Phase 2 item 1) | `[ kernel ] rng: cpu=amd family=0x16 rdrand=ok credited=false jitter=FAIL gcd=… samples=… stuck=… rct_max=… apt_max=… attempts=…`, then `[ kernel ] rng: FAIL-CLOSED at init: no credited entropy source: jitter=FAIL <test> count=<n> rdrand=ok,not-credited cpu=amd family=0x16`, then the panic screen | `<test>` names it: `rct`/`rct-permanent` (the timer delta, or its 2nd/3rd derivative, stuck at zero for 90/180 samples in a row: a coarse or frozen TSC), `apt`/`apt-permanent` (one delta value fills 459/479 of a 512-sample window), `starved` (too many stuck samples spread out), `no-timer` (the TSC never moved). `gcd` shows the timer's step. By design the laptop then **does not boot**: RDRAND is not credited on AMD below family 17h (the policy in `kernel/src/rng/seed_logic.rs`, one constant) | Present in the Phase 2 RNG PR: the `rng:` line with the counters, and the named fail-closed line, both on the progress console before the panic. If it happens, the photo of those two lines is the whole diagnosis; the fix is a tuning of the noise loop or J.c.'s call on RDRAND credit, not a fallback |
 
 ### 3.2 Things that are *not* traps here, and why
 - **x2APIC:** Limine leaves the CPU in xAPIC; the kernel follows Limine's report (row 2/9).
@@ -426,6 +427,16 @@ by QEMU. *(Device lines not yet booted.)*
    family/model/stepping, the feature bits of §1.6); `usb-summary` lists EHCI controllers found but not driven;
    boot-model preload prints periodic progress with the matmul path; the `pci:` storage line from 2(d).
 
+**Rehearsal finding R1 (from the Phase 2 RNG PR's local boots, 2026-12-04).** Under QEMU 8.2 TCG,
+`-cpu qemu64,+xsave,+avx` **without `+xsaveopt`** stops silently after Limine loads the modules: the kernel prints no
+line. `+xsave` alone, `+avx` alone, and `+xsave,+avx,+xsaveopt` all boot. Nothing in `kernel/src` keys on XSAVEOPT, so
+the hang is in the bootloader or before the kernel's first serial line. The A8-6410 reports XSAVEOPT
+(CPUID 0xD.1 EAX = 1, §1.6), so the silicon is not in this case and the RNG boot cases use `+xsaveopt`. The rehearsal
+PR (item 3) runs the XSAVE/AVX combinations down to the cause.
+
+**The CCP TRNG** (§4.1) is not in the first RNG PR: PCI enumeration runs after `rng::init`, so it joins at the first
+reseed in its own follow-up PR, with the same health tests on its raw output.
+
 For the **first run**, items 1, 2(a), 2(d) and 5 matter most; the runbook (Phase 3) names the xHCI socket, so the
 first boot doesn't depend on item 4.
 
@@ -433,11 +444,10 @@ first boot doesn't depend on item 4.
 
 ## 6. Open questions
 
-**For J.c. (one decision):**
-- **Should RDRAND count toward the seed on this CPU?** It works at cold boot, but Linux hides it on this family and
-  Rust's `getrandom` refuses it below family 17h. **Recommendation: mix it in but don't credit it**, so the seed
-  rests on the jitter source (and the CCP TRNG if it works). The cost: if the jitter source fails its health tests on
-  this machine, the kernel fails closed instead of booting on RDRAND alone.
+**Decided — RDRAND credit (J.c., 2026-12-04).** Go with the recommendation: on AMD families below 17h, RDRAND is
+mixed into the seed but **not credited**. The seed rests on the jitter source (and the CCP TRNG once it is wired in),
+and the kernel fails closed if those fail their health tests (trap T16). The policy is one constant,
+`RDRAND_CREDIT_PRE_ZEN_AMD` in `kernel/src/rng/seed_logic.rs`; there is no fallback that credits RDRAND.
 
 **For the PM:**
 - Scope check on 2(c), the PS/2 mouse (not in the dispatch).
