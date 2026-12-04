@@ -9583,6 +9583,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // keeps the zone and the RTC mode across boots (Home's
             // `timezone` / `rtc` verbs); with the kernel's `rtc-offset`.
             "atrium-settings-store",
+            // OT-125 A0a (THINK-2026-12-04-arthur-acts §A0.1): Arthur's
+            // actions, each file lent only through the WM's picker (the pick
+            // is the grant), every request and lend in the WM-only action
+            // log. Read-only: `arthur-actions-write` stays off until J.c.
+            // decides (decision 4). With Arthur's `desktop-actions` and the
+            // kernel's `cap-rooted-open` (`file-caps`).
+            "arthur-actions",
+            "arthur-action-log",
         ],
         Some("desktop-busy-boot-test") => vec!["desktop-busy-boot-test", "desktop-home-boot-test"],
         // F7: the pointer session, with the fix or the control's old damage.
@@ -9617,19 +9625,25 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("settings-authority-control") => vec!["settings-authority-control", "desktop-busy"],
         Some("settings-wm-only-control") => vec!["settings-wm-only-control", "desktop-busy"],
         // #248 bounce F2: the pointer, for Super+Escape's escaped state.
-        Some("arthur-actions-test") => {
-            vec!["arthur-actions-test", "desktop-busy", "desktop-pointer"]
-        }
+        // A0a: with the product's `cap-rooted-open` (its kernel's too).
+        Some("arthur-actions-test") => vec![
+            "arthur-actions-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+        ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
             "arthur-actions-revoke-control",
             "desktop-busy",
             "desktop-pointer",
+            "cap-rooted-open",
         ],
         Some("arthur-action-log-chain-control") => vec![
             "arthur-actions-test",
             "arthur-action-log-chain-control",
             "desktop-busy",
+            "cap-rooted-open",
         ],
         // A9-C: the WM is Home's; the scroll is Arthur's alone.
         Some("desktop-scroll-boot-test") => vec!["desktop-home-boot-test"],
@@ -9980,6 +9994,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-scrollback",
             // F8: the time and the date from the clock, before the model.
             "arthur-clock",
+            // OT-125 A0a: `read`/`list` lines go through the WM's picker
+            // (with the WM's `arthur-actions`).
+            "desktop-actions",
         ],
         Some("desktop-session-boot-test")
         | Some("desktop-glass-boot-test")
@@ -31101,6 +31118,34 @@ mod tests {
             .unwrap();
         assert!(init.contains("\"login\""), "{init}");
         assert!(init.contains("\"cap-rooted-open\""), "{init}");
+    }
+
+    /// OT-125 A0a: the product image ships Arthur's actions as a pair (the
+    /// WM's `arthur-actions` serves the `OP_PERMISSION` Arthur's
+    /// `desktop-actions` sends; either alone is a refused request or a dead
+    /// opcode), with the action log, on a kernel whose lent caps are real
+    /// (`cap-rooted-open` implies `file-caps`). Write mode stays off until
+    /// J.c. decides (THINK-2026-12-04 §6 Q1).
+    #[test]
+    fn product_image_pairs_arthur_actions() {
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"cap-rooted-open"));
+        let src = include_str!("main.rs");
+        let list = |first: &str| {
+            src.split("Some(\"desktop-with-model\") => vec![")
+                .find(|r| r.trim_start().starts_with(first))
+                .and_then(|r| r.split(']').next())
+                .unwrap()
+                .to_string()
+        };
+        let init = list("\"desktop-intro\"");
+        let arthur = list("\"desktop-session\"");
+        assert!(init.contains("\"arthur-actions\""), "{init}");
+        assert!(init.contains("\"arthur-action-log\""), "{init}");
+        assert!(!init.contains("\"arthur-actions-write\""), "{init}");
+        assert!(!init.contains("-test\""), "{init}");
+        assert!(!init.contains("-control\""), "{init}");
+        assert!(arthur.contains("\"desktop-actions\""), "{arthur}");
+        assert!(!arthur.contains("\"desktop-actions-probe\""), "{arthur}");
     }
 
     /// OT-90 (L1.4): the product image's WM offers Shut down and Restart, so

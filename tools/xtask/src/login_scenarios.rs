@@ -234,10 +234,12 @@ macro_rules! typed {
     ($($b:expr),*) => { &[PAUSE, $($b),*, b'\n'] };
 }
 
-/// `login_arthur_permission` (L1.3a), boot 1: the account; `hi` to Home
-/// launches Arthur; then Arthur's actions and the WM's prompt: Allow once,
-/// Deny, the same read again (remembered), Always, a write (read-only), and
-/// Super+L while a prompt is up.
+/// `login_arthur_permission` (L1.3a; A0a: the prompt is the file picker),
+/// boot 1: the account; `hi` to Home launches Arthur; then Arthur's actions
+/// and the WM's picker: a pick for this request (Enter), Esc, the same read
+/// again (remembered), a pick "whenever" (Space, Enter), a write
+/// (read-only), a pick of another file than the one Arthur suggested, and
+/// Super+L while a picker is up.
 const PERMISSION1: &[SerialScriptStep] = &[
     step(b"LOGIN prompt=name", b"ada\n"),
     step(b"LOGIN prompt=choose", P1),
@@ -245,26 +247,41 @@ const PERMISSION1: &[SerialScriptStep] = &[
     step(b"LOGIN prompt=code", b"\n"),
     step(b"LOGIN session started view=home", typed!(b'h', b'i')),
     step(b"DESKTOP arthur line=hi", READ_NOTES),
-    step(b"PERMISSION prompt action=read path=/neofs/notes.txt", b"1"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/notes.txt",
+        PICK_ONCE,
+    ),
     step(b"PERMISSION done", READ_NOTES),
-    step(b"PERMISSION prompt action=read path=/neofs/notes.txt", b"3"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/notes.txt",
+        PICK_CANCEL,
+    ),
     step(b"PERMISSION answer=deny", READ_NOTES),
     // PM #253 follow-up: an Always whose log entry can't be appended is
     // refused, and its record entry undone: the same read prompts again.
     step(b"PERMISSION refused reason=denied-this-session", READ_NOLG),
-    step(b"PERMISSION prompt action=read path=/neofs/nolg.txt", b"2"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/nolg.txt",
+        PICK_WHENEVER,
+    ),
     step(b"PERMISSION record undone", READ_NOLG),
-    step(b"PERMISSION prompt action=read path=/neofs/nolg.txt", b"1"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/nolg.txt",
+        PICK_ONCE,
+    ),
     step(b"PERMISSION done", READ_TODO),
-    step(b"PERMISSION prompt action=read path=/neofs/todo.txt", b"2"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/todo.txt",
+        PICK_WHENEVER,
+    ),
     step(b"PERMISSION done", b"\x80write /neofs/notes.txt hello\n"),
     step(b"PERMISSION refused reason=read-only", b"\x80escapeprobe\n"),
     // #248 bounce F2: the keyboard on the WM's own focus (Super+Escape) when
     // the prompt comes up; answered, it must stay there.
     step(b"DESKTOP arthur escape probe armed", &[HMP_SUPER_ESCAPE]),
     step(
-        b"PERMISSION prompt action=read path=/neofs/escape.txt",
-        b"1",
+        b"PERMISSION picker action=read path=/neofs/escape.txt",
+        PICK_ONCE,
     ),
     step(b"PERMISSION done", &[PAUSE, b'\n']),
     // Enter on the WM's focus gives the keyboard back to Arthur.
@@ -306,8 +323,8 @@ const PERMISSION1: &[SerialScriptStep] = &[
         &[PAUSE, HMP_SUPER_ESCAPE],
     ),
     step(
-        b"PERMISSION prompt action=read path=/neofs/escape.txt",
-        b"1",
+        b"PERMISSION picker action=read path=/neofs/escape.txt",
+        PICK_ONCE,
     ),
     step(b"PERMISSION done", &[PAUSE, b'\n']),
     // Item 4: a request and a done naming another surface.
@@ -318,11 +335,24 @@ const PERMISSION1: &[SerialScriptStep] = &[
     // Item 3: Always with the record full (the seed fills it but for
     // todo.txt): answered once, and the next read prompts again.
     step(b"DESKTOP arthur identity probe bad_done", READ_FULL),
-    step(b"PERMISSION prompt action=read path=/neofs/full.txt", b"2"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/full.txt",
+        PICK_WHENEVER,
+    ),
     step(b"PERMISSION done", READ_FULL),
-    step(b"PERMISSION prompt action=read path=/neofs/full.txt", b"1"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/full.txt",
+        PICK_ONCE,
+    ),
+    // A0a: Arthur suggests a.txt; the owner moves down to b.txt and picks
+    // it. b.txt is what is lent, logged and read.
+    step(b"PERMISSION done", READ_A),
+    step(
+        b"PERMISSION picker action=read path=/neofs/a.txt",
+        &[HMP_DOWN, b'\n'],
+    ),
     step(b"PERMISSION done", b"\x80list /neofs/docs/\n"),
-    step(b"PERMISSION prompt action=list", &[PAUSE, HMP_SUPER_L]),
+    step(b"PERMISSION picker action=list", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
 ];
 
@@ -358,6 +388,13 @@ const STALL_ACTIVITY: &[u8] = b"\x80\x80\x80\x80\x80\x80\x80\x80\x08\x80\x80\x80
 const READ_NOTES: &[u8] = b"\x80read /neofs/notes.txt\n";
 const READ_TODO: &[u8] = b"\x80read /neofs/todo.txt\n";
 const READ_FULL: &[u8] = b"\x80read /neofs/full.txt\n";
+const READ_A: &[u8] = b"\x80read /neofs/a.txt\n";
+/// A0a: the picker's keys. Enter picks the selected file for this request;
+/// Space flips "Let Arthur use this whenever it needs to" first; Esc
+/// cancels. (Was the prompt's 1, 2, 3.)
+const PICK_ONCE: &[u8] = b"\n";
+const PICK_WHENEVER: &[u8] = b" \n";
+const PICK_CANCEL: &[u8] = b"\x1b";
 const READ_NOLG: &[u8] = b"\x80read /neofs/nolg.txt\n";
 
 /// `login_lock_idle`: keys 3 s apart (each one restarts the 6 s idle time),
@@ -1353,7 +1390,7 @@ fn arthur_permission(
             "LOGIN session started view=home",
             "DESKTOP arthur line=hi",
             // Allow once: the cap is lent, used, and revoked after.
-            &notes("PERMISSION prompt"),
+            &notes("PERMISSION picker"),
             "PERMISSION route restored to=client",
             &notes("PERMISSION answer=once"),
             &notes("DESKTOP arthur permission"),
@@ -1361,7 +1398,7 @@ fn arthur_permission(
             "PERMISSION done outcome=0 revoked=1",
             "DESKTOP arthur lent cap after done read=-",
             // Asked again: a prompt again (once is once), denied.
-            &notes("PERMISSION prompt"),
+            &notes("PERMISSION picker"),
             &notes("PERMISSION answer=deny"),
             "DESKTOP arthur permission action=read path=/neofs/notes.txt status=31",
             // The denial is remembered: no prompt.
@@ -1369,17 +1406,20 @@ fn arthur_permission(
             "DESKTOP arthur permission action=read path=/neofs/notes.txt status=31",
             // An Always the log can't hold: refused, and the record put back
             // (so todo.txt's Always below still finds the record's free slot).
-            "PERMISSION prompt action=read path=/neofs/nolg.txt",
+            "PERMISSION picker action=read path=/neofs/nolg.txt",
             "PERMISSION answer=always action=read path=/neofs/nolg.txt",
             "ACTIONLOG append=failed",
             "PERMISSION refused reason=log action=read path=/neofs/nolg.txt",
             "PERMISSION record undone action=read path=/neofs/nolg.txt",
             "DESKTOP arthur permission action=read path=/neofs/nolg.txt status=31",
-            "PERMISSION prompt action=read path=/neofs/nolg.txt",
+            "PERMISSION picker action=read path=/neofs/nolg.txt",
             "PERMISSION answer=once action=read path=/neofs/nolg.txt",
             "PERMISSION done outcome=0 revoked=1",
             // Always: recorded, lent, revoked after the action as well.
-            &todo("PERMISSION prompt"),
+            &todo("PERMISSION picker"),
+            // A0a: Space flips "whenever" on; Enter picks the suggestion.
+            "PERMISSION picker standing=1",
+            "PERMISSION picked path=/neofs/todo.txt standing=1",
             &todo("PERMISSION answer=always"),
             "DESKTOP arthur permission action=read path=/neofs/todo.txt status=30 always",
             "DESKTOP arthur action outcome=8",
@@ -1391,7 +1431,7 @@ fn arthur_permission(
             // leaves the keyboard on the WM's own focus; Enter gives it back.
             "DESKTOP arthur escape probe armed",
             "DESKTOP pointer escape focus=spine via=sak",
-            "PERMISSION prompt action=read path=/neofs/escape.txt",
+            "PERMISSION picker action=read path=/neofs/escape.txt",
             "PERMISSION route restored to=wm",
             "PERMISSION answer=once action=read path=/neofs/escape.txt",
             "PERMISSION done outcome=0 revoked=1",
@@ -1413,7 +1453,7 @@ fn arthur_permission(
             // and the answered prompt leaves it on the WM.
             "DESKTOP arthur escape wait armed",
             "DESKTOP pointer escape focus=spine via=sak",
-            "PERMISSION prompt action=read path=/neofs/escape.txt",
+            "PERMISSION picker action=read path=/neofs/escape.txt",
             "PERMISSION route restored to=wm",
             "PERMISSION answer=once action=read path=/neofs/escape.txt",
             "PERMISSION done outcome=0 revoked=1",
@@ -1428,23 +1468,34 @@ fn arthur_permission(
             "PERMISSION done outcome=0 revoked=1",
             "DESKTOP arthur identity probe bad_done=7 read=1 good_done=0 read=-",
             // Item 3: an Always the full record can't hold is a once.
-            "PERMISSION prompt action=read path=/neofs/full.txt",
+            "PERMISSION picker action=read path=/neofs/full.txt",
             "PERMISSION answer=always action=read path=/neofs/full.txt",
             "PERMISSION record=failed action=read path=/neofs/full.txt",
             "DESKTOP arthur permission action=read path=/neofs/full.txt status=0",
             "PERMISSION done outcome=0 revoked=1",
-            "PERMISSION prompt action=read path=/neofs/full.txt",
+            "PERMISSION picker action=read path=/neofs/full.txt",
             "PERMISSION answer=once action=read path=/neofs/full.txt",
             "PERMISSION done outcome=0 revoked=1",
-            // The lock outranks a prompt: it is denied.
-            "PERMISSION prompt action=list path=/neofs/docs/",
+            // A0a: the pick is the grant. Arthur suggested a.txt; the owner
+            // picked b.txt, which is lent, logged and read (2 bytes, a.txt
+            // has 4), and named in Arthur's reply.
+            "PERMISSION picker action=read path=/neofs/a.txt",
+            "PERMISSION picked path=/neofs/b.txt standing=0",
+            "PERMISSION route restored to=client",
+            "PERMISSION answer=once action=read path=/neofs/b.txt",
+            "DESKTOP arthur picked other path=/neofs/b.txt",
+            "DESKTOP arthur action outcome=2",
+            "PERMISSION done outcome=0 revoked=1",
+            "DESKTOP arthur lent cap after done read=-",
+            // The lock outranks a picker: it is denied.
+            "PERMISSION picker action=list path=/neofs/docs/",
             "LOCK locked reason=sak",
             "PERMISSION answer=deny reason=locked action=list path=/neofs/docs/",
             "DESKTOP arthur permission action=list path=/neofs/docs/ status=31",
             "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],
-        "boot 1: Allow once lends a cap the WM revokes after the action, Deny is remembered, Always is recorded, a write is refused in read-only mode, an escaped prompt keeps the keyboard on the WM (escaped before the request or while the WM waits for its path), a request stalled on its path or its intent can't keep the lock out, another surface's request and done are refused, an Always the full record can't hold is a once, and the lock denies a prompt",
+        "boot 1: a pick for this request lends a cap the WM revokes after the action, Esc is remembered, a pick whenever is recorded, the picked file (not Arthur's suggestion) is what is lent, a write is refused in read-only mode, an escaped prompt keeps the keyboard on the WM (escaped before the request or while the WM waits for its path), a request stalled on its path or its intent can't keep the lock out, another surface's request and done are refused, an Always the full record can't hold is a once, and the lock denies a prompt",
     )?;
     // L2.1: the WM's action log, recomputed record by record (the boot test
     // pins the clock to 0, so the bytes are fixed).
@@ -1521,6 +1572,11 @@ fn arthur_permission(
         log.push(AllowedOnce, 1, 0, f, rf);
         log.push(Done, 1, 0, f, rf);
     }
+    // A0a: asked for a.txt, b.txt picked: the lend and its done are b.txt's.
+    let (a, b, ra) = ("/neofs/a.txt", "/neofs/b.txt", "read /neofs/a.txt");
+    log.push(Asked, 1, 0, a, ra);
+    log.push(AllowedOnce, 1, 0, b, ra);
+    log.push(Done, 1, 0, b, ra);
     log.push(Asked, 2, 0, l, "list /neofs/docs/");
     log.push(
         Denied,
@@ -1546,9 +1602,9 @@ fn arthur_permission(
             scenario.name
         ));
     }
-    if serial.matches("PERMISSION prompt").count() != 10 {
+    if serial.matches("PERMISSION picker action=").count() != 11 {
         return Err(format!(
-            "`{}` boot 1: ten prompts expected (once, deny, the unlogged Always and its retry, always, the two escaped reads, the full record's two, the locked list)",
+            "`{}` boot 1: eleven pickers expected (once, deny, the unlogged Always and its retry, always, the two escaped reads, the full record's two, the other file picked, the locked list)",
             scenario.name
         ));
     }
@@ -1605,7 +1661,7 @@ fn arthur_permission(
     absent(
         scenario,
         &second,
-        "PERMISSION prompt",
+        "PERMISSION picker",
         "a recorded grant must not prompt again",
     )?;
     Ok(())

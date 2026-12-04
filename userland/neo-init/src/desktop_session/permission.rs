@@ -582,6 +582,9 @@ pub fn seed() {
         ("/neofs/escape.txt", &b"esc"[..]),
         ("/neofs/full.txt", &b"full"[..]),
         (NOLOG_PATH, &b"nolog"[..]),
+        // A0a: Arthur suggests a.txt, the owner picks b.txt (the next row).
+        ("/neofs/a.txt", &b"aaaa"[..]),
+        ("/neofs/b.txt", &b"bb"[..]),
     ] {
         if login::read_small_up_to(path, 64).is_none() && !login::write_whole(path, text) {
             Line::new()
@@ -619,7 +622,7 @@ fn seed_record() {
         scope,
         resource,
         rights,
-        granted_by: "wm-prompt",
+        granted_by: "picker",
     };
     let mut entries = [GrantEntry::EMPTY; grant_store::MAX_GRANTS];
     let mut out = alloc::vec![0u8; RECORD_MAX];
@@ -781,14 +784,25 @@ fn ask(
     let (choice, pick) = match outcome {
         None => (Choice::Locked, None),
         Some(Outcome::Cancelled) => (Choice::Deny, None),
-        Some(Outcome::Picked { path: pick, standing }) => {
+        Some(Outcome::Picked {
+            path: pick,
+            standing,
+        }) => {
             Line::new()
                 .s(b"PERMISSION picked path=")
                 .s(pick.as_bytes())
-                .s(if standing { b" standing=1\n" } else { b" standing=0\n" })
+                .s(if standing {
+                    b" standing=1\n"
+                } else {
+                    b" standing=0\n"
+                })
                 .emit();
             (
-                if standing { Choice::Always } else { Choice::Once },
+                if standing {
+                    Choice::Always
+                } else {
+                    Choice::Once
+                },
                 Some(pick),
             )
         }
