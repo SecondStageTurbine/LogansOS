@@ -1,0 +1,2 @@
+cargo::rustc-check-cfg=cfg(ephyra_instrumented)
+cargo::rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS

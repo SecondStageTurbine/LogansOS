@@ -5,9 +5,14 @@
 //! - `full-shared`: the 4 shards on the PR; it may share a batch of up to four
 //!   with `quick` and other `full-shared` members.
 //! - `full-alone`: the 4 shards on the PR, and a batch of one. This is the
-//!   SMP/concurrency core (SMP_CORE_PATHS), the gate's own machinery and build
-//!   environment (GATE_PATHS, which lists this file), a `kernel/` path on no
-//!   list, and any failure to read the diff.
+//!   SMP/concurrency core (SMP_CORE_PATHS), the machinery that judges a run
+//!   and the build environment (GATE_PATHS: the workflow, the scripts, the
+//!   kernel's test harness, and all of xtask, this file included), a
+//!   `kernel/` path on no list, and any failure to read the diff.
+//!
+//! Only code under test may share a batch, never the machinery that judges
+//! it: a member that changes how scenarios run or how results are collected
+//! could turn a batch-mate's regression green (#158's review, item 3).
 //!
 //! Spec: docs/THINK-2026-11-01-ot58-tiered-gate.md, section 2.3.
 
@@ -70,15 +75,21 @@ const SMP_CORE_PATHS: &[&str] = &[
     "kernel/src/drivers/block/virtio_blk.rs",
 ];
 
-/// The gate's own machinery and build environment (THINK 2.3 items 6b and
-/// 7b): the full tier alone. A shared batch would test its other members with
-/// a changed gate, or build them in a changed environment.
+/// The machinery that judges a run, and the build environment (THINK 2.3
+/// items 6b and 7): the full tier alone. A shared batch would test its other
+/// members with a changed judge, or build them in a changed environment.
 const GATE_PATHS: &[&str] = &[
     // What plans and runs the gate.
     ".github/workflows/",
     "scripts/",
-    "tools/xtask/src/gate_plan.rs",
-    "tools/xtask/src/batch_scripts_tests.rs",
+    // What runs each scenario and decides its result: the kernel's test
+    // harness and xtask (the runner, the scenario table, the image builders,
+    // and this plan). A scenario-only addition is the one exception, and it
+    // is quick (SCENARIO_ONLY_EXCEPTION).
+    "kernel/src/test_harness.rs",
+    "kernel/src/test_harness_latency_oracle.rs",
+    "kernel/src/test_harness_pipe.rs",
+    "tools/xtask/",
     // The toolchain, the container, and how the kernel is built and linked.
     "rust-toolchain.toml",
     "Dockerfile",
@@ -90,21 +101,13 @@ const GATE_PATHS: &[&str] = &[
     "kernel/x86_64-neoplutarch.json",
 ];
 
-/// Paths that need the full tier but may share a batch (THINK 2.3 items 6a
-/// and 7a): the batch run tests the composed tree on all 4 shards, and none
-/// of these is cross-CPU kernel code. `kernel/Cargo.toml` is special-cased in
-/// `classify_gate_tier` and belongs to this class.
-const SHARED_FULL_PATHS: &[&str] = &[
-    // Workspace membership and dependencies.
-    "Cargo.toml",
-    "Cargo.lock",
-    // The test harness, in the kernel and in xtask (the scenario table, the
-    // image builders, the runner). gate_plan.rs is the longer GATE_PATHS entry.
-    "kernel/src/test_harness.rs",
-    "kernel/src/test_harness_latency_oracle.rs",
-    "kernel/src/test_harness_pipe.rs",
-    "tools/xtask/",
-];
+/// Paths that need the full tier but may share a batch (THINK 2.3 item 6a):
+/// workspace membership and dependencies. They are code under test: the
+/// batch run builds and tests the composed tree on all 4 shards, and none of
+/// them is cross-CPU kernel code or part of what judges the run.
+/// `kernel/Cargo.toml` is special-cased in `classify_gate_tier` and belongs
+/// to this class.
+const SHARED_FULL_PATHS: &[&str] = &["Cargo.toml", "Cargo.lock"];
 
 /// Paths under `kernel/` that may take the quick tier. Together with the
 /// three lists above this covers every file under `kernel/` (a host test
@@ -787,7 +790,18 @@ mod tests {
         assert_eq!(class("kernel/src/drivers/block/nvme.rs"), Some(NonCore));
         assert_eq!(class("kernel/src/ai/par_matmul.rs"), Some(SmpCore));
         assert_eq!(class("kernel/src/ai/generate.rs"), Some(NonCore));
-        // The gate's machinery and build environment: alone.
+        // What judges a run, and the build environment: alone.
+        assert_eq!(class("kernel/src/test_harness.rs"), Some(Gate));
+        assert_eq!(class("kernel/src/test_harness_pipe.rs"), Some(Gate));
+        assert_eq!(
+            class("kernel/src/test_harness_latency_oracle.rs"),
+            Some(Gate)
+        );
+        assert_eq!(class("tools/xtask/src/main.rs"), Some(Gate));
+        assert_eq!(class("tools/xtask/src/vendor_verify.rs"), Some(Gate));
+        assert_eq!(class("tools/xtask/src/login_scenarios.rs"), Some(Gate));
+        assert_eq!(class("tools/xtask/data/hosted-timings.tsv"), Some(Gate));
+        assert_eq!(class("tools/xtask/Cargo.toml"), Some(Gate));
         assert_eq!(class(".github/workflows/ci.yml"), Some(Gate));
         assert_eq!(class("scripts/worker-close-gate.sh"), Some(Gate));
         assert_eq!(class("scripts/batch-plan.sh"), Some(Gate));
@@ -804,11 +818,8 @@ mod tests {
         // The full tier, shareable.
         assert_eq!(class("Cargo.toml"), Some(SharedFull));
         assert_eq!(class("Cargo.lock"), Some(SharedFull));
-        assert_eq!(class("kernel/src/test_harness.rs"), Some(SharedFull));
-        assert_eq!(class("kernel/src/test_harness_pipe.rs"), Some(SharedFull));
-        assert_eq!(class("tools/xtask/src/main.rs"), Some(SharedFull));
-        assert_eq!(class("tools/xtask/src/vendor_verify.rs"), Some(SharedFull));
-        assert_eq!(class("tools/xtask/Cargo.toml"), Some(SharedFull));
+        // Another tool's manifest is not the root one.
+        assert_eq!(class("tools/rng-logic-tests/Cargo.toml"), None);
         // Outside kernel/, unlisted is quick; inside, unlisted is unknown.
         assert_eq!(class("userland/neo-init/src/main.rs"), None);
         assert_eq!(class("kernel/src/brand_new_dir/x.rs"), None);
@@ -849,14 +860,6 @@ mod tests {
             shared(&["full-tier path Cargo.toml"])
         );
         assert_eq!(
-            tier(&["tools/xtask/src/main.rs"]),
-            shared(&["full-tier path tools/xtask/src/main.rs"])
-        );
-        assert_eq!(
-            tier(&["kernel/src/test_harness.rs"]),
-            shared(&["full-tier path kernel/src/test_harness.rs"])
-        );
-        assert_eq!(
             tier(&["kernel/Cargo.toml"]),
             shared(&[
                 "build configuration kernel/Cargo.toml (changes beyond adding neo-test-* features)"
@@ -866,12 +869,14 @@ mod tests {
             tier(&[
                 "kernel/src/fs/mod.rs",
                 "Cargo.lock",
-                "tools/xtask/src/login_scenarios.rs",
+                "Cargo.toml",
+                "kernel/Cargo.toml",
                 "userland/arthur/src/main.rs",
             ]),
             shared(&[
                 "full-tier path Cargo.lock",
-                "full-tier path tools/xtask/src/login_scenarios.rs",
+                "full-tier path Cargo.toml",
+                "build configuration kernel/Cargo.toml (changes beyond adding neo-test-* features)",
             ])
         );
         // Full-alone: the SMP core, the gate, and a kernel path on no list.
@@ -882,8 +887,17 @@ mod tests {
         for gate in [
             ".github/workflows/ci.yml",
             "scripts/batch-plan.sh",
+            // The machinery that judges a run never shares a batch (#158's
+            // review, item 3): the kernel's harness, and every part of xtask.
+            "kernel/src/test_harness.rs",
+            "kernel/src/test_harness_latency_oracle.rs",
+            "kernel/src/test_harness_pipe.rs",
+            "tools/xtask/src/main.rs",
+            "tools/xtask/src/login_scenarios.rs",
+            "tools/xtask/src/qmp.rs",
             "tools/xtask/src/gate_plan.rs",
             "tools/xtask/src/batch_scripts_tests.rs",
+            "tools/xtask/Cargo.toml",
             "rust-toolchain.toml",
             "Dockerfile",
             "kernel/linker.ld",
@@ -895,14 +909,21 @@ mod tests {
             alone(&["unclassified path kernel/src/brand_new/x.rs"])
         );
         // Mixed: one SMP-core path among shareable ones, in each position.
-        let shareable = ["Cargo.lock", "tools/xtask/src/main.rs", "kernel/Cargo.toml"];
-        for at in 0..=shareable.len() {
-            let mut paths = shareable.to_vec();
-            paths.insert(at, "kernel/src/sync/spinlock.rs");
-            assert!(
-                matches!(tier(&paths), GateTier::FullAlone(_)),
-                "SMP path at {at}"
-            );
+        // The same for a harness path and for an xtask path.
+        let shareable = ["Cargo.lock", "Cargo.toml", "kernel/Cargo.toml"];
+        for alone_path in [
+            "kernel/src/sync/spinlock.rs",
+            "kernel/src/test_harness.rs",
+            "tools/xtask/src/main.rs",
+        ] {
+            for at in 0..=shareable.len() {
+                let mut paths = shareable.to_vec();
+                paths.insert(at, alone_path);
+                assert!(
+                    matches!(tier(&paths), GateTier::FullAlone(_)),
+                    "{alone_path} at {at}"
+                );
+            }
         }
         // Mixed: a gate path, or an unclassifiable one, among shareable ones.
         assert_eq!(
@@ -913,10 +934,10 @@ mod tests {
             ])
         );
         assert_eq!(
-            tier(&["kernel/src/brand_new/x.rs", "tools/xtask/src/main.rs"]),
+            tier(&["kernel/src/brand_new/x.rs", "Cargo.toml"]),
             alone(&[
                 "unclassified path kernel/src/brand_new/x.rs",
-                "full-tier path tools/xtask/src/main.rs",
+                "full-tier path Cargo.toml",
             ])
         );
     }
@@ -1288,8 +1309,8 @@ mod tests {
         // Near-misses: a removed harness line; an ungated harness line; a block
         // gated on an existing feature; an xtask line outside a block; no new
         // feature at all.
-        // Each one needs the full tier, and may share a batch: the harness and
-        // xtask's scenario table are not the SMP core or the gate's machinery.
+        // Each one is a change to the machinery that judges a run, beyond a
+        // scenario-only addition, so each is full-alone.
         let mut removed = harness.clone();
         removed.hunks[0].removed.push("const OLD: u8 = 0;".into());
         assert!(!quick(&[cargo.clone(), removed, xtask.clone()]));
@@ -1306,7 +1327,10 @@ mod tests {
         xtask_extra.hunks[0]
             .added
             .push("        \"shiny\" => Duration::from_secs(900),".into());
-        assert!(shared(&[cargo.clone(), harness.clone(), xtask_extra]));
+        assert_eq!(
+            classify_gate_tier(&[cargo.clone(), harness.clone(), xtask_extra]),
+            GateTier::FullAlone(vec!["gate machinery tools/xtask/src/main.rs".into()])
+        );
         assert!(!quick(&[harness.clone(), xtask.clone()]));
         // An unterminated gated block (the hunk ends inside it).
         let mut open = harness.clone();

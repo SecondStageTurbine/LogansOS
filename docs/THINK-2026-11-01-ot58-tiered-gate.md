@@ -162,17 +162,19 @@ scenario's row to the timing table.
 approval of shared full batches):* there are two full tiers. Both run the 4 shards on the PR's own run; they differ
 in the batch the PR may land in (2.4).
 
-- **`tier=full-alone`: a batch of one.** Classes 1 to 5 (the SMP/concurrency core), 6b and 7b (the gate's own
-  machinery and build environment), any `kernel/**` path on no list, and any failure to read the diff. One such path
-  makes the whole diff full-alone.
-- **`tier=full-shared`: a batch of up to four, with `quick` and other `full-shared` members.** Classes 6a and 7a.
-  The batch run tests the composed tree on all 4 shards and the bisect legs find the owner of a red, so sharing
-  loses no evidence for a change whose risk is not cross-CPU.
+- **`tier=full-alone`: a batch of one.** Classes 1 to 5 (the SMP/concurrency core), 6b (the build environment) and
+  7 (the machinery that judges a run), any `kernel/**` path on no list, and any failure to read the diff. One such
+  path makes the whole diff full-alone.
+- **`tier=full-shared`: a batch of up to four, with `quick` and other `full-shared` members.** Class 6a only: the
+  workspace manifests and the lock file. The batch run builds and tests the composed tree on all 4 shards and the
+  bisect legs find the owner of a red, so sharing loses no evidence for a change whose risk is not cross-CPU.
 
-Why 6b and 7b stay alone: a shared batch would test its other members with a changed gate (the plan, the batch
-scripts, the workflow) or build them in a changed environment (the toolchain, the container, the linker script).
-Why 7a may share: the harness and xtask's scenario table, image builders and runner are test code; the batch runs
-every scenario with them on the tree that lands.
+**Only code under test may share a batch, never the machinery that judges it.** Why 6b and 7 stay alone: a shared
+batch would test its other members with a changed judge (the workflow, the batch scripts, the plan, the kernel's
+test harness, xtask's runner and scenario table) or build them in a changed environment (the toolchain, the
+container, the linker script). A member that changes how scenarios run or how results are collected could turn a
+batch-mate's regression green, and its own PR run only tested that machinery against its own head. (As first built,
+the harness and most of xtask were shareable; the cross-family review of #158 bounced that, and the PM agreed.)
 
 The SMP-core list (classes 1 to 5) follows the AAG's SMP-core definition in CLAUDE.md: scheduler, thread lifecycle/teardown, futex/wait-queue, cross-CPU migration,
 per-CPU accounting, lock ordering and kill paths. It was checked against `docs/concurrency-pitfalls.md`: every kernel
@@ -202,12 +204,11 @@ file the bank names twice or more is on it.
      that isn't a test feature, needs the full tier.
    - **6b, full-alone:** `rust-toolchain.toml`, `Dockerfile`, `docker-compose.yml`, `.cargo/**`,
      `kernel/.cargo/**`, `kernel/build.rs`, and the kernel's target spec and linker script.
-7. **The test machinery:**
-   - **7a, full-shared:** `kernel/src/test_harness*.rs` and `tools/xtask/**`, with the scenario-only exception in
-     2.3.1;
-   - **7b, full-alone:** `scripts/**`, which CI and the close-gate run; `.github/workflows/**`; and
-     `tools/xtask/src/gate_plan.rs` (the plan itself) with `tools/xtask/src/batch_scripts_tests.rs` (the tests that
-     guard the batch scripts and the workflow).
+7. **The test machinery, full-alone:**
+   - `kernel/src/test_harness*.rs` and `tools/xtask/**`, with the scenario-only exception in 2.3.1 (which is
+     quick);
+   - `scripts/**`, which CI and the close-gate run;
+   - `.github/workflows/**`.
 
 A host test pins classes 1 to 5 (`the_smp_core_class_did_not_shrink`): an entry may be added, none removed, and no
 6 or 7 entry may reach inside an SMP-core directory.
@@ -241,7 +242,7 @@ The exception applies only when all of these hold:
 - every added line in `main.rs` lies inside the new `TestScenario { … }` block.
 
 Code gated on a feature that only the new scenario enables cannot change any other scenario's kernel. Anything else
-in those files needs the full tier (full-shared, class 7a). S1 ships fixture diffs for the match (a #13-shaped addition) and for three near-misses:
+in those files is full-alone (class 7). S1 ships fixture diffs for the match (a #13-shaped addition) and for three near-misses:
 a removed line, an ungated line, and a block gated on an existing feature.
 
 **Until the PM answers question 3, S1 builds without this exception** (all harness/xtask changes are full-alone).
