@@ -107,6 +107,24 @@ which are worth designing for now and building later, and which don't fit.
    machines we own (say which have one, and that today's TPMs offer no post-quantum algorithms, so they can only
    wrap or seal); and the kernel holding keys. Recommend one.
 
+### 7b. What the other operating systems did, verified (added 2026-12-04, from J.c.; part of relay 468)
+J.c. brought a summary of how Windows, macOS and Linux are rolling this out. Treat it as leads, not facts: verify
+each claim against a primary source (the vendor's own documentation or release notes, the project's changelog),
+give the version and date, and mark anything you can't confirm.
+- **Windows:** ML-KEM and ML-DSA in its core crypto library and API; the hybrid TLS 1.3 group and pure
+  post-quantum TLS in its TLS stack, from which release; ML-DSA certificates from its certificate service; its
+  stated target date for the rest (sign-in, Kerberos, Wi-Fi, firmware signing).
+- **Apple:** its messaging protocol's post-quantum key establishment and ratchet; the release that turned hybrid
+  TLS 1.3 on by default for system networking, and its fallback behaviour; SSH, VPN and developer APIs.
+- **Linux:** the OpenSSL release that added ML-KEM, ML-DSA and SLH-DSA and made the hybrid group a default; the
+  OpenSSH default key exchange; system-wide crypto policies on the enterprise distributions; the state of
+  post-quantum signatures in the kernel's own crypto API (module signing, disk encryption).
+
+Then draw the lessons for us, as a short table: the order each one shipped in (network first, then identity, then
+code signing), the abstraction each used so applications didn't change, how each falls back, and what each has
+**not** done yet. Say where a system designed today can do better than a retrofit, and where we should simply
+copy the common choice (the same hybrid group, the same fallback) so we interoperate.
+
 ### 8. Decisions for J.c.
 The few choices that are his, each with a recommendation and its cost: for example the security level
 (ML-KEM-768 or 1024), whether a server without the hybrid group is still allowed, and which signature pair signs
