@@ -232,4 +232,44 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn sixty_four_bit_layout() {
+        // qtd_next, qtd_altnext, qtd_status, buffer[5], buffer_hi[5]:
+        // 3 + 5 = 8 dwords = 0x20 before the high words; 13 dwords = 0x34.
+        assert_eq!(QTD_BUFFER_HI0, 0x20);
+        assert_eq!(QTD_BYTES_64, 0x34);
+        // A QH: link, endp, endphub, curqtd (0x10), then the overlay qTD.
+        assert_eq!(QH_BYTES_64, 0x44);
+    }
+
+    /// Trap E6: the controller must reach the whole arena.
+    #[test]
+    fn arena_addressing() {
+        // A 512 KiB arena at 0x7F80_0000 ends at 0x7FFF_FFFF: low.
+        assert_eq!(
+            addressing(0x7f80_0000, 0x8_0000, false),
+            Ok(Addressing::Low)
+        );
+        // Ending exactly at 4 GiB - 1 is still low.
+        assert_eq!(
+            addressing(0xfff8_0000, 0x8_0000, false),
+            Ok(Addressing::Low)
+        );
+        // At 0x1_2000_0000 (6 GB machine, high allocation): 32-bit refuses,
+        // a 64-bit controller takes segment 1.
+        assert_eq!(
+            addressing(0x1_2000_0000, 0x8_0000, false),
+            Err(AddressingRefusal::AboveFourGib)
+        );
+        assert_eq!(
+            addressing(0x1_2000_0000, 0x8_0000, true),
+            Ok(Addressing::Segment(1))
+        );
+        // Straddling 4 GiB: 0xFFFC_0000 + 0x8_0000 ends at 0x1_0003_FFFF.
+        assert_eq!(
+            addressing(0xfffc_0000, 0x8_0000, true),
+            Err(AddressingRefusal::SpansSegments)
+        );
+    }
 }
