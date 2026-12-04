@@ -12,7 +12,7 @@
 //! The bounds in (4) are restated here from the THINK's table, not read from
 //! the decoder, so a decoder that loosens one fails.
 //!
-//! Deterministic by default: a fixed seed and 256 cases per property. A
+//! Deterministic by default: a fixed seed and 1024 cases per property. A
 //! longer or different run is opt-in, through proptest's own variables:
 //!
 //! ```text
@@ -31,7 +31,7 @@ use proptest::test_runner::RngSeed;
 use super::*;
 
 /// Cases per property in the host job.
-const CASES: u32 = 256;
+const CASES: u32 = 1024;
 /// The host job's seed ("B9 PILOT" in ASCII).
 const SEED: u64 = 0x4239_2050_494c_4f54;
 
@@ -185,11 +185,91 @@ fn apply(bytes: &mut Vec<u8>, damage: &Damage) {
     }
 }
 
+/// Text bytes for a hand-laid record: a valid text, one byte too long or
+/// more, or bytes that aren't UTF-8.
+fn raw_text() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        12 => text().prop_map(String::into_bytes),
+        1 => "[a-z]{256,300}".prop_map(String::into_bytes),
+        1 => proptest::collection::vec(any::<u8>(), 0..40),
+    ]
+}
+
+/// A length field for a text of `len` bytes: right, or wrong.
+fn raw_len(len: usize) -> impl Strategy<Value = u16> {
+    let len = len as u16;
+    prop_oneof![
+        16 => Just(len),
+        1 => Just(len.wrapping_add(1)),
+        1 => Just(len.wrapping_sub(1)),
+        1 => any::<u16>(),
+    ]
+}
+
+/// A record laid out field by field from the THINK's table, without the
+/// crate's encoder, each field drawn from its valid values and, now and
+/// then, from just outside them. A flipped bit rarely lands on a second
+/// field; this reaches a bound that needs two fields wrong together (a text
+/// one byte too long with its length to match), and every small enum value.
+fn raw() -> impl Strategy<Value = Vec<u8>> {
+    let header = (
+        prop_oneof![19 => Just(*b"AVM2"), 1 => any::<[u8; 4]>()],
+        prop_oneof![19 => Just(2u16), 1 => 0u16..5],
+        prop_oneof![6 => 1u8..=3, 1 => 0u8..=5, 1 => any::<u8>()],
+        prop_oneof![8 => 0u8..=5, 1 => any::<u8>()],
+        (
+            edgy_u64(),
+            edgy_u64(),
+            edgy_u64(),
+            any::<u16>(),
+            any::<u16>(),
+        ),
+        prop_oneof![
+            12 => prop_oneof![Just(0u8), Just(1), Just(2), Just(0xFF)],
+            2 => prop_oneof![Just(3u8), Just(4), Just(0xFE)],
+            1 => any::<u8>(),
+        ],
+        prop_oneof![19 => Just(0u8), 1 => any::<u8>()],
+        prop_oneof![19 => Just(0u16), 1 => any::<u16>()],
+    );
+    (header, raw_text(), raw_text())
+        .prop_flat_map(|(header, path, intent)| {
+            let lens = (raw_len(path.len()), raw_len(intent.len()));
+            let after = prop_oneof![19 => Just(Vec::new()), 1 => proptest::collection::vec(any::<u8>(), 1..4)];
+            (Just(header), Just(path), Just(intent), lens, after)
+        })
+        .prop_map(|(header, path, intent, (path_len, intent_len), after)| {
+            let (magic, version, kind, outcome, numbers, scope, reserved_37, reserved_42) = header;
+            let (turn, log_seq, time_s, action, rights) = numbers;
+            let mut b = Vec::new();
+            b.extend_from_slice(&magic);
+            b.extend_from_slice(&version.to_le_bytes());
+            b.push(kind);
+            b.push(outcome);
+            b.extend_from_slice(&turn.to_le_bytes());
+            b.extend_from_slice(&log_seq.to_le_bytes());
+            b.extend_from_slice(&time_s.to_le_bytes());
+            b.extend_from_slice(&action.to_le_bytes());
+            b.extend_from_slice(&rights.to_le_bytes());
+            b.push(scope);
+            b.push(reserved_37);
+            b.extend_from_slice(&path_len.to_le_bytes());
+            b.extend_from_slice(&intent_len.to_le_bytes());
+            b.extend_from_slice(&reserved_42.to_le_bytes());
+            assert_eq!(b.len(), 44);
+            b.extend_from_slice(&path);
+            b.extend_from_slice(&intent);
+            b.extend_from_slice(&after);
+            b
+        })
+}
+
 /// Bytes for the decoder: a valid record with up to three changes (most of
-/// what a decoder must refuse is one field away from valid), or any bytes at
-/// all.
+/// what a decoder must refuse is one field away from valid), a record laid
+/// out field by field, or any bytes at all.
 fn input() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
+        4 => raw(),
         4 => (entry(), proptest::collection::vec(damage(), 0..=3)).prop_map(|(entry, damages)| {
             let mut bytes = encoded(&entry);
             for damage in &damages {

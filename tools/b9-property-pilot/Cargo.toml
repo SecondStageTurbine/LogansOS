@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MPL-2.0
+# Backlog B-9, the property-testing pilot: the two experiments that don't
+# belong in the workspace. Not a workspace member (see the root Cargo.toml's
+# `exclude`), so the host job doesn't build it and `ephyra` stays out of the
+# root Cargo.lock. See README.md.
+[package]
+name = "b9-property-pilot"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+
+[dev-dependencies]
+action-log-core = { path = "../../userland/action-log-core" }
+arthur-view-core = { path = "../../userland/arthur-view-core" }
+# The library the pilot ranks first; the same line as the two crates' own.
+proptest = { version = "1", default-features = false, features = ["std"] }
+# The library J.c. sent. Pinned exactly: it is 0.0.1 and says its API isn't
+# frozen. No default features: no JSON reports, no derive macros.
+ephyra = { version = "=0.0.1", default-features = false }
