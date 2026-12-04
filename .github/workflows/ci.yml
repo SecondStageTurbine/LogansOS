@@ -140,7 +140,8 @@ jobs:
       # `tier: quick` dispatch; the four shards otherwise.
       shards: ${{ steps.tier.outputs.shards }}
       # "true" when this run is the full tier (4 shards): a dispatch with
-      # tier: full, the schedule, or a PR that gate-plan puts in full-alone.
+      # tier: full, the schedule, or a PR that gate-plan puts in full-shared
+      # or full-alone.
       # "false" for the quick tier and for `main`'s push run (host-only).
       full: ${{ steps.tier.outputs.full }}
       # The base SHA the quick tier was planned against (empty otherwise).
@@ -165,7 +166,9 @@ jobs:
       # takes the quick tier only if gate-plan says so. A diff in the
       # concurrency core, the test machinery, the workflow or the build
       # configuration (or one gate-plan can't classify) gets the 4 shards on
-      # this same run: the full tier on its own.
+      # this same run: the full tier on its own. That is so for both full
+      # tiers, full-shared and full-alone; they differ only in the batch the
+      # PR may land in (scripts/batch-plan.sh).
       - name: Checkout (tier plan)
         if: github.event_name == 'pull_request' || inputs.tier == 'quick'
         uses: actions/checkout@v4

@@ -658,16 +658,29 @@ close-gate evidence and the AAG to match.
 - The PM dispatches `CI` on `main` with `tier: full` and `batch: "<PR numbers in landing order>"`:
   - `base_sha` defaults to main's tip, and must be on `main`;
   - a batch is always the full tier: the plan job fails a batch dispatched with `tier: quick`.
-- **A member must be green on its exact head, in the evidence its `gate-plan` tier calls for:** its PR run's smoke
-  job passed (`tier=quick`), or its PR run's 4 shards passed (`full-alone`). A `full-alone` PR may only be a batch
-  of one.
-  - **Approved change, not yet built (PL, 2026-12-04):** a `full-alone` PR that doesn't touch the SMP/concurrency
-    core may share a batch of up to four. SMP-core PRs stay alone. Until the plan job and `batch-plan.sh` implement
-    it (`Plans/DISPATCH-2026-12-04-seat-p-shared-full-batches.md`), the rule above is what the tooling enforces.
-- **A PR `gate-plan` puts in `full-alone` gets the full tier on its own PR run:** the plan job sees `full-alone` and
-  runs the 4 shards instead of the smoke job. That covers the SMP/concurrency core, the harness and xtask (except a
-  scenario-only addition), `scripts/`, the workflows and the build configuration. That run is its close-gate
-  evidence; **its merge evidence is still its batch-of-one run**, on the assembled tree (main at the base plus the PR).
+- **`gate-plan` gives each PR one of three tiers** (`tools/xtask/src/gate_plan.rs`):
+  - `quick`: the smoke job on the PR.
+  - `full-shared`: the 4 shards on the PR. It needs the full tier but touches neither the SMP/concurrency core nor
+    the machinery that judges a run: the root `Cargo.toml` and `Cargo.lock`, and `kernel/Cargo.toml` beyond a new
+    test feature.
+  - `full-alone`: the 4 shards on the PR. It touches:
+    - the SMP/concurrency core; or
+    - the machinery that judges a run: the workflows, `scripts/`, the kernel's test harness
+      (`kernel/src/test_harness*.rs`) and all of `tools/xtask/` (except a scenario-only addition, which is
+      `quick`); or
+    - the build environment: the toolchain file, the Dockerfile and compose file, `.cargo/`, and the kernel's
+      `build.rs`, linker script and target spec; or
+    - a `kernel/` path the plan can't classify; or the plan couldn't read the diff.
+  - **Only code under test may share a batch, never the machinery that judges it.** A member that changes how
+    scenarios run or how results are collected could turn a batch-mate's regression green (#158's review).
+- **A member must be green on its exact head, in the evidence its tier calls for:** its PR run's smoke job passed
+  (`quick`), or its PR run's 4 shards passed (`full-shared` and `full-alone`).
+- **A batch holds at most four members (PL, 2026-12-04).** `quick` and `full-shared` members share a batch in any
+  mix. A `full-alone` PR may only be a batch of one, so an SMP-core PR never shares. `batch-plan.sh` enforces both
+  limits, over the whole batch, for bisect legs too.
+- **A `full-shared` or `full-alone` PR gets the full tier on its own PR run:** the plan job sees the tier and runs
+  the 4 shards instead of the smoke job. That run is its close-gate evidence; **its merge evidence is still its
+  batch run**, on the assembled tree (main at the base plus the members).
 - Every job rebuilds the same tree with `scripts/batch-assemble.sh` and fails unless its hash is the plan's.
 - `batch-report` is the verdict. It is green, and prints "Merge evidence: yes", only for a full-tier batch with all
   4 shards and every other job green. It classifies what failed: scenario failures, build failures (`FAIL-build`:
@@ -712,7 +725,8 @@ applies to the named owner.
 **AAG.**
 - Still per kernel-touching PR, **plus one AAG over the batch's composed diff** when two or more members touch the
   kernel, because the composition is a new seam.
-- SMP-core PRs are `full-alone`, so they never share a batch, and their cross-family lens stays per PR.
+- SMP-core PRs are `full-alone`, so they never share a batch, and their cross-family lens stays per PR. A
+  `full-shared` member changes nothing here: it is counted like any other member that touches the kernel.
 
 **QEMU stagger.** The "at most ~2-3 kernel-touching QEMU gates in flight" rule is **superseded for GitHub-hosted
 runs** by the 20-job limit. A quick tier is 3 jobs at once and a K = 4 batch is 8, so the PM dispatches a batch only
