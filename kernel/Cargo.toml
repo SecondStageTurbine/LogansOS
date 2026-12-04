@@ -2348,6 +2348,10 @@ usb-host = []
 # no-IOMMU notice once. Drivers and Settings read the state. Off: nothing is
 # read or printed (the kill-switch).
 dma-isolation = []
+# OT-123 E1 (docs/THINK-2026-12-04-ehci-80e3.md): the EHCI host controller for
+# the Lenovo 80E3's USB 2.0 sockets. Off: no EHCI code is built and every USB
+# path is the xHCI-only one (the kill-switch).
+usb-ehci = ["usb-host"]
 # Zenbook USB input lane (Plans/NOTE-2026-10-22-zenbook-usb-input.md): xHCI
 # bring-up for real Intel client silicon. Census every xHCI and choose the one
 # a keyboard/mouse can appear on (the USB-C ports' USB 2 pins are on the south
