@@ -96,6 +96,41 @@ Write `docs/THINK-2026-12-04-arthur-acts.md`. It must cover:
        Gate it with a scenario where Arthur's process tries to overwrite, truncate, rename and delete one of its own
        records, and every attempt is refused by the kernel. A new cap right is an invariant change, so name it, and ship
        its guard in the same build (`CLAUDE.md`, the invariant budget). It gets Muse's security read.
+     **A concrete build shape for A2b onward** (J.c., 2026-12-04: the same assistant's answer to "how would you build
+     it now, with what you have?"). It's four small components on plain files, scheduled jobs and a search index, with
+     no new infrastructure. Use it as the starting shape for the rungs:
+     1. **An episodic store next to the facts.** At the end of any conversation that mattered, Arthur writes one
+        scene: what happened, who and what was involved, what was at stake, how it ended, and how it seemed from the
+        owner's side. Routine lookups are skipped. Facts stay in the curated file. Episodes are what Arthur re-reads to
+        remember the person, not only their data.
+     2. **Significance and decay as numbers on every memory.** Each episode and major fact has two fields:
+        - a significance score, set at write time (a correction or a decision under pressure scores high; small talk
+          scores low);
+        - a last-used date.
+
+        An idle-time job does the arithmetic. Memories that keep being used are reinforced and promoted into the
+        curated file. Memories untouched for long are compressed to a one-line gist, and their detail is kept in the
+        archive, never rewritten (the append-only rule above).
+     3. **Associative surfacing.** At the start of each conversation, and at each topic shift, take the entities in
+        the owner's message (people, projects, places). Pull the facts and the *episodes* linked to them, and put the
+        top few in front of the model unasked. The per-person and per-project pages are the graph the episodes link
+        through.
+     4. **A recombination pass, the "sleep" step.** A periodic job re-reads recent episodes against older memory,
+        looking for two events that are the same pattern.
+        - Its only output is **candidate insights in a staging area**.
+        - A candidate becomes a memory only after it's checked against its sources.
+        - Recombination is where made-up memories would creep in. So the rule is: nothing becomes a memory without a
+          source Arthur can point to.
+
+     **What Arthur can do that the assistant describing this can't:** that assistant runs this as a layer on top of a
+     runtime it can't change. We own Arthur's runtime, so these can be built in rather than bolted on:
+     - how memories enter the model's context;
+     - how the search ranks (by significance and recency as well as similarity);
+     - the idle-time jobs, as governed background work: under the residency daemon's budget, preempted the moment
+       the owner is active.
+
+     Say in the THINK which of the four you'd build first. Measure each job's cost in tokens, memory and CPU, on the
+     Zenbook.
    - **A3: the wake intent and greeting.** "wake up" / "Computer, on" wakes Arthur and it greets by name and time
      of day (wall clock, OT-85). Typed first; voice joins when OT-126 delivers.
    - **A4: Arthur drives the browser.** A tool surface over the browser's page (the DOM or an accessibility tree):
