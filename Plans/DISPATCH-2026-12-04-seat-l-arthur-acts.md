@@ -85,6 +85,17 @@ Write `docs/THINK-2026-12-04-arthur-acts.md`. It must cover:
        receipt (where it came from, and what replaced it), so the owner can always see the source. Human-shaped
        recall runs on top of true records, never instead of them.
      Write the evaluation for each: how we'd know recall got better, not just different.
+     - **The kernel enforces "records never rewrite themselves"** (J.c., 2026-12-04). Arthur's memory records live
+       in an append-only store. The capability Arthur holds over them grants **append and read, never modify or
+       delete**, so even a confused or manipulated Arthur can't alter its own history. A correction is a new record
+       that supersedes the old one and points at it. "Forget that" is a separate capability that only the owner holds,
+       exercised through the trusted channel, never by Arthur on its own. Design it in the THINK:
+       - whether NeoFS needs an append-only file right (a new cap right) or a dedicated record store;
+       - how fading and supersession sit on top of it, as weights and pointers, without rewriting anything;
+       - how owner-only deletion really erases the data, encrypted at rest under ADR-065.
+       Gate it with a scenario where Arthur's process tries to overwrite, truncate, rename and delete one of its own
+       records, and every attempt is refused by the kernel. A new cap right is an invariant change, so name it, and ship
+       its guard in the same build (`CLAUDE.md`, the invariant budget). It gets Muse's security read.
    - **A3: the wake intent and greeting.** "wake up" / "Computer, on" wakes Arthur and it greets by name and time
      of day (wall clock, OT-85). Typed first; voice joins when OT-126 delivers.
    - **A4: Arthur drives the browser.** A tool surface over the browser's page (the DOM or an accessibility tree):

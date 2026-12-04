@@ -88,6 +88,8 @@ new row's wording.
 - Keep this PM state file.
 - Arthur's memory gets a second layer: human-shaped recall (episodes, forgetting by use, spontaneous recall,
   significance, recombining consolidation) on records that never rewrite themselves. In Seat L's dispatch as A2b on.
+- The kernel enforces it: Arthur's memory records are append-only to Arthur (append and read, never modify or
+  delete); only the owner can make Arthur forget. Muse reads it.
 
 ## Open questions for J.c.
 None right now. Expected soon:
