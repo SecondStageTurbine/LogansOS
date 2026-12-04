@@ -26,7 +26,7 @@ mkdir -p "$out"
 
 # The Lenovo 80E3's CPU (AMD A8-6410: family 16h model 30h stepping 1) as
 # closely as TCG allows, minus RDRAND (the case the seed path exists for).
-AMD_CPU='qemu64,vendor=AuthenticAMD,family=22,model=48,stepping=1,+sse4.1,+sse4.2,+popcnt,+movbe,+aes,+pclmulqdq,+xsave,+avx,+f16c,+bmi1,+abm,+sse4a,-rdrand,-x2apic'
+AMD_CPU='qemu64,vendor=AuthenticAMD,family=22,model=48,stepping=1,+sse4.1,+sse4.2,+popcnt,+movbe,+aes,+pclmulqdq,+xsave,+xsaveopt,+avx,+f16c,+bmi1,+abm,+sse4a,-rdrand,-x2apic'
 
 ready='[ kernel ] rng: CSPRNG initialized'
 failed_closed='[ kernel ] rng: FAIL-CLOSED at init: no credited entropy source'
