@@ -637,6 +637,29 @@ pub fn log_usb_summary() {
             crate::serial_println!("usb-summary: {}", census_ports_line(index, row));
         }
     }
+    // OT-123 (THINK §3.1 trap T1): USB host controllers we do not drive.
+    // On AMD FCH machines (the Lenovo 80E3) the USB 2.0 sockets are hard-wired
+    // to EHCI, so a device plugged in there is invisible to us; say so.
+    for dev in crate::drivers::pci::enumerate_all() {
+        if dev.class_code != 0x0C || dev.subclass != 0x03 || dev.prog_if == 0x30 {
+            continue;
+        }
+        let kind = match dev.prog_if {
+            0x00 => "uhci",
+            0x10 => "ohci",
+            0x20 => "ehci",
+            _ => "other",
+        };
+        crate::serial_println!(
+            "usb-summary: {} {:02x}:{:02x}.{} {:04x}:{:04x} present, NOT driven - devices on its sockets are not seen; use an xHCI (USB 3) socket",
+            kind,
+            dev.bus,
+            dev.device,
+            dev.function,
+            dev.vendor_id,
+            dev.device_id
+        );
+    }
     let (powered, want, back) = *SETTLE.lock();
     let handoff = *HANDOFF.lock();
     let (cmds_submitted, cmds_completed, irqs, events, _, _) = super::debug_counters();
