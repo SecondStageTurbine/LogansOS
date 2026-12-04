@@ -40,8 +40,10 @@ pub struct Summary {
 }
 
 impl Samples {
-    pub fn push(&mut self, ns: u64) {
-        self.buf[(self.pushed % MAX_SAMPLES as u64) as usize] = ns;
+    /// One sample, in whatever unit the caller keeps (the WM pushes TSC
+    /// cycles; the summary is in the same unit).
+    pub fn push(&mut self, sample: u64) {
+        self.buf[(self.pushed % MAX_SAMPLES as u64) as usize] = sample;
         self.pushed += 1;
     }
 
