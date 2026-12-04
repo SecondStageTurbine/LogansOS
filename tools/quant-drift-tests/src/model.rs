@@ -625,6 +625,12 @@ impl Model {
         panic!("real .neom tensor exists for one of {names:?}");
     }
 
+    /// One tensor of the `.neom`, dequantized to f32, row-major with `cols`
+    /// innermost (the ornament example reads an attention weight with it).
+    pub fn tensor_f32(&self, name: &str, rows: usize, cols: usize) -> Vec<f32> {
+        self.tensor_to_f32(name, rows, cols)
+    }
+
     fn tensor_to_f32(&self, name: &str, rows: usize, cols: usize) -> Vec<f32> {
         let tensor = self.tensor_named(name);
         let data = self.tensor_data(tensor);
