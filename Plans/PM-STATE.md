@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 16:10 UTC, `main` @ `ad19d18a` (+ docs).
+**Last updated:** 2026-12-04 17:40 UTC, `main` @ `ad19d18a` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -96,13 +96,10 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| 464 | Dexter | #138 narrow re-check at `33d916fa` | queued |
-| 465 | Chad (Daybreak Blue) | #138 security re-check | queued |
-| 466 | Depak | #154 `arthur-view-core` review at `b9185665` | queued |
 | 467 | Jarvis | OT-129 post-quantum cryptography, research only | running |
 | 468 | Jarvis | OT-129 follow-up: §7a, how the OS is shaped for it (agility, inventory, boot chain, key custody) | queued behind 467 |
 
-Relays 441-463 returned and are banked; the relay queue has each verdict.
+Relays 441-466 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -115,8 +112,8 @@ Dispatch the next the moment the previous lands:
 | #102 | OT-103 OT-tick-1 | `6054c744` | **Batch gate running: run 47368215111** (base `ad19d18a`, batch `102`). Cleared (Janus 442, 454). The CP-115 row is on `main`. |
 | #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
-| #138 | OT-125 A0a (Arthur's actions in image A) | `33d916fa` | Fixes in, 4 shards green (run 47347218090). "Whenever" ships off in image A. **Relays 464** (Dexter) and **465** (Chad, security). Base `36110fa5` is behind `main` by code; the batch run builds it on the tip. **Seat M's I1b waits on it: next in the queue once cleared.** |
-| #154 | OT-125 A0b-1 (`arthur-view-core`, AVM2) | `b9185665` | Green. **Relay 466** (Depak). Host-only crate. |
+| #138 | OT-125 A0a (Arthur's actions in image A) | `33d916fa` | **Fixing, round 2** (Dexter 464: his four fixed, one new N1; Chad 465, security): revoke-on-lock misses a request taken in the same pass as the lock; the lend isn't re-checked against a lock during the reply/path/lend steps; a non-UTF-8 path refused without a log record; N1. Then both re-check the range. **Seat M's I1b waits on it.** |
+| #154 | OT-125 A0b-1 (`arthur-view-core`, AVM2) | `b9185665` | **Cleared** (Depak 466). Host-only crate; touches `Cargo.toml`/`Cargo.lock`, so full-alone. |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
 | #133 | OT-127 I0 Workfield | `f441f67b` | **Fixing** (Jarvis 460): release membership at Arthur's containment and at a Lens death after bloom; a generation in the member key; the cap must not evict the Workfield in front. Then Jarvis re-checks. |
 | #151 | OT-61 S3a | `fbe5a034` | **Fixing** (Janus 461): the worker wait must compare against the pool's size; the doc's wording must match the evidence. Then Janus re-checks. |
@@ -173,5 +170,5 @@ Landed 2026-12-04: #148, #149 and #159 (three design docs: the AVM2 seam, EHCI f
 - **16:05 UTC:** yes to a build seat for the voice lane (Seat O). Yes to full-tier PRs sharing a landing run when none touches the SMP core (Seat P builds it). **Muse is the last option:** security reads go to a DeepSeek reviewer or a Codex reviewer on Daybreak Blue first (`CLAUDE.md`). **Audio on a machine with no IOMMU: approved** ("works with a notice"); the rule is in `CLAUDE.md`'s I-14 section, and Seat O's dispatch is amended.
 
 ## Open questions for J.c.
-None waiting (2026-12-04 16:20 UTC). J.c. started OT-129 (post-quantum cryptography) at 16:50 UTC; its findings will bring him decisions (security level, signature pair). Answered today: audio with no IOMMU (approved, with a notice), a voice build seat (yes, Seat O), shared landing runs (yes, Seat P), Muse as the last option. For his list, the security reads done by stand-ins: relays 459 and 465 (#138, Chad), 463 (#155, Janus).
+None waiting (2026-12-04 16:20 UTC). J.c. started OT-129 (post-quantum cryptography) at 16:50 UTC; its findings will bring him decisions (security level, signature pair). Answered today: audio with no IOMMU (approved, with a notice), a voice build seat (yes, Seat O), shared landing runs (yes, Seat P), Muse as the last option. For his list, the security reads done by stand-ins: relays 459 and 465 (#138, Chad; both found real defects), 463 (#155, Janus).
  Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
