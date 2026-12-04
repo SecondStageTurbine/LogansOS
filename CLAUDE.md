@@ -932,6 +932,15 @@ feature new to this codebase**: an app (editor, file manager, terminal), a forma
      dtoa / Lucent permissive notice (David M. Gay's `dtoa.c`, as SpiderMonkey links it; PL, 2026-11-08), 0BSD
      (smoltcp; PL, 2026-12-02) or Unlicense/CC0. Keep the upstream license file and copyright, record the upstream URL and
      commit, and vendor under `third_party/<name>/` (the `third_party/acpi-loganfy` precedent).
+   - **AMD GPU firmware may be shipped (PL, 2026-12-04):** J.c. approved shipping AMD's binary GPU microcode in our
+     images. It is the `amdgpu`/`radeon` firmware from `linux-firmware`, under `LICENSE.amdgpu` / `LICENSE.radeon`
+     (binary redistribution only). Conditions:
+     - package only the engines a driver actually loads (video decode and encode stay out until a build needs them);
+     - pin the `linux-firmware` commit and each file's SHA-256, and fetch the blobs with `git`/`curl`;
+     - store them under `third_party/firmware/amd/` so builds stay hermetic;
+     - keep the full license text with the files, and ship it in the image alongside them;
+     - never disassemble or modify the microcode (the license forbids it);
+     - load it only behind the Radeon driver's feature, so an image without that feature carries no blob.
    - **Build-time Python is allowed (PL, 2026-10-31):** a vendored crate's `build.rs` may run the host's `python3`
      (Stylo's property generator is the case). It must not fetch anything over the network.
    - **GPL, LGPL and AGPL code is never copied.** Read it for the principle only (same as the concurrency rule).
