@@ -265,6 +265,24 @@ pub fn init(rsdp_phys: u64) {
     }
 }
 
+/// Which IOMMU tables the firmware published (a DMAR, an IVRS), read straight
+/// from the ACPI root, independent of `vtd` and of whether `init` ran. `None`
+/// when the root can't be read or doesn't list the FADT, which every ACPI
+/// system has: then "no IOMMU table" would not mean "no IOMMU" (OT-123,
+/// `drivers::dma_isolation`; the same read as Seat O's audio admission).
+#[cfg(feature = "dma-isolation")]
+pub fn iommu_tables(rsdp_phys: u64) -> Option<crate::drivers::dma_isolation_logic::Tables> {
+    if rsdp_phys == 0 {
+        return None;
+    }
+    let (root_phys, is_xsdt) = locate_root_table(rsdp_phys)?;
+    find_table(root_phys, is_xsdt, b"FACP")?;
+    Some(crate::drivers::dma_isolation_logic::Tables {
+        dmar: find_table(root_phys, is_xsdt, SIG_DMAR).is_some(),
+        ivrs: find_table(root_phys, is_xsdt, b"IVRS").is_some(),
+    })
+}
+
 /// Run `f` with the cached DMAR info, if a DMAR was parsed. Returns `None` if
 /// VT-d is not available (no DMAR table). The closure form avoids handing out a
 /// reference past the (leaf) lock.

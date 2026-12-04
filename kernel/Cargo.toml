@@ -248,6 +248,8 @@ lapic-timer = []
 # rather than silently widening `product` (that is a PM/PL call).
 desktop = [
     "product",
+    # OT-123: the device-isolation state and the no-IOMMU notice.
+    "dma-isolation",
     "desktop-session",
     "usb-hotplug",
     "rtc-epoch",
@@ -2217,6 +2219,12 @@ neo-test-vtd-fence = ["neo-test", "vtd"]
 # xtask adds `-device intel-iommu` and an NVMe disk.
 neo-test-graphics-vtd-domain = ["neo-test", "vtd"]
 usb-host = []
+# OT-123 (J.c., 2026-12-04, CLAUDE.md I-14): decide once at boot, from the
+# firmware tables, whether this machine can isolate devices from memory (an
+# IOMMU we drive / no IOMMU at all / one we don't drive), log it, and print the
+# no-IOMMU notice once. Drivers and Settings read the state. Off: nothing is
+# read or printed (the kill-switch).
+dma-isolation = []
 # Zenbook USB input lane (Plans/NOTE-2026-10-22-zenbook-usb-input.md): xHCI
 # bring-up for real Intel client silicon. Census every xHCI and choose the one
 # a keyboard/mouse can appear on (the USB-C ports' USB 2 pins are on the south
@@ -2357,6 +2365,11 @@ neo-test-log-sink-target-nvme = []
 # (ChaCha20 RFC 8439 + SHA-256 NIST + golden composition) at boot and emits
 # NEO_TEST/1 event=PASS when all three pass. Requires RDRAND passthrough in QEMU.
 neo-test-kernel-rng-selftest = ["neo-test", "kernel-rng"]
+# OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
+# an IVRS), and the no-IOMMU notice exactly once.
+neo-test-dma-isolation-none = ["neo-test", "dma-isolation"]
+neo-test-dma-isolation-dmar = ["neo-test", "dma-isolation"]
+neo-test-dma-isolation-ivrs = ["neo-test", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
 neo-test-ot90-s5-exits-qemu = ["neo-test", "power-control"]

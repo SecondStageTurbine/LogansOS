@@ -568,6 +568,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dma-isolation-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -8036,6 +8036,30 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-123: the device-isolation state from the firmware tables, and the
+    // no-IOMMU notice exactly once. `_none`: q35 with no IOMMU; `_dmar`: an
+    // intel-iommu (a DMAR, not driven without `vtd`); `_ivrs`: an amd-iommu.
+    TestScenario {
+        name: "dma_isolation_none",
+        feature: "neo-test-dma-isolation-none",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "dma_isolation_dmar",
+        feature: "neo-test-dma-isolation-dmar",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "dma_isolation_ivrs",
+        feature: "neo-test-dma-isolation-ivrs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -17652,6 +17676,13 @@ fn run_qemu_test_invocation(
     {
         qemu.arg("-device")
             .arg("intel-iommu,intremap=off,caching-mode=on");
+    }
+    // OT-123: a DMAR, or an IVRS, for the device-isolation decision.
+    if scenario.name == "dma_isolation_dmar" {
+        qemu.arg("-device").arg("intel-iommu,intremap=off");
+    }
+    if scenario.name == "dma_isolation_ivrs" {
+        qemu.arg("-device").arg("amd-iommu,intremap=off");
     }
 
     if virtio_accel_scenario {

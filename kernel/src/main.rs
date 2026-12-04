@@ -45,7 +45,8 @@ extern crate alloc;
     feature = "ps2-keyboard",
     feature = "i2c-hid-touchpad",
     feature = "power-control",
-    feature = "boot-time"
+    feature = "boot-time",
+    feature = "dma-isolation"
 ))]
 #[allow(dead_code)]
 mod acpi;
@@ -202,7 +203,8 @@ static EXECUTABLE_FILE_REQUEST: limine::request::ExecutableFileRequest =
     feature = "rtc-epoch",
     feature = "ps2-keyboard",
     feature = "i2c-hid-touchpad",
-    feature = "power-control"
+    feature = "power-control",
+    feature = "dma-isolation"
 ))]
 #[used]
 #[unsafe(link_section = ".requests")]
@@ -763,6 +765,18 @@ extern "C" fn _kernel_start() -> ! {
             .unwrap_or(0);
         acpi::init(rsdp_phys);
     }
+
+    // OT-123: decide once, from the firmware tables, whether this machine can
+    // isolate devices from memory (an IOMMU we drive / none at all / one we
+    // don't drive), and print the no-IOMMU notice once. Before any DMA-capable
+    // driver starts. Gated by `dma-isolation` (the kill-switch).
+    #[cfg(feature = "dma-isolation")]
+    drivers::dma_isolation::init(
+        RSDP_REQUEST
+            .response()
+            .map(|r| r.address as u64)
+            .unwrap_or(0),
+    );
 
     // OT-90 P2: decode \_S5 and plan power-off and restart once, here, in
     // process context with the allocator live (THINK §3.2). The S5 and reset
