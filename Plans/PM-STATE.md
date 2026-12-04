@@ -120,7 +120,7 @@ Dispatch the next the moment the previous lands:
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | Open; waiting for the seat's report. |
 | #133 | OT-127 I0 Workfield | `b57ff064` | **Cleared** (Atlas 469, with a PM ruling on the `u32` generation wrap; see the relay line). Full-alone. |
-| #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). |
+| #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
 | #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
 | #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
