@@ -39,3 +39,15 @@ build states whether P and K fit under existing rows (I-12, I-15, I-2) or need r
 ## What we don't claim
 A post-quantum key exchange is not post-quantum authentication: web certificates stay classical until the public
 roots change. A post-quantum check in our loader over classical firmware is not a post-quantum boot chain.
+
+## Note for rung 1 (from Seat D, 2026-12-04)
+There are two TLS client configurations today, built from the same crates:
+- `userland/libneo/src/tls.rs` (`provider`, `client_config`): TLS 1.3 only, one cipher suite, with secret
+  extraction for the kernel's record-layer offload;
+- `userland/fetch-broker/src/tls.rs` (`config`): the browser's network path, the provider unmodified, TLS 1.3 and
+  1.2, the record layer in user space.
+
+Neither sets its key-exchange groups, so neither offers a hybrid group. `fetch-broker` depends on `libneo`, so
+rung 1 puts one shared provider-and-policy function in `libneo` and has both configurations call it. That is the
+"algorithms chosen in one place" seam, and it stops the two from drifting apart. The decision's strict profile
+also means TLS 1.2 is refused wherever hybrid is required.
