@@ -115,6 +115,37 @@ pub const PERMISSION_WRITE: u16 = 3;
 /// `/`) is ignored.
 #[cfg(any(feature = "atrium-permission", test))]
 pub const PERMISSION_UNDO: u16 = 4;
+/// OT-88 F1b (app-model THINK §4.3): Files asks the broker to hand one file
+/// to an app ("open with"). The file's name follows as one raw message on the
+/// same channel (`name_len` bytes, for the app's title; the name is not
+/// authority). The broker then either refuses at once (the reply, with one of
+/// the statuses below) or sends one control byte `R`, receives the grant of
+/// the one file handle Files opened with `rights`, and replies once the app
+/// has it (status 0) or not. Only Files' own surface may ask: any other
+/// client is refused with `ProtocolError::CapRequired`'s status (7).
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const OP_OPEN_WITH: u16 = 14;
+/// `OP_OPEN_WITH`'s refusals: the module takes no file (no app, or one whose
+/// manifest accepts none); rights the module's manifest doesn't name; the
+/// grant didn't come, or isn't one file with exactly the rights asked; the
+/// app is running already (one instance, and it has its file); the app
+/// couldn't be started (the handle is dropped).
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const STATUS_OPEN_WITH_MODULE: u32 = 40;
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const STATUS_OPEN_WITH_RIGHTS: u32 = 41;
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const STATUS_OPEN_WITH_HANDLE: u32 = 42;
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const STATUS_OPEN_WITH_RUNNING: u32 = 43;
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const STATUS_OPEN_WITH_LAUNCH: u32 = 44;
+/// The longest name an `OP_OPEN_WITH` carries (NeoFS's `NAME_MAX`).
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const OPEN_WITH_NAME_MAX: usize = 47;
+/// The control byte the broker sends when it is ready for the grant.
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const OPEN_WITH_READY: u8 = b'R';
 
 /// Whether `opcode` is a request verb compiled into this build.
 const fn is_request_opcode(opcode: u16) -> bool {
@@ -138,6 +169,8 @@ const fn is_request_opcode(opcode: u16) -> bool {
         OP_SETTING => true,
         #[cfg(any(feature = "atrium-permission", test))]
         OP_PERMISSION | OP_PERMISSION_DONE => true,
+        #[cfg(any(feature = "atrium-open-with", test))]
+        OP_OPEN_WITH => true,
         _ => false,
     }
 }
@@ -163,6 +196,8 @@ pub const SETTING_PAYLOAD_LEN: usize = 40;
 pub const PERMISSION_PAYLOAD_LEN: usize = 40;
 #[cfg(any(feature = "atrium-permission", test))]
 pub const PERMISSION_DONE_PAYLOAD_LEN: usize = 40;
+#[cfg(any(feature = "atrium-open-with", test))]
+pub const OPEN_WITH_PAYLOAD_LEN: usize = 40;
 
 pub const ROLE_WORKFIELD_ROOT: u32 = 1;
 pub const ROLE_TEXT: u32 = 2;
@@ -349,6 +384,21 @@ pub struct PermissionDone {
     pub outcome: u32,
 }
 
+/// OT-88 F1b `OP_OPEN_WITH`: identity, the target module (`u16` at 48, an
+/// id from `atrium_launch`), the name's length (`u16` at 50,
+/// 1..=[`OPEN_WITH_NAME_MAX`]), the file rights the handle carries (`u32` at
+/// 52: `FileRights` bits, non-zero, at most `0xff`) and a zero reserved `u64`
+/// at 56. Whether the module takes files and the rights are within its
+/// manifest is the broker's to check; the decoder checks only the shape.
+#[cfg(any(feature = "atrium-open-with", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenWith {
+    pub identity: Identity,
+    pub module_id: u16,
+    pub name_len: u16,
+    pub rights: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Create(CreateSurface),
@@ -372,6 +422,8 @@ pub enum Request {
     Permission(Permission),
     #[cfg(any(feature = "atrium-permission", test))]
     PermissionDone(PermissionDone),
+    #[cfg(any(feature = "atrium-open-with", test))]
+    OpenWith(OpenWith),
 }
 
 fn put_u16(out: &mut [u8], at: usize, value: u16) {
@@ -515,6 +567,14 @@ pub fn encode_request(request_id: u64, request: Request) -> ([u8; MAX_MESSAGE_LE
             put_u32(&mut out, 48, v.outcome);
             (OP_PERMISSION_DONE, PERMISSION_DONE_PAYLOAD_LEN)
         }
+        #[cfg(any(feature = "atrium-open-with", test))]
+        Request::OpenWith(v) => {
+            encode_identity(&mut out, v.identity);
+            put_u16(&mut out, 48, v.module_id);
+            put_u16(&mut out, 50, v.name_len);
+            put_u32(&mut out, 52, v.rights);
+            (OP_OPEN_WITH, OPEN_WITH_PAYLOAD_LEN)
+        }
     };
     encode_header(&mut out, opcode, payload_len, request_id);
     (out, HEADER_LEN + payload_len)
@@ -648,6 +708,8 @@ pub fn decode_request(input: &[u8]) -> Result<(Header, Request), ProtocolError> 
         OP_PERMISSION => PERMISSION_PAYLOAD_LEN,
         #[cfg(any(feature = "atrium-permission", test))]
         OP_PERMISSION_DONE => PERMISSION_DONE_PAYLOAD_LEN,
+        #[cfg(any(feature = "atrium-open-with", test))]
+        OP_OPEN_WITH => OPEN_WITH_PAYLOAD_LEN,
         _ => return Err(ProtocolError::BadVersion),
     };
     if payload_len != expected || input.len() != HEADER_LEN + expected {
@@ -795,6 +857,26 @@ pub fn decode_request(input: &[u8]) -> Result<(Header, Request), ProtocolError> 
             Request::PermissionDone(PermissionDone {
                 identity,
                 outcome: get_u32(input, 48),
+            })
+        }
+        #[cfg(any(feature = "atrium-open-with", test))]
+        OP_OPEN_WITH => {
+            let (module_id, name_len) = (get_u16(input, 48), get_u16(input, 50));
+            let rights = get_u32(input, 52);
+            if module_id == 0
+                || name_len == 0
+                || usize::from(name_len) > OPEN_WITH_NAME_MAX
+                || rights == 0
+                || rights > 0xff
+                || get_u64(input, 56) != 0
+            {
+                return Err(ProtocolError::BadField);
+            }
+            Request::OpenWith(OpenWith {
+                identity,
+                module_id,
+                name_len,
+                rights,
             })
         }
         _ => unreachable!(),

@@ -49,6 +49,12 @@ atrium-terminal = ["atrium-launch"]
 # OT-67 E2: MODULE_EDITOR names a spawn (off, the editor's module id names
 # nothing: the kill-switch).
 atrium-editor = ["atrium-launch"]
+# OT-88 F1b: MODULE_FILES names a spawn, with its root scope (off, Files'
+# module id names nothing: the kill-switch).
+atrium-files = ["atrium-launch"]
+# OT-88 F1b: OP_OPEN_WITH (Files hands one file to the editor through the
+# broker) and the manifest's judge of it.
+atrium-open-with = ["atrium-editor"]
 # DI-1b resize: the WM-to-client configure mailbox; the client acks with
 # OP_CONFIGURE (from dw2-scene-policy), and damage is bounded by the
 # configured size.

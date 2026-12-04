@@ -71,6 +71,8 @@ pub const fn module_name(module_id: u32) -> Option<&'static str> {
         MODULE_TERMINAL => Some("worker"),
         #[cfg(feature = "atrium-editor")]
         MODULE_EDITOR => Some("worker"),
+        #[cfg(feature = "atrium-files")]
+        MODULE_FILES => Some("worker"),
         _ => None,
     }
 }
@@ -335,4 +337,66 @@ pub const fn motion_note_due(sent: Option<bool>, now: bool) -> Option<u8> {
         Some(s) if s == now => None,
         _ => Some(motion_note(now)),
     }
+}
+
+// OT-88 F1b: Files and "open with". Off (`atrium-files`, `atrium-open-with`),
+// none of it exists, and it sits last in the file so nothing before it moves.
+
+/// OT-88 F1b: Files, `neo-worker` built with `files-app` (app-model THINK
+/// §4.3). The THINK's list gave it 5, which the browser took (OT-61 L5); 6
+/// stays Settings', so Files is the next free id. Its spawn name is `worker`
+/// only with libneo's `atrium-files`: off, the id names nothing, so the
+/// broker refuses it (the kill-switch).
+#[cfg(feature = "atrium-files")]
+pub const MODULE_FILES: u32 = 9;
+/// Files' surface namespace and buffer provenance ("FILE" and "FILEBU").
+#[cfg(feature = "atrium-files")]
+pub const FILES_NAMESPACE: u64 = 0x4649_4C45_0000_0001;
+#[cfg(feature = "atrium-files")]
+pub const FILES_BUFFER_PROVENANCE: u64 = 0x4649_4C45_4255_0001;
+/// Files' manifest: the one directory cap it is spawned with, its root (the
+/// app model's §2.4: the home, or `/neofs` before L3), as a K1b scope at
+/// handle [`FILES_ROOT_HANDLE`], with these file rights (`FileRights` bits:
+/// READ, WRITE, LOOKUP, READDIR; never EXECUTE or MOUNT). Every open Files
+/// makes is by a path at or beneath it, and the kernel refuses any other.
+#[cfg(feature = "atrium-files")]
+pub const FILES_ROOT: &str = "/neofs";
+#[cfg(feature = "atrium-files")]
+pub const FILES_ROOT_RIGHTS: u8 = 0b1111;
+#[cfg(feature = "atrium-files")]
+pub const FILES_ROOT_HANDLE: u32 = 1;
+
+/// The file rights a module's manifest names for the one file it is handed
+/// ("open with"), or `None` for a module that takes no file. The editor's:
+/// READ and WRITE (`FileRights` bits 0 and 1; D6: a handle without WRITE is
+/// a read-only view, which is within it).
+#[cfg(feature = "atrium-open-with")]
+pub const fn manifest_file_rights(module_id: u32) -> Option<u8> {
+    if accepts_files(module_id) {
+        Some(0b11)
+    } else {
+        None
+    }
+}
+
+/// The broker's check of an `OP_OPEN_WITH` before it takes the grant: the
+/// module takes files, and `rights` are no more than its manifest names.
+/// `Ok` is the rights the broker then accepts the grant with; `Err` the
+/// reply's status (the handle is never taken).
+#[cfg(feature = "atrium-open-with")]
+pub const fn judge_open_with(module_id: u32, rights: u32) -> Result<u8, u32> {
+    use crate::atrium_protocol::{STATUS_OPEN_WITH_MODULE, STATUS_OPEN_WITH_RIGHTS};
+    match manifest_file_rights(module_id) {
+        None => Err(STATUS_OPEN_WITH_MODULE),
+        Some(named) if rights == 0 || rights & !(named as u32) != 0 => Err(STATUS_OPEN_WITH_RIGHTS),
+        Some(_) => Ok(rights as u8),
+    }
+}
+
+/// Whether the handle the broker received is the one Files promised: a file
+/// (`kind_is_file`) with exactly the rights the request named. Anything else
+/// (fewer rights, a directory scope, another kind) is refused and dropped.
+#[cfg(feature = "atrium-open-with")]
+pub const fn granted_matches(kind_is_file: bool, file_rights: u32, asked: u8) -> bool {
+    kind_is_file && file_rights == asked as u32
 }

@@ -8,7 +8,7 @@ license = "MPL-2.0"
 # `key-autorepeat`: the mounted `input_queue_logic.rs` sees this crate's
 # feature of the same name (its repeat rule); on by default so the KATs run.
 [features]
-default = ["key-autorepeat", "atrium-pointer-wheel", "sak-lock", "sak-lock-route", "atrium-terminal", "atrium-editor"]
+default = ["key-autorepeat", "atrium-pointer-wheel", "sak-lock", "sak-lock-route", "atrium-terminal", "atrium-editor", "atrium-files", "atrium-open-with"]
 key-autorepeat = []
 # The kernel modules' wheel paths (A9-C2), as the kernel feature gates them.
 atrium-pointer-wheel = []
@@ -26,6 +26,10 @@ atrium-busy = []
 # OT-88 S1: the mounted protocol's OP_SETTING (compiled in under test anyway).
 atrium-settings = []
 atrium-permission = []
+# OT-88 F1b: OP_OPEN_WITH (compiled in under test anyway) and the
+# manifest judge (atrium_launch, `atrium-files`).
+atrium-open-with = []
+atrium-files = []
 # F11 S5: the create reply's layout word (compiled in under test anyway).
 atrium-keymap = []
 

@@ -1322,6 +1322,86 @@ mod tests {
         );
     }
 
+    /// OT-88 F1b: `OP_OPEN_WITH` = 14, payload 40, hand-laid: the module
+    /// (u16 at 48), the name's length (u16 at 50), the file rights (u32 at
+    /// 52) and a zero reserved u64 at 56. The decoder refuses module 0, an
+    /// empty or too-long name, no rights, rights past one byte, and any
+    /// reserved byte set; whether the module takes files, and the rights are
+    /// its manifest's, is the broker's (it still decodes).
+    #[test]
+    fn open_with_byte_oracle() {
+        let request = protocol::OpenWith {
+            identity: identity(),
+            module_id: 7,
+            name_len: 9,
+            rights: 0x0000_0003,
+        };
+        let mut fixture = common_fixture(14, 40);
+        fixture[48..64].copy_from_slice(&[
+            0x07, 0x00, // module 7 (the editor)
+            0x09, 0x00, // name_len 9 ("notes.txt")
+            0x03, 0x00, 0x00, 0x00, // rights READ | WRITE
+            0, 0, 0, 0, 0, 0, 0, 0, // reserved
+        ]);
+        assert_eq!(protocol::OP_OPEN_WITH, 14);
+        assert_eq!(protocol::OPEN_WITH_PAYLOAD_LEN, 40);
+        let (encoded, len) =
+            protocol::encode_request(REQUEST_ID, protocol::Request::OpenWith(request));
+        assert_eq!(len, 64);
+        assert_eq!(&encoded[..len], &fixture[..64]);
+        assert_eq!(
+            protocol::decode_request(&fixture[..64]).unwrap().1,
+            protocol::Request::OpenWith(request)
+        );
+        for (at, bytes, what) in [
+            (48usize, &[0x00u8, 0x00][..], "module 0"),
+            (50, &[0x00, 0x00][..], "name_len 0"),
+            (50, &[0x30, 0x00][..], "name_len 48"),
+            (52, &[0x00, 0x00, 0x00, 0x00][..], "no rights"),
+            (52, &[0x00, 0x01, 0x00, 0x00][..], "rights 0x100"),
+            (56, &[0x01][..], "reserved u64"),
+            (63, &[0x01][..], "reserved u64 top"),
+        ] {
+            let mut bad = fixture;
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(
+                protocol::decode_request(&bad[..64]),
+                Err(protocol::ProtocolError::BadField),
+                "{what}"
+            );
+        }
+        // A module that takes no file, or rights beyond its manifest, still
+        // decode: refusing them is the broker's.
+        let mut odd = fixture;
+        odd[48..50].copy_from_slice(&[0x04, 0x00]);
+        odd[52..56].copy_from_slice(&[0x0f, 0x00, 0x00, 0x00]);
+        assert!(protocol::decode_request(&odd[..64]).is_ok());
+        // The longest name decodes.
+        let mut longest = fixture;
+        longest[50..52].copy_from_slice(&[0x2f, 0x00]);
+        assert!(protocol::decode_request(&longest[..64]).is_ok());
+        assert_eq!(
+            (
+                protocol::STATUS_OPEN_WITH_MODULE,
+                protocol::STATUS_OPEN_WITH_RIGHTS,
+                protocol::STATUS_OPEN_WITH_HANDLE,
+                protocol::STATUS_OPEN_WITH_RUNNING,
+                protocol::STATUS_OPEN_WITH_LAUNCH,
+                protocol::OPEN_WITH_NAME_MAX,
+                protocol::OPEN_WITH_READY,
+            ),
+            (40, 41, 42, 43, 44, 47, b'R')
+        );
+        let reply = protocol::encode_reply(protocol::Reply {
+            opcode: protocol::OP_OPEN_WITH,
+            request_id: REQUEST_ID,
+            status: protocol::STATUS_OPEN_WITH_RIGHTS,
+            identity: identity(),
+        });
+        assert_eq!(&reply[6..8], &[0x0e, 0x80]);
+        assert_eq!(&reply[24..28], &[0x29, 0x00, 0x00, 0x00]);
+    }
+
     /// A9-D: a busy rect is honoured only on the surface's own channel and
     /// inside the surface; it consumes no commit serial.
     #[test]
@@ -1632,6 +1712,80 @@ mod tests {
         let mut broker = LaunchBroker::new();
         assert!(broker.mint(surface, allow(MODULE_EDITOR)));
         assert_eq!(broker.judge(req, surface, Some(3)), Ok("worker"));
+    }
+
+    /// OT-88 F1b: Files' module id is 9 (5 is the browser's, 6 stays
+    /// Settings'), names `worker` with `atrium-files`, and its root is one
+    /// scope with no EXECUTE or MOUNT right.
+    #[test]
+    fn launch_files_module_is_worker_with_one_root_scope() {
+        use super::atrium_launch::*;
+        assert_eq!(MODULE_FILES, 9);
+        assert_eq!(module_name(MODULE_FILES), Some("worker"));
+        assert_eq!(allow(MODULE_FILES), 0b10_0000_0000);
+        assert!(!accepts_files(MODULE_FILES));
+        for other in [
+            MODULE_ARTHUR,
+            MODULE_PROBE,
+            MODULE_LENS,
+            MODULE_TERMINAL,
+            MODULE_BROWSER,
+            MODULE_EDITOR,
+            MODULE_PROBE_APP,
+        ] {
+            assert_ne!(MODULE_FILES, other);
+        }
+        assert_eq!(FILES_ROOT, "/neofs");
+        assert_eq!(FILES_ROOT_HANDLE, 1);
+        // READ | WRITE | LOOKUP | READDIR, by `FileRights`' bits; EXECUTE
+        // (bit 4) and MOUNT (bit 5) are not in it.
+        assert_eq!(FILES_ROOT_RIGHTS, 0b0000_1111);
+        assert_eq!((FILES_NAMESPACE >> 32) as u32, u32::from_be_bytes(*b"FILE"));
+    }
+
+    /// OT-88 F1b: the broker's judge of an `OP_OPEN_WITH`. Only a module
+    /// whose manifest takes a file (the editor) is a target; the rights must
+    /// be non-empty and within READ | WRITE; a read-only view (READ alone)
+    /// is within them. Each refusal is its own status.
+    #[test]
+    fn open_with_judge_follows_the_manifest() {
+        use super::atrium_launch::*;
+        use protocol::{STATUS_OPEN_WITH_MODULE, STATUS_OPEN_WITH_RIGHTS};
+        assert_eq!(manifest_file_rights(MODULE_EDITOR), Some(0b11));
+        assert_eq!(judge_open_with(MODULE_EDITOR, 0b11), Ok(0b11));
+        assert_eq!(judge_open_with(MODULE_EDITOR, 0b01), Ok(0b01));
+        for rights in [0u32, 0b100, 0b111, 0b1011, 0xff, 0x100] {
+            assert_eq!(
+                judge_open_with(MODULE_EDITOR, rights),
+                Err(STATUS_OPEN_WITH_RIGHTS),
+                "rights {rights:#b}"
+            );
+        }
+        for module in [
+            0,
+            MODULE_ARTHUR,
+            MODULE_PROBE,
+            MODULE_LENS,
+            MODULE_TERMINAL,
+            MODULE_BROWSER,
+            MODULE_PROBE_APP,
+            MODULE_FILES,
+            31,
+            u32::MAX,
+        ] {
+            assert_eq!(manifest_file_rights(module), None);
+            assert_eq!(
+                judge_open_with(module, 0b11),
+                Err(STATUS_OPEN_WITH_MODULE),
+                "module {module}"
+            );
+        }
+        // The handle that arrives must be one file with exactly the rights
+        // asked: not fewer, not more, not a directory.
+        assert!(granted_matches(true, 0b11, 0b11));
+        assert!(!granted_matches(true, 0b01, 0b11));
+        assert!(!granted_matches(true, 0b111, 0b11));
+        assert!(!granted_matches(false, 0b11, 0b11));
     }
 
     /// The editor's name note, byte for byte: `[len, name...]`, zero after.
