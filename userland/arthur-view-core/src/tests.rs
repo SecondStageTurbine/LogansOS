@@ -194,3 +194,174 @@ fn the_vault_state_is_plain_data() {
     );
     assert_ne!(VaultState::Locked, VaultState::Unlocked { since_s: 0 });
 }
+
+mod revoke_plan {
+    use super::super::revoke::{Lent, Plan, Record, after_rewrite, plan};
+    use super::super::{GrantId, RevokeResult};
+    use alloc::string::String;
+
+    // FileRights bits, as the WM lends them: read 0x1, write 0x2.
+    const READ: u16 = 0x1;
+    const READ_WRITE: u16 = 0x3;
+
+    fn standing(path: &str, rights: u16) -> GrantId {
+        GrantId {
+            path: String::from(path),
+            rights,
+            standing: true,
+        }
+    }
+
+    fn now(path: &str, rights: u16) -> GrantId {
+        GrantId {
+            path: String::from(path),
+            rights,
+            standing: false,
+        }
+    }
+
+    const TODO: Lent<'static> = Lent {
+        path: "/neofs/todo.txt",
+        rights: READ,
+    };
+
+    #[test]
+    fn a_standing_match_revokes_the_lent_cap_then_rewrites() {
+        let p = plan(
+            &standing("/neofs/todo.txt", READ),
+            Record::Match,
+            Some(TODO),
+        );
+        assert_eq!(
+            p,
+            Plan {
+                revoke_lent: true,
+                rewrite: true,
+                result: None
+            }
+        );
+        assert_eq!(after_rewrite(true), RevokeResult::Revoked);
+        // The rewrite failing leaves the entry, and the view is told so.
+        assert_eq!(after_rewrite(false), RevokeResult::Failed);
+    }
+
+    #[test]
+    fn a_write_entry_takes_a_read_lent_from_it_with_it() {
+        let p = plan(
+            &standing("/neofs/todo.txt", READ_WRITE),
+            Record::Match,
+            Some(TODO),
+        );
+        assert!(p.revoke_lent && p.rewrite);
+        // A read entry doesn't cover a write cap: that cap is another grant.
+        let write = Lent {
+            path: "/neofs/todo.txt",
+            rights: READ_WRITE,
+        };
+        assert!(
+            !plan(
+                &standing("/neofs/todo.txt", READ),
+                Record::Match,
+                Some(write)
+            )
+            .revoke_lent
+        );
+    }
+
+    #[test]
+    fn an_unreadable_record_fails_closed() {
+        // The cap still goes; nothing is rewritten; never `NotFound`.
+        let p = plan(
+            &standing("/neofs/todo.txt", READ),
+            Record::Unreadable,
+            Some(TODO),
+        );
+        assert_eq!(
+            p,
+            Plan {
+                revoke_lent: true,
+                rewrite: false,
+                result: Some(RevokeResult::Failed)
+            }
+        );
+        let p = plan(&standing("/neofs/todo.txt", READ), Record::Unreadable, None);
+        assert_eq!(p.result, Some(RevokeResult::Failed));
+    }
+
+    #[test]
+    fn nothing_standing_is_not_found_and_touches_nothing() {
+        for record in [Record::Absent, Record::NoMatch] {
+            let p = plan(&standing("/neofs/todo.txt", READ), record, Some(TODO));
+            assert_eq!(
+                p,
+                Plan {
+                    revoke_lent: false,
+                    rewrite: false,
+                    result: Some(RevokeResult::NotFound)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn another_path_keeps_its_cap() {
+        let other = Lent {
+            path: "/neofs/notes.txt",
+            rights: READ,
+        };
+        assert!(
+            !plan(
+                &standing("/neofs/todo.txt", READ),
+                Record::Match,
+                Some(other)
+            )
+            .revoke_lent
+        );
+        // A path that only shares a prefix is another path.
+        let longer = Lent {
+            path: "/neofs/todo.txt.bak",
+            rights: READ,
+        };
+        assert!(
+            !plan(
+                &standing("/neofs/todo.txt", READ),
+                Record::Match,
+                Some(longer)
+            )
+            .revoke_lent
+        );
+    }
+
+    #[test]
+    fn a_this_request_grant_is_the_lent_cap_only() {
+        // The record is never read or rewritten for it.
+        for record in [
+            Record::Unreadable,
+            Record::Absent,
+            Record::NoMatch,
+            Record::Match,
+        ] {
+            let p = plan(&now("/neofs/todo.txt", READ), record, Some(TODO));
+            assert_eq!(
+                p,
+                Plan {
+                    revoke_lent: true,
+                    rewrite: false,
+                    result: Some(RevokeResult::Revoked)
+                }
+            );
+            let p = plan(&now("/neofs/todo.txt", READ), record, None);
+            assert_eq!(p.result, Some(RevokeResult::NotFound));
+            assert!(!p.rewrite && !p.revoke_lent);
+        }
+        // Rights must match exactly: a write grant isn't a read cap.
+        assert!(
+            !plan(
+                &now("/neofs/todo.txt", READ_WRITE),
+                Record::Match,
+                Some(TODO)
+            )
+            .revoke_lent
+        );
+    }
+}
