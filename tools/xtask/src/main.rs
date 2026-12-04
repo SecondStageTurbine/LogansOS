@@ -219,6 +219,8 @@ const DESKTOP_BUSY_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_busy_boot.p
 const DESKTOP_SCROLL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_scroll_boot.ppm";
 const DESKTOP_WHEEL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_wheel_boot.ppm";
 const DESKTOP_LENS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_boot.ppm";
+/// OT-127 I0: desktop_lens_boot's capture point, with the Workfield drawn.
+const DESKTOP_WORKFIELD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_workfield_boot.ppm";
 const DESKTOP_LENS_POINTER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_pointer_boot.ppm";
 const DESKTOP_LENS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_fault_boot.ppm";
 const DESKTOP_FULL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_full_boot.ppm";
@@ -1281,7 +1283,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 58] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 59] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1565,6 +1567,17 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 58] = [
             "desktop_lens_boot",
             DESKTOP_LENS_BOOT_HID_STEPS,
             DESKTOP_LENS_BOOT_CAPTURE_REL,
+            b"\r",
+        )
+    },
+    // OT-127 I0: desktop_lens_boot's session with the Workfield, captured at
+    // the same point (the Lens bloomed, its Workfield drawn).
+    DesktopScenario {
+        band: Some(true),
+        ..desktop(
+            "desktop_workfield_boot",
+            DESKTOP_LENS_BOOT_HID_STEPS,
+            DESKTOP_WORKFIELD_BOOT_CAPTURE_REL,
             b"\r",
         )
     },
@@ -4864,6 +4877,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_lens_boot",
         feature: "neo-test-desktop-lens-boot",
         user_feature: Some("desktop-lens-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I0: desktop_lens_boot with the Workfield: the `list /` turn
+        // that bloomed the Lens is drawn around Arthur's window and the Lens
+        // (its intent, a tether to each, its trail), checked on the capture.
+        // desktop_lens_boot itself, built without it, is the kill-switch
+        // witness (its oracle digest unchanged).
+        name: "desktop_workfield_boot",
+        feature: "neo-test-desktop-workfield-boot",
+        user_feature: Some("desktop-workfield-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9779,6 +9804,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-lens")
         | Some("desktop-lens-pointer")
         | Some("desktop-lens-boot-test")
+        | Some("desktop-workfield-boot-test")
         | Some("desktop-lens-pointer-boot-test")
         | Some("desktop-lens-fault-test")
         | Some("desktop-motion-boot-test")
@@ -10098,6 +10124,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         }
         // DM-1: motion is the WM's alone; Arthur is desktop_lens_boot's.
         Some("desktop-lens-boot-test")
+        | Some("desktop-workfield-boot-test")
         | Some("desktop-motion-boot-test")
         | Some("desktop-motion-rm-boot-test") => {
             vec!["desktop-session-boot-test", "desktop-home", "desktop-lens"]
@@ -23670,6 +23697,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             desktop_scenario(scenario.name).map_or(DESKTOP_HOME_BOOT_CAPTURE_REL, |d| d.capture),
         )?;
     }
+    if scenario.name == "desktop_workfield_boot" {
+        require_workfield(scenario, observed)?;
+    }
     if scenario.name == "desktop_lens_boot"
         || scenario.name == "desktop_lens_pointer_boot"
         || scenario.name == "desktop_lens_fault_boot"
@@ -26511,6 +26541,91 @@ fn require_lens_capture(
             content_at_fixture: true,
         },
     )
+}
+
+/// OT-127 I0: the Workfield on desktop_workfield_boot's capture, by hand from
+/// the 1080p layout (neo-atrium's `geometry_1080p_hand_derived` derives the
+/// same numbers): Arthur's frame (674, 337, 656, 442) and the docked Lens's
+/// (1362, 337, 376, 442) span x 674..1738; the heading is y 205..289, its
+/// line of light at y 281-282 around the anchor column 1206; the tethers run
+/// from (1206, 293) to (1002, 321) and (1550, 321); the two trail beads
+/// ("asked", "opened Lens") are centred at (754, 831) and (1658, 831).
+const WORKFIELD_HEADING: (usize, usize, usize, usize) = (674, 205, 1064, 84);
+const WORKFIELD_LINE: [(usize, usize); 2] = [(1206, 281), (1206, 282)];
+const WORKFIELD_TETHER_MIDS: [(usize, usize); 2] = [(1104, 307), (1378, 307)];
+const WORKFIELD_BEADS: [(usize, usize); 2] = [(754, 831), (1658, 831)];
+
+fn require_workfield(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP workfield turn=1 asked len=13",
+            "DESKTOP workfield turn=2 asked len=6",
+            "DESKTOP workfield turn=2 shown=1 members=2 trail=2",
+        ],
+        "OT-127 I0: each named intent must be a turn, and the `list /` turn that bloomed the Lens must show its Workfield around both windows",
+    )?;
+    require_framebuffer_capture(scenario, DESKTOP_WORKFIELD_BOOT_CAPTURE_REL)?;
+    let path = workspace_root().join(DESKTOP_WORKFIELD_BOOT_CAPTURE_REL);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let (w, h, raster) =
+        ppm_raster(&bytes).ok_or("desktop_workfield_boot: capture is not a P6 PPM")?;
+    if (w, h) != (1920, 1080) {
+        return Err(format!(
+            "desktop_workfield_boot: capture is {w}x{h}, expected 1920x1080"
+        ));
+    }
+    let px = |x: usize, y: usize| {
+        let i = (y * w + x) * 3;
+        (raster[i] as i32, raster[i + 1] as i32, raster[i + 2] as i32)
+    };
+    // The intent's ink: near-white pixels in the heading (the backdrop there
+    // is dark blue, nothing else draws white).
+    let (hx, hy, hw, hh) = WORKFIELD_HEADING;
+    let ink = (hy..hy + hh)
+        .flat_map(|y| (hx..hx + hw).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let (r, g, b) = px(x, y);
+            r > 200 && g > 200 && b > 200
+        })
+        .count();
+    if ink < 150 {
+        return Err(format!(
+            "desktop_workfield_boot: the heading has {ink} ink pixels (expected >= 150: the intent `list /` and its turn label)"
+        ));
+    }
+    // The line of light: Electric Blue, bright blue over the dark backdrop.
+    for (x, y) in WORKFIELD_LINE {
+        let (r, _, b) = px(x, y);
+        if b < 180 || b < r + 80 {
+            return Err(format!(
+                "desktop_workfield_boot: ({x},{y}) on the intent's line of light is not lit (rgb b={b} r={r})"
+            ));
+        }
+    }
+    // Each tether: brighter blue on the line than 8 rows below it.
+    for (x, y) in WORKFIELD_TETHER_MIDS {
+        let on = (y - 1..=y + 1)
+            .flat_map(|yy| (x - 1..=x + 1).map(move |xx| px(xx, yy).2))
+            .max()
+            .unwrap_or(0);
+        let off = px(x, y + 8).2;
+        if on < off + 25 {
+            return Err(format!(
+                "desktop_workfield_boot: no tether at ({x},{y}) (blue {on} on the line vs {off} beside it)"
+            ));
+        }
+    }
+    for (x, y) in WORKFIELD_BEADS {
+        let (_, _, b) = px(x, y);
+        if b < 200 {
+            return Err(format!(
+                "desktop_workfield_boot: no trail bead at ({x},{y}) (blue {b})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// L1a.3: the terminal scenarios' serial witness. The terminal reads its

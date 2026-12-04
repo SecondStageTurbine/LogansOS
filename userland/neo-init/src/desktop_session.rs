@@ -349,6 +349,9 @@ struct Scene {
     /// ([`apps::CHIP_ARTHUR`] or an app chip), for `apps::turns` to act on.
     #[cfg(feature = "atrium-apps")]
     chip_click: Option<usize>,
+    /// OT-127 I0: the turn the WM last handed Arthur, and what it saw of it.
+    #[cfg(feature = "desktop-workfield")]
+    turn: workfield::Turn,
 }
 
 impl Scene {
@@ -417,6 +420,8 @@ impl Scene {
             next_client: None,
             #[cfg(feature = "atrium-apps")]
             chip_click: None,
+            #[cfg(feature = "desktop-workfield")]
+            turn: workfield::Turn::default(),
         };
         // A2: the app chips are on the Spine wherever the client table is.
         #[cfg(feature = "atrium-apps")]
@@ -1972,6 +1977,9 @@ fn arthur_session_turns(
     };
     #[cfg(not(feature = "desktop-clock"))]
     let k_msg = [b'K'];
+    // OT-127 I0: the intent Arthur is about to get is a turn.
+    #[cfg(feature = "desktop-workfield")]
+    scene.turn.begin(intent);
     // DS-1 (Chad DS-1a F1, `HANDOFF`): the route moves to Arthur, then
     // Arthur's first turn begins with its intent (it discards anything its
     // queue held before reading a key), then the focus light is shown.
@@ -2570,6 +2578,10 @@ fn arthur_session_turns(
                     Ok(intent) => intent,
                     Err(code) => return code,
                 };
+                // OT-127 I0: a named intent is a new turn (an empty one only
+                // brings Arthur back).
+                #[cfg(feature = "desktop-workfield")]
+                scene.turn.begin(intent.as_bytes());
                 match home::resume(scene, activator, session, intent.as_bytes()) {
                     Ok(()) => {}
                     // His intent send, or his discard ack: his failure.
@@ -4931,6 +4943,9 @@ mod launch {
                     scene.refit_pending_for_dock();
                     lens.session = Some(session);
                     lens.attempts.shown();
+                    // OT-127 I0: the turn opened the Lens: its Workfield.
+                    #[cfg(feature = "desktop-workfield")]
+                    super::workfield::opened(scene, b"opened Lens")?;
                     log_launch(b"granted", request.module_id, 0);
                     0
                 }
@@ -8684,6 +8699,132 @@ mod lens {
             // never cover (a no-op layer, but never base over it).
             self.transition(kind, rects[0], &rects, self.home.is_none(), &rects)
         }
+    }
+}
+
+/// OT-127 I0: the Workfield (`docs/THINK-2026-12-04-interface-gap-and-ladder.md`
+/// §2, J.c.'s Q1: ordinary windows tethered to the intent). The WM numbers
+/// each named intent it hands Arthur (a turn) and keeps the steps it performs
+/// for it; when the turn opens a window (I0: the Lens), the Workfield is drawn
+/// around Arthur's window and the Lens: the intent, a tether to each, and the
+/// trail. Its records are the WM's own until Seat L's view model lands (THINK
+/// §4.1); nothing here reads or writes the action log. Off
+/// (`desktop-workfield` not built), none of this exists.
+#[cfg(feature = "desktop-workfield")]
+mod workfield {
+    use super::{Line, Scene, wm_rect};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    /// The longest intent the heading shows (longer ones are cut, marked …).
+    const MAX_HEADING: usize = 60;
+
+    #[derive(Default)]
+    pub struct Turn {
+        /// 0 until the first named intent; then the session's turn count.
+        pub number: u32,
+        pub intent: String,
+        pub trail: Vec<String>,
+    }
+
+    impl Turn {
+        /// A named intent is handed to Arthur: a new turn, "asked". An empty
+        /// intent (Arthur brought back) is no turn.
+        pub fn begin(&mut self, intent: &[u8]) {
+            if intent.is_empty() {
+                return;
+            }
+            self.number += 1;
+            self.intent = heading(intent);
+            self.trail.clear();
+            self.trail.push(String::from("asked"));
+            Line::new()
+                .s(b"DESKTOP workfield turn=")
+                .n(u64::from(self.number))
+                .s(b" asked len=")
+                .n(intent.len() as u64)
+                .s(b"\n")
+                .emit();
+        }
+    }
+
+    /// The intent as the heading shows it: printable ASCII as typed (the
+    /// field only takes printable bytes), cut at [`MAX_HEADING`].
+    fn heading(intent: &[u8]) -> String {
+        let mut s: String = intent
+            .iter()
+            .take(MAX_HEADING)
+            .map(|&b| {
+                if (0x20..0x7f).contains(&b) {
+                    b as char
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        if intent.len() > MAX_HEADING {
+            s.push('\u{2026}');
+        }
+        s
+    }
+
+    /// The current turn performed `step` and opened a window: show (or
+    /// update) its Workfield around the window and the Lens, and present it.
+    /// A turn the WM never numbered, or no room on this output, shows none
+    /// (logged, never a failure of the bloom).
+    pub fn opened(scene: &mut Scene, step: &[u8]) -> Result<(), i32> {
+        if scene.turn.number == 0 {
+            return Ok(());
+        }
+        scene
+            .turn
+            .trail
+            .push(String::from_utf8_lossy(step).into_owned());
+        let wf = neo_atrium::workfield::Workfield {
+            turn: scene.turn.number,
+            intent: scene.turn.intent.clone(),
+            trail: scene.turn.trail.clone(),
+            undo_note: String::from("nothing to undo: read-only"),
+        };
+        let Some(damage) = scene.chrome.set_workfield(Some(wf)) else {
+            Line::new()
+                .s(b"DESKTOP workfield turn=")
+                .n(u64::from(scene.turn.number))
+                .s(b" shown=0 reason=no-room\n")
+                .emit();
+            return Ok(());
+        };
+        let stride = scene.geo.screen.w;
+        for r in &damage {
+            if scene.home.is_some() {
+                scene.repaint_chrome(wm_rect(*r));
+            } else {
+                scene
+                    .chrome
+                    .paint_rect(scene.base.slice_mut(), stride, scene.focused, *r);
+            }
+        }
+        if scene.home.is_none() {
+            for r in &damage {
+                scene
+                    .present(false, wm_rect(*r))
+                    .map_err(|code| 100 + code)?;
+            }
+        }
+        let members = scene
+            .chrome
+            .workfield_geometry()
+            .map_or(0, |g| g.ends.len());
+        Line::new()
+            .s(b"DESKTOP workfield turn=")
+            .n(u64::from(scene.turn.number))
+            .s(b" shown=1 members=")
+            .n(members as u64)
+            .s(b" trail=")
+            .n(scene.turn.trail.len() as u64)
+            .s(b"\n")
+            .emit();
+        Ok(())
     }
 }
 

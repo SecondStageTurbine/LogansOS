@@ -130,6 +130,11 @@ desktop-lens = ["desktop-home"]
 desktop-lens-pointer = ["desktop-lens", "desktop-pointer"]
 desktop-lens-boot-test = ["desktop-lens", "desktop-home-boot-test"]
 desktop-lens-pointer-boot-test = ["desktop-lens", "desktop-pointer-boot-test"]
+# OT-127 I0: the Workfield. A named intent is a turn; when the turn opens the
+# Lens, the WM draws the intent, a tether to Arthur's window and to the Lens,
+# and the turn's trail. Off: no code, the desktop-lens session bit for bit.
+desktop-workfield = ["desktop-lens", "neo-atrium/workfield"]
+desktop-workfield-boot-test = ["desktop-workfield", "desktop-lens-boot-test"]
 # Chad DS-1c F1 discriminator (boot test): the first two Lens blooms fail
 # late (after the Lens committed); the WM's handles and mappings must be back
 # at their baseline before the third, which shows the Lens.

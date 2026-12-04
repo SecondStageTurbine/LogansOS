@@ -673,6 +673,9 @@ const SCENARIO: &str = "desktop_resize_boot";
 const SCENARIO: &str = "desktop_lens_boot";
 #[cfg(feature = "neo-test-desktop-lens-pointer-boot")]
 const SCENARIO: &str = "desktop_lens_pointer_boot";
+/// OT-127 I0: desktop_lens_boot's session with the Workfield.
+#[cfg(feature = "neo-test-desktop-workfield-boot")]
+const SCENARIO: &str = "desktop_workfield_boot";
 /// The S3 / DS-1 desktop scenarios' pass lines (one per scenario feature).
 #[cfg(feature = "neo-test-desktop-busy-boot")]
 const DESKTOP_PASS: &str = "desktop_busy_boot=ok view=home scene=independent_oracle_digest labels=ink answer=real_generation busy_emblem=wm_clock";
@@ -747,6 +750,8 @@ const DESKTOP_PASS: &str = "desktop_motion_boot=ok view=home scene=independent_o
 const DESKTOP_PASS: &str = "desktop_motion_rm_boot=ok view=home scene=independent_oracle_digest motion=reduced mid_frame=oracle_digest end_frame=unchanged_present damage=bounded";
 #[cfg(feature = "neo-test-desktop-lens-boot")]
 const DESKTOP_PASS: &str = "desktop_lens_boot=ok view=home scene=independent_oracle_digest lens=bloomed_read_only switch=keyboard_chip lens_end=with_session";
+#[cfg(feature = "neo-test-desktop-workfield-boot")]
+const DESKTOP_PASS: &str = "desktop_workfield_boot=ok view=home workfield=intent_tethers_trail lens=bloomed_read_only lens_end=with_session";
 #[cfg(feature = "neo-test-desktop-lens-pointer-boot")]
 const DESKTOP_PASS: &str = "desktop_lens_pointer_boot=ok view=home scene=independent_oracle_digest lens=bloomed_read_only switch=click_chip lens_end=with_session";
 #[cfg(feature = "neo-test-desktop-clock-boot")]
