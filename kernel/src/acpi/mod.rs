@@ -508,8 +508,13 @@ pub fn firmware_boot_times(
     };
     let (root_phys, is_xsdt) = locate_root_table(rsdp_phys).ok_or(FpdtError::NoFpdt)?;
     let fpdt = read_table_in(root_phys, is_xsdt, b"FPDT", &readable).ok_or(FpdtError::NoFpdt)?;
-    // CPUID 0x8000_0008 EAX[7:0]: the physical address width.
-    let phys_bits = core::arch::x86_64::__cpuid(0x8000_0008).eax & 0xff;
+    // CPUID 0x8000_0008 EAX[7:0]: the physical address width; 36 bits, the
+    // x86 default, where the CPU has no such leaf (OT-123 item 2(e)).
+    let phys_bits = if core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008 {
+        core::arch::x86_64::__cpuid(0x8000_0008).eax & 0xff
+    } else {
+        36
+    };
     // The FBPT's whole largest extent is inside the CPU's physical width.
     let fbpt = fbpt_address(fpdt, phys_bits)?;
     if !readable(fbpt, FBPT_HEADER_LEN) {
