@@ -138,6 +138,10 @@ the cross-family review runs after the merge, and a confirmed FAIL from it is ha
 contract). Precedent: the 2026-10-23 handoff's "NO MERGE without J.c." on ACPI (OT-86) was the outgoing PM's caution,
 not J.c.'s; #107 merged on his clarification.
 
+**The backlog (PL, 2026-12-04).** `docs/BACKLOG.md` lists what J.c. wants that no seat has started. When he names
+a feature and nothing is working on it, the PM adds a row there the same day. When it starts, it gets an OT number
+and the row is marked, not deleted.
+
 ### Decisions the PM takes on the recommendation (PL standing rule, 2026-12-04)
 
 **J.c.:** *"For those upcoming later questions, don't ask me. Just go with the recommendations. Just remember our

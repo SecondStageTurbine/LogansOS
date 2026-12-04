@@ -10,6 +10,7 @@ something changes:** a seat starts or stops, a relay is queued or returns, a PR 
 The durable layers this file sits on:
 - `CLAUDE.md` holds the standing rules;
 - `docs/OPEN-THREADS.md` holds each thread's state and history;
+- `docs/BACKLOG.md` holds what J.c. wants that no seat has started (mail, news, the read-only system, ...);
 - `Plans/DISPATCH-*` and `Plans/RETURN-*` are the dated record, with evidence;
 - `Plans/RELAY-QUEUE.md` holds the Codex/DeepSeek relays.
 
