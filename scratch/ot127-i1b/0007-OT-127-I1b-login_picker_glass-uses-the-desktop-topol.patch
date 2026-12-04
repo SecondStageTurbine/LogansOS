@@ -1,0 +1,51 @@
+From 72532ecb4d1f51fcd4e36c489b3cf42ab693f313 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 10:14:23 +0000
+Subject: [PATCH] OT-127 I1b: login_picker_glass uses the desktop topology's
+ usb-mouse
+
+Every login scenario already gets the shipped desktop input devices
+(xHCI, usb-kbd, usb-mouse); the extra xHCI was a duplicate ID.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AF7X2L3tLNEaStx1Y3YWrB
+---
+ tools/xtask/src/login_scenarios.rs | 3 ++-
+ tools/xtask/src/main.rs            | 7 -------
+ 2 files changed, 2 insertions(+), 8 deletions(-)
+
+diff --git a/tools/xtask/src/login_scenarios.rs b/tools/xtask/src/login_scenarios.rs
+index e59745641..17d7f743a 100644
+--- a/tools/xtask/src/login_scenarios.rs
++++ b/tools/xtask/src/login_scenarios.rs
+@@ -1405,7 +1405,8 @@ fn picker_glass_steps() -> &'static [SerialScriptStep] {
+             steps.push(step(s.prompt, CAP0_PICK));
+         } else if click && s.command == [HMP_DOWN, b'\n'] {
+             click = false;
+-            // The pick of another file than Arthur's suggestion, by pointer:
++            // The pick of another file than Arthur's suggestion, by pointer
++            // (the shipped desktop input topology's usb-mouse):
+             // the suggestion (zz-one.txt) is on row 5, zz-two.txt on row 6.
+             // One click selects zz-two.txt, a second click on it picks it.
+             steps.push(step(s.prompt, CLICK_ROW6));
+diff --git a/tools/xtask/src/main.rs b/tools/xtask/src/main.rs
+index 6935533ec..facb277f2 100644
+--- a/tools/xtask/src/main.rs
++++ b/tools/xtask/src/main.rs
+@@ -17399,13 +17399,6 @@ fn run_qemu_test_invocation(
+         qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
+     }
+ 
+-    if scenario.name == login_scenarios::PICKER_GLASS_SCENARIO {
+-        // OT-127 I1b: a real usb-mouse, so one picker is answered by clicks
+-        // on the glass panel (the sprite drawn over it).
+-        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+-        qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
+-    }
+-
+     if scenario.name == "hid_contention" {
+         qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+         qemu.arg("-device").arg("usb-kbd,bus=xhci0.0");
+-- 
+2.43.0
+

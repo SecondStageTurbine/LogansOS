@@ -1,0 +1,326 @@
+From fb53a9dcfe7aaf6b44bef340fcda4c6f55ea03c2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 09:54:07 +0000
+Subject: [PATCH 4/6] OT-127 I1b: login_picker_glass, the permission scenario
+ with the glass picker
+
+login_arthur_permission's boots and checks with desktop-picker-glass on,
+plus two captures (the first picker; the whenever choice switched on).
+Checks: every picker drawn as glass, the panel at its hand-derived 1080p
+place (600,282 720x516), nothing bright outside the panel's frame (the
+room is dimmed), the title inked, and the whenever box empty then filled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AF7X2L3tLNEaStx1Y3YWrB
+---
+ kernel/Cargo.toml                  |   2 +
+ kernel/src/test_harness.rs         |   3 +
+ tools/xtask/src/login_scenarios.rs | 156 ++++++++++++++++++++++++++++-
+ tools/xtask/src/main.rs            |  25 ++++-
+ 4 files changed, 182 insertions(+), 4 deletions(-)
+
+diff --git a/kernel/Cargo.toml b/kernel/Cargo.toml
+index 73dd6642d..5d7ccd49f 100644
+--- a/kernel/Cargo.toml
++++ b/kernel/Cargo.toml
+@@ -1183,6 +1183,8 @@ neo-test-settings-cut = ["neo-test-login-cut"]
+ # `cap-rooted-open`, the product image's (Arthur reaches only his scopes, so a
+ # file reaches him only through the picker's lent cap).
+ neo-test-arthur-permission = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward"]
++# OT-127 I1b: `login_picker_glass`, the same kernel as `login_arthur_permission`.
++neo-test-picker-glass = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward"]
+ # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
+ # staged boot model, lever 2 forks attention on every decode step (image A's
+ # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial
+diff --git a/kernel/src/test_harness.rs b/kernel/src/test_harness.rs
+index db7e0240c..4fa7a817c 100644
+--- a/kernel/src/test_harness.rs
++++ b/kernel/src/test_harness.rs
+@@ -563,6 +563,9 @@ const SCENARIO: &str = "login_settings_store";
+ const SCENARIO: &str = "login_settings_refused";
+ #[cfg(feature = "neo-test-arthur-permission")]
+ const SCENARIO: &str = "login_arthur_permission";
++/// OT-127 I1b: `login_arthur_permission` with the glass picker.
++#[cfg(feature = "neo-test-picker-glass")]
++const SCENARIO: &str = "login_picker_glass";
+ /// A9-D: DS-1's session answered by a real generation, the WM turning the
+ /// busy emblem meanwhile (the same Home end view).
+ #[cfg(feature = "neo-test-desktop-busy-boot")]
+diff --git a/tools/xtask/src/login_scenarios.rs b/tools/xtask/src/login_scenarios.rs
+index ce5d2c13d..72dc2d3a5 100644
+--- a/tools/xtask/src/login_scenarios.rs
++++ b/tools/xtask/src/login_scenarios.rs
+@@ -57,6 +57,8 @@ pub const SETTINGS_STORE_SCENARIO: &str = "login_settings_store";
+ pub const SETTINGS_CUT_SCENARIO: &str = "login_settings_cut";
+ pub const SETTINGS_REFUSED_SCENARIO: &str = "login_settings_refused";
+ pub const ARTHUR_PERMISSION_SCENARIO: &str = "login_arthur_permission";
++/// OT-127 I1b: `login_arthur_permission` with the picker drawn as glass.
++pub const PICKER_GLASS_SCENARIO: &str = "login_picker_glass";
+ pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
+ pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
+ pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
+@@ -97,6 +99,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
+             | SETTINGS_CUT_SCENARIO
+             | SETTINGS_REFUSED_SCENARIO
+             | ARTHUR_PERMISSION_SCENARIO
++            | PICKER_GLASS_SCENARIO
+             | LOGIN_SETUP_STORE_SCENARIO
+             | LOGIN_SETUP_TZ_SCENARIO
+             | LOGIN_SETUP_TZ_SKIP_SCENARIO
+@@ -806,8 +809,17 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
+             settings_refused(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
+         }
+         ARTHUR_PERMISSION_SCENARIO => {
+-            arthur_permission(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
++            arthur_permission(scenario, attempt, None, &ovmf, &vars, &boot_disk, &data)?
+         }
++        PICKER_GLASS_SCENARIO => arthur_permission(
++            scenario,
++            attempt,
++            Some(&dir),
++            &ovmf,
++            &vars,
++            &boot_disk,
++            &data,
++        )?,
+         LOGIN_SETUP_STORE_SCENARIO => {
+             setup_store(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
+         }
+@@ -1370,14 +1382,46 @@ impl ActionLog {
+ }
+ 
+ /// L1.3a: the two boots of `login_arthur_permission`.
++/// OT-127 I1b: `PERMISSION1` with two captures for the glass picker: the
++/// first picker as drawn (cap0), and the "whenever" choice switched on
++/// (cap1), each taken once the WM has logged that frame.
++fn picker_glass_steps() -> &'static [SerialScriptStep] {
++    const CAP0_PICK: &[u8] = &[cap(0), b'\n'];
++    const CAP1_PICK: &[u8] = &[cap(1), b'\n'];
++    let mut steps = Vec::with_capacity(PERMISSION1.len() + 1);
++    let (mut first, mut whenever) = (true, true);
++    for &s in PERMISSION1 {
++        if first && s.command == PICK_ONCE && s.prompt.starts_with(b"PERMISSION picker action=") {
++            first = false;
++            steps.push(step(s.prompt, CAP0_PICK));
++        } else if whenever && s.command == PICK_WHENEVER {
++            whenever = false;
++            steps.push(step(s.prompt, b" "));
++            steps.push(step(b"PERMISSION picker standing=1", CAP1_PICK));
++        } else {
++            steps.push(s);
++        }
++    }
++    assert!(
++        !first && !whenever,
++        "PERMISSION1 has a pick and a whenever pick"
++    );
++    Box::leak(steps.into_boxed_slice())
++}
++
+ fn arthur_permission(
+     scenario: TestScenario,
+     attempt: usize,
++    glass: Option<&Path>,
+     ovmf: &vm_image::Ovmf,
+     vars: &Path,
+     boot_disk: &Path,
+     data: &Path,
+ ) -> Result<(), String> {
++    if let Some(dir) = glass {
++        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
++        *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
++    }
+     let first = boot(
+         scenario,
+         attempt,
+@@ -1386,8 +1430,19 @@ fn arthur_permission(
+         vars,
+         boot_disk,
+         data,
+-        Some(PERMISSION1),
+-    )?;
++        Some(if glass.is_some() {
++            picker_glass_steps()
++        } else {
++            PERMISSION1
++        }),
++    );
++    if glass.is_some() {
++        *HMP_CAPTURE_DIR.lock().expect("capture dir") = None;
++    }
++    let first = first?;
++    if let Some(dir) = glass {
++        picker_glass_checks(scenario, &first, dir)?;
++    }
+     const NOTES: &str = "action=read path=/neofs/notes.txt";
+     const TODO: &str = "action=read path=/neofs/todo.txt";
+     let notes = |what: &str| format!("{what} {NOTES}");
+@@ -1697,6 +1752,101 @@ fn arthur_permission(
+     Ok(())
+ }
+ 
++/// OT-127 I1b: the glass picker (`neo_atrium::picker_panel`) at 1080p. The
++/// panel is (600, 282), 720 × 516 (its host KAT derives it by hand). cap0 is
++/// the first picker; cap1 the same kind of picker with "whenever" on.
++fn picker_glass_checks(
++    scenario: TestScenario,
++    observed: &ObservedTest,
++    dir: &Path,
++) -> Result<(), String> {
++    const PANEL: (usize, usize, usize, usize) = (600, 282, 720, 516);
++    require_serial_contains(
++        scenario,
++        observed,
++        "PERMISSION picker glass=1 panel=600,282,720,516",
++        "the WM must draw the picker as the glass panel, centred at 1080p",
++    )?;
++    let serial = read_serial(observed)?;
++    let pickers = serial.matches("PERMISSION picker action=").count();
++    let glass = serial.matches("PERMISSION picker glass=1").count();
++    if glass < pickers {
++        return Err(format!(
++            "`{}`: {pickers} pickers but {glass} glass frames: every picker must be drawn as glass",
++            scenario.name
++        ));
++    }
++    let raster = |n: usize| -> Result<(usize, usize, Vec<u8>), String> {
++        let path = dir.join(format!("cap{n}.ppm"));
++        let bytes = fs::read(&path)
++            .map_err(|e| format!("`{}`: capture {}: {e}", scenario.name, path.display()))?;
++        let (w, h, raster) = ppm_raster(&bytes)
++            .ok_or_else(|| format!("`{}`: cap{n} is not a PPM", scenario.name))?;
++        Ok((w, h, raster.to_vec()))
++    };
++    let (px, py, pw, ph) = PANEL;
++    for n in [0, 1] {
++        let (w, h, img) = raster(n)?;
++        if (w, h) != (1920, 1080) {
++            return Err(format!("`{}`: cap{n} is {w}x{h}, not 1080p", scenario.name));
++        }
++        let at = |x: usize, y: usize| {
++            let i = (y * w + x) * 3;
++            (img[i], img[i + 1], img[i + 2])
++        };
++        // Outside the panel's frame (its outer hairline is 5 px out) the
++        // room is only dimmed: nothing bright, so nothing a client drew.
++        let frame = (px - 5, py - 5, pw + 10, ph + 10);
++        let inside = |x: usize, y: usize| {
++            x >= frame.0 && x < frame.0 + frame.2 && y >= frame.1 && y < frame.1 + frame.3
++        };
++        let bright_outside = (0..h)
++            .step_by(3)
++            .flat_map(|y| (0..w).step_by(3).map(move |x| (x, y)))
++            .filter(|&(x, y)| !inside(x, y))
++            .filter(|&(x, y)| {
++                let (r, g, b) = at(x, y);
++                r.max(g).max(b) > 140
++            })
++            .count();
++        if bright_outside > 0 {
++            return Err(format!(
++                "`{}`: cap{n} has {bright_outside} bright pixels outside the panel: the room behind the picker must be dimmed",
++                scenario.name
++            ));
++        }
++        // The title: white ink in its band (baseline 282 + 54, from x 628).
++        let ink = (py + 32..py + 60)
++            .flat_map(|y| (px + 28..px + 428).map(move |x| (x, y)))
++            .filter(|&(x, y)| {
++                let (r, g, b) = at(x, y);
++                r > 0xD0 && g > 0xD0 && b > 0xD0
++            })
++            .count();
++        if ink < 150 {
++            return Err(format!(
++                "`{}`: cap{n}: the picker's title must be drawn ({ink} ink pixels)",
++                scenario.name
++            ));
++        }
++        // The "whenever" box (624, 689), 18 x 18: filled blue only when on.
++        let (r, _, b) = at(633, 698);
++        let filled = b > 0xC0 && r < 0x80;
++        if filled != (n == 1) {
++            return Err(format!(
++                "`{}`: cap{n}: the whenever box must be {} (pixel r={r} b={b})",
++                scenario.name,
++                if n == 1 { "filled" } else { "empty" }
++            ));
++        }
++    }
++    println!(
++        "[xtask] {}: glass picker: panel at {PANEL:?}, room dimmed, title drawn, whenever box off then on",
++        scenario.name
++    );
++    Ok(())
++}
++
+ fn lock_session_checks(
+     scenario: TestScenario,
+     observed: &ObservedTest,
+diff --git a/tools/xtask/src/main.rs b/tools/xtask/src/main.rs
+index 3f1d21290..ebfff77de 100644
+--- a/tools/xtask/src/main.rs
++++ b/tools/xtask/src/main.rs
+@@ -3103,7 +3103,8 @@ fn scenario_timeout(name: &str) -> Duration {
+         | "login_switch_lock"
+         | "login_settings_store"
+         | "login_settings_refused"
+-        | "login_arthur_permission" => Duration::from_secs(600),
++        | "login_arthur_permission"
++        | "login_picker_glass" => Duration::from_secs(600),
+         // B1b: the hermetic fixture run measured 132 s locally (most of it the
+         // 5.4 MB vocab parse under TCG); 420 s is headroom. A real 0.5B model
+         // (NEO_STAGE_B_*) gets the real-brain budget: the in-kernel BLAKE3 of
+@@ -4609,6 +4610,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
+         ignored: false,
+         limine_kaslr: None,
+     },
++    TestScenario {
++        // OT-127 I1b: `login_arthur_permission`'s boots and checks with the
++        // picker drawn as the glass trusted panel (`desktop-picker-glass`),
++        // plus two captures: the first picker and the whenever choice on.
++        // The panel's frame is checked at its hand-derived 1080p place, and
++        // the room outside it must be dimmed (no client pixel bright).
++        name: login_scenarios::PICKER_GLASS_SCENARIO,
++        feature: "neo-test-picker-glass",
++        user_feature: Some("desktop-picker-glass-test"),
++        ignored: false,
++        limine_kaslr: None,
++    },
+     TestScenario {
+         // A9-C2: the scroll session on the pointer kernel, scrolled with the
+         // usb-mouse wheel over Arthur's client (the WM forwards on hover).
+@@ -9478,6 +9491,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
+             "desktop-pointer",
+             "cap-rooted-open",
+         ],
++        Some("desktop-picker-glass-test") => vec![
++            "arthur-actions-test",
++            "arthur-actions-write",
++            "desktop-busy",
++            "desktop-pointer",
++            "cap-rooted-open",
++            "desktop-picker-glass",
++        ],
+         Some("arthur-actions-revoke-control") => vec![
+             "arthur-actions-test",
+             "arthur-actions-write",
+@@ -9660,6 +9681,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
+         | Some("settings-wm-only-control")
+         | Some("settings-cut-test")
+         | Some("arthur-actions-test")
++        | Some("desktop-picker-glass-test")
+         | Some("arthur-actions-revoke-control")
+         | Some("arthur-action-log-chain-control")
+         | Some("desktop-scroll-boot-test")
+@@ -9990,6 +10012,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
+             "arthur-setting-refused-test",
+         ],
+         Some("arthur-actions-test")
++        | Some("desktop-picker-glass-test")
+         | Some("arthur-actions-revoke-control")
+         | Some("arthur-action-log-chain-control") => vec![
+             "desktop-session",
+-- 
+2.43.0
+

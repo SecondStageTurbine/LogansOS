@@ -1,0 +1,132 @@
+From 17d2ff39cf6b3c9c38fd7edc836d04728fe2762f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 09:51:23 +0000
+Subject: [PATCH 2/6] picker-core: Picker::view(), the picker's state as data
+ (for OT-127 I1b)
+
+The state the plain rows show, as data, for the glass panel: the mode's
+title, the folder, the shown names, the selection, the suggestion's index
+if shown, and the standing choice. Additive. Offered to Seat L, who owns
+picker-core.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AF7X2L3tLNEaStx1Y3YWrB
+---
+ userland/picker-core/src/lib.rs   | 42 +++++++++++++++++++++++++++----
+ userland/picker-core/src/tests.rs | 29 +++++++++++++++++++++
+ 2 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/userland/picker-core/src/lib.rs b/userland/picker-core/src/lib.rs
+index 7ef9d5ae8..54a762c07 100644
+--- a/userland/picker-core/src/lib.rs
++++ b/userland/picker-core/src/lib.rs
+@@ -131,9 +131,30 @@ pub struct Picker {
+     dir: String,
+     entries: Vec<Entry>,
+     selected: usize,
++    /// The entry the suggestion named, if it is shown.
++    suggested: Option<usize>,
+     standing: bool,
+ }
+ 
++/// The picker's state as data, for a view that draws more than
++/// [`Picker::rows`] (Seat M's glass panel, OT-127 I1b). The same state the
++/// plain rows show; nothing in it changes what a pick grants.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct View<'a> {
++    /// The mode's fixed words ([`Mode::title`]).
++    pub title: &'static str,
++    /// The folder shown, absolute, with a trailing `/`.
++    pub dir: &'a str,
++    /// The shown entries' names, in the order shown.
++    pub names: Vec<&'a str>,
++    /// Whether the entries are folders (the `folder` mode) or files.
++    pub folders: bool,
++    pub selected: usize,
++    /// The entry the suggestion named, if it is shown.
++    pub suggested: Option<usize>,
++    pub standing: bool,
++}
++
+ /// Split a suggestion into the folder to show and the name to pre-select:
+ /// `/neofs/a/b.txt` → (`/neofs/a/`, `b.txt`); a folder suggestion's trailing
+ /// `/` is dropped first. `None` for anything not absolute under `/neofs/`.
+@@ -179,15 +200,13 @@ impl Picker {
+             .collect();
+         entries.sort_by(|a, b| a.name.cmp(&b.name));
+         entries.dedup();
+-        let selected = entries
+-            .iter()
+-            .position(|e| e.name == preselect)
+-            .unwrap_or(0);
++        let suggested = entries.iter().position(|e| e.name == preselect);
+         Self {
+             mode,
+             dir: String::from(dir),
+             entries,
+-            selected,
++            selected: suggested.unwrap_or(0),
++            suggested,
+             standing: false,
+         }
+     }
+@@ -200,6 +219,19 @@ impl Picker {
+         self.standing
+     }
+ 
++    /// The state as data ([`View`]).
++    pub fn view(&self) -> View<'_> {
++        View {
++            title: self.mode.title(),
++            dir: &self.dir,
++            names: self.entries.iter().map(|e| e.name.as_str()).collect(),
++            folders: self.mode == Mode::Folder,
++            selected: self.selected,
++            suggested: self.suggested,
++            standing: self.standing,
++        }
++    }
++
+     /// The selected entry's full path (`None`: nothing to pick).
+     pub fn selected_path(&self) -> Option<String> {
+         let entry = self.entries.get(self.selected)?;
+diff --git a/userland/picker-core/src/tests.rs b/userland/picker-core/src/tests.rs
+index c94f6c50e..60611159b 100644
+--- a/userland/picker-core/src/tests.rs
++++ b/userland/picker-core/src/tests.rs
+@@ -247,3 +247,32 @@ fn undo_record_rejects_malformed_bytes() {
+     };
+     assert_eq!(big.encode(), None);
+ }
++
++#[test]
++fn view_is_the_state_the_plain_rows_show() {
++    let mut p = Picker::new(Mode::Open, "/neofs/", "b.txt", listing());
++    let v = p.view();
++    assert_eq!(v.title, "Choose a file for Arthur to read");
++    assert_eq!(v.dir, "/neofs/");
++    assert!(!v.folders);
++    assert_eq!(Some(v.names[v.selected]), Some("b.txt"));
++    assert_eq!(v.suggested, Some(v.selected));
++    assert!(!v.standing);
++    // Every name the view gives is in the plain rows, and none is hidden.
++    let rows = p.rows(ENTRIES_MAX);
++    for name in &v.names {
++        assert!(rows.iter().any(|r| r.ends_with(name)), "{name}");
++        assert!(!name.starts_with('.'));
++    }
++    // Moving and toggling move the view; the suggestion stays where it was.
++    let suggested = v.suggested;
++    p.input(Input::Down);
++    p.input(Input::ToggleStanding);
++    let v = p.view();
++    assert_eq!(v.suggested, suggested);
++    assert_eq!(v.selected, suggested.unwrap() + 1);
++    assert!(v.standing);
++    // A suggestion that isn't shown suggests nothing and selects the first.
++    let p = Picker::new(Mode::Open, "/neofs/", "nope.txt", listing());
++    assert_eq!((p.view().suggested, p.view().selected), (None, 0));
++}
+-- 
+2.43.0
+

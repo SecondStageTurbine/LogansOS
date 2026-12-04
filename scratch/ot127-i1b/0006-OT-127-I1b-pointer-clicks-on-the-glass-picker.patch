@@ -1,0 +1,353 @@
+From bb96bb34a7adf30f26867ec67499c1fd10a24904 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 10:12:48 +0000
+Subject: [PATCH 6/6] OT-127 I1b: pointer clicks on the glass picker
+
+A click on another row selects it, a click on the selected row picks it
+(two clicks to grant, never one stray one), a click on the whenever row
+flips it; each becomes the inputs the keys give. The sprite is drawn
+over the panel's plane. login_picker_glass gets a usb-mouse and answers
+the pick-another-file leg with two clicks on zz-two.txt's row.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AF7X2L3tLNEaStx1Y3YWrB
+---
+ tools/xtask/src/login_scenarios.rs            |  35 +++-
+ tools/xtask/src/main.rs                       |  12 ++
+ .../src/desktop_session/permission.rs         | 173 +++++++++++++++---
+ 3 files changed, 189 insertions(+), 31 deletions(-)
+
+diff --git a/tools/xtask/src/login_scenarios.rs b/tools/xtask/src/login_scenarios.rs
+index 72dc2d3a5..e59745641 100644
+--- a/tools/xtask/src/login_scenarios.rs
++++ b/tools/xtask/src/login_scenarios.rs
+@@ -1388,12 +1388,28 @@ impl ActionLog {
+ fn picker_glass_steps() -> &'static [SerialScriptStep] {
+     const CAP0_PICK: &[u8] = &[cap(0), b'\n'];
+     const CAP1_PICK: &[u8] = &[cap(1), b'\n'];
++    const CLICK_ROW6: &[u8] = &[
++        HMP_TO_ORIGIN,
++        PAUSE,
++        HMP_ORIGIN_TO_PICKER_ROW6,
++        PAUSE,
++        0x03,
++        0x04,
++    ];
++    const CLICK_AGAIN: &[u8] = &[PAUSE, 0x03, 0x04];
+     let mut steps = Vec::with_capacity(PERMISSION1.len() + 1);
+-    let (mut first, mut whenever) = (true, true);
++    let (mut first, mut whenever, mut click) = (true, true, true);
+     for &s in PERMISSION1 {
+         if first && s.command == PICK_ONCE && s.prompt.starts_with(b"PERMISSION picker action=") {
+             first = false;
+             steps.push(step(s.prompt, CAP0_PICK));
++        } else if click && s.command == [HMP_DOWN, b'\n'] {
++            click = false;
++            // The pick of another file than Arthur's suggestion, by pointer:
++            // the suggestion (zz-one.txt) is on row 5, zz-two.txt on row 6.
++            // One click selects zz-two.txt, a second click on it picks it.
++            steps.push(step(s.prompt, CLICK_ROW6));
++            steps.push(step(b"PERMISSION picker click=select index=", CLICK_AGAIN));
+         } else if whenever && s.command == PICK_WHENEVER {
+             whenever = false;
+             steps.push(step(s.prompt, b" "));
+@@ -1403,8 +1419,8 @@ fn picker_glass_steps() -> &'static [SerialScriptStep] {
+         }
+     }
+     assert!(
+-        !first && !whenever,
+-        "PERMISSION1 has a pick and a whenever pick"
++        !first && !whenever && !click,
++        "PERMISSION1 has a pick, a whenever pick and a pick of another file"
+     );
+     Box::leak(steps.into_boxed_slice())
+ }
+@@ -1767,6 +1783,17 @@ fn picker_glass_checks(
+         "PERMISSION picker glass=1 panel=600,282,720,516",
+         "the WM must draw the picker as the glass panel, centred at 1080p",
+     )?;
++    require_serial_sequence(
++        scenario,
++        observed,
++        &[
++            "PERMISSION picker action=read path=/neofs/zz-one.txt",
++            "PERMISSION picker click=select index=",
++            "PERMISSION picker click=pick index=",
++            "PERMISSION picked path=/neofs/zz-two.txt standing=0",
++        ],
++        "a click on zz-two.txt's row selects it, a second click picks it, and the pick is that file",
++    )?;
+     let serial = read_serial(observed)?;
+     let pickers = serial.matches("PERMISSION picker action=").count();
+     let glass = serial.matches("PERMISSION picker glass=1").count();
+@@ -1841,7 +1868,7 @@ fn picker_glass_checks(
+         }
+     }
+     println!(
+-        "[xtask] {}: glass picker: panel at {PANEL:?}, room dimmed, title drawn, whenever box off then on",
++        "[xtask] {}: glass picker: panel at {PANEL:?}, room dimmed, title drawn, whenever box off then on, a file picked by two clicks",
+         scenario.name
+     );
+     Ok(())
+diff --git a/tools/xtask/src/main.rs b/tools/xtask/src/main.rs
+index ebfff77de..6935533ec 100644
+--- a/tools/xtask/src/main.rs
++++ b/tools/xtask/src/main.rs
+@@ -17399,6 +17399,13 @@ fn run_qemu_test_invocation(
+         qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
+     }
+ 
++    if scenario.name == login_scenarios::PICKER_GLASS_SCENARIO {
++        // OT-127 I1b: a real usb-mouse, so one picker is answered by clicks
++        // on the glass panel (the sprite drawn over it).
++        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
++        qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
++    }
++
+     if scenario.name == "hid_contention" {
+         qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+         qemu.arg("-device").arg("usb-kbd,bus=xhci0.0");
+@@ -18380,6 +18387,10 @@ const HMP_ORIGIN_TO_ARTHUR_CHIP: u8 = 0xB8;
+ const HMP_ORIGIN_TO_TERMINAL_CHIP: u8 = 0xB9;
+ const HMP_ORIGIN_TO_FILES_CHIP: u8 = 0xBA;
+ const HMP_ORIGIN_TO_PARK: u8 = 0xBB;
++/// OT-127 I1b: from the origin to the glass picker's last listing row
++/// (row 6, centred: 960, 386 + 6 x 40 + 20 = 646, `picker_panel`'s 1080p
++/// geometry).
++const HMP_ORIGIN_TO_PICKER_ROW6: u8 = 0xBC;
+ 
+ /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
+ /// port 1.1), type. Each prompt is printed
+@@ -18511,6 +18522,7 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
+         HMP_ORIGIN_TO_TERMINAL_CHIP => Some("mouse_move 42 234\n"),
+         HMP_ORIGIN_TO_FILES_CHIP => Some("mouse_move 42 312\n"),
+         HMP_ORIGIN_TO_PARK => Some("mouse_move 1200 900\n"),
++        HMP_ORIGIN_TO_PICKER_ROW6 => Some("mouse_move 960 646\n"),
+         _ => None,
+     }
+ }
+diff --git a/userland/neo-init/src/desktop_session/permission.rs b/userland/neo-init/src/desktop_session/permission.rs
+index 4209da76c..da141328b 100644
+--- a/userland/neo-init/src/desktop_session/permission.rs
++++ b/userland/neo-init/src/desktop_session/permission.rs
+@@ -817,7 +817,7 @@ mod glass {
+     use super::super::home::HomeState;
+     use super::super::{Plane, Scene, atrium_rect};
+     use alloc::vec::Vec;
+-    use neo_atrium::picker_panel::{self, Entry, Geometry, View};
++    use neo_atrium::picker_panel::{self, Entry, Geometry, Target, View};
+ 
+     /// `None`: the output can't hold the panel (the caller draws the plain
+     /// view).
+@@ -863,32 +863,139 @@ mod glass {
+             screen,
+         );
+         log_panel(&g);
+-        // Present that plane alone, as the plain view does: no Lens (Home
+-        // state set), no focus light, sprite or drag outline over it.
+-        let base = core::mem::replace(&mut scene.base, out);
+-        let home = scene.home.replace(HomeState {
++        // Present that plane alone, as the plain view does.
++        let whole = scene.geo.screen;
++        *plane = Some(out);
++        Some(present_alone(scene, plane, whole))
++    }
++
++    /// The Home state set while the panel's plane is presented: it keeps
++    /// the Lens out of the composite, as the plain view's does.
++    fn home_state() -> HomeState {
++        HomeState {
+             focused: true,
+             held: false,
+             chip_selected: false,
+             line: Default::default(),
+             masked: false,
+-        });
++        }
++    }
++
++    /// Present `damage` of the panel's plane (in `plane`) alone: no client,
++    /// Lens, focus light or drag outline. The pointer's sprite rides on top,
++    /// so a click lands where the owner sees it.
++    fn present_alone(
++        scene: &mut Scene,
++        plane: &mut Option<Plane>,
++        damage: super::super::Rect,
++    ) -> Result<(), i32> {
++        let Some(view) = plane.take() else {
++            return Ok(());
++        };
++        let base = core::mem::replace(&mut scene.base, view);
++        let home = scene.home.replace(home_state());
+         let glow = scene.glow.take();
+         #[cfg(feature = "desktop-pointer")]
+-        let (sprite, outline) = (scene.sprite_at.take(), scene.outline.take());
++        let outline = scene.outline.take();
+         scene.lock.painting = true;
+-        let whole = scene.geo.screen;
+-        let shown = scene.present(false, whole);
++        let shown = scene.present(false, damage);
+         scene.lock.painting = false;
+         scene.glow = glow;
+         #[cfg(feature = "desktop-pointer")]
+         {
+-            scene.sprite_at = sprite;
+             scene.outline = outline;
+         }
+         scene.home = home;
+         *plane = Some(core::mem::replace(&mut scene.base, base));
+-        Some(shown.map(|_| ()).map_err(|c| 100 + c))
++        shown.map(|_| ()).map_err(|c| 100 + c)
++    }
++
++    /// I1b: one pointer tick while the glass panel is up. The sprite follows
++    /// the pointer over the panel's plane; a fresh press on the panel gives
++    /// the inputs the keys would: a click on another row moves the selection
++    /// to it, a click on the selected row picks it (two clicks to grant,
++    /// never one stray one), a click on the "whenever" row flips it.
++    /// `None`: nothing to do (also when the plain view is up).
++    #[cfg(feature = "desktop-pointer")]
++    pub fn pointer(
++        scene: &mut Scene,
++        plane: &mut Option<Plane>,
++        view: &picker_core::View<'_>,
++    ) -> Result<Option<Vec<picker_core::Input>>, i32> {
++        use super::super::pointer;
++        use picker_core::Input;
++        let screen = atrium_rect(scene.geo.screen);
++        let (Some(g), true) = (Geometry::new(screen), plane.is_some()) else {
++            scene.pointer_idle();
++            return Ok(None);
++        };
++        let Some(state) = scene.pointer.as_mut() else {
++            return Ok(None);
++        };
++        let ctx = pointer::Ctx {
++            home: true,
++            ..Default::default()
++        };
++        let (moved, press) = state.poll(&ctx);
++        let at = state.position();
++        let _ = pointer::take_sak(false);
++        if moved || scene.sprite_at.is_none() {
++            let whole = scene.geo.screen;
++            let mut damage = pointer::sprite_rect(at, pointer::Shape::Arrow, whole);
++            if let Some(old) = scene.sprite_at {
++                damage = damage.union(&pointer::sprite_rect(old, scene.sprite_shape, whole));
++            }
++            scene.sprite_at = Some(at);
++            scene.sprite_shape = pointer::Shape::Arrow;
++            present_alone(scene, plane, damage)?;
++        }
++        let Some(pointer::Action::HomePress(x, y)) = press else {
++            return Ok(None);
++        };
++        let entries: Vec<Entry<'_>> = view
++            .names
++            .iter()
++            .map(|name| Entry {
++                name,
++                folder: view.folders,
++            })
++            .collect();
++        let panel = View {
++            title: view.title,
++            folder: view.dir,
++            entries: &entries,
++            selected: view.selected,
++            suggested: view.suggested,
++            standing: view.standing,
++        };
++        let inputs = match g.hit(&panel, x, y) {
++            None => return Ok(None),
++            Some(Target::Standing) => {
++                log_click(b"standing", 0);
++                alloc::vec![Input::ToggleStanding]
++            }
++            Some(Target::Entry(i)) if i == view.selected => {
++                log_click(b"pick", i);
++                alloc::vec![Input::Pick]
++            }
++            Some(Target::Entry(i)) => {
++                log_click(b"select", i);
++                let (down, n) = picker_panel::steps(view.selected, i);
++                alloc::vec![if down { Input::Down } else { Input::Up }; n]
++            }
++        };
++        Ok(Some(inputs))
++    }
++
++    #[cfg(feature = "desktop-pointer")]
++    fn log_click(what: &[u8], index: usize) {
++        super::super::Line::new()
++            .s(b"PERMISSION picker click=")
++            .s(what)
++            .s(b" index=")
++            .n(index as u64)
++            .s(b"\n")
++            .emit();
+     }
+ 
+     /// Boot test: where the panel is, for the screendump's checks.
+@@ -957,30 +1064,42 @@ fn ask(
+             break None;
+         }
+         let mut event = [0u8; INPUT_EVENT_V1_LEN];
+-        match sys_input_focus_recv(focus.events, &mut event) {
+-            0 => {}
++        // The owner's inputs: one key, or (I1b) a click on the glass panel,
++        // which becomes the same inputs the keys give.
++        let inputs: Vec<Input> = match sys_input_focus_recv(focus.events, &mut event) {
++            0 => match keys::decode(event) {
++                Some(Key::Up) => alloc::vec![Input::Up],
++                Some(Key::Down) => alloc::vec![Input::Down],
++                Some(Key::Char(b' ')) => alloc::vec![Input::ToggleStanding],
++                Some(Key::Enter) => alloc::vec![Input::Pick],
++                Some(Key::Escape) => alloc::vec![Input::Cancel],
++                _ => continue,
++            },
+             EAGAIN => {
+-                #[cfg(feature = "desktop-pointer")]
+-                scene.pointer_idle();
+-                libneo::sys_sched_yield();
+-                continue;
++                #[cfg(all(feature = "desktop-picker-glass", feature = "desktop-pointer"))]
++                let clicked = glass::pointer(scene, &mut session.plane, &picker.view())?;
++                #[cfg(not(all(feature = "desktop-picker-glass", feature = "desktop-pointer")))]
++                let clicked: Option<Vec<Input>> = {
++                    #[cfg(feature = "desktop-pointer")]
++                    scene.pointer_idle();
++                    None
++                };
++                match clicked {
++                    Some(inputs) => inputs,
++                    None => {
++                        libneo::sys_sched_yield();
++                        continue;
++                    }
++                }
+             }
+             _ => return Err(251),
+-        }
+-        let input = match keys::decode(event) {
+-            Some(Key::Up) => Input::Up,
+-            Some(Key::Down) => Input::Down,
+-            Some(Key::Char(b' ')) => Input::ToggleStanding,
+-            Some(Key::Enter) => Input::Pick,
+-            Some(Key::Escape) => Input::Cancel,
+-            _ => continue,
+         };
+-        if let Some(outcome) = picker.input(input) {
++        if let Some(outcome) = inputs.iter().find_map(|&input| picker.input(input)) {
+             break Some(outcome);
+         }
+         // Moved or flipped: draw it again.
+         draw(scene, session, &picker)?;
+-        if input == Input::ToggleStanding {
++        if inputs.contains(&Input::ToggleStanding) {
+             Line::new()
+                 .s(b"PERMISSION picker standing=")
+                 .n(u64::from(picker.standing()))
+-- 
+2.43.0
+

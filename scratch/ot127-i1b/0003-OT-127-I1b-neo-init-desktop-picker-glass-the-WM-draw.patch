@@ -1,0 +1,201 @@
+From 84b6b5c625529a3db7a34235f80d6687ce4d5409 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 09:51:28 +0000
+Subject: [PATCH 3/6] OT-127 I1b: neo-init desktop-picker-glass, the WM draws
+ the picker as glass
+
+permission::draw uses neo_atrium::picker_panel when desktop-picker-glass is
+built and the output holds the panel, else Seat L's plain trusted view.
+The room under the panel is the WM's own base (no client pixels); the
+panel plane is presented alone, like the plain view.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AF7X2L3tLNEaStx1Y3YWrB
+---
+ userland/neo-init/Cargo.toml                  |   4 +
+ .../src/desktop_session/permission.rs         | 140 +++++++++++++++---
+ 2 files changed, 126 insertions(+), 18 deletions(-)
+
+diff --git a/userland/neo-init/Cargo.toml b/userland/neo-init/Cargo.toml
+index 7cd6a7c5b..241920d42 100644
+--- a/userland/neo-init/Cargo.toml
++++ b/userland/neo-init/Cargo.toml
+@@ -319,6 +319,10 @@ arthur-actions-revoke-control = ["arthur-actions"]
+ # is appended to the WM-only, hash-chained log /neofs/.system/actions.log
+ # (NAL1, action-log-core), with the intent Arthur sent. Off = no log.
+ arthur-action-log = ["arthur-actions", "dep:action-log-core"]
++# OT-127 I1b (THINK-2026-12-04-interface-i1-capabilities §2): the file picker
++# drawn as a glass trusted panel over the dimmed room. Off: Seat L's plain
++# trusted view, bit for bit.
++desktop-picker-glass = ["arthur-actions", "neo-atrium/picker-glass"]
+ # Control (test only): every record's chain link is zero.
+ arthur-action-log-chain-control = ["arthur-action-log"]
+ # `login_arthur_permission` (L1.3a, L2.1): two files to act on are seeded
+diff --git a/userland/neo-init/src/desktop_session/permission.rs b/userland/neo-init/src/desktop_session/permission.rs
+index bd610f11b..4209da76c 100644
+--- a/userland/neo-init/src/desktop_session/permission.rs
++++ b/userland/neo-init/src/desktop_session/permission.rs
+@@ -788,6 +788,126 @@ fn listing(dir: &str) -> Vec<(Vec<u8>, picker_core::Kind)> {
+     out
+ }
+ 
++/// Draw the picker: the glass trusted panel (OT-127 I1b) when it is built
++/// and the output can hold it, else Seat L's plain trusted view. Both are
++/// the WM's own frame alone; both draw the same [`picker_core::Picker`].
++fn draw(scene: &mut Scene, session: &mut Session, picker: &picker_core::Picker) -> Result<(), i32> {
++    #[cfg(feature = "desktop-picker-glass")]
++    if let Some(shown) = glass::draw(scene, &mut session.plane, &picker.view()) {
++        return shown;
++    }
++    let screen = scene.geo.screen;
++    let (shown, _) = lock::paint_view(
++        scene,
++        &mut session.plane,
++        picker.rows(PICKER_VISIBLE),
++        Default::default(),
++        false,
++        screen,
++    );
++    shown
++}
++
++/// OT-127 I1b: the picker as a glass panel over the dimmed room
++/// (`neo_atrium::picker_panel`). The room is the WM's own base (its chrome,
++/// no client's pixels), so the panel's frame is the WM's alone, like the
++/// plain view's.
++#[cfg(feature = "desktop-picker-glass")]
++mod glass {
++    use super::super::home::HomeState;
++    use super::super::{Plane, Scene, atrium_rect};
++    use alloc::vec::Vec;
++    use neo_atrium::picker_panel::{self, Entry, Geometry, View};
++
++    /// `None`: the output can't hold the panel (the caller draws the plain
++    /// view).
++    pub fn draw(
++        scene: &mut Scene,
++        plane: &mut Option<Plane>,
++        view: &picker_core::View<'_>,
++    ) -> Option<Result<(), i32>> {
++        let screen = atrium_rect(scene.geo.screen);
++        let g = Geometry::new(screen)?;
++        let entries: Vec<Entry<'_>> = view
++            .names
++            .iter()
++            .map(|name| Entry {
++                name,
++                folder: view.folders,
++            })
++            .collect();
++        let panel = View {
++            title: view.title,
++            folder: view.dir,
++            entries: &entries,
++            selected: view.selected,
++            suggested: view.suggested,
++            standing: view.standing,
++        };
++        let (w, h) = (screen.w, screen.h);
++        let mut out = match plane.take() {
++            Some(out) => out,
++            None => match Plane::create(w, h) {
++                Ok((_, out)) => out,
++                Err(c) => return Some(Err(193 + c)),
++            },
++        };
++        picker_panel::paint(
++            out.slice_mut(),
++            w,
++            screen,
++            scene.base.slice(),
++            w,
++            &panel,
++            &g,
++            screen,
++        );
++        log_panel(&g);
++        // Present that plane alone, as the plain view does: no Lens (Home
++        // state set), no focus light, sprite or drag outline over it.
++        let base = core::mem::replace(&mut scene.base, out);
++        let home = scene.home.replace(HomeState {
++            focused: true,
++            held: false,
++            chip_selected: false,
++            line: Default::default(),
++            masked: false,
++        });
++        let glow = scene.glow.take();
++        #[cfg(feature = "desktop-pointer")]
++        let (sprite, outline) = (scene.sprite_at.take(), scene.outline.take());
++        scene.lock.painting = true;
++        let whole = scene.geo.screen;
++        let shown = scene.present(false, whole);
++        scene.lock.painting = false;
++        scene.glow = glow;
++        #[cfg(feature = "desktop-pointer")]
++        {
++            scene.sprite_at = sprite;
++            scene.outline = outline;
++        }
++        scene.home = home;
++        *plane = Some(core::mem::replace(&mut scene.base, base));
++        Some(shown.map(|_| ()).map_err(|c| 100 + c))
++    }
++
++    /// Boot test: where the panel is, for the screendump's checks.
++    fn log_panel(g: &Geometry) {
++        let p = g.panel;
++        super::super::Line::new()
++            .s(b"PERMISSION picker glass=1 panel=")
++            .n(p.x as u64)
++            .s(b",")
++            .n(p.y as u64)
++            .s(b",")
++            .n(p.w as u64)
++            .s(b",")
++            .n(p.h as u64)
++            .s(b"\n")
++            .emit();
++    }
++}
++
+ /// A0a: the picker (THINK-2026-12-04 §A0.1), in the prompt's trusted view
+ /// (D4): the WM's own view and focus, the client held. It lists the
+ /// suggestion's folder from the WM's own root, the suggestion pre-selected;
+@@ -827,15 +947,7 @@ fn ask(
+     }
+     super::home::discard_queued(focus, b"permission");
+     let screen = scene.geo.screen;
+-    let (shown, _) = lock::paint_view(
+-        scene,
+-        &mut session.plane,
+-        picker.rows(PICKER_VISIBLE),
+-        Default::default(),
+-        false,
+-        screen,
+-    );
+-    shown?;
++    draw(scene, session, &picker)?;
+     // Keys typed while the picker was drawn are dropped: a pick is a key
+     // pressed with the picker on screen (#248 follow-up).
+     super::home::discard_queued(focus, b"permission-drawn");
+@@ -867,15 +979,7 @@ fn ask(
+             break Some(outcome);
+         }
+         // Moved or flipped: draw it again.
+-        let (shown, _) = lock::paint_view(
+-            scene,
+-            &mut session.plane,
+-            picker.rows(PICKER_VISIBLE),
+-            Default::default(),
+-            false,
+-            screen,
+-        );
+-        shown?;
++        draw(scene, session, &picker)?;
+         if input == Input::ToggleStanding {
+             Line::new()
+                 .s(b"PERMISSION picker standing=")
+-- 
+2.43.0
+
