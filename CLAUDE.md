@@ -8,6 +8,10 @@ There is **one PL** (JC — the human lead), **one PM** (Claude), and **eight CL
 
 - **JC — the PL.** The human project lead. Sets scope and ratifies load-bearing decisions; runs every coder's CLI in the worker tree and relays the PM's dispatches to them; runs the bare-metal hardware. The PM surfaces genuinely mutually-exclusive / irreversible decisions to the PL — never "keep going vs pause" (the answer is always keep going).
 - **Claude — the PM seat.** Runs in a **cloud container** (the PL's Claude desktop), a *separate clone* of the repo; it is **not** a Claude Code CLI worker. The PM authors the governance/handoff artifacts (dispatches, PLANs, THINKs, ADRs, ANSPECs, the Bible/ledger, README/INDEX/CLAUDE.md), pushes them straight to `origin/main`, and **verifies worker returns (verify-before-merge) + merges feature branches (`--ff-only`/cherry-pick) to `main`**. It reaches the coders only by the PL **relaying** a dispatch. *(If you are the model reading this in the cloud container: you are Claude, the PM. You are **not** Cerebro.)*
+  - **The PM's live state is `Plans/PM-STATE.md` (J.c., 2026-12-04).** Every PM session reads it first: who is on
+    which seat and session, the relays in flight and the next relay number, the PRs and what each waits on, and
+    J.c.'s latest decisions. The PM updates it whenever any of those change. Sources win over it: check the source,
+    then fix the file.
 - **The main-tier CLI coders** — the PL runs each in the worker tree (they span **two distinct model families** — see *Cross-model diversity* below; the label is by tier, not by model):
   - **Cerebro** — a main coder; builds the OS. On par with Jarvis.
   - **Jarvis** — a main coder; builds the OS. On par with Cerebro.

@@ -1,0 +1,94 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# PM state: where everything stands right now
+
+**Last updated:** 2026-12-04 04:15 UTC, `main` @ `6f997051` (+ this file).
+
+This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
+whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
+something changes:** a seat starts or stops, a relay is queued or returns, a PR lands, J.c. decides something.
+
+The durable layers this file sits on:
+- `CLAUDE.md` holds the standing rules;
+- `docs/OPEN-THREADS.md` holds each thread's state and history;
+- `Plans/DISPATCH-*` and `Plans/RETURN-*` are the dated record, with evidence;
+- `Plans/RELAY-QUEUE.md` holds the Codex/DeepSeek relays.
+
+When this file and a source disagree, the source wins. Check the source, then fix this file.
+
+## How to resume as PM (read in this order)
+1. This file.
+2. `CLAUDE.md`, especially: merge holds, OT-58 landing, cross-family review routing, the prior-art rules.
+3. The `OPEN-THREADS.md` rows for the threads below.
+4. Open PRs: `gh api "repos/SecondStageTurbine/LogansOS/pulls?state=open&per_page=100"`.
+5. Notifications: seats report by scheduled message into the PM session.
+
+## How the PM works (mechanics)
+- **Messaging a Claude seat:** a one-shot scheduled task bound to the seat's session (`create_trigger` with
+  `persistent_session_id`, `run_once_at` 1-2 minutes ahead; get the time with `date -u -d '+2 min'`). Replies
+  arrive as notifications to the PM session.
+- **Codex/DeepSeek seats:** append `RELAY <n> | <coder> | <model> | <effort> | <dispatch path> | <section/desc>` to
+  `Plans/RELAY-QUEUE.md` on `main`. The runner on J.c.'s PC picks it up. RETURNs come back on `codex/<...>` branches;
+  the PM banks them onto `main` and annotates the relay line `**RETURNED <date>:** ...`.
+- **Muse (Gwen):** J.c. runs it on a `Plans/DISPATCH-*-muse.md` file and pastes the RETURN to the PM, who banks it
+  (no names or personal details from the paste go into the repo).
+- **Landing a PR (OT-58):** assemble onto current `main` with `scripts/batch-assemble.sh`, prove tree identity of
+  the gated SHA's code subtrees against the assembled tree, check the own-stat and that nothing is deleted, push,
+  comment, close. Kernel-touching: full tier on the exact head plus the cross-family review(s).
+- **Before every push to this public repo:** scan for personal details (names other than J.c., addresses,
+  hostnames, serials, LAN addresses). Never write the scan's patterns into the repo.
+- **Commit trailer:** the Co-Authored-By and Claude-Session lines. No model identifiers anywhere in repo text.
+
+## The seats (Claude sessions)
+| Seat | Session | Lane | Now |
+|---|---|---|---|
+| D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | #129 S2: fixing check 7 per the PM's ruling (a): a display list strictly after the script's log stamp. Then Janus re-checks check 7 only. Next rung: S3. |
+| J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 F1a: fixing the paste's cleanup (bounded retry on EAGAIN, then an honest new message row). Then Janus re-checks, and Chad checks the new row's wording. After #114 lands: the F1b dispatch (Files on libneo and the WM, absorbing E2b). Holds #110 and #102 for their reviews. |
+| K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | Phase 1 THINK: PR #130. Then the RNG seed path (Muse review), the Intel-assumption fixes, the AMD-like QEMU rehearsal, EHCI, the runbook. The laptop arrives in a few days; its internal disk may be overwritten. |
+| L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | Phase 1 THINK: PR #131. Rungs A0-A5. Typing first-class; layered memory is A2's design input. |
+| M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | Phase 1 gap THINK, in progress. The windowed desktop stays; the intent layer goes on top. Agrees the data seam with Seat L through the PM. |
+
+Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since 2026-11-13. Their open work is
+listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
+
+## Relays (Codex/DeepSeek)
+**Next relay number: 444.**
+
+| Relay | Coder | What | State |
+|---|---|---|---|
+| 441 | Chad | #110 narrow re-check of F1-F4 at `c51306b1` | queued |
+| 442 | Janus | #102 test-only discriminator review at `f2858a13` | queued |
+| 443 | Jarvis | OT-126 Arthur's voice research | queued |
+
+Coming when their fixes land: Janus re-checking #129's check 7; Janus re-checking #114's cleanup, plus Chad on the
+new row's wording.
+
+## PRs in flight
+| PR | Lane | Head | Waiting on |
+|---|---|---|---|
+| #129 | OT-61 S2 | `e94fa937` (fix in progress) | Seat D's check-7 fix, the full tier, then Janus's narrow re-check. Janus's relay 437 passed the rest, including the CP rows. |
+| #114 | OT-88 F1a | `33708872` (fix in progress) | Seat J's cleanup fix, then Janus and Chad. Host-only: push-CI is the gate. |
+| #110 | OT-100 R3 | `c51306b1` | Relay 441. Muse PASS, all 6 items. Full tier green (47236795043). |
+| #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Relay 442. Full tier green (47237635072). |
+| #130 | OT-123 THINK | `6eabf5e7` | PM read. Docs only. |
+| #131 | OT-125 THINK | `b6f67d9d` | PM read. Docs only. |
+
+### Parked (no active seat; pick up when a seat frees)
+- **#108** A3p, the WM's parked loop: head `6994b632`. Ready for Janus's narrow re-check of relay 412's guard 2
+  (Seat I's last note, 2026-11-13).
+- **#115** OT-101, NeoFS's namespace lock: head `f3a11ee9`, after the PM backed out a change that reddened shard 4.
+  Needs a fresh full-tier run and a rebase.
+
+## J.c.'s decisions on 2026-12-04 (newest last)
+- Bought the Lenovo 80E3. One dedicated seat (K) makes the first boot work. A non-RDRAND seed path is in scope.
+- USB 2-only ports: build EHCI. The Lenovo's internal disk may be overwritten.
+- Start the Radeon research (OT-124). Ship AMD's GPU firmware, video decode and encode included.
+- The project had drifted toward catch-up apps: start Arthur acts (OT-125, Seat L), Arthur's voice (OT-126) and the
+  interface (OT-127, Seat M).
+- The windowed desktop and typing stay first-class. Muse's layered memory is the model for Arthur's memory.
+- Keep this PM state file.
+
+## Open questions for J.c.
+None right now. Expected soon:
+- from Seat L: which local model Arthur runs;
+- from relay 443: which voice;
+- from Seat M: look-and-feel choices, shown as pictures.
