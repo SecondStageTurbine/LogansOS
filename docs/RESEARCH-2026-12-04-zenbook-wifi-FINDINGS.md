@@ -2,7 +2,7 @@
 # RESEARCH — Wi-Fi on the Zenbook S14: the Intel BE211 (8086:E340, CNVi), the firmware, and the path to a driver
 
 **Date:** 2026-12-04 · **Dispatch:** relay 479 (OT-131, research only, no code) · **Branch:** `prometheus/zenbook-wifi-research`
-**Status:** §1–4 complete; §5–8 in progress (each section committed as finished).
+**Status:** §1–5 complete; §6–8 in progress (each section committed as finished).
 
 ## 0. Method and evidence marking
 
@@ -871,5 +871,425 @@ larger half. [U — planning judgement from the reads above]
 
 ---
 
-*§5 (trap bank), §6 (containment), §7 (ladder and cost), §8
+## 5. Trap bank (the driver trap-mining rule)
+
+Documented field traps for this device family, pre-seeded before any hardware run, each
+with the discriminator a blind run would need (dispatch §5; CLAUDE.md trap-mining and
+blind-hardware rules). Traps are gathered from the Linux `iwlwifi` source at the pinned
+commit, its commit history (GitHub API, `torvalds/linux`, path-filtered listings for
+`cfg/sc.c` — all 40 returned — and `mld/` — the 100 most recent, keyword-filtered), and
+the negative BSD result of §3.7. Bug trackers were not searched directly; recent fix
+commits stand in as the proxy [U gap]. OSDev was attempted and is **blocked**: both the
+wiki search page and its MediaWiki API returned HTTP 403 on 2026-12-04, so no OSDev
+material is included [S for the 403 observation; U gap for the source itself].
+
+*Read for this section:* `cfg/sc.c` (whole); `mld/fw.c` (:105–264), `mld/iface.c`
+(:778–867), `mld/coex.c` (:1–28), `mld/d3.c` (:1606, :1629–1650, :1690–1702),
+`mld/tx.c` (:734–737, :1317–1318), `mld/tlc.c` (:497–518), `mld/mac80211.c`
+(:1510–1521, :1541–1552, :1925, :2920–2999 from §4); `pcie/rx.c` (:1952–1993),
+`pcie/trans-gen2.c` (:345, :398–472, :487–560), `pcie/tx.c` (:1005–1034),
+`pcie/trans.c` (:1009–1059), `pcie/internal.h` (:1109–1132), `pcie/drv.c`
+(:1291–1308), `pcie/tx-gen2.c` (:18–77); `dvm/mac80211.c` (:104–120), `dvm/main.c`
+(:801–809), `dvm/tx.c` (:336–338, :1294–1321), `dvm/rxon.c` (:1395–1406),
+`dvm/ucode.c` (:288–320 from §4); `iwl-nvm-parse.c` (:393–399, :1113–1117,
+:1417–1437); `iwl-prph.h` (:371–385); `iwl-config.h` (:87, :417, :453). Grep-hit only
+(context unread — claims are limited to the matched line): `ctxt-info-v2.h`, `uefi.c`,
+`uefi.h`, `dump.c`, `devinfo.c`, `fw.c`, `debug.h`, `dhc.h`, `nvm-reg.h`, `power.h`,
+`cfg/22000.c`, `cfg/ax210.c`, `cfg/9000.c`, `cfg/7000.c`, `cfg/bz.c`. Not read:
+`fw/img.c`, `mvm/` bodies, full `dvm/` files, full `pcie/trans.c` (4386 lines), full
+`iwl-nvm-parse.c`, full `iwl-drv.c`.
+
+Stack applicability key (see §2.5 for the tree layout): **mld** = the MLO-capable stack
+the BE211 uses; **pcie** = the shared transport; **dvm/mvm** = legacy generations —
+traps read there are historical or pattern-level unless noted.
+
+### 5.A Firmware load and ALIVE timing
+
+**A1. ALIVE is a notification delivered on the RX path, with a 2-second budget.**
+`MLD_ALIVE_TIMEOUT (2 * HZ)` and `MLD_INIT_COMPLETE_TIMEOUT (2 * HZ)` — [S
+`mld/fw.c:202–203`]; the wait is a notification wait around `iwl_trans_start_fw` — [S
+`mld/fw.c:234–264`]; and "Alive notification via Rx interrupt will do the real work" —
+[S `pcie/rx.c:2005`, `:2426`]. Legacy `dvm` used a 1-second timeout (`UCODE_ALIVE_TIMEOUT
+HZ` — [S `dvm/ucode.c:288`]). *Stack:* mld + pcie (ours). *Trap:* treating ALIVE as a
+pure register/doorbell wait; if the RX interrupt path is broken, ALIVE times out even
+though firmware came up. *Discriminator:* on ALIVE timeout read the SecBoot status
+registers Linux prints — `UMAG_SB_CPU_1_STATUS` / `UMAG_SB_CPU_2_STATUS`,
+`WFPM_LMAC1_PD_NOTIFICATION`, `HPM_SECONDARY_DEVICE_STATE`, OTP `WFPM_MAC_OTP_CFG7_ADDR`
+/ `_DATA` — [S `mld/fw.c:211–225`]. Non-zero CPU1/2 status: firmware itself failed to
+boot. All quiet: the host RX/interrupt path is the suspect, not the silicon.
+
+**A2. The ALIVE notification is versioned, size-checked, and carries the SKU ID and
+error-table pointers.** Version 7 vs 8 dispatch with size validation and rejection on
+mismatch — [S `mld/fw.c:130–142`]; `sku_id[3]` copied with a `BUILD_BUG_ON` size check —
+[S `mld/fw.c:106–109`, `:153–161`]; LMAC1/LMAC2 error-event tables — [S
+`mld/fw.c:163–169`]; the UMAC error-table address is masked with
+`& ~FW_ADDR_CACHE_CONTROL` before use — [S `mld/fw.c:171–172`]; validity is
+`status == IWL_ALIVE_STATUS_OK` — [S `mld/fw.c:176`]. *Stack:* mld (ours). *Trap:*
+using the error-table pointer raw — it carries a cache-control bit that must be masked;
+or accepting a version-7 notification with version-8 layout. *Discriminator:* ALIVE
+received but rejected → check `status` first, then version/size; a bogus error-table
+address → mask the cache-control bits before dereferencing.
+
+**A3. The IML spin timeout is deliberately non-fatal.** The boot spin polls
+`CSR_LTR_LAST_MSG` to "keep the CPU and device busy" — [S
+`pcie/trans-gen2.c:488–490`] — and the code states: "We don't fail here even if we timed
+out - maybe we get lucky and the interrupt comes in later (and we get alive from
+firmware) and then we're all happy - but if not we'll fail on alive timeout or get some
+other error out" — [S `pcie/trans-gen2.c:497–501`]. *Stack:* pcie (shared). *Trap:*
+aborting the boot on an IML spin timeout. *Discriminator:* IML spin timeout alone is not
+a failure signal; the authoritative verdict is the subsequent ALIVE wait (A1). A blind
+run must carry through to ALIVE before declaring the boot dead.
+
+**A4. Stale rfkill/CMD_BLOCKED handshake bits must be cleared before start.**
+"make sure rfkill handshake bits are cleared": `CSR_UCODE_DRV_GP1_CLR` is written with
+`CSR_UCODE_SW_BIT_RFKILL` and `CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED` — [S
+`pcie/trans-gen2.c:552–555`]. *Stack:* pcie (shared). *Trap:* leftovers from a previous
+session (or a crashed driver) blocking the new boot. *Discriminator:* start hangs or
+firmware never sees commands → read `CSR_UCODE_DRV_GP1` before clearing; a set
+SW_BIT_RFKILL or CMD_BLOCKED bit explains it.
+
+**A5. AMT can own the device; card preparation then fails.** "This may fail if AMT took
+ownership of the device": `iwl_pcie_prepare_card_hw` failure logs "Exit HW not ready" and
+returns `-EIO` — [S `pcie/trans-gen2.c:516–521`]. *Stack:* pcie (shared). *Trap:*
+debugging silicon when platform management technology holds the CNV. *Discriminator:*
+HW-not-ready at boot on a machine whose BIOS enables AMT/ME Wi-Fi ownership → check
+platform AMT state first. [U] whether this Zenbook's BIOS exposes AMT for the CNV — not
+checked.
+
+**A6. Stop/start race: never start firmware after `stop_device`.** "Someone called
+stop_device, don't try to start_fw" — the `trans_pcie->is_down` check — [S
+`pcie/trans-gen2.c:544–550`]. *Stack:* pcie (shared). *Discriminator:* a start that fails
+immediately after a reset/recovery sequence → check the down flag, not the hardware.
+
+**A7. The cfg firmware prefixes are not the loaded file names.** `cfg/sc.c` still
+declares `iwlwifi-sc-a0-wh-a0` and `iwlwifi-sc2-a0-wh-a0` prefixes — [S
+`cfg/sc.c:20`, `:22`] — but the driver rejects WH A-step RF outright ("WH A step is not
+supported" — [S `iwl-drv.c:342–346`, §1.4]) and the files that actually ship are the
+`wh-b0`/`wh-c0` names (§1.4, linux-firmware). Commit history confirms a scheme change:
+`5f708ccc "wifi: iwlwifi: add a new FW file numbering scheme"` (cfg/sc.c path history,
+GitHub API). *Stack:* naming trap, any stack. *Discriminator:* firmware-file-not-found at
+load → enumerate the actual directory names (`…-wh-b0-c109` class), never the cfg table.
+
+### 5.B The "NIC not ready" class
+
+**B1. An all-ones register read means hardware gone.** `inta == 0xFFFFFFFF` → "HARDWARE
+GONE??" — [S `pcie/rx.c:1954`]. *Stack:* pcie (shared). *Discriminator:* any register
+read returning `0xFFFFFFFF` on this bus → the device is off the bus (power, reset, or
+link down); stop reading and escalate, do not spin retrying.
+
+**B2. Host commands are gated on a dead-transport status; FW state is never cleaned up
+on a dead device.** `STATUS_TRANS_DEAD` → `-ENODEV` before any host command — [S
+`pcie/tx.c:1009–1011`]. D3 resume failure: "Avoid sending commands if the FW is dead" →
+`iwl_trans_notify_fw_error` instead of commands — [S `mld/d3.c:1637–1643`]. D3 suspend
+failure: "We are going to stop the FW. Avoid sending commands in that flow" — [S
+`mld/d3.c:1691–1696`]. Commit `1c031ac5 "wifi: iwlwifi: mld: Do not cleanup FW state
+when the device is dead"` (mld/ history, GitHub API). *Stack:* mld + pcie (ours).
+*Discriminator:* command timeouts during recovery → check the dead/status bits before
+sending anything; a recovery path that touches FW state on a dead device is itself a bug
+class with a recorded fix.
+
+**B3. RFKILL is an inverted CSR bit read, with a debug override and a lock discipline.**
+`iwl_is_rfkill_set`: `debug_rfkill == 1` forces true; otherwise the result is
+`!(CSR_GP_CNTRL & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW)` — note the inversion, the flag
+set means *not* killed — [S `pcie/internal.h:1116–1127`]. `iwl_pcie_check_hw_rf_kill`
+edge-detects `STATUS_RFKILL_OPMODE` and reports transitions — [S `pcie/trans.c:1009–1031`];
+it runs at boot after interrupts are enabled, returning `-ERFKILL` when the platform
+switch is set and `run_in_rfkill` is false — [S `pcie/trans-gen2.c:537–542`]. Enabling
+the rfkill interrupt "must be locked to avoid processing a possible rfkill interrupt
+while in iwl_pcie_check_hw_rf_kill()" — [S `pcie/drv.c:1297–1305`]. On SC the APMG-register
+RFKILL read is skipped entirely (gated by `!apmg_not_supported` — [S
+`pcie/rx.c:1694–1698`]), so the CSR read is the path. *Stack:* pcie (shared) + mld.
+*Discriminator:* `-ERFKILL` at boot → read `CSR_GP_CNTRL` bit `HW_RF_KILL_SW`; also check
+for a stale rfkill handshake bit (A4) before believing the platform switch.
+
+**B4. The interrupt-cause table is the contract for causes that must be acknowledged.**
+The common causes list: FH level — `D2S_CH0`, `D2S_CH1`, `S2D`, `FH_ERR`; HW level —
+`ALIVE`, `WAKEUP`, `RESET_DONE`, `TOP_FATAL_ERR`, `CT_KILL` (thermal), `RF_KILL` — [S
+`pcie/trans.c:1049–1059`]. *Stack:* pcie (shared). *Discriminator:* an unhandled cause
+storms (D2); a blind run should enumerate this table and verify each cause is read and
+acknowledged, including the FH-level ones that do not appear in the HW mask.
+
+### 5.C Power and reset ordering
+
+**C1. SC has no APMG: do not copy the APMG power sequence.**
+`apmg_not_supported = true` — [S `cfg/sc.c:30`]. Consequences in source: the
+`apmg_wake_up_wa` flag is set only for 7000-family parts [S-grep `cfg/7000.c:59`], and
+the wake path is a no-op when unset — [S `pcie/tx.c:1013–1014`]; the
+`cmd_hold_nic_awake` machinery exists only for `apmg_wake_up_wa` families — [S
+`pcie/tx.c:1016–1033`, `pcie/internal.h:427`, `:550` grep]; APMG-register RFKILL reads
+are skipped (B3); VAUX/VMAIN power-source handling is gated [S-grep `pcie/trans.c:187–197`].
+*Stack:* pcie (shared), SC-specific effect. *Trap:* on APMG families the NIC must be
+woken before every host command "to make sure that the firmware will see the host
+command" [S `pcie/tx.c:1016–1021`]; SC has a different power model (PCIe L1 + LTR, C2)
+and this machinery is absent — copying it imports dead code and false diagnoses.
+*Discriminator:* a host command invisible to firmware on SC → do not debug APMG; check
+L1 entry/LTR state and the GP1 handshake bits (A4) instead.
+
+**C2. SC's power-timing knobs are family-specific, and the LTR boot workaround is not
+one of them for SC.** `pcie_l1_allowed = true` — [S `cfg/sc.c:29`];
+`ltr_delay = IWL_CFG_TRANS_LTR_DELAY_2500US` — [S `cfg/sc.c:81`]; `xtal_latency = 12000`
+and `low_latency_xtal = true` — [S `cfg/sc.c:79–80`]; `integrated = true` — [S
+`cfg/sc.c:77`]. The ~250 µs LTR boot workaround ("To workaround hardware latency issues
+during the boot process, initialize the LTR to ~250 usec. Firmware initializes this again
+later") is applied only to AX210/22000-class parts — [S `pcie/trans-gen2.c:417–443`].
+`xtal_latency` varies per family and variant: 22000 carries 500/1820/12000 — [S-grep
+`cfg/22000.c:74`, `:84`, `:94`]; ax210 500 — [S-grep `cfg/ax210.c:85`, `:96`]; 9000
+650/2820/670 — [S-grep `cfg/9000.c:79`, `:87`, `:95`]. *Stack:* cfg + pcie. *Trap:*
+copying another family's LTR/xtal timings, or applying the non-integrated AX210
+workaround to an integrated CNV part. *Discriminator:* timing-dependent boot or L1-exit
+failures → compare the family's `ltr_delay`/`xtal_latency` against whatever was copied;
+SC's 12000 / 2500 µs are the largest values seen in this tree.
+
+**C3. The watchdog budget on SC is the long one.** `wd_timeout = IWL_LONG_WD_TIMEOUT`
+— [S `cfg/sc.c:27`] — defined as `10000` — [S `iwl-config.h:87`]. *Stack:* cfg.
+*Discriminator:* firmware self-recovery windows on SC are ~10 s; a blind run's
+command/recovery timeouts must not be shorter than the family's watchdog budget, or the
+driver will declare dead a device that is still recovering.
+
+**C4. D3 suspend/resume ordering traps.** Resume: the notification wait is registered
+*before* `iwl_trans_d3_resume`, failure routes to `notify_fw_error` (not commands), and
+the d3 notification is awaited with `IWL_MLD_D3_NOTIF_TIMEOUT (HZ / 3)` ≈ 333 ms — [S
+`mld/d3.c:1629–1648`, `:1606`]. Suspend: on success, async notifications are cancelled —
+"Async notification might send hcmds, which is not allowed in suspend" — and
+`fw_status.in_d3` is set — [S `mld/d3.c:1696–1700`]. Resume-data traps (grep-hit only,
+context unread): resume data carries gtk/igtk/bigtk from FW — [S-grep `mld/d3.c:123–125`];
+"v5 format - validate before conversion" — [S-grep `mld/d3.c:709`]; SSIDs inverted in
+scan results — [S-grep `mld/d3.c:1444`]; suspend if FW sent frames — [S-grep
+`mld/d3.c:1359`]. *Stack:* mld (ours). *Discriminator:* D3 resume failure → was the d3
+notification received within ~333 ms? was the resume-data version validated before
+conversion? were async notifications cancelled before suspend? Each is a distinct cause.
+
+**C5. The boot interrupt dance is an ordered sequence, not a list.** In `start_fw`
+[S `pcie/trans-gen2.c:523–560`]: enable the rfkill interrupt → write `CSR_INT =
+0xFFFFFFFF` (clear all) → disable interrupts, because the rfkill handler "may very well
+be running" → `iwl_pcie_synchronize_irqs` → check hw rfkill → check `is_down` → clear the
+GP1 handshake bits (A4) → clear `CSR_INT` **again** → enable host interrupts →
+`nic_init`. *Stack:* pcie (shared). *Discriminator:* an interrupt storm or a missed cause
+during boot → verify the driver followed this exact order, especially the two `CSR_INT`
+clears and the synchronize step between enabling and disabling.
+
+### 5.D Interrupt discipline
+
+**D1. `CSR_INT` is an OR of FH and HW status bits.** "some bits of CSR_INT are the OR of
+bits of CSR_FH_INT_STATUS" — [S `pcie/rx.c:1964–1966`]. *Stack:* pcie (shared).
+*Discriminator:* a cause appears in `CSR_INT` but not in the HW mask registers → check
+the FH-level status before concluding a spurious interrupt.
+
+**D2. Hardware bug in the interrupt mask: masked causes can fire; the workaround ACKs
+everything.** Two recorded bugs: e.g. `CSR_INT_BIT_SCD` can fire even when disabled in
+`CSR_INT_MASK`, and an ICT-handling bug can cause unmasked interrupts not to be detected;
+the workaround writes `CSR_INT = inta | ~inta_mask` — acknowledge every possible
+interrupt, masked or not — [S `pcie/rx.c:1967–1975`]. *Stack:* pcie (shared). *Trap:*
+"fixing" the mask programming instead of ACKing; or chasing a storm as a driver bug.
+*Discriminator:* an interrupt storm from a cause the mask should block → this is the
+recorded hardware bug; ACK the full inverse mask and move on.
+
+**D3. HW_ERR handling order: disable interrupts first.** On `CSR_INT_BIT_HW_ERR`,
+interrupts are disabled *before* the error is handled — [S `pcie/rx.c:1984–1991`].
+*Stack:* pcie (shared). *Discriminator:* errors escalating or state corrupting during
+HW_ERR handling → interrupts were not quiesced first; the order is part of the fix.
+
+**D4. The cause table includes fatal and thermal causes.** `TOP_FATAL_ERR` and `CT_KILL`
+(critical-temperature kill) are in the common list — [S `pcie/trans.c:1057–1058`].
+*Stack:* pcie (shared). *Discriminator:* `CT_KILL` → thermal event, not a driver bug;
+`TOP_FATAL_ERR` → full reset required, no in-place recovery. [U] whether CT_KILL is
+wired on this specific module — not checked.
+
+### 5.E TX-path hardware bugs
+
+**E1. FH hardware bug: transmit blocks crossing the 4 GB boundary.**
+`iwl_txq_crosses_4g_boundary` — [S `pcie/tx-gen2.c:73`]; a workaround page is allocated,
+DMA-mapped, and chained — [S `pcie/tx-gen2.c:18–51`]; `iwl_txq_gen2_set_tb_with_wa`
+applies "FH HW bug workaround if necessary" — [S `pcie/tx-gen2.c:53–77`]. *Stack:* pcie
+(ours — the BE211 uses the gen2 transport, §3). *Discriminator:* TX hangs or corrupted
+frames only with large buffers or high-memory addresses → check the 4 GB boundary
+condition; the workaround is address-dependent, not queue-dependent.
+
+**E2. Aggregation limits can crash some APs.** `max_tx_aggregation_subframes =
+LINK_QUAL_AGG_FRAME_LIMIT_DEF` is commented out: "Including the following line will crash
+some AP's" — [S `dvm/mac80211.c:104–109`]. *Stack:* legacy dvm — pattern-level, but the
+AP side tolerating only some aggregation configurations is a current-class risk.
+*Discriminator:* association succeeds but throughput collapses or the AP deauthenticates
+under load → lower the advertised aggregation limit and retest; never assume the
+firmware default is safe against every AP.
+
+**E3. Firmware queue-mapping bug in the block-ack response (tolerated uCode bug).**
+When `scd_flow != agg->txq_id`: "FIXME: this is a uCode bug which need to be addressed,
+log the information and return for now. Since it is can possibly happen very often and in
+order not to fill the syslog, don't use IWL_ERR or IWL_WARN" — [S `dvm/tx.c:1302–1314`].
+*Stack:* legacy dvm; pattern-level. *Discriminator:* block-ack handling seeing a
+queue-ID mismatch → tolerate and log at debug level; this is a known firmware bug class,
+not host-side corruption. [U] whether the same bug persists in SC-era firmware — not read.
+
+**E4. Management-TX failure triggers an antenna toggle.** `iwl_mld_toggle_tx_ant` is
+called on mgmt TX failure — [S `mld/tx.c:1317–1318`]. *Stack:* mld (ours). *Discriminator:*
+management frames fail while data works → suspect antenna/path selection; the driver's
+own recovery is an antenna toggle, so a blind run should observe both paths before
+concluding a firmware fault.
+
+**E5. 11w/MFP is unsafe with software crypto.** MFP is enabled only if firmware
+advertises it *and* software crypto is disabled: "firmware will interpret some mgmt
+packets, so enabling it with software crypto isn't safe" — [S
+`dvm/mac80211.c:115–120`]. *Stack:* legacy dvm; directly relevant to the §4.3
+supplicant/crypto decision. *Discriminator:* a PMF-protected network fails to associate →
+check (a) the firmware capability advertisement and (b) whether key handling is host-side;
+the combination of firmware mgmt interpretation with host crypto is the known-unsafe one.
+
+### 5.F Bluetooth coexistence on the same module
+
+**F1. In mld, coexistence is firmware-managed with a host profile command.**
+`iwl_bt_coex_cmd` sends mode `BT_COEX_NW` with
+`enabled_modules = BT_COEX_MPLUT_ENABLED | BT_COEX_HIGH_BAND_RET` — [S `mld/coex.c:6–24`];
+`iwl_mld_handle_bt_coex_notif` handles firmware coexistence notifications — [S
+`mld/coex.c:24–28`]. *Stack:* mld (ours). *Discriminator:* BT audio degrades under Wi-Fi
+load → verify the coex profile command was sent and notifications are being handled; if
+firmware manages coexistence, host-side BT scheduling is not the fix.
+
+**F2. Legacy trick: kick the firmware's BT state machine.** The iwlagn-era workaround
+sends `IWL_BT_COEX_ENV_OPEN` then `IWL_BT_COEX_ENV_CLOSE` with
+`BT_COEX_PRIO_TBL_EVT_INIT_CALIB2` to force the uCode BT state machine to change — [S
+`dvm/main.c:801–809`] (marked FIXME in source). *Stack:* legacy dvm — historical,
+pattern-level. *Discriminator:* (pattern) coexistence stuck at a bad profile → a
+state-machine reset command may unstick it; do not copy the exact legacy sequence.
+
+**F3. Same-module topology.** The BE211's Bluetooth is a separate PCI function
+(`8086:E376`, 00:14.7 — §1): Wi-Fi and BT share the module and antenna path, so
+coexistence handling is not optional even though BT is a different function. [SM §1; U]
+the BT transport details for this module are not read.
+
+### 5.G Regulatory and SAR
+
+**G1. Indonesia SKU: a wrong OTP reg domain makes firmware sysassert.** The OTP reg
+domain erroneously allows wide channels in 5 GHz and "firmware throws a sysassert"; the
+SKU is bits 1–4 of the subsystem ID (5 or 9); the NVM hw section is big-endian — [S
+`iwl-nvm-parse.c:1417–1437`] (a 7000-family workaround, but the class — OTP/reg-domain
+mismatch crashing firmware — is family-independent). *Stack:* NVM parse (pattern-level
+for us). *Discriminator:* firmware crash right after regulatory/NVM init on a specific
+subsystem ID → check SKU-bits workaround tables; and verify endianness of the hw NVM
+section before parsing — a classic misread.
+
+**G2. `NO_WIDE_IN_5GHZ` strips wide-channel flags.** `IWL_NVM_SBANDS_FLAGS_NO_WIDE_IN_5GHZ`
+strips 40/80/160 MHz flags in 5 GHz — [S `iwl-nvm-parse.c:393–399`]. *Stack:* NVM parse
+(pattern-level). *Discriminator:* 5 GHz shows only 20 MHz channels → check this NVM band
+flag before blaming the AP or the radio.
+
+**G3. Band-dependent capability bits copied across bands.** "NAN HE capabilities copied
+from 2.4GHz have band-dependent bits" — [S `iwl-nvm-parse.c:1113–1117`] (FIXME in
+source). *Stack:* NVM parse (pattern-level). *Discriminator:* odd capability
+advertisements on one band → audit band-dependent bits in the parsed NVM.
+
+**G4. CCA 40 MHz workaround: an AP width change forces a disconnect.** When a 2.4 GHz AP
+drops from 40 MHz, the driver strips the HT `IEEE80211_HT_CAP_SUP_WIDTH_20_40` and HE
+`CHANNEL_WIDTH_SET_40MHZ_IN_2G` capability bits and calls `ieee80211_disconnect` — [S
+`mld/iface.c:778–822`]; the state machine is `CCA_40_MHZ_WA_NONE/RECONNECT/RESET` — [S
+`mld/iface.h:135–137`, `:175`, `:288`], reset from the mac80211 path — [S
+`mld/mac80211.c:1925`]; an MVM twin exists — [S-grep `mvm/mac80211.c:3528+`]. *Stack:*
+mld (ours). *Trap:* treating the resulting disconnect as a fault. *Discriminator:* a
+2.4 GHz connection drops exactly when the AP changes channel width → this workaround
+class; in Linux the disconnect is expected WA-driven behavior.
+
+**G5. SAR/TAS limits come from BIOS/NVM/firmware, not the host.** Grep-hit only
+(context unread): per-lmac `sar_limit` and `TAS_DISABLED_DUE_TO_SAR_6DBM` — [S-grep
+`debug.h`]; `sar_limit_ant_a`/`sar_limit_ant_b` — [S-grep `dhc.h`];
+`SAR_OFFSET_MAPPING_TABLE_CMD 0x4` — [S-grep `nvm-reg.h`];
+`IWL_TX_POWER_MODE_SET_SAR_TIMER` plus BIOS values — [S-grep `power.h`]. *Stack:*
+pattern-level. *Discriminator:* TX power capped below the module's rating → SAR/TAS
+state; query the firmware's power-mode/SAR tables rather than overriding host-side.
+
+**G6. The regulatory command API is versioned.** Commit `974cbad4 "wifi: iwlwifi:
+regulatory: add LARI_CONFIG_CHANGE command v14 support"` and `ac8227e3 "wifi: iwlwifi:
+mld: add debug log after AP type command"` (mld/ history, GitHub API). *Stack:* mld +
+command layer. *Discriminator:* a regulatory command rejected → check the command version
+against the firmware API version negotiated at ALIVE (§3); regulatory commands gain
+versions and AP types over time.
+
+### 5.H CNVi-specific traps
+
+**H1. The CNVi aux-chip register carries the product identity.** `CNVI_AUX_MISC_CHIP`
+0xA200B0 holds the MAC_STEP bits and PROD_TYPE (GL 0x910 / BZ_U 0x930 / BZ_I 0x900 /
+BZ_W 0x901) — [S `iwl-prph.h:371–377`]; `hw_cnv_id` and the BZ MAC step are read from it
+— [S-grep `pcie/trans.c:4042–4054`]. *Stack:* pcie/CNVi (ours). *Discriminator:*
+family/step misdetection → read 0xA200B0 first; PROD_TYPE distinguishes U/I/W variants
+that share a PCI ID.
+
+**H2. SC reads a step-flow register after ALIVE.** For family ≥ BZ, `trans->step_urm` is
+read from `CNVI_PMU_STEP_FLOW_SC` (family ≥ SC) or `_BZ`, plus the `FORCE_URM` bit — [S
+`pcie/trans-gen2.c:408–414`]. *Stack:* pcie/CNVi (ours). *Discriminator:* URM-flow
+issues on SC → check `CNVI_PMU_STEP_FLOW_SC`; the register choice is family-gated (SC vs
+BZ), so a copied BZ flow reads the wrong register.
+
+**H3. CNVi mailbox and sequence registers.** `CNVI_MBOX_C` 0xA3400C — version read at
+boot — [S-grep `pcie/trans-gen2.c:345`]; `CNVI_SCU_SEQ_DATA_DW9` 0xA27488 — [S-grep
+`iwl-prph.h:382`, printed in the FW dump — S-grep `fw.c:340–341`];
+`CNVI_SCU_REG_FOR_ECO_1` 0xA26EF8 with WIAMT_KNOWN/PRESENT — [S-grep
+`iwl-prph.h:384–385`], ECO check — [S-grep `pcie/trans.c:4167–4170`]. *Stack:*
+pcie/CNVi (ours). *Discriminator:* boot failure on a CNV platform → dump these three
+registers; a WIAMT "known" flag indicates a silicon-ECO condition the driver must honor.
+
+**H4. CNVi channel lengths and equivalence.** `cnvi_to_cnvr` / `cnvr_to_cnvi` channel
+lengths — [S-grep `ctxt-info-v2.h:181–182`]; `cnvi_eq_channel` equivalence check —
+[S-grep `uefi.c:420`, `uefi.h:77`]. *Stack:* pcie/CNVi (ours). *Discriminator:* context
+or channel misalignment between host and CNVi → verify the channel-length constants
+before debugging the ring logic.
+
+**H5. Pre-CNVI debug assumptions are traps on CNVi.** "check below only works for old
+(pre-CNVI) devices" — [S-grep `devinfo.c:279`]; the FSEQ dump order includes CNVI IDs
+(`FSEQ_CNVIO_INIT_VERSION`, `FSEQ_CNVI_ID`, `CNVI_AUX_MISC_CHIP`,
+`FSEQ_PREV_CNVIO_INIT_VERSION`) — [S-grep `dump.c:340–350`]. *Stack:* debug/dump
+(pattern-level). *Discriminator:* a debug register read returns garbage on this module →
+check whether the register is pre-CNVI-only before concluding corruption.
+
+**H6. SC is integrated: non-integrated workarounds do not apply.** `integrated = true` —
+[S `cfg/sc.c:77`]; the LTR boot workaround is gated on AX210/22000-class non-integrated
+parts (C2). *Stack:* cfg. *Discriminator:* copying a workaround table from another
+family → check the `integrated` flag and the gating condition first.
+
+### 5.I Scan and lifecycle races
+
+**I1. Scan stop/cancel after driver self-stop must be a no-op.** `cancel_hw_scan` and
+`sched_scan_stop` may arrive after the driver already stopped the scan; the code "simply
+return[s] if the scan is not running" — [S `mld/mac80211.c:1510–1521`, `:1541–1552`]
+(two recorded race sites). *Stack:* mld (ours). *Discriminator:* a scan-stop error when
+no scan is running → check scan-running state first; this is a documented race, not a
+fault.
+
+**I2. Error-recovery buffers can be missing or leak.** Commits `d9504926 "wifi: iwlwifi:
+mld: avoid leaking error recovery buffer"` and `c5dda123 "wifi: iwlwifi: mld: log error
+when missing a recovery buffer"` (mld/ history, GitHub API). *Stack:* mld (ours).
+*Discriminator:* an incomplete error dump after a firmware error → the recovery-buffer
+path failed; log it and do not assume the dump is complete.
+
+**I3. Notification parsing is a live fix site: validation fallbacks and boundary checks.**
+Commits `c5aeb114 "fix read in wake packet notification handler"`, `405ff50b "fix
+validation fallback in iwl_mld_notif_is_valid"`, `402620cd "fix an off-by-1 boundary
+check"` (mld/ history, GitHub API). *Stack:* mld (ours). *Discriminator:* a notification
+mishandled → validate version, size, and the fallback path; these bug classes are still
+being fixed in current code, so a from-scratch parser should assume the first
+implementation will have them and instrument accordingly.
+
+### 5.J Naming and structural traps (cross-reference §2.5)
+
+**J1. Three driver generations live in one tree.** `dvm/` (iwlagn-era legacy), `mvm/`
+(older MVM), `mld/` (current, MLO-capable — the BE211's stack); `pcie/` is the shared
+transport. Traps read from `dvm/` or `mvm/` are historical or pattern-level unless marked
+shared (E2, E3, F2, E5 are examples). [S tree layout; §2.5 detail.]
+
+**J2. cfg prefixes vs loaded names.** See A7 — the cfg table and the filesystem disagree
+by design after the numbering-scheme change.
+
+**J3. Core-version support ranges move; old firmware files get rejected.** Commits
+`719d11f5 "stop supporting core101"`, `982b8a36 "stop supporting cores 97 to 100"`,
+`5d94c61c "remove SC2F firmware support"`, `f4cc1930 "bump maximum core version for
+BZ/SC/DR to 109"` (cfg/sc.c history, GitHub API). SC's range is min API 102 / max 109 —
+[S `cfg/sc.c:13–16`]. *Discriminator:* an old firmware file is rejected → check the
+supported core range, not the file's existence; pinning a firmware version (the AMD-model
+rule, §2) must pin inside the supported range.
+
+**J4. No BSD source covers this device.** `iwx` does not support SC/BE211 (§3.7), so the
+trap bank for this family is Linux-only; there is no second-vendor cross-check available
+for SC-era traps. [SM §3.7.]
+
+---
+
+*§6 (containment), §7 (ladder and cost), §8
 (recommendation) follow, each committed on completion.*
