@@ -168,3 +168,167 @@ fn a_deadline_already_passed_still_takes_a_ready_peer() {
     let r: Result<(), LendError<()>> = lend(&mut peer, 0, clock(1), || Ok(()));
     assert_eq!(r, Ok(()));
 }
+
+// ── #138 re-check (Chad 3): the permission lend's decision byte ──────────────
+
+mod decided {
+    use super::super::atrium_lend::{
+        DecidedGrantIo, Decision, LEND_GRANT, LEND_NONE, LendError, LendIo, Step, Try, lend,
+    };
+    use std::cell::Cell;
+
+    /// Arthur's side and the WM's state: the lock (set by the WM's `between`,
+    /// which serves it), what the WM sent, and whether it granted.
+    struct Wm<'a> {
+        locked: &'a Cell<bool>,
+        /// How many tries of `R` (and of the decision byte) answer `NotReady`.
+        ready_waits: u32,
+        byte_waits: u32,
+        sent: Vec<u8>,
+        granted: u32,
+        decision: Decision,
+    }
+
+    struct Chan<'a, 'b>(&'b mut Wm<'a>);
+
+    impl DecidedGrantIo for Chan<'_, '_> {
+        fn may(&mut self) -> bool {
+            !self.0.locked.get()
+        }
+        fn try_send(&mut self, byte: u8) -> Try {
+            if self.0.byte_waits > 0 {
+                self.0.byte_waits -= 1;
+                return Try::NotReady;
+            }
+            self.0.sent.push(byte);
+            Try::Done
+        }
+        fn grant(&mut self) -> Try {
+            self.0.granted += 1;
+            Try::Done
+        }
+    }
+
+    impl LendIo for Wm<'_> {
+        fn try_offer(&mut self) -> Try {
+            Try::Done
+        }
+        fn try_control(&mut self, expected: u8) -> Try {
+            if expected == b'R' && self.ready_waits > 0 {
+                self.ready_waits -= 1;
+                return Try::NotReady;
+            }
+            Try::Done
+        }
+        fn try_grant(&mut self) -> Try {
+            let mut decision = self.decision;
+            let t = decision.try_grant(&mut Chan(self));
+            self.decision = decision;
+            t
+        }
+    }
+
+    fn wm(locked: &Cell<bool>, ready_waits: u32, byte_waits: u32) -> Wm<'_> {
+        Wm {
+            locked,
+            ready_waits,
+            byte_waits,
+            sent: Vec::new(),
+            granted: 0,
+            decision: Decision::default(),
+        }
+    }
+
+    #[test]
+    fn a_lock_at_a_retry_before_the_ready_grants_nothing() {
+        // Chad 3's input: Arthur holds his `R`; the owner's Super+L is served
+        // at the WM's second retry; then `R` comes.
+        let locked = Cell::new(false);
+        let mut io = wm(&locked, 3, 0);
+        let mut retries = 0;
+        let r = lend(
+            &mut io,
+            u64::MAX,
+            || 0,
+            || -> Result<(), ()> {
+                retries += 1;
+                if retries == 2 {
+                    locked.set(true);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(r, Err(LendError::Failed(Step::Grant)));
+        assert!(
+            io.decision.refused(),
+            "the WM's choice, not Arthur's failure"
+        );
+        assert_eq!(io.sent, [LEND_NONE]);
+        assert_eq!(io.granted, 0);
+    }
+
+    #[test]
+    fn a_lock_while_the_decision_waits_is_seen_before_any_grant() {
+        // `R` came unlocked, but `G` couldn't be sent yet; the lock is served
+        // at that retry. The next try decides again: `N`, nothing granted.
+        let locked = Cell::new(false);
+        let mut io = wm(&locked, 0, 1);
+        let r = lend(
+            &mut io,
+            u64::MAX,
+            || 0,
+            || -> Result<(), ()> {
+                locked.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(r, Err(LendError::Failed(Step::Grant)));
+        assert!(io.decision.refused());
+        assert_eq!(io.sent, [LEND_NONE]);
+        assert_eq!(io.granted, 0);
+    }
+
+    #[test]
+    fn unlocked_the_grant_follows_g_with_no_retry_between() {
+        let locked = Cell::new(false);
+        let mut io = wm(&locked, 2, 0);
+        let mut retries = 0;
+        let r = lend(
+            &mut io,
+            u64::MAX,
+            || 0,
+            || -> Result<(), ()> {
+                retries += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(r, Ok(()));
+        assert!(!io.decision.refused());
+        assert_eq!(io.sent, [LEND_GRANT]);
+        assert_eq!(io.granted, 1);
+        // Only the two waits for `R` ran `between`: none between `G` and the
+        // grant (`grant` waits itself).
+        assert_eq!(retries, 2);
+    }
+
+    /// A `grant` that broke the contract (answered `NotReady`) ends the lend
+    /// as a failure instead of letting `between` run with `G` already sent.
+    #[test]
+    fn a_grant_that_isnt_ready_after_g_is_a_failure_not_a_retry() {
+        struct Late;
+        impl DecidedGrantIo for Late {
+            fn may(&mut self) -> bool {
+                true
+            }
+            fn try_send(&mut self, _: u8) -> Try {
+                Try::Done
+            }
+            fn grant(&mut self) -> Try {
+                Try::NotReady
+            }
+        }
+        let mut d = Decision::default();
+        assert_eq!(d.try_grant(&mut Late), Try::Failed);
+        assert!(!d.refused());
+    }
+}

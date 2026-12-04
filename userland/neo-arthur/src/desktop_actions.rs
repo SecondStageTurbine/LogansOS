@@ -278,21 +278,6 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             }
             Err(code) => Some(code),
         },
-        // #138 re-check (Chad 3): after the owner's pick, Arthur holds the
-        // lend's ready 40 s, with no input meanwhile, so the idle lock (30 s
-        // in the boot test) engages while the WM waits for it; the WM must
-        // not grant once the lock engaged.
-        "lenddelay" => {
-            crate::showcase_surface::HOLD_LEND_NS
-                .store(40_000_000_000, core::sync::atomic::Ordering::Relaxed);
-            let action = DesktopAction::Read {
-                path: "/neofs/notes.txt",
-            };
-            match respond(surface, action, "lenddelay", reply) {
-                Ok(()) => Some(0),
-                Err(code) => Some(code),
-            }
-        }
         "badidentity" => match bad_identity(surface) {
             Ok(()) => {
                 reply.extend_from_slice(b"(identity probe answered)");

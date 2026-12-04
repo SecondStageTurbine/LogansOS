@@ -115,13 +115,6 @@ pub const PERMISSION_WRITE: u16 = 3;
 /// `/`) is ignored.
 #[cfg(any(feature = "atrium-permission", test))]
 pub const PERMISSION_UNDO: u16 = 4;
-/// The permission lend's decision byte (#138 re-check, Chad 3). After the
-/// client's `R`, the WM sends [`LEND_GRANT`] and the grant follows, or
-/// [`LEND_NONE`] and nothing does (the lock engaged while it waited: the cap
-/// was revoked). So a lend the WM won't make ends cleanly, and the client
-/// never waits on a grant that isn't coming.
-pub const LEND_GRANT: u8 = b'G';
-pub const LEND_NONE: u8 = b'N';
 
 /// Whether `opcode` is a request verb compiled into this build.
 const fn is_request_opcode(opcode: u16) -> bool {

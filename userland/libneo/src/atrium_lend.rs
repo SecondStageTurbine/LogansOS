@@ -84,3 +84,63 @@ pub fn lend<I: LendIo, E>(
     }
     Ok(())
 }
+
+/// The permission lend's decision byte (#138 re-check, Chad 3; ADR-060
+/// amendment): after the peer's `R`, `G` and then the grant, or `N` and
+/// nothing.
+pub const LEND_GRANT: u8 = b'G';
+pub const LEND_NONE: u8 = b'N';
+
+/// The channel side of a permission lend's grant step.
+pub trait DecidedGrantIo {
+    /// Whether the grant may still go out: the cap is still the one lent,
+    /// and the screen isn't locked.
+    fn may(&mut self) -> bool;
+    /// Send one decision byte (a try).
+    fn try_send(&mut self, byte: u8) -> Try;
+    /// The grant, once `G` is sent: it waits for the peer itself (bounded),
+    /// so it is `Done` or `Failed`, never `NotReady`. A retry would run the
+    /// WM's `between`, which serves the lock, between `G` and the grant.
+    fn grant(&mut self) -> Try;
+}
+
+/// The grant step of a permission lend, as [`LendIo::try_grant`] runs it:
+/// until `G` is sent, every try asks [`DecidedGrantIo::may`] first (a lock
+/// that engaged at any earlier retry is seen); `false` sends `N` and the
+/// lend ends as [`Decision::refused`], never as the peer's failure. Once `G`
+/// is sent, the grant follows with no retry between.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Decision {
+    granting: bool,
+    refused: bool,
+}
+
+impl Decision {
+    pub fn try_grant<I: DecidedGrantIo>(&mut self, io: &mut I) -> Try {
+        if !self.granting {
+            if !io.may() {
+                return match io.try_send(LEND_NONE) {
+                    Try::Done => {
+                        self.refused = true;
+                        Try::Failed
+                    }
+                    other => other,
+                };
+            }
+            match io.try_send(LEND_GRANT) {
+                Try::Done => self.granting = true,
+                other => return other,
+            }
+        }
+        match io.grant() {
+            // The contract: no retry once `G` is out.
+            Try::NotReady => Try::Failed,
+            other => other,
+        }
+    }
+
+    /// `N` was sent: the lend ended with nothing granted, by the WM's choice.
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+}

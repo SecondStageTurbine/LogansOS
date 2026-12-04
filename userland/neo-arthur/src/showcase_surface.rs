@@ -1181,11 +1181,6 @@ impl ArthurSurface {
 /// surface (`FLIP_IDENTITY`).
 #[cfg(feature = "desktop-actions-probe")]
 pub static HOLD_PATH_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// #138 re-check (Chad 3): the next lent `OP_PERMISSION` waits this long
-/// after the picked path, before the lend's ready (a Super+L lands while the
-/// WM waits for it), and logs `DESKTOP arthur lend delay armed` first.
-#[cfg(feature = "desktop-actions-probe")]
-pub static HOLD_LEND_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "desktop-actions-probe")]
 pub static FLIP_IDENTITY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -1267,30 +1262,12 @@ impl ArthurSurface {
         let picked = core::str::from_utf8(&picked[..n as usize])
             .map(alloc::string::String::from)
             .map_err(|_| 47)?;
-        #[cfg(feature = "desktop-actions-probe")]
-        {
-            let hold = HOLD_LEND_NS.swap(0, core::sync::atomic::Ordering::Relaxed);
-            if hold != 0 {
-                crate::stage_b_log_bytes(b"DESKTOP arthur lend delay armed");
-                crate::stage_b_log_newline();
-            }
-            let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
-            let until = now().saturating_add(hold);
-            while hold != 0 && now() < until {
-                libneo::sys_sched_yield();
-            }
-        }
         let mut offer = [0u8; 1];
         if sys_recv(self.surface, &mut offer) != 1
             || offer[0] != b'O'
             || sys_send(self.surface, b"R") != 1
         {
             return Err(47);
-        }
-        #[cfg(feature = "desktop-actions-probe")]
-        {
-            crate::stage_b_log_bytes(b"DESKTOP arthur lend ready sent");
-            crate::stage_b_log_newline();
         }
         // #138 re-check (Chad 3): the WM's decision. `LEND_NONE`: the lock
         // engaged while it waited for the ready, and nothing is lent.
@@ -1299,8 +1276,8 @@ impl ArthurSurface {
             return Err(47);
         }
         match decision[0] {
-            libneo::atrium_protocol::LEND_GRANT => {}
-            libneo::atrium_protocol::LEND_NONE => {
+            libneo::atrium_lend::LEND_GRANT => {}
+            libneo::atrium_lend::LEND_NONE => {
                 return Ok((libneo::atrium_protocol::STATUS_PERMISSION_DENIED, None));
             }
             _ => return Err(47),

@@ -686,8 +686,8 @@ mod test {
     /// `login_arthur_permission`, each boot: the lock over a held cap (#138
     /// review, Chad 5), the two stall legs (the path's and the intent's), the
     /// lock with a prompt up (boot 1) or Super+L (boot 2), and the #138
-    /// re-check's lock leg: a request behind the lock (boot 1, Chad 2) or a
-    /// lend held across it (boot 2, Chad 3).
+    /// re-check's lock leg (Chad 2): a kept cap, the lock, and a request sent
+    /// behind it.
     #[cfg(feature = "arthur-actions-test")]
     pub const UNLOCKS: u32 = 5;
     #[cfg(any(
