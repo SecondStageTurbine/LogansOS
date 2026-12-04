@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 09:55 UTC, `main` @ `3763221c` (+ this file).
+**Last updated:** 2026-12-04 10:05 UTC, `main` @ `23873a79` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -45,7 +45,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 ## The seats (Claude sessions)
 | Seat | Session | Lane | Now |
 |---|---|---|---|
-| D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | #129 S2 is reviewed and in its batch gate. Planning S3 (the rendering loop, with the post-load redraw check). |
+| D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | S2 (#129) landed. Building S3a (the timer-driven redraw and WebRender/SWGL drawing); S3b (the click through the real input route) follows. PM rulings: D1 (b), D2 split. |
 | J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 and #110 are cleared to land (waiting on their batch gates). Fixing #102's diagnostic. Next: the F1b dispatch (Files on libneo and the WM, absorbing E2b), which the PM writes as #114 lands. |
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | THINK landed (#130, in `f988b190`): it probably boots today. Phase 2 is go: the seed path (Muse), framebuffer masks, storage visibility and progress-console lines first; then the AMD-like QEMU rehearsal, HPET 32-bit reads, the PS/2 touchpad (approved), EHCI. The laptop arrives in a few days; its internal disk may be overwritten. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
@@ -105,14 +105,13 @@ Relays 441-448 returned and are banked (the relay queue has each verdict). 443's
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
-batch of one, and they go one after another, because each landing moves the base: **#129, then #114, then #110.**
+batch of one, and they go one after another, because each landing moves the base. **#129 landed as `23873a79` (2026-12-04 10:00 UTC). Now #114; next, in priority order: #138 once reviewed (Seat M waits on it), the quick-tier four as one batch once reviewed, #133, #110, #134, #140, #143, #139.**
 Dispatch the next the moment the previous lands:
 `gh api -X POST repos/SecondStageTurbine/LogansOS/actions/workflows/ci.yml/dispatches -f ref=main -f 'inputs[tier]=full' -f 'inputs[batch]=<PR>'`.
 
 | PR | Lane | Head | Waiting on |
 |---|---|---|---|
-| #129 | OT-61 S2 | `e94fa937` | **Batch gate running: run 47291204955** (base `67144d94`). All reviews pass (relays 437 and 447). Land when `batch-report` says "Merge evidence: yes". |
-| #114 | OT-88 F1a | `33708872` | All reviews pass (relays 435, 436, 438, 439, 444, 445). Batch gate next, after #129 lands. Then write Seat J's F1b dispatch. |
+| #114 | OT-88 F1a | `33708872` | **Batch gate running: run 47311985053** (base `23873a79`). All reviews pass. Land when `batch-report` says "Merge evidence: yes"; then write Seat J's F1b dispatch, and dispatch the next batch. |
 | #110 | OT-100 R3 | `c51306b1` | Chad PASS (441) and Muse PASS. Batch gate after #114 lands. |
 | #138 | OT-125 A0a (Arthur's actions in image A) | `c1333a09` | Its full tier is running. Then Dexter's review and a Muse stand-in read (J.c. away). **Seat M's I1b waits on this.** |
 | #139 | OT-122 seed path (Lenovo) | `2e45a8de` | 4 shards green, but one test-weakening guard run failed: wait for Seat K's report. Needs a code review and a Muse stand-in read. |
@@ -124,7 +123,7 @@ Dispatch the next the moment the previous lands:
 | #133 | OT-127 I0 Workfield | `e55d29de` | Relay 450 (Jarvis). Full tier green (47288286692). |
 | #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Seat J fixes relay 442's finding (the diagnostic prints under another CPU's scheduler lock, from the tick). Then Janus re-checks. |
 
-Landed 2026-12-04: #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
+Landed 2026-12-04: #129 (browser S2, `23873a79`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
 
 **The landing queue is the bottleneck.** Nine full-alone PRs wait (#129, #114, #110, #133, #134, #138, #139, #140, #143), at about two hours of batch run each, one after another. Proposal for J.c.: let full-alone PRs that don't touch the SMP core share a batch of up to four (the batch run still tests the composed tree on all 4 shards, and the bisect legs find the owner of a red); SMP-core PRs stay alone. It needs his OK and a change to the plan job.
 
