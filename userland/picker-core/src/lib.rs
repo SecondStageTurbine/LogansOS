@@ -131,7 +131,33 @@ pub struct Picker {
     dir: String,
     entries: Vec<Entry>,
     selected: usize,
+    /// The row Arthur's suggestion pre-selected, if it is listed.
+    suggested: Option<usize>,
     standing: bool,
+}
+
+/// One entry as the owner sees it (for a drawn picker, Seat M's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryView<'a> {
+    pub name: &'a str,
+    /// A folder (a `folder` picker lists only folders; the others only files).
+    pub folder: bool,
+}
+
+/// The picker's state, read-only, for a view that draws it (Seat M's glass
+/// picker). It holds nothing the owner's screen doesn't show: the title,
+/// the folder, its listed entries, which one is selected, which one Arthur
+/// suggested, and the standing choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerView<'a> {
+    pub title: &'static str,
+    pub dir: &'a str,
+    pub entries: Vec<EntryView<'a>>,
+    /// The selected entry (meaningless when `entries` is empty).
+    pub selected: usize,
+    /// The entry Arthur suggested, if it is listed.
+    pub suggested: Option<usize>,
+    pub standing: bool,
 }
 
 /// Split a suggestion into the folder to show and the name to pre-select:
@@ -179,15 +205,13 @@ impl Picker {
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         entries.dedup();
-        let selected = entries
-            .iter()
-            .position(|e| e.name == preselect)
-            .unwrap_or(0);
+        let suggested = entries.iter().position(|e| e.name == preselect);
         Self {
             mode,
             dir: String::from(dir),
             entries,
-            selected,
+            selected: suggested.unwrap_or(0),
+            suggested,
             standing: false,
         }
     }
@@ -198,6 +222,27 @@ impl Picker {
 
     pub fn standing(&self) -> bool {
         self.standing
+    }
+
+    /// The structured state, for a view that draws the picker itself
+    /// ([`Picker::rows`] is the plain text one). Reading it changes nothing.
+    pub fn view(&self) -> PickerView<'_> {
+        let folder = self.mode == Mode::Folder;
+        PickerView {
+            title: self.mode.title(),
+            dir: &self.dir,
+            entries: self
+                .entries
+                .iter()
+                .map(|e| EntryView {
+                    name: &e.name,
+                    folder,
+                })
+                .collect(),
+            selected: self.selected,
+            suggested: self.suggested,
+            standing: self.standing,
+        }
     }
 
     /// The selected entry's full path (`None`: nothing to pick).
