@@ -89,6 +89,9 @@ the runner's clone to `main`, `CODERS` includes `depak` and `atlas`). It is sand
 box. The PM session still can't dispatch the "M910q ops" workflow (the private repo was renamed, and attaching it
 with API access was denied), so relay 446 does the first setup.
 
+**Muse stand-in (J.c., 2026-12-04):** when a security review is due and J.c. is away, send it to a DeepSeek reviewer
+or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
+
 ## Relays (Codex/DeepSeek)
 **Next relay number: 447** (446 is reserved for the box setup).
 

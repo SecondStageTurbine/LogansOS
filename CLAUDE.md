@@ -90,6 +90,14 @@ these (disk-write guard, panic latch) even on Daybreak Blue. Muse reads the file
 not a pasted summary. It can't push, so the PL pastes or uploads the RETURN and the PM banks it under `Plans/`.
 Precedent: PR #85 and #88 (write guard), both PASS.
 
+**When Muse is needed and J.c. is away (PL standing rule, 2026-12-04).** *"If you need muse before I'm awake try to
+use deepseek or codex GPT-Daybreak-Blue."* A security review must not stall a lane overnight. The PM sends it, as a
+plain checklist, to a DeepSeek reviewer (Dexter or Depak) or to a Codex reviewer on **Daybreak Blue**, both
+cross-family against Claude. If one refuses, try the other.
+- The relay line and the banked RETURN say the review stood in for Muse.
+- The PM lists every stand-in review for J.c. when he's back, so he can have Muse re-read any of them. A FAIL from
+  that later read is handled revert-first.
+
 **Claude cyber-allowance sessions (e.g. R1) are SECOND reviewers only.** They add findings (R1 found six on #85),
 but they're Claude-family. They never stand in for the cross-family review of Claude-authored code.
 
