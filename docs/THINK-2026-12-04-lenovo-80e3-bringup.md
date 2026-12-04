@@ -212,7 +212,7 @@ of `desktop`. It builds `kernel-rng`, `lapic-timer`, `fb-progress-console`, `hwp
 | 13 | PIT/PIC fallback tick | firmware set LINT0 to ExtINT (we never program LINT0) | probably (PCAT_COMPAT); only matters if the LAPIC tick fails | `arch/x86_64/apic.rs` (no LVT LINT writes) | §1.7 |
 | 14 | SMP | Limine INIT-SIPI; CPU index → APIC ID by table, non-contiguous IDs allowed; serialized bring-up | yes | `arch/x86_64/smp.rs:149-280` | IDs 0–3 |
 | 15 | FPU | XCR0 = x87\|SSE\|AVX; size from leaf 0xD, checked against the component sum | yes: 832 bytes | `arch/x86_64/fpu.rs:18-22, 324-384` | §1.6 |
-| 16 | IOMMU | VT-d only, and only under `vtd` (not in the product image). With `vtd` and no DMAR it logs and runs without | yes (degrades). **I-14(c2) has nothing to attach to on this machine**; (c1), the fenced DMA arena, still holds | `drivers/iommu/mod.rs:374-380`; `drivers/usb/xhci.rs:600-605`; `drivers/dma_arena.rs:145` | §1.7 no DMAR/IVRS |
+| 16 | IOMMU | VT-d only, and only under `vtd` (not in the product image). With `vtd` and no DMAR it logs and runs without | yes (degrades). **I-14(c2) has nothing to attach to on this machine**; (c1), the fenced DMA arena, still holds. **J.c., 2026-12-04 (CLAUDE.md, I-14):** with no IOMMU at all, decided from the firmware tables (no DMAR, no IVRS), drivers may run DMA under (c1) alone, and the OS says so once in the boot log and in Settings. **That notice isn't in the code yet** | `drivers/iommu/mod.rs:374-380`; `drivers/usb/xhci.rs:600-605`; `drivers/dma_arena.rs:145` | §1.7 no DMAR/IVRS |
 | 17 | RNG | **`rdrand` with no CPUID check**; CF-only validity; jitter mix | does not fault here (RDRAND=1). Weak in two ways, below | `main.rs:739-743` → `rng/drbg.rs:31-35` → `rng/entropy.rs:53-83` | §1.6, OT-122 |
 | 18 | PS/2 | probe at 0x60/0x64; 8042 flag logged, not required; **AUX port disabled** | keyboard yes; **touchpad no** | `drivers/ps2/mod.rs:3`; `drivers/ps2/i8042.rs:354-420` | §1.4 |
 | 19 | AHCI | chosen by **class 01/06/01 only**; no Intel PCS pokes | AHCI mode yes; **IDE mode (`7800`/`01018f`) gives no disk** | `drivers/pci.rs:1068-1072`; `drivers/block/ahci.rs` | §1.2 |
@@ -306,7 +306,9 @@ The controller is `1022:7808`, twice. There is no OHCI. Every external socket is
 **I-14 analysis for the EHCI build (to be completed in its dispatch):** (a) the ISR takes no governance lock, as
 xHCI's doesn't; (b) a storming controller degrades as xHCI's does; (c) every DMA structure (frame list, QH, qTD,
 buffers) comes from `dma_arena::fence(...)`. **On this machine (c2) is unavailable** (no IOMMU), so the arena fence
-and trap E1's dummy-QH rule are the whole containment story. That is the same position as xHCI on this machine.
+and trap E1's dummy-QH rule are the whole containment story. That is the same position as xHCI on this machine,
+and J.c.'s rule of 2026-12-04 for a machine with no IOMMU at all allows it (CLAUDE.md, the I-14 section): DMA under
+(c1) alone, with a plain notice in the boot log and Settings. We claim the full I-14 guarantee only where (c2) exists.
 
 ### 3.4 The internal disk (J.c., 2026-12-04: it may be overwritten)
 - **No guard change is needed for the first run.** The disk presumably holds a Windows GPT, so the write guard

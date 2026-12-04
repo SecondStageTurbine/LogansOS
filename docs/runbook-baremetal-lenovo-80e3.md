@@ -16,6 +16,7 @@ This is the access, boot and evidence procedure for every bare-metal run on the 
 | CPU | AMD A8-6410 APU: family 16h model 30h, 4 cores, xAPIC only, RDRAND present but not credited (J.c., 2026-12-04) |
 | Memory | 6 GB (4 + 2), about 5 GB usable (1 GB graphics carve-out) |
 | Graphics | Radeon R5. GOP framebuffer only; we don't drive the GPU |
+| IOMMU | **None**: no DMAR or IVRS table. Under J.c.'s rule of 2026-12-04 (CLAUDE.md, I-14), drivers run DMA inside the fenced DMA arena only, and the OS says so once in the boot log and Settings ("this machine can't isolate devices from memory"). The full I-14 guarantee isn't claimed on this machine |
 | Display | 15.6" 1366×768 (GOP pitch 5632 bytes = 1408 px) |
 | Internal disk | SATA on the FCH (`1022:7801` AHCI, or `1022:7800` if the firmware is in IDE mode). **May be overwritten** (J.c., 2026-12-04), but only by the installer run, never by the first boot |
 | Keyboard, touchpad | PS/2 on the EC (i8042). The touchpad works as a plain PS/2 mouse (`ps2-mouse`, PR #143) |
@@ -125,6 +126,7 @@ of the area around the blank row if the text is small.
 | `i8042: aux … live=true`, `i8042: present=yes … kbd=Ack` | Both | `live=false` with a reason (`absent`, `self-test-timeout`, …): no touchpad, keyboard fine | T10, T11 |
 | `BOOTMODEL preload … stage=start` … `ok=true … ticks=` | Can take a while (scalar code on this CPU) | Corner overlay frozen = hang; moving = wait | T12 |
 | `block: WRITE REFUSED … table=gpt` | Expected on the first boot | — | T14 |
+| The no-IOMMU notice (when it's built; not in the code as of 2026-12-04) | One line saying this machine can't isolate devices from memory | Its absence once it's built: photograph the early lines | — |
 | `usb-summary:` | The stick on xHCI root port 1; `ehci … present, NOT driven` twice | `keyboard=none mouse=none` is fine (built-in PS/2 is not USB) | T1 |
 | The desktop | | Pointer doesn't move: photograph the `i8042: aux` line | T11 |
 
