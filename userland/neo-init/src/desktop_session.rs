@@ -3417,8 +3417,10 @@ mod apps {
     /// named here is a live client's (CP-61).
     ///
     /// A client that sends on its session unprompted breaks the protocol;
-    /// its session then stays ready, and the loop polls (as before A3p)
-    /// until the client ends. That costs CPU, never a missed request.
+    /// `turns` drops the message (logged `session-dropped`), so the wait
+    /// parks again. A message too long to drop that way keeps the session
+    /// ready, and the loop polls (as before A3p) until the client ends. That
+    /// costs CPU, never a missed request.
     #[cfg(feature = "desktop-park")]
     pub fn wait_items(apps: &Apps, out: &mut [libneo::WaitItem]) -> usize {
         use libneo::{WAIT_KIND_CHANNEL, WaitItem};
@@ -4498,6 +4500,24 @@ mod apps {
                     request_id,
                     status,
                 );
+            }
+            // A3p: the session too. It closes when the client ends, and the
+            // kernel may close it before the surface (the thread's exit, then
+            // the process's teardown). Unchecked, a closed session keeps the
+            // parked loop's wait ready and the WM spins until the surface
+            // closes as well (the full tier's `desktop_apps_reuse_boot`). A
+            // client never sends on it unprompted (the WM sends, and receives
+            // only in a handshake it runs itself), so a message here breaks
+            // the protocol: it is dropped and logged, and the wait stays
+            // parked.
+            #[cfg(feature = "desktop-park")]
+            if ended.is_none() {
+                let mut note = [0u8; 16];
+                match libneo::sys_try_recv(client.session, &mut note) {
+                    libneo::EAGAIN => {}
+                    libneo::EPIPE => ended = Some(&b"gone"[..]),
+                    r => log_client(b"session-dropped", index, r as u64),
+                }
             }
             if let Some(why) = ended {
                 log_client(why, index, 0);
