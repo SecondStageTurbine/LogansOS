@@ -31,6 +31,18 @@ The inspiration J.c. names is the *spirit* of `.hack`'s ALTIMIT and The World: a
 place you inhabit. Take the spirit only. Never use the franchise's names, characters, art, logos, music or look.
 Everything is original to LogansOS.
 
+## J.c.'s amendment (2026-12-04): typing and windows stay
+*"We need to still have a place that we can type and write, I can't always be talking to Arthur vocally. So we can't
+kill the entire windows desktop like gui either."*
+
+This overrides the July synthesis's "not a desktop" point where the two conflict.
+- **The windowed desktop stays a first-class way to work.** That means windows you can move and resize, apps you
+  open directly, and typing and writing without Arthur. It is not a fallback.
+- **The intent layer is added on top, not swapped in.** Workfields, visible capabilities, the undo trail and Arthur's
+  presence sit on top of the desktop. A Workfield can be shown as windows. A window can be part of a Workfield.
+- **Keyboard first, voice optional.** Every intent can be typed. Nothing in the interface requires speaking.
+- The THINK must show how both live in one interface. A mode switch the user has to manage doesn't count.
+
 ## Read first (`git fetch origin && git show origin/main:<path>`)
 - `CLAUDE.md`.
 - `docs/THINK-2026-07-08-gui-vision-SYNTHESIS.md`, and both of its inputs (`…-cerebro.md`, `…-jarvis.md`).

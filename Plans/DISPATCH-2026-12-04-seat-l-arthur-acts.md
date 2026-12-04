@@ -41,6 +41,8 @@ Write `docs/THINK-2026-12-04-arthur-acts.md`. It must cover:
    memory. Say what's wired into the desktop image (image A) and what isn't, with `file:line`.
 2. **The ladder** from today to the three scenarios. Each rung is its own PR with a falsifiable gate. Proposed
    starting order (change it if the inventory says otherwise):
+   **Typing is first-class** (J.c., 2026-12-04: "I can't always be talking to Arthur vocally"). Every scenario
+   must work typed, from the desktop. Voice is an extra way in.
    - **A0: actions on the desktop.** L1.3 as written: the action executor in image A, grants through the WM's
      trusted permission prompt (not the chat line), and an audit view of what Arthur did.
    - **A1: open apps and documents.** Tools to open any installed app, open or create a document in the editor,
@@ -48,6 +50,20 @@ Write `docs/THINK-2026-12-04-arthur-acts.md`. It must cover:
      on a new document containing Arthur's text.
    - **A2: memory-grounded work.** "the book we talked about" resolves from Arthur's memory. Say which memory
      exists and what's missing.
+     **Design input for A2: a layered, inspectable memory** (J.c., 2026-12-04, from how another assistant he uses
+     keeps its memory). Compare each layer with what Arthur has (ADR-065 encryption, ADR-071 forgetting):
+     - a short curated file of durable facts about the owner, loaded at the start of every conversation;
+     - a dated raw log of what happened, with the curated file holding the distilled version;
+     - one page per person or project, read before answering when that name comes up;
+     - a searchable index over the memories *and* past conversations, so Arthur quotes the original exchange rather
+       than its own summary;
+     - background upkeep while idle: consolidating new facts, and keeping a model of how the owner likes to work and
+       what they've corrected;
+     - summaries carried forward when a conversation outgrows the context;
+     - everything inspectable and correctable by the owner: what's saved, where it came from, and "forget that"
+       actually deletes it.
+     Its stated weakness is the rule to design against: answering from a summary when the source had the real
+     answer. Arthur checks the source first.
    - **A3: the wake intent and greeting.** "wake up" / "Computer, on" wakes Arthur and it greets by name and time
      of day (wall clock, OT-85). Typed first; voice joins when OT-126 delivers.
    - **A4: Arthur drives the browser.** A tool surface over the browser's page (the DOM or an accessibility tree):
