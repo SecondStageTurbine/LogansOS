@@ -60,6 +60,7 @@
         feature = "probe-app",
         feature = "installer-probe",
         feature = "record-guard-probe",
+        feature = "script-click-wm",
         feature = "terminal-app",
         feature = "editor-app",
         feature = "tick-preempt-test",
@@ -129,6 +130,8 @@ mod lens;
 #[cfg(feature = "probe-app")]
 mod probe_app;
 // L1a.3: the terminal window, and its test child.
+#[cfg(feature = "script-click-wm")]
+mod click_wm;
 #[cfg(feature = "record-guard-probe")]
 mod record_guard;
 #[cfg(feature = "pipe-stdio-test")]
@@ -450,6 +453,12 @@ pub extern "C" fn _start() -> ! {
         sys_exit(record_guard::run());
     }
 
+    // OT-61 S3b: the stand-in WM of `script_click_smoke`.
+    #[cfg(feature = "script-click-wm")]
+    {
+        sys_exit(click_wm::run());
+    }
+
     #[cfg(feature = "installer-probe")]
     {
         sys_exit(installer_probe::run());
@@ -716,6 +725,7 @@ pub extern "C" fn _start() -> ! {
         feature = "desktop-lens",
         feature = "installer-probe",
         feature = "record-guard-probe",
+        feature = "script-click-wm",
         feature = "probe-app",
         feature = "pipe-stdio-test",
         feature = "terminal-app",
