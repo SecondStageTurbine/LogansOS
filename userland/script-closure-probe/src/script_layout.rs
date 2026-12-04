@@ -12,6 +12,7 @@
 #![no_main]
 #![feature(random)]
 
+mod check7_logic;
 mod host;
 
 use std::time::Duration;
@@ -67,10 +68,12 @@ fn run() -> i32 {
     let sent = host.spawn(page());
     check(2, "SpawnPipeline with the srcdoc page was sent", sent);
 
-    // Until the console line, the load's completion and a display list have
-    // all arrived (or 60 s pass).
+    // Until the console line has arrived and a display list was sent after
+    // the load completed (or 60 s pass). A list sent before the load doesn't
+    // end the wait (Janus's review of #129).
     host.pump(Duration::from_secs(60), |seen, paint| {
-        !seen.console.is_empty() && seen.complete_at.is_some() && !paint.display_lists.is_empty()
+        !seen.console.is_empty()
+            && check7_logic::displayed_after_load(&paint.display_lists, seen.complete_at)
     });
 
     check(
@@ -114,19 +117,26 @@ fn run() -> i32 {
         host.seen.complete_at.is_some(),
     );
 
-    let (lists, fonts_ok, slab_ok) = {
+    let (after_load, fonts_ok, slab_ok) = {
         let paint = host.paint.lock().expect("the paint log");
         println!("{TAG} paint messages seen: {:?}", paint.kinds);
-        if let (Some(first), Some(done)) = (paint.display_lists.first(), host.seen.complete_at) {
-            let ms = |a: std::time::Instant, b: std::time::Instant| {
-                a.checked_duration_since(b)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or_else(|| -(b.duration_since(a).as_millis() as i64))
+        // Each list's send time against the load's (both stamped on the
+        // script thread at send; negative means before the load).
+        if let Some(done) = host.seen.complete_at {
+            let us = |a: std::time::Instant| {
+                a.checked_duration_since(done)
+                    .map(|d| d.as_micros() as i64)
+                    .unwrap_or_else(|| -(done.duration_since(a).as_micros() as i64))
             };
+            let at: Vec<i64> = paint.display_lists.iter().map(|&t| us(t)).collect();
             println!(
-                "{TAG} display lists: {}; the first came {} ms after the load completed",
-                paint.display_lists.len(),
-                ms(*first, done)
+                "{TAG} display lists: {}, sent at {at:?} us relative to the load's completion",
+                paint.display_lists.len()
+            );
+        } else {
+            println!(
+                "{TAG} display lists: {}; the load never completed",
+                paint.display_lists.len()
             );
         }
         for f in &paint.fonts {
@@ -153,12 +163,14 @@ fn run() -> i32 {
             .map(|(font, _)| paint.font_name(*font))
             .collect();
         let slab_ok = !at_16.is_empty() && at_16.iter().all(|n| *n == Some(ROBOTO_SLAB));
-        (paint.display_lists.len(), fonts_ok, slab_ok)
+        let after_load =
+            check7_logic::displayed_after_load(&paint.display_lists, host.seen.complete_at);
+        (after_load, fonts_ok, slab_ok)
     };
     check(
         7,
         "the script thread's own UpdateTheRendering sent a display list to paint after the load",
-        lists > 0,
+        after_load,
     );
     check(
         8,

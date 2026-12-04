@@ -191,13 +191,26 @@ impl BackgroundHangMonitor for NoHangMonitor {
     fn unregister(&self) {}
 }
 
-struct NoWaker;
+/// The embedder channel's waker. `ScriptToEmbedderChan`'s callback sends the
+/// message and then calls `wake`, both on the sending thread during the send
+/// (in-process `GenericCallback`), so each wake stamps when its message was
+/// sent. The host pairs the n-th stamp with the n-th message it receives
+/// (one channel, FIFO; the page has no workers, so the script thread is its
+/// only sender). The paint host stamps display lists the same way, so the two
+/// are in the script thread's own order, not the order the host polls them
+/// (S2 check 7, Janus's review of #129).
+#[derive(Clone)]
+struct StampWaker(Arc<Mutex<Vec<Instant>>>);
 
-impl embedder_traits::EventLoopWaker for NoWaker {
+impl embedder_traits::EventLoopWaker for StampWaker {
     fn clone_box(&self) -> Box<dyn embedder_traits::EventLoopWaker> {
-        Box::new(NoWaker)
+        Box::new(self.clone())
     }
-    fn wake(&self) {}
+    fn wake(&self) {
+        if let Ok(mut sent) = self.0.lock() {
+            sent.push(Instant::now());
+        }
+    }
 }
 
 // ── Paint ───────────────────────────────────────────────────────────────────
@@ -317,7 +330,8 @@ fn paint_api(log: Arc<Mutex<PaintLog>>) -> CrossProcessPaintApi {
 pub struct Observed {
     /// Every `console.*` text, in order.
     pub console: Vec<String>,
-    /// When the load completed (`LoadStatus::Complete`).
+    /// When the script thread sent `LoadStatus::Complete` (its embedder
+    /// send's stamp, not when the host polled it).
     pub complete_at: Option<Instant>,
     pub statuses: Vec<LoadStatus>,
     /// Requests that reached the refusing resource stub.
@@ -334,6 +348,10 @@ pub struct Host {
     core_resource_port: GenericReceiver<CoreResourceMsg>,
     namespace_port: GenericReceiver<PipelineNamespaceRequest>,
     embedder_port: Receiver<EmbedderMsg>,
+    /// When each embedder message was sent, in order (`StampWaker`).
+    embedder_sent: Arc<Mutex<Vec<Instant>>>,
+    /// How many embedder messages the host has taken.
+    embedder_taken: usize,
     pub paint: Arc<Mutex<PaintLog>>,
     pub seen: Observed,
 }
@@ -365,6 +383,7 @@ impl Host {
         let (to_script, script_port) = generic_channel::channel().expect("a channel");
         let (to_constellation, constellation_port) = generic_channel::channel().expect("a channel");
         let (embedder_sender, embedder_port) = crossbeam_channel::unbounded();
+        let embedder_sent = Arc::new(Mutex::new(Vec::new()));
 
         let state = InitialScriptState {
             id: ScriptEventLoopId::new(),
@@ -374,7 +393,7 @@ impl Host {
             script_to_constellation_sender: to_constellation,
             script_to_embedder_sender: ScriptToEmbedderChan::new(
                 embedder_sender,
-                Box::new(NoWaker),
+                Box::new(StampWaker(embedder_sent.clone())),
             ),
             system_font_service: font_service,
             resource_threads: ResourceThreads::new(core_resource),
@@ -405,6 +424,8 @@ impl Host {
             core_resource_port,
             namespace_port,
             embedder_port,
+            embedder_sent,
+            embedder_taken: 0,
             paint,
             seen: Observed::default(),
         }
@@ -493,6 +514,12 @@ impl Host {
                 println!("{tag} namespace request: {msg:?}");
             }
             while let Ok(msg) = self.embedder_port.try_recv() {
+                // The message's send stamp. Its wake runs right after the
+                // send, so the host can take the message a moment before the
+                // stamp is pushed: wait for it (bounded) rather than stamp it
+                // late with the host's own clock.
+                let sent = self.send_stamp(self.embedder_taken);
+                self.embedder_taken += 1;
                 match msg {
                     EmbedderMsg::ShowConsoleApiMessage(_, level, text) => {
                         println!("{tag} console.{level:?}: {text}");
@@ -501,7 +528,7 @@ impl Host {
                     EmbedderMsg::NotifyLoadStatusChanged(_, status) => {
                         println!("{tag} script->embedder: NotifyLoadStatusChanged({status:?})");
                         if status == LoadStatus::Complete && self.seen.complete_at.is_none() {
-                            self.seen.complete_at = Some(Instant::now());
+                            self.seen.complete_at = Some(sent);
                         }
                         self.seen.statuses.push(status);
                     }
@@ -509,6 +536,28 @@ impl Host {
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The send stamp of the `n`-th embedder message, waiting up to 1 s for
+    /// its wake; the host's own clock only if it never comes (which would be
+    /// printed).
+    fn send_stamp(&self, n: usize) -> Instant {
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(t) = self
+                .embedder_sent
+                .lock()
+                .ok()
+                .and_then(|s| s.get(n).copied())
+            {
+                return t;
+            }
+            if Instant::now() >= until {
+                println!("{} embedder message {n} had no send stamp", self.tag);
+                return Instant::now();
+            }
+            std::thread::yield_now();
         }
     }
 

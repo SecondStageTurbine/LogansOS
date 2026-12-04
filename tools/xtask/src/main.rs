@@ -89,6 +89,8 @@ mod ot61_c05_tests;
 mod ot61_tls_gate;
 #[cfg(test)]
 mod ot83_tests;
+#[cfg(test)]
+mod s2_check7_tests;
 
 mod qwen35_llama_cpp_golden {
     include!(concat!(
