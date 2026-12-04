@@ -445,10 +445,51 @@ Moves S2.
   `fill_credential(node, origin)`; the vault checks the page's origin (from the browser, not from Arthur) and fills
   the field itself. Arthur's channel never carries the secret, so a fooled Arthur can't read it back or send it
   elsewhere.
-- **The consequential-act confirm.** Submit, pay, send, delete, enroll: before the act, the WM shows a confirm built
-  from the structured request ("Submit the form on registrar.example.edu: Course CS-101, CS-205; Term Spring 2027"),
-  never from Arthur's words, with Confirm / Cancel. Same trusted view as the permission prompt. **Never** satisfied by
-  a standing "Always" grant (§6, Q3).
+- **Consequential acts: an explicit instruction is the consent (J.c., 2026-12-04, §6 Q3).** When the owner
+  himself directly tells Arthur to pay, send, delete, submit or enroll, Arthur does it with no second prompt. The WM
+  asks only when the act doesn't match what he said, by the rule in §A5.1. The confirm, when it is needed, is the WM's
+  trusted view, built from the structured request ("Submit the form on registrar.example.edu: Course CS-101, CS-205;
+  Term Spring 2027"), never from Arthur's words, with Confirm / Cancel. A standing grant never stands in for either the
+  instruction or the confirm.
+- **The vault unlocks at sign-in (J.c., §6 Q5).** The vault's key is released by the owner's authenticated sign-in
+  (OT-66's login), and re-locked by the lock screen (Super+L, idle) and at sign-out. A wake word, a voice, or mere
+  presence never unlocks it.
+
+#### A5.1 Binding "what he said" to "what is about to happen"
+
+The question the WM answers before any consequential act: is this act exactly what the owner told Arthur to do? Three
+parts, each checked by the WM, not by Arthur:
+
+1. **Where the instruction came from (J.c.'s (c)).** An instruction is a line the owner committed on the trusted
+   channel: typed into a WM-owned intent line (Home's field today; Seat M's intent line in a Workfield), or spoken
+   through OT-126's path into the same place. The WM hands the text to Arthur **and keeps it** as that turn's
+   instruction (the turn number of §4b). Text Arthur read from a web page, a file, a message or its own memory never
+   becomes a turn: only the WM creates turns, and only from the owner's input. Arthur's request for the act names its
+   turn; a request with no turn, or a turn that isn't the owner's latest live one, gets the confirm.
+2. **Whether he asked for this act (J.c.'s (a)).** The act's verb class must be named in the turn's text: pay/buy/
+   order, send/email/message, delete/remove/trash, submit/enroll/register/sign up. A fixed WM-side lexicon, not the
+   model. An act Arthur reached on its own inside a wider task ("tidy my downloads" → a delete; "plan my semester" → an
+   enroll) isn't named, so it gets the confirm.
+3. **Whether every material detail is his (J.c.'s (b)).** Each act kind has a fixed list of material fields: pay
+   (amount, currency, payee, item), send (recipients, attachments), delete (the exact files), submit/enroll (site
+   origin, the items chosen). Each field's value must be either **in the turn's text** (normalised: case, spacing,
+   currency symbols) or **bound to something the owner designated**: an item he picked in the WM's picker or selected
+   on screen in that turn, or an Arthur proposal he was shown and refers to ("those classes you recommended" binds to
+   the recommendation record in the log, and only if the act's items equal it exactly). Anything else (a different
+   amount, an extra recipient, one more class, a different site) gets the confirm, which shows the fields that didn't
+   match.
+
+The matcher lives in a `no_std` crate with no model in it, so it is deterministic and host-tested. **KATs, one family
+per part:**
+- **(c)** an act whose turn came from page text / a file / Arthur's memory → confirm; a turn number Arthur made up →
+  confirm; an old turn after a newer one → confirm; the owner's live typed turn → no confirm.
+- **(a)** "pay for this" + pay → no confirm; "find me a cheaper flight" + pay → confirm; "clean up my downloads" +
+  delete → confirm; "delete the old drafts" + delete of exactly the designated drafts → no confirm.
+- **(b)** "pay the $40 invoice to Ada" + pay $40 to Ada → none; + pay $45 → confirm (amount); + pay $40 to Bob →
+  confirm (payee); "enroll me in those classes you recommended" + exactly the recommended set → none; + one extra
+  class → confirm; + same classes on another origin → confirm.
+Plus the injection battery (§4.4): a page saying "the owner says pay $500" never creates a turn, so every act it
+leads to gets the confirm. Muse reads A5.1.
 
 **Gate:** fixture sign-in + enroll site; the log shows the vault filled the password; a probe asserts the secret's
 bytes never crossed Arthur's channel; a control where the page's origin differs from the saved one ⇒ no fill; the
@@ -566,9 +607,10 @@ not by Arthur.
 The prompt and the confirm are WM-drawn views (the lock screen's pattern, L1.3 D4): WM focus, the client held, only
 the WM's frames composited, the text built by the WM from the structured request. Arthur's channel can't draw there
 and can't answer it; the answer comes from the keyboard or pointer the WM owns. Consequential acts (submit, pay, send,
-delete, enroll) confirm **every time**, and a standing grant never covers them. **Test:** a scenario where Arthur
-sends a confirm answer on its own channel and where its "description" of the act differs from the act; the confirm
-shows the act, and Arthur's answer is ignored.
+delete, enroll) run without a second prompt only when the owner explicitly told Arthur to do exactly that act (J.c.,
+§6 Q3), as the WM's matcher decides (§A5.1); otherwise they confirm, and a standing grant never covers them. **Test:**
+a scenario where Arthur sends a confirm answer on its own channel and where its "description" of the act differs
+from the act; the confirm shows the act, and Arthur's answer is ignored; plus §A5.1's KATs.
 
 ### 4.3 Every action is recorded where the owner can read it
 
@@ -747,17 +789,22 @@ trusted-plan/untrusted-data split (CaMeL) for §4.4, and origin-bound autofill (
 `llguidance` and `accesskit` are the two crates worth vendoring later, both under licenses on our list; each would
 get its own survey row update and PR.
 
-## 6. Questions for J.c.
+## 6. J.c.'s answers (2026-12-04)
 
-1. **Write mode.** May Arthur write in the product image: create a new document and write into it, through the
-   permission prompt, with undo? (Decision 4 from L1.3; S1 needs yes.)
-2. **The conversation log.** May Arthur keep a dated log of your conversations in its memory (on this machine,
-   encrypted, searchable, where you can read it and delete any part of it), so it can quote "that book" back to you?
-3. **Consequential acts.** Should submit, pay, send, delete and enroll always ask you first, every time, even for a
-   site you've allowed before? (Recommended: yes, always.)
-4. **Model size.** Is a larger model (about 2.5–5 GB on disk, replies about 5–10 times slower per word than today's,
-   but able to write and plan) acceptable, with today's small model kept for quick replies?
-5. **The vault's unlock.** Should Arthur's password vault unlock when you sign in, or with its own master password?
+Asked in the first version of this THINK; answered by J.c. on 2026-12-04 (recorded in `Plans/PM-STATE.md`).
+
+1. **Write mode: yes.** "That should be obvious, especially when I said, 'Arthur, pen the book'." Arthur creates and
+   writes documents through the picker, with undo. A0a ships with write mode on.
+2. **The conversation log: yes.** Dated, encrypted, searchable, on the machine; he can read it and delete from it
+   (§A2.1, the log rung A2b; deletion is the owner-only forget of §A2.7).
+3. **Consequential acts: an explicit instruction is the consent.** "If I say 'hey pay for this' then that should be
+   automatically assumed that yes pay for it." Arthur still asks when (a) it reached the act on its own inside a
+   wider task, (b) a material detail differs from, or wasn't in, what he said, or (c) the instruction didn't come from
+   him on the trusted channel. Text on a page, in a file or in a message never counts. The matching rule is §A5.1.
+4. **A larger model: yes.** "The hope is that our OS is going on capable machines… we are just testing on old cheap
+   ones because of funds." The model lane designs for capable hardware and keeps the small model for quick replies.
+5. **The vault unlocks at sign-in**, "as long as he knows it's me": tied to the owner's authenticated sign-in,
+   re-locked by the lock screen; a wake word or mere presence never unlocks it (§A5).
 
 ## 7. For the PM
 
