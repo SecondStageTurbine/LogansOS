@@ -427,8 +427,15 @@ pub const FILE_RIGHTS_META_MIRROR: u32 = 0b11 << 24;
 /// alone can't tell a file from a directory scope). Anything else is refused
 /// and dropped.
 #[cfg(feature = "atrium-open-with")]
-pub const fn granted_matches(kind_is_file: bool, dir_probe: i64, file_rights: u32, asked: u8) -> bool {
-    kind_is_file && dir_probe == crate::ENOTDIR && file_rights & !FILE_RIGHTS_META_MIRROR == asked as u32
+pub const fn granted_matches(
+    kind_is_file: bool,
+    dir_probe: i64,
+    file_rights: u32,
+    asked: u8,
+) -> bool {
+    kind_is_file
+        && dir_probe == crate::ENOTDIR
+        && file_rights & !FILE_RIGHTS_META_MIRROR == asked as u32
 }
 
 /// Whether an "open with" name may be shown and logged as it is: no control

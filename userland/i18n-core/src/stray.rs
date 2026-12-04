@@ -88,6 +88,12 @@ const ALLOWED: &[(&str, &str)] = &[
         "/boot",
         "a path above Files' root, opened only to log the refusal",
     ),
+    // F1b (relay 463 item 6): Arthur's private file Files' probe must be
+    // refused.
+    (
+        "/neofs/.arthur/memory/files-probe.txt",
+        "a path outside Files' root, opened only to log the refusal",
+    ),
     ("begin", "the action log's Welcome choice"),
     ("continue", "the action log's choice on a page without one"),
     ("rm={} rt={}", "the action log's Comfort choice"),

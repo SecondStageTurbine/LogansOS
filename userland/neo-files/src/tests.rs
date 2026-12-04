@@ -441,9 +441,10 @@ fn the_paint_matches_a_hand_worked_layout() {
     use neo_editor::view::{BAND_BG, BG, RULE, SELECTION};
     let mut layer = neo_editor::layer::T0Layer::new().unwrap();
     let at = |p: &[u32], x: usize, y: usize| p[y * 640 + x];
-    let inked = |p: &[u32], xs: core::ops::Range<usize>, ys: core::ops::Range<usize>, under: u32| {
-        ys.clone().any(|y| xs.clone().any(|x| at(p, x, y) != under))
-    };
+    let inked =
+        |p: &[u32], xs: core::ops::Range<usize>, ys: core::ops::Range<usize>, under: u32| {
+            ys.clone().any(|y| xs.clone().any(|x| at(p, x, y) != under))
+        };
     let blank = |p: &[u32], xs: core::ops::Range<usize>, ys: core::ops::Range<usize>, want: u32| {
         ys.clone().all(|y| xs.clone().all(|x| at(p, x, y) == want))
     };
@@ -484,7 +485,10 @@ fn the_paint_matches_a_hand_worked_layout() {
         assert!(inked(&p, 16..120, y..y + 20, under), "name at y {y}");
         assert!(inked(&p, 400..440, y..y + 20, under), "kind at y {y}");
         assert!(inked(&p, 590..624, y..y + 20, under), "size at y {y}");
-        assert!(blank(&p, 625..640, y..y + 20, under), "past the size at y {y}");
+        assert!(
+            blank(&p, 625..640, y..y + 20, under),
+            "past the size at y {y}"
+        );
     }
     // Twelve rows only, and no footer for a folder that isn't empty or full:
     // y 276..350 is the background (the message line is empty too).
@@ -492,7 +496,10 @@ fn the_paint_matches_a_hand_worked_layout() {
 
     // An empty folder: no selection anywhere, no rows, and the footer's
     // text at y 282..302 from x 16.
-    let mut w = FilesWindow::new(Files::new(Mem::with(&[("e", Kind::Directory, &b""[..])]), Lang::En));
+    let mut w = FilesWindow::new(Files::new(
+        Mem::with(&[("e", Kind::Directory, &b""[..])]),
+        Lang::En,
+    ));
     w.key(usage::ENTER, 0);
     assert_eq!(w.view().rows.len(), 0);
     assert!(w.view().footer.is_some());

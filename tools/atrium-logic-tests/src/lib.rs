@@ -1772,7 +1772,12 @@ mod tests {
         assert_eq!(FILES_ROOT_NAME, b"Documents");
         // Interim root (relay 463 item 6): neither private tree is at or
         // beneath it, by whole components, as the kernel's scope rule.
-        for private in ["/neofs/.arthur", "/neofs/.arthur/memory/x", "/neofs/.system", "/neofs/.system/a"] {
+        for private in [
+            "/neofs/.arthur",
+            "/neofs/.arthur/memory/x",
+            "/neofs/.system",
+            "/neofs/.system/a",
+        ] {
             assert!(
                 !(private == FILES_ROOT || private.starts_with(&format!("{FILES_ROOT}/"))),
                 "{private}"
@@ -1800,7 +1805,10 @@ mod tests {
         assert_eq!(judge_open_with(MODULE_EDITOR, 0b11), Ok(0b11));
         assert_eq!(judge_open_with(MODULE_EDITOR, 0b01), Ok(0b01));
         assert_eq!(judge_open_with(MODULE_EDITOR, 0b10), Ok(0b10));
-        assert_eq!(judge_open_with(MODULE_EDITOR, 0), Err(STATUS_OPEN_WITH_RIGHTS));
+        assert_eq!(
+            judge_open_with(MODULE_EDITOR, 0),
+            Err(STATUS_OPEN_WITH_RIGHTS)
+        );
         for bit in 2..32 {
             for with in [0u32, 0b01, 0b11] {
                 let rights = 1u32 << bit | with;
@@ -1856,7 +1864,14 @@ mod tests {
         // Narrowed to READ | WRITE it reports exactly what a file does
         // (0x0100_0003), so only the probe tells it apart: a directory
         // answers EACCES (no READDIR on the narrowed handle) or a listing.
-        for dir_probe in [super::EACCES, 0, 16, super::ESTALE, super::EBADF, super::EPERM] {
+        for dir_probe in [
+            super::EACCES,
+            0,
+            16,
+            super::ESTALE,
+            super::EBADF,
+            super::EPERM,
+        ] {
             assert!(
                 !granted_matches(true, dir_probe, 0x0100_0003, 0b11),
                 "probe {dir_probe}"
@@ -1882,13 +1897,34 @@ mod tests {
     #[test]
     fn open_with_name_refuses_controls() {
         use super::atrium_launch::open_with_name_ok;
-        for good in ["notes.txt", "a", "Año 2026.txt", "日記.md", "x y.txt", "résumé (1).txt"] {
+        for good in [
+            "notes.txt",
+            "a",
+            "Año 2026.txt",
+            "日記.md",
+            "x y.txt",
+            "résumé (1).txt",
+        ] {
             assert!(open_with_name_ok(good), "{good:?}");
         }
         for bad in [
-            "", "\n", "notes\n.txt", "a\tb", "a\rb", "\u{0}", "a\u{1b}[2J", "a\u{7f}", "a\u{85}b",
-            "a\u{9f}", "evil\u{202e}txt.exe", "a\u{202a}b", "a\u{2066}b", "a\u{2069}", "a\u{200e}",
-            "a\u{200f}", "a\u{61c}",
+            "",
+            "\n",
+            "notes\n.txt",
+            "a\tb",
+            "a\rb",
+            "\u{0}",
+            "a\u{1b}[2J",
+            "a\u{7f}",
+            "a\u{85}b",
+            "a\u{9f}",
+            "evil\u{202e}txt.exe",
+            "a\u{202a}b",
+            "a\u{2066}b",
+            "a\u{2069}",
+            "a\u{200e}",
+            "a\u{200f}",
+            "a\u{61c}",
         ] {
             assert!(!open_with_name_ok(bad), "{bad:?}");
         }

@@ -27403,7 +27403,10 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
         // Files didn't follow its folder to its new name: it shows `/moved`
         // only once the owner opens it, after the fallback's message.
         let fallback = serial.find("FILES message=|That folder moved").unwrap_or(0);
-        if serial.find("FILES location=/moved").is_some_and(|at| at < fallback) {
+        if serial
+            .find("FILES location=/moved")
+            .is_some_and(|at| at < fallback)
+        {
             return Err(fail(s("Files followed its folder to its new name")));
         }
         // Relay 462 P1: the folder now at /moved is not the one Files had
@@ -27411,7 +27414,9 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
         // Every view that lists `other.txt` carries the notice (each view's
         // lines end with `FILES view end`).
         for (at, _) in serial.match_indices("|other.txt|") {
-            let end = serial[at..].find("FILES view end").map_or(serial.len(), |e| at + e);
+            let end = serial[at..]
+                .find("FILES view end")
+                .map_or(serial.len(), |e| at + e);
             if !serial[at..end].contains("FILES message=|This folder changed") {
                 return Err(fail(s(
                     "Files listed the replaced folder without saying it changed",
@@ -27514,7 +27519,9 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
         }
         // The folder was refused by the broker, not by Files' own grant.
         if serial.contains("FILES open-with grant errno") {
-            return Err(fail(s("Files' grant failed; the broker never saw the folder")));
+            return Err(fail(s(
+                "Files' grant failed; the broker never saw the folder",
+            )));
         }
         // Files kept its own root through the test's folder grant.
         if serial.contains("FILES message=|The Files app can't read its folders right now.|") {
@@ -27553,7 +27560,9 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             .map(|(_, r)| r.as_str())
             .unwrap_or("");
         if !row.contains(&format!("Regular size={}", EDITOR_SAVED_1.len())) {
-            return Err(fail(format!("volume: /Documents/notes.txt is `{row}`\n{tree:?}")));
+            return Err(fail(format!(
+                "volume: /Documents/notes.txt is `{row}`\n{tree:?}"
+            )));
         }
         let saved = files_volume_extract(&disk, "Documents/notes.txt").map_err(fail)?;
         if saved != EDITOR_SAVED_1 {

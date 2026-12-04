@@ -4327,7 +4327,11 @@ mod apps {
         let rights = libneo::FileRights::LOOKUP.union(libneo::FileRights::WRITE);
         let (Ok(volume), Ok(docs)) = (
             libneo::sys_open("/neofs", libneo::OPEN_SCOPE_DIR, rights),
-            libneo::sys_open(libneo::atrium_launch::FILES_ROOT, libneo::OPEN_SCOPE_DIR, rights),
+            libneo::sys_open(
+                libneo::atrium_launch::FILES_ROOT,
+                libneo::OPEN_SCOPE_DIR,
+                rights,
+            ),
         ) else {
             Line::new().s(b"DESKTOP files seed open failed\n").emit();
             return;
@@ -5564,7 +5568,12 @@ mod apps {
                 line = if (0x20..0x7f).contains(&b) && b != b'\\' {
                     line.s(&[b])
                 } else {
-                    line.s(&[b'\\', b'x', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
+                    line.s(&[
+                        b'\\',
+                        b'x',
+                        HEX[usize::from(b >> 4)],
+                        HEX[usize::from(b & 15)],
+                    ])
                 };
             }
             line

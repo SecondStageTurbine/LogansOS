@@ -428,7 +428,12 @@ fn open_with(
             line.push(byte);
         } else {
             const HEX: &[u8; 16] = b"0123456789abcdef";
-            line.extend_from_slice(&[b'\\', b'x', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
+            line.extend_from_slice(&[
+                b'\\',
+                b'x',
+                HEX[usize::from(byte >> 4)],
+                HEX[usize::from(byte & 15)],
+            ]);
         }
     }
     line.extend_from_slice(b" module=");
@@ -441,7 +446,12 @@ fn open_with(
     // keeps its own root): the broker must see a directory, whatever rights
     // the handle carries.
     let scope = if test.grant_root {
-        libneo::sys_open(FILES_ROOT, libneo::OPEN_SCOPE_DIR, FileRights(request.rights.0)).ok()
+        libneo::sys_open(
+            FILES_ROOT,
+            libneo::OPEN_SCOPE_DIR,
+            FileRights(request.rights.0),
+        )
+        .ok()
     } else {
         None
     };
@@ -521,7 +531,13 @@ fn test_request(request: &OpenRequest, attempt: u32) -> (u16, u32, TestAsk) {
     };
     #[cfg(feature = "files-open-with-refusal-test")]
     match attempt {
-        1 => return (request.module_id, request.rights.0 | Rights::LOOKUP.0, plain),
+        1 => {
+            return (
+                request.module_id,
+                request.rights.0 | Rights::LOOKUP.0,
+                plain,
+            );
+        }
         2 => {
             return (
                 libneo::atrium_launch::MODULE_TERMINAL as u16,
@@ -570,7 +586,11 @@ fn probe_above_root() {
     // Arthur's private tree (relay 463 item 6): outside Files' scope, so the
     // kernel refuses it, though the file is there (the scenario's WM put it).
     let mut line: Vec<u8> = Vec::from(&b"FILES private open errno="[..]);
-    match libneo::sys_open("/neofs/.arthur/memory/files-probe.txt", libneo::OPEN_ROOT_TEMPORARY, FileRights::READ) {
+    match libneo::sys_open(
+        "/neofs/.arthur/memory/files-probe.txt",
+        libneo::OPEN_ROOT_TEMPORARY,
+        FileRights::READ,
+    ) {
         Ok(h) => {
             let _ = libneo::sys_close(h);
             line.extend_from_slice(b"0 (opened)");
