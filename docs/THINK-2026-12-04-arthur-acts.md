@@ -168,14 +168,14 @@ delegation (M3). None of it is in image A's Arthur (`main.rs:9808` has no `arthu
 | **A searchable index over memories and past conversations**, so Arthur quotes the original | none | No search; no originals kept | A2d: a keyword index (word → day file + offset) over the log and the pages; answers cite the original lines |
 | **Background upkeep while idle**: consolidation, a model of how the owner likes to work and what they've corrected | none | No idle work | A2e: when the machine is idle, Arthur reads the day's log and proposes updates to the profile and pages, including corrections ("JC prefers British spelling"); each update records its source lines |
 | **Summaries carried forward** when a conversation outgrows the context | none (each turn is single-shot today) | No multi-turn context at all on the desktop | A2f: when the conversation nears the model's context, older turns are replaced by a summary *with pointers* to the log lines it covers |
-| **Everything inspectable and correctable**; "forget that" actually deletes | `recall <category>`; `forget <category>` and `forget everything` crypto-erase (ADR-071) | Forgetting is per **category**, not per item; nothing shows where a memory came from | A2g: per-item forget (below); every item shows its source; a memory view the owner can read and edit |
+| **Everything inspectable and correctable**; "forget that" actually deletes | `recall <category>`; `forget <category>` and `forget everything` crypto-erase (ADR-071) | Forgetting is per **category**, not per item; nothing shows where a memory came from | A2g: per-item forget (below); every item shows its source; a memory view where the owner reads and corrects (a correction is a superseding record, §A2.7) |
 
 #### A2.2 The rule: source first
 
 When Arthur answers from memory, it first searches the originals (the log and the pages, A2d) and answers from the
 matching lines, citing them ("On 3 December you said: '...'"). A summary (the profile, a page's digest, a carried-forward
 summary) is used to *find* the source, never instead of it. If the source and the summary disagree, the source wins
-and upkeep fixes the summary. Each summary line carries pointers to the log lines it came from, so this is a lookup,
+and upkeep writes a new summary record that supersedes the old one (nothing is edited in place, §A2.7). Each summary line carries pointers to the log lines it came from, so this is a lookup,
 not a search, in the common case.
 
 **Test (A2's gate):** a two-session scenario where the summary is deliberately wrong (the fixture writes a profile
@@ -183,17 +183,10 @@ saying the book is about a lighthouse; the log says a lighthouse keeper's *daugh
 log, and the next upkeep must correct the profile. Control: with the source-first step off, Arthur answers from the
 profile (the bug, proved to be catchable).
 
-#### A2.3 Forgetting an item, under the encryption we have
+#### A2.3 Forgetting an item
 
-ADR-071's forget is a category-key burn. "Forget that" needs one item gone, with the same guarantee (no recoverable
-bytes). Two options, decided in A2g's PR with the PM:
-- **Per-item keys:** each log day and each page has its own key in a key file (ADR-065's pattern, finer); forgetting
-  an item rewrites its file without it under a fresh key and burns the old one. Exact, more keys.
-- **Rewrite and rekey the file:** forgetting an item rewrites the whole day file under a fresh key and burns the old
-  key. Same guarantee, coarser cost; fine at a day file's size.
-
-Either way, the index entries for the item are removed in the same step, and the action is logged (that something was
-forgotten, never what).
+ADR-071's forget is a category-key burn; "forget that" needs one item gone with the same guarantee (no recoverable
+bytes). Under J.c.'s rule it is also **owner-only**: Arthur can't forget on its own. The design is in §A2.7.
 
 #### A2.4 Where it lives, and the privacy line
 
@@ -206,9 +199,96 @@ Arthur to remember. A web page's text never enters the profile or a page as an o
 
 - **A2a** profile + **A2c** pages, loaded into the prompt; **A2g** inspect and per-item forget. Works with today's
   model. Gate: the two-session scenario above, minus the log.
+- **A2.7** the append-only store and owner-only forget (kernel `APPEND` right, I-20). Before the log.
 - **A2b** the dated log + **A2d** the index + the source-first rule. Gate: the deliberately-wrong-summary scenario.
+- **A2h–A2l**, the second layer (§A2.6), each on the life fixture.
 - **A2e** idle upkeep and **A2f** carried-forward summaries. Need the larger model (M1) to be worth having; the 0.5B
   can't summarize reliably. Gate: a fixture day whose upkeep adds a correction to the profile with its source lines.
+
+#### A2.6 The second layer: human-shaped recall on records that stay true
+
+J.c. (2026-12-04): the layers above are accurate but inert, since nothing surfaces unless something pulls it. These
+rungs sit on top of them, each gated on its own, each with an evaluation that shows recall got **better**, not just
+different. The rule over all of them: **human memory rewrites itself on recall; Arthur's records never do.** Every
+claim keeps its receipt: where it came from, and what superseded it.
+
+**The common evaluation harness (built once, in A2h).** A fixed, host-run "life" fixture: about 60 scripted days of
+conversation between an owner and Arthur, with planted decisions (some reaffirmed several times, some reversed),
+corrections, small talk, two people and two projects, and later questions whose right answers are known. It runs on
+the host against the memory code with the model behind a fixture or the real candidate (M0), and scores:
+- **recall@k** for the right source lines given a question;
+- **answer accuracy** against the known answers, judged by an exact-match key where possible;
+- **stale-answer rate**: answers that use a superseded record when a newer one exists;
+- **re-raise rate**: Arthur bringing up something the owner has moved on from;
+- **cost**: host time and, on the Zenbook, ms per turn added (M0's harness).
+
+Each rung below must beat the rung before it on its named metric, with the others no worse beyond a stated margin,
+on the same fixture and seed. A rung that only changes the numbers isn't merged.
+
+| Rung | What it does | Built on | Evaluation (better, not just different) |
+|---|---|---|---|
+| **A2h: episodes** | Each exchange is stored as an episode: when, what was going on (the open app, the task, the people and projects named), what came before and after, plus the distilled claim pointing back at it. Recall returns the scene, not only the line. | The log (A2b), the pages (A2c) | Questions of the form "what were we doing when we decided X?" and "what else happened that day?": answer accuracy rises over the facts-only baseline; recall@k on plain fact questions no worse. |
+| **A2i: strength by use** | Each record has a strength, raised when it is used, quoted back or reaffirmed, and decaying with time unused (a spaced-repetition curve). A faded record ranks lower and is shown as its gist; its verbatim source stays retrievable until the owner forgets it. | A2h | Stale-answer rate and re-raise rate fall; recall@k for reaffirmed decisions rises; nothing becomes unretrievable (a check that every source line is still found by an exact query). |
+| **A2j: associative recall** | Every turn, a cheap pass finds a few memories linked to what's being said (shared people, projects, places, words; later, an embedding) and offers at most one when it clears a threshold ("You mentioned the lighthouse book on Tuesday; shall I pick up there?"). | A2d's index, A2h's links | Owner-scored usefulness on the fixture's planted moments (where a link is genuinely useful) vs. false offers elsewhere: precision ≥ a set floor, and **cost measured** per turn on the Zenbook, with a ceiling (proposed: under 5% of the turn's time). Off by a setting. |
+| **A2k: significance** | A significance score beside confidence: corrections, decisions and things the owner marked important score high; small talk low. Ranking uses both. | A2i | Answer accuracy on decision and correction questions rises; small-talk questions no worse. |
+| **A2l: consolidation that recombines** | During idle upkeep, Arthur re-reads older memories against new ones, looking for collisions ("these two problems are the same one") and contradictions, and proposes links or questions. Each proposal is a new record with pointers to both sources, shown to the owner, never an edit. | A2e, A2i, A2k | Planted "same problem" pairs and contradictions in the fixture: found rate and false-link rate, scored against the key. Needs the larger model (M1). |
+
+**What these never do:** change a record's text, merge two records into one, or drop a source. Strength,
+significance and links are separate records (or a derived index rebuilt from them), so the full history of every
+weight can be replayed from the log.
+
+#### A2.7 The kernel enforces "records never rewrite themselves"
+
+J.c. (2026-12-04): Arthur's memory records live in an append-only store. The capability Arthur holds over them grants
+**append and read, never modify or delete**. A correction is a new record that supersedes the old one and points at
+it. "Forget that" is a separate capability only the owner holds, exercised through the trusted channel.
+
+**What the kernel has today.** File rights are `READ`, `WRITE`, `LOOKUP`, `READDIR`, `EXECUTE`
+(`userland/libneo/src/lib.rs:848-865`). `WRITE` on a file allows overwrite and `SYS_FTRUNCATE`; `WRITE` on a
+directory allows `SYS_UNLINK_AT`, `SYS_RENAME_AT` and creating files (`lib.rs:1330-1373`). So a cap that can add a
+record today can also erase one. There is no append-only right.
+
+**The choice.**
+
+| Option | How | Enforced by | Cost |
+|---|---|---|---|
+| (a) A new file right, `APPEND` | A handle with `APPEND` and without `WRITE` can only write at end-of-file; `SYS_FTRUNCATE` and any positioned write are refused. Arthur holds its record segments with `READ`+`APPEND`, and its memory directory with `LOOKUP`+`READDIR` only (no `WRITE`), so it can't create, rename or unlink anything there. | The kernel | A new cap right: an invariant change (below). Small: one bit, checked in the write and truncate paths and in derive (attenuation can drop `WRITE` and keep `APPEND`, never the reverse). |
+| (b) A record-store service | A WM-side (or separate) process owns the files with `WRITE`; Arthur gets a channel with `append`/`read` operations only. | The service's code | No kernel change, but the guarantee is only as good as that service, which is exactly what J.c. asked the kernel to guarantee. |
+
+**Recommendation: (a).** It's the smallest change that makes the property a kernel fact. The record format lives
+in a host-tested `no_std` crate with a byte oracle, as `action-log-core` does.
+
+**How it works on top of (a).**
+- **Segments.** Records go into numbered segment files (`/neofs/.arthur/records/seg-000042`). The WM creates each
+  new segment (it holds the directory's `WRITE`) and lends it to Arthur with `READ|APPEND` when the previous one fills.
+  Arthur never holds `WRITE` on anything in the store.
+- **Every record** is AEAD-sealed under its segment's key (ADR-065's construction, per segment rather than per
+  category), and carries: its kind (episode, claim, use, reaffirm, supersede, link, significance), its time, its
+  source (owner's words, Arthur's summary of log lines X..Y, a page URL), and for supersede/link/use records the ids
+  they point at. Hash-chained like `NAL1`, so a removal shows.
+- **Fading and supersession** are records (`use`, `reaffirm`, `supersede`) and a derived index rebuilt from them.
+  Nothing is rewritten; "what changed and why" is always replayable.
+- **Owner-only forget.** "Forget that" goes to the WM's trusted view (the prompt's pattern): the WM shows exactly
+  which records will go ("2 records from 3 December: '...'"), and on the owner's confirm it rewrites that segment
+  without them under a fresh key, burns the old key (ADR-071's order: key first, then overwrite and verify), rebuilds
+  the index, and logs that a forget happened (never what). Arthur can ask the owner to forget something; it can never
+  do it. Arthur's process holds no cap that can.
+
+**The invariant (budget rule).** Name: **I-20, append-only rights**. A handle whose rights include `APPEND` but not
+`WRITE` can never shorten, overwrite or remove bytes already written, and no derivation can produce `WRITE` from
+it. Guard, in the same build: host KATs over the file-cap logic (attenuation), and the scenario below. The ledger
+gains one line.
+
+**Gate (Muse reads it).** A QEMU scenario where Arthur's process, holding its store as designed, tries each of:
+overwrite a record (write at an offset), truncate the segment, rename it, unlink it, create a file in the store, derive
+a `WRITE` cap from its `APPEND` cap, and append a valid record. The first six must each be refused by the kernel with
+its errno; the seventh must succeed and read back. Controls: the same attempts with a `WRITE` cap succeed (the test
+can see a rewrite when one is possible). Plus the owner-forget scenario: after the WM's forget, the old segment's bytes
+on disk (read by the harness) contain no plaintext and fail to open under any key the WM still holds.
+
+**Order.** A2.7 comes **before** A2b (the log): the log is the first thing written into the append-only store, so it
+never exists in a rewritable form. It is a kernel-touching, security-relevant PR: full-alone if `gate-plan` says so,
+and a cross-family review plus Muse.
 
 ### A3: the wake intent and the greeting
 
