@@ -81,11 +81,11 @@ for pr in "${prs[@]}"; do
   # 3. Green on this exact SHA, in the evidence the tier calls for.
   # `want` matches a whole job name; `need` is how many distinct ones.
   if [[ "$tier" == quick ]]; then
-    want='QEMU smoke \(quick tier\)'
+    want='QEMU smoke [(]quick tier[)]'
     need=1
     what="a passing 'QEMU smoke (quick tier)' job"
   else
-    want='QEMU Integration Tests \(shard .*/4\)'
+    want='QEMU Integration Tests [(]shard .*/4[)]'
     need=4
     what="4 passing 'QEMU Integration Tests' shards"
   fi
@@ -94,7 +94,7 @@ for pr in "${prs[@]}"; do
       --jq '.workflow_runs[] | select(.name == "CI" and .status == "completed" and .conclusion == "success") | .id'); do
     passed="$(gh api --paginate "repos/${REPO}/actions/runs/${run}/jobs?per_page=100" \
       --jq '.jobs[] | select(.conclusion == "success") | .name')"
-    have="$(grep -xE "$want" <<<"$passed" | sort -u | wc -l || true)"
+    have="$(awk -v re="^${want}\$" '$0 ~ re && !seen[$0]++ { n++ } END { print n + 0 }' <<<"$passed")"
     if [[ "$have" -eq "$need" ]]; then
       green_run="$run"
       break
