@@ -154,3 +154,15 @@ workspace manifest and lockfile change.
 2. **Stack:** the decision record and rung 2b should carry the ML-DSA-87 stack requirement (section 3). It does
    not argue against ML-DSA-87; it needs a thread with a sized stack wherever a signature is made or checked.
 3. **Nothing else in the decision record is contradicted by today's evidence.**
+
+## 7. Update, 2026-12-04 evening (from the decision record's last two sections)
+
+- **ML-DSA-87 is qualified with the same priority as ML-KEM-768.** Phase 2 builds and tests both halves together;
+  the signature half is not deferred. Rung 2a (the signed-manifest contract) starts as soon as this rung gives it
+  a qualified signature primitive, without waiting for rung 1.
+- **For rung 1, not this rung:** there are two TLS client configurations, `userland/libneo/src/tls.rs`
+  (`provider`, `client_config`: TLS 1.3 only, one cipher suite, secrets extracted for the kernel's record
+  offload) and `userland/fetch-broker/src/tls.rs` (`config`: TLS 1.3 and 1.2, record layer in user space).
+  Neither sets its key-exchange groups. Rung 1 puts one shared provider-and-policy function in `libneo` for both.
+  What this rung owes it: `pq-core`'s ML-KEM interface takes and returns plain fixed-size byte arrays, so that
+  function can wrap it as a key-exchange group without naming the backend.
