@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Host KATs for `kernel/src/drivers/usb/ehci_logic.rs` (OT-123 E1).
+//! Host KATs for `kernel/src/drivers/usb/ehci_logic.rs` (OT-123 E1) and,
+//! in `hub_tests`, for the shared hub class `hub_logic.rs` (E2).
 //!
 //! The real module is mounted through `#[path]`, so these tests exercise the
 //! exact code the kernel runs. Every expected word is laid out by hand from
@@ -21,6 +22,11 @@ mod dma_isolation_logic;
 mod drivers {
     pub(crate) use super::dma_isolation_logic;
 }
+#[path = "../../../kernel/src/drivers/usb/hub_logic.rs"]
+mod hub_logic;
+
+#[cfg(test)]
+mod hub_tests;
 
 #[cfg(test)]
 mod tests {
