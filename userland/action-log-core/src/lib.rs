@@ -270,4 +270,9 @@ pub fn verify(log: &[u8]) -> Head {
 }
 
 #[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod properties;
+#[cfg(test)]
 mod tests;
