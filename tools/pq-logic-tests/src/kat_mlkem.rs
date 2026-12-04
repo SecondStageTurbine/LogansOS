@@ -65,12 +65,23 @@ fn decapsulation_from_seed_all_cases() {
     let mut reasons = std::collections::BTreeSet::new();
     for case in cases(group(&doc, 3), 15) {
         let seed = seed(case);
-        assert_eq!(mlkem768::encapsulation_key(&seed).as_slice(), field(case, "ek"));
+        assert_eq!(
+            mlkem768::encapsulation_key(&seed).as_slice(),
+            field(case, "ek")
+        );
         let k = mlkem768::decapsulate(&seed, &field(case, "c")).expect("decapsulate");
-        assert_eq!(k.as_bytes().as_slice(), field(case, "k"), "tc {}", case["tcId"]);
+        assert_eq!(
+            k.as_bytes().as_slice(),
+            field(case, "k"),
+            "tc {}",
+            case["tcId"]
+        );
         reasons.insert(case["reason"].as_str().unwrap().to_owned());
     }
-    assert!(reasons.len() > 1, "the group should mix valid and altered: {reasons:?}");
+    assert!(
+        reasons.len() > 1,
+        "the group should mix valid and altered: {reasons:?}"
+    );
 }
 
 /// The groups that give only the expanded key run against the backend.
@@ -95,8 +106,16 @@ fn encapsulation_key_check_group(name: &str, tg: u64) {
     let mut seen = [false; 2];
     for case in cases(group(&doc, tg), 10) {
         let result = mlkem768::check_encapsulation_key(&field(case, "ek"));
-        let want = if passed(case) { Ok(()) } else { Err(Error::InvalidKey) };
-        assert_eq!(result, want, "{name} tc {}: {}", case["tcId"], case["reason"]);
+        let want = if passed(case) {
+            Ok(())
+        } else {
+            Err(Error::InvalidKey)
+        };
+        assert_eq!(
+            result, want,
+            "{name} tc {}: {}",
+            case["tcId"], case["reason"]
+        );
         // A key that fails the check is refused by encapsulate before any
         // randomness is drawn.
         if !passed(case) {
@@ -109,7 +128,11 @@ fn encapsulation_key_check_group(name: &str, tg: u64) {
         }
         seen[usize::from(passed(case))] = true;
     }
-    assert_eq!(seen, [true, true], "{name} group {tg} should hold both outcomes");
+    assert_eq!(
+        seen,
+        [true, true],
+        "{name} group {tg} should hold both outcomes"
+    );
 }
 
 #[test]

@@ -20,9 +20,10 @@ pub const CIPHERTEXT_LEN: usize = 1088;
 pub const SHARED_SECRET_LEN: usize = 32;
 
 /// The most stack any operation here uses, with headroom, in an optimised
-/// build. It fits the 64 KiB userland main stack. An unoptimised build of
-/// this crate or its backend does not; the workspace's dev profile optimises
-/// them for that reason.
+/// build. It fits the 64 KiB userland main stack. Measured on an x86-64 host
+/// (`tools/pq-logic-tests`, `stack`): 28 to 37 KiB. An unoptimised build of
+/// this crate or its backend needs about 80 KiB and does not fit; the
+/// workspace's dev profile optimises them for that reason.
 pub const STACK_BYTES: usize = 48 * 1024;
 
 /// Generate a key pair. Reads 64 bytes from `entropy`: `d`, then `z`.
