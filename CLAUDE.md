@@ -663,12 +663,18 @@ close-gate evidence and the AAG to match.
 - **`gate-plan` gives each PR one of three tiers** (`tools/xtask/src/gate_plan.rs`):
   - `quick`: the smoke job on the PR.
   - `full-shared`: the 8 shards on the PR. It needs the full tier but touches neither the SMP/concurrency core nor
-    the gate's own machinery: the root `Cargo.toml` and `Cargo.lock`, `kernel/Cargo.toml` beyond a new test
-    feature, the kernel's test harness, and `tools/xtask/` (except a scenario-only addition, which is `quick`).
-  - `full-alone`: the 8 shards on the PR. It touches the SMP/concurrency core, or the gate's own machinery and
-    build environment (the workflows, `scripts/`, `gate_plan.rs` and the batch scripts' tests, the toolchain file,
-    the Dockerfile and compose file, `.cargo/`, and the kernel's `build.rs`, linker script and target spec), or a
-    `kernel/` path the plan can't classify; or the plan couldn't read the diff.
+    the machinery that judges a run: the root `Cargo.toml` and `Cargo.lock`, and `kernel/Cargo.toml` beyond a new
+    test feature.
+  - `full-alone`: the 8 shards on the PR. It touches:
+    - the SMP/concurrency core; or
+    - the machinery that judges a run: the workflows, `scripts/`, the kernel's test harness
+      (`kernel/src/test_harness*.rs`) and all of `tools/xtask/` (except a scenario-only addition, which is
+      `quick`); or
+    - the build environment: the toolchain file, the Dockerfile and compose file, `.cargo/`, and the kernel's
+      `build.rs`, linker script and target spec; or
+    - a `kernel/` path the plan can't classify; or the plan couldn't read the diff.
+  - **Only code under test may share a batch, never the machinery that judges it.** A member that changes how
+    scenarios run or how results are collected could turn a batch-mate's regression green (#158's review).
 - **A member must be green on its exact head, in the evidence its tier calls for:** its PR run's smoke job passed
   (`quick`), or its PR run's 8 shards passed (`full-shared` and `full-alone`).
 - **A batch holds at most four members (PL, 2026-12-04).** `quick` and `full-shared` members share a batch in any
