@@ -310,6 +310,46 @@ pub const AUX_SELF_TEST_PASSED: u8 = 0xAA;
 /// Device ID of a standard (3-byte packet) PS/2 mouse.
 pub const AUX_ID_STANDARD: u8 = 0x00;
 
+/// What the AUX bring-up does with each byte it reads while waiting for an
+/// AUX reply (review #143, item 1: a key typed during the mouse's reset must
+/// not be lost).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeByte {
+    /// The AUX device's reply: the wait ends with it.
+    AuxReply(u8),
+    /// A clean keyboard byte: handed to the keyboard ring, the wait goes on.
+    Keyboard(u8),
+    /// A parity or timeout error: dropped and counted, the wait goes on.
+    Discard,
+}
+
+pub const fn probe_byte(status: u8, byte: u8) -> ProbeByte {
+    match classify(status) {
+        ByteSource::Aux => ProbeByte::AuxReply(byte),
+        ByteSource::Keyboard => ProbeByte::Keyboard(byte),
+        ByteSource::Error => ProbeByte::Discard,
+    }
+}
+
+/// Wait for one AUX reply over `reads`, the `(status, byte)` pairs read from
+/// the controller while its output buffer is full. Keyboard bytes go to
+/// `keyboard`, in order; errors to `discard`. Returns the reply, or `None`
+/// when `reads` ends first (the caller's bounded wait ran out).
+pub fn take_aux_reply(
+    reads: impl IntoIterator<Item = (u8, u8)>,
+    mut keyboard: impl FnMut(u8),
+    mut discard: impl FnMut(),
+) -> Option<u8> {
+    for (status, byte) in reads {
+        match probe_byte(status, byte) {
+            ProbeByte::AuxReply(reply) => return Some(reply),
+            ProbeByte::Keyboard(key) => keyboard(key),
+            ProbeByte::Discard => discard(),
+        }
+    }
+    None
+}
+
 /// The running configuration with the AUX port live: its clock on and its
 /// interrupt (IRQ12) on, on top of [`config_running`].
 pub const fn config_running_with_aux(quiesced: u8) -> u8 {

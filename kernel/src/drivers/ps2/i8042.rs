@@ -281,16 +281,22 @@ fn drain_port() -> u32 {
             DISCARDED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let head = HEAD.load(Ordering::Relaxed);
-        if head.wrapping_sub(TAIL.load(Ordering::Acquire)) as usize >= RING_LEN {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        RING[head as usize % RING_LEN].store(byte, Ordering::Relaxed);
-        HEAD.store(head.wrapping_add(1), Ordering::Release);
-        BYTES.fetch_add(1, Ordering::Relaxed);
+        push_keyboard(byte);
     }
     n
+}
+
+/// Put one clean keyboard byte in the keyboard ring (dropped and counted when
+/// it is full). The caller owns `PORT_OWNER`: the ring's only producer.
+fn push_keyboard(byte: u8) {
+    let head = HEAD.load(Ordering::Relaxed);
+    if head.wrapping_sub(TAIL.load(Ordering::Acquire)) as usize >= RING_LEN {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    RING[head as usize % RING_LEN].store(byte, Ordering::Relaxed);
+    HEAD.store(head.wrapping_add(1), Ordering::Release);
+    BYTES.fetch_add(1, Ordering::Relaxed);
 }
 
 fn try_drain_port() -> u32 {
@@ -334,22 +340,38 @@ impl AuxProbe {
 }
 
 /// An AUX reply: the next byte the status marks as from port 2. A keyboard
-/// byte read meanwhile (a key typed during boot) is dropped, counted as
-/// discarded. `spins` bounds the wait in status reads.
+/// byte read meanwhile (a key typed during boot) goes to the keyboard ring,
+/// as the drain would have put it (`logic::take_aux_reply`). `spins` bounds
+/// the wait in status reads. Called only from [`aux_bring_up`], which owns
+/// `PORT_OWNER`.
 #[cfg(feature = "ps2-mouse")]
 fn read_aux(spins: u32) -> Option<u8> {
-    for _ in 0..spins {
+    let reads = (0..spins).filter_map(|_| {
         let status = inb(logic::STATUS_PORT);
-        if status & logic::STATUS_OBF == 0 {
-            continue;
-        }
-        let byte = inb(logic::DATA_PORT);
-        if status & logic::STATUS_AUX != 0 && logic::classify(status) == ByteSource::Aux {
-            return Some(byte);
-        }
+        (status & logic::STATUS_OBF != 0).then(|| (status, inb(logic::DATA_PORT)))
+    });
+    logic::take_aux_reply(reads, push_keyboard, || {
         DISCARDED.fetch_add(1, Ordering::Relaxed);
+    })
+}
+
+/// Read every byte already waiting at the controller, keyboard bytes to the
+/// keyboard ring (AUX bytes and errors are counted as discarded: no AUX
+/// device has been reset yet). Bounded by [`DRAIN_MAX`].
+#[cfg(feature = "ps2-mouse")]
+fn flush_to_keyboard() {
+    let reads = (0..DRAIN_MAX).map_while(|_| {
+        let status = inb(logic::STATUS_PORT);
+        (status & logic::STATUS_OBF != 0).then(|| (status, inb(logic::DATA_PORT)))
+    });
+    for (status, byte) in reads {
+        match logic::probe_byte(status, byte) {
+            logic::ProbeByte::Keyboard(key) => push_keyboard(key),
+            _ => {
+                DISCARDED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
-    None
 }
 
 /// Send one byte to the AUX device (`0xD4` prefix) and wait for its ACK,
@@ -376,6 +398,31 @@ fn aux_command(byte: u8) -> KbdReply {
 /// most of a second, so its wait is ten times the others).
 #[cfg(feature = "ps2-mouse")]
 fn aux_bring_up() -> AuxProbe {
+    // Review #143, item 1: no keyboard byte may be lost or taken for a reply
+    // while the AUX device is probed. Port 1 is held disabled for the whole
+    // probe (the keyboard keeps a key typed meanwhile until its clock comes
+    // back), what was already waiting goes to the keyboard ring first, and
+    // port 1 is enabled again whatever the probe's outcome: the keyboard ends
+    // exactly as it was. `PORT_OWNER` makes this the ring's only producer.
+    while PORT_OWNER
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let port1_held = command(logic::CMD_DISABLE_PORT1);
+    flush_to_keyboard();
+    let p = aux_probe();
+    if port1_held {
+        let _ = command(logic::CMD_ENABLE_PORT1);
+    }
+    flush_to_keyboard();
+    PORT_OWNER.store(false, Ordering::Release);
+    p
+}
+
+#[cfg(feature = "ps2-mouse")]
+fn aux_probe() -> AuxProbe {
     let mut p = AuxProbe {
         port2: "not-run",
         reset: "not-run",

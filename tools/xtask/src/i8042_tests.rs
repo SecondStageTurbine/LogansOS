@@ -359,8 +359,70 @@ fn boot_keys_never_reach_the_first_route() {
 mod ps2_mouse {
     use super::i8042_logic::{
         CONFIG_PORT1_IRQ, CONFIG_PORT2_CLOCK_OFF, CONFIG_PORT2_IRQ, CONFIG_TRANSLATE, MouseDecoder,
-        MouseEvent, config_aux_off, config_quiesced, config_running_with_aux,
+        MouseEvent, ProbeByte, config_aux_off, config_quiesced, config_running_with_aux,
+        probe_byte, take_aux_reply,
     };
+
+    // Status bytes laid out by hand from the 8042 status register: bit 0 OBF,
+    // bit 5 AUX, bit 6 timeout, bit 7 parity.
+    const KBD: u8 = 0x01; // OBF
+    const AUX: u8 = 0x21; // OBF | AUX
+    const KBD_TIMEOUT: u8 = 0x41; // OBF | timeout
+    const AUX_PARITY: u8 = 0xA1; // OBF | AUX | parity
+
+    /// Review #143 item 1: a key typed while the driver waits for the mouse's
+    /// reset reply. Set-1 (translated) `A` make 0x1E arrives before the AUX
+    /// self-test byte 0xAA, its break 0x9E after it, then the AUX ID 0x00.
+    #[test]
+    fn a_key_during_the_aux_reset_reaches_the_keyboard() {
+        let stream = [(KBD, 0x1E), (AUX, 0xAA), (KBD, 0x9E), (AUX, 0x00)];
+        let mut reads = stream.into_iter();
+        let mut keys = Vec::new();
+        let mut discarded = 0;
+        let self_test = take_aux_reply(&mut reads, |k| keys.push(k), || discarded += 1);
+        assert_eq!(self_test, Some(0xAA));
+        assert_eq!(keys, [0x1E]);
+        // The wait stops at its reply: the next byte is the next wait's.
+        let id = take_aux_reply(&mut reads, |k| keys.push(k), || discarded += 1);
+        assert_eq!(id, Some(0x00));
+        assert_eq!(keys, [0x1E, 0x9E]);
+        assert_eq!(discarded, 0);
+        assert!(reads.next().is_none());
+    }
+
+    #[test]
+    fn errors_are_dropped_and_counted_keys_kept_in_order() {
+        let stream = [
+            (KBD, 0x2A),
+            (KBD_TIMEOUT, 0x00),
+            (AUX_PARITY, 0x55),
+            (KBD, 0x1E),
+            (AUX, 0xFA),
+        ];
+        let mut keys = Vec::new();
+        let mut discarded = 0;
+        let reply = take_aux_reply(stream, |k| keys.push(k), || discarded += 1);
+        assert_eq!(reply, Some(0xFA));
+        assert_eq!(keys, [0x2A, 0x1E]);
+        assert_eq!(discarded, 2);
+    }
+
+    #[test]
+    fn a_wait_that_runs_out_still_hands_over_every_key() {
+        let stream = [(KBD, 0x1E), (KBD, 0x9E), (KBD, 0x30)];
+        let mut keys = Vec::new();
+        let reply = take_aux_reply(stream, |k| keys.push(k), || panic!("no error byte"));
+        assert_eq!(reply, None);
+        assert_eq!(keys, [0x1E, 0x9E, 0x30]);
+    }
+
+    #[test]
+    fn probe_byte_classifies_by_status() {
+        assert_eq!(probe_byte(KBD, 0x1E), ProbeByte::Keyboard(0x1E));
+        assert_eq!(probe_byte(AUX, 0xAA), ProbeByte::AuxReply(0xAA));
+        assert_eq!(probe_byte(KBD_TIMEOUT, 0x1E), ProbeByte::Discard);
+        assert_eq!(probe_byte(AUX_PARITY, 0xAA), ProbeByte::Discard);
+    }
 
     fn decode(bytes: &[u8]) -> (Vec<MouseEvent>, MouseDecoder) {
         let mut d = MouseDecoder::new();
