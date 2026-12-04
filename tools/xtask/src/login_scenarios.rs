@@ -414,7 +414,7 @@ const PERMISSION2: &[SerialScriptStep] = &[
     ),
     step(b"LOCK prompt=password", P1),
     // #138 re-check (Chad 3), last: the owner picks, Arthur holds the lend's
-    // ready 3 s, Super+L lands meanwhile. The WM grants nothing (its decision
+    // ready 8 s, Super+L lands meanwhile. The WM grants nothing (its decision
     // byte says so); the unlock waits for its refusal.
     step(b"LOCK unlocked", b"\x80lenddelay\n"),
     step(

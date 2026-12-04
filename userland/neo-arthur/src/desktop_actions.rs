@@ -279,11 +279,13 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             Err(code) => Some(code),
         },
         // #138 re-check (Chad 3): after the owner's pick, Arthur holds the
-        // lend's ready 3 s (the script's Super+L lands meanwhile, inside the
-        // WM's 5 s wait); the WM must not grant once the lock engaged.
+        // lend's ready 8 s (the script's Super+L lands, and the lock engages,
+        // meanwhile; the boot test's WM lends without `atrium-apps`, whose
+        // wait for the ready has no deadline); the WM must not grant once the
+        // lock engaged.
         "lenddelay" => {
             crate::showcase_surface::HOLD_LEND_NS
-                .store(3_000_000_000, core::sync::atomic::Ordering::Relaxed);
+                .store(8_000_000_000, core::sync::atomic::Ordering::Relaxed);
             let action = DesktopAction::Read {
                 path: "/neofs/notes.txt",
             };
