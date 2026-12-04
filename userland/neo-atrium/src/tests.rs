@@ -6,7 +6,7 @@ use crate::blur::{blur_calls, blur_plane};
 use crate::contrast::ratio;
 use crate::layout::{Layout, Rect};
 use crate::material::{ELECTRIC_BLUE, Mode, RT_PANEL, RT_RAISED, TrustState, glass};
-use crate::scene::{BaseScene, LABEL_PRIMARY, LABEL_SECONDARY};
+use crate::scene::{ARTHUR_TITLE, BaseScene, LABEL_PRIMARY, LABEL_SECONDARY};
 use crate::shape::{RoundRect, corner_mask};
 use crate::wide::{dither, widen};
 
@@ -3727,4 +3727,39 @@ mod app_chip_tests {
             }
         }
     }
+}
+
+/// OT-127: the title band names the client in front. Arthur's title is the
+/// default and draws the scene bit for bit as before; another client's title
+/// changes pixels only inside the title label box; setting Arthur's back
+/// restores every pixel.
+#[test]
+fn title_names_the_front_client_and_only_its_box_changes() {
+    let mut scene = BaseScene::new(1280, 800, 640, 400, Mode::Glass).unwrap();
+    let (before, layout) = render_scene(&scene, true);
+    assert_eq!(scene.set_title(ARTHUR_TITLE.0, ARTHUR_TITLE.1), None);
+    let label = scene.set_title("Terminal", "\u{b7} owned").unwrap();
+    assert_eq!(label, layout.title_label);
+    assert_eq!(scene.title(), ("Terminal", "\u{b7} owned"));
+    assert_eq!(scene.set_title("Terminal", "\u{b7} owned"), None);
+    let (after, _) = render_scene(&scene, true);
+    let w = layout.screen.w;
+    let mut changed = 0;
+    for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+        if a != b {
+            let (x, y) = (i % w, i / w);
+            assert!(
+                label.contains(x, y),
+                "pixel ({x},{y}) changed outside the title box"
+            );
+            changed += 1;
+        }
+    }
+    assert!(changed > 0, "the title did not change on screen");
+    assert_eq!(scene.set_title(ARTHUR_TITLE.0, ARTHUR_TITLE.1), Some(label));
+    let (back, _) = render_scene(&scene, true);
+    assert!(
+        back == before,
+        "Arthur's title does not restore the scene bit for bit"
+    );
 }

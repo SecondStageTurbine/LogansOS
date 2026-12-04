@@ -183,7 +183,14 @@ pub struct BaseScene {
     /// `layout.clock`).
     clock_time: String,
     clock_date: String,
+    /// OT-127: the window's title band names the client in front and what it
+    /// holds (the trust cue). `None` is Arthur, "· owned": the scene as it
+    /// was before any other client could be in front.
+    title: Option<(String, String)>,
 }
+
+/// The title band's name and trust cue when Arthur is in front.
+pub const ARTHUR_TITLE: (&str, &str) = ("Arthur", "\u{b7} owned");
 
 impl BaseScene {
     /// Build the scene for an output; in [`Mode::Glass`] this runs four region
@@ -387,7 +394,32 @@ impl BaseScene {
             card_inner: round_rect(Rect::default(), FIELD_RADIUS),
             clock_time: String::new(),
             clock_date: String::new(),
+            title: None,
         })
+    }
+
+    /// OT-127: name the client in front and its trust cue in the title band
+    /// (Arthur's own title is [`ARTHUR_TITLE`], the default). Returns the
+    /// title band's label box to repaint, or `None` if nothing changed.
+    pub fn set_title(&mut self, name: &str, cue: &str) -> Option<Rect> {
+        let next = if (name, cue) == ARTHUR_TITLE {
+            None
+        } else {
+            Some((String::from(name), String::from(cue)))
+        };
+        if next == self.title {
+            return None;
+        }
+        self.title = next;
+        Some(self.layout.title_label)
+    }
+
+    /// The title band's name and trust cue.
+    pub fn title(&self) -> (&str, &str) {
+        match &self.title {
+            Some((name, cue)) => (name.as_str(), cue.as_str()),
+            None => ARTHUR_TITLE,
+        }
     }
 
     /// DI-1b: move the window frame to `(x, y)` (clamped, see
@@ -1187,15 +1219,8 @@ impl BaseScene {
             to(l.title_label)
         };
         if !title_clip.is_empty() {
-            let owned = "\u{b7} owned";
-            title_text(
-                &mut canvas,
-                &mut font,
-                l.title_label,
-                "Arthur",
-                owned,
-                title_clip,
-            );
+            let (name, cue) = self.title();
+            title_text(&mut canvas, &mut font, l.title_label, name, cue, title_clip);
         }
         let chip_clip = to(l.chip_label);
         if !chip_clip.is_empty() {

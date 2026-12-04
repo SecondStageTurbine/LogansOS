@@ -4427,6 +4427,36 @@ mod apps {
             .find(|&index| index != ARTHUR && apps.others[index - 1].is_some())
     }
 
+    /// OT-127: the title band's name and trust cue for client `index` (the
+    /// table's slots: 1 the probe app, 2 the browser, 3 the terminal, 4 the
+    /// editor). The cue says what the client holds, as far as the WM lent
+    /// it: the editor one file by grant, the browser a page from the web.
+    pub fn title_for(index: usize) -> (&'static str, &'static str) {
+        match index {
+            ARTHUR => neo_atrium::scene::ARTHUR_TITLE,
+            2 => ("Browser", "\u{b7} web content"),
+            3 => ("Terminal", "\u{b7} owned"),
+            4 => ("Editor", "\u{b7} one file, lent"),
+            _ => ("App", "\u{b7} owned"),
+        }
+    }
+
+    /// Put client `index`'s title in the title band and present it (no-op if
+    /// it is already there). Home hides the title band, so nothing is
+    /// presented while Home shows; the base is repainted either way.
+    fn retitle(scene: &mut Scene, index: usize) -> Result<(), i32> {
+        let (name, cue) = title_for(index);
+        let Some(label) = scene.chrome.set_title(name, cue) else {
+            return Ok(());
+        };
+        let damage = super::wm_rect(label);
+        scene.repaint_chrome(damage);
+        if scene.home.is_none() {
+            scene.present(true, damage).map_err(|code| 100 + code)?;
+        }
+        Ok(())
+    }
+
     /// The front after client `index` ended or failed its handoff: Arthur,
     /// or once he is gone the next live client (none: the session's
     /// `serve_others` ends and Home takes the route back).
@@ -4508,6 +4538,9 @@ mod apps {
             }
         }
         apps.front = index;
+        // OT-127: the title band names the client now in front (it said
+        // "Arthur · owned" whatever was in front).
+        retitle(scene, index)?;
         Line::new()
             .s(b"DESKTOP apps front client=")
             .n(index as u64)
