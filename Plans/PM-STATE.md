@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 05:50 UTC, `main` @ `f988b190` (+ this file).
+**Last updated:** 2026-12-04 07:50 UTC, `main` @ `20282af1` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -45,8 +45,8 @@ When this file and a source disagree, the source wins. Check the source, then fi
 ## The seats (Claude sessions)
 | Seat | Session | Lane | Now |
 |---|---|---|---|
-| D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | #129 S2: fixing check 7 per the PM's ruling (a): a display list strictly after the script's log stamp. Then Janus re-checks check 7 only. Next rung: S3. |
-| J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 F1a: fixing the paste's cleanup (bounded retry on EAGAIN, then an honest new message row). Then Janus re-checks, and Chad checks the new row's wording. After #114 lands: the F1b dispatch (Files on libneo and the WM, absorbing E2b). Holds #110 and #102 for their reviews. |
+| D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | #129 S2 is reviewed and in its batch gate. Planning S3 (the rendering loop, with the post-load redraw check). |
+| J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 and #110 are cleared to land (waiting on their batch gates). Fixing #102's diagnostic. Next: the F1b dispatch (Files on libneo and the WM, absorbing E2b), which the PM writes as #114 lands. |
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | THINK landed (#130, in `f988b190`): it probably boots today. Phase 2 is go: the seed path (Muse), framebuffer masks, storage visibility and progress-console lines first; then the AMD-like QEMU rehearsal, HPET 32-bit reads, the PS/2 touchpad (approved), EHCI. The laptop arrives in a few days; its internal disk may be overwritten. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
@@ -77,10 +77,9 @@ runner copy per engine (`ONLY=codex`, `ONLY=deepseek`).
 
 **Not live yet (as of 2026-12-04 06:00 UTC).** Until both steps below are done, relays run one at a time, and
 relays to Depak or Atlas would log "no folder". Send K's and N's reviews to an existing reviewer until then.
-1. PR #135 (the parallel runner) lands on `main`. Its CI is running on head `907b5922`.
+1. PR #135 (the parallel runner) is on `main` as `6fb0d589`. Done.
 2. **Relay 446 (Chad) sets the box up** (J.c.: "just have one of the codex that's already on the machine do it"):
-   `Plans/DISPATCH-2026-12-04-relay-446-box-parallel-reviewers.md`. The PM queues it right after #135 lands, at the
-   front of the unfinished relays. It adds the `depak` and `atlas` folders, moves the runner's clone to `main`,
+   `Plans/DISPATCH-2026-12-04-relay-446-box-parallel-reviewers.md`. Queued at 07:40 UTC. It adds the `depak` and `atlas` folders, moves the runner's clone to `main`,
    rewrites the watchdog to start one runner for all engines, and stops the two old runners; cron starts the new one.
 
 **The box's source of truth matches:** the private repo's `scripts/m910q/ops.sh` describes the new layout as of its
@@ -93,25 +92,30 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 448** (446 is reserved for the box setup).
+**Next relay number: 449.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| 441 | Chad | #110 narrow re-check of F1-F4 at `c51306b1` | queued |
-| 442 | Janus | #102 test-only discriminator review at `f2858a13` | queued |
-| 443 | Jarvis | OT-126 Arthur's voice research | queued |
-| 444 | Janus | #114 cleanup re-check at `33708872` | queued |
-| 445 | Chad | #114 `FilesErrPasteLeftEmpty` wording | queued |
-| 447 | Janus | #129 check 7 re-check at `e94fa937` | queued |
+| 446 | Chad | The box setup for parallel reviewers | queued 07:40 UTC; check for `codex/relay-446-box-setup-chad` |
+| 448 | Jarvis | OT-126 audio rung 0: the HDA design THINK | queued |
 
+Relays 441-445 and 447 returned and are banked (the relay queue has each verdict). 443's voice research is at
+`docs/RESEARCH-2026-12-04-arthur-voice-FINDINGS.md`.
 
 ## PRs in flight
+Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
+batch of one, and they go one after another, because each landing moves the base: **#129, then #114, then #110.**
+Dispatch the next the moment the previous lands:
+`gh api -X POST repos/SecondStageTurbine/LogansOS/actions/workflows/ci.yml/dispatches -f ref=main -f 'inputs[tier]=full' -f 'inputs[batch]=<PR>'`.
+
 | PR | Lane | Head | Waiting on |
 |---|---|---|---|
-| #129 | OT-61 S2 | `e94fa937` | Relay 447 (check 7 only). Full tier green (47263840730). Janus's relay 437 passed the rest, including the CP rows. |
-| #114 | OT-88 F1a | `33708872` | Relays 444 and 445. Push-CI green (47256041670). Host-only: push-CI is the gate. |
-| #110 | OT-100 R3 | `c51306b1` | Relay 441. Muse PASS, all 6 items. Full tier green (47236795043). |
-| #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Relay 442. Full tier green (47237635072). |
+| #129 | OT-61 S2 | `e94fa937` | **Batch gate running: run 47291204955** (base `67144d94`). All reviews pass (relays 437 and 447). Land when `batch-report` says "Merge evidence: yes". |
+| #114 | OT-88 F1a | `33708872` | All reviews pass (relays 435, 436, 438, 439, 444, 445). Batch gate next, after #129 lands. Then write Seat J's F1b dispatch. |
+| #110 | OT-100 R3 | `c51306b1` | Chad PASS (441) and Muse PASS. Batch gate after #114 lands. |
+| #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Seat J fixes relay 442's finding (the diagnostic prints under another CPU's scheduler lock, from the tick). Then Janus re-checks. |
+
+Landed 2026-12-04: #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner).
 
 ### Parked (no active seat; pick up when a seat frees)
 - **#108** A3p, the WM's parked loop: head `6994b632`. Ready for Janus's narrow re-check of relay 412's guard 2
