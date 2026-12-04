@@ -125,6 +125,12 @@ both reported.
 - `Cargo.lock` gains 25 entries. Its 43 changed lines are existing dependents now writing `"digest 0.10.7"`
   where they wrote `"digest"`, because a second version exists; no existing package changes version.
 
+**One thing the gate caught.** The first close-gate run failed `cargo clippy --workspace`: the test crate's
+`sha2` came with its default `std` feature, and in a workspace-wide build Cargo unifies features, so `std`
+reached `crypto-common`, which the kernel also links. Fixed by taking `sha2` without default features. The
+product builds were never affected (they build one crate at a time), but it is the trap to remember when rung 1
+adds dependencies: a test-only dependency can change a workspace-wide build.
+
 ## Gate
 
 See the PR comment for the head, the close-gate result and the run URL. `gate-plan` says `tier=full-alone`
@@ -132,7 +138,9 @@ See the PR comment for the head, the close-gate result and the run URL. `gate-pl
 
 ## What was weakened
 
-Nothing. No test, budget, timeout or guard was removed, loosened or bypassed. The one change outside the new
+Nothing. No test, budget, timeout or guard was removed, loosened or bypassed. The test-weakening guard lists
+five item-level `#[allow(deprecated)]` in `kat_mlkem.rs` and `kat_mldsa.rs` as notices: the backend deprecates
+its expanded-key encodings, and the official vectors that carry an expanded key need them. The one change outside the new
 crates is additive: workspace members, an exclude, and dev-profile optimisation for the new closure only.
 
 ## For the PM to decide or pass on
