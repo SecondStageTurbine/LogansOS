@@ -90,11 +90,12 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 450.**
+**Next relay number: 451.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 449 | Dexter | #134 I5a latency baseline review at `662ccfdb` | queued |
+| 450 | Jarvis | #133 I0 Workfield review at `e55d29de` | queued |
 
 Relays 441-448 returned and are banked (the relay queue has each verdict). 443's voice research is at
 `docs/RESEARCH-2026-12-04-arthur-voice-FINDINGS.md`.
@@ -111,7 +112,7 @@ Dispatch the next the moment the previous lands:
 | #114 | OT-88 F1a | `33708872` | All reviews pass (relays 435, 436, 438, 439, 444, 445). Batch gate next, after #129 lands. Then write Seat J's F1b dispatch. |
 | #110 | OT-100 R3 | `c51306b1` | Chad PASS (441) and Muse PASS. Batch gate after #114 lands. |
 | #134 | OT-127 I5a latency baseline | `662ccfdb` | Relay 449 (Dexter). Full tier green (47280795569). Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
-| #133 | OT-127 I0 Workfield | `e55d29d` | Its full tier is running (47288286692). |
+| #133 | OT-127 I0 Workfield | `e55d29de` | Relay 450 (Jarvis). Full tier green (47288286692). |
 | #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Seat J fixes relay 442's finding (the diagnostic prints under another CPU's scheduler lock, from the tick). Then Janus re-checks. |
 
 Landed 2026-12-04: #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner).
