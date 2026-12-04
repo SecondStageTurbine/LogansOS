@@ -44,6 +44,14 @@ path = "src/script_render.rs"
 test = false
 bench = false
 
+# OT-61 S3b: a usb-mouse click through the kernel's pointer route reaches the
+# page's script (src/script_click.rs; the same THINK, §3 D1, §4 F2).
+[[bin]]
+name = "script-click-probe"
+path = "src/script_click.rs"
+test = false
+bench = false
+
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
@@ -66,6 +74,8 @@ paint_api = { package = "servo-paint-api", version = "=0.8.0" }
 pixels = { package = "servo-pixels", version = "=0.8.0" }
 profile_traits = { package = "servo-profile-traits", version = "=0.8.0" }
 script_traits = { package = "servo-script-traits", version = "=0.8.0" }
+# S3b: the input event's modifiers (none), as script-traits names them.
+keyboard-types = { version = "=0.8.3", default-features = false }
 servo_constellation_traits = { package = "servo-constellation-traits", version = "=0.8.0" }
 servo_malloc_size_of = { package = "servo-malloc-size-of", version = "=0.8.0" }
 servo_url = { package = "servo-url", version = "=0.8.0" }
