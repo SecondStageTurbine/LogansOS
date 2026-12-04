@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 14:00 UTC, `main` @ `5746f08c` (+ this file).
+**Last updated:** 2026-12-04 15:55 UTC, `main` @ `ad19d18a` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -94,10 +94,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| 460 | Jarvis | #133 I0 narrow re-check at `f441f67b` | queued |
-| 461 | Janus | #151 S3a narrow re-check at `fbe5a034` | queued |
+| - | - | none in flight | - |
 
-Relays 441-459 returned and are banked; the relay queue has each verdict.
+Relays 441-461 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -107,13 +106,12 @@ Dispatch the next the moment the previous lands:
 
 | PR | Lane | Head | State |
 |---|---|---|---|
-| #110 | OT-100 R3 | `c51306b1` | **Batch gate running: run 47348971619** (base `5746f08c`, batch `110`). Cleared (Chad 441, Muse). After it lands, add the CP-115 row from #102's last comment. |
-| #102 | OT-103 OT-tick-1 | `6054c744` | **Cleared** (Janus 442, 454). Full-alone. |
+| #102 | OT-103 OT-tick-1 | `6054c744` | **Batch gate running: run 47368215111** (base `ad19d18a`, batch `102`). Cleared (Janus 442, 454). The CP-115 row is on `main`. |
 | #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
 | #138 | OT-125 A0a (Arthur's actions in image A) | `c1333a09` | **Fixing** (Dexter 458, Chad 459 as the Muse stand-in). Must fix: hidden folders (`.arthur/` and any dot-folder) reachable through the suggestion; `APK1` decode accepts `..`; a failed read is kept as an empty undo copy; a lent cap survives a screen lock; an undo record is left when the lend is refused; refusals and the undo not logged fail-closed; the used-marker write is ignored. The missing revoke for a standing grant: fix here or ship "whenever" off until A0b (Seat L chooses, PM prefers off). Then Dexter and the stand-in re-check. **Seat M's I1b waits on it.** |
-| #133 | OT-127 I0 Workfield | `f441f67b` | Fixes in, 4 shards green (run 47322976166). **Relay 460** (Jarvis, narrow re-check). Full-alone. |
-| #151 | OT-61 S3a | `fbe5a034` | Fixes in, 4 shards green (run 47323907784). **Relay 461** (Janus, narrow re-check). |
+| #133 | OT-127 I0 Workfield | `f441f67b` | **Fixing** (Jarvis 460): release membership at Arthur's containment and at a Lens death after bloom; a generation in the member key; the cap must not evict the Workfield in front. Then Jarvis re-checks. |
+| #151 | OT-61 S3a | `fbe5a034` | **Fixing** (Janus 461): the worker wait must compare against the pool's size; the doc's wording must match the evidence. Then Janus re-checks. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
 | #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
 | #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
@@ -121,7 +119,7 @@ Dispatch the next the moment the previous lands:
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
-Landed 2026-12-04: #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
+Landed 2026-12-04: #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
 
 **The landing queue is the bottleneck.** About a dozen full-alone PRs are open (#114, #110, #102, #134, #152, #138, #133, #151, #140, #143, #139, #153), at about two hours of batch run each, one after another. Proposal for J.c.: let full-alone PRs that don't touch the SMP core share a batch of up to four (the batch run still tests the composed tree on all 4 shards, and the bisect legs find the owner of a red); SMP-core PRs stay alone. It needs his OK and a change to the plan job.
 
