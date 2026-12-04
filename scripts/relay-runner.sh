@@ -6,11 +6,16 @@
 # (`opencode run -m strata/...`) when the model is Qwen.
 # The coder pushes its own RETURN branch; the PM reads it from GitHub. Nothing here
 # pushes to main. Start once:  nohup bash relay-runner.sh >/dev/null 2>&1 &
+#
+# Each relay runs in the background, so different reviewers work at the same time (one
+# reviewer per worker seat, J.c. 2026-12-04). The per-coder lock keeps one coder to one
+# relay at a time; a coder's next relay waits for a later cycle. MAX_PARALLEL caps how many
+# run at once across all coders.
 set -u
 WORKERS="${WORKERS:-/e/AI Automation/workers}"
 REPO="${REPO:-$WORKERS/relay-runner-repo}"          # a plain clone used only to read the queue
 STATE="$WORKERS/.relay-runner"; mkdir -p "$STATE"; touch "$STATE/done"
-LOG="$STATE/log"; INTERVAL="${INTERVAL:-1200}"
+LOG="$STATE/log"; INTERVAL="${INTERVAL:-120}"; MAX_PARALLEL="${MAX_PARALLEL:-8}"
 # ONLY=codex|deepseek|qwen runs one engine's relays, so one runner per engine can run side by
 # side (unset = all engines). A per-coder lock keeps two runs out of one worker folder.
 ONLY="${ONLY:-}"
@@ -39,11 +44,18 @@ while true; do
       id=$(echo "$head" | awk '{print $2}'); coder=$(echo $coder); model=$(echo $model)
       effort=$(echo $effort); dispatch=$(echo $dispatch); section=$(echo $section)
       grep -qx "$id" "$STATE/done" && continue
+      tries=$(cat "$STATE/tries-$id" 2>/dev/null || echo 0)
+      [ "$tries" -ge "${MAX_TRIES:-3}" ] && continue   # gave up; the log says why, the PM re-queues it
       [ -n "$ONLY" ] && [ "$(engine "$model")" != "$ONLY" ] && continue
       dir="$WORKERS/$coder"; [ -d "$dir" ] || { log "relay $id: no folder $dir"; continue; }
+      running=$(find "$STATE" -maxdepth 1 -name 'lock-*' -type d | wc -l)
+      [ "$running" -ge "$MAX_PARALLEL" ] && { log "relay $id: $running running (max $MAX_PARALLEL), next cycle"; continue; }
       lock="$STATE/lock-$coder"
       mkdir "$lock" 2>/dev/null || { log "relay $id: $coder busy, next cycle"; continue; }
+      (
       prompt="You are $coder. Relay #$id. Run: git fetch origin && git show origin/main:$dispatch . Do $section of that dispatch exactly as written: check out the branch it names, write the RETURN file it names, commit and push it. Reply with the RETURN commit SHA."
+      echo $((tries + 1)) > "$STATE/tries-$id"
+      [ $((tries + 1)) -ge "${MAX_TRIES:-3}" ] && log "relay $id: last try ($((tries + 1)) of ${MAX_TRIES:-3})"
       log "relay $id: start ($coder, $model/$effort)"
       case "$model" in
         Qwen*|qwen*|strata/*)
@@ -74,6 +86,7 @@ while true; do
       # Done only if the reply names a commit SHA: coders exit 0 when they report a block.
       # ponytail: any hex run of 7-40 chars counts; check the RETURN branch if that misfires.
       [ $rc -eq 0 ] && grep -qE '\b[0-9a-f]{7,40}\b' "$STATE/relay-$id.last" && echo "$id" >> "$STATE/done"
+      ) < /dev/null &
     done
   else
     log "fetch failed"
