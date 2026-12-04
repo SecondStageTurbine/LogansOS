@@ -588,6 +588,45 @@ impl Host {
         }
     }
 
+    /// OT-61 S3b: play the compositor for one input event at CSS (`x`, `y`)
+    /// of the one pipeline. Its hit test is that viewport point, at scale 1
+    /// with no scroll, as a compositor's is for a page with no iframes:
+    /// script takes only `point_in_viewport` from it and runs its own element
+    /// hit test there (`window.rs`, `hit_test_from_input_event`). `pressed` is
+    /// the button state after the event, as the constellation sets it (Servo's
+    /// own tap: `Primary` for the press, empty for the release,
+    /// `document_event_handler.rs`, `synthesize_compatibility_mouse_events`).
+    /// Whether the message was sent.
+    pub fn send_input(
+        &mut self,
+        event: embedder_traits::InputEvent,
+        x: f32,
+        y: f32,
+        pressed: script_traits::MouseButtons,
+    ) -> bool {
+        let hit = embedder_traits::PaintHitTestResult {
+            pipeline_id: TEST_PIPELINE_ID,
+            point_in_viewport: euclid::Point2D::new(x, y),
+            external_scroll_id: TEST_PIPELINE_ID.root_scroll_id(),
+        };
+        let event = script_traits::ConstellationInputEvent {
+            hit_test_result: Some(hit),
+            pressed_mouse_buttons: pressed,
+            active_keyboard_modifiers: keyboard_types::Modifiers::empty(),
+            event: event.into(),
+        };
+        let sent = self
+            .to_script
+            .send(ScriptThreadMessage::SendInputEvent(
+                TEST_WEBVIEW_ID,
+                TEST_PIPELINE_ID,
+                event,
+            ))
+            .is_ok();
+        self.seen.sent_to_script.push(Instant::now());
+        sent
+    }
+
     /// The send stamp of the `n`-th embedder message, waiting up to 1 s for
     /// its wake; the host's own clock only if it never comes (which would be
     /// printed).
