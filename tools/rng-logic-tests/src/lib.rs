@@ -110,10 +110,12 @@ mod tests {
     fn credit_policy() {
         // The one switch J.c.'s answer flips.
         assert_eq!(rdrand_credited(&a8_6410()), RDRAND_CREDIT_PRE_ZEN_AMD);
-        assert!(
-            !RDRAND_CREDIT_PRE_ZEN_AMD,
-            "default: mixed in, not credited, on AMD below 17h"
-        );
+        const {
+            assert!(
+                !RDRAND_CREDIT_PRE_ZEN_AMD,
+                "default: mixed in, not credited, on AMD below 17h (J.c., 2026-12-04)"
+            )
+        };
         assert!(rdrand_credited(&intel()));
         assert!(rdrand_credited(&zen()));
         let fam15 = CpuInfo {
