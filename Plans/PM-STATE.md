@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 12:20 UTC, `main` @ `bd97983d` (+ this file).
+**Last updated:** 2026-12-04 13:30 UTC, `main` @ `db3ca148` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -90,15 +90,13 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 460.**
+**Next relay number: 461.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| 457 | Atlas | #153 no test-only feature in a product image | queued |
-| 458 | Dexter | #138 A0a code review at `c1333a09` | queued |
-| 459 | Chad (Daybreak Blue) | #138 security read, **standing in for Muse** | queued |
+| 460 | Jarvis | #133 I0 narrow re-check at `f441f67b` | queued |
 
-Relays 441-456 returned and are banked; the relay queue has each verdict.
+Relays 441-459 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -113,14 +111,14 @@ Dispatch the next the moment the previous lands:
 | #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
 | #141, #144, #145 | OT-123 small fixes | `c1100737`, `9a1b78ea`, `3af26704` | **Batch gate running: run 47332419924** (base `bd97983d`, batch `141 144 145`). All reviewed (Depak 451); the two prior-art sections were added and the PM verified them. Land all three on "Merge evidence: yes". |
-| #138 | OT-125 A0a (Arthur's actions in image A) | `c1333a09` | 4 shards green. Relays 458 (Dexter) and 459 (the Muse stand-in). **Seat M's I1b waits on it: next in the queue once reviewed.** |
-| #133 | OT-127 I0 Workfield | `e55d29de` | **Fixing** (Jarvis 450): geometry must follow a moved window; member identity and client-death removal. Then Jarvis re-checks. |
+| #138 | OT-125 A0a (Arthur's actions in image A) | `c1333a09` | **Fixing** (Dexter 458, Chad 459 as the Muse stand-in). Must fix: hidden folders (`.arthur/` and any dot-folder) reachable through the suggestion; `APK1` decode accepts `..`; a failed read is kept as an empty undo copy; a lent cap survives a screen lock; an undo record is left when the lend is refused; refusals and the undo not logged fail-closed; the used-marker write is ignored. The missing revoke for a standing grant: fix here or ship "whenever" off until A0b (Seat L chooses, PM prefers off). Then Dexter and the stand-in re-check. **Seat M's I1b waits on it.** |
+| #133 | OT-127 I0 Workfield | `f441f67b` | Fixes in, 4 shards green (run 47322976166). **Relay 460** (Jarvis, narrow re-check). Full-alone. |
 | #151 | OT-61 S3a | `a5a65a18` | **Fixing** (Janus 455): shut WebRender down synchronously; the BGRA oracle as byte literals. Then Janus re-checks. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
 | #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
 | #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
 | #139 | OT-122 seed path | `2e45a8de` | Not yet in review: a test-weakening guard run failed. Waiting on Seat K's report. Needs a code review and a Muse stand-in read. |
-| #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | Relay 457 (Atlas). |
+| #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
