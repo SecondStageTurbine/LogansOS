@@ -234,22 +234,22 @@ impl PortStatus {
     }
 }
 
-/// What a hub driver does with a reset port's device.
+/// How an EHCI hub driver reaches a reset port's device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChildPlan {
-    /// Address and describe it.
-    Enumerate(ChildSpeed),
-    /// A full- or low-speed device behind a high-speed hub on EHCI: it needs
-    /// split transactions through the hub's TT (slice E3). Named, not driven.
-    NeedsSplit(ChildSpeed),
+    /// A high-speed device: addressed directly.
+    Direct,
+    /// A full- or low-speed device behind a high-speed hub: every transfer is
+    /// a split transaction through the hub's TT (slice E3).
+    ThroughTt(ChildSpeed),
 }
 
-/// The EHCI rule for a child of a high-speed hub: a high-speed child is driven
-/// directly; anything slower goes through the TT, which is E3.
+/// The EHCI rule for a child of a high-speed hub: a high-speed child is
+/// driven directly; anything slower goes through the hub's TT.
 pub fn ehci_child_plan(speed: ChildSpeed) -> ChildPlan {
     match speed {
-        ChildSpeed::High => ChildPlan::Enumerate(speed),
-        other => ChildPlan::NeedsSplit(other),
+        ChildSpeed::High => ChildPlan::Direct,
+        other => ChildPlan::ThroughTt(other),
     }
 }
 
@@ -306,11 +306,6 @@ pub enum PortOutcome {
         status: u16,
         isolated: bool,
     },
-    /// A child this controller can't drive here (E2: slower than high speed).
-    NotDriven {
-        speed: ChildSpeed,
-        isolated: bool,
-    },
     /// The child's enumeration failed.
     EnumerationFailed {
         isolated: bool,
@@ -325,7 +320,6 @@ impl PortOutcome {
         match self {
             PortOutcome::ResetFailed { isolated }
             | PortOutcome::NotEnabled { isolated, .. }
-            | PortOutcome::NotDriven { isolated, .. }
             | PortOutcome::EnumerationFailed { isolated } => isolated,
             _ => true,
         }
@@ -334,19 +328,18 @@ impl PortOutcome {
 
 /// Walk ports `1..=ports` (already powered): reset each connected one in
 /// turn and hand its device to `enumerate`, which addresses it (so it no
-/// longer answers at the default address). `plan` says which speeds are
-/// driven here. Every port given up on is isolated (`isolate_port`); if that
+/// longer answers at the default address); a slower child goes through the
+/// hub's TT (E3), so every speed is enumerated. Every port given up on is isolated (`isolate_port`); if that
 /// can't be confirmed the walk stops and returns `Err(port)`, before any
 /// later port is reset. `report` gets every port's outcome.
 pub fn walk_ports<T: HubTransport>(
     t: &mut T,
     ports: u8,
-    plan: impl Fn(ChildSpeed) -> ChildPlan,
     mut enumerate: impl FnMut(&mut T, u8, ChildSpeed) -> Result<(), &'static str>,
     mut report: impl FnMut(u8, PortOutcome),
 ) -> Result<(), u8> {
     for p in 1..=ports.min(MAX_PORTS) {
-        let outcome = walk_one(t, p, &plan, &mut enumerate);
+        let outcome = walk_one(t, p, &mut enumerate);
         report(p, outcome);
         if !outcome.may_continue() {
             return Err(p);
@@ -358,7 +351,6 @@ pub fn walk_ports<T: HubTransport>(
 fn walk_one<T: HubTransport>(
     t: &mut T,
     p: u8,
-    plan: &impl Fn(ChildSpeed) -> ChildPlan,
     enumerate: &mut impl FnMut(&mut T, u8, ChildSpeed) -> Result<(), &'static str>,
 ) -> PortOutcome {
     let status = match port_status(t, p) {
@@ -401,16 +393,10 @@ fn walk_one<T: HubTransport>(
         };
     };
     t.delay_ms(RESET_RECOVERY_MS);
-    match plan(speed) {
-        ChildPlan::NeedsSplit(speed) => PortOutcome::NotDriven {
-            speed,
+    match enumerate(t, p, speed) {
+        Ok(()) => PortOutcome::Enumerated(speed),
+        Err(_) => PortOutcome::EnumerationFailed {
             isolated: isolate_port(t, p),
-        },
-        ChildPlan::Enumerate(speed) => match enumerate(t, p, speed) {
-            Ok(()) => PortOutcome::Enumerated(speed),
-            Err(_) => PortOutcome::EnumerationFailed {
-                isolated: isolate_port(t, p),
-            },
         },
     }
 }
