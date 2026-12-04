@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 07:50 UTC, `main` @ `20282af1` (+ this file).
+**Last updated:** 2026-12-04 09:55 UTC, `main` @ `3763221c` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -90,12 +90,15 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 451.**
+**Next relay number: 454.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 449 | Dexter | #134 I5a latency baseline review at `662ccfdb` | queued |
 | 450 | Jarvis | #133 I0 Workfield review at `e55d29de` | queued |
+| 451 | Depak | Bundle: #140, #141, #144, #145 (Lenovo fixes) | queued |
+| 452 | Chad | #142 HPET 32-bit access | queued |
+| 453 | Janus | #143 PS/2 AUX mouse | queued |
 
 Relays 441-448 returned and are banked (the relay queue has each verdict). 443's voice research is at
 `docs/RESEARCH-2026-12-04-arthur-voice-FINDINGS.md`.
@@ -111,11 +114,19 @@ Dispatch the next the moment the previous lands:
 | #129 | OT-61 S2 | `e94fa937` | **Batch gate running: run 47291204955** (base `67144d94`). All reviews pass (relays 437 and 447). Land when `batch-report` says "Merge evidence: yes". |
 | #114 | OT-88 F1a | `33708872` | All reviews pass (relays 435, 436, 438, 439, 444, 445). Batch gate next, after #129 lands. Then write Seat J's F1b dispatch. |
 | #110 | OT-100 R3 | `c51306b1` | Chad PASS (441) and Muse PASS. Batch gate after #114 lands. |
+| #138 | OT-125 A0a (Arthur's actions in image A) | `c1333a09` | Its full tier is running. Then Dexter's review and a Muse stand-in read (J.c. away). **Seat M's I1b waits on this.** |
+| #139 | OT-122 seed path (Lenovo) | `2e45a8de` | 4 shards green, but one test-weakening guard run failed: wait for Seat K's report. Needs a code review and a Muse stand-in read. |
+| #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | Relay 451. Full-alone, shards green. |
+| #143 | OT-123 PS/2 mouse | `c0d74da0` | Relay 453. Full-alone; one shard was still running. |
+| #141, #142, #144, #145 | OT-123 small fixes | see relays | **Quick tier: these four can share ONE batch run** (`inputs[batch]=141 142 144 145`) once relays 451 and 452 pass. |
+| #136 | OT-128 THINK (docs + a tool) | `90800040` | Test-weakening guard failed; wait for Seat N's report. |
 | #134 | OT-127 I5a latency baseline | `662ccfdb` | Relay 449 (Dexter). Full tier green (47280795569). Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #133 | OT-127 I0 Workfield | `e55d29de` | Relay 450 (Jarvis). Full tier green (47288286692). |
 | #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Seat J fixes relay 442's finding (the diagnostic prints under another CPU's scheduler lock, from the tick). Then Janus re-checks. |
 
-Landed 2026-12-04: #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner).
+Landed 2026-12-04: #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
+
+**The landing queue is the bottleneck.** Nine full-alone PRs wait (#129, #114, #110, #133, #134, #138, #139, #140, #143), at about two hours of batch run each, one after another. Proposal for J.c.: let full-alone PRs that don't touch the SMP core share a batch of up to four (the batch run still tests the composed tree on all 4 shards, and the bisect legs find the owner of a red); SMP-core PRs stay alone. It needs his OK and a change to the plan job.
 
 ### Parked (no active seat; pick up when a seat frees)
 - **#108** A3p, the WM's parked loop: head `6994b632`. Ready for Janus's narrow re-check of relay 412's guard 2
