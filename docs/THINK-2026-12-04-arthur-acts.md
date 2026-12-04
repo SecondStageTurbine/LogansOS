@@ -540,7 +540,52 @@ The contract is a versioned read-only view model in a small shared crate (record
 with its log sequence number), plus the three operations above. Both sides are in the WM process, so it's an
 in-process API, not a protocol opcode. **A0b** ("What Arthur did") is Seat L's plain list over that same view model:
 the minimum audit view that ships with A0, which Seat M's I1/I2 then replace in presentation without changing the
-data. **Question for the PM:** confirm this split with Seat M, or tell me where it should differ.
+data.
+
+**Confirmed (PM, 2026-12-04):** Seat M accepts this split in full. Two additions, approved by the PM:
+
+1. **Every view-model entry carries its turn.** The WM assigns a turn number (`u64`, from 1, per session) each time
+   it hands an intent to Arthur (it already dispatches every intent), and keeps that turn's intent text. Every
+   action, grant and undo entry the turn caused carries the number and the text, so a Workfield can group "one intent
+   and everything it touched". This lives in the view model only: NAL1's byte format is unchanged (its records
+   already carry the intent text; the WM joins a NAL1 record to its turn in memory, by log sequence number).
+2. **The crate is host-testable.** `arthur-view-core`: `#![no_std]` + `alloc`, no syscalls and no I/O. The WM fills it
+   from NAL1, the grant record and the undo store; Seat M's scene code takes it as plain data, so the Workfield can be
+   drawn and checked on the host.
+
+**The format and its byte oracle (CLAUDE.md, the byte-oracle rule).** The view model is a versioned format between
+two seats, so besides the Rust types it has one canonical encoding, `AVM1`, used for the KAT, host fixtures and any
+dump. Little-endian; a 40-byte header, then the path, then the intent text:
+
+| Offset | Size | Field | Values |
+|---|---|---|---|
+| 0 | 4 | magic | `AVM1` |
+| 4 | 2 | version | 1 |
+| 6 | 1 | kind | 1 action, 2 grant, 3 undo |
+| 7 | 1 | outcome | action: 0 done, 1 denied, 2 refused before prompt, 3 failed; grant: 0 active, 1 revoked; undo: 0 available, 1 used |
+| 8 | 8 | turn | the WM's turn number (0 = not caused by a turn, e.g. a hand revoke) |
+| 16 | 8 | log_seq | the NAL1 sequence number of the record this entry comes from |
+| 24 | 8 | time_s | wall-clock seconds, as NAL1 records it |
+| 32 | 2 | action | the `OP_PERMISSION` kind: 1 read, 2 list, 3 write (later kinds appended) |
+| 34 | 2 | path_len | bytes of path |
+| 36 | 2 | intent_len | bytes of intent text |
+| 38 | 2 | reserved | zero; a reader rejects non-zero |
+| 40 | path_len + intent_len | path, intent | UTF-8 |
+
+Worked example, laid out by hand: turn 7 read `/neofs/notes.txt` for the intent "read my notes", done, NAL1 record 42,
+at 2026-12-04 04:00:00 UTC (1796356800 = `0x6B123AC0`). 69 bytes:
+
+```
+0000: 41 56 4d 31 01 00 01 00 07 00 00 00 00 00 00 00   "AVM1", v1, action, done, turn 7
+0010: 2a 00 00 00 00 00 00 00 c0 3a 12 6b 00 00 00 00   log_seq 42, time 1796356800
+0020: 01 00 10 00 0d 00 00 00 2f 6e 65 6f 66 73 2f 6e   read, path 16, intent 13, reserved, "/neofs/n"
+0030: 6f 74 65 73 2e 74 78 74 72 65 61 64 20 6d 79 20   "otes.txt" "read my "
+0040: 6e 6f 74 65 73                                    "notes"
+```
+
+The crate's KAT asserts that encoding this entry gives exactly these bytes and decoding them gives the entry, plus
+rejections: a wrong magic, a version other than 1, a non-zero reserved field, lengths past the end, invalid UTF-8. It
+ships in A0b, the first PR that fills the view model. A later field is a version bump with its own worked example.
 
 ## 5. Prior-art survey
 
