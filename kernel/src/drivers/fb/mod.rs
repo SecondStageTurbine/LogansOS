@@ -118,6 +118,40 @@ pub fn log_identity() {
     }
 }
 
+/// Review #140: draw the `fb:` line and the refusal at the top of a
+/// framebuffer of a depth we don't drive, byte by byte (white on black in any
+/// layout), and print them. The boot then stops at `init`'s assertion.
+///
+/// # Safety
+/// `base` is Limine's framebuffer for `mode`: `pitch * height` bytes,
+/// mapped and exclusively ours.
+#[cfg(feature = "fb-progress-console")]
+unsafe fn show_refusal(base: *mut u8, mode: identity_logic::FbMode) {
+    use core::fmt::Write as _;
+    use identity_logic::LineBuf;
+    let mut lines = [LineBuf::new(), LineBuf::new()];
+    let _ = write!(lines[0], "{}", identity_logic::FbLine(mode));
+    let _ = write!(lines[1], "{}", identity_logic::RefusalLine(mode));
+    let len = (mode.pitch as usize).saturating_mul(mode.height as usize);
+    for (row, line) in lines.iter().enumerate() {
+        let line = line.as_str();
+        crate::serial_println!("[ kernel ] {}", line);
+        identity_logic::draw_text(
+            mode,
+            row,
+            line,
+            |c| *font::glyph(c),
+            |at, v| {
+                if at < len {
+                    // SAFETY: `at` is inside the `pitch * height` bytes (checked).
+                    unsafe { core::ptr::write_volatile(base.add(at), v) };
+                }
+            },
+        );
+    }
+    crate::log::flush();
+}
+
 /// Initialize the framebuffer module from a Limine framebuffer response.
 ///
 /// # Safety
@@ -125,9 +159,12 @@ pub fn log_identity() {
 /// framebuffer that lives for the rest of the kernel's lifetime. Limine's
 /// guarantees satisfy this when called once during boot.
 pub unsafe fn init(framebuffer: &Framebuffer) {
+    // Review #140: the mode is named on screen before an unsupported depth
+    // stops the boot (`identity_logic::init_plan`, host-tested). Without the
+    // feature, the assertion below is the whole check, as before.
     #[cfg(feature = "fb-progress-console")]
     {
-        *MODE.lock() = Some(identity_logic::FbMode {
+        let mode = identity_logic::FbMode {
             width: framebuffer.width,
             height: framebuffer.height,
             pitch: framebuffer.pitch,
@@ -135,7 +172,18 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
             red: (framebuffer.red_mask_size, framebuffer.red_mask_shift),
             green: (framebuffer.green_mask_size, framebuffer.green_mask_shift),
             blue: (framebuffer.blue_mask_size, framebuffer.blue_mask_shift),
-        });
+        };
+        for step in identity_logic::init_plan(framebuffer.bpp) {
+            match step {
+                identity_logic::InitStep::RecordMode => *MODE.lock() = Some(mode),
+                // SAFETY: as for `init`: Limine's framebuffer, exclusively ours.
+                identity_logic::InitStep::ShowRefusal => unsafe {
+                    show_refusal(framebuffer.address() as *mut u8, mode)
+                },
+                // The assertion below fires; the lines are already shown.
+                identity_logic::InitStep::Refuse | identity_logic::InitStep::Continue => {}
+            }
+        }
     }
     let bpp = framebuffer.bpp as usize;
     assert!(

@@ -156,3 +156,128 @@ impl fmt::Display for FbLine {
         }
     }
 }
+
+/// Review #140, item 2: the order `fb::init` takes its steps in, so a mode we
+/// can't draw on is still named on screen before the boot stops. `fb::init`
+/// runs exactly these steps; `tools/boot-identity-logic-tests` pins them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitStep {
+    /// Keep the mode for the `fb:` line (`log_identity` prints it later).
+    RecordMode,
+    /// Draw the `fb:` line and [`RefusalLine`] straight into the framebuffer
+    /// with [`draw_text`], which works at any depth, and print both.
+    ShowRefusal,
+    /// Stop the boot: the existing 32-bpp assertion, now after the lines.
+    Refuse,
+    /// Go on and bring the framebuffer up as before.
+    Continue,
+}
+
+/// The only depth every fb writer handles: `u32` pixels.
+pub const SUPPORTED_BPP: u16 = 32;
+
+pub const fn init_plan(bpp: u16) -> &'static [InitStep] {
+    if bpp == SUPPORTED_BPP {
+        &[InitStep::RecordMode, InitStep::Continue]
+    } else {
+        &[
+            InitStep::RecordMode,
+            InitStep::ShowRefusal,
+            InitStep::Refuse,
+        ]
+    }
+}
+
+/// The second line drawn for a mode we refuse.
+pub struct RefusalLine(pub FbMode);
+
+impl fmt::Display for RefusalLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "fb: REFUSED bpp={} - this kernel draws {}-bpp only; boot stops here",
+            self.0.bpp, SUPPORTED_BPP
+        )
+    }
+}
+
+/// Draw `text` as text row `row` (16 px per row) at the left edge of a
+/// framebuffer of any depth from 8 bpp up, through `put(byte_offset, value)`.
+/// A lit pixel sets all its bytes to 0xFF and an unlit one to 0x00: white
+/// and black in every RGB layout, so no mask is needed. Characters past the
+/// right edge and rows past the bottom are clipped. `glyph` gives 16 rows
+/// of 8 pixels, MSB on the left (the kernel's `font::glyph`).
+pub fn draw_text(
+    mode: FbMode,
+    row: usize,
+    text: &str,
+    glyph: impl Fn(char) -> [u8; 16],
+    mut put: impl FnMut(usize, u8),
+) {
+    let bytes_pp = (mode.bpp as usize) / 8;
+    if bytes_pp == 0 {
+        return;
+    }
+    let (width, height, pitch) = (
+        mode.width as usize,
+        mode.height as usize,
+        mode.pitch as usize,
+    );
+    let cols = width / 8;
+    for (col, c) in text.chars().take(cols).enumerate() {
+        let rows = glyph(c);
+        for (dy, bits) in rows.iter().enumerate() {
+            let y = row * 16 + dy;
+            if y >= height {
+                return;
+            }
+            for dx in 0..8 {
+                let lit = bits & (0x80 >> dx) != 0;
+                let at = y * pitch + (col * 8 + dx) * bytes_pp;
+                for b in 0..bytes_pp {
+                    put(at + b, if lit { 0xFF } else { 0x00 });
+                }
+            }
+        }
+    }
+}
+
+/// A fixed line buffer for formatting before the heap exists (the refusal is
+/// drawn from `fb::init`). Text past its capacity is cut, never an error.
+pub struct LineBuf {
+    bytes: [u8; 160],
+    len: usize,
+}
+
+impl LineBuf {
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 160],
+            len: 0,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only whole `str`s are written, cut at a char boundary.
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl Default for LineBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = self.bytes.len() - self.len;
+        let mut take = s.len().min(room);
+        while !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}

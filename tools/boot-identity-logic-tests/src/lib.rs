@@ -116,4 +116,99 @@ mod tests {
                 .contains("pitch=4098 (1366 px) bpp=24")
         );
     }
+
+    /// Review #140, item 2: the boot ordering itself. A 24- or 16-bpp mode is
+    /// recorded, then shown with its refusal, and only then refused; a 32-bpp
+    /// mode records and goes on. `fb::init` runs exactly this plan.
+    #[test]
+    fn an_unsupported_depth_is_shown_before_the_boot_stops() {
+        use InitStep::*;
+        for bpp in [8u16, 15, 16, 24] {
+            assert_eq!(
+                init_plan(bpp),
+                &[RecordMode, ShowRefusal, Refuse],
+                "bpp={bpp}"
+            );
+        }
+        assert_eq!(init_plan(32), &[RecordMode, Continue]);
+    }
+
+    #[test]
+    fn the_refusal_line() {
+        let m = FbMode {
+            bpp: 24,
+            pitch: 4098,
+            ..lenovo_gop()
+        };
+        let mut buf = LineBuf::new();
+        use core::fmt::Write as _;
+        write!(buf, "{}", RefusalLine(m)).unwrap();
+        assert_eq!(
+            buf.as_str(),
+            "fb: REFUSED bpp=24 - this kernel draws 32-bpp only; boot stops here"
+        );
+    }
+
+    /// The refusal is drawn at any depth: a lit pixel is 0xFF in every byte
+    /// of the pixel, an unlit one 0x00, and nothing outside the glyph cell is
+    /// written. Hand-laid: a 24-bpp framebuffer 8 pixels (24 bytes) wide with
+    /// 8 bytes of padding per row (pitch 32), glyph row 0 = 0b1010_0000.
+    #[test]
+    fn text_is_drawn_byte_wise_at_24_bpp() {
+        let m = FbMode {
+            width: 8,
+            height: 16,
+            pitch: 32,
+            bpp: 24,
+            ..lenovo_gop()
+        };
+        let mut glyph = [0u8; 16];
+        glyph[0] = 0b1010_0000;
+        let mut fb = vec![0x55u8; 32 * 16];
+        draw_text(m, 0, "A", |_| glyph, |at, v| fb[at] = v);
+        // Row 0: pixel 0 lit (bytes 0-2), pixel 1 dark (3-5), pixel 2 lit
+        // (6-8), pixels 3-7 dark (9-23); bytes 24-31 are pitch padding.
+        assert_eq!(&fb[0..3], &[0xFF; 3]);
+        assert_eq!(&fb[3..6], &[0x00; 3]);
+        assert_eq!(&fb[6..9], &[0xFF; 3]);
+        assert_eq!(&fb[9..24], &[0x00; 15]);
+        assert_eq!(&fb[24..32], &[0x55; 8]);
+        // Rows 1-15 are dark across the cell, padding untouched.
+        for y in 1..16 {
+            assert_eq!(&fb[y * 32..y * 32 + 24], &[0x00; 24], "row {y}");
+            assert_eq!(&fb[y * 32 + 24..y * 32 + 32], &[0x55; 8], "row {y}");
+        }
+    }
+
+    /// Text past the right edge is clipped by whole characters, and 16 bpp
+    /// writes two bytes per pixel.
+    #[test]
+    fn text_is_clipped_and_16_bpp_is_two_bytes() {
+        let m = FbMode {
+            width: 8,
+            height: 16,
+            pitch: 16,
+            bpp: 16,
+            ..lenovo_gop()
+        };
+        let mut writes = Vec::new();
+        draw_text(m, 0, "AB", |_| [0xFF; 16], |at, v| writes.push((at, v)));
+        // One character (8 px wide screen), 16 rows x 8 px x 2 bytes.
+        assert_eq!(writes.len(), 16 * 8 * 2);
+        assert!(writes.iter().all(|&(at, v)| at < 16 * 16 && v == 0xFF));
+    }
+
+    #[test]
+    fn a_line_buffer_cuts_at_its_capacity() {
+        use core::fmt::Write as _;
+        let mut buf = LineBuf::new();
+        for _ in 0..20 {
+            write!(buf, "0123456789").unwrap();
+        }
+        assert_eq!(buf.as_str().len(), 160);
+        let mut buf = LineBuf::new();
+        write!(buf, "{}", "x".repeat(159)).unwrap();
+        write!(buf, "é").unwrap(); // two bytes: does not fit, cut whole
+        assert_eq!(buf.as_str().len(), 159);
+    }
 }
