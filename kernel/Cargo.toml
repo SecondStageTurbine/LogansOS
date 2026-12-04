@@ -1237,6 +1237,8 @@ neo-test-desktop-home = ["neo-test", "desktop", "neo-test-atrium"]
 # ...and with DI-1a's B-ref pointer (WM-forwarded clicks over a real usb-mouse).
 neo-test-desktop-pointer = ["neo-test-desktop-home", "atrium-pointer-forward"]
 neo-test-desktop-home-boot = ["neo-test-desktop-home"]
+# OT-127 I5a: desktop_home_boot's session, Home's keystrokes timed.
+neo-test-desktop-latency-boot = ["neo-test-desktop-home"]
 # `atrium-app-icons`: DS-1's Home session with the Spine chips drawing their
 # app icons (the WM's feature). Kernel-identical to desktop_home_boot plus the
 # readback of Arthur's icon box against scripts/desktop/scene_oracle.py's
