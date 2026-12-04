@@ -94,7 +94,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 480.**
+**Next relay number: 482.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -102,6 +102,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 | 478 | Dexter | Re-read of the .arthur gate design (#167, docs) | queued (behind 476) |
 | 479 | Prometheus (J.c.'s local Qwen, on his PC) | OT-131 Wi-Fi research | started by J.c. in OpenCode; RETURN on `prometheus/zenbook-wifi-research` |
+| 480 | Janus | OT-61 S3b code review at `e5678790` (stacked on #151; no PR yet) | queued |
+| 481 | Depak | OT-61 S3b security read of the input grant (Muse stand-in) | queued |
 
 Relays 441-477 returned and are banked; the relay queue has each verdict.
 
