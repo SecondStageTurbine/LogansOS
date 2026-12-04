@@ -34,8 +34,8 @@ mod render;
 mod teardown_logic;
 
 use std::io::ErrorKind;
-use std::os::neoplutarch::io::RawHandle;
 use std::os::neoplutarch::atrium::META_USE;
+use std::os::neoplutarch::io::RawHandle;
 use std::os::neoplutarch::{HandleKind, channel, handles, input};
 use std::time::{Duration, Instant};
 
@@ -140,7 +140,9 @@ fn forward(host: &mut Host, event: Pointer) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     neo_crt::init();
-    println!("{TAG} start: a usb-mouse click through the kernel's pointer route to the page's script");
+    println!(
+        "{TAG} start: a usb-mouse click through the kernel's pointer route to the page's script"
+    );
     host::run_on_big_stack("script-click-host", run)
 }
 
@@ -189,9 +191,9 @@ fn run() -> i32 {
     // The focus, and the grant to the stand-in WM.
     let focus = input::create();
     println!("{TAG} input::create: {focus:?}");
-    let refused = focus
-        .as_ref()
-        .is_ok_and(|&f| input::recv(f).err().map(|e| e.kind()) == Some(ErrorKind::PermissionDenied));
+    let refused = focus.as_ref().is_ok_and(|&f| {
+        input::recv(f).err().map(|e| e.kind()) == Some(ErrorKind::PermissionDenied)
+    });
     check(
         6,
         "the probe's own input focus refuses input until the WM makes it live (input::recv: PermissionDenied)",
@@ -261,7 +263,11 @@ fn run() -> i32 {
     }
     println!("{TAG} pointer events received: {events:?}");
 
-    check(8, "the WM made the focus live (input::recv stopped refusing)", live);
+    check(
+        8,
+        "the WM made the focus live (input::recv stopped refusing)",
+        live,
+    );
     check(
         9,
         "the click arrived through the kernel's pointer route as forwarded events: one press and one release, both at (50,50)",
@@ -272,7 +278,12 @@ fn run() -> i32 {
         "every forwarded event was handed to the script thread (SendInputEvent)",
         all_sent && !events.is_empty(),
     );
-    let clicks = host.seen.console.iter().filter(|t| t.as_str() == "click").count();
+    let clicks = host
+        .seen
+        .console
+        .iter()
+        .filter(|t| t.as_str() == "click")
+        .count();
     check(
         11,
         "script fired click on #a, once (console.log \"click\")",

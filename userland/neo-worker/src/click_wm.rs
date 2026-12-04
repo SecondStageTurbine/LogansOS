@@ -17,8 +17,10 @@
 //!   surface's origin (the WM owns the cursor). Then it logs
 //!   `CLICKWM route live`, which xtask's HMP script waits for, and forwards
 //!   every pointer record to the activator exactly once, at the cursor's
-//!   surface-local point, logging each. After the release that ends the
-//!   click it waits for the probe to close the channel, then exits 0.
+//!   surface-local point, logging each. The press's record is forwarded a
+//!   second time, which must be `EALREADY` (a record forwards once, N3).
+//!   After the release that ends the click it waits for the probe to close
+//!   the channel, then exits 0.
 //!
 //! The product never gives a content process the input system: here, as in
 //! the product, the content process (the probe) holds only its focus.
@@ -28,11 +30,11 @@ use alloc::format;
 use libneo::handle_info::HandleKind;
 
 use libneo::{
-    ATRIUM_FOCUS_ACTIVATE, CLOCK_MONOTONIC, CapRights, EAGAIN, EPERM, Handle,
+    ATRIUM_FOCUS_ACTIVATE, CLOCK_MONOTONIC, CapRights, EAGAIN, EALREADY, EPERM, Handle,
     INPUT_EVENT_POINTER_REC, INPUT_EVENT_V1_LEN, POINTER_ROUTE_EXPIRED, POINTER_WHEEL, meta_rights,
-    sys_clock_gettime, sys_input_focus_activate, sys_input_focus_create,
+    sys_clock_gettime, sys_handle_info, sys_input_focus_activate, sys_input_focus_create,
     sys_input_focus_mint_activator, sys_input_focus_recv, sys_input_pointer_claim,
-    sys_handle_info, sys_input_pointer_forward, sys_recv, sys_recv_grant, sys_sched_yield, sys_write,
+    sys_input_pointer_forward, sys_recv, sys_recv_grant, sys_sched_yield, sys_write,
 };
 
 const CHANNEL: Handle = Handle(0);
@@ -85,7 +87,11 @@ fn no_grant() -> i32 {
     log(&format!(
         "CLICKWM no-grant activate={activate} claim={claim} want={EPERM}\n"
     ));
-    if activate == EPERM && claim == EPERM { 0 } else { 1 }
+    if activate == EPERM && claim == EPERM {
+        0
+    } else {
+        1
+    }
 }
 
 /// The stand-in WM for the probe's one window.
@@ -100,7 +106,10 @@ fn wm() -> i32 {
             return 3;
         }
     };
-    log(&format!("CLICKWM activator received handle={}\n", activator.0));
+    log(&format!(
+        "CLICKWM activator received handle={}\n",
+        activator.0
+    ));
     let activated = sys_input_focus_activate(activator);
     log(&format!("CLICKWM activate={activated}\n"));
     if activated != 0 {
@@ -127,7 +136,9 @@ fn wm() -> i32 {
             0 => {}
             EAGAIN => {
                 if now_ns() > deadline {
-                    log(&format!("CLICKWM FAIL no click within 60 s records={records}\n"));
+                    log(&format!(
+                        "CLICKWM FAIL no click within 60 s records={records}\n"
+                    ));
                     return 6;
                 }
                 sys_sched_yield();
@@ -164,6 +175,17 @@ fn wm() -> i32 {
         ));
         if r != 0 {
             return 9;
+        }
+        if buttons != 0 && !pressed {
+            // N3: a record forwards once. The press's tag again must be
+            // refused, so a WM can't double a click (`forward_record`).
+            let again = sys_input_pointer_forward(route, tag, Some(activator), x, y);
+            log(&format!(
+                "CLICKWM replay tag={tag} forward={again} want={EALREADY}\n"
+            ));
+            if again != EALREADY {
+                return 11;
+            }
         }
         if buttons != 0 {
             pressed = true;
