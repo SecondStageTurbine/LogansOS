@@ -41,3 +41,7 @@ neo-text = { path = "../neo-text", features = ["inter"] }
 # A9-D: the busy emblem's frames are rotated in build.rs; libm keeps the
 # trigonometry identical on every host.
 libm = "0.2"
+
+[dev-dependencies]
+# examples/interface_mock.rs (OT-127): the Plex face for the `neo>` lines.
+neo-text = { path = "../neo-text", features = ["inter", "plex-mono"] }
