@@ -2,7 +2,7 @@
 # RESEARCH — Wi-Fi on the Zenbook S14: the Intel BE211 (8086:E340, CNVi), the firmware, and the path to a driver
 
 **Date:** 2026-12-04 · **Dispatch:** relay 479 (OT-131, research only, no code) · **Branch:** `prometheus/zenbook-wifi-research`
-**Status:** §1–7 complete; §8 in progress (each section committed as finished).
+**Status:** §1–8 complete — document finished (relay 479, OT-131).
 
 ## 0. Method and evidence marking
 
@@ -1433,4 +1433,63 @@ The honest bottom line, extending §4.6: the expensive half is not protocol — 
 
 ---
 
-*§8 (recommendation and alternatives) follows, committed on completion.*
+## 8. Recommendation and alternatives
+
+*Read for this section: §1.2–1.5, §2.2–2.4, §3.6–3.7, §4.3, §4.5–4.6, §6.3–6.4, §7 of this document; `docs/ADR-047-phase-7.5-usb-ethernet-cdc-ecm.md:126–166` (the AX88179 episode, read whole); `docs/OPEN-THREADS.md` the OT-77 row in full (1931 characters, read whole) plus the OT-27/39/96/97/108/131 rows (each to ~900 characters, read in §7); `docs/runbook-baremetal-zenbook-s14.md:129–139` and `docs/bible.md:240`, `docs/BACKLOG.md:25`, `Plans/BOUNCE-2026-08-01-*.md`, `Plans/BREAK-GATE-2026-08-01-open-lane-closeout.md:42` (grep hits, lines quoted); `dispatch479.md:84–88`; `kernel/src/drivers/usb/cdc_ecm.rs` existence checked in-tree. Not read: the BOUNCE/BREAK-GATE documents beyond the grep-hit lines; `Plans/NOTE-2026-10-22-zenbook-usb-input.md`; `docs/DESIGN-2026-10-29-ot96-wire-rx.md`; the current `default`/`product` feature-flag configuration (OT-77 describes the 2026-08-02 merge state).*
+
+### 8.1 The recommended route: the BE211 firmware driver, in ladder order
+
+The recommended route is the one J.c. asked to start (dispatch:11): a from-scratch host driver for the built-in BE211, climbing the §4.4 five-rung ladder in dependency order, host halves first (§7.1), Wi-Fi 7 features kept off (§4.5), containment per §6, and the firmware shipped on the AMD model — which the §2.2 table concludes applies unchanged to every element except the patent-grant scope check, flagged for PL (§2.2 last row [U]).
+
+Three prerequisites must be scheduled **alongside** the build seat, because they gate trust rather than code:
+
+- **ACPI `_DSM`/SAR.** LogansOS has no AML interpreter (only static FADT/HPET/DMAR/MADT parsing) [SM — driver-coverage NOTE, via §1.5]. Every `_DSM` function — regulatory config, SAR, `ENABLE_11BE` — needs AML evaluation or a pre-extracted static table per machine before regulatory/SAR behaviour can be trusted; §1.5 calls this a hard dependency for the ladder. This machine's BIOS setup items and DSDT were not examined [U — gap; the runbook permits screen photos as evidence].
+- **The §6 arena obligations.** The sub-4 GiB placement assertion and the ~40 MiB sizing must land before rung 1 can refuse-to-start correctly (§7.4); whether the frame/buddy allocator can guarantee a contiguous sub-4 GiB block at boot is [U] (§6's open question).
+- **The firmware pin.** One file, `iwlwifi-sc-a0-wh-b0-c109.ucode`, with only the struct versions that file accepts implemented — not the TLV version-selection machinery (§3.6 planning consequence [U]).
+
+### 8.2 What would prove the recommended route wrong
+
+Each falsifier paired with where it surfaces and how cheaply it can be killed:
+
+- **F1 — device-side image verification.** No signature check was found in the load-path parts read, but `fw/img.c` is unread (§2.3 [U — gap]). If a verification step blocks a plain self-uploaded `.ucode`, rung 1 dies at first ALIVE. *Killed cheaply:* read `img.c` before any hardware run.
+- **F2 — CNVi platform state.** If the SC MAC/CNVIO integration needs chipset initialisation that platform firmware provides only in a Windows/ME context, the gen2 transport's `CNVI_MBOX_C` read and the step-flow sequencing (§1.2) fail in a way identifiable as platform-state dependence. *Surfaces:* rung 1's silicon half; discriminator bank §5.H.
+- **F3 — arena infeasibility.** If the allocator cannot guarantee a contiguous sub-4 GiB ~40 MiB block at boot (§6 constraints 1–2) and refuse-to-start becomes permanent on this machine, the route needs an allocator change first. *Surfaces:* the §6 obligation work, before hardware.
+- **F4 — regulatory/SAR untrustable.** If `_DSM` demands a full AML interpreter and per-machine static extraction proves infeasible, the device cannot be brought up compliant — the hardware-default regulatory posture (bible:240 [SM — grep hit]) does not extend to the platform SAR data this family needs (§2.4). *Surfaces:* the §1.5 follow-up; a BIOS screen photo is the cheapest first probe (runbook rule).
+- **F5 — sole-reference risk.** The Linux MLD stack is the only open reference; FreeBSD `iwx` has zero coverage of this device (§3.7 [S-negative]). A systematic misreading propagates silently. This does not falsify the route but raises the value of the byte oracles (§7.1) and of PL's dual-licence close-reading decision (§3.7 [U]).
+- **F6 — patent-grant scope.** If PL rules that shipping the blobs on a non-OSI OS falls outside the patent grant (§2.2 last row [U]), the shipping model changes — a legal question, not a technical one.
+
+Note the asymmetry: F1/F3/F4 are cheap to kill **before** hardware (read `img.c`; the allocator experiment; a BIOS photo); F2/F5 surface only at the first silicon run. That is the structural argument for doing the host halves first (§7.1).
+
+### 8.3 The meanwhile options: getting the Zenbook online today
+
+**Option A — AX88179 USB Ethernet over the CDC-ECM class driver.**
+
+- *State:* the stack is complete and proven end-to-end on bare metal — on the **OptiPlex**, not the Zenbook: a real LAN lease, DNS round-trip over USB, wire-confirmed full DORA plus post-lease gratuitous ARP (`NEO_TEST PASS: adapter=claimed, lease=real_lan, dns_roundtrip=ok`) [S `ADR-047:132–136`]; the eth0 boot product flow is merged and PM-verified per-shard on the exact SHA [SM — BREAK-GATE-2026-08-01:42 grep hit]. The eight blind iterations that got there were, on the honest record, two of our own bugs and not the silicon's (ADR-047:136–157 [S]). The class driver is in tree (`kernel/src/drivers/usb/cdc_ecm.rs` [S — existence]).
+- *What it still needs to be a dependable daily path on this machine:* (1) one verification run — the adapter must enumerate on the Zenbook's xHCI; the runbook records port/controller-selection quirks for USB input devices (USB-C vs USB-A, controller choice) [SM — runbook:129–139], and the same discriminator applies to a NIC: record which port the run used. (2) OT-77(a): the ASIX vendor-init gating is on vendor ID alone (`0x0b95`, no product-ID check) — a rejecting chip degrades safely, but a product-ID allowlist is wanted once a second ASIX dongle exists [S — OT-77 full row]. (3) OT-77(b): the product boot runs the USB exchange **pre-IOMMU**, and `vtd` was in neither `default` nor `product` at the 2026-08-02 merge — containment there rested on (c1) alone; the Zenbook has VT-d, so the daily image should enable `vtd` for (c1)+(c2) containment [S — OT-77 full row; U — the current feature configuration was not verified]. (4) The ADR-047 follow-on obligation: the CDC union descriptor is not parsed — single-function ECM only, fine for this adapter; a composite ECM+ACM device needs union pairing [S `ADR-047:126–128`].
+- *Cost:* one hardware run plus posture checks; no new driver code expected. *Limit:* wired-only via an adapter; the Zenbook has no Ethernet port, so a USB-C adapter is needed regardless.
+
+**Option B — the MT7601U dongle (the Wi-Fi we drive today).**
+
+- *State:* in-tree driver and our own WPA2/WPA3 supplicant exist (dispatch:14 [S]); QEMU/slirp has closed most paths (CB-1/CB-1b) [SM — OT-27(b)]; WPA3/SAE is proven only in QEMU [SM — OT-108].
+- *What it still needs:* (1) the bare-metal cold-lease proof — OT-27(b) still awaits a PL hardware run [SM]; (2) the OT-39 bare-metal-untested paths: broadcast-RX hardware filter (T-046/T-047), GTK decryption of the broadcast Offer, the real RX descriptor ring, the non-zero `interface_id` TX branch — the ISC-4 breadcrumbs make the run self-diagnosing [SM]; (3) OT-108 CB-5: WPA3 over the air; (4) OT-108 CB-4: the 14-channel survey plus the xHCI endpoint-reset/error-type refactor (USB-lane hygiene); (5) the same Zenbook port/controller discriminator as Option A.
+- *Cost:* one to two hardware runs (cold lease; WPA3 over the air) and possibly small fixes; no new driver. *Value:* a wireless daily path on hardware we already have.
+
+**Option C — straight to the BE211, no meanwhile.** Rejected: rung 1 is many-cycle with unknown depth (§7.2/§7.4) and carries four cheaply-killable prerequisites (§8.2); the machine stays offline for all of it. The USB options are runs, not projects.
+
+### 8.4 Which the PM should finish first
+
+The PM decides; a purchase is J.c.'s decision — OT-131 plans the meanwhile around both adapters [SM], but whether each is physically at hand is J.c.'s to confirm, and no purchase is assumed here. The recommendation, in order:
+
+1. **Option A's verification run first** — the cheapest dependable daily path: proven stack, proven silicon, one run plus posture checks (OT-77(a)/(b); `vtd` enabled on the Zenbook image). The run also exercises the Zenbook run protocol (console + photo evidence, port discriminator) that the BE211 silicon runs will reuse.
+2. **Option B's cold-lease run second** — same machine, same protocol, piggybackable on the same run window; it turns the existing Wi-Fi driver into a proven daily path and exercises the OT-39/ISC-4 breadcrumb machinery the BE211 rungs will need anyway.
+3. **In parallel: the BE211 prerequisites** — read `fw/img.c` (kill F1 cheaply), the allocator sub-4 GiB experiment (F3), a BIOS screen photo (F4's first probe); then the rung 1 host-half build seat (byte oracles, ring logic, image placement) — none of which needs hardware (§7.1).
+
+Ordering rationale: A before B because A's stack is wire-proven end-to-end while B still carries four open OT items; B before BE211 silicon because B's run validates the run protocol and breadcrumbs the BE211 hardware runs need anyway. The order flips if the Zenbook's USB-C ports prove unusable for a NIC (A drops, B first), or if J.c. wants wireless daily before wired.
+
+### 8.5 Verdict
+
+Only the BE211 route removes the dongle; everything else is meanwhile. The research says the route is viable but deep where it counts — a firmware-driver project whose larger half is the driver (§4.6), with rung 1 carrying the unknown depth (§7.4) — and that the honest sequencing is: kill F1/F3/F4 cheaply, prove the two USB meanwhile paths with runs rather than builds, and let the BE211 build seat start from a machine that is already online. [U — recommendation; the facts underneath are marked above]
+
+---
+
+*End of findings — relay 479 (OT-131). §1–8 complete.*
