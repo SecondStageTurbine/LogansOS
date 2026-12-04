@@ -92,13 +92,14 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 467.**
+**Next relay number: 468.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 464 | Dexter | #138 narrow re-check at `33d916fa` | queued |
 | 465 | Chad (Daybreak Blue) | #138 security re-check | queued |
 | 466 | Depak | #154 `arthur-view-core` review at `b9185665` | queued |
+| 467 | Jarvis | OT-129 post-quantum cryptography, research only | queued |
 
 Relays 441-463 returned and are banked; the relay queue has each verdict.
 
@@ -171,5 +172,5 @@ Landed 2026-12-04: #148, #149 and #159 (three design docs: the AVM2 seam, EHCI f
 - **16:05 UTC:** yes to a build seat for the voice lane (Seat O). Yes to full-tier PRs sharing a landing run when none touches the SMP core (Seat P builds it). **Muse is the last option:** security reads go to a DeepSeek reviewer or a Codex reviewer on Daybreak Blue first (`CLAUDE.md`). **Audio on a machine with no IOMMU: approved** ("works with a notice"); the rule is in `CLAUDE.md`'s I-14 section, and Seat O's dispatch is amended.
 
 ## Open questions for J.c.
-None waiting (2026-12-04 16:20 UTC). Answered today: audio with no IOMMU (approved, with a notice), a voice build seat (yes, Seat O), shared landing runs (yes, Seat P), Muse as the last option. For his list, the security reads done by stand-ins: relays 459 and 465 (#138, Chad), 463 (#155, Janus).
+None waiting (2026-12-04 16:20 UTC). J.c. started OT-129 (post-quantum cryptography) at 16:50 UTC; its findings will bring him decisions (security level, signature pair). Answered today: audio with no IOMMU (approved, with a notice), a voice build seat (yes, Seat O), shared landing runs (yes, Seat P), Muse as the last option. For his list, the security reads done by stand-ins: relays 459 and 465 (#138, Chad), 463 (#155, Janus).
  Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
