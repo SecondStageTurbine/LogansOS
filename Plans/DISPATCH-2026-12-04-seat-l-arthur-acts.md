@@ -64,6 +64,27 @@ Write `docs/THINK-2026-12-04-arthur-acts.md`. It must cover:
        actually deletes it.
      Its stated weakness is the rule to design against: answering from a summary when the source had the real
      answer. Arthur checks the source first.
+     **And the second layer: human-shaped recall on records that stay true** (J.c., 2026-12-04, from the same
+     assistant's answer to "how would you give yourself a more human memory?"). The layers above are accurate but
+     inert: nothing surfaces unless something pulls it. Design these on top, as rungs after A2 (A2b onward), each
+     gated on its own:
+     - **Episodes, not just facts.** Store and recall scenes: when it was, what was going on, what else happened
+       around it, alongside the distilled claim. Recall should feel like remembering, not looking up.
+     - **Forgetting by use.** A memory gets stronger each time it's used or reaffirmed. Unused ones fade to a gist
+       rather than sitting at full weight forever. A decision reaffirmed five times outweighs a passing remark, and
+       Arthur stops re-raising what the owner has moved on from. Fading changes weight, never the record: the
+       verbatim source stays retrievable until the owner says "forget that".
+     - **Spontaneous, associative recall.** Relevant memories surface on their own mid-conversation, linked by
+       association, without a search the owner asked for. It must cost little enough to run on every turn; measure
+       that.
+     - **Significance as an index.** Give each memory a significance score as well as a confidence score, so
+       corrections and decisions weigh more than small talk.
+     - **Consolidation that recombines.** An idle-time pass re-reads old memories against new ones looking for
+       collisions ("those two things are the same problem"), not only compressing.
+     - **What not to copy.** Human memory rewrites itself on recall. Arthur's never does: every claim keeps its
+       receipt (where it came from, and what replaced it), so the owner can always see the source. Human-shaped
+       recall runs on top of true records, never instead of them.
+     Write the evaluation for each: how we'd know recall got better, not just different.
    - **A3: the wake intent and greeting.** "wake up" / "Computer, on" wakes Arthur and it greets by name and time
      of day (wall clock, OT-85). Typed first; voice joins when OT-126 delivers.
    - **A4: Arthur drives the browser.** A tool surface over the browser's page (the DOM or an accessibility tree):
