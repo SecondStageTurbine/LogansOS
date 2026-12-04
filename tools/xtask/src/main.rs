@@ -4659,6 +4659,10 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // refused unprompted (read-only by default); the lock during a prompt
         // denies it. Control: `arthur-actions-revoke-control` as the user
         // feature (must FAIL: the lent cap still reads after the action).
+        // A0a: the prompt is the file picker (Enter / Space+Enter / Esc for
+        // the three answers), on a `cap-rooted-open` kernel and WM, and the
+        // owner's pick of another file than Arthur's suggestion is what is
+        // lent and read.
         name: login_scenarios::ARTHUR_PERMISSION_SCENARIO,
         feature: "neo-test-arthur-permission",
         user_feature: Some("arthur-actions-test"),
