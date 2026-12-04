@@ -21,8 +21,8 @@ use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
 
 use crate::acpi::timers_logic::{
-    Elapsed, HPET_CAPS, HPET_COUNTER_READ_TRIES, Hpet32, HpetRegs, PM_TIMER_HZ, Split, hpet_caps,
-    hpet_hz, hpet_take_ownership, pit_one_shot_completed, wrap_safe,
+    HPET_CAPS, HPET_COUNTER_READ_TRIES, Hpet32, HpetRegs, Measured, PM_TIMER_HZ, Split, hpet_caps,
+    hpet_hz, hpet_take_ownership, measure_ticks, pit_one_shot_completed, wrap_safe,
 };
 use crate::mm;
 
@@ -234,7 +234,7 @@ pub fn measure(
         }
         return Some((sample().wrapping_sub(s0), elapsed));
     }
-    let (r0, mask, hz) = read_free_running(clock)?;
+    let (_, mask, hz) = read_free_running(clock)?;
     // Review #142, F2: a counter that could go round between two polls
     // allowed apart cannot be trusted at all; none at a real rate does.
     if !wrap_safe(mask, hz, MAX_POLL_GAP_NS_AT_FLOOR) {
@@ -247,34 +247,35 @@ pub fn measure(
         return None;
     }
     let target = (hz as u128 * window_ns as u128 / 1_000_000_000) as u64;
-    let s0 = sample();
-    let t0 = rdtsc();
-    let mut elapsed = Elapsed::new(r0, mask);
-    let mut last_poll = t0;
-    loop {
-        let (r, _, _) = read_free_running(clock)?;
-        let now = rdtsc();
-        // Polls held apart longer than the bound may hide a whole wrap of
-        // the counter: refuse the sample rather than under-count it.
-        if now.wrapping_sub(last_poll) > MAX_POLL_GAP_TSC_CYCLES {
+    // Every counter read is bracketed by TSC stamps and every gap between
+    // two reads is bounded, the first one included (`measure_ticks`).
+    let mut s0 = 0;
+    let measured = measure_ticks(
+        mask,
+        target,
+        MAX_POLL_GAP_TSC_CYCLES,
+        TIMEOUT_TSC_CYCLES,
+        &mut rdtsc,
+        &mut || read_free_running(clock).map(|(count, _, _)| count),
+        &mut || s0 = sample(),
+    );
+    match measured {
+        Measured::Done(ticks) => {
+            let s1 = sample();
+            let ns = (ticks as u128 * 1_000_000_000 / hz as u128) as u64;
+            Some((s1.wrapping_sub(s0), ns))
+        }
+        Measured::Refused(gap) => {
+            // Polls held apart longer than the bound may hide a whole wrap
+            // of the counter: refuse the sample rather than under-count it.
             crate::serial_println!(
                 "refclock: {} poll held off {} TSC cycles - sample refused",
                 clock.name(),
-                now.wrapping_sub(last_poll)
+                gap
             );
-            return None;
+            None
         }
-        last_poll = now;
-        let ticks = elapsed.advance(r);
-        if ticks >= target {
-            let s1 = sample();
-            let ns = (ticks as u128 * 1_000_000_000 / hz as u128) as u64;
-            return Some((s1.wrapping_sub(s0), ns));
-        }
-        if rdtsc().wrapping_sub(t0) > TIMEOUT_TSC_CYCLES {
-            return None;
-        }
-        core::hint::spin_loop();
+        Measured::Unavailable | Measured::Timeout => None,
     }
 }
 

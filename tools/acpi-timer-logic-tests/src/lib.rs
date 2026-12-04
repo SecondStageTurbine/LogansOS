@@ -496,7 +496,8 @@ mod split32 {
     use super::timers_logic::{
         Elapsed, HPET_CAPS, HPET_CONFIG, HPET_COUNTER, HPET_COUNTER_READ_TRIES, HPET_ENABLE_CNF,
         HPET_INT_STATUS, HPET_LEG_RT_CNF, HPET_TN_INT_ENB_CNF, HPET_TN_INT_TYPE_CNF, Hpet32,
-        HpetRegs, Split, hpet_caps, hpet_hz, hpet_take_ownership, hpet_timer_config, wrap_safe,
+        HpetRegs, Measured, Split, hpet_caps, hpet_hz, hpet_take_ownership, hpet_timer_config,
+        measure_ticks, wrap_safe,
     };
     use std::collections::{BTreeMap, VecDeque};
 
@@ -682,6 +683,122 @@ mod split32 {
         // 2^24 Hz is exactly 1 s.
         assert!(!wrap_safe(0x00ff_ffff, 1 << 24, GAP));
         assert!(wrap_safe(0x00ff_ffff, (1 << 24) - 1, GAP));
+    }
+
+    /// A scripted run of `measure_ticks`: TSC stamps and counter reads are
+    /// consumed in call order, and every call is logged so a test can check
+    /// the order (`T` a TSC stamp, `R` a counter read, `B` the caller's
+    /// sample between the first read and the polling).
+    fn run_measure(
+        mask: u64,
+        target: u64,
+        max_gap: u64,
+        timeout: u64,
+        tscs: &[u64],
+        reads: &[Option<u64>],
+    ) -> (Measured, String) {
+        use std::cell::RefCell;
+        let log = RefCell::new(String::new());
+        let mut tscs = tscs.iter().copied();
+        let mut reads = reads.iter().copied();
+        let measured = measure_ticks(
+            mask,
+            target,
+            max_gap,
+            timeout,
+            &mut || {
+                log.borrow_mut().push('T');
+                tscs.next().expect("unscripted TSC read")
+            },
+            &mut || {
+                log.borrow_mut().push('R');
+                reads.next().expect("unscripted counter read")
+            },
+            &mut || log.borrow_mut().push('B'),
+        );
+        (measured, log.into_inner())
+    }
+
+    const W32: u64 = u32::MAX as u64;
+    /// refclock's bound: one second at the 500 MHz TSC floor.
+    const GAP: u64 = 500_000_000;
+    const TIMEOUT: u64 = 3_000_000_000;
+
+    /// The ordinary case: 0xffff_fff0 -> 0x5 -> 0x22f3e is 143 182 ticks
+    /// (hand-computed, as in `a_32_bit_count_across_zero...`), with every
+    /// gap 110 cycles. Order: stamp, first read, the caller's sample, then
+    /// (stamp, read, stamp) per poll.
+    #[test]
+    fn measure_ticks_counts_across_zero() {
+        let (m, log) = run_measure(
+            W32,
+            143_181,
+            GAP,
+            TIMEOUT,
+            &[0, 100, 110, 200, 210],
+            &[Some(0xffff_fff0), Some(0x5), Some(0x0002_2f3e)],
+        );
+        assert_eq!(m, Measured::Done(143_182));
+        assert_eq!(log, "TRBTRTTRT");
+    }
+
+    /// Review #142 re-check (Chad): a pause right after the first counter
+    /// read. The old code stamped t0 only after the caller's sample, so this
+    /// pause was outside every checked gap, and two whole wraps of a 32-bit
+    /// HPET (about 600 s) could pass as an ordinary 143 182 ticks. Now the
+    /// first read's window starts at the stamp taken BEFORE it (0), so the
+    /// first poll's window is 0..600_000_100 cycles, over the bound.
+    #[test]
+    fn a_pause_after_the_first_read_is_refused() {
+        let (m, log) = run_measure(
+            W32,
+            143_181,
+            GAP,
+            TIMEOUT,
+            &[0, 600_000_000, 600_000_100],
+            &[Some(0xffff_fff0), Some(0x0002_2f3e)],
+        );
+        assert_eq!(m, Measured::Refused(600_000_100));
+        assert_eq!(log, "TRBTRT");
+    }
+
+    /// A pause between a poll's own stamp and its read is caught in the same
+    /// poll: poll 1 stamps 100, its read stalls, the stamp after it is
+    /// 600_000_100, and the window runs from the previous read's 'before'
+    /// stamp (0, the first read's) to there: over the bound.
+    #[test]
+    fn a_pause_inside_a_poll_is_refused() {
+        let (m, _) = run_measure(
+            W32,
+            143_181,
+            GAP,
+            TIMEOUT,
+            &[0, 100, 600_000_100],
+            &[Some(0), Some(0x10)],
+        );
+        assert_eq!(m, Measured::Refused(600_000_100));
+    }
+
+    #[test]
+    fn a_counter_that_never_reaches_the_target_times_out() {
+        // Gaps of 10 cycles, but 2 000 cycles in all against a timeout of 1 000.
+        let (m, _) = run_measure(
+            W32,
+            1_000,
+            GAP,
+            1_000,
+            &[0, 10, 20, 1_990, 2_000],
+            &[Some(7), Some(7), Some(7)],
+        );
+        assert_eq!(m, Measured::Timeout);
+    }
+
+    #[test]
+    fn an_unreadable_counter_is_unavailable() {
+        let (m, log) = run_measure(W32, 1_000, GAP, TIMEOUT, &[0], &[None]);
+        assert_eq!((m, log.as_str()), (Measured::Unavailable, "TR"));
+        let (m, log) = run_measure(W32, 1_000, GAP, TIMEOUT, &[0, 10], &[Some(1), None]);
+        assert_eq!((m, log.as_str()), (Measured::Unavailable, "TRBTR"));
     }
 
     #[test]

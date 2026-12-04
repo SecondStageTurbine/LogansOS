@@ -238,6 +238,67 @@ impl Elapsed {
     }
 }
 
+/// How a [`measure_ticks`] run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measured {
+    /// The counter advanced at least the target: these many ticks.
+    Done(u64),
+    /// The counter couldn't be read (an inconsistent split read, or gone).
+    Unavailable,
+    /// Two reads may have been further apart than the gap bound: a whole
+    /// wrap could hide between them. The TSC cycles that may have passed.
+    Refused(u64),
+    /// The target wasn't reached within the timeout (a dead counter).
+    Timeout,
+}
+
+/// Poll a free-running counter of width `mask` until it has advanced
+/// `target` ticks, summing poll by poll ([`Elapsed`]).
+///
+/// Every read is bracketed by TSC stamps: `before`, the read, `after`. The
+/// time between two reads is at most `after` of the later minus `before` of
+/// the earlier, and that is what is checked against `max_gap`, so a pause
+/// anywhere, including between the first read and the first stamp taken
+/// after it, is inside a checked window (review #142 re-check: the first
+/// read and its stamp were not taken together). `between` runs once, after
+/// the first read: the caller samples the clock it is calibrating there.
+pub fn measure_ticks(
+    mask: u64,
+    target: u64,
+    max_gap: u64,
+    timeout: u64,
+    tsc: &mut dyn FnMut() -> u64,
+    read: &mut dyn FnMut() -> Option<u64>,
+    between: &mut dyn FnMut(),
+) -> Measured {
+    let start = tsc();
+    let Some(first) = read() else {
+        return Measured::Unavailable;
+    };
+    between();
+    let mut elapsed = Elapsed::new(first, mask);
+    let mut prev_before = start;
+    loop {
+        let before = tsc();
+        let Some(count) = read() else {
+            return Measured::Unavailable;
+        };
+        let after = tsc();
+        let gap = after.wrapping_sub(prev_before);
+        if gap > max_gap {
+            return Measured::Refused(gap);
+        }
+        prev_before = before;
+        let ticks = elapsed.advance(count);
+        if ticks >= target {
+            return Measured::Done(ticks);
+        }
+        if after.wrapping_sub(start) > timeout {
+            return Measured::Timeout;
+        }
+    }
+}
+
 /// Whether a counter of `mask` (all ones, its width) at `hz` takes longer to
 /// go round once than `max_gap_ns`, the longest gap a measurement allows
 /// between two polls. Only then can no full wrap hide between two polls.
