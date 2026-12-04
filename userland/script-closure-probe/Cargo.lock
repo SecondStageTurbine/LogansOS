@@ -2296,6 +2296,7 @@ dependencies = [
  "neo-crt",
  "neo-font-store",
  "neo-std-pal",
+ "rayon",
  "servo-background-hang-monitor-api",
  "servo-base",
  "servo-constellation-traits",

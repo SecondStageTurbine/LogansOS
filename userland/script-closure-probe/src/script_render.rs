@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use check7_logic::displayed_after;
 use host::Host;
-use render::bgra;
+use render::Teardown;
 
 const TAG: &str = "[ script-render ]";
 
@@ -33,9 +33,11 @@ fn page() -> String {
     )
 }
 
-const RED: [u8; 4] = bgra(0xFF, 0, 0);
-const BLUE: [u8; 4] = bgra(0, 0, 0xFF);
-const WHITE: [u8; 4] = bgra(0xFF, 0xFF, 0xFF);
+// The expected pixels, as SWGL's bytes in memory order (B, G, R, A), written
+// out by hand so the oracle shares no code with what it checks.
+const RED: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+const BLUE: [u8; 4] = [0xFF, 0x00, 0x00, 0xFF];
+const WHITE: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 
 /// THINK §4's probes, hand-derived: `#a` is 0..100 x 0..100; every probe is
 /// 50 px inside every edge it is near.
@@ -62,13 +64,15 @@ fn logged(host: &Host, text: &str) -> Option<Instant> {
 }
 
 /// Draw the first kept list sent after `anchor`, and check its probes.
-/// Prints each probe and, once all pass, the frame's hash.
+/// Prints each probe and, once all pass, the frame's hash. Returns whether it
+/// was drawn, whether the probes matched, and how its renderer's threads
+/// ended (`None` if no renderer ran to its teardown).
 fn draw_and_probe(
     host: &Host,
     frame: &str,
     anchor: Instant,
     probes: &[(usize, usize, [u8; 4])],
-) -> (bool, bool) {
+) -> (bool, bool, Option<Teardown>) {
     let list = {
         let mut paint = host.paint.lock().expect("the paint log");
         let i = paint.kept.iter().position(|(sent, ..)| *sent > anchor);
@@ -76,15 +80,16 @@ fn draw_and_probe(
     };
     let Some(list) = list else {
         println!("{TAG} {frame}: no display list after its anchor");
-        return (false, false);
+        return (false, false, None);
     };
-    let fb = match render::draw(list) {
-        Ok(fb) => fb,
+    let (fb, teardown) = match render::draw(list) {
+        Ok(drawn) => drawn,
         Err(e) => {
             println!("{TAG} {frame}: {e}");
-            return (false, false);
+            return (false, false, None);
         }
     };
+    println!("{TAG} {frame} renderer teardown: {teardown:?}");
     let mut all = true;
     for &(x, y, want) in probes {
         let got = render::pixel(&fb, x, y);
@@ -94,7 +99,7 @@ fn draw_and_probe(
     if all {
         println!("{TAG} {frame} hash {:016x}", render::fnv1a(&fb));
     }
-    (true, all)
+    (true, all, Some(teardown))
 }
 
 #[unsafe(no_mangle)]
@@ -165,7 +170,8 @@ fn run() -> i32 {
     }
 
     // F0: the first list after the script's "ready" (the page source's load).
-    let (drawn, probed) = draw_and_probe(&host, "F0", ready.expect("checked"), F0_PROBES);
+    let (drawn, probed, f0_teardown) =
+        draw_and_probe(&host, "F0", ready.expect("checked"), F0_PROBES);
     check(
         5,
         "F0, the first display list, is drawn by WebRender on SWGL",
@@ -220,7 +226,7 @@ fn run() -> i32 {
         after && !rescued && delay.is_some_and(|d| d <= F1_BOUND),
     );
 
-    let (drawn, probed) = draw_and_probe(&host, "F1", timer, F1_PROBES);
+    let (drawn, probed, f1_teardown) = draw_and_probe(&host, "F1", timer, F1_PROBES);
     check(
         9,
         "F1, the first display list after the timer, is drawn",
@@ -232,9 +238,20 @@ fn run() -> i32 {
         probed,
     );
 
-    let joined = host.exit();
+    // CP-111: each frame's WebRender instance was shut down synchronously,
+    // and every thread it ran had ended before the next step, so none is
+    // alive when the process reaches exit.
     check(
         11,
+        "both frames' WebRender instances shut down: the scene builder, the render backend and every worker thread ended",
+        [f0_teardown, f1_teardown]
+            .iter()
+            .all(|t| t.is_some_and(|t| t.all_ended())),
+    );
+
+    let joined = host.exit();
+    check(
+        12,
         "ExitScriptThread: the script thread joined, then the font service exited",
         joined,
     );

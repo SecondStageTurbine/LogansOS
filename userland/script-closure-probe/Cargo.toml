@@ -81,6 +81,9 @@ crossbeam-channel = "=0.5.17"
 webrender = { version = "=0.70.1", default-features = false, features = ["sw_compositor"] }
 swgl = "=0.70.0"
 gleam = "=0.15.1"
+# S3a: the renderer's worker pool, built here so its threads are counted out
+# (render.rs, CP-111); the same rayon webrender links.
+rayon = "=1.12.0"
 
 # OT-61 S1: the QEMU scenario stages script-page-probe as a boot module; with
 # debug info the ELF is ~950 MiB (mozjs-smoke strips it the same way).
