@@ -166,18 +166,15 @@ fn reset_is_done_only_when_connected_enabled_and_out_of_reset() {
 }
 
 #[test]
-fn ehci_drives_only_high_speed_children_directly() {
-    assert_eq!(
-        ehci_child_plan(ChildSpeed::High),
-        ChildPlan::Enumerate(ChildSpeed::High)
-    );
+fn ehci_reaches_slower_children_through_the_tt() {
+    assert_eq!(ehci_child_plan(ChildSpeed::High), ChildPlan::Direct);
     assert_eq!(
         ehci_child_plan(ChildSpeed::Full),
-        ChildPlan::NeedsSplit(ChildSpeed::Full)
+        ChildPlan::ThroughTt(ChildSpeed::Full)
     );
     assert_eq!(
         ehci_child_plan(ChildSpeed::Low),
-        ChildPlan::NeedsSplit(ChildSpeed::Low)
+        ChildPlan::ThroughTt(ChildSpeed::Low)
     );
     assert_eq!(ChildSpeed::Full.name(), "full-speed");
 }
@@ -311,7 +308,6 @@ mod walk {
         let r = walk_ports(
             hub,
             n,
-            ehci_child_plan,
             |h, p, _| {
                 h.ops.push(Op::Enumerate(p));
                 // The invariant: nobody else waits at the default address.
@@ -431,10 +427,10 @@ mod walk {
     }
 
     #[test]
-    fn slower_children_and_dead_resets_are_isolated() {
-        // A full-speed child (E2 doesn't drive it) and a reset that never
-        // enables: both isolated, and the high-speed child on port 3 is
-        // enumerated.
+    fn slower_children_are_enumerated_and_dead_resets_isolated() {
+        // E3: a full-speed child goes through the TT, so it is enumerated
+        // like any other. A reset that never enables is isolated, and the
+        // high-speed child on port 3 is enumerated.
         let mut hub = Hub::new(vec![
             Port {
                 full_speed: true,
@@ -448,16 +444,7 @@ mod walk {
         ]);
         let (r, outcomes) = run(&mut hub);
         assert_eq!(r, Ok(()));
-        assert_eq!(
-            outcomes[0],
-            (
-                1,
-                PortOutcome::NotDriven {
-                    speed: ChildSpeed::Full,
-                    isolated: true
-                }
-            )
-        );
+        assert_eq!(outcomes[0], (1, PortOutcome::Enumerated(ChildSpeed::Full)));
         assert!(matches!(
             outcomes[1],
             (2, PortOutcome::NotEnabled { isolated: true, .. })

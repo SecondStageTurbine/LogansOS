@@ -8,8 +8,13 @@
 //! a root port, handed to the class drivers through `usb::host`.
 //!
 //! E2 adds high-speed hubs ([`drive_hub`], over the shared `hub_logic`) and
-//! the high-speed devices behind them. Full/low-speed devices behind a hub's
-//! transaction translator (E3) are named in the log and left alone. There is no companion controller on the
+//! the high-speed devices behind them. E3 adds full- and low-speed devices
+//! behind a high-speed hub: every transfer to them is a split transaction
+//! through the hub's transaction translator. Their queue heads carry the
+//! speed, the hub address and port, the control-endpoint bit on EP0 and no
+//! NAK reload; a split interrupt endpoint starts in microframe 0 and
+//! completes in microframes 2-4 (`ehci_logic::Target`). A full-speed hub
+//! behind a TT is named and not driven. There is no companion controller on the
 //! 80E3 (N_CC = 0), so a full- or low-speed device on a root port is named
 //! and not driven.
 //!
@@ -742,6 +747,16 @@ impl Queue {
         Ok(())
     }
 
+    /// Set EP0's max packet size once the device descriptor gives it.
+    fn set_max_packet(&self, max_packet: u16) {
+        let chars = dma_read32(&self.page, logic::QH_CHARS);
+        dma_write32(
+            &self.page,
+            logic::QH_CHARS,
+            (chars & !(0x7ff << 16)) | (u32::from(max_packet & 0x7ff) << 16),
+        );
+    }
+
     fn set_address(&self, address: u8) {
         let chars = dma_read32(&self.page, logic::QH_CHARS);
         dma_write32(
@@ -781,6 +796,8 @@ pub struct Device {
     data: Arc<DmaBuffer>,
     data_addr: FencedDmaAddr,
     seg: Addressing,
+    /// Speed, and the TT a full/low-speed device is reached through (E3).
+    target: logic::Target,
 }
 
 /// One configured bulk or interrupt endpoint.
@@ -789,26 +806,26 @@ pub struct Pipe {
     pid: Pid,
 }
 
-fn ep0_chars(address: u8) -> u32 {
+fn ep0_chars(address: u8, target: logic::Target) -> u32 {
     logic::qh_chars(logic::EndpointChars {
         address,
         endpoint: 0,
-        speed: Eps::High,
+        speed: target.speed,
         toggle_from_qtd: true,
         head_of_list: false,
-        max_packet: 64,
-        nak_reload: ASYNC_NAK_RELOAD,
+        max_packet: target.ep0_initial_max_packet(),
+        nak_reload: target.nak_reload(false, ASYNC_NAK_RELOAD),
     })
 }
 
 impl Device {
-    fn new(ctrl: usize) -> Result<Self, &'static str> {
+    fn new(ctrl: usize, target: logic::Target) -> Result<Self, &'static str> {
         let seg = CONTROLLERS.lock()[ctrl].seg;
         let ep0 = Queue::new(
             ctrl,
             logic::Schedule::Async,
-            ep0_chars(0),
-            logic::qh_caps(0, 0, 0, 0),
+            ep0_chars(0, target),
+            target.endpoint_caps(false),
         )?;
         let (data, data_addr) = arena_page()?;
         link(&ep0);
@@ -820,6 +837,7 @@ impl Device {
             data,
             data_addr,
             seg,
+            target,
         })
     }
 
@@ -973,21 +991,13 @@ impl Device {
             let chars = logic::qh_chars(logic::EndpointChars {
                 address: self.address,
                 endpoint: ep.number(),
-                speed: Eps::High,
+                speed: self.target.speed,
                 toggle_from_qtd: false,
                 head_of_list: false,
                 max_packet: ep.max_packet & 0x7ff,
-                nak_reload: if ep.is_interrupt() {
-                    0
-                } else {
-                    ASYNC_NAK_RELOAD
-                },
+                nak_reload: self.target.nak_reload(ep.is_interrupt(), ASYNC_NAK_RELOAD),
             });
-            let caps = if ep.is_interrupt() {
-                logic::qh_caps(logic::HS_INTERRUPT_SMASK, 0, 0, 0)
-            } else {
-                logic::qh_caps(0, 0, 0, 0)
-            };
+            let caps = self.target.endpoint_caps(ep.is_interrupt());
             let schedule = if ep.is_interrupt() {
                 logic::Schedule::Periodic
             } else {
@@ -1116,22 +1126,31 @@ fn port_scan(ctrl: usize) {
 }
 
 fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
-    enumerate_device(ctrl, port, 0, None)
+    enumerate_device(ctrl, port, 0, None, logic::Target::HIGH)
 }
 
 /// Address and describe the high-speed device now answering at address 0,
 /// and hand it on: a hub to [`drive_hub`], anything else to the class
 /// drivers. `root_port` is the root port it hangs from; `parent` is the hub
-/// address and port it sits on, if any; `depth` counts the hubs above it.
+/// address and port it sits on, if any; `depth` counts the hubs above it;
+/// `target` is its speed and, below high speed, its TT (E3).
 fn enumerate_device(
     ctrl: usize,
     root_port: u8,
     depth: u8,
     parent: Option<(u8, u8)>,
+    target: logic::Target,
 ) -> Result<(), &'static str> {
     let port = root_port;
-    let mut dev = Device::new(ctrl)?;
+    let mut dev = Device::new(ctrl, target)?;
     let mut desc = [0u8; 18];
+    if target.split() {
+        // Below high speed EP0 starts at 8 bytes: read the first 8 of the
+        // device descriptor for bMaxPacketSize0 (USB 2.0 §9.6.1).
+        dev.control_read(0x80, 6, 0x0100, 0, 8, &mut desc)?;
+        dev.ep0
+            .set_max_packet(logic::ep0_max_packet(target.speed, desc[7]));
+    }
     dev.control_read(0x80, 6, 0x0100, 0, 18, &mut desc)?;
     let address = {
         let mut list = CONTROLLERS.lock();
@@ -1152,6 +1171,17 @@ fn enumerate_device(
     let (class, subclass, protocol) = (desc[4], desc[5], desc[6]);
     let num_configs = desc[17].clamp(1, 4);
     if class == hub_logic::CLASS_HUB {
+        if target.split() {
+            crate::serial_println!(
+                "ehci: controller {} port {} address {} {:04x}:{:04x}: a full-speed hub behind a TT - not driven",
+                ctrl,
+                port,
+                address,
+                vendor_id,
+                product_id
+            );
+            return Ok(());
+        }
         return drive_hub(ctrl, root_port, depth, dev, vendor_id, product_id);
     }
     let mut configurations = Vec::new();
@@ -1168,7 +1198,11 @@ fn enumerate_device(
         port,
         #[cfg(feature = "usb-hotplug")]
         route: 0,
-        speed: super::UsbSpeed::High,
+        speed: match target.speed {
+            Eps::High => super::UsbSpeed::High,
+            Eps::Full => super::UsbSpeed::Full,
+            Eps::Low => super::UsbSpeed::Low,
+        },
         vendor_id,
         product_id,
         class,
@@ -1179,22 +1213,24 @@ fn enumerate_device(
     match parent {
         None => {
             crate::serial_println!(
-                "ehci: controller {} port {} address {} high-speed {:04x}:{:04x}",
+                "ehci: controller {} port {} address {} {} {:04x}:{:04x}",
                 ctrl,
                 port,
                 address,
+                speed_name(target.speed),
                 vendor_id,
                 product_id
             );
         }
         Some((hub, hub_port)) => {
             crate::serial_println!(
-                "ehci: controller {} port {} hub {} port {} address {} high-speed {:04x}:{:04x}",
+                "ehci: controller {} port {} hub {} port {} address {} {} {:04x}:{:04x}",
                 ctrl,
                 port,
                 hub,
                 hub_port,
                 address,
+                speed_name(target.speed),
                 vendor_id,
                 product_id
             );
@@ -1207,6 +1243,14 @@ fn enumerate_device(
     // runs on it.
     let _ = super::offer_device(device, super::host::Claimed::Ehci(dev));
     Ok(())
+}
+
+fn speed_name(speed: Eps) -> &'static str {
+    match speed {
+        Eps::High => "high-speed",
+        Eps::Full => "full-speed (split)",
+        Eps::Low => "low-speed (split)",
+    }
 }
 
 // --- E2: hubs ---------------------------------------------------------------------
@@ -1291,16 +1335,6 @@ fn log_port(ctrl: usize, hub: u8, port: u8, outcome: hub_logic::PortOutcome) {
                 isolated
             );
         }
-        O::NotDriven { speed, isolated } => {
-            crate::serial_println!(
-                "ehci: controller {} hub {} port {} {} device: needs split transactions (E3) - not driven, isolated={}",
-                ctrl,
-                hub,
-                port,
-                speed.name(),
-                isolated
-            );
-        }
         O::EnumerationFailed { isolated } => {
             crate::serial_println!(
                 "ehci: controller {} hub {} port {} enumeration failed - isolated={}",
@@ -1378,8 +1412,20 @@ fn drive_hub(
     let walk = hub_logic::walk_ports(
         &mut HubLink(&mut hub),
         desc.ports,
-        hub_logic::ehci_child_plan,
-        |_, p, _| enumerate_device(ctrl, root_port, depth + 1, Some((address, p))).map(|_| ()),
+        |_, p, speed| {
+            let target = match hub_logic::ehci_child_plan(speed) {
+                hub_logic::ChildPlan::Direct => logic::Target::HIGH,
+                hub_logic::ChildPlan::ThroughTt(speed) => logic::Target {
+                    speed: match speed {
+                        hub_logic::ChildSpeed::Low => Eps::Low,
+                        _ => Eps::Full,
+                    },
+                    hub_addr: address,
+                    hub_port: p,
+                },
+            };
+            enumerate_device(ctrl, root_port, depth + 1, Some((address, p)), target).map(|_| ())
+        },
         |p, outcome| log_port(ctrl, address, p, outcome),
     );
     if let Err(p) = walk {
