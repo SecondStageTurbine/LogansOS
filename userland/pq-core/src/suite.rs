@@ -154,3 +154,123 @@ impl SuiteTag {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    /// The byte oracle: every tag, laid out by hand from the table in this
+    /// module's documentation, against the encoder and the decoder
+    /// separately.
+    const HAND_LAID: [(Algorithm, [u8; 4]); 5] = [
+        (Algorithm::Ed25519, [0x01, 0x00, 0x01, 0x01]),
+        (Algorithm::MlDsa87, [0x01, 0x00, 0x02, 0x01]),
+        (Algorithm::MlKem768, [0x01, 0x00, 0x01, 0x02]),
+        (Algorithm::X25519, [0x01, 0x00, 0x01, 0x03]),
+        (Algorithm::X25519MlKem768, [0x01, 0x00, 0x02, 0x03]),
+    ];
+
+    #[test]
+    fn hand_laid_tags() {
+        assert_eq!(HAND_LAID.len(), Algorithm::ALL.len());
+        for (algorithm, bytes) in HAND_LAID {
+            assert_eq!(
+                SuiteTag::new(algorithm).encode(),
+                bytes,
+                "{algorithm:?} encodes"
+            );
+            assert_eq!(
+                SuiteTag::decode(&bytes),
+                Ok(SuiteTag::new(algorithm)),
+                "{algorithm:?}"
+            );
+        }
+        for algorithm in Algorithm::ALL {
+            assert!(
+                HAND_LAID.iter().any(|(a, _)| *a == algorithm),
+                "{algorithm:?} has no fixture"
+            );
+        }
+    }
+
+    #[test]
+    fn identifiers_are_fixed_unique_and_classed() {
+        let ids: std::vec::Vec<u16> = Algorithm::ALL.iter().map(|a| a.id()).collect();
+        assert_eq!(ids, [0x0101, 0x0102, 0x0201, 0x0301, 0x0302]);
+        for algorithm in Algorithm::ALL {
+            assert_eq!(Algorithm::from_id(algorithm.id()), Some(algorithm));
+            let class = match algorithm.id() >> 8 {
+                1 => Class::Signature,
+                2 => Class::Kem,
+                3 => Class::KeyExchange,
+                other => panic!("class byte {other}"),
+            };
+            assert_eq!(algorithm.class(), class);
+        }
+        let post_quantum: std::vec::Vec<Algorithm> = Algorithm::ALL
+            .into_iter()
+            .filter(|a| a.post_quantum())
+            .collect();
+        assert_eq!(
+            post_quantum,
+            [
+                Algorithm::MlDsa87,
+                Algorithm::MlKem768,
+                Algorithm::X25519MlKem768
+            ]
+        );
+    }
+
+    /// Every identifier but the five named ones is refused, and so is every
+    /// other version and every non-zero reserved byte. Nothing is read as a
+    /// default.
+    #[test]
+    fn everything_else_is_refused() {
+        let mut known = 0;
+        for id in 0..=u16::MAX {
+            let [lo, hi] = id.to_le_bytes();
+            match SuiteTag::decode(&[1, 0, lo, hi]) {
+                Ok(tag) => {
+                    assert_eq!(tag.algorithm.id(), id);
+                    known += 1;
+                }
+                Err(e) => assert_eq!(e, TagError::UnknownAlgorithm(id)),
+            }
+        }
+        assert_eq!(known, 5);
+        assert_eq!(
+            SuiteTag::decode(&[1, 0, 0, 0]),
+            Err(TagError::UnknownAlgorithm(0))
+        );
+
+        for version in (0..=u8::MAX).filter(|v| *v != REGISTRY_VERSION) {
+            assert_eq!(
+                SuiteTag::decode(&[version, 0, 0x02, 0x01]),
+                Err(TagError::Version(version))
+            );
+        }
+        for reserved in 1..=u8::MAX {
+            assert_eq!(
+                SuiteTag::decode(&[1, reserved, 0x02, 0x01]),
+                Err(TagError::Reserved(reserved))
+            );
+        }
+        // The identifier is little-endian: the swapped bytes are not ML-DSA-87.
+        assert_eq!(
+            SuiteTag::decode(&[1, 0, 0x01, 0x02]).unwrap().algorithm,
+            Algorithm::MlKem768
+        );
+
+        for bytes in [
+            &[][..],
+            &[1],
+            &[1, 0, 2],
+            &[1, 0, 2, 1, 0],
+            &[1, 0, 2, 1, 1, 0, 2, 1],
+        ] {
+            assert_eq!(SuiteTag::decode(bytes), Err(TagError::Length));
+        }
+    }
+}

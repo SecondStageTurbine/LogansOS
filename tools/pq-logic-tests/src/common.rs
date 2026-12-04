@@ -54,7 +54,10 @@ pub fn fixture(name: &str) -> Value {
     let path = repo_root().join(format!("third_party/acvp-vectors/{name}.json"));
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let got = hex(&Sha256::digest(&bytes));
-    assert_eq!(got, want, "fixture {name} does not match its pinned SHA-256");
+    assert_eq!(
+        got, want,
+        "fixture {name} does not match its pinned SHA-256"
+    );
     serde_json::from_slice(&bytes).expect("fixture is JSON")
 }
 
@@ -94,7 +97,7 @@ pub fn passed(case: &Value) -> bool {
 }
 
 pub fn unhex(text: &str) -> Vec<u8> {
-    assert!(text.len() % 2 == 0, "odd-length hex");
+    assert!(text.len().is_multiple_of(2), "odd-length hex");
     (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex digit"))

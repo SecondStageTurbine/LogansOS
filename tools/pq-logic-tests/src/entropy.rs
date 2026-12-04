@@ -45,7 +45,10 @@ fn mlkem_keygen_fails_with_its_source() {
 fn mlkem_encapsulate_fails_with_its_source() {
     let (_, ek) = mlkem768::keygen(&mut TestRng(2)).unwrap();
     let mut source = failing();
-    assert_eq!(mlkem768::encapsulate(&ek, &mut source).err(), Some(Error::Entropy));
+    assert_eq!(
+        mlkem768::encapsulate(&ek, &mut source).err(),
+        Some(Error::Entropy)
+    );
     assert_eq!(source.calls, 1);
 }
 
@@ -130,8 +133,10 @@ fn hedged_signatures_use_their_randomness() {
     big_stack(|| {
         let seed = Secret::from_bytes([3u8; 32]);
         let vk = mldsa87::verifying_key(&seed);
-        let a = mldsa87::sign(&seed, b"m", b"", Hedge::Random(&mut Fixed::new(&[1u8; 32]))).unwrap();
-        let b = mldsa87::sign(&seed, b"m", b"", Hedge::Random(&mut Fixed::new(&[2u8; 32]))).unwrap();
+        let a =
+            mldsa87::sign(&seed, b"m", b"", Hedge::Random(&mut Fixed::new(&[1u8; 32]))).unwrap();
+        let b =
+            mldsa87::sign(&seed, b"m", b"", Hedge::Random(&mut Fixed::new(&[2u8; 32]))).unwrap();
         let d1 = mldsa87::sign(&seed, b"m", b"", Hedge::Deterministic).unwrap();
         let d2 = mldsa87::sign(&seed, b"m", b"", Hedge::Deterministic).unwrap();
         assert!(a != b && a != d1 && b != d1);

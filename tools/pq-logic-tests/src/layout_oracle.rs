@@ -57,15 +57,23 @@ fn hand_laid_bit_packing() {
     // 10 bits: 1023, 0, 1, 512 -> ff | 03 | 10 | 00 | 80.
     assert_eq!(pack(&[1023, 0, 1, 512], 10), [0xff, 0x03, 0x10, 0x00, 0x80]);
     // 20 bits: 0x12345, 0xabcde -> 45 | 23 | e1 | cd | ab.
-    assert_eq!(pack(&[0x12345, 0xabcde], 20), [0x45, 0x23, 0xe1, 0xcd, 0xab]);
+    assert_eq!(
+        pack(&[0x12345, 0xabcde], 20),
+        [0x45, 0x23, 0xe1, 0xcd, 0xab]
+    );
     // 4 bits: 0xa, 0x5 -> 5a.
     assert_eq!(pack(&[0xa, 0x5], 4), [0x5a]);
     for width in [4, 10, 12, 20] {
-        let values: Vec<u32> = (0..64u32).map(|i| i.wrapping_mul(2_654_435_761) >> (32 - width)).collect();
+        let values: Vec<u32> = (0..64u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) >> (32 - width))
+            .collect();
         assert_eq!(unpack(&pack(&values, width), width), values);
     }
     assert_eq!(unpack(&[0xbc, 0xfa, 0xde], 12), [0xabc, 0xdef]);
-    assert_eq!(unpack(&[0x45, 0x23, 0xe1, 0xcd, 0xab], 20), [0x12345, 0xabcde]);
+    assert_eq!(
+        unpack(&[0x45, 0x23, 0xe1, 0xcd, 0xab], 20),
+        [0x12345, 0xabcde]
+    );
 }
 
 // ---- ML-KEM-768 (FIPS 203 Table 2: k = 3, q = 3329, du = 10, dv = 4)
@@ -96,7 +104,11 @@ fn check_encapsulation_key_layout(ek: &[u8], d: &[u8]) {
     let mut g = Sha3_512::new();
     Digest::update(&mut g, d);
     Digest::update(&mut g, [KEM_K as u8]);
-    assert_eq!(&ek[KEM_T_LEN..], &g.finalize()[..32], "ρ is not at offset 1152");
+    assert_eq!(
+        &ek[KEM_T_LEN..],
+        &g.finalize()[..32],
+        "ρ is not at offset 1152"
+    );
 }
 
 #[test]
@@ -131,7 +143,15 @@ fn mlkem768_hand_laid_encapsulation_key() {
     let (ct, _) = mlkem768::encapsulate(&key, &mut Fixed::new(&[9u8; 32])).unwrap();
     assert_eq!(ct.len(), KEM_U_LEN + KEM_V_LEN);
 
-    for (index, value) in [(0, Q), (0, 4095), (1, Q), (255, Q), (256, Q + 1), (767, Q), (767, 4095)] {
+    for (index, value) in [
+        (0, Q),
+        (0, 4095),
+        (1, Q),
+        (255, Q),
+        (256, Q + 1),
+        (767, Q),
+        (767, 4095),
+    ] {
         let mut bad = coefficients.clone();
         bad[index] = value;
         let bad = build(&bad);
@@ -209,7 +229,9 @@ fn signature_layout_fault(sig: &[u8]) -> Option<&'static str> {
     let z = unpack(&sig[C_TILDE_LEN..C_TILDE_LEN + Z_LEN], 20);
     assert_eq!(z.len(), DSA_L * 256);
     // BitPack(z, γ1 − 1, γ1) stores γ1 − z.
-    if z.iter().any(|raw| (GAMMA1 - i64::from(*raw)).abs() >= GAMMA1 - BETA) {
+    if z.iter()
+        .any(|raw| (GAMMA1 - i64::from(*raw)).abs() >= GAMMA1 - BETA)
+    {
         return Some("z out of range");
     }
     let hint = &sig[C_TILDE_LEN + Z_LEN..];
@@ -239,7 +261,10 @@ fn signature_layout_fault(sig: &[u8]) -> Option<&'static str> {
 fn mldsa87_official_signatures_have_the_layout() {
     let groups: [(&str, &[u64]); 2] = [
         ("ML-DSA-sigGen-FIPS204", &[5, 12, 17, 24]),
-        ("ML-DSA-sigGen-FIPS204-tr1", &[9, 11, 22, 24, 33, 35, 46, 48]),
+        (
+            "ML-DSA-sigGen-FIPS204-tr1",
+            &[9, 11, 22, 24, 33, 35, 46, 48],
+        ),
     ];
     let mut checked = 0;
     for (name, tgs) in groups {
@@ -295,7 +320,10 @@ fn mldsa87_hand_laid_signature_faults_are_refused() {
         // range; raw = 2γ1 − β gives −(γ1 − β). First and last coefficient.
         for index in [0, DSA_L * 256 - 1] {
             refused(&set_z(index, BETA as u32), Some("z out of range"));
-            refused(&set_z(index, (2 * GAMMA1 - BETA) as u32), Some("z out of range"));
+            refused(
+                &set_z(index, (2 * GAMMA1 - BETA) as u32),
+                Some("z out of range"),
+            );
             refused(&set_z(index, 0), Some("z out of range"));
             // One step inside the range: well-formed, but not this signature.
             let inside = set_z(index, BETA as u32 + 1);
@@ -304,9 +332,15 @@ fn mldsa87_hand_laid_signature_faults_are_refused() {
             }
         }
 
-        let cuts: Vec<usize> = good[hint_at + OMEGA..].iter().map(|c| usize::from(*c)).collect();
+        let cuts: Vec<usize> = good[hint_at + OMEGA..]
+            .iter()
+            .map(|c| usize::from(*c))
+            .collect();
         let total = cuts[DSA_K - 1];
-        assert!(total < OMEGA, "the base signature leaves no padding to alter");
+        assert!(
+            total < OMEGA,
+            "the base signature leaves no padding to alter"
+        );
         // A non-zero byte in the padding after the last position.
         let mut sig = good;
         sig[hint_at + total] = 1;
@@ -319,7 +353,10 @@ fn mldsa87_hand_laid_signature_faults_are_refused() {
         sig[hint_at + OMEGA + DSA_K - 1] = OMEGA as u8 + 1;
         refused(&sig, Some("hint cut"));
         // Cuts that go down: the last one below the one before it.
-        assert!(cuts[DSA_K - 2] >= 1, "the base signature has no hint before the last polynomial");
+        assert!(
+            cuts[DSA_K - 2] >= 1,
+            "the base signature has no hint before the last polynomial"
+        );
         let mut sig = good;
         sig[hint_at + OMEGA + DSA_K - 1] = cuts[DSA_K - 2] as u8 - 1;
         refused(&sig, Some("hint cut"));

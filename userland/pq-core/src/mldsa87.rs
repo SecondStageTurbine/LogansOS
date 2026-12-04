@@ -25,15 +25,16 @@ pub const MAX_CONTEXT_LEN: usize = 255;
 /// Random bytes one hedged signature consumes (`rnd`, FIPS 204 Algorithm 2).
 pub const SIGNING_RANDOMNESS_LEN: usize = 32;
 
-/// The stack to give a thread that calls into this module, with headroom, in
-/// an optimised build. **It is larger than the 64 KiB userland main stack**:
-/// run key generation, signing and verification on a thread created with at
-/// least this much. Verification alone needs less, see
-/// [`STACK_BYTES_VERIFY`]. The backend keeps its largest values on the heap;
+/// The stack to give a thread that generates keys or signs, in an optimised
+/// build. **It is larger than the 64 KiB userland main stack**: run these on
+/// a thread created with at least this much. Measured on an x86-64 host
+/// (`tools/pq-logic-tests`, `stack`): about 205 to 220 KiB for key
+/// generation and signing. The backend keeps its largest values on the heap;
 /// this is what remains on the stack.
 pub const STACK_BYTES: usize = 320 * 1024;
-/// The stack for a thread that only verifies.
-pub const STACK_BYTES_VERIFY: usize = 128 * 1024;
+/// The stack for a thread that only verifies. Measured: about 75 to 105 KiB,
+/// so verification does not fit the main stack either.
+pub const STACK_BYTES_VERIFY: usize = 160 * 1024;
 
 /// How a signature gets its per-signature randomness.
 pub enum Hedge<'a> {

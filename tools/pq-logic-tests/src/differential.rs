@@ -24,15 +24,26 @@ fn mlkem768_agrees_with_the_second_implementation() {
 
         let (seed, ek) = mlkem768::keygen(&mut Fixed::new(&seed)).unwrap();
         let (ek2, dk2) = kem2::KG::keygen_from_seed(d, z);
-        assert_eq!(ek, ek2.clone().into_bytes(), "round {round}: encapsulation key");
+        assert_eq!(
+            ek,
+            ek2.clone().into_bytes(),
+            "round {round}: encapsulation key"
+        );
 
         let (ct, k) = mlkem768::encapsulate(&ek, &mut Fixed::new(&m)).unwrap();
         let (k2, ct2) = ek2.encaps_from_seed(&m);
         assert_eq!(ct, ct2.clone().into_bytes(), "round {round}: ciphertext");
-        assert_eq!(*k.as_bytes(), k2.into_bytes(), "round {round}: shared secret");
+        assert_eq!(
+            *k.as_bytes(),
+            k2.into_bytes(),
+            "round {round}: shared secret"
+        );
 
         // Each side opens the other's ciphertext.
-        assert_eq!(mlkem768::decapsulate(&seed, &ct).unwrap().as_bytes(), k.as_bytes());
+        assert_eq!(
+            mlkem768::decapsulate(&seed, &ct).unwrap().as_bytes(),
+            k.as_bytes()
+        );
         assert_eq!(dk2.try_decaps(&ct2).unwrap().into_bytes(), *k.as_bytes());
 
         // An altered ciphertext: both give the same implicit-rejection value,
@@ -44,7 +55,11 @@ fn mlkem768_agrees_with_the_second_implementation() {
             .try_decaps(&kem2::CipherText::try_from_bytes(altered).unwrap())
             .unwrap()
             .into_bytes();
-        assert_eq!(*ours.as_bytes(), theirs, "round {round}: implicit rejection");
+        assert_eq!(
+            *ours.as_bytes(),
+            theirs,
+            "round {round}: implicit rejection"
+        );
         assert_ne!(ours.as_bytes(), k.as_bytes());
     }
 }
@@ -52,7 +67,7 @@ fn mlkem768_agrees_with_the_second_implementation() {
 #[test]
 fn mldsa87_agrees_with_the_second_implementation() {
     big_stack(|| {
-        let mut rng = TestRng(0x6473_6138_37);
+        let mut rng = TestRng(0x0064_7361_3837);
         for round in 0..60 {
             let xi: [u8; 32] = rng.bytes();
             let rnd: [u8; 32] = rng.bytes();
@@ -68,16 +83,26 @@ fn mldsa87_agrees_with_the_second_implementation() {
             let seed = Secret::from_bytes(xi);
             let vk = mldsa87::verifying_key(&seed);
             let (vk2, sk2) = dsa2::KG::keygen_from_seed(&xi);
-            assert_eq!(vk, vk2.clone().into_bytes(), "round {round}: verification key");
+            assert_eq!(
+                vk,
+                vk2.clone().into_bytes(),
+                "round {round}: verification key"
+            );
 
-            let hedged =
-                mldsa87::sign(&seed, &message, &context, Hedge::Random(&mut Fixed::new(&rnd)))
-                    .unwrap();
+            let hedged = mldsa87::sign(
+                &seed,
+                &message,
+                &context,
+                Hedge::Random(&mut Fixed::new(&rnd)),
+            )
+            .unwrap();
             let hedged2 = sk2.try_sign_with_seed(&rnd, &message, &context).unwrap();
             assert_eq!(hedged, hedged2, "round {round}: hedged signature");
 
             let det = mldsa87::sign(&seed, &message, &context, Hedge::Deterministic).unwrap();
-            let det2 = sk2.try_sign_with_seed(&[0u8; 32], &message, &context).unwrap();
+            let det2 = sk2
+                .try_sign_with_seed(&[0u8; 32], &message, &context)
+                .unwrap();
             assert_eq!(det, det2, "round {round}: deterministic signature");
 
             // Each side accepts the other's signature, and both refuse the
