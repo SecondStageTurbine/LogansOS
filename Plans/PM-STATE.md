@@ -75,20 +75,22 @@ runner copy per engine (`ONLY=codex`, `ONLY=deepseek`).
 | M | interface (OT-127) | Jarvis | Codex | Wrote the July "Intent Field" vision, so he'll see drift from it. A second reviewer reads any design-level departure. |
 | N | Arthur on the GPU (OT-128) | **Atlas** | Codex | New reviewer folder (provisional name; J.c. may rename). The always-on box runs only Codex and DeepSeek, so Prometheus (Qwen) can't take relays there. |
 
-**Not live yet (as of 2026-12-04 05:45 UTC).** Until all three steps below are done, relays run one at a time, and
+**Not live yet (as of 2026-12-04 06:00 UTC).** Until both steps below are done, relays run one at a time, and
 relays to Depak or Atlas would log "no folder". Send K's and N's reviews to an existing reviewer until then.
 1. PR #135 (the parallel runner) lands on `main`. Its CI is running on head `907b5922`.
-2. The box-side change is written and sandbox-tested, but **not pushed**: one commit on the PM's local branch
-   `claude/m910q-parallel-reviewers` in the private repo checkout. It changes `scripts/m910q/ops.sh`: one runner for
-   all engines, a 2-minute poll, `restart` moves the runner's clone to `main`, and `CODERS` gains `depak` and
-   `atlas`. If the PM's container was recycled, redo it from this description.
-3. The private repo's "M910q ops" workflow runs `setup` (clones the two new folders), then `restart`. The PM
-   session couldn't do this on 2026-12-04: the private repo was renamed, and attaching it with API access was
-   denied. J.c. grants the access, or runs the workflow himself.
+2. **Relay 446 (Chad) sets the box up** (J.c.: "just have one of the codex that's already on the machine do it"):
+   `Plans/DISPATCH-2026-12-04-relay-446-box-parallel-reviewers.md`. The PM queues it right after #135 lands, at the
+   front of the unfinished relays. It adds the `depak` and `atlas` folders, moves the runner's clone to `main`,
+   rewrites the watchdog to start one runner for all engines, and stops the two old runners; cron starts the new one.
 
+**Follow-up, so the box's source of truth matches:** the private repo's `scripts/m910q/ops.sh` still describes the old
+two-runner layout, so its `setup` or `restart` would put the old layout back. The matching change is written and
+sandbox-tested but **not pushed**: one commit on the PM's local branch `claude/m910q-parallel-reviewers` (one runner
+for all engines, a 2-minute poll, `restart` moves the runner's clone to `main`, `CODERS` gains `depak` and `atlas`).
+J.c. says where to push it. Don't run "M910q ops" `setup` or `restart` until it's in.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 446.**
+**Next relay number: 447** (446 is reserved for the box setup).
 
 | Relay | Coder | What | State |
 |---|---|---|---|
