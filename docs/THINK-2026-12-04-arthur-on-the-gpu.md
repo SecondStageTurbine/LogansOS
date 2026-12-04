@@ -34,7 +34,8 @@ So the ranking is:
 5. **(e) The Zenbook's NPU.** See §2.5: the command format is reachable only through a compiler we would have to
    carry, and the decode gain is capped by the same shared memory.
 
-**First rung: C0, a measurement probe that rides the next Zenbook run** (memory bandwidth by thread count, the
+**First rungs: M0's speed half** (per-candidate ms/token and prefill, host parity against llama.cpp; it tells us how
+much the GPU matters) **and C0, a measurement probe that rides the next Zenbook run** (memory bandwidth by thread count, the
 AVX-VNNI peak per core type, Arthur's per-piece split at Q8_0). Then **C1, the tiled VNNI Q8_0 matvec,
 byte-identical to today's**. §6 has the rung list and §7 the questions for J.c.
 
@@ -142,6 +143,27 @@ bandwidth*. Prefill does the same reads once per **batch** of tokens, so it is c
 *2 × parameters × tokens ÷ achieved int8 ops/s*. On the Zenbook, the CPU, the GPU and the NPU **share the same
 136.5 GB/s LPDDR5X**. No accelerator there can make decode faster than that memory allows. Only prefill, and the
 CPU time freed for the rest of the system, separate them.
+
+### 2.0 Seat L's claim, tested
+
+Seat L's THINK (§3.5) says: *decode is memory-bandwidth-bound, so an integrated GPU on the same memory gains little
+there; prefill is compute-bound and would gain a lot.*
+
+- **Prefill: confirmed, and stronger than stated.** Prefill is compute-bound only once it is batched. **Today it
+  isn't**: `next_logits` runs the prompt through `advance` one token at a time, so each prompt token costs a full
+  decode. For an ~8B model and a 2,000-token page that is minutes (§1.4: ~7.5 min at 7B Q8_0), not "tens of seconds".
+  A batched CPU prefill (C2) brings it to ~20 s; the GPU brings it to ~2 s.
+- **Decode: right about the floor, wrong about today.** Today's decode is **not** bandwidth-bound. The Zenbook reads at
+  ~40 GB/s of 136.5, and §1.3 shows the dot is limited by its instructions (reusing each weight row 8 times changed
+  nothing). So against **today's** code a GPU would gain ~3.5× on decode at 7B. Against an **optimized** CPU dot
+  (C1), decode does become bandwidth-bound, and then the GPU gains ~1.2× (better bandwidth use, not more bandwidth).
+  The ~3× in between is available from the CPU, with no driver.
+- **Seat L's decode projections** (linear in weight bytes at ~41 GB/s) agree with mine for today's code (7B Q8_0:
+  their method ~200 ms/token, mine ~225). After C1 both fall by ~2–3×.
+- **Consequence for Seat L's §3.5 test** ("if an ~8B model's step prefill on the CPU is under a few seconds with the
+  KV cache, the GPU is an improvement, not a prerequisite"): with C2, a page step's prefill (2–5k tokens) at 8B is
+  ~20–50 s on the CPU. **So for S2 the GPU stays a prerequisite for "bearable" page steps, while S1 (writing) needs
+  only C1.** M0 measures this instead of projecting it.
 
 ### 2.1 Summary table
 
@@ -270,8 +292,10 @@ On paper the Panther Lake NPU has high int8 throughput (see §5 for the stated f
 
 ## 3. The model plan
 
-Seat L owns *which* model Arthur needs (OT-125); I asked the PM to carry this table to Seat L and bring back the
-finding. What each route makes practical on the Zenbook (32 GB), with "chattable" taken as ≥ 10 tokens/s decode and
+Seat L owns *which* model Arthur needs and the task half of M0 (the intent KAT, the writing rubric, web-task
+success); this lane owns M0's speed half (rung M0, §6). Seat L's finding (`docs/THINK-2026-12-04-arthur-acts.md`
+§3.6): the ~4B class for writing (S1), ~8B plus GPU prefill for websites (S2), and possibly two resident models. The
+candidate list is agreed through the PM. What each route makes practical on the Zenbook (32 GB), with "chattable" taken as ≥ 10 tokens/s decode and
 a short-prompt reply starting in ≤ 1 s:
 
 | Model | Q8_0 file | Q4_K_M file | Today's CPU | After C1–C2 | With Xe3 |
@@ -389,6 +413,7 @@ and the oracle that fits it.
 | Rung | What | Oracle | Gate tier | Review |
 |---|---|---|---|---|
 | **C0** | **Measurement probe, rides the next Zenbook run.** Default-off feature, not buildable into the product image. Prints: streaming read GB/s at 1, 4, 8, 16 threads and per core type; the `vpdpbusd` peak per core type; Arthur's Q8_0 per-piece split (`lm= mv= sw= at=`) at prompt lengths 30 and 512. Failure-mode/discriminator table per the blind-hardware rule. | Line format, in a QEMU scenario | quick | contained code (GPT-6-Luna, high) |
+| **M0 (speed half)** | **Per-candidate speed, owned here (the task half is Seat L's).** Candidates agreed with Seat L through the PM (today's list: Qwen2.5-1.5B/7B, Qwen3.5-2B/4B, Qwen3-4B-Instruct-2507/8B, Phi-4-mini). For each: host-harness top-1 parity against llama.cpp (`tools/quant-drift-tests`), the importer and any forward-graph variant it needs (dense Qwen3's per-head q/k norm; Qwen3.5's hybrid at 2B/4B, run today at 0.8B; Phi-4-mini's architecture), then ms/token and prefill at 30 and 2,000 prompt tokens on the host and on the Zenbook (the same run as C0). Each variant is its own small PR. | llama.cpp top-1 parity (bar A) per candidate; the timing line format in QEMU | quick per variant; full-alone if the forward graph's core changes | contained code |
 | **C1** | Tiled Q8_0 matvec: AVX-VNNI, AVX2 and SSE4.1 forms, F16C scales, rows in parallel, each row's sum in today's order. | **Byte equality** with today's dot: host KAT over random and edge blocks, all 65,536 f16 scales, every shape Arthur uses; QEMU scenario on the real model logits | quick (full-alone if `par_matmul` changes) | contained code |
 | **C2** | Batched prefill: the prompt as a matrix through each layer; causal attention per position in decode order. | **Logits and KV bytes** equal token-at-a-time, for every prompt in the KAT | full-alone if it touches the fork-join core | SMP/memory-core reviewer (GPT-6.1-Sol, high) if `par_matmul` changes |
 | **C3** | Model scale-up, with Seat L's choice: import, pins, untied output, NeoFS large-file KAT, KV budget. | quant-drift bars A and B on the new model; the boot reply | full | contained code |
@@ -396,7 +421,11 @@ and the oracle that fits it.
 | **G1** | Identify-only probe on the Zenbook (no writes, GOP kept). | log lines; QEMU proves it inert | quick + Zenbook run | contained code |
 | **G2…G7** | VT-d graphics domain → GuC load → CTB → memory/fence → one integer kernel (byte-exact vs CPU) → Q8_0 matvec + logit oracle → GEMM prefill. | per rung; the logit oracle from G6 on | per rung | cross-family for every driver rung; Muse if the firmware loader is Claude-authored security-relevant code |
 
-**Lanes:** C0–C3 are one CPU lane. G0 can run in parallel now (no gate). G1 waits for a Zenbook run window. The CPU
+**Order:** C0 and M0's host parity start together (neither needs a GPU, and M0's numbers say how much the GPU
+matters); the first Zenbook run carries C0 and M0's timing together. C1 and C2 follow, and M0 is re-timed after each
+so the model choice sees the faster code. C3 is M0's chosen model going in.
+
+**Lanes:** C0–C3 and M0 are one CPU lane. G0 can run in parallel now (no gate). G1 waits for a Zenbook run window. The CPU
 lane takes the QEMU budget; the GPU lane is mostly bare-metal runs, so they don't compete for runners.
 
 ## 7. Questions for J.c.
