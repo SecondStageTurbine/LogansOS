@@ -8,9 +8,6 @@
 //! binary PPM per picture; `docs/design/interface-2026-12-04/README.md` says
 //! how they were turned into the PNGs in the THINK.
 
-// Mock-up drawing helpers take a box and a style; a struct per call adds nothing.
-#![allow(clippy::too_many_arguments)]
-
 use neo_atrium::backdrop::Backdrop;
 use neo_atrium::blur::blur_region;
 use neo_atrium::material::{ELECTRIC_BLUE, INACTIVE_BLUE, MAGENTA, TrustState, glass};
@@ -76,6 +73,7 @@ impl Img {
     }
 
     /// An opaque content floor inside a panel.
+    #[allow(clippy::too_many_arguments)] // a box plus a style; a struct per call adds nothing
     fn floor(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, color: u32, a: u32) {
         let rr = RoundRect::new(x, y, w, h, r);
         for py in y..(y + h).min(H) {
@@ -87,6 +85,7 @@ impl Img {
     }
 
     /// A one-pixel ring; `dash` = 0 solid, else the on/off period (on = 6/10).
+    #[allow(clippy::too_many_arguments)] // a box plus a style; a struct per call adds nothing
     fn outline(
         &mut self,
         x: usize,
@@ -174,6 +173,7 @@ impl Img {
     }
 
     /// An anti-aliased segment of width `wd`.
+    #[allow(clippy::too_many_arguments)] // a box plus a style; a struct per call adds nothing
     fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, wd: f32, color: u32, a: f32) {
         let (minx, maxx) = (x0.min(x1) - wd - 1.0, x0.max(x1) + wd + 1.0);
         let (miny, maxy) = (y0.min(y1) - wd - 1.0, y0.max(y1) + wd + 1.0);
@@ -255,6 +255,7 @@ impl Img {
 }
 
 /// One cap-surface: glass, halo, title with its grant, and body lines.
+#[allow(clippy::too_many_arguments)] // a box plus a style; a struct per call adds nothing
 fn surface(
     img: &mut Img,
     x: usize,
