@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 16:05 UTC, `main` @ `ad19d18a` (+ docs).
+**Last updated:** 2026-12-04 16:10 UTC, `main` @ `ad19d18a` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -51,6 +51,8 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
 | N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Phase 1 THINK in progress, starting from Seat L's §3. Owns the speed half of the model lane (M0). Must verify the Zenbook's real CPU and GPU generation. |
+| O | `session_01AF7X2NyWV3HaRmNEaHk4K2` | OT-126, Arthur's voice | **Started 2026-12-04 16:05 UTC** (J.c.: yes to a build seat). `Plans/DISPATCH-2026-12-04-seat-o-voice-audio-r1a.md`: a plan, then R1A (containment and the HDA transport, QEMU). Standing reviewer: to assign when it first reports. |
+| P | `session_01AF7X2ND4npNFRxA5WQ4hes` | OT-58, shared full batches | **Started 2026-12-04 16:05 UTC** (J.c.: yes). `Plans/DISPATCH-2026-12-04-seat-p-shared-full-batches.md`: a `full-shared` tier so up to four non-SMP full-tier PRs share a landing run. One bounded build; the seat is free afterwards. |
 
 Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since 2026-11-13. Their open work is
 listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
@@ -162,6 +164,7 @@ Landed 2026-12-04: #110 (the persistence area on the boot stick, `ad19d18a`, 15:
    sign-in, not to a wake word or to mere presence.
 6. **RDRAND on the Lenovo: the PM's recommendation.** Mix it in, don't credit it.
 7. **"Atlas" stays** as the fourth Codex reviewer's name.
+- **16:05 UTC:** yes to a build seat for the voice lane (Seat O). Yes to full-tier PRs sharing a landing run when none touches the SMP core (Seat P builds it). **Muse is the last option:** security reads go to a DeepSeek reviewer or a Codex reviewer on Daybreak Blue first (`CLAUDE.md`). Still open: audio on a machine with no IOMMU (he asked what relaxing the rule would cost; the PM answered, awaiting his decision).
 
 ## Open questions for J.c.
 1. **Audio on a machine with no IOMMU** (from relay 448's design, `docs/THINK-2026-12-04-audio-rung0-hda-design.md`
