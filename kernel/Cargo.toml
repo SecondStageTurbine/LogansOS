@@ -520,6 +520,17 @@ neo-test-script-page-smoke = ["neo-test", "browser-runtime", "mem-quota", "kerne
 neo-test-script-layout-smoke = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]
 # OT-61 S3a: the same host; the rendering loop draws a timer's change.
 neo-test-script-render-smoke = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]
+# OT-61 S3b: a usb-mouse click through the pointer route reaches the page's
+# script. The stand-in WM (neo-worker's script-click-wm role) gets the input
+# system; the probe gets only the browser runtime and the WM's channel.
+neo-test-script-click-smoke = [
+    "neo-test",
+    "browser-runtime",
+    "mem-quota",
+    "kernel-rng",
+    "atrium-pointer-forward",
+    "neo-test-atrium-runtime",
+]
 # OT-61 C3c-2: the same smoke with SpiderMonkey's helper threads off (the
 # kill-switch, patch 0006).
 neo-test-mozjs-smoke-single = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]
