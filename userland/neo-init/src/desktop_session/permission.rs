@@ -679,23 +679,15 @@ pub fn seed() {
     }
 }
 
-/// Boot test (A0a): a folder with exactly two files, so Arthur's suggestion
-/// (`one.txt`) and the row below it (`two.txt`) are known whatever else the
-/// volume's root holds.
+/// Boot test (A0a): two files whose names nothing on the volume sorts
+/// between (the root also holds the WM's own markers, e.g.
+/// `atrium-introduced`, which sorts between `a.txt` and `b.txt`), so Arthur's
+/// suggestion (`zz-one.txt`) and the row below it (`zz-two.txt`) are known.
 #[cfg(feature = "arthur-actions-test")]
 fn seed_pick() {
-    if let Ok(root) = sys_open(
-        "/neofs/",
-        OPEN_ROOT_TEMPORARY,
-        FileRights::LOOKUP.union(FileRights::WRITE),
-    ) {
-        // EEXIST on a later boot is fine.
-        let _ = libneo::sys_mkdir_at(root, b"pick");
-        let _ = sys_close(root);
-    }
     for (path, text) in [
-        ("/neofs/pick/one.txt", &b"aaaa"[..]),
-        ("/neofs/pick/two.txt", &b"bb"[..]),
+        ("/neofs/zz-one.txt", &b"aaaa"[..]),
+        ("/neofs/zz-two.txt", &b"bb"[..]),
     ] {
         if login::read_small_up_to(path, 64).is_none() && !login::write_whole(path, text) {
             Line::new()
