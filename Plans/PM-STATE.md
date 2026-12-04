@@ -92,12 +92,13 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 469.**
+**Next relay number: 470.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 467 | Jarvis | OT-129 post-quantum cryptography, research only | running |
 | 468 | Jarvis | OT-129 follow-up: §7a, how the OS is shaped for it (agility, inventory, boot chain, key custody) | queued behind 467 |
+| 469 | Atlas | #133 I0 second re-check at `b57ff064` (Jarvis is on research) | queued |
 
 Relays 441-466 returned and are banked; the relay queue has each verdict.
 
@@ -114,7 +115,7 @@ Dispatch the next the moment the previous lands:
 | #138 | OT-125 A0a (Arthur's actions in image A) | `33d916fa` | **Fixing, round 2** (Dexter 464: his four fixed, one new N1; Chad 465, security): revoke-on-lock misses a request taken in the same pass as the lock; the lend isn't re-checked against a lock during the reply/path/lend steps; a non-UTF-8 path refused without a log record; N1. Then both re-check the range. **Seat M's I1b waits on it.** |
 | #154 | OT-125 A0b-1 (`arthur-view-core`, AVM2) | `b9185665` | **Batch gate running: run 47391889399** (base `5c701c5c`, batch `154`). Cleared (Depak 466). Next after it: #153, #152, #134. |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
-| #133 | OT-127 I0 Workfield | `f441f67b` | **Fixing** (Jarvis 460): release membership at Arthur's containment and at a Lens death after bloom; a generation in the member key; the cap must not evict the Workfield in front. Then Jarvis re-checks. |
+| #133 | OT-127 I0 Workfield | `b57ff064` | Round-2 fixes in, 4 shards green (run 47373576699). **Relay 469** (Atlas). Full-alone. The grants view opens on Super+G (Seat M's choice; a WM-owned chord). |
 | #151 | OT-61 S3a | `fbe5a034` | **Fixing** (Janus 461): the worker wait must compare against the pool's size; the doc's wording must match the evidence. Then Janus re-checks. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
 | #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
