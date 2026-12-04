@@ -262,7 +262,7 @@ fn preview() {
     }
 }
 
-fn write_ppm(path: &str, buf: &[u32], w: usize, h: usize) {
+pub(crate) fn write_ppm(path: &str, buf: &[u32], w: usize, h: usize) {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     for p in buf {
         out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
@@ -334,7 +334,7 @@ fn render(w: usize, h: usize, mode: Mode, focused: bool) -> (Vec<u32>, Layout) {
 }
 
 /// The window view of `scene` as the WM presents it (base + focus light).
-fn render_scene(scene: &BaseScene, focused: bool) -> (Vec<u32>, Layout) {
+pub(crate) fn render_scene(scene: &BaseScene, focused: bool) -> (Vec<u32>, Layout) {
     let (w, h) = (scene.layout.screen.w, scene.layout.screen.h);
     let mut buf = vec![0u32; w * h];
     scene.paint(&mut buf, w, focused);

@@ -208,11 +208,19 @@ pub mod power;
 pub mod scene;
 pub mod shape;
 pub mod wide;
+// OT-127 I0: also in the test build, so the default workspace run carries
+// its KATs (a feature-only test step would put the PR on the full tier).
+// OT-127 I0: also in the test build, so the default workspace run carries its
+// KATs (a feature-only CI test step would put the PR on the full tier).
+#[cfg(any(test, feature = "workfield"))]
+pub mod workfield;
 
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workfield_tests;
 
 pub use layout::{Layout, Rect};
 pub use material::{Mode, TrustState};

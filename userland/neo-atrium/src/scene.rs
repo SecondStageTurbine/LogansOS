@@ -187,6 +187,10 @@ pub struct BaseScene {
     /// holds (the trust cue). `None` is Arthur, "· owned": the scene as it
     /// was before any other client could be in front.
     title: Option<(String, String)>,
+    /// OT-127 I0: the Workfield drawn around the window and the Lens, its
+    /// geometry, and the Lens's trust cue while it is a member.
+    #[cfg(any(test, feature = "workfield"))]
+    workfield: Option<(crate::workfield::Workfield, crate::workfield::Geometry)>,
 }
 
 /// The title band's name and trust cue when Arthur is in front.
@@ -395,6 +399,8 @@ impl BaseScene {
             clock_time: String::new(),
             clock_date: String::new(),
             title: None,
+            #[cfg(any(test, feature = "workfield"))]
+            workfield: None,
         })
     }
 
@@ -420,6 +426,49 @@ impl BaseScene {
             Some((name, cue)) => (name.as_str(), cue.as_str()),
             None => ARTHUR_TITLE,
         }
+    }
+
+    /// OT-127 I0: show `wf` around the window frame and, if it is shown, the
+    /// Lens (or show none). Returns the regions to repaint: the old
+    /// Workfield's and the new one's, and the Lens's title box. A Workfield
+    /// that has no room on this output is not shown (`None`, nothing changed).
+    #[cfg(any(test, feature = "workfield"))]
+    pub fn set_workfield(&mut self, wf: Option<crate::workfield::Workfield>) -> Option<Vec<Rect>> {
+        let mut damage = Vec::new();
+        if let Some((_, g)) = &self.workfield {
+            damage.extend(g.regions());
+        }
+        let next = match wf {
+            None => None,
+            Some(wf) => {
+                let mut members = alloc::vec![self.layout.frame];
+                if self.lens
+                    && let Some(lens) = self.layout.lens
+                {
+                    members.push(lens.frame);
+                }
+                let g = crate::workfield::Geometry::new(&members, self.layout.screen)?;
+                damage.extend(g.regions());
+                Some((wf, g))
+            }
+        };
+        self.workfield = next;
+        if let Some(lens) = self.layout.lens {
+            damage.push(lens.title_label);
+        }
+        Some(damage)
+    }
+
+    /// OT-127 I0: the Workfield shown, if any.
+    #[cfg(any(test, feature = "workfield"))]
+    pub fn workfield(&self) -> Option<&crate::workfield::Workfield> {
+        self.workfield.as_ref().map(|(wf, _)| wf)
+    }
+
+    /// OT-127 I0: the shown Workfield's geometry, if any.
+    #[cfg(any(test, feature = "workfield"))]
+    pub fn workfield_geometry(&self) -> Option<&crate::workfield::Geometry> {
+        self.workfield.as_ref().map(|(_, g)| g)
     }
 
     /// DI-1b: move the window frame to `(x, y)` (clamped, see
@@ -1012,6 +1061,10 @@ impl BaseScene {
             }
         }
         self.paint_labels(dst, stride, focused, r, None);
+        #[cfg(any(test, feature = "workfield"))]
+        if let Some((wf, g)) = &self.workfield {
+            crate::workfield::paint(dst, stride, self.layout.screen, wf, g, r);
+        }
     }
 
     pub fn paint(&self, dst: &mut [u32], stride: usize, focused: bool) {
@@ -1259,6 +1312,13 @@ impl BaseScene {
         let lens_clip = to(lens_title);
         if !lens_clip.is_empty() {
             let read_only = "\u{b7} read-only";
+            // OT-127 I0: in a Workfield the Lens says what it was lent.
+            #[cfg(any(test, feature = "workfield"))]
+            let read_only = if self.workfield.is_some() {
+                "\u{b7} / lent, list only"
+            } else {
+                read_only
+            };
             title_text(
                 &mut canvas,
                 &mut font,
