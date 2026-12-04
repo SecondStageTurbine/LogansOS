@@ -146,6 +146,9 @@ It gets a cross-family AAG lens, as S1 and S2 did.
   system could take every key. The S3b PR names it in its invariants section, and the scenario fails if the probe
   can activate without it (a negative leg: the same probe without the grant gets `EPERM` from activate, `caller_holds_input_system`,
   `syscall.rs:10273`).
+  **As built (S3b):** the stand-in WM is its own process (neo-worker's `script-click-wm` role), which alone gets the
+  grant; the probe grants it its activator, as the L5 browser does neo-init's WM, and std doesn't change. The
+  negative leg runs that WM without the grant. `docs/THINK-2026-12-04-ot61-s3b-click-input-path.md` has the details.
 
 ## 8. Steps
 
