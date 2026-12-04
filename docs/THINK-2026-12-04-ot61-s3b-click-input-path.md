@@ -1,11 +1,28 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: OT-61 S3b, a click through the input path (design details)
 
-**Seat:** D. **Date:** 2026-12-04. **Status:** design details, for the PM; the build waits until S3a (#151) lands.
-**Parent:** `docs/THINK-2026-12-04-ot61-s3-render-loop.md` (on #151) §3 D1 (b) and D2, as the PM ruled: the probe
-gets a scenario-only input-system grant, claims the pointer route and forwards records to its own focus, so the
-client side receives kind-3 absolute events, the shape the browser app gets from the real WM at S4. This note fills
-in the grant, the negative legs and the pointer route's CP rows, which the PM asked for while S3a waits.
+**Seat:** D. **Date:** 2026-12-04. **Status:** as built on `claude/ot61-s3b-click` (stacked on #151); the PR opens
+after S3a (#151) lands.
+**Parent:** `docs/THINK-2026-12-04-ot61-s3-render-loop.md` (on #151) §3 D1 (b) and D2: a stand-in WM gets a
+scenario-only input-system grant, claims the pointer route and forwards records to the probe's focus, so the client
+side receives kind-3 absolute events, the shape the browser app gets from the real WM at S4. This note fills in the
+grant, the negative legs and the pointer route's CP rows.
+
+**One change from the first version of this note (§2).** The first version had the probe itself be the stand-in WM,
+with three new calls in std. As built, **the stand-in WM is its own small process**: neo-worker's `script-click-wm`
+role, on libneo. The probe grants it its ACTIVATE-only activator over a channel, as the browser at L5 grants its
+activator to neo-init's WM (`userland/layout-smoke/src/browser.rs:226-231`). Why:
+
+- **The content process never holds the input system**, not even in a test. That is the product's rule
+  (parent THINK §7), and the scenario now runs it as the product does.
+- **std doesn't change.** The probe's A4 check only allows syscalls inside std's trampolines, so the first version
+  had to add `activate`, `claim_pointer_route` and `forward` to `std::os::neoplutarch::input` and to the PAL
+  manifest. Every browser process would have carried three WM calls it never needs. They are kernel-gated, so they
+  would grant nothing, but no addition is smaller still.
+- **It runs one more piece of the real path**: the activator's grant over a channel, which S4's browser app uses.
+
+D1 (b)'s substance is unchanged: the whole kernel path the browser app will use (records, consume-once forward,
+kind-3 delivery, `input::recv`), with a stand-in WM.
 
 ## 1. The path, as the kernel has it (read from the code)
 
@@ -21,88 +38,88 @@ in the grant, the negative legs and the pointer route's CP rows, which the PM as
 The host then sends Servo `SendInputEvent` with a `MouseButtonEvent` (`Down`, then `Up`) at (x, y), and
 `hit_test_result.point_in_viewport` = (x, y): script hit-tests itself (`dom/window/window.rs:3407`).
 
-## 2. What S3b adds to std
+## 2. The two processes
 
-The probe is a std program whose A4 check allows syscalls only in std's sanctioned trampolines, so it can't use
-libneo's raw wrappers (`userland/libneo/src/lib.rs:3128`, `:3197`, `:3205`). The overlay's
-`std::os::neoplutarch::input` grows three calls, mirroring libneo's:
+| Process | Holds (handle index) | Does |
+|---|---|---|
+| **The probe** (`script-click-probe`, std) | the browser runtime (0); a channel to the WM (1) | Loads the page; once the timer's change is drawn, creates a focus (`input::create`), checks `input::recv` on it is `PermissionDenied`, mints the activator (`input::mint_activator`, ACTIVATE only, `USE` and `GRANT`: `kernel/src/sched/process.rs:370`) and grants it to the WM (`channel::grant`, `script_click.rs:209`). Then it plays the compositor: each kind-3 event from `input::recv` goes to the script thread as `SendInputEvent` (`host.rs:600`, `send_input`) |
+| **The stand-in WM** (neo-worker, `script-click-wm`, libneo) | the channel's other end (0); the input system (1) | Receives the activator (`sys_recv_grant`, ACTIVATE only), activates it, claims the pointer route, starts its cursor at the surface's origin and logs `CLICKWM route live`. Then it forwards each record to the activator at the cursor's surface-local point, logging each, and waits for the probe to close the channel (`userland/neo-worker/src/click_wm.rs:98`) |
 
-- `input::activate(activator) -> io::Result<()>`;
-- `input::claim_pointer_route(reclaim: bool) -> io::Result<RawHandle>`;
-- `input::forward(route, tag: u16, target: Option<RawHandle>, x: i32, y: i32) -> io::Result<()>`.
+The probe's std is unchanged: `input::create`, `mint_activator` and `recv`, and `channel::grant`, are all already
+in the PAL manifest (`tools/ot61-pal-manifest.toml`, rung 6 and rung 4 S3b).
 
-They are the same syscalls the WM makes, with the same gates. A process without the input system gets `EPERM` from
-each, so adding them to std grants nothing.
+## 3. The grant: scenario-only, to the WM, and provably not in the product
 
-## 3. The grant: scenario-only, and provably not in the product
-
-- **Where it is made.** The kernel mints the input system once, for the session root at spawn
-  (`process::root_input_system_cap`, `kernel/src/sched/process.rs:1526`, "no syscall twin"). S3b's harness block in
-  `kernel/src/test_harness.rs`, under `#[cfg(feature = "neo-test-script-click-smoke")]`, passes a second minted
-  handle to the probe as an `InheritedHandle`, as S1-S3a's blocks pass `root_browser_runtime_cap()`.
-- **Why the product can't reach it.** `test_harness` is compiled only with `neo-test` (`kernel/src/main.rs:116-117`,
-  `#[cfg(feature = "neo-test")] mod test_harness;`), and the `product` feature set (`kernel/Cargo.toml:157`) holds
-  no `neo-test*` feature. The S3b PR gives both `file:line`s, as the PM asked.
-- **Make it mechanical.** An xtask host test walks `product`'s feature closure in `kernel/Cargo.toml` (and image A's,
-  as the ISO build names it) and fails if any `neo-test*` feature is reachable. That turns "no product or image-A
-  feature set can reach it" from a reading into a check.
-- **The kernel side doesn't change.** No new syscall and no new right. The grant is a handle the harness already
-  knows how to pass.
+- **Where it is made.** The kernel mints the input system for the session root at spawn
+  (`process::root_input_system_cap`, `kernel/src/sched/process.rs:1526`, "no syscall twin"). S3b's harness block,
+  under `#[cfg(feature = "neo-test-script-click-smoke")]` (`kernel/src/test_harness.rs:3860`), mints a second one
+  and passes it to the **stand-in WM** as an `InheritedHandle`. The probe gets the browser runtime and its channel
+  end, as S1-S3a's probes get the runtime.
+- **Why the product can't reach it.** `test_harness` is compiled only with `neo-test` (`kernel/src/main.rs:125-126`),
+  and the `product` feature set (`kernel/Cargo.toml:157`) holds no `neo-test*` feature. **#153 (N2)** turns that into an xtask host test over
+  the `product` and image-A feature closures.
+- **The kernel side doesn't change.** No new syscall and no new right; the harness passes handles it already knows
+  how to make.
 
 ## 4. The negative legs
 
-Each is its own scenario on the same probe binary, selected by an argument the harness passes:
-
 | Leg | Setup | Must |
 |---|---|---|
-| **N1: no grant** | The same probe, spawned **without** the input-system handle | `claim_pointer_route`, `activate` and `forward` each return `PermissionDenied` (`EPERM`); the probe prints all three and exits 0 only if all three refused; no record and no kind-3 event reach it |
-| **N2: not reachable from the product** | The xtask host test of §3 | The `product` and image-A feature closures contain no `neo-test*` feature |
-| **N3: a record forwards once** | With the grant: forward the click's down record, then forward the same tag again | The second forward fails (`forward_record` consumes once); the client gets one kind-3 event, not two |
+| **N1: no grant** | The same WM role, spawned first with **no handles** (`click_wm.rs:69`, `no_grant`) | It makes a focus and its activator (no capability needed), then activating it and claiming the pointer route are each `EPERM` (`caller_holds_input_system`, `kernel/src/arch/x86_64/syscall.rs:10268`). It logs `CLICKWM no-grant activate=-1 claim=-1 want=-1` and exits 0 only if both were refused; the kernel fails the scenario otherwise |
+| **N1b: the content process can't route itself** | The probe, before the grant | `input::recv` on its own focus is `PermissionDenied` (check 6). std has no call that could activate it |
+| **N2: not reachable from the product** | #153's host test | The `product` and image-A feature closures contain no `neo-test*` feature |
+| **N3: a record forwards once** | The WM forwards the press's record, then the same tag again | The second forward is `EALREADY` (`forward_record` consumes once; `click_wm.rs:184`), and the probe received one press (check 9 requires exactly one) |
 
-N1 runs in QEMU, so it proves the gate at run time on the same build. N3 checks, through the real path, that a
-stand-in WM can't double a click.
+N1 runs in QEMU, so it proves the gate at run time on the same build.
 
 ## 5. The click, frames and checks (S3b's part of the S3 oracle)
 
 - **The page** is S3a's plus `a.onclick=()=>{a.style.width="200px";console.log("click")}`.
-- **The click.** QMP moves the usb-mouse and clicks once the host prints that its route is live (T6, T7 in the S3
-  THINK). The stand-in WM keeps the cursor from a known origin, sums the relative motion, and forwards each record
-  at that point. The HMP script's moves sum to (50, 50).
-- **F2** is the first display list after the `click` log:
-  - probes: (50, 50) blue, (150, 50) blue (`#a` is 200 wide), (250, 50) white, (50, 150) white;
-  - then its FNV-1a hash is recorded as the regression value.
-- **Checks** add to S3a's:
-  - the route is claimed and the focus activated;
-  - a kind-4 record arrived for the click's down and its up;
-  - each was forwarded, and the client received kind-3 down and up at (50, 50);
-  - `click` was logged;
-  - F2's probes match, then its hash.
+- **The click.** xtask's HMP script waits for `CLICKWM route live cursor=0,0`, then sends `mouse_move 50 50`,
+  `mouse_button 1`, `mouse_button 0`, one command each, 60 ms apart, to QEMU's real usb-mouse (`qemu-xhci` +
+  `usb-mouse`, as `di1_forward`). The WM owns the cursor: it starts at the surface's origin and sums whatever motion
+  arrives, so the click lands at (50, 50) whether QEMU sends one report per command or merges them.
+- **The host plays the compositor.** Each kind-3 event becomes a `SendInputEvent` whose hit test is the viewport
+  point at scale 1 with no scroll; script takes only `point_in_viewport` from it and hit-tests the element itself
+  (`dom/window/window.rs:3407-3445`). The press carries `pressed_mouse_buttons = Primary` and the release none, as
+  Servo's own tap does (`dom/document/document_event_handler.rs:1731-1745`). Script fires `click` on the release when
+  the press and release hit the same element within 10 px (`:1258-1300`).
+- **F2** is the first display list sent after the `click` log, drawn by WebRender on SWGL:
+  - THINK §4's probes: (50, 50) blue, (150, 50) blue (`#a` is 200 wide), (250, 50) white, (50, 150) white;
+  - then **every pixel** against the hand-derived frame (`click_logic.rs`, `f2_frame`: white, and `#a` blue over
+    0..200 x 0..100), and its FNV-1a hash against the recorded value, `4f8beaffc285c765`. The value was computed
+    from the rectangle by a separate script and pinned; an xtask host test (`s3b_click_tests.rs`) rebuilds the frame
+    and checks the hash, and FNV-1a against its published vectors.
+- **The probe's checks** (17): S1's two; the page's `ready`, the load, and the timer's change drawn (the pre-click
+  state); N1b; the grant; the focus live; one press and one release at (50, 50); every event sent; `click` logged
+  once; a list after it; F2 drawn; its probes; every pixel and the hash; the renderer's teardown (S3a's CP-111
+  predicate, for F2's instance); the exit.
+- **The WM's lines** xtask requires in order: N1's refusal, the activator received, `activate=0`, the route live,
+  N3's replay refused, the click forwarded.
 
 ## 6. The pointer route's CP rows
 
 | Class | S3b | Discriminator |
 |---|---|---|
 | **CP-37** non-IRQ-safe lock from preemptible and IF=0 contexts | **Reads, changes nothing.** `DELIVERY` is taken IF=0 on both the HID flush and the syscall side (`focus.rs` `flush`, `without_interrupts`; `deactivate` likewise). S3b adds callers of existing syscalls, not new lock sites | `di1_forward`, `hid_contention` and `input_queue_flood` stay the kernel's guards; S3b runs them unchanged in the same full tier |
-| **CP-54** a bounded step whose result needs an uncapped lookup | **Reads.** A forward resolves the one target handle the caller names (no per-event lookup by id), and the route set is capped (`INPUT_ROUTE_CAP` = 32, `focus.rs:43`); S3b adds one route and one client | The activation can't fail on the cap in a fresh scenario; if it did, `activate` returns `EBUSY` and the probe prints it (a named failure, not a hang) |
-| **CP-102** check against a route epoch, then an act that reads it again | **Reads.** A record minted under one route session can't be forwarded after a reclaim (`forward_record` checks the route under `DELIVERY`); S3b never reclaims mid-click | The probe claims once, before QMP's click (it prints "route live", which the HMP script waits for); a reclaim would show as `NotRoute` (`EPERM`) on the forward, printed. `key_repeat_epoch` stays CP-102's kernel guard |
-| CP-14, CP-58, CP-107, CP-111, CP-85 | As S3a: the frame after the click is the rendering loop's | S3a's rows; F2 is anchored on the `click` log |
+| **CP-54** a bounded step whose result needs an uncapped lookup | **Reads.** A forward resolves the one target handle the caller names (no per-event lookup by id), and the route set is capped (`INPUT_ROUTE_CAP` = 32, `focus.rs:43`); S3b adds one route and one client | The activation can't fail on the cap in a fresh scenario; if it did, `activate` returns `EBUSY` and the WM prints it (a named failure, not a hang) |
+| **CP-102** check against a route epoch, then an act that reads it again | **Reads.** A record minted under one route session can't be forwarded after a reclaim (`forward_record` checks the route under `DELIVERY`); S3b never reclaims mid-click | The WM claims once, before QMP's click (it prints "route live", which the HMP script waits for); a reclaim would show as `NotRoute` (`EPERM`) on the forward, printed, and the WM exits 9. `key_repeat_epoch` stays CP-102's kernel guard |
+| CP-14 lost wakeup (the grant) | **Touches:** the WM parks in `sys_recv_grant` until the probe grants, and in `sys_recv` until the probe exits | Each is a rendezvous the kernel already guards (`fetch_broker`, the L5 browser's grant); a lost wake is a hang whose last WM line names the step. Every exit closes the peer, so a dead probe wakes the WM with `EPIPE` |
+| CP-14, CP-58, CP-107, CP-111, CP-85 | As S3a: the frame after the click is the rendering loop's | S3a's rows; F2 is anchored on the `click` log, and check 16 is CP-111's predicate for F2's instance |
 
-## 7. Gate tier and review kind (the PM's ask, for the S3b PR)
+## 7. Gate tier and review kind (for the S3b PR)
 
-- **Tier:** S3b changes the kernel harness, xtask (its scenario and QEMU devices: `qemu-xhci` + `usb-mouse`, as
-  `di1_forward`) and the std overlay (`input`'s three calls). The harness and xtask put it in
-  `full-alone`; the PR states it.
-- **Review kind:** the kernel's input route is touched only as a caller, but std's new calls sit on the
-  input-system gate. Two reviews, by the routing table:
-  - a **security review** of the grant and the three std calls (who can reach the input system), to **Muse**, since
-    it is Claude-authored code on an authority boundary;
-  - a **contained-code review** of the probe and scenario, GPT-6-Luna, high.
-
-  If the PM reads the std calls as core input-routing code, the second becomes GPT-6.1-Sol, high.
+- **Tier:** S3b changes the kernel harness and xtask (its scenario, QEMU devices and HMP script), so `gate-plan` puts
+  it in `full-alone`. std doesn't change.
+- **Review kind:** the kernel's input route is touched only as a caller. Two reviews, by the routing table, as the PM
+  ruled:
+  - a **security review** of the grant (who can reach the input system in this scenario, and that the content
+    process never does), to **Muse**, since it is Claude-authored code on an authority boundary;
+  - a **contained-code review** of the probe, the WM role and the scenario, GPT-6-Luna, high.
 
 ## 8. Open points (no decision needed yet)
 
 - Whether QMP's `usb-mouse` reports arrive as one record per HMP `mouse_move`, or are coalesced: the stand-in WM
   sums whatever comes, so the click point holds either way. The record count is printed, not asserted.
-- Whether the client must be the *keyboard* route too: `input::recv` needs its focus live, so the probe activates
-  it. If pointer delivery to a non-active client is allowed, the activation is still harmless.
+- Whether the client must be the *keyboard* route too: `input::recv` needs its focus live, so the WM activates it.
+  If pointer delivery to a non-active client is allowed, the activation is still harmless.
