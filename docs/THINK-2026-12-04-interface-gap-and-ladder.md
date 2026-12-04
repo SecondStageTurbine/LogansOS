@@ -292,6 +292,16 @@ No maintained standalone Rust spring crate was found; porting Flutter's BSD math
 
 ## 6. Questions for J.c.
 
+**J.c.'s answers (2026-12-04, recorded on OT-127, `main` @ `07958ece`): he took all five recommendations.**
+- **Q1 → A.** A Workfield is ordinary windows tethered to the intent by lines of light.
+- **Q2 → A.** Undo is a timeline you drag back along.
+- **Q3 → A.** Arthur is the room's light gathering where it works, with a thread to what it touches.
+- **Q4 → A first.** The Spine lists Workfields above the apps. The zoom-out overview may come later, as a key.
+- **Q5 → yes.** Picking a file in a trusted picker is the grant. Consequential acts keep Seat L's confirm; Seat L
+  owns what a grant means.
+
+The questions as asked follow.
+
 Each is one question. The pictures are rendered from our own code: the Atrium's backdrop, blur, glass and trust-state
 table and our bundled fonts (`docs/design/interface-2026-12-04/README.md` says how to regenerate them). Every picture
 also shows a window you opened yourself (the editor, typing a book chapter) next to the Workfield, per your
