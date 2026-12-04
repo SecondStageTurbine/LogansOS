@@ -78,7 +78,12 @@ fn sign_external_seed_group(doc: &Value, tg: u64, hedged: bool) {
             mldsa87::sign(&seed, &message, &context, Hedge::Deterministic)
         }
         .expect("sign");
-        assert_eq!(signature.as_slice(), field(case, "signature"), "tg {tg} tc {}", case["tcId"]);
+        assert_eq!(
+            signature.as_slice(),
+            field(case, "signature"),
+            "tg {tg} tc {}",
+            case["tcId"]
+        );
         mldsa87::verify(&field(case, "pk"), &message, &context, &signature).expect("verify");
     }
     assert!(context_lengths.contains(&0) && context_lengths.contains(&255));
@@ -102,7 +107,12 @@ fn sign_external_expanded_group(doc: &Value, tg: u64, hedged: bool) {
         }
         .expect("sign");
         let signature = signature.encode();
-        assert_eq!(signature.as_slice(), field(case, "signature"), "tg {tg} tc {}", case["tcId"]);
+        assert_eq!(
+            signature.as_slice(),
+            field(case, "signature"),
+            "tg {tg} tc {}",
+            case["tcId"]
+        );
         mldsa87::verify(&field(case, "pk"), &message, &context, &signature).expect("verify");
     }
 }
@@ -122,7 +132,12 @@ fn sign_internal_group(doc: &Value, tg: u64, hedged: bool, seed_format: bool) {
         let rnd: [u8; 32] = if hedged { array(case, "rnd") } else { [0; 32] };
         let message = field(case, "message");
         let signature = key.sign_internal(&[&message], &rnd.into()).encode();
-        assert_eq!(signature.as_slice(), field(case, "signature"), "tg {tg} tc {}", case["tcId"]);
+        assert_eq!(
+            signature.as_slice(),
+            field(case, "signature"),
+            "tg {tg} tc {}",
+            case["tcId"]
+        );
         let vk: [u8; 2592] = array(case, "pk");
         let decoded = Signature::<MlDsa87>::decode(&signature).expect("decode");
         assert!(VerifyingKey::<MlDsa87>::decode(&vk.into()).verify_internal(&message, &decoded));
@@ -169,11 +184,24 @@ fn verification_all_cases() {
                 &field(case, "context"),
                 &field(case, "signature"),
             );
-            assert_eq!(result.is_ok(), passed(case), "tc {}: {}", case["tcId"], case["reason"]);
+            assert_eq!(
+                result.is_ok(),
+                passed(case),
+                "tc {}: {}",
+                case["tcId"],
+                case["reason"]
+            );
             reasons.insert(case["reason"].as_str().unwrap().to_owned());
         }
-        for needed in ["modified signature - z", "modified signature - hint", "modified message"] {
-            assert!(reasons.contains(needed), "group 5 has no case for: {needed}");
+        for needed in [
+            "modified signature - z",
+            "modified signature - hint",
+            "modified message",
+        ] {
+            assert!(
+                reasons.contains(needed),
+                "group 5 has no case for: {needed}"
+            );
         }
         assert!(reasons.iter().any(|r| r.starts_with("valid signature")));
         assert!(reasons.contains("modified signature - commitment"));

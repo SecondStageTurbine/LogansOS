@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "pq-target-probe"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+
+# OT-129 rung 0b: a link probe for userland/pq-core on the two userland
+# targets. It is a measurement tool, built standalone (see README.md) and
+# kept out of the workspace; no image carries it and it is never run.
+[features]
+default = ["kem", "dsa"]
+# With both off the probe links the same scaffolding and no pq-core
+# operation: the difference in size is what the primitives cost.
+kem = ["pq-core/pq"]
+dsa = ["pq-core/pq"]
+
+[dependencies]
+pq-core = { path = "../../userland/pq-core" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+debug = false
+
+[workspace]

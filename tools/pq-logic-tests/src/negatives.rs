@@ -13,19 +13,31 @@ fn mlkem768_wrong_lengths() {
     let (ct, _) = mlkem768::encapsulate(&ek, &mut TestRng(22)).unwrap();
     for len in [0, 1, 1183, 1185, 1568, 2400] {
         let key = vec![0u8; len];
-        assert_eq!(mlkem768::check_encapsulation_key(&key), Err(Error::InvalidLength));
+        assert_eq!(
+            mlkem768::check_encapsulation_key(&key),
+            Err(Error::InvalidLength)
+        );
         let mut entropy = Fixed::new(&[0u8; 32]);
         assert_eq!(
             mlkem768::encapsulate(&key, &mut entropy).err(),
             Some(Error::InvalidLength)
         );
-        assert_eq!(entropy.calls, 0, "randomness drawn for a key that was refused");
+        assert_eq!(
+            entropy.calls, 0,
+            "randomness drawn for a key that was refused"
+        );
     }
-    assert_eq!(mlkem768::check_encapsulation_key(&ek[..1183]), Err(Error::InvalidLength));
+    assert_eq!(
+        mlkem768::check_encapsulation_key(&ek[..1183]),
+        Err(Error::InvalidLength)
+    );
     for len in [0, 1, 1087, 1089, 768, 1568] {
         let mut wrong = ct.to_vec();
         wrong.resize(len, 0);
-        assert_eq!(mlkem768::decapsulate(&seed, &wrong).err(), Some(Error::InvalidLength));
+        assert_eq!(
+            mlkem768::decapsulate(&seed, &wrong).err(),
+            Some(Error::InvalidLength)
+        );
     }
 }
 
@@ -36,11 +48,17 @@ fn mlkem768_wrong_key_gives_another_secret() {
     let (seed, ek) = mlkem768::keygen(&mut TestRng(23)).unwrap();
     let (other, _) = mlkem768::keygen(&mut TestRng(24)).unwrap();
     let (ct, k) = mlkem768::encapsulate(&ek, &mut TestRng(25)).unwrap();
-    assert_eq!(mlkem768::decapsulate(&seed, &ct).unwrap().as_bytes(), k.as_bytes());
+    assert_eq!(
+        mlkem768::decapsulate(&seed, &ct).unwrap().as_bytes(),
+        k.as_bytes()
+    );
     let wrong = mlkem768::decapsulate(&other, &ct).unwrap();
     assert_ne!(wrong.as_bytes(), k.as_bytes());
     // Implicit rejection is a function of the key and the ciphertext.
-    assert_eq!(mlkem768::decapsulate(&other, &ct).unwrap().as_bytes(), wrong.as_bytes());
+    assert_eq!(
+        mlkem768::decapsulate(&other, &ct).unwrap().as_bytes(),
+        wrong.as_bytes()
+    );
 }
 
 /// Every single-bit change to a ciphertext changes the secret.
@@ -67,16 +85,25 @@ fn mldsa87_wrong_lengths_and_contexts() {
         for len in [0, 1, 2591, 2593, 1952, 1312] {
             let mut key = vk.to_vec();
             key.resize(len, 0);
-            assert_eq!(mldsa87::verify(&key, b"m", b"ctx", &sig), Err(Error::InvalidLength));
+            assert_eq!(
+                mldsa87::verify(&key, b"m", b"ctx", &sig),
+                Err(Error::InvalidLength)
+            );
         }
         for len in [0, 1, 4626, 4628, 3309, 2420] {
             let mut wrong = sig.to_vec();
             wrong.resize(len, 0);
-            assert_eq!(mldsa87::verify(&vk, b"m", b"ctx", &wrong), Err(Error::InvalidLength));
+            assert_eq!(
+                mldsa87::verify(&vk, b"m", b"ctx", &wrong),
+                Err(Error::InvalidLength)
+            );
         }
 
         let long = [0u8; 256];
-        assert_eq!(mldsa87::verify(&vk, b"m", &long, &sig), Err(Error::ContextTooLong));
+        assert_eq!(
+            mldsa87::verify(&vk, b"m", &long, &sig),
+            Err(Error::ContextTooLong)
+        );
         assert_eq!(
             mldsa87::sign(&seed, b"m", &long, Hedge::Deterministic).err(),
             Some(Error::ContextTooLong)
@@ -103,7 +130,10 @@ fn mldsa87_wrong_key_message_or_context() {
         let refused = Err(Error::InvalidSignature);
 
         mldsa87::verify(&vk, b"message", b"context", &sig).unwrap();
-        assert_eq!(mldsa87::verify(&other, b"message", b"context", &sig), refused);
+        assert_eq!(
+            mldsa87::verify(&other, b"message", b"context", &sig),
+            refused
+        );
         assert_eq!(mldsa87::verify(&vk, b"messagf", b"context", &sig), refused);
         assert_eq!(mldsa87::verify(&vk, b"message!", b"context", &sig), refused);
         assert_eq!(mldsa87::verify(&vk, b"", b"context", &sig), refused);

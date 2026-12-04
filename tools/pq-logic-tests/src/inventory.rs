@@ -70,7 +70,9 @@ fn parse_lock(text: &str) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
 fn lock_closure(lock: &str, root: &str) -> Crates {
     let packages = parse_lock(lock);
     let only_version = |name: &str| {
-        let versions = packages.get(name).unwrap_or_else(|| panic!("{name} not in lockfile"));
+        let versions = packages
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} not in lockfile"));
         assert_eq!(versions.len(), 1, "{name}: ambiguous version");
         versions.keys().next().unwrap().clone()
     };
@@ -83,7 +85,9 @@ fn lock_closure(lock: &str, root: &str) -> Crates {
         for dep in &packages[&name][&version] {
             let mut parts = dep.split(' ');
             let dep_name = parts.next().unwrap();
-            let dep_version = parts.next().map_or_else(|| only_version(dep_name), str::to_owned);
+            let dep_version = parts
+                .next()
+                .map_or_else(|| only_version(dep_name), str::to_owned);
             todo.push((dep_name.to_owned(), dep_version));
         }
     }
@@ -95,10 +99,14 @@ fn lock_closure(lock: &str, root: &str) -> Crates {
 fn differences(closure: &Crates, list: &Crates) -> Vec<String> {
     let mut out = Vec::new();
     for (name, version) in closure.difference(list) {
-        out.push(format!("in the closure, not in the inventory: {name} {version}"));
+        out.push(format!(
+            "in the closure, not in the inventory: {name} {version}"
+        ));
     }
     for (name, version) in list.difference(closure) {
-        out.push(format!("in the inventory, not in the closure: {name} {version}"));
+        out.push(format!(
+            "in the inventory, not in the closure: {name} {version}"
+        ));
     }
     out
 }
@@ -140,7 +148,10 @@ fn the_lockfile_closure_is_exactly_the_inventory() {
     let inv = inventory();
     let mut list = listed(&inv, "linked");
     let lock_only = listed(&inv, "lockfile_only");
-    assert!(list.is_disjoint(&lock_only), "a crate is listed as both linked and not");
+    assert!(
+        list.is_disjoint(&lock_only),
+        "a crate is listed as both linked and not"
+    );
     list.extend(lock_only);
     let lock = std::fs::read_to_string(repo_root().join("Cargo.lock")).unwrap();
     let diff = differences(&lock_closure(&lock, "pq-core"), &list);
@@ -185,11 +196,18 @@ version = "9.9.9"
 "#;
     let closure = lock_closure(LOCK, "root");
     let crates = |items: &[(&str, &str)]| -> Crates {
-        items.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+        items
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect()
     };
     assert_eq!(
         closure,
-        crates(&[("known", "1.0.0"), ("sneaky-cipher", "0.1.0"), ("twice", "2.0.0")])
+        crates(&[
+            ("known", "1.0.0"),
+            ("sneaky-cipher", "0.1.0"),
+            ("twice", "2.0.0")
+        ])
     );
     let list = crates(&[("known", "1.0.0"), ("twice", "1.0.0"), ("gone", "3.0.0")]);
     assert_eq!(
@@ -209,17 +227,31 @@ version = "9.9.9"
 fn algorithms_are_named_and_sized() {
     let inv = inventory();
     let algorithms = inv["algorithms"].as_array().unwrap();
-    let named: BTreeSet<&str> = algorithms.iter().map(|a| a["name"].as_str().unwrap()).collect();
-    assert_eq!(named.len(), algorithms.len(), "an algorithm is listed twice");
+    let named: BTreeSet<&str> = algorithms
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        named.len(),
+        algorithms.len(),
+        "an algorithm is listed twice"
+    );
     let mut provided = BTreeSet::new();
     for entry in inv["linked"].as_array().unwrap() {
         for algorithm in entry["provides"].as_array().unwrap() {
             let algorithm = algorithm.as_str().unwrap();
-            assert!(named.contains(algorithm), "{}: provides unnamed {algorithm}", entry["name"]);
+            assert!(
+                named.contains(algorithm),
+                "{}: provides unnamed {algorithm}",
+                entry["name"]
+            );
             provided.insert(algorithm);
         }
     }
-    assert_eq!(provided, named, "an algorithm is named that no linked crate provides");
+    assert_eq!(
+        provided, named,
+        "an algorithm is named that no linked crate provides"
+    );
 
     let find = |name: &str| algorithms.iter().find(|a| a["name"] == name).unwrap();
     let size = |a: &Value, key: &str| a["sizes"][key].as_u64().unwrap() as usize;
@@ -235,7 +267,10 @@ fn algorithms_are_named_and_sized() {
 
     let kem = find("ML-KEM-768");
     assert_eq!(size(kem, "private_seed"), mlkem768::SEED_LEN);
-    assert_eq!(size(kem, "encapsulation_key"), mlkem768::ENCAPSULATION_KEY_LEN);
+    assert_eq!(
+        size(kem, "encapsulation_key"),
+        mlkem768::ENCAPSULATION_KEY_LEN
+    );
     assert_eq!(size(kem, "ciphertext"), mlkem768::CIPHERTEXT_LEN);
     assert_eq!(size(kem, "shared_secret"), mlkem768::SHARED_SECRET_LEN);
     assert_eq!(id(kem), suite::Algorithm::MlKem768.id());
@@ -244,7 +279,10 @@ fn algorithms_are_named_and_sized() {
     assert_eq!(size(dsa, "private_seed"), mldsa87::SEED_LEN);
     assert_eq!(size(dsa, "verifying_key"), mldsa87::VERIFYING_KEY_LEN);
     assert_eq!(size(dsa, "signature"), mldsa87::SIGNATURE_LEN);
-    assert_eq!(size(dsa, "signing_randomness"), mldsa87::SIGNING_RANDOMNESS_LEN);
+    assert_eq!(
+        size(dsa, "signing_randomness"),
+        mldsa87::SIGNING_RANDOMNESS_LEN
+    );
     assert_eq!(size(dsa, "max_context"), mldsa87::MAX_CONTEXT_LEN);
     assert_eq!(id(dsa), suite::Algorithm::MlDsa87.id());
 }
@@ -260,16 +298,25 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
         if line.starts_with("version") {
             continue;
         }
-        assert!(line.contains("optional = true"), "a dependency that `pq` does not gate: {line}");
+        assert!(
+            line.contains("optional = true"),
+            "a dependency that `pq` does not gate: {line}"
+        );
     }
 
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
     let dependents: Vec<String> = parse_lock(&lock)
         .into_iter()
         .filter(|(_, versions)| {
-            versions.values().any(|deps| deps.iter().any(|d| d.split(' ').next() == Some("pq-core")))
+            versions
+                .values()
+                .any(|deps| deps.iter().any(|d| d.split(' ').next() == Some("pq-core")))
         })
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(dependents, ["pq-logic-tests"], "a crate other than the tests depends on pq-core");
+    assert_eq!(
+        dependents,
+        ["pq-logic-tests"],
+        "a crate other than the tests depends on pq-core"
+    );
 }
