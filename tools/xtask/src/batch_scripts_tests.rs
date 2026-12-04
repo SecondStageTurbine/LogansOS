@@ -195,6 +195,7 @@ fn a_batch_is_always_the_full_tier() {
         "host-checks",
         "build-checks",
         "rng-seed-boot",
+        "amd-rehearsal-boot",
         "decoder-fuzz",
     ] {
         assert!(report.contains(&format!("needs.{job}.result")), "{job}");
