@@ -1287,6 +1287,11 @@ impl ArthurSurface {
         {
             return Err(47);
         }
+        #[cfg(feature = "desktop-actions-probe")]
+        {
+            crate::stage_b_log_bytes(b"DESKTOP arthur lend ready sent");
+            crate::stage_b_log_newline();
+        }
         // #138 re-check (Chad 3): the WM's decision. `LEND_NONE`: the lock
         // engaged while it waited for the ready, and nothing is lent.
         let mut decision = [0u8; 1];
