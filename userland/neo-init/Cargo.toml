@@ -308,6 +308,8 @@ atrium-settings-store = ["login", "desktop-home", "dep:settings-core", "libneo/a
 # (WM-only), caps are lent on demand over the client's channel, "Allow once" is
 # revoked at OP_PERMISSION_DONE, "Always" is recorded. Read-only (writes refused
 # before any prompt) unless `arthur-actions-write`. Off = today's session.
+# A0a (THINK-2026-12-04-arthur-acts §A0.1): the prompt is a file picker
+# (`picker-core`), and the owner's pick is what is lent and recorded.
 arthur-actions = ["login", "desktop-home", "libneo/atrium-permission", "libneo/arthur-grant-rerequest", "dep:picker-core"]
 # L1.3b: writes go through the same prompt (J.c.'s decision 4 is open; off).
 arthur-actions-write = ["arthur-actions"]
