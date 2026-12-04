@@ -368,7 +368,11 @@ pub fn pump_routed_events() {
 }
 
 /// True once a keyboard has bound.
-#[cfg(any(feature = "neo-test-hid-contention", feature = "xhci-silicon"))]
+#[cfg(any(
+    feature = "neo-test-hid-contention",
+    feature = "neo-test-usb-ehci-hid",
+    feature = "xhci-silicon"
+))]
 pub fn is_bound() -> bool {
     primary().is_some()
 }

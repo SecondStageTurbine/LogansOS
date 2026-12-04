@@ -6851,6 +6851,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-123 E1: a usb-mouse and a usb-kbd on QEMU's usb-ehci (no xHCI):
+    // real monitor input through the EHCI interrupt queues.
+    TestScenario {
+        name: "usb_ehci_hid",
+        feature: "neo-test-usb-ehci-hid",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "usb_storage_off",
         feature: "neo-test-usb-storage-off",
@@ -18819,6 +18828,14 @@ fn run_qemu_test_invocation(
             .arg("usb-storage,drive=usbstick,bus=xhci0.0");
     }
 
+    if scenario.name == "usb_ehci_hid" {
+        // OT-123 E1: QEMU's HID devices offer high speed on usb-ehci, so the
+        // EHCI driver drives them on root ports (no transaction translator).
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+        qemu.arg("-device").arg("usb-mouse,bus=ehci0.0");
+        qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
+    }
+
     if scenario.name == "usb_ehci_hs" {
         // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
         // offers high speed to usb-storage; there is no xHCI and no
@@ -19203,6 +19220,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         }),
         "hid_contention" => Some(ScenarioScript {
             steps: HID_CONTENTION_HID_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "usb_ehci_hid" => Some(ScenarioScript {
+            steps: USB_EHCI_HID_HMP_STEPS,
             transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
@@ -19719,6 +19742,13 @@ const HMP_END: u8 = 0xBF;
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
 /// by the guest once the previous step has been observed.
+/// OT-123 E1 `usb_ehci_hid`: `mouse_move 7 3`, `mouse_button 1`,
+/// `mouse_button 0` (the existing special bytes 0x05, 0x03, 0x04), then the
+/// key `k`. Must match the kernel's `run_usb_ehci_hid`.
+const USB_EHCI_HID_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
+    prompt: b"USBEHCI_HID ready",
+    command: &[0x05, 0x03, 0x04, b'k'],
+}];
 const USB_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[
     SerialScriptStep {
         prompt: b"hotplug=ready-for-plug",
