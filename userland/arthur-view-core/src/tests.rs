@@ -365,3 +365,250 @@ mod revoke_plan {
         );
     }
 }
+
+mod history {
+    use super::super::from_log::{ACTION_UNDO, entries};
+    use super::super::{Entry, Kind, Scope, decode, outcome};
+    use action_log_core::{Kind as LogKind, PREV_LEN, REFUSED_ROTATED, Record};
+    use alloc::vec::Vec;
+
+    const READ: u16 = 1;
+    const LIST: u16 = 2;
+    const WRITE: u16 = 3;
+
+    fn rec(
+        seq: u64,
+        kind: LogKind,
+        action: u8,
+        detail: u32,
+        path: &'static str,
+    ) -> Record<'static> {
+        Record {
+            kind,
+            action,
+            seq,
+            time_s: 1_796_356_800 + seq,
+            detail,
+            path,
+            intent: "",
+            prev: [0; PREV_LEN],
+            flags: 0,
+        }
+    }
+
+    // FileRights bits as the WM lends them: read 0x1; list 0x30 (lookup,
+    // readdir); write 0x3 (read, write).
+    fn rights_of(action: u16) -> u16 {
+        match action {
+            READ => 0x1,
+            LIST => 0x30,
+            _ => 0x3,
+        }
+    }
+
+    // Records 0..=2 are turn 1, 3..=5 turn 2, 6..=8 turn 3; the rest none.
+    fn turn_of(seq: u64) -> u64 {
+        match seq {
+            0..=8 => seq / 3 + 1,
+            _ => 0,
+        }
+    }
+
+    /// A day of Arthur's: a standing read, a read lent from the record that
+    /// the lock ended, a write once and its undo, a denial, a refusal, the
+    /// owner's revoke, and records the view doesn't show.
+    fn day() -> Vec<Record<'static>> {
+        let todo = "/neofs/todo.txt";
+        let notes = "/neofs/notes.txt";
+        Vec::from([
+            rec(0, LogKind::Asked, 1, 0, todo),
+            rec(1, LogKind::AllowedAlways, 1, 0, todo),
+            rec(2, LogKind::Done, 1, 0, todo),
+            rec(3, LogKind::Asked, 1, 0, todo),
+            rec(4, LogKind::LentFromRecord, 1, 0, todo),
+            rec(5, LogKind::Done, 1, 0xFFFF_FFFE, todo),
+            rec(6, LogKind::Asked, 3, 0, notes),
+            rec(7, LogKind::AllowedOnce, 3, 0, notes),
+            rec(8, LogKind::Done, 3, 0, notes),
+            rec(9, LogKind::Undone, 3, 0, notes),
+            rec(10, LogKind::Denied, 2, 0, "/neofs/docs/"),
+            rec(11, LogKind::Refused, 1, 1, "/neofs/.system/x"),
+            rec(12, LogKind::GrantRevoked, 1, 0, todo),
+            rec(13, LogKind::Setup, 0, 0, "welcome"),
+        ])
+    }
+
+    fn summary(e: &Entry) -> (Kind, u8, u64, u64, u16, u16, Scope, &str) {
+        (
+            e.kind,
+            e.outcome,
+            e.turn,
+            e.log_seq,
+            e.action,
+            e.rights,
+            e.scope,
+            e.path.as_str(),
+        )
+    }
+
+    #[test]
+    fn a_day_maps_record_by_record() {
+        let got = entries(day(), turn_of, rights_of);
+        let got: Vec<_> = got.iter().map(summary).collect();
+        let todo = "/neofs/todo.txt";
+        let notes = "/neofs/notes.txt";
+        assert_eq!(
+            got,
+            [
+                // The standing grant, taken back by the owner (record 12).
+                (
+                    Kind::Grant,
+                    outcome::GRANT_REVOKED,
+                    1,
+                    1,
+                    READ,
+                    0x1,
+                    Scope::Standing,
+                    todo
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DONE,
+                    1,
+                    2,
+                    READ,
+                    0x1,
+                    Scope::Standing,
+                    todo
+                ),
+                // Lent from the record; the lock ended it, so it isn't "done".
+                (
+                    Kind::Action,
+                    outcome::ACTION_FAILED,
+                    2,
+                    5,
+                    READ,
+                    0x1,
+                    Scope::Standing,
+                    todo
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DONE,
+                    3,
+                    8,
+                    WRITE,
+                    0x3,
+                    Scope::ThisRequest,
+                    notes
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DONE,
+                    0,
+                    9,
+                    ACTION_UNDO,
+                    0,
+                    Scope::None,
+                    notes
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DENIED,
+                    0,
+                    10,
+                    LIST,
+                    0,
+                    Scope::None,
+                    "/neofs/docs/"
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_REFUSED,
+                    0,
+                    11,
+                    READ,
+                    0,
+                    Scope::None,
+                    "/neofs/.system/x"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_entry_is_valid_avm2() {
+        for e in entries(day(), turn_of, rights_of) {
+            let mut bytes = Vec::new();
+            e.encode(&mut bytes).expect("encodes");
+            assert_eq!(decode(&bytes).expect("decodes"), e);
+        }
+    }
+
+    #[test]
+    fn a_revoke_takes_back_only_its_own_grant() {
+        let todo = "/neofs/todo.txt";
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::Done, 1, 0, todo),
+            rec(2, LogKind::AllowedAlways, 3, 0, todo),
+            rec(3, LogKind::Done, 3, 0, todo),
+            rec(4, LogKind::AllowedAlways, 1, 0, "/neofs/notes.txt"),
+            rec(5, LogKind::Done, 1, 0, "/neofs/notes.txt"),
+            // The write grant on todo.txt is revoked: the read stays.
+            rec(6, LogKind::GrantRevoked, 3, 0, todo),
+        ];
+        let grants: Vec<_> = entries(log, turn_of, rights_of)
+            .into_iter()
+            .filter(|e| e.kind == Kind::Grant)
+            .map(|e| (e.log_seq, e.outcome))
+            .collect();
+        assert_eq!(
+            grants,
+            [
+                (0, outcome::GRANT_ACTIVE),
+                (2, outcome::GRANT_REVOKED),
+                (4, outcome::GRANT_ACTIVE),
+            ]
+        );
+        // A revoke the log has no grant for changes nothing.
+        let lone = [rec(0, LogKind::GrantRevoked, 1, 0, todo)];
+        assert!(entries(lone, turn_of, rights_of).is_empty());
+    }
+
+    #[test]
+    fn a_done_whose_lend_was_rotated_out_lends_nothing_it_can_name() {
+        let log = [
+            rec(40, LogKind::Refused, 0, REFUSED_ROTATED, ""),
+            rec(41, LogKind::Done, 1, 0, "/neofs/todo.txt"),
+        ];
+        let all = entries(log, turn_of, rights_of);
+        let got: Vec<_> = all.iter().map(summary).collect();
+        // The rotation marker isn't shown; the done has no scope or rights.
+        assert_eq!(
+            got,
+            [(
+                Kind::Action,
+                outcome::ACTION_DONE,
+                0,
+                41,
+                READ,
+                0,
+                Scope::None,
+                "/neofs/todo.txt"
+            )]
+        );
+    }
+
+    #[test]
+    fn every_end_the_wm_made_is_failed_not_done() {
+        for detail in [1, 0xFFFF_FFFD, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+            let log = [
+                rec(0, LogKind::AllowedOnce, 1, 0, "/neofs/a.txt"),
+                rec(1, LogKind::Done, 1, detail, "/neofs/a.txt"),
+            ];
+            let e = entries(log, turn_of, rights_of);
+            assert_eq!(e[0].outcome, outcome::ACTION_FAILED, "detail {detail:#x}");
+        }
+    }
+}
