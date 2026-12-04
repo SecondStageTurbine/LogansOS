@@ -37,6 +37,9 @@ log() { echo "$(date -u +%FT%TZ) [${ONLY:-all}] $*" >> "$LOG"; }
 [ -d "$REPO/.git" ] || git clone -q https://github.com/SecondStageTurbine/LogansOS.git "$REPO"
 
 while true; do
+  # A lock left by a reboot or a killed run would keep its coder "busy" for ever. No relay
+  # runs this long, so clear locks older than LOCK_STALE_MIN minutes.
+  find "$STATE" -maxdepth 1 -name 'lock-*' -type d -mmin +"${LOCK_STALE_MIN:-240}" -exec rmdir {} \; 2>/dev/null
   if git -C "$REPO" fetch -q origin main 2>>"$LOG"; then
     # Queue lines: RELAY <id> | <coder> | <model> | <effort> | <dispatch path> | <section>
     git -C "$REPO" show origin/main:Plans/RELAY-QUEUE.md 2>/dev/null | grep '^RELAY ' |
