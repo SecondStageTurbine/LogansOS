@@ -94,7 +94,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 478.**
+**Next relay number: 479.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -103,6 +103,7 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 475 | Janus | #108 A3p re-check at `e659885c` | queued |
 | 476 | Dexter | #138 code re-check at `d1456dd4` | queued |
 | 477 | Chad (Daybreak Blue) | #138 security re-check, incl. whether a stalling Arthur can delay the lock indefinitely | queued |
+| 478 | Dexter | Re-read of the .arthur gate design (#167, docs) | queued (behind 476) |
 
 Relays 441-474 returned and are banked; the relay queue has each verdict.
 
@@ -130,7 +131,8 @@ Dispatch the next the moment the previous lands:
 | #143 | OT-123 PS/2 mouse | `29215aab` | Fix pushed; full tier running. Then Janus re-checks. |
 | #139 | OT-122 seed path | `3e5c599f` | New head, guard now green; full tier running. Needs a code review and the security read (a stand-in). **It is rung 0a of OT-129.** |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
-| #155 | OT-88 F1b | `bb6354e6` | Full tier red on shard 1 (`desktop_files_boot`): two timing bugs in the seat's own script and startup, diagnosed; fixing and re-gating. Then Chad and the security read re-check. |
+| #155 | OT-88 F1b | `68bf337c` | Three timing fixes in (all the seat's own); full tier running. Then Chad and the security read re-check. |
+| #167 | The .arthur kernel gate design, revision 2 (docs) | `38127dbe` | **Relay 478** (Dexter). PM answers: Q3 yes (`.system` gets the same case fold, own commit and KATs); Q4 yes (two requirements go into the L3 dispatch). |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #154 (`arthur-view-core`, `51789ff3`, 20:05 UTC), #161 (Seat M's Home and Spine note, `f3881a96`), #156 and #160 (two design docs: the clipboard, the kernel gate for Arthur's private tree; `74ffc961`), #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
