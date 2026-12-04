@@ -14,12 +14,13 @@
 mod check7_logic;
 mod host;
 mod render;
+mod teardown_logic;
 
 use std::time::{Duration, Instant};
 
 use check7_logic::displayed_after;
 use host::Host;
-use render::Teardown;
+use teardown_logic::{Teardown, both_ended};
 
 const TAG: &str = "[ script-render ]";
 
@@ -238,15 +239,14 @@ fn run() -> i32 {
         probed,
     );
 
-    // CP-111: each frame's WebRender instance was shut down synchronously,
-    // and every thread it ran had ended before the next step, so none is
-    // alive when the process reaches exit.
+    // CP-111: each frame's WebRender instance was shut down synchronously;
+    // its scene builder and render backend loops ended and their threads
+    // dropped what they owned, and every worker of its pool ran its exit
+    // handler (teardown_logic.rs says what that proves, and what it doesn't).
     check(
         11,
-        "both frames' WebRender instances shut down: the scene builder, the render backend and every worker thread ended",
-        [f0_teardown, f1_teardown]
-            .iter()
-            .all(|t| t.is_some_and(|t| t.all_ended())),
+        "both frames' WebRender instances shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
+        both_ended(&[f0_teardown, f1_teardown]),
     );
 
     let joined = host.exit();

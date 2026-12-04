@@ -9,7 +9,8 @@
 //!
 //! Each instance is shut down before `draw` returns (CP-111): `shut_down(true)`
 //! stops the scene builder and the render backend, then `deinit`, and `draw`
-//! waits until every thread the instance ran has ended ([`Teardown`]).
+//! waits until both of its loops have ended and every worker of its pool has
+//! run its exit handler ([`Teardown`]).
 
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -28,6 +29,7 @@ use webrender::{
 use webrender_api::{BuiltDisplayList, DisplayListPayload};
 
 use crate::host::KeptList;
+use crate::teardown_logic::Teardown;
 
 pub const W: usize = 800;
 pub const H: usize = 600;
@@ -108,40 +110,6 @@ impl SceneBuilderHooks for Hooks {
     }
 }
 
-/// What one instance's threads did by the time `draw` returned (CP-111).
-///
-/// The instance runs three kinds of thread (`renderer/init.rs`,
-/// `create_webrender_instance`): the scene builder, the render backend, and
-/// the worker pool. A low-priority scene builder runs only with
-/// `support_low_priority_transactions` (off here), and the SW compositor's
-/// thread only with a native compositor (not configured here).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Teardown {
-    /// The scene builder's loop ended (`deregister`).
-    pub scene_builder_ended: bool,
-    /// The render backend's loop ended (`RenderNotifier::shut_down`).
-    pub backend_ended: bool,
-    /// Every clone of the notifier and the hooks was dropped: the backend's
-    /// and the scene builder's thread closures have returned.
-    pub released: bool,
-    /// Worker threads started and exited (the pool's start and exit handlers).
-    pub workers_started: usize,
-    pub workers_exited: usize,
-    /// How long after `deinit` the last of these was seen.
-    pub waited: Duration,
-}
-
-impl Teardown {
-    /// Every thread the instance ran has ended.
-    pub fn all_ended(&self) -> bool {
-        self.scene_builder_ended
-            && self.backend_ended
-            && self.released
-            && self.workers_started > 0
-            && self.workers_exited == self.workers_started
-    }
-}
-
 /// How long `draw` waits, after `deinit`, for the instance's threads to end.
 /// A miss is reported, not retried.
 const TEARDOWN_BOUND: Duration = Duration::from_secs(5);
@@ -188,7 +156,19 @@ pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
         _alive: hooks_alive.clone(),
     };
     // The worker pool WebRender would build itself (`renderer/init.rs`), with
-    // handlers that count its threads in and out.
+    // handlers that count its threads in and out, and its size, so a worker
+    // that hasn't reached its start handler yet still counts as running.
+    //
+    // What a worker holds once its exit handler has run: rayon spawns each
+    // worker as `|| thread.run()` (rayon-core 1.13.0 `registry.rs:95`), whose
+    // `ThreadBuilder` is a name, a stack size, the worker's own deque and
+    // stealer, the registry and an index (`registry.rs:21-28`). Before the
+    // exit handler the worker has waited until it was told to stop, with no
+    // job left in its queue (`registry.rs:819-830`, `:929`); after it,
+    // `main_loop` returns (`:935-939`). The registry's handlers are the two
+    // closures below, which capture only the two counters. The GL context
+    // (`gl`, an `Rc`, which can't leave this thread) and the framebuffer
+    // (`fb`, a local of `draw`) are this thread's, never a worker's.
     let started = Arc::new(AtomicUsize::new(0));
     let exited = Arc::new(AtomicUsize::new(0));
     let workers = {
@@ -204,6 +184,7 @@ pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
             .build()
             .map_err(|e| format!("the worker pool: {e:?}"))?
     };
+    let workers_total = workers.current_num_threads();
     let opts = WebRenderOptions {
         clear_color: ColorF::WHITE,
         panic_on_gl_error: true,
@@ -244,7 +225,14 @@ pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
     drop(api);
     drop(sender);
     renderer.deinit();
-    let teardown = wait_for_teardown(&notifier, &scene_builder_ended, hooks_alive, &started, &exited);
+    let teardown = wait_for_teardown(
+        &notifier,
+        &scene_builder_ended,
+        hooks_alive,
+        workers_total,
+        &started,
+        &exited,
+    );
 
     rendered.map_err(|e| format!("render: {e:?}"))?;
     if !ours {
@@ -255,14 +243,15 @@ pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
     Ok((fb, teardown))
 }
 
-/// Wait, up to [`TEARDOWN_BOUND`], until the instance's threads have ended:
+/// Wait, up to [`TEARDOWN_BOUND`], until the instance is torn down:
 /// both loops said so, the backend's notifier clones and the scene builder's
-/// hooks are dropped (only ours are left), and every worker that started has
-/// exited.
+/// hooks are dropped (only ours are left), and every one of the pool's
+/// `workers_total` workers has run its start and exit handlers.
 fn wait_for_teardown(
     notifier: &Notifier,
     scene_builder_ended: &AtomicBool,
     hooks_alive: Arc<()>,
+    workers_total: usize,
     started: &AtomicUsize,
     exited: &AtomicUsize,
 ) -> Teardown {
@@ -273,6 +262,7 @@ fn wait_for_teardown(
             backend_ended: notifier.backend_ended.load(Ordering::SeqCst),
             released: Arc::strong_count(&notifier.ready) == 1
                 && Arc::strong_count(&hooks_alive) == 1,
+            workers_total,
             workers_started: started.load(Ordering::SeqCst),
             workers_exited: exited.load(Ordering::SeqCst),
             waited: from.elapsed(),
