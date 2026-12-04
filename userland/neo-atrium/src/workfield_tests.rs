@@ -163,7 +163,7 @@ fn lens_title_names_its_holding() {
 /// workfield -- --ignored workfield_preview`: the 1080p Lens desktop with a
 /// Workfield, as a PPM (a host look; the scenario's capture is the proof).
 #[test]
-#[ignore]
+#[ignore = "host preview: writes a PPM only when NEO_ATRIUM_WORKFIELD_PREVIEW is set"]
 fn workfield_preview() {
     extern crate std;
     let Ok(path) = std::env::var("NEO_ATRIUM_WORKFIELD_PREVIEW") else {
