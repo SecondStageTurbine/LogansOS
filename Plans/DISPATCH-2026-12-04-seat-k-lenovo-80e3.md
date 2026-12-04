@@ -54,8 +54,8 @@ Write `docs/THINK-2026-12-04-lenovo-80e3-bringup.md`. It has four parts.
 - **What the inventory must settle:**
   - every PCI device with its vendor and device ID: the SATA controller and its mode, every USB controller (xHCI and
     any EHCI/OHCI), Ethernet, Wi-Fi, HD audio, SD reader, the IOMMU if there is one;
-  - **which physical USB ports are on xHCI.** We have no EHCI driver, so a boot stick or USB adapter in an EHCI-only
-    port is invisible to us;
+  - **which physical USB ports are on xHCI and which are on EHCI/OHCI.** We have no EHCI driver yet, so today a boot
+    stick or USB adapter in an EHCI-only port is invisible to us. J.c. (2026-12-04): we build for it (Phase 2);
   - whether the keyboard and touchpad are PS/2 through the EC, or I2C-HID;
   - the screen resolution and whether GOP offers it;
   - **the exact CPUID feature set.** At least: RDRAND, RDSEED, x2APIC, PCID, INVPCID, SMEP, SMAP, XSAVE and its
@@ -127,7 +127,14 @@ principle only.
    the first real boot.
    - Hermeticity rule: the scenario must be deterministic on every runner.
    - It may not need host CPU features.
-4. **The fb progress console** must show enough to localize the traps in the bank, since we can't read serial.
+4. **USB 2 host support (EHCI, plus OHCI if the USB 1.1 companions matter).** J.c. (2026-12-04): *"yes we can [use
+   USB 2-only ports] if we build for it."* This is a driver build, so the full driver rules apply: trap-mining for this
+   exact controller (Linux `ehci-hcd` read for principle only; the EHCI 1.0 spec; BSD and other permissively licensed
+   drivers in the survey), the I-14 fault-containment analysis, and all DMA through `dma_arena::fence(...)`. Mass
+   storage, HID and the USB Ethernet path must work on those ports. QEMU emulates EHCI (`-device usb-ehci`), so the gate
+   is a QEMU scenario that boots and reads a stick on an EHCI-only bus. Order it after the RNG fix: for the first
+   run, the runbook names the xHCI port, so the first boot doesn't depend on this.
+5. **The fb progress console** must show enough to localize the traps in the bank, since we can't read serial.
 
 ## Phase 3: the runbook and the image
 Write `docs/runbook-baremetal-lenovo-80e3.md`, shaped like the Zenbook runbook. It covers:
@@ -140,8 +147,11 @@ Write `docs/runbook-baremetal-lenovo-80e3.md`, shaped like the Zenbook runbook. 
 
 Then give the exact build command for the image J.c. writes to the stick.
 
-**The internal disk is read-only until J.c. says otherwise.** Every block write goes through the write guard. He has
-not yet said whether the laptop's own disk may be wiped. Ask him when the machine arrives.
+**The internal disk may be overwritten.** J.c. (2026-12-04): *"yes we can overwrite the hard drive."* So this laptop
+is our first real machine for the installer and disk-write tests: the full install to the internal disk, the disk log
+sink, and NeoFS on real SATA through AHCI. The write guard stays on as for every target; configure it so this disk is
+an allowed target and write that configuration into the runbook. Nothing about the Zenbook changes: its Windows drive
+is still never written. Plan the installer run as a later run, after the USB boot works.
 
 ## Phase 4: the first run (when it arrives)
 J.c. runs it and sends photos. You read them, map what you see against the trap bank, and fix forward. Each run must
