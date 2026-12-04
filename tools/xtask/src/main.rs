@@ -888,7 +888,8 @@ const DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// OT-88 F1b, `desktop_files_boot`: the Spine's Files chip opens Files on
 /// its root, `/neofs/Documents` (the WM makes an empty `subdir` in it and
 /// moves the fixture's `notes.txt` and `blob.bin` into it), captured.
-/// N makes "New folder"; F2, ten Backspaces, `stale` and Enter rename it;
+/// N makes "New folder"; F2 (alone, until its dialog is drawn), ten
+/// Backspaces, `stale` and Enter rename it;
 /// End, C copies `notes.txt`; Home, Enter opens `stale`; V pastes. Super+Tab
 /// to Arthur: the WM (another process) renames `/neofs/stale` to
 /// `/neofs/moved` as Files leaves the front. Super+Tab back: Files' turn
@@ -912,11 +913,15 @@ const DESKTOP_FILES_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         ],
     ),
     step(DESKTOP_FILES_SHOWN_PROMPT, b"n"),
+    // F2 alone, then the edit once the dialog is drawn: keys sent in one
+    // batch may all be handled before a frame, and the dialog's first
+    // frame would never be logged.
+    step(b">|New folder/|Folder|0 items|", &[HMP_F2]),
     step(
-        b">|New folder/|Folder|0 items|",
+        b"FILES dialog=rename field=|New folder|",
         &[
-            HMP_F2, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, b's', b't', b'a',
-            b'l', b'e', b'\n',
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, b's', b't', b'a', b'l',
+            b'e', b'\n',
         ],
     ),
     step(
@@ -1629,13 +1634,13 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 61] = [
     },
     // OT-88 F1b: Files. The listing is captured as Files first shows it
     // (step 3), and the root it falls back to after its folder moved
-    // (step 9); the editor Files opened (step 6) and the relisting after
+    // (step 10); the editor Files opened (step 6) and the relisting after
     // its save (step 10).
     DesktopScenario {
         long_timeout: true,
         captures: &[
             (3, DESKTOP_FILES_SHOWN_PROMPT, DESKTOP_FILES_LIST_REL),
-            (9, DESKTOP_FILES_SHOWN_PROMPT, DESKTOP_FILES_STALE_REL),
+            (10, DESKTOP_FILES_SHOWN_PROMPT, DESKTOP_FILES_STALE_REL),
         ],
         ..desktop(
             "desktop_files_boot",
@@ -27368,9 +27373,8 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             s("FILES shown fnv1a64="),
             // N: the new folder, selected.
             s("FILES row=0 >|New folder/|Folder|0 items|"),
-            // F2: the field starts with its name; Enter renames it. (Lines
-            // logged within one batch of keys may be overwritten before the
-            // window is drawn, so only the drawn results are checked.)
+            // F2: the field starts with its name (the script waits for this
+            // frame before it types); Enter renames it.
             s("FILES dialog=rename field=|New folder|"),
             s("FILES row=0 >|stale/|Folder|0 items|"),
             // End, C, Home, Enter, V: the notes copied into stale.

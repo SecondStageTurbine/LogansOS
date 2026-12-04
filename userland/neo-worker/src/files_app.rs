@@ -216,12 +216,12 @@ pub fn run() -> i32 {
         return 31;
     }
     log(b"FILES handshake done");
-    probe_above_root();
 
-    let Some(mut layer) = neo_editor::layer::T0Layer::new() else {
-        return 40;
-    };
-    let mut window = FilesWindow::new(Files::new(Volume::new(), i18n_core::Lang::En));
+    // The text layer and the window (whose first listing reads the volume)
+    // are made at the first turn, after the `D`: the WM's handoff gives the
+    // `K` and `D` one `DISCARD_NS` (1 s), and work done before Files
+    // receives would spend it (the editor makes its own state there too).
+    let mut ui: Option<(neo_editor::layer::T0Layer, FilesWindow<Volume>)> = None;
     let mut in_front = false;
     let mut turns = 0u64;
     let mut dumped: Vec<Vec<u8>> = Vec::new();
@@ -241,6 +241,17 @@ pub fn run() -> i32 {
                     }
                     turns += 1;
                     in_front = true;
+                    if ui.is_none() {
+                        probe_above_root();
+                        let Some(layer) = neo_editor::layer::T0Layer::new() else {
+                            return 40;
+                        };
+                        let files = Files::new(Volume::new(), i18n_core::Lang::En);
+                        ui = Some((layer, FilesWindow::new(files)));
+                    }
+                    let Some((layer, window)) = ui.as_mut() else {
+                        return 40;
+                    };
                     log_pair(b"FILES turn n=", turns, b" discarded=", discarded);
                     // Another app may have changed the folder (the editor's
                     // save, a rename): list it afresh.
@@ -248,7 +259,7 @@ pub fn run() -> i32 {
                     if window.files_mut().fs_mut().take_changed() {
                         window.folder_changed();
                     }
-                    if show(&mut layer, &window, pixels, &mut dumped) {
+                    if show(layer, window, pixels, &mut dumped) {
                         serial += 1;
                         if commit(surface, buffer, identity, next_id(), serial).is_err() {
                             return 41;
@@ -264,6 +275,10 @@ pub fn run() -> i32 {
             }
         }
 
+        // In front only after a turn, which made them.
+        let Some((layer, window)) = ui.as_mut() else {
+            return 40;
+        };
         let items = [WaitItem {
             handle: focus.0,
             kind: WAIT_KIND_INPUT,
@@ -311,7 +326,7 @@ pub fn run() -> i32 {
                 Outcome::Open(request) => {
                     opens += 1;
                     let id = next_id();
-                    match open_with(&mut window, surface, identity, id, &request, opens) {
+                    match open_with(window, surface, identity, id, &request, opens) {
                         Ok(status) => window.answered(status),
                         Err(e) => window.open_failed(e),
                     }
@@ -329,7 +344,7 @@ pub fn run() -> i32 {
             window.folder_changed();
             changed = true;
         }
-        if changed && show(&mut layer, &window, pixels, &mut dumped) {
+        if changed && show(layer, window, pixels, &mut dumped) {
             serial += 1;
             if commit(surface, buffer, identity, next_id(), serial).is_err() {
                 return 36;
