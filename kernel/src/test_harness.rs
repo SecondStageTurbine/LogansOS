@@ -1165,6 +1165,8 @@ const SCENARIO: &str = "vtd_fence";
 const SCENARIO: &str = "graphics_vtd_domain";
 #[cfg(feature = "neo-test-usb-storage-read")]
 const SCENARIO: &str = "usb_storage_read";
+#[cfg(feature = "neo-test-usb-ehci-hs")]
+const SCENARIO: &str = "usb_ehci_hs";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
 const SCENARIO: &str = "usb_storage_unplug";
 #[cfg(feature = "neo-test-usb-storage-off")]
@@ -1901,6 +1903,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-graphics-vtd-domain",
     feature = "neo-test-usb-enumerate",
     feature = "neo-test-usb-storage-read",
+    feature = "neo-test-usb-ehci-hs",
     feature = "neo-test-usb-storage-off",
     feature = "neo-test-usb-msc-write",
     feature = "neo-test-usb-persist-two-boot",
@@ -2273,6 +2276,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-graphics-vtd-domain",
         feature = "neo-test-usb-enumerate",
         feature = "neo-test-usb-storage-read",
+        feature = "neo-test-usb-ehci-hs",
         feature = "neo-test-usb-storage-off",
         feature = "neo-test-usb-msc-write",
         feature = "neo-test-usb-persist-two-boot",
@@ -6015,6 +6019,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_usb_enumerate();
 
     #[cfg(feature = "neo-test-usb-storage-read")]
+    run_usb_storage_read();
+
+    #[cfg(feature = "neo-test-usb-ehci-hs")]
     run_usb_storage_read();
 
     #[cfg(feature = "neo-test-usb-storage-off")]
@@ -18537,8 +18544,40 @@ fn run_usb_msc_write() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
-#[cfg(feature = "neo-test-usb-storage-read")]
+#[cfg(any(
+    feature = "neo-test-usb-storage-read",
+    feature = "neo-test-usb-ehci-hs"
+))]
 fn run_usb_storage_read() -> ! {
+    // OT-123 E1: on the EHCI-only machine, the stick must have come through
+    // the EHCI driver (its slot ids are 0x81 and up, `ehci_logic::host_slot_id`).
+    #[cfg(feature = "neo-test-usb-ehci-hs")]
+    {
+        let controllers = crate::drivers::usb::ehci::controllers();
+        let stick = crate::drivers::usb::devices()
+            .into_iter()
+            .find(|d| d.vendor_id == 0x46f4 && d.product_id == 0x0001);
+        match stick {
+            Some(d) if controllers == 1 && d.slot_id >= 0x81 => {
+                serial_println!(
+                    "USB_EHCI controllers={} stick_slot={:#x} speed={} port={}",
+                    controllers,
+                    d.slot_id,
+                    d.speed.name(),
+                    d.port
+                );
+            }
+            other => {
+                serial_println!(
+                    "NEO_TEST/1 event=FAIL name={} reason=ehci_stick_missing controllers={} stick={:?}",
+                    SCENARIO,
+                    controllers,
+                    other.map(|d| (d.slot_id, d.speed.name()))
+                );
+                debug_exit(EXIT_FAILURE);
+            }
+        }
+    }
     let Some((index, device)) = crate::drivers::block::find_device_by_driver("usb-storage") else {
         fail("reason=usb_storage_not_registered");
     };
@@ -18758,7 +18797,10 @@ fn run_usb_storage_unplug() -> ! {
 }
 
 /// The FAT32 fixture image's size in 512-byte blocks (xtask's 64 MiB).
-#[cfg(feature = "neo-test-usb-storage-read")]
+#[cfg(any(
+    feature = "neo-test-usb-storage-read",
+    feature = "neo-test-usb-ehci-hs"
+))]
 const USB_STORAGE_FIXTURE_BLOCKS: u64 = 64 * 1024 * 1024 / 512;
 
 /// L3u-2 kill-switch: built without `usb-storage`, the same stick enumerates
