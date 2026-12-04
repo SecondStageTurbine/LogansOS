@@ -330,6 +330,10 @@ fn paint_api(log: Arc<Mutex<PaintLog>>) -> CrossProcessPaintApi {
 pub struct Observed {
     /// Every `console.*` text, in order.
     pub console: Vec<String>,
+    /// When the script thread sent the first `console.*` message (its
+    /// embedder send's stamp). S2's script logs right after its mutation, so
+    /// this is check 7's anchor.
+    pub console_at: Option<Instant>,
     /// When the script thread sent `LoadStatus::Complete` (its embedder
     /// send's stamp, not when the host polled it).
     pub complete_at: Option<Instant>,
@@ -524,6 +528,9 @@ impl Host {
                     EmbedderMsg::ShowConsoleApiMessage(_, level, text) => {
                         println!("{tag} console.{level:?}: {text}");
                         self.seen.console.push(text);
+                        if self.seen.console_at.is_none() {
+                            self.seen.console_at = Some(sent);
+                        }
                     }
                     EmbedderMsg::NotifyLoadStatusChanged(_, status) => {
                         println!("{tag} script->embedder: NotifyLoadStatusChanged({status:?})");

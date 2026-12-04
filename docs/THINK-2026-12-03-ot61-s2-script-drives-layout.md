@@ -9,8 +9,9 @@ text oracle, `userland/layout-smoke`).
 ## 1. What S2 has to show
 
 The page's script changes the DOM, and **Servo's layout, running over script's own DOM**, lays out the result: the
-boxes' rectangles are the ones a hand-computed oracle says. And after the load event the script thread reflows for
-display on its own and sends a display list to paint. Nothing is drawn yet; drawing is S3.
+boxes' rectangles are the ones a hand-computed oracle says. And once the page source has loaded, the script thread
+reflows for display on its own and sends a display list of the post-mutation DOM to paint. Nothing is drawn yet;
+drawing is S3.
 
 ## 2. Where S1 left layout (read from the code, not assumed)
 
@@ -21,18 +22,24 @@ display on its own and sends a display list to paint. Nothing is drawn yet; draw
   `neo-layout-dom` and the 0.7.0 alias stay, for the L5 browser app and the kill-switch (D3 (a)).
 - **A geometry query needs no paint and no rendering tick.** `Element.getBoundingClientRect()` calls
   `Node::border_box` (`servo-script` 0.8.0, `dom/element/element.rs:3401`), which runs `Window::reflow` with
-  `ReflowGoal::LayoutQuery` synchronously on the script thread. Query reflows are not held back before the load
-  event; only `UpdateTheRendering` is (`dom/window/window.rs:2715`, the layout blocker).
+  `ReflowGoal::LayoutQuery` synchronously on the script thread. Query reflows are not held back by the layout
+  blocker; only `UpdateTheRendering` is (`dom/window/window.rs:2715`). **Corrected after the first runs of #129's
+  check-7 fix:** the blocker lifts when the page *source* finishes loading (`LoadType::PageSource` →
+  `Window::allow_layout_if_necessary`, `dom/document/document.rs:2330`, `dom/window/window.rs:2991`), which runs
+  `update_the_rendering` synchronously, not at the load event. `LoadStatus::Complete` is sent later, from the
+  queued `fire_complete` task (`document.rs:1597`, `:3080`). This THINK first said the blocker waits for the load
+  event; that was wrong.
 - **The user-agent stylesheets are compiled in.** `servo-layout` 0.8.0 `include_bytes!`s `user-agent.css`,
   `servo.css`, `presentational-hints.css`, `html-mode.css` and `quirks-mode.css` (`layout_impl.rs:126`, `:1854`).
   No resource reader is needed.
 - **Fonts are L1's.** `servo-fonts` 0.8.0 carries the L1 `neoplutarch` platform patch (`neo-font-store`, the
   bundled Roboto Slab). S1's host already spawns `SystemFontService` and answers paint's key requests.
-- **A display reflow needs a rendering opportunity.** After each event-loop turn the script thread schedules
-  `update_the_rendering` on a 20 ms timer in its own `TimerScheduler` (`event_loop/script_thread.rs:1294`). So the
-  display leg depends on a timed wait in the script thread's event loop: the same machinery S3's `setTimeout` uses.
-  Layout then sends `PaintMessage::SendDisplayList` through `CrossProcessPaintApi` (`servo-paint-api` 0.8.0
-  `lib.rs:330`); S1's paint host drops it.
+- **The first display reflow is synchronous.** When the page source has loaded, `allow_layout_if_necessary` runs
+  `update_the_rendering` directly (corrected; see the query bullet above). Later rendering updates are scheduled on
+  a 20 ms timer in the script thread's own `TimerScheduler` (`event_loop/script_thread.rs:1294`), the machinery
+  S3's `setTimeout` and redraws use; S2's page changes nothing after the load, so it never needs one. Layout sends
+  `PaintMessage::SendDisplayList` through `CrossProcessPaintApi` (`servo-paint-api` 0.8.0 `lib.rs:330`); S1's paint
+  host drops it.
 
 ## 3. The oracle
 
@@ -91,7 +98,7 @@ which is the same argument as S1's serializer.
 | 4 | Its first three rectangles equal the hand-computed text exactly |
 | 5 | `#s`'s x is 0 and its width is within 134.390625 ± 0.5 |
 | 6 | The load event is reported |
-| 7 | **After the load event, a `SendDisplayList` for the pipeline reaches the paint host** (the script thread's own `UpdateTheRendering` reflow). The host logs how long after the load it came |
+| 7 | **After the script's mutation, a `SendDisplayList` for the pipeline reaches the paint host** (the script thread's own `UpdateTheRendering` reflow). The anchor is the script's `console.log`, which it sends right after its mutation; a list stamped strictly after it passes, one only before it fails, and a run with no log fails. Both stamps are taken on the script thread at send. The host logs every list's time relative to the log and to the load's completion (the PM's ruling on Janus's review of #129) |
 | 8 | Every font layout added is a bundled one (an `AddSystemFont` whose name `neo-font-store` has; an `AddFont` of raw bytes or an unbundled name fails), and the face of `#s`'s font instance is Roboto Slab. `#s` is the page's only text, so every font instance layout adds is for it; the host maps each instance's font key to its font's name and logs it. A default-font load beside it (the UA's serif, or Inter) passes; a fallback for `#s` (T4) fails |
 | 9 | `ExitScriptThread`: the thread joins, the font service exits, and the process exits 0 with every frame back |
 
@@ -103,8 +110,8 @@ and our L2/L4 oracles (the method and the font table). Licences are unchanged fr
 
 | Trap | Discriminator |
 |---|---|
-| T1. Display reflows are held back until the load event (the layout blocker) | Checks 4-5 run before the load event through query reflows, which aren't blocked; check 7 is after it. If 7 fails while 4-5 pass, the host's log says whether the load event came (check 6) |
-| T2. The display reflow waits on a 20 ms timer in the script thread's event loop: a timed channel wait over neo-crt's clock and `parking_lot_core`'s futex parker | Check 7 logs the delay. No display list within the scenario's budget, with check 6 passed, names the rendering-opportunity timer. A delay far over 20 ms points at the timed wait (CP-58's "a periodic rescuer ends the wait" shape) |
+| T1. Display reflows are held back by the layout blocker until the page source has loaded (corrected: not until the load event) | Checks 4-5 run mid-parse through query reflows, which aren't blocked. Check 7 is anchored on the script's post-mutation log, not on `LoadStatus::Complete`. The first run of the review's "after Complete" check showed why: one display list, sent about 180-190 ms *before* `Complete`, and none after it in the 60 s wait, because nothing on the page changes after the load (CI run 47257071308, all four attempts). The host prints each list's time relative to both |
+| T2. Later rendering updates wait on a 20 ms timer in the script thread's event loop (a timed channel wait over neo-crt's clock and `parking_lot_core`'s futex parker) | Not on S2's path: its one display list comes from the synchronous reflow when the page source has loaded (T1). S3, whose redraws follow events and timers, carries this trap |
 | T3. Paint blocks on replies the host doesn't send (S1's fifth run: dropped `GenerateFontKeys` replies) | The host answers every reply-carrying `PaintMessage` and logs each message kind it sees; a new one that needs a reply shows up as a hang whose last log line names it |
 | T4. The font isn't the one the oracle assumes: a family-name mismatch falls back to another font | Check 8 names the face of `#s`'s font instance; a width outside the band with check 8 passing points at shaping, not the font |
 | T5. Shaping moves the width: kerning (Roboto Slab has GPOS kerning) or a ligature | The page turns both off. If check 5 fails, the host prints the width; L4's ±1 px kerning allowance isn't used, so a miss is visible |
@@ -137,7 +144,7 @@ and our L2/L4 oracles (the method and the font table). Licences are unchanged fr
 | Class | S2 | Discriminator |
 |---|---|---|
 | CP-14 lost wakeup | Touches: the style pool's workers park between traversals and the script thread waits for them | Checks 4-5 complete; a lost wakeup is a hang whose last line is the query |
-| CP-58 a periodic rescuer hides a missing wake | Touches: the 20 ms rendering timer could mask a missing channel wake | Check 7's logged delay, against the 20 ms the code asks for |
+| CP-58 a periodic rescuer hides a missing wake | Leaves: S2's display list comes from the synchronous reflow when the page source has loaded, not from the 20 ms rendering timer (T2, corrected); S3, whose redraws use the timer, carries this class | Check 7's printed send times (relative to the log and to the load) |
 | CP-84 single-thread fallback for per-thread state | Leaves as S1 (TLS on every pool thread is the overlay's, C3c-2) | The A4 check; the style pool's threads run Rust TLS |
 | CP-85 exit retires only the calling thread | Touches: process exit with the style pool alive | Check 9 (exit 0, every frame back), C3c-2b's kernel check |
 | CP-107 sequence condvar wake order | Touches: the style pool and the script thread wait on neo-crt condvars | As S1: C3c-2's guard; a hang names the wait |
@@ -153,6 +160,9 @@ It gets a cross-family AAG lens, as S1 did.
   (a).** L4 already derived the advances, and the band covers the rounding.
 - **D2: the single-style-thread variant.** (a) Add `script_layout_smoke_single` now, or (b) only if T8 shows up.
   **Recommendation: (b).** S1 needed no such variant, and a second scenario is gate time on every full tier.
+
+**Carried to S3** (the PM's ruling): a redraw driven by an event after the load (an `onload` change, a timer, a
+click) belongs to S3's rendering-loop rung, and S3 must carry a check that a display list follows such a change.
 
 ## 8. Steps
 

@@ -22012,7 +22012,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "[ script-layout ] ok(4) #a, #b and #t's rectangles == the hand-computed ones (exact)",
             "[ script-layout ] ok(5) #s starts at x 0 and is the run's hmtx advances wide (17,202 units at 16 px, +/- 0.5 px)",
             "[ script-layout ] ok(6) the load completed (LoadStatus::Complete)",
-            "[ script-layout ] ok(7) the script thread's own UpdateTheRendering sent a display list to paint after the load",
+            "[ script-layout ] ok(7) the script thread's own UpdateTheRendering sent a display list to paint after the script's mutation",
             "[ script-layout ] ok(8) every font layout added is bundled, and #s's 16 px instance is Roboto Slab",
             "[ script-layout ] ok(9) ExitScriptThread: the script thread joined, then the font service exited",
             "[ script-layout ] done",

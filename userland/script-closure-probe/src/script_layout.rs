@@ -68,12 +68,13 @@ fn run() -> i32 {
     let sent = host.spawn(page());
     check(2, "SpawnPipeline with the srcdoc page was sent", sent);
 
-    // Until the console line has arrived and a display list was sent after
-    // the load completed (or 60 s pass). A list sent before the load doesn't
-    // end the wait (Janus's review of #129).
+    // Until the console line has arrived, a display list was sent after it
+    // (check 7's anchor: the script logs right after its mutation), and the
+    // load has completed (or 60 s pass). A list sent before the log doesn't
+    // end the wait (Janus's review of #129; the PM's ruling on the anchor).
     host.pump(Duration::from_secs(60), |seen, paint| {
-        !seen.console.is_empty()
-            && check7_logic::displayed_after_load(&paint.display_lists, seen.complete_at)
+        check7_logic::displayed_after(&paint.display_lists, seen.console_at)
+            && seen.complete_at.is_some()
     });
 
     check(
@@ -117,27 +118,35 @@ fn run() -> i32 {
         host.seen.complete_at.is_some(),
     );
 
-    let (after_load, fonts_ok, slab_ok) = {
+    let (after_mutation, fonts_ok, slab_ok) = {
         let paint = host.paint.lock().expect("the paint log");
         println!("{TAG} paint messages seen: {:?}", paint.kinds);
-        // Each list's send time against the load's (both stamped on the
-        // script thread at send; negative means before the load).
-        if let Some(done) = host.seen.complete_at {
-            let us = |a: std::time::Instant| {
-                a.checked_duration_since(done)
-                    .map(|d| d.as_micros() as i64)
-                    .unwrap_or_else(|| -(done.duration_since(a).as_micros() as i64))
-            };
-            let at: Vec<i64> = paint.display_lists.iter().map(|&t| us(t)).collect();
-            println!(
-                "{TAG} display lists: {}, sent at {at:?} us relative to the load's completion",
-                paint.display_lists.len()
-            );
-        } else {
-            println!(
-                "{TAG} display lists: {}; the load never completed",
-                paint.display_lists.len()
-            );
+        // Each list's send time against the script's console.log (check 7's
+        // anchor) and against the load's completion (a diagnostic): all
+        // stamped on the script thread at send; negative means before.
+        let rel = |a: std::time::Instant, b: std::time::Instant| {
+            a.checked_duration_since(b)
+                .map(|d| d.as_micros() as i64)
+                .unwrap_or_else(|| -(b.duration_since(a).as_micros() as i64))
+        };
+        for (what, at) in [
+            ("the script's console.log", host.seen.console_at),
+            ("the load's completion", host.seen.complete_at),
+        ] {
+            match at {
+                Some(anchor) => {
+                    let us: Vec<i64> = paint
+                        .display_lists
+                        .iter()
+                        .map(|&t| rel(t, anchor))
+                        .collect();
+                    println!(
+                        "{TAG} display lists: {}, sent at {us:?} us relative to {what}",
+                        paint.display_lists.len()
+                    );
+                }
+                None => println!("{TAG} no stamp for {what}"),
+            }
         }
         for f in &paint.fonts {
             println!(
@@ -163,14 +172,14 @@ fn run() -> i32 {
             .map(|(font, _)| paint.font_name(*font))
             .collect();
         let slab_ok = !at_16.is_empty() && at_16.iter().all(|n| *n == Some(ROBOTO_SLAB));
-        let after_load =
-            check7_logic::displayed_after_load(&paint.display_lists, host.seen.complete_at);
-        (after_load, fonts_ok, slab_ok)
+        let after_mutation =
+            check7_logic::displayed_after(&paint.display_lists, host.seen.console_at);
+        (after_mutation, fonts_ok, slab_ok)
     };
     check(
         7,
-        "the script thread's own UpdateTheRendering sent a display list to paint after the load",
-        after_load,
+        "the script thread's own UpdateTheRendering sent a display list to paint after the script's mutation",
+        after_mutation,
     );
     check(
         8,
