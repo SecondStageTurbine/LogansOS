@@ -63,21 +63,26 @@ pub enum ReadError {
 /// handle): chunks of at most 4 KiB until a read returns 0. Any negative read
 /// is an error, never an end of file, and a file over [`DATA_MAX`] is refused.
 pub fn read_all(mut read: impl FnMut(&mut [u8]) -> i64) -> Result<Vec<u8>, ReadError> {
+    // The chunk is the Vec's own tail (heap), never a stack buffer: the WM
+    // calls this from deep in its request path (#138 local run: a 4 KiB stack
+    // chunk inlined there overflowed the WM's stack under the lock screen).
+    const CHUNK: usize = 4096;
     let mut data = Vec::new();
-    let mut chunk = [0u8; 4096];
     loop {
-        let n = read(&mut chunk);
+        let at = data.len();
+        data.resize(at + CHUNK, 0);
+        let n = read(&mut data[at..]);
         if n < 0 {
             return Err(ReadError::Failed(n));
         }
+        let n = (n as usize).min(CHUNK);
+        data.truncate(at + n);
         if n == 0 {
             return Ok(data);
         }
-        let n = (n as usize).min(chunk.len());
-        if data.len() + n > DATA_MAX {
+        if data.len() > DATA_MAX {
             return Err(ReadError::TooLarge);
         }
-        data.extend_from_slice(&chunk[..n]);
     }
 }
 

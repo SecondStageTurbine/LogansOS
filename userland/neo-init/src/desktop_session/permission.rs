@@ -183,6 +183,7 @@ pub const UNDO_RECORD: &str = "/neofs/.system/arthur-undo.bin";
 /// file couldn't be read whole (Dexter F3: a failed read is not an empty
 /// copy), it is over 16 KiB, or the copy couldn't be saved; the write is then
 /// refused (no write runs without its undo).
+#[inline(never)]
 fn keep_for_undo(path: &str) -> bool {
     use picker_core::undo::{DATA_MAX, Record, State};
     let Ok(Some(data)) = read_checked(path, DATA_MAX) else {
@@ -202,6 +203,7 @@ fn write_undo(record: &picker_core::undo::Record) -> bool {
         .is_some_and(|bytes| login::write_whole(UNDO_RECORD, &bytes))
 }
 
+#[inline(never)]
 fn read_undo() -> Option<picker_core::undo::Record> {
     use picker_core::undo::{DATA_MAX, HEADER_LEN, decode};
     read_checked(UNDO_RECORD, HEADER_LEN + 256 + DATA_MAX)
@@ -212,6 +214,7 @@ fn read_undo() -> Option<picker_core::undo::Record> {
 
 /// Arm the pending copy of `path`, now that its lend is in the log. `false`:
 /// it couldn't be armed, and the write is not lent.
+#[inline(never)]
 fn arm_undo(path: &str) -> bool {
     use picker_core::undo::{Record, State};
     match read_undo() {
@@ -228,6 +231,7 @@ fn arm_undo(path: &str) -> bool {
 /// used first (so it can't be replayed), then the undo is logged, and only
 /// then is the file restored; a step that fails stops there and the copy is
 /// re-armed if nothing was restored. The status for the reply.
+#[inline(never)]
 fn undo(intent: &str) -> u32 {
     use picker_core::undo::{Record, State};
     let Some(armed) = read_undo().filter(|r| r.state == State::Armed && valid_path(&r.path)) else {
@@ -292,6 +296,7 @@ fn valid_path(path: &str) -> bool {
 /// (`Ok(None)`) from one that couldn't be read whole (`Err`: the open failed
 /// otherwise, a read failed, or it is over `max`). #138 review F3 / O8: a
 /// failed read is never taken as an end of file.
+#[inline(never)]
 fn read_checked(path: &str, max: usize) -> Result<Option<Vec<u8>>, ()> {
     let handle = match sys_open(path, OPEN_ROOT_TEMPORARY, FileRights::READ) {
         Ok(h) => h,
