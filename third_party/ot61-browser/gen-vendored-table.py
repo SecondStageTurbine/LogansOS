@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: MPL-2.0
 """Print VENDORED.md's crate table for this tree, one row per crate.
 
-Usage: gen-vendored-table.py
+Usage: gen-vendored-table.py [--check]
+
+With --check it prints nothing on success and exits 1 if VENDORED.md's table
+(from its header row to the last row) isn't exactly what it would print, so
+CI catches both a stale table and a script that no longer runs (it failed on
+main for a while with a KeyError: S1's patched crates had no entry below).
 
 Every value comes from the crate's own files, never typed by hand:
 - name, version, licence and repository from its Cargo.toml;
@@ -15,6 +20,7 @@ made from. A stub (stubs/) is not the published crate and has no SHA.
 """
 import json
 import os
+import sys
 import tomllib
 
 PATCHED_CRATE_SHA256 = {
@@ -43,6 +49,10 @@ PATCHED_CRATE_SHA256 = {
     "servo-fonts-traits-0.8.0": "6ee68596af5e88e51cf5e9b8deda7243f706f7a0c6b697c5cd0231341dd1ffcf",
     "servo-paint-api-0.8.0": "facd09d6c26721642286d9323f52aa06f2c70494a4b237e68866f131b06e33c1",
     "servo-url-0.8.0": "32ded84830b695220e51ca050dfa7d142ccf6856131208a8bf3cbb3edf20b045",
+    # OT-61 S1: the js dependency's pin (each the vendor copy's checksum file,
+    # equal to verify-patches.sh's download).
+    "servo-script-bindings-0.8.0": "75f9bbcb6eb03e96610c1cbd9e71a26869874178e4f109a9a1c3f810bce88f81",
+    "servo-script-webcrypto-0.8.0": "c57ab02cc56817713f0a8a18a125c90604f66d20479a2cd6e572874b2b5c4d7b",
 }
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -98,11 +108,43 @@ for kind in ("vendor", "patched", "stubs"):
              f"| {label} | {version} | {pkg.get('license', '—')} | {repo(pkg.get('repository'))} | {commit} | {sha} |")
         )
 
-print("| Crate | Version | Licence | Repository | Upstream commit | crates.io `.crate` SHA-256 |")
-print("|---|---|---|---|---|---|")
-for *_, line in sorted(rows):
-    print(line)
+table = [
+    "| Crate | Version | Licence | Repository | Upstream commit | crates.io `.crate` SHA-256 |",
+    "|---|---|---|---|---|---|",
+] + [line for *_, line in sorted(rows)]
+footnote = []
 if notes:
-    print()
-    print(f"¹ Published without `.cargo_vcs_info.json` ({', '.join(notes)}); "
-          "its integrity is the crates.io checksum.")
+    footnote = [
+        "",
+        f"¹ Published without `.cargo_vcs_info.json` ({', '.join(notes)}); "
+        "its integrity is the crates.io checksum.",
+    ]
+
+if sys.argv[1:] == ["--check"]:
+    with open(os.path.join(here, "VENDORED.md"), encoding="utf-8") as f:
+        doc = f.read().splitlines()
+    try:
+        start = doc.index(table[0])
+    except ValueError:
+        sys.exit("VENDORED.md has no crate table (its header row is missing)")
+    end = start
+    while end < len(doc) and doc[end].startswith("|"):
+        end += 1
+    have = doc[start:end]
+    if have != table:
+        missing = [r for r in table if r not in have]
+        extra = [r for r in have if r not in table]
+        print(f"VENDORED.md's crate table differs from gen-vendored-table.py's "
+              f"({len(missing)} rows missing, {len(extra)} extra"
+              f"{', same rows in another order' if not missing and not extra else ''}):")
+        for r in missing[:10]:
+            print(f"  missing: {r}")
+        for r in extra[:10]:
+            print(f"  extra:   {r}")
+        sys.exit(1)
+    sys.exit(0)
+if sys.argv[1:]:
+    sys.exit("usage: gen-vendored-table.py [--check]")
+
+for line in table + footnote:
+    print(line)
