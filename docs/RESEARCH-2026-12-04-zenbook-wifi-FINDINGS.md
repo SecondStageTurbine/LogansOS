@@ -2,7 +2,7 @@
 # RESEARCH — Wi-Fi on the Zenbook S14: the Intel BE211 (8086:E340, CNVi), the firmware, and the path to a driver
 
 **Date:** 2026-12-04 · **Dispatch:** relay 479 (OT-131, research only, no code) · **Branch:** `prometheus/zenbook-wifi-research`
-**Status:** §1–3 complete; §4–8 in progress (each section committed as finished).
+**Status:** §1–4 complete; §5–8 in progress (each section committed as finished).
 
 ## 0. Method and evidence marking
 
@@ -591,5 +591,285 @@ Applying the AMD firmware model [SM `CLAUDE.md`, PL 2026-12-04] to Intel, elemen
 
 ---
 
-*§4 (smallest path), §5 (trap bank), §6 (containment), §7 (ladder and cost), §8
+## 4. The smallest path, in dependency order
+
+*Read for this section (all iwlwifi paths are from the sparse clone of `torvalds/linux`
+@ `c3500c5`, cone-limited to `drivers/net/wireless/intel/iwlwifi/`):*
+- `mld/mac80211.c:2915–2999` (the complete `ieee80211_ops` table, read whole) and the
+  bodies of `iwl_mld_mac80211_mgd_prepare_tx` (:1578) / `iwl_mld_mac_mgd_complete_tx`
+  (:1600) via context grep.
+- `mld/tx.c:734–829` (`iwl_mld_get_tx_queue_id`, read whole) plus the mgmt-queue grep
+  hits from §3 (:200, :218, :688, :771, :1299–1318).
+- `mld/key.c` cipher-flag switch (:22–36) and `SEC_KEY_CMD` send sites (:160–216,
+  :404–418) via grep; `mld/sta.c` (`iwl_mld_add_sta` :815, `iwl_mld_remove_sta` :893,
+  `iwl_remove_sta_cmd` :654) via grep; `mld/scan.c` (`SCAN_REQ_UMAC` :1559, :1751,
+  `SCAN_ABORT_UMAC` :1649, `SCAN_COMPLETE_UMAC` waiter :1715, `iwl_scan_req_umac_v17/v18`
+  :1212, :1240) via grep.
+- `mld/session-protect.c:20–219` via grep (command build, `SESSION_PROTECT_CONF_ASSOC`,
+  `SESSION_PROTECTION_NOTIF`).
+- `fw/api/commands.h` (read whole in §3; re-grepped for AUTH/ASSOC/CONNECT/MLME — zero
+  hits outside SCAN); then **every** header under `fw/api/` grepped for
+  `AUTH|ASSOC|CONNECT_CMD|MLME|_JOIN`: `datapath.h` (:90–92, :679, :698–742),
+  `mac-cfg.h` (:32–34, :270–314 read whole), `sta.h` (:18–19), `time-event.h`
+  (:433–447), `mac.h` (:153–174), `scan.h`, `tx.h`, `power.h` (:285–287), `stats.h`,
+  `filter.h`, `location.h`, `ctxt-info-v2.h`, `dbg-tlv.h`.
+- `fw/api/alive.h:1–60` (re-read for the ALIVE gate constants).
+- `fw/img.h:11–159` via grep (section enumeration, TLV bitmaps).
+- `iwl-config.h` (:417, :453), `cfg/rf-wh.c` (:17, :29–35), `iwl-nvm-parse.c` (:367,
+  :1461, :1528, :1762), `mvm/fw.c:460–489` — the `uhb_supported` gating chain.
+- Our repo: `kernel/src/net/wifi/mlme_logic.rs:1–70`; directory listings of
+  `kernel/src/net/`, `kernel/src/net/wifi/`, `kernel/src/net/wpa/`,
+  `kernel/src/drivers/usb/mt7601u/`.
+- **Not read for this section** (relied on only where marked [U]): `mld/rx.c`,
+  `mld/d3.c`, `mld/link.c`, `mld/mlo.c`, `mld/iface.c`, `mld/notif.c`, `mld/agg.c`,
+  `mld/power.c` bodies; `fw/img.c` (the `.ucode` parser — the one large unread reference
+  for this section).
+
+### 4.1 The decisive question: MLME is in the host, not the firmware
+
+The dispatch asks whether the BE211's MLME is in firmware (we hand it a "connect
+request") or in the host (our supplicant drives the frames). The raw source answers
+unambiguously: **host-side**. Four independent lines of evidence:
+
+1. **No association command exists in the firmware API.** Grepping every header under
+   `fw/api/` for `AUTH`, `ASSOC`, `CONNECT`, `MLME`, `JOIN` finds no command that
+   initiates or carries out authentication or association. Every "assoc" hit is a
+   *state field the host pushes to the firmware after the fact*:
+   `iwl_mac_client_data.is_assoc` / `.assoc_id` — "unique ID assigned by the AP during
+   association" (`mac-cfg.h:284–311`, `MAC_CONTEXT_CONFIG_CLIENT_DATA_API_S_VER_2`);
+   station-table flags `STA_FLG_CLASS_AUTH` / `STA_FLG_CLASS_ASSOC` (`sta.h:18–19`);
+   `assoc_id` / `assoc_beacon_arrive_time` in the VIF/beacon configuration
+   (`mac.h:153–174`). [S-negative across all of `fw/api/` + S-positive state fields]
+2. **The driver's mac80211 op table has no association ops.** `iwl_mld_hw_ops`
+   (`mld/mac80211.c:2920–2999`) implements `.tx`, `.start`, `.stop`, `.config`,
+   `.hw_scan`, `.set_key`, `.sta_state`, `.mgd_prepare_tx`/`.mgd_complete_tx`, the
+   channel-context ops, AMPDU ops, and the MLO link ops (`.can_activate_links`,
+   `.change_vif_links`, `.change_sta_links`, :2969–2971) — there is no `.auth`/`.assoc`
+   anywhere in the table. The driver is a data-path and offload engine; frame-level
+   connection logic lives above it. [S]
+3. **The management-TX hooks exist precisely because the host sends the frames.**
+   `iwl_mld_mac80211_mgd_prepare_tx` (:1578) and `iwl_mld_mac_mgd_complete_tx` (:1600)
+   wrap *association management-frame transmission* with a firmware **session
+   protection** window. The completion handler's comment states that successful
+   authentication is "the only case that requires to let the session protection go.
+   We'll need it for the upcoming association", and it `WARN_ON`s when
+   `info->subtype == IEEE80211_STYPE_ASSOC_REQ || IEEE80211_STYPE_REASSOC_REQ`
+   succeeds without `vif->cfg.assoc` — i.e. the host builds and transmits ASSOC_REQ
+   itself; the firmware only guarantees a protected window around it. [S]
+4. **The session-protection command is a window request, not a connect request.**
+   `SESSION_PROTECTION_CMD` (`mac-cfg.h:32–34`, value `0x5`, MAC_CONF group) is sent
+   with `conf_id = SESSION_PROTECT_CONF_ASSOC` (`mld/session-protect.c:54–57, :79–80,
+   :192, :210–212`); `time-event.h:433–447` describes it as "Start a session protection
+   for association … association should complete within this first event". The
+   firmware tracks the window and its expiry; the host drives the exchange. [S]
+
+**Consequence for us:** the association rung reuses our existing architecture — our
+in-kernel supplicant builds AUTH/ASSOC/EAPOL frames and the BE211 driver transports
+them. There is no "connect offload" to integrate with, and none to work around.
+
+### 4.2 What the firmware *does* offload
+
+The same greps that prove MLME is host-side also map the offload surface our driver
+must speak:
+
+- **Scan is fully firmware-driven.** `SCAN_REQ_UMAC` is sent as
+  `WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC)` (`mld/scan.c:1559`; scheduled-scan variant
+  :1751) with `iwl_scan_req_umac_v17`/`v18` request structs (:1212, :1240 — version
+  selected from the negotiated API, §3.6); abort is `SCAN_ABORT_UMAC` (:1649); results
+  arrive as `SCAN_COMPLETE_UMAC` notifications (:1715) and `MATCH_FOUND_NOTIFICATION`
+  (`fw/api/commands.h` registry, §3). The host does not hop channels or transmit probe
+  requests for scan. [S]
+- **Crypto is firmware-offloaded.** Keys are installed with `SEC_KEY_CMD`
+  (`WIDE_ID(DATA_PATH_GROUP, ...)`, `mld/key.c:193, :216, :418`; `SEC_KEY_CMD = 0x18`,
+  `fw/api/datapath.h:90–92`, struct `iwl_sec_key_cmd` :698–742) carrying cipher flags
+  `IWL_SEC_KEY_FLAG_CIPHER_CCMP` / `_GCMP` / `_TKIP` (`mld/key.c:22–36`) and
+  `IWL_SEC_KEY_FLAG_ASSOC_ENC` for (Re)Assoc Req/Resp encryption (`datapath.h:679`).
+  After key installation the data plane is encrypted/decrypted by firmware; the host
+  never sees plaintext↔ciphertext transitions for data frames. [S]
+- **The station table is host-pushed.** `iwl_mld_add_sta` (`mld/sta.c:815`),
+  `iwl_mld_remove_sta` (:893), `iwl_remove_sta_cmd` (:654); registry entries
+  `ADD_STA_KEY = 0x17`, `ADD_STA = 0x18`, `REMOVE_STA = 0x19`, `TX_CMD = 0x1c`
+  (`fw/api/commands.h:131–150`). [S]
+- **Beacons, power save, timing, TX scheduling** live in firmware: beacon/DTIM/
+  listen-interval configuration (`mac.h:153–174`), uAPSD notes (`power.h:285–287`),
+  PS-Poll AID duration handling (`tx.h:38`). Our first rungs implement none of this;
+  the firmware handles beacon reception and PS internally once associated. [S for the
+  configuration surface; U for internal behaviour we have not read]
+- **Management frames TX on dedicated queues.** `iwl_mld_get_tx_queue_id`
+  (`mld/tx.c:743–829`) routes mgmt frames per vif type/link (unbuffered MMPDU,
+  deauth, disassoc go to the link's broadcast-STA queue, :771–774;
+  `WARN_ON(!ieee80211_is_mgmt(fc))` guards at :794, :813, :816); queue sizing uses
+  `IWL_MGMT_TID` / `IWL_MGMT_QUEUE_SIZE` (`mld/tx.c:200, :218`); rate info for mgmt
+  and data comes from firmware ("For data and mgmt packets rate info comes from the
+  fw", :688). [S]
+
+### 4.3 What carries over from the MT7601U work, and what is new
+
+Our Wi-Fi stack is already split into device-independent protocol layers and a
+device-specific driver layer, and the split holds for the BE211.
+
+**Carries over essentially unchanged** [S — directory listings + `mlme_logic.rs` header]:
+
+- `kernel/src/net/wifi/mlme_logic.rs` — 802.11 management-frame build/parse plus the
+  minimal STA MLME state machine (AUTH_OPEN = 0 :44, AUTH_SAE = 3 :46,
+  STYPE_ASSOC_REQ :33, STYPE_AUTH :39, RSN element IDs, capability bits,
+  `FCTL_PROTECTED` :28). Its header documents it as pure `no_std`, byte-faithful,
+  verified against the v6.6 in-kernel `ieee80211.h` and host-oracle-tested against
+  hand-laid frame fixtures. It builds exactly the frames the BE211 path needs.
+- `kernel/src/net/wifi/sae_connect.rs` and `kernel/src/net/wpa/`
+  (`eapol.rs`, `kdf.rs`, `ccmp.rs`, `sae.rs`, `sae_sm.rs`, `bip.rs`, `keywrap.rs`) —
+  4-way handshake orchestration, PTK derivation, CCMP, the SAE state machine, BIP,
+  key wrap. All device-independent.
+- `kernel/src/net/dhcpv4.rs` — the in-kernel DHCPv4 client already used on the wired
+  paths; rung 4 reuses it over the Wi-Fi interface. [S — listing]
+
+**Changes shape, not substance:**
+
+- *Scan*: on the MT7601U (SoftMAC) the driver hops channels and transmits probe
+  requests; on the BE211 the host sends `SCAN_REQ_UMAC` and parses result
+  notifications instead. The probe builders in `mlme_logic.rs` stay useful for
+  off-channel/ROC TX but are off the first-rung scan path. [S both sides; U for the
+  notification-parsing code we will write]
+- *Crypto placement*: with firmware CCMP offload, `ccmp.rs` leaves the data path (the
+  firmware encrypts); it remains as a host-side oracle/verification tool and for a
+  non-offload fallback. SAE (ECC) and PTK derivation (KDF) stay host-side regardless.
+  `bip.rs` may become unnecessary if we rely on firmware BIP key offload
+  (`datapath.h:679`, `mld/key.c:30–36`) — a rung-3+ decision. [U — planning]
+
+**Entirely new (no MT7601U analogue):**
+
+- The PCIe host driver itself: transport (CSR/PRPH MMIO, context info, rings,
+  interrupts, doorbells — §3), the command/notification layer (cmdhdr framing,
+  per-group command IDs, notification waiters), firmware image placement (the `.ucode`
+  is section- and TLV-based: up to 4 sections with DATA first, `fw/img.h:35–43`;
+  TLV api/capa bitmaps and a command-version table, :58–64 — but the reference parser
+  `fw/img.c` is **unread**, [U] making it the largest piece with no read reference
+  yet), NVM/PNVM handling (§2), and the ALIVE/READY handshake (§3.2).
+- The MT7601U driver directory (`kernel/src/drivers/usb/mt7601u/`: `upload_logic`,
+  `regs`, `phy`, `initvals*`, `mcu_logic`, `wedge_logic`, etc. — [S — listing]) is all
+  USB/SoftMAC-specific and does not carry over. The BE211 driver will be a sibling
+  module under `kernel/src/drivers/` reusing `net/wifi` + `net/wpa` + `net/dhcpv4`.
+
+### 4.4 The five rungs, in dependency order
+
+Each rung: what gets built, its gate, what is host-testable without the Zenbook, and
+the blind-run failure mode with its discriminator (full trap bank: §5).
+
+**Rung 1 — firmware alive and answering.**
+- *Build*: transport bring-up per §3 (context info with the DRAM image map, rings, the
+  interrupt-ack discipline of §3.5), firmware load per §2, ALIVE wait, `ECHO_CMD`
+  round-trip.
+- *Gate*: the ALIVE notification carries `IWL_ALIVE_STATUS_OK` (`0xCAFE`;
+  `fw/api/alive.h:34`, with `IWL_ALIVE_STATUS_ERR 0xDEAD` :33) and `is_valid` shows
+  `ALIVE_RESP_UCODE_OK` and not `ALIVE_RESP_RFKILL` (:10–11); the ALIVE struct's
+  `ucode_major/minor`, `ver_type`, `ver_subtype` (:49–60) feed the §3.6 version
+  negotiation. **And** `ECHO_CMD` returns the bytes we sent — the ready-made byte
+  oracle (§3.3, §7).
+- *Host-testable*: command/notification framing, ring logic, image placement against
+  fixtures (byte oracles). ALIVE timing itself needs hardware.
+- *Failure mode + discriminator*: firmware never goes ALIVE → discriminate (a) image
+  misplaced (verify DRAM-map section addresses against the ALIVE debug pointers /
+  `iwl_lmac_debug_addrs`, `alive.h:49–60`), (b) transport wrong (check the RF_KILL /
+  SW_ERR interrupt bits, §3.5 — note `CSR_INI_SET_MASK` excludes SCD and CT_KILL, so
+  those causes need separate handling), (c) firmware API version mismatch with our
+  command table (§3.6).
+
+**Rung 2 — a scan that lists networks.**
+- *Build*: `SCAN_REQ_UMAC` request construction (v17/v18 struct chosen by negotiated
+  API version), notification waiters for `MATCH_FOUND_NOTIFICATION` /
+  `SCAN_COMPLETE_UMAC`, result parsing into our scan-result type.
+- *Gate*: scanning from the Zenbook lists a known AP's SSID/BSSID/RSSI.
+- *Host-testable*: request-struct layout and result parsing against fixtures (exact
+  field offsets come from the `fw/api/scan.h` headers, [S]); notification dispatch
+  logic.
+- *Failure mode + discriminator*: scan returns nothing → discriminate (a) malformed
+  request (firmware NAKs with a cmdhdr status byte, §3.3), (b) regulatory channel mask
+  rejects our channels (PNVM/regulatory load per §2 — a PNVM checksum failure
+  notification discriminates), (c) RF not calibrated (same PNVM path).
+
+**Rung 3 — WPA2 association, reusing our supplicant and crypto.**
+- *Build*: TX_CMD path for mgmt frames (queue selection per §4.2, mgmt-queue sizing);
+  AUTH/ASSOC frames from `mlme_logic.rs`; session protection around association
+  (`SESSION_PROTECTION_CMD`, §4.1); ASSOC_RESP parsing; 4-way EAPOL via
+  `net/wpa/eapol.rs` + `kdf.rs`; key install via `SEC_KEY_CMD`; `ADD_STA` state push;
+  post-association state push (`iwl_mac_client_data.is_assoc/assoc_id`,
+  `mac-cfg.h:284–311`); data TX/RX with firmware CCMP.
+- *Gate*: association to a WPA2-PSK AP, EAPOL M1–M4 success, and an IP packet (ARP or
+  ICMP) crossing the data path both ways.
+- *Host-testable*: every frame builder/parser (the existing oracle fixtures), the
+  `SEC_KEY_CMD` struct layout, TX_CMD descriptor construction — all against fixtures.
+  The EAPOL exchange timing and firmware key acceptance need hardware.
+- *Failure mode + discriminator*: 4-way timeout → discriminate (a) our PTK derivation
+  wrong (compare the M2 MIC against a known-good capture; `mlme_logic.rs` is already
+  host-oracle-tested), (b) key install rejected (NAK status on `SEC_KEY_CMD`),
+  (c) association itself failed (ASSOC_RESP status code — parsed before crypto ever
+  matters), (d) session protection not granted (mgmt frames dropped — check the
+  `SESSION_PROTECTION_NOTIF` path, `mld/session-protect.c:151`).
+
+**Rung 4 — a DHCP lease over the link.**
+- *Build*: nothing new in the driver — attach `net/dhcpv4.rs` to the Wi-Fi interface
+  through the existing interface abstraction; verify the EAPOL→data transition (after
+  the 4-way, data frames carry the Protected bit — `FCTL_PROTECTED`,
+  `mlme_logic.rs:28`).
+- *Gate*: a DHCP lease (OFFER→REQUEST→ACK) and a usable default route on the Zenbook's
+  Wi-Fi.
+- *Host-testable*: the DHCP client is already proven on wired paths [SM — confirm
+  against the net-stack docs before §7/§8].
+- *Failure mode + discriminator*: lease fails → discriminate (a) data path down (TX_CMD
+  completion notifications — RX/TX ring stalls), (b) firmware power-save dropping
+  frames (disable PS for the first rungs; the listen/DTIM configuration surface is
+  `mac.h:153–174`; [U] which exact knob), (c) the interface abstraction not passing
+  Ethernet frames correctly.
+
+**Rung 5 — WPA3.**
+- *Build*: SAE commit/confirm via `sae.rs`/`sae_sm.rs` (host-side ECC), AUTH_SAE frames
+  from `mlme_logic.rs` (:46), then the same 4-way with the SAE-derived PMK; optionally
+  BIP/FMF mgmt protection (firmware key offload or host `bip.rs` — the §4.3 decision).
+- *Gate*: association to a WPA3-SAE AP, 4-way success, IP traffic.
+- *Host-testable*: the SAE state machine and frame builders (existing tests); everything
+  else needs hardware.
+- *Failure mode + discriminator*: SAE fails → discriminate (a) group/network parameters
+  not parsed from the beacon/PROBE_RESP (element parsing — the `mlme_logic.rs` EID
+  table), (b) our ECC wrong (known-answer tests against standard vectors —
+  host-testable), (c) the AP requires PMF and we did not negotiate it (capability bits
+  in ASSOC_RESP — `mlme_logic.rs` capability section).
+
+### 4.5 Keeping the Wi-Fi 7 features off for the first rungs
+
+- **Multi-link operation (MLO): do not implement it.** The Linux MLD stack shows
+  single-link is the default path: with no active-links mask, `link_id = 0`
+  (`mld/tx.c:734–737`), and the MLO-specific ops (`.can_activate_links`,
+  `.change_vif_links`, `.change_sta_links`, `mld/mac80211.c:2969–2971`) plus the 37 KB
+  `mld/mlo.c` are separable machinery we simply do not build. A single-link association
+  — to a non-MLD AP, or to the primary link of an MLD AP — is within first-rung scope.
+  [S for the default-link path and op separability; U for full single-link-with-MLD-AP
+  behaviour, which we have not read]
+- **320 MHz (UHB): keep UHB channels out of the channel plan.** In Linux,
+  `uhb_supported` is a per-family RF-config flag (`cfg/rf-wh.c:17` for the BE211
+  family; declared `iwl-config.h:417, :453`) that gates NVM band initialisation
+  (`iwl-nvm-parse.c:367, :1461, :1528, :1762`) and the UATS feature (`mvm/fw.c:473–477`
+  — UATS is skipped entirely when `!uhb_supported`). A from-scratch driver that
+  enumerates only 2.4/5/6 GHz bands never touches UHB; the BE213's `BW_LIMITED`
+  dev_info variant (§1.3) additionally shows bandwidth limiting is an established
+  device-level mechanism if we ever need it. Our MLME capability/element construction
+  should not advertise 160/320 MHz support in rungs 3–5 either — the first rungs are
+  2.4/5 GHz only. [S for the gating mechanism; U for the channel-plan code we will
+  write]
+
+### 4.6 Honest depth assessment
+
+The supplicant, MLME, crypto, and DHCP layers carry over — that is the expensive
+protocol-correctness work, already done and oracle-tested for the MT7601U path. What is
+new is the **entire host driver**: PCIe transport, firmware image placement (with the
+one unread reference parser, `fw/img.c`, the riskiest piece), the command/notification
+layer, and the five-rung bring-up. Rungs 1–2 are transport-and-offload work with no
+protocol ambiguity; rung 3 is mostly integration of existing pieces plus firmware
+key-install quirks (the classic "associates but the 4-way fails" class); rungs 4–5 are
+small deltas on a proven data path. The dispatch's framing holds: this is a
+firmware-driver project, not a protocol project — but the firmware-driver part is the
+larger half. [U — planning judgement from the reads above]
+
+---
+
+*§5 (trap bank), §6 (containment), §7 (ladder and cost), §8
 (recommendation) follow, each committed on completion.*
