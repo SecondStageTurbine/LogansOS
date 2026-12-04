@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 15:55 UTC, `main` @ `ad19d18a` (+ this file).
+**Last updated:** 2026-12-04 16:05 UTC, `main` @ `ad19d18a` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -94,10 +94,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| 462 | Chad | #155 F1b code review and wording read at `c0f7c107` | queued |
-| 463 | Janus (Daybreak Blue) | #155 security read, **standing in for Muse** | queued |
+| - | - | none in flight | - |
 
-Relays 441-461 returned and are banked; the relay queue has each verdict.
+Relays 441-463 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -118,7 +117,7 @@ Dispatch the next the moment the previous lands:
 | #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
 | #139 | OT-122 seed path | `2e45a8de` | Not yet in review: a test-weakening guard run failed. Waiting on Seat K's report. Needs a code review and a Muse stand-in read. |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
-| #155 | OT-88 F1b (Files as a desktop app, "open with" into the editor) | `c0f7c107` | 4 shards green (run 47344782715). Relays 462 (Chad: code and wording) and 463 (the Muse stand-in). Full-alone. PM rulings: the ESTALE reopen stays in the adapter for this PR; module 9, no editor Spine chip, English-only for now are accepted. |
+| #155 | OT-88 F1b (Files as a desktop app, "open with" into the editor) | `c0f7c107` | **Fixing** (Chad 462, Janus 463 as the Muse stand-in). Must fix: a directory or scope passes the broker's "one regular file" check; Files' root scope reaches `.arthur/` and `.system/`; the stale reopen can show a different folder silently; a failed lend can answer success; the name logged unescaped; the judge's truth table and the reply byte oracle; hand-worked frame oracles; the five message rows reworded. Then both re-check. Full-alone. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
