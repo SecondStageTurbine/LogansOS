@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 20:10 UTC, `main` @ `51789ff3` (+ this file).
+**Last updated:** 2026-12-04 20:30 UTC, `main` @ `51789ff3` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -48,7 +48,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 |---|---|---|---|
 | D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | S2 (#129) landed. Building S3a (the timer-driven redraw and WebRender/SWGL drawing); S3b (the click through the real input route) follows. PM rulings: D1 (b), D2 split. |
 | J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 and #110 landed; #102 is in its batch gate. **F1b is #155**, green and in review (relays 462, 463). Now: the C1 clipboard THINK (no-gate), and **carrying #108** (A3p, taken over from Seat I: rebase, full tier, then Janus re-checks guard 2), because A1b (N windows) waits on it. After #155 lands: the files-core handle-model PR (with the E2 reopen leg and the THINK's module number), then the session language to apps, then A1b. |
-| K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 inside it) | **BLOCKED since about 14:00 UTC 2026-12-04: its `git commit` was denied three times in its own session, and it stopped.** The fixes for #140, #142 and #143 and the EHCI E0 work are **uncommitted and unpushed in that session** (the only copy). The PM can't approve another session's prompt: J.c. opens the Seat K session and allows the commit and push. #139's guard failure is also still unanswered. |
+| K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 inside it) | **Unblocked by J.c. at about 20:10 UTC** (it had been stopped since 14:00 on a denied commit). All its work is pushed: new heads on #139, #140, #142, #143, and the EHCI E0 work opened as #163. Awaiting its report with heads, fix ranges and run URLs. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
 | N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Idle since 05:53 UTC: the Phase 1 THINK (#136) is written (it adds a per-machine speed table, a two-model setup, and an open question 8 for J.c.). Its test-weakening guard is red and it never answered the PM. Poked at 20:10 UTC. |
@@ -94,13 +94,14 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 473.**
+**Next relay number: 474.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 
 | 471 | Dexter | Design and security read of the kernel gate for Arthur's private tree | queued |
 | 472 | Janus | #158 shared full batches review at `ea0f2376` | queued |
+| 473 | Chad | #142 HPET narrow re-check at `0cbee600` | queued |
 
 Relays 441-470 returned and are banked; the relay queue has each verdict.
 
@@ -119,12 +120,14 @@ Dispatch the next the moment the previous lands:
 | #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | First run red on shard 2 (`desktop_apps_reuse_boot`): a dead client's closed session kept the parked wait ready. Fixed (the WM ends the client on `EPIPE`); **re-gating**. Then Janus re-checks guard 2 and the new fix. |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | 4 shards green (run 47374832710). **Relay 472** (Janus). Full-alone. Land it early: it shortens the queue. |
+| #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
+| #163 | OT-123 E0, a host-neutral USB seam under the class drivers (Seat K) | `b790b4a5` | Open; waiting for the seat's report. |
 | #133 | OT-127 I0 Workfield | `b57ff064` | **Batch gate running: run 47414722048** (base `51789ff3`, batch `133`). Cleared (Atlas 469 plus the PM ruling). Next after it: #153, #152, #151, #134. |
 | #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
-| #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
-| #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
-| #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
-| #139 | OT-122 seed path | `2e45a8de` | Not yet in review: a test-weakening guard run failed. Waiting on Seat K's report. Needs a code review and a Muse stand-in read. |
+| #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | Fix pushed; full tier running. Then Depak re-checks. |
+| #142 | OT-123 HPET 32-bit | `0cbee600` | Fix pushed, quick tier green. **Relay 473** (Chad). Quick tier. |
+| #143 | OT-123 PS/2 mouse | `29215aab` | Fix pushed; full tier running. Then Janus re-checks. |
+| #139 | OT-122 seed path | `3e5c599f` | New head, guard now green; full tier running. Needs a code review and the security read (a stand-in). **It is rung 0a of OT-129.** |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
 | #155 | OT-88 F1b | `bb6354e6` | Review fixes in; the first full tier was red on a feature-gating miss, fixed; **re-gating**. Then Chad and the security read re-check. Files is rooted at `/neofs/Documents` for now. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
