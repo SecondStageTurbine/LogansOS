@@ -2098,6 +2098,9 @@ fn arthur_session_turns(
         if let Err(code) = lock::service(scene) {
             return code;
         }
+        // #138 review (Chad 5): nothing lent outlives the lock engaging.
+        #[cfg(feature = "arthur-actions")]
+        permission::revoke_if_locked(&mut permissions);
         // OT-88 A1a: Arthur's commits are presented only while he is in front.
         #[cfg(feature = "atrium-apps")]
         let arthur_shown = apps.front == ARTHUR;
@@ -2526,6 +2529,7 @@ fn arthur_session_turns(
                     0
                 } else {
                     log(b"PERMISSION done refused reason=identity\n");
+                    permission::refuse_done_identity();
                     libneo::atrium_protocol::ProtocolError::CapRequired.status()
                 };
                 if !send_reply_status(

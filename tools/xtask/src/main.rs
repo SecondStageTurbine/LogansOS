@@ -31155,6 +31155,12 @@ mod tests {
         assert!(!init.contains("-control\""), "{init}");
         assert!(arthur.contains("\"desktop-actions\""), "{arthur}");
         assert!(!arthur.contains("\"desktop-actions-probe\""), "{arthur}");
+        // #138 review O7: no test or control feature in Arthur's list either.
+        assert!(!arthur.contains("-test\""), "{arthur}");
+        assert!(!arthur.contains("-control\""), "{arthur}");
+        // #138 review F4: no "whenever" in image A until A0b brings revoke and
+        // the grants view, so nothing granted there lasts past its action.
+        assert!(!init.contains("\"arthur-actions-standing\""), "{init}");
     }
 
     /// OT-90 (L1.4): the product image's WM offers Shut down and Restart, so

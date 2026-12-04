@@ -322,6 +322,10 @@ atrium-settings-store = ["login", "desktop-home", "dep:settings-core", "libneo/a
 arthur-actions = ["login", "desktop-home", "libneo/atrium-permission", "libneo/arthur-grant-rerequest", "dep:picker-core"]
 # L1.3b: writes go through the same prompt (J.c.'s decision 4 is open; off).
 arthur-actions-write = ["arthur-actions"]
+# A0a (#138 review F4): the picker offers "whenever" and the record is
+# consulted. Off in image A until A0b brings revoke and the grants view, so
+# nothing granted there lasts past its action. On in the boot test.
+arthur-actions-standing = ["arthur-actions"]
 # Control (test only): the lent cap is not revoked at OP_PERMISSION_DONE.
 arthur-actions-revoke-control = ["arthur-actions"]
 # L2.1 (THINK-2026-10-30-l2): every request, answer, lend, refusal and done
@@ -333,7 +337,7 @@ arthur-action-log-chain-control = ["arthur-action-log"]
 # `login_arthur_permission` (L1.3a, L2.1): two files to act on are seeded
 # after sign-in, the log is verified at the end, and the boot ends at the
 # first unlock.
-arthur-actions-test = ["arthur-actions", "arthur-action-log", "lock-boot-test"]
+arthur-actions-test = ["arthur-actions", "arthur-actions-standing", "arthur-action-log", "lock-boot-test"]
 # OT-66 L1 acceptance (Zenbook image A, OptiPlex): the sign-in KDF at the
 # floor three times, shown and logged; no account, nothing opened for
 # writing, no session. The shipped parameters are chosen from it.

@@ -257,6 +257,17 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
                 Err(code) => Some(code),
             }
         }
+        // #138 review (Chad 5): read todo.txt (lent from the record, no
+        // picker), keep the cap without sending DONE for 25 s (time for the
+        // script's Super+L and unlock), then read through it: the WM must
+        // have revoked it when the lock engaged.
+        "lockhold" => match lock_hold(surface) {
+            Ok(()) => {
+                reply.extend_from_slice(b"(lock hold probe answered)");
+                Some(0)
+            }
+            Err(code) => Some(code),
+        },
         "badidentity" => match bad_identity(surface) {
             Ok(()) => {
                 reply.extend_from_slice(b"(identity probe answered)");
@@ -266,6 +277,34 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
         },
         _ => None,
     }
+}
+
+#[cfg(feature = "desktop-actions-probe")]
+fn lock_hold(surface: &mut ArthurSurface) -> Result<(), i32> {
+    let path = "/neofs/todo.txt";
+    let (status, lent) = surface.permission(READ, path, "lockhold", rights(READ))?;
+    let Some((cap, _)) = lent else {
+        crate::stage_b_log_bytes(b"DESKTOP arthur lock hold status=");
+        crate::stage_b_log_u64(u64::from(status));
+        crate::stage_b_log_newline();
+        return Ok(());
+    };
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock hold armed");
+    crate::stage_b_log_newline();
+    let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+    let until = now().saturating_add(25_000_000_000);
+    while now() < until {
+        libneo::sys_sched_yield();
+    }
+    let file = FileHandle(cap.0);
+    let mut byte = [0u8; 1];
+    let read = libneo::sys_read(file, &mut byte);
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock hold read=");
+    crate::stage_b_log_i64(read);
+    crate::stage_b_log_newline();
+    let _ = surface.permission_done(0)?;
+    let _ = libneo::sys_close(file);
+    Ok(())
 }
 
 /// Dexter 213 item 4: a request, then a done, naming another surface. The

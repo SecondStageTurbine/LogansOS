@@ -34,11 +34,15 @@ fn picked(path: &str, standing: bool) -> Outcome {
 #[test]
 fn encode_matches_the_hand_laid_bytes() {
     let mut out = Vec::new();
-    picked("/neofs/b.txt", false).encode(Mode::Open, &mut out);
+    picked("/neofs/b.txt", false)
+        .encode(Mode::Open, &mut out)
+        .unwrap();
     assert_eq!(out, PICKED_ONCE);
-    picked("/neofs/docs/", true).encode(Mode::Folder, &mut out);
+    picked("/neofs/docs/", true)
+        .encode(Mode::Folder, &mut out)
+        .unwrap();
     assert_eq!(out, PICKED_FOLDER_STANDING);
-    Outcome::Cancelled.encode(Mode::Open, &mut out);
+    Outcome::Cancelled.encode(Mode::Open, &mut out).unwrap();
     assert_eq!(out, CANCELLED);
 }
 
@@ -198,23 +202,26 @@ const UNDO_NOTES: [u8; 40] = [
 #[test]
 fn undo_record_matches_the_hand_laid_bytes() {
     let record = undo::Record {
-        used: false,
+        state: undo::State::Armed,
         path: String::from("/neofs/notes.txt"),
         data: b"buy milk".to_vec(),
     };
     assert_eq!(record.encode().as_deref(), Some(&UNDO_NOTES[..]));
     assert_eq!(undo::decode(&UNDO_NOTES), Ok(record.clone()));
-    // Marked used: only byte 6 changes.
-    let used = undo::Record {
-        used: true,
-        ..record
-    };
-    let mut expected = UNDO_NOTES;
-    expected[6] = 1;
-    assert_eq!(used.encode().as_deref(), Some(&expected[..]));
+    // Marked used, or pending: only byte 6 changes.
+    for (state, byte) in [(undo::State::Used, 1u8), (undo::State::Pending, 2)] {
+        let r = undo::Record {
+            state,
+            ..record.clone()
+        };
+        let mut expected = UNDO_NOTES;
+        expected[6] = byte;
+        assert_eq!(r.encode().as_deref(), Some(&expected[..]));
+        assert_eq!(undo::decode(&expected), Ok(r));
+    }
     // An empty file is a valid copy.
     let empty = undo::Record {
-        used: false,
+        state: undo::State::Armed,
         path: String::from("/neofs/a"),
         data: Vec::new(),
     };
@@ -232,7 +239,7 @@ fn undo_record_rejects_malformed_bytes() {
     assert_eq!(undo::decode(&UNDO_NOTES[..15]), Err(Short));
     assert_eq!(bad(0, b'X'), Err(Magic));
     assert_eq!(bad(4, 2), Err(Version));
-    assert_eq!(bad(6, 2), Err(Used));
+    assert_eq!(bad(6, 3), Err(State));
     assert_eq!(bad(7, 1), Err(Reserved));
     assert_eq!(bad(11, 1), Err(Reserved));
     assert_eq!(bad(8, 0), Err(Length));
@@ -241,9 +248,172 @@ fn undo_record_rejects_malformed_bytes() {
     assert_eq!(bad(16, 0x0a), Err(Path));
     // Over the cap: refused both ways.
     let big = undo::Record {
-        used: false,
+        state: undo::State::Armed,
         path: String::from("/neofs/big"),
         data: vec![0; undo::DATA_MAX + 1],
     };
     assert_eq!(big.encode(), None);
+}
+
+/// #138 review (Dexter F2): APK1's decoder took a `..` path. Hand-laid by a
+/// separate script: picked, open, path length 2, path `..`.
+const PICKED_DOTDOT: [u8; 14] = [
+    0x41, 0x50, 0x4b, 0x31, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x2e, 0x2e,
+];
+/// And a hidden folder (Dexter F1, Chad 3): `/neofs/.arthur/memory/fact.mem`.
+const PICKED_HIDDEN: [u8; 42] = [
+    0x41, 0x50, 0x4b, 0x31, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x2f, 0x6e, 0x65, 0x6f,
+    0x66, 0x73, 0x2f, 0x2e, 0x61, 0x72, 0x74, 0x68, 0x75, 0x72, 0x2f, 0x6d, 0x65, 0x6d, 0x6f, 0x72,
+    0x79, 0x2f, 0x66, 0x61, 0x63, 0x74, 0x2e, 0x6d, 0x65, 0x6d,
+];
+
+#[test]
+fn apk1_refuses_paths_the_wm_would_never_lend() {
+    assert_eq!(decode(&PICKED_DOTDOT), Err(DecodeError::Path));
+    assert_eq!(decode(&PICKED_HIDDEN), Err(DecodeError::Path));
+    for path in [
+        "..",
+        "../x",
+        "relative.txt",
+        "/etc/passwd",
+        "/neofs/../.system/x",
+        "/neofs/a/../b",
+        "/neofs/./a",
+        "/neofs/.system/arthur-grants.json",
+        "/neofs/docs/.secret",
+        "/neofs/",
+    ] {
+        let mut out = Vec::new();
+        assert_eq!(
+            picked(path, false).encode(Mode::Open, &mut out),
+            Err(DecodeError::Path),
+            "{path}"
+        );
+        // And a record carrying it, built by hand, doesn't decode.
+        let mut b = PICKED_ONCE[..10].to_vec();
+        b.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        b.extend_from_slice(path.as_bytes());
+        assert_eq!(decode(&b), Err(DecodeError::Path), "{path}");
+    }
+}
+
+#[test]
+fn valid_path_refuses_every_hidden_component() {
+    for ok in [
+        "/neofs/a.txt",
+        "/neofs/docs/",
+        "/neofs/docs/a.txt",
+        "/neofs/a/b/c",
+        "/neofs/zz-two.txt",
+    ] {
+        assert!(valid_path(ok), "{ok}");
+    }
+    for bad in [
+        "/neofs/.arthur/memory/fact.mem",
+        "/neofs/.arthur/",
+        "/neofs/.system/actions.log",
+        "/neofs/docs/.private/secret.txt",
+        "/neofs/docs/.hidden",
+        "/neofs/..",
+        "/neofs/a/./b",
+        "/neofs//a",
+        "/neofs/",
+        "/neofs",
+        "/boot/x",
+        "neofs/a",
+        "/neofs/a\"b",
+        "/neofs/a\\b",
+        "/neofs/tab\there",
+    ] {
+        assert!(!valid_path(bad), "{bad}");
+    }
+    // Over the protocol's 255 bytes.
+    let long = std::format!("/neofs/{}", "a".repeat(250));
+    assert!(!valid_path(&long));
+}
+
+#[test]
+fn a_hidden_suggestion_opens_no_picker_folder() {
+    // Chad 3's inputs: neither a listing of .arthur/ nor of .private/.
+    assert_eq!(split_suggestion("/neofs/.arthur/memory/"), None);
+    assert_eq!(split_suggestion("/neofs/.arthur/memory/fact.mem"), None);
+    assert_eq!(split_suggestion("/neofs/.private/secret.txt"), None);
+    assert_eq!(split_suggestion("/neofs/docs/.x/y"), None);
+    assert_eq!(
+        split_suggestion("/neofs/docs/a.txt"),
+        Some(("/neofs/docs/", "a.txt"))
+    );
+}
+
+#[test]
+fn the_undo_copy_is_refused_on_any_failed_read() {
+    // Dexter F3: a read that fails is an error, never an end of file.
+    let mut calls = 0;
+    let first_fails = undo::read_all(|_| -5);
+    assert_eq!(first_fails, Err(undo::ReadError::Failed(-5)));
+    let partial_then_fails = undo::read_all(|buf| {
+        calls += 1;
+        if calls == 1 {
+            buf[..3].copy_from_slice(b"abc");
+            3
+        } else {
+            -5
+        }
+    });
+    assert_eq!(partial_then_fails, Err(undo::ReadError::Failed(-5)));
+    // A file read whole.
+    let mut parts = vec![&b"buy "[..], b"milk"].into_iter();
+    let whole = undo::read_all(|buf| match parts.next() {
+        Some(p) => {
+            buf[..p.len()].copy_from_slice(p);
+            p.len() as i64
+        }
+        None => 0,
+    });
+    assert_eq!(whole, Ok(b"buy milk".to_vec()));
+    assert_eq!(undo::read_all(|_| 0), Ok(Vec::new()));
+    // Over the cap.
+    let too_big = undo::read_all(|buf| buf.len() as i64);
+    assert_eq!(too_big, Err(undo::ReadError::TooLarge));
+}
+
+#[test]
+fn an_undo_record_must_name_a_lendable_path() {
+    let hidden = undo::Record {
+        state: undo::State::Armed,
+        path: String::from("/neofs/.system/arthur-grants.json"),
+        data: Vec::new(),
+    };
+    assert_eq!(hidden.encode(), None);
+    let mut b = UNDO_NOTES;
+    // "/neofs/notes.txt" -> "/neofs/.otes.txt"
+    b[16 + 7] = b'.';
+    assert_eq!(undo::decode(&b), Err(undo::DecodeError::Path));
+}
+
+#[test]
+fn without_standing_every_pick_is_for_this_request() {
+    // F4: image A offers no "whenever" until revoke exists (A0b).
+    let mut p = Picker::new(Mode::Open, "/neofs/", "a.txt", listing()).without_standing();
+    let rows = p.rows(4);
+    assert!(!rows.iter().any(|r| r.contains("whenever")), "{rows:?}");
+    assert_eq!(
+        rows.last().unwrap(),
+        "Up/Down choose   Enter pick   Esc cancel"
+    );
+    p.input(Input::ToggleStanding);
+    assert!(!p.standing());
+    assert_eq!(p.input(Input::Pick), Some(picked("/neofs/a.txt", false)));
+}
+
+#[test]
+fn the_read_only_switch_refuses_writes_and_undo_before_any_picker() {
+    // O6: the switch as a host-tested rule (1 read, 2 list, 3 write, 4 undo).
+    assert!(refused_before_picker(3, false));
+    assert!(refused_before_picker(4, false));
+    assert!(!refused_before_picker(1, false));
+    assert!(!refused_before_picker(2, false));
+    for action in 1..=4 {
+        assert!(!refused_before_picker(action, true));
+    }
 }

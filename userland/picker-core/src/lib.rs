@@ -132,16 +132,46 @@ pub struct Picker {
     entries: Vec<Entry>,
     selected: usize,
     standing: bool,
+    /// Whether "whenever" is offered at all (#138 review F4: not in image A
+    /// until revoke and the grants view exist, A0b).
+    standing_offered: bool,
+}
+
+/// A path the WM will list or lend (the owner's files only): absolute, under
+/// `/neofs/`, at least one component below it, printable ASCII without `"` or
+/// `\`, no empty, `.` or `..` component, and **no component that starts with
+/// a dot anywhere in it** (`.system/`, `.arthur/`, any hidden folder or file;
+/// #138 review: Dexter F1, Chad 3). A trailing `/` (a folder) is allowed.
+pub fn valid_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/neofs/") else {
+        return false;
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    !rest.is_empty()
+        && path.len() <= PATH_MAX
+        && path
+            .bytes()
+            .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+        && rest
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
+/// The WM's read-only switch (THINK-2026-10-30-l1.3 D7): with writes off, a
+/// write or an undo is refused before any picker (#138 review O6: the rule as a
+/// host-tested function).
+pub const fn refused_before_picker(action: u16, writes_on: bool) -> bool {
+    !writes_on && (action == Mode::Edit as u16 || action == 4)
 }
 
 /// Split a suggestion into the folder to show and the name to pre-select:
 /// `/neofs/a/b.txt` → (`/neofs/a/`, `b.txt`); a folder suggestion's trailing
 /// `/` is dropped first. `None` for anything not absolute under `/neofs/`.
 pub fn split_suggestion(suggestion: &str) -> Option<(&str, &str)> {
-    let trimmed = suggestion.strip_suffix('/').unwrap_or(suggestion);
-    if !trimmed.starts_with("/neofs/") {
+    if !valid_path(suggestion) {
         return None;
     }
+    let trimmed = suggestion.strip_suffix('/').unwrap_or(suggestion);
     let cut = trimmed.rfind('/')?;
     Some((&trimmed[..=cut], &trimmed[cut + 1..]))
 }
@@ -189,6 +219,7 @@ impl Picker {
             entries,
             selected,
             standing: false,
+            standing_offered: true,
         }
     }
 
@@ -198,6 +229,15 @@ impl Picker {
 
     pub fn standing(&self) -> bool {
         self.standing
+    }
+
+    /// The same picker without "Let Arthur use this whenever it needs to":
+    /// its row and key are not shown and Space does nothing, so every pick is
+    /// for this request only.
+    pub fn without_standing(mut self) -> Self {
+        self.standing_offered = false;
+        self.standing = false;
+        self
     }
 
     /// The selected entry's full path (`None`: nothing to pick).
@@ -225,7 +265,9 @@ impl Picker {
                 None
             }
             Input::ToggleStanding => {
-                self.standing = !self.standing;
+                if self.standing_offered {
+                    self.standing = !self.standing;
+                }
                 None
             }
             // Nothing to pick: Pick does nothing (only Cancel ends it).
@@ -260,14 +302,18 @@ impl Picker {
                 rows.push(row);
             }
         }
-        rows.push(String::from(if self.standing {
-            "[x] Let Arthur use this whenever it needs to"
+        if self.standing_offered {
+            rows.push(String::from(if self.standing {
+                "[x] Let Arthur use this whenever it needs to"
+            } else {
+                "[ ] Let Arthur use this whenever it needs to"
+            }));
+            rows.push(String::from(
+                "Up/Down choose   Space whenever   Enter pick   Esc cancel",
+            ));
         } else {
-            "[ ] Let Arthur use this whenever it needs to"
-        }));
-        rows.push(String::from(
-            "Up/Down choose   Space whenever   Enter pick   Esc cancel",
-        ));
+            rows.push(String::from("Up/Down choose   Enter pick   Esc cancel"));
+        }
         rows
     }
 }
@@ -303,8 +349,15 @@ pub enum DecodeError {
 }
 
 impl Outcome {
-    /// `APK1` for this outcome of a picker in `mode`.
-    pub fn encode(&self, mode: Mode, out: &mut Vec<u8>) {
+    /// `APK1` for this outcome of a picker in `mode`. `Err`: a picked path
+    /// that [`valid_path`] refuses (#138 review O5: encode is bounded like
+    /// decode).
+    pub fn encode(&self, mode: Mode, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        if let Outcome::Picked { path, .. } = self
+            && !valid_path(path)
+        {
+            return Err(DecodeError::Path);
+        }
         out.clear();
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -318,6 +371,7 @@ impl Outcome {
         out.push(0);
         out.extend_from_slice(&(path.len() as u16).to_le_bytes());
         out.extend_from_slice(path.as_bytes());
+        Ok(())
     }
 }
 
@@ -348,10 +402,13 @@ pub fn decode(bytes: &[u8]) -> Result<(Mode, Outcome), DecodeError> {
     let path = &bytes[HEADER_LEN..];
     match bytes[7] {
         0 => {
-            if len == 0 || !path.iter().all(|b| (0x20..0x7f).contains(b)) {
+            // #138 review F2: the path is checked component by component
+            // (absolute, under /neofs/, no `.`, `..` or hidden component).
+            let path = core::str::from_utf8(path).map_err(|_| DecodeError::Path)?;
+            if len == 0 || !valid_path(path) {
                 return Err(DecodeError::Path);
             }
-            let path = String::from(core::str::from_utf8(path).map_err(|_| DecodeError::Path)?);
+            let path = String::from(path);
             Ok((mode, Outcome::Picked { path, standing }))
         }
         1 => {

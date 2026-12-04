@@ -679,11 +679,11 @@ mod test {
         feature = "arthur-actions-test"
     )))]
     pub const UNLOCKS: u32 = 2;
-    /// `login_arthur_permission`, each boot: the two stall legs (the path's
-    /// and the intent's), then the lock with a prompt up (boot 1) or Super+L
-    /// (boot 2).
+    /// `login_arthur_permission`, each boot: the lock over a held cap (#138
+    /// review, Chad 5), the two stall legs (the path's and the intent's), then
+    /// the lock with a prompt up (boot 1) or Super+L (boot 2).
     #[cfg(feature = "arthur-actions-test")]
-    pub const UNLOCKS: u32 = 3;
+    pub const UNLOCKS: u32 = 4;
     #[cfg(any(
         feature = "lock-idle-test",
         feature = "lock-stall-test",

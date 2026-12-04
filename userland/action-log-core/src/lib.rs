@@ -83,6 +83,10 @@ pub const REFUSED_OPEN: u32 = 5;
 pub const REFUSED_NO_UNDO: u32 = 6;
 /// A0a: an undo with nothing of Arthur's left to undo (`Refused`, action 4).
 pub const REFUSED_NOTHING_TO_UNDO: u32 = 7;
+/// #138 review (Chad 7): a request whose path or intent never came whole.
+pub const REFUSED_INCOMPLETE: u32 = 8;
+/// #138 review (Chad 7): a request or a done naming another surface.
+pub const REFUSED_IDENTITY: u32 = 9;
 /// The log's chain was broken at the record whose index this record's
 /// sequence names; the chain carries on from the last good one (the bytes
 /// cut off are kept beside the log, [`BROKEN_PATH`]).
@@ -98,6 +102,9 @@ pub const REFUSED_TRUNCATED: u32 = 0xFFFF_FFFD;
 /// A `Done` whose cap the WM revoked without the client reporting it (its
 /// next request, or the session's end).
 pub const DONE_UNREPORTED: u32 = 0xFFFF_FFFF;
+/// #138 review (Chad 5): a `Done` whose cap the WM revoked because the lock
+/// engaged while it was still lent.
+pub const DONE_LOCKED: u32 = 0xFFFF_FFFE;
 /// Where a repair keeps the bytes it cut off the log.
 pub const BROKEN_PATH: &str = "/neofs/.system/actions.broken";
 

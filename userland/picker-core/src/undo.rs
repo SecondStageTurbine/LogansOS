@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | 0 | 4 | magic `AUN1` |
 //! | 4 | 2 | version 1 |
-//! | 6 | 1 | used: 0 can be undone, 1 already undone |
+//! | 6 | 1 | state: 0 armed (can be undone), 1 used, 2 pending (saved before its lend was logged; never undone) |
 //! | 7 | 1 | reserved, zero |
 //! | 8 | 2 | path length (1..=255) |
 //! | 10 | 2 | reserved, zero |
@@ -29,12 +29,56 @@ pub const HEADER_LEN: usize = 16;
 /// undo it, and a larger one is refused before the picker.
 pub const DATA_MAX: usize = 16 * 1024;
 
+/// Where an undo record is in its life (#138 review, Chad 6). The WM saves
+/// the copy **pending** before it lends the write, **arms** it only once the
+/// lend is in the action log, and marks it **used** before it restores. Only
+/// an armed record is undone, so a write whose lend was refused (or never
+/// logged) can't be undone, and an undo can't be replayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Armed = 0,
+    Used = 1,
+    Pending = 2,
+}
+
 /// One undo record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    pub used: bool,
+    pub state: State,
     pub path: String,
     pub data: Vec<u8>,
+}
+
+/// Why [`read_all`] gave no copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// A read returned an error (its errno, negative): the copy would be
+    /// partial, so there is none (#138 review F3).
+    Failed(i64),
+    /// The file is over [`DATA_MAX`].
+    TooLarge,
+}
+
+/// The whole of a file, through `read` (the WM's `sys_read` on its own
+/// handle): chunks of at most 4 KiB until a read returns 0. Any negative read
+/// is an error, never an end of file, and a file over [`DATA_MAX`] is refused.
+pub fn read_all(mut read: impl FnMut(&mut [u8]) -> i64) -> Result<Vec<u8>, ReadError> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = read(&mut chunk);
+        if n < 0 {
+            return Err(ReadError::Failed(n));
+        }
+        if n == 0 {
+            return Ok(data);
+        }
+        let n = (n as usize).min(chunk.len());
+        if data.len() + n > DATA_MAX {
+            return Err(ReadError::TooLarge);
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +86,7 @@ pub enum DecodeError {
     Short,
     Magic,
     Version,
-    Used,
+    State,
     Reserved,
     Length,
     Path,
@@ -51,17 +95,13 @@ pub enum DecodeError {
 impl Record {
     /// `AUN1` for this record. `None`: a path or data out of bounds.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        if self.path.is_empty()
-            || self.path.len() > crate::PATH_MAX
-            || !self.path.bytes().all(|b| (0x20..0x7f).contains(&b))
-            || self.data.len() > DATA_MAX
-        {
+        if !crate::valid_path(&self.path) || self.data.len() > DATA_MAX {
             return None;
         }
         let mut out = Vec::with_capacity(HEADER_LEN + self.path.len() + self.data.len());
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
-        out.push(u8::from(self.used));
+        out.push(self.state as u8);
         out.push(0);
         out.extend_from_slice(&(self.path.len() as u16).to_le_bytes());
         out.extend_from_slice(&[0, 0]);
@@ -83,10 +123,11 @@ pub fn decode(bytes: &[u8]) -> Result<Record, DecodeError> {
     if u16::from_le_bytes([bytes[4], bytes[5]]) != VERSION {
         return Err(DecodeError::Version);
     }
-    let used = match bytes[6] {
-        0 => false,
-        1 => true,
-        _ => return Err(DecodeError::Used),
+    let state = match bytes[6] {
+        0 => State::Armed,
+        1 => State::Used,
+        2 => State::Pending,
+        _ => return Err(DecodeError::State),
     };
     if bytes[7] != 0 || bytes[10] != 0 || bytes[11] != 0 {
         return Err(DecodeError::Reserved);
@@ -100,13 +141,14 @@ pub fn decode(bytes: &[u8]) -> Result<Record, DecodeError> {
     {
         return Err(DecodeError::Length);
     }
-    let path = &bytes[HEADER_LEN..HEADER_LEN + path_len];
-    if !path.iter().all(|b| (0x20..0x7f).contains(b)) {
+    let path = core::str::from_utf8(&bytes[HEADER_LEN..HEADER_LEN + path_len])
+        .map_err(|_| DecodeError::Path)?;
+    if !crate::valid_path(path) {
         return Err(DecodeError::Path);
     }
     Ok(Record {
-        used,
-        path: String::from(core::str::from_utf8(path).map_err(|_| DecodeError::Path)?),
+        state,
+        path: String::from(path),
         data: bytes[HEADER_LEN + path_len..].to_vec(),
     })
 }
