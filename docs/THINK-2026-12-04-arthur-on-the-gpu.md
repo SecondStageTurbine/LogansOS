@@ -466,7 +466,7 @@ is Intel-specific: GuC, PPGTT, execlists and `ocloc` binaries stay inside `accel
 
 | The driver must provide | Already in the trait? | Notes |
 |---|---|---|
-| `descriptor()`: device, memory kind (**shared** with the CPU, or **own VRAM**), and a bandwidth hint | mostly: `AccelDescriptor` already has `memory: AccelMemoryKind` (`Shared` / `Discrete` / `HostOnly`) | add only a bandwidth hint, which the tier picker (§2.10) reads |
+| `descriptor()`: device, memory kind (**shared** with the CPU, or **own VRAM**), and a bandwidth hint | partly: `AccelDescriptor` has `memory: AccelMemoryKind` (`HostRam` / `DeviceArena` / `DmaBuffer`), which says where storage lives, not whether the device shares the CPU's memory | add a shared-or-own-VRAM flag and a bandwidth hint, which the tier picker (§2.10) and the residency layer read |
 | `capacity_bytes()` for residency | yes | VRAM size on a discrete GPU; `None` on shared memory |
 | `alloc` / `free` / `copy_to_device` / `copy_from_device` | yes | on shared memory, the residency layer maps weights without copying; on VRAM it copies once at load |
 | Submission **by operation, not by binary**: new `ComputePipeline` variants (`MatVecQ8_0`, `GemmQ8_0`, `RmsNorm`, `Rope`, `GqaAttentionCached`, `Swiglu`, `Add`, `Logits`), each defined by the CPU code as its reference | the mechanism yes (`submit_compute_pipeline`); the variants no | the existing `ComputePipeline` is already op-level (`SeparableBlur`), not a blob. Each driver ships its own pinned binaries for each op (OpenCL C via `ocloc` for Intel, its ISA for the others) |
