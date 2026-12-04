@@ -1786,6 +1786,16 @@ mod tests {
         assert!(!granted_matches(true, 0b01, 0b11));
         assert!(!granted_matches(true, 0b111, 0b11));
         assert!(!granted_matches(false, 0b11, 0b11));
+        // The meta mirror bits (GRANT_RESERVED, DERIVE_RESERVED,
+        // RETYPE_RESERVED) are the cap's, not file rights: as a received
+        // file handle reports them (the boot run's 0x0100_0003).
+        assert!(granted_matches(true, 0x0100_0003, 0b11));
+        assert!(granted_matches(true, 0x0700_0003, 0b11));
+        // MOUNT (bit 27), EXECUTE (bit 4) or MMAP (bit 5) are file rights:
+        // beyond what was asked.
+        assert!(!granted_matches(true, 0x0800_0003, 0b11));
+        assert!(!granted_matches(true, 0b1_0011, 0b11));
+        assert!(!granted_matches(true, 0b10_0011, 0b11));
     }
 
     /// The editor's name note, byte for byte: `[len, name...]`, zero after.

@@ -5330,10 +5330,16 @@ mod apps {
                 libneo::meta_rights::USE | libneo::meta_rights::GRANT,
                 rights,
             );
-            let file = link
-                .recv_grant(surface, ceiling)
-                .map_err(|_| refused(STATUS_OPEN_WITH_HANDLE))?;
-            let matches = libneo::sys_handle_info(file.0).is_ok_and(|info| {
+            let file = link.recv_grant(surface, ceiling).map_err(|errno| {
+                Line::new()
+                    .s(b"DESKTOP apps open-with grant errno=")
+                    .i(errno)
+                    .s(b"\n")
+                    .emit();
+                refused(STATUS_OPEN_WITH_HANDLE)
+            })?;
+            let info = libneo::sys_handle_info(file.0);
+            let matches = info.is_ok_and(|info| {
                 libneo::atrium_launch::granted_matches(
                     info.kind == libneo::handle_info::HandleKind::File,
                     info.file_rights,
@@ -5341,6 +5347,15 @@ mod apps {
                 ) && info.cap_meta & libneo::meta_rights::GRANT != 0
             });
             if !matches {
+                if let Ok(info) = info {
+                    Line::new()
+                        .s(b"DESKTOP apps open-with handle file_rights=")
+                        .n(u64::from(info.file_rights))
+                        .s(b" meta=")
+                        .n(u64::from(info.cap_meta))
+                        .s(b"\n")
+                        .emit();
+                }
                 let _ = libneo::sys_close(libneo::FileHandle(file.0));
                 return Err(refused(STATUS_OPEN_WITH_HANDLE));
             }

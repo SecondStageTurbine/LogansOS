@@ -457,7 +457,11 @@ fn ask(
         // GRANT too, so the broker can lend it on to the app; never more
         // file rights than the request named.
         let offered = CapRights::new(meta_rights::USE | meta_rights::GRANT, rights as u8);
-        if sys_grant(surface, Handle(file.0), offered) != 0 {
+        let granted = sys_grant(surface, Handle(file.0), offered);
+        if granted != 0 {
+            let mut line: Vec<u8> = Vec::from(&b"FILES open-with grant errno=-"[..]);
+            push_dec(&mut line, granted.unsigned_abs());
+            log(&line);
             return window::STATUS_HANDLE;
         }
         got = sys_recv(surface, &mut bytes);

@@ -394,10 +394,18 @@ pub const fn judge_open_with(module_id: u32, rights: u32) -> Result<u8, u32> {
     }
 }
 
+/// The bits of a handle's `file_rights` that mirror its cap meta-rights
+/// (`FileRights::GRANT_RESERVED`, `DERIVE_RESERVED`, `RETYPE_RESERVED`: bits
+/// 24-26, the kernel's `file_cap_logic`), not rights on the file.
+#[cfg(feature = "atrium-open-with")]
+pub const FILE_RIGHTS_META_MIRROR: u32 = 0b111 << 24;
+
 /// Whether the handle the broker received is the one Files promised: a file
-/// (`kind_is_file`) with exactly the rights the request named. Anything else
-/// (fewer rights, a directory scope, another kind) is refused and dropped.
+/// (`kind_is_file`) with exactly the file rights the request named (the meta
+/// mirror bits aside; the broker checks GRANT in the cap's meta). Anything
+/// else (fewer rights, more, a directory scope, another kind) is refused and
+/// dropped.
 #[cfg(feature = "atrium-open-with")]
 pub const fn granted_matches(kind_is_file: bool, file_rights: u32, asked: u8) -> bool {
-    kind_is_file && file_rights == asked as u32
+    kind_is_file && file_rights & !FILE_RIGHTS_META_MIRROR == asked as u32
 }

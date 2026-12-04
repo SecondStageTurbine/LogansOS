@@ -942,7 +942,12 @@ const DESKTOP_FILES_OPEN_WITH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(DESKTOP_FILES_SHOWN_PROMPT, &[HMP_DOWN, b'\n']),
     step(b"FILES message=|No app can open this.|", &[HMP_END, b'\n']),
     step(b"FILES open-with status=41", b"\n"),
-    step(b"FILES open-with status=40", b"\n"),
+    // The pointer (at the screen centre since boot) leaves the window first,
+    // so the captures hold only the clients' pixels.
+    step(
+        b"FILES open-with status=40",
+        &[HMP_POINTER_OFF_WINDOW, HMP_PAUSE_1S, b'\n'],
+    ),
     step(
         DESKTOP_EDITOR_SHOWN_PROMPT,
         &[HMP_CTRL_END, b'a', b'b', b'c', HMP_CTRL_S],
@@ -27403,8 +27408,9 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             s("DESKTOP apps open-with granted rights=3"),
             s("DESKTOP apps editor prepared n=0 file=yes from=files"),
             s("DESKTOP apps editor spawn n=0 file=yes"),
-            s("DESKTOP apps client connected client=4"),
+            // The lend runs inside the connect, before its log line.
             s("DESKTOP apps editor file lent rights=3"),
+            s("DESKTOP apps client connected client=4"),
             s("DESKTOP apps front client=4 via=launch"),
             s("DESKTOP apps open-with status=0"),
             s("DESKTOP apps client ended client=4 value=0"),
@@ -27454,7 +27460,8 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             &serial,
             0,
             DESKTOP_FILES_EDITOR_REL,
-            EditorView::Text { rows: 3 },
+            // `Hello`, `world`, and the empty last line after the CRLF.
+            EditorView::Text { rows: 2 },
         )?;
         files_window_matches(scenario, &serial, DESKTOP_FILES_RELIST_REL, Some(4), false)?;
         let row = tree
