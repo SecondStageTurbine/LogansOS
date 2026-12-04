@@ -9,7 +9,8 @@
 //!   turn it served and the NAL1 record it came from. [`Entry::encode`] /
 //!   [`decode`] are `AVM2`, its canonical bytes (hand-laid example in the
 //!   THINK and in `tests.rs`).
-//! - [`GrantId`] and [`RevokeResult`]: what a hand revoke names and returns.
+//! - [`GrantId`] and [`RevokeResult`]: what a hand revoke names and returns;
+//!   [`revoke`]: what it does, in every case.
 //! - [`VaultState`]: the vault's state as plain data, never its contents.
 //! - [`confirm`]: the view model of a consequential-act confirm (A5.1).
 
@@ -21,6 +22,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod confirm;
+pub mod revoke;
 
 pub const MAGIC: [u8; 4] = *b"AVM2";
 pub const VERSION: u16 = 2;
@@ -253,6 +255,9 @@ pub enum RevokeResult {
     Revoked,
     /// It was already gone (revoked, done, or never there).
     NotFound,
+    /// The grant record couldn't be read or rewritten: any cap lent from it
+    /// was revoked, but its entry may still stand (A0b-2, [`revoke`]).
+    Failed,
 }
 
 /// The vault's state as plain data: never anything from inside it.
