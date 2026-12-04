@@ -336,6 +336,56 @@ pub const QTD_ALT_NEXT: usize = 0x04;
 pub const QTD_TOKEN: usize = 0x08;
 pub const QTD_BUFFER0: usize = 0x0c;
 
+/// The high dwords of the five buffer pointers, used when the controller is
+/// 64-bit capable (HCCPARAMS bit 0): both headers lay them out after the five
+/// low words (`qtd_buffer_hi[5]`), so a qTD is 0x34 bytes and the QH overlay's
+/// high words start at QH + 0x30. A 32-bit controller ignores them; we always
+/// write them (zero when addressing is low).
+pub const QTD_BUFFER_HI0: usize = 0x20;
+/// Bytes one qTD occupies with the 64-bit words: 13 dwords.
+pub const QTD_BYTES_64: usize = 0x34;
+/// Bytes one QH occupies with the 64-bit overlay: 4 dwords plus a qTD.
+pub const QH_BYTES_64: usize = QH_OVERLAY + QTD_BYTES_64;
+
+/// How the controller reaches the DMA arena (trap E6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addressing {
+    /// The whole arena is below 4 GiB: 32-bit pointers, CTRLDSSEGMENT 0.
+    Low,
+    /// The arena is in the 4 GiB segment whose upper 32 bits these are; the
+    /// controller is 64-bit capable, so CTRLDSSEGMENT takes them and every
+    /// buffer pointer's high word is set to them.
+    Segment(u32),
+}
+
+/// Why the controller can't reach the arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressingRefusal {
+    /// The arena is above 4 GiB and the controller has only 32-bit pointers.
+    AboveFourGib,
+    /// The arena spans a 4 GiB boundary: no single segment covers it.
+    SpansSegments,
+}
+
+/// Decide the addressing for an arena of `len` bytes at physical `base`.
+pub const fn addressing(
+    base: u64,
+    len: u64,
+    addr64: bool,
+) -> Result<Addressing, AddressingRefusal> {
+    let last = base + len - 1;
+    if last < (1u64 << 32) {
+        return Ok(Addressing::Low);
+    }
+    if !addr64 {
+        return Err(AddressingRefusal::AboveFourGib);
+    }
+    if base >> 32 != last >> 32 {
+        return Err(AddressingRefusal::SpansSegments);
+    }
+    Ok(Addressing::Segment((base >> 32) as u32))
+}
+
 /// The five qTD buffer-pointer words for a transfer starting at physical
 /// `addr` (below 4 GiB): page 0 carries the offset, pages 1-4 are the
 /// following page boundaries.
