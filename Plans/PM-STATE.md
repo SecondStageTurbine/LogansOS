@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 11:10 UTC, `main` @ `a392ac20` (+ this file).
+**Last updated:** 2026-12-04 12:20 UTC, `main` @ `bd97983d` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -87,33 +87,33 @@ box. The PM session still can't dispatch the "M910q ops" workflow (the private r
 with API access was denied), so relay 446 does the first setup.
 
 **Muse stand-in (J.c., 2026-12-04):** when a security review is due and J.c. is away, send it to a DeepSeek reviewer
-or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
+or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 458.**
+**Next relay number: 460.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 457 | Atlas | #153 no test-only feature in a product image | queued |
+| 458 | Dexter | #138 A0a code review at `c1333a09` | queued |
+| 459 | Chad (Daybreak Blue) | #138 security read, **standing in for Muse** | queued |
 
 Relays 441-456 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
-batch of one, and they go one after another, because each landing moves the base. **#129 landed as `23873a79` (2026-12-04 10:00 UTC). Now #114; next, in priority order: #138 once reviewed (Seat M waits on it), the quick-tier four as one batch once reviewed, #133, #110, #134, #140, #143, #139.**
+batch of one, and they go one after another, because each landing moves the base. **#129 landed as `23873a79` (10:00 UTC) and #114 as `bd97983d` (12:15 UTC). Now the quick batch 141/144/145; next, in priority order: #138 once reviewed (Seat M waits on it), the quick-tier four as one batch once reviewed, #133, #110, #134, #140, #143, #139.**
 Dispatch the next the moment the previous lands:
 `gh api -X POST repos/SecondStageTurbine/LogansOS/actions/workflows/ci.yml/dispatches -f ref=main -f 'inputs[tier]=full' -f 'inputs[batch]=<PR>'`.
 
 | PR | Lane | Head | State |
 |---|---|---|---|
-| #114 | OT-88 F1a | `33708872` | **Batch gate running: run 47311985053** (base `23873a79`). All reviews pass. Land on "Merge evidence: yes", then dispatch the next batch. |
 | #110 | OT-100 R3 | `c51306b1` | **Cleared** (Chad 441, Muse). Full-alone. After it lands, add the CP-115 row from #102's last comment. |
 | #102 | OT-103 OT-tick-1 | `6054c744` | **Cleared** (Janus 442, 454). Full-alone. |
 | #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
-| #141 | OT-123 storage line | `c1100737` | **Cleared** (Depak 451). Quick tier. |
-| #144, #145 | OT-123 CPUID guards, USB summary | `9a1b78ea`, `3af26704` | Code passes (451). **Body fix only:** add the prior-art section; the PM verifies. Then batch `141 144 145` in ONE quick-tier run. |
-| #138 | OT-125 A0a (Arthur's actions in image A) | `c1333a09` | Waiting on Seat L's green report. Then Dexter's review and a Muse stand-in read. **Seat M's I1b waits on it: priority once reviewed.** |
+| #141, #144, #145 | OT-123 small fixes | `c1100737`, `9a1b78ea`, `3af26704` | **Batch gate running: run 47332419924** (base `bd97983d`, batch `141 144 145`). All reviewed (Depak 451); the two prior-art sections were added and the PM verified them. Land all three on "Merge evidence: yes". |
+| #138 | OT-125 A0a (Arthur's actions in image A) | `c1333a09` | 4 shards green. Relays 458 (Dexter) and 459 (the Muse stand-in). **Seat M's I1b waits on it: next in the queue once reviewed.** |
 | #133 | OT-127 I0 Workfield | `e55d29de` | **Fixing** (Jarvis 450): geometry must follow a moved window; member identity and client-death removal. Then Jarvis re-checks. |
 | #151 | OT-61 S3a | `a5a65a18` | **Fixing** (Janus 455): shut WebRender down synchronously; the BGRA oracle as byte literals. Then Janus re-checks. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
@@ -123,7 +123,7 @@ Dispatch the next the moment the previous lands:
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | Relay 457 (Atlas). |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
-Landed 2026-12-04: #129 (browser S2, `23873a79`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
+Landed 2026-12-04: #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
 
 **The landing queue is the bottleneck.** About a dozen full-alone PRs are open (#114, #110, #102, #134, #152, #138, #133, #151, #140, #143, #139, #153), at about two hours of batch run each, one after another. Proposal for J.c.: let full-alone PRs that don't touch the SMP core share a batch of up to four (the batch run still tests the composed tree on all 4 shards, and the bisect legs find the owner of a red); SMP-core PRs stay alone. It needs his OK and a change to the plan job.
 
