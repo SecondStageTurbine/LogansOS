@@ -28,6 +28,10 @@ pub const HEADER_LEN: usize = 16;
 /// The largest file whose write the WM will lend: it must keep a copy to
 /// undo it, and a larger one is refused before the picker.
 pub const DATA_MAX: usize = 16 * 1024;
+/// The largest valid record: the header, the longest path, the largest copy
+/// (#138 re-check, Dexter N1: the read-back bound is the record's, not the
+/// data's).
+pub const RECORD_MAX: usize = HEADER_LEN + crate::PATH_MAX + DATA_MAX;
 
 /// Where an undo record is in its life (#138 review, Chad 6). The WM saves
 /// the copy **pending** before it lends the write, **arms** it only once the
@@ -55,14 +59,15 @@ pub enum ReadError {
     /// A read returned an error (its errno, negative): the copy would be
     /// partial, so there is none (#138 review F3).
     Failed(i64),
-    /// The file is over [`DATA_MAX`].
+    /// The file is over the caller's bound.
     TooLarge,
 }
 
 /// The whole of a file, through `read` (the WM's `sys_read` on its own
 /// handle): chunks of at most 4 KiB until a read returns 0. Any negative read
-/// is an error, never an end of file, and a file over [`DATA_MAX`] is refused.
-pub fn read_all(mut read: impl FnMut(&mut [u8]) -> i64) -> Result<Vec<u8>, ReadError> {
+/// is an error, never an end of file, and a file over `max` bytes is refused
+/// ([`DATA_MAX`] for a file to copy, [`RECORD_MAX`] for a record).
+pub fn read_all(max: usize, mut read: impl FnMut(&mut [u8]) -> i64) -> Result<Vec<u8>, ReadError> {
     // The chunk is the Vec's own tail (heap), never a stack buffer: the WM
     // calls this from deep in its request path (#138 local run: a 4 KiB stack
     // chunk inlined there overflowed the WM's stack under the lock screen).
@@ -80,7 +85,7 @@ pub fn read_all(mut read: impl FnMut(&mut [u8]) -> i64) -> Result<Vec<u8>, ReadE
         if n == 0 {
             return Ok(data);
         }
-        if data.len() > DATA_MAX {
+        if data.len() > max {
             return Err(ReadError::TooLarge);
         }
     }

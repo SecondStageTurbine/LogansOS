@@ -312,7 +312,13 @@ const PERMISSION1: &[SerialScriptStep] = &[
     // Super+L must revoke it (Arthur's later read through it fails).
     step(b"DESKTOP arthur lock hold armed", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
-    step(b"DESKTOP arthur lock hold read=", b"\x80stall\n"),
+    step(b"DESKTOP arthur lock hold read=", b"\x80lockqueue\n"),
+    // #138 re-check (Chad 2): a kept cap, Super+L, then a request whose path
+    // isn't UTF-8, sent behind the lock: the lock's transition revoked the
+    // cap, and the refusal is recorded. The unlock waits for Arthur's result.
+    step(b"DESKTOP arthur lock queue armed", &[PAUSE, HMP_SUPER_L]),
+    step(b"DESKTOP arthur lock queue status=", P1),
+    step(b"LOCK unlocked", b"\x80stall\n"),
     // #248 bounce F1: a header without its path; Super+L must still lock,
     // and the lock screen still unlock, while the WM waits for it.
     step(
@@ -407,6 +413,16 @@ const PERMISSION2: &[SerialScriptStep] = &[
         &[PAUSE, HMP_SUPER_L],
     ),
     step(b"LOCK prompt=password", P1),
+    // #138 re-check (Chad 3), last (it ends Arthur's session): the owner
+    // picks, Arthur holds the lend's ready 3 s, Super+L lands meanwhile. The
+    // WM grants nothing; the unlock waits for its refusal.
+    step(b"LOCK unlocked", b"\x80lenddelay\n"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/notes.txt",
+        PICK_ONCE,
+    ),
+    step(b"DESKTOP arthur lend delay armed", &[PAUSE, HMP_SUPER_L]),
+    step(b"PERMISSION lend refused reason=locked", P1),
 ];
 
 // `\x80` is `HMP_PAUSE_1S` (a byte string can't name the const).
@@ -1489,11 +1505,22 @@ fn arthur_permission(
             // #138 review (Chad 5): the lock revokes a cap Arthur still holds.
             "PERMISSION lent from record action=read path=/neofs/todo.txt",
             "DESKTOP arthur lock hold armed",
-            "LOCK locked reason=sak",
+            // #138 re-check: the lock's own transition revokes it, first.
             "PERMISSION lent revoked reason=lock action=read path=/neofs/todo.txt",
+            "LOCK locked reason=sak",
             "LOCK unlocked failures=0",
             "DESKTOP arthur lock hold read=-",
             "PERMISSION done outcome=0 revoked=none",
+            // #138 re-check (Chad 2): a kept cap, Super+L, then a request
+            // whose path isn't UTF-8, behind the lock. The lock revoked the
+            // cap; the refusal is answered and recorded; the cap reads nothing.
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "DESKTOP arthur lock queue armed",
+            "PERMISSION lent revoked reason=lock action=read path=/neofs/todo.txt",
+            "LOCK locked reason=sak",
+            "PERMISSION refused reason=encoding action=read path=?",
+            "DESKTOP arthur lock queue status=33 read=-",
+            "LOCK unlocked failures=0",
             // #248 bounce F1: a header without its path; the lock engages
             // and unlocks while the WM waits, then the request is refused.
             "DESKTOP arthur permission stall sent",
@@ -1592,14 +1619,23 @@ fn arthur_permission(
         rn,
     );
     let (g, rg) = ("/neofs/nolg.txt", "read /neofs/nolg.txt");
-    // Asked; the Always isn't appended (the test fails it).
+    // Asked; the Always isn't appended (the test fails it), and the lend's
+    // refusal is (#138 re-check: every refusal leaves a record).
     log.push(Asked, 1, 0, g, rg);
+    log.push(Refused, 1, action_log_core::REFUSED_UNLOGGED, g, rg);
     log.push(Asked, 1, 0, g, rg);
     log.push(AllowedOnce, 1, 0, g, rg);
     log.push(Done, 1, 0, g, rg);
     // #138 review (Chad 6): the write's Always isn't appended (the test fails
     // it), and the undo after it finds nothing to undo.
     log.push(Asked, 3, 0, g, "write /neofs/nolg.txt x");
+    log.push(
+        Refused,
+        3,
+        action_log_core::REFUSED_UNLOGGED,
+        g,
+        "write /neofs/nolg.txt x",
+    );
     log.push(
         Refused,
         4,
@@ -1636,10 +1672,18 @@ fn arthur_permission(
     let lock_hold = |log: &mut ActionLog| {
         log.push(LentFromRecord, 1, 0, t, "lockhold");
         log.push(Done, 1, action_log_core::DONE_LOCKED, t, "lockhold");
+    };
+    let stalls = |log: &mut ActionLog| {
         log.push(Refused, 1, action_log_core::REFUSED_INCOMPLETE, "", "");
         log.push(Refused, 1, action_log_core::REFUSED_INCOMPLETE, "/", "");
     };
     lock_hold(&mut log);
+    // #138 re-check (Chad 2): the cap kept across Super+L, ended by the lock;
+    // then the request behind the lock, its non-UTF-8 path recorded as `?`.
+    log.push(LentFromRecord, 1, 0, t, "lockqueue");
+    log.push(Done, 1, action_log_core::DONE_LOCKED, t, "lockqueue");
+    log.push(Refused, 1, action_log_core::REFUSED_PATH, "?", "");
+    stalls(&mut log);
     log.push(Asked, 1, 0, e, "escapewait");
     log.push(AllowedOnce, 1, 0, e, "escapewait");
     log.push(Done, 1, 0, e, "escapewait");
@@ -1724,8 +1768,9 @@ fn arthur_permission(
             // #138 review (Chad 5): the lock revokes a cap Arthur still holds.
             "PERMISSION lent from record action=read path=/neofs/todo.txt",
             "DESKTOP arthur lock hold armed",
-            "LOCK locked reason=sak",
+            // #138 re-check: the lock's own transition revokes it, first.
             "PERMISSION lent revoked reason=lock action=read path=/neofs/todo.txt",
+            "LOCK locked reason=sak",
             "LOCK unlocked failures=0",
             "DESKTOP arthur lock hold read=-",
             "PERMISSION done outcome=0 revoked=none",
@@ -1742,6 +1787,18 @@ fn arthur_permission(
             "PERMISSION refused reason=incomplete",
             "DESKTOP arthur permission intent stall status=33",
             "LOCK locked reason=sak",
+            // #138 re-check (Chad 3): the owner picks; Arthur holds the lend;
+            // Super+L lands meanwhile; the lock's transition revokes the cap
+            // and the WM grants nothing (Arthur's session is contained).
+            "LOCK unlocked failures=0",
+            "PERMISSION picker action=read path=/neofs/notes.txt",
+            "PERMISSION picked path=/neofs/notes.txt standing=0",
+            "PERMISSION answer=once action=read path=/neofs/notes.txt",
+            "DESKTOP arthur lend delay armed",
+            "PERMISSION lent revoked reason=lock action=read path=/neofs/notes.txt",
+            "LOCK locked reason=sak",
+            "PERMISSION lend refused reason=locked",
+            "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],
         "boot 2: the path allowed Always is lent from the record, with no prompt; a request stalled on its path or its intent can't keep the idle lock out",
@@ -1749,6 +1806,12 @@ fn arthur_permission(
     log.push(LentFromRecord, 1, 0, t, rt);
     log.push(Done, 1, 0, t, rt);
     lock_hold(&mut log);
+    stalls(&mut log);
+    // #138 re-check (Chad 3): lent once on the owner's pick, never granted
+    // (the lock engaged in the handshake), ended by the lock.
+    log.push(Asked, 1, 0, n, "lenddelay");
+    log.push(AllowedOnce, 1, 0, n, "lenddelay");
+    log.push(Done, 1, action_log_core::DONE_LOCKED, n, "lenddelay");
     require_serial_sequence(
         scenario,
         &second,
@@ -1764,9 +1827,19 @@ fn arthur_permission(
     absent(
         scenario,
         &second,
-        "PERMISSION picker",
+        "PERMISSION picker action=read path=/neofs/todo.txt",
         "a recorded grant must not prompt again",
     )?;
+    // The one picker boot 2 has is #138 re-check's held lend (notes.txt,
+    // never recorded).
+    let serial = read_serial(&second)?;
+    if serial.matches("PERMISSION picker action=").count() != 1 {
+        return Err(format!(
+            "`{}` boot 2: exactly one picker expected (the held lend's notes.txt); serial={}",
+            scenario.name,
+            second.serial_log.display()
+        ));
+    }
     Ok(())
 }
 

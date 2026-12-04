@@ -1181,6 +1181,11 @@ impl ArthurSurface {
 /// surface (`FLIP_IDENTITY`).
 #[cfg(feature = "desktop-actions-probe")]
 pub static HOLD_PATH_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// #138 re-check (Chad 3): the next lent `OP_PERMISSION` waits this long
+/// after the picked path, before the lend's ready (a Super+L lands while the
+/// WM waits for it), and logs `DESKTOP arthur lend delay armed` first.
+#[cfg(feature = "desktop-actions-probe")]
+pub static HOLD_LEND_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "desktop-actions-probe")]
 pub static FLIP_IDENTITY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -1262,6 +1267,19 @@ impl ArthurSurface {
         let picked = core::str::from_utf8(&picked[..n as usize])
             .map(alloc::string::String::from)
             .map_err(|_| 47)?;
+        #[cfg(feature = "desktop-actions-probe")]
+        {
+            let hold = HOLD_LEND_NS.swap(0, core::sync::atomic::Ordering::Relaxed);
+            if hold != 0 {
+                crate::stage_b_log_bytes(b"DESKTOP arthur lend delay armed");
+                crate::stage_b_log_newline();
+            }
+            let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+            let until = now().saturating_add(hold);
+            while hold != 0 && now() < until {
+                libneo::sys_sched_yield();
+            }
+        }
         let mut offer = [0u8; 1];
         if sys_recv(self.surface, &mut offer) != 1
             || offer[0] != b'O'
@@ -1274,6 +1292,29 @@ impl ArthurSurface {
             return Err(47);
         }
         Ok((status, Some((cap, picked))))
+    }
+
+    /// Boot test (`desktop-actions-probe`, #138 re-check, Chad 5): a read
+    /// request for `path`, any bytes (UTF-8 or not), with no intent; the
+    /// reply's status. A refusal lends nothing, so nothing follows it.
+    #[cfg(feature = "desktop-actions-probe")]
+    pub fn permission_raw(&mut self, path: &[u8]) -> Result<u32, i32> {
+        use libneo::atrium_protocol::{OP_PERMISSION, PERMISSION_READ, Permission};
+        let request_id = self.next_request_id();
+        let request = Request::Permission(Permission {
+            identity: self.identity,
+            action: PERMISSION_READ,
+            path_len: path.len() as u16,
+            intent_len: 0,
+        });
+        if !send_request(self.surface, request_id, request)
+            || sys_send(self.surface, path) != path.len() as i64
+        {
+            return Err(49);
+        }
+        recv_reply(self.surface, OP_PERMISSION, request_id)
+            .map(|reply| reply.status)
+            .ok_or(49)
     }
 
     /// Boot test (`desktop-actions-probe`): an `OP_PERMISSION` header for a

@@ -421,6 +421,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Mode, Outcome), DecodeError> {
     }
 }
 
+pub mod refusal;
 pub mod undo;
 
 #[cfg(test)]

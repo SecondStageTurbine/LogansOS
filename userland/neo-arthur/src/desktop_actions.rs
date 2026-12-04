@@ -268,6 +268,30 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             }
             Err(code) => Some(code),
         },
+        // #138 re-check (Chad 2): with a cap lent from the record and kept,
+        // the owner's Super+L, then a request whose path isn't UTF-8 (byte
+        // 0xff). The refusal must be recorded, and the kept cap dead.
+        "lockqueue" => match lock_queue(surface) {
+            Ok(()) => {
+                reply.extend_from_slice(b"(lock queue probe answered)");
+                Some(0)
+            }
+            Err(code) => Some(code),
+        },
+        // #138 re-check (Chad 3): after the owner's pick, Arthur holds the
+        // lend's ready 3 s (the script's Super+L lands meanwhile, inside the
+        // WM's 5 s wait); the WM must not grant once the lock engaged.
+        "lenddelay" => {
+            crate::showcase_surface::HOLD_LEND_NS
+                .store(3_000_000_000, core::sync::atomic::Ordering::Relaxed);
+            let action = DesktopAction::Read {
+                path: "/neofs/notes.txt",
+            };
+            match respond(surface, action, "lenddelay", reply) {
+                Ok(()) => Some(0),
+                Err(code) => Some(code),
+            }
+        }
         "badidentity" => match bad_identity(surface) {
             Ok(()) => {
                 reply.extend_from_slice(b"(identity probe answered)");
@@ -303,6 +327,40 @@ fn lock_hold(surface: &mut ArthurSurface) -> Result<(), i32> {
     crate::stage_b_log_i64(read);
     crate::stage_b_log_newline();
     let _ = surface.permission_done(0)?;
+    let _ = libneo::sys_close(file);
+    Ok(())
+}
+
+/// #138 re-check (Chad 2): a read of todo.txt lent from the record and
+/// kept; `DESKTOP arthur lock queue armed`; 6 s for the script's Super+L;
+/// then a read request for the one byte 0xff, sent behind the lock. Logs
+/// `DESKTOP arthur lock queue status=S read=N`: the refusal's status, and the
+/// kept cap's read (negative: the lock revoked it).
+#[cfg(feature = "desktop-actions-probe")]
+fn lock_queue(surface: &mut ArthurSurface) -> Result<(), i32> {
+    let (status, lent) = surface.permission(READ, "/neofs/todo.txt", "lockqueue", rights(READ))?;
+    let Some((cap, _)) = lent else {
+        crate::stage_b_log_bytes(b"DESKTOP arthur lock queue lend status=");
+        crate::stage_b_log_u64(u64::from(status));
+        crate::stage_b_log_newline();
+        return Ok(());
+    };
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock queue armed");
+    crate::stage_b_log_newline();
+    let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+    let until = now().saturating_add(6_000_000_000);
+    while now() < until {
+        libneo::sys_sched_yield();
+    }
+    let status = surface.permission_raw(&[0xff])?;
+    let file = FileHandle(cap.0);
+    let mut byte = [0u8; 1];
+    let read = libneo::sys_read(file, &mut byte);
+    crate::stage_b_log_bytes(b"DESKTOP arthur lock queue status=");
+    crate::stage_b_log_u64(u64::from(status));
+    crate::stage_b_log_bytes(b" read=");
+    crate::stage_b_log_i64(read);
+    crate::stage_b_log_newline();
     let _ = libneo::sys_close(file);
     Ok(())
 }

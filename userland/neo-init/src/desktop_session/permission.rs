@@ -30,6 +30,7 @@
 use super::{Line, Plane, Scene, grant_over, home::HomeFocus, lock, login};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 use libneo::atrium_protocol::{
     PERMISSION_LIST, PERMISSION_PATH_MAX, PERMISSION_READ, PERMISSION_UNDO, PERMISSION_WRITE,
     Permission, STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED,
@@ -42,6 +43,7 @@ use libneo::{
     sys_close, sys_derive, sys_input_focus_activate, sys_input_focus_recv, sys_open, sys_revoke,
 };
 use neo_atrium::keys::{self, Key};
+use picker_core::refusal::Refusal;
 
 /// The grant record (D2).
 pub const RECORD: &str = "/neofs/.system/arthur-grants.json";
@@ -126,9 +128,33 @@ pub struct Session {
 }
 
 impl Session {
+    /// Lend `cap` for `action` on `path`: the session holds it, and the lock
+    /// can reach it ([`on_lock`]).
+    fn lend(&mut self, cap: Handle, action: u16, path: &str, intent: &str) {
+        self.settle();
+        lent_now::set(cap, action, path);
+        self.lent = Some(cap);
+        self.lent_for = Some((action, String::from(path), String::from(intent)));
+    }
+
+    /// The lock revoked the cap lent (it engaged since): the session lets it
+    /// go, and its action is logged as done by the lock.
+    fn settle(&mut self) {
+        if !lent_now::REVOKED_BY_LOCK.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // Already revoked, through the cap graph, by `on_lock`.
+        self.lent = None;
+        if let Some((action, path, intent)) = self.lent_for.take() {
+            note(DONE, action, DONE_LOCKED, &path, &intent);
+        }
+    }
+
     /// A cap still lent is revoked, and its action logged as done without a
     /// report from the client.
     fn revoke_lent(&mut self) {
+        self.settle();
+        lent_now::clear();
         if let Some(cap) = self.lent.take() {
             let _ = sys_revoke(cap);
         }
@@ -136,6 +162,82 @@ impl Session {
             note(DONE, action, DONE_UNREPORTED, &path, &intent);
         }
     }
+}
+
+/// The cap lent now, where the lock can reach it (#138 re-check, Chad 2): the
+/// lock's own transition revokes it ([`on_lock`]), whichever of the WM's
+/// loops engaged the lock. The session's [`Session::lend`] sets it, and every
+/// end of the lend clears it. The WM is one thread; these are atomics only so
+/// that a static can hold them without `unsafe`.
+mod lent_now {
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+    use libneo::Handle;
+    use libneo::atrium_protocol::PERMISSION_PATH_MAX;
+
+    const NONE: u64 = u64::MAX;
+    /// The cap's handle in the low 32 bits, its action above.
+    static CAP: AtomicU64 = AtomicU64::new(NONE);
+    static PATH: [AtomicU8; PERMISSION_PATH_MAX] =
+        [const { AtomicU8::new(0) }; PERMISSION_PATH_MAX];
+    static PATH_LEN: AtomicUsize = AtomicUsize::new(0);
+    /// Set when the lock revoked it, until the session settles.
+    pub static REVOKED_BY_LOCK: AtomicBool = AtomicBool::new(false);
+
+    pub fn set(cap: Handle, action: u16, path: &str) {
+        let bytes = &path.as_bytes()[..path.len().min(PERMISSION_PATH_MAX)];
+        for (slot, b) in PATH.iter().zip(bytes) {
+            slot.store(*b, Ordering::Relaxed);
+        }
+        PATH_LEN.store(bytes.len(), Ordering::Relaxed);
+        CAP.store(
+            u64::from(cap.0) | (u64::from(action) << 32),
+            Ordering::Release,
+        );
+    }
+
+    pub fn clear() {
+        CAP.store(NONE, Ordering::Release);
+    }
+
+    /// The cap lent now, taken: its handle, action and path.
+    pub fn take() -> Option<(Handle, u16, alloc::string::String)> {
+        let v = CAP.swap(NONE, Ordering::AcqRel);
+        if v == NONE {
+            return None;
+        }
+        let len = PATH_LEN.load(Ordering::Relaxed);
+        let path = PATH[..len]
+            .iter()
+            .map(|b| char::from(b.load(Ordering::Relaxed)))
+            .collect();
+        Some((Handle(v as u32), (v >> 32) as u16, path))
+    }
+
+    /// Whether `cap` is still the cap lent now (the lock hasn't revoked it).
+    pub fn holds(cap: Handle) -> bool {
+        let v = CAP.load(Ordering::Acquire);
+        v != NONE && v as u32 == cap.0
+    }
+}
+
+/// The lock has just engaged (`lock::lock_input`, the one place it does):
+/// the cap lent now is revoked through the cap graph at once, before the WM
+/// does anything else, so nothing lent outlives the lock's start (#138
+/// re-check, Chad 2). The session logs the action's end when it next settles.
+pub fn on_lock() {
+    let Some((cap, action, path)) = lent_now::take() else {
+        return;
+    };
+    let _ = sys_revoke(cap);
+    lent_now::REVOKED_BY_LOCK.store(true, Ordering::Release);
+    log(b"lent revoked reason=lock", action, &path);
+}
+
+/// Whether `cap` may still be granted to Arthur: it is the cap lent now and
+/// the screen isn't locked (#138 re-check, Chad 3). Checked immediately
+/// before the grant, with nothing that can engage the lock between the two.
+pub fn may_grant(cap: Handle) -> bool {
+    !lock::locked() && lent_now::holds(cap)
 }
 
 /// However the session ends (its normal end, or an early error return in
@@ -205,8 +307,8 @@ fn write_undo(record: &picker_core::undo::Record) -> bool {
 
 #[inline(never)]
 fn read_undo() -> Option<picker_core::undo::Record> {
-    use picker_core::undo::{DATA_MAX, HEADER_LEN, decode};
-    read_checked(UNDO_RECORD, HEADER_LEN + 256 + DATA_MAX)
+    use picker_core::undo::{RECORD_MAX, decode};
+    read_checked(UNDO_RECORD, RECORD_MAX)
         .ok()
         .flatten()
         .and_then(|bytes| decode(&bytes).ok())
@@ -303,12 +405,9 @@ fn read_checked(path: &str, max: usize) -> Result<Option<Vec<u8>>, ()> {
         Err(libneo::ENOENT) => return Ok(None),
         Err(_) => return Err(()),
     };
-    let data = picker_core::undo::read_all(|buf| libneo::sys_read(handle, buf));
+    let data = picker_core::undo::read_all(max, |buf| libneo::sys_read(handle, buf));
     let _ = sys_close(handle);
-    match data {
-        Ok(data) if data.len() <= max => Ok(Some(data)),
-        _ => Err(()),
-    }
+    data.map(Some).map_err(|_| ())
 }
 
 fn log(what: &[u8], action: u16, path: &str) {
@@ -464,40 +563,61 @@ pub fn serve(
     session: &mut Session,
     request: Permission,
     focus: &HomeFocus,
-    mut client: Client<'_>,
+    client: Client<'_>,
 ) -> Result<Answer, i32> {
-    let refuse = |status| Answer {
-        status,
+    // #138 re-check (Chad 2): a request ends whatever was lent before, first,
+    // before anything about it is read or decided (a refusal included).
+    session.revoke_lent();
+    let action = request.action;
+    Ok(match decide(scene, session, request, focus, client)? {
+        Decision::Lend(answer) => answer,
+        Decision::Recorded(status) => Answer {
+            status,
+            lend: None,
+            picked: None,
+        },
+        Decision::Refuse(why, path, intent) => refuse(why, action, &path, &intent),
+    })
+}
+
+/// What a request comes to.
+enum Decision {
+    Lend(Answer),
+    /// An answer whose record the WM already appended (an undo).
+    Recorded(u32),
+    /// A refusal, with the path and intent its record names.
+    Refuse(Refusal, String, String),
+}
+
+/// The one exit for a refusal (#138 re-check, Chad 5): its line, then its
+/// record, then the answer, so no refusal leaves without a record.
+fn refuse(why: Refusal, action: u16, path: &str, intent: &str) -> Answer {
+    log(why.line(), action, if path.is_empty() { "-" } else { path });
+    let (record, reason) = why.record();
+    note(record.kind() as u8, action, reason, path, intent);
+    Answer {
+        status: match why {
+            Refusal::Incomplete
+            | Refusal::Encoding
+            | Refusal::Path
+            | Refusal::Open
+            | Refusal::NoUndo => STATUS_PERMISSION_PATH,
+            Refusal::Identity => libneo::atrium_protocol::ProtocolError::CapRequired.status(),
+            Refusal::ReadOnly => STATUS_PERMISSION_READ_ONLY,
+            Refusal::DeniedThisSession
+            | Refusal::Locked
+            | Refusal::Cancelled
+            | Refusal::Unlogged => STATUS_PERMISSION_DENIED,
+        },
         lend: None,
         picked: None,
-    };
-    // On the heap, not this frame: the stall legs draw the lock screen from
-    // inside `recv_part`, on the WM's 64 KiB stack (#138 fix round).
-    let mut buf = alloc::vec![0u8; PERMISSION_PATH_MAX];
-    let len = usize::from(request.path_len);
-    if !recv_part(scene, &mut client, focus, &mut buf[..len])? {
-        Line::new()
-            .s(b"PERMISSION refused reason=incomplete\n")
-            .emit();
-        // #138 review, Chad 7: every refusal is in the log.
-        note(REFUSED, request.action, REASON_INCOMPLETE, "", "");
-        return Ok(refuse(STATUS_PERMISSION_PATH));
     }
-    // L2.1: the line the action came from follows the path, read the same
-    // polled way (#248 bounce F1).
-    let mut intent_buf = alloc::vec![0u8; PERMISSION_PATH_MAX];
-    let intent_len = usize::from(request.intent_len);
-    if intent_len != 0 && !recv_part(scene, &mut client, focus, &mut intent_buf[..intent_len])? {
-        Line::new()
-            .s(b"PERMISSION refused reason=incomplete\n")
-            .emit();
-        let path = core::str::from_utf8(&buf[..len]).unwrap_or("");
-        note(REFUSED, request.action, REASON_INCOMPLETE, path, "");
-        return Ok(refuse(STATUS_PERMISSION_PATH));
-    }
-    // Kept byte for byte, `?` for anything that isn't printable ASCII (a
-    // non-UTF-8 intent is still logged, #253 note).
-    let intent: String = intent_buf[..intent_len]
+}
+
+/// Printable ASCII, byte for byte, `?` for anything else: how a path or
+/// intent that may not be UTF-8 is recorded.
+fn printable(bytes: &[u8]) -> String {
+    bytes
         .iter()
         .map(|&b| {
             if (0x20..0x7f).contains(&b) {
@@ -506,70 +626,83 @@ pub fn serve(
                 '?'
             }
         })
-        .collect();
+        .collect()
+}
+
+/// The decision for one request. Every refusal is returned as a
+/// [`Decision::Refuse`]: nothing here answers a refusal itself.
+fn decide(
+    scene: &mut Scene,
+    session: &mut Session,
+    request: Permission,
+    focus: &HomeFocus,
+    mut client: Client<'_>,
+) -> Result<Decision, i32> {
+    let refuse = |why, path: &str, intent: &str| {
+        Ok(Decision::Refuse(
+            why,
+            String::from(path),
+            String::from(intent),
+        ))
+    };
+    // On the heap, not this frame: the stall legs draw the lock screen from
+    // inside `recv_part`, on the WM's 64 KiB stack (#138 fix round).
+    let mut buf = alloc::vec![0u8; PERMISSION_PATH_MAX];
+    let len = usize::from(request.path_len);
+    if !recv_part(scene, &mut client, focus, &mut buf[..len])? {
+        return refuse(Refusal::Incomplete, "", "");
+    }
+    // L2.1: the line the action came from follows the path, read the same
+    // polled way (#248 bounce F1).
+    let mut intent_buf = alloc::vec![0u8; PERMISSION_PATH_MAX];
+    let intent_len = usize::from(request.intent_len);
+    if intent_len != 0 && !recv_part(scene, &mut client, focus, &mut intent_buf[..intent_len])? {
+        return refuse(Refusal::Incomplete, &printable(&buf[..len]), "");
+    }
+    // Kept byte for byte, `?` for anything that isn't printable ASCII (a
+    // non-UTF-8 intent is still logged, #253 note).
+    let intent = printable(&intent_buf[..intent_len]);
     let intent = intent.as_str();
     // The request must name this channel's own surface (Dexter 203 note);
     // its path is read first, so nothing of it is left on the channel.
     let (activator, escaped) = (client.activator, *client.escaped);
     if !client.ours {
-        Line::new()
-            .s(b"PERMISSION refused reason=identity\n")
-            .emit();
-        let path = core::str::from_utf8(&buf[..len]).unwrap_or("");
-        note(REFUSED, request.action, REASON_IDENTITY, path, intent);
-        return Ok(refuse(
-            libneo::atrium_protocol::ProtocolError::CapRequired.status(),
-        ));
+        return refuse(Refusal::Identity, &printable(&buf[..len]), intent);
     }
+    // Chad 5: a path that isn't UTF-8 is refused with its record too.
     let Ok(path) = core::str::from_utf8(&buf[..len]) else {
-        return Ok(refuse(STATUS_PERMISSION_PATH));
+        return refuse(Refusal::Encoding, &printable(&buf[..len]), intent);
     };
     let action = request.action;
     // A0a: an undo names no path (the WM's own copy says which file); nothing
     // is lent, and nothing is undone behind the lock.
     if action == PERMISSION_UNDO {
-        // #138 review O1: a cap still out is revoked first, as for any
-        // request.
-        session.revoke_lent();
+        // #138 review O1: a cap still out was revoked first (`serve`).
         if picker_core::refused_before_picker(action, WRITES) {
-            log(b"refused reason=read-only", action, "-");
-            note(REFUSED, action, REASON_READ_ONLY, "", intent);
-            return Ok(refuse(STATUS_PERMISSION_READ_ONLY));
+            return refuse(Refusal::ReadOnly, "", intent);
         }
         if lock::locked() {
-            log(b"answer=deny reason=locked", action, "-");
-            note(DENIED, action, REASON_LOCKED, "", intent);
-            return Ok(refuse(STATUS_PERMISSION_DENIED));
+            return refuse(Refusal::Locked, "", intent);
         }
-        return Ok(refuse(undo(intent)));
+        return Ok(Decision::Recorded(undo(intent)));
     }
     if !valid_path(path) {
-        log(b"refused reason=path", action, path);
-        note(REFUSED, action, REASON_PATH, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_PATH));
+        return refuse(Refusal::Path, path, intent);
     }
     if picker_core::refused_before_picker(action, WRITES) {
-        log(b"refused reason=read-only", action, path);
-        note(REFUSED, action, REASON_READ_ONLY, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_READ_ONLY));
+        return refuse(Refusal::ReadOnly, path, intent);
     }
     if session
         .denied
         .iter()
         .any(|(p, a)| p == path && *a == action)
     {
-        log(b"refused reason=denied-this-session", action, path);
-        note(REFUSED, action, REASON_DENIED_THIS_SESSION, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_DENIED));
+        return refuse(Refusal::DeniedThisSession, path, intent);
     }
-    // A request while a cap is still out: that action is over.
-    session.revoke_lent();
     // Nothing is lent behind the lock, a standing grant included (#248
     // follow-up).
     if lock::locked() {
-        log(b"answer=deny reason=locked", action, path);
-        note(DENIED, action, REASON_LOCKED, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_DENIED));
+        return refuse(Refusal::Locked, path, intent);
     }
     let from_record = recorded(action, path);
     // A0a: the path lent is the owner's pick (a standing grant for the
@@ -587,49 +720,35 @@ pub fn serve(
         choice
     };
     if matches!(choice, Choice::Deny | Choice::Locked) {
-        let locked = choice == Choice::Locked;
-        if !locked && session.denied.len() < DENIALS_MAX {
+        if choice == Choice::Locked {
+            return refuse(Refusal::Locked, path, intent);
+        }
+        if session.denied.len() < DENIALS_MAX {
             session.denied.push((String::from(path), action));
         }
-        log(b"answer=deny", action, path);
-        note(
-            DENIED,
-            action,
-            if locked { REASON_LOCKED } else { 0 },
-            path,
-            intent,
-        );
-        return Ok(refuse(STATUS_PERMISSION_DENIED));
+        return refuse(Refusal::Cancelled, path, intent);
     }
     // #138 review, Chad 5 note: nothing is lent once the lock has engaged,
     // whatever the picker answered just before it.
     if lock::locked() {
-        log(b"answer=deny reason=locked", action, &picked);
-        note(DENIED, action, REASON_LOCKED, &picked, intent);
-        return Ok(refuse(STATUS_PERMISSION_DENIED));
+        return refuse(Refusal::Locked, &picked, intent);
     }
     // From here on, `path` is what the owner picked. The picker builds it
     // from the suggestion's folder and a listed name; it is checked again
     // all the same.
     let path = picked.as_str();
     if !valid_path(path) {
-        log(b"refused reason=path", action, path);
-        note(REFUSED, action, REASON_PATH, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_PATH));
+        return refuse(Refusal::Path, path, intent);
     }
     // The cap first: an Always is saved, and an answer logged, only for a
     // path the WM could open (#253 bounce item 2).
     let Some((cap, rights)) = derive(action, path) else {
-        log(b"refused reason=open", action, path);
-        note(REFUSED, action, REASON_OPEN, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_PATH));
+        return refuse(Refusal::Open, path, intent);
     };
     // A0a: a write is lent only with the WM's copy kept to undo it.
     if action == PERMISSION_WRITE && !keep_for_undo(path) {
         let _ = sys_revoke(cap);
-        log(b"refused reason=no-undo", action, path);
-        note(REFUSED, action, REASON_NO_UNDO, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_PATH));
+        return refuse(Refusal::NoUndo, path, intent);
     }
     // The record as it was before an Always is saved (put back if the
     // Always can't be logged).
@@ -655,7 +774,6 @@ pub fn serve(
     // No action runs unrecorded: a lend the log can't hold isn't made.
     if !note(kind, action, 0, path, intent) {
         let _ = sys_revoke(cap);
-        log(b"refused reason=log", action, path);
         // Nor is a grant saved that the log doesn't hold (PM, #253 AAG).
         if kind == ALLOWED_ALWAYS
             && let Some(before) = before
@@ -666,23 +784,20 @@ pub fn serve(
                 log(b"record undo=failed", action, path);
             }
         }
-        return Ok(refuse(STATUS_PERMISSION_DENIED));
+        return refuse(Refusal::Unlogged, path, intent);
     }
     // A write's copy becomes undoable only now that its lend is logged
     // (#138 review, Chad 6); if it can't be armed, the write isn't lent.
     if action == PERMISSION_WRITE && !arm_undo(path) {
         let _ = sys_revoke(cap);
-        log(b"refused reason=no-undo", action, path);
-        note(REFUSED, action, REASON_NO_UNDO, path, intent);
-        return Ok(refuse(STATUS_PERMISSION_PATH));
+        return refuse(Refusal::NoUndo, path, intent);
     }
-    session.lent = Some(cap);
-    session.lent_for = Some((action, String::from(path), String::from(intent)));
-    Ok(Answer {
+    session.lend(cap, action, path, intent);
+    Ok(Decision::Lend(Answer {
         status,
         lend: Some((cap, rights)),
         picked: Some(String::from(path)),
-    })
+    }))
 }
 
 /// After the reply: lend the answer's cap over `surface`. `false`: the
@@ -697,6 +812,11 @@ pub(super) fn lent(answer: &Answer) -> Option<(Handle, CapRights)> {
 #[cfg_attr(feature = "atrium-apps", allow(dead_code))]
 pub fn lend(surface: Handle, answer: &Answer) -> bool {
     match answer.lend {
+        // #138 re-check (Chad 3): nothing is granted once the lock engaged.
+        Some((cap, _)) if !may_grant(cap) => {
+            log(b"lend refused reason=locked", 0, "-");
+            false
+        }
         Some((cap, rights)) => grant_over(surface, cap, rights),
         None => true,
     }
@@ -706,6 +826,8 @@ pub fn lend(surface: Handle, answer: &Answer) -> bool {
 /// the client's copy is gone whatever it does with it. The control
 /// (`arthur-actions-revoke-control`) leaves it lent.
 pub fn done(session: &mut Session, outcome: u32) {
+    session.settle();
+    lent_now::clear();
     let revoked = session
         .lent
         .take()
@@ -731,9 +853,14 @@ pub fn done(session: &mut Session, outcome: u32) {
 /// The session loop calls this every turn; it does nothing unlocked or with
 /// nothing lent.
 pub fn revoke_if_locked(session: &mut Session) {
+    // The lock's own transition revoked it (`on_lock`); this logs its end.
+    session.settle();
+    // A cap lent while locked can't happen (`decide` and `may_grant` refuse
+    // it); kept as a second line all the same.
     if !lock::locked() || session.lent.is_none() {
         return;
     }
+    lent_now::clear();
     if let Some(cap) = session.lent.take() {
         let _ = sys_revoke(cap);
     }

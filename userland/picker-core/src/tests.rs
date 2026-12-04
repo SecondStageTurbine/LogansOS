@@ -349,9 +349,9 @@ fn a_hidden_suggestion_opens_no_picker_folder() {
 fn the_undo_copy_is_refused_on_any_failed_read() {
     // Dexter F3: a read that fails is an error, never an end of file.
     let mut calls = 0;
-    let first_fails = undo::read_all(|_| -5);
+    let first_fails = undo::read_all(undo::DATA_MAX, |_| -5);
     assert_eq!(first_fails, Err(undo::ReadError::Failed(-5)));
-    let partial_then_fails = undo::read_all(|buf| {
+    let partial_then_fails = undo::read_all(undo::DATA_MAX, |buf| {
         calls += 1;
         if calls == 1 {
             buf[..3].copy_from_slice(b"abc");
@@ -363,7 +363,7 @@ fn the_undo_copy_is_refused_on_any_failed_read() {
     assert_eq!(partial_then_fails, Err(undo::ReadError::Failed(-5)));
     // A file read whole.
     let mut parts = vec![&b"buy "[..], b"milk"].into_iter();
-    let whole = undo::read_all(|buf| match parts.next() {
+    let whole = undo::read_all(undo::DATA_MAX, |buf| match parts.next() {
         Some(p) => {
             buf[..p.len()].copy_from_slice(p);
             p.len() as i64
@@ -371,10 +371,52 @@ fn the_undo_copy_is_refused_on_any_failed_read() {
         None => 0,
     });
     assert_eq!(whole, Ok(b"buy milk".to_vec()));
-    assert_eq!(undo::read_all(|_| 0), Ok(Vec::new()));
+    assert_eq!(undo::read_all(undo::DATA_MAX, |_| 0), Ok(Vec::new()));
     // Over the cap.
-    let too_big = undo::read_all(|buf| buf.len() as i64);
+    let too_big = undo::read_all(undo::DATA_MAX, |buf| buf.len() as i64);
     assert_eq!(too_big, Err(undo::ReadError::TooLarge));
+}
+
+#[test]
+fn the_largest_record_reads_back_whole() {
+    // Dexter N1: a 16 KiB copy under a 255-byte path is a 16,655-byte
+    // record; its read-back is bounded by the record, not the data.
+    let path = alloc::format!("/neofs/{}", "n".repeat(PATH_MAX - 7));
+    assert_eq!(path.len(), PATH_MAX);
+    let record = undo::Record {
+        state: undo::State::Armed,
+        path,
+        data: vec![0x5a; undo::DATA_MAX],
+    };
+    let bytes = record.encode().expect("the largest record encodes");
+    assert_eq!(bytes.len(), undo::RECORD_MAX);
+    assert_eq!(undo::RECORD_MAX, 16 + 255 + 16_384);
+    // The header, laid out by hand: "AUN1", version 1, armed, reserved,
+    // path length 255, reserved, data length 16384 (0x4000).
+    let header: [u8; 16] = [
+        0x41, 0x55, 0x4e, 0x31, 0x01, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
+        0x00,
+    ];
+    assert_eq!(bytes[..16], header);
+    // Read back in the WM's 4 KiB chunks, under the record's bound.
+    let mut at = 0;
+    let mut reader = |buf: &mut [u8]| {
+        let n = buf.len().min(bytes.len() - at);
+        buf[..n].copy_from_slice(&bytes[at..at + n]);
+        at += n;
+        n as i64
+    };
+    let read = undo::read_all(undo::RECORD_MAX, &mut reader).expect("reads whole");
+    assert_eq!(undo::decode(&read), Ok(record));
+    // The data's bound is too small for it: the bug N1 was.
+    let mut at = 0;
+    let too_small = undo::read_all(undo::DATA_MAX, |buf: &mut [u8]| {
+        let n = buf.len().min(bytes.len() - at);
+        buf[..n].copy_from_slice(&bytes[at..at + n]);
+        at += n;
+        n as i64
+    });
+    assert_eq!(too_small, Err(undo::ReadError::TooLarge));
 }
 
 #[test]
@@ -415,5 +457,62 @@ fn the_read_only_switch_refuses_writes_and_undo_before_any_picker() {
     assert!(!refused_before_picker(2, false));
     for action in 1..=4 {
         assert!(!refused_before_picker(action, true));
+    }
+}
+
+#[test]
+fn every_refusal_leaves_a_record_and_a_line() {
+    use action_log_core as nal1;
+    use refusal::{Record, Refusal};
+    // `ALL` names every variant: the match below has no wildcard, so a new
+    // refusal doesn't compile until it is given a slot here and in `ALL`.
+    fn slot(r: Refusal) -> usize {
+        match r {
+            Refusal::Incomplete => 0,
+            Refusal::Identity => 1,
+            Refusal::Encoding => 2,
+            Refusal::Path => 3,
+            Refusal::ReadOnly => 4,
+            Refusal::DeniedThisSession => 5,
+            Refusal::Locked => 6,
+            Refusal::Cancelled => 7,
+            Refusal::Open => 8,
+            Refusal::NoUndo => 9,
+            Refusal::Unlogged => 10,
+        }
+    }
+    let mut seen = [false; Refusal::ALL.len()];
+    for r in Refusal::ALL {
+        assert!(!core::mem::replace(&mut seen[slot(r)], true), "{r:?} twice");
+        let (record, reason) = r.record();
+        // The record is a well-formed NAL1 record of its kind.
+        let rec = nal1::Record {
+            kind: record.kind(),
+            action: 1,
+            seq: 0,
+            time_s: 0,
+            detail: reason,
+            path: "/neofs/a.txt",
+            intent: "",
+            prev: [0; nal1::PREV_LEN],
+            flags: 0,
+        };
+        let bytes = nal1::encode(&rec).expect("encodes");
+        assert_eq!(nal1::decode(&bytes).map(|(d, _)| d), Some(rec), "{r:?}");
+        // Only the owner's answers are `Denied`; a cancel has no reason, every
+        // other refusal names one.
+        match r {
+            Refusal::Locked | Refusal::Cancelled => assert_eq!(record, Record::Denied),
+            _ => assert_eq!(record, Record::Refused, "{r:?}"),
+        }
+        assert_eq!(reason == 0, r == Refusal::Cancelled, "{r:?}");
+        assert!(!r.line().is_empty());
+    }
+    assert!(seen.iter().all(|&s| s));
+    // Lines are distinct, so the serial log names the refusal.
+    for (i, a) in Refusal::ALL.iter().enumerate() {
+        for b in &Refusal::ALL[i + 1..] {
+            assert_ne!(a.line(), b.line(), "{a:?} {b:?}");
+        }
     }
 }

@@ -3491,6 +3491,17 @@ mod apps {
                 }
             }
             fn try_grant(&mut self) -> Try {
+                // #138 re-check (Chad 3): the lock may have engaged at any
+                // retry since the owner's answer (each one serves it). Then
+                // its transition revoked this cap, and nothing is granted:
+                // the lend fails, as Arthur's failure, contained. Nothing
+                // between this check and the grant can engage the lock.
+                if !super::permission::may_grant(self.cap) {
+                    super::Line::new()
+                        .s(b"PERMISSION lend refused reason=locked\n")
+                        .emit();
+                    return Try::Failed;
+                }
                 tried(
                     libneo::sys_try_grant(self.channel, self.cap, self.rights),
                     0,

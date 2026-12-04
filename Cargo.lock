@@ -1522,6 +1522,9 @@ version = "0.0.1"
 [[package]]
 name = "picker-core"
 version = "0.0.1"
+dependencies = [
+ "action-log-core",
+]
 
 [[package]]
 name = "pico-args"

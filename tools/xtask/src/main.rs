@@ -31135,6 +31135,54 @@ mod tests {
     /// opcode), with the action log, on a kernel whose lent caps are real
     /// (`cap-rooted-open` implies `file-caps`), and writes with undo (J.c.,
     /// THINK-2026-12-04 §6 Q1).
+    /// #138 re-check (Chad 5): the WM's permission decision answers no
+    /// refusal itself. Every `return` in `decide` is a [`Refusal`] (which
+    /// `serve`'s one exit logs and records) or a decision, so a new early
+    /// return without a record fails here, not on a reviewer's read.
+    #[test]
+    fn every_permission_refusal_goes_through_the_recorder() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("userland/neo-init/src/desktop_session/permission.rs"),
+        )
+        .unwrap();
+        let start = src.find("\nfn decide(").expect("decide()");
+        let end = start + src[start..].find("\n}\n").expect("decide's end");
+        let body = &src[start..end];
+        let returns: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("return ") || l.contains(" return "))
+            .collect();
+        assert!(returns.len() >= 10, "decide's returns: {returns:?}");
+        for line in &returns {
+            assert!(
+                line.contains("return refuse(Refusal::") || line.contains("return Ok(Decision::"),
+                "a return in decide() that isn't a recorded refusal: {line}"
+            );
+        }
+        // Nothing in it answers or records a refusal by hand.
+        // The one answer it builds is the lend's.
+        assert_eq!(body.matches("Answer {").count(), 1);
+        assert_eq!(body.matches("Decision::Lend(Answer {").count(), 1);
+        for needle in [
+            "note(REFUSED",
+            "note(DENIED",
+            "STATUS_PERMISSION_PATH",
+            "STATUS_PERMISSION_DENIED",
+        ] {
+            assert!(
+                !body.contains(needle),
+                "decide() answers a refusal itself: {needle}"
+            );
+        }
+        // And `serve` turns every refusal into its record.
+        let serve = &src[src.find("\npub fn serve(").expect("serve()")..start];
+        assert!(serve.contains("Decision::Refuse(why, path, intent) => refuse(why"));
+        let exit = &src[src.find("\nfn refuse(").expect("refuse()")..];
+        let exit = &exit[..exit.find("\n}\n").unwrap()];
+        assert!(exit.contains("note(record.kind() as u8, action, reason"));
+    }
+
     #[test]
     fn product_image_pairs_arthur_actions() {
         assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"cap-rooted-open"));
