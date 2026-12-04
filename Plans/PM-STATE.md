@@ -55,22 +55,23 @@ Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since
 listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 444.**
+**Next relay number: 446.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 441 | Chad | #110 narrow re-check of F1-F4 at `c51306b1` | queued |
 | 442 | Janus | #102 test-only discriminator review at `f2858a13` | queued |
 | 443 | Jarvis | OT-126 Arthur's voice research | queued |
+| 444 | Janus | #114 cleanup re-check at `33708872` | queued |
+| 445 | Chad | #114 `FilesErrPasteLeftEmpty` wording | queued |
 
-Coming when their fixes land: Janus re-checking #129's check 7; Janus re-checking #114's cleanup, plus Chad on the
-new row's wording.
+Coming when its fix lands: Janus re-checking #129's check 7.
 
 ## PRs in flight
 | PR | Lane | Head | Waiting on |
 |---|---|---|---|
 | #129 | OT-61 S2 | `e94fa937` (fix in progress) | Seat D's check-7 fix, the full tier, then Janus's narrow re-check. Janus's relay 437 passed the rest, including the CP rows. |
-| #114 | OT-88 F1a | `33708872` (fix in progress) | Seat J's cleanup fix, then Janus and Chad. Host-only: push-CI is the gate. |
+| #114 | OT-88 F1a | `33708872` | Relays 444 and 445. Push-CI green (47256041670). Host-only: push-CI is the gate. |
 | #110 | OT-100 R3 | `c51306b1` | Relay 441. Muse PASS, all 6 items. Full tier green (47236795043). |
 | #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Relay 442. Full tier green (47237635072). |
 | #130 | OT-123 THINK | `6eabf5e7` | PM read. Docs only. |
