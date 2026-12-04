@@ -273,6 +273,33 @@ pub fn scan_storage_devices() -> StorageScanSummary {
                                 dev.device_id
                             );
                         }
+                        // OT-123 (THINK §3.1 trap T9): any other storage
+                        // controller is named, so a photo says why no disk
+                        // appeared. About 1 in 10 Lenovo 80E3 units ship with
+                        // the FCH SATA in IDE mode (1022:7800, class 01:01:8f),
+                        // which we do not drive.
+                        StorageKind::Other if dev.class_code == CLASS_MASS_STORAGE => {
+                            let hint = match dev.subclass {
+                                0x01 => {
+                                    "IDE (legacy) mode - not driven; set SATA mode to AHCI in firmware setup"
+                                }
+                                0x04 => {
+                                    "RAID mode - not driven; set SATA mode to AHCI in firmware setup"
+                                }
+                                0x06 => "SATA, not AHCI prog-if - not driven",
+                                _ => "not driven",
+                            };
+                            serial_println!(
+                                "[ kernel ] pci: storage controller {:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} class=0x{:06x}: {}",
+                                dev.bus,
+                                dev.device,
+                                dev.function,
+                                dev.vendor_id,
+                                dev.device_id,
+                                dev.class_triplet(),
+                                hint
+                            );
+                        }
                         StorageKind::Other => {}
                     }
                 }
