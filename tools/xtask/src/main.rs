@@ -8951,6 +8951,9 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     if boot_time_image() {
         kernel_features.push("boot-time".to_string());
     }
+    if usb_ehci_image() {
+        kernel_features.push("usb-ehci".to_string());
+    }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
         "[xtask] product image kernel: opt-level={} ub-checks={} ({}=on keeps them)",
@@ -9330,13 +9333,28 @@ fn boot_time_image() -> bool {
     BOOT_TIME_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// OT-123: `--usb-ehci` adds the EHCI host driver (`usb-ehci`) to the product
+/// image, for the Lenovo 80E3 run (`docs/runbook-baremetal-lenovo-80e3.md`):
+/// its USB 2.0 sockets sit behind EHCI. Off by default until the 80E3 proves
+/// it on silicon (the acceptance bar); image A without it is unchanged.
+const USB_EHCI_FLAG: &str = "--usb-ehci";
+static USB_EHCI_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn usb_ehci_image() -> bool {
+    USB_EHCI_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The product-image flags: `--boot-time` (L7.1), and the old
 /// `--hwp-performance` and `--perf-probes`, both no-ops now (each feature is
 /// in image A).
 fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
     BOOT_TIME_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    USB_EHCI_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     for arg in args {
-        if arg == BOOT_TIME_FLAG {
+        if arg == USB_EHCI_FLAG {
+            USB_EHCI_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[xtask] {command}: {USB_EHCI_FLAG}: image A with the EHCI host driver");
+        } else if arg == BOOT_TIME_FLAG {
             BOOT_TIME_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[xtask] {command}: {BOOT_TIME_FLAG}: image A with the boot-time numbers");
         } else if arg == HWP_PERFORMANCE_FLAG {
@@ -9349,7 +9367,7 @@ fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
             );
         } else {
             return Err(format!(
-                "{command} takes only {BOOT_TIME_FLAG} (got {args:?}); it builds the product image"
+                "{command} takes only {BOOT_TIME_FLAG} and {USB_EHCI_FLAG} (got {args:?}); it builds the product image"
             ));
         }
     }
@@ -31825,6 +31843,21 @@ mod tests {
             assert!(notice.contains(&format!("/licenses/{name}")));
             assert!(notice.contains(BOOT_MODEL_NEOM));
         }
+    }
+
+    /// OT-123: `--usb-ehci` adds `usb-ehci` to the product image; each parse
+    /// starts from off; anything else is refused. (The only test that parses
+    /// image flags, so the global flags don't race another test.)
+    #[test]
+    fn usb_ehci_image_flag() {
+        parse_image_flags(&["--usb-ehci".to_string()], "t").unwrap();
+        assert!(usb_ehci_image());
+        assert!(!boot_time_image());
+        parse_image_flags(&[], "t").unwrap();
+        assert!(!usb_ehci_image());
+        let err = parse_image_flags(&["--features".to_string()], "t").unwrap_err();
+        assert!(err.contains("--usb-ehci"), "{err}");
+        parse_image_flags(&[], "t").unwrap();
     }
 
     /// B1c: `iso --with-model` parsing and the size guard.
