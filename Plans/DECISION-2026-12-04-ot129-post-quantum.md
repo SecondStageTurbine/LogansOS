@@ -51,3 +51,24 @@ Neither sets its key-exchange groups, so neither offers a hybrid group. `fetch-b
 rung 1 puts one shared provider-and-policy function in `libneo` and has both configurations call it. That is the
 "algorithms chosen in one place" seam, and it stops the two from drifting apart. The decision's strict profile
 also means TLS 1.2 is refused wherever hybrid is required.
+
+## Update, 2026-12-04 evening: authentication is no longer the part that can wait
+J.c. sent Cloudflare's announcement (read from the page, blog.cloudflare.com/project-quantum-leap, fetched raw):
+- It moved its "fully post-quantum" date from 2029 to **2027**. The stated reason is AI-accelerated research into
+  breaking classical cryptography, and a joint statement the day before from the NSA, CISA and the Office of the
+  National Cyber Director that industry should upgrade "expeditiously".
+- 73% of human connections to its network already use post-quantum key exchange. Those connections still prove
+  identity with classical certificates.
+- Its plan for certificates is Merkle Tree Certificates: a pilot with Chrome is done, and it plans to issue the
+  first ones in early 2027.
+
+What changes for us:
+1. **Signing moves up.** The research and this record treated signatures as the less urgent half ("a forged
+   signature only matters once such a computer exists"). The people closest to the problem have stopped saying
+   that. Rung 2a (the signed-manifest contract) starts as soon as rung 0b gives it a signature primitive, in
+   parallel with rung 1, not after it. The choice of ML-DSA-87 for our own signatures stands.
+2. **The watch list gets a date.** Post-quantum web certificates were listed as "no deployable mode yet". Merkle
+   Tree Certificates may reach real servers during 2027. Rung 1's design keeps the certificate verifier behind the
+   same policy seam as the key exchange, so a new certificate type is an addition, not a rewrite. A research relay
+   on the certificate format follows when its specification is stable.
+3. **Nothing here changes the hybrid choice** for key exchange.
