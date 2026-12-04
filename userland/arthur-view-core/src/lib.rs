@@ -11,6 +11,7 @@
 //!   THINK and in `tests.rs`).
 //! - [`GrantId`] and [`RevokeResult`]: what a hand revoke names and returns;
 //!   [`revoke`]: what it does, in every case.
+//! - [`from_log`]: the history entries, from the action log (NAL1).
 //! - [`VaultState`]: the vault's state as plain data, never its contents.
 //! - [`confirm`]: the view model of a consequential-act confirm (A5.1).
 
@@ -22,6 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod confirm;
+pub mod from_log;
 pub mod revoke;
 
 pub const MAGIC: [u8; 4] = *b"AVM2";
