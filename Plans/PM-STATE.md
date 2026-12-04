@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 05:10 UTC, `main` @ `b2883d52` (+ this file).
+**Last updated:** 2026-12-04 05:50 UTC, `main` @ `f988b190` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -47,10 +47,10 @@ When this file and a source disagree, the source wins. Check the source, then fi
 |---|---|---|---|
 | D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | #129 S2: fixing check 7 per the PM's ruling (a): a display list strictly after the script's log stamp. Then Janus re-checks check 7 only. Next rung: S3. |
 | J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 F1a: fixing the paste's cleanup (bounded retry on EAGAIN, then an honest new message row). Then Janus re-checks, and Chad checks the new row's wording. After #114 lands: the F1b dispatch (Files on libneo and the WM, absorbing E2b). Holds #110 and #102 for their reviews. |
-| K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | Phase 1 THINK: PR #130. Then the RNG seed path (Muse review), the Intel-assumption fixes, the AMD-like QEMU rehearsal, EHCI, the runbook. The laptop arrives in a few days; its internal disk may be overwritten. |
-| L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | Phase 1 THINK: PR #131. Rungs A0-A5. Typing first-class; layered memory is A2's design input, human-shaped recall is A2b onward. |
+| K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | THINK landed (#130, in `f988b190`): it probably boots today. Phase 2 is go: the seed path (Muse), framebuffer masks, storage visibility and progress-console lines first; then the AMD-like QEMU rehearsal, HPET 32-bit reads, the PS/2 touchpad (approved), EHCI. The laptop arrives in a few days; its internal disk may be overwritten. |
+| L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode behind one switch, off until J.c. answers), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
-| N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Phase 1 THINK: measure the baseline, then rank the routes (Gen9 compute, Xe2 on the Zenbook, GCN on the Lenovo, CPU AVX-VNNI, NPU). Coordinates the model target with Seat L through the PM. |
+| N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Phase 1 THINK in progress, starting from Seat L's §3. Owns the speed half of the model lane (M0). Must verify the Zenbook's real CPU and GPU generation. |
 
 Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since 2026-11-13. Their open work is
 listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
@@ -109,8 +109,6 @@ Coming when its fix lands: Janus re-checking #129's check 7.
 | #114 | OT-88 F1a | `33708872` | Relays 444 and 445. Push-CI green (47256041670). Host-only: push-CI is the gate. |
 | #110 | OT-100 R3 | `c51306b1` | Relay 441. Muse PASS, all 6 items. Full tier green (47236795043). |
 | #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Relay 442. Full tier green (47237635072). |
-| #130 | OT-123 THINK | `6eabf5e7` | PM read. Docs only. |
-| #131 | OT-125 THINK | `b6f67d9d` | PM read. Docs only. |
 
 ### Parked (no active seat; pick up when a seat frees)
 - **#108** A3p, the WM's parked loop: head `6994b632`. Ready for Janus's narrow re-check of relay 412's guard 2
@@ -135,7 +133,20 @@ Coming when its fix lands: Janus re-checking #129's check 7.
   delete); only the owner can make Arthur forget. Muse reads it.
 
 ## Open questions for J.c.
-None right now. Expected soon:
-- from Seat L: which local model Arthur runs;
-- from relay 443: which voice;
+Asked overnight on 2026-12-04, while he slept; bring them to him first thing:
+1. **Seat L, write mode:** may Arthur create a new document and write into it in the product image, through the
+   permission prompt, with undo? (His "pen that book" scenario needs yes.)
+2. **Seat L, conversation log:** may Arthur keep a dated, encrypted, searchable log of his conversations on the
+   machine, which he can read and delete from?
+3. **Seat L, consequential acts:** should submit, pay, send, delete and enroll always ask first, every time, even on
+   a site he's allowed before? (Recommended, and assumed until he answers: yes.)
+4. **Seat L, model size:** is a larger model acceptable (about 2.5-5 GB on disk, 5-10 times slower per word, able to
+   write and plan), with today's small one kept for quick replies?
+5. **Seat L, the password vault:** unlock at sign-in, or with its own master password?
+6. **Seat K, RDRAND on the Lenovo's CPU:** mix it into the seed but don't count it (the default being built; if the
+   timing-jitter source fails its health tests on the real machine, the laptop won't boot until that's fixed), or
+   count it as a fallback?
+7. **Reviewer name:** "Atlas" is the PM's provisional name for the fourth Codex reviewer. Keep or rename?
+Also tell him: a small USB hub would help the Lenovo's first run (it has one USB 3 port our driver can use).
 
+Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
