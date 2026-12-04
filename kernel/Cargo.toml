@@ -2297,6 +2297,10 @@ neo-test-usb-enumerate = ["neo-test", "usb-host"]
 # L3u-2: a QEMU usb-storage stick holding the FAT32 fixture binds, mounts and
 # reads back; `-off` (no `usb-storage`) is the kill-switch.
 neo-test-usb-storage-read = ["neo-test-phase3-fat32", "usb-storage"]
+# OT-123 E1: the same FAT32 stick on an EHCI-only machine (QEMU usb-ehci, no
+# xHCI): the EHCI driver enumerates it at high speed and msc reads it through
+# usb::host (docs/THINK-2026-12-04-ehci-80e3.md).
+neo-test-usb-ehci-hs = ["neo-test-phase3-fat32", "usb-storage", "usb-ehci"]
 neo-test-usb-storage-off = ["neo-test", "usb-host"]
 # OT-100 R2: two usb-storage sticks, one sealed: the sealed one is probed, written
 # across the chunk boundaries, flushed and read back; the unsealed one is never

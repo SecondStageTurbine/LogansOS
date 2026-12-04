@@ -6526,6 +6526,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-123 E1: the FAT32 stick on QEMU's usb-ehci (no xHCI), read
+    // through the EHCI driver.
+    TestScenario {
+        name: "usb_ehci_hs",
+        feature: "neo-test-usb-ehci-hs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "usb_storage_off",
         feature: "neo-test-usb-storage-off",
@@ -17967,6 +17976,23 @@ fn run_qemu_test_invocation(
         ));
         qemu.arg("-device")
             .arg("usb-storage,drive=usbstick,bus=xhci0.0");
+    }
+
+    if scenario.name == "usb_ehci_hs" {
+        // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
+        // offers high speed to usb-storage; there is no xHCI and no
+        // companion, so only the EHCI driver can reach it.
+        let stick = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}-usbstick.raw", scenario.name));
+        let stick = prepare_fat32_storage_disk(&stick)?;
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+        qemu.arg("-drive").arg(format!(
+            "if=none,id=usbstick,format=raw,file={}",
+            stick.display()
+        ));
+        qemu.arg("-device")
+            .arg("usb-storage,drive=usbstick,bus=ehci0.0");
     }
 
     let virtio_accel_host = if virtio_accel_scenario {
