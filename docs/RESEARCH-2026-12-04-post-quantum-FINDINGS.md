@@ -613,6 +613,323 @@ Physical power/EM/fault resistance is not established by the inspected software 
 | Randomness prerequisite is sufficient once OT-122 closes | Production boot/resume accepts constant/stuck output, approved-source health test can be bypassed, getrandom failure becomes a predictable key, or test seed reaches product mode. Reopen RNG qualification even if all algorithm KATs pass |
 | Defer PQ Wi-Fi and firmware implementation | Published final standards plus interoperable AP/firmware on our actual hardware and qualifying library/driver support appear. Open a bounded lane then; current watch-list status is not a permanent refusal |
 
+## 7a. How the OS itself should be shaped for this — relay 468
+
+[R] Follow-up source baseline: `origin/main` at `23c9a0c28` (2026-12-04); the original research above
+remains pinned to its original snapshot. The intervening main changes were dispatch/state documentation.
+RAG was checked again and refused the connection. Formats below were read from the repository's actual
+source bytes, not reconstructed from a web summary. [U] These are design recommendations, not new
+ratified invariants or claims that the proposed services already exist.
+
+### 1. Algorithms as policy: one authority, bounded implementations
+
+[R] The existing seams are two userland rustls configurations (`userland/libneo/src/tls.rs:217`,
+`userland/fetch-broker/src/tls.rs:106`), capability-bounded dialing, and a fetch broker whose content client
+has no dial cap (`docs/THINK-2026-10-30-ot61-r5-fetch-broker.md:20`). The app model gives each process
+manifest-selected caps (`docs/THINK-2026-10-29-ot88-app-model.md:130`). The update model stages a complete
+deployment alongside the previous one, rather than mutating the running system
+(`docs/THINK-2026-07-10-ot51-update-rollback-model.md:36`). The current root/release split and binary
+manifest decisions are recorded in `docs/OPEN-THREADS.md:110`.
+
+[U] **Build the policy seam now; design the service boundary now and integrate it in bounded rungs.**
+Place the choosing authority in a small privileged **userland crypto-policy broker**, launched by neo-init
+with a read-only view of authenticated policy from the verified deployment. Applications request a purpose,
+peer/object and profile through their existing network, vault or installation broker; they cannot supply
+an arbitrary replacement policy. A shared pure policy evaluator can run in these brokers and in the boot
+verifier, using the same versioned policy artifact. One policy authority does not require every hash or TLS
+record to make an IPC round trip. Keep bulk primitives and connection state local to their bounded consumer.
+The early boot verifier uses an embedded minimum policy before any service can run. No lattice KEM belongs
+in the kernel record offload merely to centralize decisions.
+
+[U] Owner-authorized signed updates change policy epochs and admitted implementations. Per-purpose rules
+distinguish **new write/sign/negotiate**, **legacy read/verify**, and **revoked**. Retiring new encryption
+need not destroy an old vault: retain an explicitly allowed legacy decoder until an authenticated,
+crash-safe re-encryption has committed; verify all rewritten objects before removing it. Preserve the
+previous copy and recovery reader until the migration gate closes. A signature algorithm known broken
+cannot be retained as an unrestricted legacy verifier: accept old material only through a stronger trusted
+checkpoint/content commitment or a separately authorized recovery procedure. Re-signing unauthenticated
+old bytes would just bless an attack. Maintain a signed inventory of pending migrations; never remove the
+only unlock path while unreadable data remains.
+
+[U] **Downgrade rule:** a peer, app, stored header, error handler or rollback image may never lower the
+minimum policy bound to the purpose and policy epoch. Authenticate algorithm IDs, format version, role,
+key ID and epoch with the data/manifest/transcript; reject unknown IDs and never reinterpret them as a
+default. TLS chooses only among allowed advertised groups in its authenticated handshake; no reconnect
+with PQ disabled on failure. Bind resumption state to the original security profile and policy epoch, and
+invalidate it on a stricter policy. Recovery/A-B rollback may choose an older *permitted* deployment but
+cannot roll back a revoked trust policy. The current NeoFS counter protects against the stated remote
+update threat, not hostile disk snapshot restore; hardware-backed monotonicity remains later work.
+
+### Stored formats and the migration/byte-oracle obligation
+
+[R] In this table, “implicit” means the format version fixes an algorithm in code; it is not an explicit
+algorithm identifier. Existing identifiers are not all authenticated. [U] A format version can identify a
+fixed suite unambiguously, but all new security envelopes should carry explicit algorithm/suite and key
+identifiers as well as their version. Do not alter today's reserved bytes without a format change.
+
+| [R] Stored format and raw source | Version / explicit crypto ID today | [U] Required migration and independent oracle |
+|---|---|---|
+| Vault `userland/vault-core/src/record.rs:6`, `:43`, `:158`; `userland/vault-core/src/session.rs:368` | `NEOVLT01`, v1; explicit KDF=1 and AEAD=1, costs and lengths. The session authenticates the literal 40-byte header as AAD | Preserve v1 read support and its literal `hand_laid_record_byte_oracle`; add a separately hand-laid v2 envelope, key epoch and authenticated context. Re-encrypt under a new key/suite atomically; reject tampered/unknown IDs, truncation and trailing bytes |
+| Login credentials / recovery `userland/login-core/src/lib.rs:28`, `:94`; failed-attempt record `:446` | `NEOCRED1` v1 / `NEOFAIL1` v1; Argon2id and truncated BLAKE3 implicit; KDF cost fields explicit | New credential/recovery entropy or hash suite needs a new version and literal old/new slot bytes, including checksum coverage and reserved fields. Rehash after successful unlock; no password-free conversion of a verifier. Attempt counter must survive migration without resetting lockout |
+| Settings `userland/settings-core/src/lib.rs:42`, `:350` | `NEOSET1` v1; checksum implicit BLAKE3-128 | Keep checksum semantics separate from authorization; oracle at `:495` is an existing independent-layout starting point. New suite/version fixture and interrupted migration negatives; no claim checksum alone authenticates crypto policy |
+| Action log `userland/action-log-core/src/lib.rs:26`, `:134`, `:237` | `NAL1` v1; BLAKE3-128 chain implicit | A new version identifies hash width/suite; independent old/new record bytes plus an authenticated transition checkpoint linking both histories. Never reinterpret the old 16-byte link as the new hash or claim widening repairs unanchored old history |
+| Agent memory `.mem` / `.key`, `userland/neo-arthur/src/memory_crypto.rs:26`, `:74`, `:95`, `:135` | `.mem` v1 byte; implicit ChaCha20-Poly1305. `.key` is raw 32-byte key + 16-byte counter: **no version or algorithm ID**. Current AEAD uses empty AAD (`:160`) | New authenticated envelope for both, binding category/key ID/suite/epoch and nonce; literal legacy and new fixtures, counter exhaustion, cross-category splice and consistent snapshot-rollback cases. Rotate a key when restoring an old counter domain; raw legacy keys remain a custody risk |
+| NeoFS superblock/inode/free-map/content, `kernel/src/fs/neofs/format.rs:24`, `:139`, `:185`, `:296`; `docs/specs/neofs-format.md:43` | Format/type v1; BLAKE3 implicit throughout. Unkeyed hashes do not authenticate an attacker-writable root | A changed hash is a filesystem format + mkfs + boot-reader migration, not just one field. Pin independent block/inode/free-map and content fixtures, mixed-version rejection and interrupted root-switch cases. Keep existing format unless its actual threat model needs migration |
+| Installer bundle, sparse parts and slot maps, `kernel/src/install_bundle_logic.rs:11`, `:35`, `:59`, `:170` | `NEOINST1` v1; BLAKE3 implicit. Sparse/slot-map subformats derive their interpretation from the enclosing format; no independent signature or algorithm ID | Existing `tools/install-bundle-logic-tests` is the byte-oracle family. New outer signed manifest binds exact expanded/stored interpretation and part lengths; literal signed-envelope bytes and wrong-version/hash/part-splice negatives |
+| Block ownership/log-sink/scratch markers, `kernel/src/drivers/block/write_guard_logic.rs:43`, `:55`, `:62`, `:70`, `:139` | NeoFS v1 marker, `NEO_LOG_v1` header v3, scratch v2 magic; BLAKE3 seals implicit. Disk claim digests in `kernel/src/drivers/block/claim_logic.rs:259` are in-memory identity checks, not a separately versioned signature record | Preserve I-17 write-admission semantics and the independent `tools/block-guard-logic-tests` markers. New digest/version needs wrong-disk, malformed-marker and old-marker fixtures; never treat a recomputable seal as publisher authentication |
+| Boot model / model containers and pins, `kernel/src/boot_model_logic.rs:12`, `kernel/src/boot_modules.rs:105`, `tools/neomc/src/format.rs:10` | `NEOM` versions 1–4 describe model layout, not a signature suite. Whole-file BLAKE3 pins are external implicit integrity checks | Preserve model-layout oracles; version the authenticated admission envelope separately with digest and signer IDs. Include wrong model version, rewritten pin and substituted model negatives. No need to insert signatures into tensor structures |
+| Permission grants `userland/libneo/src/grant_store.rs:33`, `:71`; WM store `userland/neo-init/src/desktop_session/permission.rs:4` | JSON version 1, **no crypto**; authority is WM-only file access | Version any future authentication envelope; keep canonical-byte/schema oracle and bad-version deny tests. Do not pretend the existing version field is a signature |
+| Update root/release metadata, image/app manifest, policy and future sealed-key envelope | Planned; no implemented signed format/algorithm ID to reuse (§1) | Design explicit version, algorithm IDs, key IDs, role/context and monotonic epoch now; independently authored exact-byte fixtures for each envelope, both-required signatures, root rotation and recovery. No installed trust format to preserve yet |
+
+[U] Every row's eventual format change must satisfy ledger I-12: an independently hand-laid fixture for
+each supported version, asserted against encoder and decoder separately, plus invalid-ID and migration
+negatives. The research above identifies sources; it does **not** certify that every existing consumer
+already passes a complete migration oracle. No new binary format is implemented by this document.
+
+### 2. A build-generated crypto inventory
+
+[U] **Worth building now**, before enabling more providers. Generate a versioned inventory from the exact
+image's resolved Cargo feature closures, lockfiles, vendored patches, module manifest and embedded trust
+store. Each entry names consumer/purpose, algorithm and parameter/key/output/tag size, library version and
+source revision, feature/build target, compiled versus enabled status, certificate fingerprint/public-key
+algorithm/validity and policy disposition. Include host signers separately; exclude secret keys. Root and
+standalone broker closures are different (§1); disabled WebCrypto crates must be marked dormant, not counted
+as negotiated protection. A lockfile-only SBOM cannot establish where a primitive is called or a key is used.
+
+[U] Require explicit per-consumer declarations tied to resolved dependencies and source review, then diff
+them against the image and an allowlist in CI. Refuse a new unlisted algorithm/use, unapproved key size,
+unclassified vendored crypto, or stale/missing entry. A negative fixture adding an undeclared consumer
+must make the gate red. Bind the resulting inventory hash to the signed deployment. This is stronger than
+promising a source grep discovers all arithmetic; generated/opaque code remains an explicit coverage limit.
+
+[U] Runtime records complement the build inventory: report actual negotiated group/suite, peer certificate
+fingerprint, active policy epoch and remaining legacy objects. They cannot prove absent dormant algorithms
+or enumerate unseen certificates. Prefer bounded local counters/events without retaining browsing history
+or plaintext secrets. Settings should show the installed policy, active protection per connection/service,
+classical compatibility use, expiring trust keys and migrations pending; a clear “unknown” is preferable to
+a single “quantum safe” badge. Runtime inventory UI can follow the build gate.
+
+### 3. Network permission and honest defaults
+
+[R] The WM permission broker, not Arthur, owns the grant record; missing/malformed grants confer no authority,
+and capabilities are lent/revoked for an action (`userland/neo-init/src/desktop_session/permission.rs:4`).
+This built permission path is for file actions, not an already implemented network PQ prompt. The fetch
+broker's own policy is HTTPS-only and rechecks redirects
+(`docs/THINK-2026-10-30-ot61-r5-fetch-broker.md:85`). NetDialCap constrains destination authority; it does
+not inspect TLS negotiated inside a caller holding a raw connection.
+
+[U] **Build hybrid preference and strict profiles with rung 1; design general network grants now.** General
+browsing should allow authenticated classical TLS when the peer lacks hybrid, with a visible diagnostic
+and an optional owner warning, not a prompt for every page. No measured web-wide percentage is available
+in this research. Sensitive owner-selected services require hybrid and refuse classical/TLS1.2 before
+sending credentials or application bytes. Authentication and certificate checking remain mandatory.
+Arthur cannot authorize its own exception: the WM grants a scoped peer/purpose/profile capability and
+logs the choice. A strict grant only attenuates; redirects, pooled connections and resumed sessions must
+recheck the effective profile. Default behavior remains usable with classical-only peers.
+
+[U] A TLS-terminating PQ tunnel to **our** gateway can protect the client→gateway leg if explicitly selected;
+it cannot make the gateway→classical origin leg PQ or preserve end-to-end origin confidentiality. Avoid a
+transparent universal proxy. To claim system-wide enforcement, remove raw dial authority from ordinary
+apps in the enforced product profile and mediate all egress; privileged network tools with raw capabilities
+are an explicit boundary. Merely sharing a crypto library cannot constrain arbitrary app cryptography.
+
+### 4. Signatures from the first instruction: the attainable chain
+
+[R] Current boot/install checks are BLAKE3 integrity pins, and our installer instructions defer Secure Boot
+(§1). There is no deployed PQ firmware chain established on our machines. Microsoft now documents
+[future UEFI PQ requirements](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/pqc-uefi-secure-boot-requirements-windows-devices),
+including unfinished UEFI 2.12/ECIT work; that is not firmware support on these PCs.
+
+[U] **Design the whole chain now; build admission before updates ship; boot integration is a later gated rung.**
+With enrolled classical Secure Boot, firmware can authenticate an owner-controlled EFI verifier/loader.
+That trusted verifier contains both trust roots and enforces classical **AND** PQ signatures on a manifest
+covering the kernel, boot modules, base image, policy, relevant boot arguments/configuration and release
+authorization. Only those verified bytes may execute or be handed off; protect verification-to-use identity
+and bounds. The kernel/init admission path then checks app bundles and staged updates under the same
+role/epoch rules. Hash mutable handoff fields or reconstruct/validate them: signing a file does not
+authenticate a mutable Limine response structure. No current Limine behavior proving this full chain is
+claimed; deciding a small verifier versus a loader change requires its own source/interop gate.
+
+[U] On today's Secure-Boot-off configuration, this chain starts at a **manually trusted verifier and its
+pinned roots**, not at the CPU's first instruction. An attacker who can replace that verifier can skip all
+later signature checks. Even classical Secure Boot leaves its firmware/classical first link vulnerable to
+a future quantum forger; downstream PQ verification does not cure that link. Firmware/ROM and option ROMs
+are outside our signing authority. Physical write protection or a controlled boot medium can establish a
+limited local starting assumption; TPM measurement only reports state to a trusted observer, it does not
+by itself refuse malicious boot code. Preserve recovery with both signature checks and the policy floor.
+
+### 5. Key lifetime and erasure
+
+[R] Vault `MasterKey`/secret buffers use `Zeroizing` (`userland/vault-core/src/lib.rs:51`, `:127`);
+`userland/vault-core/src/session.rs:196` drops the master on lock, and store draws a fresh nonce or fails closed. It retains one
+master per unlock rather than deriving a new master per record; no automatic timer/long-lived signing-key
+rotation is established by that state machine. Agent-memory `CategoryKey` is `Copy, Clone` and serializes raw
+keys (`memory_crypto.rs:74`, `:100`), so it is not evidence of comprehensively erased key memory.
+
+[R] TLS currently uses ephemeral ECDHE (§1); rustls exposes traffic-key refresh
+(`third_party/ot61-browser/vendor/rustls-0.23.47/src/conn/unbuffered.rs:485`). Our broker creates a new
+configuration per connect (`userland/fetch-broker/src/tls.rs:128`), not a demonstrated persistent ticket
+rotation service. Libneo wipes its syscall handoff buffer using `fill(0)` (`tls.rs:186`); kernel offload
+uses a volatile wipe and wipes directional keys/IVs on drop (`kernel/src/net/tls_record.rs:193`, `:211`).
+The exported offload has fixed traffic keys and no demonstrated TLS KeyUpdate path. A normal fill is not
+by itself proof of compiler-resistant erasure. RNG reseeds on count thresholds, not a measured lifetime
+clock (`kernel/src/rng/drbg.rs:53`); OT-122 limitations in §7 still apply.
+
+[U] **Build lifetime/error/erasure contracts with each crypto consumer.** Fresh qualified randomness for each
+ephemeral hybrid handshake, destroy ephemeral secrets on completion/error, cap connections by record limits
+and reconnect before offload exhaustion. Classical ECDHE forward secrecy protects against later theft of
+the signing key, not a later quantum solution of recorded ECDHE shares. TLS KeyUpdate derives from existing
+traffic secrets; it is not a fresh PQ KEM exchange or compromise-healing ratchet. Disable 0-RTT initially;
+require fresh hybrid exchange or explicitly qualified PSK-DHE resumption in a strict profile. Do not inherit
+classical ticket state after policy tightening.
+
+[U] Keep offline root custody; use replaceable release keys with signed role, validity/version/epoch and
+revocation metadata. Rotation overlaps verification while changing new signing authority; emergency recovery
+must not become classical-only. Vault idle/session lock and logout/crash revoke handles and wipe working
+secrets; rotate/re-encrypt deliberately on compromise or policy change, not on every boot. Avoid secret
+copies, debug formatting and core dumps; use zeroizing ownership and inspect compiled cleanup paths.
+Freed-frame clearing and DMA/process isolation need their own gates. Software erasure is best effort for
+registers/caches, copied plaintext and physical attacks; no absolute “all RAM copies gone” promise.
+
+### 6. Private-key custody without an enclave
+
+[U] **Choose a capability-bounded userland key service**, extending the vault pattern. Clients receive opaque
+revocable handles scoped to key, purpose, allowed operation, peer/domain and policy epoch. The service
+signs/decrypts internally and never exports a private key; no arbitrary raw signing oracle. It may return an
+authorized plaintext result, so non-export is not a claim a compromised authorized client cannot abuse a
+key. Keep the offline update root off the running OS. Bound requests, message sizes and memory; crash/lock
+revokes handles, wipes resident keys and refuses operations. This contains ordinary app compromise, not a
+hostile kernel or DMA master.
+
+[R] Hardware evidence is bounded: the [OptiPlex 7080 manual](https://www.dell.com/support/manuals/en-us/optiplex-7080-sff/7080_sff_ss/energy-star-and-trusted-platform-module-tpm?guid=guid-de13d538-bcd6-493a-a04f-3f64889f52af&lang=en-us)
+lists an integrated TPM 2.0; the [M710 Tiny PSREF](https://psref.lenovo.com/syspool/Sys/PDF/ThinkCentre/ThinkCentre_M710_Tiny/ThinkCentre_M710_Tiny_Spec.pdf)
+lists TPM 2.0 with a TPM1.2 downgrade caveat. The Zenbook DSDT invokes a TPM method
+(`docs/THINK-2026-10-27-ot90-shutdown-restart.md:112`). The 80E3 investigation explicitly has no evidence
+of a TPM (`docs/THINK-2026-12-04-lenovo-80e3-bringup.md:345`). [U] These establish model/firmware leads,
+not enabled, owned, usable TPM2 instances on every physical box. TPM versions/capability dumps for the
+Zenbook, both OptiPlex units, M710/M910 and other test machines remain unverified here. No key-custody claim
+may depend on them until ACPI discovery plus TPM2_GetCapability and sealing/unsealing gates pass.
+
+[R] The lead “TPM 2.0 has no PQ algorithms” needs a date qualifier. TCG's
+[2026-10-15 readiness guidance](https://www.trustedcomputinggroup.org/resources/blogs/is-your-tpm-truly-pqc-ready)
+describes ML-KEM/ML-DSA in Library v1.85 and PC Client Profile 1.07, and distinguishes PQ-ready from
+upgradeable TPMs. [U] **No such firmware support is verified on our installed TPMs.** Treat those devices
+as classical sealing/wrapping/measurement helpers initially, not PQ signers. Seal a symmetric wrapping key
+for the service's encrypted PQ key blob, with an explicit password/recovery route and measured-policy update
+procedure. Unsealed keys still enter service memory; classical public-key-wrapped blobs may retain HNDL
+risk. Sealing does not turn a PQ private key into a non-exportable TPM PQ key or solve rollback automatically.
+
+[U] Kernel-held long-term keys do not fit: they enlarge the always-privileged parser, lifetime and fault
+surface without enclave isolation. Keep only what the kernel needs (existing short-lived record keys,
+boot verifier public roots), use normal capability isolation for private-key custody, and design an optional
+TPM backend later. A TPM backend must not be a dependency for machines lacking one.
+
+### Cost and invariant ledger impact, per idea
+
+[U] Units/gate letters are those of §6; ranges are expected build→gate→diagnose cycles, not measurements.
+Two proposed contracts are shared across the rows: **P** = authenticated, purpose-bound policy/format/epoch
+cannot be weakened by an untrusted caller or rollback; **K** = private keys are non-exportable through the
+service interface and authority ends on lock/revoke. These require explicit ledger review and executable
+guards when built; this research does not append ledger rows. Reuse I-12 (byte oracles), I-15 (capability
+attenuation) and I-2 (off-mode equality). An off switch must never violate an already activated P floor.
+[R] The ledger's 2026-11-18 audit already records 18 rows, including I-17/I-18. [U] Do not casually grow
+it to 20: first consolidate and decide whether P/K are scoped obligations of existing rows or genuinely
+new cross-cutting contracts, with the ledger's page-fit review and guards in the implementing build.
+
+| Idea / disposition | Depth; cycles; gate cost; uncertainty | Ledger addition / falsification gate |
+|---|---|---|
+| 1. Policy seam now, full broker/migrations by consumer | 2 for evaluator/artifact; 3–5 for consumers/migration; 2–4 cycles per bounded rung; H+T+I, Q for boot/FS readers; medium, high for legacy recovery | P is one proposed cross-cutting contract, not one per algorithm. I-12 fixtures for each changed format. Falsified by a revoked suite/old policy accepted through a peer, header, error or A/B rollback |
+| 2. Build inventory now; runtime view later | Depth 2 (resolved closure → checked declarations); 1–3 cycles; H+image assembly, T per target; medium coverage uncertainty. Runtime events/UI add depth 1 and 1–2 cycles with I | I-12 schema and P allowlist guard, no separate global inventory service invariant. Missing/disabled closure entry or undeclared-use negative passing falsifies completeness claim |
+| 3. Hybrid preference/strict grant now with TLS; full network permissions designed now | Depth 3 (policy → broker TLS → grant/redirect/resumption enforcement); 2–4 cycles; H+T+I, Q if cap enforcement changes; medium/high bypass and interoperability uncertainty | P + I-15. Strict request obtaining plaintext over classical, redirect/pooled-session bypass, or unprivileged raw dial falsifies enforcement |
+| 4. Signed admission designed now/built before updates; verified boot later | Depth 4–5 per §6 rung 2; 3–5 cycles plus hardware-specific loader probe; H+T+I+Q and owned hardware; high first-link/recovery uncertainty | P + I-12, and an explicit trust-start assumption. Wrong/missing signature or changed verified bytes accepted at next stage falsifies chain. Firmware replacement bypass outside the assumption forbids “from first instruction” claim |
+| 5. Lifetimes/erasure with each consumer | Depth 2 (ownership/error contract → teardown/rotation); 2–3 cycles; H+T+I, Q for record-offload/RNG changes; medium, physical erasure unproved | K + I-15 teardown; nonce/key limits and error propagation guarded per consumer. Signing after revoke, nonce reuse, surviving secret buffers or resumed weak profile falsifies the promised scope |
+| 6. Userland key service next; TPM optional later; long-term kernel custody rejected | Service depth 3 (key handles → IPC → lifecycle); 2–4 cycles H+T+I and capability negatives; medium. TPM adds discovery/driver/sealing/recovery depth ≥3, 3–5 probe cycles H+T+Q+hardware; high until capabilities known | K is the second proposed contract; reuse I-12/I-15 for IPC and stale handles. Exported private bytes, cross-role signing or a stale/revoked handle succeeding falsifies custody; hostile-kernel resistance is expressly outside it |
+
+## 7b. What other operating systems did, verified — relay 468
+
+[R] Primary-source check performed 2026-12-04. **Available**, **enabled by default**, **pilot**, and **future
+target** are distinct statuses below. Vendor statements are read claims, not independent deployment tests.
+Dates identify the release or the explicitly dated announcement/update; missing release evidence is marked
+[U]. No secondary summary is used to infer a shipped feature. A cryptographic primitive in an API is not
+evidence every protocol, certificate chain or boot path uses it.
+
+### Windows
+
+| Claim | [R] Verified version/date and primary source | Qualification |
+|---|---|---|
+| Core library and API support | SymCrypt underlies the CNG and certificate-function ML-KEM/ML-DSA additions. [GA announcement](https://techcommunity.microsoft.com/blog/microsoft-security-blog/post-quantum-cryptography-apis-now-generally-available-on-microsoft-platforms/4469093), November 2025, names Windows 11 24H2/25H2, Server 2025 and .NET 10; May 2025 was Insider preview | Page header says Nov 18; version footer says published Nov 12. Those are announcement metadata, not separate GA releases. [Server KB5068861](https://support.microsoft.com/en-us/servicing/os/windows-server/2025/11/november-11-2025-kb5068861-os-build-26100-7171), 2025-11-11, build 26100.7171, records the API addition. Protocol use remains separate |
+| Hybrid TLS 1.3 in Schannel | [2026-07-14 GA post](https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/asp-net-kestrel-and-schannel-ga-with-tls-1-3-post-quantum-cryptography/4536649) and [Windows feature update](https://techcommunity.microsoft.com/blog/microsoft-security-blog/new-windows-features-to-secure-today%E2%80%99s-data-in-a-post-quantum-world/4523370): Windows 11 24H2/25H2 KB5089573, 26H1 KB5095091; Server 2025 KB5099536, build 26100.33158 | [Supported-groups documentation](https://learn.microsoft.com/en-us/windows/win32/secauthn/tls-supported-groups-in-windows-11-24h2-and-later) lists `x25519_mlkem768`, P-256/768 and P-384/1024 hybrids as supported, **disabled by default**, configured by policy/TLS cmdlets. No default-on system-wide claim |
+| Pure PQ TLS | Same supported-groups page lists `mlkem512`, `mlkem768`, `mlkem1024` for TLS1.3, off by default. Page dated 2026-05-29 describes Insider minima: Windows 24H2/25H2 26100.8514, “26H2” 28000.2173, Server 29550 | [U] Exact **GA** release for pure groups is not established by this evidence: the July GA announcement expressly concerns hybrids. The page still says Insider and its 26H2 label differs from July's 26H1. Do not silently reconcile those labels or call pure-PQ authenticated TLS default |
+| ML-DSA certificate issuance | June 2 post, updated July 14, says ADCS on Server 2025 has ML-DSA-44/65/87 issuance GA **as of May 2026**, including CA/OCSP signing, requiring a newly deployed CA hierarchy | [U] Exact servicing KB for ADCS GA not established here. [2026-10-08 pilot report](https://www.microsoft.com/en-us/security/blog/2026/10/08/post-quantum-authentication-why-organizations-should-start-testing-certificate-ecosystems-now/) dates public-root-ecosystem testing to Aug 27; pilot certificates are not publicly trusted or for production. It identifies July 28 updates for supported ML-DSA certificate evaluation, not universal web authentication |
+| Rest of platform | [2025-08-20 roadmap](https://www.microsoft.com/en-us/security/blog/2025/08/20/quantum-safe-security-progress-towards-next-generation-cryptography/) targets early adoption by **2029**, completion across products/services by **2033**. June/July 2026 feature post lists Kerberos, Hello/passkeys, Wi-Fi/IPsec, BitLocker, software/firmware signing, with more progress in 2026/2027 | [U] These are targets; individual shipped versions/dates for sign-in, Kerberos and Wi-Fi were not confirmed. [UEFI requirements](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/pqc-uefi-secure-boot-requirements-windows-devices) now target optional/off-by-default 27H2 readiness and a **2028 release-cycle** default for qualifying new devices; UEFI2.12 is explicitly unpublished. Neither date proves deployed PQ firmware today |
+
+[U] Windows lesson: platform API/provider and policy boundaries can spare normal TLS applications algorithm
+rewrites, but explicit opt-in, framework routing and actual Schannel version still matter. Retaining classical
+groups provides compatibility only where policy permits; the cited defaults do not prove all Windows
+connections already prefer PQ. Certificates, sign-in and boot have separate transition gates.
+
+### Apple
+
+| Claim | [R] Verified version/date and primary source | Qualification |
+|---|---|---|
+| iMessage PQ establishment and ratchet | [PQ3 engineering report, 2024-02-21](https://security.apple.com/blog/imessage-pq3/): hybrid ECC + Kyber initial establishment and periodic PQ rekeying, plus ECDH rekey per response; iOS/iPadOS17.4, macOS14.4, watchOS10.4. [Security release list](https://support.apple.com/en-ca/100100): iOS/iPadOS17.4 shipped Mar 5, macOS14.4/watchOS10.4 Mar 7, 2024 | Kyber in that report must not be silently renamed a byte-identical FIPS203 implementation. PQ3 authentication remained classical in the report. Upgrade applies to supported conversations; no proof old peers all acquire PQ protection |
+| System TLS1.3 on by default | [Platform Security quantum chapter](https://support.apple.com/guide/security/quantum-secure-cryptography-apple-devices-secc7c82e533/web), published 2026-01-28, identifies default-on TLS in `URLSession`/`Network` for OS26 generation. [Release announcement](https://www.apple.com/newsroom/2025/09/new-versions-of-apples-software-platforms-are-available-today/), 2025-09-15, dates that generation | [Network preparation guide](https://support.apple.com/en-us/122756), published 2026-06-18, names iOS26, iPadOS26, macOS Tahoe26 and visionOS26 and the `X25519MLKEM768` share. Servers without it select another advertised group in the handshake. The default applies to system networking users, not arbitrary bundled TLS engines |
+| SSH, VPN and developer APIs | Same 2026-01-28 platform chapter: macOS26 adds PQ SSH key exchange; OS26 native VPN/IKEv2 APIs add PQ encryption; CryptoKit adds ML-KEM768/1024 and ML-DSA65/87 across iOS/iPadOS/macOS/tvOS/watchOS26 | [U] Exact SSH package/group/version and per-VPN proposal/default are not established by that chapter; require specific peer/configuration evidence. CryptoKit signature availability does not prove PQ app/firmware signing or universal PQ certificate authentication |
+
+[R] Apple documents server compatibility through normal group selection and warns large ClientHello messages
+can break incorrectly implemented legacy servers. Its support guide exposes negotiated-group diagnostics
+with `nscurl --tls-diagnostics`. [U] Copy the authenticated negotiation and observability; do not add a
+silent error-triggered weaker retry. PQ3's periodic fresh KEM input is a useful long-lived-session lesson,
+not permission to invent a new messaging protocol or confuse TLS KeyUpdate with a PQ ratchet.
+
+### Linux: libraries, distributions and the kernel are separate
+
+| Claim | [R] Verified version/date and primary source | Qualification |
+|---|---|---|
+| OpenSSL primitives and TLS default | [3.5.0 NEWS, raw tagged source](https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.0/NEWS.md), 2025-04-08: native ML-KEM, ML-DSA, SLH-DSA; default keyshares `X25519MLKEM768` **and** X25519. [Tagged group-list source, line 204](https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.0/ssl/t1_lib.c) places the hybrid first | Version 3.0 plus a provider is not the same release/default. An app or distro overriding groups may change it. A primitive/provider does not install PQ roots or change kernel disk encryption |
+| OpenSSH default | [10.0 notes](https://www.openssh.org/txt/release-10.0), 2025-04-09: `mlkem768x25519-sha256` preferred. [Project PQ guidance](https://www.openssh.org/pq.html): hybrid sntrup761+X25519 default since 9.0 (Apr2022); ML-KEM hybrid added 9.9, preferred 10.0; 10.1 warns on classical agreement | Normal common-algorithm negotiation can still select classical unless restricted. [10.4 notes](https://www.openssh.org/txt/release-10.4), 2026-07-06: experimental ML-DSA44+Ed25519 signatures **not default**. “SSH has no PQ signatures” would now be overbroad; no universal installed-host identity migration proved |
+| RHEL system policies | [Security hardening](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html-single/security_hardening/index) says 10.0 introduced PQ support; 10.1 enables it in predefined policies, `NO-PQ` disables. [Vendor rollout report](https://www.redhat.com/en/blog/whats-new-post-quantum-cryptography-rhel-101), displayed 2026-02-04, says 10.1 enables TLS in OpenSSL/GnuTLS/NSS/Go; 9.7 OpenSSL/NSS uses `DEFAULT:PQ` opt-in | Policy consumes actual library support; enabling PQ does not require PQ-only peers or imply every FIPS certificate includes new algorithms. Report also records ML-DSA87+Ed448 RPM signing with additional RSA compatibility signatures: older clients verify only RSA. Therefore “Linux has done no PQ code signing” is false |
+| SUSE system policies | [SLES16.0 release notes §5.15](https://documentation.suse.com/releasenotes/sles/16.0/), revision 2026-10-30, enable SSH PQ key exchange in default system crypto policy, allowing ML-KEM768+X25519 and sntrup761+X25519. [Launch page](https://more.suse.com/EMEA__SLES16_launch_LP.html) dates 16.0 GA to 2025-11-04 | Do not backdate every rolling release-note change to original GA. [SLE15SP7 crypto-policy update](https://www.suse.com/support/update/announcement/2026/suse-cu-2026%3A14679-1/) records a 2026-09-09 policy advisory/backport. [U] Uniform PQ TLS default across every SLE version not confirmed; library availability alone is insufficient |
+| Kernel Crypto API and module signatures | [v7.0 tag metadata](https://api.github.com/repos/torvalds/linux/git/tags/3131ff5a117498bb4b9db3a238bb311cbf8383ce), 2026-04-12; commit `028ef9c96e96197026887c0f092424679298aae8`. Raw [crypto/mldsa.c](https://raw.githubusercontent.com/torvalds/linux/v7.0/crypto/mldsa.c), [crypto/Kconfig](https://raw.githubusercontent.com/torvalds/linux/v7.0/crypto/Kconfig), [certs/Kconfig](https://raw.githubusercontent.com/torvalds/linux/v7.0/certs/Kconfig) expose ML-DSA44/65/87 verification and module-signing choices | Kernel signing/private-key operations return `-EOPNOTSUPP`; host [scripts/sign-file.c](https://raw.githubusercontent.com/torvalds/linux/v7.0/scripts/sign-file.c) signs. Module choices require OpenSSL≥3.5; Kconfig prefers 4+ for CMS_NOATTR. v6.19 lacks this wrapper. Support is selectable, not proof distro modules/boot firmware all require PQ signatures |
+| Disk encryption | Raw [v7.0 dm-crypt documentation](https://raw.githubusercontent.com/torvalds/linux/v7.0/Documentation/admin-guide/device-mapper/dm-crypt.rst) configures symmetric ciphers/modes and key material/keyring references; it does not turn ML-KEM/ML-DSA into sector encryption | [U] “PQ disk encryption” must be decomposed into symmetric strength, unlock KDF/secret entropy, key wrapping/sealing and rollback. No general Linux-wide migration of all LUKS/TPM unlock schemes is verified here. Kernel PQ signature support is unrelated to changing sector ciphers |
+
+[R] Raw tagged files were downloaded directly, without copying upstream implementation code into the
+repository. Acquisition SHA-256 pins (tags/paths are linked above):
+
+| Artifact | SHA-256 |
+|---|---|
+| Linux v7.0 `crypto/mldsa.c` | `a42d4a6cda266561fd928ca3e4457e4e4a6379ffa1fc8e18ff547cba99960904` |
+| Linux v7.0 `certs/Kconfig` | `6a8f0dfe9e3ac972b088c74ece1d9fb9d8db1af24dde7fc935fadf1568b126e8` |
+| Linux v7.0 `scripts/sign-file.c` | `387433f87947258a0b224b7d1b81ce06c4b8d6db0d8fa0be28ebc287f3763ab0` |
+| OpenSSL openssl-3.5.0 `NEWS.md` | `3a0061fc1492f9569a14a1a2aee638b8d83923a929ab099b445e15ec3a42d4a8` |
+
+[R] The Apple quantum chapter was fetched as raw HTML after the browser fetch failed; its own footer says
+2026-01-28. Vendor pages can change and have inconsistent metadata (noted above). The assertions are
+bounded to the content read on 2026-12-04; no live interoperability, owned-machine TPM probe or performance
+test was performed. The original dispatch's no-PQ-TPM premise is superseded by the TCG source, not silently
+accepted as a hardware fact.
+
+### Lessons for our system
+
+[U] The table is an inference from the primary evidence above, not a claim every vendor followed one
+linear network→identity→code-signing sequence. RHEL already signs packages, while Windows exposes identity
+APIs before universal network defaults; calendar order alone is not a security architecture.
+
+| System | Observed order | Abstraction apps use | Compatibility | What the cited evidence does not establish |
+|---|---|---|---|---|
+| Windows | SymCrypt/CNG primitives → ADCS issuance and opt-in Schannel groups → certificate pilot; remaining scenarios on separate roadmaps | CNG/certificate APIs, Schannel and group policy | Retained configurable classical groups; PQ is not yet a universal default | PQ default for every TLS app, migrated Hello/Kerberos/Wi-Fi, deployed PQ firmware; roadmap is not release evidence |
+| Apple | PQ3 messaging → OS26 system TLS/SSH/VPN and CryptoKit | System networking frameworks, native VPN and CryptoKit | TLS selects classical group if needed; PQ3 requires supporting peers | PQ public-web authentication and app/firmware signature enforcement; system TLS defaults do not control third-party engines |
+| Linux ecosystem | OpenSSH hybrid default → OpenSSL native PQ/default hybrid → distro policy and RPM signatures; kernel ML-DSA in 7.0 | OpenSSL/provider interfaces, OpenSSH config, distro crypto-policies; kernel Crypto API/keyrings for verification | Common classical group when allowed; RHEL RPM retains RSA for old verifiers | Uniform behavior on old distros, all modules using PQ keys, firmware trust, all disk-unlock mechanisms migrated |
+
+[U] A system designed now can require purpose-scoped capabilities, one authenticated policy epoch,
+complete build inventory, explicit legacy migration and dual-required update trust **before** installed
+formats and publisher keys freeze. We need not preserve classical-only acceptance in our new update format
+the way legacy package clients do. Keep the established offline-root/release-key, A/B and recovery model.
+For external TLS, copy the deployed `X25519MLKEM768` group and ordinary same-handshake classical selection
+for a compatible browsing profile; retain strict profiles for endpoints we control. Never describe PQ key
+exchange as PQ certificate authentication, or classical firmware plus a PQ kernel check as an entirely PQ
+boot chain. Primitive conformance, entropy, target timing and resource gates in §§5–7 remain prerequisites.
+
 ## 8. Decisions for the project lead
 
 [U] These are recommendations requiring product/security-policy selection, not decisions made by this research.

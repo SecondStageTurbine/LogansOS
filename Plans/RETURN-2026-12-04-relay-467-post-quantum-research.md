@@ -1,6 +1,45 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # RETURN — relay 467, OT-129 post-quantum research
 
+## Relay 468 follow-up — sections 7a and 7b
+
+[R] Completed the two additions in the updated dispatch, read with
+`git fetch origin && git show origin/main:Plans/DISPATCH-2026-12-04-relay-467-post-quantum-research.md`.
+The original findings commit `a9bd7526b` did not contain either section. Kept
+`codex/post-quantum-research-jarvis`, merged `origin/main` at `23c9a0c28` without rewriting the
+previous pushed research, and added both sections to the existing
+[findings file](../docs/RESEARCH-2026-12-04-post-quantum-FINDINGS.md). Worker folder:
+`/home/logans/workers/jarvis`. This existing dispatch RETURN is updated rather than inventing another path.
+
+[R] §7a addresses all six ideas: the userland policy authority and its callers; algorithm retirement,
+stored-format version/algorithm-ID inventory and migration oracles; build/runtime crypto inventory and
+Settings/CI behavior; compatible versus strict network grants; the attainable verified-boot chain and
+its trust-start limitation; key lifetime/erasure; and userland key custody versus TPM/kernel custody.
+Every idea has dependency depth, estimated cycles, gate cost, uncertainty and ledger impact/falsifiers.
+The ledger already has 18 rows; P/K are proposals needing consolidation/review, not silently added rows.
+
+[R] §7b verifies Windows, Apple and Linux claims against vendor/project sources, separates primitives,
+protocol availability, defaults, pilots and future targets, and provides the requested lessons table.
+Notable corrections: Linux v7.0 includes ML-DSA verification/module-signing options; RHEL already documents
+PQ-signed RPMs; TCG now specifies PQ-capable TPMs, but no such firmware capability is verified on our
+installed hardware. Windows pure-ML-KEM TLS GA timing, exact ADCS servicing KB, individual sign-in/
+Kerberos/Wi-Fi shipment dates and owned-machine TPM capabilities remain explicitly unverified.
+
+[R] Sources include raw Linux v7.0/OpenSSL3.5 tagged files (four acquisition hashes in the findings),
+vendor release/rollout documentation, and repository format source bytes. No upstream implementation code
+was copied into the tree; the prior-art candidate/licence table from relay 467 below remains applicable.
+RAG health again returned connection refused; used direct reads and rg. No model identifiers or personal
+details were added to the findings.
+
+[R] Validation: SPDX and unique 7a/7b headings; six design subsections; 31 explicit repository file:line
+references checked for existence and range; four raw source hashes checked against the downloads;
+`git diff --check`; `scripts/check-monolithic-identity.sh` PASS;
+`scripts/check-vendored-file-size.sh` PASS. Documentation-only scope: no code, dependency, test, budget,
+timeout or guard changes. No target build, live interoperability, TPM probe, benchmark or CI/QEMU pass is
+claimed. The pushed commit containing this RETURN is supplied in the relay reply.
+
+## Original relay 467 return (preserved)
+
 [R] Delivered [findings](../docs/RESEARCH-2026-12-04-post-quantum-FINDINGS.md) with all eight requested
 sections on `codex/post-quantum-research-jarvis`, researched against
 `a906cb733c9bba2bddc3967cef78afeec48a1ea7`. This is research only: no code, dependency, test, budget,
