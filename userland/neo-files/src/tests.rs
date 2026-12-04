@@ -431,3 +431,74 @@ fn the_rows_text_marks_the_selection() {
         ]
     );
 }
+
+/// Relay 462 item 3: two frames checked against a layout worked out by hand
+/// (the numbers below are written out, not read from `paint`'s constants):
+/// a 30-file folder scrolled to its end, and an empty folder. A painter that
+/// ignored `top`, drew a thirteenth row, or left out the empty footer fails.
+#[test]
+fn the_paint_matches_a_hand_worked_layout() {
+    use neo_editor::view::{BAND_BG, BG, RULE, SELECTION};
+    let mut layer = neo_editor::layer::T0Layer::new().unwrap();
+    let at = |p: &[u32], x: usize, y: usize| p[y * 640 + x];
+    let inked = |p: &[u32], xs: core::ops::Range<usize>, ys: core::ops::Range<usize>, under: u32| {
+        ys.clone().any(|y| xs.clone().any(|x| at(p, x, y) != under))
+    };
+    let blank = |p: &[u32], xs: core::ops::Range<usize>, ys: core::ops::Range<usize>, want: u32| {
+        ys.clone().all(|y| xs.clone().all(|x| at(p, x, y) == want))
+    };
+
+    // 30 files, End: rows 18..=29 shown, the last (29) selected. Row k of
+    // the window is y 36 + 20k .. 56 + 20k, so 29 is window row 11: y 256..276.
+    let names: Vec<String> = (0..30).map(|i| alloc::format!("f{i:02}.txt")).collect();
+    let entries: Vec<(&str, Kind, &[u8])> = names
+        .iter()
+        .map(|n| (n.as_str(), Kind::Regular, &b"x"[..]))
+        .collect();
+    let mut w = FilesWindow::new(Files::new(Mem::with(&entries), Lang::En));
+    w.key(usage::END, 0);
+    assert_eq!(w.top(), 18);
+    let mut p = vec![0u32; 640 * 400];
+    paint::paint(&mut layer, &w.view(), w.top(), &mut p, 640).unwrap();
+    // The title band and its rule, the hints band and its rule.
+    assert_eq!(at(&p, 636, 2), BAND_BG);
+    assert!(blank(&p, 0..640, 27..28, RULE));
+    assert!(blank(&p, 0..640, 350..351, RULE));
+    assert_eq!(at(&p, 636, 399), BAND_BG);
+    // The selection band: exactly y 256..276, the full width.
+    for y in 256..276 {
+        for x in [0, 2, 390, 397, 630, 639] {
+            assert_eq!(at(&p, x, y), SELECTION, "({x}, {y})");
+        }
+    }
+    for x in [0, 2, 390, 639] {
+        assert_eq!(at(&p, x, 255), BG, "above the selection at x {x}");
+        assert_eq!(at(&p, x, 276), BG, "below the selection at x {x}");
+    }
+    // No other row is selected: the gap between the name and kind columns
+    // (x 386..398) is the background on every other row.
+    assert!(blank(&p, 386..398, 36..256, BG));
+    // The first shown row (f18.txt, y 36..56) and the last have a name
+    // (x 16..120), a kind (x 400..440) and a size ending by x 624.
+    for (y, under) in [(36usize, BG), (256, SELECTION)] {
+        assert!(inked(&p, 16..120, y..y + 20, under), "name at y {y}");
+        assert!(inked(&p, 400..440, y..y + 20, under), "kind at y {y}");
+        assert!(inked(&p, 590..624, y..y + 20, under), "size at y {y}");
+        assert!(blank(&p, 625..640, y..y + 20, under), "past the size at y {y}");
+    }
+    // Twelve rows only, and no footer for a folder that isn't empty or full:
+    // y 276..350 is the background (the message line is empty too).
+    assert!(blank(&p, 0..640, 276..350, BG));
+
+    // An empty folder: no selection anywhere, no rows, and the footer's
+    // text at y 282..302 from x 16.
+    let mut w = FilesWindow::new(Files::new(Mem::with(&[("e", Kind::Directory, &b""[..])]), Lang::En));
+    w.key(usage::ENTER, 0);
+    assert_eq!(w.view().rows.len(), 0);
+    assert!(w.view().footer.is_some());
+    paint::paint(&mut layer, &w.view(), w.top(), &mut p, 640).unwrap();
+    assert!(p.iter().all(|&px| px != SELECTION));
+    assert!(blank(&p, 0..640, 36..282, BG));
+    assert!(inked(&p, 16..300, 282..302, BG));
+    assert!(blank(&p, 0..640, 302..350, BG));
+}

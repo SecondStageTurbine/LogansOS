@@ -245,6 +245,9 @@ pub fn run() -> i32 {
                     // Another app may have changed the folder (the editor's
                     // save, a rename): list it afresh.
                     window.refresh();
+                    if window.files_mut().fs_mut().take_changed() {
+                        window.folder_changed();
+                    }
                     if show(&mut layer, &window, pixels, &mut dumped) {
                         serial += 1;
                         if commit(surface, buffer, identity, next_id(), serial).is_err() {
@@ -321,6 +324,10 @@ pub fn run() -> i32 {
         if exit {
             log(b"FILES exit");
             return 0;
+        }
+        if window.files_mut().fs_mut().take_changed() {
+            window.folder_changed();
+            changed = true;
         }
         if changed && show(&mut layer, &window, pixels, &mut dumped) {
             serial += 1;
@@ -403,8 +410,11 @@ fn open_with(
     request: &OpenRequest,
     attempt: u32,
 ) -> Result<u32, FsError> {
-    let name = request.path.last().cloned().unwrap_or_default();
-    let (module_id, rights) = test_request(request, attempt);
+    let mut name = request.path.last().cloned().unwrap_or_default();
+    let (module_id, rights, test) = test_request(request, attempt);
+    if let Some(bad) = test.name {
+        name = String::from(core::str::from_utf8(bad).unwrap_or_default());
+    }
     // The file opens with the manifest's rights only (READ | WRITE for the
     // editor), never the directory's.
     let file = window
@@ -412,15 +422,41 @@ fn open_with(
         .fs_mut()
         .open_file(&request.path, false, request.rights)?;
     let mut line: Vec<u8> = Vec::from(&b"FILES open-with name="[..]);
-    line.extend_from_slice(name.as_bytes());
+    // Escaped: a name may hold any byte NeoFS allows, and the log is lines.
+    for &byte in name.as_bytes() {
+        if (0x20..0x7f).contains(&byte) && byte != b'\\' {
+            line.push(byte);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            line.extend_from_slice(&[b'\\', b'x', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
+        }
+    }
     line.extend_from_slice(b" module=");
     push_dec(&mut line, u64::from(module_id));
     line.extend_from_slice(b" rights=");
     push_dec(&mut line, u64::from(rights));
     log(&line);
+    // The refusal test's fourth ask grants a scope on Files' root folder in
+    // place of the file (a fresh one: a grant moves the handle, and Files
+    // keeps its own root): the broker must see a directory, whatever rights
+    // the handle carries.
+    let scope = if test.grant_root {
+        libneo::sys_open(FILES_ROOT, libneo::OPEN_SCOPE_DIR, FileRights(request.rights.0)).ok()
+    } else {
+        None
+    };
     let status = ask(
-        surface, identity, request_id, module_id, rights, &name, file,
+        surface,
+        identity,
+        request_id,
+        module_id,
+        rights,
+        &name,
+        scope.unwrap_or(file),
     );
+    if let Some(scope) = scope {
+        let _ = libneo::sys_close(scope);
+    }
     let _ = libneo::sys_close(file);
     let mut line: Vec<u8> = Vec::from(&b"FILES open-with status="[..]);
     push_dec(&mut line, u64::from(status));
@@ -478,25 +514,73 @@ fn ask(
 /// The module and rights an "open with" names: the request's, except in the
 /// refusal scenario, whose first try asks for rights beyond the editor's
 /// manifest and whose second names an app that takes no file.
-fn test_request(request: &OpenRequest, attempt: u32) -> (u16, u32) {
+fn test_request(request: &OpenRequest, attempt: u32) -> (u16, u32, TestAsk) {
+    let plain = TestAsk {
+        name: None,
+        grant_root: false,
+    };
     #[cfg(feature = "files-open-with-refusal-test")]
     match attempt {
-        1 => return (request.module_id, request.rights.0 | Rights::LOOKUP.0),
+        1 => return (request.module_id, request.rights.0 | Rights::LOOKUP.0, plain),
         2 => {
             return (
                 libneo::atrium_launch::MODULE_TERMINAL as u16,
                 request.rights.0,
+                plain,
+            );
+        }
+        // A name with a control character (relay 463 item 4).
+        3 => {
+            return (
+                request.module_id,
+                request.rights.0,
+                TestAsk {
+                    name: Some(b"notes\n.txt"),
+                    grant_root: false,
+                },
+            );
+        }
+        // A directory scope in place of the file (relay 463 items 3, 5).
+        4 => {
+            return (
+                request.module_id,
+                request.rights.0,
+                TestAsk {
+                    name: None,
+                    grant_root: true,
+                },
             );
         }
         _ => {}
     }
     let _ = attempt;
-    (request.module_id, request.rights.0)
+    (request.module_id, request.rights.0, plain)
+}
+
+/// What the refusal test changes in one ask (nothing, outside it).
+struct TestAsk {
+    /// A test name (bytes: a fixture, not text for the owner).
+    name: Option<&'static [u8]>,
+    grant_root: bool,
 }
 
 /// App-model THINK §2.4: Files holds one directory, its root. A root-form
 /// open of anything else (the boot modules) is refused by the kernel.
 fn probe_above_root() {
+    // Arthur's private tree (relay 463 item 6): outside Files' scope, so the
+    // kernel refuses it, though the file is there (the scenario's WM put it).
+    let mut line: Vec<u8> = Vec::from(&b"FILES private open errno="[..]);
+    match libneo::sys_open("/neofs/.arthur/memory/files-probe.txt", libneo::OPEN_ROOT_TEMPORARY, FileRights::READ) {
+        Ok(h) => {
+            let _ = libneo::sys_close(h);
+            line.extend_from_slice(b"0 (opened)");
+        }
+        Err(e) => {
+            line.push(b'-');
+            push_dec(&mut line, e.unsigned_abs());
+        }
+    }
+    log(&line);
     let mut line: Vec<u8> = Vec::from(&b"FILES above-root open errno="[..]);
     match libneo::sys_open("/boot", libneo::OPEN_ROOT_TEMPORARY, FileRights::LOOKUP) {
         Ok(h) => {
@@ -516,13 +600,25 @@ fn probe_above_root() {
 /// joined onto it; nothing above the root is ever named.
 pub struct Volume {
     path: String,
+    /// Files' own creates by path so far (see [`Dir`]).
+    creates: u64,
+    /// A listing reopened a folder another app changed (see [`Dir`]).
+    changed: bool,
 }
 
 impl Volume {
     fn new() -> Self {
         Self {
             path: String::new(),
+            creates: 0,
+            changed: false,
         }
+    }
+
+    /// Whether a listing since the last call reopened a folder another app
+    /// had changed (the window then says so).
+    pub fn take_changed(&mut self) -> bool {
+        core::mem::take(&mut self.changed)
     }
 
     /// `FILES_ROOT`, then `/name` per component.
@@ -537,16 +633,26 @@ impl Volume {
     }
 }
 
-/// A folder's handle, with the path and rights it was opened with: F0's
-/// `readdir` is `ESTALE` once the folder changed by any path but this handle
-/// (Files' own paste creates by path), which `files-core` would read as the
-/// folder having moved. On `ESTALE` at a listing's start the adapter reopens
-/// the path once: a folder still there lists, one moved away fails the
-/// reopen and stays `Stale`.
+/// A folder's handle, with the path and rights it was opened with.
+///
+/// F0's `readdir` is `ESTALE` once the folder changed by any path but this
+/// handle. Files' own paste is one: it creates the copy by path (there's no
+/// create through a directory handle). So after Files' own create, the next
+/// listing reopens the folder by its path first (`seen` behind
+/// `Volume::creates`).
+///
+/// An `ESTALE` with no own create behind it means another app changed the
+/// folder: the editor saving a file in it is enough. The listing reopens the
+/// folder by its path once. That may be a different folder now at the old
+/// path, and nothing here can tell (no inode identity crosses F0), so the
+/// window says the folder changed (`Volume::take_changed`, relay 462 P1).
+/// A folder gone from its path fails the reopen and is `Stale`: `files-core`
+/// opens the nearest folder above and says it moved.
 pub struct Dir {
     fd: core::cell::Cell<u32>,
     path: String,
     rights: Rights,
+    seen: core::cell::Cell<u64>,
 }
 
 impl Dir {
@@ -594,6 +700,7 @@ impl Fs for Volume {
             fd: core::cell::Cell::new(fd.0),
             path: at,
             rights: r,
+            seen: core::cell::Cell::new(self.creates),
         })
     }
 
@@ -604,19 +711,33 @@ impl Fs for Volume {
         out: &mut Vec<DirEntry>,
     ) -> Result<usize, FsError> {
         let mut buf = alloc::vec![0u8; READDIR_BUF];
+        if *cursor == 0 && dir.seen.get() != self.creates {
+            // Files created in a folder by path since this handle last
+            // listed: the handle is stale by Files' own change.
+            log(b"FILES fs readdir after own create; reopening by path");
+            dir.seen.set(self.creates);
+            let fresh = libneo::sys_open(&dir.path, libneo::OPEN_SCOPE_DIR, rights(dir.rights))
+                .map_err(|e| {
+                    // Gone from its path: the folder moved, as files-core
+                    // reads a stale listing.
+                    let _ = failed(b"reopen", e);
+                    FsError::Stale
+                })?;
+            let _ = libneo::sys_close(dir.handle());
+            dir.fd.set(fresh.0);
+        }
         let mut n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
         if n == libneo::ESTALE && *cursor == 0 {
             log(b"FILES fs readdir stale; reopening by path");
-            match libneo::sys_open(&dir.path, libneo::OPEN_SCOPE_DIR, rights(dir.rights)) {
-                Ok(fresh) => {
-                    let _ = libneo::sys_close(dir.handle());
-                    dir.fd.set(fresh.0);
-                    n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
-                }
-                Err(e) => {
+            let fresh = libneo::sys_open(&dir.path, libneo::OPEN_SCOPE_DIR, rights(dir.rights))
+                .map_err(|e| {
                     let _ = failed(b"reopen", e);
-                }
-            }
+                    FsError::Stale
+                })?;
+            let _ = libneo::sys_close(dir.handle());
+            dir.fd.set(fresh.0);
+            self.changed = true;
+            n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
         }
         if n < 0 {
             return Err(failed(b"readdir", n));
@@ -702,7 +823,11 @@ impl Fs for Volume {
         };
         let at = self.at(path);
         let op: &[u8] = if create { b"create" } else { b"open_file" };
-        libneo::sys_open(at, flags, rights(r)).map_err(|e| failed(op, e))
+        let file = libneo::sys_open(at, flags, rights(r)).map_err(|e| failed(op, e))?;
+        if create {
+            self.creates += 1;
+        }
+        Ok(file)
     }
 
     fn read(&mut self, file: &FileHandle, buf: &mut [u8]) -> Result<usize, FsError> {

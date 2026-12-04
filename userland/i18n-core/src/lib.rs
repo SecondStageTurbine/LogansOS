@@ -615,20 +615,24 @@ pub mod files {
         FilesModelArthur = "Models are Arthur's; no app opens them.",
             "Los modelos son de Arthur; ninguna app los abre.";
         /// F1b: The broker refused an "open with" whose app takes no file (STATUS_OPEN_WITH_MODULE).
-        FilesOpenNotAnApp = "That app can't open files.",
-            "Esa app no puede abrir archivos.";
+        FilesOpenNotAnApp = "That app can't open files. Try opening a text file.",
+            "Esa app no puede abrir archivos. Prueba con un archivo de texto.";
         /// F1b: The broker refused rights beyond the app's manifest (STATUS_OPEN_WITH_RIGHTS).
-        FilesOpenRights = "That app can't have this file with those rights.",
-            "Esa app no puede recibir este archivo con esos permisos.";
+        FilesOpenRights = "That app isn't allowed to open this file. Try another file.",
+            "Esa app no tiene permiso para abrir este archivo. Prueba con otro.";
         /// F1b: The grant of the file didn't reach the broker, or wasn't the file asked for (STATUS_OPEN_WITH_HANDLE).
-        FilesOpenHandle = "The file couldn't be handed to the app. Nothing was opened.",
-            "No se pudo pasar el archivo a la app. No se abrió nada.";
+        FilesOpenHandle = "The file couldn't be opened in the app. Try again.",
+            "No se pudo abrir el archivo en la app. Inténtalo de nuevo.";
         /// F1b: One instance per app: the editor already has its file (STATUS_OPEN_WITH_RUNNING).
-        FilesOpenRunning = "The editor is already open. Close it, then open this file.",
-            "El editor ya está abierto. Ciérralo y luego abre este archivo.";
+        FilesOpenRunning = "The editor is busy. Close it if open, wait a moment, then try again.",
+            "El editor está ocupado. Ciérralo si está abierto, espera un momento y prueba otra vez.";
         /// F1b: The broker couldn't launch the editor; the file was dropped (STATUS_OPEN_WITH_LAUNCH).
-        FilesOpenLaunch = "The editor couldn't start. Try again.",
-            "El editor no pudo iniciarse. Inténtalo de nuevo.";
+        FilesOpenLaunch = "The editor couldn't open this file. Try again.",
+            "El editor no pudo abrir este archivo. Inténtalo de nuevo.";
+        /// F1b: Files' folder changed while it was in the background, and Files
+        /// reopened it by its path; it may not be the same folder (relay 462 P1).
+        FilesFolderChanged = "This folder changed in the background. Files shows it as it is now.",
+            "Esta carpeta cambió en segundo plano. Archivos la muestra como está ahora.";
     }
 }
 

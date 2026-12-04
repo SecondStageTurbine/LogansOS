@@ -287,7 +287,10 @@ impl<F: Fs> Files<F> {
     // ---- Listing and navigation ----
 
     /// Read the current folder: `readdir` to the end, then `stat_at` each
-    /// entry for its size. An entry gone between the two is skipped.
+    /// entry for its size. An entry gone between the two is skipped, and so
+    /// is one the kernel refuses to stat (relay 463 item 6: a `.system` the
+    /// listing names but Files has no SystemStore cap for). Neither fails the
+    /// whole listing.
     fn read_listing(&mut self) -> Result<Vec<Row>, FsError> {
         let dir = self.dir.as_ref().ok_or(FsError::Stale)?;
         let mut entries = Vec::new();
@@ -310,7 +313,7 @@ impl<F: Fs> Files<F> {
                     kind: stat.kind,
                     size: stat.size,
                 }),
-                Err(FsError::NotFound) => {}
+                Err(FsError::NotFound | FsError::Refused) => {}
                 Err(e) => return Err(e),
             }
         }

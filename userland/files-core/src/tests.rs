@@ -259,6 +259,21 @@ fn an_entry_gone_between_readdir_and_stat_is_left_out() {
 }
 
 #[test]
+fn an_entry_the_kernel_refuses_to_stat_is_left_out() {
+    // A `.system` (EPERM without the SystemStore cap) beside two files: the
+    // listing keeps the files and says nothing (relay 463 item 6).
+    let mut files = files_with(|fs| {
+        fs.ext_file(".system", b"");
+        fs.ext_file("a", b"");
+        fs.ext_file("b", b"");
+    });
+    files.fs_mut().fail_next(Op::Stat, FsError::Refused);
+    files.handle(Input::Refresh);
+    assert_eq!(names(&files), ["a", "b"]);
+    assert_eq!(note(&files), None);
+}
+
+#[test]
 fn a_failed_read_leaves_no_listing_behind() {
     let mut files = files_with(|fs| fs.ext_file("a", b""));
     files.fs_mut().fail_next(Op::Readdir, FsError::Io);

@@ -85,6 +85,18 @@ use protocol as atrium_protocol;
 #[cfg(test)]
 #[path = "../../../userland/libneo/src/atrium_launch.rs"]
 mod atrium_launch;
+// The errnos `atrium_launch` names as `crate::…` (libneo's, `lib.rs`: the
+// kernel's negative Linux numbers).
+#[cfg(test)]
+const ENOTDIR: i64 = -20;
+#[cfg(test)]
+const EACCES: i64 = -13;
+#[cfg(test)]
+const ESTALE: i64 = -116;
+#[cfg(test)]
+const EBADF: i64 = -9;
+#[cfg(test)]
+const EPERM: i64 = -1;
 
 // DI-1b resize: the WM-to-client configure mailbox (its seqlock KATs live in
 // the module).
@@ -1398,8 +1410,29 @@ mod tests {
             status: protocol::STATUS_OPEN_WITH_RIGHTS,
             identity: identity(),
         });
-        assert_eq!(&reply[6..8], &[0x0e, 0x80]);
-        assert_eq!(&reply[24..28], &[0x29, 0x00, 0x00, 0x00]);
+        // The whole 56-byte reply, laid out by hand (relay 462 item 4): the
+        // header with the reply bit, payload 32, the request id, then the
+        // status, a zero word and the identity.
+        #[rustfmt::skip]
+        let want: [u8; 56] = [
+            0x4e, 0x4d, 0x43, 0x31, 0x01, 0x00, 0x0e, 0x80, // "NMC1", v1, 14 | 0x8000
+            0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // payload 32, reserved
+            0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, // request id
+            0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // status 41, zero
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // namespace
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // surface
+            0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // provenance
+        ];
+        assert_eq!(reply, want);
+        assert_eq!(
+            protocol::decode_reply(&want),
+            Ok(protocol::Reply {
+                opcode: protocol::OP_OPEN_WITH,
+                request_id: REQUEST_ID,
+                status: protocol::STATUS_OPEN_WITH_RIGHTS,
+                identity: identity(),
+            })
+        );
     }
 
     /// A9-D: a busy rect is honoured only on the surface's own channel and
@@ -1735,7 +1768,16 @@ mod tests {
         ] {
             assert_ne!(MODULE_FILES, other);
         }
-        assert_eq!(FILES_ROOT, "/neofs");
+        assert_eq!(FILES_ROOT, "/neofs/Documents");
+        assert_eq!(FILES_ROOT_NAME, b"Documents");
+        // Interim root (relay 463 item 6): neither private tree is at or
+        // beneath it, by whole components, as the kernel's scope rule.
+        for private in ["/neofs/.arthur", "/neofs/.arthur/memory/x", "/neofs/.system", "/neofs/.system/a"] {
+            assert!(
+                !(private == FILES_ROOT || private.starts_with(&format!("{FILES_ROOT}/"))),
+                "{private}"
+            );
+        }
         assert_eq!(FILES_ROOT_HANDLE, 2);
         // READ | WRITE | LOOKUP | READDIR, by `FileRights`' bits; EXECUTE
         // (bit 4) and MOUNT (bit 5) are not in it.
@@ -1752,14 +1794,35 @@ mod tests {
         use super::atrium_launch::*;
         use protocol::{STATUS_OPEN_WITH_MODULE, STATUS_OPEN_WITH_RIGHTS};
         assert_eq!(manifest_file_rights(MODULE_EDITOR), Some(0b11));
+        // The truth table over every right bit (relay 463 item 2): each of
+        // READ, WRITE and both is accepted as asked; zero, and every other
+        // bit on its own (2..=31), is refused.
         assert_eq!(judge_open_with(MODULE_EDITOR, 0b11), Ok(0b11));
         assert_eq!(judge_open_with(MODULE_EDITOR, 0b01), Ok(0b01));
-        for rights in [0u32, 0b100, 0b111, 0b1011, 0xff, 0x100] {
-            assert_eq!(
-                judge_open_with(MODULE_EDITOR, rights),
-                Err(STATUS_OPEN_WITH_RIGHTS),
-                "rights {rights:#b}"
-            );
+        assert_eq!(judge_open_with(MODULE_EDITOR, 0b10), Ok(0b10));
+        assert_eq!(judge_open_with(MODULE_EDITOR, 0), Err(STATUS_OPEN_WITH_RIGHTS));
+        for bit in 2..32 {
+            for with in [0u32, 0b01, 0b11] {
+                let rights = 1u32 << bit | with;
+                assert_eq!(
+                    judge_open_with(MODULE_EDITOR, rights),
+                    Err(STATUS_OPEN_WITH_RIGHTS),
+                    "rights {rights:#b}"
+                );
+            }
+        }
+        // Every module but the editor takes no file, whatever it asks.
+        for module in 0..64u32 {
+            if module == MODULE_EDITOR {
+                continue;
+            }
+            for rights in [0u32, 0b01, 0b10, 0b11, 0xff] {
+                assert_eq!(
+                    judge_open_with(module, rights),
+                    Err(STATUS_OPEN_WITH_MODULE),
+                    "module {module} rights {rights:#b}"
+                );
+            }
         }
         for module in [
             0,
@@ -1780,22 +1843,78 @@ mod tests {
                 "module {module}"
             );
         }
-        // The handle that arrives must be one file with exactly the rights
-        // asked: not fewer, not more, not a directory.
-        assert!(granted_matches(true, 0b11, 0b11));
-        assert!(!granted_matches(true, 0b01, 0b11));
-        assert!(!granted_matches(true, 0b111, 0b11));
-        assert!(!granted_matches(false, 0b11, 0b11));
-        // The meta mirror bits (GRANT_RESERVED, DERIVE_RESERVED,
-        // RETYPE_RESERVED) are the cap's, not file rights: as a received
+        // The handle that arrives must be one regular file with exactly the
+        // rights asked: not fewer, not more, not a directory. `dir_probe` is
+        // the broker's readdir on it: only a non-directory answers ENOTDIR.
+        let file = super::ENOTDIR;
+        assert!(granted_matches(true, file, 0b11, 0b11));
+        assert!(granted_matches(true, file, 0b01, 0b01));
+        assert!(!granted_matches(true, file, 0b01, 0b11));
+        assert!(!granted_matches(true, file, 0b111, 0b11));
+        assert!(!granted_matches(false, file, 0b11, 0b11));
+        // Relay 463 item 3's input: Files' root scope granted as the file.
+        // Narrowed to READ | WRITE it reports exactly what a file does
+        // (0x0100_0003), so only the probe tells it apart: a directory
+        // answers EACCES (no READDIR on the narrowed handle) or a listing.
+        for dir_probe in [super::EACCES, 0, 16, super::ESTALE, super::EBADF, super::EPERM] {
+            assert!(
+                !granted_matches(true, dir_probe, 0x0100_0003, 0b11),
+                "probe {dir_probe}"
+            );
+        }
+        // The meta mirror bits the kernel maps (GRANT_RESERVED 24,
+        // DERIVE_RESERVED 25) are the cap's, not file rights: as a received
         // file handle reports them (the boot run's 0x0100_0003).
-        assert!(granted_matches(true, 0x0100_0003, 0b11));
-        assert!(granted_matches(true, 0x0700_0003, 0b11));
+        assert!(granted_matches(true, file, 0x0100_0003, 0b11));
+        assert!(granted_matches(true, file, 0x0300_0003, 0b11));
+        // RETYPE_RESERVED (26) has no mapping yet: refused, not masked.
+        assert!(!granted_matches(true, file, 0x0400_0003, 0b11));
+        assert!(!granted_matches(true, file, 0x0700_0003, 0b11));
         // MOUNT (bit 27), EXECUTE (bit 4) or MMAP (bit 5) are file rights:
         // beyond what was asked.
-        assert!(!granted_matches(true, 0x0800_0003, 0b11));
-        assert!(!granted_matches(true, 0b1_0011, 0b11));
-        assert!(!granted_matches(true, 0b10_0011, 0b11));
+        assert!(!granted_matches(true, file, 0x0800_0003, 0b11));
+        assert!(!granted_matches(true, file, 0b1_0011, 0b11));
+        assert!(!granted_matches(true, file, 0b10_0011, 0b11));
+    }
+
+    /// Relay 463 item 4: an "open with" name with a control character or a
+    /// bidirectional formatting character is refused, whatever else it holds.
+    #[test]
+    fn open_with_name_refuses_controls() {
+        use super::atrium_launch::open_with_name_ok;
+        for good in ["notes.txt", "a", "Año 2026.txt", "日記.md", "x y.txt", "résumé (1).txt"] {
+            assert!(open_with_name_ok(good), "{good:?}");
+        }
+        for bad in [
+            "", "\n", "notes\n.txt", "a\tb", "a\rb", "\u{0}", "a\u{1b}[2J", "a\u{7f}", "a\u{85}b",
+            "a\u{9f}", "evil\u{202e}txt.exe", "a\u{202a}b", "a\u{2066}b", "a\u{2069}", "a\u{200e}",
+            "a\u{200f}", "a\u{61c}",
+        ] {
+            assert!(!open_with_name_ok(bad), "{bad:?}");
+        }
+    }
+
+    /// Relay 462 P2: Files hears success only when the editor connected,
+    /// took the file and is in front; every other combination is 44.
+    #[test]
+    fn open_with_outcome_needs_the_lend() {
+        use super::atrium_launch::open_with_outcome;
+        for opened in [false, true] {
+            for lent in [false, true] {
+                for in_front in [false, true] {
+                    let want = if opened && lent && in_front {
+                        0
+                    } else {
+                        protocol::STATUS_OPEN_WITH_LAUNCH
+                    };
+                    assert_eq!(
+                        open_with_outcome(opened, lent, in_front),
+                        want,
+                        "opened {opened} lent {lent} front {in_front}"
+                    );
+                }
+            }
+        }
     }
 
     /// The editor's name note, byte for byte: `[len, name...]`, zero after.
