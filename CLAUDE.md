@@ -101,6 +101,15 @@ cross-family against Claude. If one refuses, try the other.
 **Claude cyber-allowance sessions (e.g. R1) are SECOND reviewers only.** They add findings (R1 found six on #85),
 but they're Claude-family. They never stand in for the cross-family review of Claude-authored code.
 
+**Muse is the last option (PL standing rule, 2026-12-04).** *"Muse should always be the last option."* A security
+review of Claude-authored code goes first to a DeepSeek reviewer or to a Codex reviewer on Daybreak Blue, whether or
+not J.c. is at the computer. Muse costs J.c. a manual paste each time, so the PM asks for it only when:
+- both stand-in routes refused the review or could not do it; or
+- two stand-in reads disagree on a finding and the PM can't settle it from the code; or
+- J.c. asks for it.
+
+The stand-in's relay line and RETURN still say the read is the security read, and the PM still lists them for J.c.
+
 **Seat note.** Muse (Gwen) is a fifth model family, available to the PL with repo read access. Treat it as
 cross-family against Claude, Codex, Qwen and DeepSeek.
 
@@ -634,6 +643,9 @@ close-gate evidence and the AAG to match.
 - **A member must be green on its exact head, in the evidence its `gate-plan` tier calls for:** its PR run's smoke
   job passed (`tier=quick`), or its PR run's 4 shards passed (`full-alone`). A `full-alone` PR may only be a batch
   of one.
+  - **Approved change, not yet built (PL, 2026-12-04):** a `full-alone` PR that doesn't touch the SMP/concurrency
+    core may share a batch of up to four. SMP-core PRs stay alone. Until the plan job and `batch-plan.sh` implement
+    it (`Plans/DISPATCH-2026-12-04-seat-p-shared-full-batches.md`), the rule above is what the tooling enforces.
 - **A PR `gate-plan` puts in `full-alone` gets the full tier on its own PR run:** the plan job sees `full-alone` and
   runs the 4 shards instead of the smoke job. That covers the SMP/concurrency core, the harness and xtask (except a
   scenario-only addition), `scripts/`, the workflows and the build configuration. That run is its close-gate
