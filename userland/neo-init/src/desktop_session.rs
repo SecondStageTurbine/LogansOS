@@ -2110,6 +2110,11 @@ fn arthur_session_turns(
         // stay live while Arthur is quiet.
         #[cfg(feature = "desktop-pointer")]
         let incoming = loop {
+            // #138 review (Chad 5): the lock engages, and is served until the
+            // unlock, from inside this loop (a tick below), so the check runs
+            // every pass, while the screen is still locked.
+            #[cfg(feature = "arthur-actions")]
+            permission::revoke_if_locked(&mut permissions);
             // OT-88 A1a: each other client's turn, then the keyboard and the
             // pointer go to whichever client is in front. PR #15 review item
             // 3: all of that comes before Arthur's request, every time, so a

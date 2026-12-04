@@ -471,7 +471,9 @@ pub fn serve(
         lend: None,
         picked: None,
     };
-    let mut buf = [0u8; PERMISSION_PATH_MAX];
+    // On the heap, not this frame: the stall legs draw the lock screen from
+    // inside `recv_part`, on the WM's 64 KiB stack (#138 fix round).
+    let mut buf = alloc::vec![0u8; PERMISSION_PATH_MAX];
     let len = usize::from(request.path_len);
     if !recv_part(scene, &mut client, focus, &mut buf[..len])? {
         Line::new()
@@ -483,7 +485,7 @@ pub fn serve(
     }
     // L2.1: the line the action came from follows the path, read the same
     // polled way (#248 bounce F1).
-    let mut intent_buf = [0u8; PERMISSION_PATH_MAX];
+    let mut intent_buf = alloc::vec![0u8; PERMISSION_PATH_MAX];
     let intent_len = usize::from(request.intent_len);
     if intent_len != 0 && !recv_part(scene, &mut client, focus, &mut intent_buf[..intent_len])? {
         Line::new()
