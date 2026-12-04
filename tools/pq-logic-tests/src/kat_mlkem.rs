@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ML-KEM-768: every case in the pinned ACVP groups.
 
-#![allow(deprecated)] // the backend's expanded-key decoding, for the vectors that need it
-
-use ml_kem::{DecapsulationKey768, ExpandedKeyEncoding, kem::Decapsulate};
+// The backend deprecates its expanded-key encodings in favour of seeds; the
+// official vectors that carry an expanded key still need them.
+#[allow(deprecated)]
+use ml_kem::ExpandedKeyEncoding;
+use ml_kem::{DecapsulationKey768, kem::Decapsulate};
 use pq_core::{Error, Secret, mlkem768};
 
 use crate::common::{Fixed, array, cases, field, fixture, group, passed};
@@ -15,12 +17,14 @@ fn seed(case: &serde_json::Value) -> Secret<64> {
     Secret::from_bytes(seed)
 }
 
+#[allow(deprecated)]
 fn expanded(case: &serde_json::Value) -> Result<DecapsulationKey768, ml_kem::InvalidKey> {
     let dk: [u8; 2400] = array(case, "dk");
     DecapsulationKey768::from_expanded_bytes(&dk.into())
 }
 
 #[test]
+#[allow(deprecated)]
 fn keygen_all_cases() {
     let doc = fixture("ML-KEM-keyGen-FIPS203");
     for case in cases(group(&doc, 2), 25) {

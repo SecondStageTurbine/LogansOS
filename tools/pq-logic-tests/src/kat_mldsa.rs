@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ML-DSA-87: every case in the pinned ACVP groups.
 
-#![allow(deprecated)] // the backend's expanded-key decoding, for the vectors that need it
-
 use ml_dsa::{ExpandedSigningKey, MlDsa87, Signature, SigningKey, VerifyingKey};
 use pq_core::{Secret, mldsa87, mldsa87::Hedge};
 use rand_core::{TryCryptoRng, TryRng};
@@ -10,6 +8,9 @@ use serde_json::Value;
 
 use crate::common::{Fixed, array, big_stack, cases, field, fixture, group, passed};
 
+// The backend deprecates its expanded-key encodings in favour of seeds; the
+// official vectors that carry an expanded key still need them.
+#[allow(deprecated)]
 fn expanded_key(case: &Value) -> ExpandedSigningKey<MlDsa87> {
     let sk: [u8; 4896] = array(case, "sk");
     ExpandedSigningKey::<MlDsa87>::from_expanded(&sk.into())
@@ -34,6 +35,7 @@ impl TryRng for VectorRng {
 impl TryCryptoRng for VectorRng {}
 
 #[test]
+#[allow(deprecated)]
 fn keygen_all_cases() {
     big_stack(|| {
         let doc = fixture("ML-DSA-keyGen-FIPS204");
