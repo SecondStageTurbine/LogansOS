@@ -34,6 +34,11 @@ const FILES_NAME: &str = include_str!("../../files-core/src/name.rs");
 const FILES_OPEN_WITH: &str = include_str!("../../files-core/src/open_with.rs");
 const FILES_FILES: &str = include_str!("../../files-core/src/files.rs");
 const FILES_VIEW: &str = include_str!("../../files-core/src/view.rs");
+// F1b: the Files window (`neo-files`) and its WM client (`files-app`).
+const NEO_FILES_KEYS: &str = include_str!("../../neo-files/src/keys.rs");
+const NEO_FILES_PAINT: &str = include_str!("../../neo-files/src/paint.rs");
+const NEO_FILES_WINDOW: &str = include_str!("../../neo-files/src/window.rs");
+const FILES_APP: &str = include_str!("../../neo-worker/src/files_app.rs");
 
 /// Literals that hold a word but are not the user's language, and why.
 const ALLOWED: &[(&str, &str)] = &[
@@ -78,6 +83,11 @@ const ALLOWED: &[(&str, &str)] = &[
     ("done", "the action log's end record"),
     ("unknown", "the done line's zone value"),
     ("unset", "the done line's and the action log's zone value"),
+    // F1b: the path Files' probe opens to show its root cap refuses it.
+    (
+        "/boot",
+        "a path above Files' root, opened only to log the refusal",
+    ),
     ("begin", "the action log's Welcome choice"),
     ("continue", "the action log's choice on a page without one"),
     ("rm={} rt={}", "the action log's Comfort choice"),
@@ -268,7 +278,7 @@ fn has_word(lit: &str) -> bool {
 
 #[test]
 fn no_user_visible_literal_outside_the_catalog() {
-    let sources: [(&str, &str); 15] = [
+    let sources: [(&str, &str); 19] = [
         ("setup-core/src/lib.rs", SETUP_CORE),
         ("setup-core/src/keyboard.rs", KEYBOARD),
         ("neo-init/src/desktop_session/setup.rs", SETUP_VIEW),
@@ -293,6 +303,10 @@ fn no_user_visible_literal_outside_the_catalog() {
         ("files-core/src/open_with.rs", FILES_OPEN_WITH),
         ("files-core/src/files.rs", FILES_FILES),
         ("files-core/src/view.rs", FILES_VIEW),
+        ("neo-files/src/keys.rs", NEO_FILES_KEYS),
+        ("neo-files/src/paint.rs", NEO_FILES_PAINT),
+        ("neo-files/src/window.rs", NEO_FILES_WINDOW),
+        ("neo-worker/src/files_app.rs", FILES_APP),
     ];
     let mut stray = Vec::new();
     for (name, src) in sources {

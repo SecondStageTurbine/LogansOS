@@ -356,7 +356,8 @@ pub const FILES_NAMESPACE: u64 = 0x4649_4C45_0000_0001;
 pub const FILES_BUFFER_PROVENANCE: u64 = 0x4649_4C45_4255_0001;
 /// Files' manifest: the one directory cap it is spawned with, its root (the
 /// app model's §2.4: the home, or `/neofs` before L3), as a K1b scope at
-/// handle [`FILES_ROOT_HANDLE`], with these file rights (`FileRights` bits:
+/// handle [`FILES_ROOT_HANDLE`] (index 2, behind a placeholder: file I/O
+/// reserves index 1 for stdout, as the Lens's spawn does), with these file rights (`FileRights` bits:
 /// READ, WRITE, LOOKUP, READDIR; never EXECUTE or MOUNT). Every open Files
 /// makes is by a path at or beneath it, and the kernel refuses any other.
 #[cfg(feature = "atrium-files")]
@@ -364,7 +365,7 @@ pub const FILES_ROOT: &str = "/neofs";
 #[cfg(feature = "atrium-files")]
 pub const FILES_ROOT_RIGHTS: u8 = 0b1111;
 #[cfg(feature = "atrium-files")]
-pub const FILES_ROOT_HANDLE: u32 = 1;
+pub const FILES_ROOT_HANDLE: u32 = 2;
 
 /// The file rights a module's manifest names for the one file it is handed
 /// ("open with"), or `None` for a module that takes no file. The editor's:

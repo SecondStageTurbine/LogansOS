@@ -614,6 +614,21 @@ pub mod files {
         FilesNoApp = "No app can open this.", "Ninguna app puede abrir esto.";
         FilesModelArthur = "Models are Arthur's; no app opens them.",
             "Los modelos son de Arthur; ninguna app los abre.";
+        /// F1b: The broker refused an "open with" whose app takes no file (STATUS_OPEN_WITH_MODULE).
+        FilesOpenNotAnApp = "That app can't open files.",
+            "Esa app no puede abrir archivos.";
+        /// F1b: The broker refused rights beyond the app's manifest (STATUS_OPEN_WITH_RIGHTS).
+        FilesOpenRights = "That app can't have this file with those rights.",
+            "Esa app no puede recibir este archivo con esos permisos.";
+        /// F1b: The grant of the file didn't reach the broker, or wasn't the file asked for (STATUS_OPEN_WITH_HANDLE).
+        FilesOpenHandle = "The file couldn't be handed to the app. Nothing was opened.",
+            "No se pudo pasar el archivo a la app. No se abrió nada.";
+        /// F1b: One instance per app: the editor already has its file (STATUS_OPEN_WITH_RUNNING).
+        FilesOpenRunning = "The editor is already open. Close it, then open this file.",
+            "El editor ya está abierto. Ciérralo y luego abre este archivo.";
+        /// F1b: The broker couldn't launch the editor; the file was dropped (STATUS_OPEN_WITH_LAUNCH).
+        FilesOpenLaunch = "The editor couldn't start. Try again.",
+            "El editor no pudo iniciarse. Inténtalo de nuevo.";
     }
 }
 

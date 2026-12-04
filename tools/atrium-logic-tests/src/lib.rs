@@ -1736,7 +1736,7 @@ mod tests {
             assert_ne!(MODULE_FILES, other);
         }
         assert_eq!(FILES_ROOT, "/neofs");
-        assert_eq!(FILES_ROOT_HANDLE, 1);
+        assert_eq!(FILES_ROOT_HANDLE, 2);
         // READ | WRITE | LOOKUP | READDIR, by `FileRights`' bits; EXECUTE
         // (bit 4) and MOUNT (bit 5) are not in it.
         assert_eq!(FILES_ROOT_RIGHTS, 0b0000_1111);

@@ -63,6 +63,7 @@
         feature = "terminal-app",
         feature = "editor-app",
         feature = "tick-preempt-test",
+        feature = "files-app",
     ),
     allow(dead_code)
 )]
@@ -119,6 +120,8 @@ const MAIN: Handle = Handle(0);
 
 #[cfg(feature = "editor-app")]
 mod editor_app;
+#[cfg(feature = "files-app")]
+mod files_app;
 #[cfg(feature = "installer-probe")]
 mod installer_probe;
 #[cfg(feature = "desktop-lens")]
@@ -470,6 +473,17 @@ pub extern "C" fn _start() -> ! {
             sys_exit(terminal_child::run());
         }
         sys_exit(terminal_app::run());
+    }
+
+    // OT-88 F1b: spawned by the WM with its session channel and one
+    // directory cap (its root, at handle 2), the Files window. The editor is
+    // never spawned with a directory, so the root cap is the role; a spawn
+    // without one goes on to the next role (the editor's, or the default).
+    #[cfg(feature = "files-app")]
+    if libneo::sys_handle_info(libneo::atrium_launch::FILES_ROOT_HANDLE)
+        .is_ok_and(|info| info.kind == libneo::handle_info::HandleKind::File)
+    {
+        sys_exit(files_app::run());
     }
 
     // OT-67 E2: spawned by the WM with its session channel (and a file and

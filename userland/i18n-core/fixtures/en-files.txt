@@ -45,3 +45,8 @@ FilesErrPasteLeftEmpty	The paste didn't finish. The empty file it left is select
 FilesNothingToPaste	Copy a file first.
 FilesNoApp	No app can open this.
 FilesModelArthur	Models are Arthur's; no app opens them.
+FilesOpenNotAnApp	That app can't open files.
+FilesOpenRights	That app can't have this file with those rights.
+FilesOpenHandle	The file couldn't be handed to the app. Nothing was opened.
+FilesOpenRunning	The editor is already open. Close it, then open this file.
+FilesOpenLaunch	The editor couldn't start. Try again.

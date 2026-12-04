@@ -206,3 +206,8 @@ the card.
 | `FilesNothingToPaste` | Copy a file first. | Copia un archivo primero. | F1a. |
 | `FilesNoApp` | No app can open this. | Ninguna app puede abrir esto. | F1a. Wording per Chad's #114 review. "app" stays, as in PowerWarning. |
 | `FilesModelArthur` | Models are Arthur's; no app opens them. | Los modelos son de Arthur; ninguna app los abre. | F1a. Models are Arthur's (`.neom`). |
+| `FilesOpenNotAnApp` | That app can't open files. | Esa app no puede abrir archivos. | F1b. The broker's refusal: the target app takes no file. |
+| `FilesOpenRights` | That app can't have this file with those rights. | Esa app no puede recibir este archivo con esos permisos. | F1b. The broker's refusal: rights beyond the app's manifest. "permisos" for rights, as the permission prompt. |
+| `FilesOpenHandle` | The file couldn't be handed to the app. Nothing was opened. | No se pudo pasar el archivo a la app. No se abrió nada. | F1b. The grant didn't arrive, or wasn't one file with the rights asked. |
+| `FilesOpenRunning` | The editor is already open. Close it, then open this file. | El editor ya está abierto. Ciérralo y luego abre este archivo. | F1b. One instance per app (THINK §2.3 item 6). |
+| `FilesOpenLaunch` | The editor couldn't start. Try again. | El editor no pudo iniciarse. Inténtalo de nuevo. | F1b. The launch failed; nothing keeps the file. |
