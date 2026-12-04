@@ -5,18 +5,26 @@
 # section 2.4), run by CI's plan job for a `batch` dispatch. For each member PR,
 # in order:
 #   1. resolve its head SHA, once;
-#   2. ask `gate-plan` for its tier on its own: `quick`, or `full-alone`, which
-#      may only be a batch of one (a failed plan is full-alone);
+#   2. ask `gate-plan` for its tier on its own: `quick`; `full-shared`, which
+#      may share a batch with `quick` and other `full-shared` members; or
+#      `full-alone`, which may only be a batch of one (a failed plan, or a tier
+#      this script doesn't know, is full-alone);
 #   3. require it green ON THAT SHA, in the evidence its tier calls for: a
 #      completed, successful `CI` run whose `QEMU smoke (quick tier)` job
 #      succeeded (quick), or whose eight `QEMU Integration Tests (shard i/8)`
-#      jobs all succeeded (full-alone: its own run was the full tier). A run
+#      jobs all succeeded (full-shared and full-alone: its own run was the full
+#      tier). A run
 #      from before the suite went from 4 shards to 8 (2026-12-05) counts with
 #      its complete set of four `(shard i/4)` jobs: it ran the same scenarios.
 #      Never a mix, and never part of either set. Skipped,
 #      neutral, cancelled or missing are not green. A smoke run never stands in
-#      for a full-alone PR (Dexter #47 item 2.1).
+#      for a full-tier PR (Dexter #47 item 2.1).
 # then assemble the batch tree and print the plan.
+#
+# A batch holds at most MAX_MEMBERS (4) members, whatever their tiers. Both
+# limits count the whole batch, so a bisect leg (PREFIX) of a batch that could
+# not be planned is refused too. In a stack, each batch ahead is held to the
+# same two limits as its own landing.
 #
 # A stacked batch (STACK): the batches ahead of this one in the landing queue
 # have not landed yet, but what `main` will be once they have is known, because
@@ -89,6 +97,7 @@ fi
 
 # Every PR the jobs merge, the stack's first, with the size of the batch each
 # belongs to (its own landing), and that batch's number (0 = this batch).
+MAX_MEMBERS=4
 prs=()
 batch_size=()
 batch_no=()
@@ -101,6 +110,10 @@ for group in "${stack_groups[@]}"; do
     exit 1
   fi
   IFS='+' read -r -a group_prs <<<"$group"
+  if [[ ${#group_prs[@]} -gt $MAX_MEMBERS ]]; then
+    echo "::error::a batch holds at most ${MAX_MEMBERS} members; stack entry '${group}' has ${#group_prs[@]}" >&2
+    exit 1
+  fi
   for pr in "${group_prs[@]}"; do
     prs+=("$pr")
     batch_size+=("${#group_prs[@]}")
@@ -108,6 +121,10 @@ for group in "${stack_groups[@]}"; do
   done
 done
 read -r -a own <<<"$BATCH"
+if [[ ${#own[@]} -gt $MAX_MEMBERS ]]; then
+  echo "::error::a batch holds at most ${MAX_MEMBERS} members; this one has ${#own[@]}" >&2
+  exit 1
+fi
 for pr in "${own[@]}"; do
   prs+=("$pr")
   batch_size+=("${#own[@]}")
@@ -125,12 +142,18 @@ echo "batch-plan: base ${base}; stack: ${STACK:-(none)}; members: ${prs[*]:-(non
 
 # What a stack member may not change (see the header).
 controller=(.github scripts/batch-plan.sh scripts/batch-assemble.sh scripts/batch-stack.sh scripts/batch-land-check.sh scripts/batch-run-record.sh)
-tier_of() { # tier_of HEAD_SHA: quick, or full-alone (a failed plan is full-alone)
+
+# count_jobs REGEX: how many distinct whole lines of stdin match.
+count_jobs() { awk -v re="^${1}\$" '$0 ~ re && !seen[$0]++ { n++ } END { print n + 0 }'; }
+
+# tier_of HEAD_SHA: quick, full-shared or full-alone (a failed plan, or a tier
+# this script doesn't know, is full-alone).
+tier_of() {
   local plan tier=""
   if plan="$(cargo run -q -p xtask -- gate-plan --base "$base" --head "$1" 2>/dev/null)"; then
     tier="$(sed -n 's/^tier=//p' <<<"$plan" | tail -n 1)"
   fi
-  [[ "$tier" == quick ]] || tier=full-alone
+  [[ "$tier" == quick || "$tier" == full-shared ]] || tier=full-alone
   echo "$tier"
 }
 
@@ -151,28 +174,35 @@ for i in "${!prs[@]}"; do
       exit 1
     fi
   fi
-  if [[ "$tier" != quick && ${batch_size[$i]} -gt 1 ]]; then
+  if [[ "$tier" == full-alone && ${batch_size[$i]} -gt 1 ]]; then
     echo "::error::PR #${pr} is ${tier} by gate-plan: it can only be gated alone (a batch of one)" >&2
     exit 1
   fi
 
   # 3. Green on this exact SHA, in the evidence the tier calls for.
+  # `want` matches a whole job name; `need` is how many distinct ones.
   if [[ "$tier" == quick ]]; then
-    want='(map(select(. == "QEMU smoke (quick tier)")) | length) > 0'
+    want='QEMU smoke [(]quick tier[)]'
+    need=1
+    want_old=""
+    need_old=0
     what="a passing 'QEMU smoke (quick tier)' job"
   else
     # All 8 shards of today's suite, or all 4 of the suite as it was sharded
-    # before 2026-12-05 (drop the second half once no open PR has such a run).
-    want='((map(select(test("^QEMU Integration Tests \\(shard [1-8]/8\\)$"))) | unique | length) == 8)
-      or ((map(select(test("^QEMU Integration Tests \\(shard [1-4]/4\\)$"))) | unique | length) == 4)'
+    # before 2026-12-05 (drop the second set once no open PR has such a run).
+    want='QEMU Integration Tests [(]shard [1-8]/8[)]'
+    need=8
+    want_old='QEMU Integration Tests [(]shard [1-4]/4[)]'
+    need_old=4
     what="8 passing 'QEMU Integration Tests' shards"
   fi
   green_run=""
   for run in $(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${sha}&per_page=100" \
       --jq '.workflow_runs[] | select(.name == "CI" and .status == "completed" and .conclusion == "success") | .id'); do
-    qemu="$(gh api --paginate "repos/${REPO}/actions/runs/${run}/jobs?per_page=100" \
-      --jq '.jobs[] | select(.conclusion == "success") | .name' | jq -R . | jq -s "$want")"
-    if [[ "$qemu" == true ]]; then
+    passed="$(gh api --paginate "repos/${REPO}/actions/runs/${run}/jobs?per_page=100" \
+      --jq '.jobs[] | select(.conclusion == "success") | .name')"
+    if [[ "$(count_jobs "$want" <<<"$passed")" -eq "$need" ]] ||
+       { [[ -n "$want_old" ]] && [[ "$(count_jobs "$want_old" <<<"$passed")" -eq "$need_old" ]]; }; then
       green_run="$run"
       break
     fi

@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `cargo xtask gate-plan` (OT-58): which gate tier a diff needs. This file is
-//! the plan itself, so a change to it takes the full tier alone (it is on
-//! GATE_PATHS below). Spec: docs/THINK-2026-11-01-ot58-tiered-gate.md,
-//! section 2.3.
+//! `cargo xtask gate-plan` (OT-58): which gate tier a diff needs.
+//!
+//! - `quick`: the smoke job on the PR; any batch of up to four.
+//! - `full-shared`: the 4 shards on the PR; it may share a batch of up to four
+//!   with `quick` and other `full-shared` members.
+//! - `full-alone`: the 4 shards on the PR, and a batch of one. This is the
+//!   SMP/concurrency core (SMP_CORE_PATHS), the gate's own machinery and build
+//!   environment (GATE_PATHS, which lists this file), a `kernel/` path on no
+//!   list, and any failure to read the diff.
+//!
+//! Spec: docs/THINK-2026-11-01-ot58-tiered-gate.md, section 2.3.
 
 use std::path::Path;
 use std::process::Command;
@@ -11,23 +18,41 @@ use super::{SMOKE_SCENARIOS, quick_tier_scenarios, select_test_scenarios, worksp
 
 /// THINK 2.3.1: a diff that only adds a new scenario (its feature in
 /// kernel/Cargo.toml, its TestScenario block, and harness code gated on its
-/// feature) keeps the quick tier. Off: any change to the harness or xtask is
-/// full-alone.
+/// feature) keeps the quick tier. Off: any change to the harness or xtask
+/// needs the full tier.
 const SCENARIO_ONLY_EXCEPTION: bool = true;
 
 /// What a diff needs (THINK section 2.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GateTier {
     Quick,
+    /// The full tier on the PR, and a batch it may share: nothing in the diff
+    /// is in the SMP core or the gate's machinery. With the reasons.
+    FullShared(Vec<String>),
     /// The full tier on this change alone, with the reasons.
     FullAlone(Vec<String>),
 }
 
-/// Paths that take the full tier alone (THINK 2.3 items 1-7). An entry ending
-/// in `/` is a directory. The longest matching entry across this list and
-/// NON_CORE_PATHS decides, so a non-core file inside a core directory (or a
-/// core file inside a non-core directory) is named exactly.
-const CORE_PATHS: &[&str] = &[
+/// The class of one path. The order is the precedence when two lists hold the
+/// same entry (a host test forbids that).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathClass {
+    /// SMP_CORE_PATHS: full-alone.
+    SmpCore,
+    /// GATE_PATHS: full-alone.
+    Gate,
+    /// SHARED_FULL_PATHS: full-shared.
+    SharedFull,
+    /// NON_CORE_PATHS: quick.
+    NonCore,
+}
+
+/// The SMP/concurrency core (THINK 2.3 items 1-5): the full tier alone, never
+/// in a shared batch. An entry ending in `/` is a directory. The longest
+/// matching entry across the four lists decides, so a non-core file inside a
+/// core directory (or a core file inside a non-core directory) is named
+/// exactly. A host test pins this list: it may grow, and it must not shrink.
+const SMP_CORE_PATHS: &[&str] = &[
     // 1. Scheduler, threads, kill, futex, wait.
     "kernel/src/sched/",
     // 2. Locks.
@@ -43,9 +68,18 @@ const CORE_PATHS: &[&str] = &[
     "kernel/src/ipc/",
     "kernel/src/watchdog.rs",
     "kernel/src/drivers/block/virtio_blk.rs",
-    // 6. Build configuration (kernel/Cargo.toml is special-cased).
-    "Cargo.toml",
-    "Cargo.lock",
+];
+
+/// The gate's own machinery and build environment (THINK 2.3 items 6b and
+/// 7b): the full tier alone. A shared batch would test its other members with
+/// a changed gate, or build them in a changed environment.
+const GATE_PATHS: &[&str] = &[
+    // What plans and runs the gate.
+    ".github/workflows/",
+    "scripts/",
+    "tools/xtask/src/gate_plan.rs",
+    "tools/xtask/src/batch_scripts_tests.rs",
+    // The toolchain, the container, and how the kernel is built and linked.
     "rust-toolchain.toml",
     "Dockerfile",
     "docker-compose.yml",
@@ -54,18 +88,27 @@ const CORE_PATHS: &[&str] = &[
     "kernel/build.rs",
     "kernel/linker.ld",
     "kernel/x86_64-neoplutarch.json",
-    // 7. The test machinery and the workflow.
+];
+
+/// Paths that need the full tier but may share a batch (THINK 2.3 items 6a
+/// and 7a): the batch run tests the composed tree on all 4 shards, and none
+/// of these is cross-CPU kernel code. `kernel/Cargo.toml` is special-cased in
+/// `classify_gate_tier` and belongs to this class.
+const SHARED_FULL_PATHS: &[&str] = &[
+    // Workspace membership and dependencies.
+    "Cargo.toml",
+    "Cargo.lock",
+    // The test harness, in the kernel and in xtask (the scenario table, the
+    // image builders, the runner). gate_plan.rs is the longer GATE_PATHS entry.
     "kernel/src/test_harness.rs",
     "kernel/src/test_harness_latency_oracle.rs",
     "kernel/src/test_harness_pipe.rs",
     "tools/xtask/",
-    "scripts/",
-    ".github/workflows/",
 ];
 
-/// Paths under `kernel/` that may take the quick tier. Together with
-/// CORE_PATHS this covers every file under `kernel/` (a host test checks); a
-/// `kernel/` path on neither list is full-alone.
+/// Paths under `kernel/` that may take the quick tier. Together with the
+/// three lists above this covers every file under `kernel/` (a host test
+/// checks); a `kernel/` path on no list is full-alone.
 const NON_CORE_PATHS: &[&str] = &[
     "kernel/assets/",
     "kernel/src/acpi/",
@@ -120,9 +163,9 @@ const NON_CORE_PATHS: &[&str] = &[
     "kernel/src/arch/x86_64/rtc_logic.rs",
 ];
 
-/// How one path classifies: `Some(true)` core, `Some(false)` non-core, `None`
-/// on neither list.
-fn path_is_core(path: &str) -> Option<bool> {
+/// How one path classifies: the class of the longest matching entry, or
+/// `None` when it is on no list.
+fn path_class(path: &str) -> Option<PathClass> {
     let longest = |list: &[&str]| {
         list.iter()
             .filter(|entry| {
@@ -135,14 +178,17 @@ fn path_is_core(path: &str) -> Option<bool> {
             .map(|e| e.len())
             .max()
     };
-    let core = longest(CORE_PATHS);
-    let non_core = longest(NON_CORE_PATHS);
-    match (core, non_core) {
-        (None, None) => None,
-        (Some(_), None) => Some(true),
-        (None, Some(_)) => Some(false),
-        (Some(c), Some(n)) => Some(c > n),
-    }
+    // `max_by_key` keeps the last of equal keys, so the stricter class goes last.
+    [
+        (PathClass::NonCore, NON_CORE_PATHS),
+        (PathClass::SharedFull, SHARED_FULL_PATHS),
+        (PathClass::Gate, GATE_PATHS),
+        (PathClass::SmpCore, SMP_CORE_PATHS),
+    ]
+    .into_iter()
+    .filter_map(|(class, list)| longest(list).map(|len| (len, class)))
+    .max_by_key(|(len, _)| *len)
+    .map(|(_, class)| class)
 }
 
 /// One file's part of a `git diff -U0`: its path and its added and removed
@@ -388,13 +434,15 @@ fn xtask_diff_is_scenario_only(file: &FileDiff, new_features: &[String]) -> bool
 }
 
 /// Decide the tier from a parsed diff (THINK 2.3). Fail safe: a `kernel/` path
-/// on neither list is full-alone.
+/// on no list is full-alone, and one full-alone path makes the whole diff
+/// full-alone, whatever else it holds.
 fn classify_gate_tier(files: &[FileDiff]) -> GateTier {
     let new_features = files
         .iter()
         .find(|f| f.path == "kernel/Cargo.toml")
         .map(cargo_toml_test_feature_additions);
     let mut reasons = Vec::new();
+    let mut alone = false;
     for file in files {
         let path = file.path.as_str();
         if path == "kernel/Cargo.toml" {
@@ -418,19 +466,30 @@ fn classify_gate_tier(files: &[FileDiff]) -> GateTier {
         if scenario_only {
             continue;
         }
-        match path_is_core(path) {
-            Some(true) => reasons.push(format!("core path {path}")),
-            Some(false) => {}
+        match path_class(path) {
+            Some(PathClass::SmpCore) => {
+                alone = true;
+                reasons.push(format!("core path {path}"));
+            }
+            Some(PathClass::Gate) => {
+                alone = true;
+                reasons.push(format!("gate machinery {path}"));
+            }
+            Some(PathClass::SharedFull) => reasons.push(format!("full-tier path {path}")),
+            Some(PathClass::NonCore) => {}
             None if path.starts_with("kernel/") => {
-                reasons.push(format!("unclassified path {path}"))
+                alone = true;
+                reasons.push(format!("unclassified path {path}"));
             }
             None => {}
         }
     }
     if reasons.is_empty() {
         GateTier::Quick
-    } else {
+    } else if alone {
         GateTier::FullAlone(reasons)
+    } else {
+        GateTier::FullShared(reasons)
     }
 }
 
@@ -526,8 +585,8 @@ pub(crate) fn git_diff_added_lines(base: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// `cargo xtask gate-plan --base REF [--head REF]`: print `tier=quick` or `tier=full-alone`
-/// with its reasons, the non-smoke scenarios the quick tier adds, and those the
+/// `cargo xtask gate-plan --base REF [--head REF]`: print `tier=quick`,
+/// `tier=full-shared` or `tier=full-alone` with its reasons, the non-smoke scenarios the quick tier adds, and those the
 /// diff names that go to the full tier only, as one-line `key=value` lines for
 /// `$GITHUB_OUTPUT`. Any git failure (no merge base, a shallow fetch) gives
 /// `full-alone`, never `quick`.
@@ -557,7 +616,7 @@ pub(crate) fn cmd_gate_plan(args: &[String]) -> Result<(), String> {
         ),
     };
     print!("{}", gate_plan_output(&tier, &changed, &full_only));
-    if let GateTier::FullAlone(reasons) = &tier {
+    if let GateTier::FullShared(reasons) | GateTier::FullAlone(reasons) = &tier {
         for r in reasons {
             eprintln!("[xtask] gate-plan: {r}");
         }
@@ -571,12 +630,16 @@ fn gate_plan_output(tier: &GateTier, changed: &[&str], full_only: &[&str]) -> St
     let mut out = String::new();
     match tier {
         GateTier::Quick => out.push_str("tier=quick\n"),
-        GateTier::FullAlone(reasons) => {
+        GateTier::FullShared(reasons) | GateTier::FullAlone(reasons) => {
             let flat: Vec<String> = reasons
                 .iter()
                 .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
                 .collect();
-            out.push_str("tier=full-alone\n");
+            out.push_str(if matches!(tier, GateTier::FullShared(_)) {
+                "tier=full-shared\n"
+            } else {
+                "tier=full-alone\n"
+            });
             out.push_str(&format!("reasons={}\n", flat.join("; ")));
         }
     }
@@ -592,7 +655,7 @@ mod tests {
     use std::path::PathBuf;
 
     /// OT-58 S1 fail-safe (THINK 2.3, "totality"): every file under `kernel/`
-    /// classifies as core or non-core, and every listed path exists.
+    /// is on one of the four lists, and every listed path exists.
     #[test]
     fn gate_plan_classifies_every_kernel_file() {
         let root = workspace_root();
@@ -618,14 +681,14 @@ mod tests {
                     continue; // special-cased by classify_gate_tier
                 }
                 assert!(
-                    path_is_core(&rel).is_some(),
-                    "`{rel}` is on neither CORE_PATHS nor NON_CORE_PATHS: classify it"
+                    path_class(&rel).is_some(),
+                    "`{rel}` is on none of the path lists: classify it"
                 );
                 seen += 1;
             }
         }
         assert!(seen > 250, "walked only {seen} files");
-        for path in CORE_PATHS.iter().chain(NON_CORE_PATHS) {
+        for path in all_listed_paths() {
             assert!(
                 root.join(path).exists(),
                 "listed path `{path}` does not exist"
@@ -633,41 +696,229 @@ mod tests {
         }
     }
 
+    fn all_listed_paths() -> impl Iterator<Item = &'static str> {
+        SMP_CORE_PATHS
+            .iter()
+            .chain(GATE_PATHS)
+            .chain(SHARED_FULL_PATHS)
+            .chain(NON_CORE_PATHS)
+            .copied()
+    }
+
+    /// The SMP/concurrency core as it stood before `full-shared` existed
+    /// (CORE_PATHS items 1-5 at main 496541bf4). Sharing must never move one
+    /// of these out of full-alone: an entry may be added here and to
+    /// SMP_CORE_PATHS, and none may be removed.
+    const SMP_CORE_PINNED: &[&str] = &[
+        "kernel/src/sched/",
+        "kernel/src/sync/",
+        "kernel/src/mm/",
+        "kernel/src/arch/",
+        "kernel/src/main.rs",
+        "kernel/src/panic.rs",
+        "kernel/src/ai/par_matmul.rs",
+        "kernel/src/ipc/",
+        "kernel/src/watchdog.rs",
+        "kernel/src/drivers/block/virtio_blk.rs",
+    ];
+
+    /// The SMP core did not shrink: every pinned entry is still listed, no
+    /// entry is on two lists, and neither of the two new lists reaches inside
+    /// an SMP-core directory (a longer entry there would carve a file out).
+    #[test]
+    fn the_smp_core_class_did_not_shrink() {
+        for pinned in SMP_CORE_PINNED {
+            assert!(
+                SMP_CORE_PATHS.contains(pinned),
+                "`{pinned}` left SMP_CORE_PATHS"
+            );
+            assert_eq!(path_class(pinned), Some(PathClass::SmpCore), "{pinned}");
+        }
+        let all: Vec<&str> = all_listed_paths().collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[i + 1..].contains(a), "`{a}` is listed twice");
+        }
+        for entry in GATE_PATHS.iter().chain(SHARED_FULL_PATHS) {
+            for core in SMP_CORE_PATHS.iter().filter(|c| c.ends_with('/')) {
+                assert!(
+                    !entry.starts_with(core),
+                    "`{entry}` would take a path out of the SMP core `{core}`"
+                );
+            }
+        }
+        // A file in each SMP-core entry, classified through the whole plan.
+        for path in [
+            "kernel/src/sched/scheduler.rs",
+            "kernel/src/sched/futex.rs",
+            "kernel/src/sync/new_lock.rs",
+            "kernel/src/mm/frame.rs",
+            "kernel/src/arch/x86_64/smp.rs",
+            "kernel/src/main.rs",
+            "kernel/src/panic.rs",
+            "kernel/src/ai/par_matmul.rs",
+            "kernel/src/ipc/mod.rs",
+            "kernel/src/watchdog.rs",
+            "kernel/src/drivers/block/virtio_blk.rs",
+        ] {
+            assert_eq!(
+                classify_gate_tier(&[file(path, &["x"], &[])]),
+                GateTier::FullAlone(vec![format!("core path {path}")])
+            );
+        }
+    }
+
     #[test]
     fn gate_plan_path_classes() {
+        use PathClass::{Gate, NonCore, SharedFull, SmpCore};
+        let class = path_class;
         // Core directories, with longer non-core entries inside them.
-        assert_eq!(path_is_core("kernel/src/sched/scheduler.rs"), Some(true));
-        assert_eq!(path_is_core("kernel/src/sched/wake_trace.rs"), Some(true));
-        assert_eq!(
-            path_is_core("kernel/src/sched/wait_any_logic.rs"),
-            Some(false)
-        );
-        assert_eq!(path_is_core("kernel/src/mm/frame.rs"), Some(true));
-        assert_eq!(
-            path_is_core("kernel/src/mm/mem_account_logic.rs"),
-            Some(false)
-        );
-        assert_eq!(path_is_core("kernel/src/arch/x86_64/gdt.rs"), Some(true));
-        assert_eq!(path_is_core("kernel/src/arch/x86_64/rtc.rs"), Some(false));
+        assert_eq!(class("kernel/src/sched/scheduler.rs"), Some(SmpCore));
+        assert_eq!(class("kernel/src/sched/wake_trace.rs"), Some(SmpCore));
+        assert_eq!(class("kernel/src/sched/wait_any_logic.rs"), Some(NonCore));
+        assert_eq!(class("kernel/src/mm/frame.rs"), Some(SmpCore));
+        assert_eq!(class("kernel/src/mm/mem_account_logic.rs"), Some(NonCore));
+        assert_eq!(class("kernel/src/arch/x86_64/gdt.rs"), Some(SmpCore));
+        assert_eq!(class("kernel/src/arch/x86_64/rtc.rs"), Some(NonCore));
         // A core file inside a non-core directory.
         assert_eq!(
-            path_is_core("kernel/src/drivers/block/virtio_blk.rs"),
-            Some(true)
+            class("kernel/src/drivers/block/virtio_blk.rs"),
+            Some(SmpCore)
+        );
+        assert_eq!(class("kernel/src/drivers/block/nvme.rs"), Some(NonCore));
+        assert_eq!(class("kernel/src/ai/par_matmul.rs"), Some(SmpCore));
+        assert_eq!(class("kernel/src/ai/generate.rs"), Some(NonCore));
+        // The gate's machinery and build environment: alone.
+        assert_eq!(class(".github/workflows/ci.yml"), Some(Gate));
+        assert_eq!(class("scripts/worker-close-gate.sh"), Some(Gate));
+        assert_eq!(class("scripts/batch-plan.sh"), Some(Gate));
+        assert_eq!(class("tools/xtask/src/gate_plan.rs"), Some(Gate));
+        assert_eq!(class("tools/xtask/src/batch_scripts_tests.rs"), Some(Gate));
+        assert_eq!(class("rust-toolchain.toml"), Some(Gate));
+        assert_eq!(class("Dockerfile"), Some(Gate));
+        assert_eq!(class("docker-compose.yml"), Some(Gate));
+        assert_eq!(class(".cargo/config.toml"), Some(Gate));
+        assert_eq!(class("kernel/.cargo/config.toml"), Some(Gate));
+        assert_eq!(class("kernel/build.rs"), Some(Gate));
+        assert_eq!(class("kernel/linker.ld"), Some(Gate));
+        assert_eq!(class("kernel/x86_64-neoplutarch.json"), Some(Gate));
+        // The full tier, shareable.
+        assert_eq!(class("Cargo.toml"), Some(SharedFull));
+        assert_eq!(class("Cargo.lock"), Some(SharedFull));
+        assert_eq!(class("kernel/src/test_harness.rs"), Some(SharedFull));
+        assert_eq!(class("kernel/src/test_harness_pipe.rs"), Some(SharedFull));
+        assert_eq!(class("tools/xtask/src/main.rs"), Some(SharedFull));
+        assert_eq!(class("tools/xtask/src/vendor_verify.rs"), Some(SharedFull));
+        assert_eq!(class("tools/xtask/Cargo.toml"), Some(SharedFull));
+        // Outside kernel/, unlisted is quick; inside, unlisted is unknown.
+        assert_eq!(class("userland/neo-init/src/main.rs"), None);
+        assert_eq!(class("kernel/src/brand_new_dir/x.rs"), None);
+        // A workspace member's own manifest is not the root one.
+        assert_eq!(class("userland/neo-init/Cargo.toml"), None);
+    }
+
+    /// The tier for one fixture diff per path class, and for mixes: one
+    /// full-alone path makes the diff full-alone, wherever it sits.
+    #[test]
+    fn gate_plan_tier_for_each_path_class() {
+        let one = |path: &str| file(path, &["x"], &["y"]);
+        let tier =
+            |paths: &[&str]| classify_gate_tier(&paths.iter().map(|p| one(p)).collect::<Vec<_>>());
+        let shared = |reasons: &[&str]| {
+            GateTier::FullShared(reasons.iter().map(|r| r.to_string()).collect())
+        };
+        let alone =
+            |reasons: &[&str]| GateTier::FullAlone(reasons.iter().map(|r| r.to_string()).collect());
+
+        // Quick: non-core kernel, userland, vendored code, docs.
+        assert_eq!(
+            tier(&[
+                "kernel/src/fs/mod.rs",
+                "userland/arthur/src/main.rs",
+                "third_party/x/src/lib.rs",
+                "docs/x.md",
+            ]),
+            GateTier::Quick
+        );
+        // Full-shared: each shareable class on its own, then together.
+        assert_eq!(
+            tier(&["Cargo.lock"]),
+            shared(&["full-tier path Cargo.lock"])
         );
         assert_eq!(
-            path_is_core("kernel/src/drivers/block/nvme.rs"),
-            Some(false)
+            tier(&["Cargo.toml"]),
+            shared(&["full-tier path Cargo.toml"])
         );
-        assert_eq!(path_is_core("kernel/src/ai/par_matmul.rs"), Some(true));
-        assert_eq!(path_is_core("kernel/src/ai/generate.rs"), Some(false));
-        // Build configuration and test machinery.
-        assert_eq!(path_is_core("Cargo.lock"), Some(true));
-        assert_eq!(path_is_core("rust-toolchain.toml"), Some(true));
-        assert_eq!(path_is_core("scripts/worker-close-gate.sh"), Some(true));
-        assert_eq!(path_is_core("tools/xtask/src/vendor_verify.rs"), Some(true));
-        // Outside kernel/, unlisted is quick; inside, unlisted is unknown.
-        assert_eq!(path_is_core("userland/neo-init/src/main.rs"), None);
-        assert_eq!(path_is_core("kernel/src/brand_new_dir/x.rs"), None);
+        assert_eq!(
+            tier(&["tools/xtask/src/main.rs"]),
+            shared(&["full-tier path tools/xtask/src/main.rs"])
+        );
+        assert_eq!(
+            tier(&["kernel/src/test_harness.rs"]),
+            shared(&["full-tier path kernel/src/test_harness.rs"])
+        );
+        assert_eq!(
+            tier(&["kernel/Cargo.toml"]),
+            shared(&[
+                "build configuration kernel/Cargo.toml (changes beyond adding neo-test-* features)"
+            ])
+        );
+        assert_eq!(
+            tier(&[
+                "kernel/src/fs/mod.rs",
+                "Cargo.lock",
+                "tools/xtask/src/login_scenarios.rs",
+                "userland/arthur/src/main.rs",
+            ]),
+            shared(&[
+                "full-tier path Cargo.lock",
+                "full-tier path tools/xtask/src/login_scenarios.rs",
+            ])
+        );
+        // Full-alone: the SMP core, the gate, and a kernel path on no list.
+        assert_eq!(
+            tier(&["kernel/src/sched/scheduler.rs"]),
+            alone(&["core path kernel/src/sched/scheduler.rs"])
+        );
+        for gate in [
+            ".github/workflows/ci.yml",
+            "scripts/batch-plan.sh",
+            "tools/xtask/src/gate_plan.rs",
+            "tools/xtask/src/batch_scripts_tests.rs",
+            "rust-toolchain.toml",
+            "Dockerfile",
+            "kernel/linker.ld",
+        ] {
+            assert_eq!(tier(&[gate]), alone(&[&format!("gate machinery {gate}")]));
+        }
+        assert_eq!(
+            tier(&["kernel/src/brand_new/x.rs"]),
+            alone(&["unclassified path kernel/src/brand_new/x.rs"])
+        );
+        // Mixed: one SMP-core path among shareable ones, in each position.
+        let shareable = ["Cargo.lock", "tools/xtask/src/main.rs", "kernel/Cargo.toml"];
+        for at in 0..=shareable.len() {
+            let mut paths = shareable.to_vec();
+            paths.insert(at, "kernel/src/sync/spinlock.rs");
+            assert!(
+                matches!(tier(&paths), GateTier::FullAlone(_)),
+                "SMP path at {at}"
+            );
+        }
+        // Mixed: a gate path, or an unclassifiable one, among shareable ones.
+        assert_eq!(
+            tier(&["Cargo.lock", "scripts/batch-plan.sh"]),
+            alone(&[
+                "full-tier path Cargo.lock",
+                "gate machinery scripts/batch-plan.sh"
+            ])
+        );
+        assert_eq!(
+            tier(&["kernel/src/brand_new/x.rs", "tools/xtask/src/main.rs"]),
+            alone(&[
+                "unclassified path kernel/src/brand_new/x.rs",
+                "full-tier path tools/xtask/src/main.rs",
+            ])
+        );
     }
 
     fn file(path: &str, added: &[&str], removed: &[&str]) -> FileDiff {
@@ -937,12 +1188,14 @@ mod tests {
             classify_gate_tier(&[file("kernel/src/brand_new/x.rs", &["x"], &[])]),
             GateTier::FullAlone(vec!["unclassified path kernel/src/brand_new/x.rs".into()])
         );
-        assert!(!quick(&[file(
+        let shared =
+            |files: &[FileDiff]| matches!(classify_gate_tier(files), GateTier::FullShared(_));
+        assert!(shared(&[file(
             "kernel/Cargo.toml",
             &["default = [\"a\"]"],
             &["default = []"]
         )]));
-        assert!(!quick(&[file(
+        assert!(shared(&[file(
             "kernel/Cargo.toml",
             &["lapic-timer = []"],
             &[]
@@ -1035,6 +1288,8 @@ mod tests {
         // Near-misses: a removed harness line; an ungated harness line; a block
         // gated on an existing feature; an xtask line outside a block; no new
         // feature at all.
+        // Each one needs the full tier, and may share a batch: the harness and
+        // xtask's scenario table are not the SMP core or the gate's machinery.
         let mut removed = harness.clone();
         removed.hunks[0].removed.push("const OLD: u8 = 0;".into());
         assert!(!quick(&[cargo.clone(), removed, xtask.clone()]));
@@ -1051,7 +1306,7 @@ mod tests {
         xtask_extra.hunks[0]
             .added
             .push("        \"shiny\" => Duration::from_secs(900),".into());
-        assert!(!quick(&[cargo.clone(), harness.clone(), xtask_extra]));
+        assert!(shared(&[cargo.clone(), harness.clone(), xtask_extra]));
         assert!(!quick(&[harness.clone(), xtask.clone()]));
         // An unterminated gated block (the hunk ends inside it).
         let mut open = harness.clone();
@@ -1075,6 +1330,14 @@ mod tests {
                 &[]
             ),
             "tier=full-alone\nreasons=diff unavailable: fatal: line two; core path x\nchanged_scenarios=\nchanged_full_only=\n"
+        );
+        assert_eq!(
+            gate_plan_output(
+                &GateTier::FullShared(vec!["full-tier path Cargo.lock".to_string()]),
+                &["a"],
+                &[]
+            ),
+            "tier=full-shared\nreasons=full-tier path Cargo.lock\nchanged_scenarios=a\nchanged_full_only=\n"
         );
     }
 }
