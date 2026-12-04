@@ -93,7 +93,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 447** (446 is reserved for the box setup).
+**Next relay number: 448** (446 is reserved for the box setup).
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -102,13 +102,13 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 443 | Jarvis | OT-126 Arthur's voice research | queued |
 | 444 | Janus | #114 cleanup re-check at `33708872` | queued |
 | 445 | Chad | #114 `FilesErrPasteLeftEmpty` wording | queued |
+| 447 | Janus | #129 check 7 re-check at `e94fa937` | queued |
 
-Coming when its fix lands: Janus re-checking #129's check 7.
 
 ## PRs in flight
 | PR | Lane | Head | Waiting on |
 |---|---|---|---|
-| #129 | OT-61 S2 | `e94fa937` (fix in progress) | Seat D's check-7 fix, the full tier, then Janus's narrow re-check. Janus's relay 437 passed the rest, including the CP rows. |
+| #129 | OT-61 S2 | `e94fa937` | Relay 447 (check 7 only). Full tier green (47263840730). Janus's relay 437 passed the rest, including the CP rows. |
 | #114 | OT-88 F1a | `33708872` | Relays 444 and 445. Push-CI green (47256041670). Host-only: push-CI is the gate. |
 | #110 | OT-100 R3 | `c51306b1` | Relay 441. Muse PASS, all 6 items. Full tier green (47236795043). |
 | #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Relay 442. Full tier green (47237635072). |
