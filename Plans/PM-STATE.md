@@ -45,7 +45,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 F1a: fixing the paste's cleanup (bounded retry on EAGAIN, then an honest new message row). Then Janus re-checks, and Chad checks the new row's wording. After #114 lands: the F1b dispatch (Files on libneo and the WM, absorbing E2b). Holds #110 and #102 for their reviews. |
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | Phase 1 THINK: PR #130. Then the RNG seed path (Muse review), the Intel-assumption fixes, the AMD-like QEMU rehearsal, EHCI, the runbook. The laptop arrives in a few days; its internal disk may be overwritten. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | Phase 1 THINK: PR #131. Rungs A0-A5. Typing first-class; layered memory is A2's design input, human-shaped recall is A2b onward. |
-| M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | Phase 1 gap THINK, in progress. The windowed desktop stays; the intent layer goes on top. Agrees the data seam with Seat L through the PM. |
+| M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK: PR #132 (needs the test-weakening guard green, then lands). J.c. took all five recommendations. Building I0, the Workfield. Seam with Seat L confirmed (Seat L §4b plus the turn number). |
 
 Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since 2026-11-13. Their open work is
 listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
@@ -86,6 +86,7 @@ new row's wording.
   interface (OT-127, Seat M).
 - The windowed desktop and typing stay first-class. Muse's layered memory is the model for Arthur's memory.
 - Keep this PM state file.
+- Interface: all five of Seat M's recommendations (Q1-Q4 option A; Q5 yes, the file picker is the grant).
 - Arthur's memory gets a second layer: human-shaped recall (episodes, forgetting by use, spontaneous recall,
   significance, recombining consolidation) on records that never rewrite themselves. In Seat L's dispatch as A2b on.
 - The kernel enforces it: Arthur's memory records are append-only to Arthur (append and read, never modify or
@@ -95,4 +96,4 @@ new row's wording.
 None right now. Expected soon:
 - from Seat L: which local model Arthur runs;
 - from relay 443: which voice;
-- from Seat M: look-and-feel choices, shown as pictures.
+
