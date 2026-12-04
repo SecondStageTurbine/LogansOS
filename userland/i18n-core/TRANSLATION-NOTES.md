@@ -202,6 +202,7 @@ the card.
 | `FilesCopyTooBig` | Only files up to {} KB copy for now. Nothing was copied. | Por ahora solo se copian archivos de hasta {} KB. No se copió nada. | F1a. The MVP's 32 KB copy limit. |
 | `FilesCopyNotFile` | Only files copy for now, not folders. | Por ahora solo se copian archivos, no carpetas. | F1a. |
 | `FilesPasted` | Pasted. | Pegado. | F1a. |
+| `FilesErrPasteLeftEmpty` | The paste didn't finish. The empty file it left is selected; you can delete it. | El pegado no terminó. El archivo vacío que dejó está seleccionado; puedes eliminarlo. | F1a. A failed paste whose cleanup couldn't remove the empty file; Files selects it. |
 | `FilesNothingToPaste` | Copy a file first. | Copia un archivo primero. | F1a. |
 | `FilesNoApp` | No app can open this. | Ninguna app puede abrir esto. | F1a. Wording per Chad's #114 review. "app" stays, as in PowerWarning. |
 | `FilesModelArthur` | Models are Arthur's; no app opens them. | Los modelos son de Arthur; ninguna app los abre. | F1a. Models are Arthur's (`.neom`). |

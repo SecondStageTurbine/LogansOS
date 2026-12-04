@@ -606,6 +606,10 @@ pub mod files {
         FilesCopyNotFile = "Only files copy for now, not folders.",
             "Por ahora solo se copian archivos, no carpetas.";
         FilesPasted = "Pasted.", "Pegado.";
+        /// A paste whose write failed and whose empty file couldn't be
+        /// removed; Files selects that file.
+        FilesErrPasteLeftEmpty = "The paste didn't finish. The empty file it left is selected; you can delete it.",
+            "El pegado no terminó. El archivo vacío que dejó está seleccionado; puedes eliminarlo.";
         FilesNothingToPaste = "Copy a file first.", "Copia un archivo primero.";
         FilesNoApp = "No app can open this.", "Ninguna app puede abrir esto.";
         FilesModelArthur = "Models are Arthur's; no app opens them.",

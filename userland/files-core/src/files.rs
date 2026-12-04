@@ -621,8 +621,10 @@ impl<F: Fs> Files<F> {
             return;
         };
         let result = self.copy_file(&src, &name);
-        if result == Ok(true) {
-            self.note = Some(Note::of(Msg::FilesPasted));
+        match result {
+            Ok(Pasted::Done) => self.note = Some(Note::of(Msg::FilesPasted)),
+            Ok(Pasted::LeftEmpty) => self.note = Some(Note::of(Msg::FilesErrPasteLeftEmpty)),
+            Ok(Pasted::TooBig) | Err(_) => {}
         }
         self.finish(result.map(|_| ()), Some(&name));
     }
@@ -642,9 +644,10 @@ impl<F: Fs> Files<F> {
     }
 
     /// Read `src` (at most 32 KiB, so up to 32 KiB + 1 to see growth) and
-    /// write it as `name` here with one replace: `Ok(false)` when it is over
-    /// the limit and nothing was written.
-    fn copy_file(&mut self, src: &[String], name: &str) -> Result<bool, FsError> {
+    /// write it as `name` here with one replace. An error means no
+    /// destination is left; [`Pasted::LeftEmpty`] means the replace failed
+    /// and the empty file the create made could not be removed.
+    fn copy_file(&mut self, src: &[String], name: &str) -> Result<Pasted, FsError> {
         let file = self.fs.open_file(src, false, Rights::READ)?;
         let mut bytes = vec![0u8; COPY_MAX + 1];
         let mut len = 0;
@@ -665,7 +668,7 @@ impl<F: Fs> Files<F> {
         if len > COPY_MAX {
             // It grew since it was copied: say so, write nothing.
             self.note = Some(Note::with(Msg::FilesCopyTooBig, COPY_MAX / 1024));
-            return Ok(false);
+            return Ok(Pasted::TooBig);
         }
         let mut dst = self.path.clone();
         dst.push(String::from(name));
@@ -675,11 +678,10 @@ impl<F: Fs> Files<F> {
         };
         let replaced = self.fs.replace(&file, &bytes[..len]);
         self.fs.close_file(file);
-        if replaced.is_err() {
-            // The create committed an empty file: leave no destination.
-            if let Some(dir) = self.dir.as_ref() {
-                let _ = self.fs.unlink_at(dir, name);
-            }
+        if replaced.is_err() && !self.remove_empty(name) {
+            // The create committed an empty file and it is still here: say
+            // so, rather than the replace's error.
+            return Ok(Pasted::LeftEmpty);
         }
         // At most COPY_MAX bytes, under the 4 MiB limit: EINVAL is no space.
         replaced
@@ -687,7 +689,24 @@ impl<F: Fs> Files<F> {
                 FsError::Invalid => FsError::NoSpace,
                 e => e,
             })
-            .map(|()| true)
+            .map(|()| Pasted::Done)
+    }
+
+    /// Remove the empty file a failed paste created: `true` once it is gone.
+    /// F0's unlink may return `EAGAIN`, so a [`FsError::Retry`] is tried
+    /// again, [`UNLINK_TRIES`] times in all; any other error stops at once.
+    fn remove_empty(&mut self, name: &str) -> bool {
+        let Some(dir) = self.dir.as_ref() else {
+            return false;
+        };
+        for _ in 0..UNLINK_TRIES {
+            match self.fs.unlink_at(dir, name) {
+                Ok(()) | Err(FsError::NotFound) => return true,
+                Err(FsError::Retry) => {}
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     /// End an operation: say what failed, and list the folder again (always).
@@ -701,6 +720,21 @@ impl<F: Fs> Files<F> {
             }
         }
     }
+}
+
+/// How many times a failed paste's cleanup unlink is tried when the disk
+/// answers busy (`EAGAIN`).
+pub const UNLINK_TRIES: usize = 3;
+
+/// How a paste ended without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pasted {
+    /// The whole file was written.
+    Done,
+    /// The source grew past [`COPY_MAX`]: nothing was written.
+    TooBig,
+    /// The replace failed and the empty destination could not be removed.
+    LeftEmpty,
 }
 
 impl Note {

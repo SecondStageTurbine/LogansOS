@@ -41,6 +41,7 @@ FilesCopied	Copied. Open a folder and paste it there.
 FilesCopyTooBig	Only files up to {} KB copy for now. Nothing was copied.
 FilesCopyNotFile	Only files copy for now, not folders.
 FilesPasted	Pasted.
+FilesErrPasteLeftEmpty	The paste didn't finish. The empty file it left is selected; you can delete it.
 FilesNothingToPaste	Copy a file first.
 FilesNoApp	No app can open this.
 FilesModelArthur	Models are Arthur's; no app opens them.

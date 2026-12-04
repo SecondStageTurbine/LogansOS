@@ -4,7 +4,9 @@
 extern crate std;
 
 use crate::fake::{FakeFs, Op, REPLACE_MAX, p};
-use crate::files::{Effect, Files, Input, Mode, Note, error_note, location, name_note};
+use crate::files::{
+    Effect, Files, Input, Mode, Note, UNLINK_TRIES, error_note, location, name_note,
+};
 use crate::fs::{COPY_MAX, DIR_RIGHTS, FOLDER_MAX, Fs, FsError, Kind, NAME_MAX, Rights};
 use crate::name::{self, NameError};
 use crate::open_with::{
@@ -812,6 +814,58 @@ fn a_failed_replace_leaves_no_destination() {
         .filter(|l| l.starts_with("replace "))
         .count();
     assert_eq!(replaces, 1);
+}
+
+#[test]
+fn a_busy_cleanup_unlink_is_tried_again() {
+    // F0's unlink may return EAGAIN. One busy answer, then the cleanup
+    // succeeds: still no destination, and the replace's own error shows.
+    let mut files = files_with(|fs| fs.ext_file("s.txt", &vec![3; 9000]));
+    files.fs_mut().space = 5000;
+    files.fs_mut().fail_next(Op::Unlink, FsError::Retry);
+    files.handle(Input::Copy);
+    files.handle(Input::Paste);
+    assert_eq!(note(&files), Some(Msg::FilesErrNoSpace));
+    assert!(!files.fs().exists("/s 2.txt"));
+    assert_eq!(names(&files), ["s.txt"]);
+}
+
+#[test]
+fn a_cleanup_that_stays_busy_says_the_empty_file_is_left() {
+    // Busy on every try: the empty file stays, Files says so and selects it.
+    let mut files = files_with(|fs| fs.ext_file("s.txt", &vec![3; 9000]));
+    files.fs_mut().space = 5000;
+    for _ in 0..UNLINK_TRIES + 1 {
+        files.fs_mut().fail_next(Op::Unlink, FsError::Retry);
+    }
+    files.handle(Input::Copy);
+    files.handle(Input::Paste);
+    assert_eq!(note(&files), Some(Msg::FilesErrPasteLeftEmpty));
+    assert_eq!(files.fs().bytes("/s 2.txt"), Some(&[][..]));
+    assert_eq!(names(&files), ["s 2.txt", "s.txt"]);
+    assert_eq!(files.selected_name(), Some("s 2.txt"));
+    assert_eq!(files.fs().open_handles(), 1);
+    // Exactly UNLINK_TRIES tries: one injected busy answer is still queued.
+    let root = files.fs_mut().open_dir(&p(""), DIR_RIGHTS).unwrap();
+    assert_eq!(
+        files.fs_mut().unlink_at(&root, "s 2.txt"),
+        Err(FsError::Retry)
+    );
+    assert_eq!(files.fs_mut().unlink_at(&root, "s 2.txt"), Ok(()));
+}
+
+#[test]
+fn a_cleanup_refused_for_another_reason_is_not_retried() {
+    // Any error but EAGAIN stops the cleanup at once: no second try, which
+    // here would have succeeded.
+    let mut files = files_with(|fs| fs.ext_file("s.txt", &vec![3; 9000]));
+    files.fs_mut().space = 5000;
+    files.fs_mut().fail_next(Op::Unlink, FsError::Io);
+    files.handle(Input::Copy);
+    files.handle(Input::Paste);
+    assert_eq!(note(&files), Some(Msg::FilesErrPasteLeftEmpty));
+    assert_eq!(files.fs().bytes("/s 2.txt"), Some(&[][..]));
+    assert_eq!(files.selected_name(), Some("s 2.txt"));
 }
 
 #[test]
