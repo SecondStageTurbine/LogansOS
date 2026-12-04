@@ -1,0 +1,198 @@
+From 90bafc95e5cd3e6061d1d0237b978ca2d7bfaec8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 13:28:46 +0000
+Subject: [PATCH] OT-127 I1b: the glass picker draws with no standing choice
+ offered
+
+The panel's standing choice is now Option<bool>. With None (an image that
+can't revoke a standing grant yet, before A0b) it draws no standing row,
+no box and no "Space whenever" hint, and a click there lands on nothing.
+New KAT: without_a_standing_choice_the_row_box_and_hint_are_absent.
+neo-init maps picker-core's choice to Some for now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AF7X2L3tLNEaStx1Y3YWrB
+---
+ userland/neo-atrium/src/picker_panel.rs       | 40 ++++++++++-----
+ userland/neo-atrium/src/picker_panel_tests.rs | 49 ++++++++++++++++++-
+ .../src/desktop_session/permission.rs         | 10 +++-
+ 3 files changed, 84 insertions(+), 15 deletions(-)
+
+diff --git a/userland/neo-atrium/src/picker_panel.rs b/userland/neo-atrium/src/picker_panel.rs
+index 3ee7dcb87..ab3cc9e35 100644
+--- a/userland/neo-atrium/src/picker_panel.rs
++++ b/userland/neo-atrium/src/picker_panel.rs
+@@ -74,6 +74,8 @@ pub const STANDING: &str = "Let Arthur use this whenever it needs to";
+ pub const STANDING_NOTE: &str = "Kept until you revoke it in What Arthur holds.";
+ pub const EMPTY: &str = "Nothing here to choose";
+ pub const HINTS: &str = "Enter pick    Esc cancel    Space whenever    \u{2191}\u{2193} choose";
++/// The hints when the image offers no standing choice.
++pub const HINTS_ONCE: &str = "Enter pick    Esc cancel    \u{2191}\u{2193} choose";
+ 
+ /// One entry of the listing.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -93,7 +95,12 @@ pub struct View<'a> {
+     pub selected: usize,
+     /// The entry Arthur suggested, if it is in the listing.
+     pub suggested: Option<usize>,
+-    pub standing: bool,
++    /// The standing choice ("whenever it needs to"): `Some(on)` when this
++    /// image offers it, `None` when it doesn't (an image without a way to
++    /// revoke a standing grant must not offer one). With `None` the panel
++    /// draws no standing row, no box and no Space hint, and a click there
++    /// lands on nothing.
++    pub standing: Option<bool>,
+ }
+ 
+ /// The first entry shown: the selection kept near the middle, the same rule
+@@ -170,7 +177,7 @@ impl Geometry {
+ 
+     /// What a click at `(x, y)` lands on, for `view`.
+     pub fn hit(&self, view: &View<'_>, x: usize, y: usize) -> Option<Target> {
+-        if self.standing().contains(x, y) {
++        if view.standing.is_some() && self.standing().contains(x, y) {
+             return Some(Target::Standing);
+         }
+         let first = first_visible(view.entries.len(), view.selected);
+@@ -279,10 +286,12 @@ pub fn paint(
+                 if let Some(lit) = &lit {
+                     px = mix(blue, px, lit.coverage(x, y) * ROW_LIT_C / 255);
+                 }
+-                if view.standing {
+-                    px = mix(blue, px, sbox_rr.coverage(x, y));
+-                } else {
+-                    px = mix(line, px, sbox_ring.coverage(x, y) * HAIRLINE_C / 255);
++                match view.standing {
++                    Some(true) => px = mix(blue, px, sbox_rr.coverage(x, y)),
++                    Some(false) => {
++                        px = mix(line, px, sbox_ring.coverage(x, y) * HAIRLINE_C / 255);
++                    }
++                    None => {}
+                 }
+                 out = mix(px, below, cov);
+             }
+@@ -334,13 +343,20 @@ pub fn paint(
+             text(SMALL_PX, SUGGESTED, x0 + w + 14.0, base, LABEL_SECONDARY);
+         }
+     }
+-    let s = g.standing();
+-    let sx = (sbox.right() + 14) as f32;
+-    text(ROW_PX, STANDING, sx, (s.y + 26) as i32, LABEL_PRIMARY);
+-    if view.standing {
+-        text(SMALL_PX, STANDING_NOTE, sx, at(FOOT_BASE), LABEL_SECONDARY);
++    if let Some(on) = view.standing {
++        let s = g.standing();
++        let sx = (sbox.right() + 14) as f32;
++        text(ROW_PX, STANDING, sx, (s.y + 26) as i32, LABEL_PRIMARY);
++        if on {
++            text(SMALL_PX, STANDING_NOTE, sx, at(FOOT_BASE), LABEL_SECONDARY);
++        }
+     }
+-    text(SMALL_PX, HINTS, x0, at(HINT_BASE), LABEL_SECONDARY);
++    let hints = if view.standing.is_some() {
++        HINTS
++    } else {
++        HINTS_ONCE
++    };
++    text(SMALL_PX, hints, x0, at(HINT_BASE), LABEL_SECONDARY);
+ }
+ 
+ /// A text's width in Inter at `px` (0 if the face won't load).
+diff --git a/userland/neo-atrium/src/picker_panel_tests.rs b/userland/neo-atrium/src/picker_panel_tests.rs
+index 4b7dda562..84c91b529 100644
+--- a/userland/neo-atrium/src/picker_panel_tests.rs
++++ b/userland/neo-atrium/src/picker_panel_tests.rs
+@@ -84,7 +84,7 @@ fn view(selected: usize, standing: bool) -> View<'static> {
+         entries: &ENTRIES,
+         selected,
+         suggested: Some(4),
+-        standing,
++        standing: Some(standing),
+     }
+ }
+ 
+@@ -251,6 +251,53 @@ fn the_title_the_suggestion_and_the_standing_box_have_ink() {
+     assert!(c & 0xFF < 0xC0, "box empty when off: {c:06x}");
+ }
+ 
++#[test]
++fn without_a_standing_choice_the_row_box_and_hint_are_absent() {
++    // An image that can't revoke a standing grant offers none (A0b brings
++    // revoke): the panel must still draw, with nothing in the standing row.
++    let room = room();
++    let g = Geometry::new(SCREEN).unwrap();
++    let frame = g.frame();
++    let absent = View {
++        standing: None,
++        ..view(8, false)
++    };
++    let off = render(&view(8, false), SCREEN, &room, &room);
++    let none = render(&absent, SCREEN, &room, &room);
++    // Nothing is lit in the standing row: no box ring, no words.
++    let lit = |img: &[u32], r: Rect| {
++        (r.y..r.bottom())
++            .flat_map(|y| (r.x..r.right()).map(move |x| (x, y)))
++            .filter(|&(x, y)| {
++                let p = img[y * W + x];
++                (p >> 16) & 0xFF > 0x90 || (p >> 8) & 0xFF > 0x90 || p & 0xFF > 0x90
++            })
++            .count()
++    };
++    let row = g.standing();
++    assert!(lit(&off, row) > 150, "the offered row has ink");
++    assert_eq!(lit(&none, row), 0, "the absent row is bare glass");
++    // The hint line is shorter: no "Space whenever".
++    let hint = Rect::new(g.panel.x, g.panel.y + 470, g.panel.w, 32);
++    assert!(lit(&none, hint) > 0 && lit(&none, hint) < lit(&off, hint));
++    // Only the panel differs, and the listing is drawn the same.
++    for y in 0..H {
++        for x in 0..W {
++            if none[y * W + x] != off[y * W + x] {
++                assert!(frame.contains(x, y), "({x}, {y}) changed outside the panel");
++                assert!(
++                    row.contains(x, y) || hint.contains(x, y),
++                    "({x}, {y}) changed outside the standing row and the hints"
++                );
++            }
++        }
++    }
++    // A click on the bare row lands on nothing.
++    let (x, y) = (row.x + row.w / 2, row.y + row.h / 2);
++    assert_eq!(g.hit(&absent, x, y), None);
++    assert_eq!(g.hit(&view(8, false), x, y), Some(Target::Standing));
++}
++
+ /// Host preview: writes the panel over a room to a PPM.
+ #[test]
+ #[ignore = "host preview: writes a PPM only when NEO_ATRIUM_PICKER_PREVIEW is set"]
+diff --git a/userland/neo-init/src/desktop_session/permission.rs b/userland/neo-init/src/desktop_session/permission.rs
+index da141328b..c15dccdc2 100644
+--- a/userland/neo-init/src/desktop_session/permission.rs
++++ b/userland/neo-init/src/desktop_session/permission.rs
+@@ -842,7 +842,10 @@ mod glass {
+             entries: &entries,
+             selected: view.selected,
+             suggested: view.suggested,
+-            standing: view.standing,
++            // picker-core offers the standing choice today; when an image
++            // ships without revoke (A0b), it maps to `None` and the panel
++            // draws no standing row.
++            standing: Some(view.standing),
+         };
+         let (w, h) = (screen.w, screen.h);
+         let mut out = match plane.take() {
+@@ -966,7 +969,10 @@ mod glass {
+             entries: &entries,
+             selected: view.selected,
+             suggested: view.suggested,
+-            standing: view.standing,
++            // picker-core offers the standing choice today; when an image
++            // ships without revoke (A0b), it maps to `None` and the panel
++            // draws no standing row.
++            standing: Some(view.standing),
+         };
+         let inputs = match g.hit(&panel, x, y) {
+             None => return Ok(None),
+-- 
+2.43.0
+
