@@ -65,6 +65,16 @@ cheapest model that can do the work:
 | Any of the above refused by the model | **Daybreak Blue** (fallback) | same |
 | A lane that has bounced **2+ rounds** on 6.1-Sol | GPT-6-Astra | high (medium for a narrow re-check) |
 
+**One reviewer per worker seat (PL standing rule, 2026-12-04).** Each Claude worker seat has a standing reviewer
+from another model family. That reviewer takes its lane's code reviews and narrow re-checks, so they run in
+parallel: the relay runner runs different reviewers at once (`scripts/relay-runner.sh`, PR #135). The live pairing
+table is in `Plans/PM-STATE.md`.
+- The routing table below still picks the model and effort for each review.
+- Security reviews of Claude-authored code still go to Muse.
+- The SMP-core cross-family lens still applies.
+- A lane's big rungs (a new invariant, a new syscall, an SMP-core change) get a second reviewer from outside the
+  pair, so a standing pair can't drift into shared blind spots.
+
 **Bundles run on one model (PL standing rule, 2026-10-27).** When several reviews go to one coder in a single paste (a
 review bundle, `Plans/DISPATCH-<date>-review-bundle-<coder>.md`), the whole bundle runs on **GPT-6.1-Sol, high**, so
 the PL doesn't switch models mid-bundle. A **single** review relay still names the cheapest fitting model from the

@@ -60,10 +60,22 @@ Four reviewers take relays: **Janus, Chad, Jarvis** (Codex) and **Dexter** (Deep
 model fixed by its profile). Dexter is a different family from Claude, Codex and Qwen, so he counts as
 cross-family for any of them. **Spread the load:** send contained reviews, narrow re-checks and research to
 Dexter too, not only to the Codex three. Dexter had no relay between relay 391 (2026-11-10) and 2026-12-04.
-J.c. offered a fifth reviewer, **Depak** (a second DeepSeek). Add him when Dexter's queue backs up: it needs a worker
-folder `E:\AI Automation\workers\depak` on J.c.'s PC, cloned from GitHub. Depak and Dexter are one family, so they
+J.c. added a fifth reviewer, **Depak** (a second DeepSeek), for the one-reviewer-per-worker pairing. He needs a
+worker folder `E:\AI Automation\workers\depak` on J.c.'s machine, cloned from GitHub. Depak and Dexter are one family, so they
 never cross-check each other. Note: the runner runs one relay at a time per copy; parallel reviews need one
 runner copy per engine (`ONLY=codex`, `ONLY=deepseek`).
+
+### Reviewer pairing (J.c., 2026-12-04: "1 reviewer per 1 worker")
+| Worker seat | Lane | Standing reviewer | Family | Why this pair |
+|---|---|---|---|---|
+| D | browser (OT-61) | Janus | Codex | Already reviewing #129; knows the Servo seams. |
+| J | Files and editor (OT-88) | Chad | Codex | Has done F1a's wording and #110's code review. |
+| K | Lenovo first boot (OT-123) | **Depak** | DeepSeek | New seat; J.c. to create its worker folder. RNG security still goes to Muse. |
+| L | Arthur acts (OT-125) | Dexter | DeepSeek | Agent and tool-calling logic; Muse reads the security rungs (A0, A4, A5, append-only memory). |
+| M | interface (OT-127) | Jarvis | Codex | Wrote the July "Intent Field" vision, so he'll see drift from it. A second reviewer reads any design-level departure. |
+| N | Arthur on the GPU (OT-128) | Prometheus | Qwen | Phase 1 is a measuring and research THINK, which fits Prometheus's scope. Driver and SMP rungs add a Codex lens. |
+
+Until PR #135 lands and the runner on J.c.'s machine restarts with it, relays still run one at a time.
 
 ## Relays (Codex/DeepSeek)
 **Next relay number: 446.**
@@ -102,7 +114,8 @@ Coming when its fix lands: Janus re-checking #129's check 7.
   interface (OT-127, Seat M).
 - The windowed desktop and typing stay first-class. Muse's layered memory is the model for Arthur's memory.
 - Keep this PM state file.
-- Start Arthur on the GPU (OT-128, Seat N). Dexter counts as the fourth reviewer; Depak (a second DeepSeek) is offered.
+- Start Arthur on the GPU (OT-128, Seat N). One standing reviewer per worker seat; Depak joins as a second DeepSeek
+  reviewer.
 - Interface: all five of Seat M's recommendations (Q1-Q4 option A; Q5 yes, the file picker is the grant).
 - Arthur's memory gets a second layer: human-shaped recall (episodes, forgetting by use, spontaneous recall,
   significance, recombining consolidation) on records that never rewrite themselves. In Seat L's dispatch as A2b on.
