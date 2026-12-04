@@ -696,6 +696,9 @@ impl Scene {
         if !damage.is_empty() {
             self.present(true, damage).map_err(|c| 100 + c)?;
         }
+        // OT-127 I0: the Workfield followed the window.
+        #[cfg(feature = "desktop-workfield")]
+        workfield::sync(self)?;
         #[cfg(feature = "desktop-session-boot-test")]
         drag_perf::released(started);
         // After the present: the witness reads what was shown.
@@ -811,6 +814,8 @@ impl Scene {
         let c = self.geo.client;
         damage = damage.union(&self.take_client(client, Rect::new(0, 0, c.w, c.h)));
         self.present(true, damage).map_err(|c| Fault::Wm(100 + c))?;
+        #[cfg(feature = "desktop-workfield")]
+        workfield::sync(self).map_err(Fault::Wm)?;
         resize::log_applied(self, from, pending.serial, old, client);
         Ok(())
     }
@@ -839,7 +844,10 @@ impl Scene {
             self.chrome
                 .fill_glow_strided(glow.slice_mut(), self.glow_stride, self.focused);
         }
-        self.present(false, damage).map(|_| ()).map_err(|c| 100 + c)
+        self.present(false, damage).map_err(|c| 100 + c)?;
+        #[cfg(feature = "desktop-workfield")]
+        workfield::sync(self)?;
+        Ok(())
     }
 
     /// DI-1b / DL-1: what a frame change repaints, captured before it: the
@@ -2673,6 +2681,13 @@ fn arthur_session_turns(
     };
     #[cfg(not(feature = "atrium-apps"))]
     let exit = sys_wait(process, 0);
+    // OT-127 I0: Arthur's client is gone: it leaves its Workfield.
+    #[cfg(feature = "desktop-workfield")]
+    if let Err(code) =
+        workfield::released(scene, neo_atrium::workfield::Surface::Client(ARTHUR as u8))
+    {
+        return code;
+    }
     #[cfg(feature = "desktop-home")]
     {
         // DS-1c: the Lens belongs to this session's intent; it ends with it.
@@ -4457,6 +4472,13 @@ mod apps {
     /// it is already there). Home hides the title band, so nothing is
     /// presented while Home shows; the base is repainted either way.
     fn retitle(scene: &mut Scene, index: usize) -> Result<(), i32> {
+        // OT-127 I0: only a member client is tethered; a directly launched
+        // app in front is not.
+        #[cfg(feature = "desktop-workfield")]
+        {
+            scene.chrome.set_front(index as u8);
+            super::workfield::sync(scene)?;
+        }
         let (name, cue) = title_for(index);
         let Some(label) = scene.chrome.set_title(name, cue) else {
             return Ok(());
@@ -4634,6 +4656,9 @@ mod apps {
             return Ok(());
         };
         apps.pending[index - 1] = None;
+        // OT-127 I0: an ended client leaves its Workfield, with its tether.
+        #[cfg(feature = "desktop-workfield")]
+        super::workfield::released(scene, neo_atrium::workfield::Surface::Client(index as u8))?;
         let _ = libneo::sys_channel_close(client.session);
         apps.dying[index - 1] = Some(Dying {
             process: client.process,
@@ -8718,6 +8743,9 @@ mod lens {
                 return Err(119);
             }
             let shown = self.repaint_lens(if on { Kind::Bloom } else { Kind::Unbloom });
+            // OT-127 I0: a hidden Lens left its Workfield (`set_lens`).
+            #[cfg(feature = "desktop-workfield")]
+            let shown = shown.and_then(|()| super::workfield::sync(self));
             if shown.is_err() && on {
                 // A bloom whose present failed is refused: leave no Lens in
                 // the scene (the base keeps none either once repainted).
@@ -8762,6 +8790,7 @@ mod workfield {
     use super::{Line, Scene, wm_rect};
     use alloc::string::String;
     use alloc::vec::Vec;
+    use neo_atrium::workfield::Surface;
 
     /// The longest intent the heading shows (longer ones are cut, marked …).
     const MAX_HEADING: usize = 60;
@@ -8815,12 +8844,49 @@ mod workfield {
         s
     }
 
-    /// The Workfield's window closed (I0: the Lens ended): stop drawing it,
-    /// and repaint and present its regions.
+    /// The Workfield's window closed (I0: the Lens ended): its Workfield
+    /// ends; its regions are repainted and presented.
     pub fn closed(scene: &mut Scene) -> Result<(), i32> {
-        let Some(damage) = scene.chrome.set_workfield(None) else {
+        let shown = scene.chrome.workfield().is_some();
+        scene.chrome.end_workfield(scene.turn.number);
+        sync(scene)?;
+        if shown {
+            Line::new()
+                .s(b"DESKTOP workfield turn=")
+                .n(u64::from(scene.turn.number))
+                .s(b" shown=0 reason=closed\n")
+                .emit();
+        }
+        Ok(())
+    }
+
+    /// `surface` is gone (its client ended or died): it leaves its
+    /// Workfield, with its tether.
+    pub fn released(scene: &mut Scene, surface: Surface) -> Result<(), i32> {
+        if scene.chrome.room().holder(surface).is_none() {
             return Ok(());
-        };
+        }
+        scene.chrome.release_surface(surface);
+        sync(scene)?;
+        Line::new()
+            .s(b"DESKTOP workfield released member=")
+            .s(match surface {
+                Surface::Lens => b"lens".as_slice(),
+                Surface::Client(_) => b"client".as_slice(),
+            })
+            .s(b"\n")
+            .emit();
+        Ok(())
+    }
+
+    /// Repaint the regions a Workfield change left (its old place and its
+    /// new: after a move, a resize, a Lens shown or hidden, a client
+    /// switch, a member gone) and, in the window view, present them.
+    pub fn sync(scene: &mut Scene) -> Result<(), i32> {
+        let damage = scene.chrome.take_workfield_damage();
+        if damage.is_empty() {
+            return Ok(());
+        }
         let stride = scene.geo.screen.w;
         for r in &damage {
             if scene.home.is_some() {
@@ -8831,16 +8897,13 @@ mod workfield {
                     .paint_rect(scene.base.slice_mut(), stride, scene.focused, *r);
             }
         }
-        for r in &damage {
-            scene
-                .present(false, wm_rect(*r))
-                .map_err(|code| 100 + code)?;
+        if scene.home.is_none() {
+            for r in &damage {
+                scene
+                    .present(false, wm_rect(*r))
+                    .map_err(|code| 100 + code)?;
+            }
         }
-        Line::new()
-            .s(b"DESKTOP workfield turn=")
-            .n(u64::from(scene.turn.number))
-            .s(b" shown=0 reason=closed\n")
-            .emit();
         Ok(())
     }
 
@@ -8861,31 +8924,18 @@ mod workfield {
             intent: scene.turn.intent.clone(),
             trail: scene.turn.trail.clone(),
             undo_note: String::from("nothing to undo: read-only"),
+            // The turn's surfaces by identity: Arthur's client and the Lens.
+            members: alloc::vec![Surface::Client(super::ARTHUR as u8), Surface::Lens],
         };
-        let Some(damage) = scene.chrome.set_workfield(Some(wf)) else {
+        let shown = scene.chrome.open_workfield(wf);
+        sync(scene)?;
+        if !shown {
             Line::new()
                 .s(b"DESKTOP workfield turn=")
                 .n(u64::from(scene.turn.number))
                 .s(b" shown=0 reason=no-room\n")
                 .emit();
             return Ok(());
-        };
-        let stride = scene.geo.screen.w;
-        for r in &damage {
-            if scene.home.is_some() {
-                scene.repaint_chrome(wm_rect(*r));
-            } else {
-                scene
-                    .chrome
-                    .paint_rect(scene.base.slice_mut(), stride, scene.focused, *r);
-            }
-        }
-        if scene.home.is_none() {
-            for r in &damage {
-                scene
-                    .present(false, wm_rect(*r))
-                    .map_err(|code| 100 + code)?;
-            }
         }
         let members = scene
             .chrome

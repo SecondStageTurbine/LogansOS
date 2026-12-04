@@ -60,6 +60,76 @@ pub struct Workfield {
     pub trail: Vec<String>,
     /// What the trail says about undo (e.g. "nothing to undo: read-only").
     pub undo_note: String,
+    /// The surfaces the turn opened or used, by identity, in tether order.
+    /// A surface is a member of at most one Workfield ([`Room`]).
+    pub members: Vec<Surface>,
+}
+
+/// A surface a Workfield can hold, by identity (not by where it is).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Surface {
+    /// The client in the WM's slot `n` (0 = Arthur), shown in the window
+    /// frame while it is the front client.
+    Client(u8),
+    /// The Lens, shown beside the frame.
+    Lens,
+}
+
+/// The most Workfields a room keeps (the oldest goes first).
+pub const MAX_FIELDS: usize = 8;
+
+/// The room's Workfields, oldest first. Every operation keeps two rules:
+/// a surface is a member of at most one Workfield, and a Workfield with no
+/// members is gone.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Room {
+    fields: Vec<Workfield>,
+}
+
+impl Room {
+    /// Open (or update) `wf`'s turn. Its members leave any other Workfield.
+    pub fn open(&mut self, wf: Workfield) {
+        for f in self.fields.iter_mut().filter(|f| f.turn != wf.turn) {
+            f.members.retain(|m| !wf.members.contains(m));
+        }
+        match self.fields.iter_mut().find(|f| f.turn == wf.turn) {
+            Some(f) => *f = wf,
+            None => self.fields.push(wf),
+        }
+        self.tidy();
+    }
+
+    /// `surface` is gone (closed, or its client died): it leaves its
+    /// Workfield, and with it its tether.
+    pub fn release(&mut self, surface: Surface) {
+        for f in &mut self.fields {
+            f.members.retain(|m| *m != surface);
+        }
+        self.tidy();
+    }
+
+    /// The turn's Workfield ends.
+    pub fn end(&mut self, turn: u32) {
+        self.fields.retain(|f| f.turn != turn);
+    }
+
+    /// The turn whose Workfield holds `surface`, if any.
+    pub fn holder(&self, surface: Surface) -> Option<u32> {
+        self.fields
+            .iter()
+            .find(|f| f.members.contains(&surface))
+            .map(|f| f.turn)
+    }
+
+    pub fn fields(&self) -> &[Workfield] {
+        &self.fields
+    }
+
+    fn tidy(&mut self) {
+        self.fields.retain(|f| !f.members.is_empty());
+        let over = self.fields.len().saturating_sub(MAX_FIELDS);
+        self.fields.drain(..over);
+    }
 }
 
 /// Where a Workfield draws, for its member windows' frames.

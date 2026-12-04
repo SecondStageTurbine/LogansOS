@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::layout::Rect;
 use crate::material::Mode;
 use crate::scene::BaseScene;
-use crate::workfield::{Geometry, Workfield};
+use crate::workfield::{Geometry, Room, Surface, Workfield};
 
 fn list_root(turn: u32, steps: &[&str]) -> Workfield {
     Workfield {
@@ -16,7 +16,14 @@ fn list_root(turn: u32, steps: &[&str]) -> Workfield {
         intent: String::from("list /"),
         trail: steps.iter().map(|s| String::from(*s)).collect(),
         undo_note: String::from("nothing to undo: read-only"),
+        members: vec![Surface::Client(0), Surface::Lens],
     }
+}
+
+/// Open `wf` in `scene`; the damage it left to repaint.
+fn open(scene: &mut BaseScene, wf: Workfield) -> Vec<Rect> {
+    assert!(scene.open_workfield(wf), "the Workfield must be shown");
+    scene.take_workfield_damage()
 }
 
 /// The 1080p desktop with the Lens shown, as `desktop_lens_boot` has it.
@@ -58,7 +65,7 @@ fn geometry_1080p_hand_derived() {
     assert_eq!(g.bead(2, 3), (1658, 831));
     // The scene's own geometry for the 1080p Lens desktop is this one.
     let mut scene = lens_scene(Mode::Glass);
-    scene.set_workfield(Some(list_root(2, &["asked"]))).unwrap();
+    open(&mut scene, list_root(2, &["asked"]));
     assert_eq!(scene.workfield_geometry(), Some(&g));
 }
 
@@ -81,9 +88,10 @@ fn workfield_draws_only_in_its_regions_and_clears_exactly() {
     for mode in [Mode::Glass, Mode::ReduceTransparency] {
         let mut scene = lens_scene(mode);
         let before = paint(&scene);
-        let damage = scene
-            .set_workfield(Some(list_root(2, &["asked", "opened Lens", "answered"])))
-            .unwrap();
+        let damage = open(
+            &mut scene,
+            list_root(2, &["asked", "opened Lens", "answered"]),
+        );
         let after = paint(&scene);
         let mut changed = 0;
         for (i, (a, b)) in before.iter().zip(&after).enumerate() {
@@ -108,7 +116,8 @@ fn workfield_draws_only_in_its_regions_and_clears_exactly() {
                 .count();
             assert!(n > 0, "{mode:?}: region {r:?} drew nothing");
         }
-        let cleared = scene.set_workfield(None).unwrap();
+        scene.end_workfield(2);
+        let cleared = scene.take_workfield_damage();
         assert!(
             paint(&scene) == before,
             "{mode:?}: clearing left pixels behind"
@@ -126,9 +135,7 @@ fn workfield_draws_only_in_its_regions_and_clears_exactly() {
 #[test]
 fn workfield_damage_repaint_matches_full_paint() {
     let mut scene = lens_scene(Mode::Glass);
-    let damage = scene
-        .set_workfield(Some(list_root(7, &["asked", "opened Lens"])))
-        .unwrap();
+    let damage = open(&mut scene, list_root(7, &["asked", "opened Lens"]));
     let full = paint(&scene);
     let mut part = full.clone();
     for r in &damage {
@@ -150,13 +157,138 @@ fn workfield_damage_repaint_matches_full_paint() {
 fn lens_title_names_its_holding() {
     let mut scene = lens_scene(Mode::Glass);
     let before = paint(&scene);
-    scene.set_workfield(Some(list_root(1, &["asked"]))).unwrap();
+    open(&mut scene, list_root(1, &["asked"]));
     let title = scene.layout.lens.unwrap().title_label;
     let after = paint(&scene);
     let differs = (title.y..title.bottom())
         .flat_map(|y| (title.x..title.right()).map(move |x| y * 1920 + x))
         .any(|i| before[i] != after[i]);
     assert!(differs, "the Lens's title did not change");
+}
+
+/// Repaint `rects` of `buf` from `scene` (what the WM does with damage).
+fn repaint(scene: &BaseScene, buf: &mut [u32], rects: &[Rect]) {
+    for r in rects {
+        scene.paint_rect(buf, 1920, true, *r);
+    }
+}
+
+/// Jarvis #133 (1): the Workfield follows its members. A move and a resize
+/// of the window under a shown Workfield recompute its geometry; the damage
+/// the scene queues (the old place and the new) plus the frames' own
+/// regions repaint to exactly a full paint, so nothing stays where it was.
+#[test]
+fn workfield_follows_a_moved_and_resized_window() {
+    let mut scene = lens_scene(Mode::Glass);
+    open(&mut scene, list_root(3, &["asked", "opened Lens"]));
+    let mut shown = paint(&scene);
+    let l = scene.layout;
+    // A move (the Lens docked beside it), then a resize at the new place.
+    for (x, y, w, h) in [
+        (474, 300, l.client.w, l.client.h),
+        (474, 300, l.client.w - 80, l.client.h - 40),
+    ] {
+        let before = scene.layout;
+        let old = scene.workfield_geometry().unwrap().clone();
+        assert!(scene.place_frame(x, y, w, h), "placed at {x},{y} {w}x{h}");
+        let after = scene.layout;
+        let g = scene.workfield_geometry().unwrap().clone();
+        let lens = after.lens.unwrap().frame;
+        assert_eq!(
+            g,
+            Geometry::new(&[after.frame, lens], after.screen).unwrap(),
+            "the geometry is the moved members'"
+        );
+        assert_ne!(g, old);
+        let damage = scene.take_workfield_damage();
+        for r in old.regions().into_iter().chain(g.regions()) {
+            assert!(damage.contains(&r), "damage misses {r:?}");
+        }
+        let mut rects = damage;
+        for f in [before.frame, after.frame] {
+            rects.push(f.grow(80).intersect(&after.screen));
+        }
+        for f in [before.lens, after.lens].into_iter().flatten() {
+            rects.push(f.frame.grow(80).intersect(&after.screen));
+        }
+        repaint(&scene, &mut shown, &rects);
+        assert!(
+            shown == paint(&scene),
+            "after {x},{y} {w}x{h}: stale Workfield pixels remain"
+        );
+    }
+}
+
+/// Jarvis #133 (2): a surface is a member of at most one Workfield; a
+/// Workfield whose last member goes is gone; release removes a member
+/// wherever it is.
+#[test]
+fn room_keeps_one_workfield_per_surface() {
+    let field = |turn, members: &[Surface]| Workfield {
+        members: members.to_vec(),
+        ..list_root(turn, &["asked"])
+    };
+    let mut room = Room::default();
+    room.open(field(1, &[Surface::Client(0), Surface::Lens]));
+    assert_eq!(room.holder(Surface::Lens), Some(1));
+    // Turn 2 takes the Lens: turn 1 keeps only Arthur.
+    room.open(field(2, &[Surface::Lens]));
+    assert_eq!(room.holder(Surface::Lens), Some(2));
+    assert_eq!(room.fields()[0].members, vec![Surface::Client(0)]);
+    // Turn 3 takes Arthur too: turn 1 has no member left and is gone.
+    room.open(field(3, &[Surface::Client(0)]));
+    let turns: Vec<u32> = room.fields().iter().map(|f| f.turn).collect();
+    assert_eq!(turns, vec![2, 3]);
+    // The Lens's client died: turn 2 loses it, and with it its last member.
+    room.release(Surface::Lens);
+    assert_eq!(room.holder(Surface::Lens), None);
+    let turns: Vec<u32> = room.fields().iter().map(|f| f.turn).collect();
+    assert_eq!(turns, vec![3]);
+    room.end(3);
+    assert!(room.fields().is_empty());
+}
+
+/// Jarvis #133 (2): the Lens goes without `lens::end` (its client killed,
+/// the scene's Lens hidden): it leaves the Workfield, its tether goes, and
+/// the scene is exactly one whose Workfield never held the Lens.
+#[test]
+fn a_lens_that_dies_leaves_its_workfield_with_its_tether() {
+    let mut scene = lens_scene(Mode::Glass);
+    open(&mut scene, list_root(4, &["asked", "opened Lens"]));
+    assert_eq!(scene.workfield_geometry().unwrap().ends.len(), 2);
+    assert!(scene.set_lens(false));
+    assert_eq!(scene.room().holder(Surface::Lens), None);
+    let g = scene
+        .workfield_geometry()
+        .expect("Arthur is still a member");
+    assert_eq!(g.ends.len(), 1, "only Arthur's tether remains");
+    let mut expect = BaseScene::with_lens(1920, 1080, 640, 400, Mode::Glass).unwrap();
+    assert!(expect.open_workfield(Workfield {
+        members: vec![Surface::Client(0)],
+        ..list_root(4, &["asked", "opened Lens"])
+    }));
+    assert!(paint(&scene) == paint(&expect));
+}
+
+/// Jarvis #133 (2): an app launched directly after an intent is not
+/// tethered. With the Terminal (slot 3) in front, Arthur's frame isn't on
+/// screen: only the Lens is tethered, the Terminal never; with neither
+/// member on screen nothing is drawn, and Arthur back in front brings it
+/// back.
+#[test]
+fn a_directly_launched_app_stays_untethered() {
+    let mut scene = lens_scene(Mode::Glass);
+    open(&mut scene, list_root(5, &["asked", "opened Lens"]));
+    scene.set_front(3);
+    assert_eq!(scene.room().holder(Surface::Client(3)), None);
+    let g = scene.workfield_geometry().unwrap();
+    let lens = scene.layout.lens.unwrap().frame;
+    assert_eq!(g.ends, vec![(lens.x + lens.w / 2, lens.y - 16)]);
+    assert!(scene.set_lens(false));
+    assert!(scene.workfield_geometry().is_none(), "no member on screen");
+    assert_eq!(scene.room().holder(Surface::Client(0)), Some(5));
+    scene.set_front(0);
+    assert_eq!(scene.workfield_geometry().unwrap().ends.len(), 1);
 }
 
 /// `NEO_ATRIUM_WORKFIELD_PREVIEW=/out.ppm cargo test -p neo-atrium --features
@@ -170,9 +302,10 @@ fn workfield_preview() {
         return;
     };
     let mut scene = lens_scene(Mode::Glass);
-    scene
-        .set_workfield(Some(list_root(2, &["asked", "opened Lens", "answered"])))
-        .unwrap();
+    open(
+        &mut scene,
+        list_root(2, &["asked", "opened Lens", "answered"]),
+    );
     let (buf, _) = crate::tests::render_scene(&scene, true);
     crate::tests::write_ppm(&path, &buf, 1920, 1080);
 }
