@@ -177,6 +177,8 @@ const SCENARIO: &str = "mozjs_smoke";
 const SCENARIO: &str = "script_page_smoke";
 #[cfg(feature = "neo-test-script-layout-smoke")]
 const SCENARIO: &str = "script_layout_smoke";
+#[cfg(feature = "neo-test-script-render-smoke")]
+const SCENARIO: &str = "script_render_smoke";
 #[cfg(feature = "neo-test-mozjs-smoke-single")]
 const SCENARIO: &str = "mozjs_smoke_single";
 #[cfg(feature = "neo-test-mozjs-smoke-oom")]
@@ -1460,6 +1462,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-mozjs-smoke-exit",
     feature = "neo-test-script-page-smoke",
     feature = "neo-test-script-layout-smoke",
+    feature = "neo-test-script-render-smoke",
     feature = "neo-test-swgl-smoke",
     feature = "neo-test-layout-smoke",
     feature = "neo-test-webrender-smoke",
@@ -3778,11 +3781,14 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     // loads one srcdoc page whose inline script edits the DOM, and compares
     // the outerHTML it logs with a hand-derived string. OT-61 S2:
     // script-layout-probe's page script makes Servo's layout lay out script's
-    // DOM and compares the rectangles with hand-computed ones. Each exits 0
-    // only if every check passed, and every frame must come back.
+    // DOM and compares the rectangles with hand-computed ones. OT-61 S3a:
+    // script-render-probe draws the frames before and after a timer's change
+    // with WebRender on SWGL and probes their pixels. Each exits 0 only if
+    // every check passed, and every frame must come back.
     #[cfg(any(
         feature = "neo-test-script-page-smoke",
-        feature = "neo-test-script-layout-smoke"
+        feature = "neo-test-script-layout-smoke",
+        feature = "neo-test-script-render-smoke"
     ))]
     {
         use crate::sched::{self, process};
@@ -3794,6 +3800,10 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         const PROBE: &str = "script-layout-probe";
         #[cfg(feature = "neo-test-script-layout-smoke")]
         const PASS: &str = "script_layout_smoke=ran exit=0 servo_script=0.8.0 servo_layout=0.8.0 rects=exact display_list=1 frames_returned=1";
+        #[cfg(feature = "neo-test-script-render-smoke")]
+        const PROBE: &str = "script-render-probe";
+        #[cfg(feature = "neo-test-script-render-smoke")]
+        const PASS: &str = "script_render_smoke=ran exit=0 servo_script=0.8.0 webrender=0.70.1 swgl=0.70.0 f0=probed f1=probed frames_returned=1";
         const PAGE_FRAMES: u64 = 512 * 256; // 512 MiB
         let fail_with = |why: &str, a: i64, b: i64| -> ! {
             serial_println!(
