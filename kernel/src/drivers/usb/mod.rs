@@ -40,6 +40,10 @@ pub mod boot_eth0;
 #[cfg(feature = "boot-eth0")]
 pub mod boot_eth0_logic;
 pub mod cdc_ecm;
+// OT-123 E1: the EHCI register map and structure encodings (pure, host-tested).
+#[cfg(feature = "usb-ehci")]
+#[allow(dead_code)] // E1 in progress: the driver that uses it lands next
+pub mod ehci_logic;
 #[cfg(feature = "usb-hid")]
 pub mod hid_keyboard;
 #[cfg(feature = "usb-hid")]
