@@ -48,7 +48,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | #129 S2: fixing check 7 per the PM's ruling (a): a display list strictly after the script's log stamp. Then Janus re-checks check 7 only. Next rung: S3. |
 | J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 F1a: fixing the paste's cleanup (bounded retry on EAGAIN, then an honest new message row). Then Janus re-checks, and Chad checks the new row's wording. After #114 lands: the F1b dispatch (Files on libneo and the WM, absorbing E2b). Holds #110 and #102 for their reviews. |
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | THINK landed (#130, in `f988b190`): it probably boots today. Phase 2 is go: the seed path (Muse), framebuffer masks, storage visibility and progress-console lines first; then the AMD-like QEMU rehearsal, HPET 32-bit reads, the PS/2 touchpad (approved), EHCI. The laptop arrives in a few days; its internal disk may be overwritten. |
-| L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode behind one switch, off until J.c. answers), then A3 beside A1. Owns the task half of the model lane (M0). |
+| L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
 | N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Phase 1 THINK in progress, starting from Seat L's §3. Owns the speed half of the model lane (M0). Must verify the Zenbook's real CPU and GPU generation. |
 
@@ -132,21 +132,22 @@ Coming when its fix lands: Janus re-checking #129's check 7.
 - The kernel enforces it: Arthur's memory records are append-only to Arthur (append and read, never modify or
   delete); only the owner can make Arthur forget. Muse reads it.
 
-## Open questions for J.c.
-Asked overnight on 2026-12-04, while he slept; bring them to him first thing:
-1. **Seat L, write mode:** may Arthur create a new document and write into it in the product image, through the
-   permission prompt, with undo? (His "pen that book" scenario needs yes.)
-2. **Seat L, conversation log:** may Arthur keep a dated, encrypted, searchable log of his conversations on the
-   machine, which he can read and delete from?
-3. **Seat L, consequential acts:** should submit, pay, send, delete and enroll always ask first, every time, even on
-   a site he's allowed before? (Recommended, and assumed until he answers: yes.)
-4. **Seat L, model size:** is a larger model acceptable (about 2.5-5 GB on disk, 5-10 times slower per word, able to
-   write and plan), with today's small one kept for quick replies?
-5. **Seat L, the password vault:** unlock at sign-in, or with its own master password?
-6. **Seat K, RDRAND on the Lenovo's CPU:** mix it into the seed but don't count it (the default being built; if the
-   timing-jitter source fails its health tests on the real machine, the laptop won't boot until that's fixed), or
-   count it as a fallback?
-7. **Reviewer name:** "Atlas" is the PM's provisional name for the fourth Codex reviewer. Keep or rename?
-Also tell him: a small USB hub would help the Lenovo's first run (it has one USB 3 port our driver can use).
+### J.c.'s answers to the overnight questions (2026-12-04)
+1. **Write mode: yes.** Arthur creates and writes documents through the permission prompt, with undo. "That should be
+   obvious, especially when I said, 'Arthur, pen the book'."
+2. **Conversation log: yes.** Dated, encrypted, searchable, on the machine; he can read and delete from it.
+3. **Consequential acts: an explicit instruction is the consent.** "If I say 'hey pay for this' then that should be
+   automatically assumed that yes pay for it." So when the owner himself directly tells Arthur to pay, send, delete,
+   submit or enroll, Arthur does it without a second prompt. Arthur still asks when:
+   - the act wasn't what he explicitly asked for (Arthur reached it on its own inside a wider task);
+   - a material detail differs from, or wasn't in, what he said (which item, how much, to whom);
+   - the instruction didn't come from the owner on the trusted channel (text on a web page never counts).
+4. **Larger model: yes.** "The hope is that our OS is going on capable machines… we are just testing on old cheap
+   ones because of funds." Design for capable hardware; keep the small model for quick replies.
+5. **The vault unlocks at sign-in**, "as long as he knows it's me": the unlock is tied to the owner's authenticated
+   sign-in, not to a wake word or to mere presence.
+6. **RDRAND on the Lenovo: the PM's recommendation.** Mix it in, don't credit it.
+7. **"Atlas" stays** as the fourth Codex reviewer's name.
 
-Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
+## Open questions for J.c.
+None right now. Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
