@@ -1287,6 +1287,19 @@ impl ArthurSurface {
         {
             return Err(47);
         }
+        // #138 re-check (Chad 3): the WM's decision. `LEND_NONE`: the lock
+        // engaged while it waited for the ready, and nothing is lent.
+        let mut decision = [0u8; 1];
+        if sys_recv(self.surface, &mut decision) != 1 {
+            return Err(47);
+        }
+        match decision[0] {
+            libneo::atrium_protocol::LEND_GRANT => {}
+            libneo::atrium_protocol::LEND_NONE => {
+                return Ok((libneo::atrium_protocol::STATUS_PERMISSION_DENIED, None));
+            }
+            _ => return Err(47),
+        }
         let cap = libneo::sys_recv_grant(self.surface, rights).map_err(|_| 47)?;
         if sys_send(self.surface, b"A") != 1 {
             return Err(47);

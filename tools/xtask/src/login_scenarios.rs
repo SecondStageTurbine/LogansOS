@@ -413,9 +413,9 @@ const PERMISSION2: &[SerialScriptStep] = &[
         &[PAUSE, HMP_SUPER_L],
     ),
     step(b"LOCK prompt=password", P1),
-    // #138 re-check (Chad 3), last (it ends Arthur's session): the owner
-    // picks, Arthur holds the lend's ready 3 s, Super+L lands meanwhile. The
-    // WM grants nothing; the unlock waits for its refusal.
+    // #138 re-check (Chad 3), last: the owner picks, Arthur holds the lend's
+    // ready 3 s, Super+L lands meanwhile. The WM grants nothing (its decision
+    // byte says so); the unlock waits for its refusal.
     step(b"LOCK unlocked", b"\x80lenddelay\n"),
     step(
         b"PERMISSION picker action=read path=/neofs/notes.txt",
@@ -1792,8 +1792,9 @@ fn arthur_permission(
             "DESKTOP arthur permission intent stall status=33",
             "LOCK locked reason=sak",
             // #138 re-check (Chad 3): the owner picks; Arthur holds the lend;
-            // Super+L lands meanwhile; the lock's transition revokes the cap
-            // and the WM grants nothing (Arthur's session is contained).
+            // Super+L lands meanwhile; the lock's transition revokes the cap,
+            // and the WM's decision byte says no grant follows (Arthur's
+            // session goes on; his reply is a denial).
             "LOCK unlocked failures=0",
             "PERMISSION picker action=read path=/neofs/notes.txt",
             "PERMISSION picked path=/neofs/notes.txt standing=0",
@@ -1802,6 +1803,7 @@ fn arthur_permission(
             "PERMISSION lent revoked reason=lock action=read path=/neofs/notes.txt",
             "LOCK locked reason=sak",
             "PERMISSION lend refused reason=locked",
+            "DESKTOP arthur permission action=read path=/neofs/notes.txt status=31",
             "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],

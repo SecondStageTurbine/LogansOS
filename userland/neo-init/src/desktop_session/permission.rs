@@ -27,7 +27,7 @@
 //!   reply. "This request" (the default) is the old Allow once; "Let Arthur
 //!   use this whenever it needs to" is the old Always; Esc is the old Deny.
 
-use super::{Line, Plane, Scene, grant_over, home::HomeFocus, lock, login};
+use super::{Line, Plane, Scene, home::HomeFocus, lend_decided, lock, login};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -812,12 +812,18 @@ pub(super) fn lent(answer: &Answer) -> Option<(Handle, CapRights)> {
 #[cfg_attr(feature = "atrium-apps", allow(dead_code))]
 pub fn lend(surface: Handle, answer: &Answer) -> bool {
     match answer.lend {
-        // #138 re-check (Chad 3): nothing is granted once the lock engaged.
-        Some((cap, _)) if !may_grant(cap) => {
-            log(b"lend refused reason=locked", 0, "-");
-            false
-        }
-        Some((cap, rights)) => grant_over(surface, cap, rights),
+        // #138 re-check (Chad 3): nothing is granted once the lock engaged,
+        // checked immediately before the grant (the wait for Arthur's ready
+        // serves the lock).
+        Some((cap, rights)) => lend_decided(surface, cap, rights, || {
+            let may = may_grant(cap);
+            if !may {
+                Line::new()
+                    .s(b"PERMISSION lend refused reason=locked\n")
+                    .emit();
+            }
+            may
+        }),
         None => true,
     }
 }

@@ -3471,6 +3471,10 @@ mod apps {
             channel: Handle,
             cap: Handle,
             rights: libneo::CapRights,
+            /// `LEND_GRANT` is sent: the grant follows, whatever happens.
+            decided: bool,
+            /// `LEND_NONE` is sent: the lock engaged, nothing is granted.
+            refused: bool,
         }
         fn tried(r: i64, done: i64) -> Try {
             match r {
@@ -3491,21 +3495,35 @@ mod apps {
                 }
             }
             fn try_grant(&mut self) -> Try {
+                use libneo::atrium_protocol::{LEND_GRANT, LEND_NONE};
                 // #138 re-check (Chad 3): the lock may have engaged at any
-                // retry since the owner's answer (each one serves it). Then
-                // its transition revoked this cap, and nothing is granted:
-                // the lend fails, as Arthur's failure, contained. Nothing
-                // between this check and the grant can engage the lock.
-                if !super::permission::may_grant(self.cap) {
-                    super::Line::new()
-                        .s(b"PERMISSION lend refused reason=locked\n")
-                        .emit();
-                    return Try::Failed;
+                // retry since the owner's answer (each one serves it); then
+                // its transition revoked this cap. Until `LEND_GRANT` is
+                // sent, every try checks again; once it is, the grant
+                // follows with nothing between that can engage the lock.
+                if !self.decided {
+                    if !super::permission::may_grant(self.cap) {
+                        return match tried(libneo::sys_try_send(self.channel, &[LEND_NONE]), 1) {
+                            Try::Done => {
+                                self.refused = true;
+                                Try::Failed
+                            }
+                            other => other,
+                        };
+                    }
+                    match tried(libneo::sys_try_send(self.channel, &[LEND_GRANT]), 1) {
+                        Try::Done => self.decided = true,
+                        other => return other,
+                    }
                 }
-                tried(
-                    libneo::sys_try_grant(self.channel, self.cap, self.rights),
-                    0,
-                )
+                let deadline = monotonic_ns().saturating_add(REPLY_NS);
+                loop {
+                    match libneo::sys_try_grant(self.channel, self.cap, self.rights) {
+                        0 => return Try::Done,
+                        EAGAIN if monotonic_ns() < deadline => libneo::sys_sched_yield(),
+                        _ => return Try::Failed,
+                    }
+                }
             }
         }
         let Some((cap, rights)) = lent else {
@@ -3515,6 +3533,8 @@ mod apps {
             channel: surface,
             cap,
             rights,
+            decided: false,
+            refused: false,
         };
         let deadline = monotonic_ns().saturating_add(REPLY_NS);
         match lend(&mut io, deadline, monotonic_ns, || {
@@ -3525,6 +3545,13 @@ mod apps {
         }) {
             Ok(()) => Ok(true),
             Err(LendError::Between(code)) => Err(code),
+            // Not Arthur's failure: he was told no grant follows.
+            Err(LendError::Failed(_)) if io.refused => {
+                super::Line::new()
+                    .s(b"PERMISSION lend refused reason=locked\n")
+                    .emit();
+                Ok(true)
+            }
             Err(LendError::TimedOut(step)) => {
                 log_lend(b"hung", step);
                 Ok(false)
@@ -5237,6 +5264,32 @@ fn grant_surface(session: Handle, client_endpoint: Handle) -> bool {
 fn grant_over(chan: Handle, handle: Handle, rights: CapRights) -> bool {
     sys_send(chan, b"O") == 1
         && recv_control(chan, b'R')
+        && sys_grant(chan, handle, rights) == 0
+        && recv_control(chan, b'A')
+}
+
+/// The permission lend (#138 re-check, Chad 3): `O`, the peer's `R`, then the
+/// decision byte. `may` is asked after `R` (the wait for it serves the lock,
+/// whose transition may have revoked `handle`, and its index may since name
+/// another handle): `false` sends `LEND_NONE` and grants nothing; `true`
+/// sends `LEND_GRANT`, the grant, and waits for `A`, with nothing between
+/// `may` and the grant that can engage the lock. `false` only when the
+/// channel failed (a refused lend is not a failure).
+#[cfg(feature = "arthur-actions")]
+fn lend_decided(
+    chan: Handle,
+    handle: Handle,
+    rights: CapRights,
+    may: impl FnOnce() -> bool,
+) -> bool {
+    use libneo::atrium_protocol::{LEND_GRANT, LEND_NONE};
+    if sys_send(chan, b"O") != 1 || !recv_control(chan, b'R') {
+        return false;
+    }
+    if !may() {
+        return sys_send(chan, &[LEND_NONE]) == 1;
+    }
+    sys_send(chan, &[LEND_GRANT]) == 1
         && sys_grant(chan, handle, rights) == 0
         && recv_control(chan, b'A')
 }
