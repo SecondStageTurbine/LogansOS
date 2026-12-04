@@ -410,3 +410,11 @@ pub const HANDOFF_TIMEOUT_MS: u64 = 1000;
 /// HCHalted and the schedule-status bits must follow their command within
 /// 16 microframes (2 ms); we allow ten times that.
 pub const HALT_TIMEOUT_MS: u64 = 20;
+
+/// The `UsbDevice::slot_id` for an EHCI device: xHCI numbers its slots from
+/// 1 up (a few dozen at most), so EHCI devices take 0x80 and above, 0x40 per
+/// controller: controller 0 addresses 1-63 are 0x81-0xBF, controller 1's
+/// 0xC1-0xFF. The device lists, claims and disk bindings key on it.
+pub const fn host_slot_id(controller: u8, address: u8) -> u8 {
+    0x80 | ((controller & 1) << 6) | (address & 0x3f)
+}

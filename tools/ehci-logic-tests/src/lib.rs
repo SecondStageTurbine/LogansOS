@@ -272,4 +272,13 @@ mod tests {
             Err(AddressingRefusal::SpansSegments)
         );
     }
+
+    #[test]
+    fn ehci_slot_ids_stay_clear_of_xhci_slots() {
+        // 0x80 | 0 << 6 | 1 = 0x81; 0x80 | 1 << 6 | 63 = 0xFF.
+        assert_eq!(host_slot_id(0, 1), 0x81);
+        assert_eq!(host_slot_id(0, 63), 0xbf);
+        assert_eq!(host_slot_id(1, 1), 0xc1);
+        assert_eq!(host_slot_id(1, 63), 0xff);
+    }
 }
