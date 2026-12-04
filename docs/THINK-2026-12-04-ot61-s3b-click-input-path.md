@@ -2,7 +2,7 @@
 # THINK: OT-61 S3b, a click through the input path (design details)
 
 **Seat:** D. **Date:** 2026-12-04. **Status:** as built on `claude/ot61-s3b-click` (stacked on #151); the PR opens
-after S3a (#151) lands.
+after S3a (#151) lands. The PM confirmed the separate WM process (2026-12-04).
 **Parent:** `docs/THINK-2026-12-04-ot61-s3-render-loop.md` (on #151) §3 D1 (b) and D2: a stand-in WM gets a
 scenario-only input-system grant, claims the pointer route and forwards records to the probe's focus, so the client
 side receives kind-3 absolute events, the shape the browser app gets from the real WM at S4. This note fills in the
@@ -114,8 +114,9 @@ N1 runs in QEMU, so it proves the gate at run time on the same build.
 - **Review kind:** the kernel's input route is touched only as a caller. Two reviews, by the routing table, as the PM
   ruled:
   - a **security review** of the grant (who can reach the input system in this scenario, and that the content
-    process never does), to **Muse**, since it is Claude-authored code on an authority boundary;
-  - a **contained-code review** of the probe, the WM role and the scenario, GPT-6-Luna, high.
+    process never does), to a stand-in for Muse (a DeepSeek reviewer, or a Codex reviewer on Daybreak Blue), since
+    it is Claude-authored code on an authority boundary and Muse is now the last option (PM, 2026-12-04);
+  - a **contained-code review** of the probe, the WM role and the scenario, to Janus, GPT-6-Luna, high.
 
 ## 8. Open points (no decision needed yet)
 
