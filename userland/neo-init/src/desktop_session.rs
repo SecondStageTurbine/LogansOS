@@ -9098,11 +9098,19 @@ mod latency {
             }
         }
 
-        /// `cycles` in microseconds at the rate seen since the session
-        /// began (0 until the clock has moved).
-        fn us(&self, cycles: u64) -> u64 {
-            let ns = monotonic_ns().saturating_sub(self.ns0);
-            let tsc = now().saturating_sub(self.tsc0);
+        /// The calibration span now: nanoseconds and cycles since the
+        /// session began.
+        fn span(&self) -> (u64, u64) {
+            (
+                monotonic_ns().saturating_sub(self.ns0),
+                now().saturating_sub(self.tsc0),
+            )
+        }
+
+        /// `cycles` in microseconds at the rate of `span` (0 until the clock
+        /// has moved). One span converts a whole summary, so equal cycles
+        /// give equal microseconds.
+        fn us(cycles: u64, (ns, tsc): (u64, u64)) -> u64 {
             if ns == 0 || tsc == 0 {
                 return 0;
             }
@@ -9115,7 +9123,7 @@ mod latency {
         state.samples.push(cycles);
         Line::new()
             .s(b"DESKTOP latency key_to_present_us=")
-            .n(state.us(cycles))
+            .n(State::us(cycles, state.span()))
             .s(b" cycles=")
             .n(cycles)
             .s(b"\n")
@@ -9126,15 +9134,16 @@ mod latency {
         let Some(s) = state.samples.summary() else {
             return;
         };
+        let span = state.span();
         Line::new()
             .s(b"DESKTOP latency summary keys=")
             .n(s.count as u64)
             .s(b" p50_us=")
-            .n(state.us(s.p50))
+            .n(State::us(s.p50, span))
             .s(b" p99_us=")
-            .n(state.us(s.p99))
+            .n(State::us(s.p99, span))
             .s(b" max_us=")
-            .n(state.us(s.max))
+            .n(State::us(s.max, span))
             .s(b" p50_cycles=")
             .n(s.p50)
             .s(b" p99_cycles=")
