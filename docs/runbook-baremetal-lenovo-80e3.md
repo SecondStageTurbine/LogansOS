@@ -38,6 +38,8 @@ names its cause on screen):
 | #143 | The touchpad as a mouse |
 | #144 | CPUID max-leaf guards |
 | #145 | `usb-summary` names the EHCI controllers it doesn't drive |
+| #171 | The no-IOMMU notice and the `dma: isolation=` line |
+| #163, #168, #169, #170 | EHCI (the seam, the controller, hubs, split transactions): the USB 2.0 sockets. Needed only for the `--usb-ehci` image below |
 
 An image without some of them still boots. It just shows less, as the trap bank says.
 
@@ -66,11 +68,20 @@ Open setup: with the machine **off**, press the **Novo button**, a pinhole on th
 
 ## Preparing the stick (on the PL's PC)
 
-1. Build the image from `main`. It's the same command as the Zenbook's product image:
+1. Build the **Lenovo run image** from `main`: the product image (`desktop` and the product extras, the same as
+   the Zenbook's) plus the named extras below. The exact command:
 
-       cargo xtask iso --with-model <neom>
+       cargo xtask iso --with-model <neom> --usb-ehci
 
    This produces `boot/neoplutarch.iso`. `<neom>` is the same model file the Zenbook runs use.
+
+   | Extra | Flag | Why | Without it |
+   |---|---|---|---|
+   | `usb-ehci` | `--usb-ehci` | The two USB 2.0 sockets, the card reader, the webcam and Bluetooth sit behind EHCI and its rate-matching hub (EHCI THINK, E1–E3) | The image still boots from the USB 3.0 socket; the USB 2.0 sockets stay `present, NOT driven` |
+
+   `usb-ehci` stays out of the product default until this machine proves it on silicon (merge bar vs acceptance
+   bar). `dma-isolation` (the notice) is already in `desktop`. If the EHCI PRs haven't landed, drop `--usb-ehci`:
+   xtask refuses any flag it doesn't know.
 2. Write it to the stick as a raw image: Rufus in **DD image mode**, or `dd if=neoplutarch.iso of=/dev/sdX bs=4M
    conv=fsync` on Linux. **Check the target is the stick**, by its size, not the PC's own disk.
 
@@ -126,8 +137,9 @@ of the area around the blank row if the text is small.
 | `i8042: aux … live=true`, `i8042: present=yes … kbd=Ack` | Both | `live=false` with a reason (`absent`, `self-test-timeout`, …): no touchpad, keyboard fine | T10, T11 |
 | `BOOTMODEL preload … stage=start` … `ok=true … ticks=` | Can take a while (scalar code on this CPU) | Corner overlay frozen = hang; moving = wait | T12 |
 | `block: WRITE REFUSED … table=gpt` | Expected on the first boot | — | T14 |
-| The no-IOMMU notice (when it's built; not in the code as of 2026-12-04) | One line saying this machine can't isolate devices from memory | Its absence once it's built: photograph the early lines | — |
-| `usb-summary:` | The stick on xHCI root port 1; `ehci … present, NOT driven` twice | `keyboard=none mouse=none` is fine (built-in PS/2 is not USB) | T1 |
+| `dma: isolation=no-iommu dmar=false ivrs=false iommu_pci=false …`, then `NOTICE: this machine can't isolate devices from memory (no IOMMU): device DMA runs in the fenced arena only` | Both, once (#171) | `isolation=iommu-not-driven` or `tables-unreadable` means the firmware tables or a PCI function aren't what §1 says: photograph the `dma:` lines | — |
+| `usb-summary:` | The stick on xHCI root port 1; `machine dma isolation=no-iommu`. Without `--usb-ehci`: `ehci … present, NOT driven` twice | `keyboard=none mouse=none` is fine (built-in PS/2 is not USB) | T1 |
+| `ehci:` (the `--usb-ehci` image) | Per controller: `found … companions=0`, `handoff … smi=off`, `running … frame_list=dummy-qh(all 1024)`, then `port 1 hub … 0438:7900 ports=4 …`. A stick in a USB 2.0 socket: `… hub N port P address A high-speed …`; a USB keyboard or mouse: `… low-speed (split) …` / `full-speed (split)` | `… would not run`, `… schedules would not start`, `… reset did not enable the device (status=…)` or `… enumeration failed: <reason>`: photograph the `ehci:` lines | EHCI trap bank E1–E9 |
 | The desktop | | Pointer doesn't move: photograph the `i8042: aux` line | T11 |
 
 **T17 (new): the pinned desktop resolution.** The product image asks Limine for 1920×1080, and this panel's GOP
