@@ -24,6 +24,7 @@ members = [
     "userland/setup-core",
     "userland/action-log-core",
     "userland/arthur-view-core",
+    "userland/picker-core",
     "userland/template-app",
     "userland/fault-probe",
     "userland/neo-std-pal",
