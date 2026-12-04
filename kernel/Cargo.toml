@@ -2352,6 +2352,9 @@ neo-test-usb-storage-read = ["neo-test-phase3-fat32", "usb-storage"]
 # xHCI): the EHCI driver enumerates it at high speed and msc reads it through
 # usb::host (docs/THINK-2026-12-04-ehci-80e3.md).
 neo-test-usb-ehci-hs = ["neo-test-phase3-fat32", "usb-storage", "usb-ehci"]
+# OT-123 E1: a usb-mouse and a usb-kbd on QEMU usb-ehci (no xHCI): real HMP
+# motion, a click and a key arrive through the EHCI interrupt queues.
+neo-test-usb-ehci-hid = ["neo-test", "usb-hid-mouse", "usb-ehci"]
 neo-test-usb-storage-off = ["neo-test", "usb-host"]
 # OT-100 R2: two usb-storage sticks, one sealed: the sealed one is probed, written
 # across the chunk boundaries, flushed and read back; the unsealed one is never

@@ -1167,6 +1167,8 @@ const SCENARIO: &str = "graphics_vtd_domain";
 const SCENARIO: &str = "usb_storage_read";
 #[cfg(feature = "neo-test-usb-ehci-hs")]
 const SCENARIO: &str = "usb_ehci_hs";
+#[cfg(feature = "neo-test-usb-ehci-hid")]
+const SCENARIO: &str = "usb_ehci_hid";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
 const SCENARIO: &str = "usb_storage_unplug";
 #[cfg(feature = "neo-test-usb-storage-off")]
@@ -1904,6 +1906,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-enumerate",
     feature = "neo-test-usb-storage-read",
     feature = "neo-test-usb-ehci-hs",
+    feature = "neo-test-usb-ehci-hid",
     feature = "neo-test-usb-storage-off",
     feature = "neo-test-usb-msc-write",
     feature = "neo-test-usb-persist-two-boot",
@@ -2277,6 +2280,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-enumerate",
         feature = "neo-test-usb-storage-read",
         feature = "neo-test-usb-ehci-hs",
+        feature = "neo-test-usb-ehci-hid",
         feature = "neo-test-usb-storage-off",
         feature = "neo-test-usb-msc-write",
         feature = "neo-test-usb-persist-two-boot",
@@ -6023,6 +6027,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ehci-hs")]
     run_usb_storage_read();
+
+    #[cfg(feature = "neo-test-usb-ehci-hid")]
+    run_usb_ehci_hid();
 
     #[cfg(feature = "neo-test-usb-storage-off")]
     run_usb_storage_off();
@@ -18794,6 +18801,96 @@ fn run_usb_storage_unplug() -> ! {
         reads
     );
     debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-123 E1 `usb_ehci_hid`: a usb-mouse and a usb-kbd on QEMU's usb-ehci
+/// (no xHCI). Both bind through the EHCI driver; xtask then sends, through
+/// the monitor, `mouse_move 7 3`, `mouse_button 1`, `mouse_button 0` and the
+/// key `k`. The reports travel the EHCI periodic schedule's interrupt queues
+/// and the class drivers decode them: motion (7, 3), the button down then
+/// up, and the byte `k`.
+#[cfg(feature = "neo-test-usb-ehci-hid")]
+fn run_usb_ehci_hid() -> ! {
+    use crate::drivers::usb::{hid_keyboard, hid_mouse};
+    let ehci = |vid_pid: (u16, u16)| {
+        crate::drivers::usb::devices()
+            .into_iter()
+            .find(|d| (d.vendor_id, d.product_id) == vid_pid)
+            .map(|d| d.slot_id >= 0x81)
+    };
+    // QEMU's usb-mouse 0627:0001, usb-kbd 0627:0001 too: check the class
+    // drivers bound, and that every enumerated device came through EHCI.
+    let all_ehci = crate::drivers::usb::devices()
+        .iter()
+        .all(|d| d.slot_id >= 0x81);
+    if !hid_mouse::is_bound()
+        || !hid_keyboard::is_bound()
+        || !all_ehci
+        || ehci((0x0627, 0x0001)) != Some(true)
+    {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=ehci_hid_not_bound mouse={} keyboard={} all_ehci={} devices={}",
+            SCENARIO,
+            hid_mouse::is_bound(),
+            hid_keyboard::is_bound(),
+            all_ehci,
+            crate::drivers::usb::devices().len()
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!("USBEHCI_HID ready");
+    let (mut dx, mut dy) = (0i32, 0i32);
+    let mut buttons: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut key = None;
+    // 15 s at a 10 GHz TSC: never shorter than 15 s on any CPU we run on.
+    let rdtsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let start = rdtsc();
+    while rdtsc().wrapping_sub(start) < 15 * 10_000_000_000 {
+        while let Some(e) = hid_mouse::try_read_pointer_event() {
+            dx += i32::from(e.dx);
+            dy += i32::from(e.dy);
+            if buttons.last() != Some(&e.buttons) {
+                buttons.push(e.buttons);
+            }
+        }
+        while let Some(b) = hid_keyboard::try_read_byte() {
+            if b == b'k' {
+                key = Some(b);
+            }
+        }
+        let clicked = buttons.windows(2).any(|w| w[0] & 1 != 0 && w[1] & 1 == 0);
+        if dx == 7 && dy == 3 && clicked && key.is_some() {
+            let (reports, _, ep_errors, dropped) = hid_mouse::debug_counters();
+            let (kbd_reports, _, kbd_errors) = hid_keyboard::debug_counters();
+            serial_println!(
+                "NEO_TEST/1 event=PASS name={} dx={} dy={} buttons={:?} key=k mouse_reports={} kbd_reports={} ep_errors={} dropped={}",
+                SCENARIO,
+                dx,
+                dy,
+                buttons,
+                reports,
+                kbd_reports,
+                ep_errors + kbd_errors,
+                dropped
+            );
+            debug_exit(EXIT_SUCCESS);
+        }
+        core::hint::spin_loop();
+    }
+    let (reports, _, ep_errors, _) = hid_mouse::debug_counters();
+    let (kbd_reports, _, kbd_errors) = hid_keyboard::debug_counters();
+    serial_println!(
+        "NEO_TEST/1 event=FAIL name={} reason=ehci_hid_timeout dx={} dy={} buttons={:?} key={:?} mouse_reports={} kbd_reports={} ep_errors={}",
+        SCENARIO,
+        dx,
+        dy,
+        buttons,
+        key,
+        reports,
+        kbd_reports,
+        ep_errors + kbd_errors
+    );
+    debug_exit(EXIT_FAILURE);
 }
 
 /// The FAT32 fixture image's size in 512-byte blocks (xtask's 64 MiB).
