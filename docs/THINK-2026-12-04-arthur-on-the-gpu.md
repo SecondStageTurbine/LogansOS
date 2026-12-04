@@ -337,6 +337,76 @@ model handles which task, and the routing. This lane owns making both run togeth
 - **Seat L's routing decision** (which intents go to which model) is the input; the two-model rung (C3b, §6) is the
   plumbing.
 
+### 2.9 How far a capable CPU alone gets (no new driver)
+
+J.c. (2026-12-04): *"when someone installs this on a regular computer with a good graphics card, like a 5090, then
+Arthur would be a way more capable agent."* Before any driver, the CPU lane (C1–C2) already scales with the machine.
+Roofline estimates, with decode at ~70% of peak bandwidth and prefill at ~50% of the int8 peak. File sizes are
+approximate for Q8_0 (8.5 bits per weight) and Q4_K_M (~4.8):
+
+| Machine | Peak bandwidth | 7B Q8_0 (7.5 GB) | 14B Q4_K_M (~9 GB) | 32B Q4_K_M (~19 GB) | 70B Q4_K_M (~42 GB) | 2,000-token page |
+|---|---:|---:|---:|---:|---:|---|
+| Zenbook (ours) | 136.5 GB/s | ~80 ms (12 tok/s) | ~95 ms (10) | ~200 ms (5) | — (32 GB) | 7B ~20 s |
+| Desktop, 2-channel DDR5-6000 | 96 GB/s | ~110 ms (9) | ~135 ms (7) | ~280 ms (3.5) | needs 64 GB; ~620 ms | 7B ~10 s on 16 cores |
+| Workstation, 8-channel DDR5 | ~300 GB/s | ~35 ms (28) | ~45 ms (22) | ~90 ms (11) | ~200 ms (5) | with AMX int8, 32B ~10 s |
+| **Desktop + 32 GB discrete GPU (5090 class, OT-130)** | **~1.8 TB/s** VRAM | ~6 ms (170) | ~7 ms (140) | **~15 ms (65)** | doesn't fit in 32 GB; split with CPU | 32B **< 1 s** |
+
+What it says:
+- **A capable CPU alone makes a 14B model chattable** on a desktop, and a 32B model on a workstation. That needs C1–C2
+  plus kernel forms for wider vectors (AVX-512 VNNI). **AMX** (Intel workstation tile units) is a big prefill lever,
+  but it brings large extended register state the kernel must save and restore. That is a separate rung with its own
+  concurrency pitfall-bank consult.
+- **The 5090 is the step J.c. described:** a 32B-class model at ~65 tokens/s, with pages read in under a second.
+  That is OT-130's driver. This lane makes sure the seam is ready for it (§4.1) and that the tier picker (§2.10)
+  chooses it when it's there.
+
+### 2.10 Model tiers: Arthur uses the most capable model the machine can run (B-12)
+
+**The rule:** Arthur keeps the small model for wake and quick replies on every machine, and adds the largest
+**working** model that the machine runs at ≥ 10 tokens/s, with room left over.
+
+**The tiers** (candidates per tier come from M0 and Seat L; the sizes are classes, not final picks):
+
+| Tier | Model class | Typical machine | Runs on |
+|---|---|---|---|
+| **Q** (always) | 0.5B Q8_0, today's | every machine | CPU |
+| T1 | ~1.5–2B | no AVX2 (the Lenovo), or < 8 GB RAM | CPU (scalar/SSE) |
+| T2 | ~4B (Seat L's floor for writing) | 16 GB, AVX2 | CPU |
+| T3 | ~7–8B (Seat L's web-step class) | 16–32 GB, ≥ ~60 GB/s, or a working iGPU | CPU or iGPU |
+| T4 | ~14B | ≥ 32 GB and ≥ ~150 GB/s, or a GPU with ≥ 12 GB | CPU or GPU |
+| T5 | ~32B | a GPU with ≥ 24 GB (5090 class), or a workstation CPU (≥ 250 GB/s, ≥ 64 GB) | GPU or CPU |
+
+**What is measured**, at install and again at each boot (cheap, and hardware can change):
+- **Memory:** total RAM, what's free for models after the system's reserve, and VRAM per GPU.
+- **Processor:** CPUID features (AVX2, AVX-VNNI, AVX-512 VNNI, AMX) and core counts by type.
+- **Bandwidth:** C0's streaming-read probe (about a second).
+- **Graphics:** each GPU's PCI vendor and device ID, and whether we have a driver for it that **passed its logit
+  oracle on this machine** (§4). A GPU without a passing driver counts as no GPU.
+- **Space on the model volume.**
+- **Then a real measurement:** the chosen model's ms/token and prefill on a fixed prompt. Tables propose a tier;
+  the measurement confirms it. A model below the bar drops one tier.
+
+**Who decides:**
+- **The OS proposes:** the kernel reports the measurements, and the setup and Settings UI (userland) applies the rule.
+- **The owner decides:** they see the proposed tier with its measured speed and its size, and can pick up (slower,
+  more capable) or down. The choice is a recorded setting, and Arthur never changes it silently. A later boot that
+  finds the hardware changed proposes again.
+- **Seat L decides** which tasks go to which model (§2.8). This lane supplies the measured speeds.
+
+**How a larger model reaches a machine with room for it:**
+1. **The image ships Q, and possibly T2,** so Arthur works offline from the first boot.
+2. **A larger tier is a separate, pinned model file** (pre-converted `.neom`), with its BLAKE3 hash pinned in a
+   manifest inside the image, in the same way `boot_model_logic.rs` pins today's model. Only weights under a
+   licence we can ship (Apache-2.0 or MIT, per Seat L's survey).
+3. **It arrives one of three ways, each started by the owner, with its size shown first:**
+   - from extra installer media (a models volume);
+   - from a USB stick;
+   - downloaded through the fetch broker from the pinned source.
+4. **Every path ends the same way:** verify the hash against the manifest, write it to the model volume (NeoFS
+   large-file path), run the logit and parity checks, then swap it in (ADR-049).
+5. **While it arrives, Arthur keeps working on Q.** Downloading is the only network use. Inference never uses the
+   network.
+
 ---
 
 ## 3. The model plan
@@ -387,6 +457,28 @@ GPU inference stays under the kernel's accelerator governance. None of this need
 | **I-14(a), (b)** | No GPU interrupt handler takes a governance lock (completion by polled seqno first, as P1 does; an ISR later is gated on the OT-59 wake-race family per OT-63). A hung GPU job hits the submit deadline, the request degrades to the CPU path, and governance never waits on the GPU. |
 | **Kill-switch** | GPU inference is a compile-time feature (default off) plus a runtime switch. Off ⇒ the CPU path, **bit for bit**: a QEMU scenario compares the full logit bytes and generated tokens of the GPU-feature-built kernel with the switch off against the product kernel. The CPU rungs have their own kill-switch (feature off ≡ today's dot), and in addition their **on** state is byte-identical, which is a stronger property. |
 | **The logit oracle (GPU vs CPU)** | Same `.neom`, same prompts (the 30-prompt KAT). The GPU will not be bit-identical: it accumulates in a different order and the CPU's element-wise ops are soft-float. **Tolerance:** max \|Δlogit\| ≤ 0.05 at every position (the CPU path itself is within 0.054 of an independent float64 forward, so this keeps the GPU inside the same error budget), **and** identical top-1 wherever the CPU's top-two gap exceeds 0.5. Every greedy reply that differs must differ first at a near-tie (gap < 0.5). Fail-closed: a run that misses the bar disables the GPU path for that model and logs why. The oracle runs once per model load on silicon, on a pinned prompt, before Arthur uses the GPU. |
+
+### 4.1 The seam to "a GPU" doesn't assume Intel
+
+A second vendor's driver (OT-130's NVIDIA card, OT-124's Radeon) runs Arthur's kernels by implementing the existing
+`AccelDriver` trait (`kernel/src/drivers/accel/mod.rs`) plus the inference contract below. Nothing in this contract
+is Intel-specific: GuC, PPGTT, execlists and `ocloc` binaries stay inside `accel_intel*`.
+
+| The driver must provide | Already in the trait? | Notes |
+|---|---|---|
+| `descriptor()`: device, memory kind (**shared** with the CPU, or **own VRAM**), and a bandwidth hint | mostly: `AccelDescriptor` already has `memory: AccelMemoryKind` (`Shared` / `Discrete` / `HostOnly`) | add only a bandwidth hint, which the tier picker (§2.10) reads |
+| `capacity_bytes()` for residency | yes | VRAM size on a discrete GPU; `None` on shared memory |
+| `alloc` / `free` / `copy_to_device` / `copy_from_device` | yes | on shared memory, the residency layer maps weights without copying; on VRAM it copies once at load |
+| Submission **by operation, not by binary**: new `ComputePipeline` variants (`MatVecQ8_0`, `GemmQ8_0`, `RmsNorm`, `Rope`, `GqaAttentionCached`, `Swiglu`, `Add`, `Logits`), each defined by the CPU code as its reference | the mechanism yes (`submit_compute_pipeline`); the variants no | the existing `ComputePipeline` is already op-level (`SeparableBlur`), not a blob. Each driver ships its own pinned binaries for each op (OpenCL C via `ocloc` for Intel, its ISA for the others) |
+| `poll` / `wait` on a seqno fence, with a deadline | yes | when the deadline passes, the request degrades to the CPU path |
+| **Containment** before admission: its DMA is in a translated IOMMU domain (I-14(c2)), and every buffer is from `dma_arena` (c1) | a precondition, not a method | a discrete GPU also DMAs into system memory, so the same rule applies |
+| The **logit oracle** passes at model load (§4) | no; it lives in the inference layer, not the driver | vendor-neutral; a driver that fails it is not used |
+| ADR-033 accounting, and the kill-switch | yes | |
+
+**What this lane builds is vendor-neutral by construction:** the inference op variants, the placement of ops on a
+device, the logit oracle and the tier picker. The Xe3 driver is the first implementation of the contract, not its
+definition. The first rung that adds the op variants (G5 or earlier, against `accel_sim`) puts this table in an ADR,
+so OT-130 can build against it.
 
 ## 5. Prior-art survey
 
@@ -467,6 +559,7 @@ and the oracle that fits it.
 | **C2** | Batched prefill: the prompt as a matrix through each layer; causal attention per position in decode order. | **Logits and KV bytes** equal token-at-a-time, for every prompt in the KAT | full-alone if it touches the fork-join core | SMP/memory-core reviewer (GPT-6.1-Sol, high) if `par_matmul` changes |
 | **C3** | Model scale-up, with Seat L's choice: import, pins, untied output, NeoFS large-file KAT, KV budget. | quant-drift bars A and B on the new model; the boot reply | full | contained code |
 | **C3b** | Two resident models with token-boundary preemption: the quick-reply model interleaves into a long generation. | Each model's tokens byte-identical to running alone; quick-reply latency under load measured | full-alone (scheduler) | SMP/scheduler cross-family (GPT-6.1-Sol, high) |
+| **T0** | The tier picker (B-12): kernel reports the measurements (§2.10), userland applies the rule, the owner sees and overrides. The first form picks between Q and one larger file. | Same inputs give the same tier (host KAT); the owner override is recorded | quick | contained code |
 | **G0** | Xe3 research and trap-mining THINK: GuC load chain, CTB, PPGTT, `COMPUTE_WALKER`, VT-d for the iGPU on Panther Lake, the IGC/ocloc Xe3 target. Firmware licence decision (§7 Q2). No code. | — | — | cross-family review of the THINK |
 | **G1** | Identify-only probe on the Zenbook (no writes, GOP kept). | log lines; QEMU proves it inert | quick + Zenbook run | contained code |
 | **G2…G7** | VT-d graphics domain → GuC load → CTB → memory/fence → one integer kernel (byte-exact vs CPU) → Q8_0 matvec + logit oracle → GEMM prefill. | per rung; the logit oracle from G6 on | per rung | cross-family for every driver rung; Muse if the firmware loader is Claude-authored security-relevant code |
