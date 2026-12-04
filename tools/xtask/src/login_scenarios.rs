@@ -414,14 +414,15 @@ const PERMISSION2: &[SerialScriptStep] = &[
     ),
     step(b"LOCK prompt=password", P1),
     // #138 re-check (Chad 3), last: the owner picks, Arthur holds the lend's
-    // ready 8 s, Super+L lands meanwhile. The WM grants nothing (its decision
-    // byte says so); the unlock waits for its refusal.
+    // ready 40 s, and the idle lock engages meanwhile (no key is typed). The
+    // WM grants nothing (its decision byte says so); the unlock waits for its
+    // refusal. (Super+L isn't taken while the WM waits for the ready without
+    // `atrium-apps`: only the lend's end serves it.)
     step(b"LOCK unlocked", b"\x80lenddelay\n"),
     step(
         b"PERMISSION picker action=read path=/neofs/notes.txt",
         PICK_ONCE,
     ),
-    step(b"DESKTOP arthur lend delay armed", &[PAUSE, HMP_SUPER_L]),
     step(b"PERMISSION lend refused reason=locked", P1),
 ];
 
@@ -1792,7 +1793,7 @@ fn arthur_permission(
             "DESKTOP arthur permission intent stall status=33",
             "LOCK locked reason=sak",
             // #138 re-check (Chad 3): the owner picks; Arthur holds the lend;
-            // Super+L lands meanwhile; the lock's transition revokes the cap,
+            // the idle lock engages meanwhile; the lock's transition revokes the cap,
             // and the WM's decision byte says no grant follows (Arthur's
             // session goes on; his reply is a denial).
             "LOCK unlocked failures=0",
@@ -1801,8 +1802,9 @@ fn arthur_permission(
             "PERMISSION answer=once action=read path=/neofs/notes.txt",
             "DESKTOP arthur lend delay armed",
             "PERMISSION lent revoked reason=lock action=read path=/neofs/notes.txt",
-            "LOCK locked reason=sak",
+            "LOCK locked reason=idle",
             "PERMISSION lend refused reason=locked",
+            "PERMISSION lend decision=none",
             "DESKTOP arthur permission action=read path=/neofs/notes.txt status=31",
             "LOCK unlocked failures=0",
             "LOCK boot test done",
