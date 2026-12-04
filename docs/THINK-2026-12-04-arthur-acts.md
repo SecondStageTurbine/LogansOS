@@ -290,6 +290,35 @@ on disk (read by the harness) contain no plaintext and fail to open under any ke
 never exists in a rewritable form. It is a kernel-touching, security-relevant PR: full-alone if `gate-plan` says so,
 and a cross-family review plus Muse.
 
+#### A2.8 The build shape, and what goes first
+
+J.c.'s concrete shape (2026-12-04): four small components on plain files, scheduled jobs and a search index, no new
+infrastructure. Mapped onto the rungs above and the append-only store (§A2.7):
+
+| Component | Rung | In our store | What we build in, because we own the runtime |
+|---|---|---|---|
+| **1. Episodes next to the facts.** At the end of a conversation that mattered, one scene: what happened, who and what was involved, what was at stake, how it ended, how it seemed from the owner's side. Routine lookups skipped. | A2h | An `episode` record appended to the current segment, pointing at its log lines; facts stay in the profile | The "did it matter" test runs at session end inside Arthur, using the significance score below, so routine lookups never write an episode |
+| **2. Significance and decay as numbers.** Significance set at write time (corrections, decisions under pressure high; small talk low); a last-used date. An idle job reinforces what's used (promoted into the profile) and compresses what's untouched to a one-line gist, the detail kept. | A2i, A2k | `significance` is a field of the episode/claim record; each use appends a small `use` record; promotion appends a `profile` record; fading appends a `gist` record pointing at the original. **Nothing is rewritten**: the "last-used date" is the latest `use` record, read from a derived index | Ranking by significance and recency as well as match is ours (A2d's index), not a bolt-on re-rank |
+| **3. Associative surfacing.** At the start of a conversation and at each topic shift, take the entities in the owner's message, pull the linked facts and episodes, put the top few in front of the model unasked. The person/project pages are the graph. | A2j, A2c | Reads only | Entity extraction is a cheap deterministic pass every turn (names in the page index); the pull happens only when a new entity appears (the topic shift), so its cost is paid rarely. How memories enter the model's context (a fixed, budgeted block before the user's turn, with ids so answers can cite) is ours to define |
+| **4. Recombination, the "sleep" step.** A periodic job re-reads recent episodes against older memory for two events that are the same pattern. Its only output is candidate insights in a staging area; a candidate becomes a memory only after it's checked against its sources. | A2l | Candidates are `candidate` records in a separate staging segment; promotion appends an `insight` record citing both sources, after a deterministic check: every cited record exists, and every quoted span appears verbatim in it. A candidate failing the check is never promoted | Runs as governed background work: under the residency daemon's budget, preempted the moment the owner types or speaks, so it can never slow a reply |
+
+**What I'd build first: components 1 and 2 together** (episodes with significance, use records, the derived index),
+on the append-only store (A2.7), straight after the log (A2b). Reasons:
+- every other component ranks or links by them, so building 3 or 4 first would mean retrofitting their inputs;
+- with today's 0.5B model the episode text can start as a structured template filled from the conversation
+  (time, app, task, names, the owner's last decision), with the prose scene added once M1 lands; the significance
+  score can start rule-based (a correction, an explicit decision, "remember", a repeat of an earlier statement);
+- its evaluation (A2h's and A2i's rows in §A2.6) needs nothing from the larger model.
+Then **3** (cheap, and the first thing the owner will *feel*), then **4** last (it needs the larger model, and it's
+where made-up memories would creep in, so it gets the strictest check).
+
+**Cost, measured on the Zenbook, for each job.** Each rung's Zenbook run (riding on M0's timing image) prints one line
+per job: tokens added to the prompt (surfacing) or generated (episode, gist, candidate), resident memory of the store
+and index, and CPU milliseconds per run; for surfacing, per turn. Proposed ceilings, to be confirmed by the first
+measurement: surfacing under 5% of a turn's time and under 300 prompt tokens; the idle jobs unbounded in total but
+preempted within one scheduler tick of owner input (a scenario checks that a keypress during a sleep job gets its reply
+within today's latency plus a stated margin).
+
 ### A3: the wake intent and the greeting
 
 Moves S3. Small and independent; it can be the second PR.
