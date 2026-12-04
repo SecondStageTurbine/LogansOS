@@ -110,6 +110,10 @@ members = [
     "tools/xtask",
 ]
 exclude = [
+    # Backlog B-9, the property-testing pilot's two experiments (ephyra beside
+    # proptest; the pre-fix APK1 decoder). Standalone, with its own lock file,
+    # so ephyra stays out of this workspace's Cargo.lock.
+    "tools/b9-property-pilot",
     # Std-only benchmark harness; keep it out of the no_std workspace graph.
     "tools/bench-harness",
     # Host-only inference timing (Arthur latency NOTE); a measurement tool.
