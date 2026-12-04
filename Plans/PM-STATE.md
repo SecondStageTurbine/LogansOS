@@ -53,6 +53,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Phase 1 THINK in progress, starting from Seat L's §3. Owns the speed half of the model lane (M0). Must verify the Zenbook's real CPU and GPU generation. |
 | O | `session_01AF7X2NyWV3HaRmNEaHk4K2` | OT-126, Arthur's voice | **Started 2026-12-04 16:05 UTC** (J.c.: yes to a build seat). `Plans/DISPATCH-2026-12-04-seat-o-voice-audio-r1a.md`: a plan, then R1A (containment and the HDA transport, QEMU). Standing reviewer: to assign when it first reports. |
 | P | `session_01AF7X2ND4npNFRxA5WQ4hes` | OT-58, shared full batches | **Started 2026-12-04 16:05 UTC** (J.c.: yes). `Plans/DISPATCH-2026-12-04-seat-p-shared-full-batches.md`: a `full-shared` tier so up to four non-SMP full-tier PRs share a landing run. One bounded build; the seat is free afterwards. |
+| Q | `session_01AF7X2MExsBpdeErmM1R4pD` | OT-129, post-quantum cryptography | **Started 2026-12-04 19:18 UTC.** `Plans/DISPATCH-2026-12-04-seat-q-post-quantum-0b.md`: rung 0b, qualify ML-KEM-768 and ML-DSA-87 (host-only), with the first build-time inventory and the policy seam. Then rung 2a (the signed-manifest contract). |
 
 Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since 2026-11-13. Their open work is
 listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
