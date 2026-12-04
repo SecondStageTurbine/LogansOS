@@ -83,11 +83,11 @@ relays to Depak or Atlas would log "no folder". Send K's and N's reviews to an e
    front of the unfinished relays. It adds the `depak` and `atlas` folders, moves the runner's clone to `main`,
    rewrites the watchdog to start one runner for all engines, and stops the two old runners; cron starts the new one.
 
-**Follow-up, so the box's source of truth matches:** the private repo's `scripts/m910q/ops.sh` still describes the old
-two-runner layout, so its `setup` or `restart` would put the old layout back. The matching change is written and
-sandbox-tested but **not pushed**: one commit on the PM's local branch `claude/m910q-parallel-reviewers` (one runner
-for all engines, a 2-minute poll, `restart` moves the runner's clone to `main`, `CODERS` gains `depak` and `atlas`).
-J.c. says where to push it. Don't run "M910q ops" `setup` or `restart` until it's in.
+**The box's source of truth matches:** the private repo's `scripts/m910q/ops.sh` describes the new layout as of its
+`main` @ `ae2217a1` (pushed 2026-12-04 on J.c.'s say-so: one runner for all engines, a 2-minute poll, `restart` moves
+the runner's clone to `main`, `CODERS` includes `depak` and `atlas`). It is sandbox-tested only; it hasn't run on the
+box. The PM session still can't dispatch the "M910q ops" workflow (the private repo was renamed, and attaching it
+with API access was denied), so relay 446 does the first setup.
 
 ## Relays (Codex/DeepSeek)
 **Next relay number: 447** (446 is reserved for the box setup).
