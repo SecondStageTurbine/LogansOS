@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 21:25 UTC, `main` @ `51789ff3` (+ docs).
+**Last updated:** 2026-12-04 21:45 UTC, `main` @ `51789ff3` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -100,12 +100,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 |---|---|---|---|
 
 
-| 475 | Janus | #108 A3p re-check at `e659885c` | queued |
-| 476 | Dexter | #138 code re-check at `d1456dd4` | queued |
-| 477 | Chad (Daybreak Blue) | #138 security re-check, incl. whether a stalling Arthur can delay the lock indefinitely | queued |
 | 478 | Dexter | Re-read of the .arthur gate design (#167, docs) | queued (behind 476) |
 
-Relays 441-474 returned and are banked; the relay queue has each verdict.
+Relays 441-477 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -117,9 +114,9 @@ Dispatch the next the moment the previous lands:
 |---|---|---|---|
 | #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
-| #138 | OT-125 A0a (Arthur's actions in image A) | `d1456dd4` | Round-2 fixes in, 4 shards green (run 47409989262). A decision byte added to the lend (ADR-060 amendment). **Relays 476** (Dexter) and **477** (Chad, security). Open question in 477: in image A a stalling Arthur delays the lock. **Seat M's I1b waits on it.** |
+| #138 | OT-125 A0a (Arthur's actions in image A) | `d1456dd4` | **Fixing, round 3** (Dexter 476, Chad 477). **Pre-ship blocker:** in image A (no `atrium-apps`) the reply, path and lend steps block, so a stalling Arthur delays the lock indefinitely and a misbehaving one can end the WM's session. Fix: one bounded, lock-serving lend for both images. Plus a literal byte oracle for `G`/`N` and a QEMU leg for the `N` path. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
-| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | Closed-session fix in, 4 shards green (run 47405926872). **Relay 475** (Janus). |
+| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Cleared on a body edit** (Janus 475: code PASS; the body must name the lint allowance and fix two protocol shorthands). Then into the landing queue. |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
