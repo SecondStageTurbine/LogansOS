@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 20:30 UTC, `main` @ `51789ff3` (+ docs).
+**Last updated:** 2026-12-04 21:25 UTC, `main` @ `51789ff3` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -94,17 +94,15 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 475.**
+**Next relay number: 476.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 
-| 471 | Dexter | Design and security read of the kernel gate for Arthur's private tree | queued |
-| 472 | Janus | #158 shared full batches review at `ea0f2376` | queued |
-| 473 | Chad | #142 HPET narrow re-check at `0cbee600` | queued |
-| 474 | Jarvis | OT-130 Arthur on a discrete NVIDIA card, research only | queued |
 
-Relays 441-470 returned and are banked; the relay queue has each verdict.
+| 475 | Janus | #108 A3p re-check at `e659885c` | queued |
+
+Relays 441-474 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -118,19 +116,19 @@ Dispatch the next the moment the previous lands:
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
 | #138 | OT-125 A0a (Arthur's actions in image A) | `33d916fa` | **Fixing, round 2** (Dexter 464: his four fixed, one new N1; Chad 465, security): revoke-on-lock misses a request taken in the same pass as the lock; the lend isn't re-checked against a lock during the reply/path/lend steps; a non-UTF-8 path refused without a log record; N1. Then both re-check the range. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
-| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | First run red on shard 2 (`desktop_apps_reuse_boot`): a dead client's closed session kept the parked wait ready. Fixed (the WM ends the client on `EPIPE`); **re-gating**. Then Janus re-checks guard 2 and the new fix. |
+| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | Closed-session fix in, 4 shards green (run 47405926872). **Relay 475** (Janus). |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
-| #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | 4 shards green (run 47374832710). **Relay 472** (Janus). Full-alone. Land it early: it shortens the queue. |
+| #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
 | #163 | OT-123 E0, a host-neutral USB seam under the class drivers (Seat K) | `b790b4a5` | Open; waiting for the seat's report. |
 | #133 | OT-127 I0 Workfield | `b57ff064` | **Batch gate running: run 47414722048** (base `51789ff3`, batch `133`). Cleared (Atlas 469 plus the PM ruling). Next after it: #153, #152, #151, #134. |
 | #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | Fix pushed; full tier running. Then Depak re-checks. |
-| #142 | OT-123 HPET 32-bit | `0cbee600` | Fix pushed, quick tier green. **Relay 473** (Chad). Quick tier. |
+| #142 | OT-123 HPET 32-bit | `0cbee600` | **Fixing** (Chad 473): take the first reference read and its TSC timestamp together, so no pause escapes the wrap guard. |
 | #143 | OT-123 PS/2 mouse | `29215aab` | Fix pushed; full tier running. Then Janus re-checks. |
 | #139 | OT-122 seed path | `3e5c599f` | New head, guard now green; full tier running. Needs a code review and the security read (a stand-in). **It is rung 0a of OT-129.** |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
-| #155 | OT-88 F1b | `bb6354e6` | Review fixes in; the first full tier was red on a feature-gating miss, fixed; **re-gating**. Then Chad and the security read re-check. Files is rooted at `/neofs/Documents` for now. |
+| #155 | OT-88 F1b | `bb6354e6` | Full tier red on shard 1 (`desktop_files_boot`): two timing bugs in the seat's own script and startup, diagnosed; fixing and re-gating. Then Chad and the security read re-check. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #154 (`arthur-view-core`, `51789ff3`, 20:05 UTC), #161 (Seat M's Home and Spine note, `f3881a96`), #156 and #160 (two design docs: the clipboard, the kernel gate for Arthur's private tree; `74ffc961`), #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
