@@ -46,7 +46,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | Seat | Session | Lane | Now |
 |---|---|---|---|
 | D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | S2 (#129) landed. Building S3a (the timer-driven redraw and WebRender/SWGL drawing); S3b (the click through the real input route) follows. PM rulings: D1 (b), D2 split. |
-| J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 is in its batch gate; #110 is cleared and waits its turn; #102's fix is in re-check. Building **F1b** (`Plans/DISPATCH-2026-12-04-seat-j-f1b-files-app.md`): Files as a desktop app, and "open with" into the editor (absorbs E2b). Cut from #114's branch; the PR opens after #114 lands. |
+| J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 and #110 landed; #102 is in its batch gate. **F1b is #155**, green and in review (relays 462, 463). Now: the C1 clipboard THINK (no-gate), and **carrying #108** (A3p, taken over from Seat I: rebase, full tier, then Janus re-checks guard 2), because A1b (N windows) waits on it. After #155 lands: the files-core handle-model PR (with the E2 reopen leg and the THINK's module number), then the session language to apps, then A1b. |
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | THINK landed (#130, in `f988b190`): it probably boots today. Phase 2 is go: the seed path (Muse), framebuffer masks, storage visibility and progress-console lines first; then the AMD-like QEMU rehearsal, HPET 32-bit reads, the PS/2 touchpad (approved), EHCI. The laptop arrives in a few days; its internal disk may be overwritten. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
@@ -126,7 +126,7 @@ Landed 2026-12-04: #110 (the persistence area on the boot stick, `ad19d18a`, 15:
 **The landing queue is the bottleneck.** About a dozen full-alone PRs are open (#114, #110, #102, #134, #152, #138, #133, #151, #140, #143, #139, #153), at about two hours of batch run each, one after another. Proposal for J.c.: let full-alone PRs that don't touch the SMP core share a batch of up to four (the batch run still tests the composed tree on all 4 shards, and the bisect legs find the owner of a red); SMP-core PRs stay alone. It needs his OK and a change to the plan job.
 
 ### Parked (no active seat; pick up when a seat frees)
-- **#108** A3p, the WM's parked loop: head `6994b632`. Ready for Janus's narrow re-check of relay 412's guard 2
+- **#108** A3p, the WM's parked loop: head `6994b632`. **Now carried by Seat J (2026-12-04).** Ready for Janus's narrow re-check of relay 412's guard 2
   (Seat I's last note, 2026-11-13).
 - **#115** OT-101, NeoFS's namespace lock: head `f3a11ee9`, after the PM backed out a change that reddened shard 4.
   Needs a fresh full-tier run and a rebase.
