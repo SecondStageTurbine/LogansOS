@@ -4295,6 +4295,7 @@ mod apps {
 
     /// Files' root (`FILES_ROOT`, interim: `/neofs/Documents`) is made in the
     /// volume's root if it is missing; an existing one is kept.
+    #[cfg(feature = "atrium-files")]
     fn make_files_root() {
         let Ok(volume) = libneo::sys_open(
             "/neofs",
