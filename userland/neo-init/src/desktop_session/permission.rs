@@ -27,7 +27,7 @@
 //!   reply. "This request" (the default) is the old Allow once; "Let Arthur
 //!   use this whenever it needs to" is the old Always; Esc is the old Deny.
 
-use super::{Line, Plane, Scene, home::HomeFocus, lend_decided, lock, login};
+use super::{Line, Plane, Scene, home::HomeFocus, lock, login};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -607,7 +607,8 @@ fn refuse(why: Refusal, action: u16, path: &str, intent: &str) -> Answer {
             Refusal::DeniedThisSession
             | Refusal::Locked
             | Refusal::Cancelled
-            | Refusal::Unlogged => STATUS_PERMISSION_DENIED,
+            | Refusal::Unlogged
+            | Refusal::Undelivered => STATUS_PERMISSION_DENIED,
         },
         lend: None,
         picked: None,
@@ -804,28 +805,24 @@ fn decide(
 /// client didn't take it (its session is over).
 /// The cap (and its rights) the answer lends, if any (the client table's
 /// bounded lend, `apps::lend_arthur`).
-#[cfg_attr(not(feature = "atrium-apps"), allow(dead_code))]
 pub(super) fn lent(answer: &Answer) -> Option<(Handle, CapRights)> {
     answer.lend
 }
 
-#[cfg_attr(feature = "atrium-apps", allow(dead_code))]
-pub fn lend(surface: Handle, answer: &Answer) -> bool {
-    match answer.lend {
-        // #138 re-check (Chad 3): nothing is granted once the lock engaged,
-        // checked immediately before the grant (the wait for Arthur's ready
-        // serves the lock).
-        Some((cap, rights)) => lend_decided(surface, cap, rights, || {
-            let may = may_grant(cap);
-            if !may {
-                Line::new()
-                    .s(b"PERMISSION lend refused reason=locked\n")
-                    .emit();
-            }
-            may
-        }),
-        None => true,
-    }
+/// The answer's reply, path or cap didn't reach Arthur in its bound (he
+/// stalled, or closed his channel): the cap is revoked (its action logged as
+/// ended), and the request is a refusal with its record (#138 re-check 2).
+pub fn undelivered(session: &mut Session) {
+    let Some((action, path, intent)) = session.lent_for.clone() else {
+        // A refusal's (or an undo's) reply: its record is already appended.
+        Line::new().s(b"PERMISSION reply undelivered\n").emit();
+        return;
+    };
+    session.revoke_lent();
+    let why = Refusal::Undelivered;
+    log(why.line(), action, &path);
+    let (record, reason) = why.record();
+    note(record.kind() as u8, action, reason, &path, &intent);
 }
 
 /// `OP_PERMISSION_DONE`: the lent cap is revoked, through the cap graph, so

@@ -53,11 +53,14 @@ pub enum Refusal {
     NoUndo,
     /// The lend couldn't be written to the action log, so it isn't made.
     Unlogged,
+    /// The reply, path or cap didn't reach the client in its bound (it
+    /// stalled, or closed its channel): the cap is revoked.
+    Undelivered,
 }
 
 impl Refusal {
     /// Every refusal, in declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Incomplete,
         Self::Identity,
         Self::Encoding,
@@ -69,6 +72,7 @@ impl Refusal {
         Self::Open,
         Self::NoUndo,
         Self::Unlogged,
+        Self::Undelivered,
     ];
 
     /// The record it leaves, and its reason (the record's `detail`).
@@ -84,6 +88,7 @@ impl Refusal {
             Self::Open => (Record::Refused, nal1::REFUSED_OPEN),
             Self::NoUndo => (Record::Refused, nal1::REFUSED_NO_UNDO),
             Self::Unlogged => (Record::Refused, nal1::REFUSED_UNLOGGED),
+            Self::Undelivered => (Record::Refused, nal1::REFUSED_UNDELIVERED),
         }
     }
 
@@ -101,6 +106,7 @@ impl Refusal {
             Self::Open => b"refused reason=open",
             Self::NoUndo => b"refused reason=no-undo",
             Self::Unlogged => b"refused reason=log",
+            Self::Undelivered => b"refused reason=undelivered",
         }
     }
 }

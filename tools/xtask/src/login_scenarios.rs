@@ -318,6 +318,18 @@ const PERMISSION1: &[SerialScriptStep] = &[
     // cap, and the refusal is recorded. The unlock waits for Arthur's result.
     step(b"DESKTOP arthur lock queue armed", &[PAUSE, HMP_SUPER_L]),
     step(b"DESKTOP arthur lock queue status=", P1),
+    // #138 re-check 2 (Dexter D3): Super+L while the WM waits, bounded, for
+    // Arthur to take the lend: the decision is `N`, nothing is lent.
+    step(b"LOCK unlocked", b"\x80holdready\n"),
+    step(
+        b"PERMISSION picker action=read path=/neofs/escape.txt",
+        PICK_ONCE,
+    ),
+    step(b"DESKTOP arthur lend delay armed", &[PAUSE, HMP_SUPER_L]),
+    step(
+        b"DESKTOP arthur permission action=read path=/neofs/escape.txt status=31",
+        P1,
+    ),
     step(b"LOCK unlocked", b"\x80stall\n"),
     // #248 bounce F1: a header without its path; Super+L must still lock,
     // and the lock screen still unlock, while the WM waits for it.
@@ -420,6 +432,12 @@ const PERMISSION2: &[SerialScriptStep] = &[
     step(b"LOCK unlocked", b"\x80lockqueue\n"),
     step(b"DESKTOP arthur lock queue armed", &[PAUSE, HMP_SUPER_L]),
     step(b"DESKTOP arthur lock queue status=", P1),
+    // #138 re-check 2 (Chad 5): Arthur sends a request and never takes its
+    // reply. Super+L must lock while the WM waits (it serves the lock between
+    // tries); after its 5 s bound the request is refused as undelivered.
+    step(b"LOCK unlocked", b"\x80stallreply\n"),
+    step(b"DESKTOP arthur reply stall armed", &[PAUSE, HMP_SUPER_L]),
+    step(b"PERMISSION refused reason=undelivered", P1),
 ];
 
 // `\x80` is `HMP_PAUSE_1S` (a byte string can't name the const).
@@ -1522,6 +1540,17 @@ fn arthur_permission(
             "PERMISSION refused reason=encoding action=read path=?",
             "DESKTOP arthur lock queue status=33 read=-",
             "LOCK unlocked failures=0",
+            // #138 re-check 2 (Dexter D3): the lock engages while the WM
+            // waits for Arthur to take the lend; its transition revokes the
+            // cap, and the WM sends `N` (Arthur's status 31 is the script's
+            // step).
+            "PERMISSION picker action=read path=/neofs/escape.txt",
+            "PERMISSION answer=once action=read path=/neofs/escape.txt",
+            "DESKTOP arthur lend delay armed",
+            "PERMISSION lent revoked reason=lock action=read path=/neofs/escape.txt",
+            "LOCK locked reason=sak",
+            "PERMISSION lend refused reason=locked",
+            "LOCK unlocked failures=0",
             // #248 bounce F1: a header without its path; the lock engages
             // and unlocks while the WM waits, then the request is refused.
             "DESKTOP arthur permission stall sent",
@@ -1687,6 +1716,11 @@ fn arthur_permission(
         log.push(Refused, 1, action_log_core::REFUSED_PATH, "?", "");
     };
     lock_queue(&mut log);
+    // #138 re-check 2 (D3): lent once on the pick, ended by the lock in the
+    // lend's wait, `N` sent.
+    log.push(Asked, 1, 0, e, "holdready");
+    log.push(AllowedOnce, 1, 0, e, "holdready");
+    log.push(Done, 1, action_log_core::DONE_LOCKED, e, "holdready");
     stalls(&mut log);
     log.push(Asked, 1, 0, e, "escapewait");
     log.push(AllowedOnce, 1, 0, e, "escapewait");
@@ -1744,9 +1778,9 @@ fn arthur_permission(
             scenario.name
         ));
     }
-    if serial.matches("PERMISSION picker action=").count() != 13 {
+    if serial.matches("PERMISSION picker action=").count() != 14 {
         return Err(format!(
-            "`{}` boot 1: thirteen pickers expected (once, deny, the unlogged Always and its retry, the unlogged write, always, the write, the two escaped reads, the full record's two, the other file picked, the locked list)",
+            "`{}` boot 1: fourteen pickers expected (once, deny, the unlogged Always and its retry, the unlogged write, always, the write, the two escaped reads, the held lend's, the full record's two, the other file picked, the locked list)",
             scenario.name
         ));
     }
@@ -1800,6 +1834,15 @@ fn arthur_permission(
             "PERMISSION refused reason=encoding action=read path=?",
             "DESKTOP arthur lock queue status=33 read=-",
             "LOCK unlocked failures=0",
+            // #138 re-check 2 (Chad 5): a reply Arthur never takes. The lock
+            // engages, and its screen is drawn, while the WM waits; then the
+            // request is given up as undelivered.
+            "DESKTOP arthur reply stall armed",
+            "PERMISSION lent revoked reason=lock action=read path=/neofs/todo.txt",
+            "LOCK locked reason=sak",
+            "LOCK prompt=password",
+            "PERMISSION refused reason=undelivered action=read path=/neofs/todo.txt",
+            "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],
         "boot 2: the path allowed Always is lent from the record, with no prompt; a request stalled on its path or its intent can't keep the idle lock out",
@@ -1809,6 +1852,17 @@ fn arthur_permission(
     lock_hold(&mut log);
     stalls(&mut log);
     lock_queue(&mut log);
+    // #138 re-check 2 (Chad 5): lent from the record; its reply never taken;
+    // ended by the lock, then given up as undelivered.
+    log.push(LentFromRecord, 1, 0, t, "stallreply");
+    log.push(Done, 1, action_log_core::DONE_LOCKED, t, "stallreply");
+    log.push(
+        Refused,
+        1,
+        action_log_core::REFUSED_UNDELIVERED,
+        t,
+        "stallreply",
+    );
     require_serial_sequence(
         scenario,
         &second,

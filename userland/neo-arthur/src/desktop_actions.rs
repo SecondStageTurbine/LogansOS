@@ -278,6 +278,35 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             }
             Err(code) => Some(code),
         },
+        // #138 re-check 2 (Dexter D3): after the owner's pick, Arthur holds
+        // the lend 3.5 s before taking the WM's `O` (inside the WM's 5 s
+        // bound); the script's Super+L lands meanwhile. The WM's decision must
+        // be `N`: nothing lent, Arthur's answer a denial.
+        "holdready" => {
+            crate::showcase_surface::HOLD_LEND_NS
+                .store(3_500_000_000, core::sync::atomic::Ordering::Relaxed);
+            let action = DesktopAction::Read {
+                path: "/neofs/escape.txt",
+            };
+            match respond(surface, action, "holdready", reply) {
+                Ok(()) => Some(0),
+                Err(code) => Some(code),
+            }
+        }
+        // #138 re-check 2 (Chad 5): a read of todo.txt (lent from the record)
+        // whose reply Arthur never takes, for 12 s. The WM must keep the lock
+        // live meanwhile and give the request up as undelivered.
+        "stallreply" => {
+            match surface.permission_unanswered("/neofs/todo.txt", "stallreply", 12_000_000_000) {
+                Ok(()) => {
+                    crate::stage_b_log_bytes(b"DESKTOP arthur reply stall done");
+                    crate::stage_b_log_newline();
+                    reply.extend_from_slice(b"(reply stall probe answered)");
+                    Some(0)
+                }
+                Err(code) => Some(code),
+            }
+        }
         "badidentity" => match bad_identity(surface) {
             Ok(()) => {
                 reply.extend_from_slice(b"(identity probe answered)");

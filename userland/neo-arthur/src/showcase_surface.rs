@@ -1181,6 +1181,12 @@ impl ArthurSurface {
 /// surface (`FLIP_IDENTITY`).
 #[cfg(feature = "desktop-actions-probe")]
 pub static HOLD_PATH_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// #138 re-check 2 (Dexter D3): the next lent `OP_PERMISSION` waits this
+/// long after the picked path, before taking the WM's `O` (a Super+L lands
+/// meanwhile, inside the WM's bound), and logs `DESKTOP arthur lend delay
+/// armed` first.
+#[cfg(feature = "desktop-actions-probe")]
+pub static HOLD_LEND_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "desktop-actions-probe")]
 pub static FLIP_IDENTITY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -1262,6 +1268,19 @@ impl ArthurSurface {
         let picked = core::str::from_utf8(&picked[..n as usize])
             .map(alloc::string::String::from)
             .map_err(|_| 47)?;
+        #[cfg(feature = "desktop-actions-probe")]
+        {
+            let hold = HOLD_LEND_NS.swap(0, core::sync::atomic::Ordering::Relaxed);
+            if hold != 0 {
+                crate::stage_b_log_bytes(b"DESKTOP arthur lend delay armed");
+                crate::stage_b_log_newline();
+            }
+            let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+            let until = now().saturating_add(hold);
+            while hold != 0 && now() < until {
+                libneo::sys_sched_yield();
+            }
+        }
         let mut offer = [0u8; 1];
         if sys_recv(self.surface, &mut offer) != 1
             || offer[0] != b'O'
@@ -1287,6 +1306,41 @@ impl ArthurSurface {
             return Err(47);
         }
         Ok((status, Some((cap, picked))))
+    }
+
+    /// Boot test (`desktop-actions-probe`, #138 re-check 2): a read request
+    /// for `path`, sent whole, whose reply is never taken: Arthur waits
+    /// `wait_ns` and returns without receiving (the WM must give it up, as
+    /// a refusal, and keep the lock live meanwhile).
+    #[cfg(feature = "desktop-actions-probe")]
+    pub fn permission_unanswered(
+        &mut self,
+        path: &str,
+        intent: &str,
+        wait_ns: u64,
+    ) -> Result<(), i32> {
+        use libneo::atrium_protocol::{PERMISSION_READ, Permission};
+        let request_id = self.next_request_id();
+        let request = Request::Permission(Permission {
+            identity: self.identity,
+            action: PERMISSION_READ,
+            path_len: path.len() as u16,
+            intent_len: intent.len() as u16,
+        });
+        if !send_request(self.surface, request_id, request)
+            || sys_send(self.surface, path.as_bytes()) != path.len() as i64
+            || sys_send(self.surface, intent.as_bytes()) != intent.len() as i64
+        {
+            return Err(49);
+        }
+        crate::stage_b_log_bytes(b"DESKTOP arthur reply stall armed");
+        crate::stage_b_log_newline();
+        let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+        let until = now().saturating_add(wait_ns);
+        while now() < until {
+            libneo::sys_sched_yield();
+        }
+        Ok(())
     }
 
     /// Boot test (`desktop-actions-probe`, #138 re-check, Chad 5): a read

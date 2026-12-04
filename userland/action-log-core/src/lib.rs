@@ -90,6 +90,10 @@ pub const REFUSED_IDENTITY: u32 = 9;
 /// A lend the action log couldn't hold, so the WM didn't make it (#138
 /// re-check: every refusal leaves a record, if the log takes one at all).
 pub const REFUSED_UNLOGGED: u32 = 10;
+/// A lend whose reply, path or cap didn't reach the client in its bound
+/// (it stalled or closed): the cap is revoked and nothing is lent (#138
+/// re-check 2).
+pub const REFUSED_UNDELIVERED: u32 = 11;
 /// The log's chain was broken at the record whose index this record's
 /// sequence names; the chain carries on from the last good one (the bytes
 /// cut off are kept beside the log, [`BROKEN_PATH`]).

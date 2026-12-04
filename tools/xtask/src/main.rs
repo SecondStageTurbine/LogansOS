@@ -8589,6 +8589,10 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // OT-66 L2b (#216): the kernel's lock route, so Super+L locks the input
     // even while the WM is parked in a send (CP-57, CP-97).
     "sak-lock-route",
+    // OT-125 #138 re-check 2: the try-sends and try-grant the WM delivers a
+    // permission to Arthur with (reply, path, lend), each bounded, the lock
+    // served between, so no stalled Arthur holds the lock off.
+    "ipc-try-send",
     // OT-66 L1 (Dexter #186 item 4): the sign-in record under `.system/`
     // opens only for the WM (the kernel's SystemStore cap, the session
     // root's alone); every other process gets EPERM.
@@ -31209,6 +31213,8 @@ mod tests {
         // #138 review F4: no "whenever" in image A until A0b brings revoke and
         // the grants view, so nothing granted there lasts past its action.
         assert!(!init.contains("\"arthur-actions-standing\""), "{init}");
+        // #138 re-check 2: the WM delivers a permission with try-calls only.
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"ipc-try-send"));
     }
 
     /// OT-90 (L1.4): the product image's WM offers Shut down and Restart, so

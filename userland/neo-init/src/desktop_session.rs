@@ -2452,6 +2452,7 @@ fn arthur_session_turns(
                     Ok(answer) => answer,
                     Err(code) => return code,
                 };
+                #[cfg(feature = "atrium-apps")]
                 if !send_reply_status(
                     surface,
                     libneo::atrium_protocol::OP_PERMISSION,
@@ -2515,15 +2516,51 @@ fn arthur_session_turns(
                     Ok(false) => break 'serve Some(35),
                     Err(code) => return code,
                 }
+                // #138 re-check 2 (Chad 4/5, Dexter D2): without the client
+                // table (image A), the reply, the path and the lend are each a
+                // bounded try, with the lock (and the pointer's SAK chords)
+                // served between: a stalled or closed Arthur ends this request,
+                // as a refusal with its record, never the session, and never
+                // holds the lock off.
                 #[cfg(not(feature = "atrium-apps"))]
-                if let Some(picked) = answer.picked()
-                    && libneo::sys_send(surface, picked.as_bytes()) != picked.len() as i64
                 {
-                    break 'serve Some(35);
-                }
-                #[cfg(not(feature = "atrium-apps"))]
-                if !permission::lend(surface, &answer) {
-                    break 'serve Some(35);
+                    let reply = encode_reply(Reply {
+                        opcode: libneo::atrium_protocol::OP_PERMISSION,
+                        request_id: header.request_id,
+                        status: answer.status,
+                        identity,
+                    });
+                    let mut between = || -> Result<(), i32> {
+                        #[cfg(feature = "login")]
+                        lock::service(scene)?;
+                        #[cfg(feature = "desktop-pointer")]
+                        scene.pointer_tick(activator, home_focus, &mut escaped)?;
+                        libneo::sys_sched_yield();
+                        Ok(())
+                    };
+                    let mut deliver = || -> Result<bool, i32> {
+                        use permission_lend::Lent;
+                        if !permission_lend::send(surface, &reply, &mut between)? {
+                            return Ok(false);
+                        }
+                        if let Some(picked) = answer.picked()
+                            && !permission_lend::send(surface, picked.as_bytes(), &mut between)?
+                        {
+                            return Ok(false);
+                        }
+                        Ok(match permission::lent(&answer) {
+                            Some((cap, rights)) => matches!(
+                                permission_lend::lend(surface, cap, rights, &mut between)?,
+                                Lent::Granted | Lent::Refused
+                            ),
+                            None => true,
+                        })
+                    };
+                    match deliver() {
+                        Ok(true) => {}
+                        Ok(false) => permission::undelivered(&mut permissions),
+                        Err(code) => return code,
+                    }
                 }
             }
             #[cfg(feature = "arthur-actions")]
@@ -3466,93 +3503,22 @@ mod apps {
             home_focus,
             escaped,
         } = input;
-        use libneo::atrium_lend::{DecidedGrantIo, Decision, LendError, LendIo, Try, lend};
-        struct Chan {
-            channel: Handle,
-            cap: Handle,
-            rights: libneo::CapRights,
-        }
-        struct Io {
-            chan: Chan,
-            decision: Decision,
-        }
-        fn tried(r: i64, done: i64) -> Try {
-            match r {
-                r if r == done => Try::Done,
-                EAGAIN => Try::NotReady,
-                _ => Try::Failed,
-            }
-        }
-        // #138 re-check (Chad 3): the lock may engage at any retry since the
-        // owner's answer (each one serves it), and its transition revokes
-        // this cap; the grant step decides after it (`Decision`).
-        impl DecidedGrantIo for Chan {
-            fn may(&mut self) -> bool {
-                super::permission::may_grant(self.cap)
-            }
-            fn try_send(&mut self, byte: u8) -> Try {
-                tried(libneo::sys_try_send(self.channel, &[byte]), 1)
-            }
-            fn grant(&mut self) -> Try {
-                // `G` is out: Arthur is about to take the grant. Waited for
-                // here, bounded, with nothing between that serves the lock.
-                let deadline = monotonic_ns().saturating_add(REPLY_NS);
-                loop {
-                    match libneo::sys_try_grant(self.channel, self.cap, self.rights) {
-                        0 => return Try::Done,
-                        EAGAIN if monotonic_ns() < deadline => libneo::sys_sched_yield(),
-                        _ => return Try::Failed,
-                    }
-                }
-            }
-        }
-        impl LendIo for Io {
-            fn try_offer(&mut self) -> Try {
-                tried(libneo::sys_try_send(self.chan.channel, b"O"), 1)
-            }
-            fn try_control(&mut self, expected: u8) -> Try {
-                let mut byte = [0u8; 1];
-                match tried(libneo::sys_try_recv(self.chan.channel, &mut byte), 1) {
-                    Try::Done if byte[0] != expected => Try::Failed,
-                    other => other,
-                }
-            }
-            fn try_grant(&mut self) -> Try {
-                self.decision.try_grant(&mut self.chan)
-            }
-        }
         let Some((cap, rights)) = lent else {
             return Ok(true);
         };
-        let mut io = Io {
-            chan: Chan {
-                channel: surface,
-                cap,
-                rights,
-            },
-            decision: Decision::default(),
-        };
-        let deadline = monotonic_ns().saturating_add(REPLY_NS);
-        match lend(&mut io, deadline, monotonic_ns, || {
+        use super::permission_lend::{self, Lent};
+        match permission_lend::lend(surface, cap, rights, || -> Result<(), i32> {
             turns(scene, apps, arthur_activator, arthur_pixels)?;
             serve_input(scene, apps, arthur_activator, home_focus, escaped)?;
             libneo::sys_sched_yield();
             Ok(())
-        }) {
-            Ok(()) => Ok(true),
-            Err(LendError::Between(code)) => Err(code),
-            // Not Arthur's failure: he was told no grant follows.
-            Err(LendError::Failed(_)) if io.decision.refused() => {
-                super::Line::new()
-                    .s(b"PERMISSION lend refused reason=locked\n")
-                    .emit();
-                Ok(true)
-            }
-            Err(LendError::TimedOut(step)) => {
+        })? {
+            Lent::Granted | Lent::Refused => Ok(true),
+            Lent::TimedOut(step) => {
                 log_lend(b"hung", step);
                 Ok(false)
             }
-            Err(LendError::Failed(step)) => {
+            Lent::Failed(step) => {
                 log_lend(b"failed", step);
                 Ok(false)
             }
@@ -5264,38 +5230,139 @@ fn grant_over(chan: Handle, handle: Handle, rights: CapRights) -> bool {
         && recv_control(chan, b'A')
 }
 
-/// The permission lend (#138 re-check, Chad 3): `O`, the peer's `R`, then the
-/// decision byte. `may` is asked after `R` (the wait for it serves the lock,
-/// whose transition may have revoked `handle`, and its index may since name
-/// another handle): `false` sends `LEND_NONE` and grants nothing; `true`
-/// sends `LEND_GRANT`, the grant, and waits for `A`, with nothing between
-/// `may` and the grant that can engage the lock. `false` only when the
-/// channel failed (a refused lend is not a failure).
+/// A permission's delivery to Arthur: its reply, the path picked, and the
+/// lend of its cap, each step a try bounded by [`permission_lend::STEP_NS`],
+/// with the WM's input (the lock first) served between tries (#138 re-check
+/// 2, Chad 4/5 and Dexter D2). The one implementation, with or without the
+/// client table: a stalled or closed Arthur ends the request, never holds the
+/// lock off, and never ends the session.
 #[cfg(feature = "arthur-actions")]
-fn lend_decided(
-    chan: Handle,
-    handle: Handle,
-    rights: CapRights,
-    may: impl FnOnce() -> bool,
-) -> bool {
-    use libneo::atrium_lend::{LEND_GRANT, LEND_NONE};
-    if sys_send(chan, b"O") != 1 || !recv_control(chan, b'R') {
-        return false;
+mod permission_lend {
+    use super::monotonic_ns;
+    use libneo::atrium_lend::{DecidedGrantIo, Decision, LendError, LendIo, Step, Try};
+    use libneo::{CapRights, EAGAIN, Handle};
+
+    /// Each step's bound: the reply, the path, the whole lend.
+    pub const STEP_NS: u64 = 5_000_000_000;
+
+    fn tried(r: i64, done: i64) -> Try {
+        match r {
+            r if r == done => Try::Done,
+            EAGAIN => Try::NotReady,
+            _ => Try::Failed,
+        }
     }
-    let grant = may();
-    Line::new()
-        .s(if grant {
-            b"PERMISSION lend decision=grant\n"
-        } else {
-            b"PERMISSION lend decision=none\n"
-        })
-        .emit();
-    if !grant {
-        return sys_send(chan, &[LEND_NONE]) == 1;
+
+    /// `bytes` sent as one message, tried until Arthur takes it or
+    /// [`STEP_NS`] passes, `between` run between tries. `Ok(false)`: not
+    /// taken (stalled or closed).
+    pub fn send<E>(
+        channel: Handle,
+        bytes: &[u8],
+        mut between: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let deadline = monotonic_ns().saturating_add(STEP_NS);
+        loop {
+            match tried(libneo::sys_try_send(channel, bytes), bytes.len() as i64) {
+                Try::Done => return Ok(true),
+                Try::NotReady if monotonic_ns() < deadline => between()?,
+                _ => return Ok(false),
+            }
+        }
     }
-    sys_send(chan, &[LEND_GRANT]) == 1
-        && sys_grant(chan, handle, rights) == 0
-        && recv_control(chan, b'A')
+
+    struct Chan {
+        channel: Handle,
+        cap: Handle,
+        rights: CapRights,
+    }
+
+    struct Io {
+        chan: Chan,
+        decision: Decision,
+    }
+
+    // #138 re-check (Chad 3): the lock may engage at any retry since the
+    // owner's answer (each one serves it), and its transition revokes this
+    // cap; the grant step decides after it (`Decision`).
+    impl DecidedGrantIo for Chan {
+        fn may(&mut self) -> bool {
+            super::permission::may_grant(self.cap)
+        }
+        fn try_send(&mut self, byte: u8) -> Try {
+            tried(libneo::sys_try_send(self.channel, &[byte]), 1)
+        }
+        fn grant(&mut self) -> Try {
+            // `G` is out: Arthur is about to take the grant. Waited for here,
+            // bounded, with nothing between that serves the lock.
+            let deadline = monotonic_ns().saturating_add(STEP_NS);
+            loop {
+                match libneo::sys_try_grant(self.channel, self.cap, self.rights) {
+                    0 => return Try::Done,
+                    EAGAIN if monotonic_ns() < deadline => libneo::sys_sched_yield(),
+                    _ => return Try::Failed,
+                }
+            }
+        }
+    }
+
+    impl LendIo for Io {
+        fn try_offer(&mut self) -> Try {
+            tried(libneo::sys_try_send(self.chan.channel, b"O"), 1)
+        }
+        fn try_control(&mut self, expected: u8) -> Try {
+            let mut byte = [0u8; 1];
+            match tried(libneo::sys_try_recv(self.chan.channel, &mut byte), 1) {
+                Try::Done if byte[0] != expected => Try::Failed,
+                other => other,
+            }
+        }
+        fn try_grant(&mut self) -> Try {
+            self.decision.try_grant(&mut self.chan)
+        }
+    }
+
+    /// How a lend ended.
+    pub enum Lent {
+        Granted,
+        /// `N`: the lock engaged meanwhile; nothing granted (logged here).
+        Refused,
+        /// Arthur didn't take a step in the bound.
+        TimedOut(Step),
+        /// Arthur's channel failed, or he answered wrong.
+        Failed(Step),
+    }
+
+    /// The lend of `cap` over `channel` (`O`, `R`, the decision, the grant,
+    /// `A`), bounded by [`STEP_NS`] as a whole, `between` run between tries.
+    pub fn lend<E>(
+        channel: Handle,
+        cap: Handle,
+        rights: CapRights,
+        between: impl FnMut() -> Result<(), E>,
+    ) -> Result<Lent, E> {
+        let mut io = Io {
+            chan: Chan {
+                channel,
+                cap,
+                rights,
+            },
+            decision: Decision::default(),
+        };
+        let deadline = monotonic_ns().saturating_add(STEP_NS);
+        match libneo::atrium_lend::lend(&mut io, deadline, monotonic_ns, between) {
+            Ok(()) => Ok(Lent::Granted),
+            Err(LendError::Between(e)) => Err(e),
+            Err(LendError::Failed(_)) if io.decision.refused() => {
+                super::Line::new()
+                    .s(b"PERMISSION lend refused reason=locked\n")
+                    .emit();
+                Ok(Lent::Refused)
+            }
+            Err(LendError::TimedOut(step)) => Ok(Lent::TimedOut(step)),
+            Err(LendError::Failed(step)) => Ok(Lent::Failed(step)),
+        }
+    }
 }
 
 #[cfg(not(feature = "login"))]

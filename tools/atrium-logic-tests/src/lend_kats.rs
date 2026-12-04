@@ -239,6 +239,14 @@ mod decided {
         }
     }
 
+    /// Dexter D1: the decision bytes, pinned to the ADR-060 amendment's
+    /// literals (not to the constants the code sends).
+    #[test]
+    fn the_decision_bytes_are_g_and_n() {
+        assert_eq!(LEND_GRANT, 0x47);
+        assert_eq!(LEND_NONE, 0x4e);
+    }
+
     #[test]
     fn a_lock_at_a_retry_before_the_ready_grants_nothing() {
         // Chad 3's input: Arthur holds his `R`; the owner's Super+L is served
@@ -263,7 +271,7 @@ mod decided {
             io.decision.refused(),
             "the WM's choice, not Arthur's failure"
         );
-        assert_eq!(io.sent, [LEND_NONE]);
+        assert_eq!(io.sent, [0x4e], "`N`, byte for byte");
         assert_eq!(io.granted, 0);
     }
 
@@ -284,7 +292,7 @@ mod decided {
         );
         assert_eq!(r, Err(LendError::Failed(Step::Grant)));
         assert!(io.decision.refused());
-        assert_eq!(io.sent, [LEND_NONE]);
+        assert_eq!(io.sent, [0x4e], "`N`, byte for byte");
         assert_eq!(io.granted, 0);
     }
 
@@ -304,7 +312,7 @@ mod decided {
         );
         assert_eq!(r, Ok(()));
         assert!(!io.decision.refused());
-        assert_eq!(io.sent, [LEND_GRANT]);
+        assert_eq!(io.sent, [0x47], "`G`, byte for byte");
         assert_eq!(io.granted, 1);
         // Only the two waits for `R` ran `between`: none between `G` and the
         // grant (`grant` waits itself).

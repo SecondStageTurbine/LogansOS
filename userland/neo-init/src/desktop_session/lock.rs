@@ -687,9 +687,10 @@ mod test {
     /// review, Chad 5), the two stall legs (the path's and the intent's), the
     /// lock with a prompt up (boot 1) or Super+L (boot 2), and the #138
     /// re-check's lock leg (Chad 2): a kept cap, the lock, and a request sent
-    /// behind it.
+    /// behind it; and the re-check 2 leg: the lock while the WM waits for
+    /// Arthur to take a lend (boot 1, Dexter D3) or a reply (boot 2, Chad 5).
     #[cfg(feature = "arthur-actions-test")]
-    pub const UNLOCKS: u32 = 5;
+    pub const UNLOCKS: u32 = 6;
     #[cfg(any(
         feature = "lock-idle-test",
         feature = "lock-stall-test",

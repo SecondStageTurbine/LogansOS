@@ -479,6 +479,7 @@ fn every_refusal_leaves_a_record_and_a_line() {
             Refusal::Open => 8,
             Refusal::NoUndo => 9,
             Refusal::Unlogged => 10,
+            Refusal::Undelivered => 11,
         }
     }
     let mut seen = [false; Refusal::ALL.len()];
