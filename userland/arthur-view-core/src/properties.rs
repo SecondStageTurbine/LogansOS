@@ -13,14 +13,15 @@
 //! the decoder, so a decoder that loosens one fails.
 //!
 //! Deterministic by default: a fixed seed and 1024 cases per property. A
-//! longer or different run is opt-in, through proptest's own variables:
+//! longer or different run is opt-in, through two variables read here under
+//! proptest's own names:
 //!
 //! ```text
 //! PROPTEST_CASES=200000 cargo test -p arthur-view-core properties
 //! PROPTEST_RNG_SEED=7 cargo test -p arthur-view-core properties
 //! ```
 //!
-//! A failure prints the shrunk input; the seed and case count above replay it.
+//! A failure prints the shrunk input; the same seed and case count replay it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -36,19 +37,38 @@ const CASES: u32 = 1024;
 const SEED: u64 = 0x4239_2050_494c_4f54;
 
 fn config() -> ProptestConfig {
-    // `default()` reads the PROPTEST_* variables; the two below are pinned
-    // only when the caller didn't set them.
-    let mut config = ProptestConfig::default();
-    if std::env::var_os("PROPTEST_CASES").is_none() {
-        config.cases = CASES;
+    // proptest is built without `std` (see Cargo.toml), so it reads no
+    // environment and writes no regression files; these two variables are
+    // read here, under proptest's own names.
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    ProptestConfig {
+        cases: number("PROPTEST_CASES").map_or(CASES, |n| n as u32),
+        rng_seed: RngSeed::Fixed(number("PROPTEST_RNG_SEED").unwrap_or(SEED)),
+        ..ProptestConfig::default()
     }
-    if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
-        config.rng_seed = RngSeed::Fixed(SEED);
-    }
-    // No regression files: the seed replays a failure, and a test must not
-    // write into the source tree.
-    config.failure_persistence = None;
-    config
+}
+
+/// A string of `len` characters drawn from `chars`. (Without `std`,
+/// proptest has no regex strategies.)
+fn string_of(
+    chars: impl Strategy<Value = char>,
+    len: core::ops::RangeInclusive<usize>,
+) -> impl Strategy<Value = String> {
+    proptest::collection::vec(chars, len).prop_map(|chars| chars.into_iter().collect())
+}
+
+fn printable() -> impl Strategy<Value = char> {
+    (0x20u8..0x7f).prop_map(char::from)
+}
+
+fn lower() -> impl Strategy<Value = char> {
+    (b'a'..=b'z').prop_map(char::from)
+}
+
+/// `run`'s result, or a failed case if it panics. proptest without `std`
+/// doesn't catch a panic itself, so it couldn't shrink the input.
+fn returns<T>(run: impl FnOnce() -> T + std::panic::UnwindSafe) -> Result<T, TestCaseError> {
+    std::panic::catch_unwind(run).map_err(|_| TestCaseError::fail("the call panicked"))
 }
 
 /// The largest outcome each kind has (THINK §4b, the AVM2 table).
@@ -93,15 +113,21 @@ fn cut(mut s: String, max: usize) -> String {
     s
 }
 
+/// A path under `/neofs/`, as the WM writes them.
+fn path_like() -> impl Strategy<Value = String> {
+    let chars = proptest::sample::select(b"abcxyz0189._/ -".to_vec()).prop_map(char::from);
+    string_of(chars, 0..=40).prop_map(|tail| alloc::format!("/neofs/{tail}"))
+}
+
 /// A text of 0 to `TEXT_MAX` bytes: any characters, with the empty and the
 /// exactly-full texts drawn often.
 fn text() -> impl Strategy<Value = String> {
     prop_oneof![
         1 => Just(String::new()),
-        1 => "[ -~]{255}",
-        1 => "/neofs/[a-z0-9._/ -]{0,40}",
-        3 => any::<String>().prop_map(|s| cut(s, TEXT_MAX)),
-        1 => "\\PC{0,255}".prop_map(|s| cut(s, TEXT_MAX)),
+        1 => string_of(printable(), 255..=255),
+        1 => path_like(),
+        3 => string_of(any::<char>(), 0..=80).prop_map(|s| cut(s, TEXT_MAX)),
+        1 => string_of(any::<char>(), 0..=255).prop_map(|s| cut(s, TEXT_MAX)),
     ]
 }
 
@@ -190,7 +216,7 @@ fn apply(bytes: &mut Vec<u8>, damage: &Damage) {
 fn raw_text() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         12 => text().prop_map(String::into_bytes),
-        1 => "[a-z]{256,300}".prop_map(String::into_bytes),
+        1 => string_of(lower(), 256..=300).prop_map(String::into_bytes),
         1 => proptest::collection::vec(any::<u8>(), 0..40),
     ]
 }
@@ -335,7 +361,7 @@ proptest! {
     /// and what it accepts is canonical and in bounds.
     #[test]
     fn decode_refuses_or_accepts_canonical_in_bounds(bytes in input()) {
-        if let Ok(entry) = decode(&bytes) {
+        if let Ok(entry) = returns(|| decode(&bytes))? {
             check_accepted(&bytes, &entry)?;
         }
     }
@@ -346,8 +372,8 @@ proptest! {
     fn encode_refuses_only_what_the_format_cannot_hold(
         mut entry in entry(),
         outcome in any::<u8>(),
-        long_path in proptest::option::of("[a-z]{256,300}"),
-        long_intent in proptest::option::of("[a-z]{256,300}"),
+        long_path in proptest::option::of(string_of(lower(), 256..=300)),
+        long_intent in proptest::option::of(string_of(lower(), 256..=300)),
     ) {
         entry.outcome = outcome;
         if let Some(path) = long_path {
@@ -404,7 +430,6 @@ fn the_generator_covers_every_decode_result() {
 
     let mut runner = TestRunner::new(ProptestConfig {
         rng_seed: RngSeed::Fixed(SEED),
-        failure_persistence: None,
         ..ProptestConfig::default()
     });
     let strategy = input();

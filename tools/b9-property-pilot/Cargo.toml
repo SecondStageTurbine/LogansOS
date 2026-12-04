@@ -17,7 +17,9 @@ publish = false
 [dev-dependencies]
 action-log-core = { path = "../../userland/action-log-core" }
 arthur-view-core = { path = "../../userland/arthur-view-core" }
-# The library the pilot ranks first; the same line as the two crates' own.
+# The library the pilot ranks first. With `std` here (regex strategies, panic
+# capture): this crate stands alone, so nothing else shares its features. The
+# two workspace crates use it without `std`; their Cargo.toml says why.
 proptest = { version = "1", default-features = false, features = ["std"] }
 # The library J.c. sent. Pinned exactly: it is 0.0.1 and says its API isn't
 # frozen. No default features: no JSON reports, no derive macros.
