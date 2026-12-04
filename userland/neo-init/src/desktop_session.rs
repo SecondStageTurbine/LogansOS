@@ -2472,6 +2472,24 @@ fn arthur_session_turns(
                     Ok(false) => break 'serve Some(24),
                     Err(code) => return code,
                 }
+                // A0a: the path lent (the owner's pick) goes first.
+                #[cfg(feature = "atrium-apps")]
+                match apps::send_picked_arthur(
+                    scene,
+                    &mut apps,
+                    activator,
+                    client,
+                    surface,
+                    answer.picked(),
+                    apps::Input {
+                        home_focus,
+                        escaped: &mut escaped,
+                    },
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => break 'serve Some(35),
+                    Err(code) => return code,
+                }
                 #[cfg(feature = "atrium-apps")]
                 match apps::lend_arthur(
                     scene,
@@ -2488,6 +2506,12 @@ fn arthur_session_turns(
                     Ok(true) => {}
                     Ok(false) => break 'serve Some(35),
                     Err(code) => return code,
+                }
+                #[cfg(not(feature = "atrium-apps"))]
+                if let Some(picked) = answer.picked()
+                    && libneo::sys_send(surface, picked.as_bytes()) != picked.len() as i64
+                {
+                    break 'serve Some(35);
                 }
                 #[cfg(not(feature = "atrium-apps"))]
                 if !permission::lend(surface, &answer) {
@@ -3488,6 +3512,49 @@ mod apps {
             Err(LendError::Failed(step)) => {
                 log_lend(b"failed", step);
                 Ok(false)
+            }
+        }
+    }
+
+    /// A0a: the path a permission lends (the owner's pick), sent to Arthur
+    /// after his reply and before the cap, as one raw message. Like
+    /// [`lend_arthur`], every try lets the other clients take their turns,
+    /// bounded by [`REPLY_NS`]; `Ok(false)`: Arthur didn't take it (his
+    /// failure, contained by the caller).
+    #[cfg(feature = "arthur-actions")]
+    pub fn send_picked_arthur(
+        scene: &mut Scene,
+        apps: &mut Apps,
+        arthur_activator: Handle,
+        arthur_pixels: &SharedPixels,
+        surface: Handle,
+        picked: Option<&str>,
+        input: Input,
+    ) -> Result<bool, i32> {
+        let Input {
+            home_focus,
+            escaped,
+        } = input;
+        let Some(picked) = picked else {
+            return Ok(true);
+        };
+        let deadline = monotonic_ns().saturating_add(REPLY_NS);
+        loop {
+            match libneo::sys_try_send(surface, picked.as_bytes()) {
+                r if r == picked.len() as i64 => return Ok(true),
+                EAGAIN if monotonic_ns() < deadline => {
+                    turns(scene, apps, arthur_activator, arthur_pixels)?;
+                    serve_input(scene, apps, arthur_activator, home_focus, escaped)?;
+                    libneo::sys_sched_yield();
+                }
+                EAGAIN => {
+                    log_client(b"picked hung", ARTHUR, 0);
+                    return Ok(false);
+                }
+                _ => {
+                    log_client(b"picked failed", ARTHUR, 0);
+                    return Ok(false);
+                }
             }
         }
     }

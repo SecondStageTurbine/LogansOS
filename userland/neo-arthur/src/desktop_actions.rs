@@ -57,11 +57,12 @@ pub fn respond(
     intent: &str,
     reply: &mut Vec<u8>,
 ) -> Result<(), i32> {
-    let (kind, path) = (action.kind(), action.path());
+    let (kind, asked) = (action.kind(), action.path());
     reply.clear();
-    let (status, cap) = surface.permission(kind, path, intent, rights(kind))?;
-    log_answer(kind, path, status);
-    let Some(cap) = cap else {
+    let (status, lent) = surface.permission(kind, asked, intent, rights(kind))?;
+    log_answer(kind, asked, status);
+    let Some((cap, picked)) = lent else {
+        let path = asked;
         reply.extend_from_slice(match status {
             STATUS_PERMISSION_READ_ONLY => b"I can only read for now, so I didn't change ",
             STATUS_PERMISSION_DENIED => b"You didn't allow that, so I left ",
@@ -72,6 +73,14 @@ pub fn respond(
         reply.push(b'.');
         return Ok(());
     };
+    // A0a: the owner picked the file in the WM's picker; it may not be the
+    // one asked for, and it is the one acted on and named in the reply.
+    let path = picked.as_str();
+    if path != asked {
+        crate::stage_b_log_bytes(b"DESKTOP arthur picked other path=");
+        crate::stage_b_log_bytes(path.as_bytes());
+        crate::stage_b_log_newline();
+    }
     let file = FileHandle(cap.0);
     let outcome = match action {
         DesktopAction::Read { .. } => {
@@ -255,7 +264,7 @@ fn bad_identity(surface: &mut ArthurSurface) -> Result<(), i32> {
     crate::stage_b_log_bytes(if cap.is_some() { b" lent" } else { b"" });
     crate::stage_b_log_newline();
     let (status, cap) = surface.permission(READ, path, "badidentity", rights(READ))?;
-    let Some(cap) = cap else {
+    let Some((cap, _)) = cap else {
         crate::stage_b_log_bytes(b"DESKTOP arthur identity probe lend status=");
         crate::stage_b_log_u64(u64::from(status));
         crate::stage_b_log_newline();

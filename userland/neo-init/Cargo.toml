@@ -25,6 +25,7 @@ settings-core = { path = "../settings-core", optional = true }
 setup-core = { path = "../setup-core", optional = true }
 # L2.1 (feature `arthur-action-log`): the NAL1 action-log record and chain.
 action-log-core = { path = "../action-log-core", optional = true }
+picker-core = { path = "../picker-core", optional = true }
 # Desktop S3 (feature `desktop-glass`): the glass chrome scene.
 neo-atrium = { path = "../neo-atrium", optional = true }
 # F11 S6b: the catalog (setup, Home's clock verbs and readout).
@@ -316,7 +317,7 @@ atrium-settings-store = ["login", "desktop-home", "dep:settings-core", "libneo/a
 # (WM-only), caps are lent on demand over the client's channel, "Allow once" is
 # revoked at OP_PERMISSION_DONE, "Always" is recorded. Read-only (writes refused
 # before any prompt) unless `arthur-actions-write`. Off = today's session.
-arthur-actions = ["login", "desktop-home", "libneo/atrium-permission", "libneo/arthur-grant-rerequest"]
+arthur-actions = ["login", "desktop-home", "libneo/atrium-permission", "libneo/arthur-grant-rerequest", "dep:picker-core"]
 # L1.3b: writes go through the same prompt (J.c.'s decision 4 is open; off).
 arthur-actions-write = ["arthur-actions"]
 # Control (test only): the lent cap is not revoked at OP_PERMISSION_DONE.

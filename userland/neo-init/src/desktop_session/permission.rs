@@ -20,6 +20,12 @@
 //!   denial is remembered for the session, without another prompt.
 //! - **Read-only by default** (D7): a write is refused before any prompt
 //!   unless the session is built with `arthur-actions-write`.
+//! - **A0a (THINK-2026-12-04-arthur-acts §A0.1, J.c.): the pick is the
+//!   grant.** The prompt is a file picker (`picker-core`): Arthur's path is
+//!   only a suggestion that pre-selects a row; what the owner picks is what
+//!   is lent, recorded and logged, and its path is sent to Arthur after the
+//!   reply. "This request" (the default) is the old Allow once; "Let Arthur
+//!   use this whenever it needs to" is the old Always; Esc is the old Deny.
 
 use super::{Line, Plane, Scene, grant_over, home::HomeFocus, lock, login};
 use alloc::string::String;
@@ -44,8 +50,9 @@ const RECORD_MAX: usize = 4096;
 /// Denials remembered per session (more are refused unprompted anyway).
 const DENIALS_MAX: usize = 32;
 
-/// The prompt's three answers, and the lock's: a prompt the lock took down
-/// is a deny the user didn't give (not remembered for the session).
+/// The picker's answers (a pick for this request, a pick "whenever",
+/// cancel), and the lock's: a picker the lock took down is a deny the user
+/// didn't give (not remembered for the session).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Once,
@@ -135,6 +142,16 @@ impl Drop for Session {
 pub struct Answer {
     pub status: u32,
     lend: Option<(Handle, CapRights)>,
+    /// A0a: the path lent (the owner's pick, or the recorded path), sent to
+    /// the client after the reply and before the cap.
+    picked: Option<String>,
+}
+
+impl Answer {
+    /// The path the lent cap is for, if a cap is lent.
+    pub fn picked(&self) -> Option<&str> {
+        self.picked.as_deref()
+    }
 }
 
 fn verb(action: u16) -> &'static str {
@@ -225,7 +242,7 @@ fn record(action: u16, path: &str) -> bool {
         scope,
         resource: path,
         rights,
-        granted_by: "wm-prompt",
+        granted_by: "picker",
     };
     let mut out = alloc::vec![0u8; RECORD_MAX];
     let Some(len) = grant_store::serialize_grants(&entries[..=n], &mut out) else {
@@ -317,7 +334,11 @@ pub fn serve(
     focus: &HomeFocus,
     mut client: Client<'_>,
 ) -> Result<Answer, i32> {
-    let refuse = |status| Answer { status, lend: None };
+    let refuse = |status| Answer {
+        status,
+        lend: None,
+        picked: None,
+    };
     let mut buf = [0u8; PERMISSION_PATH_MAX];
     let len = usize::from(request.path_len);
     if !recv_part(scene, &mut client, focus, &mut buf[..len])? {
@@ -393,12 +414,19 @@ pub fn serve(
         return Ok(refuse(STATUS_PERMISSION_DENIED));
     }
     let from_record = recorded(action, path);
+    // A0a: the path lent is the owner's pick (a standing grant for the
+    // suggestion is lent as it is, without the picker).
+    let mut picked = String::from(path);
     let choice = if from_record {
         log(b"recorded", action, path);
         Choice::Always
     } else {
         note(ASKED, action, 0, path, intent);
-        ask(scene, session, focus, activator, escaped, action, path)?
+        let (choice, pick) = ask(scene, session, focus, activator, escaped, action, path)?;
+        if let Some(pick) = pick {
+            picked = pick;
+        }
+        choice
     };
     if matches!(choice, Choice::Deny | Choice::Locked) {
         let locked = choice == Choice::Locked;
@@ -414,6 +442,15 @@ pub fn serve(
             intent,
         );
         return Ok(refuse(STATUS_PERMISSION_DENIED));
+    }
+    // From here on, `path` is what the owner picked. The picker builds it
+    // from the suggestion's folder and a listed name; it is checked again
+    // all the same.
+    let path = picked.as_str();
+    if !valid_path(path) {
+        log(b"refused reason=path", action, path);
+        note(REFUSED, action, REASON_PATH, path, intent);
+        return Ok(refuse(STATUS_PERMISSION_PATH));
     }
     // The cap first: an Always is saved, and an answer logged, only for a
     // path the WM could open (#253 bounce item 2).
@@ -464,6 +501,7 @@ pub fn serve(
     Ok(Answer {
         status,
         lend: Some((cap, rights)),
+        picked: Some(String::from(path)),
     })
 }
 
@@ -606,8 +644,50 @@ fn seed_record() {
     }
 }
 
-/// The prompt (D4): the WM's own view and focus, the client held. The lock
-/// outranks it: locked, or locking while it is up, is a Deny.
+/// How many entries the picker shows at once (the card holds 8 rows: the
+/// title, the folder, these, the standing choice and the keys).
+const PICKER_VISIBLE: usize = 4;
+
+/// The WM's own listing of `dir` (absolute, ending in `/`), as (name,
+/// kind) pairs: empty if it can't be read.
+fn listing(dir: &str) -> Vec<(Vec<u8>, picker_core::Kind)> {
+    let mut out = Vec::new();
+    let Ok(handle) = sys_open(
+        dir,
+        OPEN_ROOT_TEMPORARY,
+        FileRights::LOOKUP.union(FileRights::READDIR),
+    ) else {
+        return out;
+    };
+    let mut buf = [0u8; 1024];
+    let mut cursor = 0u64;
+    'pages: while out.len() < picker_core::ENTRIES_MAX * 2 {
+        let n = libneo::sys_readdir(handle, &mut buf, &mut cursor);
+        if n <= 0 {
+            break;
+        }
+        let mut at = 0usize;
+        while at < n as usize {
+            let Ok(entry) = libneo::parse_dirent_v1(&buf[at..n as usize]) else {
+                break 'pages;
+            };
+            out.push((
+                entry.name.to_vec(),
+                picker_core::Kind::from_dirent(entry.kind),
+            ));
+            at += entry.record_len as usize;
+        }
+    }
+    let _ = sys_close(handle);
+    out
+}
+
+/// A0a: the picker (THINK-2026-12-04 §A0.1), in the prompt's trusted view
+/// (D4): the WM's own view and focus, the client held. It lists the
+/// suggestion's folder from the WM's own root, the suggestion pre-selected;
+/// Up/Down move, Space flips "whenever", Enter picks, Esc cancels. The lock
+/// outranks it: locked, or locking while it is up, is a Deny. The pick comes
+/// back with the choice (`None` for a deny).
 fn ask(
     scene: &mut Scene,
     session: &mut Session,
@@ -616,39 +696,47 @@ fn ask(
     escaped: bool,
     action: u16,
     path: &str,
-) -> Result<Choice, i32> {
+) -> Result<(Choice, Option<String>), i32> {
+    use picker_core::{Input, Mode, Outcome, Picker};
     if lock::locked() {
         log(b"answer=deny reason=locked", action, path);
-        return Ok(Choice::Locked);
+        return Ok((Choice::Locked, None));
     }
+    let (Some(mode), Some((dir, name))) = (
+        Mode::from_action(action),
+        picker_core::split_suggestion(path),
+    ) else {
+        log(b"refused reason=path", action, path);
+        return Ok((Choice::Deny, None));
+    };
+    let entries = listing(dir);
+    let mut picker = Picker::new(
+        mode,
+        dir,
+        name,
+        entries.iter().map(|(n, k)| (n.as_slice(), *k)),
+    );
     if sys_input_focus_activate(focus.activator) != 0 {
         return Err(250);
     }
     super::home::discard_queued(focus, b"permission");
-    let mut title = String::from("Arthur wants to ");
-    title.push_str(verb(action));
-    let rows = alloc::vec![
-        title,
-        String::from(path),
-        String::from("1  Allow once    2  Always    3  Deny"),
-    ];
     let screen = scene.geo.screen;
     let (shown, _) = lock::paint_view(
         scene,
         &mut session.plane,
-        rows,
+        picker.rows(PICKER_VISIBLE),
         Default::default(),
         false,
         screen,
     );
     shown?;
-    // Keys typed while the prompt was drawn are dropped: an answer is a key
-    // pressed with the prompt on screen (#248 follow-up).
+    // Keys typed while the picker was drawn are dropped: a pick is a key
+    // pressed with the picker on screen (#248 follow-up).
     super::home::discard_queued(focus, b"permission-drawn");
-    log(b"prompt", action, path);
-    let choice = loop {
+    log(b"picker", action, path);
+    let outcome = loop {
         if lock::service(scene)? {
-            break Choice::Locked;
+            break None;
         }
         let mut event = [0u8; INPUT_EVENT_V1_LEN];
         match sys_input_focus_recv(focus.events, &mut event) {
@@ -661,18 +749,53 @@ fn ask(
             }
             _ => return Err(251),
         }
-        match keys::decode(event) {
-            // Not Enter: a line typed to Arthur ends with one, and a key
-            // typed ahead must not allow anything (#248 follow-up).
-            Some(Key::Char(b'1')) => break Choice::Once,
-            Some(Key::Char(b'2')) => break Choice::Always,
-            Some(Key::Char(b'3') | Key::Escape) => break Choice::Deny,
-            _ => {}
+        let input = match keys::decode(event) {
+            Some(Key::Up) => Input::Up,
+            Some(Key::Down) => Input::Down,
+            Some(Key::Char(b' ')) => Input::ToggleStanding,
+            Some(Key::Enter) => Input::Pick,
+            Some(Key::Escape) => Input::Cancel,
+            _ => continue,
+        };
+        if let Some(outcome) = picker.input(input) {
+            break Some(outcome);
+        }
+        // Moved or flipped: draw it again.
+        let (shown, _) = lock::paint_view(
+            scene,
+            &mut session.plane,
+            picker.rows(PICKER_VISIBLE),
+            Default::default(),
+            false,
+            screen,
+        );
+        shown?;
+        if input == Input::ToggleStanding {
+            Line::new()
+                .s(b"PERMISSION picker standing=")
+                .n(u64::from(picker.standing()))
+                .s(b"\n")
+                .emit();
+        }
+    };
+    let (choice, pick) = match outcome {
+        None => (Choice::Locked, None),
+        Some(Outcome::Cancelled) => (Choice::Deny, None),
+        Some(Outcome::Picked { path: pick, standing }) => {
+            Line::new()
+                .s(b"PERMISSION picked path=")
+                .s(pick.as_bytes())
+                .s(if standing { b" standing=1\n" } else { b" standing=0\n" })
+                .emit();
+            (
+                if standing { Choice::Always } else { Choice::Once },
+                Some(pick),
+            )
         }
     };
     // Locked meanwhile: the lock owns the route and gives it back to the
-    // client at unlock; the prompt only withdraws.
-    // The route goes back to its owner before the prompt (#248 bounce F2):
+    // client at unlock; the picker only withdraws.
+    // The route goes back to its owner before the picker (#248 bounce F2):
     // the client, or, escaped, the WM's own focus. Through `swap_to`, so the
     // lock knows the owner to restore.
     if !lock::locked() {
@@ -690,5 +813,5 @@ fn ask(
     } else {
         log(b"answer=deny reason=locked", action, path);
     }
-    Ok(choice)
+    Ok((choice, pick))
 }
