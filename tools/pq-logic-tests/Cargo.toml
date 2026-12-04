@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "pq-logic-tests"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+
+# OT-129 rung 0b: the host tests for userland/pq-core. They live here, not in
+# pq-core, so that pq-core has no dev-dependency and its dependency closure is
+# exactly what would ship.
+[dependencies]
+pq-core = { path = "../../userland/pq-core", features = ["pq"] }
+
+[dev-dependencies]
+# The pinned backends, named directly only for the official vectors that need
+# an input pq-core refuses by design (expanded private keys, the internal
+# signing interface).
+ml-kem = { version = "=0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+rand_core = { version = "0.10", default-features = false }
+# A second, independently written implementation, for the differential tests.
+# Host tests only; it never ships. (libcrux was the first choice; its lockfile
+# closure brings bindgen, clang-sys and some thirty more entries, so the
+# smaller fips203/fips204 pair is used instead.)
+fips203 = { version = "=0.5.0", default-features = false, features = ["ml-kem-768"] }
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-87"] }
+# The layout oracle's SHA3-512 and SHAKE256.
+sha3 = { version = "0.10", default-features = false }
+serde_json = "1"
+sha2 = "0.10"
