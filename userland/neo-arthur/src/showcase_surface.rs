@@ -1211,7 +1211,7 @@ impl ArthurSurface {
         path: &str,
         intent: &str,
         rights: libneo::CapRights,
-    ) -> Result<(u32, Option<Handle>), i32> {
+    ) -> Result<(u32, Option<(Handle, alloc::string::String)>), i32> {
         use libneo::atrium_protocol::{
             OP_PERMISSION, PERMISSION_PATH_MAX, Permission, STATUS_PERMISSION_GRANTED,
             STATUS_PERMISSION_GRANTED_ALWAYS,
@@ -1252,6 +1252,16 @@ impl ArthurSurface {
         if status != STATUS_PERMISSION_GRANTED && status != STATUS_PERMISSION_GRANTED_ALWAYS {
             return Ok((status, None));
         }
+        // A0a: the path the WM lends (the owner's pick, which may not be the
+        // path asked for) comes before the cap.
+        let mut picked = [0u8; PERMISSION_PATH_MAX];
+        let n = sys_recv(self.surface, &mut picked);
+        if n <= 0 || n as usize > picked.len() {
+            return Err(47);
+        }
+        let picked = core::str::from_utf8(&picked[..n as usize])
+            .map(alloc::string::String::from)
+            .map_err(|_| 47)?;
         let mut offer = [0u8; 1];
         if sys_recv(self.surface, &mut offer) != 1
             || offer[0] != b'O'
@@ -1263,7 +1273,7 @@ impl ArthurSurface {
         if sys_send(self.surface, b"A") != 1 {
             return Err(47);
         }
-        Ok((status, Some(cap)))
+        Ok((status, Some((cap, picked))))
     }
 
     /// Boot test (`desktop-actions-probe`): an `OP_PERMISSION` header for a
