@@ -97,11 +97,15 @@ A3 depends on nothing but A0's plumbing and can run beside A1. M0 (measurement) 
 
 What L1.3 planned is mostly built (§1.2). A0 is shipping it, plus the view.
 
-- **A0a: into image A.** Add `arthur-actions` + `arthur-action-log` to the WM's list and `desktop-actions` to
-  Arthur's (`main.rs:9406`, `:9808`), read-only (decision 4 stays J.c.'s). Pairing asserts in xtask so one can't ship
-  without the other. Gate: `login_arthur_permission`'s steps on the product feature set (a new
-  `desktop_product_permission` scenario, the same expectations), plus the existing image-A scenarios unchanged (the
-  kill-switch: the off build is today's image). Size budget raised in the same PR with the measured delta.
+- **A0a: into image A, with the picker as the grant.** Add `arthur-actions` + `arthur-action-log` to the WM's list
+  and `desktop-actions` to Arthur's (`main.rs:9406`, `:9808`), read-only (decision 4 stays J.c.'s). Pairing asserts
+  in xtask so one can't ship without the other. **J.c. decided (2026-12-04) that for files the owner's pick in a
+  trusted file picker is the grant** (the powerbox), so A0a replaces L1.3a's "Allow once / Always / Deny" view for
+  files with the picker (§A0.1), keeping L1.3a's lending, revoke-at-DONE, record and log underneath. Gate:
+  `login_arthur_permission`'s steps reworked for the picker on the product feature set (`desktop_product_picker`,
+  §A0.1's checks), plus the existing image-A scenarios unchanged (the kill-switch: the off build is today's image).
+  Size budget raised in the same PR with the measured delta. Seat M draws the picker; the first PR draws it plainly
+  in the WM's existing trusted-view style so the gate doesn't wait on the look.
 - **A0b: "What Arthur did" (L2.2).** A WM-drawn view of `actions.log`, newest first, one line per action (time,
   what, path, outcome), reached from Home (`actions` intent and a Spine entry). Arthur never draws it, so it can't
   misreport. Gate: a scenario that runs three actions and checks the view's lines against the log's records (the
@@ -111,6 +115,80 @@ What L1.3 planned is mostly built (§1.2). A0 is shipping it, plus the view.
 **Gate shape for both:** QEMU scenario + host KATs; the kill-switch is the feature pair. Review: contained code
 plus Muse (it moves the grant authority into the shipped image).
 
+#### A0.1 The file picker is the grant (the powerbox)
+
+J.c. (2026-12-04, Seat M's Q5 in PR #132): when Arthur needs a file, the owner picking it in a trusted picker **is**
+the grant, as in CapDesk's powerbox. The yes/no prompt stays only for consequential acts (A5). Seat M draws the
+picker; Seat L owns what a pick means.
+
+**The request.** Arthur sends `OP_PERMISSION` as today, with a **mode** instead of a bare path: `open` (a file to
+read), `edit` (a file to read and change), `folder` (a folder to look in), or `save` (a new file). The path that
+follows is now a **suggestion** (the file the owner named, or a title), never the authority. The WM checks it like
+any path (under `/neofs`, not under `.system/` or `.arthur/`) and only uses it to pre-select a row or fill the name.
+
+**What a pick confers.** Exactly the object picked, with exactly the rights the mode names, derived by the WM from
+its own root and lent over Arthur's channel. The WM tells Arthur what was picked (the reply's raw message carries the
+picked path), so Arthur acts on the owner's choice, not on its suggestion.
+
+| Mode | The picker shows | A pick grants |
+|---|---|---|
+| `open` | "Choose a file for Arthur to **read**" | `READ` on that one file |
+| `edit` | "Choose a file for Arthur to **read and change**" (only in write mode, decision 4) | `READ`\|`WRITE` on that one file; undo armed (copy-before-write, the undo record WM-owned, §4b) |
+| `folder` | "Choose a folder for Arthur to **look in**" | `LOOKUP`\|`READDIR` on that folder, plus `READ` for files opened through it; never `WRITE` from a folder pick |
+| `save` | "Choose where Arthur **saves** \"The Book.txt\"" (write mode) | The WM creates that one file and lends `READ`\|`WRITE` on it; no right on the folder itself |
+
+The verbs come from the mode (WM text, fixed strings), never from Arthur's words. Nothing in the picker can grant
+more than the mode says: no "and everything else in this folder".
+
+**This time, or whenever Arthur needs it.** The picker has one choice beside the pick, off by default:
+**"Let Arthur use this whenever it needs to."**
+- **Off (the default): this request only.** The cap is lent for the one action and revoked at `OP_PERMISSION_DONE`
+  (L1.3a's mechanism). If the same turn needs it again (a read then a write-back), the WM keeps it for the rest of
+  that turn and revokes it when the turn ends (the turn number of §4b). It is never kept across turns.
+- **On: standing.** The WM writes a record entry (`.system/arthur-grants.json`, `granted_by: "picker"`, the mode's
+  rights), and later requests for that object with those rights are lent without the picker, this session and after
+  a reboot, each still as a fresh cap revoked at DONE (the record, not a held cap, is what makes it standing).
+
+**Cancel** lends nothing. Arthur may not reopen the picker for the same request in the same turn unless the owner
+asks again (no picker storm). Arthur says so plainly: "Very good; I'll leave it."
+
+**Revoking.** Any standing grant can be taken back from the grants view (Seat M draws it, calling Seat L's
+`revoke()`), or by telling Arthur "stop using my notes" (which shows the same view with that grant selected; Arthur
+can't revoke on the owner's behalf without the owner's confirm there). A revoke removes the record entry and revokes
+any cap derived from it through the cap graph, then logs it. The next request opens the picker again.
+
+**The trusted channel.** The picker is a WM-owned trusted view, the lock screen's pattern (L1.3 D4): WM focus, the
+client held, only the WM's frames composited, the file list read by the WM from its own root (hiding `.system/` and
+`.arthur/`), and input from the keyboard and pointer the WM owns. Arthur's only contribution is the mode and the
+suggestion; it can't draw into the picker, move its selection, or answer it. The lock outranks the picker (a lock
+during a pick cancels it). A second request while a picker is up is refused (`BadState`).
+
+**The view model (for Seat M).** The picker's state and outcome are Seat L's, in a host-testable crate next to
+`arthur-view-core`: the request (mode, suggestion), the listing to show, the choice (picked path, standing on/off,
+cancel), and the outcome the WM acts on. Seat M draws from it and sends back only the owner's inputs; the WM turns a
+choice into a grant. Its encoding gets its own worked example and KAT in A0a, like `AVM1`.
+
+**Gate (A0a, Muse reads it).** A QEMU scenario on the product features:
+1. Arthur asks `open` with suggestion `/neofs/a.txt`; the scenario picks `/neofs/b.txt`; Arthur reads `b.txt`, and its
+   attempt to read `a.txt` with the lent cap is refused by the kernel.
+2. After DONE (standing off), a second read through the old cap is refused (revoked), and the next request opens the
+   picker again.
+3. A pick with standing on writes the record; after a reboot, the same request is lent with no picker.
+4. A revoke from the grants view removes the entry; the next request opens the picker.
+5. Cancel lends nothing and a repeat request in the same turn is refused without a picker.
+6. `edit` and `save` in read-only mode are refused before any picker.
+7. A lock during a pick cancels it.
+8. Arthur sending a forged choice message on its own channel while a picker is up is ignored (the pick still comes
+   only from the scenario's keys).
+Controls: the revoke skipped (step 2's read succeeds, so the test can see the bug); the suggestion treated as the
+grant (step 1 reads `a.txt`, failing the check).
+
+**Prior art (design only).** CapDesk and Polaris (the powerbox: designation is authorization, from the E-language
+work), macOS's sandbox open panel with security-scoped bookmarks (the "standing" choice), Android's Storage Access
+Framework with persistable URI grants, and xdg-desktop-portal's FileChooser (LGPL, principle only; already in L1.3's
+survey). All agree on the core: the trusted picker runs outside the requesting app, the pick confers exactly the
+picked object, and standing access is explicit and revocable. No code is taken.
+
 ### A1: open apps and documents, from what the owner says
 
 Moves S1. Three parts:
@@ -118,8 +196,9 @@ Moves S1. Three parts:
 - **A1a: the action set grows by two, both WM-mediated.**
   - `open_app(<app>)`: Arthur names an app from the enumerated set (editor, terminal, files, settings, browser); the
     WM launches it with `OP_LAUNCH` as today. No new authority: Arthur already holds the LaunchCap.
-  - `new_document(<title>, <text>)`: Arthur asks the WM for a new file in the owner's Documents folder. The WM shows
-    the prompt ("Arthur wants to **create** Documents/The Book.txt"), creates the file itself, writes Arthur's text
+  - `new_document(<title>, <text>)`: Arthur asks the WM for a new file. The WM opens the picker in **save** mode at
+    the owner's Documents folder with Arthur's title as the suggested name (§A0.1); the owner's Save is the grant
+    (Enter accepts the suggestion, or they change the name or folder). The WM creates the file itself, writes Arthur's text
     into it, then launches the editor with that file lent read-write (the seam `editor_launch.rs` reserves for E2b).
     Arthur never holds a write cap to the folder; it gets one new file, and only by the WM's hand. This is a write,
     so it needs J.c.'s decision 4 (write mode). Undo: the WM records the file as created by Arthur; "undo" trashes
@@ -475,7 +554,7 @@ This is why it's done in our kernel. Four properties, each with the mechanism an
 ### 4.1 Every tool is a capability the owner grants and can revoke
 
 Arthur holds no authority of its own beyond its memory directory and its LaunchCap. Every action is a cap the WM
-lends for that action (on a standing grant or a prompt) and revokes at DONE (L1.3a, built). New tools follow the same
+lends for that action (on a standing grant, or on the owner's pick in the trusted file picker, §A0.1) and revokes at DONE (L1.3a, built). New tools follow the same
 shape: `new_document` is the WM creating a file and lending it; a browse task gets a network cap scoped to the hosts
 the owner's request named (NetDialCap's host/port scope, OT-61's kernel work); the vault fills credentials itself.
 Revocation is the WM revoking the derived cap; the kernel's cascade removes everything derived from it. **Test:**
@@ -532,6 +611,7 @@ Proposed split, for the PM to confirm with Seat M:
 | Grant and revoke **operations** | **Seat L**: `grant(...)` / `revoke(...)` in the WM's permission module, which derive and revoke the caps and log the change | Calls them from its UI (a hand revoke is the same call the prompt uses); never touches caps or the file itself |
 | The action log `.system/actions.log` (NAL1, `action-log-core`, byte oracle) | **Seat L.** WM only writer | Reads records through `action-log-core`'s reader; draws them |
 | Undo records | **Seat L**, and they move: today the copies are in Arthur's own directory (`reversibility_logic.rs:9`, `/neofs/.arthur/undo`), which Arthur can write. On the desktop they become WM-owned (`.system/undo/`), each linked to its log record's sequence number, so Arthur can't forge or erase its own undo trail | Shows the trail; scrubbing calls Seat L's `undo(seq)`, which the WM performs and logs |
+| The file picker (the grant for files, J.c. 2026-12-04, §A0.1) | **Seat L** owns the modes, what a pick grants, standing vs. this request, revocation, and the picker's view-model crate | Draws it, within the trusted-view rule; sends back only the owner's inputs |
 | The permission prompt and the consequential-act confirm | **Seat L** owns what they say and what each answer does (the trusted text, built from the structured request) | Owns how they look, within the trusted-view rule: WM-drawn, no client frames composited, text not from Arthur |
 | Arthur's memory (A2) | **Seat L** (Arthur's directory, encrypted) | Shows it only through Arthur's memory view or the owner's explicit request; never reads Arthur's directory directly |
 | How any of it looks, moves and is arranged (Workfields, halos, the trail) | | **Seat M** |
