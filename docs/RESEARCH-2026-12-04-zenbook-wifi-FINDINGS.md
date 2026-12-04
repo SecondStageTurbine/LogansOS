@@ -2,7 +2,7 @@
 # RESEARCH — Wi-Fi on the Zenbook S14: the Intel BE211 (8086:E340, CNVi), the firmware, and the path to a driver
 
 **Date:** 2026-12-04 · **Dispatch:** relay 479 (OT-131, research only, no code) · **Branch:** `prometheus/zenbook-wifi-research`
-**Status:** §1–2 complete; §3–8 in progress (each section committed as finished).
+**Status:** §1–3 complete; §4–8 in progress (each section committed as finished).
 
 ## 0. Method and evidence marking
 
@@ -350,5 +350,246 @@ Applying the AMD firmware model [SM `CLAUDE.md`, PL 2026-12-04] to Intel, elemen
 
 ---
 
-*§3 (host interface), §4 (smallest path), §5 (trap bank), §6 (containment), §7 (ladder and
-cost), §8 (recommendation) follow, each committed on completion.*
+## 3. The host interface
+
+*Read for this section: `fw/api/ctxt-info.h` (whole, 185 lines), `fw/api/ctxt-info-v2.h:1-120`
+(of 328), `fw/api/cmdhdr.h` (whole, 156 lines), `fw/api/commands.h` (whole, 665 lines),
+`fw/api/alive.h:1-130` (of 175), `pcie/iwl-context-info-v2.h` (whole, 28 lines),
+`iwl-drv.c:294-403`, `pcie/tx-gen2.c:961-980`, `iwl-prph.h:482-494` (doorbell defines),
+`iwl-csr.h:193-222` (interrupt bits, re-verified verbatim), plus greps over `iwl-csr.h`,
+`pcie/internal.h`, `pcie/trans-gen2.c`, `pcie/trans.c`, `fw/pnvm.c`, `mld/*.c`. Not read:
+`pcie/rx.c`, `pcie/tx-gen2.c` (body beyond the cited function), `pcie/trans.c` (body),
+`iwl-fh.h`, `fw/img.c` — claims touching them are marked or limited to grep hits.*
+
+### 3.1 Transport
+
+- The SC family sets `gen2 = true` [S `cfg/sc.c:73-82`, §1.3] → the PCIe **gen2 transport**:
+  `pcie/trans.c`, `pcie/trans-gen2.c`, `pcie/tx-gen2.c`, `pcie/rx.c`, `pcie/ctxt-info*.c`
+  [S `Makefile`].
+- Two register windows matter: the config-space CSR map (`CSR_BASE 0x000`,
+  `CSR_HW_IF_CONFIG_REG` … `CSR_DBG_LINK_PWR_MGMT_REG` [S `iwl-csr.h:27-152`]) and the UMAC
+  PRPH window at offset `0x300000` (`umac_prph_offset` [S `cfg/sc.c`]); the CNVi registers
+  (`0xA200B0`, `0xA3400C`, …) also live in PRPH space [S `iwl-prph.h`, §1.2].
+- **Doorbell register**: `UREG_DOORBELL_TO_ISR6 0xA05C04` [S `iwl-prph.h:482`], bits:
+  `NMI_BIT BIT(0)`, `RESET_HANDSHAKE BIT(0)|BIT(1)`, `SUSPEND BIT(18)`, `RESUME BIT(19)`,
+  `PNVM BIT(20)`, `SLEEP_CTRL BIT(31)` [S `iwl-prph.h:483-494`]. The CSR-side alias
+  `CSR_DOORBELL_VECTOR (CSR_BASE+0x130)` carries the comment "Doorbell - since Bz / connected
+  to UREG_DOORBELL_TO_ISR6 (lower 16 bits only)" [S `iwl-csr.h:122-125`].
+
+### 3.2 Boot: context info, auto-function-init, and the ALIVE handshake
+
+- The host builds a **context info** structure in host memory and hands the device its bus
+  address. The structure is labelled `BOOT_LOADER_CONTEXT_INFO_S` and documented as "device
+  INIT configuration" [S `fw/api/ctxt-info.h:155-183`].
+- Handoff CSRs: v1 `CSR_CTXT_INFO_BA 0x40` [S `fw/api/ctxt-info.h:12`]; v2
+  `CSR_CTXT_INFO_BOOT_CTRL 0x0`, `CSR_CTXT_INFO_ADDR 0x118`, plus IML registers
+  `CSR_IML_DATA_ADDR 0x120`, `CSR_IML_SIZE_ADDR 0x128`, `CSR_IML_RESP_ADDR 0x12c`
+  [S `fw/api/ctxt-info-v2.h:12-17`]. (The expansion of "IML" was not found in what was read
+  [U].)
+- **v1 control flags** [S `fw/api/ctxt-info.h:14-55`]: `IWL_CTXT_INFO_AUTO_FUNC_INIT 0x0001`
+  — "If set, FW will not wait before interrupting the init done for driver command that
+  configures several system modes" [S :16-17]; `EARLY_DEBUG 0x0002`; `ENABLE_CDMP 0x0004`
+  (core dump); `RB_CB_SIZE 0x00f0` — the RBD cyclic-buffer size as an exponent, `2**value`,
+  "valid sizes are 8-2048. The value is four bits long. Maximum valid exponent is 12"
+  [S :20-22]; `TFD_FORMAT_LONG 0x0100` — "the default is short format - not supported by the
+  driver" [S :23-24]; `RB_SIZE 0x1e00` — receive-buffer sizes 1K/2K/4K/8K/12K/16K/20K/24K/28K/32K
+  [S :25-54].
+- **v2 ("PRPH scratch")** adds [S `fw/api/ctxt-info-v2.h:26-96`]: IMR debug enable;
+  early-debug destination (DRAM / internal SRAM / st-arbiter / TB22DTF); `RB_SIZE_4K` bit plus
+  extended sizes 8K/12K/16K; `MTR_MODE` and `MTR_FORMAT` (TFD width 16/32/64/256 bit);
+  `SCU_FORCE_ACTIVE`; `TOP_RESET`; extended flags `EXT_FSEQ` ("external FSEQ image
+  provided"), `URM_FW`/`URM_PERM` (URM mode), `32KHZ_CLK_VALID`. Kick bits:
+  `CSR_AUTO_FUNC_BOOT_ENA BIT(1)`, `CSR_AUTO_FUNC_INIT BIT(7)` [S :21-24].
+- **What context info carries** [S `fw/api/ctxt-info.h:57-183`]:
+  - version header `{mac_id ("SKU and revision id"), version, size in DWs}` [S :57-69];
+  - **DRAM image map**: `umac_img[64]`, `lmac_img[64]`, `virtual_img[64]` (`__le64` each) —
+    "each entry in the map represents a DRAM chunk of up to 32 KB", `IWL_MAX_DRAM_ENTRY 64`
+    [S :10-11, 81-92];
+  - **default-queue RBD configuration**: `{free_rbd_addr, used_rbd_addr, status_wr_ptr}`
+    [S :94-104];
+  - **command queue**: `{cmd_queue_addr, cmd_queue_size}` [S :106-116];
+  - core-dump, early-debug, and platform-NVM regions [S :118-153].
+- v2 lifecycle API: `iwl_pcie_ctxt_info_v2_alloc` / `_kick` / `_free`, `..._load_pnvm` /
+  `_set_pnvm`, `..._load_reduce_power` / `_set_reduce_power` [S `pcie/iwl-context-info-v2.h:10-27`].
+  The PNVM path exists but is dormant for this device (no sc/sc2 PNVM file, §2.3) [S + inference].
+- **Boot sequencing as read**: gen2 `apm_init` programs the `L1A_NO_L0S_RX` chicken bit,
+  `CSR_DBG_HPET_MEM_REG`, and HAP-wake, runs `iwl_pcie_apm_config`, activates the NIC, and
+  sets `STATUS_DEVICE_ENABLED`; `FW_RESET_TIMEOUT (HZ/5)` bounds the reset wait
+  [S `pcie/trans-gen2.c:13,20-60`]. After a top reset the host rings
+  `UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE` [S `pcie/trans-gen2.c:111-115`], and the interrupt
+  it waits for is selected by `top_reset ? CSR_MSIX_HW_INT_CAUSES_REG_RESET_DONE :
+  ..._REG_ALIVE` [S `pcie/internal.h:1049-1050`]. Suspend/resume ring the SUSPEND/RESUME bits
+  [S `pcie/trans.c:1495-1497`]; PNVM load rings the PNVM bit [S `fw/pnvm.c:488-489`].
+- **Init handshake commands**: `INIT_EXTENDED_CFG_CMD` (system group, id `0x03`) tells the
+  uCode which commands to wait for before finishing init — `IWL_INIT_DEBUG_CFG`,
+  `IWL_INIT_NVM`, `IWL_INIT_PHY` [S `fw/api/alive.h:110-130`; `fw/api/commands.h:607-610`];
+  `INIT_COMPLETE_NOTIF = 0x4` (legacy group) signals completion [S `fw/api/commands.h:74-77`].
+
+### 3.3 Command and notification format
+
+- **Command-id encoding**: `cmdid = opcode | (group << 8) | (version << 16)`, with helpers
+  `iwl_cmd_opcode/groupid/version()` and `WIDE_ID(grp, opcode)` [S `fw/api/cmdhdr.h:18-57`].
+- **Headers**: short (4 bytes) `{u8 cmd, u8 group_id, __le16 sequence}` [S :59-98]; wide
+  (8 bytes) `{cmd, group_id, sequence, __le16 length, u8 reserved, u8 version}` [S :100-122].
+  "The transport layer is completely agnostic to these differences" [S :10-17].
+- **Sequence number**: driver-chosen, echoed back by the uCode to match responses. Linux
+  format: bits 0:7 TFD index within the TX queue, 8:12 TX queue id, 13:14 reserved, and
+  **bit 15 set by the uCode on unsolicited RX/notifications** [S :74-97];
+  `SEQ_RX_FRAME = cpu_to_le16(0x8000)` [S :22].
+- **Generic response**: `{__le32 status}` [S :148-154].
+- **Command groups (13)** [S `fw/api/commands.h:37-51`]: LEGACY `0x0`, LONG `0x1`, SYSTEM
+  `0x2`, MAC_CONF `0x3`, PHY_OPS `0x4`, DATA_PATH `0x5`, SCAN `0x6`, LOCATION `0x8`,
+  BT_COEX `0x9`, PROT_OFFLOAD `0xb`, REGULATORY_AND_NVM `0xc`, DEBUG `0xf`, STATISTICS `0x10`.
+- **Key legacy ids** [S `fw/api/commands.h:56-589`]: `UCODE_ALIVE_NTFY 0x1`; **`ECHO_CMD 0x3`
+  — "Send data to the device to have it returned immediately"** [S :69-72], a ready-made
+  byte-oracle for the §7 ladder; `INIT_COMPLETE_NOTIF 0x4`; `ADD_STA_KEY 0x17`; `ADD_STA 0x18`;
+  `REMOVE_STA 0x19`; `TX_CMD 0x1c`; `SCD_QUEUE_CFG 0x1d`; `MGMT_MCAST_KEY 0x1f`;
+  `SHARED_MEM_CFG 0x25`; `PHY_CONFIGURATION_CMD 0x6a`; `NVM_ACCESS_CMD 0x88`;
+  `STATISTICS_CMD 0x9c`; `D3_CONFIG_CMD 0xd3`; `D0I3_END_CMD 0xed`. System group:
+  `SHARED_MEM_CFG_CMD 0x0`, `SOC_CONFIGURATION_CMD 0x01`, `INIT_EXTENDED_CFG_CMD 0x03`,
+  `FW_ERROR_RECOVERY_CMD 0x07`, `RFI_CONFIG_CMD 0x0b`, `SYSTEM_FEATURES_CONTROL_CMD 0x0d`
+  [S :594-646].
+- **ALIVE notification format** [S `fw/api/alive.h:36-108`]: status `0xCAFE` (OK) / `0xDEAD`
+  (error); RFKILL flags `ALIVE_RESP_RFKILL BIT(1)` and `IWL_ALIVE_FLG_RFKILL BIT(0)`;
+  `ver_type` ∈ {HW, PROT, AP, WOWLAN, TIMING, WIPAN} and `ver_subtype` ∈ {FULL_FEATURE,
+  BOOTSRAP ("Not valid"), REDUCED, ALIVE_ONLY, WOWLAN, AP, WIPAN, INITIALIZE} [S :10-34].
+  v3 `{status, flags, lmac_data, umac_data}` [S :78-83]; v7 adds `sku_id[3]` and
+  `imr {base_addr, size, enabled}` [S :85-98]; v8 adds `platform_id` [S :100-108].
+  `lmac_alive` carries `ucode_major/minor`, `ver_subtype/type`, `mac`, `opt`, `timestamp`, and
+  SRAM debug pointers (error/log event tables, CPU registers, debug config, alive counter,
+  SCD base, store-and-forward region) [S :41-61]; `umac_alive` carries `umac_major/minor` plus
+  debug pointers [S :63-72].
+- **Per-command versioning**: the driver resolves command and notification versions from
+  tables parsed out of the firmware image's TLVs — `iwl_fw_lookup_cmd_ver` /
+  `iwl_fw_lookup_notif_ver` [S usage sites `mvm/sta.c:3554`, `mld/fw.c:119`, `mld/mcc.c:119`;
+  the table machinery itself in `fw/` was not read — [U] for its internals]. The wide header's
+  `version` byte and the multi-version structs (ADD_STA "or v7", TX_CMD v6/v9/current, alive
+  v3/v7/v8, scan config v1/v2) make the wire format explicitly multi-version
+  [S `fw/api/commands.h:133-150`, `fw/api/alive.h`].
+- **HOST_VERSION: absent from this tree.** No host-version header exists among the 37 files
+  in `fw/api/` [S directory listing]; the fully-read command registry contains no
+  `HOST_VERSION` entry [S-negative `fw/api/commands.h`]; a case-insensitive grep for
+  `host_version` across the whole driver returns zero hits [S-negative]. The MLD stack still
+  reports a firmware version to mac80211 via `wiphy->fw_version` [S grep hit
+  `mld/mac80211.c:313`; content not read]. **Planning consequence**: at this pin, runtime
+  version knowledge comes from the ALIVE notification (major/minor fields) and from the static
+  TLV tables — not from a version-query command [S for the three sources; the negative
+  conclusion is scoped to the driver tree]. Older trees used a HOST_VERSION command
+  [U — background knowledge, not re-verified here].
+
+### 3.4 Rings and queues
+
+- **RX**: the default-queue RBD configuration is handed over at boot
+  (`free_rbd_addr`, `used_rbd_addr`, `status_wr_ptr` [S `fw/api/ctxt-info.h:94-104`]); RB
+  sizes 1K..32K and the RBD cyclic-buffer exponent are set via context flags [S :20-54]; the
+  short TFD format is the driver default [S :23-24]. WH uses
+  `num_rbds = IWL_NUM_RBDS_EHT` [S `cfg/rf-wh.c`, §1.4]. The driver manages RBDs as lists
+  (`rbd_allocated`, `rbd_empty`) with `bd`/`used_bd` plus DMA-address pairs and `rx_free` /
+  `rx_used` lists [S `pcie/internal.h:128-193` — kernel-doc comments read; struct bodies only
+  partially]. RX descriptor parsing (`pcie/rx.c`) was not read [U — gap].
+- **TX**: queues are allocated at runtime by command — `iwl_pcie_txq_alloc_response()` parses
+  `struct iwl_tx_queue_cfg_rsp` from the command response [S `pcie/tx-gen2.c:965-980`]; the
+  registry documents `SCD_QUEUE_CFG 0x1d` as "iwl_scd_txq_cfg_cmd for older hardware,
+  iwl_tx_queue_cfg_cmd with iwl_tx_queue_cfg_rsp for newer (22000) hardware"
+  [S `fw/api/commands.h:165-171`]. Queue geometry for this family: 512 queues,
+  `max_tfd_queue_size = 65536`, `min_txq_size = 128` [S `cfg/sc.c:24-70`, §1.3]. Doorbells
+  ring `UREG_DOORBELL_TO_ISR6` [S `iwl-prph.h:482-494`]; the exact per-queue doorbell payload
+  in the TX-ring body was not read [U].
+- **Command queue**: a single host-command queue whose address and size are handed over in
+  context info [S `fw/api/ctxt-info.h:106-116`]; commands carry the wide header with length
+  and version [S `fw/api/cmdhdr.h:100-122`].
+- **IMR** (internal memory regions): reported by ALIVE as `{base_addr, size, enabled}`
+  [S `fw/api/alive.h:85-89`] and extracted by the MLD alive handler [S `mld/fw.c:111-169`,
+  §2.3]; a chicken register `IMR_UREG_CHICK 0x00d05c00` exists [S `iwl-fh.h:615`]. IMR
+  contents were not examined [U].
+
+### 3.5 Interrupts and their causes
+
+- The header comment states the ack rule verbatim: "interrupt flags in INTA, set by uCode or
+  hardware (e.g. dma), **acknowledged (reset) by host writing "1" to flagged bits**"
+  [S `iwl-csr.h:194-195`]. Cause bits of `CSR_INT (CSR_BASE+0x008)` "host interrupt
+  status/ack" [S :31] [S :196-207]:
+
+| Bit | Cause (comment verbatim where quoted) |
+|---|---|
+| `1<<31` | `FH_RX` — "Rx DMA, cmd responses, FH_INT[17:16]" |
+| `1<<29` | `HW_ERR` — "DMA hardware error FH_INT[31]" |
+| `1<<28` | `RX_PERIODIC` — "Rx periodic" |
+| `1<<27` | `FH_TX` — "Tx DMA FH_INT[1:0]" |
+| `1<<26` | `SCD` — "TXQ pointer advanced" |
+| `1<<25` | `SW_ERR` — "uCode error" |
+| `1<<7` | `RF_KILL` — "HW RFKILL switch GP_CNTRL[27] toggled" |
+| `1<<6` | `CT_KILL` — "Critical temp (chip too hot) rfkill" |
+| `1<<3` | `SW_RX` — "Rx, command responses" |
+| `1<<2` | `RESET_DONE` — "reset handshake with firmware is done" |
+| `1<<1` | `WAKEUP` — "NIC controller waking up (pwr mgmt)" |
+| `1<<0` | `ALIVE` — "uCode interrupts once it initializes" |
+
+  `CSR_INI_SET_MASK` [S :209-218] enables at init: FH_RX, HW_ERR, FH_TX, SW_ERR, RF_KILL,
+  SW_RX, WAKEUP, RESET_DONE, ALIVE, RX_PERIODIC — notably **excluding SCD and CT_KILL**
+  [S by set difference]. Flow-handler (busmaster DMA) interrupt bits begin
+  `CSR_FH_INT_BIT_ERR (1<<31)` "Error" and `CSR_FH_INT_BIT_HI_PRIOR (1<<30)` "High priority
+  Rx, bypass coalescing" [S :220-222; rest not read].
+- **Coalescing and masking**: `CSR_INT_COALESCING (+0x004)` "accum ints, 32-usec units"
+  [S :30]; `CSR_INT_MASK (+0x00c)` "host interrupt enable" [S :32]; `CSR_FH_INT_STATUS
+  (+0x010)` "busmaster int status/ack" [S :33]; `CSR_INT_PERIODIC_REG (+0x005)` [S :40].
+- **MSI-X**: extended cause registers `CSR_MSIX_FH_INT_CAUSES_AD (CSR_MSIX_BASE+0x800)` and
+  `CSR_MSIX_HW_INT_CAUSES_AD (+0x808)` [S `iwl-csr.h:600-602`]; FH causes include per-queue
+  interrupts (Q0/Q1), D2S channel 0/1 (`BIT(16)`/`BIT(17)`), S2D (`BIT(19)`), and `FH_ERR`
+  (`BIT(21)`) [S `iwl-csr.h:600-626`]. HW causes include `..._REG_RESET_DONE` and
+  `..._REG_ALIVE` (selected by `top_reset` [S `pcie/internal.h:1049-1050`]); an RF_KILL-related
+  handling site exists at [S `pcie/internal.h:1100`].
+- **Traps visible here for §5**: every cause is write-1-to-clear [S :194-195] — an
+  unacknowledged bit re-fires or blocks the next event [U — inference from the ack rule];
+  RF_KILL and CT_KILL are hardware-driven causes (switch toggle, over-temperature) that the
+  driver must handle, not ignore [S bit comments; handling code not read — [U]]; SW_ERR/HW_ERR
+  mark the uCode-error and DMA-error failure classes [S bit names]; ALIVE/RESET_DONE bracket
+  the boot handshake [S §3.2].
+
+### 3.6 API version negotiation, and stability across firmware releases
+
+- **Selection (host side, at load time)**: the family (MAC) and the RF each declare a ucode
+  API range; `iwl_get_ucode_api_versions()` intersects them — if one side declares no range,
+  or its range lies beyond the other's, the other side's range wins; otherwise the result is
+  `[max(min), min(max)]` [S `iwl-drv.c:298-323`]. The driver requests from `api_max`
+  downward on failure, with the documented `100`-boundary → `102` fallback, and prints both
+  bounds in the "no suitable firmware found" error [S `iwl-drv.c:350-375`; §2.3].
+- **Runtime (device side)**: the only runtime version report found is the ALIVE notification
+  (`ucode_major/minor`, `umac_major/minor`, `ver_type/subtype`) [S `fw/api/alive.h:52-72`];
+  there is no version-query command at this pin [S-negative, §3.3]. Per-command struct
+  versions come from the image's TLV tables [S usage sites; mechanism [U]].
+- **Stability assessment**: the interface is deliberately multi-version — every command
+  carries a version byte and the driver ships multiple struct versions per command (ADD_STA
+  v7, TX_CMD v6/v9, alive v3/v7/v8, scan config v1/v2, … [S `fw/api/commands.h`,
+  `fw/api/alive.h`]); the core-numbering scheme (`1000 + core`, replacing an older API
+  numbering with a documented gap of 3) shows the numbering itself was re-based once
+  [S `iwl-config.h:214-240`, §2.3]. **Planning consequence**: a from-scratch host should pin
+  one firmware file (here `iwlwifi-sc-a0-wh-b0-c109.ucode`, §1.4) and implement only the
+  struct versions that firmware accepts, rather than reimplementing the TLV
+  version-selection machinery [U — planning inference; the alternative is parsing the image
+  TLVs as Linux does].
+
+### 3.7 Open sources per part — licences, pins, and what our rules allow
+
+| Source | Covers | Licence | Pin / dates | BE211 (WH/SC) support |
+|---|---|---|---|---|
+| Linux `iwlwifi` (`drivers/net/wireless/intel/iwlwifi/`) | everything: transport, context info, commands, MLD stack | **GPL-2.0 OR BSD-3-Clause** (dual; SPDX line 1 of every file read, e.g. `fw/api/cmdhdr.h:1`, `pcie/iwl-context-info-v2.h:1`) | pinned clone top commit `c3500c5` (a platform tag; kernel version not inferable [S]) | **Yes** — the only open-source support found |
+| FreeBSD `if_iwx` / `if_iwxreg` | older Intel PCIe drivers (7265…22000 lineage) | collected earlier as `(GPL-2.0-only OR BSD-3-Clause) AND ISC` [SM — collected from the FreeBSD tree during this research; re-verify before relying on it] | recent commits `6edecf52def6`, `aa38b28dddec`, `b28bab975e2e` (2026-11-22); `6f5803e375fe` (2026-10-08, OpenBSD sync) [SM] | **No** — zero `E340`/`BE211` hits in the fetched copies [S-negative] |
+| Any other open driver | — | — | — | none found [U — gap: only Linux and FreeBSD were searched] |
+
+- **Where we may read more closely than "principle only"**: the dispatch rule treats GPL code
+  as read-for-principle-only [SM `CLAUDE.md`]. But `iwlwifi` is **dual-licensed**, and the
+  BSD-3-Clause branch *is* on the MPL-compatible allow-list [SM `CLAUDE.md`; S SPDX lines].
+  Under that branch, close reading — and potentially taking code, with the BSD-3-Clause
+  copyright and disclaimer retained — appears permitted by our own rules. **This is a legal
+  interpretation, not a verified fact [U]; the decision belongs to PL.** The firmware blobs
+  remain governed by `LICENCE.iwlwifi_firmware` regardless of the source licence (§2.2),
+  including its no-reverse-engineering term.
+- Note for §8: because iwx does not cover this device, the Linux MLD stack is the sole open
+  reference for the BE211 host interface; there is no second independent implementation to
+  cross-check against [S-negative + gap].
+
+---
+
+*§4 (smallest path), §5 (trap bank), §6 (containment), §7 (ladder and cost), §8
+(recommendation) follow, each committed on completion.*
