@@ -269,7 +269,16 @@ const PERMISSION1: &[SerialScriptStep] = &[
         b"PERMISSION picker action=read path=/neofs/nolg.txt",
         PICK_ONCE,
     ),
-    step(b"PERMISSION done", READ_TODO),
+    // #138 review (Chad 6): a write whose lend can't be logged (the test's
+    // no-log path, "whenever") is refused after its undo copy was taken; that
+    // copy must never be undone.
+    step(b"PERMISSION done", b"\x80write /neofs/nolg.txt x\n"),
+    step(
+        b"PERMISSION picker action=change path=/neofs/nolg.txt",
+        PICK_WHENEVER,
+    ),
+    step(b"PERMISSION record undone", b"\x80undo\n"),
+    step(b"PERMISSION undo nothing", READ_TODO),
     step(
         b"PERMISSION picker action=read path=/neofs/todo.txt",
         PICK_WHENEVER,
@@ -1434,6 +1443,16 @@ fn arthur_permission(
             "PERMISSION picker action=read path=/neofs/nolg.txt",
             "PERMISSION answer=once action=read path=/neofs/nolg.txt",
             "PERMISSION done outcome=0 revoked=1",
+            // #138 review (Chad 6): the refused write's pending copy is not
+            // undoable.
+            "PERMISSION picker action=change path=/neofs/nolg.txt",
+            "PERMISSION answer=always action=change path=/neofs/nolg.txt",
+            "ACTIONLOG append=failed",
+            "PERMISSION refused reason=log action=change path=/neofs/nolg.txt",
+            "PERMISSION record undone action=change path=/neofs/nolg.txt",
+            "DESKTOP arthur permission action=change path=/neofs/nolg.txt status=31",
+            "PERMISSION undo nothing action=undo path=-",
+            "DESKTOP arthur permission action=undo path=/ status=35",
             // Always: recorded, lent, revoked after the action as well.
             &todo("PERMISSION picker"),
             // A0a: Space flips "whenever" on; Enter picks the suggestion.
@@ -1578,6 +1597,16 @@ fn arthur_permission(
     log.push(Asked, 1, 0, g, rg);
     log.push(AllowedOnce, 1, 0, g, rg);
     log.push(Done, 1, 0, g, rg);
+    // #138 review (Chad 6): the write's Always isn't appended (the test fails
+    // it), and the undo after it finds nothing to undo.
+    log.push(Asked, 3, 0, g, "write /neofs/nolg.txt x");
+    log.push(
+        Refused,
+        4,
+        action_log_core::REFUSED_NOTHING_TO_UNDO,
+        "",
+        "undo",
+    );
     log.push(Asked, 1, 0, t, rt);
     log.push(AllowedAlways, 1, 0, t, rt);
     log.push(Done, 1, 0, t, rt);
@@ -1661,15 +1690,15 @@ fn arthur_permission(
         "boot 1's action log: the seeded torn tail repaired (a rewrite over 4 KiB), rotated past the cap with the chain intact, then exactly its records",
     )?;
     let serial = read_serial(&first)?;
-    if serial.matches("ACTIONLOG append=failed").count() != 1 {
+    if serial.matches("ACTIONLOG append=failed").count() != 2 {
         return Err(format!(
-            "`{}` boot 1: every append but the test's failed Always must land",
+            "`{}` boot 1: every append but the test's two failed Always (the read and the write) must land",
             scenario.name
         ));
     }
-    if serial.matches("PERMISSION picker action=").count() != 12 {
+    if serial.matches("PERMISSION picker action=").count() != 13 {
         return Err(format!(
-            "`{}` boot 1: twelve pickers expected (once, deny, the unlogged Always and its retry, always, the write, the two escaped reads, the full record's two, the other file picked, the locked list)",
+            "`{}` boot 1: thirteen pickers expected (once, deny, the unlogged Always and its retry, the unlogged write, always, the write, the two escaped reads, the full record's two, the other file picked, the locked list)",
             scenario.name
         ));
     }
