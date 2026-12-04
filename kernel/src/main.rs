@@ -749,7 +749,7 @@ extern "C" fn _kernel_start() -> ! {
     #[cfg(feature = "kernel-rng")]
     {
         rng::init();
-        serial_println!("[ kernel ] rng: CSPRNG initialized (ChaCha20 DRBG, RDRAND + jitter)");
+        serial_println!("[ kernel ] rng: CSPRNG initialized (ChaCha20 DRBG)");
     }
 
     // Phase 7.5 BUILD-V (ISC-1): parse the ACPI DMAR table now that the HHDM and

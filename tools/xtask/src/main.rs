@@ -8581,6 +8581,9 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // OT-66 L1: sign-in's salts, account id and recovery code come from
     // SYS_GETRANDOM (the boot-seeded CSPRNG); with the WM's `login`.
     "kernel-rng",
+    // OT-122/OT-123: seed it from the credited sources (the jitter source
+    // with SP 800-90B health tests; RDRAND per `rng::seed_logic`'s policy).
+    "rng-jitter-seed",
     // OT-66 L2: Super+L and the activity bit in the SAK latch, so the
     // signed-in session locks (on the chord, and when idle).
     "sak-lock",

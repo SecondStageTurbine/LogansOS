@@ -407,6 +407,16 @@ serial-stdin = []
 # bit-for-bit today (the Rule-1 kill-switch, ISC-4). Keeping optional +
 # default-off prevents dep unification with no_std userland (#243 trap).
 kernel-rng = ["dep:chacha20", "dep:sha2"]
+# OT-122/OT-123 (docs/THINK-2026-12-04-lenovo-80e3-bringup.md §4.1): seed the
+# DRBG from the credited sources in `rng::seed_logic` (the jitter source with
+# its SP 800-90B health tests; RDRAND self-tested, credited per the policy
+# there). OFF ⇒ the previous construction (RDRAND XOR timer samples), with
+# only the OT-122 fixes (CPUID check, all-ones rejected): the kill-switch.
+rng-jitter-seed = ["kernel-rng"]
+# Test witness for the CI RNG boot (scripts/ci/rng-seed-boot.sh): every
+# credited source reports disabled, so the kernel must fail closed by name.
+# Never in an image (`rng/mod.rs` refuses it beside `product`).
+rng-fail-closed-witness = ["rng-jitter-seed"]
 # OT-90 (THINK docs/THINK-2026-10-27-ot90-shutdown-restart.md): power-off and
 # restart. P2: `acpi::power` decodes \_S5 at boot, caches the plan, and runs the
 # S5 write and the reset chain, entered from the ot90_* scenarios only. OFF by

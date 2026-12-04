@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Host KATs for `kernel/src/rng/seed_logic.rs` (OT-122 / OT-123): the RDRAND
+//! credit policy, the RDRAND self-test, the jitter source's SP 800-90B health
+//! tests and the fail-closed verdict.
+//!
+//! The real module is mounted through `#[path]`, so these tests exercise the
+//! exact code the kernel runs. Independent oracles, written out by hand rather
+//! than computed from the code under test:
+//! - the CPUID words of the target CPU, an AMD A8-6410, copied from the raw
+//!   InstLatx64 dump `AuthenticAMD/AuthenticAMD0730F01_K16_Beema_CPUID.txt`
+//!   (github.com/InstLatx64/InstLatx64 at `17be9a9`):
+//!   `CPUID 00000000: 0000000D-68747541-444D4163-69746E65` and
+//!   `CPUID 00000001: 00730F01-00040800-7ED8220B-178BFBFF` (EAX-EBX-ECX-EDX);
+//! - the vendor strings' little-endian words ("Genu" "ineI" "ntel");
+//! - the health-test cutoffs, restated from jitterentropy-library's raw
+//!   `src/jitterentropy-health.c` / `.h` and `jitterentropy.h` at `fbbe36ed`
+//!   (BSD-3-Clause side): osr 3, RCT 30·osr / 60·osr, APT window 512 with
+//!   `jent_apt_cutoff_lookup[2]` = 459 and `..._permanent_lookup[2]` = 479,
+//!   (256 + 65)·osr samples per 256-bit output.
+
+#![allow(dead_code)]
+
+#[path = "../../../kernel/src/rng/seed_logic.rs"]
+mod seed_logic;
+
+#[cfg(test)]
+mod tests {
+    use super::seed_logic::*;
+
+    /// The A8-6410 from its raw CPUID words (leaf 0: EAX, EBX, EDX, ECX in
+    /// the order `from_cpuid` takes them; leaf 1: EAX, ECX).
+    fn a8_6410() -> CpuInfo {
+        CpuInfo::from_cpuid(
+            0x0000_000D,
+            0x6874_7541,
+            0x6974_6E65,
+            0x444D_4163,
+            Some((0x0073_0F01, 0x7ED8_220B)),
+        )
+    }
+
+    /// "GenuineIntel": EBX "Genu", EDX "ineI", ECX "ntel"; leaf-1 EAX of a
+    /// family-6 part, ECX with bit 30 (RDRAND) set.
+    fn intel() -> CpuInfo {
+        CpuInfo::from_cpuid(
+            0x16,
+            0x756E_6547,
+            0x4965_6E69,
+            0x6C65_746E,
+            Some((0x0009_06EA, 1 << 30)),
+        )
+    }
+
+    /// An AMD Zen part: base family 0xF + extended 0x8 = 0x17.
+    fn zen() -> CpuInfo {
+        CpuInfo::from_cpuid(
+            0x0D,
+            0x6874_7541,
+            0x6974_6E65,
+            0x444D_4163,
+            Some((0x0080_0F11, 1 << 30)),
+        )
+    }
+
+    #[test]
+    fn constants_match_jitterentropy() {
+        assert_eq!(OSR, 3);
+        assert_eq!(SAMPLES_PER_SEED, 963);
+        assert_eq!(RCT_CUTOFF, 90);
+        assert_eq!(RCT_CUTOFF_PERMANENT, 180);
+        assert_eq!(APT_WINDOW, 512);
+        assert_eq!(APT_CUTOFF, 459);
+        assert_eq!(APT_CUTOFF_PERMANENT, 479);
+        assert_eq!(STARTUP_SAMPLES, 1024);
+    }
+
+    #[test]
+    fn decodes_the_a8_6410() {
+        let cpu = a8_6410();
+        assert_eq!(cpu.vendor, Vendor::Amd);
+        assert_eq!(cpu.family, 0x16);
+        assert!(cpu.rdrand, "the A8-6410 reports RDRAND (1.ECX bit 30)");
+    }
+
+    #[test]
+    fn decodes_intel_and_zen() {
+        assert_eq!(intel().vendor, Vendor::Intel);
+        assert_eq!(intel().family, 6);
+        assert_eq!(zen().vendor, Vendor::Amd);
+        assert_eq!(zen().family, 0x17);
+        let other = CpuInfo::from_cpuid(0x0D, 1, 2, 3, Some((0x0073_0F01, 1 << 30)));
+        assert_eq!(other.vendor, Vendor::Other);
+    }
+
+    #[test]
+    fn no_leaf_1_means_no_rdrand() {
+        let cpu = CpuInfo::from_cpuid(
+            0,
+            0x6874_7541,
+            0x6974_6E65,
+            0x444D_4163,
+            Some((0x0073_0F01, 1 << 30)),
+        );
+        assert!(!cpu.rdrand);
+        let cpu = CpuInfo::from_cpuid(0x0D, 0x6874_7541, 0x6974_6E65, 0x444D_4163, None);
+        assert!(!cpu.rdrand);
+    }
+
+    #[test]
+    fn credit_policy() {
+        // The one switch J.c.'s answer flips.
+        assert_eq!(rdrand_credited(&a8_6410()), RDRAND_CREDIT_PRE_ZEN_AMD);
+        assert!(
+            !RDRAND_CREDIT_PRE_ZEN_AMD,
+            "default: mixed in, not credited, on AMD below 17h"
+        );
+        assert!(rdrand_credited(&intel()));
+        assert!(rdrand_credited(&zen()));
+        let fam15 = CpuInfo {
+            vendor: Vendor::Amd,
+            family: 0x15,
+            rdrand: true,
+        };
+        assert!(!rdrand_credited(&fam15));
+        let no_rdrand = CpuInfo {
+            rdrand: false,
+            ..intel()
+        };
+        assert!(!rdrand_credited(&no_rdrand));
+    }
+
+    #[test]
+    fn rdrand_word_validity() {
+        assert!(rdrand_word_ok(1, 0x0123_4567_89ab_cdef));
+        assert!(
+            !rdrand_word_ok(0, 0x0123_4567_89ab_cdef),
+            "CF=0 is an underflow"
+        );
+        assert!(
+            !rdrand_word_ok(1, u64::MAX),
+            "all-ones with CF=1 is the AMD resume failure"
+        );
+        assert!(rdrand_word_ok(1, 0), "zero with CF=1 is a valid value");
+    }
+
+    #[test]
+    fn rdrand_selftest_cases() {
+        let distinct = [
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(8),
+        ];
+        assert_eq!(rdrand_selftest(&distinct), RdrandStatus::Ok);
+
+        let mut all_ones = distinct;
+        all_ones[3] = Some(u64::MAX);
+        assert_eq!(rdrand_selftest(&all_ones), RdrandStatus::DrawFailed);
+
+        let mut missing = distinct;
+        missing[7] = None;
+        assert_eq!(rdrand_selftest(&missing), RdrandStatus::DrawFailed);
+
+        let stuck = [Some(9); 8];
+        assert_eq!(
+            rdrand_selftest(&stuck),
+            RdrandStatus::Repeats { changes: 0 }
+        );
+
+        // Exactly five changes of seven passes; four does not.
+        let five = [
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+        ];
+        assert_eq!(rdrand_selftest(&five), RdrandStatus::Ok);
+        let four = [
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+        ];
+        assert_eq!(rdrand_selftest(&four), RdrandStatus::Repeats { changes: 4 });
+    }
+
+    #[test]
+    fn gcd_cases() {
+        assert_eq!(gcd(0, 0), 0);
+        assert_eq!(gcd(0, 12), 12);
+        assert_eq!(gcd(64, 192), 64);
+        assert_eq!(gcd(17, 5), 1);
+    }
+
+    /// A deterministic jittery stream (an LCG mapped to 100..1100).
+    fn jittery(n: usize) -> impl Iterator<Item = u64> {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        (0..n).map(move |_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            100 + (x >> 33) % 1000
+        })
+    }
+
+    #[test]
+    fn a_jittery_stream_passes() {
+        let mut h = Health::new();
+        let mut good = 0;
+        for d in jittery(20_000) {
+            match h.insert(d) {
+                Ok(Sample::Good) => good += 1,
+                Ok(_) => {}
+                Err(f) => panic!("unexpected failure {f:?}"),
+            }
+        }
+        assert!(good > 19_000, "good={good}");
+    }
+
+    #[test]
+    fn the_first_two_deltas_only_prime() {
+        let mut h = Health::new();
+        assert_eq!(h.insert(5), Ok(Sample::Prime));
+        assert_eq!(h.insert(9), Ok(Sample::Prime));
+        // delta 20, delta2 11, delta3 7: all non-zero.
+        assert_eq!(h.insert(20), Ok(Sample::Good));
+    }
+
+    #[test]
+    fn a_constant_timer_trips_the_rct_at_90() {
+        let mut h = Health::new();
+        assert_eq!(h.insert(7), Ok(Sample::Prime));
+        assert_eq!(h.insert(7), Ok(Sample::Prime));
+        for i in 1..RCT_CUTOFF {
+            assert_eq!(h.insert(7), Ok(Sample::Stuck), "stuck sample {i}");
+        }
+        assert_eq!(
+            h.insert(7),
+            Err(HealthFailure::Rct {
+                permanent: false,
+                count: 90
+            })
+        );
+    }
+
+    #[test]
+    fn the_rct_turns_permanent_at_180() {
+        let mut h = Health::new();
+        let mut last = None;
+        for _ in 0..(2 + RCT_CUTOFF_PERMANENT) {
+            last = Some(h.insert(7));
+        }
+        assert_eq!(
+            last,
+            Some(Err(HealthFailure::Rct {
+                permanent: true,
+                count: 180
+            }))
+        );
+    }
+
+    #[test]
+    fn a_good_sample_resets_the_rct() {
+        let mut h = Health::new();
+        h.insert(7).unwrap();
+        h.insert(7).unwrap();
+        for _ in 0..80 {
+            assert_eq!(h.insert(7), Ok(Sample::Stuck));
+        }
+        // 7 → 50 → 13: delta2 43, delta3 (-37 - 43) both non-zero.
+        assert_eq!(h.insert(50), Ok(Sample::Good));
+        assert_eq!(h.insert(13), Ok(Sample::Good));
+        for _ in 0..80 {
+            assert!(h.insert(13).is_ok());
+        }
+        assert_eq!(h.rct_max, 80);
+    }
+
+    /// Nine copies of one value then a varying one: runs of stuck samples
+    /// far below the RCT cutoff, but the value fills 90% of each APT window.
+    #[test]
+    fn a_dominant_value_trips_the_apt_at_459() {
+        let mut h = Health::new();
+        let mut y = 1000u64;
+        let mut result = None;
+        'outer: for _ in 0..200 {
+            for _ in 0..9 {
+                if let Err(f) = h.insert(5) {
+                    result = Some(f);
+                    break 'outer;
+                }
+            }
+            y += 13;
+            if let Err(f) = h.insert(y) {
+                result = Some(f);
+                break 'outer;
+            }
+        }
+        assert_eq!(
+            result,
+            Some(HealthFailure::Apt {
+                permanent: false,
+                count: 459
+            })
+        );
+        assert!(h.rct_max < RCT_CUTOFF);
+    }
+
+    #[test]
+    fn health_failure_names() {
+        let f = HealthFailure::Apt {
+            permanent: true,
+            count: 479,
+        };
+        assert_eq!(f.test(), "apt-permanent");
+        assert!(f.permanent());
+        assert_eq!(f.count(), 479);
+        let f = HealthFailure::Rct {
+            permanent: false,
+            count: 90,
+        };
+        assert_eq!(f.test(), "rct");
+        assert!(!f.permanent());
+    }
+
+    #[test]
+    fn a8_boots_on_jitter_alone() {
+        let inputs = SeedInputs {
+            cpu: a8_6410(),
+            rdrand: RdrandStatus::Ok,
+            jitter: JitterStatus::Ok,
+        };
+        assert_eq!(
+            seed_decision(inputs),
+            Ok(Credited {
+                rdrand: false,
+                jitter: true
+            })
+        );
+    }
+
+    #[test]
+    fn a8_fails_closed_when_jitter_fails_and_names_the_test() {
+        let inputs = SeedInputs {
+            cpu: a8_6410(),
+            rdrand: RdrandStatus::Ok,
+            jitter: JitterStatus::Failed(HealthFailure::Apt {
+                permanent: true,
+                count: 479,
+            }),
+        };
+        let err = seed_decision(inputs).expect_err("RDRAND alone is not credited on family 16h");
+        assert_eq!(
+            err.reason().to_string(),
+            "no credited entropy source: jitter=FAIL apt-permanent count=479 rdrand=ok,not-credited cpu=amd family=0x16"
+        );
+    }
+
+    #[test]
+    fn starved_jitter_is_named() {
+        let inputs = SeedInputs {
+            cpu: a8_6410(),
+            rdrand: RdrandStatus::Absent,
+            jitter: JitterStatus::Starved {
+                good: 12,
+                total: 7704,
+            },
+        };
+        assert_eq!(
+            seed_decision(inputs).unwrap_err().reason().to_string(),
+            "no credited entropy source: jitter=FAIL starved good=12 of 7704 rdrand=absent cpu=amd family=0x16"
+        );
+    }
+
+    #[test]
+    fn intel_boots_on_rdrand_when_jitter_fails() {
+        let inputs = SeedInputs {
+            cpu: intel(),
+            rdrand: RdrandStatus::Ok,
+            jitter: JitterStatus::Failed(HealthFailure::Rct {
+                permanent: true,
+                count: 180,
+            }),
+        };
+        assert_eq!(
+            seed_decision(inputs),
+            Ok(Credited {
+                rdrand: true,
+                jitter: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_rdrand_selftest_is_not_credited_even_on_intel() {
+        let inputs = SeedInputs {
+            cpu: intel(),
+            rdrand: RdrandStatus::Repeats { changes: 2 },
+            jitter: JitterStatus::Disabled,
+        };
+        assert_eq!(
+            seed_decision(inputs).unwrap_err().reason().to_string(),
+            "no credited entropy source: jitter=disabled rdrand=repeats(changes=2) cpu=intel family=0x6"
+        );
+    }
+
+    #[test]
+    fn every_source_off_fails_closed() {
+        let inputs = SeedInputs {
+            cpu: a8_6410(),
+            rdrand: RdrandStatus::Absent,
+            jitter: JitterStatus::Disabled,
+        };
+        assert_eq!(
+            seed_decision(inputs).unwrap_err().reason().to_string(),
+            "no credited entropy source: jitter=disabled rdrand=absent cpu=amd family=0x16"
+        );
+    }
+}
