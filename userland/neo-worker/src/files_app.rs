@@ -90,6 +90,8 @@ const EVENTS_PER_PASS: usize = 64;
 /// One `readdir` call's buffer: a whole folder's dirents fit (64 of at most
 /// 16 + 47 bytes).
 const READDIR_BUF: usize = 64 * 64;
+/// The most one `sys_read` takes (the kernel's `MAX_FILE_IO`).
+const READ_MAX: usize = 4096;
 
 pub fn run() -> i32 {
     // The root: one directory cap, or Files has nothing to show.
@@ -531,37 +533,89 @@ impl Volume {
     }
 }
 
+/// A folder's handle, with the path and rights it was opened with: F0's
+/// `readdir` is `ESTALE` once the folder changed by any path but this handle
+/// (Files' own paste creates by path), which `files-core` would read as the
+/// folder having moved. On `ESTALE` at a listing's start the adapter reopens
+/// the path once: a folder still there lists, one moved away fails the
+/// reopen and stays `Stale`.
+pub struct Dir {
+    fd: core::cell::Cell<u32>,
+    path: String,
+    rights: Rights,
+}
+
+impl Dir {
+    fn handle(&self) -> FileHandle {
+        FileHandle(self.fd.get())
+    }
+}
+
 fn rights(r: Rights) -> FileRights {
     FileRights(r.0)
 }
 
-fn errno(ret: i64) -> Result<(), FsError> {
+fn errno(op: &[u8], ret: i64) -> Result<(), FsError> {
     if ret < 0 {
-        Err(FsError::from_errno(ret))
+        Err(failed(op, ret))
     } else {
         Ok(())
     }
 }
 
+/// A failed F0 call, logged with its errno (the scenarios' diagnostic: the
+/// window shows `files-core`'s message, the log says which call and why).
+fn failed(op: &[u8], ret: i64) -> FsError {
+    let mut line: Vec<u8> = Vec::from(&b"FILES fs "[..]);
+    line.extend_from_slice(op);
+    line.extend_from_slice(b" errno=-");
+    push_dec(&mut line, ret.unsigned_abs());
+    log(&line);
+    FsError::from_errno(ret)
+}
+
 impl Fs for Volume {
-    type Dir = FileHandle;
+    type Dir = Dir;
     type File = FileHandle;
 
-    fn open_dir(&mut self, path: &[String], r: Rights) -> Result<FileHandle, FsError> {
-        let at = self.at(path);
-        libneo::sys_open(at, libneo::OPEN_ROOT_TEMPORARY, rights(r)).map_err(FsError::from_errno)
+    /// A folder opens as a K1b scope (`OPEN_SCOPE_DIR`): only a scope's
+    /// handle carries WRITE, which F0's mutations check on the directory
+    /// handle (a plain open of a directory with WRITE is `TypeForbidden`).
+    /// The kernel bounds it by Files' root scope, as every open.
+    fn open_dir(&mut self, path: &[String], r: Rights) -> Result<Dir, FsError> {
+        let at = String::from(self.at(path));
+        let fd = libneo::sys_open(&at, libneo::OPEN_SCOPE_DIR, rights(r))
+            .map_err(|e| failed(b"open_dir", e))?;
+        Ok(Dir {
+            fd: core::cell::Cell::new(fd.0),
+            path: at,
+            rights: r,
+        })
     }
 
     fn readdir(
         &mut self,
-        dir: &FileHandle,
+        dir: &Dir,
         cursor: &mut u64,
         out: &mut Vec<DirEntry>,
     ) -> Result<usize, FsError> {
         let mut buf = alloc::vec![0u8; READDIR_BUF];
-        let n = libneo::sys_readdir(*dir, &mut buf, cursor);
+        let mut n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
+        if n == libneo::ESTALE && *cursor == 0 {
+            log(b"FILES fs readdir stale; reopening by path");
+            match libneo::sys_open(&dir.path, libneo::OPEN_SCOPE_DIR, rights(dir.rights)) {
+                Ok(fresh) => {
+                    let _ = libneo::sys_close(dir.handle());
+                    dir.fd.set(fresh.0);
+                    n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
+                }
+                Err(e) => {
+                    let _ = failed(b"reopen", e);
+                }
+            }
+        }
         if n < 0 {
-            return Err(FsError::from_errno(n));
+            return Err(failed(b"readdir", n));
         }
         let mut off = 0usize;
         let mut added = 0usize;
@@ -585,10 +639,13 @@ impl Fs for Volume {
         Ok(added)
     }
 
-    fn stat_at(&mut self, dir: &FileHandle, name: &str) -> Result<Stat, FsError> {
+    fn stat_at(&mut self, dir: &Dir, name: &str) -> Result<Stat, FsError> {
         use libneo::stat_at::{self, StatAt};
         let mut out = [0u8; stat_at::LEN];
-        errno(libneo::sys_stat_at(*dir, name.as_bytes(), &mut out))?;
+        errno(
+            b"stat_at",
+            libneo::sys_stat_at(dir.handle(), name.as_bytes(), &mut out),
+        )?;
         let s = StatAt::decode(&out).ok_or(FsError::Io)?;
         Ok(Stat {
             kind: match s.kind {
@@ -602,27 +659,30 @@ impl Fs for Volume {
         })
     }
 
-    fn mkdir_at(&mut self, dir: &FileHandle, name: &str) -> Result<(), FsError> {
-        errno(libneo::sys_mkdir_at(*dir, name.as_bytes()))
+    fn mkdir_at(&mut self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        errno(
+            b"mkdir_at",
+            libneo::sys_mkdir_at(dir.handle(), name.as_bytes()),
+        )
     }
 
-    fn unlink_at(&mut self, dir: &FileHandle, name: &str) -> Result<(), FsError> {
-        errno(libneo::sys_unlink_at(*dir, name.as_bytes()))
+    fn unlink_at(&mut self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        errno(
+            b"unlink_at",
+            libneo::sys_unlink_at(dir.handle(), name.as_bytes()),
+        )
     }
 
-    fn rename_at(
-        &mut self,
-        dir: &FileHandle,
-        name: &str,
-        to: &FileHandle,
-        to_name: &str,
-    ) -> Result<(), FsError> {
-        errno(libneo::sys_rename_at(
-            *dir,
-            name.as_bytes(),
-            *to,
-            to_name.as_bytes(),
-        ))
+    fn rename_at(&mut self, dir: &Dir, name: &str, to: &Dir, to_name: &str) -> Result<(), FsError> {
+        errno(
+            b"rename_at",
+            libneo::sys_rename_at(
+                dir.handle(),
+                name.as_bytes(),
+                to.handle(),
+                to_name.as_bytes(),
+            ),
+        )
     }
 
     fn open_file(
@@ -637,24 +697,28 @@ impl Fs for Volume {
             libneo::OPEN_ROOT_TEMPORARY
         };
         let at = self.at(path);
-        libneo::sys_open(at, flags, rights(r)).map_err(FsError::from_errno)
+        let op: &[u8] = if create { b"create" } else { b"open_file" };
+        libneo::sys_open(at, flags, rights(r)).map_err(|e| failed(op, e))
     }
 
     fn read(&mut self, file: &FileHandle, buf: &mut [u8]) -> Result<usize, FsError> {
-        let n = libneo::sys_read(*file, buf);
+        // The kernel reads at most READ_MAX bytes a call (`MAX_FILE_IO`;
+        // more is EINVAL); files-core reads on until 0.
+        let take = buf.len().min(READ_MAX);
+        let n = libneo::sys_read(*file, &mut buf[..take]);
         if n < 0 {
-            Err(FsError::from_errno(n))
+            Err(failed(b"read", n))
         } else {
             Ok(n as usize)
         }
     }
 
     fn replace(&mut self, file: &FileHandle, bytes: &[u8]) -> Result<(), FsError> {
-        errno(libneo::sys_file_replace(*file, bytes))
+        errno(b"replace", libneo::sys_file_replace(*file, bytes))
     }
 
-    fn close_dir(&mut self, dir: FileHandle) {
-        let _ = libneo::sys_close(dir);
+    fn close_dir(&mut self, dir: Dir) {
+        let _ = libneo::sys_close(dir.handle());
     }
 
     fn close_file(&mut self, file: FileHandle) {

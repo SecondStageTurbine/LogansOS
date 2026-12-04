@@ -98,7 +98,7 @@ files-desktop-resize = ["files-app"]
 # Test only: the first "open with" asks for rights beyond the editor's
 # manifest, the second names the terminal (an app that takes no file); the
 # broker must refuse both.
-files-open-with-refusal-test = ["files-app", "libneo/atrium-terminal"]
+files-open-with-refusal-test = ["files-app"]
 # The terminal parks in SYS_WAIT_ANY between wakes (for an image whose WM and
 # Arthur park too, `desktop-park`); off, it scans and yields each pass.
 terminal-park = ["terminal-app"]

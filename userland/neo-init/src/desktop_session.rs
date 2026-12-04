@@ -5428,12 +5428,27 @@ mod apps {
         /// is in renamed away from it).
         #[cfg(feature = "files-stale-test")]
         pub fn rename_stale() {
-            let Ok(dir) = libneo::sys_open(
-                "/neofs",
-                libneo::OPEN_ROOT_TEMPORARY,
-                libneo::FileRights::LOOKUP.union(libneo::FileRights::WRITE),
-            ) else {
+            // Once: the first time Files leaves the front.
+            static DONE: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if DONE.swap(true, core::sync::atomic::Ordering::Relaxed) {
                 return;
+            }
+            // A scope: only a scope's handle carries the WRITE F0 checks.
+            let dir = match libneo::sys_open(
+                "/neofs",
+                libneo::OPEN_SCOPE_DIR,
+                libneo::FileRights::LOOKUP.union(libneo::FileRights::WRITE),
+            ) {
+                Ok(dir) => dir,
+                Err(errno) => {
+                    super::super::Line::new()
+                        .s(b"DESKTOP files stale open errno=")
+                        .i(errno)
+                        .s(b"\n")
+                        .emit();
+                    return;
+                }
             };
             let ret = libneo::sys_rename_at(dir, b"stale", dir, b"moved");
             let _ = libneo::sys_close(dir);

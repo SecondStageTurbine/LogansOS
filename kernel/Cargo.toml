@@ -1293,6 +1293,12 @@ neo-test-desktop-terminal-flood-boot = ["neo-test-desktop-pointer", "neo-test-ap
 # (not text, a read-only view, the cap).
 neo-test-desktop-editor-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open"]
 neo-test-desktop-editor-refusals-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open"]
+# OT-88 F1b: Files. The editor scenarios' kernel (try-sends, file caps by
+# grant, SYS_FILE_REPLACE for the editor's save and Files' paste, cap-rooted
+# open for Files' one root scope) plus F0's calls (`neofs-dir-ops`: mkdir,
+# unlink, rename and stat at a directory handle).
+neo-test-desktop-files-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
+neo-test-desktop-files-open-with-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
 # The WM-liveness legs (app-model THINK §2.3 items 7, 8): a probe app that
 # never receives its reply, one that never finishes its handshake, and one
 # that exits between a request and the reply. A0k's tries keep

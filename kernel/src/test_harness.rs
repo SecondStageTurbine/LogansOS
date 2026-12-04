@@ -628,6 +628,12 @@ const SCENARIO: &str = "desktop_terminal_flood_boot";
 const SCENARIO: &str = "desktop_editor_boot";
 #[cfg(feature = "neo-test-desktop-editor-refusals-boot")]
 const SCENARIO: &str = "desktop_editor_refusals_boot";
+/// OT-88 F1b: the pointer session with Files (and, for "open with", the
+/// editor) as clients.
+#[cfg(feature = "neo-test-desktop-files-boot")]
+const SCENARIO: &str = "desktop_files_boot";
+#[cfg(feature = "neo-test-desktop-files-open-with-boot")]
+const SCENARIO: &str = "desktop_files_open_with_boot";
 #[cfg(feature = "neo-test-desktop-apps-hang-boot")]
 const SCENARIO: &str = "desktop_apps_hang_boot";
 #[cfg(feature = "neo-test-desktop-apps-stall-boot")]
@@ -734,6 +740,10 @@ const DESKTOP_PASS: &str = "desktop_terminal_echo_boot=ok view=home clients=arth
 const DESKTOP_PASS: &str = "desktop_terminal_flood_boot=ok view=home clients=arthur,terminal flood=10MiB end_process=mid_flood terminal=lives_on";
 #[cfg(feature = "neo-test-desktop-editor-boot")]
 const DESKTOP_PASS: &str = "desktop_editor_boot=ok view=home clients=arthur,editor file=handed_at_launch save=w1_file_replace prompt=cancel_dontsave_save reopen=bytes_and_window_digest editor_end=exit_0";
+#[cfg(feature = "neo-test-desktop-files-boot")]
+const DESKTOP_PASS: &str = "desktop_files_boot=ok view=home clients=arthur,files root=one_scope ops=new_folder,rename,copy,delete stale=nearest_ancestor files_end=exit_0";
+#[cfg(feature = "neo-test-desktop-files-open-with-boot")]
+const DESKTOP_PASS: &str = "desktop_files_open_with_boot=ok view=home clients=arthur,files,editor open_with=one_file_handle refusals=rights,module save=seen_in_listing files_end=exit_0";
 #[cfg(feature = "neo-test-desktop-editor-refusals-boot")]
 const DESKTOP_PASS: &str = "desktop_editor_refusals_boot=ok view=home clients=arthur,editor not_text=refused read_only=view_save_unavailable cap=edit_refused_whole file_unchanged=readback";
 #[cfg(feature = "neo-test-desktop-apps-fault-boot")]
