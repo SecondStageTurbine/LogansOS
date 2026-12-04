@@ -1,0 +1,298 @@
+{
+  "inventory_version": 1,
+  "crate": "pq-core",
+  "feature": "pq",
+  "scope": "The algorithms and crates userland/pq-core adds with `pq` on, resolved for an x86-64 host. tools/pq-logic-tests fails when the crate's closure and this list differ in either direction. A new entry, or a version change, is a re-qualification.",
+  "algorithms": [
+    {
+      "name": "ML-KEM-768",
+      "standard": "FIPS 203",
+      "purpose": "key encapsulation",
+      "status": "offered",
+      "suite_id": "0x0201",
+      "sizes": {
+        "private_seed": 64,
+        "encapsulation_key": 1184,
+        "ciphertext": 1088,
+        "shared_secret": 32
+      }
+    },
+    {
+      "name": "ML-DSA-87",
+      "standard": "FIPS 204",
+      "purpose": "signature, pure, with context",
+      "status": "offered",
+      "suite_id": "0x0102",
+      "sizes": {
+        "private_seed": 32,
+        "verifying_key": 2592,
+        "signature": 4627,
+        "signing_randomness": 32,
+        "max_context": 255
+      }
+    },
+    {
+      "name": "SHA3-256",
+      "standard": "FIPS 202",
+      "purpose": "inside ML-KEM (H)",
+      "status": "internal"
+    },
+    {
+      "name": "SHA3-512",
+      "standard": "FIPS 202",
+      "purpose": "inside ML-KEM (G)",
+      "status": "internal"
+    },
+    {
+      "name": "SHAKE128",
+      "standard": "FIPS 202",
+      "purpose": "inside ML-KEM and ML-DSA (matrix expansion)",
+      "status": "internal"
+    },
+    {
+      "name": "SHAKE256",
+      "standard": "FIPS 202",
+      "purpose": "inside ML-KEM and ML-DSA (sampling, hashing)",
+      "status": "internal"
+    },
+    {
+      "name": "Keccak-f[1600]",
+      "standard": "FIPS 202",
+      "purpose": "the permutation under SHA-3 and SHAKE",
+      "status": "internal"
+    },
+    {
+      "name": "ML-KEM-512",
+      "standard": "FIPS 203",
+      "purpose": "none",
+      "status": "in the backend's source, not instantiated by pq-core"
+    },
+    {
+      "name": "ML-KEM-1024",
+      "standard": "FIPS 203",
+      "purpose": "none",
+      "status": "in the backend's source, not instantiated by pq-core"
+    },
+    {
+      "name": "ML-DSA-44",
+      "standard": "FIPS 204",
+      "purpose": "none",
+      "status": "in the backend's source, not instantiated by pq-core"
+    },
+    {
+      "name": "ML-DSA-65",
+      "standard": "FIPS 204",
+      "purpose": "none",
+      "status": "in the backend's source, not instantiated by pq-core"
+    }
+  ],
+  "linked": [
+    {
+      "name": "ml-kem",
+      "version": "0.3.4",
+      "role": "primitive",
+      "provides": [
+        "ML-KEM-768",
+        "ML-KEM-512",
+        "ML-KEM-1024"
+      ]
+    },
+    {
+      "name": "ml-dsa",
+      "version": "0.1.2",
+      "role": "primitive",
+      "provides": [
+        "ML-DSA-87",
+        "ML-DSA-44",
+        "ML-DSA-65"
+      ]
+    },
+    {
+      "name": "module-lattice",
+      "version": "0.2.4",
+      "role": "primitive-support",
+      "provides": []
+    },
+    {
+      "name": "sha3",
+      "version": "0.12.0",
+      "role": "hash",
+      "provides": [
+        "SHA3-256",
+        "SHA3-512"
+      ]
+    },
+    {
+      "name": "shake",
+      "version": "0.1.0",
+      "role": "hash",
+      "provides": [
+        "SHAKE128",
+        "SHAKE256"
+      ]
+    },
+    {
+      "name": "keccak",
+      "version": "0.2.2",
+      "role": "hash",
+      "provides": [
+        "Keccak-f[1600]"
+      ]
+    },
+    {
+      "name": "sponge-cursor",
+      "version": "0.1.0",
+      "role": "hash-support",
+      "provides": []
+    },
+    {
+      "name": "digest",
+      "version": "0.11.3",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "crypto-common",
+      "version": "0.2.2",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "kem",
+      "version": "0.3.0",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "signature",
+      "version": "3.0.0",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "rand_core",
+      "version": "0.10.1",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "ctutils",
+      "version": "0.4.8",
+      "role": "constant-time",
+      "provides": []
+    },
+    {
+      "name": "cmov",
+      "version": "0.5.4",
+      "role": "constant-time",
+      "provides": []
+    },
+    {
+      "name": "zeroize",
+      "version": "1.8.2",
+      "role": "erasure",
+      "provides": []
+    },
+    {
+      "name": "hybrid-array",
+      "version": "0.4.15",
+      "role": "support",
+      "provides": []
+    },
+    {
+      "name": "typenum",
+      "version": "1.20.1",
+      "role": "support",
+      "provides": []
+    },
+    {
+      "name": "num-traits",
+      "version": "0.2.19",
+      "role": "support",
+      "provides": []
+    },
+    {
+      "name": "cfg-if",
+      "version": "1.0.4",
+      "role": "support",
+      "provides": []
+    }
+  ],
+  "lockfile_only": [
+    {
+      "name": "pkcs8",
+      "version": "0.11.0",
+      "why_not_linked": "ml-kem and ml-dsa `pkcs8` feature, off"
+    },
+    {
+      "name": "spki",
+      "version": "0.8.1",
+      "why_not_linked": "under pkcs8"
+    },
+    {
+      "name": "der",
+      "version": "0.8.3",
+      "why_not_linked": "under pkcs8"
+    },
+    {
+      "name": "const-oid",
+      "version": "0.10.3",
+      "why_not_linked": "under pkcs8"
+    },
+    {
+      "name": "base64ct",
+      "version": "1.8.3",
+      "why_not_linked": "under pkcs8 (PEM)"
+    },
+    {
+      "name": "block-buffer",
+      "version": "0.12.1",
+      "why_not_linked": "digest `block-api` feature, off"
+    },
+    {
+      "name": "cpufeatures",
+      "version": "0.3.0",
+      "why_not_linked": "keccak, aarch64 only"
+    },
+    {
+      "name": "libc",
+      "version": "0.2.186",
+      "why_not_linked": "under cpufeatures, aarch64 only"
+    },
+    {
+      "name": "libm",
+      "version": "0.2.16",
+      "why_not_linked": "num-traits `libm` feature, off"
+    },
+    {
+      "name": "autocfg",
+      "version": "1.5.1",
+      "why_not_linked": "build script of num-traits"
+    },
+    {
+      "name": "zeroize_derive",
+      "version": "1.4.3",
+      "why_not_linked": "zeroize `derive` feature, off"
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "why_not_linked": "under zeroize_derive"
+    },
+    {
+      "name": "quote",
+      "version": "1.0.45",
+      "why_not_linked": "under zeroize_derive"
+    },
+    {
+      "name": "syn",
+      "version": "2.0.117",
+      "why_not_linked": "under zeroize_derive"
+    },
+    {
+      "name": "unicode-ident",
+      "version": "1.0.24",
+      "why_not_linked": "under zeroize_derive"
+    }
+  ]
+}
