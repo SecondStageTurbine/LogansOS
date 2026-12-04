@@ -23,6 +23,9 @@ members = [
     "userland/files-core",
     "userland/setup-core",
     "userland/action-log-core",
+    # OT-129 rung 0b: post-quantum primitives behind the off-by-default `pq`
+    # feature. No image depends on it.
+    "userland/pq-core",
     "userland/arthur-view-core",
     "userland/template-app",
     "userland/fault-probe",
@@ -60,6 +63,8 @@ members = [
     "tools/fpu-logic-tests",
     "tools/neo-crt-logic-tests",
     "tools/pipe-logic-tests",
+    # OT-129 rung 0b: host KATs, oracle and inventory check for userland/pq-core.
+    "tools/pq-logic-tests",
     "tools/lapic-timer-logic-tests",
     "tools/acpi-timer-logic-tests",
     "tools/acpi-power-logic-tests",
