@@ -22,6 +22,7 @@ members = [
     "userland/i18n-core",
     "userland/setup-core",
     "userland/action-log-core",
+    "userland/picker-core",
     "userland/template-app",
     "userland/fault-probe",
     "userland/neo-std-pal",
