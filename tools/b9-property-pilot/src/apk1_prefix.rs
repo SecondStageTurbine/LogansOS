@@ -4,9 +4,9 @@
 // BEFORE the fix for review finding F2: `decode` accepts a picked path with
 // `..` in it, a relative path, and a path outside `/neofs/`. Nothing may
 // depend on this file but tests/apk1_prefix.rs, which checks whether a
-// property test finds that. The copy is the file's text with two changes:
-// `#![no_std]` reads `#![allow(dead_code)]`, and the last three lines
-// (`pub mod undo;` and `#[cfg(test)] mod tests;`) are gone.
+// property test finds that. The copy is the file's text with four lines
+// removed: `#![no_std]`, and at the end `pub mod undo;` and
+// `#[cfg(test)] mod tests;`.
 //! A0a (`docs/THINK-2026-12-04-arthur-acts.md` §A0.1): the file picker that is
 //! the grant. When Arthur needs a file, the owner picks it in a WM-owned
 //! trusted view, and the pick, not Arthur's request, decides what is lent
@@ -27,8 +27,6 @@
 //!
 //! What a pick confers is fixed by the mode ([`Mode`]); the WM derives the
 //! cap. The suggestion only pre-selects a row: it is never the authority.
-
-#![allow(dead_code)]
 
 extern crate alloc;
 
