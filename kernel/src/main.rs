@@ -62,6 +62,8 @@ mod boot_time;
 mod atrium;
 #[cfg(feature = "model-boot-module")]
 mod boot_modules;
+// OT-123: the `cpu:` / `fb:` boot-identity lines (pure formatting).
+mod boot_identity_logic;
 #[cfg(feature = "boot-time")]
 #[allow(dead_code)]
 mod boot_time_logic;
@@ -548,6 +550,37 @@ fn spawn_neo_init() -> i32 {
     exit_code
 }
 
+/// OT-123: the `cpu:` and `fb:` boot-identity lines (THINK §5 items 2(a), 5).
+fn log_boot_identity() {
+    use crate::boot_identity_logic::{CpuLine, CpuWords, FbLine, FbMode};
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let l0 = __cpuid(0);
+    let l1 = __cpuid(1);
+    let ext_max = __cpuid(0x8000_0000).eax;
+    let words = CpuWords {
+        leaf0: [l0.eax, l0.ebx, l0.edx, l0.ecx],
+        leaf1: [l1.eax, l1.ecx, l1.edx],
+        leaf7_ebx: (l0.eax >= 7).then(|| __cpuid_count(7, 0).ebx),
+        ext7_edx: (ext_max >= 0x8000_0007).then(|| __cpuid(0x8000_0007).edx),
+    };
+    serial_println!("[ kernel ] {}", CpuLine(words));
+    if let Some(fb) = FRAMEBUFFER_REQUEST
+        .response()
+        .and_then(|r| r.framebuffers().iter().next())
+    {
+        let mode = FbMode {
+            width: fb.width,
+            height: fb.height,
+            pitch: fb.pitch,
+            bpp: fb.bpp,
+            red: (fb.red_mask_size, fb.red_mask_shift),
+            green: (fb.green_mask_size, fb.green_mask_shift),
+            blue: (fb.blue_mask_size, fb.blue_mask_shift),
+        };
+        serial_println!("[ kernel ] {}", FbLine(mode));
+    }
+}
+
 fn initialize_framebuffer(required: bool) -> bool {
     let Some(fb_response) = FRAMEBUFFER_REQUEST.response() else {
         if required {
@@ -743,6 +776,9 @@ extern "C" fn _kernel_start() -> ! {
     if initialize_framebuffer(false) {
         drivers::fb::progress::start();
     }
+    // OT-123: name the CPU and the framebuffer mode on screen (the lines
+    // above went to serial only), so a photo from a new machine carries them.
+    log_boot_identity();
 
     // Phase 10.1 BUILD-10.1: initialize the kernel CSPRNG (entropy + ChaCha20 DRBG).
     // Runs after mm::init so serial logging works if RDRAND panics (D6 fail-closed).
