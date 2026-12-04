@@ -4550,9 +4550,6 @@ mod apps {
             }
         }
         apps.front = index;
-        // OT-127: the title band names the client now in front (it said
-        // "Arthur · owned" whatever was in front).
-        retitle(scene, index)?;
         Line::new()
             .s(b"DESKTOP apps front client=")
             .n(index as u64)
@@ -4564,7 +4561,11 @@ mod apps {
         if index != ARTHUR && via == b"launch" {
             super::pointer::hold_sak();
         }
-        Ok(())
+        // OT-127: the title band names the client now in front (it said
+        // "Arthur · owned" whatever was in front). Last: the client already
+        // has the route, and this present must not delay anything the
+        // switch's witnesses order on.
+        retitle(scene, index)
     }
 
     /// L1a.3: an unlock gave the route back to the client in front
