@@ -284,3 +284,108 @@ impl Decoder {
         Some(KeyEvent { usage, pressed })
     }
 }
+
+// ---- The AUX port: a standard PS/2 mouse (`ps2-mouse`; OT-123 item 2(c)) ----
+//
+// The Lenovo 80E3's touchpad (Synaptics or Elantech, on the EC's AUX port)
+// answers as a standard PS/2 mouse until a vendor protocol is negotiated,
+// which we never do: reset, defaults, enable reporting, 3-byte packets.
+// Sources, read for the principle only (no code copied): OSDev "PS/2 Mouse"
+// and "8042 PS/2 Controller"; Linux `drivers/input/mouse/psmouse-base.c`
+// (reset before probing, the bare protocol, sync on byte 0 bit 3) and
+// `drivers/input/serio/i8042.c` (AUX test tolerated as unimplemented on some
+// ECs). Traps and discriminators: the PR body's trap bank.
+
+pub const CMD_ENABLE_PORT2: u8 = 0xA8;
+pub const CMD_TEST_PORT2: u8 = 0xA9;
+/// The next byte written to the data port goes to the AUX device.
+pub const CMD_WRITE_AUX: u8 = 0xD4;
+
+/// AUX device commands and replies.
+pub const AUX_RESET: u8 = 0xFF;
+pub const AUX_SET_DEFAULTS: u8 = 0xF6;
+pub const AUX_GET_ID: u8 = 0xF2;
+pub const AUX_ENABLE_REPORTING: u8 = 0xF4;
+pub const AUX_SELF_TEST_PASSED: u8 = 0xAA;
+/// Device ID of a standard (3-byte packet) PS/2 mouse.
+pub const AUX_ID_STANDARD: u8 = 0x00;
+
+/// The running configuration with the AUX port live: its clock on and its
+/// interrupt (IRQ12) on, on top of [`config_running`].
+pub const fn config_running_with_aux(quiesced: u8) -> u8 {
+    (config_running(quiesced) | CONFIG_PORT2_IRQ) & !CONFIG_PORT2_CLOCK_OFF
+}
+
+/// The configuration that leaves the AUX port as it was before this lane:
+/// clock off, interrupt off (a failed bring-up returns to it).
+pub const fn config_aux_off(config: u8) -> u8 {
+    (config | CONFIG_PORT2_CLOCK_OFF) & !CONFIG_PORT2_IRQ
+}
+
+/// Byte 0 of a standard packet: buttons (bits 0-2), always-one (bit 3), X and
+/// Y signs (bits 4, 5), X and Y overflow (bits 6, 7).
+pub const PKT_ALWAYS_ONE: u8 = 1 << 3;
+const PKT_X_SIGN: u8 = 1 << 4;
+const PKT_Y_SIGN: u8 = 1 << 5;
+const PKT_X_OVERFLOW: u8 = 1 << 6;
+const PKT_Y_OVERFLOW: u8 = 1 << 7;
+
+/// One decoded movement, in screen convention (dy > 0 is down), with the
+/// buttons as the HID boot mouse report has them (bit 0 left, 1 right,
+/// 2 middle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub dx: i16,
+    pub dy: i16,
+    pub buttons: u8,
+}
+
+/// The 3-byte packet assembler.
+/// - A byte 0 without bit 3 set cannot start a packet: it is dropped and
+///   counted as a resync, so a lost byte costs one packet, not every packet
+///   after it.
+/// - A packet with either overflow bit set is dropped (its deltas are
+///   meaningless), counted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MouseDecoder {
+    bytes: [u8; 3],
+    have: usize,
+    pub resyncs: u64,
+    pub overflows: u64,
+}
+
+impl MouseDecoder {
+    pub const fn new() -> Self {
+        MouseDecoder {
+            bytes: [0; 3],
+            have: 0,
+            resyncs: 0,
+            overflows: 0,
+        }
+    }
+
+    pub fn feed(&mut self, byte: u8) -> Option<MouseEvent> {
+        if self.have == 0 && byte & PKT_ALWAYS_ONE == 0 {
+            self.resyncs += 1;
+            return None;
+        }
+        self.bytes[self.have] = byte;
+        self.have += 1;
+        if self.have < 3 {
+            return None;
+        }
+        self.have = 0;
+        let [b0, b1, b2] = self.bytes;
+        if b0 & (PKT_X_OVERFLOW | PKT_Y_OVERFLOW) != 0 {
+            self.overflows += 1;
+            return None;
+        }
+        let dx = i16::from(b1) - if b0 & PKT_X_SIGN != 0 { 256 } else { 0 };
+        let up = i16::from(b2) - if b0 & PKT_Y_SIGN != 0 { 256 } else { 0 };
+        Some(MouseEvent {
+            dx,
+            dy: -up,
+            buttons: b0 & 0x07,
+        })
+    }
+}

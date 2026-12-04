@@ -351,3 +351,118 @@ fn boot_keys_never_reach_the_first_route() {
     );
     assert!(!fresh.any_held());
 }
+
+/// OT-123 item 2(c): the AUX port's configuration transforms and the
+/// standard PS/2 mouse packet decoder. Packets laid out by hand from the
+/// PS/2 mouse packet format (byte 0: L R M 1 Xs Ys Xo Yo, LSB first; bytes
+/// 1 and 2: the low 8 bits of X and Y, Y positive up).
+mod ps2_mouse {
+    use super::i8042_logic::{
+        CONFIG_PORT1_IRQ, CONFIG_PORT2_CLOCK_OFF, CONFIG_PORT2_IRQ, CONFIG_TRANSLATE, MouseDecoder,
+        MouseEvent, config_aux_off, config_quiesced, config_running_with_aux,
+    };
+
+    fn decode(bytes: &[u8]) -> (Vec<MouseEvent>, MouseDecoder) {
+        let mut d = MouseDecoder::new();
+        let out = bytes.iter().filter_map(|&b| d.feed(b)).collect();
+        (out, d)
+    }
+
+    #[test]
+    fn config_with_aux_turns_on_its_clock_and_irq() {
+        // Firmware left both clocks off and both IRQs on, translation on.
+        let quiesced = config_quiesced(0x73);
+        let running = config_running_with_aux(quiesced);
+        assert_eq!(running & CONFIG_PORT1_IRQ, CONFIG_PORT1_IRQ);
+        assert_eq!(running & CONFIG_PORT2_IRQ, CONFIG_PORT2_IRQ);
+        assert_eq!(running & CONFIG_PORT2_CLOCK_OFF, 0);
+        assert_eq!(running & CONFIG_TRANSLATE, CONFIG_TRANSLATE);
+        // Hand-computed: 0x73 = 0111_0011; quiesced clears bits 0, 1, 4 and
+        // sets 6 -> 0110_0000 = 0x60; running with AUX sets 0 and 1 and
+        // clears 5 -> 0100_0011 = 0x43.
+        assert_eq!(quiesced, 0x60);
+        assert_eq!(running, 0x43);
+        assert_eq!(config_aux_off(running), 0x61);
+    }
+
+    #[test]
+    fn right_and_down() {
+        // byte0 = 0x08 (always-one), +7 X, -3 Y (Y up is positive, so -3 is
+        // 3 down): byte0 gets Ys (0x20) and byte2 = 0xFD.
+        let (ev, _) = decode(&[0x28, 0x07, 0xFD]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: 7,
+                dy: 3,
+                buttons: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn left_and_up_with_the_left_button() {
+        // L (0x01) | 1 (0x08) | Xs (0x10) = 0x19; X = -2 -> 0xFE; Y = +5.
+        let (ev, _) = decode(&[0x19, 0xFE, 0x05]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: -2,
+                dy: -5,
+                buttons: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn button_bits_map_to_hid_order() {
+        // R = bit 1, M = bit 2, as the HID boot report.
+        let (ev, _) = decode(&[0x0A, 0, 0, 0x0C, 0, 0, 0x0F, 0, 0]);
+        let buttons: Vec<u8> = ev.iter().map(|e| e.buttons).collect();
+        assert_eq!(buttons, vec![0b010, 0b100, 0b111]);
+    }
+
+    #[test]
+    fn extremes_of_the_9_bit_range() {
+        // X = -256 (sign set, 0x00), Y = +255.
+        let (ev, _) = decode(&[0x18, 0x00, 0xFF]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: -256,
+                dy: -255,
+                buttons: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_byte_without_bit_3_resyncs() {
+        // A stray 0x07 (bit 3 clear) where byte 0 is due is dropped; the next
+        // packet decodes.
+        let (ev, d) = decode(&[0x07, 0x08, 0x01, 0x00]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: 1,
+                dy: 0,
+                buttons: 0
+            }]
+        );
+        assert_eq!(d.resyncs, 1);
+    }
+
+    #[test]
+    fn an_overflow_packet_is_dropped() {
+        let (ev, d) = decode(&[0x48, 0x10, 0x00, 0x08, 0x02, 0x02]);
+        assert_eq!(
+            ev,
+            vec![MouseEvent {
+                dx: 2,
+                dy: -2,
+                buttons: 0
+            }]
+        );
+        assert_eq!(d.overflows, 1);
+    }
+}

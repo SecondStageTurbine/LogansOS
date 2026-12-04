@@ -2460,6 +2460,13 @@ const PS2_KEYBOARD_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
         HMP_NUM_LOCK,
     ],
 }];
+/// OT-123 item 2(c), `ps2_mouse`: `mouse_move 7 3`, `mouse_button 1`,
+/// `mouse_button 0` (the existing special bytes 0x05, 0x03, 0x04). Must
+/// match the kernel's `run_ps2_mouse` expectations.
+const PS2_MOUSE_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
+    prompt: b"PS2MOUSE ready",
+    command: &[0x05, 0x03, 0x04],
+}];
 /// Key auto-repeat: Backspace held 1.5 s, then Escape held 1.5 s, then 'x'
 /// (the end marker), 2 s apart (`HMP_PAUSE_1S`) so no two holds overlap:
 /// `sendkey` with a hold time returns at once. Must match the kernel's
@@ -6085,6 +6092,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-123 item 2(c): HMP `mouse_move` / `mouse_button` into QEMU's own
+    // PS/2 mouse (q35's i8042 AUX port; no USB mouse is attached) must come
+    // up through the AUX bring-up and arrive, through IRQ12, as the scripted
+    // motion and a left click.
+    TestScenario {
+        name: "ps2_mouse",
+        feature: "neo-test-ps2-mouse",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Key auto-repeat: Backspace held 1.5 s in QEMU's PS/2 keyboard repeats
     // in software (none before 500 ms, none after the release); Escape held
     // as long does not. Control:
@@ -8683,6 +8701,10 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // OT-122/OT-123: seed it from the credited sources (the jitter source
     // with SP 800-90B health tests; RDRAND per `rng::seed_logic`'s policy).
     "rng-jitter-seed",
+    // OT-123 item 2(c): the i8042 AUX port as a standard PS/2 mouse (the
+    // Lenovo 80E3's touchpad, which has no I2C-HID). Image only: the desktop
+    // scenarios keep their USB-mouse input as it was.
+    "ps2-mouse",
     // OT-66 L2: Super+L and the activity bit in the SAK latch, so the
     // signed-in session locks (on the chord, and when idle).
     "sak-lock",
@@ -18440,6 +18462,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         }),
         "ps2_keyboard" => Some(ScenarioScript {
             steps: PS2_KEYBOARD_HMP_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "ps2_mouse" => Some(ScenarioScript {
+            steps: PS2_MOUSE_HMP_STEPS,
             transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
