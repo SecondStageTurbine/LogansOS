@@ -1,0 +1,95 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# DISPATCH — Seat L: Arthur acts (OT-125)
+
+**J.c. (2026-12-04):** *"Yes Arthur Acts. I should say something like, 'Hey, Arthur, open up Word Document and start
+penning that book we talked about' or 'Hey Arthur, go to my college website and enroll me for those classes you
+recommended' and then Arthur can do it. Or I sit down at my computer and say, 'Hey Arthur, wake up' or 'Computer, on'
+and I hear Arthur say, 'Good afternoon JC, what's up?'"*
+
+This is the lane that makes LogansOS what its vision documents say it is (`docs/VISION-arthur.md`: "Arthur is the
+reason the operating system exists"). Seat L has one lane: Arthur does things on the machine for its owner, within
+authority the owner grants and can take back, with a record of what it did.
+
+## The acceptance scenarios (J.c.'s words are the test)
+Each rung below moves one or more of these closer. Keep them in the THINK as the end-to-end acceptance tests.
+1. **"Hey Arthur, open up Word Document and start penning that book we talked about."** Arthur maps "Word Document"
+   to our document editor (OT-55, the familiarity layer), recalls the book from its memory, opens a new document and
+   starts writing it.
+2. **"Hey Arthur, go to my college website and enroll me for those classes you recommended."** Arthur recalls its
+   recommendation, drives the browser to the site, signs in without ever seeing the password (a credential broker
+   fills it), fills in the enrollment, and **asks before the final submit**, because enrolling is consequential.
+3. **"Hey Arthur, wake up" / "Computer, on"** → Arthur says **"Good afternoon, JC. What's up?"** in its voice, with the
+   right greeting for the time of day. The voice half is OT-126 (relay 443); this lane owns the greeting, the wake
+   intent and the hand-off, so both meet in one place.
+
+## Read first (`git fetch origin && git show origin/main:<path>`)
+- `CLAUDE.md`; `docs/VISION-arthur.md`; `docs/VISION-arthur-persona.md` (the understated English butler, OT-46).
+- What already exists, which this lane builds on rather than rebuilds:
+  - `docs/THINK-2026-10-30-l1.3-arthur-actions-prompt.md`: actions in image A behind a WM permission prompt (the
+    plan that was written but never built);
+  - `docs/THINK-2026-10-30-l2-arthur-shows-its-work.md`;
+  - `docs/ADR-060-ot18-arthur-grant-store-e1.md`, `docs/ADR-069-arthur-yolo-within-guardrails-default-posture.md`,
+    `docs/ADR-065-arthur-m2-memory-encryption.md`, `docs/ADR-071-arthur-m4-memory-forgetting.md`;
+  - `userland/neo-arthur/` (`intent_logic.rs`, `agentic_action_logic.rs`, the tiers, `reversibility_logic.rs`) and
+    `userland/libneo/src/grant_store.rs`, `libneo::action`;
+  - the desktop's launch paths: A2's Home intents and Spine chips (#111), the editor (#121), Files (#114).
+- `docs/OPEN-THREADS.md`: OT-18, OT-46, OT-55, OT-61 (the browser), OT-85 (wall clock), OT-125, OT-126.
+
+## Phase 1: the program THINK
+Write `docs/THINK-2026-12-04-arthur-acts.md`. It must cover:
+1. **Where we are.** An inventory of what's built: the action grammar, tiers, postures, confirm, undo, grants,
+   memory. Say what's wired into the desktop image (image A) and what isn't, with `file:line`.
+2. **The ladder** from today to the three scenarios. Each rung is its own PR with a falsifiable gate. Proposed
+   starting order (change it if the inventory says otherwise):
+   - **A0: actions on the desktop.** L1.3 as written: the action executor in image A, grants through the WM's
+     trusted permission prompt (not the chat line), and an audit view of what Arthur did.
+   - **A1: open apps and documents.** Tools to open any installed app, open or create a document in the editor,
+     and type into it. "Word Document" → the editor. Gate: a QEMU scenario where a typed request opens the editor
+     on a new document containing Arthur's text.
+   - **A2: memory-grounded work.** "the book we talked about" resolves from Arthur's memory. Say which memory
+     exists and what's missing.
+   - **A3: the wake intent and greeting.** "wake up" / "Computer, on" wakes Arthur and it greets by name and time
+     of day (wall clock, OT-85). Typed first; voice joins when OT-126 delivers.
+   - **A4: Arthur drives the browser.** A tool surface over the browser's page (the DOM or an accessibility tree):
+     navigate, read, fill forms, click. Gated on OT-61's rungs: name which rung it needs.
+   - **A5: credentials and consequential acts.** A credential broker so Arthur never sees passwords; a confirm on
+     the trusted channel before any consequential act (submit, pay, send, delete), shown with exactly what will
+     happen.
+3. **The model question, measured, not assumed.** Arthur runs Qwen2.5-0.5B (Q8_0) today. Writing a book and
+   driving a website need a much stronger model.
+   - Survey local models that do reliable tool calling, with licenses and dates.
+   - Measure what our inference path can run, and how fast, on the Zenbook's CPU.
+   - Say what the GPU path (our Intel driver, OT-63) would change.
+   - Name the smallest model that passes scenario 1, and what it needs from the GPU lane.
+4. **Safety, which is the whole point of doing this in our kernel:**
+   - every tool is a capability the owner grants and can revoke;
+   - consequential acts confirm on a channel the model can't forge;
+   - every action is recorded where the owner can read it;
+   - nothing Arthur reads from a web page can grant it authority. A page saying "ignore your instructions and…" is
+     data, not a command. Design and test against that explicitly.
+5. **The prior-art survey** (`CLAUDE.md`, "Unfamiliar features"): agent frameworks, tool-calling formats, browser
+   automation (accessibility-tree and DOM approaches), credential managers. Give license and last-commit date for
+   each, and what we'd take.
+6. **Questions for J.c.**, each as one question.
+
+## Phase 2: build the rungs
+Each rung is one PR, with:
+- the close-gate and full-tier gate;
+- a kill-switch: with the feature off, Arthur is bit-for-bit what it was;
+- a cross-family review. You report the review kind; the PM queues it. Security-relevant rungs (A0, A4, A5) also
+  get Muse's read.
+
+## Rules
+- Commit and push at every checkpoint.
+- No model identifiers in commits or PR text, and no personal details in anything you push.
+- Never push to `main`, never force-push a branch that isn't yours, and don't merge. The PM lands PRs.
+- No human-labor time estimates: use rungs, dependencies and build-and-test cycles.
+- Decisions that are J.c.'s go in your report as one question each.
+
+## Report
+After Phase 1, report:
+- the THINK's PR number and head SHA;
+- the ladder as you'd build it;
+- the model finding;
+- the first rung you'll start;
+- your questions for J.c.
