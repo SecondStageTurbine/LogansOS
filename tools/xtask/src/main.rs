@@ -27331,7 +27331,7 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
     let disk = workspace_root()
         .join(TEST_OUTPUT_REL)
         .join(format!("{}.raw", scenario.name));
-    let tree = files_volume_tree(&disk).map_err(|e| fail(e))?;
+    let tree = files_volume_tree(&disk).map_err(fail)?;
     if scenario.name == "desktop_files_boot" {
         in_order(&[
             s("DESKTOP apps chip app=files status=0"),
@@ -27472,7 +27472,7 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
         if !row.contains(&format!("Regular size={}", EDITOR_SAVED_1.len())) {
             return Err(fail(format!("volume: /notes.txt is `{row}`\n{tree:?}")));
         }
-        let saved = files_volume_extract(&disk, "notes.txt").map_err(|e| fail(e))?;
+        let saved = files_volume_extract(&disk, "notes.txt").map_err(fail)?;
         if saved != EDITOR_SAVED_1 {
             return Err(fail(format!("volume: notes.txt holds {saved:?}")));
         }
