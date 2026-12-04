@@ -354,11 +354,11 @@ const PERMISSION1: &[SerialScriptStep] = &[
         b"PERMISSION picker action=read path=/neofs/full.txt",
         PICK_ONCE,
     ),
-    // A0a: Arthur suggests a.txt; the owner moves down to b.txt and picks
-    // it. b.txt is what is lent, logged and read.
+    // A0a: Arthur suggests pick/one.txt; the owner moves down to two.txt
+    // and picks it. two.txt is what is lent, logged and read.
     step(b"PERMISSION done", READ_A),
     step(
-        b"PERMISSION picker action=read path=/neofs/a.txt",
+        b"PERMISSION picker action=read path=/neofs/pick/one.txt",
         &[HMP_DOWN, b'\n'],
     ),
     step(b"PERMISSION done", b"\x80list /neofs/docs/\n"),
@@ -398,7 +398,7 @@ const STALL_ACTIVITY: &[u8] = b"\x80\x80\x80\x80\x80\x80\x80\x80\x08\x80\x80\x80
 const READ_NOTES: &[u8] = b"\x80read /neofs/notes.txt\n";
 const READ_TODO: &[u8] = b"\x80read /neofs/todo.txt\n";
 const READ_FULL: &[u8] = b"\x80read /neofs/full.txt\n";
-const READ_A: &[u8] = b"\x80read /neofs/a.txt\n";
+const READ_A: &[u8] = b"\x80read /neofs/pick/one.txt\n";
 /// A0a: the picker's keys. Enter picks the selected file for this request;
 /// Space flips "Let Arthur use this whenever it needs to" first; Esc
 /// cancels. (Was the prompt's 1, 2, 3.)
@@ -1498,14 +1498,14 @@ fn arthur_permission(
             "PERMISSION picker action=read path=/neofs/full.txt",
             "PERMISSION answer=once action=read path=/neofs/full.txt",
             "PERMISSION done outcome=0 revoked=1",
-            // A0a: the pick is the grant. Arthur suggested a.txt; the owner
-            // picked b.txt, which is lent, logged and read (2 bytes, a.txt
-            // has 4), and named in Arthur's reply.
-            "PERMISSION picker action=read path=/neofs/a.txt",
-            "PERMISSION picked path=/neofs/b.txt standing=0",
+            // A0a: the pick is the grant. Arthur suggested pick/one.txt; the
+            // owner picked two.txt, which is lent, logged and read (2 bytes,
+            // one.txt has 4), and named in Arthur's reply.
+            "PERMISSION picker action=read path=/neofs/pick/one.txt",
+            "PERMISSION picked path=/neofs/pick/two.txt standing=0",
             "PERMISSION route restored to=client",
-            "PERMISSION answer=once action=read path=/neofs/b.txt",
-            "DESKTOP arthur picked other path=/neofs/b.txt",
+            "PERMISSION answer=once action=read path=/neofs/pick/two.txt",
+            "DESKTOP arthur picked other path=/neofs/pick/two.txt",
             "DESKTOP arthur action outcome=2",
             "PERMISSION done outcome=0 revoked=1",
             "DESKTOP arthur lent cap after done read=-",
@@ -1597,8 +1597,13 @@ fn arthur_permission(
         log.push(AllowedOnce, 1, 0, f, rf);
         log.push(Done, 1, 0, f, rf);
     }
-    // A0a: asked for a.txt, b.txt picked: the lend and its done are b.txt's.
-    let (a, b, ra) = ("/neofs/a.txt", "/neofs/b.txt", "read /neofs/a.txt");
+    // A0a: asked for one.txt, two.txt picked: the lend and its done are
+    // two.txt's.
+    let (a, b, ra) = (
+        "/neofs/pick/one.txt",
+        "/neofs/pick/two.txt",
+        "read /neofs/pick/one.txt",
+    );
     log.push(Asked, 1, 0, a, ra);
     log.push(AllowedOnce, 1, 0, b, ra);
     log.push(Done, 1, 0, b, ra);

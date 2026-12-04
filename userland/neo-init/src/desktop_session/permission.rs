@@ -661,15 +661,41 @@ pub fn end_client() {
 pub fn seed() {
     super::action_log::seed();
     seed_record();
+    seed_pick();
     for (path, text) in [
         ("/neofs/notes.txt", &b"buy milk"[..]),
         ("/neofs/todo.txt", &b"call ada"[..]),
         ("/neofs/escape.txt", &b"esc"[..]),
         ("/neofs/full.txt", &b"full"[..]),
         (NOLOG_PATH, &b"nolog"[..]),
-        // A0a: Arthur suggests a.txt, the owner picks b.txt (the next row).
-        ("/neofs/a.txt", &b"aaaa"[..]),
-        ("/neofs/b.txt", &b"bb"[..]),
+    ] {
+        if login::read_small_up_to(path, 64).is_none() && !login::write_whole(path, text) {
+            Line::new()
+                .s(b"PERMISSION seed failed path=")
+                .s(path.as_bytes())
+                .s(b"\n")
+                .emit();
+        }
+    }
+}
+
+/// Boot test (A0a): a folder with exactly two files, so Arthur's suggestion
+/// (`one.txt`) and the row below it (`two.txt`) are known whatever else the
+/// volume's root holds.
+#[cfg(feature = "arthur-actions-test")]
+fn seed_pick() {
+    if let Ok(root) = sys_open(
+        "/neofs/",
+        OPEN_ROOT_TEMPORARY,
+        FileRights::LOOKUP.union(FileRights::WRITE),
+    ) {
+        // EEXIST on a later boot is fine.
+        let _ = libneo::sys_mkdir_at(root, b"pick");
+        let _ = sys_close(root);
+    }
+    for (path, text) in [
+        ("/neofs/pick/one.txt", &b"aaaa"[..]),
+        ("/neofs/pick/two.txt", &b"bb"[..]),
     ] {
         if login::read_small_up_to(path, 64).is_none() && !login::write_whole(path, text) {
             Line::new()
