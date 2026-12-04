@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+//! ML-DSA-87 (FIPS 204, parameter set ML-DSA-87, NIST category 5).
+//!
+//! This is the external "pure" interface (FIPS 204 Algorithms 2 and 3): the
+//! message is signed as given, with a context string of at most 255 bytes.
+//! The pre-hash variant (HashML-DSA) is not offered.
+//!
+//! The private key is the 32-byte seed `ξ` (FIPS 204 §6.1); the expanded
+//! 4896-byte key is derived from it on each use and never accepted as input.
+
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Seed, Signature, SigningKey};
+use ml_dsa::{VerifyingKey, signature::Keypair};
+use rand_core::{TryCryptoRng, TryRng};
+
+use crate::{Entropy, Error, Secret};
+
+/// The private key: the seed `ξ`.
+pub const SEED_LEN: usize = 32;
+/// The verification (public) key: `ρ ‖ SimpleBitPack(t1, 10 bits)`.
+pub const VERIFYING_KEY_LEN: usize = 2592;
+/// The signature: `c̃ ‖ BitPack(z, 20 bits) ‖ HintBitPack(h)`.
+pub const SIGNATURE_LEN: usize = 4627;
+/// The longest context string.
+pub const MAX_CONTEXT_LEN: usize = 255;
+/// Random bytes one hedged signature consumes (`rnd`, FIPS 204 Algorithm 2).
+pub const SIGNING_RANDOMNESS_LEN: usize = 32;
+
+/// The stack to give a thread that calls into this module, with headroom, in
+/// an optimised build. **It is larger than the 64 KiB userland main stack**:
+/// run key generation, signing and verification on a thread created with at
+/// least this much. Verification alone needs less, see
+/// [`STACK_BYTES_VERIFY`]. The backend keeps its largest values on the heap;
+/// this is what remains on the stack.
+pub const STACK_BYTES: usize = 320 * 1024;
+/// The stack for a thread that only verifies.
+pub const STACK_BYTES_VERIFY: usize = 128 * 1024;
+
+/// How a signature gets its per-signature randomness.
+pub enum Hedge<'a> {
+    /// The default (FIPS 204 "hedged"): 32 fresh random bytes are mixed in.
+    /// A failing source fails the signature; it never falls back to
+    /// [`Hedge::Deterministic`].
+    Random(&'a mut dyn Entropy),
+    /// The deterministic variant: the same key, message and context always
+    /// give the same signature. For reproducible release signing.
+    Deterministic,
+}
+
+/// Generate a key pair. Reads 32 bytes from `entropy`.
+pub fn keygen(
+    entropy: &mut dyn Entropy,
+) -> Result<(Secret<SEED_LEN>, [u8; VERIFYING_KEY_LEN]), Error> {
+    let mut seed = Secret::<SEED_LEN>::zeroed();
+    entropy.fill(seed.as_mut())?;
+    let vk = verifying_key(&seed);
+    Ok((seed, vk))
+}
+
+/// The verification key that belongs to a seed.
+pub fn verifying_key(seed: &Secret<SEED_LEN>) -> [u8; VERIFYING_KEY_LEN] {
+    let sk = signing_key(seed);
+    let mut out = [0u8; VERIFYING_KEY_LEN];
+    out.copy_from_slice(sk.verifying_key().encode().as_slice());
+    out
+}
+
+/// Sign `message` under `context`.
+pub fn sign(
+    seed: &Secret<SEED_LEN>,
+    message: &[u8],
+    context: &[u8],
+    hedge: Hedge<'_>,
+) -> Result<[u8; SIGNATURE_LEN], Error> {
+    if context.len() > MAX_CONTEXT_LEN {
+        return Err(Error::ContextTooLong);
+    }
+    let sk = signing_key(seed);
+    let key = sk.expanded_key();
+    let signature = match hedge {
+        Hedge::Deterministic => key
+            .sign_deterministic(message, context)
+            .map_err(|_| Error::SigningFailed)?,
+        Hedge::Random(entropy) => {
+            let mut rng = EntropyRng {
+                entropy,
+                failed: false,
+                drawn: 0,
+            };
+            let result = key.sign_randomized(message, context, &mut rng);
+            if rng.failed {
+                return Err(Error::Entropy);
+            }
+            // A hedged signature that drew no randomness would be a
+            // deterministic one handed back under the wrong name.
+            if rng.drawn != SIGNING_RANDOMNESS_LEN {
+                return Err(Error::SigningFailed);
+            }
+            result.map_err(|_| Error::SigningFailed)?
+        }
+    };
+    let mut out = [0u8; SIGNATURE_LEN];
+    out.copy_from_slice(signature.encode().as_slice());
+    Ok(out)
+}
+
+/// Verify `signature` over `message` and `context` under `verifying_key`.
+///
+/// `Ok(())` means the signature is valid. A malformed signature (wrong hint
+/// encoding, a coefficient out of range) and a well-formed one that does not
+/// verify both give [`Error::InvalidSignature`].
+pub fn verify(
+    verifying_key: &[u8],
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let vk: &EncodedVerifyingKey<MlDsa87> =
+        verifying_key.try_into().map_err(|_| Error::InvalidLength)?;
+    let sig: &EncodedSignature<MlDsa87> = signature.try_into().map_err(|_| Error::InvalidLength)?;
+    if context.len() > MAX_CONTEXT_LEN {
+        return Err(Error::ContextTooLong);
+    }
+    let sig = Signature::<MlDsa87>::decode(sig).ok_or(Error::InvalidSignature)?;
+    let vk = VerifyingKey::<MlDsa87>::decode(vk);
+    if vk.verify_with_context(message, context, &sig) {
+        Ok(())
+    } else {
+        Err(Error::InvalidSignature)
+    }
+}
+
+fn signing_key(seed: &Secret<SEED_LEN>) -> SigningKey<MlDsa87> {
+    let seed_ref: &Seed = seed.as_bytes().into();
+    SigningKey::<MlDsa87>::from_seed(seed_ref)
+}
+
+/// Presents the caller's [`Entropy`] to the backend, and records whether it
+/// failed and how many bytes were taken.
+struct EntropyRng<'a> {
+    entropy: &'a mut dyn Entropy,
+    failed: bool,
+    drawn: usize,
+}
+
+#[derive(Debug)]
+struct EntropyRngError;
+
+impl core::fmt::Display for EntropyRngError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the random source failed")
+    }
+}
+
+impl core::error::Error for EntropyRngError {}
+
+impl TryRng for EntropyRng<'_> {
+    type Error = EntropyRngError;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        if self.failed {
+            return Err(EntropyRngError);
+        }
+        match self.entropy.fill(dst) {
+            Ok(()) => {
+                self.drawn += dst.len();
+                Ok(())
+            }
+            Err(_) => {
+                self.failed = true;
+                Err(EntropyRngError)
+            }
+        }
+    }
+}
+
+impl TryCryptoRng for EntropyRng<'_> {}
