@@ -94,7 +94,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 474.**
+**Next relay number: 475.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -102,6 +102,7 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 471 | Dexter | Design and security read of the kernel gate for Arthur's private tree | queued |
 | 472 | Janus | #158 shared full batches review at `ea0f2376` | queued |
 | 473 | Chad | #142 HPET narrow re-check at `0cbee600` | queued |
+| 474 | Jarvis | OT-130 Arthur on a discrete NVIDIA card, research only | queued |
 
 Relays 441-470 returned and are banked; the relay queue has each verdict.
 
