@@ -1593,7 +1593,8 @@ fn address_and_describe(
         data,
         data_addr,
     };
-    if let Some(unclaimed) = super::offer_device(device, claimed) {
+    let unclaimed = super::offer_device(device, super::host::Claimed::Xhci(claimed));
+    if let Some(Ok(unclaimed)) = unclaimed.map(super::host::Claimed::into_xhci) {
         unclaimed.teardown();
     }
     Ok(())
@@ -2011,20 +2012,54 @@ impl EndpointPipe {
         core::mem::replace(&mut *queue, Vec::with_capacity(EP_QUEUE_CAP))
     }
 
+    /// [`Self::completions`] for the host-neutral seam: each routed Transfer
+    /// Event with its ring index already resolved (`usb::host::Completion`).
+    /// Same drain, no extra copy: the iterator owns the drained queue.
+    pub fn completions_indexed(&mut self) -> Completions {
+        Completions {
+            events: self.completions().into_iter(),
+            base: self.ring_addr.phys(),
+        }
+    }
+
     /// Map a Transfer Event's TRB pointer back to this ring's index.
     pub fn index_of(&self, trb_pointer: u64) -> Option<usize> {
-        let base = self.ring_addr.phys();
-        if trb_pointer < base {
-            return None;
-        }
-        let idx = ((trb_pointer - base) / 16) as usize;
-        if idx >= RING_TRBS { None } else { Some(idx) }
+        ring_index(self.ring_addr.phys(), trb_pointer)
     }
 
     /// I-14(b): completions dropped because the bounded queue was full.
     pub fn drops(&self) -> u64 {
         self.drops.load(Ordering::Relaxed)
     }
+}
+
+/// One pipe's drained Transfer Events as `usb::host::Completion`s
+/// ([`EndpointPipe::completions_indexed`]).
+pub struct Completions {
+    events: alloc::vec::IntoIter<Trb>,
+    base: u64,
+}
+
+impl Iterator for Completions {
+    type Item = super::host::Completion;
+
+    fn next(&mut self) -> Option<super::host::Completion> {
+        let event = self.events.next()?;
+        Some(super::host::Completion {
+            index: ring_index(self.base, event.parameter),
+            code: event.completion_code(),
+            residue: event.transfer_residue(),
+        })
+    }
+}
+
+/// A Transfer Event's TRB pointer as an index into the ring at `base`.
+fn ring_index(base: u64, trb_pointer: u64) -> Option<usize> {
+    if trb_pointer < base {
+        return None;
+    }
+    let idx = ((trb_pointer - base) / 16) as usize;
+    if idx >= RING_TRBS { None } else { Some(idx) }
 }
 
 impl ClaimedDevice {

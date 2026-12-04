@@ -7,7 +7,7 @@
 //! still through `GuardedDevice`, and the probe only on an armed device.
 //!
 //! The protocol is `msc_logic` (pure, host-tested); this file is the binding
-//! and the transport: a [`Pipe`] over the xHCI bulk pipes, and a
+//! and the transport: a [`Pipe`] over the host bulk pipes (`usb::host`), and a
 //! [`BlockDevice`] registered through the block registry, so the stick sits
 //! behind `GuardedDevice` like every other disk (it carries no sealed marker,
 //! so the guard refuses writes; this device refuses them first anyway).
@@ -35,9 +35,9 @@ use crate::drivers::block::{
 use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::sync::SwitchMutex;
 
+use super::host::{self, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, Claimed, Pipe as HostPipe};
 use super::msc_logic::{self, Capacity10, Outcome, Pipe, ReadyAction, Xfer};
 use super::usb_parse::UsbEndpoint;
-use super::xhci::{self, ClaimedDevice, EndpointPipe};
 use super::{UsbClassDriver, UsbDevice};
 #[cfg(feature = "usb-storage-write")]
 use core::sync::atomic::AtomicU64;
@@ -60,11 +60,6 @@ const SPIN_UP_PAUSE_POLLS: u32 = 25_000;
 // `msc_logic`'s (`WRITE_ATTEMPT_MS`, `SYNC_ATTEMPT_MS`, `WriteLatches`,
 // `write_chunk` / `sync_once` / `flush` / `write_probe`); this file is their
 // `msc_logic::WritePort`.
-
-/// xHCI completion codes (xHCI §6.4.5).
-const CC_SUCCESS: u32 = 1;
-const CC_STALL: u32 = 6;
-const CC_SHORT_PACKET: u32 = 13;
 
 pub struct MscDriver;
 
@@ -105,7 +100,7 @@ impl UsbClassDriver for MscDriver {
         detach_disk(device.slot_id);
     }
 
-    fn bind(&self, device: &Arc<UsbDevice>, claimed: ClaimedDevice) -> Result<(), ClaimedDevice> {
+    fn bind(&self, device: &Arc<UsbDevice>, claimed: Claimed) -> Result<(), Claimed> {
         match bind_inner(device, claimed) {
             Ok(()) => Ok(()),
             Err((claimed, reason)) => {
@@ -132,9 +127,9 @@ fn fence(buffer: &DmaBuffer, len: usize) -> Result<FencedDmaAddr, &'static str> 
 /// The device's transport: its claimed slot, both bulk pipes, and the two
 /// fenced buffers every transfer uses.
 struct Transport {
-    claimed: ClaimedDevice,
-    bulk_in: EndpointPipe,
-    bulk_out: EndpointPipe,
+    claimed: Claimed,
+    bulk_in: HostPipe,
+    bulk_out: HostPipe,
     interface: u8,
     /// Wrappers (CBW out, CSW in).
     small: Arc<DmaBuffer>,
@@ -156,7 +151,7 @@ struct Transport {
 /// Wait for the transfer at ring index `index` on `pipe`: `(code, residue)`,
 /// or `None` on timeout, or as soon as `gone` is set (the stick was pulled:
 /// #30, an in-flight read fails at once rather than after the timeout).
-fn wait(pipe: &mut EndpointPipe, index: usize, gone: &AtomicBool) -> Option<(u32, u32)> {
+fn wait(pipe: &mut HostPipe, index: usize, gone: &AtomicBool) -> Option<(u32, u32)> {
     wait_bounded(pipe, index, gone, WAIT_POLLS)
 }
 
@@ -166,7 +161,7 @@ fn wait(pipe: &mut EndpointPipe, index: usize, gone: &AtomicBool) -> Option<(u32
 /// (interrupts off), sized well past the attempt's bound at any CPU speed.
 #[cfg(feature = "usb-storage-write")]
 fn wait_until(
-    pipe: &mut EndpointPipe,
+    pipe: &mut HostPipe,
     index: usize,
     gone: &AtomicBool,
     deadline: msc_logic::Deadline,
@@ -187,13 +182,10 @@ fn wait_until(
             if gone.load(Ordering::Acquire) {
                 return msc_logic::Poll::Gone;
             }
-            xhci::poll_events();
+            host::poll_events();
             for event in pipe.completions() {
-                if pipe.index_of(event.parameter) == Some(index) {
-                    return msc_logic::Poll::Done(
-                        event.completion_code(),
-                        event.transfer_residue(),
-                    );
+                if event.index == Some(index) {
+                    return msc_logic::Poll::Done(event.code, event.residue);
                 }
             }
             msc_logic::Poll::Pending
@@ -231,7 +223,7 @@ fn wait_for(t: &mut Transport, inbound: bool, index: usize) -> Option<(u32, u32)
 }
 
 fn wait_bounded(
-    pipe: &mut EndpointPipe,
+    pipe: &mut HostPipe,
     index: usize,
     gone: &AtomicBool,
     polls: u32,
@@ -240,10 +232,10 @@ fn wait_bounded(
         if gone.load(Ordering::Acquire) {
             return None;
         }
-        xhci::poll_events();
+        host::poll_events();
         for event in pipe.completions() {
-            if pipe.index_of(event.parameter) == Some(index) {
-                return Some((event.completion_code(), event.transfer_residue()));
+            if event.index == Some(index) {
+                return Some((event.code, event.residue));
             }
         }
         for _ in 0..20_000 {
@@ -391,12 +383,13 @@ impl msc_logic::HaltClear for HaltOps<'_> {
     }
 
     fn clear_feature(&mut self, until: Option<u64>) -> bool {
-        let dci = if self.inbound {
-            self.t.bulk_in.dci
+        let t = &mut *self.t;
+        let pipe = if self.inbound {
+            &t.bulk_in
         } else {
-            self.t.bulk_out.dci
+            &t.bulk_out
         };
-        self.t.claimed.clear_endpoint_halt_until(dci, until).is_ok()
+        t.claimed.clear_endpoint_halt_until(pipe, until).is_ok()
     }
 }
 
@@ -1015,8 +1008,8 @@ fn ascii(bytes: &[u8]) -> String {
 #[allow(clippy::result_large_err)]
 fn bind_inner(
     device: &Arc<UsbDevice>,
-    mut claimed: ClaimedDevice,
-) -> Result<(), (ClaimedDevice, &'static str)> {
+    mut claimed: Claimed,
+) -> Result<(), (Claimed, &'static str)> {
     let Some((config, interface, alt, ep_in, ep_out)) = find_bot(device) else {
         return Err((claimed, "no bulk-only SCSI interface"));
     };

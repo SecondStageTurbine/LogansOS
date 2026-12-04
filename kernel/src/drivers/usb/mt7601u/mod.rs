@@ -4762,8 +4762,15 @@ impl UsbClassDriver for Mt7601uDriver {
         is_enabled() && is_mt7601u(device.vendor_id, device.product_id)
     }
 
-    fn bind(&self, device: &Arc<UsbDevice>, claimed: ClaimedDevice) -> Result<(), ClaimedDevice> {
-        match bind_inner(device, claimed) {
+    fn bind(
+        &self,
+        device: &Arc<UsbDevice>,
+        claimed: super::host::Claimed,
+    ) -> Result<(), super::host::Claimed> {
+        // The MT7601U driver is xHCI-only (OT-123 E0): any other host's claim
+        // is handed back unbound.
+        let claimed = claimed.into_xhci()?;
+        match bind_inner(device, claimed).map_err(|(c, r)| (super::host::Claimed::Xhci(c), r)) {
             Ok(()) => Ok(()),
             Err((claimed, reason)) => {
                 *BIND_FAIL.lock() = Some(reason);

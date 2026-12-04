@@ -39,8 +39,8 @@ use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::sync::irqsafe_mutex::{IrqSafeGuard, IrqSafeMutex};
 
 use super::hid_logic::{BOOT_MOUSE_REPORT_MIN_LEN, BootMouseDecoder, PointerEvent};
+use super::host::{Claimed, Pipe};
 use super::usb_parse;
-use super::xhci::{ClaimedDevice, EndpointPipe};
 use super::{UsbClassDriver, UsbDevice};
 
 const REPORT_SLOTS: usize = 16;
@@ -67,7 +67,7 @@ impl UsbClassDriver for HidMouseDriver {
         usb_parse::find_hid_boot_mouse(&device.configurations).is_some()
     }
 
-    fn bind(&self, device: &Arc<UsbDevice>, claimed: ClaimedDevice) -> Result<(), ClaimedDevice> {
+    fn bind(&self, device: &Arc<UsbDevice>, claimed: Claimed) -> Result<(), Claimed> {
         match bind_inner(device, claimed) {
             Ok(()) => Ok(()),
             Err((claimed, reason)) => {
@@ -92,8 +92,8 @@ pub fn init() {
 #[allow(clippy::result_large_err)]
 fn bind_inner(
     device: &Arc<UsbDevice>,
-    mut claimed: ClaimedDevice,
-) -> Result<(), (ClaimedDevice, &'static str)> {
+    mut claimed: Claimed,
+) -> Result<(), (Claimed, &'static str)> {
     let Some(topo) = usb_parse::find_hid_boot_mouse(&device.configurations) else {
         return Err((claimed, "no boot mouse topology"));
     };
@@ -143,7 +143,7 @@ fn bind_inner(
         int_in,
         report_buf: report_buf.clone(),
         report_len,
-        report_table: [const { None }; super::xhci::RING_TABLE],
+        report_table: [const { None }; super::host::SLOT_TABLE],
         decoder: BootMouseDecoder::new(),
         pending: Vec::with_capacity(PENDING_MAX),
         #[cfg(feature = "atrium-input-routing")]
@@ -239,11 +239,11 @@ impl Mouse {
 }
 
 struct Inner {
-    _claimed: ClaimedDevice,
-    int_in: EndpointPipe,
+    _claimed: Claimed,
+    int_in: Pipe,
     report_buf: Arc<DmaBuffer>,
     report_len: usize,
-    report_table: [Option<usize>; super::xhci::RING_TABLE],
+    report_table: [Option<usize>; super::host::SLOT_TABLE],
     decoder: BootMouseDecoder,
     pending: Vec<PointerEvent>,
     /// S1-F1: decoded events not yet in `DELIVERY` (bounded, motion coalesces).
@@ -260,18 +260,18 @@ impl Inner {
     }
 
     fn drain(&mut self) {
-        super::xhci::poll_events();
+        super::host::poll_events();
         for event in self.int_in.completions() {
-            let Some(index) = self.int_in.index_of(event.parameter) else {
+            let Some(index) = event.index else {
                 continue;
             };
             let Some(slot) = self.report_table[index].take() else {
                 continue;
             };
-            let code = event.completion_code();
+            let code = event.code;
             // Completion code 1 = Success, 13 = Short Packet (a boot mouse report
             // shorter than the posted length — normal, decode it).
-            if code == 1 || code == 13 {
+            if code == super::host::CC_SUCCESS || code == super::host::CC_SHORT_PACKET {
                 let report = read_report(&self.report_buf, slot);
                 REPORTS.fetch_add(1, Ordering::Relaxed);
                 if let Some(pe) = self.decoder.decode_report(&report[..self.report_len]) {
