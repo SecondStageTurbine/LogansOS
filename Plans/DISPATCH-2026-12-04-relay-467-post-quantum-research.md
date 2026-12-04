@@ -74,6 +74,39 @@ the uncertainty. No calendar or person-time estimates.
 - Side channels on the machines we own.
 - For each main recommendation, name the test or the finding that would falsify it.
 
+### 7a. How the OS itself should be shaped for this (added 2026-12-04, from J.c.)
+J.c. asked how post-quantum security changes an OS built to last. Assess each idea below **for our system**, with a
+recommendation, its cost in our units, and what it would add to the invariant ledger. Say which are worth building,
+which are worth designing for now and building later, and which don't fit.
+
+1. **Algorithms as policy, not call sites ("crypto-agility").** Programs ask for a goal (a private channel to this
+   server, a check that this file is ours) and one system component picks the algorithms from a policy the owner's
+   updates can change. Map it onto what we have: capabilities, the app model's brokers, the TLS path, the update
+   design (`docs/THINK-2026-07-10-ot51-update-rollback-model.md`).
+   - Where would the one choosing component live, and what would call it?
+   - How does an update retire an algorithm without breaking old data (a vault record, a signed image, the action
+     log) written under it? Every stored format needs an algorithm identifier and a version: list the formats we
+     have, and say which already carry one (the byte-oracle rule applies to each).
+   - Name the failure mode of agility itself: a downgrade, where an attacker gets the weaker choice picked. State
+     the rule that prevents it.
+2. **A cryptography inventory the system keeps of itself.** A machine-readable list of every algorithm, key size,
+   certificate and library in the image, generated at build time and checked in CI, so a newly weak algorithm can
+   be found in one query. Compare a build-time inventory with a run-time one. Say what the owner would see (a
+   Settings page) and what the gate would refuse (a new use of an algorithm the policy doesn't list).
+3. **What a program may do on the network.** Whether the system should refuse, warn about or wrap a connection
+   that negotiates only a classical key exchange. Tie it to the app model's network broker and to Arthur's
+   permission model. Most of the web is still classical, so give the honest default.
+4. **Signatures from the first instruction.** What we can sign and verify ourselves (the boot loader's hand-off,
+   the kernel, images, updates, app bundles) and what the firmware controls (UEFI Secure Boot, which has no
+   post-quantum mode in the field). State the chain we could actually enforce on the machines we own, and where it
+   starts.
+5. **Key lifetime.** Short-lived session keys, forward secrecy, rotation of long-lived keys, and wiping key memory.
+   Check what the vault, TLS and the RNG do today.
+6. **Keeping private keys out of ordinary memory.** We have no enclave. Compare: a key-holding service process that
+   signs and decrypts on request and never exports a key (capability-bounded, as the vault is); the TPM 2.0 on the
+   machines we own (say which have one, and that today's TPMs offer no post-quantum algorithms, so they can only
+   wrap or seal); and the kernel holding keys. Recommend one.
+
 ### 8. Decisions for J.c.
 The few choices that are his, each with a recommendation and its cost: for example the security level
 (ML-KEM-768 or 1024), whether a server without the hybrid group is still allowed, and which signature pair signs
