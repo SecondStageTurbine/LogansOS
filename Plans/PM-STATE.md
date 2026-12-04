@@ -50,9 +50,20 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | Phase 1 THINK: PR #130. Then the RNG seed path (Muse review), the Intel-assumption fixes, the AMD-like QEMU rehearsal, EHCI, the runbook. The laptop arrives in a few days; its internal disk may be overwritten. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | Phase 1 THINK: PR #131. Rungs A0-A5. Typing first-class; layered memory is A2's design input, human-shaped recall is A2b onward. |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
+| N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Phase 1 THINK: measure the baseline, then rank the routes (Gen9 compute, Xe2 on the Zenbook, GCN on the Lenovo, CPU AVX-VNNI, NPU). Coordinates the model target with Seat L through the PM. |
 
 Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since 2026-11-13. Their open work is
 listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
+
+## Reviewers
+Four reviewers take relays: **Janus, Chad, Jarvis** (Codex) and **Dexter** (DeepSeek, run through `dsh headless`,
+model fixed by its profile). Dexter is a different family from Claude, Codex and Qwen, so he counts as
+cross-family for any of them. **Spread the load:** send contained reviews, narrow re-checks and research to
+Dexter too, not only to the Codex three. Dexter had no relay between relay 391 (2026-11-10) and 2026-12-04.
+J.c. offered a fifth reviewer, **Depak** (a second DeepSeek). Add him when Dexter's queue backs up: it needs a worker
+folder `E:\AI Automation\workers\depak` on J.c.'s PC, cloned from GitHub. Depak and Dexter are one family, so they
+never cross-check each other. Note: the runner runs one relay at a time per copy; parallel reviews need one
+runner copy per engine (`ONLY=codex`, `ONLY=deepseek`).
 
 ## Relays (Codex/DeepSeek)
 **Next relay number: 446.**
@@ -91,6 +102,7 @@ Coming when its fix lands: Janus re-checking #129's check 7.
   interface (OT-127, Seat M).
 - The windowed desktop and typing stay first-class. Muse's layered memory is the model for Arthur's memory.
 - Keep this PM state file.
+- Start Arthur on the GPU (OT-128, Seat N). Dexter counts as the fourth reviewer; Depak (a second DeepSeek) is offered.
 - Interface: all five of Seat M's recommendations (Q1-Q4 option A; Q5 yes, the file picker is the grant).
 - Arthur's memory gets a second layer: human-shaped recall (episodes, forgetting by use, spontaneous recall,
   significance, recombining consolidation) on records that never rewrite themselves. In Seat L's dispatch as A2b on.
