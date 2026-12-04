@@ -5286,7 +5286,15 @@ fn lend_decided(
     if sys_send(chan, b"O") != 1 || !recv_control(chan, b'R') {
         return false;
     }
-    if !may() {
+    let grant = may();
+    Line::new()
+        .s(if grant {
+            b"PERMISSION lend decision=grant\n"
+        } else {
+            b"PERMISSION lend decision=none\n"
+        })
+        .emit();
+    if !grant {
         return sys_send(chan, &[LEND_NONE]) == 1;
     }
     sys_send(chan, &[LEND_GRANT]) == 1
