@@ -203,6 +203,10 @@ pub mod lang;
 pub mod layout;
 pub mod material;
 pub mod motion;
+// OT-127 I1b: the picker as a glass trusted panel. Also in the test build, so
+// the default workspace test run carries its KATs.
+#[cfg(any(test, feature = "picker-glass"))]
+pub mod picker_panel;
 pub mod pointer_grab;
 pub mod power;
 pub mod scene;
@@ -211,6 +215,8 @@ pub mod wide;
 
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
+#[cfg(test)]
+mod picker_panel_tests;
 #[cfg(test)]
 mod tests;
 
