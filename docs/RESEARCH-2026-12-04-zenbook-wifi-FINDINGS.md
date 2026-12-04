@@ -2,7 +2,7 @@
 # RESEARCH — Wi-Fi on the Zenbook S14: the Intel BE211 (8086:E340, CNVi), the firmware, and the path to a driver
 
 **Date:** 2026-12-04 · **Dispatch:** relay 479 (OT-131, research only, no code) · **Branch:** `prometheus/zenbook-wifi-research`
-**Status:** §1–5 complete; §6–8 in progress (each section committed as finished).
+**Status:** §1–6 complete; §7–8 in progress (each section committed as finished).
 
 ## 0. Method and evidence marking
 
@@ -1291,5 +1291,68 @@ for SC-era traps. [SM §3.7.]
 
 ---
 
-*§6 (containment), §7 (ladder and cost), §8
+## 6. Containment (I-14)
+
+*Read for this section: `CLAUDE.md:785–823` (I-14 in full, incl. the 2026-12-04 no-IOMMU ruling at :809); `kernel/src/drivers/dma_arena.rs` (all 207 lines); `kernel/src/drivers/iommu/mod.rs:1–120, 515–600` (header, public API, `enabled`/`fence_source_id`/`fence_connectivity` bodies) and the caps at `:60, :63`; `kernel/src/drivers/pci.rs:74–107` (`IommuClass`); `kernel/src/drivers/net/rtl8125.rs` (fence plumbing at :53, :144, :381–405, :1035–1043, :1068, :1364); `kernel/src/test_harness.rs:871, 1082, 17596` (fence test scenarios); iwlwifi @ `c3500c5`: `pcie/ctxt-info.c:13–160`, `pcie/ctxt-info-v2.c:120–270`, `pcie/tx.c:54–75, 740–790`, `pcie/rx.c:355–390, 655–775`, `pcie/trans.c:1934–1945, 3660–3700, 3770–3800, 3860–3890, 4290–4310`, `pcie/internal.h:85–135, 270–290, 660–690, 745–760`, `pcie/tx-gen2.c:73–88` (grep-verified), `iwl-fh.h:559–600, 707`, `iwl-config.h:20–42, 380–382`, `iwl-trans.h:278, 1164–1175`, `cfg/sc.c`, `cfg/rf-wh.c:18`, `fw/api/txq.h:85–95`, `fw/api/ctxt-info-v2.h:165–245`, `mld/mld.c:376`. Not read: `iommu/vtd_logic.rs` and `vtd_regs.rs` bodies, `dma_arena_logic.rs`, the full `rtl8125.rs`, `iwl_amsdu_size_to_rxb_size()` body, the `iwl_tfh_tb` definition, the full `iwl_context_info_v2` field layout.*
+
+### 6.1 The invariant and the three vectors
+
+I-14 (`CLAUDE.md:786–807`, detailed in `docs/complexity-governance.md`): a driver fault — interrupt storm, firmware crash, errant DMA — must not mutate or stall the AI-governance invariants I-1…I-13. Three vectors, each with a guard:
+
+**(a) Lock isolation.** The driver's IRQ/ISR path acquires no AI-governance lock — `INFLIGHT`/`RECENCY`/`ARENA`/the reservation/`TABLE` (`CLAUDE.md:796–798`); the rule is grep-checkable and runtime-asserted. Design for this driver: the MSI-X ISR does bounded work and hands events off lock-free to the Wi-Fi daemon; ring processing and commands live on the daemon side. The fence gate itself is ISR-safe by construction — bounds live in atomics and fail CLOSED (`ArenaUnset`), never open (`dma_arena.rs:17, 142–158`) — but the span table takes one leaf `SwitchMutex`, never held across another acquisition or park (`dma_arena.rs:54, 163–201`), so every arena allocation happens at init/probe time, never in an ISR. Precedent already in tree: the VT-d fault path acquires no governance lock, touching only its own MMIO and local atomics (`iommu/mod.rs:13–18`). *Discriminator:* grep the ISR path for the five lock names (zero hits required) plus a runtime assertion at vector registration; a storm test asserting governance counters do not move while the ISR is saturated.
+
+**(b) Liveness degradation.** If the driver can monopolize a CPU, the residency daemon degrades to P4b's synchronous direct-reclaim backstop (the I-2 kill-switch): correctness preserved, governance never *fails*, only slows (`CLAUDE.md:799–801`). Storm/hang sources specific to this device, from the §5 bank: the D2 interrupt-mask hardware bug, firmware loops, the ALIVE-timeout path (`mld/fw.c:202–203, 234–264` — bounded retries then device-down), and the IML spin, which is deliberately bounded and does not fail on alive timeout (`pcie/trans-gen2.c:488–501`). Caps already in tree: the VT-d fault drain is bounded per call at `MAX_FAULTS_PER_DRAIN = 64` (`iommu/mod.rs:63`) and the poll spin at `SPIN_MAX = 50_000_000` (`iommu/mod.rs:60, 264`); a dead transport refuses further commands (`pcie/tx.c:1010–1011`). *Discriminator:* inject a synthetic interrupt storm (or hang the firmware via the §5 ALIVE-timeout trap) and assert the residency daemon reaches P4b and the system still boots to a shell; fence/VT-d counters move, governance counters do not.
+
+**(c) Memory isolation.** Every DMA buffer goes through the fence. I-14(c1) is the fenced DMA arena, I-14(c2) is VT-d/IOMMU; both are proven (`CLAUDE.md:802–804`). This machine has VT-d, so (c2) binds in full: a driver whose device cannot be proven remapped into the arena refuses to start its DMA (`CLAUDE.md:811–812`); the 2026-12-04 no-IOMMU relaxation (`CLAUDE.md:809`) is J.c.-only and does not apply here. The BE211 is PCI class `0x02` (network) → auto-classified `IommuClass::Connectivity` (`pci.rs:89–107`) → covered by `fence_connectivity()` (`iommu/mod.rs:558–577`), which narrows every connectivity-class device to the fence domain mapping only the DMA arena's physical range (`iommu/mod.rs:47–51`). The Bluetooth co-processor on the same module is internal USB — fenced through the xHCI controller (class `0x0C` subclass `0x03` → Connectivity, `pci.rs:94–98`), not through its own source-id. *Discriminator:* the in-tree `neo-test-vtd-fence` scenario (`test_harness.rs:1082, 17596`) — poke DMA outside the arena, expect a recorded fault, a wrong-source-id check, and an intact sentinel; plus a probe run with VT-d disabled expecting a refusal log and no DMA start.
+
+### 6.2 What the device's DMA needs
+
+Every host-DMA region below must be arena memory in our design: the device DMAs into them, and descriptor programming accepts only the `FencedDmaAddr` witness (`dma_arena.rs:83–105`; precedent `rtl8125.rs:10, 1068`).
+
+| # | Region | Size / source |
+|---|--------|---------------|
+| 1 | `iwl_context_info_v2` struct | `dma_alloc_coherent(sizeof(...))` (`pcie/ctxt-info-v2.c:225`); holds the prph_info base, cr/tr head/tail indices, mtr/mcr rings (`fw/api/ctxt-info-v2.h:211–245`). Exact sizeof [U] — full layout not read. |
+| 2 | `prph_info` page | One `PAGE_SIZE` block; `BUILD_BUG_ON(sizeof > PAGE_SIZE/2)`; three sub-structures at +0, +PAGE/2, +3·PAGE/4 (`pcie/ctxt-info-v2.c:215–217, 234–235, 258–260`). |
+| 3 | `prph_scratch` | `dma_alloc_coherent(sizeof(*prph_scratch))` (`pcie/ctxt-info-v2.c:154`); carries `rbd_cfg` whose CB size is `RX_QUEUE_CB_SIZE(num_rbds)` (`pcie/ctxt-info-v2.c:268`) and `step_cfg` with the CNVi mailbox channel lengths cnvi_to_cnvr / cnvr_to_cnvi (`fw/api/ctxt-info-v2.h:178–189`). |
+| 4 | Firmware image sections (lmac/umac/paging) | Each section a separate `dma_alloc_coherent` block, le64 physical addresses stored in ctxt_dram (`pcie/ctxt-info.c:85–160`). Each block must not cross 2^32: the allocator retries to depth 2, then WARNs and fails (`pcie/ctxt-info.c:13–40`). Paging is freed only at device-down, FW sections at alive (`pcie/ctxt-info.c:64–83, 141–150`). Exact section count for the SC/WH image [U] (`fw/img.c` unread). |
+| 5 | Per-TXQ TFD ring | `dma_alloc_coherent(tfd_sz)` (`pcie/tx.c:757–763`); entry = `struct iwl_tfh_tfd` = num_tbs (2 B) + 25 × `iwl_tfh_tb` + pad (4 B), packed (`iwl-fh.h:707, 599`). sizeof(`iwl_tfh_tb`) [U] — definition not read. Queue sizes: default 256, HE 1024, EHT 2048 (`fw/api/txq.h:89–91`); SC `min_ba_txq_size` = EHT (`cfg/sc.c:46`), `min_txq_size` 128 (`cfg/sc.c:44`), hardware max 65536 entries × 512 queues (`cfg/sc.c:25–26`). |
+| 6 | Per-TXQ first-TB buffers | `ALIGN(IWL_FIRST_TB_SIZE, 64) × slots_num` (`pcie/internal.h:273, 284`; `pcie/tx.c:765–771`, `BUILD_BUG_ON` at :765) — command headers plus scratch. |
+| 7 | RX RBD ring | `free_size × queue_size` (`pcie/rx.c:736–737`); AX210+ `free_size` = `sizeof(struct iwl_rx_transfer_desc)` = 16 B packed (`pcie/rx.c:660–666`; `pcie/internal.h:91–95`) → 16 B × 8192 = 128 KiB per RXQ. |
+| 8 | RX used-BD ring (mq_rx) | BZ+ = `sizeof(struct iwl_rx_completion_desc_bz)` = 4 B packed (`pcie/rx.c:669–676`; `pcie/internal.h:119–123`) → 4 B × 8192 = 32 KiB per RXQ (`pcie/rx.c:741–748`). |
+| 9 | `rb_stts` | Per-RXQ slice of a shared base block (`pcie/rx.c:751–753, 704–712`). |
+| 10 | **RX data buffers** | `num_rx_bufs` = `num_rbds` = 2 × 4096 = **8192** (`pcie/trans.c:4294–4302`; the AX210+ doubling — "the device cannot put multiple frames into the same buffer" — `iwl-trans.h:1164–1175`; `cfg/rf-wh.c:18` = `IWL_NUM_RBDS_EHT`; `iwl-config.h:382` = 512×8; family order SC(41) ≥ AX210(39), `iwl-config.h:39–41`). Buffer size = `rx_buf_bytes` from `conf.rx_buf_size = iwl_amsdu_size_to_rxb_size()` (`mld/mld.c:376`; `pcie/trans.c:1941–1944`; pool carved from `PAGE_SIZE << rx_page_order`, `pcie/rx.c:360–386`) → ~4 KiB each; exact mapping [U]. **≈ 32 MiB — the dominant arena requirement.** |
+| 11 | TX command pool (`dev_cmd_pool`) | Command header + 36 B (biggest 802.11 header), aligned 64 (gen2 v9) or 128; gen2 WARNs if the size ≥ the alignment — it must not reach or cross a page boundary (`pcie/trans.c:3662–3691`). The device reads these → arena memory in our design. |
+| 12 | TSO header pages | Per-CPU; the info struct is placed last so no TB referencing the page can trigger the 32-bit-boundary bug (`pcie/internal.h:664–683, 669–673`). |
+
+Device-side regions that are **not** host DMA and need no arena: SRAM/FH registers via MMIO (`supported_dma_mask` 12/11 bits is for SRAM access, `pcie/trans.c:3794–3796`; `iwl-fh.h:443` comment); `d3_debug_data` at device address 0x401000, 60 KiB (`cfg/sc.c:32–33`); the CNVi mailbox channels (lengths encoded in `step_cfg`, `fw/api/ctxt-info-v2.h:181–182`) — device-internal, not host-physical.
+
+DMA masks: gen2 → TFD address size 64 (`pcie/trans.c:3784–3785`); `dma_set_mask_and_coherent(DMA_BIT_MASK(64))` with a 32-bit fallback (`pcie/trans.c:3878–3887`); `IWL_TX_DMA_MASK` 36 is the gen1 mask (`iwl-fh.h:597`). CNVi: `integrated = true` (`cfg/sc.c:77`) → the PCIe link-status read is skipped (`pcie/trans.c:4304–4310`); DMA is still host-physical through PCI function 00:14.3 and is remapped by source-id like any other connectivity device.
+
+### 6.3 Compatibility with the fenced arena
+
+**Compatible in shape, with the rtl8125 precedent.** The arena's span allocator hands out contiguous page spans (`dma_arena.rs:163–201`) — exactly what `dma_alloc_coherent` requires; the span table handles many regions; the fence gate is lock-free and fails closed; the `FencedDmaAddr` witness enforces "descriptor programming accepts only validated addresses" (`dma_arena.rs:6–13, 83–105`). rtl8125 proves the pattern end-to-end for a connectivity NIC: arena init plus a bounds check (`rtl8125.rs:393–394`), VT-d check then `fence_source_id(sid)` (`rtl8125.rs:401–405`), every ring/buffer allocation via `alloc_in_arena` (`rtl8125.rs:1035–1043`), ring-base writes taking `FencedDmaAddr` (`rtl8125.rs:1068`), refusal counters consumed at teardown (`rtl8125.rs:1364`).
+
+Five constraints; three are real obligations, one is a noted bound, one is a non-issue:
+
+**Constraint 1 — the 4 GiB boundary (the one genuine incompatibility risk).** Two independent mechanisms: (i) context-info blocks must not cross 2^32 — the allocator retries, then fails loudly (`pcie/ctxt-info.c:13–40`); (ii) TX transfer blocks crossing 4 GiB trigger a hardware bug — Linux works around it by splitting TBs at the boundary (`pcie/tx-gen2.c:73, 88`) and by placing the TSO header page last (`pcie/internal.h:669–673, 748–756`; the boundary test at `pcie/internal.h:753–755`). **Obligation:** the shared connectivity arena must sit entirely below 4 GiB, asserted at arena init (`upper_32_bits(base) == upper_32_bits(base + len − 1)`); the Wi-Fi driver then never needs the TB-splitting workaround, and the fence domain maps one sub-4G range. *Discriminator:* TX with TBs straddling 4 GiB on an above-4G arena → expect corruption or hang (the §5 E1 trap); on a below-4G arena → clean. A boot-time assertion turns this from a field trap into a build gate.
+
+**Constraint 2 — arena size.** RX data buffers alone ≈ 32 MiB (8192 × ~4 KiB, §6.2 row 10); rings add ~160 KiB per RXQ (rows 7–8) plus TFD rings, context-info pages, FW image sections, and the command pool. Estimate: **arena ≥ ~40 MiB** (arithmetic from [S] sizes; the exact rxb mapping is [U]). The rtl8125 precedent's 64-page (256 KiB) arena (`rtl8125.rs:144`) is two orders of magnitude too small. Arena init is a boot-time fact — the fence "is supposed to be a boot-time fact, not a movable target" (`dma_arena.rs:107–131`) — so the shared arena must be sized for the Wi-Fi worst case from boot, and the frame allocator must satisfy a contiguous order-13+ block below 4 GiB early. *Obligation + discriminator:* if the buddy cannot satisfy it, `init` fails closed (`ArenaUnset`) and every connectivity driver refuses — a visible, testable failure, not silent corruption.
+
+**Constraint 3 — refuse-to-start under (c2).** This machine has VT-d, so `CLAUDE.md:811–812` binds: probe must call `iommu::enabled()` then `fence_source_id(sid(0,14,3))` before any DMA start; on failure, refuse and log the reason (rtl8125 precedent, `rtl8125.rs:401–405`). The fence domain is built from the arena bounds on first use (`iommu/mod.rs:536–553`), so arena init must precede probe. `fence_source_id` prints "fence requested but arena unset" when the arena is missing — the refusal is observable. *Discriminator:* `neo-test-vtd-fence` (`test_harness.rs:1082, 17596`) for the fault path; a kill-switch run (`vtd` feature off) expecting refusal, not unfenced DMA.
+
+**Constraint 4 — interrupts are not remapped (a noted bound, not a blocker).** The VT-d driver does DMA remapping only; interrupt remapping is out of scope (`iommu/mod.rs:9–11`). The BE211 uses up to 16 MSI-X vectors (`pcie/internal.h:552`; `iwl-trans.h:278`, `IWL_MAX_RX_HW_QUEUES`). A device sending bogus MSI addresses is therefore outside (c2)'s containment — noted honestly; interrupt storms are handled by vector (b)'s backstop, not by VT-d. This does not block the driver (MSI delivery works unremapped today for rtl8125/USB), but it bounds what (c2) guarantees.
+
+**Constraint 5 — fault storms degrade VT-d handling, never governance.** A misbehaving device DMAing outside the arena faults (c2); the fault path takes no governance lock and is bounded per drain (`iommu/mod.rs:13–18, 63`). The (c1)+(c2) combination is what makes "errant DMA" containable in both directions: our own bad descriptor programming (c1, proven by the `FencedDmaAddr` witness) and the device's invented addresses (c2, proven by the fence domain) — `dma_arena.rs:21–26`.
+
+**Non-issues.** The 64-bit DMA mask needs no arena placement trick beyond Constraint 1; the SRAM/FH and CNVi-mailbox regions are device-internal; the mld stack's RX buffer pool is carved from pre-allocated pages (`pcie/rx.c:360–386`), which maps cleanly onto arena spans.
+
+### 6.4 What I-14 does not cover
+
+- Compromised or malicious vendor firmware is out of scope for containment — the blob ships under its licence (§2), is never disassembled (the AMD-model rule), and (c2) contains its DMA, not its code.
+- A firmware hang without a storm: the ALIVE-timeout path takes the device down and refuses further commands (`pcie/tx.c:1010–1011`; `mld/fw.c:202–203, 234–264`); governance is unaffected, the network device is simply gone until re-probe.
+- The no-IOMMU relaxation (`CLAUDE.md:809`) is J.c.-only and does not apply to the Zenbook; the full I-14 guarantee is claimed only on (c2) machines (`CLAUDE.md:818`) — this is one.
+
+---
+
+*§7 (ladder and cost), §8
 (recommendation) follow, each committed on completion.*
