@@ -2292,6 +2292,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gleam",
  "ipc-channel",
+ "keyboard-types",
  "libz-sys",
  "neo-crt",
  "neo-font-store",
