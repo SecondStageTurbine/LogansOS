@@ -1,0 +1,42 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN 461: #151 OT-61 S3a narrow re-check
+
+**Reviewed head:** `fbe5a0343b83b77029481a5ff3bf243784230eff` on `claude/ot61-s3-render-loop`.
+**Fix range:** `9763aec7..fbe5a034` (one commit).
+**Prior RETURN:** `Plans/RETURN-2026-12-04-pr151-s3a-review-janus.md`.
+
+**Result: FAIL overall.** The literal pixel oracle is fixed. Synchronous shutdown and a failing teardown check are present, but the worker accounting can declare success before every pool thread has started and exited. This is a remaining proof gap in the shutdown finding, not a demonstrated framebuffer use-after-free.
+
+All source line references below are at the reviewed head. `render.rs` and `script_render.rs` mean files under `userland/script-closure-probe/src/`; WebRender references are under `third_party/ot61-browser/patched/webrender-0.70.1/src/`; `vendor/` references are relative to `third_party/ot61-browser/`.
+
+1. **FAIL — shutdown is synchronous, but the worker wait is incomplete.** The required call is present: `render.rs:243` calls `api.shut_down(true)` before `renderer.deinit()` at `:246`; the teardown wait is invoked at `:247`. The vendored `render_api.rs:1267-1271` sends shutdown and receives its acknowledgement. The scene builder forwards shutdown and breaks its loop (`scene_builder_thread.rs:375-377`), then calls `deregister` at `:424`; the backend calls the notifier after its loop (`render_backend.rs:891`) and sends the acknowledgement at `:898-899`.
+   - Scene-builder loop wait: `render.rs:272`, observing the flag set by `Hooks::deregister` at `:106-107`.
+   - Backend loop wait: `render.rs:273`, observing the notifier flag set at `:73-74`.
+   - Notifier/hooks release wait: `render.rs:274-275`, requiring both strong counts to be one.
+   - Worker wait: `render.rs:276-277` samples start/exit counters; `:140-141` requires a positive start count and matching exit count. **This is the gap:** it does not require the pool's total number of threads. The start increment runs inside each worker at `:198-199`, so a spawned worker delayed before that increment is invisible.
+   - Bound: five seconds at `render.rs:147`; `:280-281` returns the incomplete snapshot on expiry. `script_render.rs:244-249` subsequently fails check 11, and `host.rs:53-58` exits with code 11. It does not print a successful shutdown check. The bound covers this polling phase, not the preceding blocking shutdown acknowledgement. F0 can proceed to F1 before the aggregate check, but a recorded timeout cannot become an overall PASS.
+
+   **Concrete failing schedule/input:** run the fixed page with a two-worker pool (e.g. `RAYON_NUM_THREADS=2` where the environment is available). Let worker #0 run normally; delay worker #1 immediately before `render.rs:199`. Complete both renderer loops and drop their notifier/hooks, drop the worker pool, and let #0 execute its exit handler. The snapshot is `scene_builder_ended=true, backend_ended=true, released=true, workers_started=1, workers_exited=1`; `all_ended()` returns true although #1 has not executed its start increment or exited. The same schedule works for either frame. Rayon builds the local pool without waiting for its start callbacks (`vendor/rayon-core-1.13.0/src/thread_pool/mod.rs:64-65`, `src/registry.rs:285-321`); dropping the pool requests termination without joining (`thread_pool/mod.rs:399-402`).
+
+2. **FAIL — no thread outlives the frame is not established.** The uncovered thread is a delayed `WRWorker#1` in the schedule above. A worker's exit counter is also incremented inside its exit callback (`render.rs:201-202`), before the callback and Rayon's thread entry return (`vendor/rayon-core-1.13.0/src/registry.rs:934-939`); these are lifecycle observations, not joins proving OS thread termination. No additional active WebRender thread kind was found for these options: low-priority scene building is disabled (`renderer/init.rs:259,631`), dedicated glyph raster threading is unset (`:248,604-608`), the compositor defaults to Draw (`composite.rs:391-398`), and the debugger feature is absent from this lockfile's WebRender closure. The ordinary scene-builder/backend spawns are `renderer/init.rs:615,679`. The passing observations cover their loops and owned notifier/hooks; they do not rescue the missing worker from item 1. The concrete failing input/schedule is item 1. This does not demonstrate that the delayed worker can access the GL context or framebuffer after shutdown; it disproves the requested stronger claim that every started thread has exited before the frame returns.
+
+3. **FAIL for complete coverage; PASS for the Boolean failure path and numbering.** `script_render.rs:247-249` checks both frames and rejects `None` or any false `all_ended()` result. Each loop/release flag, zero starts, or unequal start/exit counts can therefore fail check 11 for either frame. However, an actually outstanding worker in item 1 is absent from the counters and can pass, so the check cannot enforce the entire requested wait. Exit is check 12 (`:252-256`); `tools/xtask/src/main.rs:22054-22075` requires all twelve success lines plus `done`. **Concrete false PASS:** supply the item-1 snapshot for F0 and a genuinely complete F1 snapshot (or reverse them); the aggregate expression returns true despite the delayed worker.
+
+4. **PASS — independent literal pixel oracle.** `script_render.rs:38-40` defines red `[0x00, 0x00, 0xFF, 0xFF]`, blue `[0xFF, 0x00, 0x00, 0xFF]`, and white `[0xFF, 0xFF, 0xFF, 0xFF]` directly in BGRA order. `:44-45` uses those constants for F0/F1. No conversion helper constructs the expectations; the old `bgra` helper is removed. Pixel reads and comparison remain `render.rs:38-40` and `script_render.rs:94-98`.
+
+5. **FAIL — CP-111 and the PR body overstate the guarantee.** `docs/THINK-2026-12-04-ot61-s3-render-loop.md:132` now correctly describes the synchronous call, loop callbacks, release counts, five-second bound and check numbering. The live [PR #151 body](https://github.com/SecondStageTurbine/LogansOS/pull/151), fetched through GitHub's API with head `fbe5a0343b83b77029481a5ff3bf243784230eff`, matches those mechanisms in its rendering, checks and CP-111 sections. Both nevertheless conclude that no renderer thread is alive at exit. The worker schedule in item 1 contradicts that conclusion; the code enforcing the insufficient predicate is `render.rs:136-141,272-280`. Correct the accounting before retaining the unconditional thread-exit claim.
+
+6. **PASS — nothing weakened in the fix range.** Inspected the entire six-file diff. No ignored test, loosened assertion, increased existing timeout, raised budget, or removed guard. Existing frame selection, probe comparisons and one-second F1 discriminator are unchanged; the old exit check moves from 11 to 12 and xtask adds the new required line (`tools/xtask/src/main.rs:22066-22067`). The five-second teardown bound is new. Cargo adds the direct dependency on the already-locked Rayon version; the lockfile adds only the probe-to-Rayon edge.
+
+## Validation and required correction
+
+A temporary host diagnostic compiled with Rust 1.88.0 against the repository's vendored Rayon 1.12.0/rayon-core 1.13.0 copied the head's `Teardown` type and `all_ended()` implementation verbatim. It paused worker #1 before its start increment to model descheduling there, dropped the two-thread pool, and waited for worker #0's exit counter. Output:
+
+```text
+all_ended=true with pool size 2, started=1, exited=1, worker #1 still paused before its start increment
+both-frame negative predicate checks passed (10 cases)
+```
+
+The ten negative cases clear each loop/release flag, set zero starts, or leave an unmatched exit, for F0 and F1 independently. They confirm the check's Boolean failure path, not complete lifecycle coverage. The delayed-worker diagnostic deliberately adds synchronization to force the schedule; it is not a QEMU reproduction. `git diff --check 9763aec7 fbe5a034` passed. No full build or QEMU tier was rerun; the dispatch reports run 47323907784 green on all four shards, which does not exclude this schedule.
+
+Retain the synchronous shutdown and literal oracle. Compare worker starts/exits with the pool's known total (not just with each other), and use completion/join evidence adequate for the stated thread-exit guarantee, including the callback-return tail. Keep check 11 failing on incomplete teardown for either frame and make the documentation's guarantee match that evidence.
