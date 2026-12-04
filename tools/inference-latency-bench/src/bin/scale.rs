@@ -8,7 +8,6 @@
 //
 //   cargo run --release --features phase9-avx2-matmul,phase9-quantized-matmul,phase9-real-quant \
 //       --bin scale -- [0.5b|1.5b|3b|7b|all]
-#![allow(dead_code, unused_imports, unexpected_cfgs)]
 extern crate alloc;
 #[path = "../../../../kernel/src/ai/tensor_logic.rs"] mod tensor_logic;
 #[path = "../../../../kernel/src/ai/ops/mod.rs"]
