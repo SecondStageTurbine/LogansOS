@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 17:57 UTC, `main` @ `5c701c5c` (+ this file).
+**Last updated:** 2026-12-04 19:30 UTC, `main` @ `5c701c5c` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -96,12 +96,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| 467 | Jarvis | OT-129 post-quantum cryptography, research only | running |
-| 468 | Jarvis | OT-129 follow-up: §7a, how the OS is shaped for it (agility, inventory, boot chain, key custody) | queued behind 467 |
-| 469 | Atlas | #133 I0 second re-check at `b57ff064` (Jarvis is on research) | queued |
-| 470 | Janus | #151 S3a second narrow re-check at `51c6cff4` | queued |
 
-Relays 441-466 returned and are banked; the relay queue has each verdict.
+Relays 441-470 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -116,14 +112,17 @@ Dispatch the next the moment the previous lands:
 | #138 | OT-125 A0a (Arthur's actions in image A) | `33d916fa` | **Fixing, round 2** (Dexter 464: his four fixed, one new N1; Chad 465, security): revoke-on-lock misses a request taken in the same pass as the lock; the lend isn't re-checked against a lock during the reply/path/lend steps; a non-UTF-8 path refused without a log record; N1. Then both re-check the range. **Seat M's I1b waits on it.** |
 | #154 | OT-125 A0b-1 (`arthur-view-core`, AVM2) | `b9185665` | **Batch gate running: run 47391889399** (base `5c701c5c`, batch `154`). Cleared (Depak 466). Next after it: #153, #152, #134. |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
-| #133 | OT-127 I0 Workfield | `b57ff064` | Round-2 fixes in, 4 shards green (run 47373576699). **Relay 469** (Atlas). Full-alone. The grants view opens on Super+G (Seat M's choice; a WM-owned chord). |
-| #151 | OT-61 S3a | `51c6cff4` | Round-2 fix in (the worker count against the pool's size), 4 shards green (run 47371481710). **Relay 470** (Janus). |
+| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | First run red on shard 2 (`desktop_apps_reuse_boot`): a dead client's closed session kept the parked wait ready. Fixed (the WM ends the client on `EPIPE`); **re-gating**. Then Janus re-checks guard 2 and the new fix. |
+| #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
+| #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | Open; waiting for the seat's report. |
+| #133 | OT-127 I0 Workfield | `b57ff064` | **Cleared** (Atlas 469, with a PM ruling on the `u32` generation wrap; see the relay line). Full-alone. |
+| #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
 | #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
 | #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
 | #139 | OT-122 seed path | `2e45a8de` | Not yet in review: a test-weakening guard run failed. Waiting on Seat K's report. Needs a code review and a Muse stand-in read. |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
-| #155 | OT-88 F1b (Files as a desktop app, "open with" into the editor) | `c0f7c107` | **Fixing** (Chad 462, Janus 463 as the Muse stand-in). Must fix: a directory or scope passes the broker's "one regular file" check; Files' root scope reaches `.arthur/` and `.system/`; the stale reopen can show a different folder silently; a failed lend can answer success; the name logged unescaped; the judge's truth table and the reply byte oracle; hand-worked frame oracles; the five message rows reworded. Then both re-check. Full-alone. |
+| #155 | OT-88 F1b | `bb6354e6` | Review fixes in; the first full tier was red on a feature-gating miss, fixed; **re-gating**. Then Chad and the security read re-check. Files is rooted at `/neofs/Documents` for now. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
