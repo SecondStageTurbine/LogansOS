@@ -68,14 +68,25 @@ pub struct Workfield {
 /// A surface a Workfield can hold, by identity (not by where it is).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Surface {
-    /// The client in the WM's slot `n` (0 = Arthur), shown in the window
-    /// frame while it is the front client.
-    Client(u8),
+    /// The client in the WM's slot `slot` (0 = Arthur), shown in the window
+    /// frame while it is the front client. `generation` is the WM's count
+    /// of clients that slot has held: a slot reused by a new client is a
+    /// different surface, so it never inherits the old one's membership or
+    /// tether.
+    Client { slot: u8, generation: u32 },
     /// The Lens, shown beside the frame.
     Lens,
 }
 
-/// The most Workfields a room keeps (the oldest goes first).
+impl Surface {
+    pub const fn client(slot: u8, generation: u32) -> Self {
+        Self::Client { slot, generation }
+    }
+}
+
+/// The most Workfields a room keeps. Past it the oldest goes first, except
+/// the one holding the front surface, which is in use: the oldest other one
+/// goes instead.
 pub const MAX_FIELDS: usize = 8;
 
 /// The room's Workfields, oldest first. Every operation keeps two rules:
@@ -84,6 +95,8 @@ pub const MAX_FIELDS: usize = 8;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Room {
     fields: Vec<Workfield>,
+    /// The surface in front, whose Workfield the cap never evicts.
+    front: Option<Surface>,
 }
 
 impl Room {
@@ -125,10 +138,22 @@ impl Room {
         &self.fields
     }
 
+    /// `surface` is in front (in use): the cap keeps its Workfield.
+    pub fn set_front(&mut self, surface: Option<Surface>) {
+        self.front = surface;
+    }
+
     fn tidy(&mut self) {
         self.fields.retain(|f| !f.members.is_empty());
-        let over = self.fields.len().saturating_sub(MAX_FIELDS);
-        self.fields.drain(..over);
+        while self.fields.len() > MAX_FIELDS {
+            let front = self.front;
+            let oldest = self
+                .fields
+                .iter()
+                .position(|f| front.is_none_or(|s| !f.members.contains(&s)))
+                .expect("past the cap, at most one Workfield holds the front");
+            self.fields.remove(oldest);
+        }
     }
 }
 

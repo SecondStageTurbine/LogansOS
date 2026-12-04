@@ -16,7 +16,7 @@ fn list_root(turn: u32, steps: &[&str]) -> Workfield {
         intent: String::from("list /"),
         trail: steps.iter().map(|s| String::from(*s)).collect(),
         undo_note: String::from("nothing to undo: read-only"),
-        members: vec![Surface::Client(0), Surface::Lens],
+        members: vec![Surface::client(0, 0), Surface::Lens],
     }
 }
 
@@ -229,14 +229,14 @@ fn room_keeps_one_workfield_per_surface() {
         ..list_root(turn, &["asked"])
     };
     let mut room = Room::default();
-    room.open(field(1, &[Surface::Client(0), Surface::Lens]));
+    room.open(field(1, &[Surface::client(0, 0), Surface::Lens]));
     assert_eq!(room.holder(Surface::Lens), Some(1));
     // Turn 2 takes the Lens: turn 1 keeps only Arthur.
     room.open(field(2, &[Surface::Lens]));
     assert_eq!(room.holder(Surface::Lens), Some(2));
-    assert_eq!(room.fields()[0].members, vec![Surface::Client(0)]);
+    assert_eq!(room.fields()[0].members, vec![Surface::client(0, 0)]);
     // Turn 3 takes Arthur too: turn 1 has no member left and is gone.
-    room.open(field(3, &[Surface::Client(0)]));
+    room.open(field(3, &[Surface::client(0, 0)]));
     let turns: Vec<u32> = room.fields().iter().map(|f| f.turn).collect();
     assert_eq!(turns, vec![2, 3]);
     // The Lens's client died: turn 2 loses it, and with it its last member.
@@ -248,11 +248,12 @@ fn room_keeps_one_workfield_per_surface() {
     assert!(room.fields().is_empty());
 }
 
-/// Jarvis #133 (2): the Lens goes without `lens::end` (its client killed,
-/// the scene's Lens hidden): it leaves the Workfield, its tether goes, and
-/// the scene is exactly one whose Workfield never held the Lens.
+/// Jarvis #133 (2): the Lens leaves the scene without `lens::end`: it
+/// leaves the Workfield, its tether goes, and the scene is exactly one whose
+/// Workfield never held the Lens. (The WM noticing the Lens's process die and
+/// hiding it is `desktop_workfield_death_boot`'s, which starts from the kill.)
 #[test]
-fn a_lens_that_dies_leaves_its_workfield_with_its_tether() {
+fn a_lens_gone_from_the_scene_leaves_its_workfield_with_its_tether() {
     let mut scene = lens_scene(Mode::Glass);
     open(&mut scene, list_root(4, &["asked", "opened Lens"]));
     assert_eq!(scene.workfield_geometry().unwrap().ends.len(), 2);
@@ -264,7 +265,7 @@ fn a_lens_that_dies_leaves_its_workfield_with_its_tether() {
     assert_eq!(g.ends.len(), 1, "only Arthur's tether remains");
     let mut expect = BaseScene::with_lens(1920, 1080, 640, 400, Mode::Glass).unwrap();
     assert!(expect.open_workfield(Workfield {
-        members: vec![Surface::Client(0)],
+        members: vec![Surface::client(0, 0)],
         ..list_root(4, &["asked", "opened Lens"])
     }));
     assert!(paint(&scene) == paint(&expect));
@@ -279,16 +280,65 @@ fn a_lens_that_dies_leaves_its_workfield_with_its_tether() {
 fn a_directly_launched_app_stays_untethered() {
     let mut scene = lens_scene(Mode::Glass);
     open(&mut scene, list_root(5, &["asked", "opened Lens"]));
-    scene.set_front(3);
-    assert_eq!(scene.room().holder(Surface::Client(3)), None);
+    scene.set_front(3, 1);
+    assert_eq!(scene.room().holder(Surface::client(3, 1)), None);
     let g = scene.workfield_geometry().unwrap();
     let lens = scene.layout.lens.unwrap().frame;
     assert_eq!(g.ends, vec![(lens.x + lens.w / 2, lens.y - 16)]);
     assert!(scene.set_lens(false));
     assert!(scene.workfield_geometry().is_none(), "no member on screen");
-    assert_eq!(scene.room().holder(Surface::Client(0)), Some(5));
-    scene.set_front(0);
+    assert_eq!(scene.room().holder(Surface::client(0, 0)), Some(5));
+    scene.set_front(0, 0);
     assert_eq!(scene.workfield_geometry().unwrap().ends.len(), 1);
+}
+
+/// Jarvis re-check (3): a member is a slot in its generation. A new client
+/// in the slot a member's client left is a different surface: it inherits
+/// neither the membership nor the tether.
+#[test]
+fn a_reused_slot_inherits_no_membership_or_tether() {
+    let mut scene = lens_scene(Mode::Glass);
+    scene.set_front(3, 1);
+    open(
+        &mut scene,
+        Workfield {
+            members: vec![Surface::client(3, 1), Surface::Lens],
+            ..list_root(6, &["asked", "opened Lens"])
+        },
+    );
+    assert_eq!(scene.workfield_geometry().unwrap().ends.len(), 2);
+    // Slot 3's client ended without a release, and a new one took it.
+    scene.set_front(3, 2);
+    assert_eq!(scene.room().holder(Surface::client(3, 2)), None);
+    let lens = scene.layout.lens.unwrap().frame;
+    assert_eq!(
+        scene.workfield_geometry().unwrap().ends,
+        vec![(lens.x + lens.w / 2, lens.y - 16)],
+        "only the Lens is tethered, not the slot's new client"
+    );
+}
+
+/// Jarvis re-check (4): past the cap the oldest Workfield goes, except the
+/// one holding the front surface, which is in use.
+#[test]
+fn the_cap_keeps_the_front_workfield() {
+    let field = |turn: u32| Workfield {
+        members: vec![Surface::client(turn as u8 - 1, 0)],
+        ..list_root(turn, &["asked"])
+    };
+    let mut room = Room::default();
+    room.set_front(Some(Surface::client(0, 0)));
+    for turn in 1..=8 {
+        room.open(field(turn));
+    }
+    room.open(field(9));
+    let turns: Vec<u32> = room.fields().iter().map(|f| f.turn).collect();
+    assert_eq!(turns, vec![1, 3, 4, 5, 6, 7, 8, 9], "turn 1 is in front");
+    // With turn 1 no longer in front, it is the oldest again.
+    room.set_front(Some(Surface::client(8, 0)));
+    room.open(field(10));
+    let turns: Vec<u32> = room.fields().iter().map(|f| f.turn).collect();
+    assert_eq!(turns, vec![3, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 /// `NEO_ATRIUM_WORKFIELD_PREVIEW=/out.ppm cargo test -p neo-atrium --features

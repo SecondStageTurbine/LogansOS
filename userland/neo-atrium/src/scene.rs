@@ -197,7 +197,7 @@ pub struct BaseScene {
     #[cfg(any(test, feature = "workfield"))]
     workfield: Option<(u32, crate::workfield::Geometry)>,
     #[cfg(any(test, feature = "workfield"))]
-    front: u8,
+    front: crate::workfield::Surface,
     #[cfg(any(test, feature = "workfield"))]
     workfield_damage: Vec<Rect>,
 }
@@ -413,7 +413,7 @@ impl BaseScene {
             #[cfg(any(test, feature = "workfield"))]
             workfield: None,
             #[cfg(any(test, feature = "workfield"))]
-            front: 0,
+            front: crate::workfield::Surface::client(0, 0),
             #[cfg(any(test, feature = "workfield"))]
             workfield_damage: Vec::new(),
         })
@@ -449,6 +449,7 @@ impl BaseScene {
     /// The regions to repaint wait in [`Self::take_workfield_damage`].
     #[cfg(any(test, feature = "workfield"))]
     pub fn open_workfield(&mut self, wf: crate::workfield::Workfield) -> bool {
+        self.room.set_front(Some(self.front));
         self.room.open(wf);
         self.refresh_workfield();
         self.workfield.is_some()
@@ -470,12 +471,15 @@ impl BaseScene {
     }
 
     /// OT-127 I0: the client in the window frame is the WM's slot `slot`
-    /// (0 = Arthur, the default). Only a member client is tethered: an app
-    /// launched directly is not.
+    /// in its `generation` (Arthur, slot 0 generation 0, is the default).
+    /// Only a member client is tethered: an app launched directly is not,
+    /// and neither is a new client in a slot a member's client left.
     #[cfg(any(test, feature = "workfield"))]
-    pub fn set_front(&mut self, slot: u8) {
-        if self.front != slot {
-            self.front = slot;
+    pub fn set_front(&mut self, slot: u8, generation: u32) {
+        let front = crate::workfield::Surface::client(slot, generation);
+        if self.front != front {
+            self.front = front;
+            self.room.set_front(Some(front));
             self.refresh_workfield();
         }
     }
@@ -511,7 +515,7 @@ impl BaseScene {
     fn surface_frame(&self, surface: crate::workfield::Surface) -> Option<Rect> {
         use crate::workfield::Surface;
         match surface {
-            Surface::Client(slot) => (slot == self.front).then_some(self.layout.frame),
+            Surface::Client { .. } => (surface == self.front).then_some(self.layout.frame),
             Surface::Lens => self.layout.lens.filter(|_| self.lens).map(|l| l.frame),
         }
     }

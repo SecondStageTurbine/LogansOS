@@ -221,6 +221,8 @@ const DESKTOP_WHEEL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_wheel_boot
 const DESKTOP_LENS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_boot.ppm";
 /// OT-127 I0: desktop_lens_boot's capture point, with the Workfield drawn.
 const DESKTOP_WORKFIELD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_workfield_boot.ppm";
+const DESKTOP_WORKFIELD_DEATH_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_workfield_death_boot.ppm";
 const DESKTOP_LENS_POINTER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_pointer_boot.ppm";
 const DESKTOP_LENS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_fault_boot.ppm";
 const DESKTOP_FULL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_full_boot.ppm";
@@ -1218,6 +1220,16 @@ const DESKTOP_LENS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     RESUMED_QUIT,
 ];
 
+/// Jarvis #133 re-check: desktop_lens_boot's script to the `list /` that
+/// blooms the Lens; the WM ends the session itself from there.
+const DESKTOP_WORKFIELD_DEATH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    ROUND1_ESC,
+    HOLD_LIST,
+    LIST_ENTER_CAPTURE,
+];
+
 /// DM-1: desktop_lens_boot's session with motion. The first Esc's hold stops
 /// at its mid frame (`DESKTOP motion hold`): the harness captures it, then
 /// `m` (consumed by the WM, never Home's input) lets it finish.
@@ -1283,7 +1295,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 59] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 60] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1581,6 +1593,14 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 59] = [
             b"\r",
         )
     },
+    // Jarvis #133 re-check: desktop_lens_boot's session up to the bloom; the
+    // WM kills the Lens and then contains Arthur, so the session ends there.
+    desktop(
+        "desktop_workfield_death_boot",
+        DESKTOP_WORKFIELD_DEATH_BOOT_HID_STEPS,
+        DESKTOP_WORKFIELD_DEATH_BOOT_CAPTURE_REL,
+        b"\r",
+    ),
     // The same session as desktop_lens_boot (the bloom retried inside
     // Arthur's one `list /`), captured at the same point.
     desktop(
@@ -4889,6 +4909,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_workfield_boot",
         feature: "neo-test-desktop-workfield-boot",
         user_feature: Some("desktop-workfield-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Jarvis #133 re-check: desktop_workfield_boot with the client table.
+        // The WM kills the Lens once its Workfield is shown; it must notice
+        // the death (the Lens leaves the Workfield, Arthur keeps his tether),
+        // then it contains Arthur, who leaves his at once, not at the
+        // session's end.
+        name: "desktop_workfield_death_boot",
+        feature: "neo-test-desktop-workfield-death-boot",
+        user_feature: Some("desktop-workfield-death-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9805,6 +9837,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-lens-pointer")
         | Some("desktop-lens-boot-test")
         | Some("desktop-workfield-boot-test")
+        | Some("desktop-workfield-death-test")
         | Some("desktop-lens-pointer-boot-test")
         | Some("desktop-lens-fault-test")
         | Some("desktop-motion-boot-test")
@@ -10125,6 +10158,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // DM-1: motion is the WM's alone; Arthur is desktop_lens_boot's.
         Some("desktop-lens-boot-test")
         | Some("desktop-workfield-boot-test")
+        | Some("desktop-workfield-death-test")
         | Some("desktop-motion-boot-test")
         | Some("desktop-motion-rm-boot-test") => {
             vec!["desktop-session-boot-test", "desktop-home", "desktop-lens"]
@@ -23699,6 +23733,35 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     if scenario.name == "desktop_workfield_boot" {
         require_workfield(scenario, observed)?;
+    }
+    // Jarvis #133 re-check (1, 2): a Lens killed after its bloom is noticed
+    // and leaves its Workfield (Arthur's stays, one tether); Arthur contained
+    // leaves his at containment, before the failure line, not at the
+    // session's end.
+    if scenario.name == "desktop_workfield_death_boot" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP workfield turn=",
+                "DESKTOP lens killed by=test",
+                // Arthur's tether stays.
+                "DESKTOP workfield released member=lens tethers=1",
+                "DESKTOP lens died exit=",
+                // At containment: the Workfield had no other member left.
+                "DESKTOP workfield released member=client tethers=0",
+                "DESKTOP apps arthur failed code=140 wait=",
+                "DESKTOP session end client=arthur contained=140",
+                "DESKTOP home return client=arthur exit=0",
+            ],
+            "Jarvis #133 re-check: a death releases its Workfield member when it happens",
+        )?;
+        require_serial_absent(
+            scenario,
+            observed,
+            "DESKTOP lens ended",
+            "the Lens died; it was not ended with the session",
+        )?;
     }
     if scenario.name == "desktop_lens_boot"
         || scenario.name == "desktop_lens_pointer_boot"
