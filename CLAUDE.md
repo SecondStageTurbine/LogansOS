@@ -935,7 +935,8 @@ feature new to this codebase**: an app (editor, file manager, terminal), a forma
    - **AMD GPU firmware may be shipped (PL, 2026-12-04):** J.c. approved shipping AMD's binary GPU microcode in our
      images. It is the `amdgpu`/`radeon` firmware from `linux-firmware`, under `LICENSE.amdgpu` / `LICENSE.radeon`
      (binary redistribution only). Conditions:
-     - package only the engines a driver actually loads (video decode and encode stay out until a build needs them);
+     - ship every engine the chip has, including video decode (UVD) and encode (VCE) (J.c., 2026-12-04: "we need to
+       ship video encoding and decoding too"); each file still ships only behind the driver feature that loads it;
      - pin the `linux-firmware` commit and each file's SHA-256, and fetch the blobs with `git`/`curl`;
      - store them under `third_party/firmware/amd/` so builds stay hermetic;
      - keep the full license text with the files, and ship it in the image alongside them;
