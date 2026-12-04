@@ -73,9 +73,19 @@ runner copy per engine (`ONLY=codex`, `ONLY=deepseek`).
 | K | Lenovo first boot (OT-123) | **Depak** | DeepSeek | New seat; J.c. to create its worker folder. RNG security still goes to Muse. |
 | L | Arthur acts (OT-125) | Dexter | DeepSeek | Agent and tool-calling logic; Muse reads the security rungs (A0, A4, A5, append-only memory). |
 | M | interface (OT-127) | Jarvis | Codex | Wrote the July "Intent Field" vision, so he'll see drift from it. A second reviewer reads any design-level departure. |
-| N | Arthur on the GPU (OT-128) | Prometheus | Qwen | Phase 1 is a measuring and research THINK, which fits Prometheus's scope. Driver and SMP rungs add a Codex lens. |
+| N | Arthur on the GPU (OT-128) | **Atlas** | Codex | New reviewer folder (provisional name; J.c. may rename). The always-on box runs only Codex and DeepSeek, so Prometheus (Qwen) can't take relays there. |
 
-Until PR #135 lands and the runner on J.c.'s machine restarts with it, relays still run one at a time.
+**Not live yet (as of 2026-12-04 05:45 UTC).** Until all three steps below are done, relays run one at a time, and
+relays to Depak or Atlas would log "no folder". Send K's and N's reviews to an existing reviewer until then.
+1. PR #135 (the parallel runner) lands on `main`. Its CI is running on head `907b5922`.
+2. The box-side change is written and sandbox-tested, but **not pushed**: one commit on the PM's local branch
+   `claude/m910q-parallel-reviewers` in the private repo checkout. It changes `scripts/m910q/ops.sh`: one runner for
+   all engines, a 2-minute poll, `restart` moves the runner's clone to `main`, and `CODERS` gains `depak` and
+   `atlas`. If the PM's container was recycled, redo it from this description.
+3. The private repo's "M910q ops" workflow runs `setup` (clones the two new folders), then `restart`. The PM
+   session couldn't do this on 2026-12-04: the private repo was renamed, and attaching it with API access was
+   denied. J.c. grants the access, or runs the workflow himself.
+
 
 ## Relays (Codex/DeepSeek)
 **Next relay number: 446.**
