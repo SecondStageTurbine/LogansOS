@@ -7,8 +7,25 @@
 //! name leaves [`UNAVAILABLE`] (the one switch it flips) and its intent
 //! launches like `terminal`.
 
-/// The apps with no module yet: their intent words.
+/// The apps with no module yet: their intent words. F1b (`atrium-files`)
+/// takes Files off the list.
+#[cfg(not(feature = "atrium-files"))]
 pub const UNAVAILABLE: &[&[u8]] = &[b"files", b"settings"];
+#[cfg(feature = "atrium-files")]
+pub const UNAVAILABLE: &[&[u8]] = &[b"settings"];
+
+/// F1b: whether a line is Files' intent: the bare word (Home's `files`, or
+/// its Spine chip clicked in Home) or `open files`, ignoring surrounding
+/// spaces. Arthur then launches Files through his LaunchCap.
+#[cfg_attr(not(feature = "atrium-files"), allow(dead_code))]
+pub fn opens_files(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    let word = match line.strip_prefix(b"open ") {
+        Some(rest) => rest.trim_ascii(),
+        None => line,
+    };
+    word == b"files"
+}
 
 /// The app an intent names, if it is one with no module yet: the bare word or
 /// `open <word>`, ignoring surrounding spaces.

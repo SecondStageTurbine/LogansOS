@@ -3980,6 +3980,9 @@ mod apps {
             // OT-67 E2: the editor (THINK-2026-10-29-ot67 §7).
             #[cfg(feature = "atrium-editor")]
             libneo::atrium_launch::MODULE_EDITOR => Some(4),
+            // OT-88 F1b: Files, the last slot (MAX_CLIENTS - 1).
+            #[cfg(feature = "atrium-files")]
+            libneo::atrium_launch::MODULE_FILES => Some(5),
             _ => None,
         }
     }
@@ -4243,6 +4246,44 @@ mod apps {
             .emit();
     }
 
+    /// OT-88 F1b: Files, `neo-worker` built with `files-app`, spawned with
+    /// its session channel, a placeholder at 1 (file I/O reserves index 1 for
+    /// stdout) and its manifest's one directory cap at 2: a K1b scope on
+    /// `FILES_ROOT` with `FILES_ROOT_RIGHTS` (READ, WRITE, LOOKUP, READDIR),
+    /// so its root-form opens reach that subtree only (app-model THINK §2.4).
+    /// Plain `sys_spawn`: no RootDirCap. The WM keeps no copy of either.
+    #[cfg(feature = "atrium-files")]
+    fn spawn_files(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
+        use libneo::atrium_launch::{FILES_ROOT, FILES_ROOT_RIGHTS};
+        let root = libneo::sys_open(
+            FILES_ROOT,
+            libneo::OPEN_SCOPE_DIR,
+            libneo::FileRights(u32::from(FILES_ROOT_RIGHTS)),
+        )
+        .map_err(|errno| {
+            Line::new()
+                .s(b"DESKTOP apps files root errno=")
+                .i(errno)
+                .s(b"\n")
+                .emit();
+            61
+        })?;
+        let Ok((slot_peer, slot)) = libneo::sys_chan_create() else {
+            let _ = libneo::sys_close(root);
+            return Err(61);
+        };
+        let spawned = libneo::sys_spawn("worker", &[session_client, slot, Handle(root.0)]);
+        let _ = libneo::sys_close(root);
+        let _ = libneo::sys_channel_close(slot_peer);
+        let _ = libneo::sys_channel_close(slot);
+        let line = Line::new().s(b"DESKTOP apps files spawn root=");
+        match spawned {
+            Ok(_) => line.s(FILES_ROOT.as_bytes()).s(b"\n").emit(),
+            Err(errno) => line.s(b"none errno=").i(errno).s(b"\n").emit(),
+        }
+        spawned.map(|(_pid, process)| process).map_err(|_| 61)
+    }
+
     fn spawn_probe_app(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
         libneo::sys_spawn_client("worker", &[session_client])
             .map(|(_pid, process)| process)
@@ -4346,6 +4387,14 @@ mod apps {
                 },
                 spawn_editor,
             )),
+            #[cfg(feature = "atrium-files")]
+            libneo::atrium_launch::MODULE_FILES => Some((
+                super::ClientIds {
+                    namespace: libneo::atrium_launch::FILES_NAMESPACE,
+                    buffer_provenance: libneo::atrium_launch::FILES_BUFFER_PROVENANCE,
+                },
+                spawn_files,
+            )),
             _ => None,
         }
     }
@@ -4379,9 +4428,13 @@ mod apps {
             )?;
             return Ok(0);
         }
-        // The editor's file and name note, before the deadline starts.
+        // The editor's file and name note, before the deadline starts: the
+        // ones Files' "open with" handed over (F1b), or else the launch's own
+        // (`editor_launch`: the boot tests' table, or no file).
         #[cfg(feature = "atrium-editor")]
-        if module == libneo::atrium_launch::MODULE_EDITOR {
+        if module == libneo::atrium_launch::MODULE_EDITOR
+            && EDITOR_FILE.load(Ordering::Relaxed) == u64::MAX
+        {
             prepare_editor();
         }
         let mut spawned = None;
@@ -4466,6 +4519,14 @@ mod apps {
         {
             let _ = sync_editor_motion(scene, editor.session);
         }
+        // OT-88 F1b: an "open with" taken this turn (Files' slot, its
+        // request id, the handle), launched after every client's turn; and
+        // whether the editor is running already (one instance per app).
+        #[cfg(feature = "atrium-open-with")]
+        let mut open_with_taken: Option<(usize, u64, open_with::Taken)> = None;
+        #[cfg(feature = "atrium-open-with")]
+        let editor_busy = index_of(libneo::atrium_launch::MODULE_EDITOR)
+            .is_some_and(|i| apps.others[i - 1].is_some() || apps.dying[i - 1].is_some());
         let n = apps.others.len();
         apps.start = (apps.start + 1) % n.max(1);
         for k in 0..n {
@@ -4521,6 +4582,25 @@ mod apps {
                                     Err(Fault::Client(status)) => status,
                                 }
                             }
+                            // OT-88 F1b: only Files' own surface may ask.
+                            #[cfg(feature = "atrium-open-with")]
+                            Request::OpenWith(ask)
+                                if Some(index) == index_of(libneo::atrium_launch::MODULE_FILES) =>
+                            {
+                                match open_with::take(client.surface, ask, editor_busy) {
+                                    Ok(taken) => {
+                                        // Its reply comes after the launch.
+                                        open_with_taken = Some((slot, header.request_id, taken));
+                                        break;
+                                    }
+                                    Err(status) => status,
+                                }
+                            }
+                            #[cfg(feature = "atrium-open-with")]
+                            Request::OpenWith(_) => {
+                                open_with::log_refused(ProtocolError::CapRequired.status());
+                                ProtocolError::CapRequired.status()
+                            }
                             _ => ProtocolError::BadState.status(),
                         };
                         (header.opcode, header.request_id, status)
@@ -4564,6 +4644,22 @@ mod apps {
             }
         }
         reap_dying(apps);
+        // OT-88 F1b: launch the editor with the file Files handed over, then
+        // answer Files (which waits in its receive for exactly this reply).
+        #[cfg(feature = "atrium-open-with")]
+        if let Some((slot, request_id, taken)) = open_with_taken {
+            let status = open_with::launch(scene, apps, taken, arthur_activator, arthur_pixels)?;
+            if let Some(client) = apps.others[slot].as_ref() {
+                reply(
+                    &mut apps.pending[slot],
+                    apps.generation[slot],
+                    client,
+                    libneo::atrium_protocol::OP_OPEN_WITH,
+                    request_id,
+                    status,
+                );
+            }
+        }
         // A2 (Muse, #98): no client is signalled while the session is locked,
         // or as it locks. A Super+Tab taken with Super+L (the lock asked for
         // and not yet engaged: this turn runs before the `lock::service` that
@@ -4616,6 +4712,9 @@ mod apps {
         match app {
             #[cfg(feature = "atrium-terminal")]
             0 => Some(libneo::atrium_launch::MODULE_TERMINAL),
+            // OT-88 F1b: Files' chip launches Files.
+            #[cfg(feature = "atrium-files")]
+            1 => Some(libneo::atrium_launch::MODULE_FILES),
             _ => None,
         }
     }
@@ -4843,6 +4942,13 @@ mod apps {
         arthur_pixels: &SharedPixels,
         via: &[u8],
     ) -> Result<(), i32> {
+        // Test only (F1a's item 6 on the real volume): Files leaving the
+        // front is when another process moves its folder.
+        #[cfg(feature = "files-stale-test")]
+        if Some(apps.front) == index_of(libneo::atrium_launch::MODULE_FILES) && index != apps.front
+        {
+            open_with::rename_stale();
+        }
         if index == ARTHUR {
             home::swap_to(arthur_activator, 141)?;
             show(scene, arthur_pixels)?;
@@ -5146,6 +5252,198 @@ mod apps {
             .s(b"\n")
             .emit();
     }
+
+    /// OT-88 F1b (app-model THINK §4.3, E2b): the broker's half of Files'
+    /// "open with". Files sends `OP_OPEN_WITH {module, name_len, rights}`
+    /// and then the name, on its surface channel. The broker:
+    /// 1. takes the name (always, refusing or not: IPC is a rendezvous, and
+    ///    Files' send of it would otherwise wait on a WM that never reads);
+    /// 2. judges the module and the rights against the manifest
+    ///    (`judge_open_with`), and refuses a second editor;
+    /// 3. sends `R` and takes the grant of the one file, with no more rights
+    ///    than it judged (the kernel's receive ceiling), and checks the
+    ///    handle is a file with exactly those rights;
+    /// 4. after every client's turn, launches the editor with that handle in
+    ///    place of `editor_launch`'s, and replies.
+    ///
+    /// Every step is a try bounded by `DISCARD_NS` (THINK §2.3 item 7: the
+    /// WM never waits on a client). A refusal drops whatever was taken; the
+    /// broker never holds a directory, and never lends Files anything back.
+    #[cfg(feature = "atrium-files")]
+    mod open_with {
+        #[cfg(feature = "atrium-open-with")]
+        use super::super::{Line, Link, Scene, SharedPixels};
+        #[cfg(feature = "atrium-open-with")]
+        use super::{Apps, DISCARD_NS, EDITOR_FILE, EDITOR_LAUNCHES, EDITOR_NOTE};
+        #[cfg(feature = "atrium-open-with")]
+        use core::sync::atomic::Ordering;
+        #[cfg(feature = "atrium-open-with")]
+        use libneo::Handle;
+        #[cfg(feature = "atrium-open-with")]
+        use libneo::atrium_protocol::{
+            OPEN_WITH_NAME_MAX, OPEN_WITH_READY, OpenWith, STATUS_OPEN_WITH_HANDLE,
+            STATUS_OPEN_WITH_LAUNCH, STATUS_OPEN_WITH_RUNNING,
+        };
+
+        /// What the broker took from Files: the one file, its rights, and
+        /// the name for the editor's title (not authority).
+        #[cfg(feature = "atrium-open-with")]
+        pub struct Taken {
+            file: Handle,
+            rights: u8,
+            name: [u8; OPEN_WITH_NAME_MAX],
+            name_len: usize,
+        }
+
+        /// Steps 1-3. `Err` is the reply's status; nothing is kept.
+        #[cfg(feature = "atrium-open-with")]
+        pub fn take(surface: Handle, ask: OpenWith, editor_busy: bool) -> Result<Taken, u32> {
+            let link = Link::within(DISCARD_NS);
+            let mut name = [0u8; OPEN_WITH_NAME_MAX];
+            let mut buf = [0u8; OPEN_WITH_NAME_MAX + 1];
+            let got = link.retry(|| libneo::sys_try_recv(surface, &mut buf));
+            let name_len = usize::from(ask.name_len);
+            if got != ask.name_len as i64 || core::str::from_utf8(&buf[..name_len]).is_err() {
+                return Err(refused(STATUS_OPEN_WITH_HANDLE));
+            }
+            name[..name_len].copy_from_slice(&buf[..name_len]);
+            Line::new()
+                .s(b"DESKTOP apps open-with ask module=")
+                .n(u64::from(ask.module_id))
+                .s(b" rights=")
+                .n(u64::from(ask.rights))
+                .s(b" name=")
+                .s(&name[..name_len])
+                .s(b"\n")
+                .emit();
+            let rights =
+                libneo::atrium_launch::judge_open_with(u32::from(ask.module_id), ask.rights)
+                    .map_err(refused)?;
+            if editor_busy {
+                return Err(refused(STATUS_OPEN_WITH_RUNNING));
+            }
+            if !link.send(surface, &[OPEN_WITH_READY]) {
+                return Err(refused(STATUS_OPEN_WITH_HANDLE));
+            }
+            // The ceiling: GRANT (to lend it on) and the judged rights only.
+            let ceiling = libneo::CapRights::new(
+                libneo::meta_rights::USE | libneo::meta_rights::GRANT,
+                rights,
+            );
+            let file = link
+                .recv_grant(surface, ceiling)
+                .map_err(|_| refused(STATUS_OPEN_WITH_HANDLE))?;
+            let matches = libneo::sys_handle_info(file.0).is_ok_and(|info| {
+                libneo::atrium_launch::granted_matches(
+                    info.kind == libneo::handle_info::HandleKind::File,
+                    info.file_rights,
+                    rights,
+                ) && info.cap_meta & libneo::meta_rights::GRANT != 0
+            });
+            if !matches {
+                let _ = libneo::sys_close(libneo::FileHandle(file.0));
+                return Err(refused(STATUS_OPEN_WITH_HANDLE));
+            }
+            Line::new()
+                .s(b"DESKTOP apps open-with granted rights=")
+                .n(u64::from(rights))
+                .s(b"\n")
+                .emit();
+            Ok(Taken {
+                file,
+                rights,
+                name,
+                name_len,
+            })
+        }
+
+        /// Step 4: the editor, launched with the handle and a name note; its
+        /// status is Files' reply. Whatever the launch didn't take (a failed
+        /// spawn, a slot still being reaped) is closed here, not kept.
+        #[cfg(feature = "atrium-open-with")]
+        pub fn launch(
+            scene: &mut Scene,
+            apps: &mut Apps,
+            taken: Taken,
+            arthur_activator: Handle,
+            arthur_pixels: &SharedPixels,
+        ) -> Result<u32, i32> {
+            let name = core::str::from_utf8(&taken.name[..taken.name_len]).unwrap_or_default();
+            let n = EDITOR_LAUNCHES.fetch_add(1, Ordering::Relaxed);
+            EDITOR_FILE.store(
+                u64::from(taken.file.0) << 32 | u64::from(taken.rights),
+                Ordering::Relaxed,
+            );
+            if let Some((note, full)) = super::super::editor_launch::name_note(name) {
+                EDITOR_NOTE.store(
+                    u64::from(note.0) << 32 | u64::from(full.0),
+                    Ordering::Relaxed,
+                );
+            }
+            Line::new()
+                .s(b"DESKTOP apps editor prepared n=")
+                .n(u64::from(n))
+                .s(b" file=yes from=files\n")
+                .emit();
+            let opened = super::open(
+                scene,
+                apps,
+                libneo::atrium_launch::MODULE_EDITOR,
+                arthur_activator,
+                arthur_pixels,
+            );
+            // Taken by the spawn and the lend, or never: closed either way.
+            super::close_editor_note();
+            super::close_editor_file();
+            let status = match opened? {
+                0 => 0,
+                _ => STATUS_OPEN_WITH_LAUNCH,
+            };
+            Line::new()
+                .s(b"DESKTOP apps open-with status=")
+                .n(u64::from(status))
+                .s(b"\n")
+                .emit();
+            Ok(status)
+        }
+
+        /// Log a refusal; returns its status.
+        #[cfg(feature = "atrium-open-with")]
+        pub fn refused(status: u32) -> u32 {
+            log_refused(status);
+            status
+        }
+
+        #[cfg(feature = "atrium-open-with")]
+        pub fn log_refused(status: u32) {
+            Line::new()
+                .s(b"DESKTOP apps open-with refused status=")
+                .n(u64::from(status))
+                .s(b"\n")
+                .emit();
+        }
+
+        /// Test only: the WM, another process than Files, moves
+        /// `/neofs/stale` to `/neofs/moved` (F1a's item 6, the folder Files
+        /// is in renamed away from it).
+        #[cfg(feature = "files-stale-test")]
+        pub fn rename_stale() {
+            let Ok(dir) = libneo::sys_open(
+                "/neofs",
+                libneo::OPEN_ROOT_TEMPORARY,
+                libneo::FileRights::LOOKUP.union(libneo::FileRights::WRITE),
+            ) else {
+                return;
+            };
+            let ret = libneo::sys_rename_at(dir, b"stale", dir, b"moved");
+            let _ = libneo::sys_close(dir);
+            super::super::Line::new()
+                .s(b"DESKTOP files stale rename ret=")
+                .i(ret)
+                .s(b"\n")
+                .emit();
+        }
+    }
 }
 
 /// DS-1b: the session broker. The WM mints each client a LaunchCap (a
@@ -5197,6 +5495,9 @@ mod launch {
         // OT-67 E2: and to the editor (off, its id is never allowed).
         #[cfg(feature = "atrium-editor")]
         let allowed = allowed | allow(libneo::atrium_launch::MODULE_EDITOR);
+        // OT-88 F1b: and to Files (Home's `files` intent, through Arthur).
+        #[cfg(feature = "atrium-files")]
+        let allowed = allowed | allow(libneo::atrium_launch::MODULE_FILES);
         if !broker.mint(surface_cap, allowed) {
             return Err(81);
         }
