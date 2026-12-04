@@ -100,6 +100,8 @@ mod s2_check7_tests;
 #[cfg(test)]
 mod s3_teardown_tests;
 #[cfg(test)]
+mod s3b_click_tests;
+#[cfg(test)]
 mod vendored_table_tests;
 
 mod qwen35_llama_cpp_golden {
@@ -2650,6 +2652,16 @@ const DI1_FORWARD_HID_STEPS: &[SerialScriptStep] = &[
         command: b"\x05",
     },
 ];
+
+/// OT-61 S3b (`script_click_smoke`): once the stand-in WM's pointer route is
+/// live (its cursor at the probe surface's origin), one move to (50, 50)
+/// inside `#a`, then a press and a release there. One HMP command each, 60 ms
+/// apart, so each reaches the guest as its own usb-mouse report; the WM sums
+/// whatever motion arrives, and logs each record and the point it forwards.
+const SCRIPT_CLICK_HMP_STEPS: &[SerialScriptStep] = &[step(
+    b"CLICKWM route live cursor=0,0",
+    &[HMP_TO_CLICK_POINT, 0x03, 0x04],
+)];
 /// Must equal the kernel's `TYPED` in `run_input_queue_flood`.
 const INPUT_QUEUE_FLOOD_HID_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
     prompt: b"INPUTFLOOD ready",
@@ -3585,6 +3597,19 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "script_render_smoke",
         feature: "neo-test-script-render-smoke",
         user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-61 S3b: a real usb-mouse click (HMP) goes through the kernel's
+        // pointer route: the stand-in WM (neo-worker's `script-click-wm`
+        // role, which alone holds the input system) forwards it to the
+        // probe's focus, the probe hands it to Servo's script, and the frame
+        // after the click is drawn and checked. The WM first runs with no
+        // grant: both input-system calls must be EPERM.
+        name: "script_click_smoke",
+        feature: "neo-test-script-click-smoke",
+        user_feature: Some("script-click-wm"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9676,6 +9701,7 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "script_page_smoke" => &[SCRIPT_PAGE_BIN],
         "script_layout_smoke" => &[SCRIPT_LAYOUT_BIN],
         "script_render_smoke" => &[SCRIPT_RENDER_BIN],
+        "script_click_smoke" => &[SCRIPT_CLICK_BIN],
         "mozjs_smoke_single" => &[MOZJS_SINGLE_BIN],
         "mozjs_smoke_oom" => &[MOZJS_OOM_BIN, MOZJS_SINGLE_BIN],
         "mozjs_smoke_crash" => &[MOZJS_CRASH_BIN, MOZJS_SINGLE_BIN],
@@ -10222,6 +10248,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("arthur-agentic-actions")
         | Some("arthur-reversibility")
         | Some("arthur-multistep-agentic") => vec!["arthur-act"],
+        // OT-61 S3b: a neo-worker role only; neo-init is not run.
+        Some("script-click-wm") => Vec::new(),
         Some(f) => vec![f],
         None => Vec::new(),
     };
@@ -11365,6 +11393,10 @@ fn build_user_members(
         if std_real_staged_bins().contains(&SCRIPT_RENDER_BIN) {
             build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_RENDER_BIN], SCRIPT_PROBE_DIR)?;
         }
+        // OT-61 S3b: its fifth.
+        if std_real_staged_bins().contains(&SCRIPT_CLICK_BIN) {
+            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_CLICK_BIN], SCRIPT_PROBE_DIR)?;
+        }
         if std_real_staged_bins().contains(&WEBRENDER_BIN) {
             build_standalone_std_smoke(WEBRENDER_BIN, &[WEBRENDER_BIN], WEBRENDER_DIR)?;
         }
@@ -11430,6 +11462,8 @@ const SCRIPT_PAGE_BIN: &str = "script-page-probe";
 const SCRIPT_LAYOUT_BIN: &str = "script-layout-probe";
 /// OT-61 S3a: the rendering loop, drawn by WebRender on SWGL (the same crate).
 const SCRIPT_RENDER_BIN: &str = "script-render-probe";
+/// OT-61 S3b: a usb-mouse click reaches the page's script (the same crate).
+const SCRIPT_CLICK_BIN: &str = "script-click-probe";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -11475,9 +11509,8 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
         MOZJS_BIN | MOZJS_SINGLE_BIN | MOZJS_OOM_BIN | MOZJS_CRASH_BIN | MOZJS_EXIT_BIN => {
             Some(MOZJS_DIR)
         }
-        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN | SCRIPT_RENDER_BIN => {
-            Some(SCRIPT_PROBE_DIR)
-        }
+        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN | SCRIPT_RENDER_BIN
+        | SCRIPT_CLICK_BIN => Some(SCRIPT_PROBE_DIR),
         _ => None,
     }
 }
@@ -11818,6 +11851,7 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
                 SCRIPT_PAGE_BIN,
                 SCRIPT_LAYOUT_BIN,
                 SCRIPT_RENDER_BIN,
+                SCRIPT_CLICK_BIN,
             ],
             SCRIPT_PROBE_DIR,
         ),
@@ -18489,6 +18523,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "script_layout_smoke"
             // OT-61 S3a: and WebRender on SWGL.
             | "script_render_smoke"
+            // OT-61 S3b: and a click through the input path.
+            | "script_click_smoke"
     )
     // Desktop S1 onwards composes the same Arthur substrate (xsave-fpu, AVX2).
     || is_desktop_kernel_scenario(scenario_name)
@@ -18836,6 +18872,12 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
     }
 
+    // OT-61 S3b: the click comes from QEMU's real usb-mouse, as di1_forward's.
+    if scenario.name == "script_click_smoke" {
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+        qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
+    }
+
     if scenario.name == "hid_contention" {
         qemu.arg("-device").arg("qemu-xhci,id=xhci0");
         qemu.arg("-device").arg("usb-kbd,bus=xhci0.0");
@@ -19124,7 +19166,8 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | "mozjs_smoke_exit" => "1024M",
         // OT-61 S1: Servo's script + SpiderMonkey image as a boot module, its
         // copy in the process, and the process's 512 MiB budget.
-        "script_page_smoke" | "script_layout_smoke" | "script_render_smoke" => "2048M",
+        "script_page_smoke" | "script_layout_smoke" | "script_render_smoke"
+        | "script_click_smoke" => "2048M",
         _ => "512M",
     }
 }
@@ -19330,6 +19373,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         }),
         "di1_forward" => Some(ScenarioScript {
             steps: DI1_FORWARD_HID_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "script_click_smoke" => Some(ScenarioScript {
+            steps: SCRIPT_CLICK_HMP_STEPS,
             transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
@@ -19898,6 +19947,8 @@ const HMP_F2: u8 = 0xBC;
 const HMP_DELETE: u8 = 0xBD;
 const HMP_HOME: u8 = 0xBE;
 const HMP_END: u8 = 0xBF;
+/// OT-61 S3b: from the stand-in WM's cursor origin to the click point, (50, 50).
+const HMP_TO_CLICK_POINT: u8 = 0xC0;
 
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
@@ -20040,6 +20091,7 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
         HMP_ORIGIN_TO_TERMINAL_CHIP => Some("mouse_move 42 234\n"),
         HMP_ORIGIN_TO_FILES_CHIP => Some("mouse_move 42 312\n"),
         HMP_ORIGIN_TO_PARK => Some("mouse_move 1200 900\n"),
+        HMP_TO_CLICK_POINT => Some("mouse_move 50 50\n"),
         _ => None,
     }
 }
@@ -23635,6 +23687,52 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "the script thread's rendering loop must send a display list after the timer's change, and WebRender on SWGL must draw both frames as the hand-derived probes say",
+            )?;
+        }
+    }
+    if scenario.name == "script_click_smoke" {
+        // The stand-in WM, in order: refused without the grant; the route
+        // live; the press forwarded, then refused when replayed; the click
+        // forwarded.
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "CLICKWM no-grant activate=-1 claim=-1 want=-1",
+                "CLICKWM activator received",
+                "CLICKWM activate=0",
+                "CLICKWM route live cursor=0,0",
+                "CLICKWM replay tag=",
+                " forward=-114 want=-114",
+                "CLICKWM click forwarded",
+            ],
+            "only the input-system holder may route input; the WM must forward the usb-mouse click to the probe's focus, each record exactly once",
+        )?;
+        for needle in [
+            "[ script-click ] ok(1) ScriptThread::create returned",
+            "[ script-click ] ok(2) SpawnPipeline with the srcdoc page was sent",
+            "[ script-click ] ok(3) the page's script ran (console.log \"ready\")",
+            "[ script-click ] ok(4) the load completed (LoadStatus::Complete)",
+            "[ script-click ] ok(5) the setTimeout fired and a display list followed it (the page's pre-click state)",
+            "[ script-click ] ok(6) the probe's own input focus refuses input until the WM makes it live (input::recv: PermissionDenied)",
+            "[ script-click ] ok(7) the ACTIVATE-only activator was granted to the stand-in WM over the probe's one channel",
+            "[ script-click ] ok(8) the WM made the focus live (input::recv stopped refusing)",
+            "[ script-click ] ok(9) the click arrived through the kernel's pointer route as forwarded events: one press and one release, both at (50,50)",
+            "[ script-click ] ok(10) every forwarded event was handed to the script thread (SendInputEvent)",
+            "[ script-click ] ok(11) script fired click on #a, once (console.log \"click\")",
+            "[ script-click ] ok(12) a display list was sent after the click's log",
+            "[ script-click ] ok(13) F2, the first display list after the click, is drawn by WebRender on SWGL",
+            "[ script-click ] ok(14) F2's probes == the hand-derived frame (#a blue and 200 px wide, outside white)",
+            "[ script-click ] ok(15) every pixel of F2 == the hand-derived frame, and its hash == the recorded value",
+            "[ script-click ] ok(16) F2's WebRender instance shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
+            "[ script-click ] ok(17) ExitScriptThread: the script thread joined, then the font service exited",
+            "[ script-click ] done",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "a real usb-mouse click must reach the page's script through the kernel's pointer route, and the frame after it must be the hand-derived one",
             )?;
         }
     }
