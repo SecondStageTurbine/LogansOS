@@ -486,3 +486,169 @@ mod tests {
         assert!(pit_gapped(&steady, 10, 500, 3000, 100));
     }
 }
+
+/// OT-123 item 2(b): the HPET read and written 32 bits at a time
+/// (`timers_logic::Split`). The register model accepts only dword accesses at
+/// dword-aligned offsets, as the 32-bit-only FCH HPETs Linux's `readl` path
+/// is built for.
+#[cfg(test)]
+mod split32 {
+    use super::timers_logic::{
+        HPET_CAPS, HPET_CONFIG, HPET_COUNTER, HPET_ENABLE_CNF, HPET_INT_STATUS, HPET_LEG_RT_CNF,
+        HPET_TN_INT_ENB_CNF, HPET_TN_INT_TYPE_CNF, Hpet32, HpetRegs, Split, hpet_caps, hpet_hz,
+        hpet_take_ownership, hpet_timer_config,
+    };
+    use std::collections::{BTreeMap, VecDeque};
+
+    /// A dword-only register block. Each dword access is logged in order;
+    /// the counter's dwords come from a script of (low, high) reads.
+    #[derive(Default)]
+    struct Dwords {
+        regs: BTreeMap<usize, u32>,
+        counter_reads: VecDeque<u32>,
+        log: Vec<(char, usize, u32)>,
+    }
+
+    impl Hpet32 for Dwords {
+        fn read32(&mut self, offset: usize) -> u32 {
+            assert_eq!(offset % 4, 0, "unaligned dword read at 0x{offset:x}");
+            let v = if offset == HPET_COUNTER || offset == HPET_COUNTER + 4 {
+                self.counter_reads
+                    .pop_front()
+                    .expect("unscripted counter read")
+            } else {
+                *self
+                    .regs
+                    .get(&offset)
+                    .unwrap_or_else(|| panic!("read of 0x{offset:x}"))
+            };
+            self.log.push(('r', offset, v));
+            v
+        }
+
+        fn write32(&mut self, offset: usize, value: u32) {
+            assert_eq!(offset % 4, 0, "unaligned dword write at 0x{offset:x}");
+            self.log.push(('w', offset, value));
+            if offset == HPET_INT_STATUS || offset == HPET_INT_STATUS + 4 {
+                *self.regs.get_mut(&offset).unwrap() &= !value;
+            } else {
+                assert!(self.regs.contains_key(&offset), "write to 0x{offset:x}");
+                self.regs.insert(offset, value);
+            }
+        }
+    }
+
+    fn counter_script(reads: &[u32]) -> Dwords {
+        Dwords {
+            counter_reads: reads.iter().copied().collect(),
+            ..Default::default()
+        }
+    }
+
+    fn put(d: &mut Dwords, offset: usize, v: u64) {
+        d.regs.insert(offset, v as u32);
+        d.regs.insert(offset + 4, (v >> 32) as u32);
+    }
+
+    fn get(d: &Dwords, offset: usize) -> u64 {
+        u64::from(d.regs[&offset]) | (u64::from(d.regs[&(offset + 4)]) << 32)
+    }
+
+    /// The Lenovo 80E3's HPET, from its ACPI tables (probe mirror, THINK
+    /// §1.7): block ID 0x10228210 in the low dword (bit 13 clear: a 32-bit
+    /// counter), 14.318180 MHz, so a period of 69 841 279 fs = 0x0429_B17F in
+    /// the high dword. Hand-computed: 10^15 / 69 841 279 = 14 318 179.
+    #[test]
+    fn caps_compose_from_two_dwords() {
+        let mut d = Dwords::default();
+        put(&mut d, HPET_CAPS, 0x0429_B17F_1022_8210);
+        let caps = Split(&mut d).read(HPET_CAPS);
+        assert_eq!(caps, 0x0429_B17F_1022_8210);
+        assert_eq!(hpet_caps(caps), Some((69_841_279, false)));
+        assert_eq!(hpet_hz(69_841_279), 14_318_179);
+        assert_eq!(
+            d.log,
+            vec![('r', 0x000, 0x1022_8210), ('r', 0x004, 0x0429_B17F)]
+        );
+    }
+
+    #[test]
+    fn a_counter_read_that_spans_a_carry_is_retried() {
+        // hi=0, lo=0xffff_fff0, hi=1 (carried: retry), lo=0x10, hi=1.
+        let mut d = counter_script(&[0, 0xffff_fff0, 1, 0x10, 1]);
+        assert_eq!(Split(&mut d).read(HPET_COUNTER), 0x1_0000_0010);
+        assert!(d.counter_reads.is_empty());
+    }
+
+    #[test]
+    fn a_steady_counter_read_takes_three_dwords() {
+        let mut d = Dwords {
+            counter_reads: VecDeque::from(vec![7, 0x1234_5678, 7]),
+            ..Default::default()
+        };
+        assert_eq!(Split(&mut d).read(HPET_COUNTER), 0x7_1234_5678);
+        assert_eq!(
+            d.log,
+            vec![('r', 0x0f4, 7), ('r', 0x0f0, 0x1234_5678), ('r', 0x0f4, 7)]
+        );
+    }
+
+    /// A 32-bit main counter: the high dword reads 0, so the first read stands.
+    #[test]
+    fn a_32_bit_counter_reads_its_low_dword() {
+        let mut d = Dwords {
+            counter_reads: VecDeque::from(vec![0, 0xdead_beef, 0]),
+            ..Default::default()
+        };
+        assert_eq!(Split(&mut d).read(HPET_COUNTER), 0xdead_beef);
+    }
+
+    #[test]
+    fn writes_go_low_dword_then_high() {
+        let mut d = Dwords::default();
+        put(&mut d, HPET_CONFIG, 0);
+        Split(&mut d).write(HPET_CONFIG, 0x0000_0001_0000_0003);
+        assert_eq!(d.log, vec![('w', 0x010, 3), ('w', 0x014, 1)]);
+    }
+
+    /// Taking the HPET over through 32-bit accesses ends in the same state
+    /// the 64-bit path's KATs require: counter running, legacy routing off,
+    /// every comparator's interrupt off, the level comparator's latched
+    /// status cleared, and the edge comparator's status bit not written.
+    #[test]
+    fn take_ownership_through_dwords() {
+        let mut d = Dwords::default();
+        put(
+            &mut d,
+            HPET_CONFIG,
+            HPET_ENABLE_CNF | HPET_LEG_RT_CNF | (1 << 8),
+        );
+        put(
+            &mut d,
+            hpet_timer_config(0),
+            HPET_TN_INT_ENB_CNF | HPET_TN_INT_TYPE_CNF | (0xff << 32),
+        );
+        put(&mut d, hpet_timer_config(1), HPET_TN_INT_ENB_CNF);
+        put(&mut d, hpet_timer_config(2), 0);
+        put(&mut d, HPET_INT_STATUS, 0b011);
+        let caps = 0x0429_B17F_0000_0000 | (2 << 8);
+        let took = hpet_take_ownership(&mut Split(&mut d), caps);
+        assert!(took.was_enabled && took.was_legacy);
+        assert_eq!(took.comparators_quieted, 2);
+        assert_eq!(get(&d, HPET_CONFIG), HPET_ENABLE_CNF | (1 << 8));
+        assert_eq!(
+            get(&d, hpet_timer_config(0)),
+            HPET_TN_INT_TYPE_CNF | (0xff << 32)
+        );
+        assert_eq!(get(&d, hpet_timer_config(1)), 0);
+        // Level comparator 0's bit cleared; edge comparator 1's left alone.
+        assert_eq!(get(&d, HPET_INT_STATUS), 0b010);
+        // The counter is enabled only by the last write, after the rest.
+        let last = d.log.iter().rposition(|e| e.0 == 'w').unwrap();
+        assert_eq!(
+            d.log[last - 1],
+            ('w', HPET_CONFIG, (HPET_ENABLE_CNF | (1 << 8)) as u32)
+        );
+        assert!(d.log.iter().all(|e| e.1 % 4 == 0));
+    }
+}

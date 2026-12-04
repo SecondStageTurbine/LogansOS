@@ -142,6 +142,58 @@ pub trait HpetRegs {
     fn write(&mut self, offset: usize, value: u64);
 }
 
+/// The HPET's registers as 32-bit accesses only (OT-123, THINK
+/// docs/THINK-2026-12-04-lenovo-80e3-bringup.md §5 item 2(b)). The HPET spec
+/// allows 32- and 64-bit accesses (HPET 1.0a §2.3), but Linux touches the
+/// HPET only with 32-bit `readl`/`writel` (`arch/x86/include/asm/hpet.h`,
+/// read for principle only), and AMD FCH HPETs, such as the Lenovo 80E3's
+/// (32-bit main counter), are the parts never exercised here with 64-bit
+/// MMIO. [`Split`] builds [`HpetRegs`] out of these.
+pub trait Hpet32 {
+    fn read32(&mut self, offset: usize) -> u32;
+    fn write32(&mut self, offset: usize, value: u32);
+}
+
+/// Attempts at a consistent hi/lo/hi read of the main counter before taking
+/// the last one. Each retry means the low half carried between two reads;
+/// two in a row is already implausible at any real HPET rate.
+pub const HPET_COUNTER_READ_TRIES: usize = 4;
+
+/// [`HpetRegs`] over a 32-bit-only register block.
+/// - Every register is read as low then high dword, and written low then
+///   high (the HPET's 64-bit registers either keep their upper half reserved
+///   or read-only, or, for the counter, need a stopped counter to write).
+/// - The main counter, which runs while it is read, is read hi/lo/hi: a high
+///   half that changed means the low half carried in between, so read again.
+///   With a 32-bit counter the high half reads 0 and the first read stands.
+pub struct Split<'a, T: Hpet32 + ?Sized>(pub &'a mut T);
+
+impl<T: Hpet32 + ?Sized> HpetRegs for Split<'_, T> {
+    fn read(&mut self, offset: usize) -> u64 {
+        if offset == HPET_COUNTER {
+            let mut hi = self.0.read32(offset + 4);
+            let mut lo = 0;
+            for _ in 0..HPET_COUNTER_READ_TRIES {
+                lo = self.0.read32(offset);
+                let hi2 = self.0.read32(offset + 4);
+                if hi2 == hi {
+                    return (u64::from(hi) << 32) | u64::from(lo);
+                }
+                hi = hi2;
+            }
+            return (u64::from(hi) << 32) | u64::from(lo);
+        }
+        let lo = self.0.read32(offset);
+        let hi = self.0.read32(offset + 4);
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    fn write(&mut self, offset: usize, value: u64) {
+        self.0.write32(offset, value as u32);
+        self.0.write32(offset + 4, (value >> 32) as u32);
+    }
+}
+
 /// What firmware had left set when the HPET was taken over (for the log).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HpetTakeover {

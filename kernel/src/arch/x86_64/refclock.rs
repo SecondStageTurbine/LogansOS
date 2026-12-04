@@ -21,8 +21,8 @@ use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
 
 use crate::acpi::timers_logic::{
-    HPET_CAPS, HPET_COUNTER, HpetRegs, PM_TIMER_HZ, hpet_caps, hpet_hz, hpet_take_ownership,
-    pit_one_shot_completed,
+    HPET_CAPS, HPET_COUNTER, Hpet32, HpetRegs, PM_TIMER_HZ, Split, hpet_caps, hpet_hz,
+    hpet_take_ownership, pit_one_shot_completed,
 };
 use crate::mm;
 
@@ -71,21 +71,22 @@ const PIT_MIN_WINDOW_TSC_CYCLES: u64 = TSC_HZ_FLOOR * (WINDOW_NS / 2) / 1_000_00
 /// missed the edge: the sample is refused (#84 round 4).
 const PIT_MAX_POLL_GAP_TSC_CYCLES: u64 = TSC_HZ_FLOOR * (WINDOW_NS / 10) / 1_000_000_000;
 
-/// The mapped HPET block, for `hpet_take_ownership`.
+/// The mapped HPET block, accessed 32 bits at a time ([`Split`] builds the
+/// 64-bit registers; OT-123 item 2(b)).
 struct MmioHpet(u64);
 
-impl HpetRegs for MmioHpet {
-    fn read(&mut self, offset: usize) -> u64 {
+impl Hpet32 for MmioHpet {
+    fn read32(&mut self, offset: usize) -> u32 {
         // SAFETY: a register of the HPET block the ACPI table names, mapped
         // uncached by `discover`; offsets come from the HPET spec.
-        unsafe { read_volatile((self.0 as usize + offset) as *const u64) }
+        unsafe { read_volatile((self.0 as usize + offset) as *const u32) }
     }
 
-    fn write(&mut self, offset: usize, value: u64) {
-        // SAFETY: as in `read`; `hpet_take_ownership` writes only the
+    fn write32(&mut self, offset: usize, value: u32) {
+        // SAFETY: as in `read32`; `hpet_take_ownership` writes only the
         // general configuration, comparator configuration and status
         // registers, in the order the HPET spec needs.
-        unsafe { write_volatile((self.0 as usize + offset) as *mut u64, value) }
+        unsafe { write_volatile((self.0 as usize + offset) as *mut u32, value) }
     }
 }
 
@@ -103,14 +104,13 @@ pub fn discover(rsdp_phys: u64) {
     let hw = crate::acpi::timer_hardware(rsdp_phys);
     if let Some(phys) = hw.hpet_phys {
         let virt = mm::map_kernel_mmio_page(PhysAddr::new(phys & !0xfff)).as_u64() + (phys & 0xfff);
-        // SAFETY: the HPET register block the ACPI table names, mapped
-        // uncached above; the capabilities register is read-only.
-        let caps = unsafe { read_volatile((virt as usize + HPET_CAPS) as *const u64) };
+        // The capabilities register is read-only.
+        let caps = Split(&mut MmioHpet(virt)).read(HPET_CAPS);
         match hpet_caps(caps) {
             Some((period_fs, wide)) => {
                 // Jarvis R2: stop it, give IRQ0 back to the 8254, silence
                 // every comparator firmware armed, then start the counter.
-                let took = hpet_take_ownership(&mut MmioHpet(virt), caps);
+                let took = hpet_take_ownership(&mut Split(&mut MmioHpet(virt)), caps);
                 if took.was_enabled || took.was_legacy || took.comparators_quieted != 0 {
                     crate::serial_println!(
                         "[ kernel ] timer: hpet taken over from firmware (was enabled={} legacy-routing={} comparator irqs disabled={})",
@@ -175,8 +175,8 @@ fn read_free_running(clock: RefClock) -> Option<(u64, u64, u64)> {
                 return None;
             }
             let wide = HPET_WIDE.load(Ordering::Acquire);
-            // SAFETY: the mapped HPET block; the main counter is read only.
-            let count = unsafe { read_volatile((virt as usize + HPET_COUNTER) as *const u64) };
+            // The main counter is only read (hi/lo/hi, `Split`).
+            let count = Split(&mut MmioHpet(virt)).read(HPET_COUNTER);
             let mask = if wide { u64::MAX } else { u32::MAX as u64 };
             Some((count & mask, mask, HPET_HZ.load(Ordering::Acquire)))
         }
