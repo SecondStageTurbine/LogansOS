@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 04:15 UTC, `main` @ `6f997051` (+ this file).
+**Last updated:** 2026-12-04 05:10 UTC, `main` @ `b2883d52` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -34,6 +34,10 @@ When this file and a source disagree, the source wins. Check the source, then fi
 - **Landing a PR (OT-58):** assemble onto current `main` with `scripts/batch-assemble.sh`, prove tree identity of
   the gated SHA's code subtrees against the assembled tree, check the own-stat and that nothing is deleted, push,
   comment, close. Kernel-touching: full tier on the exact head plus the cross-family review(s).
+- **CI capacity:** this public repo runs only on GitHub-hosted runners (never self-hosted: J.c.'s rule, since anyone
+  can open a PR here). The limit is about 20 jobs at once. A full tier is about 11 jobs, so about two full tiers fit;
+  more just queue. `CLAUDE.md`'s "QEMU stagger" paragraph has the rule. The old "2-3 gates" rule applies only to
+  self-hosted runners.
 - **Before every push to this public repo:** scan for personal details (names other than J.c., addresses,
   hostnames, serials, LAN addresses). Never write the scan's patterns into the repo.
 - **Commit trailer:** the Co-Authored-By and Claude-Session lines. No model identifiers anywhere in repo text.
@@ -45,7 +49,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 F1a: fixing the paste's cleanup (bounded retry on EAGAIN, then an honest new message row). Then Janus re-checks, and Chad checks the new row's wording. After #114 lands: the F1b dispatch (Files on libneo and the WM, absorbing E2b). Holds #110 and #102 for their reviews. |
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | Phase 1 THINK: PR #130. Then the RNG seed path (Muse review), the Intel-assumption fixes, the AMD-like QEMU rehearsal, EHCI, the runbook. The laptop arrives in a few days; its internal disk may be overwritten. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | Phase 1 THINK: PR #131. Rungs A0-A5. Typing first-class; layered memory is A2's design input, human-shaped recall is A2b onward. |
-| M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK: PR #132 (needs the test-weakening guard green, then lands). J.c. took all five recommendations. Building I0, the Workfield. Seam with Seat L confirmed (Seat L §4b plus the turn number). |
+| M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
 
 Seats A, B, C, E, F, G, H and I are stopped: idle, or at their usage limit since 2026-11-13. Their open work is
 listed under "Parked" below. CI capacity allows only two or three full kernel gates at once, so stagger them.
