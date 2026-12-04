@@ -87,14 +87,15 @@ box. The PM session still can't dispatch the "M910q ops" workflow (the private r
 with API access was denied), so relay 446 does the first setup.
 
 **Muse stand-in (J.c., 2026-12-04):** when a security review is due and J.c. is away, send it to a DeepSeek reviewer
-or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue).
+or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 462.**
+**Next relay number: 464.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| - | - | none in flight | - |
+| 462 | Chad | #155 F1b code review and wording read at `c0f7c107` | queued |
+| 463 | Janus (Daybreak Blue) | #155 security read, **standing in for Muse** | queued |
 
 Relays 441-461 returned and are banked; the relay queue has each verdict.
 
@@ -117,6 +118,7 @@ Dispatch the next the moment the previous lands:
 | #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
 | #139 | OT-122 seed path | `2e45a8de` | Not yet in review: a test-weakening guard run failed. Waiting on Seat K's report. Needs a code review and a Muse stand-in read. |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Cleared** (Atlas 457). |
+| #155 | OT-88 F1b (Files as a desktop app, "open with" into the editor) | `c0f7c107` | 4 shards green (run 47344782715). Relays 462 (Chad: code and wording) and 463 (the Muse stand-in). Full-alone. PM rulings: the ESTALE reopen stays in the adapter for this PR; module 9, no editor Spine chip, English-only for now are accepted. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
