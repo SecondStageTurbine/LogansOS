@@ -2,7 +2,7 @@
 # RESEARCH — Wi-Fi on the Zenbook S14: the Intel BE211 (8086:E340, CNVi), the firmware, and the path to a driver
 
 **Date:** 2026-12-04 · **Dispatch:** relay 479 (OT-131, research only, no code) · **Branch:** `prometheus/zenbook-wifi-research`
-**Status:** §1–6 complete; §7–8 in progress (each section committed as finished).
+**Status:** §1–7 complete; §8 in progress (each section committed as finished).
 
 ## 0. Method and evidence marking
 
@@ -1354,5 +1354,83 @@ Five constraints; three are real obligations, one is a noted bound, one is a non
 
 ---
 
-*§7 (ladder and cost), §8
-(recommendation) follow, each committed on completion.*
+## 7. Ladder and cost
+
+*Read for this section: §4.4–4.6 of this document (rungs, gates, depth assessment); §5 trap-bank categories A–J (the committed bank; per-rung mapping below); `CLAUDE.md:331–340` (estimate rules — no calendar/person-time figures; dependency depth, iteration cycles, gate/verification cost, uncertainty tier, lane parallelism; "hard is still hard"), `CLAUDE.md:825–856` (byte-oracle rule: hand-laid-out byte examples independent of writer and reader; exact bytes from raw source, never a summarizing fetch), `CLAUDE.md:968` (the trap bank shortens the search but does not replace the AAG / QEMU gate / byte-oracle / kill-switch); `docs/OPEN-THREADS.md` rows OT-27, OT-39, OT-96, OT-97, OT-108, OT-131 (each read to ~900 characters); `dispatch479.md:77–82`. Not read: the OT rows past their first 900 characters; `docs/DESIGN-2026-10-29-ot96-wire-rx.md`; the §5 bodies beyond the category headers.*
+
+### 7.1 The QEMU asymmetry — why every rung ends on silicon
+
+The MT7601U lane had an emulation path: its cold lease is QEMU/slirp-proven and WPA3/SAE is proven only in QEMU (OT-39, OT-108 [SM]). The BE211 has none — there is no QEMU device model for this PCIe/CNVi part, so the whole driver is blind-hardware work in the `CLAUDE.md:335` sense, where "the next run reveals the next layer."
+
+Each rung therefore splits in two:
+
+- **Host half** — runnable anywhere, no Zenbook: byte-oracle fixtures for the command/notification/context-info/scan structs (hand-laid-out, independent of the writer and reader, exact bytes from the raw `fw/api` headers — `CLAUDE.md:825–842`; acquisition from raw source only, `:844–856`), the ring state machine, DRAM image-map placement, and EAPOL/SAE known-answer vectors (the existing `mlme_logic.rs` fixtures already follow this).
+- **Silicon half** — one blind run on the Zenbook with a pre-registered discriminator bank from §5. The machine has no serial port: progress-console lines and photos are the evidence (dispatch rule); the ISC-4 breadcrumb style makes each run self-diagnosing (OT-39 precedent [SM]). The bank shortens the search but does not replace the gates (`CLAUDE.md:968`).
+
+Cycle counts below are a priori expectations from bank breadth, not schedules — no calendar or person-time figures appear anywhere in this section (`CLAUDE.md:331`).
+
+### 7.2 Per-rung cycles and uncertainty (building on §4.4)
+
+**Rung 1 — firmware alive and answering.**
+
+- *Host half:* context-info layout, image placement against fixtures, ring logic, command framing — all byte-oracle-able.
+- *Silicon half:* ALIVE (`0xCAFE`, the §4.4 gate) plus the `ECHO_CMD` round-trip.
+- *Bank:* §5.A (load/ALIVE timing), §5.B ("NIC not ready"), §5.C (power/reset ordering), §5.D (interrupt discipline — `CSR_INI_SET_MASK` excludes SCD and CT_KILL), §5.H (CNVi-specific).
+- *Cycles:* the highest-variance rung — a from-scratch transport meeting vendor firmware for the first time; `CLAUDE.md:335` names the from-scratch driver as inherently many-cycle with unknown depth. Expect many cycles until first ALIVE; the count is unknown a priori.
+- *Uncertainty:* high — this rung carries the riskiest unread parser (`fw/img.c`, §4.6) and the §3.6 API-version negotiation. The gate is binary; there is no partial credit.
+
+**Rung 2 — scan.**
+
+- *Host half:* `SCAN_REQ_UMAC` layout (v17/v18 by negotiated API), result-parsing fixtures, notification dispatch.
+- *Silicon half:* one scan that lists a known AP's SSID/BSSID/RSSI.
+- *Bank:* §5.G (regulatory/SAR — the PNVM checksum notification is the discriminator), §5.I (scan/lifecycle races).
+- *Cycles:* expect few (1–2) — the failure surface is narrow and pre-registered: NAK status vs PNVM notification vs empty result.
+- *Uncertainty:* medium — the regulatory-load path (§2) is shared machinery with rung 1.
+
+**Rung 3 — WPA2 association.**
+
+- *Host half:* every frame builder/parser (`mlme_logic.rs` is already oracle-tested), `SEC_KEY_CMD` layout, TX_CMD descriptor construction, EAPOL vectors.
+- *Silicon half:* association + EAPOL M1–M4 + the first IP packet both ways.
+- *Bank:* §5.B, §5.E (TX-path hardware bugs — the §6 constraint-1 sub-4 GiB arena obligation must land before this rung can pass cleanly), §5.I; plus the session-protection surface (`mld`).
+- *Cycles:* expect several (2–4) — the classic "associates but 4-way fails" class (§4.6) splits layer by layer: PTK derivation vs key-install NAK vs session protection vs ASSOC_RESP status.
+- *Uncertainty:* medium — integration-heavy; the protocol parts are proven.
+
+**Rung 4 — DHCP lease.**
+
+- *Host half:* nothing new in the driver. The confirmation §4.4 deferred to §7: the DHCP client is QEMU/slirp-proven on virtio-net (OT-39 [SM]); the bare-metal `wlan0` DORA is still unproven (OT-39, OT-27(b) [SM]) — so "proven on the wired path" means proven *under emulation*, and the bare-metal proof is itself pending on the USB lane.
+- *Silicon half:* lease (OFFER→REQUEST→ACK) plus default route.
+- *Bank:* §5.D, §5.E, plus the OT-39 bare-metal-untested paths (broadcast-RX filter, GTK decryption of the broadcast Offer, the non-zero `interface_id` TX branch), which exercise on any new NIC. On the BE211 decryption is firmware-side (§4.2), so the MT7601U hardware-filter trap does not port directly, but "does broadcast data RX work" stays a gate discriminator; [U] which firmware path handles GTK broadcast.
+- *Cross-thread dependencies:* OT-96 — inbound RX landed as the `wire-rx` feature (R1 bounded demux, R2 the `net-rx` thread); R3 (DHCP renewal) and the image-A integration are open [SM], and the lease gate needs both. OT-97 — the net tables sit in plain `spin::Mutex` kept IRQ-safe by caller discipline; the Wi-Fi ISR/daemon paths must follow the same rule or land the `IrqSafeMutex` conversion first, else the CP-37 risk extends to the new device [SM] (this interacts with §6.1(a)'s lock-free handoff design).
+- *Cycles:* expect few (1–2) if the dependencies land; uncoupled from driver quality.
+- *Uncertainty:* low-to-medium, dependency-dominated.
+
+**Rung 5 — WPA3.**
+
+- *Host half:* the SAE state machine and frame builders (QEMU-proven per OT-108 [SM]); ECC known-answer vectors are host-testable from raw standard vectors.
+- *Silicon half:* SAE association + 4-way over the air.
+- *Bank:* §5.G, §5.I; this overlaps OT-108 CB-5 (WPA3/SAE over the air — proven only in QEMU today).
+- *Cycles:* expect few (1–2) — a delta on top of rung 3's data path.
+- *Uncertainty:* low.
+
+### 7.3 Dependency ledger outside the driver
+
+What this ladder rides on, per the OT rows read:
+
+- **OT-96** (wire-rx): rung 4's inbound-RX plumbing — R3 renewal plus image-A integration open.
+- **OT-97** (net locks): the `IrqSafeMutex` conversion — a precondition for any new device's ISR-adjacent paths under I-14(a).
+- **OT-39** (CB-1b carry-forward): the bare-metal-untested RX/TX paths exercise at the rung 3/4 gates on the new device; plus the kill-switch memory-ordering nit (`set_rx_demux_enabled` Release asymmetry) [SM].
+- **OT-108**: CB-5 (WPA3 over the air) overlaps rung 5's evidence; CB-4 (the xHCI endpoint-reset refactor, 14-channel survey) is the USB/MT7601U lane — relevant to §8's dongle alternative, not to the BE211 (PCIe).
+- **OT-27(b)**: the MT7601U bare-metal cold lease still awaits a PL hardware proof — the dongle alternative is not yet a proven bare-metal path either (§8).
+- **OT-131** (this thread): findings, then a build seat; every hardware run needs J.c.'s Zenbook; meanwhile the machine goes online via USB (§8).
+
+### 7.4 Depth, honestly
+
+Per `CLAUDE.md:340` — hard is still hard. The ladder is **many-cycle and high-uncertainty at rung 1** (from-scratch transport, the unread `fw/img.c` parser, first contact with vendor firmware, the CNVi-specific surface of §5.H), **medium at rungs 2–3** (pre-registered narrow failure surfaces; integration of proven protocol code), **thin at rungs 4–5** (deltas on a proven data path, dominated by external dependencies). Gate structure: rungs 1–3 each end at one Zenbook session with a pre-registered bank and console/photo evidence; rungs 4–5 are small. Lane parallelism (`CLAUDE.md:338`): the host halves of rungs 1–3 are fixture work that parallelizes with the silicon runs; the silicon halves serialize on one machine (J.c.'s Zenbook) and on the merge funnel.
+
+Two §6 obligations land before rung 1 can even refuse-to-start correctly: the sub-4 GiB arena-placement assertion and the ~40 MiB sizing (§6.3 constraints 1–2). They are kernel-infrastructure work, parallel to the driver's host half.
+
+The honest bottom line, extending §4.6: the expensive half is not protocol — supplicant, MLME, crypto, and DHCP carry over oracle-tested — but the firmware-driver surface, and within it rung 1's first contact. That is where the unknown depth lives; rungs 2–5 inherit it once ALIVE answers. [U — planning judgement from the reads above]
+
+---
+
+*§8 (recommendation and alternatives) follows, committed on completion.*
