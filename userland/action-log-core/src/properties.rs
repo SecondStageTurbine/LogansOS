@@ -8,21 +8,23 @@
 //! 3. every accepted record re-encodes to the same bytes (one encoding per
 //!    value);
 //! 4. every field's bounds hold on whatever `decode` accepts;
-//! 5. the chain: `verify` accepts every well-formed log whole, and a change
-//!    to any record but the last shows at that record or the next.
+//! 5. the chain: `verify` accepts every well-formed log whole, a change to
+//!    any record but the last shows at that record or the next, and a wrong
+//!    sequence number stops the walk at its record.
 //!
 //! The bounds in (4) are restated here from the record layout in `lib.rs`'s
 //! header, not read from the decoder, so a decoder that loosens one fails.
 //!
 //! Deterministic by default: a fixed seed and 1024 cases per property. A
-//! longer or different run is opt-in, through proptest's own variables:
+//! longer or different run is opt-in, through two variables read here under
+//! proptest's own names:
 //!
 //! ```text
 //! PROPTEST_CASES=200000 cargo test -p action-log-core properties
 //! PROPTEST_RNG_SEED=7 cargo test -p action-log-core properties
 //! ```
 //!
-//! A failure prints the shrunk input; the seed and case count above replay it.
+//! A failure prints the shrunk input; the same seed and case count replay it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -38,19 +40,38 @@ const CASES: u32 = 1024;
 const SEED: u64 = 0x4239_2050_494c_4f54;
 
 fn config() -> ProptestConfig {
-    // `default()` reads the PROPTEST_* variables; the two below are pinned
-    // only when the caller didn't set them.
-    let mut config = ProptestConfig::default();
-    if std::env::var_os("PROPTEST_CASES").is_none() {
-        config.cases = CASES;
+    // proptest is built without `std` (see Cargo.toml), so it reads no
+    // environment and writes no regression files; these two variables are
+    // read here, under proptest's own names.
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    ProptestConfig {
+        cases: number("PROPTEST_CASES").map_or(CASES, |n| n as u32),
+        rng_seed: RngSeed::Fixed(number("PROPTEST_RNG_SEED").unwrap_or(SEED)),
+        ..ProptestConfig::default()
     }
-    if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
-        config.rng_seed = RngSeed::Fixed(SEED);
-    }
-    // No regression files: the seed replays a failure, and a test must not
-    // write into the source tree.
-    config.failure_persistence = None;
-    config
+}
+
+/// A string of `len` characters drawn from `chars`. (Without `std`,
+/// proptest has no regex strategies.)
+fn string_of(
+    chars: impl Strategy<Value = char>,
+    len: core::ops::RangeInclusive<usize>,
+) -> impl Strategy<Value = String> {
+    proptest::collection::vec(chars, len).prop_map(|chars| chars.into_iter().collect())
+}
+
+fn printable() -> impl Strategy<Value = char> {
+    (0x20u8..0x7f).prop_map(char::from)
+}
+
+fn lower() -> impl Strategy<Value = char> {
+    (b'a'..=b'z').prop_map(char::from)
+}
+
+/// `run`'s result, or a failed case if it panics. proptest without `std`
+/// doesn't catch a panic itself, so it couldn't shrink the input.
+fn returns<T>(run: impl FnOnce() -> T + std::panic::UnwindSafe) -> Result<T, TestCaseError> {
+    std::panic::catch_unwind(run).map_err(|_| TestCaseError::fail("the call panicked"))
 }
 
 /// A record that owns its texts (a `Record` borrows them).
@@ -122,15 +143,21 @@ fn cut(mut s: String, max: usize) -> String {
     s
 }
 
+/// A path under `/neofs/`, as the WM writes them.
+fn path_like() -> impl Strategy<Value = String> {
+    let chars = proptest::sample::select(b"abcxyz0189._/ -".to_vec()).prop_map(char::from);
+    string_of(chars, 0..=40).prop_map(|tail| alloc::format!("/neofs/{tail}"))
+}
+
 /// A text of 0 to `TEXT_MAX` bytes: any characters, with the empty and the
 /// exactly-full texts drawn often.
 fn text() -> impl Strategy<Value = String> {
     prop_oneof![
         1 => Just(String::new()),
-        1 => "[ -~]{255}",
-        2 => "/neofs/[a-z0-9._/ -]{0,40}",
-        2 => any::<String>().prop_map(|s| cut(s, TEXT_MAX)),
-        1 => "\\PC{0,255}".prop_map(|s| cut(s, TEXT_MAX)),
+        1 => string_of(printable(), 255..=255),
+        2 => path_like(),
+        2 => string_of(any::<char>(), 0..=80).prop_map(|s| cut(s, TEXT_MAX)),
+        1 => string_of(any::<char>(), 0..=255).prop_map(|s| cut(s, TEXT_MAX)),
     ]
 }
 
@@ -252,7 +279,7 @@ fn apply(bytes: &mut Vec<u8>, damage: &Damage) {
 fn raw_text() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         12 => text().prop_map(String::into_bytes),
-        1 => "[a-z]{256,300}".prop_map(String::into_bytes),
+        1 => string_of(lower(), 256..=300).prop_map(String::into_bytes),
         1 => proptest::collection::vec(any::<u8>(), 0..40),
     ]
 }
@@ -289,7 +316,7 @@ fn raw() -> impl Strategy<Value = Vec<u8>> {
             let lens = (raw_len(path.len()), raw_len(intent.len()));
             let after = prop_oneof![
                 6 => Just(Vec::new()),
-                2 => "[ -~]{0,300}".prop_map(String::into_bytes),
+                2 => string_of(printable(), 0..=300).prop_map(String::into_bytes),
                 1 => proptest::collection::vec(any::<u8>(), 1..40),
             ];
             (Just(header), Just(path), Just(intent), lens, after)
@@ -393,7 +420,7 @@ proptest! {
     /// and what it accepts is canonical and in bounds.
     #[test]
     fn decode_refuses_or_accepts_canonical_in_bounds(bytes in input()) {
-        if let Some((record, len)) = decode(&bytes) {
+        if let Some((record, len)) = returns(|| decode(&bytes))? {
             check_accepted(&bytes, &record, len)?;
         }
     }
@@ -403,8 +430,8 @@ proptest! {
     fn encode_refuses_only_what_the_format_cannot_hold(
         mut record in record(),
         flags in any::<u8>(),
-        long_path in proptest::option::of("[a-z]{256,300}"),
-        long_intent in proptest::option::of("[a-z]{256,300}"),
+        long_path in proptest::option::of(string_of(lower(), 256..=300)),
+        long_intent in proptest::option::of(string_of(lower(), 256..=300)),
     ) {
         record.flags = flags;
         if let Some(path) = long_path {
@@ -435,7 +462,7 @@ proptest! {
         for damage in &damages {
             apply(&mut log, damage);
         }
-        let head = verify(&log);
+        let head = returns(|| verify(&log))?;
         prop_assert!(head.len <= log.len());
         prop_assert_eq!(head.broken_at.is_none(), head.len == log.len());
         if let Some(at) = head.broken_at {
@@ -458,7 +485,7 @@ proptest! {
         }
         let start = marker.as_ref().map_or(0, |m| m.seq);
         let (log, spans) = chain(marker.as_ref(), start, &bodies);
-        let head = verify(&log);
+        let head = returns(|| verify(&log))?;
         prop_assert_eq!(head.broken_at, None);
         prop_assert_eq!(head.len, log.len());
         prop_assert_eq!(head.records, start + bodies.len() as u64);
@@ -468,6 +495,37 @@ proptest! {
             (None, None) => [0u8; PREV_LEN],
         };
         prop_assert_eq!(head.link, want);
+    }
+
+    /// 5c. A sequence number is checked on its own: a log whose links are all
+    /// right, but where one record carries the wrong sequence, stops at that
+    /// record. (A changed bit can't show this: it also changes the link.)
+    #[test]
+    fn a_wrong_sequence_number_stops_the_walk_there(
+        bodies in proptest::collection::vec(body(), 1..6),
+        which in any::<proptest::sample::Index>(),
+        wrong in edgy_u64(),
+    ) {
+        let i = which.index(bodies.len());
+        // Built, not filtered: a discarded case is a case not run.
+        let wrong = if wrong == i as u64 { wrong + 1 } else { wrong };
+        let mut log = Vec::new();
+        let mut start_of_wrong = 0;
+        let mut prev = [0u8; PREV_LEN];
+        for (n, body) in bodies.iter().enumerate() {
+            let mut body = body.clone();
+            body.seq = if n == i { wrong } else { n as u64 };
+            body.prev = prev;
+            let bytes = body.bytes();
+            prev = link(&bytes);
+            if n == i {
+                start_of_wrong = log.len();
+            }
+            log.extend_from_slice(&bytes);
+        }
+        let head = returns(|| verify(&log))?;
+        prop_assert_eq!(head.broken_at, Some(i as u64));
+        prop_assert_eq!(head.len, start_of_wrong);
     }
 
     /// 5b. The chain's purpose: change any record but the last, and `verify`
@@ -509,7 +567,6 @@ fn the_generator_covers_accept_and_refuse() {
 
     let mut runner = TestRunner::new(ProptestConfig {
         rng_seed: RngSeed::Fixed(SEED),
-        failure_persistence: None,
         ..ProptestConfig::default()
     });
     let strategy = input();
