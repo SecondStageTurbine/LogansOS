@@ -167,15 +167,8 @@ Landed 2026-12-04: #110 (the persistence area on the boot stick, `ad19d18a`, 15:
    sign-in, not to a wake word or to mere presence.
 6. **RDRAND on the Lenovo: the PM's recommendation.** Mix it in, don't credit it.
 7. **"Atlas" stays** as the fourth Codex reviewer's name.
-- **16:05 UTC:** yes to a build seat for the voice lane (Seat O). Yes to full-tier PRs sharing a landing run when none touches the SMP core (Seat P builds it). **Muse is the last option:** security reads go to a DeepSeek reviewer or a Codex reviewer on Daybreak Blue first (`CLAUDE.md`). Still open: audio on a machine with no IOMMU (he asked what relaxing the rule would cost; the PM answered, awaiting his decision).
+- **16:05 UTC:** yes to a build seat for the voice lane (Seat O). Yes to full-tier PRs sharing a landing run when none touches the SMP core (Seat P builds it). **Muse is the last option:** security reads go to a DeepSeek reviewer or a Codex reviewer on Daybreak Blue first (`CLAUDE.md`). **Audio on a machine with no IOMMU: approved** ("works with a notice"); the rule is in `CLAUDE.md`'s I-14 section, and Seat O's dispatch is amended.
 
 ## Open questions for J.c.
-1. **Audio on a machine with no IOMMU** (from relay 448's design, `docs/THINK-2026-12-04-audio-rung0-hda-design.md`
-   §2): the Lenovo reports no IOMMU at all. Under the default policy, the sound driver refuses to run device DMA
-   there, so there'd be no sound on the Lenovo. Jarvis recommends refusing. The PM's view to put to him: the
-   Lenovo's disk and USB drivers already run without an IOMMU there, so refusing sound alone is inconsistent;
-   a clearly labelled "reduced containment" mode for machines without an IOMMU is the honest general answer, and
-   it's a relaxation of I-14(c2) that only he can approve.
-2. **A build seat for the voice lane?** The design for rung 1 (a tone through QEMU's emulated sound card) is ready
-   to build. It needs a seat, and the merge queue is already busy.
+None waiting (2026-12-04 16:20 UTC). Answered today: audio with no IOMMU (approved, with a notice), a voice build seat (yes, Seat O), shared landing runs (yes, Seat P), Muse as the last option. For his list, the security reads done by stand-ins: relays 459 and 465 (#138, Chad), 463 (#155, Janus).
  Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.

@@ -48,10 +48,16 @@ Don't wait for an answer to start R1A unless you propose a departure.
 Then R1B (the playback capability, the PCM calls and the tone, design §7 row 2) as its own PR after R1A lands. R1B
 adds syscalls: stop and report the proposed ABI to the PM before building it.
 
-## Containment on a machine with no IOMMU
-The Lenovo 80E3 has no IOMMU. The design's rule stands: **refuse audio DMA there.** J.c. has been asked whether to
-allow a labelled reduced-containment mode; until he says so, build nothing that relaxes it, and don't design around
-an answer. QEMU work doesn't depend on it.
+## Containment on a machine with no IOMMU (amended 2026-12-04: J.c. decided)
+The design's §2.1 refuses audio DMA on the Lenovo 80E3, which has no IOMMU. **J.c. relaxed that:** *"works with a
+notice on machines with no IOMMU."* The rule is in `CLAUDE.md` (the I-14 section). For your build:
+- The admission check has three outcomes, not two: **remapped** (an IOMMU we drive, proven for this device),
+  **no IOMMU on this machine** (no DMAR and no IVRS: run under the fenced arena alone, and raise the notice), and
+  **refused** (an IOMMU is present but unproven, undriven or ambiguous).
+- The outcome comes from the firmware tables, never from a feature flag. A QEMU cell covers each of the three.
+- The notice is one line in the boot log now. The Settings line is a later, small PR; say where its state lives.
+- Update I-14's row in `docs/complexity-governance.md` in the same PR that implements this, with its guard and
+  test (relax and re-prove).
 
 ## What it must not do
 - No capture (microphone) activation in rung 1. The design keeps it for rung 3, with a live indicator.

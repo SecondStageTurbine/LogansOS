@@ -1,6 +1,11 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # OT-126 audio rung 0 — HDA design THINK (relay 448, Jarvis)
 
+> **PM note, 2026-12-04 (J.c.'s decision):** §2.1's "refuse physical DMA" for a machine with **no IOMMU at all** is
+> superseded. J.c. approved audio there under the fenced arena alone, with a plain notice in the boot log and in
+> Settings. A machine that has an IOMMU still requires proven remapping, and an IOMMU we can't drive still refuses.
+> The rule is in `CLAUDE.md` (the I-14 section). The rest of this design stands.
+
 Build classic HDA playback behind a default-off feature, with separate revocable playback/capture authority, copied S16LE PCM, and every device-visible allocation fenced before programming. Rung 1 proves the complete process-to-QEMU-to-WAV path, including channel identity and cancellation, under emulated VT-d; it does not prove physical sound. Physical DMA defaults to refusal unless the controller's requester is demonstrably remapped to the arena. The Lenovo evidence reports no DMAR, IVRS, or IOMMU function, so its rung 2 execution is blocked under that policy, although its codec route can be designed now. **Question for J.c.: should physical HDA refuse DMA without a proven IOMMU, or permit fenced-arena-only operation on the Lenovo? Recommendation: refuse; an arena-only exception would explicitly relax I-14(c2) and needs its own decision and gate before execution.**
 
 ## 0. Scope, evidence and conventions

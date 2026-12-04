@@ -788,6 +788,17 @@ driver being built, which of the three vectors it touches and the guard:
    path has no device-initiated DMA (the W2 USB/mt7601u discriminator-bank case).
    Unfenced connectivity DMA is still forbidden.
 
+**A machine with no IOMMU (PL decision, 2026-12-04; a relaxation of I-14(c2) only J.c. can make).** J.c. approved:
+*"works with a notice on machines with no IOMMU."* The rule per machine:
+- **The machine has an IOMMU we drive:** (c2) is required. A driver whose device can't be proven remapped to the
+  arena refuses to start its DMA. Nothing here relaxes that.
+- **The machine exposes no IOMMU at all** (no DMAR and no IVRS, as on the Lenovo 80E3): a driver may run its DMA
+  under (c1) alone, the fenced arena. This already held for USB there; it now holds for audio and later drivers too.
+  The OS says so once, plainly, in the boot log and in Settings ("this machine can't isolate devices from memory").
+- **An IOMMU is present but we have no driver for it, or its tables are ambiguous:** refuse, as before. Absence is
+  the only case relaxed, and it's decided from the firmware tables, never from a build flag.
+- We claim the full I-14 guarantee only on machines that provide (c2). The ledger row and any product text say so.
+
 This rule exists because the integrity of the containment boundary must precede the
 feature that needs it: I-14 was mandated (PL decision, 2026-06-10) *ahead of* the
 7.5 lane so every connectivity dispatch is built containable from build one, rather
