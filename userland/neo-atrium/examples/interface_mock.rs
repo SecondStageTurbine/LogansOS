@@ -235,9 +235,13 @@ impl Img {
 
     /// A caption plate (top-left) naming the option, outside the design itself.
     fn caption(&mut self, title: &str, sub: &str) {
-        self.floor(16, 16, 560, 58, 10, 0x0000_0000, 150);
-        self.sans(17.0, title, 30.0, 40, TEXT);
-        self.sans(13.0, sub, 30.0, 62, TEXT2);
+        self.caption_at(16, 16, title, sub);
+    }
+
+    fn caption_at(&mut self, x: usize, y: usize, title: &str, sub: &str) {
+        self.floor(x, y, 560, 58, 10, 0x0000_0000, 150);
+        self.sans(17.0, title, x as f32 + 14.0, y as i32 + 24, TEXT);
+        self.sans(13.0, sub, x as f32 + 14.0, y as i32 + 46, TEXT2);
     }
 
     fn write(&self, dir: &str, name: &str) {
@@ -318,38 +322,67 @@ fn ribbon(img: &mut Img, x: f32, y: f32, w: f32, beads: &[&str], scrub: usize) {
 
 const BEADS: [&str; 4] = ["asked", "opened Downloads", "made Papers", "moved 14 PDFs"];
 
-/// Q1-A: the constellation. The intent is a line of light; its surfaces float
-/// around it in the open room, each tethered to it.
+/// A window the user opened directly (no intent, no tether): the editor,
+/// typing without Arthur. It sits beside the Workfield, an ordinary window.
+fn own_window(img: &mut Img, x: usize, y: usize, w: usize, h: usize) {
+    surface(
+        img,
+        x,
+        y,
+        w,
+        h,
+        TrustState::Owned,
+        "Editor",
+        "\u{b7} book-draft.txt, yours",
+        &[
+            "Chapter 3",
+            "",
+            "The rain had not stopped for",
+            "three days when the letter came.",
+            "",
+            "|",
+        ],
+        false,
+    );
+    img.sans(
+        12.0,
+        "opened from the Spine; no intent, no tether",
+        x as f32 + 4.0,
+        (y + h + 28) as i32,
+        TEXT3,
+    );
+}
+
+/// Q1-A: the intent is a line of light; its surfaces are ordinary windows
+/// grouped around it, each tethered to it. A window you opened yourself sits
+/// beside it, untethered.
 fn q1_constellation(dir: &str) {
     let mut img = Img::new(25);
-    let (ax, ay) = (800.0, 176.0);
-    img.glow(ax, ay, 260.0, ELECTRIC_BLUE, 0.18);
-    let iw = measure(
-        &Font::from_bytes(INTER_REGULAR).expect("inter"),
-        30.0,
-        INTENT,
-    );
-    img.sans(30.0, INTENT, ax - iw / 2.0, 170, TEXT);
+    let (ax, ay) = (590.0, 176.0);
+    img.glow(ax, ay, 240.0, ELECTRIC_BLUE, 0.18);
+    let inter = Font::from_bytes(INTER_REGULAR).expect("inter");
+    let iw = measure(&inter, 26.0, INTENT);
+    img.sans(26.0, INTENT, ax - iw / 2.0, 170, TEXT);
     img.line(
         ax - iw / 2.0,
-        ay + 14.0,
+        ay + 12.0,
         ax + iw / 2.0,
-        ay + 14.0,
+        ay + 12.0,
         1.5,
         ELECTRIC_BLUE,
         0.8,
     );
-    let tw = measure(&Font::from_bytes(INTER_REGULAR).expect("inter"), 16.0, TURN);
-    img.sans(16.0, TURN, ax - tw / 2.0, 222, TEXT2);
+    let tw = measure(&inter, 15.0, TURN);
+    img.sans(15.0, TURN, ax - tw / 2.0, 218, TEXT2);
     let s = [
-        (140usize, 300usize, 420usize, 300usize),
-        (620, 330, 360, 250),
-        (1040, 300, 420, 300),
+        (70usize, 300usize, 330usize, 290usize),
+        (430, 320, 320, 250),
+        (780, 300, 330, 290),
     ];
     for &(x, y, w, _) in &s {
         img.line(
             ax,
-            ay + 60.0,
+            ay + 56.0,
             x as f32 + w as f32 / 2.0,
             y as f32 - 8.0,
             1.2,
@@ -365,12 +398,12 @@ fn q1_constellation(dir: &str) {
         s[0].3,
         TrustState::Tethered,
         "Downloads",
-        "· read + move, lent",
+        "\u{b7} read + move, lent",
         &[
             "report-q3.pdf",
             "taxes-2026.pdf",
             "manual.pdf",
-            "… 11 more PDFs",
+            "\u{2026} 11 more PDFs",
             "photo.jpg  (stays)",
         ],
         false,
@@ -383,7 +416,7 @@ fn q1_constellation(dir: &str) {
         s[1].3,
         TrustState::Owned,
         "neo>",
-        "· the exact command",
+        "\u{b7} the exact command",
         &[
             "mv ~/Downloads/*.pdf \\",
             "   ~/Papers/",
@@ -400,98 +433,117 @@ fn q1_constellation(dir: &str) {
         s[2].3,
         TrustState::UndoArmed,
         "Papers",
-        "· owned, undo armed",
-        &["report-q3.pdf", "taxes-2026.pdf", "manual.pdf", "… 11 more"],
+        "\u{b7} owned, undo armed",
+        &[
+            "report-q3.pdf",
+            "taxes-2026.pdf",
+            "manual.pdf",
+            "\u{2026} 11 more",
+        ],
         false,
     );
+    own_window(&mut img, 1170, 250, 380, 400);
     // The Liveness Thread: a real channel, here "disk write 9/14".
-    img.line(260.0, 668.0, 1340.0, 668.0, 2.0, INACTIVE_BLUE, 0.9);
+    img.line(90.0, 668.0, 1090.0, 668.0, 2.0, INACTIVE_BLUE, 0.9);
     img.line(
-        260.0,
+        90.0,
         668.0,
-        260.0 + 1080.0 * 9.0 / 14.0,
+        90.0 + 1000.0 * 9.0 / 14.0,
         668.0,
         3.0,
         ELECTRIC_BLUE,
         1.0,
     );
-    img.sans(13.0, "disk write · 9 of 14 · measured", 260.0, 690, TEXT3);
-    ribbon(&mut img, 300.0, 780.0, 1000.0, &BEADS, 3);
+    img.sans(
+        13.0,
+        "disk write \u{b7} 9 of 14 \u{b7} measured",
+        90.0,
+        690,
+        TEXT3,
+    );
+    ribbon(&mut img, 150.0, 780.0, 880.0, &BEADS, 3);
     img.caption(
-        "Q1 · option A: the constellation",
-        "The intent is a line of light; its surfaces float around it, tethered.",
+        "Q1 \u{b7} option A: windows joined by an intent",
+        "Each surface is a normal window, tethered to the intent it serves.",
     );
     img.write(dir, "q1a-workfield-constellation");
 }
 
-/// Q1-B: the slab. One glass body holds the intent, the surfaces and the trail.
+/// Q1-B: the Workfield is one big window that holds the intent, its surfaces
+/// as panes, and the trail; your own windows sit beside it.
 fn q1_slab(dir: &str) {
     let mut img = Img::new(25);
-    img.glass(120, 110, 1360, 720, 22, TrustState::Owned);
-    img.sans(28.0, INTENT, 160.0, 168, TEXT);
-    img.sans(15.0, TURN, 160.0, 200, TEXT2);
-    img.line(160.0, 222.0, 1440.0, 222.0, 1.0, 0x00FF_FFFF, 0.15);
+    img.glass(50, 110, 1080, 720, 22, TrustState::Owned);
+    img.sans(24.0, INTENT, 86.0, 160, TEXT);
+    img.sans(14.0, TURN, 86.0, 190, TEXT2);
+    img.line(86.0, 210.0, 1094.0, 210.0, 1.0, 0x00FF_FFFF, 0.15);
     surface(
         &mut img,
-        160,
-        250,
-        400,
+        86,
+        240,
+        320,
         300,
         TrustState::Tethered,
         "Downloads",
-        "· read + move, lent",
+        "\u{b7} lent",
         &[
             "report-q3.pdf",
             "taxes-2026.pdf",
             "manual.pdf",
-            "… 11 more PDFs",
+            "\u{2026} 11 more PDFs",
             "photo.jpg  (stays)",
         ],
         false,
     );
     surface(
         &mut img,
-        600,
-        250,
-        400,
+        430,
+        240,
+        320,
         300,
         TrustState::Owned,
         "neo>",
-        "· the exact command",
+        "\u{b7} exact",
         &[
             "mv ~/Downloads/*.pdf \\",
             "   ~/Papers/",
             "# 14 files, 31 MB",
-            "# undo: mv back",
         ],
         true,
     );
     surface(
         &mut img,
-        1040,
-        250,
-        400,
+        774,
+        240,
+        320,
         300,
         TrustState::UndoArmed,
         "Papers",
-        "· owned, undo armed",
-        &["report-q3.pdf", "taxes-2026.pdf", "manual.pdf", "… 11 more"],
+        "\u{b7} undo armed",
+        &["report-q3.pdf", "taxes-2026.pdf", "\u{2026} 11 more"],
         false,
     );
-    img.line(160.0, 612.0, 1440.0, 612.0, 2.0, INACTIVE_BLUE, 0.9);
+    img.line(86.0, 600.0, 1094.0, 600.0, 2.0, INACTIVE_BLUE, 0.9);
     img.line(
-        160.0,
-        612.0,
-        160.0 + 1280.0 * 9.0 / 14.0,
-        612.0,
+        86.0,
+        600.0,
+        86.0 + 1008.0 * 9.0 / 14.0,
+        600.0,
         3.0,
         ELECTRIC_BLUE,
         1.0,
     );
-    img.sans(13.0, "disk write · 9 of 14 · measured", 160.0, 634, TEXT3);
-    ribbon(&mut img, 260.0, 730.0, 1080.0, &BEADS, 3);
+    img.sans(
+        13.0,
+        "disk write \u{b7} 9 of 14 \u{b7} measured",
+        86.0,
+        622,
+        TEXT3,
+    );
+    ribbon(&mut img, 150.0, 730.0, 880.0, &BEADS, 3);
+    own_window(&mut img, 1170, 250, 380, 400);
     img.caption(
-        "Q1 · option B: the slab",
+        "Q1 \u{b7} option B: the Workfield is one window",
         "One glass body holds the intent, its surfaces and its trail.",
     );
     img.write(dir, "q1b-workfield-slab");
@@ -669,79 +721,85 @@ fn q3_horizon(dir: &str) {
     img.write(dir, "q3b-arthur-horizon");
 }
 
-/// Q4-A: the Spine lists Workfields by their intent, not apps.
+/// Q4-A: the Spine keeps the apps you open directly and adds the Workfields
+/// you asked for, by their intent.
 fn q4_spine(dir: &str) {
     let mut img = Img::new(25);
     img.glass(0, 0, 300, H, 0, TrustState::Owned);
     img.sans(13.0, "WORKFIELDS", 24.0, 40, TEXT3);
     let items = [
         ("Tidy my Downloads", "moving 9 of 14", true),
-        ("Draft the letter to the landlord", "held", false),
-        ("What's using the disk?", "done · 2 grants", false),
-        ("neo> cargo build", "running", false),
+        ("What's using the disk?", "done \u{b7} 2 grants", false),
+        ("Draft the landlord letter", "held", false),
     ];
     for (i, (t, s, on)) in items.iter().enumerate() {
-        let y = 64 + i * 78;
+        let y = 58 + i * 70;
         if *on {
-            img.floor(12, y, 276, 66, 10, ELECTRIC_BLUE, 60);
-            img.rect(12, y + 10, 3, 46, ELECTRIC_BLUE, 255);
+            img.floor(12, y, 276, 60, 10, ELECTRIC_BLUE, 60);
+            img.rect(12, y + 10, 3, 40, ELECTRIC_BLUE, 255);
         }
-        img.sans(15.0, t, 28.0, y as i32 + 28, if *on { TEXT } else { TEXT2 });
-        img.sans(12.0, s, 28.0, y as i32 + 50, TEXT3);
+        img.sans(15.0, t, 28.0, y as i32 + 26, if *on { TEXT } else { TEXT2 });
+        img.sans(12.0, s, 28.0, y as i32 + 46, TEXT3);
     }
+    img.sans(13.0, "APPS", 24.0, 300, TEXT3);
+    let apps = [
+        ("Editor", "book-draft.txt"),
+        ("Terminal", "running"),
+        ("Files", ""),
+        ("Browser", ""),
+    ];
+    for (i, (t, s)) in apps.iter().enumerate() {
+        let y = 318 + i * 52;
+        img.floor(24, y, 34, 34, 8, 0x0022_2A3C, 230);
+        img.sans(15.0, &t[..1], 35.0, y as i32 + 23, TEXT);
+        img.sans(15.0, t, 72.0, y as i32 + 16, TEXT2);
+        img.sans(12.0, s, 72.0, y as i32 + 32, TEXT3);
+    }
+    img.floor(14, H - 64, 272, 44, 10, 0x000A_0E27, 200);
     img.sans(
         13.0,
-        "Type or say what you want…",
+        "Type what you want\u{2026}",
         28.0,
-        H as i32 - 32,
+        H as i32 - 36,
         TEXT3,
     );
-    img.sans(24.0, INTENT, 360.0, 120, TEXT);
+    img.sans(22.0, INTENT, 340.0, 110, TEXT);
     surface(
         &mut img,
+        340,
+        150,
         360,
-        170,
-        380,
-        300,
+        280,
         TrustState::Tethered,
         "Downloads",
-        "· lent",
-        &["report-q3.pdf", "…"],
+        "\u{b7} lent",
+        &["report-q3.pdf", "\u{2026}"],
         false,
     );
     surface(
         &mut img,
-        780,
-        170,
+        730,
+        150,
         380,
-        300,
-        TrustState::Owned,
-        "neo>",
-        "· exact",
-        &["mv ~/Downloads/*.pdf ~/Papers/"],
-        true,
-    );
-    surface(
-        &mut img,
-        1200,
-        170,
-        360,
-        300,
+        280,
         TrustState::UndoArmed,
         "Papers",
-        "· undo armed",
-        &["report-q3.pdf", "…"],
+        "\u{b7} undo armed",
+        &["report-q3.pdf", "\u{2026}"],
         false,
     );
-    ribbon(&mut img, 440.0, 620.0, 1040.0, &BEADS, 3);
-    img.caption(
-        "Q4 · option A: a Spine of intents",
-        "The side rail lists what you asked for, not which apps are open.",
+    ribbon(&mut img, 400.0, 520.0, 660.0, &BEADS, 3);
+    own_window(&mut img, 1160, 200, 400, 420);
+    img.caption_at(
+        W - 580,
+        H - 80,
+        "Q4 \u{b7} option A: one Spine, apps and intents",
+        "Open an app yourself, or ask; both live in the same rail.",
     );
     img.write(dir, "q4a-spine-of-intents");
 }
 
-/// Q4-B: no rail; zoom out and the room shows every Workfield at depth.
+/// Q4-B: zoom out and the room shows every Workfield and window at once.
 fn q4_room(dir: &str) {
     let mut img = Img::new(25);
     let tiles = [
@@ -755,8 +813,8 @@ fn q4_room(dir: &str) {
         (
             640,
             160,
-            "Draft the letter to the landlord",
-            "held",
+            "Editor \u{b7} book-draft.txt",
+            "your window",
             TrustState::Owned,
         ),
         (
@@ -766,7 +824,13 @@ fn q4_room(dir: &str) {
             "done",
             TrustState::Owned,
         ),
-        (360, 520, "neo> cargo build", "running", TrustState::Owned),
+        (
+            360,
+            520,
+            "Terminal",
+            "your window \u{b7} running",
+            TrustState::Owned,
+        ),
         (
             860,
             540,
@@ -789,14 +853,14 @@ fn q4_room(dir: &str) {
     }
     img.sans(
         14.0,
-        "Pinch out or press Super: the whole room at once. Click one to fly into it.",
-        460.0,
+        "Press Super: the whole room at once, windows and Workfields. Pick one to go to it.",
+        400.0,
         820,
         TEXT2,
     );
     img.caption(
-        "Q4 · option B: the room",
-        "No rail. Zoom out and every Workfield is a place in the room.",
+        "Q4 \u{b7} option B: the room",
+        "No rail. Zoom out and every window and Workfield is a place.",
     );
     img.write(dir, "q4b-room-overview");
 }
