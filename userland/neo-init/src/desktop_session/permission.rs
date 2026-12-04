@@ -31,9 +31,10 @@ use super::{Line, Plane, Scene, grant_over, home::HomeFocus, lock, login};
 use alloc::string::String;
 use alloc::vec::Vec;
 use libneo::atrium_protocol::{
-    PERMISSION_LIST, PERMISSION_PATH_MAX, PERMISSION_READ, PERMISSION_WRITE, Permission,
-    STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED, STATUS_PERMISSION_GRANTED_ALWAYS,
-    STATUS_PERMISSION_PATH, STATUS_PERMISSION_READ_ONLY,
+    PERMISSION_LIST, PERMISSION_PATH_MAX, PERMISSION_READ, PERMISSION_UNDO, PERMISSION_WRITE,
+    Permission, STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED,
+    STATUS_PERMISSION_GRANTED_ALWAYS, STATUS_PERMISSION_NOTHING_TO_UNDO, STATUS_PERMISSION_PATH,
+    STATUS_PERMISSION_READ_ONLY, STATUS_PERMISSION_UNDONE,
 };
 use libneo::grant_store::{self, GrantEntry, ScopeKind};
 use libneo::{
@@ -98,6 +99,9 @@ const REASON_READ_ONLY: u32 = 2;
 const REASON_DENIED_THIS_SESSION: u32 = 3;
 const REASON_LOCKED: u32 = 4;
 const REASON_OPEN: u32 = 5;
+const REASON_NO_UNDO: u32 = 6;
+const REASON_NOTHING_TO_UNDO: u32 = 7;
+const UNDONE: u8 = 9;
 /// A `Done` the client never reported (its cap revoked at its next request
 /// or the session's end).
 const DONE_UNREPORTED: u32 = 0xFFFF_FFFF;
@@ -158,8 +162,67 @@ fn verb(action: u16) -> &'static str {
     match action {
         PERMISSION_READ => "read",
         PERMISSION_LIST => "list",
+        PERMISSION_UNDO => "undo",
         _ => "change",
     }
+}
+
+/// A0a (J.c.: writes "with undo"): the WM's copy of the file Arthur last
+/// wrote, as it was (`picker-core`'s `AUN1`), in the WM-only store: Arthur
+/// can neither forge nor erase it.
+pub const UNDO_RECORD: &str = "/neofs/.system/arthur-undo.bin";
+
+/// Keep `path`'s bytes as they are now, before a write to it is lent.
+/// `false`: the file is too large to keep, or the copy couldn't be saved;
+/// the write is then refused (no write runs without its undo).
+fn keep_for_undo(path: &str) -> bool {
+    use picker_core::undo::{DATA_MAX, Record};
+    let Some(data) = login::read_small_up_to(path, DATA_MAX + 1) else {
+        return false;
+    };
+    if data.len() > DATA_MAX {
+        return false;
+    }
+    let record = Record {
+        used: false,
+        path: String::from(path),
+        data,
+    };
+    record
+        .encode()
+        .is_some_and(|bytes| login::write_whole(UNDO_RECORD, &bytes))
+}
+
+/// Put back what Arthur's last write changed, from the WM's copy, and mark
+/// the copy used. The status for the reply.
+fn undo(intent: &str) -> u32 {
+    use picker_core::undo::{Record, decode};
+    let record = login::read_small_up_to(
+        UNDO_RECORD,
+        picker_core::undo::HEADER_LEN + 256 + picker_core::undo::DATA_MAX,
+    )
+    .and_then(|bytes| decode(&bytes).ok())
+    .filter(|r| !r.used && valid_path(&r.path));
+    let Some(record) = record else {
+        log(b"undo nothing", PERMISSION_UNDO, "-");
+        note(REFUSED, PERMISSION_UNDO, REASON_NOTHING_TO_UNDO, "", intent);
+        return STATUS_PERMISSION_NOTHING_TO_UNDO;
+    };
+    if !login::write_whole(&record.path, &record.data) {
+        log(b"undo failed", PERMISSION_UNDO, &record.path);
+        note(REFUSED, PERMISSION_UNDO, REASON_OPEN, &record.path, intent);
+        return STATUS_PERMISSION_PATH;
+    }
+    let used = Record {
+        used: true,
+        ..record
+    };
+    if let Some(bytes) = used.encode() {
+        let _ = login::write_whole(UNDO_RECORD, &bytes);
+    }
+    log(b"undone", PERMISSION_UNDO, &used.path);
+    note(UNDONE, PERMISSION_UNDO, 0, &used.path, intent);
+    STATUS_PERMISSION_UNDONE
 }
 
 /// The record's scope and the file rights the action needs.
@@ -385,6 +448,21 @@ pub fn serve(
         return Ok(refuse(STATUS_PERMISSION_PATH));
     };
     let action = request.action;
+    // A0a: an undo names no path (the WM's own copy says which file); nothing
+    // is lent, and nothing is undone behind the lock.
+    if action == PERMISSION_UNDO {
+        if !cfg!(feature = "arthur-actions-write") {
+            log(b"refused reason=read-only", action, "-");
+            note(REFUSED, action, REASON_READ_ONLY, "", intent);
+            return Ok(refuse(STATUS_PERMISSION_READ_ONLY));
+        }
+        if lock::locked() {
+            log(b"answer=deny reason=locked", action, "-");
+            note(DENIED, action, REASON_LOCKED, "", intent);
+            return Ok(refuse(STATUS_PERMISSION_DENIED));
+        }
+        return Ok(refuse(undo(intent)));
+    }
     if !valid_path(path) {
         log(b"refused reason=path", action, path);
         note(REFUSED, action, REASON_PATH, path, intent);
@@ -459,6 +537,13 @@ pub fn serve(
         note(REFUSED, action, REASON_OPEN, path, intent);
         return Ok(refuse(STATUS_PERMISSION_PATH));
     };
+    // A0a: a write is lent only with the WM's copy kept to undo it.
+    if action == PERMISSION_WRITE && !keep_for_undo(path) {
+        let _ = sys_revoke(cap);
+        log(b"refused reason=no-undo", action, path);
+        note(REFUSED, action, REASON_NO_UNDO, path, intent);
+        return Ok(refuse(STATUS_PERMISSION_PATH));
+    }
     // The record as it was before an Always is saved (put back if the
     // Always can't be logged).
     let mut before = None;

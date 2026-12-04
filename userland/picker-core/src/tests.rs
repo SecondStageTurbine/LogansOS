@@ -186,3 +186,64 @@ fn suggestions_split_into_folder_and_name() {
     assert_eq!(split_suggestion("/etc/x"), None);
     assert_eq!(split_suggestion("relative"), None);
 }
+
+/// `AUN1`, hand-laid by a separate script (Python `struct`): the WM's copy
+/// of `/neofs/notes.txt` holding "buy milk", not yet undone.
+const UNDO_NOTES: [u8; 40] = [
+    0x41, 0x55, 0x4e, 0x31, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x2f, 0x6e, 0x65, 0x6f, 0x66, 0x73, 0x2f, 0x6e, 0x6f, 0x74, 0x65, 0x73, 0x2e, 0x74, 0x78, 0x74,
+    0x62, 0x75, 0x79, 0x20, 0x6d, 0x69, 0x6c, 0x6b,
+];
+
+#[test]
+fn undo_record_matches_the_hand_laid_bytes() {
+    let record = undo::Record {
+        used: false,
+        path: String::from("/neofs/notes.txt"),
+        data: b"buy milk".to_vec(),
+    };
+    assert_eq!(record.encode().as_deref(), Some(&UNDO_NOTES[..]));
+    assert_eq!(undo::decode(&UNDO_NOTES), Ok(record.clone()));
+    // Marked used: only byte 6 changes.
+    let used = undo::Record {
+        used: true,
+        ..record
+    };
+    let mut expected = UNDO_NOTES;
+    expected[6] = 1;
+    assert_eq!(used.encode().as_deref(), Some(&expected[..]));
+    // An empty file is a valid copy.
+    let empty = undo::Record {
+        used: false,
+        path: String::from("/neofs/a"),
+        data: Vec::new(),
+    };
+    assert_eq!(undo::decode(&empty.encode().unwrap()), Ok(empty));
+}
+
+#[test]
+fn undo_record_rejects_malformed_bytes() {
+    use undo::DecodeError::*;
+    let bad = |at: usize, value: u8| {
+        let mut b = UNDO_NOTES;
+        b[at] = value;
+        undo::decode(&b)
+    };
+    assert_eq!(undo::decode(&UNDO_NOTES[..15]), Err(Short));
+    assert_eq!(bad(0, b'X'), Err(Magic));
+    assert_eq!(bad(4, 2), Err(Version));
+    assert_eq!(bad(6, 2), Err(Used));
+    assert_eq!(bad(7, 1), Err(Reserved));
+    assert_eq!(bad(11, 1), Err(Reserved));
+    assert_eq!(bad(8, 0), Err(Length));
+    assert_eq!(bad(12, 9), Err(Length));
+    assert_eq!(undo::decode(&UNDO_NOTES[..39]), Err(Length));
+    assert_eq!(bad(16, 0x0a), Err(Path));
+    // Over the cap: refused both ways.
+    let big = undo::Record {
+        used: false,
+        path: String::from("/neofs/big"),
+        data: vec![0; undo::DATA_MAX + 1],
+    };
+    assert_eq!(big.encode(), None);
+}

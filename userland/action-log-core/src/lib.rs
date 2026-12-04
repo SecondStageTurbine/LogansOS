@@ -77,6 +77,12 @@ pub const REFUSED_DENIED_THIS_SESSION: u32 = 3;
 pub const REFUSED_LOCKED: u32 = 4;
 /// The WM couldn't open the path to lend it (the grant, if any, isn't saved).
 pub const REFUSED_OPEN: u32 = 5;
+/// A0a: a write the WM couldn't keep a copy of to undo (the file is over
+/// `picker-core`'s `undo::DATA_MAX`, or the copy couldn't be saved), so it
+/// lends nothing: no write runs without its undo.
+pub const REFUSED_NO_UNDO: u32 = 6;
+/// A0a: an undo with nothing of Arthur's left to undo (`Refused`, action 4).
+pub const REFUSED_NOTHING_TO_UNDO: u32 = 7;
 /// The log's chain was broken at the record whose index this record's
 /// sequence names; the chain carries on from the last good one (the bytes
 /// cut off are kept beside the log, [`BROKEN_PATH`]).

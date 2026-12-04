@@ -9590,11 +9590,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // OT-125 A0a (THINK-2026-12-04-arthur-acts §A0.1): Arthur's
             // actions, each file lent only through the WM's picker (the pick
             // is the grant), every request and lend in the WM-only action
-            // log. Read-only: `arthur-actions-write` stays off until J.c.
-            // decides (decision 4). With Arthur's `desktop-actions` and the
-            // kernel's `cap-rooted-open` (`file-caps`).
+            // log, and writes (J.c., 2026-12-04: "pen the book"), each with
+            // the WM's copy kept to undo it. With Arthur's `desktop-actions`
+            // and the kernel's `cap-rooted-open` (`file-caps`).
             "arthur-actions",
             "arthur-action-log",
+            "arthur-actions-write",
         ],
         Some("desktop-busy-boot-test") => vec!["desktop-busy-boot-test", "desktop-home-boot-test"],
         // F7: the pointer session, with the fix or the control's old damage.
@@ -9629,15 +9630,18 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("settings-authority-control") => vec!["settings-authority-control", "desktop-busy"],
         Some("settings-wm-only-control") => vec!["settings-wm-only-control", "desktop-busy"],
         // #248 bounce F2: the pointer, for Super+Escape's escaped state.
-        // A0a: with the product's `cap-rooted-open` (its kernel's too).
+        // A0a: with the product's `cap-rooted-open` (its kernel's too) and
+        // writes with undo (`arthur-actions-write`).
         Some("arthur-actions-test") => vec![
             "arthur-actions-test",
+            "arthur-actions-write",
             "desktop-busy",
             "desktop-pointer",
             "cap-rooted-open",
         ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
+            "arthur-actions-write",
             "arthur-actions-revoke-control",
             "desktop-busy",
             "desktop-pointer",
@@ -9645,6 +9649,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         ],
         Some("arthur-action-log-chain-control") => vec![
             "arthur-actions-test",
+            "arthur-actions-write",
             "arthur-action-log-chain-control",
             "desktop-busy",
             "cap-rooted-open",
@@ -31128,8 +31133,8 @@ mod tests {
     /// WM's `arthur-actions` serves the `OP_PERMISSION` Arthur's
     /// `desktop-actions` sends; either alone is a refused request or a dead
     /// opcode), with the action log, on a kernel whose lent caps are real
-    /// (`cap-rooted-open` implies `file-caps`). Write mode stays off until
-    /// J.c. decides (THINK-2026-12-04 §6 Q1).
+    /// (`cap-rooted-open` implies `file-caps`), and writes with undo (J.c.,
+    /// THINK-2026-12-04 §6 Q1).
     #[test]
     fn product_image_pairs_arthur_actions() {
         assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"cap-rooted-open"));
@@ -31145,7 +31150,7 @@ mod tests {
         let arthur = list("\"desktop-session\"");
         assert!(init.contains("\"arthur-actions\""), "{init}");
         assert!(init.contains("\"arthur-action-log\""), "{init}");
-        assert!(!init.contains("\"arthur-actions-write\""), "{init}");
+        assert!(init.contains("\"arthur-actions-write\""), "{init}");
         assert!(!init.contains("-test\""), "{init}");
         assert!(!init.contains("-control\""), "{init}");
         assert!(arthur.contains("\"desktop-actions\""), "{arthur}");
