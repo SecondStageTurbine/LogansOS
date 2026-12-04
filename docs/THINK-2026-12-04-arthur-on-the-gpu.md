@@ -11,6 +11,9 @@ accelerator class and the Gen9 compute service); `docs/RESEARCH-2026-12-04-radeo
 
 ## 0. In one breath
 
+**Target (J.c., 2026-12-04):** capable machines are the real target; the machines we own prove correctness. A
+larger model is approved, with today's small one kept for quick replies (§2.7, §2.8).
+
 The lane is named for the GPU, but **the measurements say the CPU wins first.** Arthur's quantized dot product is
 limited by its own instructions, not by memory: on this host one core runs it at about **10–15 GOP/s**, and the
 same core's AVX-VNNI peak is **285 GOP/s**. On the Zenbook, Arthur reads its weights at about **40 GB/s** of a
@@ -288,6 +291,52 @@ On paper the Panther Lake NPU has high int8 throughput (see §5 for the stated f
 **Testing:** all host KATs for bytes. QEMU's TCG implements AVX2; whether it implements AVX-VNNI is a trap to check
 (if not, the AVX2 form runs under QEMU and the VNNI form is covered by the host KAT and the Zenbook ride-along).
 
+### 2.7 On a capable machine (J.c., 2026-12-04: the real target)
+
+J.c.: *"the hope is that our OS is going on capable machines… we are just testing on old cheap ones because of
+funds."* So the machines we own are where each route is **proven correct**; capable machines are where its speed
+**matters**. The table gives roofline estimates (weight bytes ÷ bandwidth for decode; compute for prefill), not
+measurements, for Qwen2.5-7B Q8_0 (7.5 GB per token) and a 2,000-token page.
+
+| Machine class | Memory bandwidth | Best route | 7B Q8_0 decode | 2,000-token page | What we'd need that we don't have |
+|---|---:|---|---:|---:|---|
+| **Zenbook (ours)**: 4 Xe3-cores, LPDDR5X-8533 | 136.5 GB/s shared | CPU after C1–C2; Xe3 for prefill | ~80 ms CPU, ~65 ms GPU | ~20 s CPU, ~2 s GPU | §2.2 |
+| Panther Lake with Arc B390 (12 Xe3-cores), LPDDR5X-9600 | 153.6 GB/s shared | same driver, 3× the GPU | ~55 ms | **~0.7 s** | nothing beyond §2.2: the same Xe3 driver, more cores |
+| Desktop CPU, DDR5 dual channel | ~90 GB/s | CPU (C1–C2) | ~100 ms | ~10–20 s (more cores) | nothing: the CPU lane covers it |
+| Large unified-memory APU (256-bit LPDDR5X) | ~250 GB/s | its iGPU | ~35 ms | ~1 s | a driver for that GPU family |
+| **Desktop with a discrete GPU** (16–24 GB VRAM) | **450–1,000 GB/s** in VRAM | the dGPU | **~8–17 ms** | **< 1 s** | a dGPU driver (a new route, not in the dispatch) |
+
+What this changes:
+- **Seat L's decode conclusion is a property of shared-memory machines.** On a discrete GPU, decode is bound by VRAM
+  bandwidth, 4–7× the system memory's, so there the GPU wins decode too, by that factor. That is the strongest
+  case for GPU work on capable machines, and the iGPU routes in this THINK don't reach it.
+- **The Xe3 driver carries straight to the bigger Panther Lake parts**: the same driver gives ~3× the prefill on a
+  12-core part. That makes route (b) worth more on capable machines than on ours.
+- **The CPU rungs pay everywhere**, capable or not, and they are the floor every GPU route falls back to.
+- **The governance work transfers whole**: the fenced weight mapping, the inference op batch, the logit oracle and
+  the kill-switch are per-`AccelDriver`, not per-vendor. Built once on Xe3, they are ready for a dGPU backend.
+- **A discrete-GPU route** (which vendor and generation) is a decision for J.c. once a capable target machine is
+  named. It isn't in this ladder; §7 Q8 asks.
+
+### 2.8 Two models: small for quick replies, larger for writing and browsing
+
+J.c. approved a larger, slower model with today's small one kept for quick replies (2026-12-04). Seat L owns which
+model handles which task, and the routing. This lane owns making both run together:
+- **Both resident.** On the Zenbook: 0.68 GB (0.5B Q8_0) + up to 8.1 GB (a 7B/8B Q8_0) + their KV caches fits easily
+  in 32 GB. Both are arena-registered models under the residency rules (ADR-036–042). ADR-049's live swap is for
+  machines where they don't both fit.
+- **One generates at a time by default.** On a shared-memory machine both models draw on the same bandwidth, so
+  running them together slows both. The quick-reply model **preempts** at token boundaries: a greeting or intent
+  arriving mid-generation runs its few tokens, then the long generation resumes from its KV cache. This needs a
+  token-boundary yield in the generate loop. It is a scheduler change, so it carries the concurrency pitfall-bank
+  consult and a cross-family review.
+- **Once the GPU works, a natural split:** the large model on the GPU, the small one on the CPU, so a greeting never
+  waits for a page's prefill. On a discrete GPU the two don't even share bandwidth.
+- **Measured per model:** M0 times both, alone and with the small one interleaved into the large one's generation,
+  so the quick-reply latency under load is a number, not a hope.
+- **Seat L's routing decision** (which intents go to which model) is the input; the two-model rung (C3b, §6) is the
+  plumbing.
+
 ---
 
 ## 3. The model plan
@@ -417,6 +466,7 @@ and the oracle that fits it.
 | **C1** | Tiled Q8_0 matvec: AVX-VNNI, AVX2 and SSE4.1 forms, F16C scales, rows in parallel, each row's sum in today's order. | **Byte equality** with today's dot: host KAT over random and edge blocks, all 65,536 f16 scales, every shape Arthur uses; QEMU scenario on the real model logits | quick (full-alone if `par_matmul` changes) | contained code |
 | **C2** | Batched prefill: the prompt as a matrix through each layer; causal attention per position in decode order. | **Logits and KV bytes** equal token-at-a-time, for every prompt in the KAT | full-alone if it touches the fork-join core | SMP/memory-core reviewer (GPT-6.1-Sol, high) if `par_matmul` changes |
 | **C3** | Model scale-up, with Seat L's choice: import, pins, untied output, NeoFS large-file KAT, KV budget. | quant-drift bars A and B on the new model; the boot reply | full | contained code |
+| **C3b** | Two resident models with token-boundary preemption: the quick-reply model interleaves into a long generation. | Each model's tokens byte-identical to running alone; quick-reply latency under load measured | full-alone (scheduler) | SMP/scheduler cross-family (GPT-6.1-Sol, high) |
 | **G0** | Xe3 research and trap-mining THINK: GuC load chain, CTB, PPGTT, `COMPUTE_WALKER`, VT-d for the iGPU on Panther Lake, the IGC/ocloc Xe3 target. Firmware licence decision (§7 Q2). No code. | — | — | cross-family review of the THINK |
 | **G1** | Identify-only probe on the Zenbook (no writes, GOP kept). | log lines; QEMU proves it inert | quick + Zenbook run | contained code |
 | **G2…G7** | VT-d graphics domain → GuC load → CTB → memory/fence → one integer kernel (byte-exact vs CPU) → Q8_0 matvec + logit oracle → GEMM prefill. | per rung; the logit oracle from G6 on | per rung | cross-family for every driver rung; Muse if the firmware loader is Claude-authored security-relevant code |
@@ -445,3 +495,5 @@ lane takes the QEMU budget; the GPU lane is mostly bare-metal runs, so they don'
 7. **The Linux `xe` driver's licence.** The dispatch says to read it for principle only. The upstream files I checked
    carry `SPDX-License-Identifier: MIT`, which would let us borrow its GuC loading and submission code file by file,
    with a per-file check. Keep it principle-only, or allow MIT files under the vendoring rule?
+8. **A capable target machine.** Is there a specific capable machine (or class) you want Arthur tuned for? If it
+   has a discrete GPU, that is a separate driver route (§2.7) worth more for decode than anything in this ladder.
