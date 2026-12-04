@@ -35,6 +35,10 @@ default = []
 installer-probe = []
 # OT-66 L1 (`login_record_guard`): try the sign-in record as a non-WM process.
 record-guard-probe = []
+# OT-61 S3b (`script_click_smoke`): the stand-in WM. It forwards the
+# usb-mouse click to the script probe's focus (src/click_wm.rs); spawned with
+# no handles, it checks that both input-system calls are refused.
+script-click-wm = []
 # Phase-B cap-bounded vault process role (ADR-075). The vault holds the master
 # key + encrypted store and answers unlock/store/retrieve/lock over its
 # operation channel; the retrieved secret is written into a caller-offered
