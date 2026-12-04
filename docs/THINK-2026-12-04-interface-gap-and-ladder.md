@@ -182,7 +182,9 @@ the window holds.
 
 Seat L proposed the split in its THINK (`docs/THINK-2026-12-04-arthur-acts.md` §4b, branch
 `claude/ot125-arthur-acts-think` @ `14bc4c8a4`); **Seat M accepted it as written** (message to the PM, 2026-12-04),
-with one addition. Status: *agreed between the seats; PM confirmation pending.*
+with one addition. **Status: agreed, and confirmed by the PM (2026-12-04)**, both additions included (the turn and
+intent text on every entry; the crate host-testable, no syscalls). The PM has also asked Seat L for a hand-laid byte
+example and a KAT of the view model, since it is a versioned format between two seats (the byte-oracle rule).
 
 | Data or operation | Owner | Seat M |
 |---|---|---|
