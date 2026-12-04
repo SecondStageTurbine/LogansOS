@@ -94,13 +94,14 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 479.**
+**Next relay number: 480.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 
 
 | 478 | Dexter | Re-read of the .arthur gate design (#167, docs) | queued (behind 476) |
+| 479 | Jarvis | OT-131 Wi-Fi on the Zenbook (Intel BE211), research only | queued |
 
 Relays 441-477 returned and are banked; the relay queue has each verdict.
 
