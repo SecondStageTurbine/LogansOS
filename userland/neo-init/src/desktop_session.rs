@@ -8275,10 +8275,18 @@ mod home {
                 #[cfg(feature = "desktop-session-boot-test")]
                 let typed_len = home.line.as_bytes().len() as u64;
                 scene.repaint_chrome(field);
+                #[cfg(not(feature = "desktop-latency"))]
                 scene.present(false, field).map_err(|c| 100 + c)?;
                 // OT-127 I5a: the present has completed (its fence waited on).
+                // A present that wrote nothing showed nothing, so it is no
+                // sample (Dexter's note 1; unreachable for a field edit).
                 #[cfg(feature = "desktop-latency")]
-                super::latency::record(&mut scene.latency, received);
+                {
+                    let written = scene.present(false, field).map_err(|c| 100 + c)?;
+                    if !written.is_empty() {
+                        super::latency::record(&mut scene.latency, received);
+                    }
+                }
                 // Logged once the keystroke is on screen (boot-test only: in
                 // production the WM never logs what the user types).
                 #[cfg(feature = "desktop-session-boot-test")]
