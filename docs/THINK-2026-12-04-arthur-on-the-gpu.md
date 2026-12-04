@@ -1,0 +1,418 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# THINK: Arthur on the GPU — a stronger model, fast enough to talk to (OT-128, Phase 1)
+
+**Date:** 2026-12-04. **Seat:** N. **Dispatch:** `Plans/DISPATCH-2026-12-04-seat-n-arthur-gpu.md`.
+**Branch:** `claude/ot128-arthur-gpu-think`.
+**Read with:** ADR-029, ADR-058, ADR-070, ADR-072 (the CPU inference path); ADR-030, ADR-032, ADR-033, ADR-077 (the
+accelerator class and the Gen9 compute service); `docs/RESEARCH-2026-12-04-radeon-r5-gcn-FINDINGS.md` (OT-124);
+`docs/THINK-2026-11-08-arthur-quantization-choice.md` (the Zenbook timing run).
+**Measurement tools added in this PR:** `tools/inference-latency-bench/src/bin/scale.rs` and
+`tools/inference-latency-bench/src/bin/prefill_ceiling.rs` (host-only, outside the workspace, not a gate).
+
+## 0. In one breath
+
+The lane is named for the GPU, but **the measurements say the CPU wins first.** Arthur's quantized dot product is
+limited by its own instructions, not by memory: on this host one core runs it at about **10–15 GOP/s**, and the
+same core's AVX-VNNI peak is **285 GOP/s**. On the Zenbook, Arthur reads its weights at about **40 GB/s** of a
+**136.5 GB/s** memory system. And prefill is one token at a time, so time to first token is
+*prompt length × decode time*. For a 7B model and a 2,000-token web page, that is about **7.5 minutes** before the
+first word.
+
+So the ranking is:
+1. **(d) CPU, AVX-VNNI/AVX2 int8 kernels plus a batched prefill.** Roughly 2–3× decode and 10–20× prefill on the
+   Zenbook. No driver, no firmware, byte-identical to today's output, testable on the host and in QEMU. **First.**
+2. **(b) A compute-only driver for the Zenbook's GPU** (it is **Xe3, Panther Lake**, not Xe2: see §1.1). It shares
+   the CPU's memory, so for decode it adds only about 1.2× over a good CPU kernel. **For prefill it is about 10×
+   over even the optimized CPU**, and prefill is what reading a website or a book chapter costs. This is the deep
+   program, and it is why the lane exists. It starts in parallel, as research and an identify-only probe.
+3. **(a) Gen9.** The driver exists, but a UHD 630 is slower than the CPU it ships with (no int8 dot instruction,
+   about 0.4 fp32 TFLOPS, the same DDR4). Its value for Arthur is a rehearsal of the GPU governance and the logit
+   oracle on silicon we already drive, and it has no box today (OT-110).
+4. **(c) Radeon GCN on the Lenovo.** Compute dispatch is rung 5 of OT-124's ladder, and the whole APU has 12.8 GB/s
+   of memory. The Lenovo's CPU has **no AVX2**, so Arthur there runs the scalar path. An SSE4/AVX1 dot matters more
+   to Arthur on that machine than its GPU does.
+5. **(e) The Zenbook's NPU.** See §2.5: the command format is reachable only through a compiler we would have to
+   carry, and the decode gain is capped by the same shared memory.
+
+**First rung: C0, a measurement probe that rides the next Zenbook run** (memory bandwidth by thread count, the
+AVX-VNNI peak per core type, Arthur's per-piece split at Q8_0). Then **C1, the tiled VNNI Q8_0 matvec,
+byte-identical to today's**. §6 has the rung list and §7 the questions for J.c.
+
+---
+
+## 1. The baseline, measured
+
+### 1.1 The machines (as the repo records them)
+
+| Machine | CPU | Memory | GPU | Arthur runs today? |
+|---|---|---|---|---|
+| **ASUS Zenbook S14 UX5406AA** | Core Ultra 9 386H, **Panther Lake**, 16 cores (P / E / LP-E), AVX2 + AVX-VNNI, no AVX-512 | 32 GB LPDDR5X-8533 (136.5 GB/s peak) | **Intel Xe3** (we drive only the GOP framebuffer) + NPU | **Yes**, measured |
+| OptiPlex 7080 | Comet Lake (Gen9.5 iGPU), AVX2 | DDR4, dual channel | UHD 630, Gen9.5 | Yes on the Phase-6/7 images; no Q8_0 timing |
+| M710q | Skylake/Kaby Lake class, AVX2 | DDR4 | HD/UHD 6x0, Gen9 | It is the always-on runner `m910q-1` now (OT-110) |
+| Lenovo 80E3 (arriving) | A8-6410 (Puma), 4 cores, **AVX1, no AVX2** | DDR3L, single channel (12.8 GB/s) | Radeon R5, GCN 1.1, 2 CUs | Not yet (OT-123) |
+
+**Correction to the dispatch:** the dispatch says the Zenbook is Lunar Lake with an Xe2 GPU. The runbook
+(`docs/runbook-baremetal-zenbook-s14.md`) and the S2 bring-up note say **Panther Lake, Xe3**. Everything below uses
+Xe3. The differences matter (§2.2): different firmware files, a newer ISA, and less prior art.
+
+### 1.2 What Arthur does today, on the Zenbook
+
+The last Zenbook timing run (2026-11-09, release `zenbook-timing-2026-11-09`, AVX2, 16 CPUs, 10 clean runs, five
+short commands from the 30-prompt KAT, greedy, 32-token cap) measured, for **Qwen2.5-0.5B**:
+
+| Weights | Decode, median | Tokens per second | Time to first token, median |
+|---|---:|---:|---:|
+| Q4_K_M | 16.5 ms/token | 61 | 375.9 ms |
+| **Q8_0 (shipped)** | **13.0 ms/token** | **77** | **279.2 ms** |
+
+The 0.5B model reads 0.52 GB of weights per token (24 layers plus the tied lm_head), so 13.0 ms/token is an
+effective **40 GB/s**, about **29%** of the memory system's 136.5 GB/s. That number is the first sign that decode
+isn't memory-bound yet.
+
+**Gap in the baseline:** there is no Q8_0 per-piece split from the Zenbook. The last split (`perf … lm= mv= sw= at=`)
+was A8/A9 on Q4_K_M in October, before the hardware-float and attention levers: prefill 50 and decode 63 ms/token,
+`sw=32% at=17%`. **C0 (§6) captures it.** Until then, the host split below stands in.
+
+### 1.3 Where the time goes (host, measured today)
+
+Host: a 4-vCPU Xeon at 2.1 GHz with AVX2 and AVX-VNNI. Every number is the **production kernel code** (the bench
+`#[path]`-includes `forward_logic.rs` and `ops/`), one thread, opt-level 3, the boot-time AVX2 decision, synthetic
+Q8_0 weights (timing doesn't depend on values), KV cache over positions 0..32.
+
+`scale` (this PR):
+
+| Shape (all-Q8_0) | Weights read / token | One layer (of which FFN) | Layers | lm_head | **ms/token, 1 thread** | Effective GB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B | 0.52 GB | 2.6 ms (2.1) | 24 | 28 ms | **90** | 5.8 |
+| Qwen2.5-1.5B | 1.64 GB | 9.9 ms (5.8) | 28 | 61 ms | **339** | 4.8 |
+| Qwen2.5-3B | 3.28 GB | 20.8 ms (14.9) | 36 | 69 ms | **817** | 4.0 |
+| Qwen2.5-7B | 7.51 GB | 51.0 ms (43.6) | 28 | 130 ms | **1,557** | 4.8 |
+
+The host's streaming read is 8.3 GB/s on one thread and 32.7 GB/s on four. The matvec gets 4–6 GB/s on one thread,
+so **one thread doesn't even reach one thread's memory bandwidth**.
+
+`prefill_ceiling` (this PR), on a 7B FFN matrix (18,944 × 3,584 Q8_0, 72 MB, far larger than cache):
+
+| Case | Time | vs one row | Rate |
+|---|---:|---:|---:|
+| 1 activation row (decode) | 14.2 ms | 1× | 5.1 GB/s, 9.6 GOP/s |
+| 8 rows, today's row-outer loop | 71.4 ms | 5.0× | 15.2 GOP/s |
+| 8 rows, column-outer (each weight row loaded once, dotted 8 times) | 71.4 ms | 5.0× | 15.2 GOP/s, **bytes identical** |
+| AVX-VNNI peak, one core (`vpdpbusd`, 256-bit) | | | **285 GOP/s** |
+
+What this says:
+- **Loading each weight row once instead of eight times changed nothing.** So the dot is limited by its
+  instructions, not by memory. The code shows why (`ops/qk_matmul.rs`, `vec_dot_q8_0_q8_0`): per 32-value block it
+  widens to i16, multiplies, does a full horizontal sum to one `i32`, converts the f16 scale in software, and adds
+  one `f32` to a serial running sum. That is about 6.7 ns per 32-value block.
+- **The int8 peak is 20–30× above what the dot achieves.** A dot that keeps 4–8 rows in flight, uses `vpdpbusd`,
+  defers the horizontal sums, and converts scales with F16C would stop being compute-bound for decode and would
+  make prefill compute-bound at a much higher ceiling.
+- **It can stay byte-identical.** The per-block integer dot is exact in both forms. If each output row keeps its own
+  serial `f32` accumulation in today's order (rows in parallel, blocks in order), the bytes don't change. The
+  f16→f32 conversion is exact, and the F16C instruction against today's software conversion can be checked over
+  all 65,536 inputs.
+
+### 1.4 What today's code gives at bigger sizes, on the Zenbook (projected, not measured)
+
+The Zenbook runs the 0.5B at 13.0 ms/token, 6.9× faster than one host thread (90 ms). Today's dot is
+compute-bound, so the work scales with the host's single-thread figures. Scaling by the same 6.9×:
+
+| Model, Q8_0 | Decode ms/token | Tokens/s | Time to first token, 30-token chat prompt | **2,000-token page or document** |
+|---|---:|---:|---:|---:|
+| 0.5B (measured) | 13.0 | 77 | 0.28 s (measured) | ~26 s |
+| 1.5B | ~49 | ~20 | ~1.5 s | **~98 s** |
+| 3B | ~118 | ~8.5 | ~3.5 s | **~4 min** |
+| 7B | ~225 | ~4.4 | ~6.8 s | **~7.5 min** |
+
+These are projections from one measured point, and they assume today's 16-CPU split scales like the host's
+single thread (the matvec share grows with model size, so this is if anything pessimistic for decode). C0
+replaces the projection with a measurement.
+
+**The headline:** today's path makes a 1.5B model chattable, and nothing bigger. The thing that kills J.c.'s
+OT-125 scenarios ("work through a website", "pen that book") is **prefill**, since today it costs a full decode per
+prompt token.
+
+---
+
+## 2. The routes, compared
+
+Common ground first. Decode reads every weight once per token, so its floor is *weight bytes ÷ achieved
+bandwidth*. Prefill does the same reads once per **batch** of tokens, so it is compute-bound, and its floor is
+*2 × parameters × tokens ÷ achieved int8 ops/s*. On the Zenbook, the CPU, the GPU and the NPU **share the same
+136.5 GB/s LPDDR5X**. No accelerator there can make decode faster than that memory allows. Only prefill, and the
+CPU time freed for the rest of the system, separate them.
+
+### 2.1 Summary table
+
+Decode bandwidth assumptions: CPU about 95 GB/s (70% of peak) once the dot is no longer the limit, the GPU about
+115 GB/s (85%). Both are typical for this memory type, but **neither is measured on the Zenbook; C0 measures the
+CPU one**. "7B" is Qwen2.5-7B Q8_0 (7.5 GB read per token).
+
+| Route | Decode 7B Q8_0 | Prefill 7B, tokens/s | 2,000-token page, 7B | Depends on | Uncertain build-and-test cycles | Gate |
+|---|---:|---:|---:|---|---|---|
+| Today (CPU, projected) | ~225 ms (4.4 tok/s) | ~4.4 | ~7.5 min | — | — | — |
+| **(d) CPU int8 + batched prefill** | **~80 ms (~12 tok/s)** | **~100** | **~20 s** | nothing new | **C1: 1–3. C2: 2–4.** Low uncertainty: the shapes are known and the oracle is byte equality | Host KAT (bytes), QEMU quick/full tier with `-cpu max`, Zenbook timing ride-along |
+| **(b) Xe3 compute** | ~65 ms (~15 tok/s) | ~1,000+ (if ~15 TOPS sustained) | **~2 s** | GuC firmware + its licence; VT-d graphics domain; an Xe3 ISA code generator or an offline compiler; trap-mining | **Many and deep: 15–40+ across ~8 rungs**, high uncertainty (no driver, newest ISA, firmware-mediated submission, blind bare metal) | `accel_sim`/virtio-accel for the service wiring; **only the Zenbook proves anything about the GPU** |
+| (a) Gen9 compute | no gain (slower than its CPU) | ~CPU or worse | — | Gen9 silicon proof (OT-110, no box) | 3–6 to a matmul kernel; the EU proof itself is still open | QEMU wiring via `accel_sim`; bare-metal OptiPlex |
+| (c) Radeon GCN | n/a for 7B (RAM, 12.8 GB/s) | small | — | OT-124 rungs 1–5 | 15–30+ to compute dispatch | Lenovo only |
+| (e) NPU | ≈ GPU at best (same memory) | high on paper | — | NPU firmware; carrying the open but very large MLIR NPU compiler offline | unknown depth; job format known only from the user-mode driver | Zenbook only |
+
+### 2.2 (b) Xe3 on the Zenbook: what a compute-only driver needs
+
+**Fit with ADR-030.** A new `AccelDriver` backend (`accel_intel_xe3`) next to `accel_intel` (Gen9). The class
+already has what this needs: `alloc/free`, `copy_to/from_device`, `dispatch(OpBatch)`, `poll/wait` fences,
+`submit_compute_pipeline`, `capacity_bytes` for residency, and ADR-033 accounting. Nothing in the class assumes Gen9.
+The Gen9 code itself (execlists, Gen9 PPGTT encoders, the `ocloc` Gen9 binaries) **does not carry over**: keep the
+encoders separate, as OT-124 §8 says for AMD.
+
+**What it needs, in order:**
+1. **Identify-only probe.** PCI ID, BAR inventory, GT/media tile layout, fuse registers for the Xe-core count.
+   No writes. Keeps the GOP framebuffer. QEMU proves only that the probe stays inert on absent hardware.
+2. **The VT-d graphics domain.** Today the iGPU sits in the VT-d **identity domain** (ADR-050, ADR-076): GPA ==
+   HPA, no fence. ADR-077 amendment 2 already says a userland compute queue needs the graphics VT-d narrowing
+   first. For inference the kernel is the only submitter (the same "kernel-trusted, manifest-only" stage as P1), but
+   the weights and the KV cache are governance-adjacent memory, so **the narrowing should precede the first real
+   inference dispatch**, not follow it. This is also a Panther Lake VT-d bring-up (the Zenbook's IOMMU has not been
+   exercised for the GPU).
+3. **GuC firmware.** On Xe2 and later, Intel's own driver submits through the GuC microcontroller: the CPU writes
+   work to a GuC-managed queue and the GuC schedules the engines. The execlist path we use on Gen9 is legacy and
+   not the supported path on these parts. So the first silicon rung is **loading and authenticating the GuC
+   binary** (via the GSC/HuC chain, as required on this generation), then the GuC's host interface (CTB). This is
+   the single largest uncertainty: it is firmware-mediated, blind, and the firmware has to be shipped. **The licence
+   question for J.c. is §7 Q2** (the same shape as his AMD decision of 2026-12-04).
+   - Can compute on Xe3 bypass the GuC with execlists? In mainline `xe`, `xe_device_uc_enabled()` returns `true`
+     unconditionally: the execlist code exists but is unreachable (§5). Plan on GuC; trap-mining may still test
+     whether execlists work, as a cheaper first submission path.
+4. **Memory and fences.** Per-context PPGTT (Xe3 page-table format), a seqno fence via a post-sync write, all
+   buffers from `dma_arena` under the narrowed domain. Integrated GPU: the weights stay where they are (same
+   physical memory), mapped, not copied. This is the main thing an iGPU buys us.
+5. **A compute walker.** `COMPUTE_WALKER` with an indirect state heap. **There is no public Xe2 or Xe3 PRM** (§5),
+   so Mesa's `genxml/xe3.xml` and `intel_device_info_ptl` (MIT) are the reference for the encodings.
+6. **Kernels.** The Gen9 path compiles OpenCL C with a pinned `ocloc`/IGC (ADR-032 D4). Whether a pinned IGC
+   emits Xe3 is open (its README stops at Xe2; Xe3 appears in its source). Mesa's new `jay` compiler states Xe3
+   support, and `src/intel/executor` shows how Mesa runs raw kernels. G0 picks one. So the matvec and GEMM kernels can be OpenCL C compiled offline to Xe3
+   binaries, pinned by hash, exactly like the blur kernel. **XMX** (the int8 matrix units) are reached from OpenCL
+   through Intel's subgroup matrix extensions; that is a later rung, after a plain int8 kernel is byte-correct.
+7. **Inference ops.** Q8_0 matvec and GEMM first (the 90%+ of time), then attention, RMS norm, RoPE, SwiGLU as
+   ordinary kernels. Until all are on the GPU, ops are split CPU/GPU on shared memory with fences between them.
+
+**Compute without display: yes.** The render/compute engines are separate from the display engine. We never touch
+display: the GOP framebuffer stays, and the compute path must never reach scanout (ADR-077 amendment 4 already
+forbids it).
+
+**Expected gain:** decode ~1.2× over an optimized CPU (and ~3.5× over today's), prefill ~10× over an optimized CPU.
+The CPU is also freed for the desktop while Arthur thinks.
+
+**Testing:** QEMU has no Xe3. The service seam (op batches, fences, the oracle, the kill-switch) is tested against
+`accel_sim` and virtio-accel in QEMU, on the same `AccelDriver` trait. **Every claim about the GPU itself is a
+Zenbook run**, so every GPU rung carries the blind-hardware failure-mode table and photo/log-sink evidence
+(the Zenbook rule: photos allowed, the guard on, the Windows NVMe never written).
+
+### 2.3 (a) Gen9 through the existing accel driver
+
+**What's missing for a transformer:** int8/f16 matvec and GEMM kernels (OpenCL C through the pinned `ocloc`, the
+proven path), buffer binding for large weight tensors, attention and the element-wise ops, and SLM/barriers, which
+P1 deliberately avoided (ADR-077 §0, decision 3). The OT-110 carries (SIMD32 for matmul/add) apply here.
+
+**Why it doesn't pay for Arthur:** a UHD 630 has 24 EUs, about 0.4–0.45 fp32 TFLOPS, and **no int8 dot
+instruction** (DP4A arrives with Gen12). It shares DDR4 with an 8-core AVX2 CPU whose own fp32 peak is about
+1 TFLOPS. So for Arthur, Gen9 is slower than the CPU beside it, for both decode and prefill.
+
+**What it is worth:** a place to build and prove the **GPU inference governance** (fenced weight mapping, the
+inference op batch, the logit oracle, the kill-switch) on a GPU we already drive. But that silicon proof has no box
+(OT-110), and the same governance can be built against `accel_sim` in QEMU, then proven on Xe3. **Recommendation:
+don't spend Arthur-lane cycles on Gen9.** If J.c. keeps the OptiPlex, the Slice-4 EU proof is OT-110's question, not
+this lane's.
+
+### 2.4 (c) Radeon GCN on the Lenovo
+
+OT-124's ladder reaches **fixed compute dispatch at rung 5**, after identify (1–3 cycles), the AMD-Vi fence (3–8+),
+SDMA (4–10+), 2D, and CP/MEC/RLC firmware. The APU has 2 CUs (128 lanes, about 0.2 fp32 TFLOPS) on single-channel
+DDR3 at 12.8 GB/s. Even a perfect 0.5B Q8_0 decode there is ≥ 41 ms/token on bandwidth alone.
+
+**The finding that matters more for the Lenovo:** Puma has **no AVX2**, so Arthur's `AutoAvx2` selection falls to
+the **scalar** dot. The host scalar path measured 3.7–9.1 s/token (#94, at opt-level 0); even at opt-level 3 it is
+far slower than the AVX2 path. **An SSE4.1/AVX1 Q8_0 dot is what makes Arthur usable on the Lenovo**, and it comes
+out of C1's restructuring almost for free (the same tiling with 128-bit `pmaddubsw`). I'll tell the PM so Seat K can
+plan around it.
+
+### 2.5 (e) The Zenbook's NPU
+
+On paper the Panther Lake NPU has high int8 throughput (see §5 for the stated figure). In practice:
+- the host driver protocol is documented only through Intel's GPL kernel driver (`accel/ivpu`, principle only);
+- the NPU runs Intel firmware that must be shipped (`vpu_50xx_v1.bin`, binary-only licence), and jobs are compiled
+  blobs. The compiler is open source (`npu_compiler`, Apache-2.0, MLIR), and the user-mode driver (MIT) documents
+  the job format. So it is reachable, but only by carrying a very large C++/MLIR compiler offline and its output
+  format;
+- decode is capped by the same shared memory as the CPU and the GPU.
+
+**Not worth a rung now.** Revisit only if the Xe3 route stalls on firmware, since both need Intel firmware anyway.
+
+### 2.6 (d) The CPU: AVX-VNNI / AVX2 int8 kernels (the floor, and the first rung)
+
+1. **C1: a tiled Q8_0 matvec.** 4–8 weight rows in flight, `vpdpbusd` (AVX-VNNI) or `pmaddubsw`+`pmaddwd` (AVX2) per
+   32-value block, horizontal sums deferred and done for several rows at once, F16C for the scale, and each row's
+   `f32` sum in today's order so the bytes don't change. The same structure in 128-bit form covers SSE4.1 (the
+   Lenovo). **Expected:** decode moves from instruction-bound toward the bandwidth roof: about 2–3× at 7B, less at
+   0.5B where the serial non-matvec work is a bigger share.
+2. **C2: batched prefill.** The prompt goes through each layer as a matrix: one weight-row load serves every prompt
+   token. Attention for prompt position *p* is computed exactly as decode computes it (same order), so **logits and
+   KV bytes equal token-at-a-time, bit for bit**. Prefill becomes compute-bound: at ~1.5 TOPS sustained across the
+   Zenbook's 16 cores (to be measured by C0), a 7B prompt runs at ~100 tokens/s.
+3. **C3: lm_head on the last prompt token only** (already the `fixed` path in the bench; check it is what the kernel
+   ships), and the non-matvec serial work in parallel where it is big enough to pay.
+
+**Testing:** all host KATs for bytes. QEMU's TCG implements AVX2; whether it implements AVX-VNNI is a trap to check
+(if not, the AVX2 form runs under QEMU and the VNNI form is covered by the host KAT and the Zenbook ride-along).
+
+---
+
+## 3. The model plan
+
+Seat L owns *which* model Arthur needs (OT-125); I asked the PM to carry this table to Seat L and bring back the
+finding. What each route makes practical on the Zenbook (32 GB), with "chattable" taken as ≥ 10 tokens/s decode and
+a short-prompt reply starting in ≤ 1 s:
+
+| Model | Q8_0 file | Q4_K_M file | Today's CPU | After C1–C2 | With Xe3 |
+|---|---:|---:|---|---|---|
+| Qwen2.5-0.5B | 0.68 GB | 0.49 GB | yes (77 tok/s) | yes | yes |
+| Qwen2.5-1.5B | 1.6 GB | 1.0 GB | yes (~20 tok/s), pages slow | yes, pages ~3 s | yes |
+| Qwen2.5-3B | 3.3 GB | 2.0 GB | borderline (~8.5 tok/s) | **yes (~28 tok/s), pages ~8 s** | yes, pages ≤ 1 s |
+| Qwen2.5-7B | 8.1 GB | 4.7 GB | no (~4 tok/s, pages ~7.5 min) | **Q8_0 ~12 tok/s; Q4_K_M ~20 tok/s; pages ~20 s** | **~15 tok/s; pages ~2 s** |
+| 14B class | 15.7 GB | 9.0 GB | no | Q4_K_M ~10 tok/s; pages ~40 s | Q4_K_M ~12 tok/s; pages ~4 s |
+
+(After-C1–C2 and Xe3 columns are bandwidth/compute roofs from §2.1, not measurements.)
+
+What a bigger model needs beyond speed:
+- **`.neom`:** offsets are already `u64` and absolute (ADR-028), so >4 GB files are representable. To check in the
+  model rung: an **untied `output.weight`** (7B has one; 0.5B–3B tie it to the embedding), the 7B's different vocab
+  size (152,064), `head_dim` 128 (the 0.5B is 64), and the importer's pins (BLAKE3, the boot-model pin in
+  `boot_model_logic.rs`).
+- **NeoFS:** a 4.7–8.1 GB file needs the double/triple-indirect path (ADR-064); triple-indirect is parsed but only
+  direct, single and double are fixture-covered. A large-file read KAT is part of the model rung.
+- **Memory:** model plus KV must fit the arena with the residency rules intact (ADR-036–042). The 7B Q8_0 is 8.1 GB.
+- **KV cache:** f32 today (`kv_cache.rs`). Per token: 0.5B 12 KB, 3B 72 KB, 7B 112 KB. At the 2,048-token prompt cap
+  (`MAX_GENERATE_PROMPT_TOKENS`), a 7B needs 230 MB; at 32K context, 3.7 GB. An f16 KV halves that but changes
+  numerics, so it would be its own rung with its own drift measurement, not a silent switch.
+- **Quality bar:** the quant-drift harness (`tools/quant-drift-tests/`, PR #84) applies unchanged to any new model:
+  bar A against llama.cpp, bar B against the same checkpoint's F16.
+
+---
+
+## 4. Governance
+
+GPU inference stays under the kernel's accelerator governance. None of this needs a new cross-cutting invariant.
+
+| Requirement | How |
+|---|---|
+| **I-14(c1): fenced DMA** | Every buffer the GPU can reach (weights, activations, KV, the op batch) is allocated with `DmaBuffer::alloc_in_arena` and published with `dma_arena::fence(...)` before submission; `fence_refusals` stays 0. Same discipline as P1's four submit sites (OT-63 Slice-4 fix). |
+| **I-14(c2): IOMMU** | The Xe3 iGPU moves from the VT-d identity domain to a translated graphics domain that maps only the arena, **before** the first inference dispatch on silicon. A negative control (an unmapped access faults and is logged, governance sentinels unchanged), like `accel_intel_blur_silicon_narrowed`. |
+| **Cap-gated submission** | Inference stays kernel-internal: `sys_generate` / `sys_infer_run` hold the authority, and no process gets a GPU queue (ADR-077 amendment 4). The GPU path is chosen by the kernel's placement policy (ADR-036), never by the caller. |
+| **Residency** | Weights are registered tensors with a device home; the residency daemon and the synchronous direct-reclaim backstop (I-2) work unchanged. On an iGPU "resident" means "mapped in the GPU's page tables", not copied. |
+| **KV-cache governance** | KV tensors stay arena-registered fixed-footprint tensors (BUILD-8.5 Option A). The GPU path maps the same tensors; it does not get its own KV allocator. |
+| **I-14(a), (b)** | No GPU interrupt handler takes a governance lock (completion by polled seqno first, as P1 does; an ISR later is gated on the OT-59 wake-race family per OT-63). A hung GPU job hits the submit deadline, the request degrades to the CPU path, and governance never waits on the GPU. |
+| **Kill-switch** | GPU inference is a compile-time feature (default off) plus a runtime switch. Off ⇒ the CPU path, **bit for bit**: a QEMU scenario compares the full logit bytes and generated tokens of the GPU-feature-built kernel with the switch off against the product kernel. The CPU rungs have their own kill-switch (feature off ≡ today's dot), and in addition their **on** state is byte-identical, which is a stronger property. |
+| **The logit oracle (GPU vs CPU)** | Same `.neom`, same prompts (the 30-prompt KAT). The GPU will not be bit-identical: it accumulates in a different order and the CPU's element-wise ops are soft-float. **Tolerance:** max \|Δlogit\| ≤ 0.05 at every position (the CPU path itself is within 0.054 of an independent float64 forward, so this keeps the GPU inside the same error budget), **and** identical top-1 wherever the CPU's top-two gap exceeds 0.5. Every greedy reply that differs must differ first at a near-tie (gap < 0.5). Fail-closed: a run that misses the bar disables the GPU path for that model and logs why. The oracle runs once per model load on silicon, on a pinned prompt, before Arthur uses the GPU. |
+
+## 5. Prior-art survey
+
+(Filled from primary sources; licences read from each project's LICENSE file, last commits read with `git` or the
+host's API on 2026-12-04.)
+
+All licences below were read from the LICENSE file at HEAD of a shallow clone, and each latest commit from
+`git log -1` on that clone (2026-12-04). The GitHub API was not reachable from this session, so a project's
+**archived** flag comes from its README. Nothing from these repos was built or run.
+
+**LLM runtimes**
+
+| Project | Licence | Latest commit | State | Relevant | What we'd take |
+|---|---|---|---|---|---|
+| llama.cpp (`ggml-org/llama.cpp`) | MIT | `59b7165`, 2026-12-03 | alive | Q8_0/Q4_K block layouts; the CPU AVX-VNNI Q8 dot (`_mm256_dpbusd_avx_epi32`); a Vulkan `mul_mat_vecq` using int8 dot-product (`dotPacked4x8EXT`) with Intel Xe and AMD GCN tuning; a SYCL backend for Intel iGPUs (its docs call iGPUs under 80 EUs "too slow"); OpenCL aimed at Adreno | **Design, and code where it fits** (the int8 dot structure for C1; the GPU matvec shape for G6) |
+| ggml (`ggml-org/ggml`) | MIT | `dc99f96`, 2026-12-03 | alive | the tensor library under llama.cpp | as above |
+| llamafile (`Mozilla-Ocho/llamafile`) | Apache-2.0 | `3c6f7c5`, 2026-12-01 | alive | tinyBLAS `sgemm.cpp`: tiled CPU GEMM for quantized prefill | **Design** for C2's tiling |
+| candle (`huggingface/candle`) | MIT OR Apache-2.0 | `27c7147`, 2026-12-03 | alive | pure-Rust quantized kernels (`k_quants.rs`, `avx.rs`, `repack_x86.rs`, `fast_mmvq.rs`), GGUF reader | **Code** candidates for C1 (Rust, small), checked against our byte-equality bar |
+| burn (`tracel-ai/burn`) | MIT OR Apache-2.0 | `3076eeb`, 2026-12-03 | alive | CubeCL GPU backends; `burn-flex` claims `no_std` | design reading |
+| cubecl (`tracel-ai/cubecl`) | MIT OR Apache-2.0 | `23a5ea6`, 2026-12-03 | alive | Rust kernels emitted as SPIR-V | nothing now: it needs a Vulkan driver we don't have |
+
+**Intel GPU**
+
+| Project | Licence | Latest commit | State | Relevant | What we'd take |
+|---|---|---|---|---|---|
+| Mesa (`gitlab.freedesktop.org/mesa/mesa`) | MIT (`docs/license.rst`; `SPDX: MIT` in `src/intel`) | `88cac0c`, 2026-12-04 | alive | **Xe3:** `XE3_FEATURES` (ver 30) and `intel_device_info_ptl`; Panther Lake PCI IDs; `genxml/xe3.xml` (register and command layouts); the new `src/intel/compiler/jay` compiler ("supports Xe2 … and Xe3 (Pantherlake)"); `src/intel/executor`, a tool that runs raw kernels on Intel GPUs. **Gen9:** `gen90.xml` | **Code and design.** The register/command source of truth for Xe3, since there's no Xe3 PRM; `jay` or the executor's path as a possible kernel toolchain |
+| compute-runtime (`intel/compute-runtime`) | MIT | `00942b8`, 2026-12-03 | alive | Panther Lake at production quality (`shared/source/xe3_core`); Gen8/9/11 frozen on the legacy 24.35 branch | design (command streamer setup, submission) |
+| intel-graphics-compiler (`intel/intel-graphics-compiler`) | MIT | `6e4c45c`, 2026-12-04 | alive | README lists Gen9 to Xe2; Xe3 appears in source but not the README | **Open question for G0:** does a pinned `ocloc`/IGC emit Xe3 binaries? If yes, the ADR-032 D4 toolchain carries over |
+| oneDNN (`uxlfoundation/oneDNN`) | Apache-2.0 | `57a00a6`, 2026-12-03 | alive | int8 GEMM on XMX (DPAS) | design, for the XMX rung |
+| xetla (`intel/xetla`) | Apache-2.0 | `7a1acbd`, 2024-12-17 | **unmaintained** per README | XMX GEMM templates | design reading only |
+| ipex-llm (`intel/ipex-llm`) | Apache-2.0 | `de6bce2`, 2026-01-28 | **archived** per README | iGPU int4/int8 LLM kernels | design reading only |
+| OpenVINO (`openvinotoolkit/openvino`) | Apache-2.0 | `8a56a23`, 2026-12-04 | alive | GPU and NPU plugins | design |
+| Linux `xe` driver | **MIT** on the files checked (`xe_device.h`, `xe_execlist.c`, `xe_guc.c`, `xe_exec_queue.c`, `xe_uc_fw.c`); per-file check required | mainline (SHA not recorded) | upstream | `xe_device_uc_enabled()` returns `true` unconditionally: **submission is always through GuC**; the execlist code exists but is unreachable. `xe_uc_fw.c` pins Panther Lake GuC ≥ 70.54.0 with HuC and GSC | **Principle, per the dispatch**, until J.c. rules otherwise (§7 Q7): the files checked are MIT, which would make borrowing legal, file by file |
+
+**Intel NPU**
+
+| Project | Licence | Latest commit | State | Relevant |
+|---|---|---|---|---|
+| linux-npu-driver (`intel/linux-npu-driver`) | MIT | `ad10c53`, 2026-11-19 | alive | user-mode driver; Panther Lake (`0xb03e`, `vpu_50xx`) since v1.28.0; job and command-buffer format, ELF loading |
+| npu_compiler (`openvinotoolkit/npu_compiler`) | Apache-2.0 | `0ce4ad6`, 2026-11-19 | alive | **the NPU compiler is open source** (MLIR); targets NPU 37xx–60xx |
+| Linux `accel/ivpu` | GPL | — | upstream | boot and IPC protocol: principle only |
+
+**Firmware** (`linux-firmware` @ `5ae5dd3`, 2026-12-03)
+
+| Files | Licence file | Terms |
+|---|---|---|
+| `xe/ptl_guc_70.bin` (GuC 70.83.0), `xe/ptl_huc.bin`, `xe/ptl_gsc_1.bin` | `LICENSES/LICENSE.xe` | binary redistribution only, unmodified, notice kept, no reverse engineering |
+| `intel/vpu/vpu_50xx_v1.bin` (NPU, Panther Lake) | `LICENSES/LICENSE.intel_vpu` | binary only, unmodified; the patent grant needs an OSI-approved open-source OS (MPL-2.0 qualifies) |
+| `radeon/mullins_*.bin` | `LICENSE.radeon` | already approved by J.c. (2026-12-04) |
+
+**Documentation** (search results only: intel.com and amd.com were not reachable from this session; to re-check in G0):
+- Intel's graphics-for-linux reference lists PRMs up to Alchemist/Arctic Sound-M (2023). **No Xe2 or Xe3 PRM was
+  found**, and an Intel community thread asks for one. So for Xe3, Mesa's `xe3.xml` and device info are the
+  register reference.
+- Core Ultra 9 386H: 4P + 8E + 4LP-E, **4 Xe3-cores** ("Intel Graphics", not the 12-core Arc B390), stated GPU
+  40 TOPS and NPU 50 TOPS int8 (the GPU figure looks high for 4 Xe-cores; recheck on Intel's spec page). LLVM's
+  `X86.td` models Panther Lake with AVX-VNNI (plus VNNI-INT8/INT16) and no AVX-512, which this THINK relies on.
+- AMD: the Southern Islands (gfx6) ISA PDF is public; no primary link found for the Sea Islands (gfx7) one. Mesa ACO
+  and radeonsi are the practical gfx7 references. No report found of llama.cpp's Vulkan backend on gfx7.
+
+**AI-contribution policies:** nothing here is offered upstream, so no policy check is needed now. Any future
+upstream offer checks the project's policy first (CLAUDE.md, survey rule 5).
+
+**GPL code** (Linux's `i915`, `amdgpu`, `ivpu`, and any `xe` file without an MIT SPDX line) is read for principle only, never copied, per CLAUDE.md.
+**Exact bytes** (register offsets, command encodings, firmware hashes) come from raw files fetched with `git`/`curl`,
+never through a summarizing fetch.
+
+## 6. The rungs
+
+Each rung is one PR, with `scripts/worker-close-gate.sh`, the gate its `gate-plan` tier calls for, a kill-switch,
+and the oracle that fits it.
+
+| Rung | What | Oracle | Gate tier | Review |
+|---|---|---|---|---|
+| **C0** | **Measurement probe, rides the next Zenbook run.** Default-off feature, not buildable into the product image. Prints: streaming read GB/s at 1, 4, 8, 16 threads and per core type; the `vpdpbusd` peak per core type; Arthur's Q8_0 per-piece split (`lm= mv= sw= at=`) at prompt lengths 30 and 512. Failure-mode/discriminator table per the blind-hardware rule. | Line format, in a QEMU scenario | quick | contained code (GPT-6-Luna, high) |
+| **C1** | Tiled Q8_0 matvec: AVX-VNNI, AVX2 and SSE4.1 forms, F16C scales, rows in parallel, each row's sum in today's order. | **Byte equality** with today's dot: host KAT over random and edge blocks, all 65,536 f16 scales, every shape Arthur uses; QEMU scenario on the real model logits | quick (full-alone if `par_matmul` changes) | contained code |
+| **C2** | Batched prefill: the prompt as a matrix through each layer; causal attention per position in decode order. | **Logits and KV bytes** equal token-at-a-time, for every prompt in the KAT | full-alone if it touches the fork-join core | SMP/memory-core reviewer (GPT-6.1-Sol, high) if `par_matmul` changes |
+| **C3** | Model scale-up, with Seat L's choice: import, pins, untied output, NeoFS large-file KAT, KV budget. | quant-drift bars A and B on the new model; the boot reply | full | contained code |
+| **G0** | Xe3 research and trap-mining THINK: GuC load chain, CTB, PPGTT, `COMPUTE_WALKER`, VT-d for the iGPU on Panther Lake, the IGC/ocloc Xe3 target. Firmware licence decision (§7 Q2). No code. | — | — | cross-family review of the THINK |
+| **G1** | Identify-only probe on the Zenbook (no writes, GOP kept). | log lines; QEMU proves it inert | quick + Zenbook run | contained code |
+| **G2…G7** | VT-d graphics domain → GuC load → CTB → memory/fence → one integer kernel (byte-exact vs CPU) → Q8_0 matvec + logit oracle → GEMM prefill. | per rung; the logit oracle from G6 on | per rung | cross-family for every driver rung; Muse if the firmware loader is Claude-authored security-relevant code |
+
+**Lanes:** C0–C3 are one CPU lane. G0 can run in parallel now (no gate). G1 waits for a Zenbook run window. The CPU
+lane takes the QEMU budget; the GPU lane is mostly bare-metal runs, so they don't compete for runners.
+
+## 7. Questions for J.c.
+
+1. **CPU first?** The measurements say the CPU gives 2–3× decode and 10–20× prefill with no driver and no firmware,
+   byte-identical to today. The GPU gives the last ~10× on prefill. I'd start C0–C2 now and G0 in parallel. Yes or no?
+2. **Intel GPU firmware.** The Xe3 route needs Intel's GuC (and the GSC/HuC chain it needs to authenticate) shipped in
+   our images, under the `linux-firmware` licence for those files, with the same conditions as your AMD decision
+   (pinned commit and hashes, unmodified, behind the driver's feature). OK to plan on that?
+3. **A ride-along on the next Zenbook run** for C0 (a separate default-off image on the stick, a few minutes, photos
+   and the log sink as usual). OK?
+4. **Which Gen9 machine is still yours?** The OptiPlex 7080, the M710q (now runner `m910q-1`), both, neither? My
+   recommendation is that Gen9 is not worth Arthur-lane work either way (§2.3).
+5. **"Fast enough to talk to":** I've used ≥ 10 tokens/s and a reply starting within 1 s for chat, and a page read in
+   under ~30 s. Are those your numbers?
+6. **The Lenovo's RAM size**, when it arrives (it bounds which model Arthur can run there at all).
+7. **The Linux `xe` driver's licence.** The dispatch says to read it for principle only. The upstream files I checked
+   carry `SPDX-License-Identifier: MIT`, which would let us borrow its GuC loading and submission code file by file,
+   with a per-file check. Keep it principle-only, or allow MIT files under the vendoring rule?
