@@ -92,13 +92,14 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 470.**
+**Next relay number: 471.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 467 | Jarvis | OT-129 post-quantum cryptography, research only | running |
 | 468 | Jarvis | OT-129 follow-up: §7a, how the OS is shaped for it (agility, inventory, boot chain, key custody) | queued behind 467 |
 | 469 | Atlas | #133 I0 second re-check at `b57ff064` (Jarvis is on research) | queued |
+| 470 | Janus | #151 S3a second narrow re-check at `51c6cff4` | queued |
 
 Relays 441-466 returned and are banked; the relay queue has each verdict.
 
@@ -116,7 +117,7 @@ Dispatch the next the moment the previous lands:
 | #154 | OT-125 A0b-1 (`arthur-view-core`, AVM2) | `b9185665` | **Batch gate running: run 47391889399** (base `5c701c5c`, batch `154`). Cleared (Depak 466). Next after it: #153, #152, #134. |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
 | #133 | OT-127 I0 Workfield | `b57ff064` | Round-2 fixes in, 4 shards green (run 47373576699). **Relay 469** (Atlas). Full-alone. The grants view opens on Super+G (Seat M's choice; a WM-owned chord). |
-| #151 | OT-61 S3a | `fbe5a034` | **Fixing** (Janus 461): the worker wait must compare against the pool's size; the doc's wording must match the evidence. Then Janus re-checks. |
+| #151 | OT-61 S3a | `51c6cff4` | Round-2 fix in (the worker count against the pool's size), 4 shards green (run 47371481710). **Relay 470** (Janus). |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
 | #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
 | #143 | OT-123 PS/2 mouse | `c0d74da0` | **Fixing** (Janus 453): a key pressed during the AUX bring-up is dropped. |
