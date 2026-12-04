@@ -363,6 +363,9 @@ struct Scene {
     /// raise and focus.
     #[cfg(feature = "atrium-windows")]
     window_click: Option<usize>,
+    /// OT-127 I5a: Home's keystrokes, receive to present completion.
+    #[cfg(feature = "desktop-latency")]
+    latency: latency::State,
 }
 
 impl Scene {
@@ -439,6 +442,8 @@ impl Scene {
             wins: alloc::boxed::Box::new(wins::Wins::new(geo_workfield)),
             #[cfg(feature = "atrium-windows")]
             window_click: None,
+            #[cfg(feature = "desktop-latency")]
+            latency: latency::State::new(),
         };
         // A2: the app chips are on the Spine wherever the client table is.
         #[cfg(feature = "atrium-apps")]
@@ -8588,6 +8593,9 @@ mod home {
                 }
                 _ => return Err(73),
             }
+            // OT-127 I5a: the keystroke is the WM's from here.
+            #[cfg(feature = "desktop-latency")]
+            let received = super::latency::now();
             let Some(key) = keys::decode(event) else {
                 continue;
             };
@@ -8733,6 +8741,8 @@ mod home {
                 let line = home.line.clone();
                 #[cfg(feature = "desktop-session-boot-test")]
                 log(b"DESKTOP home intent submitted target=arthur\n");
+                #[cfg(feature = "desktop-latency")]
+                super::latency::log_summary(&scene.latency);
                 return Ok(line);
             }
             if home.line.edit(key) {
@@ -8740,6 +8750,9 @@ mod home {
                 let typed_len = home.line.as_bytes().len() as u64;
                 scene.repaint_chrome(field);
                 scene.present(false, field).map_err(|c| 100 + c)?;
+                // OT-127 I5a: the present has completed (its fence waited on).
+                #[cfg(feature = "desktop-latency")]
+                super::latency::record(&mut scene.latency, received);
                 // Logged once the keystroke is on screen (boot-test only: in
                 // production the WM never logs what the user types).
                 #[cfg(feature = "desktop-session-boot-test")]
@@ -11335,6 +11348,87 @@ mod workfield {
             .s(b"\n")
             .emit();
         Ok(())
+    }
+}
+
+/// OT-127 I5a: input-to-present latency, measured in the WM: from the
+/// receive of a Home keystroke to the completion of the present that shows it
+/// (`commit_present_rects` waits on its fence). Partial and honest: the
+/// kernel's input queue (I5b) and scanout are not in it. Logged per key and
+/// summarised (nearest rank) when the intent is submitted; the numbers, never
+/// the keys. Off (`desktop-latency` not built), none of this exists.
+#[cfg(feature = "desktop-latency")]
+mod latency {
+    use super::{Line, monotonic_ns};
+    use neo_atrium::latency::Samples;
+
+    /// The TSC (the session's `CLOCK_MONOTONIC` ticks at 10 ms, too coarse
+    /// for a frame; the cycles are converted with the rate measured against
+    /// it over the session so far).
+    pub fn now() -> u64 {
+        // SAFETY: RDTSC reads a counter; no memory is touched.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    /// Cycles per keystroke, and where the calibration span starts.
+    pub struct State {
+        samples: Samples,
+        tsc0: u64,
+        ns0: u64,
+    }
+
+    impl State {
+        pub fn new() -> Self {
+            Self {
+                samples: Samples::default(),
+                tsc0: now(),
+                ns0: monotonic_ns(),
+            }
+        }
+
+        /// `cycles` in microseconds at the rate seen since the session
+        /// began (0 until the clock has moved).
+        fn us(&self, cycles: u64) -> u64 {
+            let ns = monotonic_ns().saturating_sub(self.ns0);
+            let tsc = now().saturating_sub(self.tsc0);
+            if ns == 0 || tsc == 0 {
+                return 0;
+            }
+            (u128::from(cycles) * u128::from(ns) / u128::from(tsc) / 1000) as u64
+        }
+    }
+
+    pub fn record(state: &mut State, received: u64) {
+        let cycles = now().saturating_sub(received);
+        state.samples.push(cycles);
+        Line::new()
+            .s(b"DESKTOP latency key_to_present_us=")
+            .n(state.us(cycles))
+            .s(b" cycles=")
+            .n(cycles)
+            .s(b"\n")
+            .emit();
+    }
+
+    pub fn log_summary(state: &State) {
+        let Some(s) = state.samples.summary() else {
+            return;
+        };
+        Line::new()
+            .s(b"DESKTOP latency summary keys=")
+            .n(s.count as u64)
+            .s(b" p50_us=")
+            .n(state.us(s.p50))
+            .s(b" p99_us=")
+            .n(state.us(s.p99))
+            .s(b" max_us=")
+            .n(state.us(s.max))
+            .s(b" p50_cycles=")
+            .n(s.p50)
+            .s(b" p99_cycles=")
+            .n(s.p99)
+            .s(b" scope=wm_recv_to_present_fence clock=tsc\n")
+            .emit();
     }
 }
 
