@@ -75,12 +75,10 @@ runner copy per engine (`ONLY=codex`, `ONLY=deepseek`).
 | M | interface (OT-127) | Jarvis | Codex | Wrote the July "Intent Field" vision, so he'll see drift from it. A second reviewer reads any design-level departure. |
 | N | Arthur on the GPU (OT-128) | **Atlas** | Codex | New reviewer folder (provisional name; J.c. may rename). The always-on box runs only Codex and DeepSeek, so Prometheus (Qwen) can't take relays there. |
 
-**Not live yet (as of 2026-12-04 06:00 UTC).** Until both steps below are done, relays run one at a time, and
-relays to Depak or Atlas would log "no folder". Send K's and N's reviews to an existing reviewer until then.
-1. PR #135 (the parallel runner) is on `main` as `6fb0d589`. Done.
-2. **Relay 446 (Chad) sets the box up** (J.c.: "just have one of the codex that's already on the machine do it"):
-   `Plans/DISPATCH-2026-12-04-relay-446-box-parallel-reviewers.md`. Queued at 07:40 UTC. It adds the `depak` and `atlas` folders, moves the runner's clone to `main`,
-   rewrites the watchdog to start one runner for all engines, and stops the two old runners; cron starts the new one.
+**Live since 2026-12-04 07:45 UTC.** Relay 446 (Chad) set the box up: one runner for all engines on the parallel
+script, a 2-minute poll, and the `depak` and `atlas` folders (`Plans/RETURN-2026-12-04-relay-446-box-setup-chad.md`).
+Different reviewers now run at once; each reviewer still takes one relay at a time. Route each seat's reviews to its
+standing reviewer from here on.
 
 **The box's source of truth matches:** the private repo's `scripts/m910q/ops.sh` describes the new layout as of its
 `main` @ `ae2217a1` (pushed 2026-12-04 on J.c.'s say-so: one runner for all engines, a 2-minute poll, `restart` moves
@@ -96,11 +94,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 | Relay | Coder | What | State |
 |---|---|---|---|
-| 446 | Chad | The box setup for parallel reviewers | queued 07:40 UTC; check for `codex/relay-446-box-setup-chad` |
-| 448 | Jarvis | OT-126 audio rung 0: the HDA design THINK | queued |
 | 449 | Dexter | #134 I5a latency baseline review at `662ccfdb` | queued |
 
-Relays 441-445 and 447 returned and are banked (the relay queue has each verdict). 443's voice research is at
+Relays 441-448 returned and are banked (the relay queue has each verdict). 443's voice research is at
 `docs/RESEARCH-2026-12-04-arthur-voice-FINDINGS.md`.
 
 ## PRs in flight
@@ -160,4 +156,12 @@ Landed 2026-12-04: #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur act
 7. **"Atlas" stays** as the fourth Codex reviewer's name.
 
 ## Open questions for J.c.
-None right now. Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
+1. **Audio on a machine with no IOMMU** (from relay 448's design, `docs/THINK-2026-12-04-audio-rung0-hda-design.md`
+   §2): the Lenovo reports no IOMMU at all. Under the default policy, the sound driver refuses to run device DMA
+   there, so there'd be no sound on the Lenovo. Jarvis recommends refusing. The PM's view to put to him: the
+   Lenovo's disk and USB drivers already run without an IOMMU there, so refusing sound alone is inconsistent;
+   a clearly labelled "reduced containment" mode for machines without an IOMMU is the honest general answer, and
+   it's a relaxation of I-14(c2) that only he can approve.
+2. **A build seat for the voice lane?** The design for rung 1 (a tone through QEMU's emulated sound card) is ready
+   to build. It needs a seat, and the merge queue is already busy.
+ Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
