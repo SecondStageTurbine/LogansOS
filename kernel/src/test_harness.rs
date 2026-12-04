@@ -179,6 +179,8 @@ const SCENARIO: &str = "script_page_smoke";
 const SCENARIO: &str = "script_layout_smoke";
 #[cfg(feature = "neo-test-script-render-smoke")]
 const SCENARIO: &str = "script_render_smoke";
+#[cfg(feature = "neo-test-script-click-smoke")]
+const SCENARIO: &str = "script_click_smoke";
 #[cfg(feature = "neo-test-mozjs-smoke-single")]
 const SCENARIO: &str = "mozjs_smoke_single";
 #[cfg(feature = "neo-test-mozjs-smoke-oom")]
@@ -1555,6 +1557,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-script-page-smoke",
     feature = "neo-test-script-layout-smoke",
     feature = "neo-test-script-render-smoke",
+    feature = "neo-test-script-click-smoke",
     feature = "neo-test-swgl-smoke",
     feature = "neo-test-layout-smoke",
     feature = "neo-test-webrender-smoke",
@@ -3941,6 +3944,112 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             fail_with("frames_not_returned", used as i64, baseline as i64);
         }
         pass(PASS);
+    }
+
+    // OT-61 S3b: a usb-mouse click reaches the page's script through the
+    // pointer route. The stand-in WM is neo-worker's `script-click-wm` role.
+    // Spawned first with no handles, both input-system calls must be EPERM
+    // (it exits 0 only then). Then the WM gets its channel and the
+    // input-system grant, and the probe the browser runtime and the channel's
+    // other end: the probe grants the WM its activator, the WM forwards QEMU's
+    // usb-mouse click, and the probe checks the frame after it. The probe
+    // never holds the input system. Both exit 0, and every frame comes back.
+    #[cfg(feature = "neo-test-script-click-smoke")]
+    {
+        use crate::ipc::EndpointSide;
+        use crate::sched::{self, process};
+        const PROBE: &str = "script-click-probe";
+        const PAGE_FRAMES: u64 = 512 * 256; // 512 MiB
+        let fail_with = |why: &str, a: i64, b: i64| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=script_click_{} a={} b={}",
+                SCENARIO,
+                why,
+                a,
+                b
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        let wait_all = || {
+            while process::any_user_process() {
+                sched::yield_now();
+                sched::reap();
+            }
+        };
+        let root = process::root_mem_account();
+        let baseline = root.used();
+
+        // The negative leg: no grant, no route.
+        let bare = process::spawn_user_by_name("worker", &[])
+            .unwrap_or_else(|_| fail_with("wm_no_grant_spawn", 0, 0));
+        wait_all();
+        let code = process::take_spawned_exit_code(bare).unwrap_or(255);
+        serial_println!("[ kernel ] proc: worker (no grant) exit {}", code);
+        if code != 0 {
+            fail_with("no_grant_not_refused", code as i64, 0);
+        }
+
+        let channel = crate::ipc::Channel::new();
+        let end = |side| process::InheritedHandle {
+            handle: process::Handle::Channel {
+                channel: channel.clone(),
+                side,
+                cap_id: process::alloc_cap_id(),
+                rights: process::full_channel_rights(),
+            },
+            parent: None,
+        };
+        // The WM: its channel at handle 0, the input system at handle 1.
+        let wm_handles = [
+            end(EndpointSide::A),
+            process::InheritedHandle {
+                handle: process::root_input_system_cap(),
+                parent: None,
+            },
+        ];
+        let wm = process::spawn_user_by_name("worker", &wm_handles)
+            .unwrap_or_else(|_| fail_with("wm_spawn", 0, 0));
+        // The probe: the browser runtime and the channel's other end.
+        let probe_handles = [
+            process::InheritedHandle {
+                handle: process::root_browser_runtime_cap(),
+                parent: None,
+            },
+            end(EndpointSide::B),
+        ];
+        let page = process::spawn_user_by_name_budgeted(PROBE, &probe_handles, PAGE_FRAMES)
+            .unwrap_or_else(|_| fail_with("spawn", 0, 0));
+        serial_println!(
+            "[ kernel ] proc: worker (the stand-in WM) pid={}, {} pid={} (512 MiB)",
+            wm.0,
+            PROBE,
+            page.0
+        );
+        drop(channel);
+        wait_all();
+        let wm_code = process::take_spawned_exit_code(wm).unwrap_or(255);
+        let code = process::take_spawned_exit_code(page).unwrap_or(255);
+        let (used, underflows) = (root.used(), root.underflows());
+        serial_println!(
+            "[ kernel ] proc: {} exit {}, worker exit {}, root used {} (baseline {})",
+            PROBE,
+            code,
+            wm_code,
+            used,
+            baseline
+        );
+        if code != 0 {
+            fail_with("exit", code as i64, 0);
+        }
+        if wm_code != 0 {
+            fail_with("wm_exit", wm_code as i64, 0);
+        }
+        if used != baseline || underflows != 0 {
+            fail_with("frames_not_returned", used as i64, baseline as i64);
+        }
+        pass(
+            "script_click_smoke=ran exit=0 no_grant=eperm wm=exit0 servo_script=0.8.0 webrender=0.70.1 swgl=0.70.0 f2=probed,exact frames_returned=1",
+        );
     }
 
     // OT-83: a ring-3 exception kills only its process. Spawn the probe for
