@@ -5,15 +5,21 @@
 # section 2.4), run by CI's plan job for a `batch` dispatch. For each member PR,
 # in order:
 #   1. resolve its head SHA, once;
-#   2. ask `gate-plan` for its tier on its own: `quick`, or `full-alone`, which
-#      may only be a batch of one (a failed plan is full-alone);
+#   2. ask `gate-plan` for its tier on its own: `quick`; `full-shared`, which
+#      may share a batch with `quick` and other `full-shared` members; or
+#      `full-alone`, which may only be a batch of one (a failed plan, or a tier
+#      this script doesn't know, is full-alone);
 #   3. require it green ON THAT SHA, in the evidence its tier calls for: a
 #      completed, successful `CI` run whose `QEMU smoke (quick tier)` job
 #      succeeded (quick), or whose four `QEMU Integration Tests (shard i/4)`
-#      jobs all succeeded (full-alone: its own run was the full tier). Skipped,
-#      neutral, cancelled or missing are not green. A smoke run never stands in
-#      for a full-alone PR (Dexter #47 item 2.1).
+#      jobs all succeeded (full-shared and full-alone: its own run was the full
+#      tier). Skipped, neutral, cancelled or missing are not green. A smoke run
+#      never stands in for a full-tier PR (Dexter #47 item 2.1).
 # then assemble the batch tree and print the plan.
+#
+# A batch holds at most MAX_MEMBERS (4) members, whatever their tiers. Both
+# limits count the whole batch, so a bisect leg (PREFIX) of a batch that could
+# not be planned is refused too.
 #
 # Environment:
 #   BATCH      space-separated PR numbers, in landing order (required)
@@ -42,7 +48,13 @@ if ! git merge-base --is-ancestor "$base" origin/main; then
   exit 1
 fi
 
+MAX_MEMBERS=4
 read -r -a prs <<<"$BATCH"
+batch_size=${#prs[@]}
+if [[ $batch_size -gt $MAX_MEMBERS ]]; then
+  echo "::error::a batch holds at most ${MAX_MEMBERS} members; this one has ${batch_size}" >&2
+  exit 1
+fi
 if [[ -n "${PREFIX:-}" ]]; then
   prs=("${prs[@]:0:${PREFIX}}")
 fi
@@ -60,26 +72,30 @@ for pr in "${prs[@]}"; do
   else
     tier=""
   fi
-  [[ "$tier" == quick ]] || tier=full-alone
-  if [[ "$tier" != quick && ${#prs[@]} -gt 1 ]]; then
+  [[ "$tier" == quick || "$tier" == full-shared ]] || tier=full-alone
+  if [[ "$tier" == full-alone && $batch_size -gt 1 ]]; then
     echo "::error::PR #${pr} is ${tier} by gate-plan: it can only be gated alone (a batch of one)" >&2
     exit 1
   fi
 
   # 3. Green on this exact SHA, in the evidence the tier calls for.
+  # `want` matches a whole job name; `need` is how many distinct ones.
   if [[ "$tier" == quick ]]; then
-    want='(map(select(. == "QEMU smoke (quick tier)")) | length) > 0'
+    want='QEMU smoke \(quick tier\)'
+    need=1
     what="a passing 'QEMU smoke (quick tier)' job"
   else
-    want='(map(select(startswith("QEMU Integration Tests (shard ") and endswith("/4)"))) | unique | length) == 4'
+    want='QEMU Integration Tests \(shard .*/4\)'
+    need=4
     what="4 passing 'QEMU Integration Tests' shards"
   fi
   green_run=""
   for run in $(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${sha}&per_page=100" \
       --jq '.workflow_runs[] | select(.name == "CI" and .status == "completed" and .conclusion == "success") | .id'); do
-    qemu="$(gh api --paginate "repos/${REPO}/actions/runs/${run}/jobs?per_page=100" \
-      --jq '.jobs[] | select(.conclusion == "success") | .name' | jq -R . | jq -s "$want")"
-    if [[ "$qemu" == true ]]; then
+    passed="$(gh api --paginate "repos/${REPO}/actions/runs/${run}/jobs?per_page=100" \
+      --jq '.jobs[] | select(.conclusion == "success") | .name')"
+    have="$(grep -xE "$want" <<<"$passed" | sort -u | wc -l || true)"
+    if [[ "$have" -eq "$need" ]]; then
       green_run="$run"
       break
     fi
@@ -97,7 +113,7 @@ done
 if [[ ${#heads[@]} -eq 0 ]]; then
   tree="$(git rev-parse "${base}^{tree}")"
 else
-  tree="$(scripts/batch-assemble.sh "$base" "${heads[@]}" | sed -n 's/^tree=//p')"
+  tree="$("$(dirname "${BASH_SOURCE[0]}")/batch-assemble.sh" "$base" "${heads[@]}" | sed -n 's/^tree=//p')"
 fi
 echo "batch-plan: tree ${tree}" >&2
 
