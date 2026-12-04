@@ -1428,6 +1428,11 @@ jobs:
           (cd userland/neo-arthur && cargo clippy -Zjson-target-spec --bin neo-arthur --features desktop-home -- -D warnings)
           # F8: Arthur with and without the clock answers (`arthur-clock`, the kill-switch).
           (cd userland/neo-arthur && cargo clippy -Zjson-target-spec --bin neo-arthur --features desktop-home,arthur-clock -- -D warnings)
+          # OT-125 A0a: the picker that is the grant, as image A ships it (the WM with the
+          # action log, and Arthur's desktop actions), and beside the client table.
+          (cd userland/neo-init && cargo clippy -Zjson-target-spec --bin neo-init --features arthur-actions,arthur-action-log -- -D warnings)
+          (cd userland/neo-init && cargo clippy -Zjson-target-spec --bin neo-init --features arthur-actions,arthur-action-log,atrium-apps -- -D warnings)
+          (cd userland/neo-arthur && cargo clippy -Zjson-target-spec --bin neo-arthur --features desktop-actions -- -D warnings)
           # DI-1a's pointer WM: the polled, deadline-bounded LaunchCap proof
           # (Janus DS-1b) is compiled only here.
           (cd userland/neo-init && cargo clippy -Zjson-target-spec --bin neo-init --features desktop-pointer -- -D warnings)

@@ -1239,6 +1239,7 @@ dependencies = [
  "libneo",
  "login-core",
  "neo-atrium",
+ "picker-core",
  "settings-core",
  "setup-core",
  "vault-core",

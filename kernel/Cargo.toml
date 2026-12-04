@@ -1179,8 +1179,10 @@ neo-test-settings-refused = ["neo-test-login", "sak-lock-route"]
 # cut, `drivers::block::login_cut`).
 neo-test-settings-cut = ["neo-test-login-cut"]
 # L1.3a: Arthur's actions through the WM's permission prompt. `file-caps` so
-# the WM's lent caps are real, revocable kernel caps.
-neo-test-arthur-permission = ["neo-test-login", "sak-lock-route", "file-caps", "atrium-pointer-forward"]
+# the WM's lent caps are real, revocable kernel caps. A0a: and
+# `cap-rooted-open`, the product image's (Arthur reaches only his scopes, so a
+# file reaches him only through the picker's lent cap).
+neo-test-arthur-permission = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial
