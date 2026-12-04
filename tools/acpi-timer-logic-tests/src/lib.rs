@@ -494,9 +494,9 @@ mod tests {
 #[cfg(test)]
 mod split32 {
     use super::timers_logic::{
-        HPET_CAPS, HPET_CONFIG, HPET_COUNTER, HPET_ENABLE_CNF, HPET_INT_STATUS, HPET_LEG_RT_CNF,
-        HPET_TN_INT_ENB_CNF, HPET_TN_INT_TYPE_CNF, Hpet32, HpetRegs, Split, hpet_caps, hpet_hz,
-        hpet_take_ownership, hpet_timer_config,
+        Elapsed, HPET_CAPS, HPET_CONFIG, HPET_COUNTER, HPET_COUNTER_READ_TRIES, HPET_ENABLE_CNF,
+        HPET_INT_STATUS, HPET_LEG_RT_CNF, HPET_TN_INT_ENB_CNF, HPET_TN_INT_TYPE_CNF, Hpet32,
+        HpetRegs, Split, hpet_caps, hpet_hz, hpet_take_ownership, hpet_timer_config, wrap_safe,
     };
     use std::collections::{BTreeMap, VecDeque};
 
@@ -576,7 +576,7 @@ mod split32 {
     fn a_counter_read_that_spans_a_carry_is_retried() {
         // hi=0, lo=0xffff_fff0, hi=1 (carried: retry), lo=0x10, hi=1.
         let mut d = counter_script(&[0, 0xffff_fff0, 1, 0x10, 1]);
-        assert_eq!(Split(&mut d).read(HPET_COUNTER), 0x1_0000_0010);
+        assert_eq!(Split(&mut d).read_counter(), Some(0x1_0000_0010));
         assert!(d.counter_reads.is_empty());
     }
 
@@ -586,7 +586,7 @@ mod split32 {
             counter_reads: VecDeque::from(vec![7, 0x1234_5678, 7]),
             ..Default::default()
         };
-        assert_eq!(Split(&mut d).read(HPET_COUNTER), 0x7_1234_5678);
+        assert_eq!(Split(&mut d).read_counter(), Some(0x7_1234_5678));
         assert_eq!(
             d.log,
             vec![('r', 0x0f4, 7), ('r', 0x0f0, 0x1234_5678), ('r', 0x0f4, 7)]
@@ -600,7 +600,88 @@ mod split32 {
             counter_reads: VecDeque::from(vec![0, 0xdead_beef, 0]),
             ..Default::default()
         };
-        assert_eq!(Split(&mut d).read(HPET_COUNTER), 0xdead_beef);
+        assert_eq!(Split(&mut d).read_counter(), Some(0xdead_beef));
+    }
+
+    /// Review #142, F1 (Chad's sequence): a carry after every low read, so
+    /// all four attempts see the high half change. The old reader combined
+    /// the last high with the last low into 0x4_ffff_fff0, a count that never
+    /// existed (the counter had reached 0x4_0000_0010). Now: no value, after
+    /// exactly 1 + 2 * 4 = 9 dword reads.
+    #[test]
+    fn a_counter_read_that_never_settles_has_no_value() {
+        let mut d = counter_script(&[
+            0,
+            0xffff_fff0,
+            1,
+            0xffff_fff0,
+            2,
+            0xffff_fff0,
+            3,
+            0xffff_fff0,
+            4,
+        ]);
+        assert_eq!(HPET_COUNTER_READ_TRIES, 4);
+        assert_eq!(Split(&mut d).read_counter(), None);
+        assert!(d.counter_reads.is_empty());
+        assert_eq!(d.log.len(), 9);
+    }
+
+    /// The last attempt settling still counts: carries on attempts 1-3, a
+    /// steady high on attempt 4.
+    #[test]
+    fn a_counter_read_that_settles_on_the_last_try() {
+        let mut d = counter_script(&[0, 0xffff_fff0, 1, 0xffff_fff0, 2, 0xffff_fff0, 3, 0x20, 3]);
+        assert_eq!(Split(&mut d).read_counter(), Some(0x3_0000_0020));
+    }
+
+    /// F3: a 32-bit counter crossing zero inside a measurement. Lenovo rate
+    /// 14 318 179 Hz; 10 ms is 143 181.79 ticks, so the target is 143 181.
+    /// From 0xffff_fff0 to 0x0002_2f3e: 0x10 ticks to zero, then 0x22f3e =
+    /// 143 166, total 143 182 (hand-computed).
+    #[test]
+    fn a_32_bit_count_across_zero_is_the_ordinary_delta() {
+        let mask = u64::from(u32::MAX);
+        let mut e = Elapsed::new(0xffff_fff0, mask);
+        assert_eq!(e.advance(0x0000_0005), 0x15);
+        assert_eq!(e.advance(0x0002_2f3e), 143_182);
+        // A count above the width (a stray high half) is masked off.
+        let mut e = Elapsed::new(0xffff_fff0, mask);
+        assert_eq!(e.advance(0x1_0002_2f3e), 143_182);
+    }
+
+    /// Summed poll by poll, a measurement longer than one wrap still counts
+    /// every tick: three polls 0x8000_0000 apart on a 32-bit counter are
+    /// 0x1_8000_0000 ticks, more than 2^32. A single `r - r0` would say
+    /// 0x8000_0000.
+    #[test]
+    fn polls_within_a_wrap_add_up_past_one_wrap() {
+        let mut e = Elapsed::new(0, u64::from(u32::MAX));
+        assert_eq!(e.advance(0x8000_0000), 0x8000_0000);
+        assert_eq!(e.advance(0x0000_0000), 0x1_0000_0000);
+        assert_eq!(e.advance(0x8000_0000), 0x1_8000_0000);
+    }
+
+    /// F2: which counters no full wrap can hide in, for a 1 s poll gap
+    /// (refclock's bound at the TSC floor). Periods hand-computed:
+    /// - 32-bit HPET at 14 318 179 Hz: 2^32 / 14 318 179 = 299.97 s;
+    /// - 24-bit PM timer at 3 579 545 Hz: 2^24 / 3 579 545 = 4.687 s;
+    /// - 32-bit counter at 5 GHz (no real HPET): 0.859 s, not safe;
+    /// - 24-bit counter at 20 MHz: 0.839 s, not safe;
+    /// - a 64-bit HPET: centuries.
+    #[test]
+    fn wrap_safety_against_a_one_second_poll_gap() {
+        const GAP: u64 = 1_000_000_000;
+        assert!(wrap_safe(u64::from(u32::MAX), 14_318_179, GAP));
+        assert!(wrap_safe(0x00ff_ffff, 3_579_545, GAP));
+        assert!(!wrap_safe(u64::from(u32::MAX), 5_000_000_000, GAP));
+        assert!(!wrap_safe(0x00ff_ffff, 20_000_000, GAP));
+        assert!(wrap_safe(u64::MAX, 14_318_179, GAP));
+        assert!(!wrap_safe(u64::from(u32::MAX), 0, GAP));
+        // The boundary: a period equal to the gap is not safe. 2^24 ticks at
+        // 2^24 Hz is exactly 1 s.
+        assert!(!wrap_safe(0x00ff_ffff, 1 << 24, GAP));
+        assert!(wrap_safe(0x00ff_ffff, (1 << 24) - 1, GAP));
     }
 
     #[test]

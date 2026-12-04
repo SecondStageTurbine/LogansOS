@@ -21,8 +21,8 @@ use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
 
 use crate::acpi::timers_logic::{
-    HPET_CAPS, HPET_COUNTER, Hpet32, HpetRegs, PM_TIMER_HZ, Split, hpet_caps, hpet_hz,
-    hpet_take_ownership, pit_one_shot_completed,
+    Elapsed, HPET_CAPS, HPET_COUNTER_READ_TRIES, Hpet32, HpetRegs, PM_TIMER_HZ, Split, hpet_caps,
+    hpet_hz, hpet_take_ownership, pit_one_shot_completed, wrap_safe,
 };
 use crate::mm;
 
@@ -70,6 +70,15 @@ const PIT_MIN_WINDOW_TSC_CYCLES: u64 = TSC_HZ_FLOOR * (WINDOW_NS / 2) / 1_000_00
 /// window at `TSC_HZ_FLOOR`) mean the poller was held off and may have
 /// missed the edge: the sample is refused (#84 round 4).
 const PIT_MAX_POLL_GAP_TSC_CYCLES: u64 = TSC_HZ_FLOOR * (WINDOW_NS / 10) / 1_000_000_000;
+
+/// The longest gap allowed between two polls of a free-running reference
+/// clock during [`measure`]: a second at `TSC_HZ_FLOOR` (less real time on
+/// any faster TSC). Every counter we use goes round slower than that (a
+/// 32-bit HPET at 14.318 MHz in about 300 s, a 24-bit PM timer in about
+/// 4.7 s), which `wrap_safe` checks per clock (review #142, F2).
+const MAX_POLL_GAP_TSC_CYCLES: u64 = TSC_HZ_FLOOR;
+/// [`MAX_POLL_GAP_TSC_CYCLES`] as real time at `TSC_HZ_FLOOR`, its longest.
+const MAX_POLL_GAP_NS_AT_FLOOR: u64 = MAX_POLL_GAP_TSC_CYCLES * 1_000_000_000 / TSC_HZ_FLOOR;
 
 /// The mapped HPET block, accessed 32 bits at a time ([`Split`] builds the
 /// 64-bit registers; OT-123 item 2(b)).
@@ -175,8 +184,16 @@ fn read_free_running(clock: RefClock) -> Option<(u64, u64, u64)> {
                 return None;
             }
             let wide = HPET_WIDE.load(Ordering::Acquire);
-            // The main counter is only read (hi/lo/hi, `Split`).
-            let count = Split(&mut MmioHpet(virt)).read(HPET_COUNTER);
+            // The main counter is only read (hi/lo/hi, `Split`). A read
+            // whose every attempt saw a carry has no value: the measurement
+            // is refused, and calibration moves to the next clock.
+            let Some(count) = Split(&mut MmioHpet(virt)).read_counter() else {
+                crate::serial_println!(
+                    "refclock: hpet counter read inconsistent after {} tries - sample refused",
+                    HPET_COUNTER_READ_TRIES
+                );
+                return None;
+            };
             let mask = if wide { u64::MAX } else { u32::MAX as u64 };
             Some((count & mask, mask, HPET_HZ.load(Ordering::Acquire)))
         }
@@ -218,15 +235,37 @@ pub fn measure(
         return Some((sample().wrapping_sub(s0), elapsed));
     }
     let (r0, mask, hz) = read_free_running(clock)?;
-    if hz == 0 {
+    // Review #142, F2: a counter that could go round between two polls
+    // allowed apart cannot be trusted at all; none at a real rate does.
+    if !wrap_safe(mask, hz, MAX_POLL_GAP_NS_AT_FLOOR) {
+        crate::serial_println!(
+            "refclock: {} wraps faster than the poll-gap bound (mask={:#x} hz={}) - not used",
+            clock.name(),
+            mask,
+            hz
+        );
         return None;
     }
     let target = (hz as u128 * window_ns as u128 / 1_000_000_000) as u64;
     let s0 = sample();
     let t0 = rdtsc();
+    let mut elapsed = Elapsed::new(r0, mask);
+    let mut last_poll = t0;
     loop {
         let (r, _, _) = read_free_running(clock)?;
-        let ticks = r.wrapping_sub(r0) & mask;
+        let now = rdtsc();
+        // Polls held apart longer than the bound may hide a whole wrap of
+        // the counter: refuse the sample rather than under-count it.
+        if now.wrapping_sub(last_poll) > MAX_POLL_GAP_TSC_CYCLES {
+            crate::serial_println!(
+                "refclock: {} poll held off {} TSC cycles - sample refused",
+                clock.name(),
+                now.wrapping_sub(last_poll)
+            );
+            return None;
+        }
+        last_poll = now;
+        let ticks = elapsed.advance(r);
         if ticks >= target {
             let s1 = sample();
             let ns = (ticks as u128 * 1_000_000_000 / hz as u128) as u64;
