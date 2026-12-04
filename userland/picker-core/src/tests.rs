@@ -247,3 +247,46 @@ fn undo_record_rejects_malformed_bytes() {
     };
     assert_eq!(big.encode(), None);
 }
+
+#[test]
+fn view_is_the_picker_as_the_owner_sees_it() {
+    let mut p = Picker::new(Mode::Open, "/neofs/", "b.txt", listing());
+    let v = p.view();
+    assert_eq!(v.title, "Choose a file for Arthur to read");
+    assert_eq!(v.dir, "/neofs/");
+    let names: Vec<&str> = v.entries.iter().map(|e| e.name).collect();
+    // Hidden, unusable and malformed names are absent here too.
+    assert_eq!(names, ["a.txt", "b.txt", "notes.txt"]);
+    assert!(v.entries.iter().all(|e| !e.folder));
+    assert_eq!((v.selected, v.suggested, v.standing), (1, Some(1), false));
+    // Moving and flipping show in the view; the suggestion stays where it was.
+    p.input(Input::Down);
+    p.input(Input::ToggleStanding);
+    let v = p.view();
+    assert_eq!((v.selected, v.suggested, v.standing), (2, Some(1), true));
+    // Reading the view changes nothing: the pick is still the selected row.
+    assert_eq!(p.input(Input::Pick), Some(picked("/neofs/notes.txt", true)));
+}
+
+#[test]
+fn view_without_a_listed_suggestion() {
+    // A suggestion that isn't listed (hidden, or absent) pre-selects nothing.
+    for preselect in ["missing.txt", ".hidden.txt", ""] {
+        let p = Picker::new(Mode::Open, "/neofs/", preselect, listing());
+        let v = p.view();
+        assert_eq!((v.selected, v.suggested), (0, None), "{preselect:?}");
+    }
+    let f = Picker::new(Mode::Folder, "/neofs/", "docs", listing());
+    let v = f.view();
+    assert_eq!(v.title, "Choose a folder for Arthur to look in");
+    assert_eq!(
+        v.entries,
+        [EntryView {
+            name: "docs",
+            folder: true
+        }]
+    );
+    assert_eq!(v.suggested, Some(0));
+    let empty = Picker::new(Mode::Edit, "/neofs/x/", "y", Vec::new());
+    assert!(empty.view().entries.is_empty());
+}
