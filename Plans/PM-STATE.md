@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 19:30 UTC, `main` @ `5c701c5c` (+ docs).
+**Last updated:** 2026-12-04 20:10 UTC, `main` @ `51789ff3` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -48,10 +48,10 @@ When this file and a source disagree, the source wins. Check the source, then fi
 |---|---|---|---|
 | D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | S2 (#129) landed. Building S3a (the timer-driven redraw and WebRender/SWGL drawing); S3b (the click through the real input route) follows. PM rulings: D1 (b), D2 split. |
 | J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 and #110 landed; #102 is in its batch gate. **F1b is #155**, green and in review (relays 462, 463). Now: the C1 clipboard THINK (no-gate), and **carrying #108** (A3p, taken over from Seat I: rebase, full tier, then Janus re-checks guard 2), because A1b (N windows) waits on it. After #155 lands: the files-core handle-model PR (with the E2 reopen leg and the THINK's module number), then the session language to apps, then A1b. |
-| K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | THINK landed (#130, in `f988b190`): it probably boots today. Phase 2 is go: the seed path (Muse), framebuffer masks, storage visibility and progress-console lines first; then the AMD-like QEMU rehearsal, HPET 32-bit reads, the PS/2 touchpad (approved), EHCI. The laptop arrives in a few days; its internal disk may be overwritten. |
+| K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 inside it) | **BLOCKED since about 14:00 UTC 2026-12-04: its `git commit` was denied three times in its own session, and it stopped.** The fixes for #140, #142 and #143 and the EHCI E0 work are **uncommitted and unpushed in that session** (the only copy). The PM can't approve another session's prompt: J.c. opens the Seat K session and allows the commit and push. #139's guard failure is also still unanswered. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
-| N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Phase 1 THINK in progress, starting from Seat L's §3. Owns the speed half of the model lane (M0). Must verify the Zenbook's real CPU and GPU generation. |
+| N | `session_01AF7X2KSUMXMQkiKYxEYsMH` | OT-128, Arthur on the GPU | Idle since 05:53 UTC: the Phase 1 THINK (#136) is written (it adds a per-machine speed table, a two-model setup, and an open question 8 for J.c.). Its test-weakening guard is red and it never answered the PM. Poked at 20:10 UTC. |
 | O | `session_01AF7X2NyWV3HaRmNEaHk4K2` | OT-126, Arthur's voice | **Started 2026-12-04 16:05 UTC** (J.c.: yes to a build seat). `Plans/DISPATCH-2026-12-04-seat-o-voice-audio-r1a.md`: a plan, then R1A (containment and the HDA transport, QEMU). Standing reviewer: to assign when it first reports. |
 | P | `session_01AF7X2ND4npNFRxA5WQ4hes` | OT-58, shared full batches | **Started 2026-12-04 16:05 UTC** (J.c.: yes). `Plans/DISPATCH-2026-12-04-seat-p-shared-full-batches.md`: a `full-shared` tier so up to four non-SMP full-tier PRs share a landing run. One bounded build; the seat is free afterwards. |
 | Q | `session_01AF7X2MExsBpdeErmM1R4pD` | OT-129, post-quantum cryptography | **Started 2026-12-04 19:18 UTC.** `Plans/DISPATCH-2026-12-04-seat-q-post-quantum-0b.md`: rung 0b, qualify ML-KEM-768 and ML-DSA-87 (host-only), with the first build-time inventory and the policy seam. Then rung 2a (the signed-manifest contract). |
@@ -94,12 +94,13 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 472.**
+**Next relay number: 473.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 
 | 471 | Dexter | Design and security read of the kernel gate for Arthur's private tree | queued |
+| 472 | Janus | #158 shared full batches review at `ea0f2376` | queued |
 
 Relays 441-470 returned and are banked; the relay queue has each verdict.
 
@@ -114,12 +115,11 @@ Dispatch the next the moment the previous lands:
 | #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
 | #138 | OT-125 A0a (Arthur's actions in image A) | `33d916fa` | **Fixing, round 2** (Dexter 464: his four fixed, one new N1; Chad 465, security): revoke-on-lock misses a request taken in the same pass as the lock; the lend isn't re-checked against a lock during the reply/path/lend steps; a non-UTF-8 path refused without a log record; N1. Then both re-check the range. **Seat M's I1b waits on it.** |
-| #154 | OT-125 A0b-1 (`arthur-view-core`, AVM2) | `b9185665` | **Batch gate running: run 47391889399** (base `5c701c5c`, batch `154`). Cleared (Depak 466). Next after it: #153, #152, #134. |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
 | #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | First run red on shard 2 (`desktop_apps_reuse_boot`): a dead client's closed session kept the parked wait ready. Fixed (the WM ends the client on `EPIPE`); **re-gating**. Then Janus re-checks guard 2 and the new fix. |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
-| #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | Open; waiting for the seat's report. |
-| #133 | OT-127 I0 Workfield | `b57ff064` | **Cleared** (Atlas 469, with a PM ruling on the `u32` generation wrap; see the relay line). Full-alone. |
+| #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | 4 shards green (run 47374832710). **Relay 472** (Janus). Full-alone. Land it early: it shortens the queue. |
+| #133 | OT-127 I0 Workfield | `b57ff064` | **Batch gate running: run 47414722048** (base `51789ff3`, batch `133`). Cleared (Atlas 469 plus the PM ruling). Next after it: #153, #152, #151, #134. |
 | #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `25346507` | **Fixing** (Depak 451): print the `fb:` line before the bpp assertion. |
 | #142 | OT-123 HPET 32-bit | `eab2bb36` | **Fixing** (Chad 452): retry exhaustion must not return a torn counter; the 32-bit wrap and its KAT. Quick tier. |
@@ -129,7 +129,7 @@ Dispatch the next the moment the previous lands:
 | #155 | OT-88 F1b | `bb6354e6` | Review fixes in; the first full tier was red on a feature-gating miss, fixed; **re-gating**. Then Chad and the security read re-check. Files is rooted at `/neofs/Documents` for now. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
-Landed 2026-12-04: #156 and #160 (two design docs: the clipboard, the kernel gate for Arthur's private tree; `74ffc961`), #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
+Landed 2026-12-04: #154 (`arthur-view-core`, `51789ff3`, 20:05 UTC), #161 (Seat M's Home and Spine note, `f3881a96`), #156 and #160 (two design docs: the clipboard, the kernel gate for Arthur's private tree; `74ffc961`), #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
 
 **The landing queue is the bottleneck.** About a dozen full-alone PRs are open (#114, #110, #102, #134, #152, #138, #133, #151, #140, #143, #139, #153), at about two hours of batch run each, one after another. Proposal for J.c.: let full-alone PRs that don't touch the SMP core share a batch of up to four (the batch run still tests the composed tree on all 4 shards, and the bisect legs find the owner of a red); SMP-core PRs stay alone. It needs his OK and a change to the plan job.
 
