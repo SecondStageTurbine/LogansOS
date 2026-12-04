@@ -377,6 +377,54 @@ No build from this note until the PM has read it on `main`. The queue is unchang
 
 ---
 
+## 6b. Two more references from J.c. (2026-12-04): take, adapt or leave
+
+Both are input for I4 and the design language. Neither starts a build.
+
+**1. A large vendor's redesign for the AI era, built on one metaphor, "energy" (reported 2026-12-02).**
+- **Take: light appears only while the assistant is actually working.** It already agrees with Q3 (the room's light is
+  Arthur's, one light with one meaning) and with honest liveness. I3's light follows a measured channel and goes to
+  rest when Arthur is idle. Today's busy emblem is already gated on real model work.
+- **Adapt: brighter colours shift in hue as they brighten** (blue toward cyan, red toward warm pink). The vendor tested
+  this as more legible. I3's light could brighten along such a ramp rather than only gaining white. Every step must
+  still pass our contrast helper (`contrast.rs`), and the trust halos stay hue-independent, as they are now.
+- **Adapt: one dominant hue and a distinct silhouette per app.** Our Spine icons (`assets/icons/*.svg`) have distinct
+  silhouettes but share one treatment: grey strokes and the same blue accent on every icon. Giving each app its own
+  hue would make them faster to tell apart, the vendor's reported gain. The limit is that a hue must never collide
+  with a trust material's colour, so the app hues come from a set kept clear of the five trust states. That check
+  belongs in I4, with a screenshot for J.c.
+- **Leave: stripping the room to grey while the assistant works.** The vendor greys its assistant app's own frame. Doing
+  that to the room would dim J.c.'s own windows whenever Arthur answers, against windows-first. At most, Arthur's own
+  window could go quiet so his light carries the meaning.
+- **Keep the reader's lesson: a design language is only what ships.** Every I4 change lands with its framebuffer
+  scenario and its Reduce-Motion and Reduce-Transparency witnesses, on every surface it touches. A motion or a hue rule
+  that covers half the surfaces is worse than none, so I4 doesn't merge a rule until it covers the whole surface.
+
+**2. "A new grammar of ornament" (essay, 2026-12-02; backlog B-10).** It argues that a style for now could come from
+AI itself, from visualisations of what a network's units respond to, built up into a pattern book of motifs, friezes,
+dividers and palettes. Its author calls the result a rough sketch.
+- **Take the aim: a look that is ours, not borrowed,** which our rule of taking only the spirit of our inspirations
+  already asks for. A backdrop and ornament drawn from Arthur's own model would mean the room is drawn from the mind
+  that lives in it.
+- **Adapt the method, honestly.** The essay's pictures come from image networks, where a unit's preferred input *is*
+  an image. Arthur's model reads text. Its "what a unit responds to" is tokens, not pictures. So an image from it is
+  drawn from the model's *structure* (its weights and activations laid out as fields), not from what it sees, and the
+  THINK should say so rather than claim more.
+- **The smallest honest experiment** (host-only, no image change, no borrowed code):
+  1. A `neo-atrium` example reads the on-device model file Arthur already loads.
+  2. It renders two or three fixed fields from it: an embedding-matrix slice, one attention head's weight map, and a
+     layer's activations over a fixed prompt.
+  3. It clusters their colours into a palette.
+  4. It tiles one motif into a frieze.
+  5. It draws a home-screen screenshot with today's Threshold backdrop beside one using the derived palette and frieze.
+  - The result is pictures for J.c. to judge: no crate, feature or scenario.
+  - The pipeline is written from the method, not copied. If any of the essay's code is borrowed later, the prior-art
+    survey (licence, last commit, AI-contribution policy) comes first.
+- **Leave for now: a typeface from symmetry groups.** We have Inter and Plex shipping, and text legibility is not where
+  the room needs to be original.
+
+---
+
 ## 7. Close
 
 - **First rung:** I0, the Workfield (§2). Contained userland WM code, zero kernel delta; review GPT-6-Luna, high.
