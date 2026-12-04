@@ -79,8 +79,8 @@ Past K = 8, `install_stop_finish` alone (31 min) is the floor, so the next lever
 ### 2.1 Quick tier: every PR, 3 jobs, no `needs` between them
 
 *As built (S2a):* a small plan job runs `cargo xtask gate-plan` once, before the three, and its output is the single
-source of the tier: `["quick"]` gives the smoke job, and `full-alone` (or a plan that fails) gives the 4 shards and
-the full-tier jobs on the same run, so a full-alone PR gets its full tier without a separate dispatch. The three
+source of the tier: `["quick"]` gives the smoke job, and `full-shared` or `full-alone` (or a plan that fails) gives
+the 4 shards and the full-tier jobs on the same run, so such a PR gets its full tier without a separate dispatch. The three
 jobs below need only the plan job, not each other. Section 3 counts the plan job.
 
 The three jobs start together:
@@ -156,10 +156,25 @@ Anything else is full-tier only for that PR, printed as `changed_full_only=<name
 backs this up: a new scenario that is slower than its kind suggests turns the smoke job red. Its PR then adds the
 scenario's row to the timing table.
 
-### 2.3 What forces the full tier on a PR alone
+### 2.3 What forces the full tier on a PR
 
-`gate-plan` returns `tier=full-alone` when the diff touches any path in the classes below. The list follows the
-AAG's SMP-core definition in CLAUDE.md: scheduler, thread lifecycle/teardown, futex/wait-queue, cross-CPU migration,
+`gate-plan` returns a full tier when the diff touches any path in the classes below. *As built (2026-12-04, J.c.'s
+approval of shared full batches):* there are two full tiers. Both run the 4 shards on the PR's own run; they differ
+in the batch the PR may land in (2.4).
+
+- **`tier=full-alone`: a batch of one.** Classes 1 to 5 (the SMP/concurrency core), 6b and 7b (the gate's own
+  machinery and build environment), any `kernel/**` path on no list, and any failure to read the diff. One such path
+  makes the whole diff full-alone.
+- **`tier=full-shared`: a batch of up to four, with `quick` and other `full-shared` members.** Classes 6a and 7a.
+  The batch run tests the composed tree on all 4 shards and the bisect legs find the owner of a red, so sharing
+  loses no evidence for a change whose risk is not cross-CPU.
+
+Why 6b and 7b stay alone: a shared batch would test its other members with a changed gate (the plan, the batch
+scripts, the workflow) or build them in a changed environment (the toolchain, the container, the linker script).
+Why 7a may share: the harness and xtask's scenario table, image builders and runner are test code; the batch runs
+every scenario with them on the tree that lands.
+
+The SMP-core list (classes 1 to 5) follows the AAG's SMP-core definition in CLAUDE.md: scheduler, thread lifecycle/teardown, futex/wait-queue, cross-CPU migration,
 per-CPU accounting, lock ordering and kill paths. It was checked against `docs/concurrency-pitfalls.md`: every kernel
 file the bank names twice or more is on it.
 
@@ -182,24 +197,30 @@ file the bank names twice or more is on it.
    - `kernel/src/watchdog.rs`;
    - `kernel/src/drivers/block/virtio_blk.rs` (OT-59 #2's `io_gate`, a driver-owned `SwitchMutex`).
 6. **Build configuration (F16):**
-   - `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `Dockerfile`, `docker-compose.yml`, `.cargo/**`,
-     `kernel/.cargo/**`, and the kernel's target spec and linker script;
-   - `kernel/Cargo.toml`, except when every changed line in it adds a `neo-test-*` feature. A change to `default`,
-     or to any feature that isn't a test feature, is full-alone.
+   - **6a, full-shared:** the root `Cargo.toml` and `Cargo.lock`; and `kernel/Cargo.toml`, except when every
+     changed line in it adds a `neo-test-*` feature (then it is quick). A change to `default`, or to any feature
+     that isn't a test feature, needs the full tier.
+   - **6b, full-alone:** `rust-toolchain.toml`, `Dockerfile`, `docker-compose.yml`, `.cargo/**`,
+     `kernel/.cargo/**`, `kernel/build.rs`, and the kernel's target spec and linker script.
 7. **The test machinery:**
-   - `kernel/src/test_harness.rs` and `tools/xtask/**`, with the scenario-only exception in 2.3.1;
-   - `scripts/**`, which CI and the close-gate run;
-   - `.github/workflows/**`.
+   - **7a, full-shared:** `kernel/src/test_harness*.rs` and `tools/xtask/**`, with the scenario-only exception in
+     2.3.1;
+   - **7b, full-alone:** `scripts/**`, which CI and the close-gate run; `.github/workflows/**`; and
+     `tools/xtask/src/gate_plan.rs` (the plan itself) with `tools/xtask/src/batch_scripts_tests.rs` (the tests that
+     guard the batch scripts and the workflow).
 
-**Totality (F15).** Every file under `kernel/src/` must be on the core list or the non-core list, and a host test
-fails on any file that is on neither.
+A host test pins classes 1 to 5 (`the_smp_core_class_did_not_shrink`): an entry may be added, none removed, and no
+6 or 7 entry may reach inside an SMP-core directory.
+
+**Totality (F15).** Every file under `kernel/` must be on one of the plan's lists (SMP core, gate, full-shared or
+non-core), and a host test fails on any file that is on none.
 - The non-core list mostly names whole directories: `fs/`, `net/`, `atrium/`, `acpi/`, `loader/`, `log/`, `rng/`,
   `init/`, `scenario/`, `ai/`, `drivers/`.
 - It also names single files: `sched/*_logic.rs`, `arch/x86_64/` helpers like `rtc.rs` and `pit.rs`, and the
   top-level `*_logic.rs`.
 - A specific core entry beats a non-core directory: `drivers/block/virtio_blk.rs` is core, while the rest of
   `drivers/` is not.
-- At run time, any `kernel/**` path that is on neither list is full-alone. So the check fails safe if the test is
+- At run time, any `kernel/**` path that is on no list is full-alone. So the check fails safe if the test is
   ever skipped.
 - A git failure (no merge base, a shallow fetch) is also full-alone, never quick.
 
@@ -220,7 +241,7 @@ The exception applies only when all of these hold:
 - every added line in `main.rs` lies inside the new `TestScenario { … }` block.
 
 Code gated on a feature that only the new scenario enables cannot change any other scenario's kernel. Anything else
-in those files is full-alone. S1 ships fixture diffs for the match (a #13-shaped addition) and for three near-misses:
+in those files needs the full tier (full-shared, class 7a). S1 ships fixture diffs for the match (a #13-shaped addition) and for three near-misses:
 a removed line, an ungated line, and a block gated on an existing feature.
 
 **Until the PM answers question 3, S1 builds without this exception** (all harness/xtask changes are full-alone).
@@ -244,7 +265,15 @@ These don't count as green:
 - `skipped`, `neutral` or `cancelled`;
 - a missing check run;
 - a green full-gate run without the quick checks;
-- any member whose `gate-plan` is `full-alone`.
+- a smoke job standing in for a member whose `gate-plan` is `full-shared` or `full-alone`: those need the 4
+  shards of their own PR run, green on that exact SHA.
+
+**Who may share (as built, 2026-12-04).** A batch holds at most four members. `quick` and `full-shared` members
+share in any mix and any order; a `full-alone` member is only ever a batch of one. `batch-plan.sh` applies both
+limits to the whole batch, so a bisect leg (`prefix`) of a batch that couldn't be planned is refused as well. Host
+tests run the script over fixture batches (`tools/xtask/src/batch_scripts_tests.rs`): two `full-shared` members
+pass; a `full-shared` member passes in each of the four positions and at every prefix; a `full-alone` member with
+another fails; five members fail.
 
 The job prints every accepted check-run ID and outputs `base_sha` and the ordered head SHAs.
 
@@ -273,7 +302,8 @@ Each job prints the tree hash; `batch-report` checks they are all equal and prin
    **one** commit (`git revert --no-commit -m 1 …`, then one commit naming the batch). That keeps `main` one action
    from green.
 
-**A batch of one** is how a `full-alone` PR gets its gate.
+**A batch of one** is how a `full-alone` PR gets its gate. A `full-shared` PR may take one too; that is the fallback
+if sharing ever has to be switched off.
 
 **The kill-switch.** With no `batch` input, `workflow_dispatch` on a branch runs today's full gate on that branch.
 
@@ -377,7 +407,7 @@ Each change is written into CLAUDE.md in S4, **before the first batch lands**.
 | Rule (CLAUDE.md) | Today | With batches |
 |---|---|---|
 | Merge bar: "4-shard gate green on the exact SHA" | Per-PR run on the PR's head | The batch run on the batch tree. The merge report names the base SHA, every head SHA, the batch tree hash and the run URL. The PM's own `git show --stat` stays **per PR**. |
-| The close-gate's "green CI URL" in the RETURN | The PR's own `workflow_dispatch` run | The PR's **quick-tier** run URL (or its batch-of-one run, if it is `full-alone`). The batch run URL is the PM's merge evidence. |
+| The close-gate's "green CI URL" in the RETURN | The PR's own `workflow_dispatch` run | The PR's own run URL: the quick tier, or the 4 shards if it is `full-shared` or `full-alone`. The batch run URL is the PM's merge evidence. |
 | AAG on every kernel-touching merge | Per PR | Still per PR, **plus one AAG over the batch's composed diff** when two or more members touch the kernel. The composition is a new seam, and the merge report names it. The cross-family lens is required for SMP-core changes; those are `full-alone` and never share a batch, so their lens stays per PR, as today. |
 | Escaped-defect contract (revert first, one action from green) | `git revert` of one merge | `scripts/revert-batch.sh`: one command, one commit. The owner rule is in 2.5. The ~4-hour fix-forward window applies to the named owner. |
 | "At most ~2-3 kernel-touching QEMU gates in flight" | Self-hosted runner capacity | **Superseded for GitHub-hosted runs** by the 20-job account limit and the scheduling rule in section 3. It still applies if `QEMU_RUNNER_LABELS` points the QEMU jobs back at self-hosted runners. |
