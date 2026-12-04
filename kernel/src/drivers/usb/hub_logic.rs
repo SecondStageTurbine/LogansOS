@@ -234,21 +234,21 @@ impl PortStatus {
     }
 }
 
-/// What a hub driver does with a reset port's device.
+/// How an EHCI hub driver reaches a reset port's device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChildPlan {
-    /// Address and describe it.
-    Enumerate(ChildSpeed),
-    /// A full- or low-speed device behind a high-speed hub on EHCI: it needs
-    /// split transactions through the hub's TT (slice E3). Named, not driven.
-    NeedsSplit(ChildSpeed),
+    /// A high-speed device: addressed directly.
+    Direct,
+    /// A full- or low-speed device behind a high-speed hub: every transfer is
+    /// a split transaction through the hub's TT (slice E3).
+    ThroughTt(ChildSpeed),
 }
 
-/// The EHCI rule for a child of a high-speed hub: a high-speed child is driven
-/// directly; anything slower goes through the TT, which is E3.
+/// The EHCI rule for a child of a high-speed hub: a high-speed child is
+/// driven directly; anything slower goes through the hub's TT.
 pub fn ehci_child_plan(speed: ChildSpeed) -> ChildPlan {
     match speed {
-        ChildSpeed::High => ChildPlan::Enumerate(speed),
-        other => ChildPlan::NeedsSplit(other),
+        ChildSpeed::High => ChildPlan::Direct,
+        other => ChildPlan::ThroughTt(other),
     }
 }

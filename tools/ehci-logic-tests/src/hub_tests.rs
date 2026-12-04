@@ -166,18 +166,15 @@ fn reset_is_done_only_when_connected_enabled_and_out_of_reset() {
 }
 
 #[test]
-fn ehci_drives_only_high_speed_children_directly() {
-    assert_eq!(
-        ehci_child_plan(ChildSpeed::High),
-        ChildPlan::Enumerate(ChildSpeed::High)
-    );
+fn ehci_reaches_slower_children_through_the_tt() {
+    assert_eq!(ehci_child_plan(ChildSpeed::High), ChildPlan::Direct);
     assert_eq!(
         ehci_child_plan(ChildSpeed::Full),
-        ChildPlan::NeedsSplit(ChildSpeed::Full)
+        ChildPlan::ThroughTt(ChildSpeed::Full)
     );
     assert_eq!(
         ehci_child_plan(ChildSpeed::Low),
-        ChildPlan::NeedsSplit(ChildSpeed::Low)
+        ChildPlan::ThroughTt(ChildSpeed::Low)
     );
     assert_eq!(ChildSpeed::Full.name(), "full-speed");
 }

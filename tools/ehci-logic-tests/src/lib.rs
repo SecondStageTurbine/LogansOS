@@ -218,6 +218,54 @@ mod tests {
     }
 
     #[test]
+    fn split_targets_name_their_tt() {
+        // E3: a low-speed mouse on port 4 of the hub at address 1.
+        let ls = Target {
+            speed: Eps::Low,
+            hub_addr: 1,
+            hub_port: 4,
+        };
+        assert!(ls.split() && !Target::HIGH.split());
+        // Interrupt: S-mask 0x01 | C-mask 0x1C << 8 = 0x1C00 | hub 1 << 16 =
+        // 0x1_0000 | port 4 << 23 = 0x200_0000 | mult 1 << 30 = 0x4201_1C01.
+        assert_eq!(ls.endpoint_caps(true), 0x4201_1C01);
+        // Async (control/bulk): masks 0, the hub and port kept: 0x4201_0000.
+        assert_eq!(ls.endpoint_caps(false), 0x4201_0000);
+        // High speed: no hub fields; interrupt in microframe 0 only.
+        assert_eq!(Target::HIGH.endpoint_caps(true), 0x4000_0001);
+        assert_eq!(Target::HIGH.endpoint_caps(false), 0x4000_0000);
+        // Low-speed EP0 at address 0, MPS 8, NAK reload 0:
+        // Low 1 << 12 = 0x1000 | DTC 0x4000 | 8 << 16 = 0x8_0000
+        // | control 1 << 27 = 0x0800_0000 = 0x0808_5000.
+        let ep0 = EndpointChars {
+            address: 0,
+            endpoint: 0,
+            speed: Eps::Low,
+            toggle_from_qtd: true,
+            head_of_list: false,
+            max_packet: ls.ep0_initial_max_packet(),
+            nak_reload: 0,
+        };
+        assert_eq!(qh_chars(ep0), 0x0808_5000);
+        assert_eq!(Target::HIGH.ep0_initial_max_packet(), 64);
+        // NAK reload: kept for high-speed async only.
+        assert_eq!(Target::HIGH.nak_reload(false, 4), 4);
+        assert_eq!(Target::HIGH.nak_reload(true, 4), 0);
+        assert_eq!(ls.nak_reload(false, 4), 0);
+    }
+
+    #[test]
+    fn ep0_max_packet_from_the_device_descriptor() {
+        // USB 2.0 §5.5.3: full speed 8/16/32/64; low speed always 8.
+        assert_eq!(ep0_max_packet(Eps::Full, 64), 64);
+        assert_eq!(ep0_max_packet(Eps::Full, 16), 16);
+        assert_eq!(ep0_max_packet(Eps::Full, 9), 8);
+        assert_eq!(ep0_max_packet(Eps::Full, 0), 8);
+        assert_eq!(ep0_max_packet(Eps::Low, 64), 8);
+        assert_eq!(ep0_max_packet(Eps::High, 8), 64);
+    }
+
+    #[test]
     fn structure_offsets_and_buffer_pages() {
         assert_eq!(
             [QH_HLINK, QH_CHARS, QH_CAPS, QH_CUR_QTD, QH_OVERLAY],

@@ -309,7 +309,8 @@ pub const fn qh_chars(c: EndpointChars) -> u32 {
 
 /// QH endpoint capabilities (dword 2): S-mask 7:0, C-mask 15:8, hub address
 /// 22:16, hub port 29:23, high-bandwidth multiplier 31:30 (1 transaction).
-/// E1 uses only high-speed endpoints on root ports: no hub, no C-mask.
+/// The hub fields name the high-speed hub whose transaction translator
+/// carries a full- or low-speed endpoint's split transactions (E3).
 pub const fn qh_caps(s_mask: u8, c_mask: u8, hub_addr: u8, hub_port: u8) -> u32 {
     s_mask as u32
         | ((c_mask as u32) << 8)
@@ -321,6 +322,83 @@ pub const fn qh_caps(s_mask: u8, c_mask: u8, hub_addr: u8, hub_port: u8) -> u32 
 /// The S-mask for a high-speed interrupt endpoint polled once per frame:
 /// microframe 0. (A poll interval below one frame is rounded up to a frame.)
 pub const HS_INTERRUPT_SMASK: u8 = 0x01;
+
+/// Split interrupt endpoints (E3, THINK E3 row): the start-split in
+/// microframe 0, the complete-splits in microframes 2, 3 and 4.
+pub const SPLIT_INTERRUPT_SMASK: u8 = 0x01;
+pub const SPLIT_INTERRUPT_CMASK: u8 = 0x1c;
+
+/// Where a device sits, as its queue heads need it: its speed and, for a
+/// full- or low-speed device, the high-speed hub and port whose TT it is
+/// reached through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub speed: Eps,
+    pub hub_addr: u8,
+    pub hub_port: u8,
+}
+
+impl Target {
+    /// A high-speed device (on a root port or behind a high-speed hub): no TT.
+    pub const HIGH: Target = Target {
+        speed: Eps::High,
+        hub_addr: 0,
+        hub_port: 0,
+    };
+
+    /// True when transfers to this device are split transactions.
+    pub const fn split(self) -> bool {
+        !matches!(self.speed, Eps::High)
+    }
+
+    /// EP0's max packet size before the device descriptor says otherwise
+    /// (USB 2.0 §5.5.3): 64 at high speed, 8 below it.
+    pub const fn ep0_initial_max_packet(self) -> u16 {
+        if self.split() { 8 } else { 64 }
+    }
+
+    /// NAK reload for one of this device's queue heads: `async_reload` for a
+    /// high-speed control or bulk endpoint, 0 for an interrupt endpoint and
+    /// for every split endpoint (NAK throttling applies to high-speed
+    /// transactions only; NetBSD `ehci.c` does the same, read for principle).
+    pub const fn nak_reload(self, interrupt: bool, async_reload: u8) -> u8 {
+        if interrupt || self.split() {
+            0
+        } else {
+            async_reload
+        }
+    }
+
+    /// The capabilities word for one of this device's endpoints. A high-speed
+    /// interrupt endpoint is polled in microframe 0; a split one starts in
+    /// microframe 0 and completes in 2–4. Async (control and bulk) endpoints
+    /// have zero masks; a split one still names its hub and port.
+    pub const fn endpoint_caps(self, interrupt: bool) -> u32 {
+        match (self.split(), interrupt) {
+            (false, false) => qh_caps(0, 0, 0, 0),
+            (false, true) => qh_caps(HS_INTERRUPT_SMASK, 0, 0, 0),
+            (true, false) => qh_caps(0, 0, self.hub_addr, self.hub_port),
+            (true, true) => qh_caps(
+                SPLIT_INTERRUPT_SMASK,
+                SPLIT_INTERRUPT_CMASK,
+                self.hub_addr,
+                self.hub_port,
+            ),
+        }
+    }
+}
+
+/// bMaxPacketSize0 from the first 8 bytes of a device descriptor, as EP0's
+/// max packet: 8, 16, 32 or 64 at full speed; always 8 at low speed (USB 2.0
+/// §5.5.3). Anything else is taken as 8.
+pub const fn ep0_max_packet(speed: Eps, b_max_packet_size0: u8) -> u16 {
+    match (speed, b_max_packet_size0) {
+        (Eps::Low, _) => 8,
+        (Eps::High, _) => 64,
+        (Eps::Full, 8 | 16 | 32 | 64) => b_max_packet_size0 as u16,
+        (Eps::Full, _) => 8,
+    }
+}
 
 /// Byte offsets inside a QH: horizontal link, characteristics, capabilities,
 /// current qTD, then the overlay (a qTD image) from 0x10.
