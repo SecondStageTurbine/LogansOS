@@ -117,12 +117,12 @@ Dispatch the next the moment the previous lands:
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
 | #138 | OT-125 A0a (Arthur's actions in image A) | `d1456dd4` | **Fixing, round 3** (Dexter 476, Chad 477). **Pre-ship blocker:** in image A (no `atrium-apps`) the reply, path and lend steps block, so a stalling Arthur delays the lock indefinitely and a misbehaving one can end the WM's session. Fix: one bounded, lock-serving lend for both images. Plus a literal byte oracle for `G`/`N` and a QEMU leg for the `N` path. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
-| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Cleared on a body edit** (Janus 475: code PASS; the body must name the lint allowance and fix two protocol shorthands). Then into the landing queue. |
+| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Cleared** (Janus 475; body edited 21:48 UTC). In the landing queue, batch of one. One stale code comment (`desktop_session.rs:3372-3374`) is fixed in Seat J's next neo-init PR. |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
 | #163 | OT-123 E0, a host-neutral USB seam under the class drivers (Seat K) | `b790b4a5` | Open; waiting for the seat's report. |
-| #133 | OT-127 I0 Workfield | `b57ff064` | **Batch gate running: run 47414722048** (base `51789ff3`, batch `133`). Cleared (Atlas 469 plus the PM ruling). Next after it: #153, #152, #151, #134. |
+| #133 | OT-127 I0 Workfield | `b57ff064` | **Batch gate running: run 47414722048** (base `51789ff3`, batch `133`). Next after it, in order: #153, #152, #151, #108, #134 (after its rebase on #133). |
 | #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | Fix pushed; full tier running. Then Depak re-checks. |
 | #142 | OT-123 HPET 32-bit | `0cbee600` | **Fixing** (Chad 473): take the first reference read and its TSC timestamp together, so no pause escapes the wrap guard. |
