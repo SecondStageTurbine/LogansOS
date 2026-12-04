@@ -92,14 +92,15 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 468.**
+**Next relay number: 469.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 | 464 | Dexter | #138 narrow re-check at `33d916fa` | queued |
 | 465 | Chad (Daybreak Blue) | #138 security re-check | queued |
 | 466 | Depak | #154 `arthur-view-core` review at `b9185665` | queued |
-| 467 | Jarvis | OT-129 post-quantum cryptography, research only | queued |
+| 467 | Jarvis | OT-129 post-quantum cryptography, research only | running |
+| 468 | Jarvis | OT-129 follow-up: §7a, how the OS is shaped for it (agility, inventory, boot chain, key custody) | queued behind 467 |
 
 Relays 441-463 returned and are banked; the relay queue has each verdict.
 
