@@ -1453,8 +1453,10 @@ fn arthur_permission(
             "PERMISSION picker action=read path=/neofs/nolg.txt",
             "PERMISSION answer=always action=read path=/neofs/nolg.txt",
             "ACTIONLOG append=failed",
-            "PERMISSION refused reason=log action=read path=/neofs/nolg.txt",
+            // #138 re-check: the record is put back, then the refusal's
+            // one exit logs it.
             "PERMISSION record undone action=read path=/neofs/nolg.txt",
+            "PERMISSION refused reason=log action=read path=/neofs/nolg.txt",
             "DESKTOP arthur permission action=read path=/neofs/nolg.txt status=31",
             "PERMISSION picker action=read path=/neofs/nolg.txt",
             "PERMISSION answer=once action=read path=/neofs/nolg.txt",
@@ -1464,8 +1466,10 @@ fn arthur_permission(
             "PERMISSION picker action=change path=/neofs/nolg.txt",
             "PERMISSION answer=always action=change path=/neofs/nolg.txt",
             "ACTIONLOG append=failed",
-            "PERMISSION refused reason=log action=change path=/neofs/nolg.txt",
+            // #138 re-check: the record is put back, then the refusal's
+            // one exit logs it.
             "PERMISSION record undone action=change path=/neofs/nolg.txt",
+            "PERMISSION refused reason=log action=change path=/neofs/nolg.txt",
             "DESKTOP arthur permission action=change path=/neofs/nolg.txt status=31",
             "PERMISSION undo nothing action=undo path=-",
             "DESKTOP arthur permission action=undo path=/ status=35",
