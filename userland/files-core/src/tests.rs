@@ -993,7 +993,7 @@ fn rename_away_falls_back_to_the_nearest_ancestor() {
     assert_eq!(note(&files), Some(Msg::FilesErrStale));
     assert_eq!(
         view(&files).message.as_deref(),
-        Some("That folder moved or was removed. Open the nearest folder above it.")
+        Some("That folder moved or was removed. Files opened the nearest folder above it.")
     );
     assert_eq!(files.fs().open_handles(), 1);
     // Any operation finds it the same way, not just a refresh.
