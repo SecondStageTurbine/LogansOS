@@ -6181,16 +6181,44 @@ mod home {
 
     impl Scene {
         pub fn view_damage(&self) -> Rect {
-            self.chrome
-                .layout
-                .view_regions()
+            self.view_rects()
                 .iter()
-                .fold(Rect::default(), |acc, r| acc.union(&rect(*r)))
+                .fold(Rect::default(), |acc, r| acc.union(r))
         }
 
         /// DM-1: the view switch's regions, each a transition's damage.
+        #[cfg(not(feature = "desktop-workfield"))]
         pub fn view_rects(&self) -> [Rect; 7] {
             self.chrome.layout.view_regions().map(rect)
+        }
+
+        /// DM-1: the view switch's regions, each a transition's damage;
+        /// OT-127 I0: and the shown Workfield's three (the window view draws
+        /// it, Home does not), empty when none is shown.
+        #[cfg(feature = "desktop-workfield")]
+        pub fn view_rects(&self) -> [Rect; 10] {
+            let v = self.chrome.layout.view_regions();
+            let w = self.workfield_rects();
+            [
+                rect(v[0]),
+                rect(v[1]),
+                rect(v[2]),
+                rect(v[3]),
+                rect(v[4]),
+                rect(v[5]),
+                rect(v[6]),
+                w[0],
+                w[1],
+                w[2],
+            ]
+        }
+
+        /// OT-127 I0: the shown Workfield's regions (empty when none).
+        #[cfg(feature = "desktop-workfield")]
+        pub fn workfield_rects(&self) -> [Rect; 3] {
+            self.chrome
+                .workfield_geometry()
+                .map_or([Rect::default(); 3], |g| g.regions().map(rect))
         }
 
         /// DM-1: the focus light's regions (the four strips around the
@@ -6239,6 +6267,11 @@ mod home {
             for r in self.chrome.layout.view_regions() {
                 self.repaint_chrome(rect(r));
             }
+            // OT-127 I0: the Workfield's regions go back to Home's pixels.
+            #[cfg(feature = "desktop-workfield")]
+            for r in self.workfield_rects() {
+                self.repaint_chrome(r);
+            }
         }
 
         /// Switch the base to the window view (unfocused until the client's
@@ -6252,6 +6285,16 @@ mod home {
             for r in self.chrome.layout.view_regions() {
                 self.chrome
                     .paint_rect(self.base.slice_mut(), stride, self.focused, r);
+            }
+            // OT-127 I0: and the Workfield drawn around the window again.
+            #[cfg(feature = "desktop-workfield")]
+            for r in self.workfield_rects() {
+                self.chrome.paint_rect(
+                    self.base.slice_mut(),
+                    stride,
+                    self.focused,
+                    super::atrium_rect(r),
+                );
             }
         }
     }
@@ -8534,6 +8577,9 @@ mod lens {
     /// failed is logged, never fatal: an instrument's fault must not take
     /// the shell down. Only a failed present (fatal everywhere) is an error.
     pub fn end(scene: &mut Scene, lens: LensSession) -> Result<(), i32> {
+        // OT-127 I0: the Lens's Workfield ends with it.
+        #[cfg(feature = "desktop-workfield")]
+        super::workfield::closed(scene)?;
         scene.show_lens(false)?;
         let _ = sys_channel_close(lens.session);
         let exit = reaped(scene, sys_wait(lens.process, 0));
@@ -8766,6 +8812,35 @@ mod workfield {
             s.push('\u{2026}');
         }
         s
+    }
+
+    /// The Workfield's window closed (I0: the Lens ended): stop drawing it,
+    /// and repaint and present its regions.
+    pub fn closed(scene: &mut Scene) -> Result<(), i32> {
+        let Some(damage) = scene.chrome.set_workfield(None) else {
+            return Ok(());
+        };
+        let stride = scene.geo.screen.w;
+        for r in &damage {
+            if scene.home.is_some() {
+                scene.repaint_chrome(wm_rect(*r));
+            } else {
+                scene
+                    .chrome
+                    .paint_rect(scene.base.slice_mut(), stride, scene.focused, *r);
+            }
+        }
+        for r in &damage {
+            scene
+                .present(false, wm_rect(*r))
+                .map_err(|code| 100 + code)?;
+        }
+        Line::new()
+            .s(b"DESKTOP workfield turn=")
+            .n(u64::from(scene.turn.number))
+            .s(b" shown=0 reason=closed\n")
+            .emit();
+        Ok(())
     }
 
     /// The current turn performed `step` and opened a window: show (or
