@@ -22517,7 +22517,8 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "[ script-render ] ok(8) a display list was sent after the timer's change, within 1 s, with nothing from the host in between (only the 20 ms rendering timer can have asked for it)",
             "[ script-render ] ok(9) F1, the first display list after the timer, is drawn",
             "[ script-render ] ok(10) F1's probes == the hand-derived frame (#a blue, outside white)",
-            "[ script-render ] ok(11) ExitScriptThread: the script thread joined, then the font service exited",
+            "[ script-render ] ok(11) both frames' WebRender instances shut down: the scene builder, the render backend and every worker thread ended",
+            "[ script-render ] ok(12) ExitScriptThread: the script thread joined, then the font service exited",
             "[ script-render ] done",
         ] {
             require_serial_contains(
