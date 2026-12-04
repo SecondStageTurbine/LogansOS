@@ -46,7 +46,7 @@ When this file and a source disagree, the source wins. Check the source, then fi
 | Seat | Session | Lane | Now |
 |---|---|---|---|
 | D | `session_01AF7X2LobtALYJHVfZxMPmW` | OT-61, the browser | S2 (#129) landed. Building S3a (the timer-driven redraw and WebRender/SWGL drawing); S3b (the click through the real input route) follows. PM rulings: D1 (b), D2 split. |
-| J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 and #110 are cleared to land (waiting on their batch gates). Fixing #102's diagnostic. Next: the F1b dispatch (Files on libneo and the WM, absorbing E2b), which the PM writes as #114 lands. |
+| J | `session_01AF7X2KgZgfLkbfBaAaCGDv` | OT-88, Files and the editor | #114 is in its batch gate; #110 is cleared and waits its turn; #102's fix is in re-check. Building **F1b** (`Plans/DISPATCH-2026-12-04-seat-j-f1b-files-app.md`): Files as a desktop app, and "open with" into the editor (absorbs E2b). Cut from #114's branch; the PR opens after #114 lands. |
 | K | `session_01AF7X2NsohMH23w2H7FseWC` | OT-123, the Lenovo 80E3 first-try boot (OT-122 RDRAND inside it) | THINK landed (#130, in `f988b190`): it probably boots today. Phase 2 is go: the seed path (Muse), framebuffer masks, storage visibility and progress-console lines first; then the AMD-like QEMU rehearsal, HPET 32-bit reads, the PS/2 touchpad (approved), EHCI. The laptop arrives in a few days; its internal disk may be overwritten. |
 | L | `session_01AF7X2LtrdXVmDEFUzWawKC` | OT-125, Arthur acts | THINK landed (#131, in `f988b190`). Building A0a (actions into image A; write mode ON, J.c. said yes), then A3 beside A1. Owns the task half of the model lane (M0). |
 | M | `session_01AF7X2L3tLNEaStx1Y3YWrB` | OT-127, the interface | THINK landed (#132, `b2883d52`). J.c. took all five recommendations. Building I0, the Workfield, on `claude/ot127-i0-workfield` (full-alone). Then I5a, a userland latency baseline (quick tier). Seam with Seat L confirmed (Seat L §4b plus the turn number). |
@@ -90,7 +90,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 454.**
+**Next relay number: 455.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -99,6 +99,7 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 451 | Depak | Bundle: #140, #141, #144, #145 (Lenovo fixes) | queued |
 | 452 | Chad | #142 HPET 32-bit access | queued |
 | 453 | Janus | #143 PS/2 AUX mouse | queued |
+| 454 | Janus | #102 narrow re-check at `6054c744` | queued |
 
 Relays 441-448 returned and are banked (the relay queue has each verdict). 443's voice research is at
 `docs/RESEARCH-2026-12-04-arthur-voice-FINDINGS.md`.
@@ -121,7 +122,7 @@ Dispatch the next the moment the previous lands:
 | #136 | OT-128 THINK (docs + a tool) | `90800040` | Test-weakening guard failed; wait for Seat N's report. |
 | #134 | OT-127 I5a latency baseline | `662ccfdb` | Relay 449 (Dexter). Full tier green (47280795569). Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #133 | OT-127 I0 Workfield | `e55d29de` | Relay 450 (Jarvis). Full tier green (47288286692). |
-| #102 | OT-103 OT-tick-1 (draft) | `f2858a13` | Seat J fixes relay 442's finding (the diagnostic prints under another CPU's scheduler lock, from the tick). Then Janus re-checks. |
+| #102 | OT-103 OT-tick-1 (draft) | `6054c744` | Relay 454 (Janus's narrow re-check). Full tier green (47292507074). **After #110 lands, the PM adds the CP-115 row** to `docs/concurrency-pitfalls.md` (its text is in #102's last comment; #110 and #115 add rows at the same spot). |
 
 Landed 2026-12-04: #129 (browser S2, `23873a79`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
 
