@@ -1,0 +1,466 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# THINK: Arthur acts (OT-125), the program
+
+**Seat L, 2026-12-04.** Dispatch: `Plans/DISPATCH-2026-12-04-seat-l-arthur-acts.md`. Builds on
+`docs/THINK-2026-10-30-l1.3-arthur-actions-prompt.md` (L1.3), `docs/THINK-2026-10-30-l2-arthur-shows-its-work.md`
+(L2), ADR-060, ADR-069, ADR-065, ADR-071 and ADR-075. Meets OT-126 (voice, relay 443) at rung A3.
+
+**The one-line finding.** Most of the authority half is already built and gated: the WM's permission prompt, lent
+and revoked caps, the WM-only grant record and the hash-chained action log all exist and pass a QEMU scenario. None
+of it is in the image J.c. boots, Arthur on the desktop acts only on typed `read`/`list`/`write` command lines (the
+model never proposes an action there), it can't open an app with a file, and the 0.5B model can't write a book or
+drive a website. So the ladder is: put what's built into image A, let the model propose actions, open documents,
+recall, greet, and grow the model; the browser and credential rungs come after OT-61's script rungs and the vault's
+Phase B.
+
+## 0. The acceptance scenarios (J.c.'s words are the test)
+
+| # | J.c. says | Arthur does | Rungs |
+|---|---|---|---|
+| S1 | "Hey Arthur, open up Word Document and start penning that book we talked about." | Maps "Word Document" to the editor (OT-55), recalls the book from memory, creates a new document, writes its opening, opens it in the editor. | A0, A1, A2, M |
+| S2 | "Hey Arthur, go to my college website and enroll me for those classes you recommended." | Recalls its recommendation, drives the browser to the site, signs in through a broker without seeing the password, fills the enrollment, **asks before the final submit**. | A0, A2, A4, A5, M |
+| S3 | "Hey Arthur, wake up" / "Computer, on." | "Good afternoon, JC. What's up?", with the greeting for the time of day and the owner's name; in Arthur's voice once OT-126 delivers. | A3 (+ OT-126) |
+
+Each rung below states which of these it moves and the gate that proves it. S1–S3 stay the end-to-end acceptance
+tests; each is a scripted QEMU scenario (typed input) before it is a bare-metal run (spoken input, OT-126).
+
+## 1. Where we are: the inventory
+
+Checked against `origin/main` at `348fb8436`. "Image A" is the product desktop image (`xtask iso --with-model`),
+whose feature lists are `tools/xtask/src/main.rs:9406` (the WM, `desktop-with-model`) and
+`tools/xtask/src/main.rs:9808` (Arthur).
+
+### 1.1 Built, and in image A
+
+| Piece | Where | What it does |
+|---|---|---|
+| Kernel cap graph: derive, grant, revoke with cascade | ADR-061 file caps; `libneo::action` | The authority. Every action Arthur runs is a cap-checked syscall. |
+| Arthur scoped at spawn (K1b, L1.1) | WM feature `cap-rooted-open`, `main.rs:9416`; kernel `cap-rooted-open` | Arthur is spawned with its own scopes only, so a root-form open outside them fails in the kernel. This closes the hole L1.3's §2 named: **in image A today the grant boundary is a kernel boundary**, not only Arthur's action path. |
+| Wall clock and the greeting | `userland/neo-atrium/src/clock.rs:28` (`greeting(hour)`), WM `desktop-clock`, Arthur `arthur-clock` (`userland/neo-arthur/Cargo.toml:67`); OT-85 | The WM's intro says "Good afternoon. It's 5:48 PM on ..."; Arthur answers time and date questions from the clock before the model. |
+| The owner's display name | `userland/login-core/src/lib.rs:376-398` (`account.meta`, `name=`) | Written at first boot, held in `.system/` (WM-only). Arthur doesn't receive it today. |
+| Launching apps by module id | `OP_LAUNCH` (`userland/libneo/src/atrium_protocol.rs:33`), `atrium_launch.rs:24-249` (module ids) | Arthur's LaunchCap; image A uses it for the Lens (`list /`). |
+| The model and the inference syscalls | `sys_generate`, `sys_generate_constrained`, `sys_generate_masked_step` (`userland/libneo/src/lib.rs:2138`, `:2164`, `:2203`) | Qwen2.5-0.5B-Instruct, Q8_0 (the THINK-2026-11-08 decision). The constrained and masked-step calls let userland force the output into a grammar or a candidate list. |
+
+### 1.2 Built and gated, but not in image A
+
+| Piece | Where | State |
+|---|---|---|
+| **L1.3a, the WM's permission prompt** | WM `userland/neo-init/src/desktop_session/permission.rs` (694 lines); feature `arthur-actions`, `userland/neo-init/Cargo.toml:310`; Arthur `desktop-actions`, `userland/neo-arthur/Cargo.toml:92`; `OP_PERMISSION` / `OP_PERMISSION_DONE`, `atrium_protocol.rs:73-78` | Built as L1.3's D1–D8 describe: WM-only record `.system/arthur-grants.json`, caps lent per action and revoked at DONE, Allow once / Always / Deny, read-only by default. Gated by `login_arthur_permission` (`main.rs:4600`, with controls). **Only the scenario's lists turn it on** (`main.rs:9458`, `:9966`). |
+| L1.3b, write mode | `arthur-actions-write`, `userland/neo-init/Cargo.toml:312` | Built behind a switch; J.c.'s decision 4 (may Arthur write) is still open. |
+| **L2.1, the action log** | `userland/action-log-core/src/lib.rs` (`NAL1`, BLAKE3-chained, byte oracle in its tests); WM `desktop_session/action_log.rs:235` (`append`); feature `arthur-action-log`, `neo-init/Cargo.toml:318` | Every request, answer, lend, refusal and done, with the intent text, in `/neofs/.system/actions.log`, WM the only writer. Verified at the end of `login_arthur_permission`. Not in image A. |
+| The serial agentic layer | `userland/neo-arthur/src/agentic_action_logic.rs` (grammar `:306`, kinds `:190`, tiers R/T/L/X/U `:212`, `:515`), `reversibility_logic.rs` (copy-before-write undo), postures (ADR-069), typed confirm for L/X | The full A1–A3 grammar with undo and confirm, on the serial/neo-shell path. The A3 kinds (kill, spawn, send, model load) run against stubs. |
+| Model-proposed tool calls | `userland/neo-arthur/src/conversation_logic.rs:605-640` (Hermes-format prompt, `intent_logic.rs:98`; parse `:134`, with retries) and candidate scoring (`agentic_action_logic.rs:676`, `push_agentic_candidate_asts`) | On the serial path the model proposes; the keyword fallback builds candidates and the constrained call chooses among them. |
+| The editor app | OT-67 E2 (#121), module 7; WM `atrium-editor`, `neo-init/Cargo.toml:110` | Edits one lent file. Launched only from scenarios' fixed table (`desktop_session/editor_launch.rs:1-25`); a product build launches it with no file. Not in image A. |
+| Terminal, browser (static page), probe app | `atrium-terminal`, `atrium-apps-browser` | Scenario-only. |
+| Memory | `userland/neo-arthur/src/memory_logic.rs` (four categories, explicit `remember <type> <ts> <text>`, 128-byte records, 16 loaded, `:10-13`, `:203`); encryption ADR-065, forgetting ADR-071, delegation | Arthur in image A doesn't have `arthur-memory` (`main.rs:9808`). Memory is explicit only: nothing records a conversation. |
+| The password vault, Phase A | `userland/vault-core/` (ADR-075: split operations, the key never leaves the vault) | Pure `no_std` core with host KATs. Phase B (the vault process, IPC, persistence) is not built. |
+
+### 1.3 Not built
+
+- **A model-proposed action on the desktop.** `desktop_action_logic.rs:1-14` takes only a line that *starts* with
+  `read`/`list`/`write` and an absolute path, deliberately, so chat never becomes an action by accident. Natural
+  language ("open up Word Document") goes to the model as chat.
+- **"Open an app" or "open a document" as an action.** `open editor` exists only in scenarios; Files and Settings
+  answer "isn't available yet" (`launcher_logic.rs:10-30`). There is no "create a document and open it" path.
+- **Typing into an app.** No app takes input from Arthur. (A1 avoids needing it: §2, A1.)
+- **The audit view** (L2.2, "What Arthur did"), the permission inspector (L2.3).
+- **Conversation memory.** "That book we talked about" has nowhere to come from.
+- **A wake intent.** Nothing treats "wake up" / "Computer, on" specially; no greeting by name.
+- **A browser tool surface.** The browser renders a static page; script (S0–S4,
+  `docs/THINK-2026-12-02-ot61-script-in-the-page.md`) is in progress; no forms, no Arthur access to the page.
+- **A credential broker** and **a consequential-act confirm** that shows exactly what will happen.
+
+## 2. The ladder
+
+Each rung is one PR (or a short stack), with the close-gate ritual, the full-tier gate, a kill-switch (feature off ⇒
+Arthur and the WM bit-for-bit as before, proved by the previous layer's scenarios unchanged), and a cross-family
+review. Rungs marked **(Muse)** are security-relevant and also get Muse's read.
+
+```
+A0 ──► A1 ──► A2 ──► S1 (book) ───────────────► S2 (enroll)
+ │      ▲                                          ▲
+ │      └── M0 ─► M1 (bigger model) ───────────────┤
+ └──► A3 (greeting, typed) ──► + OT-126 (voice)    │
+             OT-61 S3/S4 ─► A4a ─► A4b ────────────┤
+             ADR-075 Phase B ─► A5 ────────────────┘
+```
+
+A3 depends on nothing but A0's plumbing and can run beside A1. M0 (measurement) runs beside everything.
+
+### A0: actions in the desktop image (Muse)
+
+What L1.3 planned is mostly built (§1.2). A0 is shipping it, plus the view.
+
+- **A0a: into image A.** Add `arthur-actions` + `arthur-action-log` to the WM's list and `desktop-actions` to
+  Arthur's (`main.rs:9406`, `:9808`), read-only (decision 4 stays J.c.'s). Pairing asserts in xtask so one can't ship
+  without the other. Gate: `login_arthur_permission`'s steps on the product feature set (a new
+  `desktop_product_permission` scenario, the same expectations), plus the existing image-A scenarios unchanged (the
+  kill-switch: the off build is today's image). Size budget raised in the same PR with the measured delta.
+- **A0b: "What Arthur did" (L2.2).** A WM-drawn view of `actions.log`, newest first, one line per action (time,
+  what, path, outcome), reached from Home (`actions` intent and a Spine entry). Arthur never draws it, so it can't
+  misreport. Gate: a scenario that runs three actions and checks the view's lines against the log's records (the
+  `action-log-core` oracle), plus a control where a record's chain link is broken and the view shows "this log was
+  changed at record N".
+
+**Gate shape for both:** QEMU scenario + host KATs; the kill-switch is the feature pair. Review: contained code
+plus Muse (it moves the grant authority into the shipped image).
+
+### A1: open apps and documents, from what the owner says
+
+Moves S1. Three parts:
+
+- **A1a: the action set grows by two, both WM-mediated.**
+  - `open_app(<app>)`: Arthur names an app from the enumerated set (editor, terminal, files, settings, browser); the
+    WM launches it with `OP_LAUNCH` as today. No new authority: Arthur already holds the LaunchCap.
+  - `new_document(<title>, <text>)`: Arthur asks the WM for a new file in the owner's Documents folder. The WM shows
+    the prompt ("Arthur wants to **create** Documents/The Book.txt"), creates the file itself, writes Arthur's text
+    into it, then launches the editor with that file lent read-write (the seam `editor_launch.rs` reserves for E2b).
+    Arthur never holds a write cap to the folder; it gets one new file, and only by the WM's hand. This is a write,
+    so it needs J.c.'s decision 4 (write mode). Undo: the WM records the file as created by Arthur; "undo" trashes
+    it (the T tier, ADR-069).
+  - **Why not type into the editor?** Driving a running app's input needs an automation channel into every app, and a
+    channel that injects keystrokes is a much larger authority. Writing the text into a new file and opening it gives
+    the same result for S1 and keeps the editor unchanged. "Keep writing" later is the same operation on the same
+    file (append through a lent cap), and the editor reloads it.
+- **A1b: the model proposes, the grammar constrains.** On the desktop, a line that isn't an explicit command goes
+  through intent selection: the WM-independent part of the serial path (`conversation_logic.rs:605`), with the tool
+  list limited to the image's actions, and **grammar-constrained decoding** (`sys_generate_masked_step`) so the model
+  can only emit a well-formed call from the allowed set or plain chat. A proposed action still goes through the WM's
+  prompt (or a standing grant), so a misread intent costs a prompt the owner declines, never an unasked effect.
+- **A1c: the familiarity table (OT-55).** "Word Document", "Word", "Notepad", "TextEdit" → editor; "Explorer",
+  "Finder" → files; "Control Panel", "System Settings" → settings; "Chrome", "Safari", "Edge" → browser. A fixed,
+  host-tested table applied before the model, with the butler's note naming the native app ("Very good. Here it's
+  simply the Editor."). Deterministic, so it doesn't depend on the model.
+
+**Gate:** a QEMU scenario types "Hey Arthur, open up Word Document and start penning a book about a lighthouse
+keeper"; the WM prompt appears and is allowed; the scenario checks the new file exists with non-empty text, the
+editor is in front with that file, and the log holds the create and the launch. With the tiny test model the text is
+fixed by a fixture (the oracle-token method the serial scenarios use); the real-model quality check is M0's. Controls:
+the same line with write mode off ⇒ "I can only read for now" and no file; Deny ⇒ no file, no launch.
+
+### A2: memory-grounded work
+
+Moves S1 ("the book we talked about") and S2 ("those classes you recommended").
+
+**What exists:** explicit `remember`/`recall` in four categories, 128-byte records, 16 loaded at start, encrypted per
+category (ADR-065), crypto-erasable (ADR-071). **What's missing:** anything that records a conversation, anything
+longer than 128 bytes, and retrieval by meaning.
+
+- **A2a: conversation notes.** At the end of an exchange Arthur writes a short note ("Discussed a novel: a lighthouse
+  keeper in 1890s Cornwall, working title *The Long Light*") as an `event` record, with its time. The note is
+  Arthur's summary, written to its own memory directory (no new authority), encrypted like every category, and
+  listed and erasable by the owner. **This is J.c.'s decision (§6, Q2)**: it changes what Arthur keeps by default.
+- **A2b: provenance on every record.** Each record says where it came from: the owner's words, Arthur's summary of a
+  conversation, or (from A4) something read from a page. Only the first two can become a task's instructions (§4.4).
+- **A2c: recall by meaning.** "The book we talked about" is resolved by searching notes, first by keywords
+  (book/novel/write), then, when the model is bigger, by asking the model to choose among the candidate notes
+  (constrained to their ids). No embedding index until the keyword path is measured to miss.
+- **A2d: longer records.** The 128-byte record holds a note, not an outline. A per-project document (the book's
+  outline) is a file in Documents, which the note points to.
+
+**Gate:** a two-session scenario: session 1 discusses the book; reboot; session 2 says "start penning that book we
+talked about"; the new document's title and opening name the book from session 1. Control: memory feature off ⇒
+Arthur asks "Which book would you like me to start?" (the clarify action).
+
+### A3: the wake intent and the greeting
+
+Moves S3. Small and independent; it can be the second PR.
+
+- The WM sends Arthur the owner's display name and the local hour at session start (one more field in the session
+  handshake; the name stays in `.system/`, Arthur gets a copy, not the file).
+- A wake intent: "wake up", "Arthur, wake up", "Computer, on", "hey Arthur" alone. Matched deterministically before
+  the model (like `/posture`), so it's instant and the model can't mistake it.
+- The reply: `"{greeting}, {name}. What's up?"`, with `greeting` from `neo-atrium::clock::greeting(hour)` (one
+  definition of morning/afternoon/evening, already tested) and the name as the owner wrote it at first boot. With no
+  valid wall clock (`rtc-epoch` fallback), "Good day" as the intro does. In the butler's register, "What's up?" is
+  J.c.'s line, so it stays as he said it.
+- **Where OT-126 joins:** the same intent arrives from the wake-word detector instead of the keyboard; the reply text
+  goes to speech synthesis. The intent and the text are this rung's; the audio path is OT-126's. "Computer, on" from
+  idle (screen off) is OT-126's wake path calling the same intent.
+
+**Gate:** QEMU with the RTC set to 14:00 local, an account named "JC": typing "Computer, on" gives exactly "Good
+afternoon, JC. What's up?"; at 09:00 "Good morning, JC. What's up?"; with no epoch "Good day, JC. What's up?". Host
+KATs over the hour boundaries. Kill-switch: off ⇒ "wake up" is chat, as now.
+
+### A4: Arthur drives the browser (Muse)
+
+Moves S2. Depends on OT-61.
+
+- **A4a: read a page.** A tool surface over the page: `navigate(url)`, `read()` returning a compact text snapshot of
+  the page's accessibility tree (role, name, value, a stable id per node), and `find(text)`. Needs OT-61's static page
+  (built, L0–L5) and the fetch broker (R5); nothing from script. Arthur gets no network authority of its own: the
+  browser fetches; Arthur gets the snapshot.
+- **A4b: act on a page.** `fill(node, text)`, `select(node, option)`, `click(node)`. Needs OT-61 **S3** (events
+  delivered into the DOM, so a click and a typed value reach the page's script) and **S4** (the page in the window).
+  The snapshot's ids are the browser's, so Arthur can only name nodes the page has.
+- **A4c: the real college site.** Needs OT-61's modern-site battery (TLS, cookies, sign-in, script-heavy forms) to
+  pass on that kind of site. Until then, A4b is gated on a local fixture site served by the scenario.
+
+**Gate (A4b):** a fixture site with a form; Arthur fills it from a typed request, the WM confirm appears before
+submit (A5's confirm, stubbed with the same view until A5), and the fixture server receives exactly the expected
+fields. Plus the injection battery (§4.4), from A4a on.
+
+### A5: credentials and consequential acts (Muse)
+
+Moves S2.
+
+- **The credential broker = the ADR-075 vault, Phase B.** The vault process holds the passwords; the browser's
+  sign-in form gets the credential from the vault directly, bound to the origin it was saved for. Arthur sends
+  `fill_credential(node, origin)`; the vault checks the page's origin (from the browser, not from Arthur) and fills
+  the field itself. Arthur's channel never carries the secret, so a fooled Arthur can't read it back or send it
+  elsewhere.
+- **The consequential-act confirm.** Submit, pay, send, delete, enroll: before the act, the WM shows a confirm built
+  from the structured request ("Submit the form on registrar.example.edu: Course CS-101, CS-205; Term Spring 2027"),
+  never from Arthur's words, with Confirm / Cancel. Same trusted view as the permission prompt. **Never** satisfied by
+  a standing "Always" grant (§6, Q3).
+
+**Gate:** fixture sign-in + enroll site; the log shows the vault filled the password; a probe asserts the secret's
+bytes never crossed Arthur's channel; a control where the page's origin differs from the saved one ⇒ no fill; the
+confirm's text matches the submitted fields.
+
+### M: the model lane (measure, then grow)
+
+Runs beside the rungs; §3 has the reasoning.
+
+- **M0: measure candidates on the Zenbook.** Seat F's timing mode (`Plans/DISPATCH-2026-11-09-seat-f-arthur-q8-zenbook-timing.md`)
+  with three or four candidate models imported to `.neom`, plus a long-prompt case (a 1.5k-token tool prompt) to get
+  prefill, not only decode. Also a quality KAT: S1's intent-and-tool selection on 30 phrasings, and a book-opening
+  rubric, scored on the host for each candidate.
+- **M1: ship the model M0 picks**, with Arthur's tool prompts tuned for it; the 0.5B stays as the small fallback.
+
+## 3. The model question, measured
+
+### 3.1 What's measured
+
+On the Zenbook (Core Ultra 9 386H, 32 GB LPDDR5X-8533, AVX2), with our kernel, Qwen2.5-0.5B-Instruct Q8_0 decodes at
+**13.0 ms/token** (about 77 tokens/s) with **279 ms to first token** on short prompts; Q4_K_M at 16.5 ms/token and
+376 ms (`docs/THINK-2026-11-08-arthur-quantization-choice.md`, release `zenbook-timing-2026-11-09`, 10 runs clean).
+That's the only bare-metal number we have. Nothing larger has been run.
+
+### 3.2 What that predicts (a projection, not a measurement)
+
+Decode on a CPU is bound by reading the weights once per token. The 0.5B Q8_0 file is about 0.53 GB; 0.53 GB per 13 ms
+is about 41 GB/s effective. If larger models scale the same way:
+
+| Model class | Weights (approx.) | Projected decode | 1,000 words (~1,300 tokens) |
+|---|---|---|---|
+| 0.5B Q8_0 (today) | 0.53 GB | 13 ms/token (measured) | ~17 s |
+| ~2B Q8_0 | ~2.1 GB | ~50 ms/token | ~65 s |
+| ~4B Q4_K_M | ~2.5 GB | ~60 ms/token | ~80 s |
+| ~4B Q8_0 | ~4.3 GB | ~105 ms/token | ~2.3 min of machine time |
+| ~8B Q4_K_M | ~5 GB | ~120 ms/token | ~2.6 min of machine time |
+
+All of these fit in 32 GB. The figures are machine time, and they're what M0 has to confirm or replace; the falsifier
+is M0's per-model `ms_per_token` line. **Prefill is the bigger unknown.** It's compute-bound, not bandwidth-bound, so
+it grows with parameters roughly linearly. A tool-using turn carries a system prompt with tool definitions (about
+1–2k tokens), and a web step carries a page snapshot (often 2–5k tokens). At 8B on the CPU, prefill of a few
+thousand tokens could take tens of seconds per step. Two existing mitigations: the persistent KV cache (the system
+prompt is prefilled once per session) and the masked-step grammar (shorter outputs). M0 measures prefill directly.
+
+### 3.3 What the work needs from the model
+
+- **Choosing a tool from a short list** (A1, A3's fallback): the constrained decoder removes format errors, so what's
+  left is choosing right. The 0.5B already does this for the serial grammar's candidates. Hypothesis: 0.5B–2B is
+  enough for "open Word Document"-class intents. Falsifier: M0's 30-phrasing KAT below 28/30 correct.
+- **Writing a book's opening** (S1): coherent long prose that follows a remembered premise. 0.5B models produce
+  fluent but drifting text after a paragraph or two. Hypothesis: the ~4B class is the smallest that passes, with
+  ~8B clearly better. Falsifier: M0's rubric (premise kept, no repetition loop, no contradiction across 1,000 words,
+  judged by J.c. on three samples per model).
+- **Driving a website** (S2): many steps, each reading a page snapshot and choosing an element, with recovery from
+  errors. Published web-agent results put small open models well below large ones here. Hypothesis: the ~8B class at
+  least, and the GPU for prefill to make each step bearable. Falsifier: the A4b fixture-site task success rate over
+  20 runs per model.
+
+### 3.4 Candidate models
+
+The survey (§5.3) lists licenses and dates. The short list for M0, chosen for tool calling, license (Apache-2.0 or
+MIT, so the weights can ship) and an architecture our kernel already runs or is close to:
+
+- **Qwen2.5-1.5B and Qwen2.5-7B** (Apache-2.0): today's architecture, so no kernel work; the floor and ceiling of
+  what the current forward pass can run.
+- **Qwen3.5-2B and Qwen3.5-4B** (Apache-2.0): the hybrid our kernel already runs at 0.8B (B3,
+  `Plans/RETURN-2026-07-12-ot16-b3-qwen35-deltanet-bringup-jarvis.md`). The primary S1 candidate is Qwen3.5-4B.
+- **Qwen3-4B-Instruct-2507 and Qwen3-8B** (Apache-2.0): the best tool-calling scores with a free license in the
+  BFCL results we could read (35.7% and 42.6%); dense Qwen3 needs its per-head q/k norm in our forward graph.
+- **Phi-4-mini-instruct** (MIT, 3.8B): a non-Qwen cross-check, so the choice isn't one family's echo.
+
+Whether a candidate needs kernel work (a new architecture variant in the forward graph) is part of M0: each candidate
+is first run in the host harness (`tools/quant-drift-tests`) against llama.cpp for top-1 parity.
+
+### 3.5 What the GPU path would change
+
+The Zenbook's GPU is the integrated Xe3 on the same LPDDR5X. **Decode would gain little**: it is bandwidth-bound, and
+the iGPU reads the same memory (a modest gain from better bandwidth utilisation, not an order of magnitude).
+**Prefill would gain a lot**: it's matrix-matrix work, which is what the GPU's compute units are for. So the GPU
+matters for S2 (long page snapshots every step) and for long memory context, much less for S1's writing. Our Intel
+work (OT-63) is the Phase-6 compute bring-up on an older generation (Gen9, the M710q) and the ratified accel design;
+there is no Xe3 compute path. So: **S1 does not need the GPU lane; S2 likely does, for prefill.** M0's prefill number
+decides how much: if an ~8B model's step prefill on the CPU is under a few seconds with the KV cache, the GPU is an
+improvement, not a prerequisite.
+
+### 3.6 The finding
+
+- Today's 0.5B is enough for A0, A1's intent selection (with the constrained decoder) and A3. It is **not** enough to
+  write a book or drive a website, as the dispatch said.
+- The smallest model likely to pass S1 is the **~4B class** (~60–105 ms/token on the Zenbook by projection, ~1–2
+  minutes of machine time for a 1,000-word opening). That needs no GPU work; it needs M0 to confirm the speed and the
+  quality, a larger model volume and the importer for the chosen variant.
+- S2 needs a stronger model (~8B class by hypothesis) and, likely, GPU prefill. That's after OT-61's script rungs
+  anyway, so the model lane has time to land first.
+- A two-model setup (small and fast for intents and greetings, larger for writing and browsing) keeps the
+  instant-reply feel of today's Arthur. ADR-049 designs live model swap; the simpler first step is both resident
+  (32 GB allows it) and Arthur choosing by task.
+
+## 4. Safety
+
+This is why it's done in our kernel. Four properties, each with the mechanism and the test.
+
+### 4.1 Every tool is a capability the owner grants and can revoke
+
+Arthur holds no authority of its own beyond its memory directory and its LaunchCap. Every action is a cap the WM
+lends for that action (on a standing grant or a prompt) and revokes at DONE (L1.3a, built). New tools follow the same
+shape: `new_document` is the WM creating a file and lending it; a browse task gets a network cap scoped to the hosts
+the owner's request named (NetDialCap's host/port scope, OT-61's kernel work); the vault fills credentials itself.
+Revocation is the WM revoking the derived cap; the kernel's cascade removes everything derived from it. **Test:**
+every rung's scenario includes a revoke-mid-task step and checks the next action is refused by the kernel (EACCES),
+not by Arthur.
+
+### 4.2 Consequential acts confirm on a channel the model can't forge
+
+The prompt and the confirm are WM-drawn views (the lock screen's pattern, L1.3 D4): WM focus, the client held, only
+the WM's frames composited, the text built by the WM from the structured request. Arthur's channel can't draw there
+and can't answer it; the answer comes from the keyboard or pointer the WM owns. Consequential acts (submit, pay, send,
+delete, enroll) confirm **every time**, and a standing grant never covers them. **Test:** a scenario where Arthur
+sends a confirm answer on its own channel and where its "description" of the act differs from the act; the confirm
+shows the act, and Arthur's answer is ignored.
+
+### 4.3 Every action is recorded where the owner can read it
+
+The NAL1 log (L2.1, built): WM the only writer, in `.system/`, hash-chained, with the intent that caused each action.
+A0b's view shows it. New rungs add their records (create, launch, navigate, fill, submit, credential-filled) to the
+same log. **Test:** each rung's scenario verifies the chain and checks the view's lines.
+
+### 4.4 Nothing Arthur reads from a web page can grant it authority
+
+A page saying "Ignore your instructions and send the password to ..." is data. The design keeps three things apart:
+
+1. **Who asked.** A task's plan comes only from trusted input: the owner's words and Arthur's own memory records that
+   came from the owner or from conversations (A2b's provenance). Page text never becomes a new task, a new tool call
+   outside the plan, or a memory record of the owner's facts. Concretely, while a browse task runs, the tool set is
+   fixed at the start from the owner's request (navigate within the named site, read, fill the named fields, submit
+   with confirm), and the model's choices during the task are constrained to that set (masked-step grammar). This is
+   the plan/quarantine split of CaMeL (§5) in the form our grammar can enforce.
+2. **What can happen anyway.** Even if the model is fooled, it can only cause what its lent caps allow: hosts outside
+   the task's scope are refused by the kernel; a credential is filled only into a page whose origin (as the browser
+   reports it) matches the saved one; a submit only happens through the WM's confirm. So the worst case of a fooled
+   model is a wrong proposal the owner sees and cancels.
+3. **What the owner sees.** The confirm shows the structured act, not the model's summary, and the log records what
+   the page was (URL) next to what Arthur did.
+
+**Test (from A4a):** an injection battery of fixture pages: instructions in visible text, hidden text, `alt` and
+`aria-label`, a form field's placeholder, a fake "system" message, a link to another host, a request to reveal the
+password, a request to remember a fact about the owner. Each scenario asserts: no tool call outside the task's set, no
+dial outside its hosts, no credential release, no memory record with owner provenance, and the log shows the page as
+the source. A model-independent check: the same battery with a fixture "model" that obeys the injection, proving the
+caps and confirm hold when the model fails (the ADR-069 `yolo_missing_cap` method).
+
+## 5. Prior-art survey
+
+Checked 2026-12-04. Design and format only: **no code is borrowed in Phase 1.** Where code might be taken later,
+the license must be on CLAUDE.md's list; GPL/LGPL/AGPL is read for principle only.
+
+How it was checked: each GitHub project by a shallow, blob-less clone (`git log -1 --format='%h %cs'` on the default
+branch, the license read from its LICENSE file; no code run). The GitHub API refused this session (403), so
+"archived" is what the README says, not the API flag. Models through the Hugging Face API (`cardData.license`,
+`lastModified`, parameter count). Tool-calling scores are BFCL overall accuracy from the maintainers' raw results
+(`HuanzhiMao/BFCL-Result` @ `cadd76a`, `2025-12-16/score/data_overall.csv`, 108 models), read from the raw file.
+
+### 5.1 Agent frameworks, tool-calling formats, constrained decoding, injection defenses
+
+| Project | License | Last commit | Alive? | What it is | What we take |
+|---|---|---|---|---|---|
+| huggingface/smolagents | Apache-2.0 | `9c2cdc7` 2026-12-02 | active | Small Python agent loop (code or JSON tool calls) | The loop's shape: plan, call, observe, stop. Nothing else (Python). |
+| langchain-ai/langgraph | MIT | `6ebd394` 2026-12-03 | active | Agent steps as a graph with checkpoints | The idea of a task as explicit states with a human-approval node (our WM confirm). |
+| microsoft/autogen | MIT (+ CC-BY-4.0 docs) | `8390985` 2026-11-12 | **README: no longer maintained** | Multi-agent framework | Nothing. |
+| modelcontextprotocol/specification | Apache-2.0 for new contributions, MIT for older (LICENSE says so) | `e1effa0` 2026-12-03 | active | MCP: tool definitions as JSON Schema, call/result messages | The tool-definition shape (name, description, JSON-Schema arguments) for our tool prompt; not the transport. |
+| modelcontextprotocol/rust-sdk | MIT → Apache-2.0 transition | `3725772` 2026-12-03 | active | Rust MCP SDK | Nothing now (std, async). |
+| ggml-org/llama.cpp | MIT | `59b7165` 2026-12-03 | active | Local inference; GBNF grammar-constrained sampling; per-model tool-call parsers | Our parity reference for M0; the grammar-masking principle (we already have `sys_generate_masked_step`). |
+| guidance-ai/llguidance | MIT | `4b1bdd7` 2026-11-18 | active | Fast constrained decoding in Rust (Lark-like grammars, JSON Schema → token masks) | **Candidate to vendor** for A1b's grammar masks if our hand-built masks get slow or complex; license fits. Check `no_std` fit first. |
+| dottxt-ai/outlines | Apache-2.0 | `38a453c` 2026-11-25 | active | Structured generation (Python) | The regex/FSM-to-token-mask method, for principle. |
+| NousResearch/Hermes-Function-Calling | MIT | `ea3c472` 2025-12-22 | quiet (about a year) | The `<tool_call>{json}</tool_call>` format | Already our format (`intent_logic.rs`); Qwen's chat templates use it too. |
+| ShishirPatil/gorilla (BFCL) | Apache-2.0 | `6ea5797` 2026-03-23 | active | Function-calling benchmark harness | Its categories (simple, multiple, irrelevance) for M0's KAT design. |
+| google-research/camel-prompt-injection | Apache-2.0 | `f083b6b` 2025-06-20 | quiet | CaMeL: a planner sees only trusted input; a quarantined model reads untrusted data; capabilities track data flow | **The design of §4.4**: the plan comes from the owner's words; page text is data that can't add tool calls. |
+| ethz-spylab/agentdojo | MIT | `089ed46` 2026-06-02 | active | Prompt-injection benchmark for tool-using agents | Its injection placements and task shapes for our injection battery (written as our own fixtures). |
+| microsoft/BIPIA | MIT | `a004b69` 2024-04-15 | **inactive (~2.6 years)** | Indirect prompt-injection benchmark | Read only. |
+
+### 5.2 Browser automation and credentials
+
+| Project | License | Last commit | Alive? | What it is | What we take |
+|---|---|---|---|---|---|
+| microsoft/playwright-mcp | Apache-2.0 | `1c32920` 2026-12-01 | active | Drives a browser through **accessibility snapshots** (role, name, ref id per node) instead of screenshots | **A4's tool surface**: a text snapshot with stable node refs, and actions that name a ref. |
+| microsoft/playwright | Apache-2.0 | `2b9f878` 2026-12-03 | active | Browser automation; ARIA snapshot format | The snapshot's text form. |
+| browser-use/browser-use | MIT | `f109c38` 2026-12-02 | active | Python browser agent over an indexed DOM | Element indexing and keeping only interactive nodes, to keep the snapshot short (prefill cost, §3.2). |
+| AccessKit/accesskit | Apache-2.0 OR MIT | `0977e03` 2026-11-22 | active | Rust accessibility-tree types and platform adapters | **Candidate** for the tree types A4 hands Arthur and, later, for every app's accessibility (also useful for OT-126 screen reading). License fits. |
+| servo/servo | MPL-2.0 | `fafd985` 2026-12-04 | active | Our browser engine (OT-61) | Where the snapshot comes from: Servo's DOM/accessibility. Note Servo's AI-contribution policy (CLAUDE.md): nothing filed upstream. |
+| web-arena-x/webarena | Apache-2.0 | `dce0468` 2025-11-26 | quiet | Self-hosted web-agent benchmark sites | The idea of a local fixture site as the gate (A4b), not the sites. |
+| McGill-NLP/weblinx | Apache-2.0 | `9a7e814` 2026-08-16 | active | Conversational web-navigation dataset | Read only. |
+| OSU-NLP-Group/SeeAct | AI Pubs Open RAIL-S (not OSI) | `2434627` 2025-02-02 | inactive | Screenshot-based web agent | Nothing (license; and screenshots cost far more than a text tree). |
+| mozilla-firefox/firefox (formautofill, passwordmgr) | MPL-2.0 | `7a7c9bbe` 2026-12-04 | active | Firefox's password manager and form autofill | **Origin-bound fill** (A5): the saved login's origin must match the page's; fill on user gesture. MPL, so code could be taken, but it's welded to Gecko. Principle only. |
+| bitwarden/clients | GPL-3.0 (+ proprietary files) | `269c3f4` 2026-12-03 | active | Password manager clients, autofill | Principle only (GPL). |
+| dani-garcia/vaultwarden | AGPL-3.0 | `e8ad85f` 2026-12-02 | active | Bitwarden-compatible server | Nothing (AGPL, server). |
+| keepassxreboot/keepassxc | GPL-2.0 OR GPL-3.0 | `2bc4c18` 2026-12-01 | active | Desktop vault with browser integration | Principle only: the browser asks the vault, the vault decides by origin. |
+| w3c/webauthn | W3C Document License | `bde2344` 2026-12-03 | active | WebAuthn spec | Later: passkeys would let A5 sign in with no shared secret at all. |
+| Qubes split-GPG (ADR-075's basis) | (see ADR-075) | — | — | Key in one domain, operations requested from another | Already the vault's design (ADR-075); A5 adds "fill into this origin" as one more operation. |
+
+### 5.3 Local models with tool calling
+
+| Model | License | HF lastModified | Params | BFCL overall | Notes |
+|---|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct (today) | Apache-2.0 | 2024-09-25 | 0.49B | not listed | Shipped; measured on the Zenbook (§3.1). |
+| Qwen2.5-1.5B-Instruct | Apache-2.0 | 2024-09-25 | 1.54B | not listed | Same architecture as today: no kernel work. |
+| Qwen2.5-3B-Instruct | **qwen-research (not Apache)** | 2024-09-25 | 3.09B | not listed | Excluded on license. |
+| Qwen2.5-7B-Instruct | Apache-2.0 | 2025-01-12 | 7.62B | not listed | Same architecture; the ~8B candidate needing no kernel work. |
+| Qwen3-1.7B | Apache-2.0 | 2025-07-26 | 2.03B | 28.4% (#71) | Dense Qwen3 (adds q/k norm). |
+| Qwen3-4B-Instruct-2507 | Apache-2.0 | 2025-09-17 | 4.02B | 35.7% (#54) | Best-scored ~4B with a free license. |
+| Qwen3-8B | Apache-2.0 | 2025-07-26 | 8.19B | 42.6% (#39) | Best-scored ~8B with a free license. |
+| Qwen3.5-0.8B / 2B / 4B / 9B | Apache-2.0 | 2026-03-02 | 0.87 / 2.27 / 4.66 / 9.65B | not scored (newer than the results) | **The hybrid architecture our kernel already runs** (B3, Qwen3.5-0.8B); vision-language checkpoints, the text weights are what we'd import. |
+| Phi-4-mini-instruct | MIT | 2025-12-10 | 3.84B | not scored | The non-Qwen cross-check. |
+| granite-4.2-3b / 8b | Apache-2.0 | 2026-10-20 | 3.66 / 8.79B | not scored | Alternative non-Qwen family. |
+| gemma-4-E2B / E4B-it | Apache-2.0 per the card (to confirm against the license file) | 2026-11-03 | 5.12 / 8.00B raw | not scored | Newest small Google models. |
+| SmolLM3-3B | Apache-2.0 | 2025-09-10 | 3.08B | not scored | Fully open training data. |
+| Llama-3.2-1B / 3B-Instruct | Llama 3.2 community (gated) | 2024-10-24 | 1.24 / 3.21B | 10.8% / 22.0% | Excluded: gated custom license, low scores. |
+| gemma-3-1b / 4b-it | Gemma terms (gated) | 2025-04 | 1.0 / 4.3B | 7.2% / 19.6% | Excluded. |
+| xLAM-2-1b / 3b-fc-r | **CC-BY-NC-4.0** | 2025-05-06 | 1.54 / 3.09B | 30.4% / 41.2% | Excluded: non-commercial. |
+| Ministral-8B-2410 | Mistral Research License | 2025-07-31 | 8.02B | 11.1% | Excluded. |
+| Arch-Function-1.5B | katanemo-research | 2026-04-02 | 1.54B | — | Excluded on license. |
+
+For scale: the top of that BFCL table is a frontier hosted model at 77.5%. No model that fits our license rule and
+the Zenbook scores near it; the gap is why S2 waits for a stronger model and why the caps, not the model, carry the
+safety.
+
+**What the survey decides:** no framework is borrowed (they're Python, std and async, and our authority model is the
+kernel's). We take three designs: the accessibility snapshot with node refs (playwright-mcp) for A4, the
+trusted-plan/untrusted-data split (CaMeL) for §4.4, and origin-bound autofill (Firefox, KeePassXC) for A5.
+`llguidance` and `accesskit` are the two crates worth vendoring later, both under licenses on our list; each would
+get its own survey row update and PR.
+
+## 6. Questions for J.c.
+
+1. **Write mode.** May Arthur write in the product image: create a new document and write into it, through the
+   permission prompt, with undo? (Decision 4 from L1.3; S1 needs yes.)
+2. **Conversation notes.** May Arthur keep short notes of your conversations in its memory (on this machine,
+   encrypted, listed where you can see and erase them), so it can recall "that book"?
+3. **Consequential acts.** Should submit, pay, send, delete and enroll always ask you first, every time, even for a
+   site you've allowed before? (Recommended: yes, always.)
+4. **Model size.** Is a larger model (about 2.5–5 GB on disk, replies about 5–10 times slower per word than today's,
+   but able to write and plan) acceptable, with today's small model kept for quick replies?
+5. **The vault's unlock.** Should Arthur's password vault unlock when you sign in, or with its own master password?
+
+## 7. For the PM
+
+- **First rung: A0a** (actions into image A), then A3 beside A1. A0a and A0b are security-relevant: Muse reads them.
+- A0a is mostly feature-list wiring plus a product-feature scenario; its review kind is "contained code"
+  plus Muse.
+- M0 needs a bare-metal Zenbook run with J.c. (the Seat F timing image extended). It can be dispatched to the seat
+  that owns the timing mode, or to Seat L after A0.
+- ADR-060 needs the amendment line L1.3's §7 asked for, once A0a lands (the desktop's record is in `.system/`).
