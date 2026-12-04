@@ -90,7 +90,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: none.
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 456.**
+**Next relay number: 457.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -101,6 +101,7 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 453 | Janus | #143 PS/2 AUX mouse | queued |
 | 454 | Janus | #102 narrow re-check at `6054c744` | queued |
 | 455 | Janus | #151 S3a review at `a5a65a18` | queued |
+| 456 | Atlas | #152 vendored-table check at `a485d7a2` (Atlas's first relay) | queued |
 
 Relays 441-448 returned and are banked (the relay queue has each verdict). 443's voice research is at
 `docs/RESEARCH-2026-12-04-arthur-voice-FINDINGS.md`.
@@ -122,6 +123,7 @@ Dispatch the next the moment the previous lands:
 | #141, #142, #144, #145 | OT-123 small fixes | see relays | **Quick tier: these four can share ONE batch run** (`inputs[batch]=141 142 144 145`) once relays 451 and 452 pass. |
 | #136 | OT-128 THINK (docs + a tool) | `90800040` | Test-weakening guard failed; wait for Seat N's report. |
 | #151 | OT-61 S3a (the rendering loop) | `a5a65a18` | Relay 455 (Janus). Its full tier is running (47315152703). Full-alone. |
+| #152 | OT-61 tooling: `gen-vendored-table.py` fix and check | `a485d7a2` | Relay 456 (Atlas). Overlaps #151 by one dict line; the second to land rebases. |
 | #134 | OT-127 I5a latency baseline | `662ccfdb` | Relay 449 (Dexter). Full tier green (47280795569). Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
 | #133 | OT-127 I0 Workfield | `e55d29de` | Relay 450 (Jarvis). Full tier green (47288286692). |
 | #102 | OT-103 OT-tick-1 (draft) | `6054c744` | Relay 454 (Janus's narrow re-check). Full tier green (47292507074). **After #110 lands, the PM adds the CP-115 row** to `docs/concurrency-pitfalls.md` (its text is in #102's last comment; #110 and #115 add rows at the same spot). |
