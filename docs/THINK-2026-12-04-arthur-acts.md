@@ -709,6 +709,87 @@ The crate's KAT asserts that encoding this entry gives exactly these bytes and d
 rejections: a wrong magic, a version other than 1, a non-zero reserved field, lengths past the end, invalid UTF-8. It
 ships in A0b, the first PR that fills the view model. A later field is a version bump with its own worked example.
 
+#### AVM2: what Seat M's I1 needs (PM-approved, 2026-12-04)
+
+Seat M's I1 design (`docs/THINK-2026-12-04-interface-i1-capabilities.md` §5) asks for four additions to the view
+model, plus the confirm's view model for I1c. None conflicts with this design. Three are refined below, each marked
+**(refinement)**. Because nothing ships `AVM1` (it is first built in A0b), **A0b builds `AVM2` directly**. `AVM1`
+stays above as the version history.
+
+1. **Rights and scope in every entry.**
+   - `rights` (`u16`): the file rights lent (`FileRights` bits); 0 when nothing was lent.
+   - `scope` (`u8`): 0 this request, 1 this turn, 2 standing, and **(refinement)** `0xFF` for an entry that has no
+     scope: an undo entry, or a refusal before any lend.
+2. **Live lends as entries.** A cap lent for this request or turn is a kind-2 entry with scope 0 or 1 and outcome
+   "active". It leaves the view model when the WM revokes it (at `OP_PERMISSION_DONE`, the turn's end, or a hand
+   revoke). Since A0a lends one cap at a time, there is at most one such entry until turns land.
+3. **`revoke(grant) -> Revoked | NotFound`.** **(refinement)** It takes the grant's identity, not a log sequence:
+   (scope kind, path, rights). The record (`grants.json` v1) doesn't carry log sequence numbers, and entries written
+   before the log existed have none. Each view-model entry still carries the `log_seq` of the record that made it
+   when there is one, so Seat M can show it.
+   - A standing grant: the WM removes the record entry and revokes any cap derived from it.
+   - A live lend: the WM revokes the cap now, and Arthur's action in progress gets `EACCES`.
+
+   Either way the WM logs `GrantRevoked` with turn 0 and returns the result Seat M draws from. Revoking a grant
+   that is already gone returns `NotFound`.
+4. **The vault's state as plain data:** `NotSetUp`, `Locked`, or `Unlocked { since_s }`.
+   - **(refinement)** By J.c.'s answer (§6 Q5), `since_s` is the owner's sign-in time: the vault unlocks with
+     sign-in and locks with the lock screen.
+   - The WM sets it at sign-in, lock, unlock and sign-out. It is `NotSetUp` until ADR-075's Phase B exists.
+   - Never anything from inside the vault (no names, no counts).
+
+**`AVM2` layout.** Little-endian; a 44-byte header, then the path, then the intent text:
+
+| Offset | Size | Field | Values |
+|---|---|---|---|
+| 0 | 4 | magic | `AVM2` |
+| 4 | 2 | version | 2 |
+| 6 | 1 | kind | 1 action, 2 grant (standing or live), 3 undo |
+| 7 | 1 | outcome | as `AVM1` |
+| 8 | 8 | turn | as `AVM1` |
+| 16 | 8 | log_seq | as `AVM1` (0 when the entry has no record) |
+| 24 | 8 | time_s | as `AVM1` |
+| 32 | 2 | action | as `AVM1`, plus 4 undo |
+| 34 | 2 | rights | `FileRights` bits lent; 0 none |
+| 36 | 1 | scope | 0 this request, 1 this turn, 2 standing, `0xFF` none |
+| 37 | 1 | reserved | zero |
+| 38 | 2 | path_len | bytes of path |
+| 40 | 2 | intent_len | bytes of intent text |
+| 42 | 2 | reserved | zero; a reader rejects non-zero |
+| 44 | path_len + intent_len | path, intent | UTF-8 |
+
+**Worked example**, laid out by hand: a standing grant (kind 2, active), read (`rights` 1), from turn 3, made by NAL1
+record 17, at 2026-12-04 04:00:00 UTC (1796356800 = `0x6B123AC0`), for `/neofs/todo.txt` with the intent
+"read /neofs/todo.txt". 79 bytes:
+
+```
+0000: 41 56 4d 32 02 00 02 00 03 00 00 00 00 00 00 00   "AVM2", v2, grant, active, turn 3
+0010: 11 00 00 00 00 00 00 00 c0 3a 12 6b 00 00 00 00   log_seq 17, time 1796356800
+0020: 01 00 01 00 02 00 0f 00 14 00 00 00 2f 6e 65 6f   read, rights 1, standing, reserved, path 15, intent 20, reserved, "/neo"
+0030: 66 73 2f 74 6f 64 6f 2e 74 78 74 72 65 61 64 20   "fs/todo.txt" "read "
+0040: 2f 6e 65 6f 66 73 2f 74 6f 64 6f 2e 74 78 74      "/neofs/todo.txt"
+```
+
+The KAT asserts the encode and the decode of this entry, plus the rejections:
+- a wrong magic, or a version other than 2;
+- either reserved field non-zero;
+- a scope outside {0, 1, 2, `0xFF`};
+- lengths past the end, or invalid UTF-8.
+
+**The confirm's view model (for I1c), next to A5.1's matcher**, in the same `no_std` crate. It holds:
+- `act`: the act kind (pay, send, delete, submit/enroll);
+- `fields`: for each material field, its name, `said` (the value in the owner's turn, or none), `about_to` (the value
+  in the structured act) and whether they match;
+- `reason`: which case fired:
+  - (a) the verb wasn't named;
+  - (b) the field names that didn't match;
+  - (c) with its source: no turn, a stale turn, a page, a file, a message, or Arthur's memory.
+
+Its values come only from the WM's matcher. Never from Arthur's words: `about_to` is the act's own field, and `said`
+is the owner's own text. Seat L owns what each value means; Seat M draws them. Its KATs are A5.1's three families,
+asserting the view model each case produces.
+
+
 ## 5. Prior-art survey
 
 Checked 2026-12-04. Design and format only: **no code is borrowed in Phase 1.** Where code might be taken later,
