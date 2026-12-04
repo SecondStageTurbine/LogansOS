@@ -185,23 +185,23 @@ the card.
 | `FilesNameSlash` | A name can't contain /. | Un nombre no puede contener /. | F1a. |
 | `FilesNameControl` | A name can't contain control characters. | Un nombre no puede contener caracteres de control. | F1a. |
 | `FilesNameDot` | A name can't be . or .. | Un nombre no puede ser . ni .. | F1a. Ends without a period after "..", which is the name itself. |
-| `FilesErrStale` | That folder moved or was removed. This is the nearest one above it. | Esa carpeta se movió o se eliminó. Esta es la más cercana por encima. | F1a. Shown after Files falls back to an ancestor (Muse's path-binding case). "la más cercana por encima": the nearest folder above. |
+| `FilesErrStale` | That folder moved or was removed. Open the nearest folder above it. | Esa carpeta se movió o se eliminó. Abre la carpeta más cercana por encima. | F1a. Shown after Files falls back to an ancestor (Muse's path-binding case). "la carpeta más cercana por encima": the nearest folder above. Wording per Chad's #114 review. |
 | `FilesErrExists` | Something here already has that name. | Ya hay algo aquí con ese nombre. | F1a. |
 | `FilesErrNotEmpty` | That folder isn't empty. Empty it first. | Esa carpeta no está vacía. Vacíala primero. | F1a. "Vacíala primero": empty it (the folder) first. |
 | `FilesErrNoSpace` | There isn't enough space on the disk. | No hay espacio suficiente en el disco. | F1a. |
 | `FilesErrRefused` | That isn't allowed here. | Eso no está permitido aquí. | F1a. |
 | `FilesErrFolderFull` | This folder is full: {} items at most. | Esta carpeta está llena: {} elementos como máximo. | F1a. |
 | `FilesErrNotFound` | That item is gone; the list is up to date now. | Ese elemento ya no está; la lista ya está al día. | F1a. |
-| `FilesErrBusy` | The system needs that item, so it stays. | El sistema necesita ese elemento, así que se queda. | F1a. |
+| `FilesErrBusy` | That item is in use by the system, so it can't be changed. | Ese elemento está en uso por el sistema, así que no se puede cambiar. | F1a. Wording per Chad's #114 review. |
 | `FilesErrRetry` | The disk was busy. Try again. | El disco estaba ocupado. Inténtalo de nuevo. | F1a. |
 | `FilesErrIo` | The disk couldn't do that. | El disco no pudo hacerlo. | F1a. |
 | `FilesErrInvalid` | That can't be done here; the disk may be full. | Eso no se puede hacer aquí; puede que el disco esté lleno. | F1a. F0 reports no space, a folder too deep and a bad move with one error; the message names the likely one. |
 | `FilesErrOther` | That didn't work (error {}). | No funcionó (error {}). | F1a. `(error -38)` stays; only the words are translated. |
-| `FilesRootUnavailable` | Files can't read its folders right now. | Archivos no puede leer sus carpetas ahora. | F1a. |
+| `FilesRootUnavailable` | The Files app can't read its folders right now. | La app Archivos no puede leer sus carpetas ahora. | F1a. Wording per Chad's #114 review. |
 | `FilesCopied` | Copied. Open a folder and paste it there. | Copiado. Abre una carpeta y pégalo ahí. | F1a. |
 | `FilesCopyTooBig` | Only files up to {} KB copy for now. Nothing was copied. | Por ahora solo se copian archivos de hasta {} KB. No se copió nada. | F1a. The MVP's 32 KB copy limit. |
 | `FilesCopyNotFile` | Only files copy for now, not folders. | Por ahora solo se copian archivos, no carpetas. | F1a. |
 | `FilesPasted` | Pasted. | Pegado. | F1a. |
 | `FilesNothingToPaste` | Copy a file first. | Copia un archivo primero. | F1a. |
-| `FilesNoApp` | No app opens this. | Ninguna app abre esto. | F1a. "app" stays, as in PowerWarning. |
+| `FilesNoApp` | No app can open this. | Ninguna app puede abrir esto. | F1a. Wording per Chad's #114 review. "app" stays, as in PowerWarning. |
 | `FilesModelArthur` | Models are Arthur's; no app opens them. | Los modelos son de Arthur; ninguna app los abre. | F1a. Models are Arthur's (`.neom`). |

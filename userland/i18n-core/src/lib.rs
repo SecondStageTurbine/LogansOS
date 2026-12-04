@@ -575,8 +575,8 @@ pub mod files {
         FilesNameControl = "A name can't contain control characters.",
             "Un nombre no puede contener caracteres de control.";
         FilesNameDot = "A name can't be . or ..", "Un nombre no puede ser . ni ..";
-        FilesErrStale = "That folder moved or was removed. This is the nearest one above it.",
-            "Esa carpeta se movió o se eliminó. Esta es la más cercana por encima.";
+        FilesErrStale = "That folder moved or was removed. Open the nearest folder above it.",
+            "Esa carpeta se movió o se eliminó. Abre la carpeta más cercana por encima.";
         FilesErrExists = "Something here already has that name.", "Ya hay algo aquí con ese nombre.";
         FilesErrNotEmpty = "That folder isn't empty. Empty it first.",
             "Esa carpeta no está vacía. Vacíala primero.";
@@ -588,16 +588,16 @@ pub mod files {
             "Esta carpeta está llena: {} elementos como máximo.";
         FilesErrNotFound = "That item is gone; the list is up to date now.",
             "Ese elemento ya no está; la lista ya está al día.";
-        FilesErrBusy = "The system needs that item, so it stays.",
-            "El sistema necesita ese elemento, así que se queda.";
+        FilesErrBusy = "That item is in use by the system, so it can't be changed.",
+            "Ese elemento está en uso por el sistema, así que no se puede cambiar.";
         FilesErrRetry = "The disk was busy. Try again.", "El disco estaba ocupado. Inténtalo de nuevo.";
         FilesErrIo = "The disk couldn't do that.", "El disco no pudo hacerlo.";
         FilesErrInvalid = "That can't be done here; the disk may be full.",
             "Eso no se puede hacer aquí; puede que el disco esté lleno.";
         /// The argument is the (negative) errno.
         FilesErrOther = "That didn't work (error {}).", "No funcionó (error {}).";
-        FilesRootUnavailable = "Files can't read its folders right now.",
-            "Archivos no puede leer sus carpetas ahora.";
+        FilesRootUnavailable = "The Files app can't read its folders right now.",
+            "La app Archivos no puede leer sus carpetas ahora.";
         FilesCopied = "Copied. Open a folder and paste it there.",
             "Copiado. Abre una carpeta y pégalo ahí.";
         /// The argument is the limit in KB (32).
@@ -607,7 +607,7 @@ pub mod files {
             "Por ahora solo se copian archivos, no carpetas.";
         FilesPasted = "Pasted.", "Pegado.";
         FilesNothingToPaste = "Copy a file first.", "Copia un archivo primero.";
-        FilesNoApp = "No app opens this.", "Ninguna app abre esto.";
+        FilesNoApp = "No app can open this.", "Ninguna app puede abrir esto.";
         FilesModelArthur = "Models are Arthur's; no app opens them.",
             "Los modelos son de Arthur; ninguna app los abre.";
     }

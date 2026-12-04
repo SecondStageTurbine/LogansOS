@@ -962,7 +962,10 @@ fn opening_a_file_returns_the_request_and_holds_nothing_for_it() {
     );
     select(&mut files, "pic.png");
     assert_eq!(files.handle(Input::Open), Effect::None);
-    assert_eq!(files.note().unwrap().text(Lang::En), "No app opens this.");
+    assert_eq!(
+        files.note().unwrap().text(Lang::En),
+        "No app can open this."
+    );
     select(&mut files, "m.neom");
     assert_eq!(files.handle(Input::Open), Effect::None);
     assert_eq!(
@@ -990,7 +993,7 @@ fn rename_away_falls_back_to_the_nearest_ancestor() {
     assert_eq!(note(&files), Some(Msg::FilesErrStale));
     assert_eq!(
         view(&files).message.as_deref(),
-        Some("That folder moved or was removed. This is the nearest one above it.")
+        Some("That folder moved or was removed. Open the nearest folder above it.")
     );
     assert_eq!(files.fs().open_handles(), 1);
     // Any operation finds it the same way, not just a refresh.
