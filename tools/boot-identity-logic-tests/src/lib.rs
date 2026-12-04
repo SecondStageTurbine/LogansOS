@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Host KATs for `kernel/src/boot_identity_logic.rs` (OT-123): the `cpu:` and
+//! Host KATs for `kernel/src/drivers/fb/identity_logic.rs` (OT-123): the `cpu:` and
 //! `fb:` boot-identity lines.
 //!
 //! Oracles written out by hand, not computed from the code under test:
@@ -16,7 +16,7 @@
 
 #![allow(dead_code)]
 
-#[path = "../../../kernel/src/boot_identity_logic.rs"]
+#[path = "../../../kernel/src/drivers/fb/identity_logic.rs"]
 mod boot_identity_logic;
 
 #[cfg(test)]

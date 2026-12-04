@@ -2,7 +2,8 @@
 //! OT-123 (docs/THINK-2026-12-04-lenovo-80e3-bringup.md §5 items 2(a), 5): the
 //! boot-identity lines, printed once the fb progress console is up so a photo
 //! of the screen carries them. Pure formatting over raw CPUID words and the
-//! Limine framebuffer fields; host-tested by `tools/boot-identity-logic-tests`.
+//! Limine framebuffer fields; host-tested by `tools/boot-identity-logic-tests`. Printed by
+//! `fb::log_identity`, from `progress::start`.
 //!
 //! - `cpu:` names the vendor, family/model/stepping and the feature bits the
 //!   THINK's audit turns on (x2APIC, TSC-deadline, RDRAND, SMEP/SMAP, XSAVE,

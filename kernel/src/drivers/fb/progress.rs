@@ -61,6 +61,7 @@ pub fn start() {
         cols,
         rows
     );
+    super::log_identity();
 }
 
 /// Stop mirroring (another drawer, or the desktop session, owns the
