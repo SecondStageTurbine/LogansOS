@@ -237,9 +237,9 @@ macro_rules! typed {
 /// `login_arthur_permission` (L1.3a; A0a: the prompt is the file picker),
 /// boot 1: the account; `hi` to Home launches Arthur; then Arthur's actions
 /// and the WM's picker: a pick for this request (Enter), Esc, the same read
-/// again (remembered), a pick "whenever" (Space, Enter), a write
-/// (read-only), a pick of another file than the one Arthur suggested, and
-/// Super+L while a picker is up.
+/// again (remembered), a pick "whenever" (Space, Enter), a write and its
+/// undo, a pick of another file than the one Arthur suggested, and Super+L
+/// while a picker is up.
 const PERMISSION1: &[SerialScriptStep] = &[
     step(b"LOGIN prompt=name", b"ada\n"),
     step(b"LOGIN prompt=choose", P1),
@@ -274,8 +274,18 @@ const PERMISSION1: &[SerialScriptStep] = &[
         b"PERMISSION picker action=read path=/neofs/todo.txt",
         PICK_WHENEVER,
     ),
-    step(b"PERMISSION done", b"\x80write /neofs/notes.txt hello\n"),
-    step(b"PERMISSION refused reason=read-only", b"\x80escapeprobe\n"),
+    // A0a (J.c.: writes "with undo"): a write through the picker (edit
+    // mode), undone from the WM's copy, read back, and a second undo with
+    // nothing left.
+    step(b"PERMISSION done", b"\x80write /neofs/todo.txt hello\n"),
+    step(
+        b"PERMISSION picker action=change path=/neofs/todo.txt",
+        PICK_ONCE,
+    ),
+    step(b"PERMISSION done", b"\x80undo\n"),
+    step(b"PERMISSION undone", READ_TODO),
+    step(b"PERMISSION done", b"\x80undo\n"),
+    step(b"PERMISSION undo nothing", b"\x80escapeprobe\n"),
     // #248 bounce F2: the keyboard on the WM's own focus (Super+Escape) when
     // the prompt comes up; answered, it must stay there.
     step(b"DESKTOP arthur escape probe armed", &[HMP_SUPER_ESCAPE]),
@@ -1424,9 +1434,21 @@ fn arthur_permission(
             "DESKTOP arthur permission action=read path=/neofs/todo.txt status=30 always",
             "DESKTOP arthur action outcome=8",
             "PERMISSION done outcome=0 revoked=1",
-            // Read-only: a write is refused before any prompt.
-            "PERMISSION refused reason=read-only action=change path=/neofs/notes.txt",
-            "DESKTOP arthur permission action=change path=/neofs/notes.txt status=32",
+            // A0a: a write (edit mode) is lent with the WM's copy kept;
+            // `undo` puts todo.txt back ("call ada", 8 bytes, where the write
+            // left "hello", 5); a second undo has nothing to undo.
+            "PERMISSION picker action=change path=/neofs/todo.txt",
+            "PERMISSION picked path=/neofs/todo.txt standing=0",
+            "PERMISSION answer=once action=change path=/neofs/todo.txt",
+            "DESKTOP arthur action outcome=5",
+            "PERMISSION done outcome=0 revoked=1",
+            "PERMISSION undone action=undo path=/neofs/todo.txt",
+            "DESKTOP arthur permission action=undo path=/ status=34",
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "DESKTOP arthur action outcome=8",
+            "PERMISSION done outcome=0 revoked=1",
+            "PERMISSION undo nothing action=undo path=-",
+            "DESKTOP arthur permission action=undo path=/ status=35",
             // #248 bounce F2: escaped (Super+Escape), an answered prompt
             // leaves the keyboard on the WM's own focus; Enter gives it back.
             "DESKTOP arthur escape probe armed",
@@ -1495,7 +1517,7 @@ fn arthur_permission(
             "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],
-        "boot 1: a pick for this request lends a cap the WM revokes after the action, Esc is remembered, a pick whenever is recorded, the picked file (not Arthur's suggestion) is what is lent, a write is refused in read-only mode, an escaped prompt keeps the keyboard on the WM (escaped before the request or while the WM waits for its path), a request stalled on its path or its intent can't keep the lock out, another surface's request and done are refused, an Always the full record can't hold is a once, and the lock denies a prompt",
+        "boot 1: a pick for this request lends a cap the WM revokes after the action, Esc is remembered, a pick whenever is recorded, the picked file (not Arthur's suggestion) is what is lent, a write is lent with the WM's copy kept and undone from it, an escaped prompt keeps the keyboard on the WM (escaped before the request or while the WM waits for its path), a request stalled on its path or its intent can't keep the lock out, another surface's request and done are refused, an Always the full record can't hold is a once, and the lock denies a prompt",
     )?;
     // L2.1: the WM's action log, recomputed record by record (the boot test
     // pins the clock to 0, so the bytes are fixed).
@@ -1518,12 +1540,7 @@ fn arthur_permission(
         "",
         "",
     );
-    let (n, t, l, w) = (
-        "/neofs/notes.txt",
-        "/neofs/todo.txt",
-        "/neofs/docs/",
-        "/neofs/notes.txt",
-    );
+    let (n, t, l) = ("/neofs/notes.txt", "/neofs/todo.txt", "/neofs/docs/");
     let (rn, rt) = ("read /neofs/notes.txt", "read /neofs/todo.txt");
     use action_log_core::Kind::*;
     log.push(Asked, 1, 0, n, rn);
@@ -1547,12 +1564,20 @@ fn arthur_permission(
     log.push(Asked, 1, 0, t, rt);
     log.push(AllowedAlways, 1, 0, t, rt);
     log.push(Done, 1, 0, t, rt);
+    // A0a: the write, its undo, the read back, the empty undo.
+    let rw = "write /neofs/todo.txt hello";
+    log.push(Asked, 3, 0, t, rw);
+    log.push(AllowedOnce, 3, 0, t, rw);
+    log.push(Done, 3, 0, t, rw);
+    log.push(Undone, 4, 0, t, "undo");
+    log.push(LentFromRecord, 1, 0, t, rt);
+    log.push(Done, 1, 0, t, rt);
     log.push(
         Refused,
-        3,
-        action_log_core::REFUSED_READ_ONLY,
-        w,
-        "write /neofs/notes.txt hello",
+        4,
+        action_log_core::REFUSED_NOTHING_TO_UNDO,
+        "",
+        "undo",
     );
     // #248 bounce F2's escaped read (the stall, refused before its path is
     // read, adds nothing).
@@ -1602,9 +1627,9 @@ fn arthur_permission(
             scenario.name
         ));
     }
-    if serial.matches("PERMISSION picker action=").count() != 11 {
+    if serial.matches("PERMISSION picker action=").count() != 12 {
         return Err(format!(
-            "`{}` boot 1: eleven pickers expected (once, deny, the unlogged Always and its retry, always, the two escaped reads, the full record's two, the other file picked, the locked list)",
+            "`{}` boot 1: twelve pickers expected (once, deny, the unlogged Always and its retry, always, the write, the two escaped reads, the full record's two, the other file picked, the locked list)",
             scenario.name
         ));
     }

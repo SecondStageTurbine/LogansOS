@@ -92,6 +92,14 @@ pub const STATUS_PERMISSION_DENIED: u32 = 31;
 pub const STATUS_PERMISSION_READ_ONLY: u32 = 32;
 #[cfg(any(feature = "atrium-permission", test))]
 pub const STATUS_PERMISSION_PATH: u32 = 33;
+/// A0a (THINK-2026-12-04-arthur-acts §A0.1, J.c.: writes "with undo"): an
+/// [`PERMISSION_UNDO`] put back what Arthur's last write changed; nothing is
+/// lent.
+#[cfg(any(feature = "atrium-permission", test))]
+pub const STATUS_PERMISSION_UNDONE: u32 = 34;
+/// A0a: there was no write of Arthur's left to undo.
+#[cfg(any(feature = "atrium-permission", test))]
+pub const STATUS_PERMISSION_NOTHING_TO_UNDO: u32 = 35;
 /// The longest path an `OP_PERMISSION` names.
 #[cfg(any(feature = "atrium-permission", test))]
 pub const PERMISSION_PATH_MAX: usize = 255;
@@ -102,6 +110,11 @@ pub const PERMISSION_READ: u16 = 1;
 pub const PERMISSION_LIST: u16 = 2;
 #[cfg(any(feature = "atrium-permission", test))]
 pub const PERMISSION_WRITE: u16 = 3;
+/// A0a: undo Arthur's last write. The WM does it from its own copy (taken
+/// before it lent the write); nothing is lent, and the path sent (one byte,
+/// `/`) is ignored.
+#[cfg(any(feature = "atrium-permission", test))]
+pub const PERMISSION_UNDO: u16 = 4;
 
 /// Whether `opcode` is a request verb compiled into this build.
 const fn is_request_opcode(opcode: u16) -> bool {
@@ -758,7 +771,7 @@ pub fn decode_request(input: &[u8]) -> Result<(Header, Request), ProtocolError> 
         OP_PERMISSION => {
             let (action, path_len) = (get_u16(input, 48), get_u16(input, 50));
             let intent_len = get_u16(input, 52);
-            if !(PERMISSION_READ..=PERMISSION_WRITE).contains(&action)
+            if !(PERMISSION_READ..=PERMISSION_UNDO).contains(&action)
                 || path_len == 0
                 || usize::from(path_len) > PERMISSION_PATH_MAX
                 || usize::from(intent_len) > PERMISSION_PATH_MAX

@@ -11,25 +11,40 @@
 //! - `write <path> <text>`: replace the file with `<text>` (only when the
 //!   WM's session allows writes; read-only by default, THINK D7).
 //!
+//! - `undo`, alone on the line: put back what Arthur's last write changed
+//!   (A0a; the WM does it from its own copy).
+//!
 //! Anything else is not an action and goes to the model as before.
 
 /// One desktop action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopAction<'a> {
-    Read { path: &'a str },
-    List { path: &'a str },
-    Write { path: &'a str, text: &'a str },
+    Read {
+        path: &'a str,
+    },
+    List {
+        path: &'a str,
+    },
+    Write {
+        path: &'a str,
+        text: &'a str,
+    },
+    /// A0a: undo Arthur's last write.
+    Undo,
 }
 
 /// The atrium `OP_PERMISSION` action ids (`PERMISSION_READ` and so on).
 pub const READ: u16 = 1;
 pub const LIST: u16 = 2;
 pub const WRITE: u16 = 3;
+pub const UNDO: u16 = 4;
 
 impl<'a> DesktopAction<'a> {
     pub fn path(&self) -> &'a str {
         match *self {
             Self::Read { path } | Self::List { path } | Self::Write { path, .. } => path,
+            // The WM's copy names the file; `/` is only the one byte sent.
+            Self::Undo => "/",
         }
     }
 
@@ -39,6 +54,7 @@ impl<'a> DesktopAction<'a> {
             Self::Read { .. } => READ,
             Self::List { .. } => LIST,
             Self::Write { .. } => WRITE,
+            Self::Undo => UNDO,
         }
     }
 }
@@ -46,6 +62,9 @@ impl<'a> DesktopAction<'a> {
 /// The action a line asks for, or `None` (not an action: chat).
 pub fn parse(line: &str) -> Option<DesktopAction<'_>> {
     let line = line.trim();
+    if line == "undo" {
+        return Some(DesktopAction::Undo);
+    }
     let (verb, rest) = line.split_once(' ')?;
     let rest = rest.trim_start();
     let (path, tail) = match rest.split_once(' ') {

@@ -1241,9 +1241,20 @@ mod tests {
             (
                 protocol::PERMISSION_READ,
                 protocol::PERMISSION_LIST,
-                protocol::PERMISSION_WRITE
+                protocol::PERMISSION_WRITE,
+                protocol::PERMISSION_UNDO
             ),
-            (1, 2, 3)
+            (1, 2, 3, 4)
+        );
+        // A0a: undo (action 4) decodes; action 5 is the first refused.
+        let mut undo = fixture;
+        undo[48..50].copy_from_slice(&[0x04, 0x00]);
+        assert_eq!(
+            protocol::decode_request(&undo[..64]).unwrap().1,
+            protocol::Request::Permission(protocol::Permission {
+                action: protocol::PERMISSION_UNDO,
+                ..request
+            })
         );
         let (encoded, len) =
             protocol::encode_request(REQUEST_ID, protocol::Request::Permission(request));
@@ -1255,7 +1266,7 @@ mod tests {
         );
         for (at, bytes, what) in [
             (48usize, &[0x00u8, 0x00][..], "action 0"),
-            (48, &[0x04, 0x00][..], "action 4"),
+            (48, &[0x05, 0x00][..], "action 5"),
             (50, &[0x00, 0x00][..], "path_len 0"),
             (50, &[0x00, 0x01][..], "path_len 256"),
             (52, &[0x00, 0x01][..], "intent_len 256"),
@@ -1301,6 +1312,13 @@ mod tests {
                 protocol::PERMISSION_PATH_MAX
             ),
             (0, 30, 31, 32, 33, 255)
+        );
+        assert_eq!(
+            (
+                protocol::STATUS_PERMISSION_UNDONE,
+                protocol::STATUS_PERMISSION_NOTHING_TO_UNDO
+            ),
+            (34, 35)
         );
     }
 

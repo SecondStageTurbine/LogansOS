@@ -9,8 +9,8 @@ use crate::desktop_action_logic::{DesktopAction, LIST, READ};
 use crate::showcase_surface::ArthurSurface;
 use alloc::vec::Vec;
 use libneo::atrium_protocol::{
-    STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED_ALWAYS, STATUS_PERMISSION_PATH,
-    STATUS_PERMISSION_READ_ONLY,
+    STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED_ALWAYS, STATUS_PERMISSION_NOTHING_TO_UNDO,
+    STATUS_PERMISSION_PATH, STATUS_PERMISSION_READ_ONLY, STATUS_PERMISSION_UNDONE,
 };
 use libneo::{CapRights, FileHandle, FileRights, meta_rights};
 
@@ -61,6 +61,17 @@ pub fn respond(
     reply.clear();
     let (status, lent) = surface.permission(kind, asked, intent, rights(kind))?;
     log_answer(kind, asked, status);
+    // A0a: an undo lends nothing; the WM did it (or had nothing to undo).
+    if action == DesktopAction::Undo {
+        reply.extend_from_slice(match status {
+            STATUS_PERMISSION_UNDONE => &b"Very good. I've put back what I last changed."[..],
+            STATUS_PERMISSION_NOTHING_TO_UNDO => b"There's nothing of mine to undo.",
+            STATUS_PERMISSION_READ_ONLY => b"I can only read for now, so there's nothing to undo.",
+            STATUS_PERMISSION_DENIED => b"Not while the screen is locked.",
+            _ => b"I couldn't undo that.",
+        });
+        return Ok(());
+    }
     let Some((cap, picked)) = lent else {
         let path = asked;
         reply.extend_from_slice(match status {
@@ -117,7 +128,14 @@ pub fn respond(
             n
         }
         DesktopAction::Write { text, .. } => {
-            let n = libneo::sys_write(file.0, text.as_ptr(), text.len());
+            let mut n = libneo::sys_write(file.0, text.as_ptr(), text.len());
+            // "Replace the file with <text>": it ends where the text does.
+            if n >= 0 {
+                let cut = libneo::sys_ftruncate(file, n as u64);
+                if cut < 0 {
+                    n = cut;
+                }
+            }
             if n >= 0 {
                 reply.extend_from_slice(b"Wrote ");
                 push_num(reply, n as u64);
@@ -127,6 +145,8 @@ pub fn respond(
             }
             n
         }
+        // Answered above, before any cap.
+        DesktopAction::Undo => 0,
     };
     crate::stage_b_log_bytes(b"DESKTOP arthur action outcome=");
     crate::stage_b_log_i64(outcome);
