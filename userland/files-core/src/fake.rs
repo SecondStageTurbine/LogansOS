@@ -8,13 +8,20 @@
 //! - A folder holds at most 64 entries, names are at most 47 bytes, rename
 //!   never replaces, `unlink_at` takes only a file or an empty folder, and a
 //!   model can't be unlinked (`EISDIR`).
+//! - Errors are F0's errnos: a full folder, a name over 47 bytes and no space
+//!   are all `EINVAL` ([`FsError::Invalid`]), never `FolderFull`, `NameTooLong`
+//!   or `NoSpace`, so the KATs exercise Files' reading of `EINVAL`.
+//! - A file's bytes change only by [`Fs::replace`], whole, as W1's
+//!   `sys_file_replace` does: past 4 MiB or past the volume's room it fails
+//!   and the file is unchanged.
 //! - `readdir` returns entries in the order they were made (the disk's, not
 //!   sorted), `batch` at a time.
-//! - Any call can be made to fail once ([`FakeFs::fail_next`]), and a rename
+//! - Any call can be made to fail once ([`FakeFs::fail_next`]; a create is
+//!   its own [`Op::Create`]), and a rename
 //!   can report `ESTALE` after it commits ([`FakeFs::stale_after_rename`]),
 //!   as Muse's observation 2 describes.
 
-use crate::fs::{COPY_MAX, DirEntry, FOLDER_MAX, Fs, FsError, Kind, NAME_MAX, Rights, Stat};
+use crate::fs::{DirEntry, FOLDER_MAX, Fs, FsError, Kind, NAME_MAX, Rights, Stat};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,9 +41,14 @@ pub enum Op {
     Unlink,
     Rename,
     OpenFile,
+    /// An `open_file` with create (fails before the plain-open `OpenFile`).
+    Create,
     Read,
-    Write,
+    Replace,
 }
+
+/// `sys_file_replace`'s limit: 4 MiB a file.
+pub const REPLACE_MAX: usize = 4 * 1024 * 1024;
 
 pub struct FakeFs {
     root: Node,
@@ -45,7 +57,7 @@ pub struct FakeFs {
     pub batch: usize,
     fails: Vec<(Op, FsError)>,
     pub stale_after_rename: bool,
-    /// Bytes the volume can still take (for `NoSpace`).
+    /// Bytes the volume can still take (a replace past it is `EINVAL`).
     pub space: usize,
     /// Paths `unlink_at` and `rename_at` refuse with `EBUSY`.
     pub busy: Vec<Vec<String>>,
@@ -207,9 +219,8 @@ impl FakeFs {
     }
 
     fn check_name(name: &str) -> Result<(), FsError> {
-        if name.len() > NAME_MAX {
-            Err(FsError::NameTooLong)
-        } else if name.is_empty()
+        if name.len() > NAME_MAX
+            || name.is_empty()
             || name.contains('/')
             || name.contains('\0')
             || name == "."
@@ -297,7 +308,7 @@ impl Fs for FakeFs {
             return Err(FsError::Exists);
         }
         if kids.len() >= FOLDER_MAX {
-            return Err(FsError::FolderFull);
+            return Err(FsError::Invalid);
         }
         kids.push((String::from(name), Node::Dir(Vec::new())));
         self.log.push(alloc::format!("mkdir {path:?} {name}"));
@@ -362,7 +373,7 @@ impl Fs for FakeFs {
             return Err(FsError::Exists);
         }
         if from_dir != to_dir && dst_kids.len() >= FOLDER_MAX {
-            return Err(FsError::FolderFull);
+            return Err(FsError::Invalid);
         }
         let kids = self.dir_mut(&from_dir)?;
         let at = kids.iter().position(|(n, _)| n == name).unwrap();
@@ -384,7 +395,7 @@ impl Fs for FakeFs {
         create: bool,
         rights: Rights,
     ) -> Result<usize, FsError> {
-        self.injected(Op::OpenFile)?;
+        self.injected(if create { Op::Create } else { Op::OpenFile })?;
         let (name, parent) = path.split_last().ok_or(FsError::Refused)?;
         let kids = match self.node_mut(parent) {
             Some(Node::Dir(kids)) => kids,
@@ -399,7 +410,7 @@ impl Fs for FakeFs {
             None => {
                 Self::check_name(name)?;
                 if kids.len() >= FOLDER_MAX {
-                    return Err(FsError::FolderFull);
+                    return Err(FsError::Invalid);
                 }
                 if !rights.contains(Rights::WRITE) {
                     return Err(FsError::Refused);
@@ -430,27 +441,23 @@ impl Fs for FakeFs {
         Ok(n)
     }
 
-    fn write(&mut self, file: &usize, buf: &[u8]) -> Result<usize, FsError> {
-        self.injected(Op::Write)?;
-        let (path, pos) = self.files[*file].clone().expect("a closed file used");
+    fn replace(&mut self, file: &usize, buf: &[u8]) -> Result<(), FsError> {
+        self.injected(Op::Replace)?;
+        let (path, _) = self.files[*file].clone().expect("a closed file used");
         let space = self.space;
         let Some(Node::File { bytes, .. }) = self.node_mut(&path) else {
             return Err(FsError::Stale);
         };
-        // The ordinary write path: 32 KiB a file, and the volume's room.
-        let n = buf
-            .len()
-            .min(4096)
-            .min(COPY_MAX.saturating_sub(pos))
-            .min(space);
-        if n == 0 && !buf.is_empty() {
-            return Err(FsError::NoSpace);
+        // The old bytes' room comes back; one commit, whole or not at all.
+        let room = space.saturating_add(bytes.len());
+        if buf.len() > REPLACE_MAX || buf.len() > room {
+            return Err(FsError::Invalid);
         }
-        bytes.truncate(pos);
-        bytes.extend_from_slice(&buf[..n]);
-        self.space -= n;
-        self.files[*file].as_mut().unwrap().1 += n;
-        Ok(n)
+        *bytes = buf.to_vec();
+        self.space = room - buf.len();
+        self.log
+            .push(alloc::format!("replace {path:?} {} bytes", buf.len()));
+        Ok(())
     }
 
     fn close_dir(&mut self, dir: usize) {

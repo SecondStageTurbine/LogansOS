@@ -500,6 +500,7 @@ impl<F: Fs> Files<F> {
             Some(dir) => self.fs.mkdir_at(dir, &name),
             None => Err(FsError::Stale),
         };
+        let result = result.map_err(|e| self.full_or_invalid(e));
         self.finish(result, Some(&name));
     }
 
@@ -626,8 +627,23 @@ impl<F: Fs> Files<F> {
         self.finish(result.map(|_| ()), Some(&name));
     }
 
-    /// Read `src` (at most 32 KiB) and write it as `name` here: `Ok(false)`
-    /// when it is over the limit and nothing was written.
+    /// F0 returns `EINVAL` for a full folder (and for other things). After
+    /// one from `mkdir_at` or a paste's create, a fresh listing at 64 entries
+    /// says the folder was full: another process added the last entry since
+    /// Files listed it. Anything else stays `Invalid`.
+    fn full_or_invalid(&mut self, e: FsError) -> FsError {
+        if e != FsError::Invalid {
+            return e;
+        }
+        match self.read_listing() {
+            Ok(rows) if rows.len() >= FOLDER_MAX => FsError::FolderFull,
+            _ => FsError::Invalid,
+        }
+    }
+
+    /// Read `src` (at most 32 KiB, so up to 32 KiB + 1 to see growth) and
+    /// write it as `name` here with one replace: `Ok(false)` when it is over
+    /// the limit and nothing was written.
     fn copy_file(&mut self, src: &[String], name: &str) -> Result<bool, FsError> {
         let file = self.fs.open_file(src, false, Rights::READ)?;
         let mut bytes = vec![0u8; COPY_MAX + 1];
@@ -653,26 +669,25 @@ impl<F: Fs> Files<F> {
         }
         let mut dst = self.path.clone();
         dst.push(String::from(name));
-        let file = self.fs.open_file(&dst, true, Rights::WRITE)?;
-        let mut at = 0;
-        let wrote = loop {
-            if at == len {
-                break Ok(());
-            }
-            match self.fs.write(&file, &bytes[at..len]) {
-                Ok(0) => break Err(FsError::NoSpace),
-                Ok(n) => at += n,
-                Err(e) => break Err(e),
-            }
+        let file = match self.fs.open_file(&dst, true, Rights::WRITE) {
+            Ok(file) => file,
+            Err(e) => return Err(self.full_or_invalid(e)),
         };
+        let replaced = self.fs.replace(&file, &bytes[..len]);
         self.fs.close_file(file);
-        if wrote.is_err() {
-            // Leave no half copy behind.
+        if replaced.is_err() {
+            // The create committed an empty file: leave no destination.
             if let Some(dir) = self.dir.as_ref() {
                 let _ = self.fs.unlink_at(dir, name);
             }
         }
-        wrote.map(|()| true)
+        // At most COPY_MAX bytes, under the 4 MiB limit: EINVAL is no space.
+        replaced
+            .map_err(|e| match e {
+                FsError::Invalid => FsError::NoSpace,
+                e => e,
+            })
+            .map(|()| true)
     }
 
     /// End an operation: say what failed, and list the folder again (always).

@@ -3,9 +3,9 @@
 
 extern crate std;
 
-use crate::fake::{FakeFs, Op, p};
+use crate::fake::{FakeFs, Op, REPLACE_MAX, p};
 use crate::files::{Effect, Files, Input, Mode, Note, error_note, location, name_note};
-use crate::fs::{COPY_MAX, FOLDER_MAX, FsError, Kind, NAME_MAX, Rights};
+use crate::fs::{COPY_MAX, DIR_RIGHTS, FOLDER_MAX, Fs, FsError, Kind, NAME_MAX, Rights};
 use crate::name::{self, NameError};
 use crate::open_with::{
     EDITOR_RIGHTS, MODULE_EDITOR, OpenRequest, OpenWith, TEXT_EXTENSIONS, open_with,
@@ -76,6 +76,10 @@ fn errnos_map_to_f0s_error_set() {
         (-5, FsError::Io),
         (-22, FsError::Invalid),
         (-38, FsError::Other(-38)),
+        // F0 has no ENOSPC or ENAMETOOLONG: they fold into EINVAL. Were they
+        // ever returned, they'd say so with their number.
+        (-28, FsError::Other(-28)),
+        (-36, FsError::Other(-36)),
     ];
     for (errno, want) in table {
         assert_eq!(FsError::from_errno(errno), want, "errno {errno}");
@@ -771,13 +775,124 @@ fn a_source_that_grew_or_went_away_copies_nothing() {
 }
 
 #[test]
-fn a_copy_that_runs_out_of_space_leaves_no_half_copy() {
+fn a_failed_replace_leaves_no_destination() {
+    // The volume runs out of room: the replace fails with F0's EINVAL, and
+    // Files reads it as no space (a paste is at most 32 KiB, far under the
+    // replace's 4 MiB). The empty file the create made is removed.
     let mut files = files_with(|fs| fs.ext_file("s.txt", &vec![3; 9000]));
     files.fs_mut().space = 5000;
     files.handle(Input::Copy);
     files.handle(Input::Paste);
     assert_eq!(note(&files), Some(Msg::FilesErrNoSpace));
     assert_eq!(names(&files), ["s.txt"]);
+    assert_eq!(files.fs().open_handles(), 1);
+    let log = &files.fs().log;
+    assert_eq!(
+        log[log.len() - 2..],
+        [
+            String::from("create [\"s 2.txt\"]"),
+            String::from("unlink [] s 2.txt"),
+        ],
+        "one create, no replace committed, then the unlink"
+    );
+    // Any other failed replace also leaves nothing, with its own message.
+    files.fs_mut().space = usize::MAX;
+    files.fs_mut().fail_next(Op::Replace, FsError::Io);
+    files.handle(Input::Paste);
+    assert_eq!(note(&files), Some(Msg::FilesErrIo));
+    assert_eq!(names(&files), ["s.txt"]);
+    // And with room, one replace writes the whole file.
+    files.handle(Input::Paste);
+    assert_eq!(note(&files), Some(Msg::FilesPasted));
+    assert_eq!(files.fs().bytes("/s 2.txt"), Some(&vec![3; 9000][..]));
+    let replaces = files
+        .fs()
+        .log
+        .iter()
+        .filter(|l| l.starts_with("replace "))
+        .count();
+    assert_eq!(replaces, 1);
+}
+
+#[test]
+fn the_fake_returns_f0s_einval_for_full_long_and_no_space() {
+    let mut fs = FakeFs::new();
+    for i in 0..FOLDER_MAX {
+        fs.ext_file(&format!("f{i:02}"), b"");
+    }
+    fs.ext_mkdir("d");
+    let root = fs.open_dir(&p(""), DIR_RIGHTS).unwrap();
+    let d = fs.open_dir(&p("d"), DIR_RIGHTS).unwrap();
+    // The root holds 65 entries only because ext_ bypasses the rules.
+    assert_eq!(fs.mkdir_at(&root, "new"), Err(FsError::Invalid));
+    assert_eq!(
+        fs.open_file(&p("new"), true, Rights::WRITE).err(),
+        Some(FsError::Invalid)
+    );
+    let long = "x".repeat(NAME_MAX + 1);
+    assert_eq!(fs.mkdir_at(&d, &long), Err(FsError::Invalid));
+    let f = fs.open_file(&p("d/a"), true, Rights::WRITE).unwrap();
+    fs.space = 3;
+    assert_eq!(fs.replace(&f, b"four"), Err(FsError::Invalid));
+    assert_eq!(fs.bytes("/d/a"), Some(&b""[..]), "unchanged");
+    fs.space = usize::MAX;
+    assert_eq!(
+        fs.replace(&f, &vec![0; REPLACE_MAX + 1]),
+        Err(FsError::Invalid)
+    );
+    assert_eq!(fs.replace(&f, b"four"), Ok(()));
+    assert_eq!(fs.replace(&f, b"ab"), Ok(()));
+    assert_eq!(fs.bytes("/d/a"), Some(&b"ab"[..]), "whole, not appended");
+    fs.close_file(f);
+    fs.close_dir(d);
+    fs.close_dir(root);
+}
+
+#[test]
+fn another_process_fills_the_folder_after_files_listed_it() {
+    // Files lists 63 entries, so it calls; another process adds the 64th;
+    // F0 answers EINVAL, and the fresh listing says the folder is full.
+    let mut files = files_with(|fs| {
+        for i in 0..FOLDER_MAX - 1 {
+            fs.ext_file(&format!("f{i:02}"), b"x");
+        }
+    });
+    assert!(!files.full());
+    files.fs_mut().ext_file("late", b"x");
+    files.handle(Input::NewFolder);
+    assert_eq!(note(&files), Some(Msg::FilesErrFolderFull));
+    assert_eq!(files.rows().len(), FOLDER_MAX, "the listing was read again");
+    assert!(!files.fs().exists("/New folder"));
+
+    // The same race on a paste's create.
+    let mut files = files_with(|fs| {
+        for i in 0..FOLDER_MAX - 1 {
+            fs.ext_file(&format!("f{i:02}"), b"x");
+        }
+    });
+    select(&mut files, "f00");
+    files.handle(Input::Copy);
+    files.fs_mut().ext_file("late", b"x");
+    files.handle(Input::Paste);
+    assert_eq!(note(&files), Some(Msg::FilesErrFolderFull));
+    assert!(!files.fs().exists("/f00 2"));
+    assert_eq!(files.fs().open_handles(), 1);
+}
+
+#[test]
+fn an_einval_the_context_does_not_explain_stays_invalid() {
+    // Too deep (or anything else F0 folds into EINVAL) with room in the
+    // folder: neither full nor no space.
+    let mut files = files_with(|fs| fs.ext_file("s.txt", b"x"));
+    files.fs_mut().fail_next(Op::Mkdir, FsError::Invalid);
+    files.handle(Input::NewFolder);
+    assert_eq!(note(&files), Some(Msg::FilesErrInvalid));
+    files.handle(Input::Copy);
+    // The source opens and reads; the create fails.
+    files.fs_mut().fail_next(Op::Create, FsError::Invalid);
+    files.handle(Input::Paste);
+    assert_eq!(note(&files), Some(Msg::FilesErrInvalid));
+    assert!(!files.fs().exists("/s 2.txt"));
     assert_eq!(files.fs().open_handles(), 1);
 }
 

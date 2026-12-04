@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The directory trait, shaped like F0's calls (#106, `userland/libneo/src/lib.rs`
 //! at `7557b87e`): `sys_readdir`, `sys_stat_at`, `sys_mkdir_at`, `sys_unlink_at`,
-//! `sys_rename_at`, and the root-form `sys_open` of one path with given rights
+//! `sys_rename_at`, the root-form `sys_open` of one path with given rights
 //! (K1b has no `open_at` yet, so a file or folder is opened by its path under
-//! Files' scope). F1b's adapter onto libneo is one call per method plus
-//! [`FsError::from_errno`]; nothing here is richer than the syscalls.
+//! Files' scope), `sys_read`, and W1's `sys_file_replace` for a file's bytes
+//! (F0's `sys_write` reaches only stdout). F1b's adapter onto libneo is one
+//! call per method plus [`FsError::from_errno`]; nothing here is richer than
+//! the syscalls.
 //!
 //! **A handle binds a PATH, not a folder's identity** (Muse on #106,
 //! observation 1). The kernel resolves a directory handle's path at each call:
@@ -22,7 +24,9 @@ pub const NAME_MAX: usize = 47;
 /// The most entries a folder holds: one 4 KiB block of 64-byte dirents.
 pub const FOLDER_MAX: usize = 64;
 
-/// The largest file Files copies: the ordinary write path's limit.
+/// The largest file Files copies (THINK OT-88 §9: one buffer, one replace).
+/// It is far below `sys_file_replace`'s 4 MiB, so a replace of a copy that
+/// fails with `EINVAL` ran out of space.
 pub const COPY_MAX: usize = 32 * 1024;
 
 /// What an entry is: the `NeoDirentV1` / `StatAtV1` numbering.
@@ -87,6 +91,12 @@ impl Rights {
 pub const DIR_RIGHTS: Rights = Rights(Rights::LOOKUP.0 | Rights::READDIR.0 | Rights::WRITE.0);
 
 /// Why a call failed: F0's error set, by the errno each returns.
+///
+/// F0 folds a full folder, a name over 47 bytes, too deep a path and no space
+/// into one errno, `EINVAL`, and [`FsError::from_errno`] maps it to
+/// [`FsError::Invalid`]. [`crate::Files`] works out the meaning from context:
+/// `FolderFull` and `NoSpace` below come from that, and `NameTooLong` from
+/// its own name check. F0 never returns `ENOSPC` or `ENAMETOOLONG`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsError {
     /// `ESTALE`, or `ENOTDIR` on a directory handle: the handle's path no
@@ -96,17 +106,18 @@ pub enum FsError {
     Exists,
     /// `ENOTEMPTY`: only an empty folder is removed.
     NotEmpty,
-    /// The volume has no room. F0 folds this into `EINVAL`; the fake returns
-    /// it on its own so the message is tested.
+    /// The volume has no room: an `EINVAL` from the replace of a paste (at
+    /// most [`COPY_MAX`] bytes, so not the 4 MiB limit).
     NoSpace,
     /// `EACCES`, `EPERM`, `EISDIR` (a model or a symlink), `EXDEV`: the
     /// handle or the place doesn't allow it.
     Refused,
-    /// A name over [`NAME_MAX`] bytes. F0 returns `EINVAL`; Files checks the
-    /// name first, so this comes from the check (and the fake).
+    /// A name over [`NAME_MAX`] bytes: from Files' own name check (F0 returns
+    /// `EINVAL`).
     NameTooLong,
-    /// A folder at [`FOLDER_MAX`] entries. F0 returns `EINVAL`; Files checks
-    /// the listing first, so this comes from the check (and the fake).
+    /// A folder at [`FOLDER_MAX`] entries: from Files' check of its listing,
+    /// or an `EINVAL` from `mkdir_at` or a paste's create when a fresh
+    /// listing then shows 64 entries (another process added the last one).
     FolderFull,
     /// `ENOENT`: the entry is gone.
     NotFound,
@@ -117,8 +128,8 @@ pub enum FsError {
     Retry,
     /// `EIO`: the device failed.
     Io,
-    /// `EINVAL` that Files' own checks didn't predict: too deep, no space, or
-    /// a rename into itself.
+    /// `EINVAL` that the context doesn't explain: too deep, or a rename into
+    /// itself.
     Invalid,
     /// Any other errno.
     Other(i64),
@@ -198,8 +209,11 @@ pub trait Fs {
     ) -> Result<Self::File, FsError>;
     /// `sys_read`: bytes read, 0 at the end.
     fn read(&mut self, file: &Self::File, buf: &mut [u8]) -> Result<usize, FsError>;
-    /// `sys_write` through the ordinary (32 KiB) path: bytes written.
-    fn write(&mut self, file: &Self::File, buf: &[u8]) -> Result<usize, FsError>;
+    /// `sys_file_replace`: `bytes` become the file's whole content, in one
+    /// commit. `Ok`, or an error with the file unchanged; never a partial
+    /// write. F0: `EINVAL` past 4 MiB or with no space, `ESTALE` when another
+    /// handle replaced it first, `EACCES` without WRITE.
+    fn replace(&mut self, file: &Self::File, bytes: &[u8]) -> Result<(), FsError>;
     /// `sys_close` of a folder.
     fn close_dir(&mut self, dir: Self::Dir);
     /// `sys_close` of a file.
