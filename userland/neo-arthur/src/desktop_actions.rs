@@ -5,7 +5,7 @@
 //! lends a cap for that one action; Arthur acts through that cap alone, then
 //! reports (`OP_PERMISSION_DONE`) and the WM revokes it.
 
-use crate::desktop_action_logic::{DesktopAction, LIST, READ};
+use crate::desktop_action_logic::{DesktopAction, LIST, READ, UNDO};
 use crate::showcase_surface::ArthurSurface;
 use alloc::vec::Vec;
 use libneo::atrium_protocol::{
@@ -31,6 +31,7 @@ fn verb(kind: u16) -> &'static [u8] {
     match kind {
         READ => b"read",
         LIST => b"list",
+        UNDO => b"undo",
         _ => b"change",
     }
 }
