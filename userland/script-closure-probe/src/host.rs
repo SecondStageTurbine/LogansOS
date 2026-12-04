@@ -27,7 +27,8 @@ use net_traits::image_cache::{
 };
 use net_traits::request::CorsSettings;
 use net_traits::{CoreResourceMsg, FetchResponseMsg, ResourceThreads};
-use paint_api::{CrossProcessPaintApi, PaintMessage};
+use paint_api::display_list::PaintDisplayListInfo;
+use paint_api::{CrossProcessPaintApi, PaintMessage, SerializableDisplayListPayload};
 use pixels::RasterImage;
 use profile_traits::mem::Report;
 use script_traits::{
@@ -46,7 +47,7 @@ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use uuid::Uuid;
 use webrender_api::units::DeviceIntSize;
-use webrender_api::{FontInstanceKey, FontKey, IdNamespace, ImageKey};
+use webrender_api::{BuiltDisplayListDescriptor, FontInstanceKey, FontKey, IdNamespace, ImageKey};
 
 /// Print one numbered check; a failed one ends the process with its number.
 pub fn check(tag: &str, code: i32, what: &str, ok: bool) {
@@ -224,12 +225,29 @@ pub struct AddedFont {
     pub bundled: bool,
 }
 
+/// One display list layout sent, as S3 keeps it: its send stamp, its
+/// descriptor, and the two receivers its info and data arrive on.
+pub type KeptList = (
+    Instant,
+    BuiltDisplayListDescriptor,
+    GenericReceiver<PaintDisplayListInfo>,
+    GenericReceiver<SerializableDisplayListPayload>,
+);
+
 /// What layout sent to paint, recorded by the paint host (S2). S1 records the
 /// same and doesn't look at it.
 #[derive(Default)]
 pub struct PaintLog {
     /// When each `SendDisplayList` arrived.
     pub display_lists: Vec<Instant>,
+    /// Whether to keep each display list's descriptor and receivers for
+    /// drawing (S3). Off, they are dropped, as S1's and S2's hosts do.
+    pub keep_lists: bool,
+    /// The kept display lists, oldest first, each with its send stamp. The
+    /// info and data arrive on the receivers after `SendDisplayList`'s send
+    /// returns, so they are read later, outside the paint callback (L3's
+    /// rule, `neo-static-page` `lib.rs:54`).
+    pub kept: Vec<KeptList>,
     pub fonts: Vec<AddedFont>,
     /// Each font instance: its font's key and its size in px.
     pub instances: Vec<(FontKey, f32)>,
@@ -294,9 +312,25 @@ fn paint_api(log: Arc<Mutex<PaintLog>>) -> CrossProcessPaintApi {
                     let _ = reply.send(ImageKey::new(NAMESPACE, key()));
                 }
                 // The display list's info and data arrive on the two
-                // receivers after this message; nothing reads them yet (S3
-                // draws). Dropping them is how S1's host has always answered.
-                PaintMessage::SendDisplayList { .. } => log.display_lists.push(Instant::now()),
+                // receivers after this message. S1 and S2 drop them (how S1's
+                // host has always answered); S3 keeps them to draw.
+                PaintMessage::SendDisplayList {
+                    display_list_descriptor,
+                    display_list_info_receiver,
+                    display_list_data_receiver,
+                    ..
+                } => {
+                    let now = Instant::now();
+                    log.display_lists.push(now);
+                    if log.keep_lists {
+                        log.kept.push((
+                            now,
+                            display_list_descriptor,
+                            display_list_info_receiver,
+                            display_list_data_receiver,
+                        ));
+                    }
+                }
                 // A bundled font arrives by its `neo-font-store` name (our
                 // `LocalFontIdentifier::native_font_handle`).
                 PaintMessage::AddSystemFont(_painter, key, handle) => {
@@ -334,6 +368,12 @@ pub struct Observed {
     /// embedder send's stamp). S2's script logs right after its mutation, so
     /// this is check 7's anchor.
     pub console_at: Option<Instant>,
+    /// Every console message's send stamp, in the order of `console`.
+    pub console_stamps: Vec<Instant>,
+    /// When the host sent the script thread anything after `SpawnPipeline`
+    /// (S3's CP-58 discriminator: with none, only the script thread's own
+    /// timer can have asked for a rendering update).
+    pub sent_to_script: Vec<Instant>,
     /// When the script thread sent `LoadStatus::Complete` (its embedder
     /// send's stamp, not when the host polled it).
     pub complete_at: Option<Instant>,
@@ -505,6 +545,7 @@ impl Host {
                             pipeline,
                             DocumentActivity::FullyActive,
                         ));
+                    self.seen.sent_to_script.push(Instant::now());
                     println!("{tag} constellation->script: SetDocumentActivity(FullyActive)");
                 }
             }
@@ -528,6 +569,7 @@ impl Host {
                     EmbedderMsg::ShowConsoleApiMessage(_, level, text) => {
                         println!("{tag} console.{level:?}: {text}");
                         self.seen.console.push(text);
+                        self.seen.console_stamps.push(sent);
                         if self.seen.console_at.is_none() {
                             self.seen.console_at = Some(sent);
                         }

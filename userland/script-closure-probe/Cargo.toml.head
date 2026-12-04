@@ -36,6 +36,14 @@ path = "src/script_layout.rs"
 test = false
 bench = false
 
+# OT-61 S3a: the script thread's rendering loop, drawn by WebRender on SWGL
+# (src/script_render.rs; docs/THINK-2026-12-04-ot61-s3-render-loop.md).
+[[bin]]
+name = "script-render-probe"
+path = "src/script_render.rs"
+test = false
+bench = false
+
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
@@ -68,6 +76,11 @@ background_hang_monitor_api = { package = "servo-background-hang-monitor-api", v
 fonts = { package = "servo-fonts", version = "=0.8.0" }
 media = { package = "servo-media-thread", version = "=0.8.0" }
 crossbeam-channel = "=0.5.17"
+# S3a: L3's renderer, at the webrender Servo 0.8.0's graph has (0.70.1, patched
+# for the frame timestamp, third_party/ot61-browser/patched/webrender-0.70.1).
+webrender = { version = "=0.70.1", default-features = false, features = ["sw_compositor"] }
+swgl = "=0.70.0"
+gleam = "=0.15.1"
 
 # OT-61 S1: the QEMU scenario stages script-page-probe as a boot module; with
 # debug info the ELF is ~950 MiB (mozjs-smoke strips it the same way).

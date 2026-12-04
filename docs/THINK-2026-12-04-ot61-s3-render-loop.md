@@ -42,8 +42,12 @@ The frames are checked with hand-derived pixel probes first; only then is a fram
   delivered to the active focus as a kind-2 relative event (`kernel/src/atrium/focus.rs:507`); with one claimed, the
   WM gets kind-4 records and forwards kind-3 absolute, surface-local events to the client
   (`pointer_route_logic.rs`, `forward_record`). Both are real paths; D1 picks one.
-- **Drawing.** Servo 0.8.0's paint API names `webrender_api` 0.70.0, the version L3/L4 draw with
-  (`webrender` 0.70.0, `swgl` 0.70.0, vendored in `third_party/ot61-swgl`). L3's paint host reads a display list's
+- **Drawing.** Servo 0.8.0's paint API names `webrender_api` 0.70.0, the version L3/L4 draw with. Its graph needs
+  `webrender` **0.70.1** (`servo-malloc-size-of` asks for `^0.70.1`; L3 draws with 0.70.0), which S0-S2 only
+  compiled. Drawing with it needs L3's frame-time patch (std's `SystemTime::now` aborts in the browser bundle):
+  S3a carries it as `third_party/ot61-browser/patched/webrender-0.70.1`, the same two-file diff, which applies
+  unchanged because `internal_types.rs` and `profiler.rs` are identical in 0.70.0 and 0.70.1. `swgl` 0.70.0 is
+  ot61-swgl's patched copy. L3's paint host reads a display list's
   info and data from the two receivers that follow `SendDisplayList`, after the send returns (it can't inside the
   callback: `neo-static-page` `lib.rs:54`), and L4 adds the fonts and instances layout sent before drawing text.
 
@@ -91,7 +95,7 @@ S = const a=document.getElementById("a");
 The click is at (50, 50), inside `#a` before and after. **Ordering:** each frame is the first display list stamped
 after its anchor log (S2's `check7_logic::displayed_after`, reused). F1's anchor proves S2's deferred check: a
 list follows a post-load change. **Then the hash:** once every probe of a frame passes, the host prints the frame's
-FNV-1a hash; S3b records F2's as the regression value (L3's method). The probes are the oracle; the hash only guards
+FNV-1a hash; S3b records F2's as the regression value (S3's own hash: L3 checks every pixel and records none). The probes are the oracle; the hash only guards
 what they already proved.
 
 ## 5. Prior art and traps
@@ -123,7 +127,7 @@ scenario's grant.
 | Class | S3 | Discriminator |
 |---|---|---|
 | CP-14 lost wakeup | Touches: WebRender's threads and the script thread park on channels between frames | Every frame arrives; a lost wake is a hang whose last line names the message |
-| CP-58 a periodic rescuer hides a missing wake | **Touches** (S2 left it to S3): the 20 ms rendering timer and `setTimeout` | F1's printed delay against the 20 ms and 50 ms the page asks for; a large overshoot is reported, not retried |
+| CP-58 a periodic rescuer hides a missing wake | **Touches** (S2 left it to S3): the 20 ms rendering timer and `setTimeout` | Only the 20 ms timer's callback or a `TickAllAnimations` sets `needs_rendering_update` (`script_thread.rs:1086`, `:1935`), and the host sends no `TickAllAnimations`. S3a's check 8 requires F1 within 1 s of the timer's log **and** no host message to the script thread in between, so F1 can only have come from the 20 ms timer: if it stops firing, there is no F1 and the check fails. The delay is printed; a miss is reported, not retried |
 | CP-107 sequence condvar wake order | Touches: the renderer's and the script thread's neo-crt condvars | As S1-S2: C3c-2's guard; a hang names the wait |
 | CP-111 last reference dropped under a lock | Touches: the renderer's drop at exit | The exit check, with the shutdown order: script thread, renderer, font service |
 | CP-85 exit retires only the calling thread | Touches: exit with WebRender's threads alive | The kernel's exit-0 / frames-returned check |
