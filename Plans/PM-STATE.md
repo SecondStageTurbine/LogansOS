@@ -113,12 +113,11 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 510 | Prometheus | Backlog B-1/B-2, mail and news research | after 509 |
 
 
-| 513 | Depak | #176 BE211 DMA arena and domain design, containment read | queued |
 
 | 514 | Chad (Daybreak Blue) | #138 round-5 security re-check | queued |
 | 515 | Dexter | #138 round-5 diff re-check | queued |
 
-Relays 441-512 returned and are banked; the relay queue has each verdict.
+Relays 441-513 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -138,7 +137,7 @@ Dispatch the next the moment the previous lands:
 | #171 | OT-123 machine-wide device-isolation state (Seat K) | `b99b0336` | **Cleared and green** (Atlas 505, Chad 506; run 47461660845). Next after the #142+#163+#175 batch. |
 | #172 | OT-131 BE211 groundwork (Seat R) | `8e0db9cf` | **Fixing** (Jarvis 511): the probe's COMMAND write must not clear PCI status bits; validate the whole embedded PNVM stream; the DMA counts as conditional until justified. Dexter 512: probe safe; the photo table needs one ambiguity fixed and three rows added. |
 | #175 | OT-131 the pinned Intel BE211 firmware (Seat R) | `e8fde2cc` | PM-verified: the SHA-256 matches the fact-check's independent fetch; full licence, provenance, nothing loads it yet. Quick tier: lands in a shared batch with #142 and #163. |
-| #176 | OT-131 BE211 DMA arena and VT-d domain design (docs, Seat R) | (docs) | **Relay 513** (Depak). A third arena, `wifi_arena` (8 MiB), with its own domain, copying the graphics pattern. |
+| #176 | OT-131 BE211 DMA arena design (docs, Seat R) | (docs) | **Revising** (Depak 513: 5 of 6 fail). Its main finding opened **OT-132**: USB is never fenced under VT-d and `vtd` is in no product image. |
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
 | #168, #169, #170 | OT-123 EHCI E1, E2, E3 (Seat K) | `4f76b84d`, `e586cbf9`, `20da8276` | E1: all fixes but the isolation-state gate pushed (fenced buffer pointers, fatal status stops the controller, pages kept for the controller's life, the 64-bit layout bug fixed); quick tier running. The gate and the re-checks (Atlas, Depak) follow its rebase after #163 and #171 land. E2, E3 after E1. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
