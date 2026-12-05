@@ -56,7 +56,22 @@ publishes its census at boot and doesn't have this cost.
 - `quant-drift-m0-2026-12-05-1.5b-q8.ours.tsv`: our run.
 - `quant-drift-m0-2026-12-05-1.5b-q8.llama.tsv`: the llama.cpp run.
 
-## Next (M0)
+## Next (M0): the 2 GiB `.neom` cap
 
-Candidates above about 2B at Q8_0 don't fit the 2 GiB `.neom` cap (`NEOM_MAX_FILE_SIZE`). They need either
-GGUF-direct loading or a larger cap before the same check can run on them (THINK §3).
+Candidates above about 2B at Q8_0 don't fit `NEOM_MAX_FILE_SIZE` (2 GiB, `kernel/src/ai/model_logic.rs:38`).
+The format itself isn't the limit: every offset and `total_size` is already a u64 (ADR-028). The cap is a
+safety bound. `read_model_file` (`kernel/src/arch/x86_64/syscall.rs:3546`) allocates `total_size` bytes,
+read from the file's own header, before reading any weights, so the cap stops a bad header from asking for
+an unbounded allocation.
+
+Proposal for its own rung (kernel-touching, so a PR and the full gate once landing mode lifts):
+1. Bound the allocation by the file's real length from the VFS, checked before allocating, instead of
+   trusting the header alone.
+2. Replace the fixed 2 GiB with a memory budget: free physical memory minus a reserve the governance
+   invariants need, so a model that doesn't fit is refused cleanly, not half-loaded.
+3. Keep a fixed ceiling for the streaming fallback (no size hint), and move the test-harness copies of the
+   check (`kernel/src/test_harness.rs`, six loaders) to the same helper.
+4. Test both refusals: a header that claims more than the file holds, and a file larger than the budget.
+
+Until then, the larger candidates can only be checked through llama.cpp, or through a host-only harness path
+that reads the GGUF directly.
