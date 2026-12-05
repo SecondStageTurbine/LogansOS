@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use spin::Lazy;
 
+use super::hub_logic;
 #[cfg(feature = "mt7601u")]
 use super::operation_budget_logic::ChargeKind;
 use x86_64::VirtAddr;
@@ -1593,7 +1594,8 @@ fn address_and_describe(
         data,
         data_addr,
     };
-    if let Some(unclaimed) = super::offer_device(device, claimed) {
+    let unclaimed = super::offer_device(device, super::host::Claimed::Xhci(claimed));
+    if let Some(Ok(unclaimed)) = unclaimed.map(super::host::Claimed::into_xhci) {
         unclaimed.teardown();
     }
     Ok(())
@@ -1612,8 +1614,16 @@ fn enumerate_hub(
     hub.control_no_data(0x00, 9, u16::from(config_value), 0)?;
 
     let mut descriptor = [0u8; 9];
-    hub.control_read(0xA0, 6, 0x2900, 0, 9, &mut descriptor)?;
-    let ports = descriptor[2].min(15);
+    let get = hub_logic::get_hub_descriptor();
+    hub.control_read(
+        get.bm_request_type,
+        get.b_request,
+        get.w_value,
+        get.w_index,
+        get.w_length,
+        &mut descriptor,
+    )?;
+    let ports = hub_logic::HubDescriptor::parse(&descriptor)?.ports;
     #[cfg(not(feature = "xhci-silicon"))]
     mark_slot_as_hub(&mut hub, route, ports)?;
     #[cfg(feature = "xhci-silicon")]
@@ -1635,7 +1645,13 @@ fn enumerate_hub(
     // USB 2 hub class: power every downstream port, then inspect/reset only
     // connected ports. Both loops are bounded; a bad hub degrades USB only.
     for child_port in 1..=ports {
-        if let Err(reason) = hub.control_no_data(0x23, 3, 8, u16::from(child_port)) {
+        let power = hub_logic::set_port_feature(child_port, hub_logic::FEAT_PORT_POWER);
+        if let Err(reason) = hub.control_no_data(
+            power.bm_request_type,
+            power.b_request,
+            power.w_value,
+            power.w_index,
+        ) {
             crate::serial_println!(
                 "xhci: hub slot={} port={} power failed: {}",
                 hub.slot_id,
@@ -1651,37 +1667,37 @@ fn enumerate_hub(
     silicon::hub_power_good_wait(&descriptor);
 
     for child_port in 1..=ports {
-        let mut status = [0u8; 4];
-        if hub
-            .control_read(0xA3, 0, 0, u16::from(child_port), 4, &mut status)
-            .is_err()
-        {
+        let Ok(initial) = hub_port_status(&mut hub, child_port) else {
+            continue;
+        };
+        if !initial.connected() {
             continue;
         }
-        let initial = u16::from_le_bytes([status[0], status[1]]);
-        if initial & 1 == 0 {
-            continue;
-        }
+        let initial = initial.status;
         crate::serial_println!(
             "xhci: hub slot={} port={} connected status={:#06x}; resetting",
             hub.slot_id,
             child_port,
             initial
         );
-        hub.control_no_data(0x23, 3, 4, u16::from(child_port))?;
+        let reset = hub_logic::set_port_feature(child_port, hub_logic::FEAT_PORT_RESET);
+        hub.control_no_data(
+            reset.bm_request_type,
+            reset.b_request,
+            reset.w_value,
+            reset.w_index,
+        )?;
         let mut ready = None;
         for _ in 0..128 {
             for _ in 0..50_000u32 {
                 core::hint::spin_loop();
             }
-            hub.control_read(0xA3, 0, 0, u16::from(child_port), 4, &mut status)?;
-            let current = u16::from_le_bytes([status[0], status[1]]);
-            if current & 1 != 0 && current & (1 << 4) == 0 && current & (1 << 1) != 0 {
-                ready = Some(current);
+            if let Some(speed) = hub_port_status(&mut hub, child_port)?.reset_done() {
+                ready = Some(speed);
                 break;
             }
         }
-        let Some(current) = ready else {
+        let Some(child_speed) = ready else {
             crate::serial_println!(
                 "xhci: hub slot={} port={} reset did not enable child",
                 hub.slot_id,
@@ -1689,12 +1705,10 @@ fn enumerate_hub(
             );
             continue;
         };
-        let child_speed = if current & (1 << 9) != 0 {
-            super::UsbSpeed::Low
-        } else if current & (1 << 10) != 0 {
-            super::UsbSpeed::High
-        } else {
-            super::UsbSpeed::Full
+        let child_speed = match child_speed {
+            hub_logic::ChildSpeed::Low => super::UsbSpeed::Low,
+            hub_logic::ChildSpeed::Full => super::UsbSpeed::Full,
+            hub_logic::ChildSpeed::High => super::UsbSpeed::High,
         };
         let enable = Trb {
             parameter: 0,
@@ -1738,6 +1752,24 @@ fn enumerate_hub(
     hotplug::note_addressed(route.root_port, route.route_string);
     HUBS.lock().push(hub);
     Ok(())
+}
+
+/// GET_STATUS on one hub port (USB 2.0 §11.24.2.7), decoded.
+fn hub_port_status(
+    hub: &mut ClaimedDevice,
+    port: u8,
+) -> Result<hub_logic::PortStatus, &'static str> {
+    let get = hub_logic::get_port_status(port);
+    let mut raw = [0u8; 4];
+    hub.control_read(
+        get.bm_request_type,
+        get.b_request,
+        get.w_value,
+        get.w_index,
+        get.w_length,
+        &mut raw,
+    )?;
+    Ok(hub_logic::PortStatus::from_bytes(raw))
 }
 
 fn append_route(route: u32, port: u8) -> u32 {
@@ -1807,7 +1839,6 @@ fn read_dma_u16(buf: &DmaBuffer, offset: usize) -> u16 {
     u16::from_le_bytes([read_dma_u8(buf, offset), read_dma_u8(buf, offset + 1)])
 }
 
-#[cfg(any(feature = "mt7601u", feature = "usb-storage"))]
 fn read_dma_u32(buf: &DmaBuffer, offset: usize) -> u32 {
     u32::from_le_bytes([
         read_dma_u8(buf, offset),
@@ -1955,10 +1986,8 @@ pub struct ClaimedDevice {
     csz64: bool,
     db: VirtAddr,
     dcbaa: Arc<DmaBuffer>,
-    // Held for RAII (keeps the Output Device Context alive for the xHC) and read
-    // by `endpoint_state` (CB-2) only under `mt7601u`; without it the field is
-    // RAII-only, so allow the never-read lint in that configuration.
-    #[cfg_attr(not(feature = "mt7601u"), allow(dead_code))]
+    // Keeps the Output Device Context alive for the xHC; read by
+    // `endpoint_state` (CB-2) and `link` (the USB address and TT).
     out_ctx: Arc<DmaBuffer>,
     input: Arc<DmaBuffer>,
     input_addr: FencedDmaAddr,
@@ -2011,14 +2040,19 @@ impl EndpointPipe {
         core::mem::replace(&mut *queue, Vec::with_capacity(EP_QUEUE_CAP))
     }
 
+    /// [`Self::completions`] for the host-neutral seam: each routed Transfer
+    /// Event with its ring index already resolved (`usb::host::Completion`).
+    /// Same drain, no extra copy: the iterator owns the drained queue.
+    pub fn completions_indexed(&mut self) -> Completions {
+        Completions {
+            events: self.completions().into_iter(),
+            base: self.ring_addr.phys(),
+        }
+    }
+
     /// Map a Transfer Event's TRB pointer back to this ring's index.
     pub fn index_of(&self, trb_pointer: u64) -> Option<usize> {
-        let base = self.ring_addr.phys();
-        if trb_pointer < base {
-            return None;
-        }
-        let idx = ((trb_pointer - base) / 16) as usize;
-        if idx >= RING_TRBS { None } else { Some(idx) }
+        ring_index(self.ring_addr.phys(), trb_pointer)
     }
 
     /// I-14(b): completions dropped because the bounded queue was full.
@@ -2027,7 +2061,47 @@ impl EndpointPipe {
     }
 }
 
+/// One pipe's drained Transfer Events as `usb::host::Completion`s
+/// ([`EndpointPipe::completions_indexed`]).
+pub struct Completions {
+    events: alloc::vec::IntoIter<Trb>,
+    base: u64,
+}
+
+impl Iterator for Completions {
+    type Item = super::host::Completion;
+
+    fn next(&mut self) -> Option<super::host::Completion> {
+        let event = self.events.next()?;
+        Some(super::host::Completion {
+            index: ring_index(self.base, event.parameter),
+            code: event.completion_code(),
+            residue: event.transfer_residue(),
+        })
+    }
+}
+
+/// A Transfer Event's TRB pointer as an index into the ring at `base`.
+fn ring_index(base: u64, trb_pointer: u64) -> Option<usize> {
+    if trb_pointer < base {
+        return None;
+    }
+    let idx = ((trb_pointer - base) / 16) as usize;
+    if idx >= RING_TRBS { None } else { Some(idx) }
+}
+
 impl ClaimedDevice {
+    /// The device's USB address and, for a full/low-speed device behind a
+    /// high-speed hub, its TT hub's slot id and port, from the Slot Context
+    /// the controller maintains (`ring::slot_link`).
+    pub fn link(&self) -> (u8, Option<(u8, u8)>) {
+        let (address, hub, port) = ring::slot_link(
+            read_dma_u32(&self.out_ctx, 8),
+            read_dma_u32(&self.out_ctx, 12),
+        );
+        (address, (hub != 0).then_some((hub, port)))
+    }
+
     /// CB-2: read endpoint `dci`'s current EP State (xHCI §6.2.3) from the
     /// Output Device Context the xHC maintains. This IS the recovery
     /// discriminator (capture-before-you-need-it): `EP_STATE_HALTED` ⇒ a

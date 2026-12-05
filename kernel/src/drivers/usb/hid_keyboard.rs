@@ -19,8 +19,8 @@ use crate::sync::irqsafe_mutex::{IrqSafeGuard, IrqSafeMutex};
 use super::hid_logic::{BOOT_REPORT_LEN, BootKeyboardDecoder};
 #[cfg(feature = "atrium-input-routing")]
 use super::hid_logic::{BootKeyEventDecoder, KeyEvent};
+use super::host::{Claimed, Pipe};
 use super::usb_parse;
-use super::xhci::{ClaimedDevice, EndpointPipe};
 use super::{UsbClassDriver, UsbDevice};
 
 const REPORT_SLOTS: usize = 16;
@@ -41,7 +41,7 @@ impl UsbClassDriver for HidKeyboardDriver {
         usb_parse::find_hid_boot_keyboard(&device.configurations).is_some()
     }
 
-    fn bind(&self, device: &Arc<UsbDevice>, claimed: ClaimedDevice) -> Result<(), ClaimedDevice> {
+    fn bind(&self, device: &Arc<UsbDevice>, claimed: Claimed) -> Result<(), Claimed> {
         match bind_inner(device, claimed) {
             Ok(()) => Ok(()),
             Err((claimed, reason)) => {
@@ -66,8 +66,8 @@ pub fn init() {
 #[allow(clippy::result_large_err)]
 fn bind_inner(
     device: &Arc<UsbDevice>,
-    mut claimed: ClaimedDevice,
-) -> Result<(), (ClaimedDevice, &'static str)> {
+    mut claimed: Claimed,
+) -> Result<(), (Claimed, &'static str)> {
     let Some(topo) = usb_parse::find_hid_boot_keyboard(&device.configurations) else {
         return Err((claimed, "no boot keyboard topology"));
     };
@@ -105,7 +105,7 @@ fn bind_inner(
         _claimed: claimed,
         int_in,
         report_buf: report_buf.clone(),
-        report_table: [const { None }; super::xhci::RING_TABLE],
+        report_table: [const { None }; super::host::SLOT_TABLE],
         decoder: BootKeyboardDecoder::new(),
         #[cfg(feature = "atrium-input-routing")]
         event_decoder: BootKeyEventDecoder::new(),
@@ -224,10 +224,10 @@ impl Keyboard {
 }
 
 struct Inner {
-    _claimed: ClaimedDevice,
-    int_in: EndpointPipe,
+    _claimed: Claimed,
+    int_in: Pipe,
     report_buf: Arc<DmaBuffer>,
-    report_table: [Option<usize>; super::xhci::RING_TABLE],
+    report_table: [Option<usize>; super::host::SLOT_TABLE],
     decoder: BootKeyboardDecoder,
     #[cfg(feature = "atrium-input-routing")]
     event_decoder: BootKeyEventDecoder,
@@ -252,18 +252,18 @@ impl Inner {
     }
 
     fn drain(&mut self) {
-        super::xhci::poll_events();
+        super::host::poll_events();
         #[cfg(feature = "key-autorepeat")]
         let now_ns = crate::atrium::key_repeat::now_ns();
         for event in self.int_in.completions() {
-            let Some(index) = self.int_in.index_of(event.parameter) else {
+            let Some(index) = event.index else {
                 continue;
             };
             let Some(slot) = self.report_table[index].take() else {
                 continue;
             };
-            let code = event.completion_code();
-            if code == 1 || code == 13 {
+            let code = event.code;
+            if code == super::host::CC_SUCCESS || code == super::host::CC_SHORT_PACKET {
                 let report = read_report(&self.report_buf, slot);
                 REPORTS.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "atrium-input-routing")]
@@ -368,7 +368,11 @@ pub fn pump_routed_events() {
 }
 
 /// True once a keyboard has bound.
-#[cfg(any(feature = "neo-test-hid-contention", feature = "xhci-silicon"))]
+#[cfg(any(
+    feature = "neo-test-hid-contention",
+    feature = "neo-test-usb-ehci-hid",
+    feature = "xhci-silicon"
+))]
 pub fn is_bound() -> bool {
     primary().is_some()
 }

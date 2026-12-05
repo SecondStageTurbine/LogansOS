@@ -644,6 +644,19 @@ pub fn log_usb_summary() {
         if dev.class_code != 0x0C || dev.subclass != 0x03 || dev.prog_if == 0x30 {
             continue;
         }
+        // OT-123 E1: with `usb-ehci`, EHCI controllers are driven (high-speed
+        // devices on root ports; a hub on one is named in the ehci: lines).
+        if cfg!(feature = "usb-ehci") && dev.prog_if == 0x20 {
+            crate::serial_println!(
+                "usb-summary: ehci {:02x}:{:02x}.{} {:04x}:{:04x} driven (high-speed root-port devices; see ehci: lines)",
+                dev.bus,
+                dev.device,
+                dev.function,
+                dev.vendor_id,
+                dev.device_id
+            );
+            continue;
+        }
         let kind = match dev.prog_if {
             0x00 => "uhci",
             0x10 => "ohci",

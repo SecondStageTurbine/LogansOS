@@ -58,6 +58,7 @@ members = [
     "tools/fb-progress-logic-tests",
     "tools/apic-logic-tests",
     "tools/fpu-logic-tests",
+    "tools/ehci-logic-tests",
     "tools/neo-crt-logic-tests",
     "tools/pipe-logic-tests",
     "tools/lapic-timer-logic-tests",
