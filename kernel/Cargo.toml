@@ -1752,6 +1752,10 @@ neo-test-arthur-real-brain-boot-qwen35 = ["neo-test-arthur-real-brain-boot", "ph
 # are nonzero). Dropping it reds the scenario rather than silently un-covering
 # the bracket. Timing is a pure `rdtsc` read, so the equivalence stays exact.
 neo-test-sys-generate-kv-persist-equivalence = ["neo-test", "phase9-real-quant", "phase9-data-driven-config", "forward-perf"]
+# OT-128 C2: batched prefill equals token-at-a-time in the kernel, on the same
+# tiny inventory fixture: logits and every layer's K/V bytes for several chunk
+# sizes, then one decode step, with a changed-prompt negative control.
+neo-test-batched-prefill-equivalence = ["neo-test", "phase9-real-quant", "phase9-data-driven-config", "phase9-batched-prefill"]
 # Phase 2 BUILD-2 sub-commit 1: buddy frame allocator scenarios.
 neo-test-buddy-split-coalesce = ["neo-test"]
 neo-test-buddy-max-order = ["neo-test"]
