@@ -156,8 +156,9 @@ the disk-write tests.
 The driver is `audio-hda` (default off). The plan is on PR #157 ("OT-126 R2A plan"). This run is the acceptance step
 for the internal speaker and the headphone jack. It needs a non-product image built with the kernel feature `audio-bringup` (it pulls `audio-hda`,
 the playback root and `fb-progress-console`) and neo-init's feature `audio-bringup`. neo-init plays the program as
-its first step, then closes the playback root before it starts anything else; the line
-`audio-bringup: played=3 root=closed` says both happened. The kernel refuses to build the root into the product
+its first step, closes the playback root and checks it is gone, then idles: **nothing else starts in this image**
+(no desktop). The line `audio-bringup: played=3 root=closed` says the program played whole three times and the
+root is gone. The kernel refuses to build the root into the product
 image.
 
 **Containment:** this machine has no IOMMU, so the audio controller's DMA runs in the fenced arena only, and the
