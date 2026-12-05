@@ -9858,6 +9858,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-actions",
             "arthur-action-log",
             "arthur-actions-write",
+            // OT-133: a failure of Arthur's ends him alone (the WM goes back
+            // to Home), and every wait on him is bounded and serves the
+            // lock, so no Arthur can hold off Super+L or the idle lock.
+            "arthur-contained",
         ],
         Some("desktop-busy-boot-test") => vec!["desktop-busy-boot-test", "desktop-home-boot-test"],
         // F7: the pointer session, with the fix or the control's old damage.
@@ -9900,6 +9904,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-busy",
             "desktop-pointer",
             "cap-rooted-open",
+            // OT-133: image A's contained Arthur.
+            "arthur-contained",
         ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
@@ -32038,6 +32044,9 @@ mod tests {
         assert!(!init.contains("\"arthur-actions-standing\""), "{init}");
         // #138 re-check 2: the WM delivers a permission with try-calls only.
         assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"ipc-try-send"));
+        // OT-133: no Arthur can hold off the lock in image A; its waits on
+        // him are tries (the kernel's `ipc-try-send`, above).
+        assert!(init.contains("\"arthur-contained\""), "{init}");
     }
 
     /// OT-90 (L1.4): the product image's WM offers Shut down and Restart, so
