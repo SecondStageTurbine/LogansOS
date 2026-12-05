@@ -82,3 +82,15 @@ Nothing. One assertion changed, as above, and it got stricter in what it names, 
 4. **This PR can't land before #162.** When #162 lands I re-stack onto `main` and re-gate.
 5. Not built here, by design: where keys live, the key ceremony, the update download, A/B slots, the boot check,
    and the counter's storage (rung 2b and OT-121). The host signer is a library function, not yet a tool.
+
+## Addendum, 2026-12-05: re-stacked onto #162's review fixes
+
+#162 moved to `ee30f1bd0` (relays 523 and 524). This branch was replayed onto it (`git rebase --onto`), and takes
+the new stack rule through:
+- `TrustedRoot::anchor`, `advance`, `advance_all` and `verify_release` take the caller's `StackBounds` and return
+  `Error::StackTooSmall`, before reading the object, when less than `verify::STACK_BYTES` (192 KiB) is left. It is
+  its own error and is never reported as a bad signature. The signer takes the bounds too.
+- A `SigningPair` now computes its public pair once, when it is made.
+- Rung 0b's feature-unification test lists this rung's two crates among the post-quantum crates. With them
+  included, the allow-list is unchanged: `ed25519-dalek` and `sha2` change no other crate's features.
+- Tests: 21 here, 45 in `pq-logic-tests`, 3 in `pq-core`; workspace clippy clean.
