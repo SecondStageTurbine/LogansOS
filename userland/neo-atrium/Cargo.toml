@@ -33,6 +33,9 @@ workfield = []
 # OT-88 A1b: the window set (`src/windows.rs`), several windows on screen.
 # Off: no code for it, the scene bit for bit. neo-init's `atrium-windows`.
 windows = []
+# OT-127 I1c: the confirm for a consequential act drawn as a trusted panel
+# (`src/confirm_panel.rs`). Off: no code; Seat L's plain confirm stays.
+confirm-glass = []
 
 [dependencies]
 # Exact-area corner coverage (sqrt/asin) and the focus-light distance field.
