@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Verification: the root chain, a release manifest, and its artifacts.
+//!
+//! Nothing here has an "accept unsigned" path, and a caller only ever holds
+//! a [`TrustedRoot`] or a [`VerifiedRelease`] that passed every check.
+
+use sha2::{Digest, Sha512};
+
+use crate::Error;
+use crate::envelope::{Envelope, Role};
+use crate::keys::PublicPair;
+use crate::release::{Artifact, ArtifactKind, LABEL_LEN, ReleaseManifest};
+use crate::root::RootMetadata;
+
+/// Check both signatures of `envelope` against `pair`, for `role`.
+///
+/// Both are always checked, with the key identifiers, and the result is one
+/// yes or no: a caller can't learn which signature failed.
+fn check_signatures(envelope: &Envelope<'_>, role: Role, pair: &PublicPair) -> Result<(), Error> {
+    if envelope.role != role {
+        return Err(Error::WrongRole);
+    }
+    let ids_match = (envelope.ed25519_key_id == pair.ed25519_id())
+        & (envelope.mldsa87_key_id == pair.mldsa87_id());
+    let message = envelope.signed_message();
+
+    let ed25519_ok = match ed25519_dalek::VerifyingKey::from_bytes(&pair.ed25519) {
+        Ok(key) => {
+            let signature = ed25519_dalek::Signature::from_bytes(&envelope.ed25519_signature);
+            key.verify_strict(&message, &signature).is_ok()
+        }
+        Err(_) => false,
+    };
+    let mldsa87_ok = pq_core::mldsa87::verify(
+        pair.mldsa87.as_slice(),
+        &message,
+        role.mldsa_context(),
+        envelope.mldsa87_signature,
+    )
+    .is_ok();
+
+    if ids_match & ed25519_ok & mldsa87_ok {
+        Ok(())
+    } else {
+        Err(Error::BadSignature)
+    }
+}
+
+/// Root metadata this device trusts. It can only be made by [`anchor`] or by
+/// advancing an existing one with a verified rotation.
+///
+/// [`anchor`]: TrustedRoot::anchor
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrustedRoot(RootMetadata);
+
+impl TrustedRoot {
+    /// The first root a device trusts.
+    ///
+    /// `object` is one root metadata envelope, signed by the root pair it
+    /// names. That signature only shows the object is intact and that its
+    /// maker held both private keys: **the trust comes from where the bytes
+    /// came from.** Call this only with bytes taken from the verified image
+    /// itself (compiled in, or from a volume already admitted), never with
+    /// bytes from the network or from an update.
+    pub fn anchor(object: &[u8]) -> Result<Self, Error> {
+        let envelope = Envelope::decode(object)?;
+        if envelope.role != Role::Root {
+            return Err(Error::WrongRole);
+        }
+        let metadata = RootMetadata::decode(envelope.body)?;
+        check_signatures(&envelope, Role::Root, &metadata.root)?;
+        Ok(Self(metadata))
+    }
+
+    /// Move to the next root version.
+    ///
+    /// `rotation` is two envelopes over the same body: the first signed by
+    /// the root pair the new metadata names, the second by this root's pair.
+    /// So a rotation needs both algorithms under the old root and under the
+    /// new one. The new version must be exactly this one plus one, and no
+    /// counter may go down.
+    pub fn advance(&self, rotation: &[u8]) -> Result<Self, Error> {
+        let (by_new, rest) = Envelope::decode_prefix(rotation)?;
+        let by_old = Envelope::decode(rest)?;
+        if by_new.role != Role::Root || by_old.role != Role::Root {
+            return Err(Error::WrongRole);
+        }
+        if by_new.body != by_old.body {
+            return Err(Error::Malformed);
+        }
+        let next = RootMetadata::decode(by_new.body)?;
+
+        // Both pairs are checked before any rule is reported, so an
+        // unauthenticated object can't be used to probe the rules.
+        let new_ok = check_signatures(&by_new, Role::Root, &next.root);
+        let old_ok = check_signatures(&by_old, Role::Root, &self.0.root);
+        new_ok.and(old_ok)?;
+
+        let current = &self.0;
+        let key_changed = next.release != current.release;
+        let version_raised = next.release_key_version > current.release_key_version;
+        if current.root_version.checked_add(1) != Some(next.root_version)
+            || next.policy_epoch < current.policy_epoch
+            || next.release_key_version < current.release_key_version
+            || next.min_release_key_version < current.min_release_key_version
+            // A different release pair is a new key version, and a new key
+            // version is a different pair.
+            || key_changed != version_raised
+        {
+            return Err(Error::RootChain);
+        }
+        Ok(Self(next))
+    }
+
+    /// Apply each rotation in order. Any failure leaves nothing changed.
+    pub fn advance_all(&self, rotations: &[&[u8]]) -> Result<Self, Error> {
+        let mut root = self.clone();
+        for rotation in rotations {
+            root = root.advance(rotation)?;
+        }
+        Ok(root)
+    }
+
+    pub fn metadata(&self) -> &RootMetadata {
+        &self.0
+    }
+}
+
+/// What the verifier needs to know about the device it runs on.
+#[derive(Clone, Copy, Debug)]
+pub struct Device<'a> {
+    pub product: &'a [u8; LABEL_LEN],
+    pub platform: &'a [u8; LABEL_LEN],
+    /// The sequence number of the installed release; 0 if none is installed.
+    pub installed_sequence: u64,
+    /// The policy epoch the device has reached. Never lowered.
+    pub policy_epoch: u32,
+}
+
+/// A release manifest that passed every check in [`verify_release`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedRelease(ReleaseManifest);
+
+/// Verify a release manifest for this device.
+///
+/// `now` is the time in seconds since the Unix epoch, or `None` where no
+/// trustworthy clock exists yet (early boot): then expiry is not checked,
+/// and the caller should say so wherever it reports the result.
+pub fn verify_release(
+    root: &TrustedRoot,
+    object: &[u8],
+    device: &Device<'_>,
+    now: Option<u64>,
+) -> Result<VerifiedRelease, Error> {
+    let envelope = Envelope::decode(object)?;
+    if envelope.role != Role::Release {
+        return Err(Error::WrongRole);
+    }
+    let manifest = ReleaseManifest::decode(envelope.body)?;
+    let trusted = root.metadata();
+
+    // Signed by the pair this root authorises, at a key version it accepts.
+    if manifest.release_pair_id != trusted.release.pair_id()
+        || manifest.release_key_version != trusted.release_key_version
+        || manifest.release_key_version < trusted.min_release_key_version
+    {
+        return Err(Error::UntrustedReleaseKey);
+    }
+    check_signatures(&envelope, Role::Release, &trusted.release)?;
+
+    // From here on the manifest is authentic; these are policy.
+    if manifest.policy_epoch < device.policy_epoch || manifest.policy_epoch < trusted.policy_epoch {
+        return Err(Error::PolicyEpoch);
+    }
+    if manifest.sequence <= device.installed_sequence {
+        return Err(Error::Rollback);
+    }
+    if device.installed_sequence < manifest.min_installed_sequence {
+        return Err(Error::TooOldToUpgrade);
+    }
+    if &manifest.product != device.product || &manifest.platform != device.platform {
+        return Err(Error::WrongDevice);
+    }
+    if let Some(now) = now
+        && manifest.expires != 0
+        && now > manifest.expires
+    {
+        return Err(Error::Expired);
+    }
+    Ok(VerifiedRelease(manifest))
+}
+
+impl VerifiedRelease {
+    pub fn manifest(&self) -> &ReleaseManifest {
+        &self.0
+    }
+
+    /// Start checking one artifact's bytes as they arrive.
+    pub fn begin(&self, kind: ArtifactKind, name: &[u8]) -> Result<ArtifactCheck<'_>, Error> {
+        let artifact = self.0.artifact(kind, name).ok_or(Error::UnknownArtifact)?;
+        Ok(ArtifactCheck {
+            artifact,
+            hash: Sha512::new(),
+            seen: 0,
+        })
+    }
+
+    /// Check an artifact that is all in memory.
+    pub fn check_artifact(
+        &self,
+        kind: ArtifactKind,
+        name: &[u8],
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let mut check = self.begin(kind, name)?;
+        check.update(bytes)?;
+        check.finish()
+    }
+}
+
+/// An artifact being checked against its manifest entry.
+pub struct ArtifactCheck<'a> {
+    artifact: &'a Artifact,
+    hash: Sha512,
+    seen: u64,
+}
+
+impl ArtifactCheck<'_> {
+    /// Feed the next bytes. Fails as soon as more bytes arrive than the
+    /// manifest says the artifact has.
+    pub fn update(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.seen = self
+            .seen
+            .checked_add(bytes.len() as u64)
+            .ok_or(Error::ArtifactMismatch)?;
+        if self.seen > self.artifact.length {
+            return Err(Error::ArtifactMismatch);
+        }
+        self.hash.update(bytes);
+        Ok(())
+    }
+
+    /// The artifact is complete: its length and digest must be the
+    /// manifest's.
+    pub fn finish(self) -> Result<(), Error> {
+        if self.seen == self.artifact.length
+            && self.hash.finalize().as_slice() == self.artifact.digest
+        {
+            Ok(())
+        } else {
+            Err(Error::ArtifactMismatch)
+        }
+    }
+}

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "signed-manifest-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# OT-129 rung 2a: the signed-manifest contract. Root metadata and release
+# manifests, each signed by Ed25519 AND ML-DSA-87. No image depends on this
+# crate yet: admission at install and boot is rung 2b.
+[features]
+default = []
+# Making signatures. Only the host signer turns this on; a device verifies.
+sign = []
+
+# Exact pins: these versions are named in crypto-inventory.json.
+[dependencies]
+pq-core = { path = "../pq-core", features = ["pq"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["zeroize"] }
+sha2 = { version = "=0.10.9", default-features = false }

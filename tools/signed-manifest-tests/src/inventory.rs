@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The cryptography inventory for `signed-manifest-core`, and the
+//! kill-switch: what links this crate, and what it links.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::Command;
+
+use pq_core::suite::Algorithm;
+use serde_json::Value;
+
+type Crates = BTreeSet<(String, String)>;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn json(path: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(repo_root().join(path)).expect(path)).expect("JSON")
+}
+
+fn listed(inventory: &Value) -> Crates {
+    inventory["linked"]
+        .as_array()
+        .expect("linked")
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap().to_owned(),
+                e["version"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The crates Cargo links into `signed-manifest-core` on this host, proc
+/// macros included, the crate itself excluded.
+fn linked_closure() -> Crates {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = Command::new(cargo)
+        .current_dir(repo_root())
+        .args(["tree", "-p", "signed-manifest-core", "-e", "normal"])
+        .args(["--prefix", "none", "--locked", "--offline"])
+        .output()
+        .expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split(' ');
+            let name = parts.next()?;
+            let version = parts.next()?.strip_prefix('v')?;
+            (name != "signed-manifest-core").then(|| (name.to_owned(), version.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn the_linked_closure_is_pq_cores_inventory_plus_ours() {
+    let ours = json("userland/signed-manifest-core/crypto-inventory.json");
+    let base = json("userland/pq-core/crypto-inventory.json");
+    let (ours, base) = (listed(&ours), listed(&base));
+    assert!(ours.is_disjoint(&base), "a crate is in both inventories");
+    let mut expected: Crates = ours.union(&base).cloned().collect();
+    expected.insert(("pq-core".to_owned(), "0.0.1".to_owned()));
+
+    let closure = linked_closure();
+    let undeclared: Vec<_> = closure.difference(&expected).collect();
+    let stale: Vec<_> = expected.difference(&closure).collect();
+    assert!(
+        undeclared.is_empty(),
+        "linked, not in an inventory: {undeclared:?}"
+    );
+    assert!(stale.is_empty(), "in an inventory, not linked: {stale:?}");
+}
+
+#[test]
+fn algorithms_are_named_and_sized() {
+    let inventory = json("userland/signed-manifest-core/crypto-inventory.json");
+    let algorithms = inventory["algorithms"].as_array().unwrap();
+    let named: BTreeSet<&str> = algorithms
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        named.len(),
+        algorithms.len(),
+        "an algorithm is listed twice"
+    );
+    for entry in inventory["linked"].as_array().unwrap() {
+        for algorithm in entry["provides"].as_array().unwrap() {
+            let algorithm = algorithm.as_str().unwrap();
+            assert!(
+                named.contains(algorithm),
+                "{}: provides unnamed {algorithm}",
+                entry["name"]
+            );
+        }
+    }
+
+    let find = |name: &str| algorithms.iter().find(|a| a["name"] == name).unwrap();
+    let id = |a: &Value| {
+        u16::from_str_radix(a["suite_id"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    let size = |a: &Value, key: &str| a["sizes"][key].as_u64().unwrap() as usize;
+    let offered: Vec<&str> = algorithms
+        .iter()
+        .filter(|a| a["status"] == "offered")
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["Ed25519", "SHA-512"]);
+
+    let ed25519 = find("Ed25519");
+    assert_eq!(id(ed25519), Algorithm::Ed25519.id());
+    assert_eq!(
+        size(ed25519, "public_key"),
+        signed_manifest_core::keys::ED25519_PUBLIC_KEY_LEN
+    );
+    assert_eq!(
+        size(ed25519, "signature"),
+        signed_manifest_core::envelope::ED25519_SIGNATURE_LEN
+    );
+    let sha512 = find("SHA-512");
+    assert_eq!(id(sha512), Algorithm::Sha512.id());
+    assert_eq!(
+        size(sha512, "digest"),
+        signed_manifest_core::release::DIGEST_LEN
+    );
+    assert_eq!(
+        size(sha512, "key_identifier"),
+        signed_manifest_core::keys::KEY_ID_LEN
+    );
+    assert_eq!(id(find("ML-DSA-87")), Algorithm::MlDsa87.id());
+}
+
+/// The kill-switch: nothing but this test crate links the contract, and
+/// signing is behind a feature that is off by default.
+#[test]
+fn nothing_else_depends_on_the_contract() {
+    let lock = std::fs::read_to_string(repo_root().join("Cargo.lock")).unwrap();
+    let dependents = |target: &str| -> Vec<String> {
+        lock.split("[[package]]")
+            .skip(1)
+            .filter(|block| {
+                block
+                    .split_once("dependencies = [")
+                    .is_some_and(|(_, deps)| {
+                        deps.split('"')
+                            .skip(1)
+                            .step_by(2)
+                            .any(|d| d.split(' ').next() == Some(target))
+                    })
+            })
+            .map(|block| {
+                let name = block
+                    .lines()
+                    .find_map(|l| l.strip_prefix("name = \""))
+                    .unwrap();
+                name.trim_end_matches('"').to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(
+        dependents("signed-manifest-core"),
+        ["signed-manifest-tests"]
+    );
+
+    let manifest =
+        std::fs::read_to_string(repo_root().join("userland/signed-manifest-core/Cargo.toml"))
+            .unwrap();
+    assert!(manifest.contains("\ndefault = []\n"));
+    assert!(manifest.contains("\nsign = []\n"));
+}

@@ -287,8 +287,8 @@ fn algorithms_are_named_and_sized() {
     assert_eq!(id(dsa), suite::Algorithm::MlDsa87.id());
 }
 
-/// The kill-switch: `pq` is off by default, nothing in the workspace but this
-/// test crate turns it on, and with it off pq-core links nothing.
+/// The kill-switch: `pq` is off by default, only the crates listed below
+/// depend on pq-core, and with `pq` off it links nothing.
 #[test]
 fn pq_is_off_by_default_and_nothing_else_enables_it() {
     let root = repo_root();
@@ -314,10 +314,16 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
         })
         .map(|(name, _)| name)
         .collect();
+    // Rung 2a added the signed-manifest contract and its tests. Neither is in
+    // an image; a new name here is a deliberate decision, made in this list.
     assert_eq!(
         dependents,
-        ["pq-logic-tests"],
-        "a crate other than the tests depends on pq-core"
+        [
+            "pq-logic-tests",
+            "signed-manifest-core",
+            "signed-manifest-tests"
+        ],
+        "an unlisted crate depends on pq-core"
     );
 }
 
