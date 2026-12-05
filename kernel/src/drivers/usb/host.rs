@@ -325,13 +325,12 @@ impl Claimed {
                     tt: tt.map(|(hub, port)| TtPort { hub, port }),
                 }
             }
-            // E1 drives high-speed devices only: no TT.
+            // EHCI knows its device's speed and TT itself (E3).
             #[cfg(feature = "usb-ehci")]
-            Claimed::Ehci(d) => Link {
-                address: d.address,
-                speed,
-                tt: None,
-            },
+            Claimed::Ehci(d) => {
+                let _ = speed;
+                d.link()
+            }
         }
     }
 }
