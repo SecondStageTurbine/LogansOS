@@ -234,11 +234,11 @@ fn every_place_that_names_the_shard_count_agrees() {
         "format('QEMU Integration Tests (shard {{0}}/{n})', matrix.shard)"
     )));
     assert_eq!(
-        ci.matches(&format!("cargo neo-test --shard \"$SHARD/{n}\""))
+        ci.matches(&format!("exec cargo neo-test --shard \"$SHARD/{n}\""))
             .count(),
         2
     );
-    assert_eq!(ci.matches("cargo neo-test --shard").count(), 2);
+    assert_eq!(ci.matches("exec cargo neo-test --shard").count(), 2);
     assert!(ci.contains(&format!("run: cargo run -p xtask -- shard-coverage {n}\n")));
     assert_eq!(ci.matches("xtask -- shard-coverage").count(), 1);
     assert!(ci.contains(&format!("[ \"$k\" -eq {n} ] || green=false")));

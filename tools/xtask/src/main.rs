@@ -8670,7 +8670,9 @@ fn print_help() {
     println!(
         "    ot61-swgl-build     build the OT-61 rung-4 SWGL S1 smoke, or with --webrender S2 (overlay std, clang, A4 checks)"
     );
-    println!("    shard-coverage prove an N-way neo-test shard partition is complete + disjoint");
+    println!(
+        "    shard-coverage prove an N-way neo-test shard partition is complete + disjoint (CI: N = {CI_QEMU_SHARDS})"
+    );
     println!(
         "    log-sink-header <out> [--force] write the sealed bare-metal log-sink header to a regular file"
     );
