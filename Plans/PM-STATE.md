@@ -49,8 +49,8 @@ When this file and a source disagree, the source wins. Check the source, then fi
 - **LANDING MODE (J.c., 2026-12-05 ~06:50 UTC), in force until the PM lifts it:** no new code PRs; pushes to open
   PRs only to fix a failed review or a red run; seats do no-CI work or idle. Seat P is the exception (#158 shared
   batches, then the 8-shard split). Lift it when the landing queue is down to a few PRs or shared batches land.
-  Landing order the PM is working through (updated 08:30 UTC): #171 (run 47490554957 running), then #138, #177, #108,
-  #174, #172, #179, #155, then #139/#140/#143, then the quick-tier batch #184/#185/#186/#187/#188. All of those have
+  Landing order the PM is working through (updated 14:25 UTC): #171, #138 (704b61da7) and #177 (8808de16b) landed;
+  #108 (run 47530371475 running), then #174, #172, #179, #155, then #139/#140/#143, then the quick-tier batch #184/#185/#186/#187/#188. All of those have
   cleared review; each full-alone PR needs its own batch-of-one run on main, one after another, until #158 lands.
   Also queued: Seat K's isolation-notice PR (ready locally on `claude/ot123-isolation-notice-not-driven`), then E1 on
   #168, which depends on it, so the notice lands first or in the same batch. Then Atlas/Depak re-checks, then #169/#170.
