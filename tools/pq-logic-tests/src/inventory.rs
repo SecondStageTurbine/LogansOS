@@ -314,11 +314,12 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
         })
         .map(|(name, _)| name)
         .collect();
-    // Rung 2a added the signed-manifest contract and its tests. Neither is in
-    // an image; a new name here is a deliberate decision, made in this list.
+    // Rung 2a added the signed-manifest contract, its tests and the host
+    // signer. None is in an image; a new name here is a deliberate decision, made in this list.
     assert_eq!(
         dependents,
         [
+            "neo-sign",
             "pq-logic-tests",
             "signed-manifest-core",
             "signed-manifest-tests"
@@ -329,7 +330,8 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
 
 /// The workspace crates that exist for the post-quantum work. Everything
 /// else is "the other crates" below.
-const PQ_CRATES: [&str; 4] = [
+const PQ_CRATES: [&str; 5] = [
+    "neo-sign",
     "pq-core",
     "pq-logic-tests",
     "signed-manifest-core",

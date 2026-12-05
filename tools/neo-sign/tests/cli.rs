@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MPL-2.0
+//! `neo-sign`, run as a program.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use signed_manifest_tests::oracle;
+
+/// A fresh directory for one test.
+fn dir(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("neo-sign-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_neo-sign"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run neo-sign")
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let output = run(dir, args);
+    assert!(
+        output.status.success(),
+        "{args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The command fails with exit code 1 and this text in its message.
+fn fails(dir: &Path, args: &[&str], expected: &str) {
+    let output = run(dir, args);
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {message}");
+    assert!(
+        message.contains(expected),
+        "{args:?}: `{message}` lacks `{expected}`"
+    );
+}
+
+fn seed(dir: &Path, name: &str, ed25519: &[u8; 32], mldsa87: &[u8; 32]) {
+    std::fs::write(dir.join(name), [ed25519.as_slice(), mldsa87].concat()).unwrap();
+}
+
+/// Lay down the fixture's seeds, public files and artifacts.
+fn fixture(name: &str) -> PathBuf {
+    let d = dir(name);
+    seed(
+        &d,
+        "root_a.seed",
+        &oracle::ROOT_A_ED25519_SEED,
+        &oracle::ROOT_A_MLDSA87_SEED,
+    );
+    seed(
+        &d,
+        "release_1.seed",
+        &oracle::RELEASE_1_ED25519_SEED,
+        &oracle::RELEASE_1_MLDSA87_SEED,
+    );
+    seed(
+        &d,
+        "root_b.seed",
+        &oracle::ROOT_B_ED25519_SEED,
+        &oracle::ROOT_B_MLDSA87_SEED,
+    );
+    seed(
+        &d,
+        "release_2.seed",
+        &oracle::RELEASE_2_ED25519_SEED,
+        &oracle::RELEASE_2_MLDSA87_SEED,
+    );
+    for key in ["release_1", "release_2"] {
+        ok(
+            &d,
+            &[
+                "public",
+                "--seed",
+                &format!("{key}.seed"),
+                "--out",
+                &format!("{key}.pub"),
+            ],
+        );
+    }
+    std::fs::write(d.join("boot.iso"), oracle::BOOT_ISO).unwrap();
+    std::fs::write(d.join("kernel.bin"), oracle::KERNEL).unwrap();
+    d
+}
+
+const ROOT_V1: [&str; 15] = [
+    "root",
+    "--seed",
+    "root_a.seed",
+    "--release-public",
+    "release_1.pub",
+    "--out",
+    "root_v1.bin",
+    "--root-version",
+    "1",
+    "--policy-epoch",
+    "1",
+    "--release-key-version",
+    "1",
+    "--min-release-key-version",
+    "1",
+];
+
+const RELEASE: [&str; 27] = [
+    "release",
+    "--seed",
+    "release_1.seed",
+    "--out",
+    "release.bin",
+    "--release-key-version",
+    "1",
+    "--policy-epoch",
+    "1",
+    "--sequence",
+    "7",
+    "--applies-over",
+    "3",
+    "--product",
+    "logansos",
+    "--platform",
+    "x86_64-uefi",
+    "--version",
+    "0.1.2.345",
+    "--created",
+    "1800000000",
+    "--expires",
+    "1900000000",
+    // Given kernel first: the tool puts artifacts in the manifest's order.
+    "--artifact",
+    "kernel:kernel:kernel.bin",
+    "--artifact",
+    "boot-image:boot.iso:boot.iso",
+];
+
+const VERIFY: [&str; 15] = [
+    "verify",
+    "--root",
+    "root_v1.bin",
+    "--manifest",
+    "release.bin",
+    "--product",
+    "logansos",
+    "--platform",
+    "x86_64-uefi",
+    "--installed-sequence",
+    "5",
+    "--policy-epoch",
+    "1",
+    "--now",
+    "1850000000",
+];
+
+/// The tool, given the fixture's seeds and values, writes the hand-laid
+/// fixture objects byte for byte, and verifies them.
+#[test]
+fn it_reproduces_the_hand_laid_fixture() {
+    let d = fixture("fixture");
+    assert_eq!(
+        std::fs::read(d.join("release_1.pub")).unwrap(),
+        [
+            oracle::openssl("public.release_1"),
+            oracle::mldsa87_public(&oracle::RELEASE_1_MLDSA87_SEED)
+        ]
+        .concat()
+    );
+
+    ok(&d, &ROOT_V1);
+    assert_eq!(
+        std::fs::read(d.join("root_v1.bin")).unwrap(),
+        oracle::root_v1_object()
+    );
+
+    ok(&d, &RELEASE);
+    assert_eq!(
+        std::fs::read(d.join("release.bin")).unwrap(),
+        oracle::release_object()
+    );
+
+    ok(
+        &d,
+        &[
+            "root",
+            "--seed",
+            "root_b.seed",
+            "--previous-seed",
+            "root_a.seed",
+            "--release-public",
+            "release_2.pub",
+            "--out",
+            "root_v2.bin",
+            "--root-version",
+            "2",
+            "--policy-epoch",
+            "2",
+            "--release-key-version",
+            "2",
+            "--min-release-key-version",
+            "2",
+        ],
+    );
+    assert_eq!(
+        std::fs::read(d.join("root_v2.bin")).unwrap(),
+        oracle::root_v2_rotation()
+    );
+
+    let mut verify = VERIFY.to_vec();
+    verify.extend([
+        "--artifact",
+        "boot-image:boot.iso:boot.iso",
+        "--artifact",
+        "kernel:kernel:kernel.bin",
+    ]);
+    let report = ok(&d, &verify);
+    assert!(report.starts_with("ok: Release manifest, sequence 7, version 0.1.2.345, 2 artifacts"));
+
+    // After the rotation the first release key is retired.
+    let mut rotated = VERIFY.to_vec();
+    rotated.extend(["--rotation", "root_v2.bin"]);
+    fails(&d, &rotated, "UntrustedReleaseKey");
+}
+
+#[test]
+fn verify_refuses_what_the_contract_refuses() {
+    let d = fixture("refuse");
+    ok(&d, &ROOT_V1);
+    ok(&d, &RELEASE);
+    ok(&d, &VERIFY);
+
+    let with = |change: &[(&str, &str)]| -> Vec<String> {
+        let mut args: Vec<String> = VERIFY.iter().map(|s| (*s).to_owned()).collect();
+        for (name, value) in change {
+            let at = args.iter().position(|a| a == name).unwrap();
+            args[at + 1] = (*value).to_owned();
+        }
+        args
+    };
+    let refused = |change: &[(&str, &str)], expected: &str| {
+        let args = with(change);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        fails(&d, &args, expected);
+    };
+    refused(&[("--installed-sequence", "7")], "Rollback");
+    refused(&[("--installed-sequence", "2")], "TooOldToUpgrade");
+    refused(&[("--policy-epoch", "2")], "PolicyEpoch");
+    refused(&[("--product", "otheros")], "WrongDevice");
+    refused(&[("--now", "1900000001")], "Expired");
+
+    // One changed byte in the manifest; a manifest offered as the root.
+    let mut bytes = std::fs::read(d.join("release.bin")).unwrap();
+    bytes[60] ^= 1;
+    std::fs::write(d.join("tampered.bin"), bytes).unwrap();
+    refused(&[("--manifest", "tampered.bin")], "refused");
+    refused(&[("--root", "release.bin")], "WrongRole");
+
+    // An artifact whose bytes are not the manifest's, and one it doesn't list.
+    std::fs::write(d.join("other.bin"), b"kernel?").unwrap();
+    let mut args = VERIFY.to_vec();
+    args.extend(["--artifact", "kernel:kernel:other.bin"]);
+    fails(&d, &args, "ArtifactMismatch");
+    let mut args = VERIFY.to_vec();
+    args.extend(["--artifact", "model:kernel:kernel.bin"]);
+    fails(&d, &args, "UnknownArtifact");
+}
+
+#[test]
+fn keygen_takes_its_seed_from_the_entropy_file_and_keeps_it_private() {
+    let d = dir("keygen");
+    let entropy: Vec<u8> = (0..64).collect();
+    std::fs::write(d.join("entropy"), &entropy).unwrap();
+    let args = [
+        "keygen",
+        "--out-seed",
+        "k.seed",
+        "--out-public",
+        "k.pub",
+        "--entropy",
+        "entropy",
+    ];
+    ok(&d, &args);
+    assert_eq!(std::fs::read(d.join("k.seed")).unwrap(), entropy);
+    assert_eq!(std::fs::read(d.join("k.pub")).unwrap().len(), 2624);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("k.seed"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the seed file is readable by others");
+    }
+    // `public` derives the same public file from the seed.
+    ok(&d, &["public", "--seed", "k.seed", "--out", "again.pub"]);
+    assert_eq!(
+        std::fs::read(d.join("k.pub")).unwrap(),
+        std::fs::read(d.join("again.pub")).unwrap()
+    );
+
+    // An existing seed is never overwritten.
+    let output = run(&d, &args);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read(d.join("k.seed")).unwrap(), entropy);
+
+    // Too little entropy is an error, and no key is written.
+    std::fs::write(d.join("short"), [7u8; 63]).unwrap();
+    fails(
+        &d,
+        &[
+            "keygen",
+            "--out-seed",
+            "s.seed",
+            "--out-public",
+            "s.pub",
+            "--entropy",
+            "short",
+        ],
+        "too few bytes",
+    );
+    assert!(!d.join("s.seed").exists() && !d.join("s.pub").exists());
+
+    // The real source works too.
+    #[cfg(unix)]
+    {
+        ok(
+            &d,
+            &["keygen", "--out-seed", "r.seed", "--out-public", "r.pub"],
+        );
+        assert_ne!(std::fs::read(d.join("r.seed")).unwrap(), entropy);
+    }
+}
+
+#[test]
+fn hedged_signing_differs_and_fails_without_entropy() {
+    let d = fixture("hedged");
+    ok(&d, &ROOT_V1);
+    let mut hedged = RELEASE.to_vec();
+    hedged.push("--hedged");
+    std::fs::write(d.join("entropy"), [9u8; 32]).unwrap();
+    hedged.extend(["--entropy", "entropy"]);
+    ok(&d, &hedged);
+    assert_ne!(
+        std::fs::read(d.join("release.bin")).unwrap(),
+        oracle::release_object()
+    );
+    ok(&d, &VERIFY);
+
+    std::fs::write(d.join("entropy"), [9u8; 31]).unwrap();
+    fails(&d, &hedged, "signing failed");
+}
+
+#[test]
+fn bad_command_lines_are_refused() {
+    let d = fixture("usage");
+    fails(&d, &[], "no command");
+    fails(&d, &["sign"], "unknown command");
+    fails(&d, &["public", "--seed"], "--seed needs a value");
+    fails(
+        &d,
+        &["public", "--seed", "root_a.seed"],
+        "--out is required",
+    );
+    fails(
+        &d,
+        &[
+            "public",
+            "--seed",
+            "root_a.seed",
+            "--out",
+            "x",
+            "--force",
+            "1",
+        ],
+        "unknown option",
+    );
+    fails(
+        &d,
+        &["public", "--seed", "boot.iso", "--out", "x"],
+        "exactly 64 bytes",
+    );
+    fails(
+        &d,
+        &["public", "--seed", "a", "--seed", "b", "--out", "x"],
+        "more than once",
+    );
+
+    let change = |name: &str, value: &str| -> Vec<String> {
+        let mut args: Vec<String> = RELEASE.iter().map(|s| (*s).to_owned()).collect();
+        let at = args.iter().position(|a| a == name).unwrap();
+        args[at + 1] = value.to_owned();
+        args
+    };
+    for (name, value, expected) in [
+        ("--sequence", "seven", "not a valid number"),
+        ("--sequence", "0", "breaks a rule"),
+        ("--applies-over", "7", "breaks a rule"),
+        ("--product", "LogansOS", "1 to 16 characters"),
+        ("--version", "1.2.3", "MAJOR.MINOR.PATCH.BUILD"),
+        (
+            "--artifact",
+            "firmware:kernel:kernel.bin",
+            "unknown artifact kind",
+        ),
+        ("--artifact", "kernel:kernel", "KIND:NAME:FILE"),
+        ("--artifact", "kernel:Kernel:kernel.bin", "breaks a rule"),
+        ("--artifact", "kernel:kernel:missing.bin", "missing.bin"),
+    ] {
+        let args = change(name, value);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        fails(&d, &args, expected);
+    }
+    // A root that names itself as the release key.
+    ok(
+        &d,
+        &["public", "--seed", "root_a.seed", "--out", "root_a.pub"],
+    );
+    let mut args = ROOT_V1.to_vec();
+    args[4] = "root_a.pub";
+    fails(&d, &args, "breaks a rule");
+}

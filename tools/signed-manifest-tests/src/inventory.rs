@@ -138,8 +138,8 @@ fn algorithms_are_named_and_sized() {
     assert_eq!(id(find("ML-DSA-87")), Algorithm::MlDsa87.id());
 }
 
-/// The kill-switch: nothing but this test crate links the contract, and
-/// signing is behind a feature that is off by default.
+/// The kill-switch: only the host signer and this test crate link the
+/// contract, and signing is behind a feature that is off by default.
 #[test]
 fn nothing_else_depends_on_the_contract() {
     let lock = std::fs::read_to_string(repo_root().join("Cargo.lock")).unwrap();
@@ -165,9 +165,10 @@ fn nothing_else_depends_on_the_contract() {
             })
             .collect()
     };
+    // The host signer and this test crate. Neither is in an image.
     assert_eq!(
         dependents("signed-manifest-core"),
-        ["signed-manifest-tests"]
+        ["neo-sign", "signed-manifest-tests"]
     );
 
     let manifest =
