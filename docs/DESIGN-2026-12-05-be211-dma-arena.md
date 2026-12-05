@@ -1,137 +1,190 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# DESIGN: a DMA arena for the BE211 (OT-131), 2026-12-05
+# DESIGN: a DMA arena for the BE211 (OT-131), 2026-12-05, revision 2
 
 PM ruling (2026-12-05): the arena finding in `docs/NOTE-2026-12-05-be211-groundwork.md` §5 is a real
 design item. This note covers how the BE211's buffers get a fenced arena without starving xHCI, under
 VT-d on the Zenbook, and what that means for I-14. It is a design only; the code comes with the
 driver's loader rung.
 
+**Revision 2** answers Depak's containment read (relay 513,
+`Plans/RETURN-2026-12-05-be211-arena-design-depak.md`) item by item; §8 maps each one. It depends on
+OT-132 (`docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`), the work that turns VT-d on in images.
+Before OT-132, nothing in an image is remapped.
+
 ## 1. The problem
 
-`dma_arena` is one global arena, reserved by whichever driver calls `init` first. On the Zenbook that is
-xHCI, with 128 pages (512 KiB); the RTL8125 asks for 64. Every connectivity device then shares one VT-d
-fence domain (`DID_FENCE`) that maps that whole arena.
+`dma_arena` is one global arena, reserved by whichever driver calls `init` first. On the Zenbook that
+is xHCI, with 128 pages (512 KiB); the RTL8125 asks for 64. `DID_FENCE` maps that arena. Today only
+the RTL8125 is put into `DID_FENCE` (relay 513 §1 P1; OT-132).
 
-The BE211 needs, page-rounded (ledger, `dma_ledger_logic::first_rungs` over the pinned firmware).
-The RX buffer count follows the reference driver's accounting, as reconciled after relay 511: N − 1
-on the default queue, plus 6 per RX queue in the background allocator.
+The BE211 needs, page-rounded (`dma_ledger_logic::first_rungs` over the pinned firmware, RX counts
+reconciled after relay 511: N − 1 on the default queue plus 6 per RX queue):
 
-| Configuration | Peak | Of which freed at ALIVE | Buddy block |
+| Configuration | Peak | Freed at ALIVE | Buddy block |
 |---|---|---|---|
-| **reference parity, one RX queue (the justified default)** | 8800 pages (34.4 MiB) | 293 pages (the boot image and IML) | **order 14, 64 MiB** |
+| **reference parity, one RX queue (the justified default)** | 8800 pages (34.4 MiB) | 293 pages | **order 14, 64 MiB** |
 | reference upper bound, 16 RX queues | 9505 pages (37.1 MiB) | 293 pages | order 14, 64 MiB |
 | conditional: 512 RX buffers, one queue | 1082 pages (4.2 MiB) | 293 pages | order 11, 8 MiB |
 
-The 512 row is **not justified for use** (relay 511 finding 4; trap R5). No source and no hardware
-run shows that this firmware accepts a 512-entry completion ring. The design sizes from the parity
-row.
+The 512 row is **not justified for use** (relay 511 finding 4; trap R5). The design sizes from the
+parity row.
 
-Association adds one TX queue (about 12 pages plus frame buffers). Growing the shared arena to fit
-would work arithmetically, but it has two costs. Every connectivity device would reach the Wi-Fi
-firmware image and RX buffers through the shared fence domain. And xHCI's reservation would have to
-know about a driver that may not be in the image.
+## 2. Options and the choice
 
-## 2. Options
-
-| | A: grow the shared arena | B: a third named arena, own domain | C: refactor to per-device arenas now |
+| | A: grow the shared arena | B: a third named arena, own domain | C: per-device arenas now |
 |---|---|---|---|
-| What | `init` sized as the sum of the image's drivers | `wifi_arena`, a separate buddy block, mapped by a new `DID_WIFI` domain, as `graphics_arena` + `DID_GRAPHICS` did for the iGPU | `dma_arena`'s statics become an `Arena` type with one instance per device |
-| xHCI starved? | no, if sized right; order of init still matters | no: disjoint blocks, xHCI's untouched | no |
-| Cross-device reach | USB and Ethernet can reach Wi-Fi buffers (one domain) | none: each domain maps only its arena | none |
-| Change to shared I-14 code | the sizing contract of the shared gate | none to `dma_arena`; one domain id and one `fence_*_source_id` in `iommu` | rewrites the gate every connectivity driver uses |
-| Precedent | — | OT-63 Slice 5 (ADR-077 amendment 5, Chad): "granting the iGPU its working set must NOT expose the NIC/USB DMA buffers" | — |
-| Regression surface | every connectivity driver | none outside the feature | every connectivity driver |
+| What | `dma_arena` sized for every driver | `wifi_arena` (own buddy block) mapped by `DID_WIFI`, as `graphics_arena` + `DID_GRAPHICS` | `dma_arena`'s statics become an `Arena` type, one instance per device |
+| Wi-Fi ↔ USB/Ethernet | one domain: each reaches the other's buffers | disjoint domains (once OT-132 fences USB) | disjoint |
+| Change to shared I-14 code | the shared gate's sizing | one domain id and one fence function in `iommu` | rewrites the gate every connectivity driver uses |
+| Precedent | — | OT-63 Slice 5 (ADR-077 amendment 5) | — |
 
-**Recommendation: B now, C at a consolidation build.** B repeats a pattern that has already been
-gated and reviewed, adds no new invariant, and leaves `dma_arena` and the connectivity fence domain
-bit-for-bit as they are. Three arenas sharing `dma_arena_logic` with copied statics is duplication.
-That is what the consolidation cadence exists for: once a third instance exists, folding the three into
-one `Arena` type (C) becomes a no-feature consolidation build with its own gate.
+**B now, C at a consolidation build.** B adds no invariant and leaves `dma_arena` and `DID_FENCE`
+unchanged.
 
-## 3. Design B
+## 3. What is separated from what (relay 513 item 1)
 
-**Reservation.** `wifi_arena::init(pages)` reserves one naturally aligned buddy block, exactly as
-`graphics_arena::init` does. It reuses `dma_arena_logic::{SpanTable, validate}` and has its own
-`FencedDmaAddr`-style witness type, so a Wi-Fi buffer can't be handed to the USB path or the other
-way round. It is called at driver bind, only when the BE211 is present and the driver feature is on.
-An image without the feature has no Wi-Fi arena.
+The claims, each with its precondition:
 
-- **Size:** order 14 (64 MiB), from the parity row. A smaller arena (order 11, 8 MiB) only after a
-  source or a Zenbook run shows that the firmware accepts a 512-entry RX ring (trap R5). That run
-  would be a deliberate experiment with its own discriminator, not a default.
-- **Timing:** reserve at bind, early in boot (just after VT-d init), while large blocks are still
-  free. If the block can't be had, the driver refuses to start and prints why. Governance is
-  untouched (I-14(b)), and xHCI keeps its arena.
-- **The 4 GiB end rule** (groundwork note, finding B): if the block ends exactly on a 4 GiB line, its
-  last page is withheld (`dma_ledger_logic::place(…, guard_4g_end = true)`).
+- **The Wi-Fi card can't reach outside `wifi_arena` ∪ its RMRRs.** That holds once `DID_WIFI` is
+  built and the card is re-pointed to it. `DID_WIFI` maps **the arena plus the RMRRs whose DMAR
+  device scope names the Wi-Fi BDF** (§5, R11), and nothing else. It does **not** map only the arena.
+- **USB can't reach the Wi-Fi buffers: only after OT-132.** Today xHCI is identity-mapped (when VT-d
+  is on at all) and reaches everything. With OT-132, xHCI sits in `DID_FENCE`, which maps only
+  `dma_arena`, which is disjoint from `wifi_arena`.
+- **Ethernet (RTL8125) can't reach the Wi-Fi buffers.** That already holds: it fences itself into
+  `DID_FENCE`.
+- **Every function still in the identity domain can reach the Wi-Fi buffers.** OT-132 §4 lists them:
+  the unbound second xHCI, the USB4 routers, Bluetooth, the iGPU, and others. That is a pre-existing,
+  system-wide gap, not one this design opens. OT-132's blocked-domain step is what closes it.
+- **A later sweep can't pull the Wi-Fi card out of `DID_WIFI`.** At bind, the Wi-Fi sid is
+  **removed from `connectivity_sids`** (it is class 0x02, so `iommu::init` put it there), and
+  OT-132 deletes `fence_connectivity()`'s production role. The only writer of the Wi-Fi context entry
+  is the Wi-Fi bind.
 
-**Domain.** `iommu` gains `DID_WIFI` and `fence_wifi_source_id(sid)`, a copy of
-`fence_graphics_source_id` over `wifi_arena::bounds()`. It builds a translated domain that maps only
-the Wi-Fi arena (IOVA == physical inside it), repoints the function's context entry, and invalidates
-the context cache. The source id comes from the BDF the probe read, never a constant. The probe's
-note has the trap: write device `0x14`, not decimal `14`.
+## 4. Design B
 
-**Order of operations at bind** (CP-77: no bus mastering before the DMA targets are fenced):
+**Reservation.**
+- `wifi_arena::init(pages)` reserves one naturally aligned buddy block. It is **one-shot, with no
+  release and no growth path**: the arena is a boot-time fact (the `graphics_arena::init`
+  precedent).
+- It reuses `dma_arena_logic::{SpanTable, validate}` and has its own witness type (`WifiDmaAddr`).
+  **Every Wi-Fi descriptor-programming function takes that witness, never a raw `PhysAddr`.** The
+  loader gate checks that with a grep (ADR-045's MAJOR-2 obligation, repeated for this path).
+- **The 4 GiB end rule lives in the allocator**, not only in the ledger simulation. If the block ends
+  exactly on a 4 GiB line, `init` registers `covered − 1` pages with the span table, so `alloc_span`
+  can never hand out the last page (groundwork note, finding B; relay 513 §5).
 
-1. Probe (item 1). The verdict must be `PINNED-IMAGE-MATCHES`; anything else refuses.
-2. `wifi_arena::init`. On failure, refuse.
-3. `fence_wifi_source_id(sid)`. If VT-d isn't up, or this function isn't under a unit we drive,
-   refuse. The Zenbook has VT-d, so the no-IOMMU relaxation doesn't apply.
-4. Allocate everything in the ledger from the arena, and pass every address through the arena's
-   `fence` and `ring_logic::check_dma`.
-5. Build the context info and scratch, then grant bus mastering, then kick.
-6. At ALIVE, free the boot image and the IML back to the arena (not to the buddy).
+**Size.** Order 14 (64 MiB), reserved at bind early in boot, right after `iommu::init` (OT-132 puts
+that first). **The largest peak supported is the arena's page count** (16384, or 16383 with the end
+guard). A rung whose ledger peak exceeds it refuses at bind; it never retries a larger arena. A
+smaller arena (order 11) is a deliberate experiment, after a source or a Zenbook run shows the
+firmware accepts a 512-entry RX ring (R5). Re-sizing means a different boot, never a runtime switch.
 
-**Bluetooth (8086:E376)** is a separate requester (fact-check correction 1). It stays in the identity
-domain with bus mastering off until its own driver does the same as above with its own arena. It is
-never added to `DID_WIFI`.
+**Accounting.** The reserved block is simply unavailable to the buddy allocator for as long as the
+machine runs. Today the residency and quota paths don't count buddy blocks taken by the graphics
+arena either (relay 513 §6), so nothing reads it. The loader rung registers the reservation with
+whatever the residency daemon reads, if a path exists by then. If none does, it states that 64 MiB
+leaves the pool, as a tracked requirement on the loader dispatch (not an I-14 change).
 
-## 4. I-14
+## 5. The bind order, enforced (relay 513 item 2)
 
-- **(a) Lock isolation.** The arena's span table takes a leaf `SwitchMutex`, never from an ISR (the
-  driver's ISR only reads and acknowledges causes and wakes its thread). `fence_wifi_source_id` runs
-  at bind under the VT-d state lock, which is already a leaf. No governance lock is involved.
-- **(b) Liveness.** Every failure (no block, no VT-d, wrong identity, firmware timeout) ends with the
-  driver refusing or the device taken down. Nothing waits on governance, and governance never waits
-  on Wi-Fi.
-- **(c1) Software fence.** The Wi-Fi arena's own `fence` gate and witness type. A Wi-Fi descriptor
-  can be built only from a Wi-Fi-arena address.
-- **(c2) Hardware fence.** `DID_WIFI` maps only the Wi-Fi arena. An errant device DMA faults in the
-  IOMMU and is drained by the existing bounded fault path.
-- **The cost to the AI side.** 64 MiB (8 MiB only if R5 is ever proven) of contiguous memory leaves the general pool
-  for as long as the driver runs. The residency daemon and the memory quota must see it as reserved
-  memory, not discover it. The loader rung finds out how the graphics arena is accounted today and
-  does the same, or says why it can't; this note doesn't claim either way.
-- **No new invariant.** B is another instance of I-14(c1) and (c2). The per-device domain extends the
-  existing pattern (identity, fence, graphics) by one id. The ledger page is unchanged.
+| Step | Action | Refuse if |
+|---|---|---|
+| 0 | Read COMMAND; **write it with bus mastering clear** (a dword with a zero STATUS half, groundwork note R14); read back | bus mastering didn't clear |
+| 1 | Identity probe (OT-131 item 1) | verdict isn't `PINNED-IMAGE-MATCHES` |
+| 2 | Bluetooth check: enumerate `8086:E376`; compare BDFs (§6) | the BT BDF equals the Wi-Fi BDF |
+| 3 | `dma_isolation::state() == Remapping` (OT-132 §3: every unit TES = 1) **and** `iommu::enabled()` | either is false. Not a literal copy of `fence_graphics_source_id`, which checks only that VT-d state exists |
+| 4 | R12: the function's segment is 0, and the unit covering it is known (§7, R12) | segment ≠ 0, or the covering unit can't be named |
+| 5 | Parse the DMAR RMRRs scoped to this BDF (R11) | a scope can't be resolved |
+| 6 | `wifi_arena::init` (order 14) | the block can't be had (R13) |
+| 7 | Build `DID_WIFI` = arena ∪ this BDF's RMRRs; re-point the sid; invalidate; remove the sid from `connectivity_sids` | the domain build or re-point fails |
+| 8 | Allocate everything in the ledger from the arena; every address through the arena's `fence` and `ring_logic::check_dma` | an allocation fails, or the peak exceeds the arena |
+| 9 | Build the context info and scratch; **grant bus mastering**; kick | — |
+| 10 | At ALIVE, free the boot image and IML back to the **arena** | — |
 
-## 5. Traps and their discriminators (added to the groundwork note's bank)
+**What each failure leaves:**
 
-- **R11. An RMRR for the Wi-Fi function.** The DMAR parser extracts RMRRs (`acpi/dmar_logic.rs`), but
-  the VT-d driver does not map them into translated domains. If the Zenbook's firmware declares an
-  RMRR covering 00:14.3 (some CNVi platforms reserve memory for the ME or the radio), moving the
-  function into `DID_WIFI` cuts that range off and the firmware faults.
-  - *Discriminator:* a VT-d fault on the Wi-Fi source id, at an address outside the arena, right
-    after the domain switch or at ALIVE.
-  - *Capture before you need it:* the loader rung prints the RMRRs whose device scope names the Wi-Fi
-    BDF, and identity-maps them into `DID_WIFI` (Linux identity-maps RMRR ranges into the device's domain).
-- **R12. The Wi-Fi function under a unit we don't drive.** If 00:14.3 falls under a DRHD that isn't
-  the one translation was enabled on, the context-entry write does nothing.
-  - *Discriminator:* `fence_wifi_source_id` reads back the context entry and refuses on a mismatch.
-- **R13. Late reservation fails from fragmentation.** An order-14 (64 MiB) block taken late in boot
-  can fail.
-  - *Discriminator:* the refusal line names the order. The fix is an earlier reservation, not a
-    smaller arena below the ledger's peak.
+| Failed at | Device / domain | Bus mastering | Arena |
+|---|---|---|---|
+| 0–5 | identity | off (step 0) | not reserved |
+| 6 | identity | off | not reserved |
+| 7 | identity, or `DID_WIFI` if the re-point landed | off | **reserved; never freed** (it may be mapped) |
+| 8 | `DID_WIFI` | off | reserved; partial spans returned to the arena, never the buddy |
+| 9 or later (incl. an ALIVE timeout) | `DID_WIFI` | **cleared** (device taken down) | reserved |
 
-## 6. Dependency chain (no calendar estimates)
+No step ever returns arena memory to general use. Every refusal leaves bus mastering off and prints
+one line naming the step.
 
-#172 lands, then the loader rung's dispatch, which includes:
+## 6. Bluetooth (8086:E376) (relay 513 item 3)
 
-- `wifi_arena` + `DID_WIFI` + the bind order above;
-- the RX MPDU notification (rest of item 3);
-- mounting items 2–5 into the kernel.
+- **Requester ID.** A VT-d requester ID is the BDF, so two functions can't share one unless they
+  enumerate at the same BDF. Step 2 checks that at runtime and refuses an alias, so Bluetooth can
+  never end up in `DID_WIFI` through a shared sid.
+- **Its domain.** Bluetooth is class 0x0D, which `pci::iommu_class` treats as substrate, so it stays
+  in the **identity** domain with whatever bus mastering firmware left. This driver never touches it.
+  OT-132's blocked-domain step would move it to a blocked domain until a Bluetooth driver binds it.
+- **A shared RMRR.** An RMRR's device scope can name both CNVi functions. Then the range is
+  legitimately reserved for both: it is mapped into `DID_WIFI` (step 7), and the Bluetooth driver's
+  future domain must map it too. The Wi-Fi negative control (§9) probes outside `arena ∪ RMRRs`, so a
+  shared range doesn't make the control pass for the wrong reason.
 
-Its gate is the full tier plus a QEMU proof on the q35 + intel-iommu stand-in, following the graphics
-domain's falsifiable negative control: a stand-in device in `DID_WIFI` faults on a DMA outside the
-Wi-Fi arena. Then one Zenbook run (rung: ALIVE). This is a cross-family review item for the VT-d
-change. The consolidation build (C) is separate, after.
+## 7. Traps and their dispositions (relay 513 item 4)
+
+- **R11, an RMRR for the Wi-Fi function.** Today `DmarInfo` keeps RMRRs as bare `(base, limit)`
+  pairs, and device scopes aren't parsed (`acpi/dmar_logic.rs`). So the loader can't tell the Wi-Fi's
+  RMRR from the ME's.
+  - *Prerequisite (part of the loader rung):* parse RMRR and DRHD device-scope entries in
+    `dmar_logic`, with a hand-laid DMAR byte oracle.
+  - *Then:* map only the RMRRs whose scope names the Wi-Fi BDF.
+  - *Refuse* with a named line when a scope can't be resolved (a path through a bridge we can't
+    walk). Never map an unscoped or foreign RMRR.
+- **R12, the function under a unit we don't drive.** `iommu::init` programs one root table into every
+  unit and ignores segments and DRHD scopes. So "the unit translation was enabled on" isn't one unit.
+  A memory read-back of the context entry always matches what we wrote, so it can't detect this.
+  - *Until scopes are parsed:* require segment 0 and every unit TES = 1 (OT-132 §3).
+  - *After:* require the covering DRHD (by scope, or `INCLUDE_PCI_ALL`) to report TES = 1.
+  - Refuse otherwise. The QEMU negative control is the gate evidence; this is the runtime refusal.
+- **R13, a late reservation fails from fragmentation.** The refusal names the order and states that
+  the device is left with bus mastering off and that no domain and no arena exist. The fix is an
+  earlier reservation, not a smaller arena.
+
+## 8. Relay 513, item by item
+
+| Item | Was | Now |
+|---|---|---|
+| 1 Separation | "each domain maps only its arena"; USB assumed fenced | §3: each claim with its precondition; USB fenced only after OT-132; identity functions named as the open gap; `DID_WIFI` = arena ∪ RMRRs; the sid is removed from `connectivity_sids` |
+| 2 Bind order | no step 0; a graphics copy that doesn't check enable; no failure table | §5: step 0 clears bus mastering with read-back; step 3 checks enable and state; failure table; arena one-shot |
+| 3 Bluetooth | asserted from a citation | §6: runtime BDF compare and refusal; its actual domain; shared RMRR in both |
+| 4 R11/R12 | symptom-only discriminators | §7: scope parsing as a prerequisite, refuse on unresolved; TES and segment checks, not a read-back |
+| 5 Size | 8 MiB from an unjustified count | §1, §4: parity order 14; the largest supported peak; no runtime growth; the end guard in the allocator |
+| 6 No new invariant | PASS | unchanged; the c1 witness-signature obligation and accounting are stated (§4) |
+
+## 9. I-14
+
+- **(a)** The arena's span table takes a leaf lock, never from an ISR. The re-point runs at bind
+  under the VT-d state lock, which is already a leaf.
+- **(b)** Every failure is a refusal or a take-down (§5). Nothing waits on governance.
+- **(c1)** The Wi-Fi witness type and its `fence` gate. The signature discipline is checked at the
+  loader gate.
+- **(c2)** `DID_WIFI` maps the arena and this BDF's RMRRs, nothing else. The gate's negative control,
+  on q35 + `intel-iommu` with a stand-in device in `DID_WIFI`, DMAs to an address **outside
+  `arena ∪ RMRRs`** and must fault.
+- **No new invariant.** B is another instance of (c1) and (c2).
+
+## 10. Dependency chain
+
+The chain, in order:
+
+1. OT-132's implementation lands (VT-d in images, USB fenced, the state true to the hardware).
+2. #172 lands.
+3. The loader-rung dispatch. It covers:
+   - DMAR scope parsing;
+   - `wifi_arena` + `DID_WIFI` + the §5 bind order;
+   - the RX MPDU notification;
+   - mounting items 2–5.
+
+   Its gate is the full tier plus the QEMU negative control above, and it gets a cross-family
+   review.
+4. One Zenbook run (rung: ALIVE).
+
+Consolidation C is separate, after.
