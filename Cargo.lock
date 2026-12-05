@@ -1472,6 +1472,16 @@ name = "neo-shell-logic-tests"
 version = "0.0.1"
 
 [[package]]
+name = "neo-sign"
+version = "0.0.1"
+dependencies = [
+ "pq-core",
+ "sha2",
+ "signed-manifest-core",
+ "signed-manifest-tests",
+]
+
+[[package]]
 name = "neo-std-pal"
 version = "0.0.1"
 dependencies = [
