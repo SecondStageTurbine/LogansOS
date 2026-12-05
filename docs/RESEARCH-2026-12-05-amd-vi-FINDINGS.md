@@ -3,7 +3,7 @@
 # RESEARCH - AMD IOMMU (AMD-Vi): the specification, the containment path, and the traps
 
 **Date:** 2026-12-05. **Dispatch:** relay 509 (`Plans/DISPATCH-2026-12-05-relay-509-amd-vi-research.md`), research only, no code. **Branch:** `prometheus/amd-vi-research`.
-**Status:** sections 1-6 of 8 delivered; sections 7-8 follow.
+**Status:** sections 1-7 of 8 delivered; section 8 follows.
 
 ## 0. Method and evidence marking
 
@@ -3630,5 +3630,266 @@ Three conclusions carry forward.
    paper over: the register and bitfield definitions can be cross-checked against
    OpenVMM and QEMU, but the driver's ownership, locking, and buffer lifecycle
    patterns would be new work.
+
+## 7. The ladder and its cost, in our units
+
+### 7.0 Units, and the precedent this ladder mirrors
+
+The dispatch asks for a ladder "in our units (dependency depth, expected cycles,
+gates, uncertainty)" plus the hardware it needs. Those units are defined here so the
+table in 7.10 can be read without ambiguity:
+
+- **Dependency depth** is the length of the longest prerequisite chain, counting
+  rungs. A rung that needs no earlier rung has depth 0.
+- **Cycles** is the expected number of build, gate, diagnose loops before the rung's
+  claim holds - not a schedule. A cycle is one full pass through whatever gate the
+  rung requires, including the diagnosis of the failure it exposes.
+- **Gates** names which gate kinds the rung must clear: host tests, the QEMU
+  scenario, the project's close-gate ritual, the four-shard QEMU workflow gate for a
+  kernel-touching change, and the bare-metal acceptance run.
+- **Uncertainty** is low, medium, or high, with the specific unknown named. It is
+  not a restatement of difficulty; it is the number of ways the rung can be wrong
+  that the gate cannot distinguish.
+- **Parallelism** names which rungs can progress at the same time.
+
+The ladder deliberately mirrors the VT-d build's evidence structure (ADR-050): host
+byte oracles, then a QEMU stage, then a blind silicon run. That precedent matters for
+the cycle estimates. The VT-d host-oracle set closed 9 of 9 in a single build, its
+QEMU stage took three conclusive iterations, and its silicon stage was one blind run
+because the QEMU stage had already shaken out the driver. AMD-Vi is harder on the
+last two rungs for three reasons: the QEMU model is partial and divergent (section 5),
+the target firmware is unknown (the trap bank is the map), and there is no existing
+in-repo AMD code to port the way the VT-d driver had a DMAR parser to grow from. [S]
+
+### 7.1 Rung 0 - host-side definitions, encoders, and parsers
+
+**What it delivers.** Spec-pinned encoders and decoders, all host-testable with no
+hardware: the IVRS header and checksum, IVHD blocks of types 10h, 11h, and 40h, the
+4-byte device entries (select, start/end of range, alias), the 8-byte special-device
+entry (including the Type 72 IO-APIC form), the 32-byte DTE, the 16-byte command
+structures, the 16-byte event record, both IRTE forms, and the EFR decode. A totality
+property on malformed input - truncated tables, bad lengths, overlapping ranges,
+out-of-range DeviceIDs - belongs here rather than at rung 5, because the parser is
+the same code. [S]
+
+**Why it is first.** Every later rung needs these types, and they are the one part of
+the work that two independent implementations can cross-check on the host. The QEMU
+bitfields (section 5) and OpenVMM's `src/spec` definitions (6.5) are independent
+encodings of the same fields; a disagreement between them and the Rev 3.06 text is a
+finding, not a bug in the test. [S]
+
+- Dependency depth: 0.
+- Cycles: 1 to 2. The VT-d analogue closed its nine oracles in one build; AMD has more
+  structures, but they are the same kind of work.
+- Gates: host tests only. No QEMU, no hardware, no kernel gate.
+- Uncertainty: low. The layouts are pinned in the spec extraction and corroborated by
+  two independent implementations; the only real unknown is the 3.11 delta.
+- Parallelism: can run alongside rungs 1 and 5.
+- Hardware: none.
+
+### 7.2 Rung 1 - QEMU DMA containment (the Stage A analogue)
+
+**What it delivers.** The eight steps of section 2 against QEMU's `amd-iommu`: find
+the IVRS and the IOMMU's PCI function, map the MMIO region, validate the EFR, allocate
+the device table, command buffer, and event log, build a device table in which every
+device starts blocked and only the driven device gets a fence-domain DTE, program the
+base registers in the documented order, invalidate, enable, and prove that a DMA
+outside the arena produces an IO_PAGE_FAULT. [S]
+
+**Why it costs more cycles than the VT-d analogue.** Section 5's ledger names the
+places where a correct driver and the model disagree: completion-wait is synchronous
+and cannot time out, overflow only appears when `EventIntEn` is set, DTE[V]=0 passes
+through untranslated, the exclusion range does nothing, and guest translation is
+advertised but absent. Each of those can cost a loop, because the symptom is "the
+driver looks right and the scenario does not prove the intended thing." The expected
+range is therefore wider than the VT-d stage's three.
+
+- Dependency depth: 1.
+- Cycles: 3 to 6.
+- Gates: host tests, the QEMU scenario, the project close-gate ritual, and the
+  four-shard QEMU workflow gate on the exact SHA, because the driver is
+  kernel-touching.
+- Uncertainty: medium. The plumbing is well understood; the open question is what a
+  green QEMU run is allowed to mean. Section 5 answers it: the encoding layer, not the
+  containment guarantee.
+- Parallelism: after rung 0; can overlap rung 5.
+- Hardware: none.
+
+### 7.3 Rung 2 - silicon DMA containment (the acceptance rung)
+
+**What it delivers.** The same driver on AMD hardware with a real IVRS: the fenced
+device's own DMA outside the arena faults at the IOMMU, the event log records it with
+the expected DeviceID and address, no other device regresses, and the governance
+signals (fault count, kill switch, sentinel) behave as they do for VT-d. This is the
+rung that turns "the driver says the right things" into "the device is contained."
+
+**Why it is the expensive rung.** The trap bank is a list of ways this rung fails
+without the driver being wrong: an IVRS that omits a device (A), an alias or special
+device that widens the real DeviceID set (B), firmware that left the IOMMU enabled
+(C), a command-buffer or completion-wait behavior that differs from the model (D),
+and event-log or erratum behavior that only appears on this silicon (E). Each
+family has a discriminator, but each discriminator costs a boot, and the boot is the
+gate. The VT-d precedent needed exactly one blind silicon run only because its QEMU
+stage had already reproduced the fault path; AMD's QEMU stage cannot reproduce as
+much, so the expected cycle count is higher.
+
+- Dependency depth: 2.
+- Cycles: 4 to 8.
+- Gates: bare-metal acceptance, the four-shard QEMU gate, host tests, and the
+  close-gate ritual. Acceptance is not a merge gate (per the project's merge-bar rule);
+  it is the evidence that the capability works.
+- Uncertainty: high. The machine's firmware is the largest single unknown; the trap
+  bank is the map of it.
+- Parallelism: blocks the validation halves of rungs 3, 4, and 6.
+- Hardware: the AMD test machine. See 7.9.
+
+### 7.4 Rung 3 - event-log consumer, restart, and errata gates
+
+**What it delivers.** The consumer half that section 4.6's containment checklist
+requires: head/tail discipline, overflow detection and the 2.5.1 restart, the ERBT1312
+read-back around the tail clear, the erratum-63/746/SNP gates, and fault attribution
+using the I and PR bits. The code can be written against rung 1's model; only the
+behavioral validation needs rung 2. [S]
+
+- Dependency depth: 3.
+- Cycles: 2 to 4. The code is small; the cycles are in the silicon-only
+  discriminators (overflow timing, ERBT1312, errata gates).
+- Gates: host unit tests for record decoding, the QEMU scenario for the presence and
+  discard path, and silicon for the trigger condition and the errata.
+- Uncertainty: medium. The ERBT1312 window is `[SM]` and the errata only fire on
+  matching families, so a given machine may not exercise all of it.
+- Parallelism: code after rung 1; validation after rung 2.
+- Hardware: the AMD test machine for validation; none for the code.
+
+### 7.5 Rung 4 - interrupt remapping (the full-containment rung)
+
+**What it delivers.** The second containment axis from section 3: DTE interrupt
+fields, the IRTE table in both 32-bit and 128-bit forms, remap and invalidation
+ordering (the 2.3.2 discipline), and fault attribution for interrupt transactions.
+
+**Why it is separate from rung 2.** DMA-only containment is a shipped design - OpenBSD
+does exactly that (6.3) - and it is enough for the fence-domain model in ADR-050. It
+is not enough for full containment, because a device that can still inject an
+interrupt outside the fence has a channel the DMA fence does not close. Section 3's
+answer to "on day one?" is therefore a scoping decision, not a technical one, and the
+ladder exposes it as its own rung.
+
+**Why it is expensive.** QEMU cannot validate most of it: the addressing model
+differs (Delta 10), failures are not logged (Delta 9), there is no IRTE cache
+(Delta 12), guest mode is rejected, and the pass-through path is suspect (5.7). The
+real behavior is silicon-only.
+
+- Dependency depth: 3.
+- Cycles: 3 to 6.
+- Gates: the four-shard QEMU gate proves only the encoding; silicon is the real gate.
+- Uncertainty: high. The address composition, the cache behavior, and the
+  pass-through semantics all have to be confirmed on hardware.
+- Parallelism: code after rung 1; validation after rung 2; independent of rung 3
+  except for shared event decoding.
+- Hardware: the AMD test machine, plus a device that can generate MSI/MSI-X.
+
+### 7.6 Rung 5 - firmware-table hardening and special devices
+
+**What it delivers.** The fail-closed parser and the special-device handling that
+family A and B depend on: checksum and length validation, all three IVHD block types,
+Type 72 entries, alias ranges, start/end of range, duplicate and overlapping
+DeviceIDs, and a policy for "the table does not describe a device I can see." [S]
+
+- Dependency depth: 1 (it needs rung 0's types, not rung 1's driver).
+- Cycles: 1 to 3, most of them host-test cycles against a malformed-table corpus.
+- Gates: host tests; the QEMU scenario can supply QEMU's own IVRS emissions as one
+  more corpus; silicon adds the real tables.
+- Uncertainty: low to medium. The formats are pinned; the unknown is how much a
+  given firmware gets wrong, which is exactly what the corpus is for.
+- Parallelism: alongside rungs 0 and 1.
+- Hardware: none for the code; the silicon tables are a bonus corpus.
+
+### 7.7 Rung 6 - integration with the isolation state machine (PR #171)
+
+**What it delivers.** The per-device admission and fault-gate wiring into the
+isolation state machine: a device is admitted only with a fence-domain DTE, its
+faults feed the state machine's evidence, and the kill switch and governance sentinel
+behave as they do for VT-d.
+
+- Dependency depth: 5 (it needs rungs 1, 2, and 4).
+- Cycles: 3 to 5, mostly in the integration and the two-axis policy (DMA plus
+  interrupt).
+- Gates: kernel tests, the four-shard QEMU gate, and silicon.
+- Uncertainty: medium. The integration shape is already established by the VT-d
+  work; the new part is the second axis.
+- Parallelism: last.
+- Hardware: the AMD test machine.
+
+### 7.8 What is deliberately not on the ladder
+
+Four things are excluded, and the exclusion is part of the recommendation:
+
+- **v2 page tables.** Linux supports them and its newest commit is a v2 coherency
+  workaround for one 19h model (6.1). They are not needed for containment and they add
+  a coherency axis. Defer until a concrete need appears.
+- **PASID and nested/vIOMMU.** Linux-only among the drivers surveyed, and the QEMU
+  model advertises guest translation without implementing it (Delta 21). This is a
+  separate research programme, not a rung.
+- **PPR.** The model has no working PPR path (Delta 22), and none of the containment
+  arguments in section 3 depend on it.
+- **SEV-SNP RMP event codes.** Delta 8, outside Rev 3.06's semantics for this purpose.
+
+### 7.9 The hardware bill
+
+The ladder needs no hardware through rung 1, and one machine from rung 2 onward. That
+machine is a purchase decision for the operator, not a research finding; what follows
+is only the requirement list the rungs impose.
+
+**The machine.** It must be an AMD platform with AMD-Vi present and described in the
+IVRS, in a family the trap bank covers (17h or 19h), with:
+
+- A PCIe slot for a device that can be made to DMA outside the arena. A spare NIC is
+  the cheapest such device; two devices are better, because the alias family (B) is
+  easier to exercise with two.
+- A PCIe-to-PCI bridge if the alias and range entries are to be exercised at all;
+  without one, family B is only partly testable.
+- Firmware that exposes the IOMMU state - at minimum a toggle, and ideally a way to
+  see the IVRS and the pre-boot enable state. This is the one requirement that cannot
+  be assumed from a product page, and it is the reason the purchase should be a board
+  or workstation with documented firmware rather than a sealed laptop.
+- An evidence path that does not require a serial port: the project already allows
+  screen photographs on the bare-metal target, and a disk log sink works where the
+  driver can reach it.
+- The ability to boot the built image from removable media.
+
+**What it is not.** The project's existing bare-metal target is not an AMD-Vi
+platform, so it cannot serve this rung [SM]. A cloud instance is not a substitute for
+the acceptance rung: an ordinary virtual machine does not give the guest OS control of
+the physical IOMMU, so it can only do rung-0 and rung-1 work, which needs no hardware
+anyway [SM].
+
+**Why one machine, kept.** The rungs need it more than once: the family C sampling
+wants an early boot and a warm restart, the errata gates want specific families, and
+the IR rung wants a second pass after the DMA rung. A bench machine that stays
+available is worth more than a faster one that is borrowed once.
+
+### 7.10 Cost summary
+
+| Rung | Depends on | Depth | Cycles | Gates | Uncertainty | Hardware |
+|---|---|---|---|---|---|---|
+| 0 - host definitions | - | 0 | 1-2 | host | Low | none |
+| 1 - QEMU DMA | 0 | 1 | 3-6 | host, QEMU, close-gate, 4-shard | Medium | none |
+| 2 - silicon DMA | 1 | 2 | 4-8 | host, QEMU, 4-shard, bare-metal | High | AMD machine |
+| 3 - event log and errata | 2 | 3 | 2-4 | host, QEMU, silicon | Medium | AMD machine |
+| 4 - interrupt remapping | 2 | 3 | 3-6 | host, QEMU, 4-shard, silicon | High | AMD machine + MSI device |
+| 5 - table hardening | 0 | 1 | 1-3 | host, QEMU, silicon | Low-medium | none |
+| 6 - PR #171 integration | 1, 2, 4 | 5 | 3-5 | host, QEMU, 4-shard, silicon | Medium | AMD machine |
+
+**The critical path** is 0 -> 1 -> 2, then 4 and 6. Rungs 0 and 5 are the only ones
+that can be fully closed with no hardware and no QEMU contention; they are also the
+cheapest place to start. Rung 2 is the gate that makes every later claim real, and it
+is the only rung whose cost is dominated by an unknown (the machine's firmware) rather
+than by the code.
+
+**What the ladder does not include.** It does not include a re-gate of the VT-d work,
+and it does not assume the AMD lane can share the VT-d driver's tables: the two
+architectures share the arena, the admission check, and the fault gate as concepts,
+but not the on-hardware layouts. Section 2 already made that distinction; the ladder
+keeps it.
 
 <!-- APPEND-HERE -->
