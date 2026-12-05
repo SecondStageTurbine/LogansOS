@@ -3306,7 +3306,9 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_terminal_lock"
         | "login_switch_lock"
         | "login_settings_store"
-        | "login_settings_refused" => Duration::from_secs(600),
+        | "login_settings_refused"
+        // OT-133: one boot, about 186 s locally.
+        | "login_arthur_contained" => Duration::from_secs(600),
         // #138's two boots: about 449 s each on a main runner (75% of 600 s),
         // and a slower runner sent the last step at 590 s and timed out (#179's
         // run 47531051175, against 439 s on main). Most of a boot is fixed waits
@@ -4859,6 +4861,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::ARTHUR_PERMISSION_SCENARIO,
         feature: "neo-test-arthur-permission",
         user_feature: Some("arthur-actions-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-133: no Arthur can hold off the lock in image A. Seven Arthurs,
+        // each stalling at one point where the WM waits on him (handshake,
+        // `G`, the load, the handoff, the mailbox, Home's resume, his exit):
+        // Super+L locks and draws while he stalls, he is ended at the bound
+        // with the screen still locked, and Home is back; then a healthy one.
+        name: login_scenarios::ARTHUR_CONTAINED_SCENARIO,
+        feature: "neo-test-arthur-permission",
+        user_feature: Some("arthur-stall-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10011,6 +10025,13 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // OT-133: image A's contained Arthur.
             "arthur-contained",
         ],
+        // OT-133: image A's contained Arthur, with the stall plan.
+        Some("arthur-stall-test") => vec![
+            "arthur-stall-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+        ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
             "arthur-actions-write",
@@ -10207,6 +10228,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("settings-wm-only-control")
         | Some("settings-cut-test")
         | Some("arthur-actions-test")
+        | Some("arthur-stall-test")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
         | Some("desktop-scroll-boot-test")
@@ -10565,6 +10587,17 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-scrollback",
             "desktop-actions",
             "desktop-actions-probe",
+        ],
+        // OT-133: the same Arthur, stalling where the WM's plan says.
+        Some("arthur-stall-test") => vec![
+            "desktop-session",
+            "desktop-home",
+            "desktop-lens",
+            "desktop-resize",
+            "arthur-busy-emblem",
+            "arthur-scrollback",
+            "desktop-actions",
+            "arthur-stall-probe",
         ],
         // A9-D: Home's Arthur, answering from the boot model, the emblem on.
         Some("desktop-busy-boot-test") => vec![
