@@ -28,6 +28,13 @@ mod hda_logic;
 #[path = "../../../kernel/src/drivers/audio/admit_logic.rs"]
 mod audio_admit_logic;
 
+#[allow(dead_code)]
+#[path = "../../../kernel/src/drivers/audio/abi_logic.rs"]
+mod abi_logic;
+
+#[cfg(test)]
+mod abi_tests;
+
 #[cfg(test)]
 mod model;
 
