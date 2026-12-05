@@ -1373,4 +1373,21 @@ fn the_driver_recovers_only_through_resync() {
         .find("let revision = get(self, 0, logic::PARAM_REVISION_ID)?;")
         .unwrap();
     assert!(vendor_at < revision_read);
+// --- rung 2A: AMD/ATI snoop ---------------------------------------------------------------------
+
+#[test]
+fn the_snoop_byte_keeps_bits_7_to_3_and_sets_2_to_0_to_on() {
+    // Values from FreeBSD hdac.c's table (reg 0x42, keep 0xf8, enable
+    // 0x02), not from the builder.
+    assert_eq!((SNOOP_REG, SNOOP_KEEP, SNOOP_ON), (0x42, 0xf8, 0x02));
+    assert_eq!(snoop_byte(0x00), 0x02);
+    assert_eq!(snoop_byte(0xff), 0xfa);
+    assert_eq!(snoop_byte(0x05), 0x02);
+    assert_eq!(snoop_byte(0xa8), 0xaa);
+    assert!(snoop_is_on(0xaa));
+    assert!(snoop_is_on(0x02));
+    assert!(!snoop_is_on(0x00));
+    assert!(!snoop_is_on(0x03)); // another low value is not "on"
+    assert!(!snoop_is_on(0xf8));
+    assert_eq!(SNOOP_VENDORS, [0x1002, 0x1022]);
 }
