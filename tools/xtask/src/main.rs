@@ -4149,6 +4149,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-128 C2: batched prefill equals token-at-a-time (logits and K/V bytes),
+    // on the same hermetic tiny inventory fixture.
+    TestScenario {
+        name: "batched_prefill_equivalence",
+        feature: "neo-test-batched-prefill-equivalence",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "q7c_shootdown_timeout_panic",
         feature: "neo-test-q7c-shootdown-timeout-panic",

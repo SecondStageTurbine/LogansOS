@@ -71,6 +71,15 @@ fn token_input(input: &Tensor) -> Result<Vec<u32>, InferenceError> {
     Ok(out)
 }
 
+/// C2 scenario: batched chunks run so far (proves the batched path ran).
+#[cfg(feature = "neo-test-batched-prefill-equivalence")]
+static BATCHED_CHUNKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "neo-test-batched-prefill-equivalence")]
+pub fn batched_chunks() -> usize {
+    BATCHED_CHUNKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn next_logits(model: &Model, prompt: &[u32]) -> Result<Vec<f32>, InferenceError> {
     if prompt.is_empty() {
         return Err(InferenceError::InvalidInput);
@@ -224,6 +233,18 @@ impl InventoryDecodeState {
     /// `prefill_last_logits` over [`Self::step`], bit for bit.
     #[cfg(feature = "phase9-batched-prefill")]
     pub fn prefill(&mut self, model: &Model, prompt: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        self.prefill_chunked(model, prompt, super::decode_logic::PREFILL_CHUNK)
+    }
+
+    /// [`Self::prefill`] with an explicit chunk size (the C2 scenario checks
+    /// several).
+    #[cfg(feature = "phase9-batched-prefill")]
+    pub fn prefill_chunked(
+        &mut self,
+        model: &Model,
+        prompt: &[u32],
+        chunk: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
         let mut forward = InventoryForward {
             model,
             caches: &mut self.caches,
@@ -233,12 +254,40 @@ impl InventoryDecodeState {
             layer_count: self.layer_count,
             vocab_size: self.vocab_size,
         };
-        self.cursor.prefill(
-            &mut forward,
-            prompt,
-            super::decode_logic::PREFILL_CHUNK,
-            InferenceError::InvalidInput,
-        )
+        self.cursor
+            .prefill(&mut forward, prompt, chunk, InferenceError::InvalidInput)
+    }
+
+    /// C2 scenario: whether this state's first `positions` K/V entries, in
+    /// every layer, equal `other`'s bit for bit, at the same position.
+    #[cfg(feature = "neo-test-batched-prefill-equivalence")]
+    pub fn kv_bytes_equal(&self, other: &Self, positions: usize) -> Result<bool, InferenceError> {
+        if self.cursor.position() != positions || other.cursor.position() != positions {
+            return Ok(false);
+        }
+        let ours = self.caches.layers();
+        let theirs = other.caches.layers();
+        if ours.len() != theirs.len() {
+            return Ok(false);
+        }
+        for (a, b) in ours.iter().zip(theirs) {
+            if a.used_len() != positions || b.used_len() != positions {
+                return Ok(false);
+            }
+            let same = |x: Vec<f32>, y: Vec<f32>| {
+                x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits())
+            };
+            if !same(
+                a.active_key().map_err(map_forward)?,
+                b.active_key().map_err(map_forward)?,
+            ) || !same(
+                a.active_value().map_err(map_forward)?,
+                b.active_value().map_err(map_forward)?,
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn execution_stats(&self) -> InventoryExecutionStats {
@@ -362,6 +411,8 @@ impl TokenForward for InventoryForward<'_> {
         }
         #[cfg(feature = "prefill-perf")]
         crate::ai::prefill_perf::layers(crate::ai::prefill_perf::tsc().wrapping_sub(perf_t0));
+        #[cfg(feature = "neo-test-batched-prefill-equivalence")]
+        BATCHED_CHUNKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(Some(hidden[(tokens.len() - 1) * hidden_size..].to_vec()))
     }
 }

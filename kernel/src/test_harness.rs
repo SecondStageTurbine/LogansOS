@@ -306,6 +306,8 @@ const SCENARIO: &str = "q7b_cr3_cache_skip_count";
 const SCENARIO: &str = "q7c_shootdown_synthetic_round_trip";
 #[cfg(feature = "neo-test-sys-generate-kv-persist-equivalence")]
 const SCENARIO: &str = "sys_generate_kv_persist_equivalence";
+#[cfg(feature = "neo-test-batched-prefill-equivalence")]
+const SCENARIO: &str = "batched_prefill_equivalence";
 #[cfg(feature = "neo-test-q7c-shootdown-timeout-panic")]
 const SCENARIO: &str = "q7c_shootdown_timeout_panic";
 #[cfg(feature = "neo-test-swapgs-irq-ring3")]
@@ -1604,6 +1606,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-q7b-cr3-cache-skip-count",
     feature = "neo-test-q7c-shootdown-synthetic-round-trip",
     feature = "neo-test-sys-generate-kv-persist-equivalence",
+    feature = "neo-test-batched-prefill-equivalence",
     feature = "neo-test-q7c-shootdown-timeout-panic",
     feature = "neo-test-swapgs-irq-ring3",
     feature = "neo-test-syscall-mxcsr-entry",
@@ -2023,6 +2026,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-q7b-cr3-cache-skip-count",
         feature = "neo-test-q7c-shootdown-synthetic-round-trip",
         feature = "neo-test-sys-generate-kv-persist-equivalence",
+        feature = "neo-test-batched-prefill-equivalence",
         feature = "neo-test-q7c-shootdown-timeout-panic",
         feature = "neo-test-swapgs-irq-ring3",
         feature = "neo-test-syscall-mxcsr-entry",
@@ -6704,6 +6708,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-sys-generate-kv-persist-equivalence")]
     run_sys_generate_kv_persist_equivalence();
 
+    #[cfg(feature = "neo-test-batched-prefill-equivalence")]
+    run_batched_prefill_equivalence();
+
     #[cfg(feature = "neo-test-atrium-hw-present")]
     run_atrium_hw_present();
 
@@ -10367,6 +10374,132 @@ fn run_sys_generate_kv_persist_equivalence() -> ! {
         }
     }
     pass("kv_persist_fast_eq_slow=ok mode=persistent_vs_reprefill_baseline negative_control=red");
+}
+
+/// OT-128 C2: batched prefill (`InventoryDecodeState::prefill_chunked`) equals
+/// the token-at-a-time prefill (`prefill_last_logits` over `step`) in the
+/// kernel: the last token's logits and every layer's K/V bytes, for chunk sizes
+/// that split the prompt, one chunk and one token per chunk; then one decode
+/// step from each state, which must also agree. The batched path must really
+/// run (its chunk count is checked), and a prompt with one token changed must
+/// give different logits, so the comparison cannot pass vacuously. Same tiny
+/// all-F32 inventory fixture as the KV-persist KAT.
+#[cfg(feature = "neo-test-batched-prefill-equivalence")]
+fn run_batched_prefill_equivalence() -> ! {
+    use crate::ai::model::Model;
+    use crate::ai::qwen_inventory::{self, InventoryDecodeState};
+
+    static FIXTURE: &[u8] = include_bytes!("ai/fixtures/kv_persist_kat.neom");
+    let provenance = crate::fs::FileProvenance::synthetic_always_valid();
+    let model = match Model::from_neom_bytes(FIXTURE, provenance, None) {
+        Ok(model) => model,
+        Err(_) => fail("reason=fixture_parse_failed"),
+    };
+    let Some(config) = model.model_config() else {
+        fail("reason=fixture_no_model_config");
+    };
+    let vocab = config.vocab as u32;
+    let len = 10usize.min(config.context.saturating_sub(1));
+    if len < 4 || vocab < 4 {
+        fail("reason=fixture_too_small");
+    }
+    // The KV cache holds the prompt plus the one decode step, as the
+    // KV-persist KAT sizes it to its run (the fixture's full context would be
+    // a much larger allocation for nothing).
+    let context = len + 1;
+    let prompt: alloc::vec::Vec<u32> = (0..len as u32).map(|i| (i * 5 + 1) % vocab).collect();
+    let bits = |v: &[f32]| {
+        v.iter()
+            .map(|x| x.to_bits())
+            .collect::<alloc::vec::Vec<u32>>()
+    };
+
+    let mut reference = match InventoryDecodeState::new(&model, context) {
+        Ok(state) => state,
+        Err(_) => fail("reason=reference_state_failed"),
+    };
+    let ref_logits = match crate::ai::decode_logic::prefill_last_logits(&prompt, |token, want| {
+        reference.step(&model, token, want)
+    }) {
+        Ok(logits) => logits,
+        Err(_) => fail("reason=reference_prefill_failed"),
+    };
+    if ref_logits.is_empty() {
+        fail("reason=reference_logits_empty");
+    }
+    // The decode-step reference runs on its own state, so `reference` stays at
+    // the end of the prompt for the K/V comparison.
+    let mut stepped = match InventoryDecodeState::new(&model, context) {
+        Ok(state) => state,
+        Err(_) => fail("reason=reference_state_failed"),
+    };
+    if crate::ai::decode_logic::prefill_last_logits(&prompt, |token, want| {
+        stepped.step(&model, token, want)
+    })
+    .is_err()
+    {
+        fail("reason=reference_prefill_failed");
+    }
+    let ref_next = match stepped.advance(&model, 3 % vocab) {
+        Ok(logits) => logits,
+        Err(_) => fail("reason=reference_decode_failed"),
+    };
+
+    for chunk in [3usize, 64, 1] {
+        let mut state = match InventoryDecodeState::new(&model, context) {
+            Ok(state) => state,
+            Err(_) => fail("reason=batched_state_failed"),
+        };
+        let before = qwen_inventory::batched_chunks();
+        let logits = match state.prefill_chunked(&model, &prompt, chunk) {
+            Ok(logits) => logits,
+            Err(_) => fail("reason=batched_prefill_failed"),
+        };
+        let chunks = qwen_inventory::batched_chunks().wrapping_sub(before);
+        let expected = len.div_ceil(chunk);
+        serial_println!(
+            "NEO_TEST/1 event=INFO name={} chunk={} chunks={} expected={} prompt_len={}",
+            SCENARIO,
+            chunk,
+            chunks,
+            expected,
+            len
+        );
+        if chunks != expected {
+            fail("reason=batched_path_not_taken");
+        }
+        if bits(&logits) != bits(&ref_logits) {
+            fail("reason=batched_logits_differ");
+        }
+        match state.kv_bytes_equal(&reference, len) {
+            Ok(true) => {}
+            Ok(false) => fail("reason=batched_kv_differ"),
+            Err(_) => fail("reason=kv_compare_failed"),
+        }
+        let next = match state.advance(&model, 3 % vocab) {
+            Ok(logits) => logits,
+            Err(_) => fail("reason=batched_decode_failed"),
+        };
+        if bits(&next) != bits(&ref_next) {
+            fail("reason=decode_after_batched_prefill_differs");
+        }
+    }
+
+    // Negative control: one prompt token changed must change the logits.
+    let mut changed = prompt.clone();
+    changed[len / 2] = (changed[len / 2] + 1) % vocab;
+    let mut state = match InventoryDecodeState::new(&model, context) {
+        Ok(state) => state,
+        Err(_) => fail("reason=control_state_failed"),
+    };
+    let control = match state.prefill_chunked(&model, &changed, 3) {
+        Ok(logits) => logits,
+        Err(_) => fail("reason=control_prefill_failed"),
+    };
+    if bits(&control) == bits(&ref_logits) {
+        fail("reason=negative_control_did_not_differ");
+    }
+    pass("batched_prefill_eq_token_at_a_time=ok chunks=3,64,1 negative_control=differs");
 }
 
 #[cfg(feature = "neo-test-q7c-shootdown-synthetic-round-trip")]

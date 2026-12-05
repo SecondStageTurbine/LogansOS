@@ -81,7 +81,8 @@ pub mod par_matmul;
     feature = "neo-test-arthur-agentic-actions",
     feature = "neo-test-arthur-reversibility",
     feature = "neo-test-arthur-multistep-agentic",
-    feature = "neo-test-sys-generate-kv-persist-equivalence"
+    feature = "neo-test-sys-generate-kv-persist-equivalence",
+    feature = "neo-test-batched-prefill-equivalence"
 ))]
 pub mod decode_logic;
 #[cfg(feature = "threaded-matmul")]
@@ -91,7 +92,8 @@ pub mod par_matmul_logic;
     feature = "neo-test-arthur-agentic-actions",
     feature = "neo-test-arthur-reversibility",
     feature = "neo-test-arthur-multistep-agentic",
-    feature = "neo-test-sys-generate-kv-persist-equivalence"
+    feature = "neo-test-sys-generate-kv-persist-equivalence",
+    feature = "neo-test-batched-prefill-equivalence"
 ))]
 pub mod qwen_inventory;
 mod tensor_logic;
