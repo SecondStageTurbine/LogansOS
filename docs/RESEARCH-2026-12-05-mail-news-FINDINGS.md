@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Mail and news built into the OS: findings
 
-**Status:** sections 1-3 of 7 delivered; sections 4-7 follow.
+**Status:** sections 1-4 of 7 delivered; sections 5-7 follow.
 
 **Scope:** research only, per relay 510. This document says what it would take to
 build mail (backlog B-1) and feeds (B-2) into the OS as first-class views rather
@@ -711,5 +711,282 @@ with the `rustls-rustcrypto` provider, and `rustls` is Apache-2.0 OR ISC OR MIT.
 - `oauth2`: `https://github.com/ramosbugs/oauth2-rs`
 - `rustls`: `https://github.com/rustls/rustls`
 - house TLS wiring: `userland/libneo/Cargo.toml`, `userland/fetch-broker/Cargo.toml`
+
+## 4. Security and permission: hostile mail, held credentials, one wire
+
+### 4.0 The threat model
+
+**Assets.** The account secret (password, app password, or OAuth refresh token); the
+message and feed content; the owner's identity and attention; the network capability;
+the vault; and the action log.
+
+**Adversaries.**
+
+- A hostile sender: crafted MIME, HTML, headers, filenames, charsets, and huge or
+  deeply nested messages.
+- A hostile feed publisher: malformed XML/JSON, entity attacks, tracking pixels,
+  hostile links, and enormous documents.
+- A network attacker: TLS stripping, downgrade, and certificate substitution. The
+  house TLS stack (rustls with certificate validation) is the answer, and it is
+  already in the tree.
+- A compromised or hostile provider: it can inject any message into the mailbox. Mail
+  authenticity is not a client property; the client can show what the server said,
+  not prove the sender. This is out of scope except as a UI honesty rule.
+- A compromised mail app: the capability model must mean it can only do what its
+  manifest granted.
+- Arthur being fooled by content: a message is the same class of input as a web page,
+  and the plan/quarantine split in the Arthur safety rules applies.
+
+Out of scope: a compromised kernel, physical memory access, malicious firmware or DMA
+outside I-14, and provider account takeover.
+
+**The claim to design against:** a hostile message can consume a bounded amount of
+CPU, memory, and disk, and it can display misleading text; it cannot execute code,
+reach the network, read another account, or cause an irreversible act (send, delete)
+without the owner's confirmation.
+
+### 4.1 No scripts: the rendering boundary
+
+The mail view is our own view code, and the message body is never handed to the web
+engine. The pipeline is: bytes -> MIME parser -> text parts or HTML-to-text ->
+our own text layout. There is no DOM, no JavaScript, no CSS, no remote document, and
+no navigation inside a message. [S: the app model's rule that an app draws its own
+surface, `docs/THINK-2026-10-29-ot88-app-model.md:97-107`]
+
+That rule is the single most important security decision in the feature. The browser
+engine is a large attack surface and a page is a thing that can navigate, submit, and
+load; a mail body must be none of those. A "rich mail" rung that renders HTML would
+have to render a sanitised subset in our own layout, never in the browser.
+
+HTML-to-text is therefore a **display** transform, not a sanitiser. It removes markup
+but it does not neutralise tracking pixels, remote images, or hostile text, and it
+must not be used as an excuse to pass the original HTML to any web-capable component.
+[SM; the distinction follows from what a text converter can and cannot see]
+
+Feeds use the same boundary: `content_html` and RSS `description` are converted to
+text or a small sanitised subset, never rendered as a page. There is no XSLT, no
+script, and no remote stylesheet.
+
+### 4.2 Images, links, and attachments
+
+**Remote images are not loaded by default.** A remote image is a read receipt, an IP
+address leak, and a tracking pixel in one. The default view shows a placeholder and
+the number of blocked images; loading them is an explicit per-message action, and
+because images usually come from a different host than the mail server, that action
+is also a network-permission decision (4.5). The first rung does not load them at
+all. [SM, from the behaviour of every privacy-respecting mail client and the
+capability model]
+
+**Inline images** (`cid:` parts carried inside the message) may be decoded and shown
+if they are within size and dimension limits, with a decoder that fails closed on a
+decompression bomb. The MIME part's declared type is a hint; the decoder sniffs the
+content.
+
+**Links are data, not actions.** The view shows the target host next to the link text,
+displays internationalised hostnames in their punycode form where the two differ, and
+refuses `javascript:`, `data:`, and `file:` schemes. Opening a link hands the URL to
+the browser, which has its own network grant; the mail app never follows it itself.
+A link whose visible text names one host and whose href names another is marked.
+
+**Attachments are never opened automatically.** Saving one requires a directory grant
+chosen by the owner, and the filename is sanitised (path separators, control
+characters, reserved names, trailing dots and spaces, length caps). The displayed type
+comes from the content, not the filename. There is no preview and no execution in the
+first rung; a future preview is a new parser with its own isolation, not a shell-out.
+
+**Control and bidirectional characters are stripped or marked** in displayed headers,
+because a subject or display name can otherwise reorder text to spoof a domain or an
+extension. [SM; this is the display-layer version of the Trojan Source class]
+
+### 4.3 Parser isolation and resource limits
+
+The app model already gives every app its own process, so a parser panic kills the
+mail view and not the session (`docs/THINK-2026-10-29-ot88-app-model.md:105-106`).
+That is the baseline, and it is enough for a first rung.
+
+The stronger rung is a separate parse worker, modelled on the vault:
+
+- spawned with pipes only, no network cap, no directory cap, no handles except the
+  request channel;
+- a memory cap and a wall-clock cap, killed on timeout;
+- a small output schema (headers, part list, text, links, attachment metadata) so the
+  worker cannot smuggle authority or a handle back to the app;
+- a crash or a timeout is a parse failure, not an app failure.
+
+If the worker is compromised, it has no authority to abuse. That is the same argument
+as the vault's no-network invariant (`docs/ADR-075-cap-bounded-password-vault.md:48-50`),
+and it is the shape to copy.
+
+**Limits, all enforced before allocation:** maximum message size, maximum number of
+MIME parts, maximum nesting depth, maximum header count and header-line length,
+maximum decoded body size, maximum attachment count and size, and a parse timeout.
+The Rust parsers are memory-safe, so the residual risk is CPU and memory exhaustion
+and parser logic bugs, not remote code execution; the limits are what turn "safe" into
+"survivable".
+
+For feeds, the XML parser must disable DTD processing and external entity resolution
+(section 2.8), and the response size and item count are capped before parsing.
+
+### 4.4 Credentials: where the secret lives and who sees it
+
+**At rest, the vault.** ADR-075 defines a userland vault that holds the master key and
+the encrypted store, is spawned with an operation channel and storage caps and **no
+network capability**, and authorises operations by channel possession plus attenuated
+rights. The verbs are `UNLOCK`, `LOCK`, `STORE`, and `RETRIEVE`; secrets cross only
+through one-shot least-rights grants, and a `secret_id` is a non-secret selector that
+cannot authorise anything. [S: `docs/ADR-075-cap-bounded-password-vault.md:14-20`,
+`:111-142`]
+
+The mail account's secret is therefore a vault record, and the mail app never opens
+the store. That much is settled. What is not settled is what happens at connection
+time, and there are three shapes with materially different exposure:
+
+| Shape | What the app holds while connected | What the vault protects | Cost |
+|---|---|---|---|
+| App password + SASL PLAIN | The password-equivalent (the base64 SASL blob is the secret) | The secret at rest and from other apps | Low |
+| OAuth 2.0 | A short-lived access token; never the refresh token | The refresh token, and the client registration | Medium: token service + consent flow |
+| Session proxy | Nothing; an auth service owns the connection | Everything, including from the mail app | High: an IMAP proxy |
+
+The honest reading of the first row: for `PLAIN` or `LOGIN`, the client must compute
+`base64(authzid NUL authcid NUL password)`. Even if the vault computes the blob, the
+blob **is** the password for that server, and the app holds it in memory for the
+duration of the authentication. The vault protects the secret at rest and from other
+applications; it does not protect it from the mail app. Any claim stronger than that
+is false.
+
+The second row is the better boundary and the one to aim for. The long-lived secret is
+the OAuth refresh token; the access token is short-lived and revocable. The mail app
+can hold the access token and never see the refresh token.
+
+**The no-network invariant forces a split.** The vault cannot perform the OAuth token
+exchange, because that is an HTTPS POST and the vault has no network capability. So
+the design has two viable forms:
+
+1. **Token service (keeps the invariant).** A small `mail-auth` service holds a
+   `NetDialCap` for the provider's token endpoint only, receives the refresh token
+   from the vault through a one-shot `RETRIEVE`, keeps it in zeroized memory while
+   unlocked, and mints access tokens to the mail app over a capability channel. The
+   refresh token lives in one trusted process, never in the app.
+2. **Vault exception (changes the invariant).** Give the vault a network cap to the
+   token endpoint. This is a relaxation of ADR-075's no-network invariant and is the
+   owner's decision, not a research finding.
+
+Recommendation: form 1. It costs one small process and keeps the invariant that makes
+the vault trustworthy.
+
+**Token handling rules** for either form: zeroize on drop; never log the token, the
+code, or the refresh token; collapse authentication failures to one public
+`AUTH_FAILED` class; refresh once on expiry and retry once; record issuance (not the
+token) in the action log; and revoke on account removal. [S: the vault's status
+discipline, `docs/ADR-075-cap-bounded-password-vault.md:142`]
+
+### 4.5 Network permission: one server, not the internet
+
+The OS's network confinement is `NetDialCap`: a capability with an immutable
+`(host, port)` scope, where derivation can only attenuate, and `SYS_NET_DIAL` is the
+gated call. Under the `net-dial-cap` feature the ambient egress syscalls are removed
+(`ENOSYS`), so a program without a matching cap cannot open a connection at all. The
+feature is default-off today (a kill-switch), and `net-dial-public-only` is the
+stricter variant. [S: `userland/libneo/src/lib.rs:734`, `:2038`;
+`kernel/src/sched/net_dial_cap_logic.rs:14-21`; `kernel/Cargo.toml:287-291`]
+
+What the mail app should be granted:
+
+- **One cap per server:** the IMAP host on 993, and the submission host on 465 or 587.
+  No wildcard host, no "any port".
+- **OAuth adds the token endpoint host** for the token service, and nothing else. The
+  consent page is the browser's own grant, not the mail app's.
+- **Each feed gets its own cap**, granted when the owner adds the feed URL, revocable
+  individually. A redirect to a different host is refused unless that host is also in
+  scope; a grant must never widen because a server said so.
+- **Remote images would need a cap per image host**, which is one more reason the
+  first rung does not load them.
+- **No listening.** The mail and feed apps have no reason to accept inbound
+  connections; `SYS_NET_LISTEN` is not in their manifest.
+
+The consequence is a UX question, not a security one: subscribing to twenty feeds
+means twenty grants. The honest options are a per-feed grant list the owner can see
+and revoke, or a feed-fetch service that holds the caps and serves the panel. The
+first is more transparent; the second is more convenient. Section 6 prices both.
+
+### 4.6 Arthur: read, draft, send, delete
+
+The Arthur safety rules already state the shape
+(`docs/THINK-2026-12-04-arthur-acts.md:595-643`): every tool is a capability the owner
+grants and can revoke; consequential acts confirm on a channel the model cannot forge;
+every action is recorded in the NAL1 log; and nothing Arthur reads can grant it
+authority. Applied to mail:
+
+- **Reading** is allowed for accounts the owner has admitted, through a read cap. The
+  task's plan is fixed from the owner's request, and message content cannot add a
+  tool, a host, or a recipient to that plan.
+- **Drafting** is allowed: a draft is a local record and changes nothing outside the
+  machine. Drafting is not sending.
+- **Sending always confirms.** The confirm is WM-drawn and shows the account, the
+  recipients, the subject, and the attachment names - the structured act, not Arthur's
+  summary of it. No standing grant covers sending. Even when the owner said "send it",
+  the matcher decides, and the confirm still shows the act.
+- **Deleting always confirms**, with the count for a bulk delete. Moving to a folder
+  that is not Trash may be confirm-free if it is reversible; emptying Trash is a
+  delete.
+- **Marking read, labelling, and archiving** are reversible and may proceed without a
+  confirm, within the granted cap.
+- **Credentials are never Arthur's.** It can ask the mail service to send; it cannot
+  read the vault record, and it cannot unlock the vault.
+- **Subscribing or unsubscribing a feed** changes the owner's configuration, so it
+  confirms.
+- **Every send, delete, and credential use is logged** with the intent that caused it;
+  bodies are not logged.
+
+### 4.7 The permission matrix
+
+| Action | Capability | Owner's yes | Logged |
+|---|---|---|---|
+| Read a mailbox | Per-account read cap | No (granted once) | Access only |
+| Fetch a body | Same cap | No | No |
+| Mark read / label | Per-account write-flag cap | No | No |
+| Draft | Local write cap | No | Yes |
+| Send | Send cap + WM confirm | Always | Yes |
+| Delete / empty Trash | Delete cap + WM confirm | Always | Yes |
+| Archive / move | Move cap | No if reversible | Yes |
+| Add a feed | Per-host `NetDialCap` | Yes (the add action) | Yes |
+| Remove a feed | Revoke the cap | Yes | Yes |
+| Load remote images | One-shot per-message cap | Yes (per message) | Yes |
+| Open a link | Browser's own cap | No | Yes, in the browser log |
+| Arthur reads mail | Read cap, plan-fixed | No (standing grant) | Yes |
+| Arthur sends | Send cap + WM confirm | Always | Yes |
+| Arthur deletes | Delete cap + WM confirm | Always | Yes |
+
+### 4.8 What a hostile message can and cannot do
+
+**Cannot:** execute code; load remote content; follow a link by itself; open an
+attachment; read another account; reach another host; change a grant; impersonate the
+confirm dialog; grant Arthur a new tool or host; or persist anything outside the mail
+app's own directory.
+
+**Can:** consume bounded CPU, memory, and disk; display misleading text, a spoofed
+display name, or a misleading link label; and attempt a phishing or injection
+narrative. Those are handled by display honesty (host shown, bidi stripped), the
+confirm channel, and the plan/quarantine split - not by claiming the content is safe.
+
+If the parser has a bug, the failure is a crash or a timeout of the mail view, not an
+escalation, as long as the parse worker has no caps and the app's own caps are the
+minimum in 4.5.
+
+### 4.9 Sources for this section
+
+- App model (per-app process, no ambient authority):
+  `docs/THINK-2026-10-29-ot88-app-model.md:97-107`, `:338-350`
+- Arthur safety rules: `docs/THINK-2026-12-04-arthur-acts.md:595-643`
+- Vault (no network, capability protocol, statuses):
+  `docs/ADR-075-cap-bounded-password-vault.md:14-20`, `:48-50`, `:111-142`
+- Side panel and the communications item:
+  `docs/THINK-2026-12-04-interface-gap-and-ladder.md:359-360`
+- NetDialCap: `userland/libneo/src/lib.rs:734`, `:2038`;
+  `kernel/src/sched/net_dial_cap_logic.rs:14-21`; `kernel/Cargo.toml:287-291`
+- OWASP XXE prevention:
+  `https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html`
+- RFC 8252 / RFC 7636 (OAuth native apps): `https://www.rfc-editor.org/rfc/rfc8252.txt`,
+  `https://www.rfc-editor.org/rfc/rfc7636.txt`
 
 <!-- APPEND-HERE -->
