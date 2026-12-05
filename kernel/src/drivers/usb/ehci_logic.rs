@@ -386,18 +386,42 @@ pub const fn addressing(
     Ok(Addressing::Segment((base >> 32) as u32))
 }
 
-/// The five qTD buffer-pointer words for a transfer starting at physical
-/// `addr` (below 4 GiB): page 0 carries the offset, pages 1-4 are the
-/// following page boundaries.
-pub const fn qtd_buffers(addr: u32) -> [u32; 5] {
+/// Where the qTD ring starts in an endpoint's page: past the QH with its
+/// 64-bit overlay (0x44 bytes), at the next 64-byte boundary. (Review 508 on
+/// #168: at 0x40 the overlay's last high word landed on qTD 0's next pointer
+/// on a 64-bit controller.)
+pub const QH_PAGE_QTD_BASE: usize = 0x80;
+/// The qTD stride in that page: 64 bytes holds a 64-bit qTD (0x34) at the
+/// 32-byte alignment both need.
+pub const QH_PAGE_QTD_STRIDE: usize = 0x40;
+
+/// The five qTD buffer-pointer words for a transfer of `len` bytes starting
+/// at physical `addr` (below 4 GiB): page 0 carries the offset, and each
+/// following page boundary the transfer actually reaches is the next word.
+/// Words for pages it doesn't reach are 0, so no pointer ever leaves the
+/// buffer the caller fenced (review 508 on #168). `None` when the transfer
+/// doesn't fit five pages from its offset (EHCI 1.0: at most 20 KiB, less
+/// the offset into page 0).
+pub const fn qtd_buffers(addr: u32, len: u32) -> Option<[u32; 5]> {
+    let offset = addr & 0xfff;
+    if len > 0x5000 - offset {
+        return None;
+    }
+    // Pages touched: the one holding `addr`, plus each boundary crossed
+    // before the last byte. A zero-length transfer touches none past page 0.
+    let pages = if len == 0 {
+        1
+    } else {
+        (offset + len - 1) / 0x1000 + 1
+    };
     let page = addr & !0xfff;
-    [
-        addr,
-        page.wrapping_add(0x1000),
-        page.wrapping_add(0x2000),
-        page.wrapping_add(0x3000),
-        page.wrapping_add(0x4000),
-    ]
+    let mut out = [addr, 0, 0, 0, 0];
+    let mut k = 1;
+    while k < pages as usize {
+        out[k] = page.wrapping_add(0x1000 * k as u32);
+        k += 1;
+    }
+    Some(out)
 }
 
 // --- Timing (trap E5 and the handoff) ----------------------------------------
@@ -485,6 +509,52 @@ pub fn stop<R: OpRegs>(r: &mut R) -> bool {
     let cmd = r.read(OP_USBCMD);
     r.write(OP_USBCMD, cmd & !(CMD_RS | CMD_ASE | CMD_PSE));
     r.wait(HALT_TIMEOUT_MS, OP_USBSTS, STS_HCH, STS_HCH)
+}
+
+/// Which schedule a queue head is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    /// Control and bulk: the asynchronous ring (ASE / ASS).
+    Async,
+    /// Interrupt: the periodic frame list (PSE / PSS).
+    Periodic,
+}
+
+impl Schedule {
+    const fn bits(self) -> (u32, u32) {
+        match self {
+            Schedule::Async => (CMD_ASE, STS_ASS),
+            Schedule::Periodic => (CMD_PSE, STS_PSS),
+        }
+    }
+}
+
+/// Turn `schedule` off and wait, bounded, for its status bit to read 0.
+/// Once it does, the controller no longer reads or writes any queue head or
+/// qTD on that schedule, so software may rewrite them (review 508 on #168:
+/// never rewrite an active queue). False when the status bit never cleared:
+/// the caller must not touch the descriptors, and stops the controller.
+pub fn pause<R: OpRegs>(r: &mut R, schedule: Schedule) -> bool {
+    let (cmd_bit, sts_bit) = schedule.bits();
+    let cmd = r.read(OP_USBCMD);
+    r.write(OP_USBCMD, cmd & !cmd_bit);
+    r.wait(HALT_TIMEOUT_MS, OP_USBSTS, sts_bit, 0)
+}
+
+/// Turn `schedule` back on and wait, bounded, for its status bit to follow
+/// (trap E5: never change an enable while its status disagrees).
+pub fn resume<R: OpRegs>(r: &mut R, schedule: Schedule) -> bool {
+    let (cmd_bit, sts_bit) = schedule.bits();
+    let cmd = r.read(OP_USBCMD);
+    r.write(OP_USBCMD, cmd | cmd_bit);
+    r.wait(HALT_TIMEOUT_MS, OP_USBSTS, sts_bit, sts_bit)
+}
+
+/// Whether a running controller has failed: USBSTS.HSE (host system error,
+/// after which the controller halts itself) or HCHalted set while it should
+/// be running. The driver then stops it and drives nothing more on it.
+pub const fn failed(usbsts: u32) -> bool {
+    usbsts & (STS_HSE | STS_HCH) != 0
 }
 
 /// Halt, then reset (EHCI requires a halted controller before HCRESET). A

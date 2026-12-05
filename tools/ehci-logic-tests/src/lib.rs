@@ -220,17 +220,38 @@ mod tests {
             [QTD_NEXT, QTD_ALT_NEXT, QTD_TOKEN, QTD_BUFFER0],
             [0, 4, 8, 0xc]
         );
-        // Page 0 carries the offset; pages 1-4 are the next page boundaries.
+        // Page 0 carries the offset; each later word is a page boundary the
+        // transfer reaches, and words for pages it doesn't reach are 0.
+        // 0x0012_3456 is 0x456 into its page: 0x1000 - 0x456 = 0xbaa bytes
+        // fit page 0.
         assert_eq!(
-            qtd_buffers(0x0012_3456),
-            [
+            qtd_buffers(0x0012_3456, 0xbaa),
+            Some([0x0012_3456, 0, 0, 0, 0])
+        );
+        // One byte more crosses into 0x0012_4000.
+        assert_eq!(
+            qtd_buffers(0x0012_3456, 0xbab),
+            Some([0x0012_3456, 0x0012_4000, 0, 0, 0])
+        );
+        // The most a qTD reaches from this offset: 0x5000 - 0x456 = 0x4baa
+        // bytes, every page.
+        assert_eq!(
+            qtd_buffers(0x0012_3456, 0x4baa),
+            Some([
                 0x0012_3456,
                 0x0012_4000,
                 0x0012_5000,
                 0x0012_6000,
                 0x0012_7000
-            ]
+            ])
         );
+        assert_eq!(qtd_buffers(0x0012_3456, 0x4bab), None);
+        // Zero length (a status stage): page 0 only.
+        assert_eq!(qtd_buffers(0x0012_3000, 0), Some([0x0012_3000, 0, 0, 0, 0]));
+        // Review 508's case: 8 bytes in the arena's last page (0x7f000 into a
+        // 128-page arena at 0x7f80_0000) name that page only, never
+        // 0x7f88_0000 and beyond.
+        assert_eq!(qtd_buffers(0x7f87_f000, 8), Some([0x7f87_f000, 0, 0, 0, 0]));
     }
 
     #[test]
@@ -241,6 +262,11 @@ mod tests {
         assert_eq!(QTD_BYTES_64, 0x34);
         // A QH: link, endp, endphub, curqtd (0x10), then the overlay qTD.
         assert_eq!(QH_BYTES_64, 0x44);
+        // The qTD ring starts past it, 64-byte aligned (review 508: at 0x40
+        // the overlay's last high word, 0x40-0x43, was qTD 0's next pointer).
+        assert_eq!(QH_PAGE_QTD_BASE, 0x80);
+        assert_eq!(QH_PAGE_QTD_STRIDE, 0x40);
+        assert!(QH_BYTES_64 <= QH_PAGE_QTD_BASE);
     }
 
     /// Trap E6: the controller must reach the whole arena.
@@ -301,6 +327,8 @@ struct Fake {
     schedules: bool,
     pr_clears: bool,
     high_speed: bool,
+    /// Status bits that stay set whatever the command says.
+    sticky_status: u32,
     writes: Vec<(usize, u32)>,
 }
 
@@ -318,6 +346,7 @@ impl Fake {
             schedules: true,
             pr_clears: true,
             high_speed: true,
+            sticky_status: 0,
             writes: Vec::new(),
         }
     }
@@ -339,6 +368,7 @@ impl Fake {
                 self.usbsts &= !sts;
             }
         }
+        self.usbsts |= self.sticky_status;
     }
 }
 
@@ -517,6 +547,55 @@ mod bring_up {
         assert_eq!(f.usbcmd & 0x31, 0);
         assert_eq!(f.usbsts & 0x1000, 0);
         assert_eq!(e.message(), "schedules would not start; halt not confirmed");
+    }
+
+    #[test]
+    fn pause_and_resume_each_schedule() {
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        start(&mut f).unwrap();
+        f.writes.clear();
+        // Async: ASE (bit 5) off -> 0x0008_0011; ASS (bit 15) follows.
+        assert!(pause(&mut f, Schedule::Async));
+        assert_eq!(f.usbsts & 0x8000, 0);
+        assert!(resume(&mut f, Schedule::Async));
+        assert_eq!(f.usbsts & 0x8000, 0x8000);
+        // Periodic: PSE (bit 4) off -> 0x0008_0021; PSS (bit 14) follows.
+        assert!(pause(&mut f, Schedule::Periodic));
+        assert_eq!(f.usbsts & 0x4000, 0);
+        assert!(resume(&mut f, Schedule::Periodic));
+        assert_eq!(
+            f.writes,
+            [
+                (0x00, 0x0008_0011),
+                (0x00, 0x0008_0031),
+                (0x00, 0x0008_0021),
+                (0x00, 0x0008_0031),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_schedule_that_wont_pause_is_reported() {
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        start(&mut f).unwrap();
+        // ASS stuck at 1 after ASE is cleared: the caller must not touch the
+        // descriptors.
+        f.sticky_status = 0x8000;
+        assert!(!pause(&mut f, Schedule::Async));
+    }
+
+    #[test]
+    fn failed_reads_hse_and_a_self_halt() {
+        // Running with both schedules: 0xc000. HSE is bit 4 (0x10), HCHalted
+        // bit 12 (0x1000).
+        assert!(!failed(0x0000_c000));
+        assert!(failed(0x0000_c010));
+        assert!(failed(0x0000_1000));
+        // The other interrupt bits (USBINT, ERRINT, PCD, FLR, IAA) are not
+        // failures.
+        assert!(!failed(0x0000_c02f));
     }
 
     #[test]
