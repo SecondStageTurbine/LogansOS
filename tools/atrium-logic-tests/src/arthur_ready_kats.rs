@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MPL-2.0
+//! OT-133: the model-load bound's KAT and the `G` byte oracle. The values
+//! are the THINK's table (`docs/THINK-2026-12-05-ot133-arthur-contained.md`
+//! §2), worked by hand, not computed from the function under test.
+
+use super::arthur_ready::{
+    FLOOR_NS, MODEL_BYTES_MAX, NS_PER_MIB, decode_ready, encode_ready, load_bound_ns,
+};
+
+#[test]
+fn the_constants_are_the_think_s() {
+    assert_eq!(FLOOR_NS, 120_000_000_000);
+    assert_eq!(NS_PER_MIB, 250_000_000);
+    assert_eq!(MODEL_BYTES_MAX, 68_719_476_736);
+}
+
+#[test]
+fn the_bound_matches_the_table() {
+    let table: [(u64, u64); 8] = [
+        (0, 120_000_000_000),
+        (1, 120_250_000_000),
+        (1_048_576, 120_250_000_000),
+        (1_048_577, 120_500_000_000),
+        (531_000_000, 246_750_000_000),
+        (4_294_967_296, 1_144_000_000_000),
+        (68_719_476_736, 16_504_000_000_000),
+        (u64::MAX, 16_504_000_000_000),
+    ];
+    for (size, bound) in table {
+        assert_eq!(load_bound_ns(size), bound, "size {size}");
+    }
+}
+
+#[test]
+fn the_bound_never_shrinks_as_the_model_grows() {
+    let mut last = 0;
+    for size in (0..=(70u64 << 30)).step_by(1 << 28) {
+        let bound = load_bound_ns(size);
+        assert!(bound >= last, "size {size}");
+        last = bound;
+    }
+}
+
+#[test]
+fn g_bytes_are_hand_laid() {
+    // 531 000 000 = 0x1FA6_6AC0.
+    assert_eq!(
+        encode_ready(531_000_000),
+        [0x47, 0xC0, 0x6A, 0xA6, 0x1F, 0x00, 0x00, 0x00, 0x00]
+    );
+    assert_eq!(
+        decode_ready(&[0x47, 0xC0, 0x6A, 0xA6, 0x1F, 0x00, 0x00, 0x00, 0x00]),
+        Some(531_000_000)
+    );
+    assert_eq!(
+        encode_ready(u64::MAX),
+        [0x47, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    );
+}
+
+#[test]
+fn a_bare_g_reports_no_size_and_others_are_not_a_g() {
+    assert_eq!(decode_ready(&[0x47]), Some(0));
+    assert_eq!(decode_ready(&[]), None);
+    assert_eq!(decode_ready(&[0x4D]), None);
+    // A size of the wrong length isn't a G.
+    assert_eq!(decode_ready(&[0x47, 0x01]), None);
+    assert_eq!(decode_ready(&[0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+    assert_eq!(decode_ready(&[0x4D, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+}

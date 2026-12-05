@@ -39,6 +39,8 @@ use linked_list_allocator::Heap;
 use spin::Mutex;
 
 pub mod action;
+/// OT-133: Arthur's `G` and the bound on his model load (pure).
+pub mod arthur_ready;
 #[cfg(feature = "atrium-yield")]
 pub mod atrium_client;
 #[cfg(any(feature = "atrium-configure", test))]
