@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-05 00:15 UTC, `main` @ `e012d2f9` (+ docs).
+**Last updated:** 2026-12-05 00:25 UTC, `main` @ `e5bd8a3d` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -117,7 +117,7 @@ Dispatch the next the moment the previous lands:
 | PR | Lane | Head | State |
 |---|---|---|---|
 | #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
-| #152 | OT-61 vendored-table check | `a485d7a2` | **Cleared** (Atlas 456). One-line overlap with #151. |
+| #152 | OT-61 vendored-table check | `a485d7a2` | **Batch gate running: run 47453584266** (base `e5bd8a3d`, batch `152`). Cleared (Atlas 456). Next: #151, #108, #140, #142, #134. |
 | #138 | OT-125 A0a (Arthur's actions in image A) | `d1456dd4` | **Fixing, round 3** (Dexter 476, Chad 477). **Pre-ship blocker:** in image A (no `atrium-apps`) the reply, path and lend steps block, so a stalling Arthur delays the lock indefinitely and a misbehaving one can end the WM's session. Fix: one bounded, lock-serving lend for both images. Plus a literal byte oracle for `G`/`N` and a QEMU leg for the `N` path. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
 | #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Cleared** (Janus 475; body edited 21:48 UTC). In the landing queue, batch of one. One stale code comment (`desktop_session.rs:3372-3374`) is fixed in Seat J's next neo-init PR. |
@@ -133,7 +133,6 @@ Dispatch the next the moment the previous lands:
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
 | #143 | OT-123 PS/2 mouse | `29215aab` | **Fixing** (Janus 484): one edge left, a failed initial inhibit. |
 | #139 | OT-122 seed path (OT-129 rung 0a) | `3e5c599f` | **Fixing** (Jarvis 486, Dexter 487): reach the permanent health thresholds; the boot gate must never test a stale ISO; state the hypervisor threat as out of scope. |
-| #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Batch gate running: run 47435735327** (base `e012d2f9`, batch `153`). Cleared (Atlas 457). Next: #152, #151, #108, #134. |
 | #155 | OT-88 F1b | `68bf337c` | **Fixing, round 3** (Chad 490, Janus 491): report a reopen after Files' own create unless provably the same folder; refuse the reserved names; refuse or escape U+2028/U+2029; Arthur's replies through the catalog; two body claims; the copy leg compares bytes. |
 | #167 | The .arthur kernel gate design, revision 3 (docs) | `06f96917` | **Relay 493** (Dexter, narrow re-read). Adds a new syscall, `SYS_SPAWN_ARTHUR_STORE`, to mint the cap: the PM accepts it in the design, subject to Dexter's item 4 and a new-syscall ABI review at build time. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
