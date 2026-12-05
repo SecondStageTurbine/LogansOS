@@ -23,6 +23,9 @@ members = [
     "userland/files-core",
     "userland/setup-core",
     "userland/action-log-core",
+    # OT-129 rung 0b: post-quantum primitives behind the off-by-default `pq`
+    # feature. No image depends on it.
+    "userland/pq-core",
     "userland/arthur-view-core",
     "userland/picker-core",
     "userland/template-app",
@@ -62,6 +65,8 @@ members = [
     "tools/fpu-logic-tests",
     "tools/neo-crt-logic-tests",
     "tools/pipe-logic-tests",
+    # OT-129 rung 0b: host KATs, oracle and inventory check for userland/pq-core.
+    "tools/pq-logic-tests",
     "tools/lapic-timer-logic-tests",
     "tools/acpi-timer-logic-tests",
     "tools/dma-isolation-logic-tests",
@@ -120,6 +125,9 @@ exclude = [
     # OT-61 C3c-1: the SpiderMonkey smoke (patched mozjs crates in
     # third_party/ot61-mozjs); built standalone for the target only.
     "userland/mozjs-smoke",
+    # OT-129 rung 0b: the link probe for userland/pq-core on the userland
+    # targets. A measurement tool, built standalone for the targets only.
+    "tools/pq-target-probe",
     # OT-86 Fix 1: vendored rust-osdev `acpi` 6.1.1 (upstream MIT/Apache-2.0
     # licence and formatting). A path dependency of tools/acpi-aml-grade only;
     # kept out of the workspace so first-party lints and fmt don't apply to it.
@@ -226,6 +234,33 @@ opt-level = 3
 [profile.dev.package.vt100]
 opt-level = 3
 [profile.dev.package.vte]
+opt-level = 3
+# OT-129 rung 0b: the post-quantum closure. Unoptimized, ML-KEM-768 needs
+# about 80 KiB of stack (the userland main stack is 64 KiB) and ML-DSA-87
+# about 340 KiB; optimized, about 40 KiB and 180 KiB. Same reason as the
+# vault's Argon2 above. The generic code is instantiated in pq-core, so it is
+# listed too.
+[profile.dev.package.pq-core]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.ctutils]
+opt-level = 3
+[profile.dev.package.cmov]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package."sha3@0.12.0"]
+opt-level = 3
+[profile.dev.package."keccak@0.2.2"]
+opt-level = 3
+[profile.dev.package.sponge-cursor]
 opt-level = 3
 [profile.dev.package.core]
 opt-level = 3

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "pq-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# OT-129 rung 0b. The post-quantum primitives sit behind `pq`, which is OFF by
+# default and which no image enables: nothing may ship a secret from this
+# crate until the random source is qualified (rung 0a, OT-122). With `pq` off
+# the crate is the algorithm-identifier module only and links no dependency.
+[features]
+default = []
+pq = ["dep:ml-kem", "dep:ml-dsa", "dep:rand_core", "dep:zeroize"]
+
+# The two backends are pinned exactly (`=`). `rand_core` and `zeroize` are
+# ranges here; `Cargo.lock` holds their exact versions and checksums, and
+# crypto-inventory.json names them, so a change to any of the four fails the
+# inventory test. A version change is a re-qualification.
+[dependencies]
+ml-kem = { version = "=0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"], optional = true }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }
+rand_core = { version = "0.10", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false, optional = true }
