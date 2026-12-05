@@ -8,8 +8,8 @@ page adds only the audio steps. **Have ready:** wired headphones (a plain 3.5 mm
 ## 1. What to boot
 
 A **bring-up image**, never the product image. It holds the playback capability only for neo-init's first step,
-which plays a test program and then closes the capability before anything else starts. The kernel refuses to build
-that capability into the product image.
+which plays a test program and then closes the capability. After that neo-init idles: **this image starts nothing
+else, so there is no desktop**. The kernel refuses to build that capability into the product image.
 
     cargo xtask iso --audio-bringup        # NOT BUILT YET: the one step left before this run (see the end)
 
@@ -44,7 +44,8 @@ Take each photo straight-on, with the newest line (just above the blank row) in 
    - `audio-hda: jack ... hp=in` and `route switch to=hp`, then `hp=out` and `route switch to=spk`
    - `audio-bringup: played=3 root=closed`
 2. **Anything with `readback`, `refused`, `quarantined` or `FAILED` in it**, if it appears.
-3. **The desktop**, once it comes up: the run must not have broken the boot.
+3. **The last line**, `audio-bringup: done; neo-init idles ...`: the step finished and the machine is still up
+   (no panic screen). There is no desktop in this image.
 
 ## 4. Pass or fail
 
@@ -53,7 +54,7 @@ Take each photo straight-on, with the newest line (just above the blank row) in 
 - The plug and unplug moved the sound.
 - There was no loud pop at start or stop.
 - Photo 1 shows the lines above, with no `readback` line.
-- The desktop came up.
+- The run ended on the `neo-init idles` line, not a panic screen.
 
 **If it fails, the photo says where:**
 
@@ -68,7 +69,9 @@ Take each photo straight-on, with the newest line (just above the blank row) in 
 | Left and right swapped, or mono | — | Note it: the route is fine and channel mapping is the next fix |
 | Too loud | — | Note it: the attenuation step is the next fix (A7) |
 | Plug in, sound doesn't move | `jack ... hp=out` with headphones in | Jack sense stuck or inverted (A8) |
-| `played=3 with restarts` | — | The service fell behind (gaps heard); note how many (A11) |
+| `played=3 with restarts` | — | The service fell behind (gaps heard, nothing lost); note it (A11) |
+| `audio-bringup: FAILED ... root=closed` | the `audio-hda:` lines above it | A repeat didn't complete (a lost lap, FAILED, or a stop); the lines say which |
+| `eapd-off not confirmed` | — | An amplifier may still be on after a failure: say so in the notes |
 
 **Record:** add a row to the runbook's "Recording a run" table:
 - the date and the image's `main` commit;
