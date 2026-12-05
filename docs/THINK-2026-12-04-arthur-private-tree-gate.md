@@ -230,6 +230,19 @@ relay 478 item 2).
 The check is `private_tree_check(proc, path)`: the `.system` rule under `system-store`, and the `.arthur` rule
 under `arthur-store`, each compiled and tested under its own feature (§4). It runs at every site that checks
 `SystemStore` today, before anything resolves, so a refusal says nothing about whether the path exists.
+
+**What the `.arthur` rule compares** (`private_tree_logic::permits`, through `store_check`):
+1. The path is normalized (`normalize_absolute_path`: `//`, `.`, `..` and a trailing `/` folded).
+2. Its tree is the prefix up to and including its **first** component that names `.arthur` under §1.1's fold
+   (`tree_of`). A path with no such component is not private and passes.
+3. A caller holding the every-tree cap passes. A caller holding a bound cap passes only if the cap's `tree` is
+   **byte for byte** equal to that prefix, as the path spells it. A caller holding no cap is refused (the
+   control lifts only this case).
+
+So `Holder::Tree("neofs/.arthur")` passes `neofs/.arthur/memory/x` and is refused `neofs/.ARTHUR/memory/x`:
+the fold makes the second path private, and the byte comparison keeps it outside the cap (§1.2). The KAT
+`the_binding_is_byte_exact` pins exactly this input.
+
 - `open_path_and_install` (`syscall.rs:7299`): every root-form open, and every create.
 - `model_load_path` (`:3606`): a model load by path.
 - `dir_op_handle` (`:7951`, check at `:7962`): `stat_at`, `mkdir_at`, `unlink_at` and `rename_at`.
@@ -558,7 +571,10 @@ the scenario's cap-less refusals come from the rule.
 - the AAG: kernel-touching, though not the SMP core.
 
 **Prior art:**
-- The pitfall bank doesn't apply: no new lock, atomic or cross-CPU path. The check runs where `.system`'s does.
+- The pitfall bank: no new lock, atomic or cross-CPU path, and the check runs where `.system`'s does. The
+  build's concurrency table (PR #177's body: the walk against a concurrent publish, the walk's reads outside the
+  lock, table reads with interrupts off, scope lifetime at spawn, the mint's authority) names each concern with
+  its discriminator.
   The walk runs in the read phase, **before** the rename's lock (§1.4); it never holds `DirOpLock`.
 - The trap-mining pass is `.system`'s own history, plus this read:
   - the normalization cases;
