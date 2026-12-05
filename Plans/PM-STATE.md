@@ -105,7 +105,7 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 494 | Chad | #155 round-3 re-check at `86d09cc9` | queued |
+| 494 | Chad | #155 round-3 re-check | **returned: PASS** |
 | 495 | Janus (Daybreak Blue) | #155 round-3 security re-read | queued |
 
 Relays 441-493 returned and are banked; the relay queue has each verdict.
