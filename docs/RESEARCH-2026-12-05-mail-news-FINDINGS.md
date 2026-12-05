@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Mail and news built into the OS: findings
 
-**Status:** sections 1-4 of 7 delivered; sections 5-7 follow.
+**Status:** sections 1-5 of 7 delivered; sections 6-7 follow.
 
 **Scope:** research only, per relay 510. This document says what it would take to
 build mail (backlog B-1) and feeds (B-2) into the OS as first-class views rather
@@ -988,5 +988,229 @@ minimum in 4.5.
   `https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html`
 - RFC 8252 / RFC 7636 (OAuth native apps): `https://www.rfc-editor.org/rfc/rfc8252.txt`,
   `https://www.rfc-editor.org/rfc/rfc7636.txt`
+
+## 5. Dependencies on our stack: what exists and what is missing
+
+### 5.0 The dependency map
+
+| Dependency | What exists | Where | What is missing | Blocks |
+|---|---|---|---|---|
+| TLS client | rustls 0.23.34 + rustls-rustcrypto; TLS 1.3 in `libneo`, TLS 1.3/1.2 in the broker; SNI from the host name | `userland/libneo/src/tls.rs`, `userland/fetch-broker/src/tls.rs` | A public root store (only the phase-4 test root is compiled in) | Mail and feeds, on real servers |
+| DNS | Kernel resolver, dial by name inside the gated path | `kernel/src/net/dns.rs` | SRV/autoconfig discovery (a nicety) | Nothing essential |
+| Network capability | `NetDialCap` with immutable host:port, monotone derivation, revocation; default-off kill-switch; public-only variant | `userland/libneo/src/lib.rs`, `kernel/src/sched/net_dial_cap_logic.rs` | Nothing for mail; per-feed grant UX is unsolved | Nothing essential |
+| Network broker | HTTPS GET/HEAD, per-request derived cap, redirect re-check, 16 MiB body cap, one request at a time | `userland/fetch-broker` | Non-HTTP protocols (IMAP/SMTP), POST for OAuth, and ports 993/465/587 (they are in its bad-port list) | Mail; OAuth |
+| Vault | Phase A `no_std` core: Argon2id, ChaCha20-Poly1305, record v1, protocol, session | `userland/vault-core` | Phase B process (IPC, storage, `sys_getrandom`, no-network proof); refresh-token/token-service role | Credential storage |
+| App model | Design B: one binary per app, module ids, manifest in `neo-init`, WM client table | `neo-init`, `docs/THINK-2026-10-29-ot88-app-model.md` | Mail and feed module ids, manifest entries, Home intents, client slots | Shipping |
+| Side panel | WM-owned Lens regions; the docked WM panel is a planned rung | WM, `docs/THINK-2026-12-04-interface-gap-and-ladder.md` | A communications panel; the app is a window first | Nothing essential |
+| Storage | NeoFS with directory caps, `.system/` writable, write-back | kernel NeoFS | A mail cache and index format | Offline reading |
+| Scheduling | Threads (`SYS_THREAD_CREATE`), futex wait with an absolute deadline, a 10 ms clock | `userland/libneo/src/lib.rs` | A sleep primitive (build it from a futex deadline); an event loop pattern for apps | Polling, IDLE re-issue |
+| Text and surfaces | `neo-text`, WM surfaces, list and scroll in Files and the terminal | userland | A list view with selection is app work, not a dependency | Nothing |
+
+### 5.1 TLS: present, with one hard gap
+
+The house TLS stack is rustls 0.23.34 with the RustCrypto provider, used in two
+places. `libneo` provides client and server helpers and drives an unbuffered
+connection over the kernel's TCP socket; it is TLS 1.3. The fetch broker has its own
+313-line client that accepts TLS 1.3 and 1.2, sets ALPN to `http/1.1`, and uses no
+client certificate. [S: `userland/libneo/src/tls.rs:1-32`,
+`userland/fetch-broker/src/tls.rs:106-121`]
+
+For mail, the broker's configuration is the closer fit because many IMAP and SMTP
+servers still negotiate TLS 1.2, and IMAP/SMTP have no ALPN requirement. The
+primitives are there; the policy is not.
+
+**The hard gap is the trust store.** The only compiled-in anchor is the phase-4 test
+root (`PHASE4_TEST_ROOTS`), and the broker's own comment says "this first build serves
+the hermetic fixture only; the Mozilla store replaces this list."
+`userland/libneo/src/tls.rs:27`, `userland/fetch-broker/src/main.rs:53-55`. [S]
+
+A mail or feed client that cannot verify a public server certificate cannot connect
+to anything real. The public root store is therefore a shared prerequisite for both
+B-1 and B-2, and it is not a mail-specific build. It should be its own small rung:
+vendor the Mozilla root store (or `webpki-roots`), load it into a `RootCertStore`,
+and add a test that a well-known public host verifies. The PQ decision's TLS work
+(OT-129 rung 1) is the natural place to put it.
+
+Two smaller notes. Client certificates are not supported, which is fine for consumer
+accounts and a gap for some enterprise IMAP; and the hybrid post-quantum key exchange
+is not in place yet, so mail rides classical TLS until OT-129 rung 1 lands, and should
+say so in its labels.
+
+### 5.2 DNS and the network capability
+
+The kernel has a resolver (`kernel/src/net/dns.rs`) and a `SYS_NET_RESOLVE` call, and
+under the `net-dial-cap` feature the ambient resolve and connect paths are removed:
+the dial itself resolves the name inside the gated call, with the `(host, port)` scope
+checked first. `NetDialCap` derivation is monotone and revocable, and the public-only
+variant refuses private, loopback, and link-local addresses after resolution as well
+as before it. [S: `userland/libneo/src/lib.rs:734`, `:2038`;
+`kernel/src/sched/net_dial_cap_logic.rs:14-21`; `kernel/Cargo.toml:287-291`]
+
+Nothing is missing here for mail. The one design question is discovery: users expect
+to type an address and have the client find the servers. Autoconfig (a well-known
+HTTPS document), Autodiscover, and DNS SRV are three different mechanisms; all are
+optional, and the first rung can ask for the server names directly.
+
+### 5.3 The network broker: reusable in shape, not in protocol
+
+The fetch broker is the OS's existing answer to "who holds the network capability."
+It is one process that holds the root dial cap; a content process sends `FETCH`
+messages; the broker checks the URL, derives a cap for exactly that host and port,
+dials, runs TLS in user space, sends `GET`, follows up to 20 redirects with every hop
+re-checked, streams `HEAD`/`BODY`/`END` back, and revokes the cap when the connection
+ends. It refuses non-HTTPS URLs, userinfo, bad ports, non-public addresses, ambiguous
+numeric hosts, and HTTP response-splitting cases. [S:
+`userland/fetch-broker/src/main.rs:1-16`, `:158-244`;
+`userland/fetch-proto/src/policy.rs:1-56`]
+
+It cannot be reused as-is for mail, for four reasons:
+
+1. **Methods.** `fetch_proto::wire::Method` is `Get` or `Head` only. OAuth token
+   exchange is a `POST`. [S: `userland/fetch-proto/src/wire.rs:51-56`]
+2. **Port policy.** The Fetch standard's bad-port list is built in, and it includes
+   993, 995, 465, 587, and 25 - the mail ports. The broker would refuse an IMAP
+   connection by design. [S: `userland/fetch-proto/src/policy.rs:24-33`]
+3. **Protocol shape.** HTTP is request, response, done. IMAP is a tagged
+   conversation with server-initiated untagged responses and `IDLE`, and SMTP is a
+   multi-step command sequence. The broker's one-shot `exchange` does not model
+   either. [S: the broker's request loop, `userland/fetch-broker/src/main.rs:158-178`]
+4. **Concurrency.** The broker serves one request at a time and caps bodies at
+   16 MiB. A mailbox sync and an `IDLE` connection are long-lived and concurrent.
+   [S: `userland/fetch-broker/src/main.rs:16`, `:47-48`]
+
+Three shapes are possible:
+
+- **A. Generalise the broker** into a network service with a protocol field
+  (`Http`, `Imap`, `Smtp`), per-protocol policy, and per-service caps. One place
+  holds network authority, which is the current architecture's strength. The cost is
+  that the broker grows into three protocol drivers and a multiplexer.
+- **B. A separate `mail-net` service**, with its own caps collected at spawn and the
+  same per-request derive/revoke discipline. Reuses `libneo::tls` and `NetDialCap`,
+  not the broker's HTTP code. The cost is a second network-holding process.
+- **C. The mail app holds its own `NetDialCap`** for the two servers and speaks
+  IMAP/SMTP itself. The simplest, and defensible because the app is first-party and
+  the untrusted parser is a separate worker with no caps. The cost is that the app
+  is now a network-authority holder, which is a larger trusted computing base than
+  the broker model.
+
+**Recommendation:** C for the first rung, B once the parser worker exists and the
+token service is needed, A only if the project decides it wants a single network
+service. The deciding question is not security theatre; it is how many processes are
+allowed to hold a dial cap, and the answer should be written down before the first
+line of mail code.
+
+For OAuth, none of the three is enough today: the token exchange is a `POST`, and the
+broker has no `POST`. A token service (4.4) must either extend the broker or hold its
+own cap and use `libneo::tls` directly.
+
+### 5.4 The vault: the core exists, the process does not
+
+`userland/vault-core` is the Phase A core: `no_std`, no I/O, no ambient authority,
+with the record format v1, the Argon2id KDF, ChaCha20-Poly1305 sealing, the 24-byte
+protocol envelope, and the session state machine - 1,400 lines in five files.
+[S: `userland/vault-core/src/lib.rs:1-21`, `src/record.rs`, `src/session.rs`]
+
+What does not exist is Phase B: the process that binds the core to `sys_getrandom`,
+IPC, storage, and the I-14/QEMU proofs. The ADR names that as the next step
+(`docs/ADR-075-cap-bounded-password-vault.md:172`). Until it exists, the mail app
+cannot store an account secret anywhere the design intends.
+
+Two consequences for the ladder:
+
+- **The credential rung depends on the vault process, not just the core.** It is a
+  dependency of the mail feature, not something mail can work around.
+- **The no-network invariant forces the token-service split** described in 4.4. If the
+  vault is built first without that in mind, the OAuth path will need a second
+  design pass.
+
+Account metadata (server names, ports, the user name) is not secret in the vault's
+sense, but it is personal. The recommendation is to keep it in the mail app's own
+capability-scoped directory, and put only the secret in the vault. That keeps the
+vault's record count small and its audit simple.
+
+### 5.5 The app model and the side panel
+
+The app model is settled as Design B: one binary per app, a static manifest in
+`neo-init` mapping a module id to the binary, the caps handed at spawn, the surface
+role and size, and whether the app takes focus. The existing ids are
+`MODULE_TERMINAL = 4`, `MODULE_FILES = 5`, and `MODULE_SETTINGS = 6`, and the WM's
+client table is sized for six clients. [S:
+`docs/THINK-2026-10-29-ot88-app-model.md:126-142`, `:214-216`]
+
+Mail and feeds would be two more modules (ids 7 and 8, or one app with two roles, which
+Design C rejects for good reasons). That means: two workspace members, two boot-module
+lines, two manifest entries with their caps (`NetDialCap` per server, a directory cap
+for the cache, a channel to the parser worker, a channel to the vault), two Home
+intents, and two more WM client slots. None of that is research; it is the ordinary
+cost of a new app in this model, and it is the reason the feature should be one app
+first (mail) rather than two at once.
+
+The side panel is **not** available to apps. The Lens docks beside the frame, and the
+docked panel for WM-owned views is a planned interface rung (I1a); the communications
+item in the mock-up is explicitly "not on the ladder yet", and when it exists it is an
+app or a Workfield member, with Home at most showing a plain "3 new" row.
+[S: `docs/THINK-2026-12-04-interface-gap-and-ladder.md:359-360`]
+
+So the first rung is a normal app window. The panel is a later interface decision, not
+a mail dependency, and the Home row can arrive before the panel does.
+
+### 5.6 Storage, scheduling, and the event loop
+
+**Storage.** There is no database in the tree, and the feature does not need one. A
+mail cache is an append-only record per message plus a small index keyed by account,
+`UIDVALIDITY`, and `UID`; NeoFS files under a directory cap are enough. The design
+question is the index: a linear scan of a few thousand records is fine, and a sorted
+in-memory index rebuilt at startup is simpler than adding a storage engine. The cache
+must be disposable (the server is the source of truth), which also makes corruption
+recoverable.
+
+**Scheduling.** There is no `sleep` syscall. There are threads, and `sys_futex_wait`
+takes an absolute deadline, so a timer is a futex wait on a word nobody wakes, or a
+clock-polling thread with a backoff. The clock has 10 ms resolution.
+[S: `userland/libneo/src/lib.rs:194-202`, `:2505-2510`, and the futex helper]
+
+For mail, `IDLE` blocks on the TCP receive, so the app can be event-driven without a
+timer; the timer is needed for feed polling, for `IDLE` re-issue every ~25 minutes, and
+for token refresh. A single-threaded event loop is the lower-risk shape, given the
+project's concurrency rules; if a network thread is used, the concurrency pitfall bank
+must be consulted first. [S: CLAUDE.md, the concurrency pitfall-bank rule]
+
+**The app's own structure.** The fetch broker is the model: one loop, a channel, and a
+state machine per connection. The mail app can be the same shape, with a second
+channel to the parser worker and a third to the vault.
+
+### 5.7 What is missing, ranked
+
+1. **A public TLS root store.** Blocks every real connection for both features, and
+   is shared with the browser. It is the first thing to build.
+2. **An IMAP/SMTP transport path.** Blocks mail. Either extend the broker or add
+   `mail-net`; do not reuse the HTTP policy layer.
+3. **A `POST` path or a token service for OAuth.** Blocks Gmail and Microsoft 365,
+   which are the accounts most users will try first.
+4. **Vault Phase B.** Blocks credential storage; the core is ready.
+5. **A mail cache and index format.** Blocks offline reading and a fast list view;
+   small to design, easy to get wrong.
+6. **App manifest, module ids, Home intents, and client slots.** Blocks shipping,
+   mechanical once the shape is chosen.
+7. **A parser worker.** Hardening, not required for the first rung; it becomes
+   required before the feature is called safe against hostile mail.
+8. **A feed poller and backoff.** Small, but needs the timer pattern.
+9. **The side panel and the Home "3 new" row.** Interface work, not a dependency.
+10. **Autoconfig/SRV discovery.** A nicety; ask for server names in the first rung.
+
+### 5.8 Sources for this section
+
+- TLS helpers: `userland/libneo/src/tls.rs:1-32`, `userland/fetch-broker/src/tls.rs:106-121`
+- Trust store state: `userland/libneo/src/tls.rs:27`, `userland/fetch-broker/src/main.rs:53-55`
+- Fetch protocol and policy: `userland/fetch-proto/src/wire.rs:51-56`,
+  `userland/fetch-proto/src/policy.rs:24-56`
+- Broker loop and limits: `userland/fetch-broker/src/main.rs:1-16`, `:47-48`, `:158-244`
+- Vault core: `userland/vault-core/src/lib.rs:1-21`; ADR-075
+- App model: `docs/THINK-2026-10-29-ot88-app-model.md:126-142`, `:214-216`
+- Interface ladder: `docs/THINK-2026-12-04-interface-gap-and-ladder.md:359-360`
+- NetDialCap: `userland/libneo/src/lib.rs:734`, `:2038`;
+  `kernel/src/sched/net_dial_cap_logic.rs:14-21`; `kernel/Cargo.toml:287-291`
+- Threads, futex, clock: `userland/libneo/src/lib.rs:194-202`, `:2505-2510`
+- DNS: `kernel/src/net/dns.rs`
 
 <!-- APPEND-HERE -->
