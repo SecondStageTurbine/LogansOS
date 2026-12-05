@@ -19,6 +19,12 @@ const CONFIG_SPEAKER_FIXED: u32 = 0x9010_0110; // connectivity 2 (fixed), device
 const CONFIG_HP_JACK: u32 = 0x0021_4020; // connectivity 0, device 2
 const CONFIG_SPEAKER_NONE: u32 = 0x4010_0000; // connectivity 1: nothing attached
 
+/// R1B's single-route choice, as R2A's routes give it with no headphones
+/// plugged in.
+fn find_route(widgets: &[Widget], afg_pcm: u32) -> Result<Route, RouteError> {
+    find_routes(widgets, afg_pcm).map(|r| r.active(false).1.clone())
+}
+
 fn w(nid: u8, caps: u32) -> Widget {
     Widget {
         nid,
@@ -71,7 +77,7 @@ fn the_duplex_route_is_pin_3_from_dac_2() {
 fn the_duplex_setup_verbs_are_the_hand_laid_words() {
     let g = duplex();
     let r = find_route(&g, 0).unwrap();
-    let amps = route_amps(&g, &r, 0, 0);
+    let amps = route_amps(&g, &r, 0, 0, 0);
     assert_eq!(amps, [(2, true, 0, 0x4a)]);
     let v = setup_verbs(0, 1, &g, &r, &amps, 0x0011, 1).unwrap();
     assert_eq!(
@@ -154,7 +160,7 @@ fn the_speaker_is_preferred_and_resolved_through_mixer_and_selector() {
             .collect::<Vec<_>>(),
         [(0x17, 0, 1), (0x21, 1, 2), (0x20, 0, 2)]
     );
-    let amps = route_amps(&g, &r, 0, 0);
+    let amps = route_amps(&g, &r, 0, 0, 0);
     assert_eq!(amps, [(0x10, true, 0, 0x4a), (0x21, false, 1, 0x17)]);
     let v = setup_verbs(0, 1, &g, &r, &amps, 0x0011, 1).unwrap();
     assert_eq!(
@@ -166,8 +172,7 @@ fn the_speaker_is_preferred_and_resolved_through_mixer_and_selector() {
             0x0207_0100, // selector 0x20 select index 0 (mixer: no select)
             0x0103_b0ca, // DAC 0x10 out amp muted at 0x4a
             0x0213_7197, // mixer 0x21 in amp index 1 muted at 0x17
-            0x0177_0740, // speaker pin OUT
-            0x0177_0c02, // speaker pin EAPD
+            0x0177_0740, // speaker pin OUT (EAPD follows START/STOP, rung 2A)
             0x0102_0011, // DAC 0x10 format
             0x0107_0610, // DAC 0x10 stream tag 1
         ]
@@ -266,4 +271,219 @@ fn amp_payload_bits_are_the_specification_s() {
     // Gain is 7 bits; index is 4.
     assert_eq!(amp_payload(true, 0x1f, false, 0xff), 0xbf7f);
     assert_eq!(amp_zero_db_step(AMP_CAPS), 0x4a);
+}
+
+// --- rung 2A: the Lenovo 80E3's CX20751/2 shape ------------------------------------------------
+
+const CONFIG_HP_JACK_DETECT: u32 = 0x0221_4020; // jack, HP, misc 0 (detect allowed)
+const CONFIG_HP_JACK_NO_DETECT: u32 = 0x0221_4120; // misc bit 0: jack detect override
+
+/// The CX20751/2 shape from research §1 (an ALSA dump of an 80E3): speaker
+/// pin 0x17 (fixed) and headphone pin 0x16 (jack, presence detect), DACs
+/// 0x10 and 0x11, mic pins 0x19/0x1a into ADCs 0x13/0x14. The caps and
+/// configs are the HDA specification's encodings of that shape, not the
+/// dump's bytes (the dump couldn't be fetched raw here; plan §10 B).
+fn cx20751() -> Vec<Widget> {
+    let mut d10 = w(0x10, DAC_CAPS | wcap::POWER_CONTROL);
+    d10.pcm = PCM_16_48;
+    d10.amp_out = AMP_CAPS;
+    let mut d11 = w(0x11, DAC_CAPS | wcap::POWER_CONTROL);
+    d11.pcm = PCM_16_48;
+    d11.amp_out = AMP_CAPS;
+    let mut hp = w(0x16, PIN_CAPS_WIDGET);
+    hp.pin_caps = PIN_CAP_OUTPUT | PIN_CAP_PRESENCE | PIN_CAP_EAPD;
+    hp.config = CONFIG_HP_JACK_DETECT;
+    hp.conn = vec![0x10, 0x11];
+    let mut spk = w(0x17, PIN_CAPS_WIDGET);
+    spk.pin_caps = PIN_CAP_OUTPUT | PIN_CAP_EAPD;
+    spk.config = CONFIG_SPEAKER_FIXED;
+    spk.conn = vec![0x10, 0x11];
+    let mut ext_mic = w(0x19, 0x0040_0001);
+    ext_mic.pin_caps = 1 << 5;
+    ext_mic.config = 0x02a1_4030;
+    let mut int_mic = w(0x1a, 0x0040_0001);
+    int_mic.pin_caps = 1 << 5;
+    int_mic.config = 0x90a7_0140;
+    let mut adc13 = w(0x13, 0x0010_011b);
+    adc13.conn = vec![0x19, 0x1a];
+    let mut adc14 = w(0x14, 0x0010_011b);
+    adc14.conn = vec![0x19, 0x1a];
+    vec![d10, d11, adc13, adc14, hp, spk, ext_mic, int_mic]
+}
+
+#[test]
+fn the_cx20751_shape_gives_a_speaker_and_a_detecting_headphone_route() {
+    let g = cx20751();
+    let r = find_routes(&g, 0).unwrap();
+    let spk = r.speaker.as_ref().unwrap();
+    let hp = r.headphone.as_ref().unwrap();
+    assert_eq!(
+        (spk.pin, spk.dac, spk.pin_device),
+        (0x17, 0x10, DEVICE_SPEAKER)
+    );
+    assert_eq!((hp.pin, hp.dac, hp.pin_device), (0x16, 0x10, DEVICE_HP_OUT));
+    assert!(r.hp_detect);
+    assert_eq!(cx20751_2_shape(&g, &r), Ok(()));
+    assert_eq!(r.active(false).0, Output::Speaker);
+    assert_eq!(r.active(true).0, Output::Headphone);
+    // Both pins select index 0 (DAC 0x10): a pin with two inputs selects.
+    let v = setup_verbs(0, 1, &g, hp, &[], 0x0011, 1).unwrap();
+    assert!(v.contains(&0x0167_0100)); // pin 0x16 select index 0
+    assert!(v.contains(&0x0167_07c0)); // pin 0x16 OUT|HP
+}
+
+#[test]
+fn shape_differences_are_named() {
+    let base = cx20751();
+    let check = |g: &Vec<Widget>| find_routes(g, 0).map(|r| cx20751_2_shape(g, &r));
+    let mut g = base.clone();
+    g.iter_mut().find(|w| w.nid == 0x17).unwrap().config = CONFIG_SPEAKER_NONE;
+    assert_eq!(check(&g), Ok(Err("no-speaker-route")));
+    let mut g = base.clone();
+    g.iter_mut().find(|w| w.nid == 0x17).unwrap().config = 0x0110_0110; // jack speaker
+    assert_eq!(check(&g), Ok(Err("speaker-pin-not-fixed")));
+    let mut g = base.clone();
+    g.iter_mut().find(|w| w.nid == 0x16).unwrap().config = CONFIG_HP_JACK_NO_DETECT;
+    assert_eq!(check(&g), Ok(Err("headphone-no-presence-detect")));
+    let mut g = base.clone();
+    g.iter_mut().find(|w| w.nid == 0x16).unwrap().pin_caps &= !PIN_CAP_PRESENCE;
+    assert_eq!(check(&g), Ok(Err("headphone-no-presence-detect")));
+    let mut g = base.clone();
+    g.retain(|w| w.nid != 0x16);
+    assert_eq!(check(&g), Ok(Err("no-headphone-route")));
+    // The emulated duplex: line out only, so not the CX shape, but a route.
+    let d = duplex();
+    assert_eq!(check(&d), Ok(Err("speaker-route-is-line-out")));
+}
+
+#[test]
+fn without_detect_the_speaker_plays_even_with_headphones_reported() {
+    let mut g = cx20751();
+    g.iter_mut().find(|w| w.nid == 0x16).unwrap().config = CONFIG_HP_JACK_NO_DETECT;
+    let r = find_routes(&g, 0).unwrap();
+    assert!(!r.hp_detect);
+    assert_eq!(r.active(true).0, Output::Speaker);
+    // Headphones only: they play whatever the sense says.
+    g.retain(|w| w.nid != 0x17);
+    let r = find_routes(&g, 0).unwrap();
+    assert_eq!(r.active(false).0, Output::Headphone);
+}
+
+#[test]
+fn an_hdmi_only_codec_has_no_route() {
+    // A digital-out pin (device 0x5, "Digital other out") to a DAC.
+    let mut dac = w(0x02, DAC_CAPS);
+    dac.pcm = PCM_16_48;
+    let mut pin = w(0x03, PIN_CAPS_WIDGET);
+    pin.pin_caps = PIN_CAP_OUTPUT;
+    pin.config = 0x1856_0010;
+    pin.conn = vec![0x02];
+    assert_eq!(find_routes(&[dac, pin], 0), Err(RouteError::NoOutputPin));
+}
+
+#[test]
+fn separate_dacs_leave_the_stream_on_deselect_and_a_shared_one_does_not() {
+    let mut g = cx20751();
+    g.iter_mut().find(|w| w.nid == 0x16).unwrap().conn = vec![0x11];
+    let r = find_routes(&g, 0).unwrap();
+    let spk = r.speaker.as_ref().unwrap();
+    let hp = r.headphone.as_ref().unwrap();
+    assert_eq!((spk.dac, hp.dac), (0x10, 0x11));
+    // Speaker out: pin 0x17 control 0, DAC 0x10 off the stream.
+    assert_eq!(
+        deselect_verbs(0, spk, hp.dac).unwrap(),
+        [0x0177_0700, 0x0107_0600]
+    );
+    let r = find_routes(&cx20751(), 0).unwrap();
+    let spk = r.speaker.as_ref().unwrap();
+    assert_eq!(deselect_verbs(0, spk, 0x10).unwrap(), [0x0177_0700]);
+}
+
+#[test]
+fn eapd_follows_start_and_stop_only_where_the_pin_has_it() {
+    let r = find_routes(&cx20751(), 0).unwrap();
+    let spk = r.speaker.as_ref().unwrap();
+    assert_eq!(eapd_verbs(0, spk, true).unwrap(), [0x0177_0c02]);
+    assert_eq!(eapd_verbs(0, spk, false).unwrap(), [0x0177_0c00]);
+    let d = find_route(&duplex(), 0).unwrap();
+    assert!(eapd_verbs(0, &d, true).unwrap().is_empty());
+}
+
+#[test]
+fn attenuation_is_counted_in_the_amp_s_own_steps() {
+    // Step size field 3: 1 dB steps; 0 dB at 0x4a; 0x4a steps.
+    assert_eq!(attenuated_step(AMP_CAPS, 0), 0x4a);
+    assert_eq!(attenuated_step(AMP_CAPS, START_ATTENUATION_QDB), 0x4a - 20);
+    // Step size field 0x27: 10 dB steps, 0 dB at 3, 4 steps: 20 dB is two
+    // steps down.
+    let coarse = (0x27 << 16) | (4 << 8) | 3;
+    assert_eq!(amp_step_quarter_db(coarse), 40);
+    assert_eq!(attenuated_step(coarse, START_ATTENUATION_QDB), 1);
+    // Rounded to the nearest step: 0.75 dB steps (field 2), 20 dB = 26.67
+    // steps, so 27 down.
+    let fine = (2 << 16) | (0x7f << 8) | 0x40;
+    assert_eq!(attenuated_step(fine, START_ATTENUATION_QDB), 0x40 - 27);
+    // Not enough range below 0 dB: the lowest step.
+    let short = (3 << 16) | (0x10 << 8) | 0x08;
+    assert_eq!(attenuated_step(short, START_ATTENUATION_QDB), 0);
+    // 0 dB above the range: never above the highest step.
+    let high = (3 << 16) | (0x10 << 8) | 0x40;
+    assert_eq!(attenuated_step(high, START_ATTENUATION_QDB), 0x10);
+    // A fixed-gain amp (no steps).
+    assert_eq!(attenuated_step(0x8000_0000, START_ATTENUATION_QDB), 0);
+    // Through the route: DAC 0x10 out amp 20 steps down.
+    let g = cx20751();
+    let r = find_routes(&g, 0).unwrap();
+    let amps = route_amps(&g, r.speaker.as_ref().unwrap(), 0, 0, START_ATTENUATION_QDB);
+    assert_eq!(amps, [(0x10, true, 0, 0x4a - 20)]);
+}
+
+#[test]
+fn readback_expectations_are_the_hand_laid_get_words() {
+    let g = cx20751();
+    let r = find_routes(&g, 0).unwrap();
+    let spk = r.speaker.as_ref().unwrap();
+    let amps = [(0x10u8, true, 0u8, 0x36u8)];
+    let e = expectations(0, 1, &g, spk, &amps, false, 0x0011, 1, true).unwrap();
+    let words: Vec<(u32, u32, u32, &str)> = e
+        .iter()
+        .map(|x| (x.word, x.mask, x.value, x.what))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            (0x001f_0500, 0xf0, 0x00, "power"),       // AFG 1 GetPowerState
+            (0x010f_0500, 0xf0, 0x00, "power"),       // DAC 0x10 GetPowerState
+            (0x017f_0100, 0xff, 0x00, "select"),      // pin 0x17 GetConnectionSelect
+            (0x017f_0700, 0xc0, 0x40, "pin-control"), // pin 0x17 GetPinControl
+            (0x017f_0c00, 0x02, 0x02, "eapd"),        // pin 0x17 GetEAPD
+            (0x010a_0000, 0xffff, 0x11, "format"),    // DAC 0x10 GetConverterFormat
+            (0x010f_0600, 0xff, 0x10, "stream"),      // DAC 0x10 GetConverterStream
+            (0x010b_a000, 0xff, 0x36, "amp-left"),    // out, left, index 0
+            (0x010b_8000, 0xff, 0x36, "amp-right"),   // out, right, index 0
+        ]
+    );
+    // Muted, EAPD off.
+    let e = expectations(0, 1, &g, spk, &amps, true, 0x0011, 1, false).unwrap();
+    assert!(e.iter().any(|x| x.what == "amp-left" && x.value == 0xb6));
+    assert!(e.iter().any(|x| x.what == "eapd" && x.value == 0));
+    // An input amp on a mixer reads with its index and no output bit.
+    let l = laptop();
+    let r = find_route(&l, 0).unwrap();
+    let a = route_amps(&l, &r, 0, 0, 0);
+    let e = expectations(0, 1, &l, &r, &a, true, 0x0011, 1, false).unwrap();
+    assert!(e.iter().any(|x| x.word == 0x021b_2001 && x.value == 0x97));
+}
+
+#[test]
+fn the_jack_changes_after_two_equal_reads() {
+    let mut j = Jack::new(false);
+    assert_eq!(j.sample(true), None);
+    assert_eq!(j.sample(false), None); // a glitch resets
+    assert_eq!(j.sample(true), None);
+    assert_eq!(j.sample(true), Some(true));
+    assert!(j.present());
+    assert_eq!(j.sample(true), None);
+    assert_eq!(j.sample(false), None);
+    assert_eq!(j.sample(false), Some(false));
 }
