@@ -3,6 +3,10 @@
 
 extern crate alloc;
 
+/// OT-131: the Intel Wi-Fi 7 BE211 (8086:E340). Only the read-only
+/// identity probe exists so far; no driver binds. Off ⇒ not compiled.
+#[cfg(feature = "iwl-be211-probe")]
+pub mod iwl;
 /// The Realtek RTL8125 2.5GbE driver (rung 1). Feature-gated: off ⇒ absent.
 #[cfg(feature = "rtl8125")]
 pub mod rtl8125;

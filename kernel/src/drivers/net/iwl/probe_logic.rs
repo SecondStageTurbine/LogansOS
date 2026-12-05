@@ -89,9 +89,19 @@ pub struct Raw {
     /// BAR0 low and high dwords as found.
     pub bar0_lo: u32,
     pub bar0_hi: u32,
+    /// PMCSR (power state in bits 1:0), `None` without a PM capability.
+    pub pmcsr: Option<u16>,
     /// `None` when the CSRs were not read (BAR0 unusable).
     pub csrs: Option<Csrs>,
 }
+
+/// `CSR_HW_IF_CONFIG` ownership bits and `CSR_GP_CNTRL` state bits.
+pub const IF_IAMT_UP: u32 = 1 << 24;
+pub const IF_ME_OWN: u32 = 1 << 25;
+pub const GP_MAC_CLOCK_READY: u32 = 1 << 0;
+pub const GP_INIT_DONE: u32 = 1 << 2;
+/// Set when the hardware RF-kill switch allows the radio.
+pub const GP_HW_RF_KILL_SW: u32 = 1 << 27;
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Csrs {
@@ -215,6 +225,17 @@ pub fn fw_prefix(c: &Csrs, out: &mut [u8; 32]) -> Option<usize> {
     Some(n)
 }
 
+/// The PCI power state from PMCSR bits 1:0.
+pub fn pm_state(pmcsr: Option<u16>) -> &'static str {
+    match pmcsr.map(|v| v & 3) {
+        None => "none",
+        Some(0) => "D0",
+        Some(1) => "D1",
+        Some(2) => "D2",
+        _ => "D3hot",
+    }
+}
+
 /// A fixed-capacity line buffer, so the kernel probe formats without the
 /// heap and the host tests compare exact text.
 pub struct Line {
@@ -257,9 +278,15 @@ impl core::fmt::Write for Line {
 
 /// The screen lines, in order. Short enough (≤ 80 columns) that one photo
 /// holds them all; every line starts `iwl:` so they are easy to find.
-pub fn lines(r: &Raw, cmd_mem_set_by_probe: bool) -> [Line; 4] {
+pub fn lines(r: &Raw, cmd_mem_set_by_probe: bool) -> [Line; 5] {
     use core::fmt::Write;
-    let mut l = [Line::new(), Line::new(), Line::new(), Line::new()];
+    let mut l = [
+        Line::new(),
+        Line::new(),
+        Line::new(),
+        Line::new(),
+        Line::new(),
+    ];
     let _ = write!(
         l[0],
         "iwl: {:02x}:{:02x}.{} {:04x}:{:04x} sub {:04x}:{:04x} rev {:02x} cls {:06x}",
@@ -288,6 +315,7 @@ pub fn lines(r: &Raw, cmd_mem_set_by_probe: bool) -> [Line; 4] {
                 .unwrap_or(Verdict::NoResponse);
             let _ = write!(l[2], "iwl: csr not read");
             let _ = write!(l[3], "iwl: verdict {}", v.tag());
+            let _ = write!(l[4], "iwl: pm {}", pm_state(r.pmcsr));
         }
         Some(c) => {
             let _ = write!(
@@ -310,6 +338,90 @@ pub fn lines(r: &Raw, cmd_mem_set_by_probe: bool) -> [Line; 4] {
                 name,
                 verdict(&c).tag()
             );
+            let bit = |w: u32, m: u32| u8::from(w & m != 0);
+            let _ = write!(
+                l[4],
+                "iwl: pm {} me-own {} amt-up {} rf-switch-on {} mac-clk {} init-done {}",
+                pm_state(r.pmcsr),
+                bit(c.hw_if_config, IF_ME_OWN),
+                bit(c.hw_if_config, IF_IAMT_UP),
+                bit(c.gp_cntrl, GP_HW_RF_KILL_SW),
+                bit(c.gp_cntrl, GP_MAC_CLOCK_READY),
+                bit(c.gp_cntrl, GP_INIT_DONE)
+            );
+        }
+    }
+    l
+}
+
+// ---------------------------------------------------------------------------
+// Platform data presence (item 6's question, answered on the machine): which
+// of the Wi-Fi platform objects the reference driver reads appear in the
+// DSDT/SSDT bytes, and whether the Wi-Fi `_DSM` UUID is there. A byte search
+// only: no AML is evaluated, so "present" means "named in the tables", not
+// "returns usable data". The names are AML NameSegs (four ASCII bytes); the
+// UUID is the 16-byte buffer `ToUUID` produces.
+// ---------------------------------------------------------------------------
+
+/// The ACPI object names the reference driver evaluates (`fw/acpi.h`).
+pub const PLATFORM_NAMES: [&[u8; 4]; 14] = [
+    b"WRDS", b"EWRD", b"WGDS", b"WSSS", b"EWSS", b"PPAG", b"WTAS", b"SPLC", b"WRDD", b"ECKV",
+    b"WBEM", b"DSBR", b"WPFC", b"GLAI",
+];
+
+/// `F21202BF-8F78-4DC6-A5B3-1F738E285ADE` as `ToUUID` lays it out: the first
+/// three fields little-endian, the last two as written.
+pub const WIFI_DSM_UUID: [u8; 16] = [
+    0xBF, 0x02, 0x12, 0xF2, 0x78, 0x8F, 0xC6, 0x4D, 0xA5, 0xB3, 0x1F, 0x73, 0x8E, 0x28, 0x5A, 0xDE,
+];
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Presence {
+    /// Bit i set: `PLATFORM_NAMES[i]` occurs in some block.
+    pub names: u16,
+    pub dsm_uuid: bool,
+    pub blocks: usize,
+    pub bytes: usize,
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+pub fn platform_presence<'a>(blocks: impl IntoIterator<Item = &'a [u8]>) -> Presence {
+    let mut p = Presence::default();
+    for b in blocks {
+        p.blocks += 1;
+        p.bytes += b.len();
+        for (i, n) in PLATFORM_NAMES.iter().enumerate() {
+            if contains(b, &n[..]) {
+                p.names |= 1 << i;
+            }
+        }
+        p.dsm_uuid |= contains(b, &WIFI_DSM_UUID);
+    }
+    p
+}
+
+/// Two screen lines: the summary, and the names found.
+pub fn platform_lines(p: &Presence) -> [Line; 2] {
+    use core::fmt::Write;
+    let mut l = [Line::new(), Line::new()];
+    let _ = write!(
+        l[0],
+        "iwl: acpi blocks {} bytes {} dsm-uuid {} names {:04x}",
+        p.blocks,
+        p.bytes,
+        if p.dsm_uuid { "yes" } else { "no" },
+        p.names
+    );
+    let _ = write!(l[1], "iwl: has");
+    if p.names == 0 {
+        let _ = write!(l[1], " none");
+    }
+    for (i, n) in PLATFORM_NAMES.iter().enumerate() {
+        if p.names & (1 << i) != 0 {
+            let _ = write!(l[1], " {}", core::str::from_utf8(&n[..]).unwrap_or("?"));
         }
     }
     l
