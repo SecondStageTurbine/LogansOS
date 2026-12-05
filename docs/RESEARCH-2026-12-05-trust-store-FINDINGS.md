@@ -1,7 +1,7 @@
-<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+﻿<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The public trust store, and how it stays current
 
-**Status:** sections 1-2 of 8 delivered; sections 3-8 follow.
+**Status:** sections 1-3 of 8 delivered; sections 4-8 follow.
 
 **Scope:** research only, per relay 559. This document answers what root list
 LogansOS should carry, how it stays current without an update service, what
@@ -453,5 +453,144 @@ store share one format and one parser.
 - Let's Encrypt DST Root CA X3 expiry:
   `https://letsencrypt.org/docs/dst-root-ca-x3-expiration-september-2021/`
 - `webpki-roots` README: `https://github.com/rustls/webpki-roots`
+
+## 3. Revocation: what rustls can enforce, what browsers do, what it costs
+
+### 3.0 The problem
+
+A trust store answers "is this certificate signed by a root I trust, with the right
+name and dates?" It does not answer "has the issuer revoked this certificate since it
+was issued?" Revocation is a separate channel, needed for key compromise and
+misissuance. The channel has a cost and a privacy shape, and the browser ecosystem
+has largely stopped using the live one.
+
+### 3.1 The mechanisms
+
+| Mechanism | What it is | Freshness | Who does the work |
+|---|---|---|---|
+| OCSP | online query to the CA for one certificate (RFC 6960) | per connection | client asks, CA answers |
+| OCSP stapling | the server attaches a signed OCSP response to the handshake (RFC 6066 `status_request`) | server refreshes | server, client verifies |
+| CRL | the CA publishes a signed list of revoked serials (RFC 5280) | until `nextUpdate` | client downloads and checks |
+| CRLite | Mozilla's compressed filter of the whole WebPKI revocation set, pushed to Firefox | pushed updates | Mozilla builds it, client queries privately |
+| OneCRL / intermediate preload | Mozilla's remote list of revoked or missing intermediates | pushed updates | Mozilla, client |
+| Short-lived certificates | issue for days, not years, so revocation matters less | continuous | CA and subscriber |
+
+**OCSP is being retired by the largest CA.** Let's Encrypt announced the end of OCSP
+in December 2024 with a 2025 timeline: Must-Staple requests fail from 2025-01-30,
+OCSP URLs are dropped from certificates and the extension fails from 2025-05-07, and
+the responders turn off on 2025-08-06; revocation is served by CRLs only. [S:
+`letsencrypt.org/2024/12/05/ending-ocsp/`]
+
+**CRLite is what Firefox uses instead.** Mozilla's own description: "CRLite pushes
+the full set of WebPKI certificate revocations to Firefox clients for private
+querying. It replaces OCSP for most browser TLS connections." The data is built from
+Certificate Transparency logs and CRLs, encoded with the Clubcard structure, and
+published through Firefox Remote Settings. [S: `github.com/mozilla/crlite` README]
+
+**Short-lived certificates are on a schedule.** The CA/Browser Forum Baseline
+Requirements set the maximum subscriber certificate validity at 200 days from
+2026-03-15, 100 days from 2027-03-15, and 47 days from 2029-03-15. [S:
+`cabforum.org/working-groups/server/baseline-requirements/requirements/`, section
+6.3.2 rows]
+
+That schedule is the most important revocation fact in this document. A 47-day
+certificate cannot stay compromised for long, and the revocation window shrinks with
+it. It does not remove revocation: a key compromised on day one of a 47-day
+certificate still needs to be reported, and a misissued certificate can be valid for
+weeks.
+
+### 3.2 What rustls supports, exactly
+
+rustls is a CRL-only verifier, and the CRLs must be supplied by the application.
+
+- `WebPkiServerVerifier::builder(...).with_crls(...)` takes DER CRLs; calling it
+  again appends. There is no fetch: the application obtains the CRLs and passes them
+  in. [S: `rustls/src/webpki/server_verifier.rs`, `with_crls`]
+- The default revocation depth is the whole chain (`RevocationCheckDepth::Chain`);
+  `only_check_end_entity_revocation()` narrows it to the leaf. [S: the same file,
+  builder defaults]
+- The default unknown-status policy is to deny (`UnknownStatusPolicy::Deny`);
+  `allow_unknown_revocation_status()` relaxes it. So with CRLs configured, a
+  certificate whose status is not covered fails closed by default. [S: the same
+  file]
+- CRL expiration is ignored by default (`ExpirationPolicy::Ignore`); the builder can
+  enforce it. [S: the same file]
+- **OCSP is not used.** The verifier reports `request_ocsp_response() -> false`, so
+  it does not ask the server for a stapled response, and the default verifier does
+  not validate one. The `ocsp_response` argument exists in the trait for
+  implementations that want it. [S: `server_verifier.rs`, `request_ocsp_response`]
+
+There is no CRLite, no OneCRL, no intermediate fetching, and no AIA chasing in
+rustls. Those are application features.
+
+### 3.3 What browsers actually enforce
+
+- **Chrome**: "Online (i.e. OCSP and CRL) checks are not generally performed by
+  Chrome." Its primary mechanism is CRLSets, a pushed list built from crawled CRLs,
+  used mainly for emergency blocks; enterprise policy can turn online OCSP on. [S:
+  `chromium.org/Home/chromium-security/crlsets/`]
+- **Firefox**: CRLite for leaf revocation, OneCRL for intermediates, and Remote
+  Settings for both; the CRLite project describes it as replacing OCSP for most
+  connections. [S: the CRLite README]
+- **Apple platforms**: the system verifier performs its own revocation checks; the
+  details are platform-internal. [SM]
+
+The pattern is consistent: the large clients do not ask the CA at connection time.
+They ship or push precomputed revocation data, because live OCSP is slow, leaks the
+user's browsing to the CA, and fails open when the responder is unreachable.
+
+### 3.4 The costs, compared
+
+| Mechanism | Data / network cost | Privacy | Failure mode | rustls support |
+|---|---|---|---|---|
+| OCSP (live) | one request per connection, added latency | CA learns the site being visited | soft-fail (most clients accept on error) | no |
+| OCSP stapling | no extra client request; server cost | no leak to the CA at connection time | server must support and refresh | no |
+| CRL | one download per CA, from KBs to MBs; refresh before `nextUpdate` | CA learns the fetch, not the site | stale CRL = wrong answer | yes, if supplied |
+| CRLite | a pushed filter of the whole revocation set; no per-site query | private query | needs Mozilla's pipeline | no |
+| OneCRL | small pushed list of intermediates | none per connection | only covers listed intermediates | no |
+| Short-lived | no per-connection cost; more issuance and CT volume | none | a compromised key is live until expiry | n/a |
+
+The exact size of a CRLite filter is not stated in the README and was not measured
+here; the design point is that it is one pushed artifact rather than a per-site
+query. [S for the mechanism; U for the byte size]
+
+### 3.5 What is practical for LogansOS
+
+Shipping a CRL for every root is not practical: the set is large, each CRL has its
+own refresh schedule, and a stale copy is worse than none because it looks like a
+check. Live OCSP is the wrong trade for a small OS: a network call per connection, a
+privacy leak, and a soft-fail default. CRLite is the right shape but depends on
+Mozilla's generation pipeline and a Remote Settings channel.
+
+The honest ladder is therefore:
+
+1. **No online revocation in the first rung.** State the residual risk: a revoked but
+   unexpired certificate is accepted until it expires or the root is distrusted. With
+   90-day certificates becoming 47-day certificates, the window is bounded. This is
+   what most small clients do, and it is better to say it than to pretend otherwise.
+2. **A small signed emergency list**, OneCRL-shaped: revoked intermediates and
+   high-profile leaf serials, shipped and updated with the store file (section 2).
+   rustls can enforce it as a CRL if the list is encoded as one, or as a small
+   application-level denylist checked before the handshake.
+3. **A CRLite-shaped filter** only if a revocation pipeline exists; that is a
+   separate project, not a first rung.
+4. **CRLs supplied per connection** only where the application knows the CA and can
+   keep the CRL fresh; this is an option for a private CA, not for the public store.
+
+The design rule: never claim "revocation checked" when only the store and expiry were
+checked. The three are different properties.
+
+### 3.6 Sources for this section
+
+- RFC 6960 (OCSP): `https://www.rfc-editor.org/rfc/rfc6960.txt`
+- RFC 6066 (TLS extensions, `status_request`): `https://www.rfc-editor.org/rfc/rfc6066.txt`
+- RFC 5280 (CRL): `https://www.rfc-editor.org/rfc/rfc5280.txt`
+- Let's Encrypt OCSP retirement: `https://letsencrypt.org/2024/12/05/ending-ocsp/`
+- CRLite: `https://github.com/mozilla/crlite`
+- Chrome CRLSets: `https://www.chromium.org/Home/chromium-security/crlsets/`
+- CA/Browser Forum Baseline Requirements:
+  `https://cabforum.org/working-groups/server/baseline-requirements/requirements/`
+- rustls verifier source:
+  `https://github.com/rustls/rustls/blob/main/rustls/src/webpki/server_verifier.rs`
 
 <!-- APPEND-HERE -->
