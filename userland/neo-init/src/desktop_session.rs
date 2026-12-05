@@ -1593,6 +1593,11 @@ impl Link {
     }
 }
 
+/// A3p x #138: how often a parked image-A WM retries a reply owed to Arthur
+/// (the client table's `apps::PARK_TICK_NS`).
+#[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
+const ARTHUR_REPLY_TICK_NS: u64 = 10_000_000;
+
 /// A reply to Arthur is never a wait: with the client table (PR #15 review
 /// item 3), and in image A without it (#138 re-check 3, Chad). While his
 /// session is armed, a reply on his surface channel is a try; if he isn't
@@ -2490,8 +2495,10 @@ fn arthur_session_turns(
                 // tick retries the reply instead (`apps::needs_tick`).
                 #[cfg(feature = "atrium-apps")]
                 let watch_arthur = !apps::arthur_owed();
+                // #138 x A3p (the rebase onto #138): image A owes replies
+                // too, so the same rule holds there.
                 #[cfg(not(feature = "atrium-apps"))]
-                let watch_arthur = true;
+                let watch_arthur = !arthur_reply::owed();
                 if watch_arthur {
                     items[n] = WaitItem {
                         handle: surface.0,
@@ -2520,6 +2527,14 @@ fn arthur_session_turns(
                 #[cfg(feature = "atrium-apps")]
                 let deadline = if apps::needs_tick(&apps) {
                     deadline.min(monotonic_ns().saturating_add(apps::PARK_TICK_NS))
+                } else {
+                    deadline
+                };
+                // Image A: a reply owed to Arthur is retried every tick (his
+                // receive fires no wait), as the client table's is.
+                #[cfg(not(feature = "atrium-apps"))]
+                let deadline = if arthur_reply::owed() {
+                    deadline.min(monotonic_ns().saturating_add(ARTHUR_REPLY_TICK_NS))
                 } else {
                     deadline
                 };
