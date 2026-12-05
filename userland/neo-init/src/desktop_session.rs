@@ -1374,7 +1374,13 @@ pub fn run() -> i32 {
     // launches Arthur with it, and Arthur's exit hands the keyboard back.
     // (The boot test runs one Home -> Arthur -> Home round, then ends.)
     #[cfg(feature = "desktop-home")]
-    #[cfg_attr(feature = "desktop-session-boot-test", allow(clippy::never_loop))]
+    #[cfg_attr(
+        all(
+            feature = "desktop-session-boot-test",
+            not(feature = "arthur-actions-test")
+        ),
+        allow(clippy::never_loop)
+    )]
     loop {
         let intent = match home::read_intent(&mut scene, &home_focus) {
             Ok(intent) => intent,
@@ -1400,7 +1406,12 @@ pub fn run() -> i32 {
         if let Err(code) = home::return_home(&mut scene, &home_focus) {
             return code;
         }
-        #[cfg(feature = "desktop-session-boot-test")]
+        // #138 re-check 4: the permission boots go on to a new Arthur after
+        // his exit; they end at their last unlock (`lock::test::UNLOCKS`).
+        #[cfg(all(
+            feature = "desktop-session-boot-test",
+            not(feature = "arthur-actions-test")
+        ))]
         return 0;
     }
 }
