@@ -108,7 +108,6 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 507 | Atlas | #168 EHCI E1 code review | queued |
 | 508 | Depak | #168 containment read | queued |
 
 Relays 441-506 returned and are banked; the relay queue has each verdict.
@@ -130,7 +129,7 @@ Dispatch the next the moment the previous lands:
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
 | #171 | OT-123 machine-wide device-isolation state (Seat K) | `b99b0336` | **Cleared** (Atlas 505, Chad 506). Lands when its full tier (run 47461660845) is green; before #157. |
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
-| #168, #169, #170 | OT-123 EHCI E1 (controller), E2 (high-speed hubs), E3 (split transactions); stacked drafts (Seat K) | `014b2eee`, `dc1ab1e6`, `c4117414` | E1's full tier running. Reviews queued as each is green; each rebases as the one below lands. No QEMU coverage of the hub or split path; the first proof is the Lenovo. |
+| #168, #169, #170 | OT-123 EHCI E1, E2, E3 (Seat K) | `8f817dfb`, `e586cbf9`, `20da8276` | E1: **fixing** (Atlas 507: halt the controller on a schedule-start timeout; add the async-advance doorbell to the trap bank); Depak 508 (containment) still out. E2, E3: runs going; reviews follow. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
 | #174 | OT-61 S3a (rebased; replaces #151, closed) | `bfcaa71f` | Cleared (Janus 455, 461, 470 on #151; the rebase needed a one-line merge and one moved row, PM-checked, no re-review). Full tier running (run 47469575395). In the landing queue. S3b stacks on it. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
