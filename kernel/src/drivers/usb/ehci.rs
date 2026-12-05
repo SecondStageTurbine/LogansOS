@@ -1,0 +1,1266 @@
+// SPDX-License-Identifier: MPL-2.0
+//! OT-123 E1: the EHCI host controller, for high-speed devices on root ports
+//! (`docs/THINK-2026-12-04-ehci-80e3.md`). Behind `usb-ehci`; off, nothing
+//! here is built and every USB path is the xHCI-only one.
+//!
+//! What E1 drives: the controller (BIOS handoff, reset, schedules), its root
+//! ports, and control, bulk and interrupt transfers to HIGH-SPEED devices on
+//! a root port, handed to the class drivers through `usb::host`.
+//!
+//! E2 adds high-speed hubs ([`drive_hub`], over the shared `hub_logic`) and
+//! the high-speed devices behind them. E3 adds full- and low-speed devices
+//! behind a high-speed hub: every transfer to them is a split transaction
+//! through the hub's transaction translator. Their queue heads carry the
+//! speed, the hub address and port, the control-endpoint bit on EP0 and no
+//! NAK reload; a split interrupt endpoint starts in microframe 0 and
+//! completes in microframes 2-4 (`ehci_logic::Target`). A full-speed hub
+//! behind a TT is named and not driven. There is no companion controller on the
+//! 80E3 (N_CC = 0), so a full- or low-speed device on a root port is named
+//! and not driven.
+//!
+//! **Queues.** Every endpoint has one 4 KiB arena page: its queue head at
+//! offset 0 and a ring of [`RING_QTDS`] qTDs after it, each linked to the
+//! next, the last to the first. A transfer fills the next qTD and writes its
+//! token (Active) last; the controller, which re-reads the next qTD pointer
+//! each time it visits an idle queue head, picks it up. A completed qTD is
+//! one whose token is no longer Active. At most `RING_QTDS - 1` transfers
+//! are in flight, so the controller never laps the consumer.
+//!
+//! **Polling.** E1 runs without an interrupt line: the class drivers already
+//! poll (`host::poll_events`, the input pump). USBINTR stays 0.
+//!
+//! **I-14.** (a) No ISR, so no lock from interrupt context; the controller
+//! list is a plain mutex taken only at init and when an endpoint is linked.
+//! (b) Every wait is bounded in TSC time; a dead controller fails its own
+//! transfers. (c) Every structure and every buffer the controller sees is in
+//! the fenced DMA arena (`dma_arena::fence`), reached through the addressing
+//! rule of trap E6; the frame list never holds a bare terminate (trap E1).
+//! The 80E3 has no IOMMU, so the arena fence is the whole containment
+//! (J.c., 2026-12-04, CLAUDE.md I-14).
+
+extern crate alloc;
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{Ordering, compiler_fence};
+
+use spin::Mutex;
+use x86_64::VirtAddr;
+
+use super::ehci_logic as logic;
+use super::ehci_logic::{Addressing, Eps, Pid};
+use super::hub_logic;
+use crate::drivers::block::DmaBuffer;
+use crate::drivers::dma_arena::{self, FencedDmaAddr};
+use crate::drivers::pci::{self, Device as PciDeviceId};
+
+/// The arena size the USB stack fences (the same as xHCI's; whichever
+/// driver initialises the arena first sets it, and a second init is a no-op).
+const ARENA_PAGES: u64 = 128;
+/// The EHCI register window (capability + operational + ports).
+const BAR_WINDOW: u32 = 0x1000;
+/// qTDs in each endpoint's ring.
+pub const RING_QTDS: usize = 32;
+/// Where the qTDs start in an endpoint's page, and their stride (64 bytes:
+/// a 64-bit qTD is 52, and no structure may cross a 4 KiB page).
+const QTD_BASE: usize = 0x40;
+const QTD_STRIDE: usize = 0x40;
+/// A control transfer's data stage starts here in the device's data page;
+/// the 8-byte SETUP packet is at 0.
+const CONTROL_DATA: usize = 0x100;
+const CONTROL_MAX: usize = 0x1000 - CONTROL_DATA;
+/// How long one control transfer may take.
+const CONTROL_TIMEOUT_MS: u64 = 1000;
+/// NAK counter reload for asynchronous (control, bulk) queue heads.
+const ASYNC_NAK_RELOAD: u8 = 4;
+/// At most this many controllers (the 80E3 has two).
+const MAX_CONTROLLERS: usize = 4;
+
+const CLASS_SERIAL_BUS: u8 = 0x0c;
+const SUBCLASS_USB: u8 = 0x03;
+const PROGIF_EHCI: u8 = 0x20;
+
+// --- Time ---------------------------------------------------------------------
+
+fn rdtsc() -> u64 {
+    // SAFETY: RDTSC has no side effect.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// TSC cycles in `ms`, at a rate never below the real one, so a wait is at
+/// least `ms` long.
+fn cycles(ms: u64) -> u64 {
+    // The calibrated bound when the LAPIC timer is built; otherwise a TSC
+    // faster than any x86 we run on (10 GHz), as the touchpad driver does.
+    #[cfg(feature = "lapic-timer")]
+    let hz = crate::arch::x86_64::lapic_timer::budget_hz().max(1_000_000_000);
+    #[cfg(not(feature = "lapic-timer"))]
+    let hz = 10_000_000_000u64;
+    ms.saturating_mul(hz / 1000)
+}
+
+fn spin_ms(ms: u64) {
+    let start = rdtsc();
+    let n = cycles(ms);
+    while rdtsc().wrapping_sub(start) < n {
+        core::hint::spin_loop();
+    }
+}
+
+/// Poll `done` for up to `ms`; true once it held.
+fn wait_ms(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let start = rdtsc();
+    let n = cycles(ms);
+    loop {
+        if done() {
+            return true;
+        }
+        if rdtsc().wrapping_sub(start) > n {
+            return done();
+        }
+        core::hint::spin_loop();
+    }
+}
+
+// --- MMIO and DMA words ---------------------------------------------------------
+
+fn mmio_read32(base: VirtAddr, offset: usize) -> u32 {
+    // SAFETY: `base` is this controller's BAR0 mapping (`pci::map_bar_region`,
+    // `BAR_WINDOW` bytes); every offset used is a register inside it.
+    unsafe { core::ptr::read_volatile((base.as_u64() + offset as u64) as *const u32) }
+}
+
+fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
+    // SAFETY: as `mmio_read32`; register writes are the programming model.
+    unsafe { core::ptr::write_volatile((base.as_u64() + offset as u64) as *mut u32, value) }
+}
+
+fn dma_read32(buf: &DmaBuffer, offset: usize) -> u32 {
+    debug_assert!(offset + 4 <= buf.len());
+    // SAFETY: `buf` is an exclusively owned arena page and `offset + 4` is
+    // inside it; volatile because the controller writes these words.
+    unsafe { core::ptr::read_volatile(buf.as_mut_ptr().add(offset) as *const u32) }
+}
+
+fn dma_write32(buf: &DmaBuffer, offset: usize, value: u32) {
+    debug_assert!(offset + 4 <= buf.len());
+    // SAFETY: as `dma_read32`.
+    unsafe { core::ptr::write_volatile(buf.as_mut_ptr().add(offset) as *mut u32, value) }
+}
+
+/// One arena page, fenced.
+fn arena_page() -> Result<(Arc<DmaBuffer>, FencedDmaAddr), &'static str> {
+    let page = DmaBuffer::alloc_in_arena(4096).map_err(|_| "arena exhausted")?;
+    let addr = dma_arena::fence(page.physical_addr().as_u64(), page.len() as u64)
+        .map_err(|_| "buffer outside the fence")?;
+    Ok((page, addr))
+}
+
+/// The low 32 bits the controller is given for a fenced address; the high 32
+/// bits are the controller's segment (checked).
+fn lo(seg: Addressing, phys: u64) -> u32 {
+    match seg {
+        Addressing::Low => debug_assert!(phys >> 32 == 0),
+        Addressing::Segment(hi) => debug_assert!(phys >> 32 == u64::from(hi)),
+    }
+    phys as u32
+}
+
+fn hi(seg: Addressing) -> u32 {
+    match seg {
+        Addressing::Low => 0,
+        Addressing::Segment(hi) => hi,
+    }
+}
+
+// --- Controllers -------------------------------------------------------------------
+
+/// One running controller: what endpoint queues need to be linked in.
+struct Controller {
+    op: VirtAddr,
+    seg: Addressing,
+    /// The asynchronous ring's head: an empty queue head that points to
+    /// itself; endpoint queue heads are linked after it.
+    async_head: Arc<DmaBuffer>,
+    /// The inactive dummy queue head every frame-list entry points at
+    /// (trap E1); interrupt queue heads are linked after it.
+    dummy: Arc<DmaBuffer>,
+    _frame_list: Arc<DmaBuffer>,
+    next_address: u8,
+}
+
+static CONTROLLERS: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
+
+/// Bring up every EHCI controller. Called from `usb::init`.
+pub fn init() {
+    let found: Vec<PciDeviceId> = pci::enumerate_all()
+        .into_iter()
+        .filter(|d| {
+            d.class_code == CLASS_SERIAL_BUS
+                && d.subclass == SUBCLASS_USB
+                && d.prog_if == PROGIF_EHCI
+        })
+        .take(MAX_CONTROLLERS)
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    let _ = dma_arena::init(ARENA_PAGES);
+    let Some((base, len)) = dma_arena::bounds() else {
+        crate::serial_println!("ehci: dma arena unavailable - refusing unfenced bring-up");
+        return;
+    };
+    for dev in found {
+        let (b, d, f) = dev.bdf();
+        match bring_up(dev, base, len) {
+            Ok(index) => port_scan(index),
+            Err(reason) => {
+                crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
+            }
+        }
+        crate::log::flush();
+    }
+}
+
+/// The number of controllers brought up.
+#[allow(dead_code)] // usb_ehci_hs scenario
+pub fn controllers() -> usize {
+    CONTROLLERS.lock().len()
+}
+
+fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, &'static str> {
+    let (bus, device, function) = dev.bdf();
+    let base = pci::map_bar_region(dev, 0, 0, BAR_WINDOW).ok_or("bar0 map failed")?;
+    pci::enable_memory_and_bus_mastering(dev);
+    let caplength = (mmio_read32(base, logic::CAP_CAPLENGTH) & 0xff) as usize;
+    let hcs = logic::hcs_params(mmio_read32(base, logic::CAP_HCSPARAMS));
+    let hcc = logic::hcc_params(mmio_read32(base, logic::CAP_HCCPARAMS));
+    let seg = match logic::addressing(arena_base, arena_len, hcc.addr64) {
+        Ok(seg) => seg,
+        Err(logic::AddressingRefusal::AboveFourGib) => {
+            crate::serial_println!(
+                "ehci: arena at {:#x} is above 4 GiB and the controller is 32-bit only (trap E6)",
+                arena_base
+            );
+            return Err("cannot reach the dma arena");
+        }
+        Err(logic::AddressingRefusal::SpansSegments) => {
+            return Err("dma arena spans a 4 GiB boundary");
+        }
+    };
+    crate::serial_println!(
+        "ehci: found {:02x}:{:02x}.{} {:04x}:{:04x} ports={} ppc={} companions={} addr64={} eecp={:#x} arena={:#x} seg={}",
+        bus,
+        device,
+        function,
+        dev.vendor_id,
+        dev.device_id,
+        hcs.ports,
+        hcs.port_power_control,
+        hcs.companions,
+        hcc.addr64,
+        hcc.eecp,
+        arena_base,
+        hi(seg),
+    );
+    legacy_handoff(dev, hcc.eecp);
+
+    let op = base + caplength as u64;
+    // Halt, then reset (EHCI requires a halted controller before HCRESET).
+    let cmd = mmio_read32(op, logic::OP_USBCMD);
+    mmio_write32(op, logic::OP_USBCMD, cmd & !logic::CMD_RS);
+    if !wait_ms(logic::HALT_TIMEOUT_MS, || {
+        mmio_read32(op, logic::OP_USBSTS) & logic::STS_HCH != 0
+    }) {
+        return Err("controller would not halt");
+    }
+    mmio_write32(op, logic::OP_USBCMD, logic::CMD_HCRESET);
+    if !wait_ms(250, || {
+        mmio_read32(op, logic::OP_USBCMD) & logic::CMD_HCRESET == 0
+    }) {
+        return Err("controller reset timed out");
+    }
+
+    // The periodic schedule: 1024 entries, every one at the dummy QH (E1).
+    let (dummy, dummy_addr) = arena_page()?;
+    dma_write32(&dummy, logic::QH_HLINK, logic::LINK_TERMINATE);
+    dma_write32(
+        &dummy,
+        logic::QH_OVERLAY + logic::QTD_NEXT,
+        logic::LINK_TERMINATE,
+    );
+    dma_write32(
+        &dummy,
+        logic::QH_OVERLAY + logic::QTD_ALT_NEXT,
+        logic::LINK_TERMINATE,
+    );
+    let (frame_list, frame_list_addr) = arena_page()?;
+    let mut entries = [0u32; logic::FRAME_LIST_ENTRIES];
+    logic::fill_frame_list(&mut entries, lo(seg, dummy_addr.phys()));
+    for (i, e) in entries.iter().enumerate() {
+        dma_write32(&frame_list, i * 4, *e);
+    }
+
+    // The asynchronous ring: one empty head-of-reclamation QH linked to itself.
+    let (async_head, async_addr) = arena_page()?;
+    let head_lo = lo(seg, async_addr.phys());
+    dma_write32(&async_head, logic::QH_HLINK, logic::link_qh(head_lo));
+    dma_write32(
+        &async_head,
+        logic::QH_CHARS,
+        logic::qh_chars(logic::EndpointChars {
+            address: 0,
+            endpoint: 0,
+            speed: Eps::High,
+            toggle_from_qtd: false,
+            head_of_list: true,
+            max_packet: 64,
+            nak_reload: 0,
+        }),
+    );
+    dma_write32(&async_head, logic::QH_CAPS, logic::qh_caps(0, 0, 0, 0));
+    dma_write32(
+        &async_head,
+        logic::QH_OVERLAY + logic::QTD_NEXT,
+        logic::LINK_TERMINATE,
+    );
+    dma_write32(
+        &async_head,
+        logic::QH_OVERLAY + logic::QTD_ALT_NEXT,
+        logic::LINK_TERMINATE,
+    );
+    // Halted, so the controller never executes the empty head.
+    dma_write32(
+        &async_head,
+        logic::QH_OVERLAY + logic::QTD_TOKEN,
+        logic::QTD_HALTED,
+    );
+
+    compiler_fence(Ordering::SeqCst);
+    mmio_write32(op, logic::OP_CTRLDSSEGMENT, hi(seg));
+    mmio_write32(op, logic::OP_USBINTR, 0);
+    mmio_write32(
+        op,
+        logic::OP_PERIODICLISTBASE,
+        lo(seg, frame_list_addr.phys()),
+    );
+    mmio_write32(op, logic::OP_ASYNCLISTADDR, head_lo);
+    // Run, 1024-entry frame list, threshold one frame; then both schedules,
+    // each confirmed by its status bit before going on (trap E5).
+    mmio_write32(op, logic::OP_USBCMD, logic::CMD_ITC_8 | logic::CMD_RS);
+    if !wait_ms(logic::HALT_TIMEOUT_MS, || {
+        mmio_read32(op, logic::OP_USBSTS) & logic::STS_HCH == 0
+    }) {
+        return Err("controller would not run");
+    }
+    let cmd = mmio_read32(op, logic::OP_USBCMD);
+    mmio_write32(op, logic::OP_USBCMD, cmd | logic::CMD_ASE | logic::CMD_PSE);
+    if !wait_ms(logic::HALT_TIMEOUT_MS, || {
+        let sts = mmio_read32(op, logic::OP_USBSTS);
+        sts & logic::STS_ASS != 0 && sts & logic::STS_PSS != 0
+    }) {
+        return Err("schedules would not start");
+    }
+    // Route every port to this controller (trap E7: no companion to hand
+    // anything to when N_CC = 0).
+    mmio_write32(op, logic::OP_CONFIGFLAG, logic::CONFIGFLAG_CF);
+    if hcs.port_power_control {
+        for port in 1..=hcs.ports {
+            let v = mmio_read32(op, logic::op_portsc(port));
+            mmio_write32(
+                op,
+                logic::op_portsc(port),
+                logic::portsc_write(v, logic::PS_PP, 0, 0),
+            );
+        }
+    }
+    // Power-on to power-good (USB 2.0 §11.11, hub descriptor bPwrOn2PwrGood
+    // is typically 20 ms on root ports).
+    spin_ms(20);
+
+    let mut list = CONTROLLERS.lock();
+    list.push(Controller {
+        op,
+        seg,
+        async_head,
+        dummy,
+        _frame_list: frame_list,
+        next_address: 1,
+    });
+    let index = list.len() - 1;
+    drop(list);
+    crate::serial_println!(
+        "ehci: controller {} running ports={} frame_list=dummy-qh(all 1024)",
+        index,
+        hcs.ports
+    );
+    PORTS.lock().push(hcs.ports);
+    Ok(index)
+}
+
+/// Each controller's port count, by index.
+static PORTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Trap E2: take the controller from the BIOS, then turn its SMIs off.
+fn legacy_handoff(dev: PciDeviceId, eecp: u8) {
+    let mut offset = eecp;
+    let mut hops = 0;
+    while offset >= 0x40 && hops < 16 {
+        let cap = pci::config_read32(dev, offset);
+        if (cap & 0xff) as u8 == logic::EC_ID_LEGACY {
+            let bios_before = cap & logic::LEGSUP_BIOS_OWNED != 0;
+            pci::config_write32(dev, offset, cap | logic::LEGSUP_OS_OWNED);
+            let released = wait_ms(logic::HANDOFF_TIMEOUT_MS, || {
+                pci::config_read32(dev, offset) & logic::LEGSUP_BIOS_OWNED == 0
+            });
+            if !released {
+                // Take it anyway (as every driver does), and say so.
+                let v = pci::config_read32(dev, offset);
+                pci::config_write32(
+                    dev,
+                    offset,
+                    (v & !logic::LEGSUP_BIOS_OWNED) | logic::LEGSUP_OS_OWNED,
+                );
+            }
+            // SMI enables (15:0) off; the change bits (31:29) are
+            // write-1-to-clear.
+            pci::config_write32(dev, offset + logic::LEGCTLSTS_OFFSET, 0xe000_0000);
+            crate::serial_println!(
+                "ehci: handoff bios_owned_before={} released={} smi=off",
+                bios_before,
+                released
+            );
+            return;
+        }
+        offset = ((cap >> 8) & 0xff) as u8;
+        hops += 1;
+    }
+}
+
+// --- Endpoint queues --------------------------------------------------------------
+
+/// One endpoint's queue head and qTD ring (see the module docs).
+struct Queue {
+    page: Arc<DmaBuffer>,
+    page_addr: FencedDmaAddr,
+    seg: Addressing,
+    /// Next qTD to fill.
+    head: usize,
+    /// Oldest qTD not yet reported complete.
+    tail: usize,
+    /// Bytes posted on each qTD (for the short-packet decision).
+    posted: [u32; RING_QTDS],
+}
+
+impl Queue {
+    fn new(seg: Addressing, chars: u32, caps: u32) -> Result<Self, &'static str> {
+        let (page, page_addr) = arena_page()?;
+        let q = Queue {
+            page,
+            page_addr,
+            seg,
+            head: 0,
+            tail: 0,
+            posted: [0; RING_QTDS],
+        };
+        for i in 0..RING_QTDS {
+            let at = q.qtd_offset(i);
+            dma_write32(&q.page, at + logic::QTD_NEXT, q.qtd_lo((i + 1) % RING_QTDS));
+            dma_write32(&q.page, at + logic::QTD_ALT_NEXT, logic::LINK_TERMINATE);
+            dma_write32(&q.page, at + logic::QTD_TOKEN, 0);
+        }
+        dma_write32(&q.page, logic::QH_HLINK, logic::LINK_TERMINATE);
+        dma_write32(&q.page, logic::QH_CHARS, chars);
+        dma_write32(&q.page, logic::QH_CAPS, caps);
+        dma_write32(&q.page, logic::QH_CUR_QTD, 0);
+        // Overlay: idle (not active, not halted), next = qTD 0.
+        dma_write32(&q.page, logic::QH_OVERLAY + logic::QTD_NEXT, q.qtd_lo(0));
+        dma_write32(
+            &q.page,
+            logic::QH_OVERLAY + logic::QTD_ALT_NEXT,
+            logic::LINK_TERMINATE,
+        );
+        dma_write32(&q.page, logic::QH_OVERLAY + logic::QTD_TOKEN, 0);
+        Ok(q)
+    }
+
+    fn qtd_offset(&self, i: usize) -> usize {
+        QTD_BASE + i * QTD_STRIDE
+    }
+
+    fn qtd_lo(&self, i: usize) -> u32 {
+        lo(self.seg, self.page_addr.phys() + self.qtd_offset(i) as u64) & !0x1f
+    }
+
+    fn qh_lo(&self) -> u32 {
+        lo(self.seg, self.page_addr.phys())
+    }
+
+    fn in_flight(&self) -> usize {
+        (self.head + RING_QTDS - self.tail) % RING_QTDS
+    }
+
+    /// Queue one transfer; returns its ring slot, or None when the ring is full.
+    fn push(&mut self, pid: Pid, phys: u64, len: u32, toggle: bool, ioc: bool) -> Option<usize> {
+        if self.in_flight() >= RING_QTDS - 1 {
+            return None;
+        }
+        let i = self.head;
+        let at = self.qtd_offset(i);
+        let buffers = logic::qtd_buffers(lo(self.seg, phys));
+        for (k, b) in buffers.iter().enumerate() {
+            dma_write32(&self.page, at + logic::QTD_BUFFER0 + 4 * k, *b);
+            dma_write32(&self.page, at + logic::QTD_BUFFER_HI0 + 4 * k, hi(self.seg));
+        }
+        dma_write32(&self.page, at + logic::QTD_ALT_NEXT, logic::LINK_TERMINATE);
+        self.posted[i] = len;
+        compiler_fence(Ordering::SeqCst);
+        // Active last: the controller may run it from this write on.
+        dma_write32(
+            &self.page,
+            at + logic::QTD_TOKEN,
+            logic::qtd_token(pid, len, toggle, ioc),
+        );
+        self.head = (i + 1) % RING_QTDS;
+        Some(i)
+    }
+
+    /// The oldest transfer, if the controller has retired it.
+    fn pop(&mut self) -> Option<super::host::Completion> {
+        if self.tail == self.head {
+            return None;
+        }
+        let i = self.tail;
+        let token = dma_read32(&self.page, self.qtd_offset(i) + logic::QTD_TOKEN);
+        let code = logic::qtd_completion(token, self.posted[i])?;
+        self.tail = (i + 1) % RING_QTDS;
+        Some(super::host::Completion {
+            index: Some(i),
+            code,
+            residue: logic::qtd_residue(token),
+        })
+    }
+
+    /// Recovery after a halt: drop whatever is queued and restart the queue
+    /// head idle at the next free qTD (data toggle back to 0).
+    fn reset(&mut self) {
+        for i in 0..RING_QTDS {
+            dma_write32(&self.page, self.qtd_offset(i) + logic::QTD_TOKEN, 0);
+        }
+        self.tail = self.head;
+        compiler_fence(Ordering::SeqCst);
+        dma_write32(&self.page, logic::QH_OVERLAY + logic::QTD_TOKEN, 0);
+        dma_write32(
+            &self.page,
+            logic::QH_OVERLAY + logic::QTD_NEXT,
+            self.qtd_lo(self.head),
+        );
+    }
+
+    /// Set EP0's max packet size once the device descriptor gives it.
+    fn set_max_packet(&self, max_packet: u16) {
+        let chars = dma_read32(&self.page, logic::QH_CHARS);
+        dma_write32(
+            &self.page,
+            logic::QH_CHARS,
+            (chars & !(0x7ff << 16)) | (u32::from(max_packet & 0x7ff) << 16),
+        );
+    }
+
+    fn set_address(&self, address: u8) {
+        let chars = dma_read32(&self.page, logic::QH_CHARS);
+        dma_write32(
+            &self.page,
+            logic::QH_CHARS,
+            (chars & !0x7f) | u32::from(address & 0x7f),
+        );
+    }
+}
+
+/// Link `queue` after the controller's async head (control and bulk) or
+/// after the periodic dummy (interrupt). One 32-bit store publishes it.
+fn link(ctrl: usize, queue: &Queue, periodic: bool) {
+    let list = CONTROLLERS.lock();
+    let c = &list[ctrl];
+    let after = if periodic { &c.dummy } else { &c.async_head };
+    dma_write32(
+        &queue.page,
+        logic::QH_HLINK,
+        dma_read32(after, logic::QH_HLINK),
+    );
+    compiler_fence(Ordering::SeqCst);
+    dma_write32(after, logic::QH_HLINK, logic::link_qh(queue.qh_lo()));
+}
+
+// --- Devices --------------------------------------------------------------------
+
+/// A claimed high-speed device: its control queue and data page.
+pub struct Device {
+    ctrl: usize,
+    pub address: u8,
+    ep0: Queue,
+    data: Arc<DmaBuffer>,
+    data_addr: FencedDmaAddr,
+    seg: Addressing,
+    /// Speed, and the TT a full/low-speed device is reached through (E3).
+    target: logic::Target,
+}
+
+/// One configured bulk or interrupt endpoint.
+pub struct Pipe {
+    queue: Queue,
+    pid: Pid,
+}
+
+fn ep0_chars(address: u8, target: logic::Target) -> u32 {
+    logic::qh_chars(logic::EndpointChars {
+        address,
+        endpoint: 0,
+        speed: target.speed,
+        toggle_from_qtd: true,
+        head_of_list: false,
+        max_packet: target.ep0_initial_max_packet(),
+        nak_reload: target.nak_reload(false, ASYNC_NAK_RELOAD),
+    })
+}
+
+impl Device {
+    fn new(ctrl: usize, target: logic::Target) -> Result<Self, &'static str> {
+        let seg = CONTROLLERS.lock()[ctrl].seg;
+        let ep0 = Queue::new(seg, ep0_chars(0, target), target.endpoint_caps(false))?;
+        let (data, data_addr) = arena_page()?;
+        link(ctrl, &ep0, false);
+        Ok(Device {
+            ctrl,
+            address: 0,
+            ep0,
+            data,
+            data_addr,
+            seg,
+            target,
+        })
+    }
+
+    /// One control transfer: SETUP, an optional data stage of `len` bytes
+    /// (IN when `bm_request_type` bit 7 is set), and the status stage.
+    fn control(
+        &mut self,
+        setup: [u8; 8],
+        len: usize,
+        out: Option<&[u8]>,
+    ) -> Result<usize, &'static str> {
+        if len > CONTROL_MAX {
+            return Err("control transfer too long");
+        }
+        let dir_in = setup[0] & 0x80 != 0;
+        for (i, b) in setup.iter().enumerate() {
+            // SAFETY: the data page is exclusively ours; 8 < 4096.
+            unsafe { core::ptr::write_volatile(self.data.as_mut_ptr().add(i), *b) };
+        }
+        if let Some(bytes) = out {
+            for (i, b) in bytes.iter().take(len).enumerate() {
+                // SAFETY: CONTROL_DATA + len <= 4096 (checked above).
+                unsafe {
+                    core::ptr::write_volatile(self.data.as_mut_ptr().add(CONTROL_DATA + i), *b)
+                };
+            }
+        }
+        if self.ep0.in_flight() != 0 {
+            self.ep0.reset();
+        }
+        let base = self.data_addr.phys();
+        self.ep0
+            .push(Pid::Setup, base, 8, false, false)
+            .ok_or("control ring full")?;
+        let mut data_slot = None;
+        if len > 0 {
+            let pid = if dir_in { Pid::In } else { Pid::Out };
+            data_slot = Some(
+                self.ep0
+                    .push(pid, base + CONTROL_DATA as u64, len as u32, true, false)
+                    .ok_or("control ring full")?,
+            );
+        }
+        // Status: the opposite direction (IN when there was no data stage).
+        let status_pid = if len > 0 && dir_in { Pid::Out } else { Pid::In };
+        let status = self
+            .ep0
+            .push(status_pid, base, 0, true, true)
+            .ok_or("control ring full")?;
+        let at = self.ep0.qtd_offset(status);
+        let page = self.ep0.page.clone();
+        let finished = wait_ms(CONTROL_TIMEOUT_MS, || {
+            let t = dma_read32(&page, at + logic::QTD_TOKEN);
+            // Done when the status stage retired, or anything halted.
+            t & logic::QTD_ACTIVE == 0 || self_halted(&page)
+        });
+        let mut transferred = 0;
+        let mut result = Ok(());
+        while let Some(c) = self.ep0.pop() {
+            if c.code != super::host::CC_SUCCESS && c.code != super::host::CC_SHORT_PACKET {
+                result = Err("control transfer failed");
+            }
+            if c.index.is_some() && c.index == data_slot {
+                transferred = len.saturating_sub(c.residue as usize);
+            }
+        }
+        if !finished || self.ep0.in_flight() != 0 {
+            self.ep0.reset();
+            return Err(if finished {
+                "control transfer halted"
+            } else {
+                "control transfer timed out"
+            });
+        }
+        result.map(|()| transferred)
+    }
+
+    pub fn control_read(
+        &mut self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        len: u16,
+        out: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let setup = setup_packet(bm_request_type, b_request, w_value, w_index, len);
+        let got = self.control(setup, len as usize, None)?;
+        for (i, b) in out.iter_mut().enumerate().take(got.min(len as usize)) {
+            // SAFETY: CONTROL_DATA + i < 4096.
+            *b = unsafe { core::ptr::read_volatile(self.data.as_mut_ptr().add(CONTROL_DATA + i)) };
+        }
+        Ok(())
+    }
+
+    pub fn control_no_data(
+        &mut self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+    ) -> Result<(), &'static str> {
+        self.control(
+            setup_packet(bm_request_type, b_request, w_value, w_index, 0),
+            0,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    pub fn control_write(
+        &mut self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+    ) -> Result<(), &'static str> {
+        let len = data.len().min(64);
+        self.control(
+            setup_packet(bm_request_type, b_request, w_value, w_index, len as u16),
+            len,
+            Some(data),
+        )
+        .map(|_| ())
+    }
+
+    pub fn read_string(&mut self, index: u8, out: &mut [u8; 64]) -> Result<(), &'static str> {
+        self.control_read(0x80, 6, 0x0300 | u16::from(index), 0x0409, 64, out)
+    }
+
+    /// One queue per endpoint, in order: bulk ones on the async ring,
+    /// interrupt ones on the periodic schedule (every frame, microframe 0).
+    /// This device's place on the bus, as the host seam carries it
+    /// (`usb::host::Link`): its address, speed and, below high speed, the TT
+    /// (the hub's USB address and port).
+    pub fn link(&self) -> super::host::Link {
+        super::host::Link {
+            address: self.address,
+            speed: match self.target.speed {
+                Eps::High => super::UsbSpeed::High,
+                Eps::Full => super::UsbSpeed::Full,
+                Eps::Low => super::UsbSpeed::Low,
+            },
+            tt: self.target.split().then_some(super::host::TtPort {
+                hub: self.target.hub_addr,
+                port: self.target.hub_port,
+            }),
+        }
+    }
+
+    pub fn configure_endpoints(
+        &mut self,
+        endpoints: &[super::UsbEndpoint],
+    ) -> Result<Vec<Pipe>, &'static str> {
+        // Every queue head is built from the seam's Link (review 485): the
+        // address, the speed and, below high speed, the TT for split
+        // transactions.
+        let seam = self.link();
+        let speed = match seam.speed {
+            super::UsbSpeed::High => Eps::High,
+            super::UsbSpeed::Low => Eps::Low,
+            _ => Eps::Full,
+        };
+        let target = logic::Target::from_link(speed, seam.tt.map(|t| (t.hub, t.port)))
+            .ok_or("a full/low-speed device with no transaction translator")?;
+        let mut pipes = Vec::new();
+        for ep in endpoints {
+            if !ep.is_bulk() && !ep.is_interrupt() {
+                return Err("only bulk and interrupt endpoints are driven");
+            }
+            let chars = logic::qh_chars(logic::EndpointChars {
+                address: seam.address,
+                endpoint: ep.number(),
+                speed: target.speed,
+                toggle_from_qtd: false,
+                head_of_list: false,
+                max_packet: ep.max_packet & 0x7ff,
+                nak_reload: target.nak_reload(ep.is_interrupt(), ASYNC_NAK_RELOAD),
+            });
+            let caps = target.endpoint_caps(ep.is_interrupt());
+            let queue = Queue::new(self.seg, chars, caps)?;
+            link(self.ctrl, &queue, ep.is_interrupt());
+            pipes.push(Pipe {
+                queue,
+                pid: if ep.is_in() { Pid::In } else { Pid::Out },
+            });
+        }
+        Ok(pipes)
+    }
+
+    /// `CLEAR_FEATURE(ENDPOINT_HALT)` for the endpoint behind `pipe`.
+    #[cfg(feature = "usb-storage")]
+    pub fn clear_endpoint_halt(&mut self, pipe: &Pipe) -> Result<(), &'static str> {
+        let ep = (dma_read32(&pipe.queue.page, logic::QH_CHARS) >> 8) & 0xf;
+        let addr = ep as u16 | if matches!(pipe.pid, Pid::In) { 0x80 } else { 0 };
+        self.control_no_data(0x02, 0x01, 0, addr)
+    }
+}
+
+/// Whether a queue head's overlay is halted.
+fn self_halted(page: &DmaBuffer) -> bool {
+    dma_read32(page, logic::QH_OVERLAY + logic::QTD_TOKEN) & logic::QTD_HALTED != 0
+}
+
+fn setup_packet(bm: u8, req: u8, value: u16, index: u16, len: u16) -> [u8; 8] {
+    let v = value.to_le_bytes();
+    let i = index.to_le_bytes();
+    let l = len.to_le_bytes();
+    [bm, req, v[0], v[1], i[0], i[1], l[0], l[1]]
+}
+
+impl Pipe {
+    pub fn submit(&mut self, addr: FencedDmaAddr, len: u32) -> usize {
+        // A full ring is a class-driver bug (each posts fewer than
+        // RING_QTDS - 1); report it as a slot that never completes.
+        self.queue
+            .push(self.pid, addr.phys(), len, false, true)
+            .unwrap_or(RING_QTDS - 1)
+    }
+
+    pub fn completions(&mut self) -> Vec<super::host::Completion> {
+        let mut out = Vec::new();
+        while let Some(c) = self.queue.pop() {
+            out.push(c);
+        }
+        out
+    }
+
+    /// Restart a halted queue empty (bulk recovery, `msc`).
+    pub fn requeue(&mut self) {
+        self.queue.reset();
+    }
+}
+
+// --- Root ports and enumeration ---------------------------------------------------
+
+fn port_scan(ctrl: usize) {
+    let (op, ports) = {
+        let list = CONTROLLERS.lock();
+        (list[ctrl].op, PORTS.lock()[ctrl])
+    };
+    for port in 1..=ports {
+        let v = mmio_read32(op, logic::op_portsc(port));
+        if logic::port_state(v) == logic::PortState::Empty {
+            continue;
+        }
+        if logic::port_state(v) == logic::PortState::LowSpeed {
+            crate::serial_println!(
+                "ehci: controller {} port {} low-speed device: no companion controller - not driven",
+                ctrl,
+                port
+            );
+            continue;
+        }
+        // Reset: PR on (PE off), hold, PR off, wait for it to read back 0.
+        mmio_write32(
+            op,
+            logic::op_portsc(port),
+            logic::portsc_write(v, logic::PS_PR, logic::PS_PE, logic::PS_CHANGE_MASK),
+        );
+        spin_ms(logic::PORT_RESET_MS);
+        let v = mmio_read32(op, logic::op_portsc(port));
+        mmio_write32(
+            op,
+            logic::op_portsc(port),
+            logic::portsc_write(v, 0, logic::PS_PR, 0),
+        );
+        let _ = wait_ms(10, || {
+            mmio_read32(op, logic::op_portsc(port)) & logic::PS_PR == 0
+        });
+        spin_ms(10); // reset recovery (USB 2.0 §7.1.7.5: 10 ms)
+        let v = mmio_read32(op, logic::op_portsc(port));
+        if logic::port_state(v) != logic::PortState::Enabled {
+            crate::serial_println!(
+                "ehci: controller {} port {} full-speed device: no companion controller - not driven",
+                ctrl,
+                port
+            );
+            continue;
+        }
+        if let Err(reason) = enumerate(ctrl, port) {
+            crate::serial_println!(
+                "ehci: controller {} port {} enumeration failed: {}",
+                ctrl,
+                port,
+                reason
+            );
+        }
+        crate::log::flush();
+    }
+}
+
+fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
+    enumerate_device(ctrl, port, 0, None, logic::Target::HIGH)
+}
+
+/// Address and describe the high-speed device now answering at address 0,
+/// and hand it on: a hub to [`drive_hub`], anything else to the class
+/// drivers. `root_port` is the root port it hangs from; `parent` is the hub
+/// address and port it sits on, if any; `depth` counts the hubs above it;
+/// `target` is its speed and, below high speed, its TT (E3).
+fn enumerate_device(
+    ctrl: usize,
+    root_port: u8,
+    depth: u8,
+    parent: Option<(u8, u8)>,
+    target: logic::Target,
+) -> Result<(), &'static str> {
+    let port = root_port;
+    let mut dev = Device::new(ctrl, target)?;
+    let mut desc = [0u8; 18];
+    if target.split() {
+        // Below high speed EP0 starts at 8 bytes: read the first 8 of the
+        // device descriptor for bMaxPacketSize0 (USB 2.0 §9.6.1).
+        dev.control_read(0x80, 6, 0x0100, 0, 8, &mut desc)?;
+        dev.ep0
+            .set_max_packet(logic::ep0_max_packet(target.speed, desc[7]));
+    }
+    dev.control_read(0x80, 6, 0x0100, 0, 18, &mut desc)?;
+    let address = {
+        let mut list = CONTROLLERS.lock();
+        let a = list[ctrl].next_address;
+        if a > 63 {
+            return Err("no device address left");
+        }
+        list[ctrl].next_address += 1;
+        a
+    };
+    dev.control_no_data(0x00, 5, u16::from(address), 0)?;
+    spin_ms(2); // SET_ADDRESS recovery (USB 2.0 §9.2.6.3)
+    dev.ep0.set_address(address);
+    dev.address = address;
+    dev.control_read(0x80, 6, 0x0100, 0, 18, &mut desc)?;
+    let vendor_id = u16::from_le_bytes([desc[8], desc[9]]);
+    let product_id = u16::from_le_bytes([desc[10], desc[11]]);
+    let (class, subclass, protocol) = (desc[4], desc[5], desc[6]);
+    let num_configs = desc[17].clamp(1, 4);
+    if class == hub_logic::CLASS_HUB {
+        if target.split() {
+            crate::serial_println!(
+                "ehci: controller {} port {} address {} {:04x}:{:04x}: a full-speed hub behind a TT - not driven",
+                ctrl,
+                port,
+                address,
+                vendor_id,
+                product_id
+            );
+            return Ok(());
+        }
+        return drive_hub(ctrl, root_port, depth, dev, vendor_id, product_id);
+    }
+    let mut configurations = Vec::new();
+    for idx in 0..num_configs {
+        let mut head = [0u8; 9];
+        dev.control_read(0x80, 6, 0x0200 | u16::from(idx), 0, 9, &mut head)?;
+        let total = u16::from_le_bytes([head[2], head[3]]).clamp(9, CONTROL_MAX as u16);
+        let mut raw = alloc::vec![0u8; total as usize];
+        dev.control_read(0x80, 6, 0x0200 | u16::from(idx), 0, total, &mut raw)?;
+        configurations.push(super::usb_parse::parse_configuration_set(&raw));
+    }
+    let device = super::UsbDevice {
+        slot_id: logic::host_slot_id(ctrl as u8, address),
+        port,
+        #[cfg(feature = "usb-hotplug")]
+        route: 0,
+        speed: match target.speed {
+            Eps::High => super::UsbSpeed::High,
+            Eps::Full => super::UsbSpeed::Full,
+            Eps::Low => super::UsbSpeed::Low,
+        },
+        vendor_id,
+        product_id,
+        class,
+        subclass,
+        protocol,
+        configurations,
+    };
+    match parent {
+        None => {
+            crate::serial_println!(
+                "ehci: controller {} port {} address {} {} {:04x}:{:04x}",
+                ctrl,
+                port,
+                address,
+                speed_name(target.speed),
+                vendor_id,
+                product_id
+            );
+        }
+        Some((hub, hub_port)) => {
+            crate::serial_println!(
+                "ehci: controller {} port {} hub {} port {} address {} {} {:04x}:{:04x}",
+                ctrl,
+                port,
+                hub,
+                hub_port,
+                address,
+                speed_name(target.speed),
+                vendor_id,
+                product_id
+            );
+        }
+    }
+    // An unclaimed device keeps its idle control queue linked (E1 does not
+    // unlink: that needs the async-advance doorbell); it costs two arena
+    // pages and nothing runs on it.
+    let _ = super::offer_device(device, super::host::Claimed::Ehci(dev));
+    Ok(())
+}
+
+fn speed_name(speed: Eps) -> &'static str {
+    match speed {
+        Eps::High => "high-speed",
+        Eps::Full => "full-speed (split)",
+        Eps::Low => "low-speed (split)",
+    }
+}
+
+// --- E2: hubs ---------------------------------------------------------------------
+
+/// Hubs on EHCI, kept for the system's lifetime: their control queues stay
+/// linked, and nothing polls their status-change endpoint (no hotplug yet).
+static HUBS: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+
+/// Send one hub-class request; `out` receives an IN data stage.
+fn hub_request(
+    dev: &mut Device,
+    req: hub_logic::Request,
+    out: &mut [u8],
+) -> Result<(), &'static str> {
+    if req.bm_request_type & 0x80 != 0 {
+        dev.control_read(
+            req.bm_request_type,
+            req.b_request,
+            req.w_value,
+            req.w_index,
+            req.w_length,
+            out,
+        )
+    } else {
+        dev.control_no_data(req.bm_request_type, req.b_request, req.w_value, req.w_index)
+    }
+}
+
+fn hub_port_status(dev: &mut Device, port: u8) -> Result<hub_logic::PortStatus, &'static str> {
+    let mut raw = [0u8; 4];
+    hub_request(dev, hub_logic::get_port_status(port), &mut raw)?;
+    Ok(hub_logic::PortStatus::from_bytes(raw))
+}
+
+/// Disable a hub port whose device we leave alone, so it cannot answer at the
+/// default address while the next port's device is addressed.
+fn hub_port_disable(dev: &mut Device, port: u8) {
+    let _ = hub_request(
+        dev,
+        hub_logic::clear_port_feature(port, hub_logic::FEAT_PORT_ENABLE),
+        &mut [],
+    );
+}
+
+/// Drive a high-speed hub (USB 2.0 §11): configure it, power every port, wait
+/// for power-good, then reset each connected port in turn and enumerate the
+/// high-speed device behind it. A full- or low-speed device needs split
+/// transactions through the hub's TT (E3) and is named, not driven. Each wait
+/// is bounded in TSC time, and one bad port never stops the others.
+fn drive_hub(
+    ctrl: usize,
+    root_port: u8,
+    depth: u8,
+    mut hub: Device,
+    vendor_id: u16,
+    product_id: u16,
+) -> Result<(), &'static str> {
+    let address = hub.address;
+    if depth + 1 >= hub_logic::MAX_HUB_DEPTH {
+        crate::serial_println!(
+            "ehci: controller {} hub {} {:04x}:{:04x}: too many hub tiers - not driven",
+            ctrl,
+            address,
+            vendor_id,
+            product_id
+        );
+        return Ok(());
+    }
+    let mut config = [0u8; 9];
+    hub.control_read(0x80, 6, 0x0200, 0, 9, &mut config)?;
+    hub.control_no_data(0x00, 9, u16::from(config[5]), 0)?;
+    let mut raw = [0u8; hub_logic::HUB_DESCRIPTOR_LEN as usize];
+    hub_request(&mut hub, hub_logic::get_hub_descriptor(), &mut raw)?;
+    let desc = hub_logic::HubDescriptor::parse(&raw)?;
+    crate::serial_println!(
+        "ehci: controller {} port {} hub {} {:04x}:{:04x} ports={} tt_think={} power_good={}ms",
+        ctrl,
+        root_port,
+        address,
+        vendor_id,
+        product_id,
+        desc.ports,
+        desc.tt_think_bits(),
+        desc.power_good_ms()
+    );
+    for p in 1..=desc.ports {
+        if let Err(reason) = hub_request(
+            &mut hub,
+            hub_logic::set_port_feature(p, hub_logic::FEAT_PORT_POWER),
+            &mut [],
+        ) {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} power failed: {}",
+                ctrl,
+                address,
+                p,
+                reason
+            );
+        }
+    }
+    spin_ms(desc.power_good_ms());
+
+    for p in 1..=desc.ports {
+        let status = match hub_port_status(&mut hub, p) {
+            Ok(s) => s,
+            Err(reason) => {
+                crate::serial_println!(
+                    "ehci: controller {} hub {} port {} status failed: {}",
+                    ctrl,
+                    address,
+                    p,
+                    reason
+                );
+                continue;
+            }
+        };
+        if status.over_current() {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} over-current (status={:#06x}) - not driven",
+                ctrl,
+                address,
+                p,
+                status.status
+            );
+            continue;
+        }
+        if !status.connected() {
+            continue;
+        }
+        let _ = hub_request(
+            &mut hub,
+            hub_logic::clear_port_feature(p, hub_logic::FEAT_C_PORT_CONNECTION),
+            &mut [],
+        );
+        if let Err(reason) = hub_request(
+            &mut hub,
+            hub_logic::set_port_feature(p, hub_logic::FEAT_PORT_RESET),
+            &mut [],
+        ) {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset failed: {}",
+                ctrl,
+                address,
+                p,
+                reason
+            );
+            continue;
+        }
+        let start = rdtsc();
+        let bound = cycles(hub_logic::PORT_RESET_TIMEOUT_MS);
+        let mut last = status;
+        let speed = loop {
+            spin_ms(10);
+            if let Ok(s) = hub_port_status(&mut hub, p) {
+                last = s;
+                if let Some(speed) = s.reset_done() {
+                    break Some(speed);
+                }
+            }
+            if rdtsc().wrapping_sub(start) > bound {
+                break None;
+            }
+        };
+        let _ = hub_request(
+            &mut hub,
+            hub_logic::clear_port_feature(p, hub_logic::FEAT_C_PORT_RESET),
+            &mut [],
+        );
+        let Some(speed) = speed else {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset did not enable the device (status={:#06x})",
+                ctrl,
+                address,
+                p,
+                last.status
+            );
+            hub_port_disable(&mut hub, p);
+            continue;
+        };
+        spin_ms(hub_logic::RESET_RECOVERY_MS);
+        let target = match hub_logic::ehci_child_plan(speed) {
+            hub_logic::ChildPlan::Direct => logic::Target::HIGH,
+            hub_logic::ChildPlan::ThroughTt(speed) => logic::Target {
+                speed: match speed {
+                    hub_logic::ChildSpeed::Low => Eps::Low,
+                    _ => Eps::Full,
+                },
+                hub_addr: address,
+                hub_port: p,
+            },
+        };
+        if let Err(reason) =
+            enumerate_device(ctrl, root_port, depth + 1, Some((address, p)), target)
+        {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} {} enumeration failed: {}",
+                ctrl,
+                address,
+                p,
+                speed.name(),
+                reason
+            );
+            hub_port_disable(&mut hub, p);
+        }
+        crate::log::flush();
+    }
+    HUBS.lock().push(hub);
+    Ok(())
+}

@@ -6524,6 +6524,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-123 E1: the FAT32 stick on QEMU's usb-ehci (no xHCI), read
+    // through the EHCI driver.
+    TestScenario {
+        name: "usb_ehci_hs",
+        feature: "neo-test-usb-ehci-hs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-123 E1: a usb-mouse and a usb-kbd on QEMU's usb-ehci (no xHCI):
+    // real monitor input through the EHCI interrupt queues.
+    TestScenario {
+        name: "usb_ehci_hid",
+        feature: "neo-test-usb-ehci-hid",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "usb_storage_off",
         feature: "neo-test-usb-storage-off",
@@ -8660,6 +8678,9 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     if boot_time_image() {
         kernel_features.push("boot-time".to_string());
     }
+    if usb_ehci_image() {
+        kernel_features.push("usb-ehci".to_string());
+    }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
         "[xtask] product image kernel: opt-level={} ub-checks={} ({}=on keeps them)",
@@ -9039,13 +9060,28 @@ fn boot_time_image() -> bool {
     BOOT_TIME_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// OT-123: `--usb-ehci` adds the EHCI host driver (`usb-ehci`) to the product
+/// image, for the Lenovo 80E3 run (`docs/runbook-baremetal-lenovo-80e3.md`):
+/// its USB 2.0 sockets sit behind EHCI. Off by default until the 80E3 proves
+/// it on silicon (the acceptance bar); image A without it is unchanged.
+const USB_EHCI_FLAG: &str = "--usb-ehci";
+static USB_EHCI_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn usb_ehci_image() -> bool {
+    USB_EHCI_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The product-image flags: `--boot-time` (L7.1), and the old
 /// `--hwp-performance` and `--perf-probes`, both no-ops now (each feature is
 /// in image A).
 fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
     BOOT_TIME_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    USB_EHCI_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     for arg in args {
-        if arg == BOOT_TIME_FLAG {
+        if arg == USB_EHCI_FLAG {
+            USB_EHCI_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[xtask] {command}: {USB_EHCI_FLAG}: image A with the EHCI host driver");
+        } else if arg == BOOT_TIME_FLAG {
             BOOT_TIME_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[xtask] {command}: {BOOT_TIME_FLAG}: image A with the boot-time numbers");
         } else if arg == HWP_PERFORMANCE_FLAG {
@@ -9058,7 +9094,7 @@ fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
             );
         } else {
             return Err(format!(
-                "{command} takes only {BOOT_TIME_FLAG} (got {args:?}); it builds the product image"
+                "{command} takes only {BOOT_TIME_FLAG} and {USB_EHCI_FLAG} (got {args:?}); it builds the product image"
             ));
         }
     }
@@ -17936,6 +17972,31 @@ fn run_qemu_test_invocation(
             .arg("usb-storage,drive=usbstick,bus=xhci0.0");
     }
 
+    if scenario.name == "usb_ehci_hid" {
+        // OT-123 E1: QEMU's HID devices offer high speed on usb-ehci, so the
+        // EHCI driver drives them on root ports (no transaction translator).
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+        qemu.arg("-device").arg("usb-mouse,bus=ehci0.0");
+        qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
+    }
+
+    if scenario.name == "usb_ehci_hs" {
+        // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
+        // offers high speed to usb-storage; there is no xHCI and no
+        // companion, so only the EHCI driver can reach it.
+        let stick = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}-usbstick.raw", scenario.name));
+        let stick = prepare_fat32_storage_disk(&stick)?;
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+        qemu.arg("-drive").arg(format!(
+            "if=none,id=usbstick,format=raw,file={}",
+            stick.display()
+        ));
+        qemu.arg("-device")
+            .arg("usb-storage,drive=usbstick,bus=ehci0.0");
+    }
+
     let virtio_accel_host = if virtio_accel_scenario {
         let host = start_virtio_accel_host(scenario.name)?;
         qemu.arg("-chardev").arg(format!(
@@ -18297,6 +18358,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         }),
         "hid_contention" => Some(ScenarioScript {
             steps: HID_CONTENTION_HID_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "usb_ehci_hid" => Some(ScenarioScript {
+            steps: USB_EHCI_HID_HMP_STEPS,
             transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
@@ -18808,6 +18875,13 @@ const HMP_ORIGIN_TO_PARK: u8 = 0xBB;
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
 /// by the guest once the previous step has been observed.
+/// OT-123 E1 `usb_ehci_hid`: `mouse_move 7 3`, `mouse_button 1`,
+/// `mouse_button 0` (the existing special bytes 0x05, 0x03, 0x04), then the
+/// key `k`. Must match the kernel's `run_usb_ehci_hid`.
+const USB_EHCI_HID_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
+    prompt: b"USBEHCI_HID ready",
+    command: &[0x05, 0x03, 0x04, b'k'],
+}];
 const USB_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[
     SerialScriptStep {
         prompt: b"hotplug=ready-for-plug",
@@ -30905,6 +30979,21 @@ mod tests {
             assert!(notice.contains(&format!("/licenses/{name}")));
             assert!(notice.contains(BOOT_MODEL_NEOM));
         }
+    }
+
+    /// OT-123: `--usb-ehci` adds `usb-ehci` to the product image; each parse
+    /// starts from off; anything else is refused. (The only test that parses
+    /// image flags, so the global flags don't race another test.)
+    #[test]
+    fn usb_ehci_image_flag() {
+        parse_image_flags(&["--usb-ehci".to_string()], "t").unwrap();
+        assert!(usb_ehci_image());
+        assert!(!boot_time_image());
+        parse_image_flags(&[], "t").unwrap();
+        assert!(!usb_ehci_image());
+        let err = parse_image_flags(&["--features".to_string()], "t").unwrap_err();
+        assert!(err.contains("--usb-ehci"), "{err}");
+        parse_image_flags(&[], "t").unwrap();
     }
 
     /// B1c: `iso --with-model` parsing and the size guard.

@@ -2217,6 +2217,10 @@ neo-test-vtd-fence = ["neo-test", "vtd"]
 # xtask adds `-device intel-iommu` and an NVMe disk.
 neo-test-graphics-vtd-domain = ["neo-test", "vtd"]
 usb-host = []
+# OT-123 E1 (docs/THINK-2026-12-04-ehci-80e3.md): the EHCI host controller for
+# the Lenovo 80E3's USB 2.0 sockets. Off: no EHCI code is built and every USB
+# path is the xHCI-only one (the kill-switch).
+usb-ehci = ["usb-host"]
 # Zenbook USB input lane (Plans/NOTE-2026-10-22-zenbook-usb-input.md): xHCI
 # bring-up for real Intel client silicon. Census every xHCI and choose the one
 # a keyboard/mouse can appear on (the USB-C ports' USB 2 pins are on the south
@@ -2285,6 +2289,13 @@ neo-test-usb-enumerate = ["neo-test", "usb-host"]
 # L3u-2: a QEMU usb-storage stick holding the FAT32 fixture binds, mounts and
 # reads back; `-off` (no `usb-storage`) is the kill-switch.
 neo-test-usb-storage-read = ["neo-test-phase3-fat32", "usb-storage"]
+# OT-123 E1: the same FAT32 stick on an EHCI-only machine (QEMU usb-ehci, no
+# xHCI): the EHCI driver enumerates it at high speed and msc reads it through
+# usb::host (docs/THINK-2026-12-04-ehci-80e3.md).
+neo-test-usb-ehci-hs = ["neo-test-phase3-fat32", "usb-storage", "usb-ehci"]
+# OT-123 E1: a usb-mouse and a usb-kbd on QEMU usb-ehci (no xHCI): real HMP
+# motion, a click and a key arrive through the EHCI interrupt queues.
+neo-test-usb-ehci-hid = ["neo-test", "usb-hid-mouse", "usb-ehci"]
 neo-test-usb-storage-off = ["neo-test", "usb-host"]
 # OT-100 R2: two usb-storage sticks, one sealed: the sealed one is probed, written
 # across the chunk boundaries, flushed and read back; the unsealed one is never

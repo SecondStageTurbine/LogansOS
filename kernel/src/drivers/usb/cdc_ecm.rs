@@ -32,8 +32,8 @@ use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::net::{LinkState, NetDevice, NetDeviceIdentity, NetError, NetResult, RxFrame, TxFrame};
 use crate::sync::SwitchMutex;
 
+use super::host::{CC_SHORT_PACKET, CC_SUCCESS, Claimed, Pipe};
 use super::usb_parse::{self, EcmNotification};
-use super::xhci::{ClaimedDevice, EndpointPipe};
 use super::{UsbClassDriver, UsbDevice};
 
 const RX_BUFFERS: usize = 4;
@@ -114,7 +114,7 @@ pub fn debug_ax88179_phy() -> (u16, u16, u32, u32) {
 /// COE/bulk/pause/medium writes + the TX-FIFO-ready handshake that arms TX.
 /// Failures are logged, not fatal — RX already works, so a partial init still
 /// yields a diagnosable run (the diagnostics are replayed into the sink).
-fn ax88179_vendor_config_init(claimed: &mut super::xhci::ClaimedDevice) -> Option<bool> {
+fn ax88179_vendor_config_init(claimed: &mut Claimed) -> Option<bool> {
     const AX_ACCESS_MAC: u8 = 0x01;
     const VENDOR_OUT: u8 = 0x40; // vendor request, host→device, device recipient
     const VENDOR_IN: u8 = 0xC0; // vendor request, device→host, device recipient
@@ -404,7 +404,7 @@ impl UsbClassDriver for CdcEcmDriver {
         is_enabled() && usb_parse::find_ecm(&device.configurations).is_some()
     }
 
-    fn bind(&self, device: &Arc<UsbDevice>, claimed: ClaimedDevice) -> Result<(), ClaimedDevice> {
+    fn bind(&self, device: &Arc<UsbDevice>, claimed: Claimed) -> Result<(), Claimed> {
         match bind_inner(device, claimed) {
             Ok(()) => Ok(()),
             Err((claimed, reason)) => {
@@ -426,8 +426,8 @@ impl UsbClassDriver for CdcEcmDriver {
 #[allow(clippy::result_large_err)]
 fn bind_inner(
     device: &Arc<UsbDevice>,
-    mut claimed: ClaimedDevice,
-) -> Result<(), (ClaimedDevice, &'static str)> {
+    mut claimed: Claimed,
+) -> Result<(), (Claimed, &'static str)> {
     let Some(topo) = usb_parse::find_ecm(&device.configurations) else {
         return Err((claimed, "no ecm topology (E1)"));
     };
@@ -529,9 +529,9 @@ fn bind_inner(
         int_in,
         bulk_in,
         bulk_out,
-        rx_table: [const { None }; super::xhci::RING_TABLE],
-        tx_table: [const { None }; super::xhci::RING_TABLE],
-        int_table: [const { None }; super::xhci::RING_TABLE],
+        rx_table: [const { None }; super::host::SLOT_TABLE],
+        tx_table: [const { None }; super::host::SLOT_TABLE],
+        int_table: [const { None }; super::host::SLOT_TABLE],
         rx_ready: Vec::new(),
         tx_free: tx_pool,
         int_buf: None,
@@ -606,18 +606,18 @@ struct EcmNetDevice {
     stats: DeviceStats,
 }
 
-/// Ring-index → buffer tables: `EndpointPipe::submit` returns the ring
+/// Ring-index → buffer tables: `Pipe::submit` returns the ring
 /// index; the Transfer Event's TRB pointer maps back to it.
 struct Inner {
-    _claimed: ClaimedDevice,
-    int_in: EndpointPipe,
-    bulk_in: EndpointPipe,
-    bulk_out: EndpointPipe,
-    rx_table: [Option<Arc<DmaBuffer>>; super::xhci::RING_TABLE],
-    tx_table: [Option<Arc<DmaBuffer>>; super::xhci::RING_TABLE],
+    _claimed: Claimed,
+    int_in: Pipe,
+    bulk_in: Pipe,
+    bulk_out: Pipe,
+    rx_table: [Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE],
+    tx_table: [Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE],
     /// Interrupt slots: the sub-span index (0..INT_SLOTS) posted at each
     /// ring index.
-    int_table: [Option<usize>; super::xhci::RING_TABLE],
+    int_table: [Option<usize>; super::host::SLOT_TABLE],
     rx_ready: Vec<(Arc<DmaBuffer>, usize)>,
     tx_free: Vec<Arc<DmaBuffer>>,
     int_buf: Option<Arc<DmaBuffer>>,
@@ -633,14 +633,14 @@ impl Inner {
 
     fn drain_tx(&mut self, stats: &DeviceStats) {
         for event in self.bulk_out.completions() {
-            let Some(index) = self.bulk_out.index_of(event.parameter) else {
+            let Some(index) = event.index else {
                 continue;
             };
-            let code = event.completion_code();
+            let code = event.code;
             stats
                 .tx_last_completion_code
                 .store(code as u64, Ordering::Relaxed);
-            if code != 1 && code != 13 {
+            if code != CC_SUCCESS && code != CC_SHORT_PACKET {
                 stats.ep_errors.fetch_add(1, Ordering::Relaxed);
                 crate::serial_println!("cdc-ecm: bulk-out completion code={} (E5)", code);
             }
@@ -653,19 +653,19 @@ impl Inner {
 
     fn drain_rx(&mut self, stats: &DeviceStats) {
         for event in self.bulk_in.completions() {
-            let Some(index) = self.bulk_in.index_of(event.parameter) else {
+            let Some(index) = event.index else {
                 continue;
             };
-            let code = event.completion_code();
+            let code = event.code;
             stats
                 .rx_last_completion_code
                 .store(code as u64, Ordering::Relaxed);
             let Some(buffer) = self.rx_table[index].take() else {
                 continue;
             };
-            if code == 1 || code == 13 {
+            if code == CC_SUCCESS || code == CC_SHORT_PACKET {
                 stats.rx_urb_completed.fetch_add(1, Ordering::Relaxed);
-                let len = RX_BUFFER_LEN.saturating_sub(event.transfer_residue() as usize);
+                let len = RX_BUFFER_LEN.saturating_sub(event.residue as usize);
                 stats.rx_last_len.store(len as u64, Ordering::Relaxed);
                 if len > 0 && len <= RX_BUFFER_LEN {
                     stats.rx_completions.fetch_add(1, Ordering::Relaxed);
@@ -687,13 +687,13 @@ impl Inner {
             return;
         };
         for event in self.int_in.completions() {
-            let Some(index) = self.int_in.index_of(event.parameter) else {
+            let Some(index) = event.index else {
                 continue;
             };
             let Some(slot) = self.int_table[index].take() else {
                 continue;
             };
-            if event.completion_code() == 1 || event.completion_code() == 13 {
+            if event.code == CC_SUCCESS || event.code == CC_SHORT_PACKET {
                 let mut header = [0u8; 8];
                 // SAFETY: `int_buf` is an exclusively owned arena page; the
                 // slot sub-span was device-written (volatile) and is fully
@@ -832,7 +832,7 @@ impl NetDevice for EcmNetDevice {
         // The F6 poll path: drain the controller's event ring into the
         // routed queues first — without this, a no-MSI environment (QEMU)
         // never delivers a single streaming completion.
-        super::xhci::poll_events();
+        super::host::poll_events();
         {
             let mut inner = self.inner.lock();
             inner.drain_tx(&self.stats);
@@ -926,8 +926,8 @@ pub fn is_bound() -> bool {
 #[allow(dead_code)] // gate seam — feature-gated scenario consumer
 #[cfg(feature = "neo-test")]
 pub fn debug_bulk_in_route() -> Option<(u8, u8)> {
-    PRIMARY.lock().as_ref().map(|device| {
+    PRIMARY.lock().as_ref().and_then(|device| {
         let inner = device.inner.lock();
-        (inner._claimed.slot_id, inner.bulk_in.dci)
+        Some((inner._claimed.as_xhci()?.slot_id, inner.bulk_in.xhci_dci()?))
     })
 }

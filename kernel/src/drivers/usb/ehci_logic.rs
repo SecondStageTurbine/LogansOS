@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: MPL-2.0
+//! OT-123 E1: the EHCI host controller's register map and data-structure
+//! encodings, as pure functions (`docs/THINK-2026-12-04-ehci-80e3.md`).
+//! Host-tested by `tools/ehci-logic-tests` against hand-laid words.
+//!
+//! **Sources.** The Intel EHCI 1.0 specification could not be fetched from
+//! this seat (www.intel.com is refused by the container's proxy), so, as the
+//! PM ruled, every offset and bit below is taken from two independent
+//! BSD-2-Clause headers, fetched raw with curl and read for values only (no
+//! code is copied):
+//! - NetBSD `sys/dev/usb/ehcireg.h` (The NetBSD Foundation), `trunk` at
+//!   `9bb4f1d9e9dc`, 2026-12-04;
+//! - FreeBSD `sys/dev/usb/controller/ehcireg.h` and `ehci.h`, `main` at
+//!   `b82b4c2fab47`, 2026-12-04.
+//!
+//! The two agree on every value used here. They differ only in two places
+//! that are driver policy, not hardware: the qTD "status errors" grouping
+//! (NetBSD 0x3c, FreeBSD 0x74; we classify from the individual bits, which
+//! agree) and allocation alignment (NetBSD 32, FreeBSD 64/128 bytes; the
+//! structures need 32, and we give each its own page).
+//!
+//! Port numbers are 1-based, as both headers number them: `PORTSC(1)` is at
+//! operational offset 0x44, right after `CONFIGFLAG` at 0x40.
+
+// --- PCI configuration space -------------------------------------------------
+
+/// The extended capability ID of USB Legacy Support (USBLEGSUP), found by
+/// walking from HCCPARAMS.EECP in PCI configuration space.
+pub const EC_ID_LEGACY: u8 = 0x01;
+/// USBLEGSUP bit 16: the BIOS owns the controller (HC BIOS Owned Semaphore).
+pub const LEGSUP_BIOS_OWNED: u32 = 1 << 16;
+/// USBLEGSUP bit 24: the OS owns the controller (HC OS Owned Semaphore).
+pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
+/// USBLEGCTLSTS, at USBLEGSUP + 4: the SMI enables and status (trap E2: we
+/// write the enables to zero after the handoff).
+pub const LEGCTLSTS_OFFSET: u8 = 0x04;
+
+// --- Capability registers (MMIO, from BAR0) ----------------------------------
+
+/// CAPLENGTH (byte 0): where the operational registers start.
+pub const CAP_CAPLENGTH: usize = 0x00;
+pub const CAP_HCSPARAMS: usize = 0x04;
+pub const CAP_HCCPARAMS: usize = 0x08;
+
+/// HCSPARAMS, decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HcsParams {
+    /// N_PORTS, bits 3:0.
+    pub ports: u8,
+    /// PPC, bit 4: the driver controls port power.
+    pub port_power_control: bool,
+    /// N_CC, bits 15:12: companion controllers (0 on the 80E3, trap E7).
+    pub companions: u8,
+}
+
+pub const fn hcs_params(v: u32) -> HcsParams {
+    HcsParams {
+        ports: (v & 0xf) as u8,
+        port_power_control: v & 0x10 != 0,
+        companions: ((v >> 12) & 0xf) as u8,
+    }
+}
+
+/// HCCPARAMS, decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HccParams {
+    /// Bit 0: 64-bit addressing capable. We still keep every structure below
+    /// 4 GiB and write CTRLDSSEGMENT = 0 (trap E6).
+    pub addr64: bool,
+    /// EECP, bits 15:8: PCI config offset of the first extended capability
+    /// (0 = none).
+    pub eecp: u8,
+}
+
+pub const fn hcc_params(v: u32) -> HccParams {
+    HccParams {
+        addr64: v & 1 != 0,
+        eecp: ((v >> 8) & 0xff) as u8,
+    }
+}
+
+// --- Operational registers (from BAR0 + CAPLENGTH) ---------------------------
+
+pub const OP_USBCMD: usize = 0x00;
+pub const OP_USBSTS: usize = 0x04;
+pub const OP_USBINTR: usize = 0x08;
+pub const OP_FRINDEX: usize = 0x0c;
+pub const OP_CTRLDSSEGMENT: usize = 0x10;
+pub const OP_PERIODICLISTBASE: usize = 0x14;
+pub const OP_ASYNCLISTADDR: usize = 0x18;
+pub const OP_CONFIGFLAG: usize = 0x40;
+
+/// PORTSC for 1-based root port `port`.
+pub const fn op_portsc(port: u8) -> usize {
+    0x40 + 4 * port as usize
+}
+
+pub const CMD_RS: u32 = 1 << 0;
+pub const CMD_HCRESET: u32 = 1 << 1;
+/// Frame list size, bits 3:2; 0 = 1024 entries (the only size we use).
+pub const CMD_FLS_MASK: u32 = 0b11 << 2;
+pub const CMD_PSE: u32 = 1 << 4;
+pub const CMD_ASE: u32 = 1 << 5;
+pub const CMD_IAAD: u32 = 1 << 6;
+/// Interrupt threshold, bits 23:16, in microframes. 8 (one frame) is the
+/// spec's default; we keep it.
+pub const CMD_ITC_MASK: u32 = 0xff << 16;
+pub const CMD_ITC_8: u32 = 0x08 << 16;
+
+pub const STS_INT: u32 = 1 << 0;
+pub const STS_ERRINT: u32 = 1 << 1;
+pub const STS_PCD: u32 = 1 << 2;
+pub const STS_FLR: u32 = 1 << 3;
+pub const STS_HSE: u32 = 1 << 4;
+pub const STS_IAA: u32 = 1 << 5;
+/// The write-1-to-clear interrupt bits, 5:0.
+pub const STS_INTR_MASK: u32 = 0x3f;
+pub const STS_HCH: u32 = 1 << 12;
+pub const STS_PSS: u32 = 1 << 14;
+pub const STS_ASS: u32 = 1 << 15;
+
+/// USBINTR enables, same bit positions as the USBSTS interrupt bits.
+pub const INTR_ENABLE: u32 = STS_INT | STS_ERRINT | STS_PCD | STS_HSE | STS_IAA;
+
+pub const CONFIGFLAG_CF: u32 = 1;
+
+pub const PS_CS: u32 = 1 << 0;
+pub const PS_CSC: u32 = 1 << 1;
+pub const PS_PE: u32 = 1 << 2;
+pub const PS_PEC: u32 = 1 << 3;
+pub const PS_OCA: u32 = 1 << 4;
+pub const PS_OCC: u32 = 1 << 5;
+pub const PS_SUSP: u32 = 1 << 7;
+pub const PS_PR: u32 = 1 << 8;
+/// Line status, bits 11:10. 0b01 (K-state) while disconnected-from-reset
+/// means a low-speed device.
+pub const PS_LS_MASK: u32 = 0b11 << 10;
+pub const PS_LS_KSTATE: u32 = 0b01 << 10;
+pub const PS_PP: u32 = 1 << 12;
+/// Port owner: set hands the port to a companion. No companion here, so we
+/// never set it.
+pub const PS_PO: u32 = 1 << 13;
+/// The write-1-to-clear change bits.
+pub const PS_CHANGE_MASK: u32 = PS_CSC | PS_PEC | PS_OCC;
+
+/// The value to write to PORTSC to change only the bits in `set`/`clear`,
+/// from the value `read`: the write-1-to-clear change bits are written as 0,
+/// so no pending change is lost by accident. To acknowledge changes, pass
+/// them in `ack`.
+pub const fn portsc_write(read: u32, set: u32, clear: u32, ack: u32) -> u32 {
+    ((read & !PS_CHANGE_MASK) | set) & !clear | (ack & PS_CHANGE_MASK)
+}
+
+/// What a root port shows, decoded from PORTSC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortState {
+    /// No device.
+    Empty,
+    /// A device whose line state says low speed: an EHCI root port can't
+    /// drive it, and there is no companion to hand it to (N_CC = 0).
+    LowSpeed,
+    /// A device that is connected but not yet reset.
+    Connected,
+    /// Reset done and enabled: a high-speed device (a full-speed one stays
+    /// disabled after reset, which is `Connected` again).
+    Enabled,
+}
+
+pub const fn port_state(v: u32) -> PortState {
+    if v & PS_CS == 0 {
+        PortState::Empty
+    } else if v & PS_PE != 0 {
+        PortState::Enabled
+    } else if v & PS_LS_MASK == PS_LS_KSTATE {
+        PortState::LowSpeed
+    } else {
+        PortState::Connected
+    }
+}
+
+// --- Link pointers ------------------------------------------------------------
+
+/// Link pointer bit 0: terminate (no next element).
+pub const LINK_TERMINATE: u32 = 1;
+/// Link pointer type, bits 2:1: a queue head.
+pub const LINK_TYPE_QH: u32 = 0b01 << 1;
+
+/// A link pointer to the queue head at physical `addr` (32-byte aligned, below
+/// 4 GiB).
+pub const fn link_qh(addr: u32) -> u32 {
+    (addr & !0x1f) | LINK_TYPE_QH
+}
+
+/// Trap E1 (AMD SB700/SB800/Hudson EHCI, `1022:7808`): a frame-list entry with
+/// only the terminate bit set can make the controller fetch outside its
+/// memory, so every one of the 1024 entries points at an inactive dummy QH
+/// instead. The dummy QH's own horizontal link terminates.
+pub fn fill_frame_list(list: &mut [u32], dummy_qh: u32) {
+    for entry in list.iter_mut() {
+        *entry = link_qh(dummy_qh);
+    }
+}
+
+/// The 1024-entry frame list.
+pub const FRAME_LIST_ENTRIES: usize = 1024;
+
+// --- qTD (queue element transfer descriptor) ---------------------------------
+
+/// qTD token status bits 7:0.
+pub const QTD_ACTIVE: u32 = 1 << 7;
+pub const QTD_HALTED: u32 = 1 << 6;
+pub const QTD_BUFERR: u32 = 1 << 5;
+pub const QTD_BABBLE: u32 = 1 << 4;
+pub const QTD_XACTERR: u32 = 1 << 3;
+pub const QTD_MISSED_MICRO: u32 = 1 << 2;
+
+/// PID code, bits 9:8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pid {
+    Out = 0,
+    In = 1,
+    Setup = 2,
+}
+
+/// Bytes one qTD can move: five 4 KiB buffer pages, less the first page's
+/// offset. We cap every qTD at 16 KiB with a page-aligned start, so the
+/// limit never bites.
+pub const QTD_MAX_BYTES: u32 = 0x7fff;
+
+/// A qTD token: total bytes (30:16), IOC (15), error counter 3 (11:10), the
+/// PID (9:8), active (7), and the data toggle (31).
+pub const fn qtd_token(pid: Pid, bytes: u32, toggle: bool, ioc: bool) -> u32 {
+    ((toggle as u32) << 31)
+        | ((bytes & QTD_MAX_BYTES) << 16)
+        | ((ioc as u32) << 15)
+        | (3 << 10)
+        | ((pid as u32) << 8)
+        | QTD_ACTIVE
+}
+
+/// Bytes still to transfer, from a token the controller wrote back.
+pub const fn qtd_residue(token: u32) -> u32 {
+    (token >> 16) & QTD_MAX_BYTES
+}
+
+/// What a retired qTD means, in the neutral completion numbering the class
+/// drivers use (`usb::host::CC_*`, xHCI §6.4.5 values): `None` while the qTD
+/// is still active.
+pub const fn qtd_completion(token: u32, posted: u32) -> Option<u32> {
+    if token & QTD_ACTIVE != 0 {
+        return None;
+    }
+    if token & QTD_HALTED == 0 {
+        // Retired without a halt: success, or short if bytes remain.
+        return Some(if qtd_residue(token) == 0 || posted == 0 {
+            1 // CC_SUCCESS
+        } else {
+            13 // CC_SHORT_PACKET
+        });
+    }
+    // Halted. With no error bit it is a STALL handshake from the device.
+    Some(if token & QTD_BABBLE != 0 {
+        3 // Babble Detected
+    } else if token & QTD_BUFERR != 0 {
+        2 // Data Buffer Error
+    } else if token & (QTD_XACTERR | QTD_MISSED_MICRO) != 0 {
+        4 // USB Transaction Error
+    } else {
+        6 // CC_STALL
+    })
+}
+
+// --- QH (queue head) ----------------------------------------------------------
+
+/// Endpoint speed field, bits 13:12 of the endpoint characteristics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Eps {
+    Full = 0,
+    Low = 1,
+    High = 2,
+}
+
+/// QH endpoint characteristics (dword 1):
+/// device address 6:0, endpoint 11:8, speed 13:12, DTC 14 (toggle from the
+/// qTD), head of reclamation 15, max packet 26:16, control endpoint 27 (only
+/// for a non-high-speed control endpoint), NAK reload 31:28.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointChars {
+    pub address: u8,
+    pub endpoint: u8,
+    pub speed: Eps,
+    pub toggle_from_qtd: bool,
+    pub head_of_list: bool,
+    pub max_packet: u16,
+    pub nak_reload: u8,
+}
+
+pub const fn qh_chars(c: EndpointChars) -> u32 {
+    let control = c.endpoint == 0 && !matches!(c.speed, Eps::High);
+    (c.address as u32 & 0x7f)
+        | ((c.endpoint as u32 & 0xf) << 8)
+        | ((c.speed as u32) << 12)
+        | ((c.toggle_from_qtd as u32) << 14)
+        | ((c.head_of_list as u32) << 15)
+        | ((c.max_packet as u32 & 0x7ff) << 16)
+        | ((control as u32) << 27)
+        | ((c.nak_reload as u32 & 0xf) << 28)
+}
+
+/// QH endpoint capabilities (dword 2): S-mask 7:0, C-mask 15:8, hub address
+/// 22:16, hub port 29:23, high-bandwidth multiplier 31:30 (1 transaction).
+/// The hub fields name the high-speed hub whose transaction translator
+/// carries a full- or low-speed endpoint's split transactions (E3).
+pub const fn qh_caps(s_mask: u8, c_mask: u8, hub_addr: u8, hub_port: u8) -> u32 {
+    s_mask as u32
+        | ((c_mask as u32) << 8)
+        | ((hub_addr as u32 & 0x7f) << 16)
+        | ((hub_port as u32 & 0x7f) << 23)
+        | (1 << 30)
+}
+
+/// The S-mask for a high-speed interrupt endpoint polled once per frame:
+/// microframe 0. (A poll interval below one frame is rounded up to a frame.)
+pub const HS_INTERRUPT_SMASK: u8 = 0x01;
+
+/// Split interrupt endpoints (E3, THINK E3 row): the start-split in
+/// microframe 0, the complete-splits in microframes 2, 3 and 4.
+pub const SPLIT_INTERRUPT_SMASK: u8 = 0x01;
+pub const SPLIT_INTERRUPT_CMASK: u8 = 0x1c;
+
+/// Where a device sits, as its queue heads need it: its speed and, for a
+/// full- or low-speed device, the high-speed hub and port whose TT it is
+/// reached through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub speed: Eps,
+    pub hub_addr: u8,
+    pub hub_port: u8,
+}
+
+impl Target {
+    /// A target from the host seam's view of a device (`usb::host::Link`):
+    /// its speed and, below high speed, its TT's hub address and port. A
+    /// full/low-speed device with no TT has nowhere to be reached on EHCI
+    /// without a companion controller; it maps to `None`.
+    pub const fn from_link(speed: Eps, tt: Option<(u8, u8)>) -> Option<Target> {
+        match (speed, tt) {
+            (Eps::High, _) => Some(Target::HIGH),
+            (_, Some((hub_addr, hub_port))) => Some(Target {
+                speed,
+                hub_addr,
+                hub_port,
+            }),
+            (_, None) => None,
+        }
+    }
+
+    /// A high-speed device (on a root port or behind a high-speed hub): no TT.
+    pub const HIGH: Target = Target {
+        speed: Eps::High,
+        hub_addr: 0,
+        hub_port: 0,
+    };
+
+    /// True when transfers to this device are split transactions.
+    pub const fn split(self) -> bool {
+        !matches!(self.speed, Eps::High)
+    }
+
+    /// EP0's max packet size before the device descriptor says otherwise
+    /// (USB 2.0 §5.5.3): 64 at high speed, 8 below it.
+    pub const fn ep0_initial_max_packet(self) -> u16 {
+        if self.split() { 8 } else { 64 }
+    }
+
+    /// NAK reload for one of this device's queue heads: `async_reload` for a
+    /// high-speed control or bulk endpoint, 0 for an interrupt endpoint and
+    /// for every split endpoint (NAK throttling applies to high-speed
+    /// transactions only; NetBSD `ehci.c` does the same, read for principle).
+    pub const fn nak_reload(self, interrupt: bool, async_reload: u8) -> u8 {
+        if interrupt || self.split() {
+            0
+        } else {
+            async_reload
+        }
+    }
+
+    /// The capabilities word for one of this device's endpoints. A high-speed
+    /// interrupt endpoint is polled in microframe 0; a split one starts in
+    /// microframe 0 and completes in 2–4. Async (control and bulk) endpoints
+    /// have zero masks; a split one still names its hub and port.
+    pub const fn endpoint_caps(self, interrupt: bool) -> u32 {
+        match (self.split(), interrupt) {
+            (false, false) => qh_caps(0, 0, 0, 0),
+            (false, true) => qh_caps(HS_INTERRUPT_SMASK, 0, 0, 0),
+            (true, false) => qh_caps(0, 0, self.hub_addr, self.hub_port),
+            (true, true) => qh_caps(
+                SPLIT_INTERRUPT_SMASK,
+                SPLIT_INTERRUPT_CMASK,
+                self.hub_addr,
+                self.hub_port,
+            ),
+        }
+    }
+}
+
+/// bMaxPacketSize0 from the first 8 bytes of a device descriptor, as EP0's
+/// max packet: 8, 16, 32 or 64 at full speed; always 8 at low speed (USB 2.0
+/// §5.5.3). Anything else is taken as 8.
+pub const fn ep0_max_packet(speed: Eps, b_max_packet_size0: u8) -> u16 {
+    match (speed, b_max_packet_size0) {
+        (Eps::Low, _) => 8,
+        (Eps::High, _) => 64,
+        (Eps::Full, 8 | 16 | 32 | 64) => b_max_packet_size0 as u16,
+        (Eps::Full, _) => 8,
+    }
+}
+
+/// Byte offsets inside a QH: horizontal link, characteristics, capabilities,
+/// current qTD, then the overlay (a qTD image) from 0x10.
+pub const QH_HLINK: usize = 0x00;
+pub const QH_CHARS: usize = 0x04;
+pub const QH_CAPS: usize = 0x08;
+pub const QH_CUR_QTD: usize = 0x0c;
+pub const QH_OVERLAY: usize = 0x10;
+/// Byte offsets inside a qTD (and the QH overlay): next qTD, alternate next
+/// qTD, token, then five buffer pointers.
+pub const QTD_NEXT: usize = 0x00;
+pub const QTD_ALT_NEXT: usize = 0x04;
+pub const QTD_TOKEN: usize = 0x08;
+pub const QTD_BUFFER0: usize = 0x0c;
+
+/// The high dwords of the five buffer pointers, used when the controller is
+/// 64-bit capable (HCCPARAMS bit 0): both headers lay them out after the five
+/// low words (`qtd_buffer_hi[5]`), so a qTD is 0x34 bytes and the QH overlay's
+/// high words start at QH + 0x30. A 32-bit controller ignores them; we always
+/// write them (zero when addressing is low).
+pub const QTD_BUFFER_HI0: usize = 0x20;
+/// Bytes one qTD occupies with the 64-bit words: 13 dwords.
+pub const QTD_BYTES_64: usize = 0x34;
+/// Bytes one QH occupies with the 64-bit overlay: 4 dwords plus a qTD.
+pub const QH_BYTES_64: usize = QH_OVERLAY + QTD_BYTES_64;
+
+/// How the controller reaches the DMA arena (trap E6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addressing {
+    /// The whole arena is below 4 GiB: 32-bit pointers, CTRLDSSEGMENT 0.
+    Low,
+    /// The arena is in the 4 GiB segment whose upper 32 bits these are; the
+    /// controller is 64-bit capable, so CTRLDSSEGMENT takes them and every
+    /// buffer pointer's high word is set to them.
+    Segment(u32),
+}
+
+/// Why the controller can't reach the arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressingRefusal {
+    /// The arena is above 4 GiB and the controller has only 32-bit pointers.
+    AboveFourGib,
+    /// The arena spans a 4 GiB boundary: no single segment covers it.
+    SpansSegments,
+}
+
+/// Decide the addressing for an arena of `len` bytes at physical `base`.
+pub const fn addressing(
+    base: u64,
+    len: u64,
+    addr64: bool,
+) -> Result<Addressing, AddressingRefusal> {
+    let last = base + len - 1;
+    if last < (1u64 << 32) {
+        return Ok(Addressing::Low);
+    }
+    if !addr64 {
+        return Err(AddressingRefusal::AboveFourGib);
+    }
+    if base >> 32 != last >> 32 {
+        return Err(AddressingRefusal::SpansSegments);
+    }
+    Ok(Addressing::Segment((base >> 32) as u32))
+}
+
+/// The five qTD buffer-pointer words for a transfer starting at physical
+/// `addr` (below 4 GiB): page 0 carries the offset, pages 1-4 are the
+/// following page boundaries.
+pub const fn qtd_buffers(addr: u32) -> [u32; 5] {
+    let page = addr & !0xfff;
+    [
+        addr,
+        page.wrapping_add(0x1000),
+        page.wrapping_add(0x2000),
+        page.wrapping_add(0x3000),
+        page.wrapping_add(0x4000),
+    ]
+}
+
+// --- Timing (trap E5 and the handoff) ----------------------------------------
+
+/// Port reset is held this long (USB 2.0 §7.1.7.5: at least 10 ms from a
+/// root port; 50 ms is the conservative value every driver uses).
+pub const PORT_RESET_MS: u64 = 50;
+/// The BIOS gets this long to release the controller after we set OS-owned.
+pub const HANDOFF_TIMEOUT_MS: u64 = 1000;
+/// HCHalted and the schedule-status bits must follow their command within
+/// 16 microframes (2 ms); we allow ten times that.
+pub const HALT_TIMEOUT_MS: u64 = 20;
+
+/// The `UsbDevice::slot_id` for an EHCI device: xHCI numbers its slots from
+/// 1 up (a few dozen at most), so EHCI devices take 0x80 and above, 0x40 per
+/// controller: controller 0 addresses 1-63 are 0x81-0xBF, controller 1's
+/// 0xC1-0xFF. The device lists, claims and disk bindings key on it.
+pub const fn host_slot_id(controller: u8, address: u8) -> u8 {
+    0x80 | ((controller & 1) << 6) | (address & 0x3f)
+}
