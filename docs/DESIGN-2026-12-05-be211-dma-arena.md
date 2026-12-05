@@ -1,15 +1,17 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# DESIGN: a DMA arena for the BE211 (OT-131), 2026-12-05, revision 2
+# DESIGN: a DMA arena for the BE211 (OT-131), 2026-12-05, revision 3
 
 PM ruling (2026-12-05): the arena finding in `docs/NOTE-2026-12-05-be211-groundwork.md` §5 is a real
 design item. This note covers how the BE211's buffers get a fenced arena without starving xHCI, under
 VT-d on the Zenbook, and what that means for I-14. It is a design only; the code comes with the
 driver's loader rung.
 
-**Revision 2** answers Depak's containment read (relay 513,
-`Plans/RETURN-2026-12-05-be211-arena-design-depak.md`) item by item; §8 maps each one. It depends on
-OT-132 (`docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`), the work that turns VT-d on in images.
-Before OT-132, nothing in an image is remapped.
+**Revision 2** answered Depak's containment read (relay 513,
+`Plans/RETURN-2026-12-05-be211-arena-design-depak.md`); §8 maps it. **Revision 3** answers his re-check
+(relay 520, `Plans/RETURN-2026-12-05-pr176-arena-rev2-depak.md`); §11 maps it. It depends on OT-132
+(`docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`, revision 2), the work that turns VT-d on in images.
+Before OT-132, nothing in an image is remapped. OT-132 now also provides the DMAR scope and segment
+parse, the RMRR preflight and the checked re-point (its §4.3, §5); this design uses them.
 
 ## 1. The problem
 
@@ -23,11 +25,14 @@ reconciled after relay 511: N − 1 on the default queue plus 6 per RX queue):
 | Configuration | Peak | Freed at ALIVE | Buddy block |
 |---|---|---|---|
 | **reference parity, one RX queue (the justified default)** | 8800 pages (34.4 MiB) | 293 pages | **order 14, 64 MiB** |
-| reference upper bound, 16 RX queues | 9505 pages (37.1 MiB) | 293 pages | order 14, 64 MiB |
+| 16 RX queues sharing one buffer pool (the reference allocator's model) | 9505 pages (37.1 MiB) | 293 pages | order 14, 64 MiB |
 | conditional: 512 RX buffers, one queue | 1082 pages (4.2 MiB) | 293 pages | order 11, 8 MiB |
 
 The 512 row is **not justified for use** (relay 511 finding 4; trap R5). The design sizes from the
-parity row.
+parity row. The 16-queue row is **not an upper bound** in general: it assumes the 16 queues draw from
+one shared pool of N − 1 buffers (plus 6 per queue), as the reference allocator does. If each queue
+posted its own N buffers the figure would be much larger; a rung that wants that refuses at bind
+(§4) rather than growing the arena.
 
 ## 2. Options and the choice
 
@@ -56,10 +61,12 @@ The claims, each with its precondition:
 - **Every function still in the identity domain can reach the Wi-Fi buffers.** OT-132 §4 lists them:
   the unbound second xHCI, the USB4 routers, Bluetooth, the iGPU, and others. That is a pre-existing,
   system-wide gap, not one this design opens. OT-132's blocked-domain step is what closes it.
-- **A later sweep can't pull the Wi-Fi card out of `DID_WIFI`.** At bind, the Wi-Fi sid is
-  **removed from `connectivity_sids`** (it is class 0x02, so `iommu::init` put it there), and
-  OT-132 deletes `fence_connectivity()`'s production role. The only writer of the Wi-Fi context entry
-  is the Wi-Fi bind.
+- **A later sweep can't pull the Wi-Fi card out of `DID_WIFI`.** OT-132 deletes
+  `fence_connectivity()` (the only sweep), so no production code re-points by list. As a second
+  guard, step 0 of the bind (§5) **removes the Wi-Fi sid from `connectivity_sids` on every path**,
+  arena-only included, under the VT-d state lock when `STATE` exists. If the gate keeps the sweep for
+  its own scenario, it runs before any Wi-Fi bind. The only writer of the Wi-Fi context entry is the
+  Wi-Fi bind.
 
 ## 4. Design B
 
@@ -72,10 +79,13 @@ The claims, each with its precondition:
   loader gate checks that with a grep (ADR-045's MAJOR-2 obligation, repeated for this path).
 - **The 4 GiB end rule lives in the allocator**, not only in the ledger simulation. If the block ends
   exactly on a 4 GiB line, `init` registers `covered − 1` pages with the span table, so `alloc_span`
-  can never hand out the last page (groundwork note, finding B; relay 513 §5).
+  can never hand out the last page (groundwork note, finding B; relay 513 §5). **`wifi_arena::fence`
+  validates against the same `covered − 1` bound**, so a raw address in the withheld page can't mint
+  a witness either (relay 520 §5c). `ring_logic::check_dma` stays the device-side backstop.
 
 **Size.** Order 14 (64 MiB), reserved at bind early in boot, right after `iommu::init` (OT-132 puts
-that first). **The largest peak supported is the arena's page count** (16384, or 16383 with the end
+that first). A 64 MiB contiguous block may not be free by then; step 6 refuses (R13), and the loader
+dispatch names that as a **feature risk**, so a failed reservation isn't read as a code bug. **The largest peak supported is the arena's page count** (16384, or 16383 with the end
 guard). A rung whose ledger peak exceeds it refuses at bind; it never retries a larger arena. A
 smaller arena (order 11) is a deliberate experiment, after a source or a Zenbook run shows the
 firmware accepts a 512-entry RX ring (R5). Re-sizing means a different boot, never a runtime switch.
@@ -90,34 +100,58 @@ leaves the pool, as a tracked requirement on the loader dispatch (not an I-14 ch
 
 | Step | Action | Refuse if |
 |---|---|---|
-| 0 | Read COMMAND; **write it with bus mastering clear** (a dword with a zero STATUS half, groundwork note R14); read back | bus mastering didn't clear |
+| 0 | Remove the sid from `connectivity_sids` (§3). Read COMMAND; **write it with bus mastering clear** (the R14 COMMAND helper: a dword with a zero STATUS half); read back. If it won't clear: function-level reset if the function advertises FLR (PCIe DevCap), wait 100 ms, write and read back again. Then quiesce (below) | bus mastering still set after the FLR, or no FLR and it won't clear: **uncontained** (see the failure table); or the quiesce fails |
 | 1 | Identity probe (OT-131 item 1) | verdict isn't `PINNED-IMAGE-MATCHES` |
 | 2 | Bluetooth check: enumerate `8086:E376`; compare BDFs (§6) | the BT BDF equals the Wi-Fi BDF |
-| 3 | Branch on `dma_isolation::state()` (OT-132 §2.4, §3). `Remapping` (every unit TES = 1) **and** `iommu::enabled()`: continue with steps 4–7. `NotDriven` or `NoIommu` (J.c.'s rule, CLAUDE.md I-14): **skip steps 4, 5 and 7**, arena-only (I-14(c1)) with the plain notice. | the state is `Unreadable` or `RemapFailed`, or `Remapping` without `iommu::enabled()`. Not a literal copy of `fence_graphics_source_id`, which checks only that VT-d state exists |
-| 4 | R12: the function's segment is 0, and the unit covering it is known (§7, R12) | segment ≠ 0, or the covering unit can't be named |
-| 5 | Parse the DMAR RMRRs scoped to this BDF (R11) | a scope can't be resolved |
+| 3 | Branch on `dma_isolation::state()` (OT-132 §3). `Remapping` (every unit TES = 1, every invalidation completed): continue with steps 4–7. `NotDriven` or `NoIommu` (J.c.'s rule, CLAUDE.md I-14): **skip steps 4, 5 and 7**, arena-only with the plain notice (the device is not hardware-contained on this path, below). | the state is `Unreadable` or `RemapFailed`. Not a literal copy of `fence_graphics_source_id`, which checks only that VT-d state exists |
+| 4 | R12: find the **covering DRHD** from OT-132's scope parse: the unit whose segment equals the device's segment (0, the only one we enumerate) and whose scope names this BDF, else the segment-0 unit with `INCLUDE_PCI_ALL`. Require its `TES = 1` (§7, R12) | no covering unit, more than one, a covering unit in another segment, or its `TES = 0` |
+| 5 | Take the RMRRs whose scope names this BDF (R11), each already through OT-132's preflight (aligned, reserved, inside identity coverage) | a scope can't be resolved, or an RMRR overlaps `dma_arena`, `graphics_arena`, `wifi_arena` or allocator memory (governance, tensors) |
 | 6 | `wifi_arena::init` (order 14) | the block can't be had (R13) |
-| 7 | Build `DID_WIFI` = arena ∪ this BDF's RMRRs; re-point the sid; invalidate; remove the sid from `connectivity_sids` | the domain build or re-point fails |
+| 7 | Build `DID_WIFI` = arena ∪ this BDF's RMRRs **outside the VT-d state lock**; then, under it, re-check the state and re-point the sid with OT-132's checked update (§4.3 there: not present first, invalidate, new entry, invalidate; every invalidation's completion checked on every unit) | the domain build fails, or any invalidation doesn't complete (the entry is then left **not present**, so the card's DMA faults) |
 | 8 | Allocate everything in the ledger from the arena; every address through the arena's `fence` and `ring_logic::check_dma` | an allocation fails, or the peak exceeds the arena |
 | 9 | Build the context info and scratch; **grant bus mastering**; kick | — |
 | 10 | At ALIVE, free the boot image and IML back to the **arena** | — |
 
-**What each failure leaves:**
+**The step-0 quiesce.** Clearing bus mastering stops new requests but doesn't stop a running MAC.
+The BE211 has no firmware of ours yet, so the only DMA it could have in flight is a UEFI driver's.
+After the clear: if FLR is advertised, do it (it resets the function's DMA state; wait 100 ms, read
+COMMAND back). Without FLR, the probe's line-5 bits (`mac-clk`, `init-done`; groundwork note item 1)
+must read the MAC as not initialised; if the MAC is up and there is no FLR, refuse.
+
+**What each failure leaves, on `Remapping`:**
 
 | Failed at | Device / domain | Bus mastering | Arena |
 |---|---|---|---|
-| 0–5 | identity | off (step 0) | not reserved |
+| 0, bus mastering won't clear even after FLR | identity | **set, or unknown (reads all ones)** | not reserved |
+| 0 (quiesce) – 5 | identity | off | not reserved |
 | 6 | identity | off | not reserved |
-| 7 | identity, or `DID_WIFI` if the re-point landed | off | **reserved; never freed** (it may be mapped) |
+| 7, domain build | identity | off | **reserved; never freed** |
+| 7, an invalidation didn't complete | **not present** (DMA faults) | off | reserved; never freed (it may be mapped) |
 | 8 | `DID_WIFI` | off | reserved; partial spans returned to the arena, never the buddy |
 | 9 or later (incl. an ALIVE timeout) | `DID_WIFI` | **cleared** (device taken down) | reserved |
 
-On a `NotDriven` or `NoIommu` machine, steps 4, 5 and 7 don't run: the card is never re-pointed,
-and its DMA is bounded by the arena discipline (c1) alone, with the notice. That is the decided
-relaxation; the full I-14 guarantee is claimed only on `Remapping`.
+**On `NotDriven` or `NoIommu`** (steps 4, 5 and 7 don't run, so there is never a domain):
 
-No step ever returns arena memory to general use. Every refusal leaves bus mastering off and prints
-one line naming the step.
+| Failed at | Device / domain | Bus mastering | Arena |
+|---|---|---|---|
+| 0, bus mastering won't clear even after FLR | identity, or physical | **set, or unknown** | not reserved |
+| 0 (quiesce) – 2 | identity, or physical | off | not reserved |
+| 6 | same | off | not reserved |
+| 8 | same | off | reserved; partial spans returned to the arena |
+| 9 or later | same | **cleared** | reserved |
+
+**The first row of each table is not a containment.** The card still bus-masters, and nothing stops
+it. The line says `wifi: UNCONTAINED: bus mastering would not clear (bdf, command=…)`, the boot never
+claims I-14(c2) for the function, and the census (OT-132 §7) shows it with bus mastering set. Every
+other refusal leaves bus mastering off and prints one line naming the step.
+
+**What arena-only means.** On `NotDriven` or `NoIommu`, the addresses *the driver* hands the card
+are arena-bounded (I-14(c1): the witness type and `fence`). **The card itself is not
+hardware-contained**: c1 stops the kernel giving it a bad address, not the card inventing one
+(`dma_arena.rs:21-25`). That is the relaxation J.c. decided, the boot says so with the notice, and the
+full I-14 guarantee is claimed only on `Remapping`.
+
+No step ever returns arena memory to general use.
 
 ## 6. Bluetooth (8086:E376) (relay 513 item 3)
 
@@ -126,7 +160,14 @@ one line naming the step.
   never end up in `DID_WIFI` through a shared sid.
 - **Its domain.** Bluetooth is class 0x0D, which `pci::iommu_class` treats as substrate, so it stays
   in the **identity** domain with whatever bus mastering firmware left. This driver never touches it.
-  OT-132's blocked-domain step would move it to a blocked domain until a Bluetooth driver binds it.
+  OT-132's later blocked-domain step (its §7, with an explicit class `0x0D`/`0x11` predicate) would
+  move it to a blocked domain until a Bluetooth driver binds it. Until then it can reach the Wi-Fi
+  arena through identity, and the census shows it.
+- **An alias that isn't a duplicate BDF.** A requester ID that aliases through a bridge or a
+  root-complex quirk wouldn't be caught by the BDF compare. On the Zenbook both CNVi functions are
+  integrated endpoints on bus 0, where the source ID is the BDF; step 4's scope match is the second
+  check (the covering DRHD's scope names this exact BDF). A DMAR whose scope for the BDF is a bridge
+  path we can't walk refuses at step 5.
 - **A shared RMRR.** An RMRR's device scope can name both CNVi functions. Then the range is
   legitimately reserved for both: it is mapped into `DID_WIFI` (step 7), and the Bluetooth driver's
   future domain must map it too. The Wi-Fi negative control (§9) probes outside `arena ∪ RMRRs`, so a
@@ -135,19 +176,24 @@ one line naming the step.
 ## 7. Traps and their dispositions (relay 513 item 4)
 
 - **R11, an RMRR for the Wi-Fi function.** Today `DmarInfo` keeps RMRRs as bare `(base, limit)`
-  pairs, and device scopes aren't parsed (`acpi/dmar_logic.rs`). So the loader can't tell the Wi-Fi's
-  RMRR from the ME's.
-  - *Prerequisite (part of the loader rung):* parse RMRR and DRHD device-scope entries in
-    `dmar_logic`, with a hand-laid DMAR byte oracle.
-  - *Then:* map only the RMRRs whose scope names the Wi-Fi BDF.
-  - *Refuse* with a named line when a scope can't be resolved (a path through a bridge we can't
-    walk). Never map an unscoped or foreign RMRR.
-- **R12, the function under a unit we don't drive.** `iommu::init` programs one root table into every
-  unit and ignores segments and DRHD scopes. So "the unit translation was enabled on" isn't one unit.
-  A memory read-back of the context entry always matches what we wrote, so it can't detect this.
-  - *Until scopes are parsed:* require segment 0 and every unit TES = 1 (OT-132 §3).
-  - *After:* require the covering DRHD (by scope, or `INCLUDE_PCI_ALL`) to report TES = 1.
-  - Refuse otherwise. The QEMU negative control is the gate evidence; this is the runtime refusal.
+  pairs and drops their segment and scope. OT-132's implementation now keeps both, with a hand-laid
+  DMAR byte oracle, and runs every RMRR through its preflight (alignment, reserved memory, identity
+  coverage; OT-132 §5).
+  - The loader maps only the RMRRs whose scope (segment and BDF) names the Wi-Fi function.
+  - It refuses with a named line when a scope can't be resolved, or when one of those RMRRs overlaps
+    `dma_arena`, `graphics_arena`, `wifi_arena` or allocator memory. Mapping it would let the card
+    reach another arena or governance memory.
+  - It never maps an unscoped or foreign RMRR.
+- **R12, the function under a unit we don't drive.** `pci::enumerate_all` scans CF8/CFC, so every
+  function it sees is segment 0, and "the function's segment is 0" checks nothing. The check that
+  matters is on the **unit**:
+  - the covering DRHD is the one whose **segment equals the device's** and whose scope names the BDF,
+    else the segment-0 `INCLUDE_PCI_ALL` unit;
+  - it must exist, be unique, and read `TES = 1`; otherwise refuse (step 4).
+  - Evidence: a host KAT over hand-laid DMARs, including Depak's case (unit A: segment 0, scope
+    without `00:14.3`; unit B: segment 1, scope with it), which must refuse; and a QEMU refusal
+    scenario using a harness-supplied DMAR. The single-unit q35 negative control doesn't test this
+    selection, and isn't claimed to.
 - **R13, a late reservation fails from fragmentation.** The refusal names the order and states that
   the device is left with bus mastering off and that no domain and no arena exist. The fix is an
   earlier reservation, not a smaller arena.
@@ -165,8 +211,11 @@ one line naming the step.
 
 ## 9. I-14
 
-- **(a)** The arena's span table takes a leaf lock, never from an ISR. The re-point runs at bind
-  under the VT-d state lock, which is already a leaf.
+- **(a)** The arena's span table takes a leaf lock, never from an ISR. The VT-d state lock is **not**
+  a leaf today: `fence_source_id` allocates domain frames under it, and the frame allocator disables
+  interrupts (relay 520 §9). Step 7 builds `DID_WIFI`'s tables before taking it, then takes it only to
+  re-check the state and re-point, so it is held for the update and its invalidations, not a 64 MiB
+  build. Neither lock is taken from an ISR or under an AI-governance lock.
 - **(b)** Every failure is a refusal or a take-down (§5). Nothing waits on governance.
 - **(c1)** The Wi-Fi witness type and its `fence` gate. The signature discipline is checked at the
   loader gate.
@@ -175,14 +224,13 @@ one line naming the step.
   `arena ∪ RMRRs`** and must fault.
 - **No new invariant.** B is another instance of (c1) and (c2).
 
-## 10. Dependency chain
+## 10. Dependency chain (unchanged; DMAR scope parsing now arrives with OT-132)
 
 The chain, in order:
 
 1. OT-132's implementation lands (VT-d in images, USB fenced, the state true to the hardware).
 2. #172 lands.
 3. The loader-rung dispatch. It covers:
-   - DMAR scope parsing;
    - `wifi_arena` + `DID_WIFI` + the §5 bind order;
    - the RX MPDU notification;
    - mounting items 2–5.
@@ -192,3 +240,21 @@ The chain, in order:
 4. One Zenbook run (rung: ALIVE).
 
 Consolidation C is separate, after.
+
+## 11. Relay 520, item by item
+
+| # | Finding | What changed |
+|---|---|---|
+| 1 Separation (PASS, qualified) | the sid isn't removed on the arena-only path; the sweep's snapshot race | §3, §5 step 0: the sid is removed on every path, at step 0, under the state lock; OT-132 deletes the sweep, and if a gate keeps it, it runs before any Wi-Fi bind |
+| 2a Step 0 can leave bus mastering on | refusal isn't containment | §5: FLR and re-read; then an **uncontained** row in both failure tables, a named line, no I-14(c2) claim |
+| 2b Step 7 invalidation unchecked | stale identity context under a granted bus master | §5 step 7: OT-132 §4.3's checked update; a timeout leaves the entry not present and refuses; its own failure-table row |
+| 2c No arena-only rows | the table said `DID_WIFI` with no domain | §5: a second table for `NotDriven`/`NoIommu`, with no domain on any row |
+| 2d "Bounded by c1 alone" | overclaim | §5: c1 bounds the driver's addresses; the card is not hardware-contained; the notice says so |
+| 2f Clearing BM doesn't drain | in-flight DMA | §5: the step-0 quiesce (FLR, or a probe-proven idle MAC, else refuse) |
+| 3 Bluetooth (PASS, qualified) | non-duplicate aliases | §6: the alias case and the scope check that covers it on the Zenbook |
+| 4 R11 residual | segment, alignment, overlap | §7 R11 and §5 step 5: segment kept, OT-132's preflight, overlap with any arena or allocator memory refuses |
+| 4 R12 (FAIL) | the segment check is vacuous; no KAT | §7 R12 and §5 step 4: the covering unit by segment and scope, unique, `TES = 1`; the KAT with his case and a QEMU refusal scenario |
+| 5a The 16-queue "upper bound" | only under a shared pool | §1: relabelled with the assumption; not an upper bound |
+| 5b Order-14 availability | a feature risk | §4: named for the loader dispatch |
+| 5c The fence covers the withheld page | a witness for the last page | §4: `fence` validates against `covered − 1` |
+| 9 Lock order | "already a leaf" is false | §9(a): the domain is built outside the lock; the claim corrected |
