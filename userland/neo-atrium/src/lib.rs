@@ -223,6 +223,14 @@ pub mod confirm_panel;
 
 #[cfg(test)]
 mod confirm_panel_tests;
+
+// OT-127 I1a: What Arthur holds, the grants view docked beside the Spine.
+// Also in the test build, for the same reason.
+#[cfg(any(test, feature = "grants-panel"))]
+pub mod grants_panel;
+
+#[cfg(test)]
+mod grants_panel_tests;
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
 #[cfg(test)]
