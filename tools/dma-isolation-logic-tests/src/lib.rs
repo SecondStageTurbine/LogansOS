@@ -10,7 +10,9 @@ mod dma_isolation_logic;
 
 #[cfg(test)]
 mod tests {
-    use super::dma_isolation_logic::{Isolation, NOTICE, Tables, decide};
+    use super::dma_isolation_logic::{
+        Child, Isolation, NOTICE, PCI_CLASS_SYSTEM, PCI_SUBCLASS_IOMMU, Tables, decide, tables_from,
+    };
 
     const NONE: Tables = Tables {
         dmar: false,
@@ -32,17 +34,75 @@ mod tests {
     #[test]
     fn the_decision_table() {
         for vtd in [false, true] {
-            // Unreadable tables never mean "no IOMMU".
-            assert_eq!(decide(None, vtd), Isolation::Unreadable);
-            // An IVRS is an IOMMU we do not drive, DMAR or not.
-            assert_eq!(decide(Some(IVRS), vtd), Isolation::NotDriven);
-            assert_eq!(decide(Some(BOTH), vtd), Isolation::NotDriven);
-            // Only the absence of both tables is "no IOMMU", whatever the build.
-            assert_eq!(decide(Some(NONE), vtd), Isolation::NoIommu);
+            for pci in [false, true] {
+                // Unreadable tables never mean "no IOMMU".
+                assert_eq!(decide(None, pci, vtd), Isolation::Unreadable);
+                // An IVRS is an IOMMU we do not drive, DMAR or not.
+                assert_eq!(decide(Some(IVRS), pci, vtd), Isolation::NotDriven);
+                assert_eq!(decide(Some(BOTH), pci, vtd), Isolation::NotDriven);
+            }
+            // Only the absence of both tables and of an IOMMU PCI function is
+            // "no IOMMU", whatever the build.
+            assert_eq!(decide(Some(NONE), false, vtd), Isolation::NoIommu);
+            // Review 489: an IOMMU PCI function (08h/06h) alone is an IOMMU
+            // we don't drive, never "no IOMMU".
+            assert_eq!(decide(Some(NONE), true, vtd), Isolation::NotDriven);
+            assert_eq!(decide(Some(DMAR), true, vtd), Isolation::NotDriven);
         }
-        // A DMAR is ours only when the VT-d driver is built.
-        assert_eq!(decide(Some(DMAR), true), Isolation::Remapping);
-        assert_eq!(decide(Some(DMAR), false), Isolation::NotDriven);
+        // A DMAR is ours only when the VT-d driver is built (a compile-time
+        // fact, review 488).
+        assert_eq!(decide(Some(DMAR), false, true), Isolation::Remapping);
+        assert_eq!(decide(Some(DMAR), false, false), Isolation::NotDriven);
+        // PCI class 08h (base system peripheral) subclass 06h (IOMMU).
+        assert_eq!((PCI_CLASS_SYSTEM, PCI_SUBCLASS_IOMMU), (0x08, 0x06));
+    }
+
+    fn child(sig: &[u8; 4], intact: bool) -> Child {
+        Child {
+            signature: *sig,
+            intact,
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_unreadable_child_makes_the_tables_unreadable() {
+        // Review 489: a DMAR whose signature was damaged to "DMAX" fails its
+        // checksum (the checksum covers the signature), so it is a damaged
+        // child, not an unknown table: the machine is never "no IOMMU".
+        let damaged_dmar = [
+            child(b"FACP", true),
+            child(b"DMAX", false),
+            child(b"APIC", true),
+        ];
+        assert_eq!(tables_from(damaged_dmar), None);
+        assert_eq!(
+            decide(tables_from(damaged_dmar), false, true),
+            Isolation::Unreadable
+        );
+        // An entry that can't be read at all (outside the physical width, a
+        // header length out of range) is damaged the same way.
+        assert_eq!(tables_from([child(&[0; 4], false)]), None);
+        // A body-corrupt table that kept its "DMAR" signature: damaged too, not
+        // counted as present.
+        assert_eq!(
+            tables_from([child(b"FACP", true), child(b"DMAR", false)]),
+            None
+        );
+    }
+
+    #[test]
+    fn intact_children_say_which_iommu_tables_exist() {
+        let t = |c: &[Child]| tables_from(c.iter().copied());
+        assert_eq!(t(&[child(b"FACP", true), child(b"APIC", true)]), Some(NONE));
+        assert_eq!(t(&[child(b"FACP", true), child(b"DMAR", true)]), Some(DMAR));
+        assert_eq!(t(&[child(b"IVRS", true), child(b"FACP", true)]), Some(IVRS));
+        assert_eq!(t(&[child(b"DMAR", true), child(b"IVRS", true)]), Some(BOTH));
+        // A DMAR the firmware cleanly left out of the root is absence: the
+        // firmware is in the trusted base (stated in the module docs).
+        assert_eq!(
+            decide(t(&[child(b"FACP", true)]), false, true),
+            Isolation::NoIommu
+        );
     }
 
     #[test]

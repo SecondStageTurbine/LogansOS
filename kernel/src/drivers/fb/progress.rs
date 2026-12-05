@@ -269,6 +269,13 @@ pub fn panic_cells_for_test() -> usize {
     PANIC_CELLS.load(Ordering::Acquire)
 }
 
+/// Whether the progress console is drawing now (the no-IOMMU notice records
+/// it: `drivers::dma_isolation`).
+#[cfg(feature = "dma-isolation")]
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
 /// `fb_progress_console`: whether the mirror is drawing.
 #[cfg(any(
     feature = "neo-test-fb-progress",

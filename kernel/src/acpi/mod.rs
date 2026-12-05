@@ -266,21 +266,65 @@ pub fn init(rsdp_phys: u64) {
 }
 
 /// Which IOMMU tables the firmware published (a DMAR, an IVRS), read straight
-/// from the ACPI root, independent of `vtd` and of whether `init` ran. `None`
-/// when the root can't be read or doesn't list the FADT, which every ACPI
-/// system has: then "no IOMMU table" would not mean "no IOMMU" (OT-123,
-/// `drivers::dma_isolation`; the same read as Seat O's audio admission).
+/// from the ACPI root, independent of `vtd` and of whether `init` ran (OT-123,
+/// `drivers::dma_isolation`). `None` when the root can't be read, when it
+/// lists no FADT (every ACPI system has one), or when any child table is
+/// damaged: an entry outside the CPU's physical width, a header length out of
+/// range, or a bad checksum (review 489: a damaged child could have been an
+/// IOMMU table, so "no IOMMU table" would not mean "no IOMMU").
 #[cfg(feature = "dma-isolation")]
 pub fn iommu_tables(rsdp_phys: u64) -> Option<crate::drivers::dma_isolation_logic::Tables> {
+    use crate::drivers::dma_isolation_logic::{Child, tables_from};
     if rsdp_phys == 0 {
         return None;
     }
     let (root_phys, is_xsdt) = locate_root_table(rsdp_phys)?;
     find_table(root_phys, is_xsdt, b"FACP")?;
-    Some(crate::drivers::dma_isolation_logic::Tables {
-        dmar: find_table(root_phys, is_xsdt, SIG_DMAR).is_some(),
-        ivrs: find_table(root_phys, is_xsdt, b"IVRS").is_some(),
-    })
+    // The root itself: `find_table` above already checked its signature,
+    // length and checksum.
+    // SAFETY: the root table the RSDP names, read as `find_table_in` reads it.
+    let header = unsafe { phys_slice(root_phys, 36) };
+    let length = rd_u32(header, 4)? as usize;
+    // SAFETY: as above, for its checked length.
+    let table = unsafe { phys_slice(root_phys, length) };
+    let phys_bits = if core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008 {
+        core::arch::x86_64::__cpuid(0x8000_0008).eax & 0xff
+    } else {
+        36
+    };
+    let limit = 1u64 << phys_bits.clamp(32, 52);
+    let entry_size = if is_xsdt { 8 } else { 4 };
+    let children = (0..(length - 36) / entry_size).map(|i| {
+        let off = 36 + i * entry_size;
+        let phys = if is_xsdt {
+            rd_u64(table, off).unwrap_or(0)
+        } else {
+            rd_u32(table, off).map_or(0, u64::from)
+        };
+        let damaged = Child {
+            signature: [0; 4],
+            intact: false,
+        };
+        if phys == 0 || phys.saturating_add(36) > limit {
+            return damaged;
+        }
+        // SAFETY: an address the checksum-valid root names, inside the CPU's
+        // physical width; `phys_slice` maps what it touches; only read.
+        let h = unsafe { phys_slice(phys, 36) };
+        let mut signature = [0u8; 4];
+        signature.copy_from_slice(&h[0..4]);
+        let len = rd_u32(h, 4).map_or(0, |l| l as usize);
+        if !(36..=MAX_ROOT_LEN).contains(&len) || phys.saturating_add(len as u64) > limit {
+            return Child {
+                signature,
+                intact: false,
+            };
+        }
+        // SAFETY: as above, for the length its header declares (at most 1 MiB).
+        let intact = checksum_ok(unsafe { phys_slice(phys, len) });
+        Child { signature, intact }
+    });
+    tables_from(children)
 }
 
 /// Run `f` with the cached DMAR info, if a DMAR was parsed. Returns `None` if

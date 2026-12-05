@@ -11,6 +11,22 @@
 //!
 //! This module is that decision, in one place, so drivers (USB now, audio
 //! next) and Settings read it instead of deciding again.
+//!
+//! **What the decision depends on (review 488):** the firmware's ACPI tables,
+//! the PCI functions present, and one compile-time fact, whether this kernel
+//! has the VT-d driver (`vtd`). A DMAR is "an IOMMU we drive" only when it
+//! does. Nothing runtime-settable enters it: no command line, no setting, no
+//! caller. The build can't turn a machine with an IOMMU into `no-iommu`: with
+//! or without `vtd`, a DMAR or IVRS table, or an IOMMU PCI function, keeps
+//! the machine out of `no-iommu`.
+//!
+//! **How conservative absence is (review 489):** `no-iommu` needs a readable
+//! ACPI root, a FADT, every child table intact (a sane header and a valid
+//! checksum), no DMAR, no IVRS, and no PCI function of class 08h subclass 06h
+//! (an IOMMU, as AMD-Vi presents itself). A damaged or unreadable child gives
+//! `tables-unreadable`. A DMAR the firmware cleanly left out (no root entry,
+//! nothing damaged) can't be told from absence: the firmware is in the trusted
+//! base, as it is for every other table we read.
 
 /// Which IOMMU tables the firmware published, as read from the ACPI root.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -40,20 +56,56 @@ pub enum Isolation {
     Unreadable,
 }
 
-/// The decision. `tables` is `None` when the ACPI root (or the FADT every
-/// ACPI system has) could not be read. `vtd_built` is whether this kernel
-/// has the VT-d driver.
+/// One child table of the ACPI root, as the walk found it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Child {
+    pub signature: [u8; 4],
+    /// Its header was readable, its length sane and its checksum valid.
+    pub intact: bool,
+}
+
+/// PCI class 08h (base system peripheral), subclass 06h: an IOMMU.
+pub const PCI_CLASS_SYSTEM: u8 = 0x08;
+pub const PCI_SUBCLASS_IOMMU: u8 = 0x06;
+
+/// Which IOMMU tables the root's children hold, or `None` if any child is
+/// damaged or unreadable (it could have been an IOMMU table).
+pub fn tables_from(children: impl IntoIterator<Item = Child>) -> Option<Tables> {
+    let mut t = Tables {
+        dmar: false,
+        ivrs: false,
+    };
+    for c in children {
+        if !c.intact {
+            return None;
+        }
+        t.dmar |= &c.signature == b"DMAR";
+        t.ivrs |= &c.signature == b"IVRS";
+    }
+    Some(t)
+}
+
+/// The decision. `tables` is `None` when the ACPI root, the FADT every ACPI
+/// system has, or any child table could not be read intact.
+/// `iommu_pci_function` is whether a PCI function of class 08h subclass 06h
+/// is present. `vtd_built` is whether this kernel has the VT-d driver.
 ///
-/// | tables          | `vtd` built | state        |
-/// |-----------------|-------------|--------------|
-/// | unreadable      | any         | `Unreadable` |
-/// | IVRS (any DMAR) | any         | `NotDriven`  |
-/// | DMAR, no IVRS   | yes         | `Remapping`  |
-/// | DMAR, no IVRS   | no          | `NotDriven`  |
-/// | neither         | any         | `NoIommu`    |
-pub const fn decide(tables: Option<Tables>, vtd_built: bool) -> Isolation {
+/// | tables          | IOMMU PCI fn | `vtd` built | state        |
+/// |-----------------|--------------|-------------|--------------|
+/// | unreadable      | any          | any         | `Unreadable` |
+/// | any             | yes          | any         | `NotDriven`  |
+/// | IVRS (any DMAR) | no           | any         | `NotDriven`  |
+/// | DMAR, no IVRS   | no           | yes         | `Remapping`  |
+/// | DMAR, no IVRS   | no           | no          | `NotDriven`  |
+/// | neither         | no           | any         | `NoIommu`    |
+pub const fn decide(
+    tables: Option<Tables>,
+    iommu_pci_function: bool,
+    vtd_built: bool,
+) -> Isolation {
     match tables {
         None => Isolation::Unreadable,
+        Some(_) if iommu_pci_function => Isolation::NotDriven,
         Some(Tables { ivrs: true, .. }) => Isolation::NotDriven,
         Some(Tables {
             dmar: true,

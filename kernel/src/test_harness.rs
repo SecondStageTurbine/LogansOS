@@ -49858,6 +49858,21 @@ fn run_dma_isolation() -> ! {
         notice,
         state.arena_only_allowed()
     );
+    // The notice reached the progress console (built in `_none`, which is
+    // the only case with a notice).
+    let on_console = dma_isolation::notice_on_progress_console();
+    serial_println!(
+        "[ kernel ] dma-isolation scenario: notice_on_progress_console={}",
+        on_console
+    );
+    if on_console != expected.needs_notice() {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=notice_not_on_progress_console on_console={}",
+            SCENARIO,
+            on_console
+        );
+        debug_exit(EXIT_FAILURE);
+    }
     if state != expected || notice != expected.needs_notice() {
         serial_println!(
             "NEO_TEST/1 event=FAIL name={} reason=isolation_state state={} expected={} notice={}",
