@@ -1072,6 +1072,14 @@ const DESKTOP_APPS_HANDOFF_DEATH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// PR #15 review item 2, slot reuse: the probe app exits after its first key
 /// (exit 7), is reaped and released, and Arthur opens it again into the same
 /// slot, a new generation; its key reaches the new instance, which exits too.
+///
+/// Each key goes in only once the WM has parked over that generation
+/// (`DESKTOP park set c1g<gen>`), not at the launch line: CP-61's check
+/// (`require_cp61_parked_death`) reads the probe's key, idle and death
+/// after that set. Sent at the launch line, the key could reach the probe
+/// while the WM was still busy (compositing Arthur's answer), so the probe's
+/// lines came before the set and the check read the wrong generation's
+/// (#108's batch red, run 47467086451).
 const DESKTOP_APPS_REUSE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1079,12 +1087,12 @@ const DESKTOP_APPS_REUSE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         b"DESKTOP arthur answer composited round=1",
         b"open probe app\n",
     ),
-    step(b"DESKTOP apps front client=1 via=launch", b"a"),
+    step(b"DESKTOP park set c1g1 f=", b"a"),
     step(
         b"DESKTOP apps client ended client=1 value=7",
         b"open probe app\n",
     ),
-    step(b"DESKTOP apps front client=1 via=launch", b"b"),
+    step(b"DESKTOP park set c1g2 f=", b"b"),
     step(b"DESKTOP apps client ended client=1 value=7", b"again\n"),
 ];
 /// PR #15 review item 3, a flooding client: once the probe app is open,
