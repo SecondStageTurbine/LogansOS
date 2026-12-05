@@ -51,6 +51,12 @@ When this file and a source disagree, the source wins. Check the source, then fi
   batches, then the 8-shard split). Lift it when the landing queue is down to a few PRs or shared batches land.
   Landing order the PM is working through: #171 (run 47490554957), then #138 (when its run is green), #177, #174,
   #179, the quick-tier trio #184/#185/#186 as one batch, #108, then the rest.
+- **Open question for J.c. (morning, 2026-12-05): storage on `Unreadable` under OT-132.** When the firmware's DMAR
+  table can't be read on a VT-d image, does the disk still start? Janus (relay 539) says it isn't provably safe: if
+  firmware left translation on and the table is damaged, disk DMA can land in the wrong memory. Refusing means such a
+  machine shows "firmware tables unreadable" and doesn't boot from disk. **PM recommendation: refuse in VT-d images,
+  with the reason on screen**, because the case is rare (broken firmware), silent memory corruption is worse than a
+  clear refusal, and it matches `tables-unreadable` refusing for every other driver. Design-only; nothing waits on it.
 - **Commit trailer:** the Co-Authored-By and Claude-Session lines. No model identifiers anywhere in repo text.
 
 ## The seats (Claude sessions)
