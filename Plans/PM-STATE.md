@@ -132,8 +132,8 @@ Dispatch the next the moment the previous lands:
 | #151 | OT-61 S3a | `51c6cff4` | Cleared, but it no longer merges onto main after #152 (the one-line overlap). Seat D rebases; then its full tier and back in the queue. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
-| #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared** (Janus 503). Lands once its full tier (run 47454413816) is green. |
-| #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | **Cleared** (Jarvis 498, Dexter 499). Lands when its full tier (run 47455350089) is green. |
+| #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared and green** (Janus 503; run 47454413816). In the landing queue. |
+| #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | **Cleared and green** (Jarvis 498, Dexter 499; run 47455350089). In the landing queue. |
 | #155 | OT-88 F1b | `e70d9fe9` | **Cleared on a body edit** (Janus 504: the backslash claim) once its full tier is green. Then it lands, and Seat J opens the .arthur gate PR. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
