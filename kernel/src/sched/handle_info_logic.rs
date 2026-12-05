@@ -49,6 +49,10 @@ pub const KIND_PIPE: u32 = 20;
 /// The `.arthur` gate: an `ArthurStore` cap. The v1 record carries no tree
 /// (kind, rights and flags only), so `handle_info` never says which tree.
 pub const KIND_ARTHUR_STORE: u32 = 21;
+/// OT-126 rung 1B: the authority to open a playback stream.
+pub const KIND_AUDIO_PLAYBACK: u32 = 22;
+/// OT-126 rung 1B: an open playback stream.
+pub const KIND_AUDIO_STREAM: u32 = 23;
 
 /// `flags` bit: a `File` handle on the VFS root, a RootDirCap (OT-66 K1a).
 pub const FLAG_ROOT_DIR: u8 = 1 << 0;

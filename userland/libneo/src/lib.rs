@@ -39,6 +39,11 @@ use linked_list_allocator::Heap;
 use spin::Mutex;
 
 pub mod action;
+/// OT-126 rung 1B: the audio playback ABI (numbers, `AudioConfigV1`,
+/// selectors), one source with the kernel.
+#[path = "../../../kernel/src/drivers/audio/abi_logic.rs"]
+#[allow(dead_code)]
+pub mod audio_abi;
 #[cfg(feature = "atrium-yield")]
 pub mod atrium_client;
 #[cfg(any(feature = "atrium-configure", test))]
@@ -1648,6 +1653,48 @@ pub fn boot_summary_line(what: &str) -> Option<alloc::string::String> {
 pub fn sys_power(action: u64) -> i64 {
     // SAFETY: SYS_POWER takes two scalars and touches no user memory.
     unsafe { raw3(power_abi::SYS_POWER, action, 0, 0) }
+}
+
+/// OT-126 rung 1B: open a playback stream from the playback cap `cap` with
+/// an `AudioConfigV1`. The new stream handle, or `ENOTSUP` / `EINVAL` /
+/// `EBUSY` / `ENODEV` / `EPERM` / `EBADF`; `ENOSYS` without `audio-hda`.
+pub fn sys_audio_open(cap: u32, config: &[u8; audio_abi::CONFIG_V1_SIZE]) -> i64 {
+    // SAFETY: the kernel reads exactly 32 bytes from `config`.
+    unsafe {
+        raw3(
+            audio_abi::SYS_AUDIO_OPEN,
+            cap as u64,
+            config.as_ptr() as u64,
+            config.len() as u64,
+        )
+    }
+}
+
+/// Queue interleaved S16LE stereo `pcm` (whole frames). Frames taken (at
+/// most one period), or `EAGAIN` when the queue is full.
+pub fn sys_audio_write(stream: u32, pcm: &[u8]) -> i64 {
+    // SAFETY: the kernel reads at most `pcm.len()` bytes (whole frames).
+    unsafe {
+        raw3(
+            audio_abi::SYS_AUDIO_WRITE,
+            stream as u64,
+            pcm.as_ptr() as u64,
+            (pcm.len() / 4) as u64,
+        )
+    }
+}
+
+/// [`audio_abi::ACTION_START`] (needs two queued periods, else `EAGAIN`) or
+/// [`audio_abi::ACTION_STOP`].
+pub fn sys_audio_control(stream: u32, action: u64) -> i64 {
+    // SAFETY: two scalars; no user memory.
+    unsafe { raw3(audio_abi::SYS_AUDIO_CONTROL, stream as u64, action, 0) }
+}
+
+/// One of the `audio_abi::QUERY_*` selectors.
+pub fn sys_audio_query(stream: u32, selector: u64) -> i64 {
+    // SAFETY: two scalars; no user memory.
+    unsafe { raw3(audio_abi::SYS_AUDIO_QUERY, stream as u64, selector, 0) }
 }
 
 /// OT-61 C2.2: the caller's memory account. A `mem-quota` kernel only.
