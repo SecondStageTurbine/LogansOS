@@ -11312,8 +11312,8 @@ mod audio_playback_tests {
     use libneo::audio_abi as abi;
     use libneo::audio_fixture as fixture;
     use libneo::{
-        CapRights, Handle, meta_rights, raw6, sys_audio_control, sys_audio_open, sys_audio_query,
-        sys_audio_write, sys_derive, sys_revoke,
+        CapRights, FileHandle, Handle, meta_rights, raw6, sys_audio_control, sys_audio_open,
+        sys_audio_query, sys_audio_write, sys_close, sys_derive, sys_revoke,
     };
 
     const EPERM: i64 = -1;
@@ -11481,6 +11481,49 @@ mod audio_playback_tests {
         Ok(())
     }
 
+    /// `SYS_CLOSE` ends audio handles (relays 550 item 5, 551 F1): a
+    /// derived stream without REVOKE closes and leaves its parent playing;
+    /// closing the last handle frees the slot, so open, close, open works;
+    /// a derived cap without REVOKE closes too.
+    fn close_legs(cap: u32) -> Result<(), i32> {
+        let s = sys_audio_open(cap, &config());
+        if s < 0 {
+            return expect(80, s, 0);
+        }
+        let s = s as u32;
+        let child = sys_derive(
+            Handle(s),
+            CapRights {
+                meta: meta_rights::USE,
+                semantic: abi::rights::QUERY,
+            },
+        )
+        .map_err(|_| 81)?;
+        expect(82, sys_revoke(child), libneo::EPERM)?;
+        expect(83, sys_close(FileHandle(child.0)), 0)?;
+        expect(84, sys_audio_query(child.0, abi::QUERY_STATE), EBADF)?;
+        expect(85, sys_audio_query(s, abi::QUERY_STATE), 0)?;
+        expect(86, sys_audio_open(cap, &config()), EBUSY)?;
+        expect(87, sys_close(FileHandle(s)), 0)?;
+        expect(88, sys_audio_query(s, abi::QUERY_STATE), EBADF)?;
+        let again = sys_audio_open(cap, &config());
+        if again < 0 {
+            return expect(89, again, 0);
+        }
+        expect(90, sys_close(FileHandle(again as u32)), 0)?;
+        let weak_cap = sys_derive(
+            Handle(cap),
+            CapRights {
+                meta: meta_rights::USE,
+                semantic: abi::rights::SUBMIT,
+            },
+        )
+        .map_err(|_| 91)?;
+        expect(92, sys_close(FileHandle(weak_cap.0)), 0)?;
+        expect(93, sys_audio_open(weak_cap.0, &config()), EBADF)?;
+        Ok(())
+    }
+
     /// Play the whole program: fill the queue, START once it is full, then
     /// keep it fed; wait for every frame to complete, then STOP.
     fn play(s: u32) -> Result<(), i32> {
@@ -11555,6 +11598,7 @@ mod audio_playback_tests {
         // Ending the stream's handle ends its authority at once.
         expect(60, sys_revoke(Handle(s)), 0)?;
         expect(61, sys_audio_query(s, abi::QUERY_STATE), EBADF)?;
+        close_legs(cap)?;
         // A new stream (the old one is gone), granted to a second process
         // without CONTROL; then revoke the cap above it: the stream dies in
         // both processes.
@@ -11600,7 +11644,7 @@ mod audio_playback_tests {
         match run_inner() {
             Ok(()) => {
                 say(
-                    "audio-fixture: refusals=ok program=96000 frames stop=ok revoke=ok cross-process=ok\n",
+                    "audio-fixture: refusals=ok program=96000 frames stop=ok revoke=ok close=ok cross-process=ok\n",
                 );
                 0
             }

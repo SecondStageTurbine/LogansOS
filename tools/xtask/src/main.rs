@@ -6209,6 +6209,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    TestScenario {
+        // OT-126 R1B, Dexter F4: the playback cell with no IOMMU (arena-only
+        // DMA, note 5); the same WAV oracle.
+        name: "audio_hda_playback_arena",
+        feature: "neo-test-audio-hda-playback-arena",
+        user_feature: Some("audio-playback-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R1B, relays 550/551: the revoke bound, the two-CPU
+        // write/revoke race and START after a failed unmute (kernel-side).
+        name: "audio_hda_revoke",
+        feature: "neo-test-audio-hda-revoke",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -13411,7 +13429,9 @@ fn run_test_scenario_with_retries(
                     host_check_neofs_large_write()
                 } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
                     host_check_neofs_grow_write()
-                } else if scenario.name == "audio_hda_playback" {
+                } else if scenario.name == "audio_hda_playback"
+                    || scenario.name == "audio_hda_playback_arena"
+                {
                     host_check_audio_playback(scenario.name)
                 } else if scenario.name == "audio_hda_recovery" {
                     host_check_audio_recovery(scenario.name)
@@ -17750,7 +17770,9 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         // OT-126 rung 1B (design §4.1): QEMU's HDA timers and WAV writer run
         // on the virtual clock; with instruction counting the tone's rate
         // and duration never depend on how fast the host is.
-        "audio_hda_playback" | "audio_hda_recovery" => Some("shift=0,align=off,sleep=off"),
+        "audio_hda_playback" | "audio_hda_playback_arena" | "audio_hda_recovery" => {
+            Some("shift=0,align=off,sleep=off")
+        }
         _ => None,
     }
 }
@@ -18003,7 +18025,10 @@ fn run_qemu_test_invocation(
         ]);
     }
 
-    if scenario.name == "audio_hda_playback" || scenario.name == "audio_hda_recovery" {
+    if scenario.name == "audio_hda_playback"
+        || scenario.name == "audio_hda_playback_arena"
+        || scenario.name == "audio_hda_recovery"
+    {
         // OT-126 rung 1B: the same controller and codec, recorded to a WAV
         // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
         // S16 so the backend never converts. Hermetic: no host sound device.
@@ -20344,6 +20369,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
         "audio_hda_codec_identity"
             | "audio_hda_playback"
             | "audio_hda_recovery"
+            | "audio_hda_revoke"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"

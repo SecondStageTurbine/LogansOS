@@ -7839,6 +7839,18 @@ fn sys_close_impl(fd: u32) -> i64 {
             }
         }
     }
+    // OT-126 R1B (relays 550 item 5, 551 F1): an audio cap or stream
+    // closes from any slot, including the two below that stdin and stdout
+    // otherwise reserve. The last table entry naming a stream kills it
+    // (`release_audio`, after the table and CAP_GRAPH locks).
+    #[cfg(feature = "audio-hda")]
+    if fd <= STDOUT_FD {
+        if let Ok(proc) = current_process_for_syscall() {
+            if process::close_handle(&proc, fd, is_audio).is_ok() {
+                return 0;
+            }
+        }
+    }
     #[cfg(any(feature = "serial-stdin", feature = "usb-hid"))]
     if fd == STDIN_FD {
         return EBADF;
@@ -7876,6 +7888,8 @@ fn sys_close_impl(fd: u32) -> i64 {
         // end wakes both sides: EOF / EPIPE / EBADF).
         #[cfg(feature = "pipe")]
         Handle::Pipe { .. } => true,
+        #[cfg(feature = "audio-hda")]
+        Handle::AudioStream { .. } | Handle::AudioPlayback { .. } => true,
         // PR #15 review item 2 (`close-object-handles`).
         other => closes_object(other),
     });
@@ -7897,6 +7911,12 @@ fn sys_close_impl(fd: u32) -> i64 {
         Ok(_) => 0,
         Err(e) => e,
     }
+}
+
+/// An audio playback cap or stream (OT-126 R1B): both close like a file.
+#[cfg(feature = "audio-hda")]
+fn is_audio(h: &Handle) -> bool {
+    matches!(h, Handle::AudioStream { .. } | Handle::AudioPlayback { .. })
 }
 
 /// PR #15 review item 2: `SYS_CLOSE` also releases a buffer, an input-focus
@@ -10817,6 +10837,13 @@ mod audio {
         };
         match process::install_cap(&proc, handle, Some(cap_id)) {
             Ok(idx) => idx as i64,
+            // Design §3.2: an allocation or budget failure is ENOMEM
+            // (Chad, relay 550 item 1).
+            #[cfg(feature = "obj-quota")]
+            Err(process::InstallCapError::Quota) => {
+                hda::abandon(&obj);
+                ENOMEM
+            }
             Err(_) => {
                 hda::abandon(&obj);
                 EBADF
