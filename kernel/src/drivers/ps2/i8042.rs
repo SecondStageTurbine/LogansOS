@@ -410,13 +410,32 @@ fn aux_bring_up() -> AuxProbe {
     {
         core::hint::spin_loop();
     }
-    let port1_held = command(logic::CMD_DISABLE_PORT1);
-    flush_to_keyboard();
-    let p = aux_probe();
-    if port1_held {
-        let _ = command(logic::CMD_ENABLE_PORT1);
+    // Review #143 re-check: if port 1 can't be held off (`0xAD` never got
+    // through), the probe would read its controller replies with the
+    // keyboard live and could take a key for one. Then AUX is not brought
+    // up at all: port 1 is restored and AUX stays disabled.
+    struct Controller;
+    impl logic::AuxBus for Controller {
+        fn inhibit_port1(&mut self) -> bool {
+            command(logic::CMD_DISABLE_PORT1)
+        }
+        fn release_port1(&mut self) {
+            let _ = command(logic::CMD_ENABLE_PORT1);
+        }
+        fn flush(&mut self) {
+            flush_to_keyboard();
+        }
     }
-    flush_to_keyboard();
+    let p = match logic::aux_bring_up_with(&mut Controller, |_| aux_probe()) {
+        logic::BringUp::Probed(p) => p,
+        logic::BringUp::PortNotInhibited => AuxProbe {
+            port2: "port1-not-inhibited",
+            reset: "not-run",
+            id: None,
+            report: "not-run",
+            irq12: Irq1::NotTried,
+        },
+    };
     PORT_OWNER.store(false, Ordering::Release);
     p
 }

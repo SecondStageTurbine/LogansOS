@@ -358,9 +358,9 @@ fn boot_keys_never_reach_the_first_route() {
 /// 1 and 2: the low 8 bits of X and Y, Y positive up).
 mod ps2_mouse {
     use super::i8042_logic::{
-        CONFIG_PORT1_IRQ, CONFIG_PORT2_CLOCK_OFF, CONFIG_PORT2_IRQ, CONFIG_TRANSLATE, MouseDecoder,
-        MouseEvent, ProbeByte, config_aux_off, config_quiesced, config_running_with_aux,
-        probe_byte, take_aux_reply,
+        AuxBus, BringUp, CONFIG_PORT1_IRQ, CONFIG_PORT2_CLOCK_OFF, CONFIG_PORT2_IRQ,
+        CONFIG_TRANSLATE, MouseDecoder, MouseEvent, ProbeByte, aux_bring_up_with, config_aux_off,
+        config_quiesced, config_running_with_aux, probe_byte, take_aux_reply,
     };
 
     // Status bytes laid out by hand from the 8042 status register: bit 0 OBF,
@@ -414,6 +414,55 @@ mod ps2_mouse {
         let reply = take_aux_reply(stream, |k| keys.push(k), || panic!("no error byte"));
         assert_eq!(reply, None);
         assert_eq!(keys, [0x1E, 0x9E, 0x30]);
+    }
+
+    /// The controller around the AUX probe, scripted: records every call.
+    struct Bus {
+        inhibit_ok: bool,
+        calls: Vec<&'static str>,
+    }
+    impl AuxBus for Bus {
+        fn inhibit_port1(&mut self) -> bool {
+            self.calls.push("inhibit");
+            self.inhibit_ok
+        }
+        fn release_port1(&mut self) {
+            self.calls.push("release");
+        }
+        fn flush(&mut self) {
+            self.calls.push("flush");
+        }
+    }
+
+    /// Review #143 re-check (Janus): the `0xAD` inhibit never gets through
+    /// (IBF stuck). The probe must not run, since its controller replies would
+    /// be read with the keyboard live, and port 1 must be restored.
+    #[test]
+    fn a_failed_port1_inhibit_skips_the_probe_and_restores_port1() {
+        let mut bus = Bus {
+            inhibit_ok: false,
+            calls: Vec::new(),
+        };
+        let r = aux_bring_up_with(&mut bus, |b| {
+            b.calls.push("probe");
+            "live"
+        });
+        assert_eq!(r, BringUp::PortNotInhibited);
+        assert_eq!(bus.calls, ["inhibit", "flush", "release", "flush"]);
+    }
+
+    #[test]
+    fn a_held_port1_is_probed_then_released() {
+        let mut bus = Bus {
+            inhibit_ok: true,
+            calls: Vec::new(),
+        };
+        let r = aux_bring_up_with(&mut bus, |b| {
+            b.calls.push("probe");
+            "live"
+        });
+        assert_eq!(r, BringUp::Probed("live"));
+        assert_eq!(bus.calls, ["inhibit", "flush", "probe", "release", "flush"]);
     }
 
     #[test]

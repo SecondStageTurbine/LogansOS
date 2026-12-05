@@ -331,6 +331,46 @@ pub const fn probe_byte(status: u8, byte: u8) -> ProbeByte {
     }
 }
 
+/// What the AUX bring-up needs from the controller, around the probe itself
+/// (so its order is host-tested; review #143 re-check).
+pub trait AuxBus {
+    /// Disable port 1 (`0xAD`); false when the command could not be sent
+    /// (input buffer never emptied).
+    fn inhibit_port1(&mut self) -> bool;
+    /// Enable port 1 again (`0xAE`), best effort.
+    fn release_port1(&mut self);
+    /// Move every byte already waiting at the controller to the keyboard ring.
+    fn flush(&mut self);
+}
+
+/// How the AUX bring-up ended.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BringUp<P> {
+    /// Port 1 was held off and the probe ran.
+    Probed(P),
+    /// Port 1 could not be inhibited, so the probe never ran: its controller
+    /// replies would have been read with the keyboard live, and a key could be
+    /// taken for a reply. AUX stays disabled; port 1 is restored.
+    PortNotInhibited,
+}
+
+/// The AUX bring-up's order: hold port 1 off, hand what is waiting to the
+/// keyboard, probe, release port 1, hand over again. If port 1 cannot be held
+/// off, the probe does not run: release port 1 (best effort) and flush.
+pub fn aux_bring_up_with<B: AuxBus, P>(bus: &mut B, probe: impl FnOnce(&mut B) -> P) -> BringUp<P> {
+    let held = bus.inhibit_port1();
+    bus.flush();
+    if !held {
+        bus.release_port1();
+        bus.flush();
+        return BringUp::PortNotInhibited;
+    }
+    let p = probe(bus);
+    bus.release_port1();
+    bus.flush();
+    BringUp::Probed(p)
+}
+
 /// Wait for one AUX reply over `reads`, the `(status, byte)` pairs read from
 /// the controller while its output buffer is full. Keyboard bytes go to
 /// `keyboard`, in order; errors to `discard`. Returns the reply, or `None`
