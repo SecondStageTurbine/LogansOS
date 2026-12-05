@@ -358,6 +358,10 @@ login-cut-test = ["login-boot-test"]
 arthur-contained = ["login", "desktop-pointer"]
 # OT-133's boot test: a short model-load floor, for the stalled-`M` leg.
 arthur-stall-test = ["arthur-contained", "lock-boot-test", "desktop-resize"]
+# OT-133's control: the session-start handoff's wait on Arthur stays blocking
+# (as before OT-133). `login_arthur_contained` must FAIL at its handoff leg:
+# Super+L can't lock while the WM waits there.
+arthur-contained-control = ["arthur-stall-test"]
 lock-boot-test = ["login-boot-test"]
 # `login_record_guard` (Dexter #186 item 4): after the account exists, the WM
 # opens the record itself, then spawns a no-caps probe (neo-worker

@@ -4680,6 +4680,8 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // `G`, the load, the handoff, the mailbox, Home's resume, his exit):
         // Super+L locks and draws while he stalls, he is ended at the bound
         // with the screen still locked, and Home is back; then a healthy one.
+        // Control: `arthur-contained-control` as the user feature (must
+        // FAIL at the handoff leg: the WM waits there blocking).
         name: login_scenarios::ARTHUR_CONTAINED_SCENARIO,
         feature: "neo-test-arthur-contained",
         user_feature: Some("arthur-stall-test"),
@@ -9697,6 +9699,15 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-pointer",
             "cap-rooted-open",
         ],
+        // OT-133's control (`login_arthur_contained` must FAIL): the handoff
+        // waits on Arthur blocking, as before.
+        Some("arthur-contained-control") => vec![
+            "arthur-stall-test",
+            "arthur-contained-control",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+        ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
             "arthur-actions-write",
@@ -9880,6 +9891,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("settings-cut-test")
         | Some("arthur-actions-test")
         | Some("arthur-stall-test")
+        | Some("arthur-contained-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
         | Some("desktop-scroll-boot-test")
@@ -10224,7 +10236,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-actions-probe",
         ],
         // OT-133: the same Arthur, stalling where the WM's plan says.
-        Some("arthur-stall-test") => vec![
+        Some("arthur-stall-test") | Some("arthur-contained-control") => vec![
             "desktop-session",
             "desktop-home",
             "desktop-lens",
