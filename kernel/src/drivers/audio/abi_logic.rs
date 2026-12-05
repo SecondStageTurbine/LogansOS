@@ -9,6 +9,19 @@
 //! scoped derive, the root only to the neo-test fixture, ENODEV/ENOTSUP added
 //! at the Linux values). Host-tested in `tools/audio-hda-logic-tests`
 //! against hand-laid bytes that do not come from this file.
+//!
+//! **Handle lifetime (Dexter, relay 551 item 8).** A stream's authority is
+//! its table entries: `SYS_CLOSE` of the last one, a revoke of it or of any
+//! ancestor (the cap it was opened under, or that cap's ancestors), or the
+//! exit of every process holding it ends the stream. A stream granted to
+//! another process outlives its opener's exit until an ancestor is revoked:
+//! the opener's exit re-parents the grant, it doesn't revoke it. A cap or
+//! stream closes like a file, from any slot.
+//!
+//! **Errors from `audio_open`.** EINVAL malformed, ENOTSUP unsupported,
+//! EBUSY another stream open, ENODEV no running controller or route,
+//! EPERM a cap without SUBMIT, EBADF not a playback cap, ENOMEM the
+//! stream's charge would pass the caller's object budget (`obj-quota`).
 
 /// Syscall numbers (collision-checked against `main` and the open PRs on
 /// 2026-12-05). `0x1D4` is reserved for `audio_read` (rung 3) and is not
