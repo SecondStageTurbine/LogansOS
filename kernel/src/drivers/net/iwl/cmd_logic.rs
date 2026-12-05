@@ -17,8 +17,6 @@
 //! so it needs no transmit-power or regulatory decision (see the platform
 //! data note). Active scanning is a later rung.
 
-#![allow(dead_code)] // host-oracled core; the command path is a later rung
-
 /// Command groups (`enum iwl_mvm_command_groups`).
 pub mod group {
     pub const LEGACY: u8 = 0x0;

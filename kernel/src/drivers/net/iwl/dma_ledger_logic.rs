@@ -15,8 +15,6 @@
 //! transport layouts (`ring_logic`); counts are this driver's choices, each
 //! stated with its reason in [`Config`].
 
-#![allow(dead_code)] // host-oracled core; the allocator calls are a later rung
-
 pub const PAGE: u64 = 4096;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

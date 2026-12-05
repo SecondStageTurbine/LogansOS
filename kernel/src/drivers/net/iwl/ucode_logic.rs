@@ -21,8 +21,6 @@
 //! tests use a hand-laid fixture, plus an opt-in check against the real file
 //! when a path to it is supplied.
 
-#![allow(dead_code)] // host-oracled core; the kernel loader is a later rung
-
 /// `kernel-firmware/linux-firmware` commit the pin was taken from.
 pub const PIN_LINUX_FIRMWARE_COMMIT: &str = "f567178d07c4873df35be4c7ae6bf2f3d289e860";
 /// Path of the pinned image inside that tree.

@@ -19,8 +19,6 @@
 //! caller bounces the bytes into a buffer that does not cross), never a
 //! silent split.
 
-#![allow(dead_code)] // host-oracled core; the transport is a later rung
-
 /// Why a ring operation or a DMA range was refused.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RingError {
