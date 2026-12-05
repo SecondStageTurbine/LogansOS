@@ -2073,6 +2073,7 @@ fn arthur_session(
 /// serves them. `Ok(None)`: owed past [`arthur_reply::SETTLE_NS`], or his
 /// channel gone (logged; his failure).
 #[cfg(not(feature = "atrium-apps"))]
+#[inline(never)]
 fn settle_arthur_a(
     scene: &mut Scene,
     #[cfg(feature = "desktop-pointer")] input: (Handle, &home::HomeFocus, &mut bool),
@@ -2104,12 +2105,24 @@ fn settle_arthur_a(
 /// Image A: the wait for Arthur's exit, which can't start with his reply
 /// owed (he waits on it before he exits). Unbounded as before; OT-133
 /// bounds it.
+// Out of line: the log's buffer stays off the session's own frame.
 #[cfg(not(feature = "atrium-apps"))]
+#[inline(never)]
 fn wait_arthur(
     process: libneo::ProcessHandle,
     _settled: arthur_reply::Settled,
 ) -> Result<i32, i64> {
-    sys_wait(process, 0)
+    let exit = sys_wait(process, 0);
+    #[cfg(feature = "arthur-actions-test")]
+    Line::new()
+        .s(b"DESKTOP arthur exited code=")
+        .n(match exit {
+            Ok(code) => code as u64,
+            Err(_) => u64::MAX,
+        })
+        .s(b"\n")
+        .emit();
+    exit
 }
 
 /// PR #15 re-check item 3: the codes of a session's start that are Arthur's
@@ -3020,15 +3033,6 @@ fn arthur_session_turns(
     };
     #[cfg(not(feature = "atrium-apps"))]
     let exit = wait_arthur(process, settled);
-    #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-actions-test"))]
-    Line::new()
-        .s(b"DESKTOP arthur exited code=")
-        .n(match exit {
-            Ok(code) => code as u64,
-            Err(_) => u64::MAX,
-        })
-        .s(b"\n")
-        .emit();
     // OT-127 I0: Arthur's client is gone: it leaves its Workfield.
     #[cfg(feature = "desktop-workfield")]
     if let Err(code) = workfield::released(
