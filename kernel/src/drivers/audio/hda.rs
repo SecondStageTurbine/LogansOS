@@ -568,14 +568,13 @@ impl Controller {
                         return Err(first);
                     }
                 }
-                // Depak #157 note 2: a late answer to the abandoned verb
-                // must not complete the resent one. Fence with what this
-                // codec already answered: its cached identity, or what
-                // `identify` has read of it so far (Chad, relay 550 item
-                // 6). Before even its vendor id is known, the only verb
-                // this codec has been sent is that query itself, so a late
-                // answer is the same answer; any other unfenced verb
-                // refuses recovery.
+                // Depak #157 note 2, Chad relays 550/552: a late answer to
+                // the abandoned verb must not complete the resent one, or the
+                // verb after it. Re-synchronise with what this codec already
+                // answered (its cached identity, or what `identify` has read
+                // of it so far); with nothing known yet, recovery is refused
+                // and the codec's identification fails (the controller is
+                // quarantined, as for a codec that won't answer).
                 let cad = (word >> 28) as u8;
                 let (vendor, revision) = match self.codecs.iter().find(|c| c.cad == cad) {
                     Some(c) => (Some(c.vendor), Some(c.revision)),
@@ -585,15 +584,7 @@ impl Controller {
                     },
                 };
                 let (known, n) = logic::fence_known(vendor, revision);
-                if n == 0 {
-                    let vendor_query =
-                        logic::verb12(cad, 0, logic::VERB_GET_PARAMETER, logic::PARAM_VENDOR_ID);
-                    if Some(word) != vendor_query {
-                        self.quarantine("verb-recovery-unfenced");
-                        return Err(first);
-                    }
-                } else if let Err(e) = logic::fence(&mut bus, &mut self.transport, cad, &known[..n])
-                {
+                if let Err(e) = logic::resync(&mut bus, &mut self.transport, cad, &known[..n]) {
                     self.quarantine(Stage::Verb(e).label());
                     return Err(e);
                 }
