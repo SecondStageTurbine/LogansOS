@@ -4,12 +4,16 @@
 //! its own hue and silhouette, so apps are told apart faster).
 //!
 //! The limit is the room's meaning: a colour that states something must
-//! never be mistaken for an app. So every app hue keeps at least
-//! [`MIN_FROM_RESERVED`] degrees of hue from each [`RESERVED`] colour (the
-//! trust materials, the undo light, Arthur's light), and at least
-//! [`MIN_BETWEEN`] from every other app. Most of the free hue range is green
-//! (between the undo gold and Arthur's cyan), so three apps share that band,
-//! told apart by hue steps of 35 degrees.
+//! never be mistaken for an app, for any owner, colour blind or not. So the
+//! rule is perceptual, not a hue angle: under normal vision and under each
+//! of protanopia, deuteranopia and tritanopia (Machado, Oliveira and
+//! Fernandes 2009, severity 1), every app accent stays at least
+//! [`MIN_FROM_RESERVED`] CIEDE2000 units from every [`RESERVED`] colour, and
+//! those stay [`MIN_RESERVED_APART`] from each other. Under normal vision
+//! the apps are also [`MIN_BETWEEN`] apart. Under a simulation two apps may
+//! come close (the greens do, under protanopia); colour is never what tells
+//! two apps apart, their icon's silhouette and their name are. The checks
+//! live in `colour_vision_tests`.
 //!
 //! The hue goes on the chip's icon accent (today every icon's accent is
 //! Electric Blue). Arthur, the Lens and Install keep the system colour: they
@@ -35,58 +39,56 @@ pub const APPS: [App; 5] = [
     App::Browser,
 ];
 
-/// Each app's accent: HSV(hue, 0.62, 0.92), hues 80, 115, 150, 255, 345.
+/// Each app's accent, in the hue families of the first proposal (lime,
+/// green, teal, violet, rose) with lightness and saturation moved until the
+/// colour-vision check passes: HSV (70, 0.4, 1.0), (135, 0.4, 0.75),
+/// (155, 0.8, 0.75), (290, 0.4, 0.75), (350, 0.9, 0.92).
 pub const fn hue(app: App) -> u32 {
     match app {
-        App::Editor => 0x00BA_EB59,
-        App::Files => 0x0065_EB59,
-        App::Terminal => 0x0059_EBA2,
-        App::Settings => 0x007E_59EB,
-        App::Browser => 0x00EB_597E,
+        App::Editor => 0x00EE_FF99,
+        App::Files => 0x0073_BF86,
+        App::Terminal => 0x0026_BF80,
+        App::Settings => 0x00B3_73BF,
+        App::Browser => 0x00EB_173B,
     }
 }
 
+/// The name under each chip: with the icon, what tells two apps apart.
+pub const fn name(app: App) -> &'static str {
+    match app {
+        App::Editor => "Editor",
+        App::Files => "Files",
+        App::Terminal => "Terminal",
+        App::Settings => "Settings",
+        App::Browser => "Browser",
+    }
+}
+
+/// The untrusted glass over the room's void: `TrustState::Untrusted`'s tint
+/// (frost 96, no vibrancy) over `backdrop::VOID`. The trust KATs check it
+/// against `material::glass`.
+pub const UNTRUSTED_GREY: u32 = 0x0065_6878;
+
 /// The colours that carry meaning in the room, which no app may resemble:
 /// owned and tethered (Electric Blue), denied (magenta), the undo light
-/// (gold) and Arthur's light (cyan, `presence`). Untrusted is a grey, kept
-/// apart by saturation instead ([`MIN_SATURATION`]).
-pub const RESERVED: [(&str, u32); 4] = [
+/// (gold), Arthur's light (cyan, `presence`) and untrusted (grey).
+pub const RESERVED: [(&str, u32); 5] = [
     ("trust: owned and tethered", ELECTRIC_BLUE),
     ("trust: denied", MAGENTA),
     ("the undo light", 0x00F2_C14E),
     ("Arthur's light", 0x0040_E0FF),
+    ("trust: untrusted", UNTRUSTED_GREY),
 ];
 
-pub const MIN_FROM_RESERVED: u32 = 30;
-pub const MIN_BETWEEN: u32 = 30;
-/// Saturation, in hundredths: well above the untrusted grey's 11.
-pub const MIN_SATURATION: u32 = 50;
-
-/// `rgb`'s hue in degrees and saturation in hundredths (HSV), in integers.
-pub fn hue_sat(rgb: u32) -> (u32, u32) {
-    let (r, g, b) = (
-        ((rgb >> 16) & 0xFF) as i32,
-        ((rgb >> 8) & 0xFF) as i32,
-        (rgb & 0xFF) as i32,
-    );
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    if d == 0 {
-        return (0, 0);
-    }
-    let h = if max == r {
-        60 * (g - b) / d
-    } else if max == g {
-        60 * (b - r) / d + 120
-    } else {
-        60 * (r - g) / d + 240
-    };
-    (h.rem_euclid(360) as u32, (d * 100 / max) as u32)
-}
-
-/// The angle between two hues, 0..=180.
-pub fn hue_distance(a: u32, b: u32) -> u32 {
-    let d = a.abs_diff(b) % 360;
-    d.min(360 - d)
-}
+/// CIEDE2000 floors. A difference of about 1 is just noticeable between two
+/// patches side by side; these ask for several times that, since a chip and
+/// a trust light are seldom side by side.
+///
+/// Every app accent from every reserved colour, under every simulation.
+pub const MIN_FROM_RESERVED: f32 = 8.0;
+/// The reserved colours from each other, under every simulation. The floor
+/// is set by the existing pair, Electric Blue and magenta, at 7.3 under
+/// deuteranopia; each trust state also has its own halo shape.
+pub const MIN_RESERVED_APART: f32 = 7.0;
+/// The apps from each other, under normal vision only.
+pub const MIN_BETWEEN: f32 = 6.0;
