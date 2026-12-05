@@ -4,7 +4,6 @@
 
 use pq_core::mldsa87::Hedge;
 use pq_core::{Entropy, EntropyError, Secret};
-use signed_manifest_core::Error;
 use signed_manifest_core::envelope::{
     Envelope, HEADER_LEN, MAX_BODY_LEN, Role, SIGNATURES_LEN, signed_message,
 };
@@ -15,21 +14,42 @@ use signed_manifest_core::release::{
 use signed_manifest_core::root::{ROOT_BODY_LEN, RootMetadata};
 use signed_manifest_core::sign::{SignError, SigningPair, sign, sign_rotation};
 use signed_manifest_core::verify::{Device, TrustedRoot, verify_release};
+use signed_manifest_core::{Error, StackBounds};
 
 use crate::oracle;
+
+const BIG_STACK: usize = 16 << 20;
+
+thread_local! {
+    static STACK: std::cell::Cell<Option<StackBounds>> = const { std::cell::Cell::new(None) };
+}
+
+/// The current test thread's stack bounds; only threads started by [`big`]
+/// have them.
+fn st() -> StackBounds {
+    STACK.get().expect("a signature test must run inside big()")
+}
 
 /// ML-DSA-87 needs more stack than a test thread has by default.
 fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(f)
+        .stack_size(BIG_STACK)
+        .spawn(move || {
+            STACK.set(Some(StackBounds::with_remaining(BIG_STACK - 64 * 1024)));
+            f()
+        })
         .expect("spawn")
         .join()
         .expect("the test thread panicked")
 }
 
 fn pair(ed25519: [u8; 32], mldsa87: [u8; 32]) -> SigningPair {
-    SigningPair::from_seeds(Secret::from_bytes(ed25519), Secret::from_bytes(mldsa87))
+    SigningPair::from_seeds(
+        Secret::from_bytes(ed25519),
+        Secret::from_bytes(mldsa87),
+        st(),
+    )
+    .expect("a fixture pair")
 }
 fn root_a() -> SigningPair {
     pair(oracle::ROOT_A_ED25519_SEED, oracle::ROOT_A_MLDSA87_SEED)
@@ -128,7 +148,7 @@ fn device(installed_sequence: u64, policy_epoch: u32) -> Device<'static> {
 }
 
 fn signed(role: Role, body: &[u8], by: &SigningPair) -> Vec<u8> {
-    sign(role, body, by, Hedge::Deterministic).expect("sign")
+    sign(role, body, by, Hedge::Deterministic, st()).expect("sign")
 }
 
 fn signed_release(manifest: &ReleaseManifest, by: &SigningPair) -> Vec<u8> {
@@ -137,14 +157,14 @@ fn signed_release(manifest: &ReleaseManifest, by: &SigningPair) -> Vec<u8> {
 
 fn anchor() -> TrustedRoot {
     static ROOT: std::sync::LazyLock<TrustedRoot> = std::sync::LazyLock::new(|| {
-        TrustedRoot::anchor(&oracle::root_v1_object()).expect("the fixture root")
+        TrustedRoot::anchor(&oracle::root_v1_object(), st()).expect("the fixture root")
     });
     ROOT.clone()
 }
 
 /// Verify against the fixture root on a device that has release 5 installed.
 fn check(object: &[u8]) -> Result<(), Error> {
-    verify_release(&anchor(), object, &device(5, 1), NOW).map(|_| ())
+    verify_release(&anchor(), object, &device(5, 1), NOW, st()).map(|_| ())
 }
 
 // ---- 1. The byte oracle: bodies -------------------------------------------
@@ -196,7 +216,7 @@ fn hand_laid_objects_match_the_signer_byte_for_byte() {
         let rotation = oracle::root_v2_rotation();
         assert_eq!(rotation.len(), 2 * (16 + 5264 + 4763));
         assert_eq!(
-            sign_rotation(&oracle::root_v2_body(), &root_b(), &root_a()).unwrap(),
+            sign_rotation(&oracle::root_v2_body(), &root_b(), &root_a(), st()).unwrap(),
             rotation
         );
 
@@ -229,7 +249,8 @@ fn the_fixture_verifies() {
     big(|| {
         let root = anchor();
         assert_eq!(root.metadata(), &root_v1());
-        let release = verify_release(&root, &oracle::release_object(), &device(5, 1), NOW).unwrap();
+        let release =
+            verify_release(&root, &oracle::release_object(), &device(5, 1), NOW, st()).unwrap();
         assert_eq!(release.manifest(), &manifest());
         release
             .check_artifact(ArtifactKind::BootImage, b"boot.iso", oracle::BOOT_ISO)
@@ -238,7 +259,7 @@ fn the_fixture_verifies() {
             .check_artifact(ArtifactKind::Kernel, b"kernel", oracle::KERNEL)
             .unwrap();
 
-        let next = root.advance(&oracle::root_v2_rotation()).unwrap();
+        let next = root.advance(&oracle::root_v2_rotation(), st()).unwrap();
         assert_eq!(next.metadata(), &root_v2());
     });
 }
@@ -261,7 +282,7 @@ fn any_altered_byte_is_refused() {
         for position in positions {
             let mut altered = object.clone();
             altered[position] ^= 0x04;
-            let result = verify_release(&root, &altered, &device(5, 1), NOW);
+            let result = verify_release(&root, &altered, &device(5, 1), NOW, st());
             assert!(
                 result.is_err(),
                 "byte {position} altered and still accepted"
@@ -352,12 +373,15 @@ fn roles_are_separate() {
 
         // A release object is not root metadata, whatever its role byte says.
         let release = oracle::release_object();
-        assert_eq!(TrustedRoot::anchor(&release).err(), Some(Error::WrongRole));
+        assert_eq!(
+            TrustedRoot::anchor(&release, st()).err(),
+            Some(Error::WrongRole)
+        );
         let root_as_release = signed(Role::Release, &oracle::root_v1_body(), &root_a());
         let mut relabelled = root_as_release.clone();
         relabelled[10] = 1;
         assert_eq!(
-            TrustedRoot::anchor(&relabelled).err(),
+            TrustedRoot::anchor(&relabelled, st()).err(),
             Some(Error::BadSignature)
         );
 
@@ -380,8 +404,9 @@ fn rollback_epoch_device_and_expiry() {
     big(|| {
         let root = anchor();
         let object = oracle::release_object(); // sequence 7, applies over 3 and up
-        let run =
-            |device: Device<'_>, now| verify_release(&root, &object, &device, now).map(|_| ());
+        let run = |device: Device<'_>, now| {
+            verify_release(&root, &object, &device, now, st()).map(|_| ())
+        };
 
         for installed in [3, 4, 5, 6] {
             assert_eq!(
@@ -427,7 +452,7 @@ fn rollback_epoch_device_and_expiry() {
         open.expires = 0;
         open.min_installed_sequence = 0;
         let open = signed_release(&open, &release_1());
-        assert!(verify_release(&root, &open, &device(0, 0), Some(u64::MAX)).is_ok());
+        assert!(verify_release(&root, &open, &device(0, 0), Some(u64::MAX), st()).is_ok());
     });
 }
 
@@ -435,9 +460,9 @@ fn rollback_epoch_device_and_expiry() {
 fn release_keys_follow_the_root() {
     big(|| {
         let v1 = anchor();
-        let v2 = v1.advance(&oracle::root_v2_rotation()).unwrap();
+        let v2 = v1.advance(&oracle::root_v2_rotation(), st()).unwrap();
         let on = |root: &TrustedRoot, object: &[u8]| {
-            verify_release(root, object, &device(5, 1), NOW).map(|_| ())
+            verify_release(root, object, &device(5, 1), NOW, st()).map(|_| ())
         };
 
         // Under root v2 the first release key is retired.
@@ -499,22 +524,22 @@ fn a_rotation_needs_both_roots_and_both_algorithms() {
         let (by_new, by_old) = halves(&rotation);
         let (ed25519, mldsa87) = slots(ROOT_BODY_LEN);
         let refused = Some(Error::BadSignature);
-        assert!(root.advance(&rotation).is_ok());
+        assert!(root.advance(&rotation, st()).is_ok());
 
         // Only the new root, or only the old one.
         assert_eq!(
-            root.advance(&[by_new.clone(), by_new.clone()].concat())
+            root.advance(&[by_new.clone(), by_new.clone()].concat(), st())
                 .err(),
             refused
         );
         assert_eq!(
-            root.advance(&[by_old.clone(), by_old.clone()].concat())
+            root.advance(&[by_old.clone(), by_old.clone()].concat(), st())
                 .err(),
             refused
         );
         // The two envelopes in the wrong order.
         assert_eq!(
-            root.advance(&[by_old.clone(), by_new.clone()].concat())
+            root.advance(&[by_old.clone(), by_new.clone()].concat(), st())
                 .err(),
             refused
         );
@@ -524,31 +549,34 @@ fn a_rotation_needs_both_roots_and_both_algorithms() {
             let mut mixed_new = by_new.clone();
             mixed_new[slot.clone()].copy_from_slice(&by_old[slot.clone()]);
             assert_eq!(
-                root.advance(&[mixed_new, by_old.clone()].concat()).err(),
+                root.advance(&[mixed_new, by_old.clone()].concat(), st())
+                    .err(),
                 refused
             );
             let mut mixed_old = by_old.clone();
             mixed_old[slot.clone()].copy_from_slice(&by_new[slot.clone()]);
             assert_eq!(
-                root.advance(&[by_new.clone(), mixed_old].concat()).err(),
+                root.advance(&[by_new.clone(), mixed_old].concat(), st())
+                    .err(),
                 refused
             );
         }
 
         // A stranger's pair in place of the old root.
         let body = oracle::root_v2_body();
-        let by_stranger = sign_rotation(&body, &root_b(), &root_c()).unwrap();
-        assert_eq!(root.advance(&by_stranger).err(), refused);
+        let by_stranger = sign_rotation(&body, &root_b(), &root_c(), st()).unwrap();
+        assert_eq!(root.advance(&by_stranger, st()).err(), refused);
 
         // One envelope alone, a third envelope, a trailing byte.
-        assert_eq!(root.advance(&by_new).err(), Some(Error::Malformed));
+        assert_eq!(root.advance(&by_new, st()).err(), Some(Error::Malformed));
         assert_eq!(
-            root.advance(&[rotation.clone(), by_old.clone()].concat())
+            root.advance(&[rotation.clone(), by_old.clone()].concat(), st())
                 .err(),
             Some(Error::Malformed)
         );
         assert_eq!(
-            root.advance(&[rotation.clone(), vec![0]].concat()).err(),
+            root.advance(&[rotation.clone(), vec![0]].concat(), st())
+                .err(),
             Some(Error::Malformed)
         );
 
@@ -557,14 +585,18 @@ fn a_rotation_needs_both_roots_and_both_algorithms() {
         other.policy_epoch = 3;
         let other_by_old = signed(Role::Root, &other.encode(), &root_a());
         assert_eq!(
-            root.advance(&[by_new.clone(), other_by_old].concat()).err(),
+            root.advance(&[by_new.clone(), other_by_old].concat(), st())
+                .err(),
             Some(Error::Malformed)
         );
 
         // The anchor takes one envelope, signed by the pair it names.
-        assert_eq!(TrustedRoot::anchor(&rotation).err(), Some(Error::Malformed));
+        assert_eq!(
+            TrustedRoot::anchor(&rotation, st()).err(),
+            Some(Error::Malformed)
+        );
         let by_wrong_pair = signed(Role::Root, &oracle::root_v1_body(), &root_b());
-        assert_eq!(TrustedRoot::anchor(&by_wrong_pair).err(), refused);
+        assert_eq!(TrustedRoot::anchor(&by_wrong_pair, st()).err(), refused);
     });
 }
 
@@ -572,15 +604,15 @@ fn a_rotation_needs_both_roots_and_both_algorithms() {
 fn a_rotation_moves_one_version_and_nothing_goes_down() {
     big(|| {
         let v1 = anchor();
-        let v2 = v1.advance(&oracle::root_v2_rotation()).unwrap();
+        let v2 = v1.advance(&oracle::root_v2_rotation(), st()).unwrap();
         // From v2 (root B, release pair 2 at key version 2, epoch 2).
         let step = |change: &dyn Fn(&mut RootMetadata)| {
             let mut next = root_v2();
             next.root_version = 3;
             next.root = root_c().public();
             change(&mut next);
-            let rotation = sign_rotation(&next.encode(), &root_c(), &root_b()).unwrap();
-            v2.advance(&rotation).map(|r| r.metadata().clone())
+            let rotation = sign_rotation(&next.encode(), &root_c(), &root_b(), st()).unwrap();
+            v2.advance(&rotation, st()).map(|r| r.metadata().clone())
         };
 
         assert!(step(&|_| {}).is_ok(), "a plain rotation to a new root pair");
@@ -646,19 +678,19 @@ fn a_rotation_moves_one_version_and_nothing_goes_down() {
             let mut next = root_v2();
             next.root_version = 3;
             next.root = root_c().public();
-            sign_rotation(&next.encode(), &root_c(), &root_b()).unwrap()
+            sign_rotation(&next.encode(), &root_c(), &root_b(), st()).unwrap()
         };
         let to_v2 = oracle::root_v2_rotation();
         assert_eq!(
-            v1.advance_all(&[&to_v2, &v3])
+            v1.advance_all(&[&to_v2, &v3], st())
                 .unwrap()
                 .metadata()
                 .root_version,
             3
         );
-        assert!(v1.advance_all(&[&v3, &to_v2]).is_err());
-        assert!(v1.advance(&v3).is_err(), "v1 can't jump to v3");
-        assert_eq!(v1.advance_all(&[]).unwrap(), v1);
+        assert!(v1.advance_all(&[&v3, &to_v2], st()).is_err());
+        assert!(v1.advance(&v3, st()).is_err(), "v1 can't jump to v3");
+        assert_eq!(v1.advance_all(&[], st()).unwrap(), v1);
     });
 }
 
@@ -669,7 +701,7 @@ fn root_metadata_rules() {
             let mut metadata = root_v1();
             change(&mut metadata);
             let object = signed(Role::Root, &metadata.encode(), &root_a());
-            TrustedRoot::anchor(&object).err()
+            TrustedRoot::anchor(&object, st()).err()
         };
         assert_eq!(refused(&|_| {}), None);
         assert_eq!(refused(&|m| m.root_version = 0), Some(Error::Malformed));
@@ -713,7 +745,7 @@ fn root_metadata_rules() {
         bad_key.root.ed25519 = [0xff; 32];
         let object = signed(Role::Root, &bad_key.encode(), &root_a());
         assert_eq!(
-            TrustedRoot::anchor(&object).err(),
+            TrustedRoot::anchor(&object, st()).err(),
             Some(Error::BadSignature)
         );
     });
@@ -928,12 +960,12 @@ fn envelope_rules() {
                 check(&good[..len]).is_err(),
                 "accepted when cut to {len} bytes"
             );
-            assert!(TrustedRoot::anchor(&good[..len]).is_err());
+            assert!(TrustedRoot::anchor(&good[..len], st()).is_err());
         }
         let root = oracle::root_v1_object();
         for len in (0..root.len()).step_by(7) {
             assert!(
-                TrustedRoot::anchor(&root[..len]).is_err(),
+                TrustedRoot::anchor(&root[..len], st()).is_err(),
                 "root cut to {len} bytes"
             );
         }
@@ -941,7 +973,14 @@ fn envelope_rules() {
         // The signer refuses a body no verifier would take.
         let too_long = vec![0u8; MAX_BODY_LEN + 1];
         assert_eq!(
-            sign(Role::Release, &too_long, &release_1(), Hedge::Deterministic).err(),
+            sign(
+                Role::Release,
+                &too_long,
+                &release_1(),
+                Hedge::Deterministic,
+                st()
+            )
+            .err(),
             Some(SignError::BodyTooLong)
         );
     });
@@ -1025,8 +1064,8 @@ fn two_valid_releases_do_not_combine() {
         second.artifacts[1] = artifact(ArtifactKind::Kernel, "kernel", new_kernel);
         let first_object = oracle::release_object();
         let second_object = signed_release(&second, &release_1());
-        let first = verify_release(&root, &first_object, &device(5, 1), NOW).unwrap();
-        let second = verify_release(&root, &second_object, &device(5, 1), NOW).unwrap();
+        let first = verify_release(&root, &first_object, &device(5, 1), NOW, st()).unwrap();
+        let second = verify_release(&root, &second_object, &device(5, 1), NOW, st()).unwrap();
 
         // An artifact from one release is not an artifact of the other.
         assert_eq!(
@@ -1064,8 +1103,14 @@ fn two_valid_releases_do_not_combine() {
 #[test]
 fn artifacts_are_checked_by_length_and_digest() {
     big(|| {
-        let release =
-            verify_release(&anchor(), &oracle::release_object(), &device(5, 1), NOW).unwrap();
+        let release = verify_release(
+            &anchor(),
+            &oracle::release_object(),
+            &device(5, 1),
+            NOW,
+            st(),
+        )
+        .unwrap();
         let boot =
             |bytes: &[u8]| release.check_artifact(ArtifactKind::BootImage, b"boot.iso", bytes);
         let mismatch = Err(Error::ArtifactMismatch);
@@ -1136,6 +1181,7 @@ fn the_signer_uses_its_randomness_and_fails_without_it() {
             &body,
             &release_1(),
             Hedge::Random(&mut Counter(1)),
+            st(),
         )
         .unwrap();
         assert_ne!(
@@ -1153,24 +1199,81 @@ fn the_signer_uses_its_randomness_and_fails_without_it() {
                 Role::Release,
                 &body,
                 &release_1(),
-                Hedge::Random(&mut Broken)
+                Hedge::Random(&mut Broken),
+                st()
             )
             .err(),
             Some(SignError::Primitive(pq_core::Error::Entropy))
         );
         assert!(matches!(
-            SigningPair::generate(&mut Broken),
+            SigningPair::generate(&mut Broken, st()),
             Err(SignError::Primitive(pq_core::Error::Entropy))
         ));
 
         // A generated pair signs what its public half verifies.
-        let fresh = SigningPair::generate(&mut Counter(9)).unwrap();
-        let other = SigningPair::generate(&mut Counter(10)).unwrap();
+        let fresh = SigningPair::generate(&mut Counter(9), st()).unwrap();
+        let other = SigningPair::generate(&mut Counter(10), st()).unwrap();
         let public: PublicPair = fresh.public();
         assert_ne!(public, other.public());
         let mut metadata = root_v1();
         metadata.root = public;
         let object = signed(Role::Root, &metadata.encode(), &fresh);
-        assert_eq!(TrustedRoot::anchor(&object).unwrap().metadata(), &metadata);
+        assert_eq!(
+            TrustedRoot::anchor(&object, st()).unwrap().metadata(),
+            &metadata
+        );
+    });
+}
+
+// ---- Stack ---------------------------------------------------------------------
+
+/// With too little stack, every verifying entry point says so before reading
+/// the object, and never calls it a bad signature. The signer refuses too.
+#[test]
+fn too_little_stack_is_an_error_of_its_own() {
+    big(|| {
+        let root = anchor();
+        let object = oracle::release_object();
+        let rotation = oracle::root_v2_rotation();
+        let body = oracle::release_body();
+        let release = release_1();
+        let small = StackBounds::with_remaining(64 * 1024);
+        let refused = Some(Error::StackTooSmall);
+
+        assert_eq!(
+            TrustedRoot::anchor(&oracle::root_v1_object(), small).err(),
+            refused
+        );
+        assert_eq!(root.advance(&rotation, small).err(), refused);
+        assert_eq!(root.advance_all(&[&rotation], small).err(), refused);
+        assert_eq!(
+            verify_release(&root, &object, &device(5, 1), NOW, small).err(),
+            refused
+        );
+        // Garbage in, same answer: the stack is checked before the object.
+        assert_eq!(
+            verify_release(&root, b"junk", &device(5, 1), NOW, small).err(),
+            refused
+        );
+        assert_eq!(TrustedRoot::anchor(b"junk", small).err(), refused);
+
+        let stack_error = Some(SignError::Primitive(pq_core::Error::StackTooSmall));
+        assert_eq!(
+            sign(Role::Release, &body, &release, Hedge::Deterministic, small).err(),
+            stack_error
+        );
+        assert!(matches!(
+            SigningPair::from_seeds(
+                Secret::from_bytes([1; 32]),
+                Secret::from_bytes([2; 32]),
+                small
+            ),
+            Err(SignError::Primitive(pq_core::Error::StackTooSmall))
+        ));
+
+        // The published budget is enough.
+        let enough =
+            StackBounds::with_remaining(signed_manifest_core::verify::STACK_BYTES + 16 * 1024);
+        assert!(verify_release(&root, &object, &device(5, 1), NOW, enough).is_ok());
     });
 }
