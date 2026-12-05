@@ -95,7 +95,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 507.**
+**Next relay number: 509.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -107,6 +107,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
+
+| 507 | Atlas | #168 EHCI E1 code review | queued |
+| 508 | Depak | #168 containment read | queued |
 
 Relays 441-506 returned and are banked; the relay queue has each verdict.
 
