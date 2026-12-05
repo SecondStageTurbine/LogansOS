@@ -813,8 +813,14 @@ driver being built, which of the three vectors it touches and the guard:
 - **The machine exposes no IOMMU at all** (no DMAR and no IVRS, as on the Lenovo 80E3): a driver may run its DMA
   under (c1) alone, the fenced arena. This already held for USB there; it now holds for audio and later drivers too.
   The OS says so once, plainly, in the boot log and in Settings ("this machine can't isolate devices from memory").
-- **An IOMMU is present but we have no driver for it, or its tables are ambiguous:** refuse, as before. Absence is
-  the only case relaxed, and it's decided from the firmware tables, never from a build flag.
+- **An IOMMU is present but not driven (`iommu-not-driven`; J.c., 2026-12-05):** treated like "no IOMMU at all": a
+  driver may run its DMA under the fenced arena alone, with the same plain notice. Today this covers every modern AMD
+  machine (we have no AMD-Vi driver) and, until OT-132 lands, Intel machines too (no shipped image turns VT-d on).
+  J.c.'s conditions: the notice stays until OT-132 (Intel) and the AMD-Vi work (backlog B-4) actually close the gap,
+  and this rule is **revisited the moment either lands**: it is not permanent policy.
+- **The firmware tables are unreadable or ambiguous (`tables-unreadable`):** refuse, as before. Only presence-but-
+  undriven and true absence are relaxed, and both are decided from the firmware tables and PCI, never from a build
+  flag.
 - We claim the full I-14 guarantee only on machines that provide (c2). The ledger row and any product text say so.
 
 This rule exists because the integrity of the containment boundary must precede the
