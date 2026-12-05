@@ -95,7 +95,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 494.**
+**Next relay number: 496.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -104,6 +104,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
+
+| 494 | Chad | #155 round-3 re-check at `86d09cc9` | queued |
+| 495 | Janus (Daybreak Blue) | #155 round-3 security re-read | queued |
 
 Relays 441-493 returned and are banked; the relay queue has each verdict.
 
@@ -132,7 +135,7 @@ Dispatch the next the moment the previous lands:
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
 | #143 | OT-123 PS/2 mouse | `29215aab` | **Fixing** (Janus 484): one edge left, a failed initial inhibit. |
 | #139 | OT-122 seed path (OT-129 rung 0a) | `3e5c599f` | **Fixing** (Jarvis 486, Dexter 487): reach the permanent health thresholds; the boot gate must never test a stale ISO; state the hypervisor threat as out of scope. |
-| #155 | OT-88 F1b | `68bf337c` | **Fixing, round 3** (Chad 490, Janus 491): report a reopen after Files' own create unless provably the same folder; refuse the reserved names; refuse or escape U+2028/U+2029; Arthur's replies through the catalog; two body claims; the copy leg compares bytes. |
+| #155 | OT-88 F1b | `86d09cc9` | Round-3 fixes in; full tier running. **Relays 494** (Chad) and **495** (Janus, security), queued in parallel with the run. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #165 (the no-IOMMU rule in the Lenovo THINK and runbook, docs), #133 (the Workfield, `e012d2f9`, 22:12 UTC), #154 (`arthur-view-core`, `51789ff3`, 20:05 UTC), #161 (Seat M's Home and Spine note, `f3881a96`), #156 and #160 (two design docs: the clipboard, the kernel gate for Arthur's private tree; `74ffc961`), #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
