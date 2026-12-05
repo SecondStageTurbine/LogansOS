@@ -129,7 +129,7 @@ Dispatch the next the moment the previous lands:
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
 | #168, #169, #170 | OT-123 EHCI E1 (controller), E2 (high-speed hubs), E3 (split transactions); stacked drafts (Seat K) | `014b2eee`, `dc1ab1e6`, `c4117414` | E1's full tier running. Reviews queued as each is green; each rebases as the one below lands. No QEMU coverage of the hub or split path; the first proof is the Lenovo. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
-| #151 | OT-61 S3a | `51c6cff4` | Cleared, but it no longer merges onto main after #152 (the one-line overlap). Seat D rebases; then its full tier and back in the queue. |
+| #151 | OT-61 S3a | `51c6cff4` | Rebased by Seat D onto `4e19dfb3` as `bfcaa71f` on `claude/ot61-s3-render-loop-rebased` (the session refused a force-push). It needed the one-line test-list merge and one moved row in `VENDORED.md` (PM checked: no re-review). Seat D opens a new PR from that branch and closes #151; the new PR takes its place in the queue (run 47469575395). |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
 | #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared and green** (Janus 503; run 47454413816). In the landing queue. |
