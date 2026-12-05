@@ -192,6 +192,10 @@ desktop-session = ["atrium-input-routing", "usb-hid-mouse", "ps2-keyboard"]
 # events, delivered through the same focus path. Coexists with USB HID. On in
 # `desktop-session`; off ⇒ not compiled, bit-for-bit today.
 ps2-keyboard = []
+# OT-123 item 2(c): the i8042 AUX port as a standard PS/2 mouse (the Lenovo
+# 80E3's touchpad, in its PS/2 fallback mode). OFF => port 2 stays disabled,
+# exactly as before (the kill-switch).
+ps2-mouse = ["ps2-keyboard"]
 # Software key auto-repeat (`atrium/key_repeat_logic.rs`) for every keyboard
 # (i8042 and USB HID): after 500 ms held, 30 repeats a second, sent as the
 # key's press with flag bit 1 (`KEY_REPEAT`). Ends on release, another key, a
@@ -960,6 +964,7 @@ neo-test-usb-hid-mouse = ["neo-test", "usb-hid-mouse"]
 # set 1) and must FAIL the decode.
 neo-test-ps2-keyboard = ["neo-test", "ps2-keyboard", "atrium-input-routing"]
 neo-test-ps2-keyboard-control = ["neo-test-ps2-keyboard"]
+neo-test-ps2-mouse = ["neo-test", "ps2-mouse", "atrium-input-routing"]
 # Key auto-repeat: Backspace held 1.5 s in QEMU's PS/2 keyboard (HMP
 # `sendkey backspace 1500`) must give one press, repeats (none before 500 ms,
 # at least 3 ticks apart) and one release, with nothing after the release;
