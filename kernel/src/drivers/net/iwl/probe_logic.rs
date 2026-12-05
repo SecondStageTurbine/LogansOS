@@ -225,6 +225,17 @@ pub fn fw_prefix(c: &Csrs, out: &mut [u8; 32]) -> Option<usize> {
     Some(n)
 }
 
+/// The 32-bit config-space value that writes PCI COMMAND (offset 0x04)
+/// without touching STATUS (offset 0x06), which shares its dword.
+///
+/// CF8/CFC config access is a dword at a time here, and STATUS's error bits
+/// are write-one-to-clear: replaying the STATUS half that was just read would
+/// clear any error bit firmware left set. Its other bits are read-only, so a
+/// zero upper half changes nothing in STATUS.
+pub fn command_dword(command: u16) -> u32 {
+    command as u32
+}
+
 /// The PCI power state from PMCSR bits 1:0.
 pub fn pm_state(pmcsr: Option<u16>) -> &'static str {
     match pmcsr.map(|v| v & 3) {

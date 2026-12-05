@@ -412,3 +412,106 @@ fn every_truncation_is_total() {
         .collect();
     assert_eq!(ok, vec![268, 464]);
 }
+
+/// Insert `bytes` at `at` and rewrite the listed length fields (each at a
+/// TLV's length offset, i.e. its header + 4) with new values.
+fn with_insert(at: usize, bytes: &[u8], lens: &[(usize, u32)]) -> Vec<u8> {
+    let mut v = FIXTURE[..at].to_vec();
+    v.extend_from_slice(bytes);
+    v.extend_from_slice(&FIXTURE[at..]);
+    for &(off, len) in lens {
+        put32(&mut v, off, len);
+    }
+    v
+}
+
+#[test]
+fn pnvm_stream_is_validated_to_its_end() {
+    // Relay 511's case: after the last valid block, a PNVM_SKU claiming
+    // 0xffff_ffff bytes, with PNVM_DATA (length at 272) grown to hold its
+    // header. The outer TLV is well framed; the inner one overruns.
+    let v = with_insert(464, &[0x40, 0, 0, 0, 0xff, 0xff, 0xff, 0xff], &[(272, 196)]);
+    assert_eq!(
+        validate(&v),
+        Err(UcodeError::TlvOverrun {
+            at: 464,
+            ty: 64,
+            len: 0xffff_ffff
+        })
+    );
+    // selection of an earlier, valid SKU refuses too: it checks the whole stream first
+    let span = Span { off: 276, len: 196 };
+    assert_eq!(
+        pnvm_select(&v, span, [1, 0, 0], 0x048, 0x113),
+        Err(PnvmError::Tlv(UcodeError::TlvOverrun {
+            at: 464,
+            ty: 64,
+            len: 0xffff_ffff
+        }))
+    );
+    assert!(pnvm_blocks(&v, span, |_| {}).is_err());
+}
+
+#[test]
+fn pnvm_fixed_lengths() {
+    // PNVM_SKU (at 276, length at 280) grown to 16 bytes
+    let v = with_insert(296, &[0; 4], &[(280, 16), (272, 192)]);
+    assert_eq!(
+        validate(&v),
+        Err(UcodeError::BadTlvLen {
+            at: 276,
+            ty: 64,
+            len: 16
+        })
+    );
+    // PNVM_VERSION (at 356, length at 360) grown to 8 bytes
+    let v = with_insert(368, &[0; 4], &[(360, 8), (272, 192)]);
+    assert_eq!(
+        validate(&v),
+        Err(UcodeError::BadTlvLen {
+            at: 356,
+            ty: 62,
+            len: 8
+        })
+    );
+    // HW_TYPE (at 296, length at 300): 12 bytes, the pinned image's form, is accepted
+    let v = with_insert(308, &[0, 0, 0, 0, 1, 0, 0, 0], &[(300, 12), (272, 196)]);
+    assert!(validate(&v).is_ok());
+    // ... 8 bytes is not
+    let v = with_insert(308, &[0; 4], &[(300, 8), (272, 192)]);
+    assert_eq!(
+        validate(&v),
+        Err(UcodeError::BadTlvLen {
+            at: 296,
+            ty: 58,
+            len: 8
+        })
+    );
+}
+
+#[test]
+fn pnvm_structure() {
+    // a TLV before the first PNVM_SKU
+    let mut b = FIXTURE;
+    put32(&mut b, 276, 0x99);
+    assert_eq!(
+        validate(&b),
+        Err(UcodeError::PnvmOrphanTlv { at: 276, ty: 0x99 })
+    );
+    // the last block's HW_TYPE (at 436) turned into an unknown TLV: no HW type
+    let mut b = FIXTURE;
+    put32(&mut b, 436, 0x99);
+    assert_eq!(
+        validate(&b),
+        Err(UcodeError::PnvmBlockIncomplete { sku_at: 416 })
+    );
+    // the last block's only chunk (at 448) turned into an unknown TLV: no chunk
+    let mut b = FIXTURE;
+    put32(&mut b, 448, 0x99);
+    assert_eq!(
+        validate(&b),
+        Err(UcodeError::PnvmBlockIncomplete { sku_at: 416 })
+    );
+    // the fixture itself: three blocks
+    assert_eq!(pnvm_check(&FIXTURE, Span { off: 276, len: 188 }), Ok(3));
+}

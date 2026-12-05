@@ -31319,13 +31319,13 @@ fn run_iwl_be211_absent() -> ! {
     // Firmware may leave memory decode off; start the stand-in there, with
     // bus mastering off too.
     let start = original & !((1 << 1) | pci::COMMAND_BUS_MASTER);
-    pci::config_write16(dev, 0x04, start);
+    iwl::write_command(dev, start);
     let admits_before = crate::drivers::dma_arena::fence_admits();
     // The rtl8139's MMIO registers are BAR1 (BAR0 is its I/O window).
     let got = iwl::read_csrs(dev, 1);
     let after = pci::config_read16(dev, 0x04);
     let admits = crate::drivers::dma_arena::fence_admits() - admits_before;
-    pci::config_write16(dev, 0x04, original);
+    iwl::write_command(dev, original);
     serial_println!(
         "IWLABSENT start={:#06x} after={:#06x} read={:?} fence_admits={}",
         start,

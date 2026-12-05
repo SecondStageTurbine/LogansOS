@@ -206,3 +206,21 @@ fn platform_presence_scan() {
     };
     assert!(platform_lines(&all)[1].as_str().len() <= 80);
 }
+
+#[test]
+fn command_write_never_replays_status() {
+    // The dword written at config offset 0x04: COMMAND in bits 15:0,
+    // STATUS in bits 31:16. STATUS bits 8, 11-15 are write-one-to-clear,
+    // so the upper half must be zero whatever COMMAND is.
+    assert_eq!(command_dword(0x0406), 0x0000_0406);
+    assert_eq!(command_dword(0x0402), 0x0000_0402);
+    assert_eq!(command_dword(0xffff), 0x0000_ffff);
+    for c in [0u16, 1, 2, 4, 0x400, 0x0507, 0xffff] {
+        assert_eq!(
+            command_dword(c) >> 16,
+            0,
+            "STATUS half for COMMAND {c:#06x}"
+        );
+        assert_eq!(command_dword(c) as u16, c);
+    }
+}

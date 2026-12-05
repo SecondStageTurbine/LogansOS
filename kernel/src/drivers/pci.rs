@@ -971,8 +971,13 @@ pub fn config_read32(dev: Device, offset: u8) -> u32 {
     config_read_u32(dev.bus, dev.device, dev.function, offset)
 }
 
-/// Write a 32-bit config register of `dev`. See [`config_read32`].
-#[cfg(any(feature = "i2c-hid-touchpad", feature = "usb-ehci"))]
+/// Write a 32-bit config register of `dev`. See [`config_read32`]. Also the
+/// BE211 probe's COMMAND write (a dword with a zero STATUS half).
+#[cfg(any(
+    feature = "i2c-hid-touchpad",
+    feature = "usb-ehci",
+    feature = "iwl-be211-probe"
+))]
 pub fn config_write32(dev: Device, offset: u8, value: u32) {
     config_write_u32(dev.bus, dev.device, dev.function, offset, value)
 }

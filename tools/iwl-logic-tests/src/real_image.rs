@@ -102,6 +102,8 @@ fn pinned_file_matches_the_parser_and_the_ledger() {
     );
 
     // eight PNVM SKU blocks, every one for SC (0x048) + WH (0x113), two chunks each
+    // the whole embedded stream passes the strict check (validate ran it too)
+    assert_eq!(pnvm_check(&b, i.pnvm.unwrap()), Ok(8));
     let mut blocks = Vec::new();
     pnvm_blocks(&b, i.pnvm.unwrap(), |x| blocks.push(x)).unwrap();
     assert_eq!(blocks.len(), 8);

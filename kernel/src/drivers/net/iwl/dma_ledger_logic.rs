@@ -122,11 +122,13 @@ pub struct FwFootprint {
 /// The driver's choices.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Config {
-    /// RX descriptors (and buffers) on the default queue. The reference
-    /// driver uses 8192 for this part; the ring size is told to the device
-    /// as log2, so a smaller power of two is encodable. Whether the
-    /// firmware accepts it is a hardware question (trap T-R5).
+    /// RX descriptors per RX queue (the ring size). The reference driver
+    /// uses 8192 for this part (WH's 4096 doubled for AX210 and later).
     pub num_rbds: u64,
+    /// RX queues. Each has its own free/used rings and status word. This
+    /// driver's first rungs use one (the default queue); the reference
+    /// driver uses up to 16 (`IWL_MAX_RX_HW_QUEUES`) for RSS.
+    pub rx_queues: u64,
     /// Receive buffer size (4 KiB is the reference default).
     pub rb_bytes: u64,
     /// Command-queue slots (`max(32, min_txq_size=128)` = 128).
@@ -136,18 +138,45 @@ pub struct Config {
     pub cmd_buf_bytes: u64,
 }
 
+/// The reference driver's RX buffer accounting (L `iwl-fh.h` `RX_POOL_SIZE`,
+/// `pcie/rx.c` pool set-up): the default queue is filled with `N - 1`
+/// buffers, and its background allocator holds `RX_CLAIM_REQ_ALLOC -
+/// RX_POST_REQ_ALLOC` = 8 - 2 = 6 more per RX queue. The ledger counts the
+/// same, so its peak is not an underestimate of what the firmware was
+/// tested with.
+pub const ALLOCATOR_EXTRA_PER_QUEUE: u64 = 6;
+
 impl Config {
-    /// The reference driver's numbers: 8192 × 4 KiB RX.
+    /// Peak RX buffers: `num_rbds - 1 + rx_queues * 6`.
+    pub fn rx_buffers(&self) -> u64 {
+        self.num_rbds - 1 + self.rx_queues * ALLOCATOR_EXTRA_PER_QUEUE
+    }
+
+    /// Reference parity on one RX queue: 8192 × 4 KiB. **The justified
+    /// default**: the ring size is the reference driver's for this part.
     pub const PARITY: Config = Config {
         num_rbds: 8192,
+        rx_queues: 1,
         rb_bytes: 4096,
         cmdq_slots: 128,
         cmd_buf_bytes: 2048,
     };
-    /// A first-rung option: 512 × 4 KiB RX. Smaller arena; needs proof on
-    /// silicon that the firmware accepts a 512-entry completion ring.
-    pub const SMALL_RX: Config = Config {
+    /// The reference driver's upper bound: 16 RX queues of 8192.
+    pub const PARITY_16Q: Config = Config {
+        num_rbds: 8192,
+        rx_queues: 16,
+        rb_bytes: 4096,
+        cmdq_slots: 128,
+        cmd_buf_bytes: 2048,
+    };
+    /// **CONDITIONAL, not justified for use** (relay 511 finding 4): 512 ×
+    /// 4 KiB on one queue. The ring size is encodable (it is sent as log2),
+    /// but no source and no hardware run shows this firmware accepts a
+    /// 512-entry completion ring. Do not size an arena from it until one of
+    /// those does (trap R5).
+    pub const SMALL_RX_CONDITIONAL: Config = Config {
         num_rbds: 512,
+        rx_queues: 1,
         rb_bytes: 4096,
         cmdq_slots: 128,
         cmd_buf_bytes: 2048,
@@ -240,15 +269,15 @@ pub fn first_rungs(fw: &FwFootprint, cfg: &Config) -> [Item; 14] {
             life: Runtime,
         },
         Item {
-            name: "rx free+used rings, status",
+            name: "rx free+used rings, status (per queue)",
             bytes: cfg.num_rbds * 16 + cfg.num_rbds * 4 + 4,
-            count: 1,
+            count: cfg.rx_queues,
             life: Runtime,
         },
         Item {
             name: "rx buffers",
             bytes: cfg.rb_bytes,
-            count: cfg.num_rbds,
+            count: cfg.rx_buffers(),
             life: Runtime,
         },
     ]

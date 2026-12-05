@@ -165,6 +165,19 @@ pub enum UcodeError {
     UnexpectedInitImage {
         at: usize,
     },
+    /// Embedded PNVM: a TLV before the first `PNVM_SKU`.
+    PnvmOrphanTlv {
+        at: usize,
+        ty: u32,
+    },
+    /// Embedded PNVM: a block without a `HW_TYPE` or without any chunk.
+    PnvmBlockIncomplete {
+        sku_at: usize,
+    },
+    /// Embedded PNVM: more than 64 chunks in one block.
+    PnvmTooManyChunks {
+        at: usize,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -512,6 +525,9 @@ pub fn validate(b: &[u8]) -> Result<ImageInfo, UcodeError> {
     }
     info.version = v;
     info.iml = iml.ok_or(UcodeError::MissingIml)?;
+    if let Some(p) = pnvm {
+        pnvm_check(b, p)?;
+    }
     info.pnvm = pnvm;
     info.cmd_versions = cmdv;
     info.phy_sku = phy;
@@ -642,9 +658,92 @@ pub struct PnvmBlock {
     pub chunk_bytes: usize,
 }
 
+/// The fixed payload lengths inside the embedded PNVM. `HW_TYPE` carries
+/// the MAC type and RF type (2 × u16) that are read; the pinned image's
+/// `HW_TYPE` TLVs are 12 bytes (those two fields, then two more words), so
+/// exactly 4 or 12 is accepted.
+pub const PNVM_SKU_LEN: usize = 12;
+pub const PNVM_VERSION_LEN: usize = 4;
+pub fn hw_type_len_ok(n: usize) -> bool {
+    n == 4 || n == 12
+}
+
+/// Validate the whole embedded PNVM stream, to its end, before anything
+/// reads it: strict TLV framing (as for the outer stream), a `PNVM_SKU` first,
+/// the fixed lengths above, every chunk 1 byte to 32 KiB, at most 64 chunks
+/// per block, and every block with a `HW_TYPE` and at least one chunk.
+/// Returns the number of blocks. [`validate`] runs this; [`pnvm_blocks`] and
+/// [`pnvm_select`] run it again, so neither acts on an unchecked stream.
+pub fn pnvm_check(b: &[u8], pnvm: Span) -> Result<usize, UcodeError> {
+    let mut blocks = 0usize;
+    // (sku_at, has_hw, chunks) of the open block
+    let mut cur: Option<(usize, bool, usize)> = None;
+    let close = |c: Option<(usize, bool, usize)>| -> Result<(), UcodeError> {
+        match c {
+            Some((sku_at, hw, n)) if !hw || n == 0 => {
+                Err(UcodeError::PnvmBlockIncomplete { sku_at })
+            }
+            _ => Ok(()),
+        }
+    };
+    let bad = |t: &Tlv<'_>| UcodeError::BadTlvLen {
+        at: t.at,
+        ty: t.ty,
+        len: t.data.len() as u32,
+    };
+    for t in TlvIter::new(pnvm.of(b), pnvm.off) {
+        let t = t?;
+        if t.ty == ty::PNVM_SKU {
+            if t.data.len() != PNVM_SKU_LEN {
+                return Err(bad(&t));
+            }
+            close(cur.take())?;
+            cur = Some((t.at, false, 0));
+            blocks += 1;
+            continue;
+        }
+        let Some(c) = cur.as_mut() else {
+            return Err(UcodeError::PnvmOrphanTlv { at: t.at, ty: t.ty });
+        };
+        match t.ty {
+            ty::HW_TYPE => {
+                if !hw_type_len_ok(t.data.len()) {
+                    return Err(bad(&t));
+                }
+                c.1 = true;
+            }
+            ty::PNVM_VERSION if t.data.len() != PNVM_VERSION_LEN => return Err(bad(&t)),
+            ty::SEC_RT => {
+                if t.data.len() < 4 {
+                    return Err(UcodeError::SectionNoOffset { at: t.at });
+                }
+                if le32(t.data, 0) == PNVM_SEP {
+                    continue;
+                }
+                let n = t.data.len() - 4;
+                if n == 0 {
+                    return Err(UcodeError::SectionEmpty { at: t.at });
+                }
+                if n > MAX_SECTION_BYTES {
+                    return Err(UcodeError::SectionTooBig { at: t.at, len: n });
+                }
+                if c.2 == MAX_PNVM_CHUNKS {
+                    return Err(UcodeError::PnvmTooManyChunks { at: t.at });
+                }
+                c.2 += 1;
+            }
+            // Other TLV types (e.g. MEM_DESC) are framed and skipped.
+            _ => {}
+        }
+    }
+    close(cur)?;
+    Ok(blocks)
+}
+
 /// Walk the blocks of a PNVM payload. `pnvm` is the span from
 /// [`ImageInfo::pnvm`]; `f` sees each block in order.
 pub fn pnvm_blocks(b: &[u8], pnvm: Span, mut f: impl FnMut(PnvmBlock)) -> Result<(), PnvmError> {
+    pnvm_check(b, pnvm)?;
     let mut cur: Option<PnvmBlock> = None;
     for t in TlvIter::new(pnvm.of(b), pnvm.off) {
         let t = t?;
@@ -716,6 +815,7 @@ pub fn pnvm_select(
     if sku == [0, 0, 0] {
         return Err(PnvmError::NoSkuRequested);
     }
+    pnvm_check(b, pnvm)?;
     let mut sel = PnvmSelection {
         sku_at: 0,
         version: None,

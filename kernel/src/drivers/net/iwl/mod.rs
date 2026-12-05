@@ -10,7 +10,8 @@
 //!   PMCSR (the capability list walk is reads only).
 //! - PCI COMMAND, at most two writes, and only when firmware left memory
 //!   decode off: set MEMORY (bit 1) before the CSR reads, then write the
-//!   original value back. I/O decode and BUS MASTER are never set: the
+//!   original value back. Each is a dword write of COMMAND with a zero STATUS
+//!   half, so STATUS's write-one-to-clear error bits are never cleared. I/O decode and BUS MASTER are never set: the
 //!   device can start no DMA because of this probe.
 //! - Four 32-bit MMIO reads through BAR0: `CSR_HW_IF_CONFIG` (0x000),
 //!   `CSR_GP_CNTRL` (0x024), `CSR_HW_REV` (0x028), `CSR_HW_RF_ID` (0x09c).
@@ -59,6 +60,14 @@ fn say(line: &str) {
     LINES.lock().push(String::from(line));
 }
 
+/// Write PCI COMMAND as a whole dword whose STATUS half is zero
+/// ([`probe_logic::command_dword`]), so no write-one-to-clear STATUS bit is
+/// cleared. `pci::config_write16` read-modify-writes the dword and would
+/// replay STATUS (relay 511 finding 1).
+pub fn write_command(dev: pci::Device, command: u16) {
+    pci::config_write32(dev, COMMAND, probe_logic::command_dword(command));
+}
+
 /// Read the four identity CSRs through memory BAR `bar` of `dev`, with
 /// memory decode on for the reads only. Returns the words and whether this
 /// call had to set the decode bit. `None` if the BAR cannot be mapped.
@@ -70,7 +79,7 @@ pub fn read_csrs(dev: pci::Device, bar: u8) -> Option<(Csrs, bool)> {
     let cmd = pci::config_read16(dev, COMMAND);
     let set = cmd & CMD_MEMORY == 0;
     if set {
-        pci::config_write16(dev, COMMAND, cmd | CMD_MEMORY);
+        write_command(dev, cmd | CMD_MEMORY);
     }
     let csrs = pci::map_bar_region(dev, bar, 0, 0x1000).map(|v| {
         let base = v.as_u64();
@@ -86,7 +95,7 @@ pub fn read_csrs(dev: pci::Device, bar: u8) -> Option<(Csrs, bool)> {
         }
     });
     if set && !cfg!(feature = "neo-test-iwl-be211-absent-control") {
-        pci::config_write16(dev, COMMAND, cmd);
+        write_command(dev, cmd);
     }
     csrs.map(|c| (c, set))
 }

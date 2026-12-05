@@ -41,8 +41,11 @@ compiled into the kernel; the rung that loads firmware will mount them.
 **What it touches, exactly.** PCI config reads (vendor/device/class from the bus scan,
 COMMAND, BAR0 and its high half when 64-bit, subsystem ids, the PM capability walk and
 PMCSR). At most two config writes: when firmware left memory decode off, COMMAND gets the
-MEMORY bit for the reads and is then written back to the value read. I/O decode and bus
-mastering are never set. Four 32-bit MMIO reads through BAR0: `CSR_HW_IF_CONFIG` (0x000),
+MEMORY bit for the reads and is then written back to the value read. Each write is the
+dword at 0x04 with COMMAND in the low half and **zero in the STATUS half** (relay 511
+finding 1). STATUS shares that dword, and its error bits are write-one-to-clear, so
+replaying what was read would clear them. `config_write16` read-modify-writes the dword and
+replays STATUS, so the probe doesn't use it. I/O decode and bus mastering are never set. Four 32-bit MMIO reads through BAR0: `CSR_HW_IF_CONFIG` (0x000),
 `CSR_GP_CNTRL` (0x024), `CSR_HW_REV` (0x028), `CSR_HW_RF_ID` (0x09c). No MMIO write: no
 NIC-access request, no wake, no reset, no peripheral (PRPH) read. Then a byte search of the
 DSDT and SSDTs for the Wi-Fi platform objects' names and the Wi-Fi `_DSM` UUID; no AML is
@@ -103,6 +106,30 @@ word and the default calibration triggers. `pnvm_select` picks the PNVM block wh
 ALIVE) and HW type (`CSR_HW_REV` type, `CSR_HW_RF_ID` type) both match, skipping the
 deprecated `0xDDDDEEEE` separator; an all-zero SKU asks for no PNVM.
 
+The embedded PNVM stream is validated **to its end** inside `validate` (`pnvm_check`; relay
+511 finding 2):
+- the same strict framing as the outer stream;
+- a `PNVM_SKU` first;
+- fixed lengths: `PNVM_SKU` 12, `PNVM_VERSION` 4, `HW_TYPE` 4 or 12 (the pinned image's are 12:
+  the two fields read, then two more words);
+- every chunk 1 byte to 32 KiB, at most 64 chunks per block;
+- every block has a `HW_TYPE` and at least one chunk.
+
+`pnvm_blocks` and `pnvm_select` run the same check first, so a malformed TLV after the
+matching block is refused, not skipped.
+
+**What the tests check, and what they don't.**
+- **Framing and metadata, with hand-laid oracles:** every test in `ucode_tests.rs`. The
+  472-byte fixture is synthetic: its section payloads are placeholder bytes chosen by hand, not
+  firmware. The tests check offsets, lengths, counts, load addresses, version fields, PNVM
+  selection, and every refusal.
+- **Against the real file:** `real_image.rs` checks the SHA-256 and length, and the container
+  metadata: TLV offsets, section counts and page totals, PNVM block count, SKUs and HW types,
+  and the declared command versions.
+- **No test reads or asserts the content of a firmware payload**, so there is no
+  payload-content oracle. The licence forbids interpreting the firmware, and the loader only
+  copies payloads into DMA memory unchanged.
+
 Verified against the real file F (opt-in test, run in this session): 29 LMAC, 19 UMAC and 24
 paging sections; IML TLV at 658164 with 13944 bytes and the PNVM TLV at 1971440 with 169336
 bytes (the fact-check's numbers); eight PNVM SKU blocks, all for MAC type 0x048 and RF type
@@ -162,13 +189,22 @@ Page-rounded, from the pinned image's container and the transport layouts
 | command queue first-TB slots | 128 × 64 B | 1 | runtime |
 | command queue byte-count table | 4096 × 2 B | 1 | runtime |
 | command buffers (largest first-rung command: the 1956-byte scan request) | 128 × 2 KiB | 1 | runtime |
-| RX free + completion rings + status | N × 20 B + 4 B | 1 | runtime |
-| RX buffers | 4 KiB | N | runtime |
+| RX free + completion rings + status | N × 20 B + 4 B | 1 per RX queue | runtime |
+| RX buffers | 4 KiB | N − 1 + 6 per RX queue | runtime |
 
-| Configuration | N | Boot-only pages | Runtime pages | Peak | Arena (one buddy block) |
-|---|---|---|---|---|---|
-| reference-driver parity | 8192 | 293 | 8502 | 8795 pages, 34.4 MiB | order 14, 64 MiB |
-| small RX (first rungs) | 512 | 293 | 784 | 1077 pages, 4.2 MiB | order 11, 8 MiB |
+The RX buffer count follows the reference driver's accounting (relay 511 finding 4; L
+`iwl-fh.h` `RX_POOL_SIZE` and the pool set-up in `pcie/rx.c`). The default queue is filled with
+N − 1 buffers, and the background allocator holds `RX_CLAIM_REQ_ALLOC − RX_POST_REQ_ALLOC` = 6
+more per RX queue.
+
+| Configuration | N | RX queues | Boot-only pages | Runtime pages | Peak | Arena (one buddy block) |
+|---|---|---|---|---|---|---|
+| **reference parity, one queue (the justified default)** | 8192 | 1 | 293 | 8507 | 8800 pages, 34.4 MiB | order 14, 64 MiB |
+| reference upper bound (16 queues) | 8192 | 16 | 293 | 9212 | 9505 pages, 37.1 MiB | order 14, 64 MiB |
+| **conditional, not justified for use:** 512 | 512 | 1 | 293 | 789 | 1082 pages, 4.2 MiB | order 11, 8 MiB |
+
+The 512 row is a design option only. No source and no hardware run shows that this firmware
+accepts a 512-entry completion ring (trap R5). No arena is sized from it until one does.
 
 Association adds one TX queue (window 128: 32 KiB TFDs, 8 KiB first-TB slots, 8 KiB
 byte-count table, plus frame buffers) at its rung.
@@ -181,8 +217,8 @@ each buffer against the fence and the 2^32 rule; it is tested over the real foot
 **Finding A (blocks the loader rung): today's arena cannot hold this driver.**
 `dma_arena::init` is first-caller-wins and xHCI calls it first with 128 pages (512 KiB);
 the RTL8125 asks for 64. The BE211's boot image alone is 293 pages. Before the loader rung,
-the arena must be sized for the sum of the drivers an image carries (8 MiB more for the
-small-RX configuration, 64 MiB for parity), or become one arena per device. This is a design
+the arena must hold the justified parity peak (64 MiB), or the driver gets its own arena
+(the design is `docs/DESIGN-2026-12-05-be211-dma-arena.md`, PR #176). This is a design
 change to a shared I-14 primitive, so it is the PM's to route; `todays_arena_is_far_too_small`
 pins the arithmetic.
 
@@ -287,33 +323,23 @@ Added to the research's §5 bank, each with its discriminator:
 - **R9. `CSR_HW_RF_ID` may read blank before NIC access.** *Discriminator:* P8.
 - **R10. ALIVE's SKU all zero means "no PNVM",** not an error. *Guard:* `pnvm_select`
   returns `NoSkuRequested`; the loader skips the PNVM step.
-
-## 8. Prior-art survey (the unfamiliar-feature rule)
-
-| Candidate | What it is | Licence | Pin / freshness | Fit and what we take |
-|---|---|---|---|---|
-| Linux `iwlwifi` (MLD stack, gen2 PCIe transport) | the only open host driver for SC/WH | GPL-2.0 OR BSD-3-Clause | L (7.4.0-rc5 tree); actively maintained | layouts, numbers, behaviour; **no code** (the dual licence's BSD branch is J.c.'s decision, research §3.7) |
-| FreeBSD `sys/contrib/dev/iwlwifi` | a LinuxKPI import of the same driver | as Linux | fact-check FB pin | nothing independent (Linux-derived) |
-| FreeBSD / OpenBSD `iwx` | AX200/AX210-era driver | ISC (with the Linux-derived headers' dual licence) | fact-check FB/OB pins | no E340 entry; not a second reference for SC |
-| linux-firmware | the firmware image | Intel binary redistribution licence | F (2026-12-04) | the pinned file; shipping needs J.c.'s decision |
-
-Nothing fits to vendor; the code is ours. The only cross-check of the layouts besides the
-headers is the real firmware file (§2) and, later, silicon.
-
-## 9. Concurrency and weakening
-
-**Pitfall bank** (`docs/concurrency-pitfalls.md`): the probe adds no cross-CPU, interrupt,
-TLB or scheduler code. It runs once on the boot CPU before the scheduler starts other work;
-its two `spin::Mutex` statics hold the kept lines and status, are never taken in an ISR, and
-nest under nothing. The CP classes are N/A for this change; the loader rung (an ISR and a
-worker thread) is where the bank applies.
-
-**Weakening:** no test, budget, timeout or guard was weakened. The `real_image` test is
-opt-in because the gate is hermetic (no network) and the file is not committed; it skips with
-a printed line, and the fixture tests cover the same code in every run.
-
-## 10. Decisions this leaves for J.c.
-
-- Shipping Intel's firmware (already asked; PM-STATE).
-- Whether the dual-licensed `iwlwifi` may be read more closely under its BSD-3-Clause branch
-  (research §3.7). Nothing here depends on it.
+- **R14. A 16-bit PCI config write replays its neighbour** (relay 511 finding 1).
+  `pci::config_write_u16` reads the whole dword through CF8/CFC, merges the new half and writes
+  the dword back, so it also writes the other half with the value it just read. Where that
+  other half holds write-one-to-clear bits, the write clears any that are set.
+  - *This probe:* fixed. It writes COMMAND as a dword with a zero STATUS half
+    (`probe_logic::command_dword`, KAT `command_write_never_replays_status`).
+  - *Other callers with the same hazard (not changed here; reported to the PM):*
+    - every COMMAND (0x04) write through `config_write_u16`, which replays STATUS. In
+      `pci.rs` that is `bar_size` (decode off, then the restore),
+      `enable_memory_and_bus_mastering`, `enable_memory_decode`, `enable_bus_mastering`,
+      `clear_bus_master`, `disable_bus_mastering`, and the `mask_interrupts_for_stop`
+      INTx-disable write. Outside it:
+      `rtl8125.rs:419` (bind) and `touchpad.rs:411, 725`.
+    - `rtl8125.rs:891`: the PCIe Link Control write replays Link Status, whose bits 14 and 15
+      are write-one-to-clear.
+  - *Not affected:* the MSI/MSI-X control writes at cap + 2 (the other half is the read-only
+    capability ID and next pointer), and the PMCSR writes at cap + 4 (the other half is
+    read-only).
+  - *Discriminator:* a device whose STATUS error bits read set before a COMMAND write and clear
+    after it.
