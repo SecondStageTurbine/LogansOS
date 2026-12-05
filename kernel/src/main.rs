@@ -976,7 +976,11 @@ extern "C" fn _kernel_start() -> ! {
             decision,
             crate::ai::ops::qk_matmul::VNNI_CENSUS.reported(),
             online,
-            if self_check { "pass" } else { "FAIL, switched off" },
+            if self_check {
+                "pass"
+            } else {
+                "FAIL, switched off"
+            },
             crate::ai::ops::qk_matmul::q8_0_vnni_active()
         );
     }
