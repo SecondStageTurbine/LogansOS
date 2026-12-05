@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Mail and news built into the OS: findings
 
-**Status:** sections 1-2 of 7 delivered; sections 3-7 follow.
+**Status:** sections 1-3 of 7 delivered; sections 4-7 follow.
 
 **Scope:** research only, per relay 510. This document says what it would take to
 build mail (backlog B-1) and feeds (B-2) into the OS as first-class views rather
@@ -508,5 +508,208 @@ confused with news.
 - ActivityPub (W3C Recommendation): `https://www.w3.org/TR/activitypub/`
 - Matrix client-server API: `https://spec.matrix.org/latest/client-server-api/`
 - OWASP XXE prevention: `https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html`
+
+## 3. Libraries: the Rust prior-art survey
+
+### 3.0 Method and selection rule
+
+The project's unfamiliar-feature rule requires a survey before anything is built:
+for every candidate, what it does, how it fits, what we would take, its licence, and
+its last commit date with the commit SHA. This section does that for the mail and
+feed layers. [S: CLAUDE.md, the unfamiliar-feature rule]
+
+Three selection rules are applied:
+
+- **Licence.** Code may be vendored only under a licence compatible with the
+  MPL-2.0 tree: MIT, Apache-2.0, BSD, ISC, 0BSD, MPL-2.0, zlib, CC0/Unlicense.
+  GPL, LGPL, and AGPL code is read for principle only. [S: CLAUDE.md]
+- **Shape.** Prefer crates that do no I/O. A parser or codec fits the capability
+  model: our code owns the socket, the parser only turns bytes into values. A crate
+  that opens sockets itself or requires an async runtime is a worse fit, because the
+  network permission lives in the broker.
+- **Size of dependency tree.** A mail client that pulls in a full HTTP stack, a
+  second TLS implementation, and an async runtime is a supply-chain and
+  attack-surface cost, not just a build-time one.
+
+`no_std` is not a selection criterion here: mail and feeds are userland apps, and
+every candidate below builds for `std`. The target column records that, and notes
+where a crate's own manifest is the only evidence (the table's `[SM]` rows), because
+`no_std` support was not tested by building anything in this dispatch.
+
+**Data provenance.** Versions, licences, and release dates are from the crates.io API
+on 2026-12-05. Last commits and archived status are from the GitHub API on the same
+day. The unauthenticated GitHub limit was reached while fetching the last four rows
+(`jmap-client`, `mail-builder`, `mail-send`, `jmap-mail-types`); those rows carry the
+crates.io release date and are marked with an asterisk instead of a fabricated SHA.
+[SM]
+
+### 3.1 The table
+
+| Layer | Crate | Version | Licence | Last commit (SHA) | Target | Maintenance | Take |
+|---|---|---|---|---|---|---|---|
+| IMAP | `imap-codec` | 2.0.0-alpha.10 | MIT OR Apache-2.0 | 2026-12-05 (`50ccea4b81`) | std | Active; alpha API | Codec: parse/serialise, we own the socket |
+| IMAP | `async-imap` | 0.12.0 | MIT OR Apache-2.0 | 2026-11-12 (`9b343baaee`) | std + tokio | Active | Design; tokio-coupled client |
+| IMAP | `imap` | 3.0.0-alpha.15 | Apache-2.0 OR MIT | 2026-08-08 (`9af11c9493`) | std | Slow; alpha since 2023 | Nothing |
+| SMTP | `lettre` | 0.11.25 | MIT | 2026-12-04 (`386f1ba312`) | std; async optional | Very active | Code: submission + builders |
+| SMTP | `async-smtp` | 0.10.2 | MIT OR Apache-2.0 | 2025-05-20 (`b5c3785f38`) | std + tokio | Quiet since 2025-05 | Nothing over `lettre` |
+| SMTP | `mail-send` | 0.7.0 | Apache-2.0 OR MIT | release 2026-11-01 * | std | Active | Code, if DKIM signing is wanted |
+| MIME | `mail-parser` | 1.0.4 | Apache-2.0 OR MIT | 2026-12-03 (`e296401e8a`) | std | Very active | Code: parse messages |
+| MIME | `mailparse` | 0.19.0 | 0BSD | 2026-11-21 (`bcc67e090f`) | std | Active | Code: smaller fallback |
+| MIME | `mail-builder` | 2.0.1 | Apache-2.0 OR MIT | release 2026-11-02 * | std | Active | Code: compose multipart |
+| HTML | `html2text` | 0.17.4 | MIT | 2026-10-18 (`3164eb0d30`) | std | Active | Code: HTML to text |
+| HTML | `htmd` | 0.7.0 | Apache-2.0 | 2026-12-04 (`24b9e34e6a`) | std | Active | Nothing (Markdown, not text) |
+| Feeds | `feed-rs` | 3.1.0 | MIT | 2026-11-26 (`a18d8cdfdf`) | std | Very active | Code: RSS + Atom + JSON Feed |
+| Feeds | `rss` | 2.1.2 | MIT/Apache-2.0 | 2026-11-10 (`53bc3ca0eb`) | std | Active | Design: typed model |
+| Feeds | `atom_syndication` | 0.12.10 | MIT/Apache-2.0 | 2026-11-16 (`ef78ce2953`) | std | Active | Design: typed model |
+| Feeds | `quick-xml` | 0.42.0 | MIT | 2026-12-05 (`10d7cdad13`) | std | Very active | Code: XML base if rolling our own |
+| JMAP | `jmap-client` | 0.4.5 | Apache-2.0 OR MIT | release 2026-11-29 * | std | Active, small user base | Evaluate first |
+| JMAP | `jmap` | 0.0.5 | MIT | archived; last push 2022-08-17 | std | Dead | Nothing |
+| AP | `plastron` | 0.4.3 | MPL-2.0 | release 2026-12-05 * | std | Very new | Design only, if the rung is taken |
+| AP | `activitystreams` | 0.7.0-alpha.25 | GPL-3.0 | 2023-07-06 | std | Stale | Nothing: licence excludes it |
+| Matrix | `matrix-sdk` | 0.20.0 | Apache-2.0 | 2026-12-04 (`190527d7f3`) | std + tokio | Very active | Nothing for feeds |
+| OAuth | `oauth2` | 5.0.0 | MIT OR Apache-2.0 | 2026-02-22 (`72ce74401c`) | std + HTTP client | Active, slow | Evaluate; may be heavier than a hand-rolled PKCE flow |
+| TLS | `rustls` | 0.23.34 in tree | Apache-2.0 OR ISC OR MIT | 2026-12-04 (`1a35084b8b`) | std | Very active | Already the house TLS stack |
+
+### 3.2 IMAP: a codec beats a client here
+
+`imap-codec` is a parser and serialiser for IMAP4rev1: it turns bytes into command
+and response types and back, and does no I/O. The workspace also contains
+`imap-types`. It is actively maintained and currently alpha, which is the one risk.
+[S: imap-codec README; crates.io metadata]
+
+`async-imap` is a full client built on tokio. It is active and well used, but it owns
+the connection, which means the app would hand a socket to a crate rather than to the
+broker. [S: crates.io metadata; README shape inferred from the crate's role, [SM]]
+
+`imap` (the crate named `imap`, repository `rust-imap`) is a third option and the
+weakest: it has been in alpha for a long time and its commit cadence is the slowest
+of the three. [S: crates.io metadata]
+
+**Recommendation:** start with `imap-codec` and write the transport in our own code.
+The parser is the expensive part; the socket handling is the part we want to own
+anyway, because that is where the network permission applies. If the alpha API proves
+too unstable, `async-imap` is the fallback, but only if the userland already has a
+runtime it wants to keep.
+
+### 3.3 SMTP submission
+
+`lettre` is the obvious choice: MIT, very active, synchronous by default with optional
+async, message builders, and SMTP transport with TLS and authentication. It covers
+submission (`MAIL FROM`/`RCPT TO`/`DATA`), which is all we need. [S: lettre README,
+crates.io metadata]
+
+`mail-send` is the alternative if DKIM signing is ever needed (it advertises SMTP and
+DKIM). `async-smtp` has been quiet since 2025-05 and adds nothing over `lettre`.
+[SM]
+
+**Recommendation:** `lettre` for submission; `mail-builder` only if the builder in
+`lettre` is insufficient for a specific MIME shape (it usually is not).
+
+### 3.4 MIME parsing
+
+`mail-parser` is RFC-oriented and very actively maintained; it parses messages,
+headers, multipart bodies, and encodings, and it is the crate the same ecosystem uses
+for its server. `mailparse` is 0BSD, smaller, and also active; it is a good fallback
+when a smaller dependency tree matters more than full RFC coverage. [S: crates.io
+metadata; the roles are from the crates' own descriptions]
+
+**Recommendation:** `mail-parser` as the parser. Neither crate renders anything: the
+output still goes through the charset and HTML policy in section 4.
+
+### 3.5 HTML to text
+
+`html2text` renders HTML to readable text with wrapping, and is MIT. `htmd` converts
+HTML to Markdown, which is the wrong output for a plain mail view unless the view
+itself renders Markdown. [S: crates.io metadata and the crates' descriptions]
+
+**Recommendation:** `html2text` for the body. The important caveat is that
+HTML-to-text is a *display* transform, not a *sanitiser*: it does not neutralise
+tracking pixels, remote images, or hostile markup, and it must not be used as an
+excuse to hand the original HTML to a web view. Section 4 owns that policy.
+
+### 3.6 Feeds
+
+`feed-rs` parses RSS, Atom, and JSON Feed into one model. That is exactly the
+three-parser job from section 2 in one crate, it is MIT, and it is very active.
+[S: feed-rs README; crates.io metadata]
+
+The typed alternatives (`rss`, `atom_syndication`) are both active and permissively
+licensed, but they split the job across two crates and still leave JSON Feed to us.
+`quick-xml` is the XML base if we ever roll our own parser; its DTD/entity settings
+are the security-relevant knobs from 2.8.
+
+**Recommendation:** `feed-rs` first. Keep `quick-xml` in mind only if `feed-rs`'
+error recovery proves too strict for real feeds.
+
+### 3.7 JMAP, ActivityPub, and Matrix
+
+- **JMAP:** the old `jmap` crate is archived and dead. `jmap-client` (Apache-2.0 OR
+  MIT, release 2026-11-29) is a maintained client and the first thing to evaluate.
+  If it does not fit, JMAP is small enough to hand-roll: JSON, a session resource, and
+  a handful of methods. [S: crates.io metadata; the protocol's shape from RFC 8620]
+- **ActivityPub:** `activitystreams` is GPL-3.0 and therefore excluded from code use.
+  `plastron` is MPL-2.0 and very new (release 2026-12-05), so it is design reading at
+  best. This matches section 2's conclusion that ActivityPub is not a first-rung
+  feature. [S: crates.io metadata]
+- **Matrix:** `matrix-sdk` is Apache-2.0 and very active, but it is a large,
+  tokio-coupled stack for a protocol we are not using for feeds. [S: crates.io
+  metadata]
+
+### 3.8 OAuth 2.0 and TLS
+
+`oauth2` is MIT/Apache-2.0 and the standard Rust OAuth client, but its documented
+path assumes an HTTP client and its last commit is 2026-02. Our stack's HTTP client is
+the broker, not `reqwest`, so the crate would need to be used with a custom transport
+or replaced by a small PKCE flow of our own: the authorization URL, the token
+exchange, refresh, and revocation are four requests and a JSON body. [SM; the
+requests are from RFC 6749/7636]
+
+TLS is not a new dependency: `libneo` and `fetch-broker` already use `rustls` 0.23.34
+with the `rustls-rustcrypto` provider, and `rustls` is Apache-2.0 OR ISC OR MIT.
+[S: `userland/libneo/Cargo.toml:25-26`, `userland/fetch-broker/Cargo.toml:39-40`]
+
+### 3.9 What the survey decides
+
+1. **Prefer the sans-IO crates.** `imap-codec`, `mail-parser`, `feed-rs`, and
+   `html2text` are parsers/converters. They fit the capability model because they
+   never open a socket, and they keep the network permission in one place.
+2. **Avoid tokio-coupled clients unless the userland adopts a runtime.** `async-imap`,
+   `matrix-sdk`, and the async paths of `lettre` all assume one. The browser tree
+   vendors tokio, but the mail app should not inherit it by accident.
+3. **Two gaps remain.** There is one maintained JMAP client (worth a spike, not yet a
+   commitment), and no licence-compatible ActivityPub reader with a track record -
+   which is fine, because section 2 already defers that rung.
+4. **Every recommended crate is licence-compatible.** MIT, Apache-2.0, 0BSD, ISC, and
+   MPL-2.0 are all on the allow-list; the only GPL-3.0 candidate is excluded by the
+   rule, not by preference.
+5. **The parsers are the long pole.** The survey does not remove the need to test
+   against real-world mail and feeds; it only says which code to test first.
+
+### 3.10 Sources for this section
+
+- crates.io API (versions, licences, release dates): `https://crates.io/api/v1/crates/<name>`
+- `imap-codec`: `https://github.com/duesee/imap-codec`
+- `async-imap`: `https://github.com/async-email/async-imap`
+- `imap`: `https://github.com/jonhoo/rust-imap`
+- `lettre`: `https://github.com/lettre/lettre`
+- `async-smtp`: `https://github.com/async-email/async-smtp`
+- `mail-send`: `https://crates.io/crates/mail-send`
+- `mail-parser`: `https://github.com/stalwartlabs/mail-parser`
+- `mailparse`: `https://github.com/staktrace/mailparse`
+- `mail-builder`: `https://crates.io/crates/mail-builder`
+- `html2text`: `https://github.com/jugglerchris/rust-html2text`
+- `htmd`: `https://github.com/letmutex/htmd`
+- `feed-rs`: `https://github.com/feed-rs/feed-rs`
+- `rss`: `https://github.com/rust-syndication/rss`
+- `atom_syndication`: `https://github.com/rust-syndication/atom`
+- `quick-xml`: `https://github.com/tafia/quick-xml`
+- `jmap-client`: `https://crates.io/crates/jmap-client`
+- `jmap`: `https://github.com/robn/jmap-rs` (archived)
+- `plastron`: `https://crates.io/crates/plastron`
+- `activitystreams`: `https://crates.io/crates/activitystreams`
+- `matrix-sdk`: `https://github.com/matrix-org/matrix-rust-sdk`
+- `oauth2`: `https://github.com/ramosbugs/oauth2-rs`
+- `rustls`: `https://github.com/rustls/rustls`
+- house TLS wiring: `userland/libneo/Cargo.toml`, `userland/fetch-broker/Cargo.toml`
 
 <!-- APPEND-HERE -->
