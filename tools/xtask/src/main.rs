@@ -6106,6 +6106,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-131 item 1: the BE211 identity probe on QEMU (no BE211): absent,
+    // its platform-data lines, and its CSR read against a stand-in (QEMU's
+    // rtl8139, memory decode cleared) restores PCI COMMAND exactly. Control:
+    // NEO_TEST_EXTRA_FEATURES=neo-test-iwl-be211-absent-control (must FAIL
+    // command_not_restored).
+    TestScenario {
+        name: "iwl_be211_absent",
+        feature: "neo-test-iwl-be211-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -17874,7 +17886,10 @@ fn run_qemu_test_invocation(
         ]);
     }
 
-    if scenario.name == "rtl8125_absent" || scenario.name == "rtl8125_vtd" {
+    if scenario.name == "rtl8125_absent"
+        || scenario.name == "rtl8125_vtd"
+        || scenario.name == "iwl_be211_absent"
+    {
         // The RTL8125 containment stand-in: QEMU's rtl8139 (10ec:8139), no
         // option ROM, on its own hub. Only its PCI COMMAND is exercised.
         qemu.args([
