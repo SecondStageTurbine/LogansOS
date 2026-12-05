@@ -8866,6 +8866,223 @@ mod tests {
         );
     }
 
+    /// OT-128 C2 oracle: `forward_layer_batch_cached` over a prompt chunk equals
+    /// the same tokens one at a time through
+    /// `forward_layer_with_gqa_attention_with_norms`, bit for bit: every
+    /// layer's output rows and every layer's KV cache. Real Qwen2.5-0.5B shapes,
+    /// synthetic quantized weights. Covers a chunk at position 0, a chunk after
+    /// decoded tokens, a chunk of one, q/k norms (Qwen3), and the gated q
+    /// projection (Qwen3.5), across Q8_0, Q5_0 and Q4_K matrices.
+    #[cfg(feature = "phase9-real-quant")]
+    #[test]
+    fn batched_prefill_layer_is_bit_identical() {
+        use super::forward_logic::{
+            Qwen2KvCacheLayer, Qwen2LayerConfig, Qwen2LayerDtypes, Qwen2LayerWeights,
+            Qwen2QuantizedLayerWeights, QwenAttentionNormWeights, TensorDtype,
+            forward_layer_batch_cached, forward_layer_with_gqa_attention_with_norms,
+        };
+        ops::qk_matmul::init_avx2_decision();
+        const LAYERS: usize = 2;
+        const MAX_CTX: usize = 24;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        let mut quant = |dtype: TensorDtype, shared: usize, cols: usize| -> Vec<u8> {
+            let (block, values, scales): (usize, usize, &[usize]) = match dtype {
+                TensorDtype::Q4K => (144, 256, &[0, 2]),
+                TensorDtype::Q5_0 => (22, 32, &[0]),
+                TensorDtype::Q8_0 => (34, 32, &[0]),
+                _ => unreachable!(),
+            };
+            let mut w = rnd(cols * shared / values * block);
+            for b in w.chunks_mut(block) {
+                for &o in scales {
+                    b[o] = 0x00;
+                    b[o + 1] = 0x20; // 2^-7
+                }
+            }
+            w
+        };
+        let all_q8 = Qwen2LayerDtypes {
+            attn_q: TensorDtype::Q8_0,
+            attn_k: TensorDtype::Q8_0,
+            attn_v: TensorDtype::Q8_0,
+            attn_o: TensorDtype::Q8_0,
+            ffn_gate: TensorDtype::Q8_0,
+            ffn_up: TensorDtype::Q8_0,
+            ffn_down: TensorDtype::Q8_0,
+        };
+        let mixed = Qwen2LayerDtypes {
+            attn_q: TensorDtype::Q5_0,
+            attn_k: TensorDtype::Q5_0,
+            attn_v: TensorDtype::Q8_0,
+            attn_o: TensorDtype::Q5_0,
+            ffn_gate: TensorDtype::Q5_0,
+            ffn_up: TensorDtype::Q5_0,
+            ffn_down: TensorDtype::Q4K,
+        };
+        let base = Qwen2LayerConfig::qwen25_05b();
+        let gated = Qwen2LayerConfig {
+            attn_q_projection_size: base.q_len() * 2,
+            ..base
+        };
+        // (config, dtypes, q/k norms, decoded tokens before the chunk, chunk rows)
+        let cases = [
+            (base, all_q8, false, 0usize, 7usize),
+            (base, all_q8, false, 3, 5),
+            (base, all_q8, false, 2, 1),
+            (base, mixed, false, 0, 6),
+            (base, all_q8, true, 1, 6),
+            (gated, all_q8, true, 0, 5),
+        ];
+        for (case, &(config, dtypes, with_norms, before, rows)) in cases.iter().enumerate() {
+            let (h, kv, ff) = (
+                config.hidden_size,
+                config.kv_len(),
+                config.intermediate_size,
+            );
+            let q_proj = config.attn_q_projection_size;
+            let layers: Vec<[Vec<u8>; 7]> = (0..LAYERS)
+                .map(|_| {
+                    [
+                        quant(dtypes.attn_q, h, q_proj),
+                        quant(dtypes.attn_k, h, kv),
+                        quant(dtypes.attn_v, h, kv),
+                        quant(dtypes.attn_o, config.q_len(), h),
+                        quant(dtypes.ffn_gate, h, ff),
+                        quant(dtypes.ffn_up, h, ff),
+                        quant(dtypes.ffn_down, ff, h),
+                    ]
+                })
+                .collect();
+            let norm = vec![1.0f32; h];
+            let head_norm: Vec<f32> = (0..config.head_dim)
+                .map(|i| 0.75 + (i % 5) as f32 * 0.125)
+                .collect();
+            let q_bias: Vec<f32> = (0..q_proj).map(|i| (i % 7) as f32 * 0.003).collect();
+            let kv_bias: Vec<f32> = (0..kv).map(|i| (i % 5) as f32 * 0.004).collect();
+            let norms = if with_norms {
+                QwenAttentionNormWeights {
+                    q_norm: Some(&head_norm),
+                    k_norm: Some(&head_norm),
+                }
+            } else {
+                QwenAttentionNormWeights::NONE
+            };
+            let weights = |i: usize| Qwen2LayerWeights {
+                attn_norm: &norm,
+                attn_q: &[],
+                attn_k: &[],
+                attn_v: &[],
+                attn_q_bias: Some(&q_bias),
+                attn_k_bias: Some(&kv_bias),
+                attn_v_bias: Some(&kv_bias),
+                attn_o: &[],
+                ffn_norm: &norm,
+                ffn_gate: &[],
+                ffn_up: &[],
+                ffn_down: &[],
+                dtypes,
+                quantized: Qwen2QuantizedLayerWeights {
+                    attn_q: Some(&layers[i][0]),
+                    attn_k: Some(&layers[i][1]),
+                    attn_v: Some(&layers[i][2]),
+                    attn_o: Some(&layers[i][3]),
+                    ffn_gate: Some(&layers[i][4]),
+                    ffn_up: Some(&layers[i][5]),
+                    ffn_down: Some(&layers[i][6]),
+                },
+            };
+            let embed = |token: usize| -> Vec<f32> {
+                (0..h)
+                    .map(|i| (((i * 31 + token * 17) % 97) as f32 - 48.0) * 0.004)
+                    .collect()
+            };
+            let single = |caches: &mut Vec<Qwen2KvCacheLayer>, token: usize| -> Vec<f32> {
+                let mut hidden = embed(token);
+                for (i, cache) in caches.iter_mut().enumerate() {
+                    let position = cache.used_len() as u64;
+                    hidden = forward_layer_with_gqa_attention_with_norms(
+                        &hidden,
+                        weights(i),
+                        config,
+                        position,
+                        true,
+                        Some(cache),
+                        None,
+                        norms,
+                    )
+                    .unwrap()
+                    .ffn
+                    .residual;
+                }
+                hidden
+            };
+            let new_caches = || -> Vec<Qwen2KvCacheLayer> {
+                (0..LAYERS)
+                    .map(|_| Qwen2KvCacheLayer::new(config, MAX_CTX).unwrap())
+                    .collect()
+            };
+
+            // Reference: every token one at a time.
+            let mut caches_a = new_caches();
+            for token in 0..before {
+                single(&mut caches_a, token);
+            }
+            let mut rows_a = Vec::new();
+            for token in before..before + rows {
+                rows_a.extend_from_slice(&single(&mut caches_a, token));
+            }
+
+            // Batched: the same decoded prefix one at a time, then the chunk.
+            let mut caches_b = new_caches();
+            for token in 0..before {
+                single(&mut caches_b, token);
+            }
+            let mut hidden: Vec<f32> = (before..before + rows).flat_map(embed).collect();
+            for (i, cache) in caches_b.iter_mut().enumerate() {
+                hidden = forward_layer_batch_cached(
+                    &hidden,
+                    rows,
+                    weights(i),
+                    config,
+                    before as u64,
+                    cache,
+                    norms,
+                )
+                .unwrap();
+            }
+
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            assert_eq!(bits(&hidden), bits(&rows_a), "case {case}: output rows");
+            for (layer, (a, b)) in caches_a.iter().zip(&caches_b).enumerate() {
+                assert_eq!(
+                    a.used_len(),
+                    b.used_len(),
+                    "case {case} layer {layer}: used"
+                );
+                assert_eq!(
+                    bits(&a.active_key().unwrap()),
+                    bits(&b.active_key().unwrap()),
+                    "case {case} layer {layer}: K"
+                );
+                assert_eq!(
+                    bits(&a.active_value().unwrap()),
+                    bits(&b.active_value().unwrap()),
+                    "case {case} layer {layer}: V"
+                );
+            }
+        }
+    }
+
     /// Arthur latency NOTE fix 2 (Janus F1, items 8/10): the AVX2 census only
     /// says "yes" when every online CPU's OWN check said yes. Asymmetric CPUs
     /// (an AP without XSAVE that never writes XCR0; an FXSAVE build with BSP

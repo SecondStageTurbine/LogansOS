@@ -805,6 +805,183 @@ pub fn forward_layer_with_gqa_attention_with_norms(
     })
 }
 
+/// OT-128 C2: one decoder layer over `rows` consecutive prompt tokens at
+/// positions `start_position..start_position + rows`, with the KV cache.
+///
+/// `inputs` and the result are row-major `[rows, hidden_size]`. Every matmul
+/// takes all rows at once (one weight load serves every prompt token); every
+/// per-token step (norms, biases, q/k norms, RoPE at the row's own position,
+/// the gate, residuals, SwiGLU) runs row by row with the same arithmetic as
+/// [`forward_layer_with_gqa_attention_with_norms`]. Attention runs one position
+/// at a time in decode order: append that position's K/V, then attend over the
+/// cache, exactly as decode does. So the result rows and the cache bytes equal
+/// `rows` single-token calls, bit for bit (the C2 oracle).
+#[cfg(any(test, feature = "phase9-batched-prefill"))]
+pub fn forward_layer_batch_cached(
+    inputs: &[f32],
+    rows: usize,
+    weights: Qwen2LayerWeights<'_>,
+    config: Qwen2LayerConfig,
+    start_position: u64,
+    cache: &mut Qwen2KvCacheLayer,
+    norms: QwenAttentionNormWeights<'_>,
+) -> Result<Vec<f32>, ForwardLayerError> {
+    ops::soft_f32::debug_assert_kernel_mxcsr();
+    let hidden = config.hidden_size;
+    if rows == 0 || inputs.len() != checked_mul(rows, hidden)? || cache.config != config {
+        return Err(ForwardLayerError::Shape);
+    }
+    let mut row = 0usize;
+    while row < rows {
+        validate_layer_shapes(&inputs[row * hidden..(row + 1) * hidden], weights, config)?;
+        row += 1;
+    }
+    validate_attention_norm_shapes(norms, config)?;
+    let q_len = config.q_len();
+    let kv_len = config.kv_len();
+    let q_proj = config.attn_q_projection_size;
+
+    let mut attn_norm = Vec::with_capacity(checked_mul(rows, hidden)?);
+    for row in inputs.chunks_exact(hidden) {
+        attn_norm.extend_from_slice(&rms_norm_vec(
+            row,
+            weights.attn_norm,
+            config.rms_norm_eps_bits,
+        )?);
+    }
+    let q_full = matmul_vec_weight(
+        &attn_norm,
+        rows,
+        hidden,
+        weights.attn_q,
+        weights.dtypes.attn_q,
+        weights.quantized.attn_q,
+        q_proj,
+    )?;
+    let k_all = matmul_vec_weight(
+        &attn_norm,
+        rows,
+        hidden,
+        weights.attn_k,
+        weights.dtypes.attn_k,
+        weights.quantized.attn_k,
+        kv_len,
+    )?;
+    let v_all = matmul_vec_weight(
+        &attn_norm,
+        rows,
+        hidden,
+        weights.attn_v,
+        weights.dtypes.attn_v,
+        weights.quantized.attn_v,
+        kv_len,
+    )?;
+
+    let mut attention_rows = Vec::with_capacity(checked_mul(rows, q_len)?);
+    let mut row = 0usize;
+    while row < rows {
+        let position = start_position
+            .checked_add(row as u64)
+            .ok_or(ForwardLayerError::CachePosition)?;
+        let mut q_row = q_full[row * q_proj..(row + 1) * q_proj].to_vec();
+        add_optional_bias(&mut q_row, weights.attn_q_bias, q_proj)?;
+        let (mut q, gate) = split_attention_q_gate(&q_row, config)?;
+        if let Some(q_norm) = norms.q_norm {
+            q = rms_norm_heads(
+                &q,
+                q_norm,
+                config.q_heads,
+                config.head_dim,
+                config.rms_norm_eps_bits,
+            )?;
+        }
+        let mut k = k_all[row * kv_len..(row + 1) * kv_len].to_vec();
+        add_optional_bias(&mut k, weights.attn_k_bias, kv_len)?;
+        if let Some(k_norm) = norms.k_norm {
+            k = rms_norm_heads(
+                &k,
+                k_norm,
+                config.kv_heads,
+                config.head_dim,
+                config.rms_norm_eps_bits,
+            )?;
+        }
+        let mut v = v_all[row * kv_len..(row + 1) * kv_len].to_vec();
+        add_optional_bias(&mut v, weights.attn_v_bias, kv_len)?;
+        let q_rope = rope_vec(&q, config.q_heads, config.head_dim, config, position)?;
+        let k_rope = rope_vec(&k, config.kv_heads, config.head_dim, config, position)?;
+        #[cfg(feature = "prefill-perf")]
+        let perf_t0 = crate::ai::prefill_perf::tsc();
+        cache.append_rope_kv(position, &k_rope, &v)?;
+        let out = cache.attention_last(&q_rope)?;
+        #[cfg(feature = "prefill-perf")]
+        crate::ai::prefill_perf::attn(crate::ai::prefill_perf::tsc().wrapping_sub(perf_t0));
+        attention_rows.extend_from_slice(&apply_attention_gate(&out, gate.as_deref())?);
+        row += 1;
+    }
+
+    if !rhs_storage_valid(
+        weights.attn_o,
+        weights.dtypes.attn_o,
+        weights.quantized.attn_o,
+        checked_mul(q_len, hidden)?,
+    ) {
+        return Err(ForwardLayerError::Shape);
+    }
+    let attn_out = matmul_vec_weight(
+        &attention_rows,
+        rows,
+        q_len,
+        weights.attn_o,
+        weights.dtypes.attn_o,
+        weights.quantized.attn_o,
+        hidden,
+    )?;
+    let ffn_input = add_vec(inputs, &attn_out)?;
+
+    let mut ffn_norm = Vec::with_capacity(ffn_input.len());
+    for row in ffn_input.chunks_exact(hidden) {
+        ffn_norm.extend_from_slice(&rms_norm_vec(
+            row,
+            weights.ffn_norm,
+            config.rms_norm_eps_bits,
+        )?);
+    }
+    let gate = matmul_vec_weight(
+        &ffn_norm,
+        rows,
+        hidden,
+        weights.ffn_gate,
+        weights.dtypes.ffn_gate,
+        weights.quantized.ffn_gate,
+        config.intermediate_size,
+    )?;
+    let up = matmul_vec_weight(
+        &ffn_norm,
+        rows,
+        hidden,
+        weights.ffn_up,
+        weights.dtypes.ffn_up,
+        weights.quantized.ffn_up,
+        config.intermediate_size,
+    )?;
+    #[cfg(feature = "prefill-perf")]
+    let perf_t0 = crate::ai::prefill_perf::tsc();
+    let swiglu = swiglu_vec(&gate, &up)?;
+    #[cfg(feature = "prefill-perf")]
+    crate::ai::prefill_perf::swiglu(crate::ai::prefill_perf::tsc().wrapping_sub(perf_t0));
+    let ffn_out = matmul_vec_weight(
+        &swiglu,
+        rows,
+        config.intermediate_size,
+        weights.ffn_down,
+        weights.dtypes.ffn_down,
+        weights.quantized.ffn_down,
+        hidden,
+    )?;
+    add_vec(&ffn_input, &ffn_out)
+}
+
 pub fn gqa_attention_cached_decode(
     attention: &Qwen2AttentionSeam,
     cache: &mut Qwen2KvCacheLayer,

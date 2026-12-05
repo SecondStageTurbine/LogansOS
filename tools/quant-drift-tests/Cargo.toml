@@ -10,6 +10,8 @@ description = "Host-only quantization-drift check: shipped Q4_K_M .neom vs llama
 # harness runs the SAME forward pass the kernel ships, not a re-implementation.
 [features]
 default = ["phase9-real-quant", "phase9-avx2-matmul"]
+# Declared so the OT-128 C2 gate in path-`mod`'d `forward_logic.rs` is a known cfg.
+phase9-batched-prefill = []
 phase9-real-quant = []
 phase9-quantized-matmul = []
 phase9-avx2-matmul = ["phase9-quantized-matmul"]

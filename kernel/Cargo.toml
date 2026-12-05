@@ -287,6 +287,9 @@ phase9-quantized-matmul = []
 # Phase 9 BUILD-9.3: host-gated AVX2 Q4_K x Q8_K dot. OFF by default and
 # depends on the scalar/helper surface; runtime CPUID/XCR0 still gates execution.
 phase9-avx2-matmul = ["phase9-quantized-matmul"]
+# OT-128 C2: batched prefill. The prompt goes through each layer as a matrix;
+# off, prompts go through the decode path one token at a time (today).
+phase9-batched-prefill = []
 # Lever 1 kill-switch (Plans/NOTE-2026-10-25-arthur-non-matvec-cost.md): `soft_f32` add/sub/mul
 # use SSE by default, byte-identical to the integer path (host oracles in tools/ai-ops-tests).
 # ON compiles the integer path only, bit-for-bit the previous layer.
