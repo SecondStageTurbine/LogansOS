@@ -729,12 +729,17 @@ applies to the named owner.
 **QEMU stagger.** The "at most ~2-3 kernel-touching QEMU gates in flight" rule is **superseded for GitHub-hosted
 runs** by the account's limit on jobs running at once. A quick tier is 3 jobs at once and a full tier is 12 (8 shards
 and 4 others, which finish within about 10 minutes).
-- **The limit is not the 20 this rule first assumed.** Measured over the 12 hours to 2026-12-05 06:00 UTC (237 runs,
-  1,151 jobs): up to 58 jobs ran at once with none waiting; on 2026-12-04 jobs also waited, for up to 18 minutes,
-  while 39 to 50 were running. So jobs do queue at times, and the ceiling seen was between 39 and 58. The exact
-  number isn't known; don't plan to a guess. THINK section 3's tables use 20 and are out of date.
-- More shards don't add work: 8 shards of about 51 minutes replace 4 of about 100. A queue, when there is one,
-  delays a run's start; it doesn't change what the run costs.
+- **The limit is 40 jobs running at once, not the 20 this rule first assumed.** Measured over the 12 hours to
+  2026-12-05 06:00 UTC (240 runs, 955 finished jobs): never more than 40 ran in any minute, 38 to 40 were running
+  in 223 of 600 minutes, and at 06:03 UTC exactly 40 were running with 25 queued. THINK section 3's tables use 20
+  and are out of date. (A queued job reports a start time equal to its creation time; count a job as running only
+  once it has a runner.)
+- **We are at that limit about a third of the time, so what matters is job-minutes, not job count.** More shards
+  don't add capacity: 8 shards of about 51 minutes are the same work as 4 of about 100. They make one run finish
+  sooner; when jobs queue, a run starts later.
+- The QEMU shards are 86% of all job-minutes. In that window, 45% of job-minutes went to full tiers on PR heads
+  that a later code push replaced (16% cancelled part-way, 29% run to green and then superseded). Push to a
+  `full-alone` PR when the change is ready, not as work in progress.
 - The stagger still applies if `QEMU_RUNNER_LABELS` points the QEMU jobs back at self-hosted runners.
 
 **Tree identity** (a docs-only rebase keeps a gate): compare everything **except** `Plans/`, `docs/` and `*.md`, not
