@@ -1,5 +1,8 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# Relay queue (read by `scripts/relay-runner.sh` on J.c.'s PC)
+# Relay queue (read by `scripts/relay-runner.sh` on the Linux box)
+
+J.c. pastes nothing from this file. The runner takes every relay here by itself. The only relay J.c. carries by hand
+is Prometheus's (local Qwen in OpenCode).
 
 The PM appends one line per relay. The runner runs each new id once, through Codex in that coder's worker folder;
 the coder pushes its RETURN branch as usual. Format, one per line, starting `RELAY`:
@@ -8,7 +11,7 @@ the coder pushes its RETURN branch as usual. Format, one per line, starting `REL
 
 `<model>` is a Codex model name (for example `GPT-6.1-Sol`), `DeepSeek` for dexter or sage (run through
 `dsh headless`), or `Qwen` for prometheus (OpenCode, `strata/qwen3.8-flash-next-iq3_s`); for those two the effort field
-is ignored.
+is ignored. A Prometheus line is a record only: J.c. runs Prometheus by hand from the relay block the PM gives him.
 
 ## Queue
 

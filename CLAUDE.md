@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 There is **one PL** (JC — the human lead), **one PM** (Claude), and **eight CLI coders** across three classes (five main-tier + one open-weight + two DeepSeek-family: an implementation seat and a diagnosis seat). They are distinct seats; do not conflate them. *(Oracle added 2026-06-22, main-tier; Chad added 2026-07-10, main-tier; Genesis = GLM-5.2 off-boarded 2026-06-22, its in-flight dispatch (E1b) reassigned to Janus.)*
 
-- **JC — the PL.** The human project lead. Sets scope and ratifies load-bearing decisions; runs every coder's CLI in the worker tree and relays the PM's dispatches to them; runs the bare-metal hardware. The PM surfaces genuinely mutually-exclusive / irreversible decisions to the PL — never "keep going vs pause" (the answer is always keep going).
-- **Claude — the PM seat.** Runs in a **cloud container** (the PL's Claude desktop), a *separate clone* of the repo; it is **not** a Claude Code CLI worker. The PM authors the governance/handoff artifacts (dispatches, PLANs, THINKs, ADRs, ANSPECs, the Bible/ledger, README/INDEX/CLAUDE.md), pushes them straight to `origin/main`, and **verifies worker returns (verify-before-merge) + merges feature branches (`--ff-only`/cherry-pick) to `main`**. It reaches the coders only by the PL **relaying** a dispatch. *(If you are the model reading this in the cloud container: you are Claude, the PM. You are **not** Cerebro.)*
+- **JC — the PL.** The human project lead. Sets scope and ratifies load-bearing decisions; runs the Linux box whose relay runner takes the PM's relays straight from `Plans/RELAY-QUEUE.md`, and relays dispatches by hand **only to Prometheus** (local Qwen in OpenCode); runs the bare-metal hardware. The PM surfaces genuinely mutually-exclusive / irreversible decisions to the PL — never "keep going vs pause" (the answer is always keep going).
+- **Claude — the PM seat.** Runs in a **cloud container** (the PL's Claude desktop), a *separate clone* of the repo; it is **not** a Claude Code CLI worker. The PM authors the governance/handoff artifacts (dispatches, PLANs, THINKs, ADRs, ANSPECs, the Bible/ledger, README/INDEX/CLAUDE.md), pushes them straight to `origin/main`, and **verifies worker returns (verify-before-merge) + merges feature branches (`--ff-only`/cherry-pick) to `main`**. It reaches the Codex and DeepSeek coders by **queueing** a relay line in `Plans/RELAY-QUEUE.md` (the box runs it; J.c. does nothing), the cloud Claude seats by messaging them directly, and only Prometheus through J.c. **The PM never asks J.c. to paste or relay anything else** (J.c., 2026-12-05). *(If you are the model reading this in the cloud container: you are Claude, the PM. You are **not** Cerebro.)*
   - **The PM's live state is `Plans/PM-STATE.md` (J.c., 2026-12-04).** Every PM session reads it first: who is on
     which seat and session, the relays in flight and the next relay number, the PRs and what each waits on, and
     J.c.'s latest decisions. The PM updates it whenever any of those change. Sources win over it: check the source,
@@ -77,7 +77,7 @@ table is in `Plans/PM-STATE.md`.
 
 **Bundles run on one model (PL standing rule, 2026-10-27).** When several reviews go to one coder in a single paste (a
 review bundle, `Plans/DISPATCH-<date>-review-bundle-<coder>.md`), the whole bundle runs on **GPT-6.1-Sol, high**, so
-the PL doesn't switch models mid-bundle. A **single** review relay still names the cheapest fitting model from the
+the runner doesn't switch models mid-bundle. A **single** review relay still names the cheapest fitting model from the
 table above.
 
 **Write reviews as plain checklists.** Each item says what to check; the answer is pass/fail plus the
@@ -158,7 +158,9 @@ vision: … future-proof, a computer that, basically, I can say, 'Computer, wake
 
 ## Worker dispatch relays (PM seat — standing rule)
 
-Every "What to tell Jarvis" / "What to tell Prometheus" relay block the PM writes MUST include the path to the authoritative dispatch file on `main` (e.g. `Plans/DISPATCH-<date>-<slug>.md`) and the feature branch name. The chat summary is only a preview; the worker is pointed at the committed dispatch for the full task. Do not emit a relay block without the dispatch path.
+**Who carries a relay (J.c., 2026-12-05).** Codex and DeepSeek relays are a line the PM appends to `Plans/RELAY-QUEUE.md`; the Linux box's runner picks them up. J.c. never pastes them, and the PM never tells him a review is waiting on him. The one hand-carried relay is **Prometheus** (local Qwen in OpenCode), which J.c. runs; only for Prometheus does the PM write a relay block for him to paste.
+
+Every relay (a queue line or a Prometheus block) MUST name the authoritative dispatch file on `main` (e.g. `Plans/DISPATCH-<date>-<slug>.md`) and the feature branch name. The dispatch carries the full task. Do not queue a relay without the dispatch path.
 
 **The relay MUST give the read *command*, not just the path.** PM artifacts live on `origin/main`, but the worker tree sits on a *feature branch* (never `main`), so a local `Glob`/file-open of the path **finds nothing** and the worker wrongly concludes "the file doesn't exist yet." This has bit us twice (BUILD-K, the WiFi research lane). So every relay that points a worker at a `main`-only file (dispatch, THINK, research plan, ADR) MUST spell out:
 
@@ -168,7 +170,7 @@ git show origin/main:<path>          # read it; or:
 git checkout origin/main -- <path>   # drop the file into the working tree without switching branches
 ```
 
-Never tell a worker only "read `Plans/DISPATCH-...md`" — they will look in the local folder, not find it (it's on `main`, their tree is on a feature branch), and stall. Always pair the path with `git fetch origin && git show origin/main:<path>`. Same rule for the PL: the workers don't know PM artifacts can't be seen in the local `E:\` checkout until they're fetched from `main`.
+Never tell a worker only "read `Plans/DISPATCH-...md`" — they will look in the local folder, not find it (it's on `main`, their tree is on a feature branch), and stall. Always pair the path with `git fetch origin && git show origin/main:<path>`.
 
 ### Cloud seats: the PM and each seat must be able to message each other (PL standing rule, 2026-12-02)
 
