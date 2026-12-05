@@ -2351,7 +2351,9 @@ dma-isolation = []
 # OT-123 E1 (docs/THINK-2026-12-04-ehci-80e3.md): the EHCI host controller for
 # the Lenovo 80E3's USB 2.0 sockets. Off: no EHCI code is built and every USB
 # path is the xHCI-only one (the kill-switch).
-usb-ehci = ["usb-host"]
+# Needs the machine-wide isolation state: EHCI runs only where it says
+# no-iommu or iommu-not-driven (review 508 on #168; CLAUDE.md I-14).
+usb-ehci = ["usb-host", "dma-isolation"]
 # Zenbook USB input lane (Plans/NOTE-2026-10-22-zenbook-usb-input.md): xHCI
 # bring-up for real Intel client silicon. Census every xHCI and choose the one
 # a keyboard/mouse can appear on (the USB-C ports' USB 2 pins are on the south
@@ -2506,6 +2508,10 @@ neo-test-kernel-rng-selftest = ["neo-test", "kernel-rng"]
 neo-test-dma-isolation-none = ["neo-test", "dma-isolation", "fb-progress-console"]
 neo-test-dma-isolation-dmar = ["neo-test", "dma-isolation", "fb-progress-console"]
 neo-test-dma-isolation-ivrs = ["neo-test", "dma-isolation", "fb-progress-console"]
+# Review 508 on #168, J.c.'s rule of 2026-12-05: EHCI on a machine with an
+# IOMMU this kernel doesn't drive (QEMU's intel-iommu, vtd not built) runs in
+# the fenced arena under the plain notice.
+neo-test-usb-ehci-iommu = ["neo-test", "usb-ehci"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
 neo-test-ot90-s5-exits-qemu = ["neo-test", "power-control"]

@@ -652,3 +652,28 @@ pub fn reset_port<R: OpRegs>(r: &mut R, port: u8) -> PortReset {
         PortReset::NotEnabled
     }
 }
+
+// --- Device isolation (review 508 item 4 on #168) ---------------------------
+
+use crate::drivers::dma_isolation_logic::Isolation;
+
+/// Whether EHCI may take bus mastering on this machine, from the machine-wide
+/// isolation state (`drivers::dma_isolation`, CLAUDE.md I-14): `Err` names
+/// the refusal. `NoIommu` and `NotDriven` run, in the fenced arena alone,
+/// under the plain notice (J.c., 2026-12-05: an IOMMU present but not driven
+/// is treated like none, until OT-132 and the AMD-Vi work close the gap).
+/// `Remapping` is refused until EHCI proves its function is in the fence
+/// domain after VT-d init (trap E11). `Unreadable` and `Unknown` can't tell
+/// whether an IOMMU is present, and refuse.
+pub const fn isolation_verdict(state: Isolation) -> Result<(), &'static str> {
+    match state {
+        Isolation::NoIommu | Isolation::NotDriven => Ok(()),
+        Isolation::Remapping => Err(
+            "isolation=remapping: EHCI does not yet prove its function is in the fence domain (trap E11)",
+        ),
+        Isolation::Unreadable => {
+            Err("isolation=tables-unreadable: cannot tell whether an IOMMU is present")
+        }
+        Isolation::Unknown => Err("isolation=unknown: the firmware tables have not been read"),
+    }
+}
