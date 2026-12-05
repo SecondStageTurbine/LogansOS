@@ -13509,7 +13509,61 @@ fn is_reboot_persistence_scenario(scenario: TestScenario) -> bool {
         || scenario.name == "phase3_neofs_unfsynced_dirty_may_be_lost"
 }
 
+/// How many QEMU shards the CI full tier runs. The workflow's matrix, its
+/// `--shard I/N`, the `shard-coverage N` step, `batch-plan.sh` and the batch
+/// report all name this number; a host test holds them to it.
+const CI_QEMU_SHARDS: usize = 8;
+
+/// Per-scenario wall time measured on hosted runners: `scenario<TAB>median
+/// <TAB>max<TAB>runs` rows. `#` lines are comments.
+const SHARD_TIMINGS_TSV: &str = include_str!("../data/shard-timings.tsv");
+
+/// The median wall time (build + image + QEMU, seconds) measured for `name`.
+fn measured_shard_wall_s(name: &str) -> Option<f64> {
+    SHARD_TIMINGS_TSV
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .skip(1)
+        .find_map(|l| {
+            let mut cols = l.split('\t');
+            (cols.next() == Some(name)).then(|| cols.next()?.parse().ok())?
+        })
+}
+
+/// What a scenario costs its shard, in seconds: its measured median wall time
+/// (`data/shard-timings.tsv`), or, for a scenario not measured yet, the
+/// estimate below. Shards are balanced by this, so they finish together.
+///
+/// The balance used to be by scenario count, on a 2026-07 measurement that a
+/// scenario was ~95% rebuild at a near-constant cost. That no longer holds:
+/// over ten runs on 2026-12-05 QEMU was about half of each shard's wall time,
+/// and one scenario ranged from 3 s to 1,055 s.
 fn scenario_shard_weight(scenario: TestScenario) -> u64 {
+    match measured_shard_wall_s(scenario.name) {
+        Some(wall) => wall.ceil().max(1.0) as u64,
+        None => estimated_shard_weight(scenario),
+    }
+}
+
+/// Scenarios whose builds share a large compiled closure, so the second one
+/// in a shard builds far faster than the first: `mozjs_smoke_oom` after
+/// another `mozjs_smoke*` in its shard built in a median 116 s, and in up to
+/// 824 s where it came first. The balancer keeps a group in one shard and
+/// charges it the sum of its members' measured times (each measured mostly
+/// cold), so sharing can only make the shard finish early.
+fn scenario_shard_affinity_group(scenario: TestScenario) -> Option<&'static str> {
+    let name = scenario.name;
+    if name.starts_with("mozjs_smoke") {
+        Some("mozjs")
+    } else if name.starts_with("script_") && name.ends_with("_smoke") {
+        Some("script")
+    } else {
+        None
+    }
+}
+
+/// The weight of a scenario with no measurement yet (one build is about 100).
+fn estimated_shard_weight(scenario: TestScenario) -> u64 {
     // CI shard wall-clock is dominated by the per-scenario KERNEL REBUILD, NOT the
     // QEMU run. Each `neo-test-<scenario>` is a distinct compile-time feature, so
     // every scenario costs its own `cargo build` + ISO stage (~1.5-2 min) and then
@@ -13615,26 +13669,43 @@ fn shard_partition(scenarios: &[TestScenario], spec: ShardSpec) -> Vec<TestScena
 
     let mut shards: Vec<Vec<(usize, TestScenario)>> = vec![Vec::new(); spec.count];
     let mut loads = vec![0u64; spec.count];
-    let mut weighted: Vec<(usize, TestScenario, u64)> = scenarios
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(pos, scenario)| (pos, scenario, scenario_shard_weight(scenario)))
-        .collect();
+    // One item per scenario, or per affinity group: (first position, members,
+    // total weight). A group is placed whole.
+    let mut items: Vec<(usize, Vec<(usize, TestScenario)>, u64)> = Vec::new();
+    let mut group_item: Vec<(&'static str, usize)> = Vec::new();
+    for (pos, scenario) in scenarios.iter().copied().enumerate() {
+        let weight = scenario_shard_weight(scenario);
+        let group = scenario_shard_affinity_group(scenario);
+        match group.and_then(|g| group_item.iter().find(|(name, _)| *name == g)) {
+            Some(&(_, at)) => {
+                items[at].1.push((pos, scenario));
+                items[at].2 = items[at].2.saturating_add(weight);
+            }
+            None => {
+                if let Some(g) = group {
+                    group_item.push((g, items.len()));
+                }
+                items.push((pos, vec![(pos, scenario)], weight));
+            }
+        }
+    }
 
-    weighted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    // Longest first, each into the lightest shard that may hold it.
+    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-    for (pos, scenario, weight) in weighted {
+    for (_, members, weight) in items {
         let target = (0..spec.count)
             .filter(|&idx| {
-                !shards[idx]
-                    .iter()
-                    .any(|(_, existing)| scenarios_share_no_shard(scenario, *existing))
+                !shards[idx].iter().any(|(_, existing)| {
+                    members
+                        .iter()
+                        .any(|(_, member)| scenarios_share_no_shard(*member, *existing))
+                })
             })
             .min_by_key(|&idx| (loads[idx], shards[idx].len(), idx))
             .or_else(|| (0..spec.count).min_by_key(|&idx| (loads[idx], shards[idx].len(), idx)))
             .expect("shard count is non-zero after parse_shard_spec");
-        shards[target].push((pos, scenario));
+        shards[target].extend(members);
         loads[target] = loads[target].saturating_add(weight);
     }
 
@@ -14457,7 +14528,7 @@ fn cmd_shard_coverage(args: &[String]) -> Result<(), String> {
             .map(|scenario| scenario_shard_weight(*scenario))
             .sum();
         println!(
-            "shard {index}/{count}: {} scenario(s), estimated shard weight {shard_weight}",
+            "shard {index}/{count}: {} scenario(s), estimated {shard_weight} s",
             shard.len()
         );
         for scenario in &shard {
@@ -31884,11 +31955,120 @@ mod tests {
             Duration::from_secs(420),
             "product integration must keep the measured 3x per-boot capacity tier"
         );
+        // The estimate for an unmeasured scenario (the shard weight itself is
+        // now the measured wall time: `shard_weights_are_measured_seconds`).
         assert_eq!(
-            scenario_shard_weight(scenario),
+            estimated_shard_weight(scenario),
             103,
             "safety headroom must not masquerade as seven minutes of shard work"
         );
+    }
+
+    /// The balancer's table parses, names only real scenarios, and covers
+    /// nearly all of the default suite; a scenario with a row weighs its
+    /// measured median, and one without weighs the estimate.
+    #[test]
+    fn shard_weights_are_measured_seconds() {
+        let suite = canonical_suite();
+        let mut rows = 0;
+        for line in SHARD_TIMINGS_TSV
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .skip(1)
+        {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 4, "row `{line}`");
+            let median: f64 = cols[1].parse().expect("median");
+            let max: f64 = cols[2].parse().expect("max");
+            // (A scenario that skips itself in CI measures 0.0.)
+            assert!(median >= 0.0 && max >= median, "row `{line}`");
+            assert!(cols[3].parse::<u32>().is_ok_and(|n| n >= 1), "row `{line}`");
+            assert!(
+                TEST_SCENARIOS.iter().any(|s| s.name == cols[0]),
+                "timing row for unknown scenario `{}`",
+                cols[0]
+            );
+            rows += 1;
+        }
+        assert!(rows >= 500, "only {rows} timing rows");
+        let measured = suite
+            .iter()
+            .filter(|s| measured_shard_wall_s(s.name).is_some())
+            .count();
+        assert!(
+            measured * 10 >= suite.len() * 9,
+            "only {measured} of {} suite scenarios are measured: refresh the table",
+            suite.len()
+        );
+        let by_name = |name: &str| *suite.iter().find(|s| s.name == name).expect(name);
+        // 741.2 s in the table.
+        assert_eq!(scenario_shard_weight(by_name("install_stop_finish")), 742);
+        assert_eq!(measured_shard_wall_s("no_such_scenario"), None);
+        let unmeasured = TestScenario {
+            name: "no_such_scenario",
+            ..by_name("kaslr_smoke")
+        };
+        assert_eq!(
+            scenario_shard_weight(unmeasured),
+            estimated_shard_weight(unmeasured)
+        );
+    }
+
+    /// The CI partition is balanced by time: no shard's estimate is more than
+    /// 5% over the mean, so the 8 shards finish together. And the estimate is
+    /// about half the 4-way one, which is the point of the change.
+    #[test]
+    fn the_ci_partition_is_balanced_by_measured_time() {
+        let suite = canonical_suite();
+        let load = |index, count| -> u64 {
+            shard_partition(&suite, ShardSpec { index, count })
+                .iter()
+                .map(|s| scenario_shard_weight(*s))
+                .sum()
+        };
+        let loads: Vec<u64> = (1..=CI_QEMU_SHARDS)
+            .map(|i| load(i, CI_QEMU_SHARDS))
+            .collect();
+        let total: u64 = loads.iter().sum();
+        let mean = total / CI_QEMU_SHARDS as u64;
+        let max = *loads.iter().max().unwrap();
+        assert!(
+            max * 100 <= mean * 105,
+            "shards {loads:?}: the heaviest is more than 5% over the mean {mean}"
+        );
+        let four_max = (1..=4).map(|i| load(i, 4)).max().unwrap();
+        assert!(
+            max * 100 <= four_max * 55,
+            "8-way {max} vs 4-way {four_max}"
+        );
+    }
+
+    /// An affinity group is placed whole, at every shard count.
+    #[test]
+    fn an_affinity_group_stays_in_one_shard() {
+        let suite = canonical_suite();
+        for count in 2..=CI_QEMU_SHARDS {
+            let mut home: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut members = 0;
+            for index in 1..=count {
+                for scenario in shard_partition(&suite, ShardSpec { index, count }) {
+                    if let Some(group) = scenario_shard_affinity_group(scenario) {
+                        members += 1;
+                        assert_eq!(
+                            *home.entry(group).or_insert(index),
+                            index,
+                            "count {count}: `{}` left its group `{group}`",
+                            scenario.name
+                        );
+                    }
+                }
+            }
+            assert_eq!(home.len(), 2, "count {count}: the mozjs and script groups");
+            assert!(
+                members >= 7,
+                "count {count}: only {members} grouped scenarios"
+            );
+        }
     }
 
     #[test]
@@ -32214,8 +32394,18 @@ mod tests {
             union.extend(shard.iter().map(|s| s.name));
         }
         assert_eq!(union.len(), full.len(), "over-sharding dropped scenarios");
+        // An affinity group takes one shard however many members it has, so
+        // each member beyond a group's first leaves one more shard empty.
+        let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
+        for scenario in &full {
+            if let Some(group) = scenario_shard_affinity_group(*scenario) {
+                *groups.entry(group).or_default() += 1;
+            }
+        }
+        let grouped_away: usize = groups.values().map(|n| n - 1).sum();
         assert_eq!(
-            empty_shards, 5,
+            empty_shards,
+            5 + grouped_away,
             "expected exactly the surplus shards to be empty"
         );
     }
