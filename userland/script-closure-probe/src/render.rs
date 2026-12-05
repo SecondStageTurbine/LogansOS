@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! OT-61 S3: draw one display list the script thread's layout sent, with
-//! WebRender 0.70 on SWGL into a caller-owned 800 x 600 buffer. This is L3's
+//! WebRender 0.70 on SWGL into a caller-owned 800 x 600 buffer (S4a: any size,
+//! `draw_sized`). This is L3's
 //! recipe (`userland/layout-smoke/src/l3.rs`, #25's `webrender-smoke`),
 //! taking the list from the host's kept receivers instead of
 //! `neo-static-page`. One renderer per frame, as L3 does: the frames are
@@ -120,6 +121,14 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(5);
 /// `0x5A`, so a pixel nothing wrote shows. The instance is shut down before
 /// this returns, and the [`Teardown`] says whether its threads ended.
 pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
+    draw_sized(list, W, H)
+}
+
+/// [`draw`] into a `w` × `h` buffer (OT-61 S4a: the browser app's 640 × 400
+/// window). The buffer is in GL row order, bottom row first, `w * 4` bytes a
+/// row.
+pub fn draw_sized(list: KeptList, w: usize, h: usize) -> Result<(Vec<u8>, Teardown), String> {
+    let stride = w * 4;
     let (_sent, descriptor, info, data) = list;
     let info = info
         .recv()
@@ -133,15 +142,15 @@ pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
     };
     let built = BuiltDisplayList::from_data(payload, descriptor);
 
-    let mut fb = vec![0x5Au8; STRIDE * H];
+    let mut fb = vec![0x5Au8; stride * h];
     let ctx = swgl::Context::create();
     ctx.make_current();
     ctx.init_default_framebuffer(
         0,
         0,
-        W as i32,
-        H as i32,
-        STRIDE as i32,
+        w as i32,
+        h as i32,
+        stride as i32,
         fb.as_mut_ptr().cast::<c_void>(),
     );
     let gl: Rc<dyn gl::Gl> = Rc::new(ctx);
@@ -200,7 +209,7 @@ pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
             .map_err(|e| format!("create_webrender_instance: {e:?}"))?;
 
     let mut api = sender.create_api();
-    let size = DeviceIntSize::new(W as i32, H as i32);
+    let size = DeviceIntSize::new(w as i32, h as i32);
     let doc = api.add_document(size);
     let mut txn = Transaction::new();
     // S3's page has no text, so no fonts are added (S2's check 8 covers
@@ -217,7 +226,7 @@ pub fn draw(list: KeptList) -> Result<(Vec<u8>, Teardown), String> {
     // into our buffer (as webrender-smoke does before its read).
     let (ptr, got_w, got_h, got_stride) = ctx.get_color_buffer(0, true);
     let ours = ptr == fb.as_mut_ptr().cast::<c_void>()
-        && (got_w, got_h, got_stride) == (W as i32, H as i32, STRIDE as i32);
+        && (got_w, got_h, got_stride) == (w as i32, h as i32, stride as i32);
 
     // Shut the instance down before anything returns (CP-111). `shut_down(true)`
     // returns once the render backend has left its loop; then the renderer.
