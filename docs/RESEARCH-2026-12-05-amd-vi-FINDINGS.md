@@ -2,6 +2,12 @@
 
 # RESEARCH - AMD IOMMU (AMD-Vi): the specification, the containment path, and the traps
 
+> **Read with its fact-check (2026-12-05).** Relay 554 (`Plans/RETURN-2026-12-05-amd-vi-factcheck-jarvis.md`) found
+> errors that matter for an implementation: the §2 minimum path admits identity DMA instead of arena-mapping the
+> driven device, the IVRS byte fixture is malformed, IVHD 10h/11h carry no ACPI HID entries, and the IVMD and QEMU
+> claims overreach. Treat this document as a source map; the fact-check's corrections and its §8 list win where
+> they differ. Any AMD-Vi build dispatch cites both.
+
 **Date:** 2026-12-05. **Dispatch:** relay 509 (`Plans/DISPATCH-2026-12-05-relay-509-amd-vi-research.md`), research only, no code. **Branch:** `prometheus/amd-vi-research`.
 **Status:** all 8 sections delivered.
 
