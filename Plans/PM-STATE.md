@@ -108,12 +108,11 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 508 | Depak | #168 containment read | queued |
 
 | 509 | Prometheus (J.c.'s local Qwen) | Backlog B-4, AMD-Vi research | waiting for J.c. to start it |
 | 510 | Prometheus | Backlog B-1/B-2, mail and news research | after 509 |
 
-Relays 441-506 returned and are banked; the relay queue has each verdict.
+Relays 441-508 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -132,7 +131,7 @@ Dispatch the next the moment the previous lands:
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
 | #171 | OT-123 machine-wide device-isolation state (Seat K) | `b99b0336` | **Cleared** (Atlas 505, Chad 506). Lands when its full tier (run 47461660845) is green; before #157. |
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
-| #168, #169, #170 | OT-123 EHCI E1, E2, E3 (Seat K) | `8f817dfb`, `e586cbf9`, `20da8276` | E1: **fixing** (Atlas 507: halt the controller on a schedule-start timeout; add the async-advance doorbell to the trap bank); Depak 508 (containment) still out. E2, E3: runs going; reviews follow. |
+| #168, #169, #170 | OT-123 EHCI E1, E2, E3 (Seat K) | `8f817dfb`, `e586cbf9`, `20da8276` | E1: **fixing, substantial** (Atlas 507; Depak 508 bounced on containment: out-of-fence qTD page pointers, no halt on host-system-error or failure, a queue head freed while still linked, the isolation state not consulted). E2/E3 rebase after. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
 | #174 | OT-61 S3a (rebased; replaces #151, closed) | `bfcaa71f` | Cleared (Janus 455, 461, 470 on #151; the rebase needed a one-line merge and one moved row, PM-checked, no re-review). Full tier running (run 47469575395). In the landing queue. S3b stacks on it. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
