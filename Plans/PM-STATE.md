@@ -102,11 +102,10 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 492 | Jarvis | OT-131 fact-check of the Qwen-written Wi-Fi findings | queued |
 
 | 493 | Dexter | .arthur gate design, revision 3 (#167), narrow re-read | queued |
 
-Relays 441-491 returned and are banked; the relay queue has each verdict.
+Relays 441-492 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
