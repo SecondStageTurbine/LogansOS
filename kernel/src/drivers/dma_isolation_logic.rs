@@ -5,9 +5,12 @@
 //! J.c.'s rule (2026-12-04, `CLAUDE.md` I-14): a driver's DMA needs the
 //! IOMMU (I-14(c2)) on a machine that has one we drive; on a machine that
 //! exposes **no IOMMU at all** (no DMAR and no IVRS) it may run under the
-//! fenced arena alone (I-14(c1)), and the OS says so once, plainly; an IOMMU
-//! that is present but not driven, or tables that can't be read, refuse.
-//! Absence is decided from the firmware tables, never from a build flag.
+//! fenced arena alone (I-14(c1)), and the OS says so once, plainly. J.c.,
+//! 2026-12-05: an IOMMU that is present but not driven is treated the same
+//! way, with the same notice, until OT-132 (VT-d in shipped images) and the
+//! AMD-Vi work close the gap; tables that can't be read still refuse.
+//! Presence and absence are decided from the firmware tables and PCI, never
+//! from a build flag.
 //!
 //! This module is that decision, in one place, so drivers (USB now, audio
 //! next) and Settings read it instead of deciding again.
