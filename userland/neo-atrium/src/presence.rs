@@ -39,6 +39,11 @@ pub const PEAK: u32 = 70;
 /// light even where it crosses the pool. It runs above the windows, never
 /// over text.
 pub const THREAD_PEAK: u32 = 150;
+/// The largest coordinate and radius the geometry takes, in pixels: far past
+/// any screen. Larger values are clamped to it, so the squared distances
+/// below stay well inside their integers (2·MAX² < 2³², and the thread's
+/// cross terms are taken in i128).
+pub const MAX_COORD: usize = 1 << 15;
 
 /// What Arthur reported since the last frame (`None`: nothing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +92,8 @@ impl Presence {
     /// [`ATTACK`] up or [`DECAY`] down.
     pub fn step(&mut self, sample: Option<Sample>) -> u32 {
         let t = target(sample);
+        // A level set past FULL by hand counts as FULL.
+        self.level = self.level.min(FULL);
         self.level = if t > self.level {
             (self.level + ATTACK).min(t)
         } else {
@@ -115,6 +122,7 @@ pub fn color(level: u32) -> u32 {
 /// Does primary text (`text`) stay legible over `room` with the light at
 /// `level` added at full coverage? WCAG's 4.5:1 for body text.
 pub fn legible_at(text: u32, room: u32, level: u32) -> bool {
+    let level = level.min(FULL);
     let lit = add(room, color(level), level * PEAK / FULL);
     crate::contrast::ratio(text, lit) >= 4.5
 }
@@ -156,10 +164,12 @@ pub struct Thread {
 
 impl Thread {
     /// The thread's three segments.
+    /// The thread's three segments, with every coordinate clamped to
+    /// [`MAX_COORD`].
     pub fn segments(&self) -> [((i64, i64), (i64, i64)); 3] {
-        let (fx, fy) = (self.from.0 as i64, self.from.1 as i64);
-        let (tx, ty) = (self.to.0 as i64, self.to.1 as i64);
-        let oy = self.over_y as i64;
+        let (fx, fy) = (coord(self.from.0), coord(self.from.1));
+        let (tx, ty) = (coord(self.to.0), coord(self.to.1));
+        let oy = coord(self.over_y);
         [
             ((fx, fy), (fx, oy)),
             ((fx, oy), (tx, oy)),
@@ -168,7 +178,14 @@ impl Thread {
     }
 }
 
+/// `v` clamped to [`MAX_COORD`], as a signed coordinate.
+fn coord(v: usize) -> i64 {
+    v.min(MAX_COORD) as i64
+}
+
 /// The squared distance from `(px, py)` to the segment `a`-`b`, in pixels².
+/// Every input is at most [`MAX_COORD`] (the callers clamp), so the plain
+/// terms stay below 2³²; the cross terms, up to 2⁹³, are taken in i128.
 fn dist2_to_segment(px: i64, py: i64, a: (i64, i64), b: (i64, i64)) -> i64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
@@ -177,18 +194,20 @@ fn dist2_to_segment(px: i64, py: i64, a: (i64, i64), b: (i64, i64)) -> i64 {
     }
     let t = ((px - a.0) * dx + (py - a.1) * dy).clamp(0, len2);
     // The nearest point is a + t/len2 · (b - a); compare in len2 units.
-    let ex = (px - a.0) * len2 - t * dx;
-    let ey = (py - a.1) * len2 - t * dy;
-    (ex * ex + ey * ey) / (len2 * len2)
+    let (len2, t) = (len2 as i128, t as i128);
+    let ex = (px - a.0) as i128 * len2 - t * dx as i128;
+    let ey = (py - a.1) as i128 * len2 - t * dy as i128;
+    ((ex * ex + ey * ey) / (len2 * len2)) as i64
 }
 
 /// How much of the light falls on `(x, y)`, 0..=255 at the full level: a
-/// soft radial pool, plus a thin thread to what Arthur touches.
+/// soft radial pool, plus a thin thread to what Arthur touches. Coordinates
+/// and the radius are clamped to [`MAX_COORD`].
 pub fn coverage(shape: &Shape, x: usize, y: usize) -> u32 {
-    let (cx, cy) = (shape.centre.0 as i64, shape.centre.1 as i64);
-    let (px, py) = (x as i64, y as i64);
+    let (cx, cy) = (coord(shape.centre.0), coord(shape.centre.1));
+    let (px, py) = (coord(x), coord(y));
     let d2 = (px - cx).pow(2) + (py - cy).pow(2);
-    let r2 = (shape.radius as i64).pow(2);
+    let r2 = coord(shape.radius).pow(2);
     let c = if r2 > 0 && d2 < r2 {
         let q = ((r2 - d2) * 255 / r2) as u32;
         q * q / 255
@@ -204,7 +223,7 @@ pub fn thread_coverage(shape: &Shape, x: usize, y: usize) -> u32 {
     let Some(t) = shape.thread else {
         return 0;
     };
-    let (px, py) = (x as i64, y as i64);
+    let (px, py) = (coord(x), coord(y));
     t.segments()
         .iter()
         .map(|&(a, b)| dist2_to_segment(px, py, a, b))
@@ -227,6 +246,7 @@ pub fn paint(
     glass: &[Rect],
     clip: Rect,
 ) {
+    let level = level.min(FULL);
     let light = color(level);
     for y in clip.y..clip.bottom() {
         for x in clip.x..clip.right() {
