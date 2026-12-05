@@ -82,6 +82,8 @@ impl AudioStream {
     pub fn kill(&self) {
         let before = self.state.fetch_and(!ALIVE, Ordering::AcqRel);
         while self.state.load(Ordering::Acquire) & PUBLISHING != 0 {
+            #[cfg(feature = "neo-test-audio-hda-revoke")]
+            race::kill_waiting();
             core::hint::spin_loop();
         }
         if before & ALIVE != 0 {
@@ -114,9 +116,10 @@ impl AudioStream {
             #[cfg(feature = "neo-test-audio-hda-revoke")]
             race::in_window();
             let r = f();
-            self.state.fetch_sub(1, Ordering::AcqRel);
+            // Inside the window the kill waits out (Dexter, relay 553).
             #[cfg(feature = "neo-test-audio-hda-revoke")]
             race::published();
+            self.state.fetch_sub(1, Ordering::AcqRel);
             Some(r)
         })
     }
@@ -141,6 +144,8 @@ pub mod race {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     static PUBLISH_DONE: AtomicU64 = AtomicU64::new(0);
     static KILL_DONE: AtomicU64 = AtomicU64::new(0);
+    /// A kill saw a publish in its window and is waiting for it.
+    static KILL_WAITING: AtomicBool = AtomicBool::new(false);
     static LAST_KILL_TICK: AtomicU64 = AtomicU64::new(0);
 
     pub fn arm() {
@@ -148,11 +153,21 @@ pub mod race {
         RELEASE.store(false, Ordering::SeqCst);
         PUBLISH_DONE.store(0, Ordering::SeqCst);
         KILL_DONE.store(0, Ordering::SeqCst);
+        KILL_WAITING.store(false, Ordering::SeqCst);
         ARMED.store(true, Ordering::SeqCst);
     }
 
     pub fn reached() -> bool {
         REACHED.load(Ordering::SeqCst)
+    }
+
+    /// Whether a kill has been seen waiting on an open publish window.
+    pub fn kill_is_waiting() -> bool {
+        KILL_WAITING.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn kill_waiting() {
+        KILL_WAITING.store(true, Ordering::SeqCst);
     }
 
     pub fn release() {
