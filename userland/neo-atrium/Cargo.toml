@@ -33,6 +33,10 @@ workfield = []
 # OT-127 I1c: the confirm for a consequential act drawn as a trusted panel
 # (`src/confirm_panel.rs`). Off: no code; Seat L's plain confirm stays.
 confirm-glass = ["dep:arthur-view-core"]
+# OT-127 I1a: What Arthur holds, the grants view docked beside the Spine
+# (`src/grants_panel.rs`). Off: no code; the scene bit for bit. The WM rung
+# that opens it (Super+G, a chip click) and calls Seat L's revoke comes later.
+grants-panel = []
 
 [dependencies]
 # Exact-area corner coverage (sqrt/asin) and the focus-light distance field.

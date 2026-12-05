@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MPL-2.0
+//! KATs for *What Arthur holds* (OT-127 I1a). The 1080p geometry is derived
+//! by hand from the module's constants:
+//! - panel = (SPINE_W + 12, BAR_H + 12) = (96, 48), 480 wide,
+//!   1080 − 48 − 12 = 1020 tall;
+//! - list = (96 + 24 − 12, 48 + 100) = (108, 148), 480 − 24 = 456 wide,
+//!   1020 − 100 − 44 = 876 tall;
+//! - a heading is 36 tall, a row or an empty line 56, the "and N more" line 28.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::grants_panel::{
+    Geometry, Row, RowRef, Scope, Section, Slot, Vault, View, paint, revoke_target, step,
+};
+use crate::layout::Rect;
+
+const W: usize = 1920;
+const H: usize = 1080;
+const SCREEN: Rect = Rect::new(0, 0, W, H);
+
+/// A deterministic room: a colour ramp with window-like blocks.
+fn room() -> Vec<u32> {
+    let mut px = vec![0u32; W * H];
+    for y in 0..H {
+        for x in 0..W {
+            let r = (x * 255 / W) as u32;
+            let g = (y * 255 / H) as u32;
+            let b = if (x / 160 + y / 120) % 2 == 0 {
+                0x60
+            } else {
+                0x20
+            };
+            px[y * W + x] = (r << 16) | (g << 8) | b;
+        }
+    }
+    px
+}
+
+const NOTES: Row<'static> = Row {
+    object: "notes.txt",
+    rights: "read",
+    scope: Scope::ThisRequest,
+    context: "turn 3 \u{b7} read my notes",
+    cut: false,
+};
+const BOOK: Row<'static> = Row {
+    object: "book-draft.txt",
+    rights: "read and change",
+    scope: Scope::Whenever,
+    context: "granted in turn 1, 4 December",
+    cut: false,
+};
+
+fn geometry() -> Geometry {
+    Geometry::new(SCREEN).expect("1080p holds the panel")
+}
+
+fn view<'a>(lent: &'a [Row<'a>], whenever: &'a [Row<'a>], selected: Option<usize>) -> View<'a> {
+    View {
+        vault: Vault::NotSetUp,
+        lent,
+        whenever,
+        selected,
+    }
+}
+
+#[test]
+fn the_panel_docks_beside_the_spine_below_the_bar() {
+    let g = geometry();
+    assert_eq!(g.panel, Rect::new(96, 48, 480, 1020));
+    assert_eq!(g.list(), Rect::new(108, 148, 456, 876));
+    assert_eq!(g.frame(), Rect::new(91, 43, 490, 1030));
+}
+
+#[test]
+fn a_screen_too_small_has_no_panel() {
+    assert!(Geometry::new(Rect::new(0, 0, 640, 480)).is_some());
+    assert!(Geometry::new(Rect::new(0, 0, 560, 480)).is_none());
+    assert!(Geometry::new(Rect::new(0, 0, 1920, 360)).is_none());
+}
+
+#[test]
+fn the_vault_line_says_the_state_only() {
+    assert_eq!(Vault::NotSetUp.line(), "Passwords: not set up.");
+    assert_eq!(
+        Vault::Locked.line(),
+        "Passwords: locked. Sign in to unlock."
+    );
+    assert_eq!(
+        Vault::Unlocked { hour: 9, minute: 2 }.line(),
+        "Passwords: unlocked at sign-in, 09:02. Super+L locks them."
+    );
+}
+
+#[test]
+fn a_chip_reads_object_rights_and_scope() {
+    assert_eq!(NOTES.chip(), "notes.txt \u{b7} read \u{b7} this request");
+    assert_eq!(
+        BOOK.chip(),
+        "book-draft.txt \u{b7} read and change \u{b7} whenever"
+    );
+    let turn = Row {
+        scope: Scope::ThisTurn,
+        ..NOTES
+    };
+    assert_eq!(turn.chip(), "notes.txt \u{b7} read \u{b7} this turn");
+}
+
+#[test]
+fn the_list_lays_out_headings_rows_and_empty_lines() {
+    let g = geometry();
+    let lent = [NOTES];
+    let whenever = [BOOK];
+    assert_eq!(
+        g.slots(&view(&lent, &whenever, None)),
+        vec![
+            (Slot::Head(Section::Lent), Rect::new(108, 148, 456, 36)),
+            (Slot::Row(0), Rect::new(108, 184, 456, 56)),
+            (Slot::Head(Section::Whenever), Rect::new(108, 240, 456, 36)),
+            (Slot::Row(1), Rect::new(108, 276, 456, 56)),
+        ]
+    );
+    assert_eq!(
+        g.slots(&view(&[], &whenever, None)),
+        vec![
+            (Slot::Head(Section::Lent), Rect::new(108, 148, 456, 36)),
+            (Slot::Empty(Section::Lent), Rect::new(108, 184, 456, 56)),
+            (Slot::Head(Section::Whenever), Rect::new(108, 240, 456, 36)),
+            (Slot::Row(0), Rect::new(108, 276, 456, 56)),
+        ]
+    );
+}
+
+/// 20 lends, nothing standing. From the top, the heading and 14 rows fit
+/// with room for the "more" line (36 + 14·56 + 28 = 848 ≤ 876; a 15th row
+/// would need 36 + 15·56 + 28 = 904). Selecting the last row starts the list
+/// at row 5: 15 rows fit (15·56 = 840; the next heading would need
+/// 840 + 36 + 28 = 904), so rows 5..=19 show and 5 are left out.
+#[test]
+fn rows_that_dont_fit_are_counted_and_the_selection_stays_shown() {
+    let g = geometry();
+    let lent = [NOTES; 20];
+    let top = g.slots(&view(&lent, &[], None));
+    assert_eq!(top.len(), 16);
+    assert_eq!(top[0].0, Slot::Head(Section::Lent));
+    assert_eq!(top[14].0, Slot::Row(13));
+    assert_eq!(
+        top[15],
+        (Slot::More(6), Rect::new(108, 148 + 36 + 14 * 56, 456, 28))
+    );
+
+    let last = g.slots(&view(&lent, &[], Some(19)));
+    let rows: Vec<usize> = last
+        .iter()
+        .filter_map(|(s, _)| match s {
+            Slot::Row(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, (5..20).collect::<Vec<_>>());
+    assert_eq!(last.first().unwrap().1.y, 148);
+    assert_eq!(last.last().unwrap().0, Slot::More(5));
+}
+
+#[test]
+fn a_click_lands_on_a_row_and_never_on_a_heading() {
+    let g = geometry();
+    let lent = [NOTES];
+    let whenever = [BOOK];
+    let v = view(&lent, &whenever, None);
+    assert_eq!(g.hit(&v, 300, 160), None);
+    assert_eq!(g.hit(&v, 300, 200), Some(0));
+    assert_eq!(g.hit(&v, 300, 250), None);
+    assert_eq!(g.hit(&v, 300, 300), Some(1));
+    assert_eq!(g.hit(&v, 300, 400), None);
+    assert_eq!(g.hit(&v, 60, 200), None);
+}
+
+#[test]
+fn the_keys_move_the_selection_within_the_rows() {
+    let lent = [NOTES];
+    let whenever = [BOOK];
+    assert_eq!(step(&view(&lent, &whenever, None), true), Some(0));
+    assert_eq!(step(&view(&lent, &whenever, None), false), Some(0));
+    assert_eq!(step(&view(&lent, &whenever, Some(0)), true), Some(1));
+    assert_eq!(step(&view(&lent, &whenever, Some(1)), true), Some(1));
+    assert_eq!(step(&view(&lent, &whenever, Some(1)), false), Some(0));
+    assert_eq!(step(&view(&lent, &whenever, Some(0)), false), Some(0));
+    assert_eq!(step(&view(&[], &[], None), true), None);
+}
+
+#[test]
+fn delete_names_the_selected_row_unless_it_is_cut() {
+    let lent = [NOTES];
+    let cut = Row { cut: true, ..BOOK };
+    assert_eq!(revoke_target(&view(&lent, &[BOOK], None)), None);
+    assert_eq!(
+        revoke_target(&view(&lent, &[BOOK], Some(0))),
+        Some(RowRef {
+            section: Section::Lent,
+            index: 0
+        })
+    );
+    assert_eq!(
+        revoke_target(&view(&lent, &[BOOK], Some(1))),
+        Some(RowRef {
+            section: Section::Whenever,
+            index: 0
+        })
+    );
+    assert_eq!(revoke_target(&view(&lent, &[cut], Some(1))), None);
+    assert_eq!(revoke_target(&view(&lent, &[BOOK], Some(2))), None);
+}
+
+fn painted(v: &View<'_>, clips: &[Rect]) -> Vec<u32> {
+    let room = room();
+    let mut dst = room.clone();
+    let g = geometry();
+    for &c in clips {
+        paint(&mut dst, W, SCREEN, &room, W, v, &g, c);
+    }
+    dst
+}
+
+#[test]
+fn outside_its_frame_the_room_is_untouched() {
+    let lent = [NOTES];
+    let whenever = [BOOK];
+    let v = view(&lent, &whenever, Some(0));
+    let out = painted(&v, &[SCREEN]);
+    let room = room();
+    let frame = geometry().frame();
+    for y in 0..H {
+        for x in 0..W {
+            if !frame.contains(x, y) {
+                assert_eq!(out[y * W + x], room[y * W + x], "({x},{y})");
+            }
+        }
+    }
+    let inside = (frame.y..frame.bottom())
+        .flat_map(|y| (frame.x..frame.right()).map(move |x| (x, y)))
+        .filter(|&(x, y)| out[y * W + x] != room[y * W + x])
+        .count();
+    assert!(inside > 400_000, "the panel drew only {inside} pixels");
+}
+
+#[test]
+fn a_damage_repaint_matches_a_full_paint() {
+    let lent = [NOTES];
+    let whenever = [BOOK, Row { cut: true, ..BOOK }];
+    let v = view(&lent, &whenever, Some(1));
+    let full = painted(&v, &[SCREEN]);
+    let tiles: Vec<Rect> = (0..4)
+        .flat_map(|j| (0..4).map(move |i| Rect::new(i * 480, j * 270, 480, 270)))
+        .collect();
+    let pieces = painted(&v, &tiles);
+    assert!(full == pieces, "a tiled repaint differs from a full paint");
+    let odd = painted(
+        &v,
+        &[Rect::new(0, 0, 200, H), Rect::new(200, 0, W - 200, H)],
+    );
+    assert!(full == odd, "a split at x=200 (inside the panel) differs");
+}
+
+/// The mark before a row: a filled dot for a lend, a ring for a standing
+/// grant, none for a cut row. Row 0's mark box is (118, 197), 10 × 10.
+#[test]
+fn the_mark_says_lent_kept_or_nothing() {
+    let blue = |c: u32| (c & 0xFF) as i32 - ((c >> 16) & 0xFF) as i32;
+    let at = |v: &View<'_>, x: usize, y: usize| painted(v, &[SCREEN])[y * W + x];
+    let lent = [NOTES];
+    let dot_centre = at(&view(&lent, &[], None), 123, 202);
+    let kept = [BOOK];
+    let ring_centre = at(&view(&[], &kept, None), 123, 202 + 92);
+    let ring_edge = at(&view(&[], &kept, None), 118, 202 + 92);
+    let cut = [Row { cut: true, ..NOTES }];
+    let none = at(&view(&cut, &[], None), 123, 202);
+    assert!(blue(dot_centre) > 120, "the lend's dot: {dot_centre:06x}");
+    assert!(
+        blue(ring_edge) > blue(ring_centre) + 40,
+        "the ring is hollow"
+    );
+    assert!(blue(none) < blue(dot_centre) - 80, "a cut row has no mark");
+}
+
+#[test]
+fn the_selected_row_is_lit() {
+    let lent = [NOTES];
+    let whenever = [BOOK];
+    // A point on row 1's light, clear of its text and mark.
+    let (x, y) = (520, 300);
+    let lit = painted(&view(&lent, &whenever, Some(1)), &[SCREEN])[y * W + x];
+    let unlit = painted(&view(&lent, &whenever, None), &[SCREEN])[y * W + x];
+    assert_ne!(lit, unlit);
+    assert!(
+        (lit & 0xFF) > (unlit & 0xFF),
+        "lit {lit:06x} unlit {unlit:06x}"
+    );
+}
+
+/// `NEO_ATRIUM_GRANTS_PREVIEW=out.ppm cargo test -p neo-atrium --lib --
+/// --ignored grants_preview`: the 1080p desktop with *What Arthur holds*
+/// open (one lend selected, one standing grant, one cut), as a PPM. A host
+/// look for J.c.; the WM rung's scenario capture will be the proof.
+#[test]
+#[ignore = "host preview: writes a PPM only when NEO_ATRIUM_GRANTS_PREVIEW is set"]
+fn grants_preview() {
+    extern crate std;
+    let Ok(path) = std::env::var("NEO_ATRIUM_GRANTS_PREVIEW") else {
+        return;
+    };
+    let scene = crate::BaseScene::new(W, H, 640, 400, crate::Mode::Glass).unwrap();
+    let (room, _) = crate::tests::render_scene(&scene, true);
+    let lent = [NOTES];
+    let whenever = [
+        BOOK,
+        Row {
+            object: "photos/",
+            rights: "read",
+            scope: Scope::Whenever,
+            context: "granted in turn 2, 4 December",
+            cut: true,
+        },
+    ];
+    let v = View {
+        vault: Vault::NotSetUp,
+        lent: &lent,
+        whenever: &whenever,
+        selected: Some(0),
+    };
+    let mut dst = room.clone();
+    paint(&mut dst, W, SCREEN, &room, W, &v, &geometry(), SCREEN);
+    crate::tests::write_ppm(&path, &dst, W, H);
+}
