@@ -52,6 +52,8 @@ When this file and a source disagree, the source wins. Check the source, then fi
   Landing order the PM is working through (updated 08:30 UTC): #171 (run 47490554957 running), then #138, #177, #108,
   #174, #172, #179, #155, then #139/#140/#143, then the quick-tier batch #184/#185/#186/#187/#188. All of those have
   cleared review; each full-alone PR needs its own batch-of-one run on main, one after another, until #158 lands.
+  Also queued: Seat K's isolation-notice PR (ready locally on `claude/ot123-isolation-notice-not-driven`), then E1 on
+  #168, which depends on it, so the notice lands first or in the same batch. Then Atlas/Depak re-checks, then #169/#170.
 - **Decided 2026-12-05 by J.c.: storage on `Unreadable` under OT-132 REFUSES.** On a VT-d image whose DMAR table
   can't be read, storage DMA is refused (no bind, no BME, no Identify) and the reason is held on screen before block
   init. J.c.'s reasons: the failure it prevents is silent corruption, which can't be detected, undone or debugged;
