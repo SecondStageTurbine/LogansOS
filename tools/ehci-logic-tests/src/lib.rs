@@ -255,6 +255,28 @@ mod tests {
     }
 
     #[test]
+    fn targets_from_the_seams_link() {
+        // Review 485: the QH fields come from the seam's Link. A low-speed
+        // device behind the hub at address 1, port 4:
+        assert_eq!(
+            Target::from_link(Eps::Low, Some((1, 4))),
+            Some(Target {
+                speed: Eps::Low,
+                hub_addr: 1,
+                hub_port: 4
+            })
+        );
+        // High speed never uses a TT, even if one is named.
+        assert_eq!(
+            Target::from_link(Eps::High, Some((1, 4))),
+            Some(Target::HIGH)
+        );
+        assert_eq!(Target::from_link(Eps::High, None), Some(Target::HIGH));
+        // Full speed with no TT can't be reached on EHCI (no companion).
+        assert_eq!(Target::from_link(Eps::Full, None), None);
+    }
+
+    #[test]
     fn ep0_max_packet_from_the_device_descriptor() {
         // USB 2.0 §5.5.3: full speed 8/16/32/64; low speed always 8.
         assert_eq!(ep0_max_packet(Eps::Full, 64), 64);

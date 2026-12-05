@@ -339,6 +339,22 @@ pub struct Target {
 }
 
 impl Target {
+    /// A target from the host seam's view of a device (`usb::host::Link`):
+    /// its speed and, below high speed, its TT's hub address and port. A
+    /// full/low-speed device with no TT has nowhere to be reached on EHCI
+    /// without a companion controller; it maps to `None`.
+    pub const fn from_link(speed: Eps, tt: Option<(u8, u8)>) -> Option<Target> {
+        match (speed, tt) {
+            (Eps::High, _) => Some(Target::HIGH),
+            (_, Some((hub_addr, hub_port))) => Some(Target {
+                speed,
+                hub_addr,
+                hub_port,
+            }),
+            (_, None) => None,
+        }
+    }
+
     /// A high-speed device (on a root port or behind a high-speed hub): no TT.
     pub const HIGH: Target = Target {
         speed: Eps::High,

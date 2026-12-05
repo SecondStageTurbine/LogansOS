@@ -771,25 +771,54 @@ impl Device {
 
     /// One queue per endpoint, in order: bulk ones on the async ring,
     /// interrupt ones on the periodic schedule (every frame, microframe 0).
+    /// This device's place on the bus, as the host seam carries it
+    /// (`usb::host::Link`): its address, speed and, below high speed, the TT
+    /// (the hub's USB address and port).
+    pub fn link(&self) -> super::host::Link {
+        super::host::Link {
+            address: self.address,
+            speed: match self.target.speed {
+                Eps::High => super::UsbSpeed::High,
+                Eps::Full => super::UsbSpeed::Full,
+                Eps::Low => super::UsbSpeed::Low,
+            },
+            tt: self.target.split().then_some(super::host::TtPort {
+                hub: self.target.hub_addr,
+                port: self.target.hub_port,
+            }),
+        }
+    }
+
     pub fn configure_endpoints(
         &mut self,
         endpoints: &[super::UsbEndpoint],
     ) -> Result<Vec<Pipe>, &'static str> {
+        // Every queue head is built from the seam's Link (review 485): the
+        // address, the speed and, below high speed, the TT for split
+        // transactions.
+        let seam = self.link();
+        let speed = match seam.speed {
+            super::UsbSpeed::High => Eps::High,
+            super::UsbSpeed::Low => Eps::Low,
+            _ => Eps::Full,
+        };
+        let target = logic::Target::from_link(speed, seam.tt.map(|t| (t.hub, t.port)))
+            .ok_or("a full/low-speed device with no transaction translator")?;
         let mut pipes = Vec::new();
         for ep in endpoints {
             if !ep.is_bulk() && !ep.is_interrupt() {
                 return Err("only bulk and interrupt endpoints are driven");
             }
             let chars = logic::qh_chars(logic::EndpointChars {
-                address: self.address,
+                address: seam.address,
                 endpoint: ep.number(),
-                speed: self.target.speed,
+                speed: target.speed,
                 toggle_from_qtd: false,
                 head_of_list: false,
                 max_packet: ep.max_packet & 0x7ff,
-                nak_reload: self.target.nak_reload(ep.is_interrupt(), ASYNC_NAK_RELOAD),
+                nak_reload: target.nak_reload(ep.is_interrupt(), ASYNC_NAK_RELOAD),
             });
-            let caps = self.target.endpoint_caps(ep.is_interrupt());
+            let caps = target.endpoint_caps(ep.is_interrupt());
             let queue = Queue::new(self.seg, chars, caps)?;
             link(self.ctrl, &queue, ep.is_interrupt());
             pipes.push(Pipe {
