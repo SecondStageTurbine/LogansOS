@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# DESIGN: a DMA arena for the BE211 (OT-131), 2026-12-05, revision 3
+# DESIGN: a DMA arena for the BE211 (OT-131), 2026-12-05, revision 4
 
 PM ruling (2026-12-05): the arena finding in `docs/NOTE-2026-12-05-be211-groundwork.md` §5 is a real
 design item. This note covers how the BE211's buffers get a fenced arena without starving xHCI, under
@@ -8,10 +8,13 @@ driver's loader rung.
 
 **Revision 2** answered Depak's containment read (relay 513,
 `Plans/RETURN-2026-12-05-be211-arena-design-depak.md`); §8 maps it. **Revision 3** answers his re-check
-(relay 520, `Plans/RETURN-2026-12-05-pr176-arena-rev2-depak.md`); §11 maps it. It depends on OT-132
-(`docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`, revision 2), the work that turns VT-d on in images.
+(relay 520, `Plans/RETURN-2026-12-05-pr176-arena-rev2-depak.md`). **Revision 4** answers his second
+re-check (relay 530, `Plans/RETURN-2026-12-05-pr176-arena-recheck-depak.md`) and the parts of Janus's
+relay 529 that reach this design (the failure contract of the domain update). One table in the OT-132
+note's §12 maps all of them. It depends on OT-132
+(`docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`, revision 3), the work that turns VT-d on in images.
 Before OT-132, nothing in an image is remapped. OT-132 now also provides the DMAR scope and segment
-parse, the RMRR preflight and the checked re-point (its §4.3, §5); this design uses them.
+parse, the RMRR preflight, the checked re-point and its completion contract (its §4.3, §4.4, §5); this design uses them.
 
 ## 1. The problem
 
@@ -108,7 +111,7 @@ leaves the pool, as a tracked requirement on the loader dispatch (not an I-14 ch
 | 4 | R12: find the **covering DRHD** from OT-132's scope parse: the unit whose segment equals the device's segment (0, the only one we enumerate) and whose scope names this BDF, else the segment-0 unit with `INCLUDE_PCI_ALL`. Require its `TES = 1` (§7, R12) | no covering unit, more than one, a covering unit in another segment, or its `TES = 0` |
 | 5 | Take the RMRRs whose scope names this BDF (R11), each already through OT-132's preflight (aligned, reserved, inside identity coverage). OT-132 §5's reserved/allocated row reserves every RMRR's frames before any arena is carved, so `wifi_arena` (step 6) can't overlap one; step 7 re-checks it anyway | a scope can't be resolved, or an RMRR overlaps `dma_arena`, `graphics_arena` or allocator memory (governance, tensors) |
 | 6 | `wifi_arena::init` (order 14) | the block can't be had (R13) |
-| 7 | Re-check this BDF's RMRRs against the now-reserved `wifi_arena` (none may overlap it). Build `DID_WIFI` = arena ∪ those RMRRs **outside the VT-d state lock**; then, under it, re-check the state and re-point the sid with OT-132's checked update (§4.3 there: not present first, invalidate, new entry, invalidate; every invalidation's completion checked on every unit; a timeout after the new entry rolls back) | an overlap, the domain build fails, or any invalidation doesn't complete (what the entry is left as depends on where: the failure table) |
+| 7 | Re-check this BDF's RMRRs against the now-reserved `wifi_arena` (none may overlap it). Build `DID_WIFI` = arena ∪ those RMRRs **outside the VT-d state lock**; then, under it, re-check the state and re-point the sid with OT-132's checked update (§4.3 there: not present first, invalidate, new entry, invalidate; every invalidation checked by OT-132 §4.4's completion contract on every unit; any failure clears `P` and runs a cleanup round) | an overlap, the domain build fails, or any invalidation fails (the failure table: refused, or `vtd-unconfirmed`) |
 | 8 | Allocate everything in the ledger from the arena; every address through the arena's `fence` and `ring_logic::check_dma` | an allocation fails, or the peak exceeds the arena |
 | 9 | Build the context info and scratch; **grant bus mastering**; kick | — |
 | 10 | At ALIVE, free the boot image and IML back to the **arena** | — |
@@ -142,9 +145,8 @@ the Bluetooth census line after the Wi-Fi bind to see which (§6).
 | 0 (quiesce) – 5 | identity | off | not reserved |
 | 6 | identity | off | not reserved |
 | 7, domain build | identity | off | **reserved; never freed** |
-| 7, an invalidation timed out **before** the new entry was written | **not present** (DMA faults) | off | reserved; never freed (it may be mapped) |
-| 7, timed out **after** the new entry; the rollback completed | **not present** (DMA faults) | off | reserved; never freed |
-| 7, timed out after the new entry, and the rollback's invalidation also timed out | **present or unknown; IOTLB unconfirmed** (`vtd-unconfirmed`, OT-132 §4.3) | off, **never granted this boot** | reserved; never freed |
+| 7, an invalidation failed (either round, timeout or error result); the cleanup round completed | **not present**, caches confirmed clear | off | reserved; never freed; `DID_WIFI`'s tables retained |
+| 7, an invalidation failed, and the cleanup round also failed on a unit | **not present in memory; that unit's caches unconfirmed** (old identity or new translation may remain): `vtd-unconfirmed` (OT-132 §4.3) | off, **never granted this boot** | reserved; never freed; `DID_WIFI`'s tables retained |
 | 8 | `DID_WIFI` | off | reserved; partial spans returned to the arena, never the buddy |
 | 9 or later (incl. an ALIVE timeout) | `DID_WIFI` | **cleared** (device taken down) | reserved |
 

@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# DESIGN: hardware DMA isolation in shipped images (OT-132), 2026-12-05, revision 2
+# DESIGN: hardware DMA isolation in shipped images (OT-132), 2026-12-05, revision 3
 
 OT-132 (found by Depak in relay 513 §1, verified by the PM on `main`): I-14(c2), the IOMMU fence, is
 proven in test scenarios but not delivered in any image. This note is the design. No code is written
@@ -8,6 +8,12 @@ until it is reviewed (PM, 2026-12-05). It needs a Zenbook proof run with J.c. (�
 **Revision 2** answers Janus's review (relay 519,
 `Plans/RETURN-2026-12-05-pr176-ot132-design-janus.md`, read at `5640c999`). §12 maps each of his ten
 items to what changed, or why it didn't. Line references to code are at `main` `f22d859e4`.
+
+**Revision 3** answers the two re-checks of revision 2: Janus's (relay 529,
+`Plans/RETURN-2026-12-05-pr176-ot132-recheck-janus.md`, F1–F6 and the register citation) and Depak's
+(relay 530, `Plans/RETURN-2026-12-05-pr176-arena-recheck-depak.md`, 2b and residuals), with the PM's
+two decisions (2026-12-05): USB RMRRs are retired after a **passing** quiesce only, and storage DMA is
+refused on `RemapFailed`. §12 has one table for all of it.
 
 ## 1. Today, on `main`
 
@@ -83,15 +89,22 @@ table classification refined by what `iommu::init` actually did. The decision is
 | DMAR, image without `vtd` | not compiled | `NotDriven` | `vtd-not-built` |
 | DMAR | units incompatible (§3.1) or an allocation failed, **before any `TE` write**, and every unit reads `TES = 0` | `NotDriven` | `unsupported:<what>` or `alloc` |
 | DMAR | an RMRR is in usable RAM that is already handed out (§5) | `Unreadable` | `rmrr-conflict` (the tables and the memory map disagree: "ambiguous") |
-| DMAR | an enable, invalidation or PMR step failed after a `TE` write; the failure path disabled every unit and every unit then reads `TES = 0` | `NotDriven` | `startup-failed:<step>` |
-| DMAR | any unit reads `TES = 1` after the failure path | `RemapFailed` | `remap-failed:<unit>` |
+| DMAR | an enable, invalidation or PMR step failed after a `TE` write; the failure path disabled every unit and every unit is then **proven off** (below) | `NotDriven` | `startup-failed:<step>` |
+| DMAR | any unit is not proven off after the failure path (`TES = 1`, a command still pending, or a PMR still on) | `RemapFailed` | `remap-failed:<unit>:<what>` |
 | DMAR | every unit `TES = 1`, every invalidation completed, PMRs off, preflight passed | `Remapping` | — |
 
 - A missing DMAR is never `NotDriven`, and a damaged table is never relabelled as undriven: the table
   class comes from #171 and `iommu::init` can only refine a `DMAR` row.
-- **No partial enable survives.** Translation on some units and off on others is never a final state:
-  it ends as `NotDriven` (all proven off) or `RemapFailed`. So there is no "successful units keep
-  identity, failed units stay physical" case to describe.
+- **Proven off**, for a unit, means all of: `GSTS.TES = 0` on two reads at least 1 ms apart; no
+  command outstanding (every status bit we asked for, `RTPS`, `TES`, `QIES`, matches what the
+  shadow `GCMD` asks for); and `PMEN.PRS = 0`, after clearing `PMEN.EPM` if it was set. On every
+  path that ends `NotDriven` with a DMAR and `vtd` built, PMRs are cleared this way, so the physical
+  fallback isn't blocked by a protected region (a PMR block is not recorded as a remapping fault, so
+  nothing else would show it).
+- **A partial enable is never reported as a working state.** Translation on some units and off on
+  others ends either as `NotDriven`, with every unit proven off, or as `RemapFailed`. `RemapFailed`
+  is not a hardware guarantee that the units are off: it is the state where they may not be, and every
+  DMA driver, storage included, refuses on it (§6).
 - The state is written once, before step 6 of §2, and never upgraded.
 - `iommu::enabled()` becomes "every unit `TES = 1`". Every consumer that decides DMA (the RTL8125's
   `vtd_fence`, the xHCI bind, the graphics narrowing, the Wi-Fi bind) reads `dma_isolation::state()`
@@ -112,11 +125,15 @@ same root table is installed only on units that passed.
 
 Before programming anything, for each unit (Linux and FreeBSD do the same; §11):
 - **Translation already on** (`GSTS.TES = 1`; firmware pre-boot DMA protection): disable it, wait for
-  `TES = 0`, then continue. A unit that won't clear is `RemapFailed`. We never adopt tables we didn't
-  build.
-- **Protected memory regions** (`PMEN.EPM = 1`): cleared **after** our translation is on, and
-  `PMEN.PRS` must read 0. Otherwise `startup-failed:pmr`. While a PMR is enabled, DMA into it is
-  blocked even under identity, so it would break a device we claim works.
+  `TES = 0`, then continue. A unit that won't clear is `RemapFailed`: firmware's tables are still
+  live there, we neither own nor validate them, and storage is refused rather than run under them
+  (§6). We never adopt tables we didn't build.
+- **Protected memory regions** (`PMEN.EPM = 1`): on the success path, cleared **after** our
+  translation is on (the order Linux and FreeBSD use, and that the specification allows), and
+  `PMEN.PRS` must read 0, else `startup-failed:pmr` and the failure path. On a failure path they are
+  cleared as part of "proven off" (§3). While a PMR is enabled, DMA into it is blocked even under
+  identity, and the block is not recorded as a fault, so a PMR that won't clear never falls through to
+  a physical fallback: it is `RemapFailed`.
 - The DMAR's `DMA_CTRL_PLATFORM_OPT_IN` flag is printed (firmware asks the OS to keep DMA protection
   on). It doesn't change the decision.
 
@@ -124,8 +141,13 @@ Before programming anything, for each unit (Linux and FreeBSD do the same; §11)
 
 ### 4.1 Quiesce every USB host controller first (§2 step 3)
 
-For every function with class `0x0C`, subclass `0x03` (xHCI and EHCI; UHCI/OHCI are not present on
-any target and are left alone with a line), bound later or not:
+For every function with class `0x0C`, subclass `0x03` and a **programming interface we quiesce**,
+bound later or not:
+- `0x30` xHCI and `0x20` EHCI: quiesced (the table below);
+- `0x40` USB4 host router: **skipped**, with a line (`quiesce: skip 0x40 usb4 <bdf>`). It isn't an
+  xHCI operational-register interface, and §7 keeps it identity until its own design;
+- `0x00` UHCI, `0x10` OHCI, `0x80`, `0xFE`, anything else: skipped with a line. None is present on a
+  target.
 
 | Step | Action | Pass condition, read back | On failure |
 |---|---|---|---|
@@ -148,15 +170,25 @@ DMA. A request already posted on the fabric can't be recalled, but Q4 comes firs
 had stopped its schedule before Q5. A forced handoff is not BIOS acknowledgement. It is accepted only
 because Q3 and Q4 read back an SMI-disabled, halted controller.
 
-**A controller that fails any step** is left with bus mastering off if Q5 got that far, and is
-**never bound**. Its line says which step failed. If Q5 itself fails (bus mastering won't clear), the
-controller is reported `uncontained` and the boot can't claim I-14(c2) for that function (§6).
+**A failure at any step still runs Q5.** Q5 is config space only, so it needs neither the BAR nor a
+halted controller. After a Q1–Q4 failure the cleanup clears bus mastering, MSI and MSI-X anyway, and
+reads COMMAND back. The controller is then one of:
 
-**The unbound controllers** (the Zenbook's second xHCI) end here: halted, bus mastering off, SMIs off.
-`iommu::init` then puts every quiesced and unbound USB controller in a **blocked domain** (a context
-entry with an empty second-level table, `DID_BLOCKED`), so if anything turns its bus mastering back
-on, its DMA faults. Nothing needs firmware DMA from them any more, so blocking them is safe. This is
-the part of the old "next step" that the early quiesce makes coherent; §7 has the rest.
+| Outcome | Bus mastering | Bound? | Its RMRRs | Domain | Counted as contained? |
+|---|---|---|---|---|---|
+| **quiesced** (Q1–Q5 passed) | off | the chosen one, at bind | relaxed (§5) | bound: `DID_FENCE`; unbound: blocked | yes |
+| **quiesce-failed:`<step>`**, cleanup read bus mastering 0 | off | **never** | **not relaxed** | identity: firmware may still own it, and blocking it could break firmware's own use | **no**: the census shows `quiesce-failed`, and the boot prints `isolation: partial (<bdf> quiesce-failed)` |
+| **uncontained**, bus mastering won't clear (or reads all ones) | **set, or unknown** | never | not relaxed | identity | **no**: `isolation: partial (<bdf> UNCONTAINED)`, and no I-14(c2) claim is made for it |
+
+A controller that failed is never treated as quiesced anywhere else in this note: it is not blocked,
+its RMRRs stay, and §6 and §7 count it separately. If the **chosen** controller fails, USB is not
+brought up on it; `census_and_choose` may choose the other controller only if that one quiesced.
+
+**The unbound controllers that quiesced** (normally the Zenbook's second xHCI) end here: halted, bus
+mastering off, SMIs off. `iommu::init` then puts each in a **blocked domain** (a context entry with an
+empty second-level table, `DID_BLOCKED`), so if anything turns its bus mastering back on, its DMA
+faults. Nothing needs firmware DMA from them any more, so blocking them is safe. This is the part of
+the old "next step" that the early quiesce makes coherent; §7 has the rest.
 
 ### 4.2 The bound xHCI at bind (`xhci::bring_up`, under `vtd`)
 
@@ -185,31 +217,74 @@ state lock, following the shape of Linux's `domain_context_mapping_one` / contex
 rewrite a present entry in place; §11):
 
 1. Write the entry's low word with `P = 0` (not present); `clflush` if non-coherent.
-2. Invalidate the context cache, then the IOTLB, on **every unit**, and **check completion**:
-   `CCMD.ICC = 0` and `IOTLB.IVT = 0` within the bound. The helpers return `Result`.
+2. **Round 1:** invalidate the context cache, then the IOTLB, on **every unit**, each checked by the
+   completion contract (§4.4).
 3. Write the high word (DID, AW), then the low word with the new table pointer and `P = 1`; flush.
-4. Invalidate both again, checked, on every unit.
-5. Return `Ok` only if every invalidation completed.
+4. **Round 2:** the same invalidations, checked, on every unit.
+5. Return `Ok` only if every invalidation in both rounds completed.
 
-On any timeout `repoint` returns `Err`, the bind refuses, bus mastering stays off, and the domain is
-not reported armed. What the entry is left as depends on **where** the timeout happened:
+**Any failure in either round** (a timeout, or a completion that reports an error or the wrong
+granularity, §4.4) takes the same path:
 
-| Timeout at | Then | Entry left | IOTLB |
+1. **Clear `P` and publish it.** If step 3 already wrote `P = 1`, write `P = 0` again and flush. If the
+   failure was in round 1, `P` is still 0 from step 1. Either way, the entry in memory is now not
+   present.
+2. **Cleanup round:** invalidate both caches again on every unit, checked.
+3. `repoint` returns `Err`, the bind refuses, bus mastering stays off, and the domain is not reported
+   armed. Then:
+
+| Cleanup round | Entry in memory | Translation caches | The device |
 |---|---|---|---|
-| step 2 (before the new entry) | stop | **not present** (step 1); the device's DMA faults | unconfirmed on that unit, but no present entry points anywhere |
-| step 4 (after the new entry) | roll back: write `P = 0` again, flush, and invalidate both caches again, checked | **not present**, if the rollback's invalidations complete | confirmed clear |
-| step 4, and the rollback's invalidation also times out | stop | **present or unknown** (`P = 0` was written, but no unit has confirmed it) | **unconfirmed**: may hold old identity translations |
+| completed on every unit | not present | confirmed clear: a DMA would fault | refused this bind |
+| failed on unit *k* | not present | **unconfirmed** on unit *k*: it may still hold the old identity translation, or the new one | **`vtd-unconfirmed`**: bus mastering is **never granted** for the rest of the boot (the grant checks the mark); line `<dev>: dma refused (vtd-unconfirmed unit=<k>)`; the census shows it |
 
-The last row is recorded on the device as `vtd-unconfirmed`. That device's bus mastering is **never
-granted** for the rest of the boot (the grant checks the mark), its line says
-`<dev>: dma refused (vtd-unconfirmed unit=<k>)`, and the census shows it. That closes Janus's item 9
-case (a cached identity translation surviving a timed-out invalidation while the bind grants bus
-mastering): the grant waits on a completed invalidation, and a failed one never grants. Host KATs
-cover a timeout at each of the three positions (the completion predicate and the rollback decision
-are pure).
+- **What is retained.** On either row, every table the entry or a cache could still reference stays
+  allocated for the rest of the boot: the identity tables (permanent anyway), the new domain's tables,
+  and the arena. Nothing is freed on a failed update.
+- **What bus mastering off does and doesn't prove.** It stops the driver from starting new DMA. It
+  doesn't prove the caches are empty, which is why the second row never grants and retains
+  everything, rather than claiming that later DMA faults.
+- **Host KATs** cover a failure in round 1, in round 2, and in the cleanup round, on each unit
+  position, and both failure kinds (timeout, error result). The rollback decision and the completion
+  predicate are pure.
 
-Domain construction (allocating the fence domain's tables) happens **before** taking the state lock
-for the re-point, then the state is re-checked under it. That keeps the lock a leaf and short.
+Domain construction (allocating the domain's tables) happens **before** taking the state lock for the
+re-point, then the state is re-checked under it. That keeps the lock short, and it never allocates.
+
+### 4.4 The invalidation interface and its completion contract
+
+Busy-bit clear is not completion. Per unit, at preflight (before any `TE` write), `iommu::init` reads
+`VER` and `ECAP.QI` and picks the interface:
+
+| Unit | Interface | Not available → |
+|---|---|---|
+| `VER` major below 6 | register-based (`CCMD`, `IOTLB` registers), as today | — |
+| `VER` major 6 or later | **queued invalidation**: the specification rejects register-based invalidation there; `ECAP.QI` must be 1 | `NotDriven` (`unsupported:invalidation:<unit>`) |
+| any, register path chosen but `ECAP.QI = 1` | either works; we use registers below 6 to keep today's tested path | — |
+
+The Zenbook's units print `VER` on their first line (§8.1). Panther Lake may well report 6 or later,
+which makes the queued path the one the run exercises, not a corner case.
+
+**Completion, register-based** (VT-d revision 4.0, §§11.4.6.1 and 11.4.6.3, as Janus checked them):
+- context cache: `CCMD.ICC` clears within the bound **and** the reported actual granularity
+  (`CCMD.CAIG`) is **global**, the granularity we requested;
+- IOTLB: `IVT` clears within the bound **and** the reported actual granularity (`IAIG`) is **global**.
+  A value of 0 means the request was not performed, and is an error result, not success.
+
+**Completion, queued:** the unit's invalidation queue (one 4 KiB page per unit, kernel memory, never an
+arena) is enabled at init (`GCMD.QIE`, wait `GSTS.QIES`; failure → `startup-failed:qi`). Each round
+submits the context-cache (global) and IOTLB (global) descriptors, then an **invalidation-wait
+descriptor** with a status write to a kernel dword. Completion is: the status dword is written within
+the bound **and** `FSTS.IQE`, `FSTS.ITE` and `FSTS.ICE` all read 0. Any of those set is an error result:
+it is logged with the queue head, cleared, and the round fails.
+
+**Drain.** Where `CAP.DRD`/`CAP.DWD` say the unit supports it, the IOTLB invalidation requests draining
+of the domain's pending DMA reads and writes. Where they don't, the only drain is the requester's own
+quiescence (halted, bus mastering off, reset), which every re-point requires first (§4.1, §4.2). A CPU
+fence orders our table writes; it is not a device or fabric drain, and the note doesn't claim one.
+
+A host KAT feeds the completion predicate each register value and queue status, including an
+`IAIG = 0` (ignored) result and each `FSTS` error bit.
 
 ## 5. RMRRs
 
@@ -219,11 +294,14 @@ segment, scope and inclusive range. A scope path through a bridge we can't walk 
 `unresolved`. A hand-laid DMAR byte oracle covers DRHD and RMRR scopes, paths and segments (the
 byte-oracle rule).
 
-**Preflight, before any `TE` write** (each check prints one line):
+**Preflight, before any `TE` write** (each check prints one line). Every range computation below
+(coverage, reservation, overlap) uses `limit + 1` as a checked exclusive end; the byte oracle and the
+preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit = u64::MAX`
+(overflow).
 
 | Check | Fail → |
 |---|---|
-| every RMRR is page-aligned at both ends (Linux's `rmrr_sanity_check`) | that RMRR is ignored with a line; if its scope names a non-USB device, `NotDriven` (`unsupported:rmrr-align`) |
+| every RMRR is a well-formed **inclusive** range: `base ≤ limit`, `base` page-aligned, and `limit + 1` (computed with an overflow check) page-aligned. So `[0x1000, 0x1fff]` is valid. This is the check Linux's `rmrr_sanity_check` makes on the exclusive end | a reversed, misaligned or overflowing range is ignored with a line; if its scope names a non-USB device, `NotDriven` (`unsupported:rmrr-range`) |
 | every RMRR whose scope names an identity-domained device lies inside the identity coverage (below 512 GiB) | `NotDriven` (`unsupported:rmrr-above-identity`) |
 | every RMRR is in memory the memory map marks reserved, or, if it's in usable RAM, none of its frames is allocated; those frames are then reserved | `Unreadable` (`rmrr-conflict`), refuse |
 | no RMRR overlaps `dma_arena`, `graphics_arena`, `wifi_arena` (reserved later from the allocator, so excluded by the previous row) | same row |
@@ -232,12 +310,15 @@ byte-oracle rule).
 **Per device:**
 - **Identity-domained devices** (storage, iGPU, everything not fenced): identity maps every RMRR
   below 512 GiB already. The preflight makes sure each one is below that.
-- **USB host controllers.** Their RMRRs serve firmware's legacy USB (SMM keyboard emulation). After a
-  passed quiesce (§4.1: handed off, SMIs off, halted, bus mastering off), nothing uses them; this is
-  the same judgement Linux makes (`device_rmrr_is_relaxable`: USB and graphics RMRRs are not enforced
-  after boot). So a USB RMRR is **never** mapped into `DID_FENCE` or the blocked domain, and is printed
-  (`vtd: rmrr [base,limit] scope=00:14.0 usb: relaxed after quiesce`). A controller whose quiesce
-  failed is never bound (§4.1), so it never runs fenced without its RMRR.
+- **USB host controllers (decided, PM 2026-12-05).** Their RMRRs serve firmware's legacy USB (SMM
+  keyboard emulation). A USB RMRR is **retired only for a controller that quiesced** (§4.1: handed off
+  or recovered, SMIs off, halted, bus mastering off, each read back). Then it is not mapped into
+  `DID_FENCE` or the blocked domain, and is printed (`vtd: rmrr [base,limit] scope=00:14.0 usb:
+  retired after quiesce`). Linux treats USB RMRRs as relaxable on the same assumption
+  (`device_rmrr_is_relaxable`); that supports the principle, not a claim about any given controller,
+  which is why the read-backs are the condition. **Nothing is retired after a failed quiesce**: that
+  controller keeps identity and its RMRR (§4.1). Retiring a mapping never frees the RMRR's frames:
+  they stay reserved.
 - **An RMRR shared by USB and another function** is relaxed for the USB function only; the other
   function keeps it through identity, or through its own domain (the Wi-Fi rule, arena note §7).
 - **Governance and tensor memory** are never mapped for an RMRR's sake. They're allocator memory, and
@@ -249,22 +330,34 @@ byte-oracle rule).
 | Device | `Remapping` | `NotDriven` / `NoIommu` | `Unreadable` / `RemapFailed` |
 |---|---|---|---|
 | xHCI, bound | `DID_FENCE` (§4.2) | arena-only + notice | refused: decode on, bus mastering off |
-| xHCI, unbound / any quiesced USB controller | blocked domain, bus mastering off | halted, bus mastering off (no domain) | halted, bus mastering off |
+| xHCI, unbound, quiesced | blocked domain, bus mastering off | halted, bus mastering off (no domain) | halted, bus mastering off |
+| any USB controller whose quiesce failed (§4.1) | identity; bus mastering off, or **uncontained**; not counted as contained | same, no domain | same |
+| USB4 router (`0x40`) | identity (not quiesced, §4.1) | as firmware left it | as firmware left it |
 | EHCI (OT-123) | as xHCI | as xHCI | as xHCI |
 | RTL8125 | `DID_FENCE` at bind | today's table: arena-only only with the `rtl8125-dma-without-iommu` opt-in, else refused | refused |
 | BE211 (#176) | `DID_WIFI` | arena-only + notice (arena note §5 step 3), under J.c.'s rule; the device is not hardware-contained on this path | refused |
-| virtio-net, virtio-blk | identity (paravirtual exception, below) | physical | physical |
-| AHCI, NVMe (incl. behind VMD) | identity | physical | physical |
-| iGPU (GOP scanout) | identity, or `DID_GRAPHICS` when narrowing is on (default off) | physical | physical |
+| virtio-net, virtio-blk | identity (paravirtual exception, below) | physical | `Unreadable`: physical, as today; `RemapFailed`: **refused** (below) |
+| AHCI, NVMe (incl. behind VMD) | identity | physical | `Unreadable`: physical, as today; `RemapFailed`: **refused** (below) |
+| iGPU (GOP scanout) | identity, or `DID_GRAPHICS` when narrowing is on (default off) | physical | as firmware left it (we don't start or stop scanout) |
 | PS/2, I2C touchpad (PIO) | unaffected | unaffected | unaffected |
 
 - **The RTL8125's consumer.** `vtd_fence` reads `dma_isolation::state() == Remapping` instead of
   `iommu::enabled()`, and takes `fence_source_id`'s `Result`. A machine where one unit failed is never
   `Remapping` (§3), so the RTL8125 behind it can't be "fenced" by an entry no unit walks.
-- **Storage and other substrate on `Unreadable`/`RemapFailed`.** I-14 governs connectivity. Storage is
-  not refused on those states (it never was); on `RemapFailed` a unit may still translate, and
-  storage behind it is under whatever that unit walks. That is why `RemapFailed` is surfaced loudly
-  (§8 V10) rather than treated as a normal state.
+- **Storage (decided, PM 2026-12-05, from Janus's relay 529).** Storage DMA runs only through a domain
+  we built and validated (`Remapping`), or physically when every unit is proven off (`NotDriven` with a
+  DMAR, §3), or where there is no unit to translate (`NoIommu`; `NotDriven` for IVRS or an image
+  without `vtd`, today's paths). On `RemapFailed` a unit may still translate with tables we neither own
+  nor validated, so a new storage buffer's address could be rejected or translated elsewhere: **storage
+  DMA is refused.** Before `drivers::block::init`, the boot prints the failure and holds it on screen
+  (`isolation=remap-failed`, the unit, its `gsts`/`pmen`), then each block driver prints
+  `block: dma refused (isolation=remap-failed)` and binds nothing. The screen needs no storage: it is
+  the GOP framebuffer, and image A's model is a boot module.
+- **Storage on `Unreadable` is unchanged: it runs physically, as today.** This is an open question
+  for the PM, not a settled point. The units are unknown there, but proving them off would mean reading
+  registers at addresses taken from a table we just called unreadable, which is unsafe in its own
+  right. And refusing storage would take the disks away from any machine whose only fault is a damaged
+  ACPI table, including one with no IOMMU at all.
 - **The paravirtual exception (virtio-net, virtio-blk).** Their "device" is the hypervisor, which
   already holds all guest memory; an IOMMU can't contain it, so they stay identity under `Remapping`.
   `pci::iommu_class` puts virtio-net in `Connectivity` because it's class `0x02`; with the sweep
@@ -309,8 +402,9 @@ byte-oracle rule).
 The new scenario's command line: q35, `-device intel-iommu,intremap=off,caching-mode=on`,
 `-device qemu-xhci`, `-device usb-kbd`, the AHCI boot disk; no virtio devices.
 
-**The honest statement.** After OT-132: USB (bound: fenced; unbound: blocked), the RTL8125 where
-present, and the BE211 when its driver lands are contained. Every other function is identity, which
+**The honest statement.** After OT-132: USB controllers that quiesced (bound: fenced; unbound:
+blocked), the RTL8125 where present, and the BE211 when its driver lands are contained. A USB
+controller whose quiesce failed is not, and the boot's `isolation: partial` line names it. Every other function is identity, which
 means unrestricted. The ones with firmware-left bus mastering and no driver (the USB4 routers,
 Bluetooth) are the real remaining gap.
 
@@ -339,7 +433,7 @@ preflight, after the state line, after the census, and the fault hold (§8.2).
 
 ### 8.1 What the screen shows, in order
 
-1. Per unit, **before** its `TE` write: `vtd: unit i/N base=… cap=… ecap=… gsts=… pmen=… enabling`.
+1. Per unit, **before** its `TE` write: `vtd: unit i/N base=… ver=… cap=… ecap=… gsts=… pmen=… inv=<reg|qi> enabling`.
    After: `vtd: unit i/N TES=… fsts=… (V3)`. A hang leaves the "enabling" line last.
 2. The preflight: the framebuffer's physical range and whether identity covers it; every RMRR (range,
    segment, scope, disposition); the common AGAW and coherence.
@@ -375,11 +469,11 @@ unpolled zero can't pass.
 | V3 | `TES=0` on a unit after enabling | translation didn't start there | the line's `gsts`/`fsts` and the unit index; the run ends `startup-failed:te` or `remap-failed` |
 | V4 | the screen stops at a unit's `enabling` line | a device's DMA hung or the unit wedged when translation turned on | the last line names the unit. J.c. reboots into `vtd=preflight`: its framebuffer and RMRR lines (and the census, which it also prints) show what that unit covers. A bounded wait (`SPIN_MAX`) on every status bit turns a slow unit into `startup-failed:te` rather than a hang, so a true hang means the CPU itself stalled (a DMA write to something live); the preflight boot is the next-boot discriminator |
 | V5 | a fault on the bound xHCI's sid, outside the arena, in the fault hold | something the controller does still targets memory outside `dma_arena` | the line gives the address; the preflight's RMRR list says whether it's a USB RMRR (then the quiesce didn't take: the Q2–Q4 lines show which step read back wrong), else an escaped descriptor (V6). Disposition: the controller's DMA is refused on the next build until explained; never map the RMRR into `DID_FENCE` |
-| V6 | a fault on the xHCI's sid inside normal RAM | a USB buffer escaped the arena | the fault address against the allocation log: the PR adds a debug line per `DmaBuffer` allocation (`usb: dma buf <addr>+<len> <owner>`, under `boot-evidence-holds`), so the address names its owner, or names none (then it's not our allocation: firmware) |
+| V6 | a fault on the xHCI's sid inside normal RAM | a USB buffer escaped the arena | the fault address against the allocation log: the PR adds a debug line per `DmaBuffer` allocation (`usb: dma buf <addr>+<len> <owner>`, under `boot-evidence-holds`), so the address names its owner, or names none. **None means unattributed**, not firmware: a malformed descriptor of ours can target an address we never allocated. The fault's phase (before or after the bind's grant, from the hold's timestamps) and the descriptor ring dump narrow it; until they do, the row reads `unattributed` |
 | V7 | `isolation=not-driven` with no V1–V3 line | a failure the table names: the reason field says which (`alloc`, `startup-failed:<step>`, `unsupported:…`) | the reason names the step; with none of those, the state wiring is wrong (a code bug) |
 | V8 | the screen goes black as a unit enables | the iGPU's scanout isn't covered | the preflight line printed **before** `TE` shows the framebuffer range and coverage; the preflight refuses `TE` (`unsupported:fb-above-identity`) if it isn't covered, so a black screen with a covered framebuffer is a different cause: J.c. reboots into `vtd=preflight` and photographs the RMRR list (a graphics RMRR above the coverage, or a PMR) |
-| V9 | USB works but `faults` > 0 on another sid | some other function faulted | the sid names the function; the census gives its domain. Causes: an identity device above 512 GiB, a context the unit doesn't walk (a unit-scope mismatch), a PMR left on (`pmen` line). Each has its own line to check |
-| V10 | `isolation=remap-failed` | a unit kept `TES = 1` after the failure path, or firmware left it on and it wouldn't clear | the unit line's `gsts` before our first write; J.c. checks the firmware's DMA-protection setting. Storage is not refused on this state (§6), so the boot still reaches the screen |
+| V9 | USB works but `faults` > 0 on another sid | some other function faulted | the sid names the function; the census gives its domain. Causes: an identity device above 512 GiB, or a context the unit doesn't walk (a unit-scope mismatch). Each has its own line to check. A PMR block is **not** a cause here: PMRs don't record faults, so a PMR shows only on the `pmen` line, and one that won't clear ends `RemapFailed` (§3.2), never this row |
+| V10 | `isolation=remap-failed` | a unit kept `TES = 1` after the failure path, or firmware left it on and it wouldn't clear | the unit line's `gsts`/`pmen` before our first write. The boot holds the failure on screen **before** `drivers::block::init`, and storage DMA is refused on this state (§6), so the screen is reached without running storage under tables we don't own. J.c. checks the firmware's DMA-protection setting |
 
 **What the run can't prove** on silicon: that an errant xHCI DMA outside the arena faults. That's the
 QEMU scenarios' negative controls (§10).
@@ -423,7 +517,7 @@ adds three (CP-114 to CP-116, numbered when it lands):
 | Class | Introduce / guard | Guard | Discriminator |
 |---|---|---|---|
 | Context/page-table publication and cache visibility | guards | entries written not-present first, then the new entry with `P = 1` last; `clflush` when any unit is non-coherent; a `SeqCst` fence before each invalidation (§4.3) | QEMU: prime a translation by DMAing through identity, re-point to `DID_FENCE`, DMA to the primed address: must fault (the stale-cache case, not only a cold miss) |
-| Invalidation completion, all units | guards | `Result` from both invalidations, per unit; any timeout leaves the entry not present and refuses the bind | host KAT of the completion predicate; QEMU harness hook that makes the helper report a timeout on unit *k*: bus mastering stays off, the domain isn't reported armed, the device's DMA faults |
+| Invalidation completion, all units | guards | the §4.4 contract per unit (busy clear **and** actual granularity global, or the queue's wait status written **and** no `FSTS` error), in both rounds; any failure clears `P`, runs a cleanup round, and either refuses the bind or marks `vtd-unconfirmed` (§4.3) | host KATs of the predicate (incl. `IAIG = 0` and each `FSTS` error) and of the rollback; QEMU harness hooks that fail round 1, round 2 and the cleanup round on unit *k*: bus mastering stays off, the domain isn't reported armed, and a cleanup failure is never granted later |
 | Other writers of context entries and the state | guards (by phase) | the writers are `iommu::init`, `fence_source_id` (xHCI bind, RTL8125 bind), `fence_graphics_source_id` (graphics arm, `main.rs:866`), `identity_source_id` (tests), and the future Wi-Fi bind. All run on the BSP before AP bring-up (`main.rs:884`), under the VT-d state lock. The PR adds a check in `repoint` that APs haven't started (a flag set where AP bring-up begins): a `debug_assert!`, and a `vtd: late repoint` refusal in release builds | the assertion, plus a harness scenario that calls `repoint` after AP start and expects the refusal line |
 
 Requester quiescence is the precondition for every re-point (§4.1, §4.2): a CPU lock orders CPU
@@ -433,10 +527,17 @@ writers, not a device mid-DMA.
 - `vtd_usb_fence`: USB enumerates and a keyboard reports with the xHCI in `DID_FENCE`; then a forced
   out-of-arena TRB faults (the negative control);
 - `vtd_stale_iotlb`: the stale-cache negative control above;
-- `vtd_invalidate_timeout`: the injected invalidation timeout above;
+- `vtd_invalidate_timeout`: the injected invalidation failures above (each round, each kind), on the
+  register interface and on the queued one (QEMU's `intel-iommu` advertises `ECAP.QI`; the harness
+  selects the interface);
 - `vtd_not_driven`: `intel-iommu` with the harness forcing an `unsupported:` abort before `TE`; USB
   arena-only, the notice printed;
-- `vtd_remap_failed`: a unit left `TES = 1` by the harness; USB refused, storage still boots;
+- `vtd_remap_failed`: a unit left `TES = 1` by the harness; the failure is held on screen before block
+  init, USB **and storage** are refused, and the boot continues to the screen without them;
+- `vtd_quiesce_fail_bme`: the harness sets bus mastering on the second `qemu-xhci` and makes its halt
+  (Q4) fail; Q5 still runs, bus mastering reads 0, the controller is `quiesce-failed`, never bound,
+  stays identity, keeps its RMRR, and the `isolation: partial` line names it. A second leg fails Q1
+  (BAR) instead, with the same expectations;
 - `vtd_unbound_usb_blocked`: two `qemu-xhci` controllers; the unbound one is quiesced and blocked, and
   a harness write that re-enables its bus mastering produces a fault, not a write.
 
@@ -460,10 +561,10 @@ Read for principle only: no code is copied. GPL sources are never copied into ou
 
 | Source | Revision, checked 2026-12-05 | Licence | Last commit / date | What we take |
 |---|---|---|---|---|
-| Linux `drivers/iommu/intel/iommu.c`, `dmar.c`, `iommu.h` | `torvalds/linux` `28a23309c8e4` | GPL-2.0 | 2026-12-04 | principle only: pre-enabled translation disabled (`init_dmars`); PMRs disabled after enabling (`iommu_disable_protect_mem_regions`); `IOMMU_WAIT_OP` treats a register timeout as fatal (`panic("DMAR hardware is malfunctioning")`); a present context entry is never rewritten in place; `rmrr_sanity_check` (alignment); `device_rmrr_is_relaxable` (USB and graphics RMRRs) |
+| Linux `drivers/iommu/intel/iommu.c`, `dmar.c`, `iommu.h` | `torvalds/linux` `28a23309c8e4` | GPL-2.0 | 2026-12-04 | principle only: pre-enabled translation disabled (`init_dmars`); PMRs disabled after enabling (`iommu_disable_protect_mem_regions`); `IOMMU_WAIT_OP` treats a register timeout as fatal (`panic("DMAR hardware is malfunctioning")`); a present context entry is never rewritten in place; `rmrr_sanity_check` (alignment); `device_rmrr_is_relaxable` (USB and graphics RMRRs are *conditionally* relaxable: a principle, not a guarantee about any firmware) |
 | Linux `drivers/usb/host/pci-quirks.c` | same | GPL-2.0 | same | principle only: `quirk_usb_handoff_xhci` runs on every USB controller as a PCI class fixup, before the IOMMU; on handoff timeout it forces ownership ("BIOS bug?"), disables SMIs, then halts and waits for HCHalted |
 | FreeBSD `sys/x86/iommu/intel_utils.c`, `intel_drv.c`, `intel_dmar.h` | `freebsd/freebsd-src` `b50c2ed425e8` | BSD-2-Clause | 2026-12-04 | principle: `dmar_inv_ctx_glob`/`dmar_inv_iotlb_glob` return an error on timeout (`DMAR_WAIT_UNTIL`), which the caller checks; `dmar_disable_protected_regions` |
-| Intel VT-d specification (doc 671081, the revision the driver cites) | not re-fetched: the download is blocked from this container (proxy 403) | Intel document | — | chapter 6 (caching and invalidation), §9 (structures), §10.4 (registers), as the driver already cites them. The reviewer checks the section numbers against the current revision |
+| Intel VT-d specification, doc 671081 | **revision 4.0, June 2022, D51397-015**, SHA-256 `e55c5016…b11784`: fetched and hashed by Janus (relay 529); blocked from this container | Intel document | 2022-06 | chapter 6 (caching and invalidation: §§6.5.1, 6.5.3.3, 6.5.4), chapter 9 (structures), **§11.4 (registers**, not §10.4; chapter 10 is performance monitoring): §§11.4.6.1 and 11.4.6.3 (completion, actual granularity, interface restrictions; register invalidation rejected from major version 6), §11.4.8.1 (PMEN). The driver's comments that cite §10.4 are corrected in the implementation PR |
 | Intel xHCI 1.2 specification (May 2019) | as Janus cites it | Intel document | 2019-05 | §4.22.1 handoff; §4.23.1 and §5.4.1 reset scope; §4.21.2 halt before clearing bus mastering |
 | Our BUILD-V THINK (`Plans/THINK-2026-06-13-phase-7.5-build-V-vtd-iommu.md`) | `main` | CC-BY-4.0 | 2026-06-13 | its V1–V7 bank, re-validated here for early init, several units and the handoff |
 
@@ -475,15 +576,19 @@ Read for principle only: no code is copied. GPL sources are never copied into ou
 | T2 stale cached translation after a re-point | VT-d ch. 6; BUILD-V V6 | §4.3 | `vtd_stale_iotlb` |
 | T3 rewriting a present context entry in place | Linux context mapping | §4.3 (not-present first) | `vtd_stale_iotlb` |
 | T4 firmware left translation on | Linux `init_dmars`, FreeBSD | §3.2 | V10; `gsts` before our first write |
-| T5 firmware PMRs left enabled | Linux, FreeBSD (both disable them) | §3.2 | the `pmen` line; V9 |
+| T5 firmware PMRs left enabled | Linux, FreeBSD (both disable them); VT-d §11.4.8.1 | §3, §3.2 | the `pmen` line; not a fault record, so not V9; a PMR that won't clear is `RemapFailed` |
 | T6 units with different capabilities | our unit-0 code | §3.1 | V2; host KAT of the intersection |
 | T7 xHCI handoff timeout; SMIs still on | Linux pci-quirks; xHCI §4.22.1 | §4.1 Q2–Q3 | the Q2/Q3 lines; V5 |
 | T8 bus mastering cleared while the controller runs | xHCI §4.21.2 | §4.1 Q4 before Q5 | the Q4 line |
 | T9 PCI config and the legacy capability survive HCRST | xHCI §4.23.1, §5.4.1 | §4.1 Q3, Q5 | read-backs on the Q lines |
-| T10 RMRR misaligned or above identity coverage | Linux `rmrr_sanity_check`; BUILD-V V2 | §5 preflight | the preflight lines; V8 |
+| T10 RMRR misaligned, reversed, overflowing, or above identity coverage | Linux `rmrr_sanity_check` (exclusive end); BUILD-V V2 | §5 preflight | the preflight lines; the oracle's `[0x1000,0x1fff]`, reversed and overflow cases; V8 |
 | T11 RMRR in usable RAM | Linux (warns `FW_BUG`) | §5 preflight | `rmrr-conflict` |
 | T12 a USB RMRR needed after the OS owns the controller | Linux `device_rmrr_is_relaxable` | §5 (relaxed after a passed quiesce only) | V5 |
 | T13 a device DMAing before any domain exists | our boot order | §2 | the census; the order is in code, checked by the scenarios |
+| T14 register-based invalidation rejected on newer units | VT-d §11.4.6.3 (major version 6 and later) | §4.4 (queued invalidation there) | the `inv=` field on the unit line; `vtd_invalidate_timeout`'s queued leg |
+| T15 an invalidation ignored, not completed (actual granularity 0, or a queue error) | VT-d §§11.4.6.1, 6.5 | §4.4 | the completion KAT; the round's failure line names the field |
+| T16 an early quiesce failure leaves firmware's bus mastering on | relay 529 F2 | §4.1 (Q5 always runs) | `vtd_quiesce_fail_bme`; the `isolation: partial` line |
+| T17 storage run under tables we don't own | relay 529 F1 | §6 (refused on `RemapFailed`) | `vtd_remap_failed`; V10 |
 
 ## 12. The reviews, item by item: relay 519 (Janus, this note) and relay 520 (Depak, the arena note)
 
@@ -502,10 +607,10 @@ Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's r
 | 7 Zenbook run | channels; V4/V5/V6/V8/V9 not discriminating; no fault polling | §8: runbook referenced; per-unit lines before `TE`; a `vtd=preflight` boot entry as the next-boot discriminator for a hang or black screen; the framebuffer range checked before `TE`; an allocation log for V6; a polled fault hold with a poll count; V7 and V9 list their causes. The disk restriction kept |
 | 8 Kill-switch | assertion only; `desktop` can't be built without `vtd` | §9: `vtd` goes in image A's list, not `desktop`; previous layer and rollback build named; a structural, binary and behavioural recipe; runtime "no DMAR" is not the kill-switch |
 | 9 Invalidation / CPUs / pitfall bank | silent timeouts; two live stores; other writers | §4.3: checked invalidation per unit, not-present-first update, a failure leaves the entry not present and refuses; §10: three new pitfall rows, each with a discriminator; the writers named and pinned to the boot phase with an assertion |
-| 10 Prior art | section missing | §11: sources with revisions, licences and dates, and thirteen traps each mapped to a guard and a discriminator |
+| 10 Prior art | section missing | §11: sources with revisions, licences and dates, and seventeen traps (thirteen in revision 2) each mapped to a guard and a discriminator |
 | 520-1 Separation (PASS, qualified) | the sid isn't removed on the arena-only path; the sweep's snapshot race | arena §3, arena §5 step 0: the sid is removed on every path, at step 0, under the state lock; OT-132 deletes the sweep, and if a gate keeps it, it runs before any Wi-Fi bind |
 | 520-2a Step 0 can leave bus mastering on | refusal isn't containment | arena §5: FLR and re-read; then an **uncontained** row in both failure tables, a named line, no I-14(c2) claim |
-| 520-2b Step 7 invalidation unchecked | stale identity context under a granted bus master | arena §5 step 7: this note's §4.3's checked update. Relay 530 found the "left not present" claim false for a timeout after the new entry: §4.3 now rolls back to not present, and when that rollback also times out records `vtd-unconfirmed` (entry present or unknown, IOTLB unconfirmed, bus mastering off, never granted); the arena failure table splits the row by position; KATs at each position |
+| 520-2b Step 7 invalidation unchecked | stale identity context under a granted bus master | arena §5 step 7: this note's §4.3 checked update; the failure contract was corrected again in revision 3: see row 529-F5 / 530-2b below |
 | 520-2c No arena-only rows | the table said `DID_WIFI` with no domain | arena §5: a second table for `NotDriven`/`NoIommu`, with no domain on any row |
 | 520-2d "Bounded by c1 alone" | overclaim | arena §5: c1 bounds the driver's addresses; the card is not hardware-contained; the notice says so |
 | 520-2f Clearing BM doesn't drain | in-flight DMA | arena §5: the step-0 quiesce (FLR, or a probe-proven idle MAC, else refuse) |
@@ -518,11 +623,30 @@ Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's r
 | 530 residuals | FLR verified? one FLR; step 0 reads the MAC bits before the probe; FLR vs. Bluetooth; R12 KAT layer; RMRR vs. `wifi_arena` at step 5; the only-writer sentence; the step-3 refusal row | arena §5 step 0 (one FLR, verified by `COMMAND.MEM` returning to 0; the no-FLR branch's limit stated; BAR0 mapped for two bits only); arena §6 (read the Bluetooth census after the Wi-Fi bind); arena §7 R12 (selector KAT, `NotDriven` end to end, a second case that hard-refuses at step 4, the DMAR-injection hook); arena §5 step 5 (cites this note's §5 row, re-checked after step 6); arena §3; arena §5 |
 | 520-9 Lock order | "already a leaf" is false | arena §9(a): the domain is built outside the lock; the claim corrected |
 
-**Where I disagree, and why:**
-- **Item 6, USB RMRRs.** Janus asks for scoped preservation for every device. For USB host controllers
+### Relays 529 and 530 (the re-checks of revision 2)
+
+| # | Finding | What changed in revision 3 |
+|---|---|---|
+| 529-A USB RMRRs | accepted by Janus with prerequisites; **decided (PM)** | §5: retired only after a quiesce that read back as passed; never after a failed one; frames stay reserved; the Linux helper cited as a conditional principle |
+| 529-B Storage on `RemapFailed` | rejected by Janus; **decided (PM): refuse** | §6: storage runs only on `Remapping`, all-units-proven-off `NotDriven`, or with no unit to translate; refused on `RemapFailed`, with the failure held on screen before block init. `Unreadable` is left as today and raised as an open question (§6) |
+| 529-F1 Surviving translation, V10 | storage under unowned tables; the gate observed one boot | §3 "proven off" (two `TES` reads, no pending command, PMRs cleared); §3.2; §6; V10 holds before block init; `vtd_remap_failed` now expects storage refused |
+| 529-F2 Early quiesce refusal | a Q1–Q4 failure left firmware's bus mastering on | §4.1: Q5 always runs as cleanup and is read back; three outcomes (quiesced / quiesce-failed / uncontained), only the first relaxes RMRRs or is blocked or counted; `isolation: partial` line; `vtd_quiesce_fail_bme` with Q4 and Q1 legs |
+| 529-F3 Selector vs census | `0x0C/0x03` caught USB4 routers | §4.1: progif `0x30` and `0x20` only; `0x40` and the rest skipped with a line; §6 row |
+| 529-F4 Inclusive RMRR bounds | `[0x1000,0x1fff]` rejected | §5: aligned base and checked `limit + 1`, ordered, overflow-safe; oracle cases |
+| 529-F5 / 530-2b Failure after `P = 1` | "left not present" false after the new entry; caches unconfirmed even then | §4.3: any failure in either round clears `P`, publishes it and runs a cleanup round; completed → refused; failed → `vtd-unconfirmed`, never granted, everything retained; KATs for each round and unit; arena §5 step 7 and its failure table follow |
+| 529-F6 Completion contract | busy-clear only; register invalidation on newer units; drain | §4.4: interface chosen by `VER`/`ECAP.QI`; register completion needs actual granularity global; queued completion needs the wait status and no `FSTS` error; `DRD`/`DWD` drain where supported, else requester quiescence; error-result KAT |
+| 529 spec citation | registers are §11.4, not §10.4 | §11: revision 4.0 (June 2022) and Janus's section numbers; the driver's comments corrected in the implementation PR |
+| 529 item 4 wording | "no partial enable survives" read as a hardware guarantee | §3: "a partial enable is never reported as a working state"; `RemapFailed` is where units may not be off |
+| 529 item 7 V6 | "no owner, then firmware" | §8 V6: `unattributed` until phase and descriptor evidence decide |
+| 529 V9 and PMRs | PMR blocks aren't fault records | §8 V9 and T5: a PMR shows on the `pmen` line, and a stuck one is `RemapFailed` |
+| 530 residuals | FLR, R12 KAT layer, `wifi_arena` overlap, the withheld page | the arena note §4, §5, §6, §7 (see the `530 residuals` row above) |
+
+**Decided, no longer disagreements** (revision 2 argued two points; the PM decided both on
+2026-12-05):
+- **Item 6, USB RMRRs** (kept, with Janus's prerequisites; row 529-A). Revision 2's argument: Janus asks for scoped preservation for every device. For USB host controllers
   this revision relaxes the RMRR instead of preserving it, after a quiesce that reads back as
   complete. Preserving it would mean mapping firmware's SMM buffer into the domain shared by every
   connectivity device, which is the broadening his item warns against, and Linux makes the same call.
   Everything else keeps its RMRRs.
-- **Item 4, storage on `RemapFailed`.** Not refused: I-14 governs connectivity, and refusing storage
+- **Item 4, storage on `RemapFailed`** (reversed; row 529-B). Revision 2's argument, now withdrawn: not refused: I-14 governs connectivity, and refusing storage
   would stop the boot before the screen could show why. The state is surfaced instead (V10).
