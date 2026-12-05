@@ -114,7 +114,6 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 514 | Chad (Daybreak Blue) | #138 round-5 security re-check | queued |
 | 515 | Dexter | #138 round-5 diff re-check | queued |
 
 Relays 441-513 returned and are banked; the relay queue has each verdict.
@@ -128,7 +127,7 @@ Dispatch the next the moment the previous lands:
 | PR | Lane | Head | State |
 |---|---|---|---|
 | #134 | OT-127 I5a latency baseline | `0fc343ad` | **Cleared** (Dexter 449; his three notes applied, accepted by the PM without a re-check). Rebased on #133, 4 shards green (run 47437439169). In the landing queue after #108. Baseline on the CI runner under emulation: p50 117 ms, p99 119 ms. |
-| #138 | OT-125 A0a | `6c22bdcd` | Round 5 in: every WM-to-Arthur reply bounded and lock-serving; a `donestall` leg; 4 shards green (run 47463798194). **Relays 514** (Chad) and **515** (Dexter). Remaining blocking points on Arthur's channel (session start, handoff, mailbox grant, Home's intent, exit wait) are pre-existing: tracked as a separate pre-ship blocker if Chad confirms #138 adds none. **Seat M's I1b waits on it.** |
+| #138 | OT-125 A0a | `6c22bdcd` | Chad 514 **PASS** (security). Dexter 515 (diff) still out; then it lands. The five pre-existing blocking points became **OT-133** (pre-ship blocker, Seat L next). **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
 | #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Batch gate running: run 47467086451** (base `782d3ae2`). Next, reordered so EHCI E1 can rebase sooner: the shared quick batch #142 + #163 + #175, then #171, then #140, #143, #134, #139, #155, #174. |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
