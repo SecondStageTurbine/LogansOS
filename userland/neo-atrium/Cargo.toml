@@ -30,6 +30,10 @@ keyboard-layouts = []
 # OT-127 I0: the Workfield (`src/workfield.rs`, `BaseScene::set_workfield`).
 # Off: no code for it, the scene bit for bit. neo-init's `desktop-workfield`.
 workfield = []
+# OT-127 I1a: What Arthur holds, the grants view docked beside the Spine
+# (`src/grants_panel.rs`). Off: no code; the scene bit for bit. The WM rung
+# that opens it (Super+G, a chip click) and calls Seat L's revoke comes later.
+grants-panel = []
 
 [dependencies]
 # Exact-area corner coverage (sqrt/asin) and the focus-light distance field.
