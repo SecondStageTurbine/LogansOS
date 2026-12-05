@@ -1392,6 +1392,33 @@ impl ArthurSurface {
 
     /// `OP_PERMISSION_DONE` with `outcome` (0, or a failed action's errno
     /// magnitude).
+    /// Boot test (`desktop-actions-probe`, #138 re-check 3): an
+    /// `OP_PERMISSION_DONE` whose reply Arthur takes only after `wait_ns`
+    /// (logs `DESKTOP arthur done stall armed` once it is sent). The WM must
+    /// keep the lock live meanwhile; the reply's status.
+    #[cfg(feature = "desktop-actions-probe")]
+    pub fn permission_done_late(&mut self, outcome: u32, wait_ns: u64) -> Result<u32, i32> {
+        use libneo::atrium_protocol::{OP_PERMISSION_DONE, PermissionDone};
+        let request_id = self.next_request_id();
+        let request = Request::PermissionDone(PermissionDone {
+            identity: self.identity,
+            outcome,
+        });
+        if !send_request(self.surface, request_id, request) {
+            return Err(48);
+        }
+        crate::stage_b_log_bytes(b"DESKTOP arthur done stall armed");
+        crate::stage_b_log_newline();
+        let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+        let until = now().saturating_add(wait_ns);
+        while now() < until {
+            libneo::sys_sched_yield();
+        }
+        recv_reply(self.surface, OP_PERMISSION_DONE, request_id)
+            .map(|reply| reply.status)
+            .ok_or(48)
+    }
+
     pub fn permission_done(&mut self, outcome: u32) -> Result<u32, i32> {
         use libneo::atrium_protocol::{OP_PERMISSION_DONE, PermissionDone};
         let request_id = self.next_request_id();

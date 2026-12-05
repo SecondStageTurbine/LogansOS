@@ -1552,6 +1552,149 @@ impl Link {
     }
 }
 
+/// A reply to Arthur is never a wait: with the client table (PR #15 review
+/// item 3), and in image A without it (#138 re-check 3, Chad). While his
+/// session is armed, a reply on his surface channel is a try; if he isn't
+/// parked in his receive, it is owed, and the session loop retries it each
+/// pass and takes no request of his meanwhile, while it keeps serving the lock
+/// and the input. One implementation; the builds differ only in the bound
+/// [`flush`] is given.
+mod arthur_reply {
+    use super::monotonic_ns;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use libneo::atrium_protocol::REPLY_LEN;
+    use libneo::{EAGAIN, ENOSYS, Handle};
+
+    #[derive(Clone, Copy)]
+    struct Pending {
+        bytes: [u8; REPLY_LEN],
+        since: u64,
+    }
+
+    /// The reply owed to Arthur. Only the session loop's thread touches it;
+    /// the flag makes that a checked claim rather than an assumption.
+    struct ArthurOwed {
+        busy: AtomicBool,
+        reply: UnsafeCell<Option<Pending>>,
+    }
+
+    // SAFETY: `reply` is only reached through `with`, which holds `busy`.
+    unsafe impl Sync for ArthurOwed {}
+
+    impl ArthurOwed {
+        fn with<R>(&self, f: impl FnOnce(&mut Option<Pending>) -> R) -> R {
+            while self.busy.swap(true, Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // SAFETY: `busy` is held: no other reference to `reply` exists.
+            let r = f(unsafe { &mut *self.reply.get() });
+            self.busy.store(false, Ordering::Release);
+            r
+        }
+    }
+
+    static ARTHUR_OWED: ArthurOwed = ArthurOwed {
+        busy: AtomicBool::new(false),
+        reply: UnsafeCell::new(None),
+    };
+    /// Arthur's surface channel while his replies are tries (`u32::MAX`: off).
+    static ARTHUR_SURFACE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// Arthur's replies on `surface` become tries from here on.
+    pub fn arm(surface: Handle) {
+        ARTHUR_OWED.with(|owed| *owed = None);
+        ARTHUR_SURFACE.store(surface.0, Ordering::Relaxed);
+    }
+
+    /// Arthur's session ended: his replies (and any owed one) are gone.
+    pub fn disarm() {
+        ARTHUR_SURFACE.store(u32::MAX, Ordering::Relaxed);
+        ARTHUR_OWED.with(|owed| *owed = None);
+    }
+
+    /// Image A: armed for one Arthur session, disarmed when it ends.
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    pub struct Armed;
+
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    impl Armed {
+        pub fn new(surface: Handle) -> Self {
+            arm(surface);
+            Armed
+        }
+    }
+
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            disarm();
+        }
+    }
+
+    /// `super::reply_send` for Arthur's surface channel: `None` for any other
+    /// channel, or a kernel without the try-send (the blocking send, as
+    /// before). A try that finds him parked delivers it; `EAGAIN` makes it
+    /// owed (true: the loop retries it); anything else is his channel
+    /// failing (false).
+    pub fn defer(channel: Handle, bytes: &[u8; REPLY_LEN]) -> Option<bool> {
+        if ARTHUR_SURFACE.load(Ordering::Relaxed) != channel.0 {
+            return None;
+        }
+        // One request in flight: the loop takes no request of his while a
+        // reply is owed, so there is never a second one to queue.
+        if ARTHUR_OWED.with(|owed| owed.is_some()) {
+            return Some(false);
+        }
+        match libneo::sys_try_send(channel, bytes) {
+            r if r == REPLY_LEN as i64 => Some(true),
+            ENOSYS => None,
+            EAGAIN => {
+                ARTHUR_OWED.with(|owed| {
+                    *owed = Some(Pending {
+                        bytes: *bytes,
+                        since: monotonic_ns(),
+                    })
+                });
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// Whether a reply to Arthur is still owed (his next request waits).
+    pub fn owed() -> bool {
+        ARTHUR_OWED.with(|owed| owed.is_some())
+    }
+
+    /// Retry the reply owed to Arthur: delivered, still owed, or his channel
+    /// gone (`Err`). `bound`: with the client table, owed past it is Arthur
+    /// hung, his failure, contained. Image A has no bound (`None`): an Arthur
+    /// that never takes his reply stalls only his own requests, never the WM,
+    /// whose loop keeps serving the lock and the input.
+    pub fn flush(bound: Option<u64>) -> Result<(), &'static [u8]> {
+        let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
+        ARTHUR_OWED.with(|owed| {
+            let Some(pending) = *owed else {
+                return Ok(());
+            };
+            match libneo::sys_try_send(surface, &pending.bytes) {
+                r if r == REPLY_LEN as i64 => {
+                    *owed = None;
+                    Ok(())
+                }
+                EAGAIN
+                    if bound.is_none_or(|ns| monotonic_ns().saturating_sub(pending.since) < ns) =>
+                {
+                    Ok(())
+                }
+                EAGAIN => Err(&b"hung"[..]),
+                _ => Err(&b"gone"[..]),
+            }
+        })
+    }
+}
+
 /// `CLOCK_MONOTONIC` in ns (`u64::MAX` if the clock fails: every deadline
 /// then reads as passed, fail closed).
 fn monotonic_ns() -> u64 {
@@ -2068,6 +2211,9 @@ fn arthur_session_turns(
     };
     #[cfg(feature = "atrium-apps")]
     apps::arm_arthur(surface);
+    // #138 re-check 3 (Chad): image A's replies to Arthur are tries too.
+    #[cfg(all(not(feature = "atrium-apps"), feature = "desktop-pointer"))]
+    let _arthur_replies = arthur_reply::Armed::new(surface);
     log(b"DESKTOP session ready focus=arthur input=adr074-live wm_event_bytes=0\n");
     #[cfg(feature = "desktop-session-boot-test")]
     let mut damage_logged = false;
@@ -2167,8 +2313,14 @@ fn arthur_session_turns(
             }
             #[cfg(feature = "atrium-apps")]
             let arthur_turn = !apps::arthur_owed();
+            // #138 re-check 3 (Chad): a reply he hasn't taken is retried
+            // here, and his next request waits for it; the lock and the input
+            // are served meanwhile, every pass.
             #[cfg(not(feature = "atrium-apps"))]
-            let arthur_turn = true;
+            let arthur_turn = match arthur_reply::flush(None) {
+                Ok(()) => !arthur_reply::owed(),
+                Err(_) => break 'serve Some(24),
+            };
             if arthur_turn {
                 match try_recv_request(surface) {
                     Ok(Some(incoming)) => break incoming,
@@ -3223,8 +3375,7 @@ fn send_status(
 /// parked in a send to him. Any other channel, and every other build, sends
 /// as before.
 fn reply_send(channel: Handle, bytes: &[u8; REPLY_LEN]) -> bool {
-    #[cfg(feature = "atrium-apps")]
-    if let Some(sent) = apps::defer_arthur_reply(channel, bytes) {
+    if let Some(sent) = arthur_reply::defer(channel, bytes) {
         return sent;
     }
     sys_send(channel, bytes) == REPLY_LEN as i64
@@ -3295,8 +3446,7 @@ mod apps {
         ARTHUR, Client, Fault, Incoming, Line, Link, MAX_CLIENTS, Rect, Request, Scene,
         SharedPixels, connect, home, log_dropped, monotonic_ns, try_recv_request,
     };
-    use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
     use libneo::atrium_handoff::{HANDOFF, Steps, hand_over};
     use libneo::atrium_launch::{MODULE_PROBE_APP, STATUS_SPAWN_FAILED};
     use libneo::atrium_protocol::ProtocolError;
@@ -3330,101 +3480,28 @@ mod apps {
         generation: u32,
     }
 
-    /// PR #15 review item 3: the reply owed to Arthur, when he wasn't parked
-    /// in his receive. Only the session loop's thread touches it; the flag
-    /// makes that a checked claim rather than an assumption.
-    struct ArthurOwed {
-        busy: AtomicBool,
-        reply: UnsafeCell<Option<Pending>>,
-    }
-
-    // SAFETY: `reply` is only reached through `with`, which holds `busy`.
-    unsafe impl Sync for ArthurOwed {}
-
-    impl ArthurOwed {
-        fn with<R>(&self, f: impl FnOnce(&mut Option<Pending>) -> R) -> R {
-            while self.busy.swap(true, Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-            // SAFETY: `busy` is held: no other reference to `reply` exists.
-            let r = f(unsafe { &mut *self.reply.get() });
-            self.busy.store(false, Ordering::Release);
-            r
-        }
-    }
-
-    static ARTHUR_OWED: ArthurOwed = ArthurOwed {
-        busy: AtomicBool::new(false),
-        reply: UnsafeCell::new(None),
-    };
-    /// Arthur's surface channel while his replies are tries (`u32::MAX`: off).
-    static ARTHUR_SURFACE: AtomicU32 = AtomicU32::new(u32::MAX);
-
-    /// Arthur's replies on `surface` become tries from here on.
+    /// The reply owed to Arthur is the root's [`super::arthur_reply`] (one
+    /// implementation, with or without the client table); here it is bounded
+    /// by [`REPLY_NS`], Arthur's failure past it, contained.
     pub fn arm_arthur(surface: Handle) {
-        ARTHUR_OWED.with(|owed| *owed = None);
-        ARTHUR_SURFACE.store(surface.0, Ordering::Relaxed);
+        super::arthur_reply::arm(surface);
     }
 
     /// Arthur's session ended: his replies (and any owed one) are gone.
     pub fn disarm_arthur() {
-        ARTHUR_SURFACE.store(u32::MAX, Ordering::Relaxed);
-        ARTHUR_OWED.with(|owed| *owed = None);
-    }
-
-    /// [`super::reply_send`] for Arthur's surface channel: `None` for any
-    /// other channel. A try that finds him parked delivers it; `EAGAIN` makes
-    /// it owed (true: the session loop retries it); anything else is his
-    /// channel failing (false).
-    pub fn defer_arthur_reply(channel: Handle, bytes: &[u8; REPLY_LEN]) -> Option<bool> {
-        if ARTHUR_SURFACE.load(Ordering::Relaxed) != channel.0 {
-            return None;
-        }
-        // One request in flight: the loop takes no request of his while a
-        // reply is owed, so there is never a second one to queue.
-        if ARTHUR_OWED.with(|owed| owed.is_some()) {
-            return Some(false);
-        }
-        Some(match libneo::sys_try_send(channel, bytes) {
-            r if r == REPLY_LEN as i64 => true,
-            EAGAIN => {
-                ARTHUR_OWED.with(|owed| {
-                    *owed = Some(Pending {
-                        bytes: *bytes,
-                        since: monotonic_ns(),
-                        generation: 0,
-                    })
-                });
-                true
-            }
-            _ => false,
-        })
+        super::arthur_reply::disarm();
     }
 
     /// Whether a reply to Arthur is still owed (his next request waits).
     pub fn arthur_owed() -> bool {
-        ARTHUR_OWED.with(|owed| owed.is_some())
+        super::arthur_reply::owed()
     }
 
     /// Retry the reply owed to Arthur, as [`turns`] does for every other
     /// client: delivered, still within [`REPLY_NS`], or Arthur is hung or
     /// gone (`Err`, his session's failure, never the WM parked).
     pub fn flush_arthur() -> Result<(), &'static [u8]> {
-        let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
-        ARTHUR_OWED.with(|owed| {
-            let Some(pending) = *owed else {
-                return Ok(());
-            };
-            match libneo::sys_try_send(surface, &pending.bytes) {
-                r if r == REPLY_LEN as i64 => {
-                    *owed = None;
-                    Ok(())
-                }
-                EAGAIN if monotonic_ns().saturating_sub(pending.since) < REPLY_NS => Ok(()),
-                EAGAIN => Err(&b"hung"[..]),
-                _ => Err(&b"gone"[..]),
-            }
-        })
+        super::arthur_reply::flush(Some(REPLY_NS))
     }
 
     /// Deliver the reply owed to Arthur before a step that must follow it on

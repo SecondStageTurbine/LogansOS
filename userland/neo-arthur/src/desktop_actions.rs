@@ -307,6 +307,18 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
                 Err(code) => Some(code),
             }
         }
+        // #138 re-check 3 (Chad): a done whose reply Arthur takes only after
+        // 10 s. The WM must not wait on it: Super+L locks and draws meanwhile.
+        "donestall" => match surface.permission_done_late(0, 10_000_000_000) {
+            Ok(status) => {
+                crate::stage_b_log_bytes(b"DESKTOP arthur done stall status=");
+                crate::stage_b_log_u64(u64::from(status));
+                crate::stage_b_log_newline();
+                reply.extend_from_slice(b"(done stall probe answered)");
+                Some(0)
+            }
+            Err(code) => Some(code),
+        },
         "badidentity" => match bad_identity(surface) {
             Ok(()) => {
                 reply.extend_from_slice(b"(identity probe answered)");

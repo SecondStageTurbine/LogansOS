@@ -330,6 +330,11 @@ const PERMISSION1: &[SerialScriptStep] = &[
         b"DESKTOP arthur permission action=read path=/neofs/escape.txt status=31",
         P1,
     ),
+    // #138 re-check 3 (Chad): a done whose reply Arthur takes 10 s late;
+    // Super+L must lock and draw meanwhile (the reply is owed, not waited).
+    step(b"LOCK unlocked", b"\x80donestall\n"),
+    step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_L]),
+    step(b"DESKTOP arthur done stall status=", P1),
     step(b"LOCK unlocked", b"\x80stall\n"),
     // #248 bounce F1: a header without its path; Super+L must still lock,
     // and the lock screen still unlock, while the WM waits for it.
@@ -438,6 +443,11 @@ const PERMISSION2: &[SerialScriptStep] = &[
     step(b"LOCK unlocked", b"\x80stallreply\n"),
     step(b"DESKTOP arthur reply stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"PERMISSION refused reason=undelivered", P1),
+    // #138 re-check 3 (Chad): the done whose reply Arthur takes late, as in
+    // boot 1.
+    step(b"LOCK unlocked", b"\x80donestall\n"),
+    step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_L]),
+    step(b"DESKTOP arthur done stall status=", P1),
 ];
 
 // `\x80` is `HMP_PAUSE_1S` (a byte string can't name the const).
@@ -1551,6 +1561,13 @@ fn arthur_permission(
             "LOCK locked reason=sak",
             "PERMISSION lend refused reason=locked",
             "LOCK unlocked failures=0",
+            // #138 re-check 3 (Chad): the done's reply is owed, not waited
+            // for: the lock engages and draws before Arthur takes it.
+            "DESKTOP arthur done stall armed",
+            "LOCK locked reason=sak",
+            "LOCK prompt=password",
+            "DESKTOP arthur done stall status=0",
+            "LOCK unlocked failures=0",
             // #248 bounce F1: a header without its path; the lock engages
             // and unlocks while the WM waits, then the request is refused.
             "DESKTOP arthur permission stall sent",
@@ -1842,6 +1859,13 @@ fn arthur_permission(
             "LOCK locked reason=sak",
             "LOCK prompt=password",
             "PERMISSION refused reason=undelivered action=read path=/neofs/todo.txt",
+            "LOCK unlocked failures=0",
+            // #138 re-check 3 (Chad): the done's reply is owed, not waited
+            // for: the lock engages and draws before Arthur takes it.
+            "DESKTOP arthur done stall armed",
+            "LOCK locked reason=sak",
+            "LOCK prompt=password",
+            "DESKTOP arthur done stall status=0",
             "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],
