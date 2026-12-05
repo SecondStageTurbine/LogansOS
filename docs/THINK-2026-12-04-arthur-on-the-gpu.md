@@ -445,7 +445,14 @@ a short-prompt reply starting in ≤ 1 s:
 (After-C1–C2 and Xe3 columns are bandwidth/compute roofs from §2.1, not measurements.)
 
 What a bigger model needs beyond speed:
-- **`.neom`:** offsets are already `u64` and absolute (ADR-028), so >4 GB files are representable. To check in the
+- **`.neom` has a 2 GiB cap (found during M0, 2026-12-05).** `NEOM_MAX_FILE_SIZE = 2 GiB` in
+  `kernel/src/ai/model_logic.rs` is enforced by the validator, by the model-load syscall's buffer
+  (`arch/x86_64/syscall.rs`) and by the test harness. Qwen2.5-1.5B Q8_0 (1.89 GB) fits; **every candidate from ~2B
+  Q8_0 up does not** (3B 3.3 GB, 4B ~4.3 GB, 7–8B 8+ GB). Raising it is a kernel change with its own review: the
+  load path reads the whole file into one buffer, so the cap also bounds that allocation. Until then, M0's host
+  parity for the larger candidates reads their weights from the GGUF directly (as the harness's F32 control already
+  does), and C3 carries the cap change.
+- **`.neom`:** offsets are already `u64` and absolute (ADR-028), so >4 GB files are representable once the cap is raised. To check in the
   model rung: an **untied `output.weight`** (7B has one; 0.5B–3B tie it to the embedding), the 7B's different vocab
   size (152,064), `head_dim` 128 (the 0.5B is 64), and the importer's pins (BLAKE3, the boot-model pin in
   `boot_model_logic.rs`).
