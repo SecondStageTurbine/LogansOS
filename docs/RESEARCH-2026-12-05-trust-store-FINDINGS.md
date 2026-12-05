@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The public trust store, and how it stays current
 
-**Status:** sections 1-6 of 8 delivered; sections 7-8 follow.
+**Status:** sections 1-7 of 8 delivered; section 8 follows.
 
 **Scope:** research only, per relay 559. This document answers what root list
 LogansOS should carry, how it stays current without an update service, what
@@ -1098,5 +1098,189 @@ code.
 rung), client certificates and S/MIME (different products), and the browser's own
 store (the browser can share this store later, but its needs are not this ladder's
 driver).
+
+## 7. The validation clock
+
+### 7.0 The placeholder, and what it actually says
+
+Both TLS helpers pin the time:
+
+- `userland/libneo/src/tls.rs:46`: `const FIXED_TIME_2026_05_30: u64 = 1_780_185_600;`
+- `userland/fetch-broker/src/tls.rs:66`: the same constant and value.
+
+`FixedTime` implements `TimeProvider` by returning `Some(UnixTime::since_unix_epoch(
+1_780_185_600 s))`, and both `client_config` and `server_config` use it. [S: the two
+files]
+
+**The value is 2026-05-31T00:00:00Z, not 2026-05-30.** Decoded:
+`[datetimeoffset]::FromUnixTimeSeconds(1780185600).UtcDateTime` is
+`2026-05-31T00:00:00Z`. The name says 30, the value is the next midnight UTC. That is
+a one-day disagreement between the identifier and the data; it is harmless for a
+placeholder but worth fixing when the constant is retired, because a future reader
+will trust the name. [S: the constant's value]
+
+**Why it exists.** The phase-4 fixture and the fetch broker's hermetic tests need a
+deterministic time so that certificate validity does not depend on the host clock.
+The broker's trust-root comment says the first build "serves the hermetic fixture
+only". [S: `userland/fetch-broker/src/main.rs:53-55`]
+
+**Why it cannot ship.** A fixed time makes every validity decision relative to a fake
+date. It accepts a certificate that expired after that date and rejects one issued
+after it. It also makes the distrust dates in section 4 meaningless. It is a test
+fixture, not a clock.
+
+### 7.1 What rustls does with no time
+
+The `TimeProvider` contract is explicit: `fn current_time(&self) -> Option<UnixTime>`,
+and "return `None` if unable to retrieve the time". rustls converts `None` into
+`Error::FailedToGetCurrentTime` and fails the handshake: the client config's
+`current_time()` helper does `self.time_provider.current_time().ok_or(
+Error::FailedToGetCurrentTime)`, and the TLS 1.3 handshake calls it before
+`verify_server_cert`. [S: `rustls/src/time_provider.rs`;
+`rustls/src/client/client_conn.rs:471-475`; `rustls/src/client/tls13.rs:1187`]
+
+That is the behaviour a fail-closed design wants: **no trusted time means no
+handshake**, not a handshake against a guessed date. It is also why the replacement
+for `FixedTime` should return `None`, not the build date, when the clock is
+unconfirmed.
+
+### 7.2 The OS clock model, as built
+
+The kernel has two features that matter here.
+
+**`rtc-epoch` (OT-85).** At boot the kernel seeds `CLOCK_REALTIME` from the CMOS RTC,
+read as local wall time (the Zenbook dual-boots Windows, so the RTC may hold local
+time). An invalid read keeps boot-relative realtime and logs one line. The stored
+epoch is "what the RTC said"; the kernel does not know whether that is UTC or local.
+[S: `kernel/src/arch/x86_64/rtc.rs`, the module comment; the OT-85 record]
+
+**`rtc-offset`.** The session confirms the interpretation once:
+
+- `SYS_CLOCK_CONFIRM_REALTIME(offset_s)` subtracts `offset_s` from the realtime base
+  (local wall time = UTC + offset) and marks the clock confirmed. It is write-once:
+  a second call returns `EALREADY`. `offset_s` must be within +/-24 h
+  (`MAX_OFFSET_S = 86_400`). Only the session's input-system authority may call it;
+  anyone else gets `EPERM`.
+- `SYS_CLOCK_REALTIME_STATUS() -> 0 | 1` reports unconfirmed or confirmed.
+- Without the feature both calls are `ENOSYS` and realtime is the OT-85 value,
+  bit for bit.
+
+[S: `docs/THINK-2026-11-02-time-zones.md` section 2.1;
+`kernel/src/arch/x86_64/rtc.rs:53-110`; `kernel/src/arch/x86_64/rtc_logic.rs:257-275`;
+`kernel/src/arch/x86_64/syscall.rs:453-459`; `userland/libneo/src/lib.rs:2519-2530`]
+
+**Who confirms.** The WM, at session start, from the settings: if the RTC holds UTC,
+offset 0; if it holds local time and a zone is set, the offset computed from the
+zone; if it holds local time and no zone is set, it does **not** confirm, and Home
+shows the RTC's wall time with "zone not set". A later timezone change only affects
+display; the confirm is write-once, so a change that would have read the RTC
+differently is saved and applied at the next restart. [S: the time-zones THINK]
+
+**No network time.** There is no NTP client in the tree. The time-zones design says
+NTP will set realtime from a UTC source and mark it confirmed when it lands, and the
+confirm becomes a fallback. Until then, the RTC plus the owner's confirmation is the
+only time source. [S: the THINK's closing line; the absence of an NTP client in the
+tree]
+
+**What an unconfirmed clock reads.** If the RTC was never seeded, `realtime_base_ns`
+returns 0, so `CLOCK_REALTIME` is the monotonic time since boot expressed as a
+Unix-epoch value - effectively 1970. If the RTC was seeded but the offset is not
+confirmed, realtime is the RTC reading as local wall time, which may be hours off
+UTC. Both cases are marked unconfirmed, and neither is a usable validation clock.
+[S: `rtc.rs`, `realtime_base_ns`; the status contract]
+
+### 7.3 What a trusted wall clock needs
+
+Four conditions, in order:
+
+1. **A seeded RTC.** The `rtc-epoch` fallback (invalid read) leaves the clock
+   boot-relative; no confirmation can fix that, because the base is not a wall time.
+2. **A confirmed UTC interpretation.** `SYS_CLOCK_REALTIME_STATUS` must return true.
+   Without the `rtc-offset` feature it returns `ENOSYS`, which must be treated as
+   "not trusted", not as "fine".
+3. **A plausibility check.** Even a confirmed clock can be wrong (a dead battery, a
+   VM that seeds 1970, a factory RTC in the wrong decade). A reader should reject a
+   year before, say, 2020 or far in the future, and report "clock not set" rather
+   than "certificate expired". The exact bounds are a policy choice; the important
+   part is that 1970 and a 2099 reading are both implausible.
+4. **A way to correct a wrong absolute time.** The current ABI can only shift the RTC
+   reading by an offset within +/-24 h. If the RTC is wrong by more than a day, the
+   owner cannot fix it from userland; the choices are a manual time-set API, a
+   UEFI `GetTime`/ACPI TAD source (OT-85 follow-up b), or NTP when it lands. This is a
+   real gap, not a detail: a laptop with a dead CMOS battery can be off by years.
+
+NTP is not a complete answer by itself: classic NTP is unauthenticated, so a network
+attacker can move the clock. NTS (RFC 8915) or a signed time source is the
+longer-term shape. Until then, the owner's confirmation is the trust anchor, and the
+OS should say so. [S: the THINK's NTP note; RFC 8915 is the authenticated NTP
+extension]
+
+### 7.4 What TLS should do when the clock is untrusted
+
+The rule: **`Some(now)` only when the clock is confirmed and plausible; `None`
+otherwise.**
+
+- A production `TimeProvider` calls `sys_clock_realtime_status()`. If it returns
+  `Ok(true)`, read `CLOCK_REALTIME` and apply the plausibility check; if the check
+  passes, return `Some`. On `Ok(false)`, `Err(ENOSYS)`, or a failed plausibility
+  check, return `None`.
+- `None` makes rustls fail with `FailedToGetCurrentTime`, which the UI should present
+  as "set the clock" with a path to the confirm flow - not as a certificate error.
+- **Never** fall back to the build time in production. Keep `FixedTime` behind a
+  test-only feature (a `tls-test-time` cfg), so the hermetic fixtures still work and
+  the production path cannot accidentally use it.
+- **The store expiry check uses the same clock.** If the clock is untrusted, the
+  error is "clock", not "store expired"; otherwise a dead RTC would look like an
+  expired store and could brick TLS.
+- **Small notBefore skew**: certificates are normally backdated, so no special
+  handling is needed. If a fixture exposes a real skew problem, a few minutes of
+  tolerance can be applied in the verifier, but it should be a stated policy, not an
+  accident.
+- **A wrong-but-confirmed clock is trusted.** That is the owner's call: the confirm
+  UI should show the resulting UTC instant (not just "confirm?"), so a mistake is
+  visible before it becomes a trust anchor. The write-once rule means a mistake needs
+  a restart; a future kernel change could allow the input authority to re-confirm,
+  but that is a policy decision.
+
+### 7.5 The sequence at boot
+
+1. `rtc-epoch` seeds the base from the RTC, or falls back to boot-relative.
+2. The session reads the settings (UTC or local, zone) and calls
+   `SYS_CLOCK_CONFIRM_REALTIME(offset)` once, or leaves the clock unconfirmed.
+3. TLS asks the status; it gets `Some` only when confirmed and plausible.
+4. The store-expiry check (section 2) uses the same `Some`/`None`.
+5. Later, NTP/NTS may set realtime and confirm, superseding the RTC.
+
+### 7.6 Findings for the code owners
+
+- The constant's name (`2026_05_30`) and its value (2026-05-31T00:00:00Z) disagree by
+  a day. Fix the name when the constant becomes test-only.
+- The same fixed time is duplicated in `libneo` and `fetch-broker`; replacing one
+  leaves the other.
+- `SYS_CLOCK_REALTIME_STATUS` returning `ENOSYS` (a kernel without `rtc-offset`) must
+  be treated as untrusted. Treating it as success would put the raw RTC reading into
+  certificate validation.
+- The confirm is available only to the session's input-system authority (the WM). A
+  headless boot - no WM, no confirm - never gets a trusted clock, so TLS is
+  unavailable there. That is a real limitation for any headless or server mode and
+  should be named before such a mode is built.
+- The ABI cannot set an absolute time, only a +/-24 h offset. A wrong RTC beyond that
+  is unfixable from userland.
+
+### 7.7 Sources for this section
+
+- `userland/libneo/src/tls.rs:46`, `:113-122`, `:217-232`;
+  `userland/fetch-broker/src/tls.rs:66`, `:106-121`
+- rustls `TimeProvider` and the no-time error:
+  `third_party/ot61-browser/vendor/rustls-0.23.46/src/time_provider.rs`,
+  `src/client/client_conn.rs:471-475`, `src/client/tls13.rs:1187`
+- Time-zones design: `docs/THINK-2026-11-02-time-zones.md` section 2.1
+- RTC and confirm:
+  `kernel/src/arch/x86_64/rtc.rs:53-110`,
+  `kernel/src/arch/x86_64/rtc_logic.rs:257-275`,
+  `kernel/src/arch/x86_64/syscall.rs:453-459`,
+  `userland/libneo/src/lib.rs:2519-2530`
+- OT-85 wall-clock record: `docs/OPEN-THREADS.md`, the OT-85 row
+- NTS: `https://www.rfc-editor.org/rfc/rfc8915.txt`
 
 <!-- APPEND-HERE -->
