@@ -973,6 +973,7 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | wasm-bindgen-shared (stub) | 0.2.130 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | wayland-sys (stub) | 0.31.11 | MIT | github.com/smithay/wayland-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | web-sys (stub) | 0.3.107 | MIT OR Apache-2.0 | github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
+| webrender (patched) | 0.70.1 | MPL-2.0 | github.com/servo/webrender | `d399b904fdce7bab553fb6514204790155a7fb07` | `b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca` |
 | winapi (stub) | 0.3.9 | MIT OR Apache-2.0 | github.com/retep998/winapi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | winapi-i686-pc-windows-gnu (stub) | 0.4.0 | MIT OR Apache-2.0 | github.com/retep998/winapi-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | winapi-util (stub) | 0.1.11 | Unlicense OR MIT | github.com/BurntSushi/winapi-util | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
@@ -988,7 +989,6 @@ the old copies) add `Apache-2.0 WITH LLVM-exception` as a choice and `MPL-2.0 AN
 | windows-numerics (stub) | 0.3.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | windows-result (stub) | 0.4.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | windows-strings (stub) | 0.5.1 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
-| webrender (patched) | 0.70.1 | MPL-2.0 | github.com/servo/webrender | `d399b904fdce7bab553fb6514204790155a7fb07` | `b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca` |
 | windows-sys (stub) | 0.101.0 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | windows-sys (stub) | 0.52.0 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
 | windows-sys (stub) | 0.61.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | — (stands in for this repository's crate; no code) | — (a stub, not the published crate) |
