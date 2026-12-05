@@ -11,6 +11,8 @@ publish = false
 
 [features]
 phase9-avx2-matmul = []
+# OT-128 C1: the tiled AVX-VNNI Q8_0 kernel (A/B against the build without it).
+phase9-vnni-matmul = ["phase9-avx2-matmul"]
 phase9-quantized-matmul = []
 # Kill-switch of the path-`mod`'d kernel `soft_f32.rs`: integer add/sub/mul only.
 soft-f32-only = []

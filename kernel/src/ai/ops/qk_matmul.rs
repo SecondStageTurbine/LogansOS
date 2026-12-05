@@ -221,6 +221,145 @@ pub fn write_q8_k_blocks(blocks: &[BlockQ8K], out: &mut [u8]) -> Result<(), QKMa
 /// and a publish cannot interleave into a stale "yes".
 pub static AVX2_CENSUS: Avx2Census = Avx2Census::new();
 
+/// OT-128 C1: the AVX-VNNI decision, the same census as AVX2 (every online CPU
+/// reports its own CPUID + XCR0 check; any "no" vetoes; "yes" only when all have
+/// reported). Hybrid parts must agree on every core before the tiled kernel runs.
+pub static VNNI_CENSUS: Avx2Census = Avx2Census::new();
+
+/// OT-128 C1 runtime kill-switch. `false` forces the pre-C1 path (the per-column
+/// AVX2 or scalar dot), bit for bit. The compile-time kill-switch is the
+/// `phase9-vnni-matmul` feature: off, none of the C1 code is compiled.
+pub static Q8_0_VNNI_ENABLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Turn the C1 tiled kernel on or off at runtime (the boot self-check turns it
+/// off on a mismatch).
+#[allow(dead_code)]
+pub fn set_q8_0_vnni_enabled(on: bool) {
+    Q8_0_VNNI_ENABLE.store(on, core::sync::atomic::Ordering::Release);
+}
+
+/// This CPU's own AVX-VNNI check (CPUID.(7,1):EAX[4], plus the AVX2/XCR0 check).
+/// "No" when the C1 kernel is not compiled.
+pub fn local_vnni_check() -> bool {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+    {
+        vnni::runtime_available_uncached()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul"))))]
+    {
+        false
+    }
+}
+
+/// Report the calling CPU's AVX-VNNI check to its census.
+pub fn report_cpu_vnni() -> bool {
+    let yes = local_vnni_check();
+    VNNI_CENSUS.report(yes);
+    yes
+}
+
+/// Publish the AVX-VNNI census (same rule as [`publish_avx2_decision`]).
+pub fn publish_vnni_decision(online_cpus: u32) -> Avx2Decision {
+    VNNI_CENSUS.publish(online_cpus)
+}
+
+/// Host tools' single-CPU shortcut, as [`init_avx2_decision`].
+#[allow(dead_code)]
+pub fn init_vnni_decision() -> bool {
+    report_cpu_vnni();
+    VNNI_CENSUS.publish(VNNI_CENSUS.reported()) == Avx2Decision::Yes
+}
+
+/// Whether the C1 tiled kernel would run now: compiled, switched on, and both
+/// censuses say yes (or, before a decision, this CPU's own checks do).
+#[allow(dead_code)]
+pub fn q8_0_vnni_active() -> bool {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+    {
+        Q8_0_VNNI_ENABLE.load(core::sync::atomic::Ordering::Acquire)
+            && avx2::runtime_available()
+            && vnni::runtime_available()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul"))))]
+    {
+        false
+    }
+}
+
+/// OT-128 C1 boot self-check: on a fixed set of hand-built blocks (weights
+/// spanning -128..=127, scales including f16 subnormals, zero, the largest
+/// normal), the tiled kernel must equal the per-column path bit for bit. On a
+/// mismatch the kernel is switched off and `false` returned. Returns `true`
+/// when the kernel is not active (nothing to check).
+#[allow(dead_code)]
+pub fn q8_0_vnni_self_check() -> bool {
+    if !q8_0_vnni_active() {
+        return true;
+    }
+    const BLOCKS: usize = 3;
+    const COLS: usize = 7; // one 4-column tile plus a 3-column remainder
+    const ROWS: usize = 2;
+    let scales: [u16; 6] = [0x3c00, 0x0001, 0x03ff, 0x7bff, 0x0000, 0xb555];
+    let mut rhs = [0u8; COLS * BLOCKS * Q8_0_BLOCK_BYTES];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut idx = 0usize;
+    while idx < COLS * BLOCKS {
+        let off = idx * Q8_0_BLOCK_BYTES;
+        let scale = scales[idx % scales.len()].to_le_bytes();
+        rhs[off] = scale[0];
+        rhs[off + 1] = scale[1];
+        let mut lane = 0usize;
+        while lane < Q8_0_VALUES {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            rhs[off + 2 + lane] = if (idx + lane) % 11 == 0 { 0x80 } else { seed as u8 };
+            lane += 1;
+        }
+        idx += 1;
+    }
+    let mut lhs = [BlockQ8Zero::ZERO; ROWS * BLOCKS];
+    let mut b = 0usize;
+    while b < ROWS * BLOCKS {
+        lhs[b].d = [0.25f32, 1.0e-3, 7.5][b % 3];
+        let mut lane = 0usize;
+        while lane < Q8_0_VALUES {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            lhs[b].qs[lane] = if lane == 5 { -127 } else { ((seed as u8) % 255) as i8 };
+            lane += 1;
+        }
+        b += 1;
+    }
+    let shared = BLOCKS * Q8_0_VALUES;
+    let mut tiled = [0f32; ROWS * COLS];
+    let mut reference = [0f32; ROWS * COLS];
+    let ok_tiled = matmul_q8_0_q8_0_with_kernel(
+        &lhs,
+        &rhs,
+        ROWS,
+        COLS,
+        shared,
+        &mut tiled,
+        QKMatmulKernel::AutoAvx2,
+    )
+    .is_ok();
+    let ok_ref = matmul_q8_0_q8_0_per_column(&lhs, &rhs, ROWS, COLS, BLOCKS, &mut reference, QKMatmulKernel::AutoAvx2)
+        .is_ok();
+    let same = ok_tiled
+        && ok_ref
+        && tiled
+            .iter()
+            .zip(reference.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    if !same {
+        set_q8_0_vnni_enabled(false);
+    }
+    same
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum Avx2Decision {
     /// Not decided yet: the caller runs its own local check.
@@ -842,6 +981,38 @@ pub fn matmul_q8_0_q8_0_with_kernel(
         return Err(QKMatmulError::Length);
     }
 
+    // OT-128 C1: the tiled AVX-VNNI kernel, byte-identical to the per-column
+    // path below (see `mod vnni` for why). Only for the AutoAvx2 selector, only
+    // when compiled, switched on, and every CPU has AVX2 and AVX-VNNI.
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+    {
+        if kernel == QKMatmulKernel::AutoAvx2 && q8_0_vnni_active() {
+            // SAFETY: `q8_0_vnni_active` proved AVX2, AVX-VNNI and XCR0 YMM
+            // state (census or this CPU's own CPUID/XGETBV). The lengths were
+            // validated above: lhs = rows * bpd blocks, rhs = cols * bpd blocks
+            // of 34 bytes, out = rows * cols, bpd >= 1.
+            unsafe {
+                vnni::matmul_q8_0_q8_0(lhs_q8, rhs_q8, rows, cols, blocks_per_dot, out);
+            }
+            return Ok(());
+        }
+    }
+
+    matmul_q8_0_q8_0_per_column(lhs_q8, rhs_q8, rows, cols, blocks_per_dot, out, kernel)
+}
+
+/// The pre-C1 Q8_0 matmul: one `vec_dot_q8_0_q8_0_with_kernel` per output.
+/// Lengths are validated by the caller. This is the reference the C1 kernel is
+/// checked against, and what runs when C1 is off or unavailable.
+fn matmul_q8_0_q8_0_per_column(
+    lhs_q8: &[BlockQ8Zero],
+    rhs_q8: &[u8],
+    rows: usize,
+    cols: usize,
+    blocks_per_dot: usize,
+    out: &mut [f32],
+    kernel: QKMatmulKernel,
+) -> Result<(), QKMatmulError> {
     let mut row = 0usize;
     while row < rows {
         let lhs_base = row * blocks_per_dot;
@@ -1119,6 +1290,368 @@ fn unpack_q6_k(q6: &[u8], out: &mut [i8; Q6_K_VALUES]) -> Result<(), QKMatmulErr
 
 fn q8_bsums_32(q8: &BlockQ8K, sub: usize) -> i32 {
     q8.bsums[sub * 2] as i32 + q8.bsums[sub * 2 + 1] as i32
+}
+
+/// OT-128 C1: the tiled AVX-VNNI Q8_0 x Q8_0 matmul.
+///
+/// **Why the bytes equal the per-column path.** For one output (activation row
+/// `r`, weight row `c`) the per-column path computes, block by block in order:
+///
+/// ```text
+/// dot_b  = sum over 32 lanes of (w as i8 as i32) * (a as i32)       exact i32
+/// d_b    = f16_to_f32(w.scale) * a.d                                 one f32 multiply
+/// sum    = sum + d_b * (dot_b as f32)                                one f32 multiply, one f32 add
+/// ```
+///
+/// starting from `sum = +0.0`. This kernel computes the same three things for
+/// four weight rows at once, one row per SSE lane, in the same block order:
+/// - `dot_b` is an integer, so how it is computed doesn't matter as long as it is
+///   exact. `vpdpbusd` multiplies unsigned by signed bytes, so the weight byte is
+///   biased: `w ^ 0x80` is `w + 128` as an unsigned byte (0..=255), and
+///   `sum((w + 128) * a) - 128 * sum(a) = sum(w * a)`. Bounds: each `vpdpbusd`
+///   lane adds 4 products of at most 255 * 128, and the lanes of one block hold
+///   at most 32 * 255 * 128 = 1,044,480, far inside i32, with no saturation
+///   (`vpdpbusd` wraps, it doesn't saturate, and nothing comes near wrapping).
+///   This holds for every byte value, `-128` included, so it assumes nothing
+///   about the quantizer's clamp. The corrected `dot_b` is at most
+///   32 * 128 * 128 = 524,288 in magnitude, below 2^24, so `dot_b as f32` is
+///   exact in both paths (`cvtdq2ps` and `as f32` round the same way, and here
+///   nothing rounds).
+/// - `f16_to_f32` is exact for every input (f32 holds every f16 value). The
+///   vector form below is the integer bit-shuffle with one exact subtraction for
+///   f16 subnormals, checked against `f16_bits_to_f32` on all 65,536 inputs.
+/// - The two multiplies and the add are single IEEE-754 binary32 operations
+///   (`mulps`, `addps`, round-to-nearest-even, no fused multiply-add), with the
+///   same operands in the same order as the scalar code, lane by lane. Each lane
+///   keeps its own running sum, so the per-output order of additions is today's.
+///
+/// Columns that don't fill a tile of four go through the per-column AVX2 dot.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+mod vnni {
+    use core::arch::x86_64::{
+        __cpuid_count, __m128, __m128i, __m256i, _mm_add_epi32, _mm_add_ps, _mm_and_si128,
+        _mm_andnot_si128, _mm_castps_si128, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_cvtepi32_ps,
+        _mm_mul_ps, _mm_or_si128, _mm_set_epi32, _mm_set1_epi32, _mm_set1_ps, _mm_setzero_ps,
+        _mm_slli_epi32, _mm_storeu_ps, _mm_sub_ps, _mm256_castsi256_si128,
+        _mm256_dpbusd_avx_epi32, _mm256_extracti128_si256, _mm256_hadd_epi32,
+        _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_slli_epi32,
+        _mm256_sub_epi32, _mm256_xor_si256,
+    };
+
+    use super::{BlockQ8Zero, Q8_0_BLOCK_BYTES};
+
+    /// CPUID.(EAX=7,ECX=1):EAX bit 4, AVX-VNNI (the VEX-encoded `vpdpbusd`).
+    const CPUID_7_1_EAX_AVX_VNNI: u32 = 1 << 4;
+
+    /// The census decision once one exists, else this CPU's own check.
+    pub(super) fn runtime_available() -> bool {
+        match super::VNNI_CENSUS.decision() {
+            super::Avx2Decision::No => false,
+            super::Avx2Decision::Yes => true,
+            super::Avx2Decision::Undecided => runtime_available_uncached(),
+        }
+    }
+
+    /// This CPU: the AVX2 check (CPUID AVX/AVX2, OSXSAVE, XCR0 XMM|YMM; it
+    /// already confirmed leaf 7 exists), then leaf 7 subleaf 1 present and its
+    /// AVX-VNNI bit. AVX-VNNI uses only YMM state, which the AVX2 check proved.
+    pub(super) fn runtime_available_uncached() -> bool {
+        if !super::avx2::runtime_available_uncached() {
+            return false;
+        }
+        // Leaf 7 subleaf 0 EAX is the highest valid subleaf.
+        if __cpuid_count(7, 0).eax < 1 {
+            return false;
+        }
+        __cpuid_count(7, 1).eax & CPUID_7_1_EAX_AVX_VNNI != 0
+    }
+
+    /// Four f16 bit patterns (low 16 bits of each lane) to f32, exactly.
+    /// Normal and infinite/NaN inputs are a pure bit rearrangement; zero and
+    /// subnormals go through one subtraction whose operands and result are
+    /// exactly representable (no rounding, no dependence on MXCSR).
+    #[target_feature(enable = "avx2")]
+    pub(super) fn f16x4_to_f32(h: __m128i) -> __m128 {
+        let shifted_exp = _mm_set1_epi32(0x7c00 << 13);
+        let em = _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x7fff)), 13);
+        let exp = _mm_and_si128(em, shifted_exp);
+        let mut o = _mm_add_epi32(em, _mm_set1_epi32((127 - 15) << 23));
+        // Inf/NaN: exponent all ones -> f32 exponent all ones.
+        let is_inf = _mm_cmpeq_epi32(exp, shifted_exp);
+        o = _mm_add_epi32(o, _mm_and_si128(is_inf, _mm_set1_epi32((128 - 16) << 23)));
+        // Zero/subnormal: renormalise through 2^-14 scaling, exactly.
+        let is_sub = _mm_cmpeq_epi32(exp, _mm_set1_epi32(0));
+        let o_sub = _mm_castps_si128(_mm_sub_ps(
+            _mm_castsi128_ps(_mm_add_epi32(o, _mm_set1_epi32(1 << 23))),
+            _mm_castsi128_ps(_mm_set1_epi32(113 << 23)),
+        ));
+        o = _mm_or_si128(_mm_and_si128(is_sub, o_sub), _mm_andnot_si128(is_sub, o));
+        let sign = _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x8000)), 16);
+        _mm_castsi128_ps(_mm_or_si128(o, sign))
+    }
+
+    /// SAFETY: the caller must prove AVX2, AVX-VNNI and XCR0 YMM state on this
+    /// CPU, and that `lhs.len() == rows * bpd`, `rhs.len() == cols * bpd * 34`,
+    /// `out.len() == rows * cols` and `bpd >= 1`.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub(super) unsafe fn matmul_q8_0_q8_0(
+        lhs: &[BlockQ8Zero],
+        rhs: &[u8],
+        rows: usize,
+        cols: usize,
+        bpd: usize,
+        out: &mut [f32],
+    ) {
+        let row_bytes = bpd * Q8_0_BLOCK_BYTES;
+        let zero = _mm256_setzero_si256();
+        let flip = _mm256_set1_epi8(0x80u8 as i8);
+        let ones = _mm256_set1_epi8(1);
+        let tiled_cols = cols - cols % 4;
+        let mut row = 0usize;
+        while row < rows {
+            let act = &lhs[row * bpd..(row + 1) * bpd];
+            let mut col = 0usize;
+            while col < tiled_cols {
+                // SAFETY: col + 3 < cols, so the four weight rows starting at
+                // col * row_bytes lie inside `rhs` (length cols * row_bytes).
+                let base = unsafe { rhs.as_ptr().add(col * row_bytes) };
+                let mut sum = _mm_setzero_ps();
+                let mut b = 0usize;
+                while b < bpd {
+                    let blk = &act[b];
+                    // SAFETY: `blk.qs` is 32 readable bytes.
+                    let a = unsafe { _mm256_loadu_si256(blk.qs.as_ptr().cast::<__m256i>()) };
+                    // 128 * sum(a), lane-wise, exact.
+                    let corr = _mm256_slli_epi32(_mm256_dpbusd_avx_epi32(zero, ones, a), 7);
+                    // SAFETY: b < bpd, so each block (2 scale bytes + 32 quants)
+                    // of each of the four rows is inside `rhs`.
+                    let (p0, p1, p2, p3) = unsafe {
+                        let p0 = base.add(b * Q8_0_BLOCK_BYTES);
+                        (p0, p0.add(row_bytes), p0.add(2 * row_bytes), p0.add(3 * row_bytes))
+                    };
+                    // SAFETY: as above; unaligned loads are allowed.
+                    let (w0, w1, w2, w3) = unsafe {
+                        (
+                            _mm256_loadu_si256(p0.add(2).cast::<__m256i>()),
+                            _mm256_loadu_si256(p1.add(2).cast::<__m256i>()),
+                            _mm256_loadu_si256(p2.add(2).cast::<__m256i>()),
+                            _mm256_loadu_si256(p3.add(2).cast::<__m256i>()),
+                        )
+                    };
+                    let d0 = _mm256_sub_epi32(
+                        _mm256_dpbusd_avx_epi32(zero, _mm256_xor_si256(w0, flip), a),
+                        corr,
+                    );
+                    let d1 = _mm256_sub_epi32(
+                        _mm256_dpbusd_avx_epi32(zero, _mm256_xor_si256(w1, flip), a),
+                        corr,
+                    );
+                    let d2 = _mm256_sub_epi32(
+                        _mm256_dpbusd_avx_epi32(zero, _mm256_xor_si256(w2, flip), a),
+                        corr,
+                    );
+                    let d3 = _mm256_sub_epi32(
+                        _mm256_dpbusd_avx_epi32(zero, _mm256_xor_si256(w3, flip), a),
+                        corr,
+                    );
+                    // [d0, d1, d2, d3] as four i32 (see the layout note in the PR).
+                    let h = _mm256_hadd_epi32(_mm256_hadd_epi32(d0, d1), _mm256_hadd_epi32(d2, d3));
+                    let dots: __m128i =
+                        _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+                    // SAFETY: each pointer names a block's 2 scale bytes.
+                    let scales = unsafe {
+                        _mm_set_epi32(
+                            i32::from(p3.cast::<u16>().read_unaligned().to_le()),
+                            i32::from(p2.cast::<u16>().read_unaligned().to_le()),
+                            i32::from(p1.cast::<u16>().read_unaligned().to_le()),
+                            i32::from(p0.cast::<u16>().read_unaligned().to_le()),
+                        )
+                    };
+                    let d = _mm_mul_ps(f16x4_to_f32(scales), _mm_set1_ps(blk.d));
+                    sum = _mm_add_ps(sum, _mm_mul_ps(d, _mm_cvtepi32_ps(dots)));
+                    b += 1;
+                }
+                let mut lanes = [0f32; 4];
+                // SAFETY: `lanes` is 16 writable bytes.
+                unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), sum) };
+                out[row * cols + col..row * cols + col + 4].copy_from_slice(&lanes);
+                col += 4;
+            }
+            while col < cols {
+                let w = &rhs[col * row_bytes..(col + 1) * row_bytes];
+                // SAFETY: AVX2/XCR0 was proven by the caller; lengths match.
+                out[row * cols + col] = unsafe { super::avx2::vec_dot_q8_0_q8_0(w, act) }
+                    .unwrap_or(f32::NAN);
+                col += 1;
+            }
+            row += 1;
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod vnni_tests {
+    use super::*;
+
+    fn xorshift(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// The bias identity C1 relies on, exhaustively over every byte pair:
+    /// ((w ^ 0x80) as u8) * a - 128 * a == w * a.
+    #[test]
+    fn ot128_c1_bias_identity_all_byte_pairs() {
+        for w in i8::MIN..=i8::MAX {
+            for a in i8::MIN..=i8::MAX {
+                let biased = i32::from((w as u8) ^ 0x80) * i32::from(a) - 128 * i32::from(a);
+                assert_eq!(biased, i32::from(w) * i32::from(a), "w={w} a={a}");
+            }
+        }
+    }
+
+    /// The vector f16 -> f32 conversion equals the scalar one on all 65,536 inputs.
+    #[test]
+    fn ot128_c1_f16_conversion_exhaustive() {
+        if !local_avx2_check() {
+            eprintln!("SKIPPED ot128_c1_f16_conversion_exhaustive: no AVX2 on this host");
+            return;
+        }
+        use core::arch::x86_64::{_mm_set_epi32, _mm_storeu_ps};
+        let mut h = 0u32;
+        while h <= 0xffff {
+            // SAFETY: AVX2 checked above; `out` is 16 writable bytes.
+            let out = unsafe {
+                let v = vnni::f16x4_to_f32(_mm_set_epi32(
+                    (h + 3).min(0xffff) as i32,
+                    (h + 2).min(0xffff) as i32,
+                    (h + 1).min(0xffff) as i32,
+                    h as i32,
+                ));
+                let mut out = [0f32; 4];
+                _mm_storeu_ps(out.as_mut_ptr(), v);
+                out
+            };
+            for (k, got) in out.iter().enumerate() {
+                let bits = (h + k as u32).min(0xffff) as u16;
+                assert_eq!(got.to_bits(), f16_bits_to_f32(bits).to_bits(), "f16 bits {bits:#06x}");
+            }
+            h += 4;
+        }
+    }
+
+    fn random_weights(cols: usize, bpd: usize, seed: &mut u64, edge_scales: bool) -> Vec<u8> {
+        let mut w = vec![0u8; cols * bpd * Q8_0_BLOCK_BYTES];
+        for (i, block) in w.chunks_mut(Q8_0_BLOCK_BYTES).enumerate() {
+            let r = xorshift(seed);
+            let scale: u16 = if edge_scales {
+                [0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x7bff, 0x3c00, 0x2e66, r as u16 & 0x7bff]
+                    [i % 9]
+            } else {
+                // Typical model scales: normal f16 around 1e-3 .. 1e-1.
+                0x1800 + (r as u16 % 0x1000)
+            };
+            block[..2].copy_from_slice(&scale.to_le_bytes());
+            for q in block[2..].iter_mut() {
+                *q = xorshift(seed) as u8;
+            }
+            if i % 13 == 0 {
+                block[2] = 0x80; // -128 in the weight bytes
+            }
+        }
+        w
+    }
+
+    fn random_activations(rows: usize, bpd: usize, seed: &mut u64) -> Vec<BlockQ8Zero> {
+        let mut x = vec![0f32; rows * bpd * Q8_0_VALUES];
+        for v in x.iter_mut() {
+            *v = ((xorshift(seed) % 20001) as f32 - 10000.0) * 1.0e-4;
+        }
+        let mut out = vec![BlockQ8Zero::ZERO; rows * bpd];
+        for r in 0..rows {
+            quantize_row_q8_0(
+                &x[r * bpd * Q8_0_VALUES..(r + 1) * bpd * Q8_0_VALUES],
+                &mut out[r * bpd..(r + 1) * bpd],
+            )
+            .unwrap();
+        }
+        out
+    }
+
+    fn check_equal(rows: usize, cols: usize, shared: usize, seed: &mut u64, edge: bool) {
+        let bpd = shared / Q8_0_VALUES;
+        let w = random_weights(cols, bpd, seed, edge);
+        let a = random_activations(rows, bpd, seed);
+        let mut scalar = vec![0f32; rows * cols];
+        let mut tiled = vec![0f32; rows * cols];
+        matmul_q8_0_q8_0_with_kernel(&a, &w, rows, cols, shared, &mut scalar, QKMatmulKernel::Scalar)
+            .unwrap();
+        // SAFETY: the caller checked AVX2 + AVX-VNNI; lengths match by construction.
+        unsafe { vnni::matmul_q8_0_q8_0(&a, &w, rows, cols, bpd, &mut tiled) };
+        for i in 0..rows * cols {
+            assert_eq!(
+                tiled[i].to_bits(),
+                scalar[i].to_bits(),
+                "shape rows={rows} cols={cols} shared={shared} index {i}: tiled={} scalar={}",
+                tiled[i],
+                scalar[i]
+            );
+        }
+    }
+
+    /// Byte equality with today's path for every Q8_0 matrix shape of the
+    /// Qwen2.5 0.5B/1.5B/3B/7B layers (q, k/v, o, gate/up, down) and the 0.5B
+    /// lm_head, with 1 and 3 activation rows, plus edge scales and odd column counts.
+    #[test]
+    fn ot128_c1_tiled_equals_per_column_all_model_shapes() {
+        if !local_vnni_check() {
+            eprintln!("SKIPPED ot128_c1_tiled_equals_per_column_all_model_shapes: no AVX-VNNI on this host");
+            return;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        // (hidden, kv, ffn) for 0.5B, 1.5B, 3B, 7B.
+        let models = [(896, 128, 4864), (1536, 256, 8960), (2048, 256, 11008), (3584, 512, 18944)];
+        for &(h, kv, ff) in &models {
+            for &(shared, cols) in &[(h, h), (h, kv), (h, ff), (ff, h)] {
+                check_equal(1, cols, shared, &mut seed, false);
+            }
+            check_equal(3, kv, h, &mut seed, false);
+        }
+        check_equal(1, 151936, 896, &mut seed, false); // 0.5B lm_head
+        for cols in 1..=9 {
+            check_equal(2, cols, 64, &mut seed, true);
+        }
+        for _ in 0..200 {
+            let cols = 1 + (xorshift(&mut seed) % 37) as usize;
+            let shared = 32 * (1 + (xorshift(&mut seed) % 24) as usize);
+            let rows = 1 + (xorshift(&mut seed) % 4) as usize;
+            check_equal(rows, cols, shared, &mut seed, true);
+        }
+    }
+
+    /// The kill-switch: switched off, `AutoAvx2` is the per-column path, equal
+    /// to today's scalar bytes; switched on and active, it equals them too.
+    #[test]
+    fn ot128_c1_kill_switch_off_equals_today() {
+        let mut seed = 0x51u64;
+        let (rows, cols, shared) = (2usize, 11usize, 256usize);
+        let bpd = shared / Q8_0_VALUES;
+        let w = random_weights(cols, bpd, &mut seed, true);
+        let a = random_activations(rows, bpd, &mut seed);
+        let mut scalar = vec![0f32; rows * cols];
+        matmul_q8_0_q8_0_with_kernel(&a, &w, rows, cols, shared, &mut scalar, QKMatmulKernel::Scalar)
+            .unwrap();
+        let mut off = vec![0f32; rows * cols];
+        matmul_q8_0_q8_0_per_column(&a, &w, rows, cols, bpd, &mut off, QKMatmulKernel::AutoAvx2).unwrap();
+        assert!(off.iter().zip(&scalar).all(|(x, y)| x.to_bits() == y.to_bits()));
+        let mut auto = vec![0f32; rows * cols];
+        matmul_q8_0_q8_0_with_kernel(&a, &w, rows, cols, shared, &mut auto, QKMatmulKernel::AutoAvx2)
+            .unwrap();
+        assert!(auto.iter().zip(&scalar).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(q8_0_vnni_self_check(), "boot self-check must pass on this host");
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-avx2-matmul")))]
