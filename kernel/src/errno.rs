@@ -48,6 +48,9 @@ pub const EBUSY: i64 = -16;
 pub const EEXIST: i64 = -17;
 /// `-EXDEV` — a rename between two volumes (F0, `SYS_RENAME_AT`).
 pub const EXDEV: i64 = -18;
+/// `-ENODEV` — no such device: no isolated device to open (OT-126 rung 1B,
+/// an audio stream with no running controller or playback route).
+pub const ENODEV: i64 = -19;
 /// `-ENOTDIR` — non-directory inode used where a directory is required.
 pub const ENOTDIR: i64 = -20;
 /// `-EINVAL` — bounds / arg validation failed (NULL where forbidden,
@@ -57,6 +60,10 @@ pub const EINVAL: i64 = -22;
 /// required. BUILD-1 maps VFS TypeForbidden here so it is distinct from
 /// insufficient file rights.
 pub const EISDIR: i64 = -21;
+/// `-ENOTSUP` — a well-formed request this kernel doesn't support (OT-126
+/// rung 1B: an audio configuration other than 48 kHz stereo S16LE with four
+/// 480-frame periods, or capture). The Linux value (`EOPNOTSUPP`).
+pub const ENOTSUP: i64 = -95;
 /// `-ENOTEMPTY` — directory is not empty.
 pub const ENOTEMPTY: i64 = -39;
 /// `-EPIPE` — peer closed (process exit unblocked us, or a future
