@@ -1048,6 +1048,8 @@ const SCENARIO: &str = "net_dial_cap_kill_switch";
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]
 const SCENARIO: &str = "mount_authority";
+#[cfg(feature = "neo-test-arthur-store-gate")]
+const SCENARIO: &str = "arthur_store_gate";
 #[cfg(feature = "neo-test-model-load-cascade")]
 const SCENARIO: &str = "model_load_cascade";
 #[cfg(feature = "neo-test-infer-mlp-forward")]
@@ -1561,6 +1563,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-tcp-listen-bounds",
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
+    feature = "neo-test-arthur-store-gate",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
     feature = "neo-test-arthur-grant-revoke",
@@ -5736,6 +5739,26 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }
         serial_println!(
             "NEO_TEST/1 event=FAIL name={} reason=mount_authority code={}",
+            SCENARIO,
+            exit_code
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
+    // The `.arthur` gate (THINK §6): neo-init's legs and four workers.
+    #[cfg(feature = "neo-test-arthur-store-gate")]
+    {
+        if crate::fs::mount_neofs_from_device0_readwrite().is_err() {
+            fail("reason=arthur_store_gate_mount_neofs_rw_failed");
+        }
+        let exit_code = _ipc_smoke();
+        if exit_code == 0 {
+            pass(
+                "arthur_store_gate=ok mint=refused:two-trees,no-scope,not-root bound=home-a-only kind=refused:spawn,derive,grant,try-grant arthur-set=minted capless=eperm listing=named walk=eperm",
+            );
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=arthur_store_gate code={}",
             SCENARIO,
             exit_code
         );

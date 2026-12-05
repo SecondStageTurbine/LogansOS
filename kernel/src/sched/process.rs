@@ -1534,9 +1534,19 @@ pub fn root_arthur_store_cap() -> Handle {
 /// mint only (the tree comes from the child's inherited private scopes).
 #[cfg(feature = "arthur-store")]
 pub fn bound_arthur_store_cap(tree: alloc::string::String) -> Handle {
+    // The gate's scenario only: GRANT and DERIVE too, so each transfer's
+    // refusal is shown to be the kind's, not the missing right's (THINK
+    // §1.7 item 6). Never in another build.
+    #[cfg(feature = "neo-test-arthur-store-gate")]
+    let rights = CapRights::new(
+        meta_rights::USE | meta_rights::GRANT | meta_rights::DERIVE,
+        arthur_store_rights::STORE,
+    );
+    #[cfg(not(feature = "neo-test-arthur-store-gate"))]
+    let rights = arthur_store_cap_rights();
     Handle::ArthurStore {
         cap_id: alloc_cap_id(),
-        rights: arthur_store_cap_rights(),
+        rights,
         tree: Some(tree),
     }
 }

@@ -47,6 +47,7 @@
         feature = "socket-teardown-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "arthur-store-test",
         feature = "user-copy-fault-test",
         feature = "interface-cap-derive-revoke",
         feature = "arthur-grant-revoke",
@@ -255,6 +256,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "mount-authority-test")]
 fn run_selected_scenario() -> i32 {
     mount_authority_tests::run()
+}
+
+#[cfg(feature = "arthur-store-test")]
+fn run_selected_scenario() -> i32 {
+    arthur_store_tests::run()
 }
 
 #[cfg(feature = "user-copy-fault-test")]
@@ -2176,6 +2182,7 @@ mod gpu_glass_slice6_tests {
     feature = "socket-teardown-test",
     feature = "exit-codes-test",
     feature = "mount-authority-test",
+    feature = "arthur-store-test",
     feature = "user-copy-fault-test",
     feature = "interface-cap-derive-revoke",
     feature = "arthur-grant-revoke",
@@ -10313,6 +10320,190 @@ mod mount_authority_tests {
             }
             Err(code) => {
                 say(b"[ mount-authority ] FAIL\n");
+                code
+            }
+        }
+    }
+}
+
+/// The `.arthur` gate's scenario, `arthur_store_gate`
+/// (`docs/THINK-2026-12-04-arthur-private-tree-gate.md` §6). neo-init is the
+/// session root: it holds the every-tree `ArthurStore`, so it lays out the
+/// trees and runs the mint's refusals itself, then runs four workers, each
+/// a result in its exit code:
+/// - `A`: a cap-less worker with a `/neofs` scope (Files' shape): the raw
+///   listing still names `.arthur`; every path into a tree, and a move of a
+///   folder holding one, is refused; a folder elsewhere is made and moved.
+/// - `B`: a cap-less worker holding a scope inside Arthur's tree: it can't
+///   list or stat through it, and its own mint is refused on condition 2.
+/// - `C`: minted by `SYS_SPAWN_ARTHUR_STORE` with a scope on
+///   `/neofs/home/a/.arthur` and one on `/neofs/home`: its cap reaches
+///   `home/a`'s tree and not `home/b`'s, and every transfer of it is
+///   refused by its kind (the scenario's cap carries GRANT and DERIVE, so
+///   the refusals can only be the kind's).
+/// - `D`: minted with Arthur's own inherit set (his memory folder, his
+///   `.arthur` scope, `/boot`): one tree, so it mints, bound to his.
+///
+/// C and D run first. Under the kernel's control
+/// (`neo-test-arthur-store-control`: a caller holding no `ArthurStore`
+/// passes the rule and the walk), C and D still pass, because a bound cap is
+/// still checked against its tree, and B then fails at its first leg: the
+/// revert-check, run by hand, as `mount_authority`'s.
+#[cfg(feature = "arthur-store-test")]
+mod arthur_store_tests {
+    use super::*;
+    use libneo::{
+        EPERM, FileHandle, FileRights, Handle, OPEN_CREATE_REGULAR, OPEN_SCOPE_DIR, sys_close,
+        sys_mkdir_at, sys_open, sys_spawn_arthur_store, sys_wait,
+    };
+
+    const EEXIST: i64 = -17;
+
+    fn say(line: &[u8]) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    fn lrw() -> FileRights {
+        FileRights::LOOKUP
+            .union(FileRights::READDIR)
+            .union(FileRights::WRITE)
+            .union(FileRights::READ)
+    }
+
+    fn scope(path: &str, rights: FileRights) -> Result<FileHandle, i32> {
+        sys_open(path, OPEN_SCOPE_DIR, rights).map_err(|_| 2)
+    }
+
+    /// `mkdir` under `dir`, an existing one accepted (a re-run image).
+    fn mkdir(dir: FileHandle, name: &[u8]) -> Result<(), i32> {
+        match sys_mkdir_at(dir, name) {
+            0 | EEXIST => Ok(()),
+            _ => Err(3),
+        }
+    }
+
+    fn create(path: &str) -> Result<(), i32> {
+        let file = sys_open(
+            path,
+            OPEN_CREATE_REGULAR,
+            FileRights::READ.union(FileRights::WRITE),
+        )
+        .map_err(|_| 4)?;
+        let _ = sys_close(file);
+        Ok(())
+    }
+
+    /// The trees, made with neo-init's every-tree cap.
+    fn lay_out() -> Result<(), i32> {
+        let neofs = scope("/neofs", lrw())?;
+        for name in [&b".arthur"[..], b"home", b"attic", b"plain"] {
+            mkdir(neofs, name)?;
+        }
+        let _ = sys_close(neofs);
+        for (dir, name) in [
+            ("/neofs/.arthur", &b"memory"[..]),
+            ("/neofs/home", b"a"),
+            ("/neofs/home", b"b"),
+            ("/neofs/home/a", b".arthur"),
+            ("/neofs/home/b", b".arthur"),
+            ("/neofs/attic", b"p"),
+            ("/neofs/attic/p", b".arthur"),
+            ("/neofs/plain", b"sub"),
+        ] {
+            let d = scope(dir, lrw())?;
+            mkdir(d, name)?;
+            let _ = sys_close(d);
+        }
+        for path in [
+            "/neofs/.arthur/memory/probe.txt",
+            "/neofs/home/a/.arthur/g",
+            "/neofs/home/b/.arthur/g",
+        ] {
+            create(path)?;
+        }
+        say(b"[ arthur-store ] trees laid out by the session root\n");
+        Ok(())
+    }
+
+    /// Spawn `worker` with `handles` after its channel, plainly or through
+    /// the mint, send `role`, and wait: its exit code is its result.
+    fn worker(role: u8, handles: &[Handle], mint: bool) -> Result<(), i32> {
+        let (mine, theirs) = sys_chan_create().map_err(|_| 5)?;
+        let mut all = alloc::vec![theirs];
+        all.extend_from_slice(handles);
+        let spawned = if mint {
+            sys_spawn_arthur_store("worker", &all)
+        } else {
+            sys_spawn("worker", &all)
+        };
+        let (_, child) = spawned.map_err(|_| 6)?;
+        if sys_send(mine, &[role]) < 0 {
+            return Err(7);
+        }
+        match sys_wait(child, 0) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(i32::from(role) * 1000 + code),
+            Err(_) => Err(8),
+        }
+    }
+
+    fn steps() -> Result<(), i32> {
+        lay_out()?;
+        let read = FileRights::LOOKUP
+            .union(FileRights::READDIR)
+            .union(FileRights::READ);
+        // The mint's refusals, by the session root itself (condition 3).
+        let arthur = scope("/neofs/.arthur", read)?;
+        let home_a = scope("/neofs/home/a/.arthur", read)?;
+        let home = scope("/neofs/home", read)?;
+        let (_, theirs) = sys_chan_create().map_err(|_| 9)?;
+        match sys_spawn_arthur_store("worker", &[theirs, Handle(arthur.0), Handle(home_a.0)]) {
+            Err(EPERM) => {}
+            _ => return Err(10),
+        }
+        match sys_spawn_arthur_store("worker", &[theirs, Handle(home.0)]) {
+            Err(EPERM) => {}
+            _ => return Err(11),
+        }
+        say(b"[ arthur-store ] mint refused: two trees, and no private scope\n");
+        // C: minted, bound to home/a's tree, with a scope above both homes.
+        worker(b'C', &[Handle(home_a.0), Handle(home.0)], true)?;
+        say(b"[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere\n");
+        // D: Arthur's inherit set: his memory folder, his scope, /boot.
+        let memory = sys_open(
+            "/neofs/.arthur/memory",
+            libneo::OPEN_ROOT_TEMPORARY,
+            FileRights::LOOKUP.union(FileRights::READDIR),
+        )
+        .map_err(|_| 12)?;
+        let boot = scope("/boot", read)?;
+        worker(
+            b'D',
+            &[Handle(memory.0), Handle(arthur.0), Handle(boot.0)],
+            true,
+        )?;
+        say(b"[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree\n");
+        // B: cap-less, a scope inside Arthur's tree.
+        worker(b'B', &[Handle(arthur.0)], false)?;
+        say(b"[ arthur-store ] B: a private scope without the cap: no listing, no mint\n");
+        // A: cap-less, a /neofs scope.
+        let neofs = scope("/neofs", lrw())?;
+        worker(b'A', &[Handle(neofs.0)], false)?;
+        say(b"[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur\n");
+        for h in [arthur, home_a, home, neofs, memory, boot] {
+            let _ = sys_close(h);
+        }
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        match steps() {
+            Ok(()) => {
+                say(b"[ arthur-store ] PASS\n");
+                0
+            }
+            Err(code) => {
+                say(b"[ arthur-store ] FAIL\n");
                 code
             }
         }

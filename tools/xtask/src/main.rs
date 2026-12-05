@@ -6335,6 +6335,27 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
+        // §6): neo-init, the session root, lays out Arthur's tree, two homes'
+        // trees and an attic tree with its every-tree cap; the mint is refused
+        // for two trees and for none; four workers: C minted bound to
+        // home/a (home/b refused through a scope above both; every transfer of
+        // its cap refused by kind, the cap carrying GRANT and DERIVE), D
+        // minted from Arthur's inherit set, B a cap-less private scope (no
+        // listing, no stat, its own mint refused on condition 2), A a
+        // cap-less /neofs scope (the raw listing names .arthur; open, stat,
+        // mkdir, unlink, rename to .Arthur, model load: EPERM; moving a
+        // folder holding a tree, and at the same depth: EPERM; a plain
+        // folder moves). Control (run by hand):
+        // NEO_TEST_EXTRA_FEATURES=neo-test-arthur-store-control, under which
+        // C and D still pass and B fails at leg 21 (a cap-less caller passes).
+        name: "arthur_store_gate",
+        feature: "neo-test-arthur-store-gate",
+        user_feature: Some("arthur-store-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // user-copy-fixup: syscalls whose user buffer is unmapped, crosses
         // into an unmapped page, or is read-only return EFAULT, commit
         // nothing (SYS_READ's offset, a join), and the kernel keeps running;
@@ -19168,6 +19189,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
+        || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "infer_mlp_forward"
         || scenario.name == "infer_transformer_forward"
@@ -20138,6 +20160,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
+        "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
         "phase3_neofs_gc_waits_for_clean_cache" => Some("normal"),
@@ -23610,6 +23633,22 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_wheel_boot" {
         let serial = read_serial(observed)?;
         check_wheel_sequence(&serial).map_err(|e| format!("`{}` {e}", scenario.name))?;
+    }
+    if scenario.name == "arthur_store_gate" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "[ arthur-store ] trees laid out by the session root",
+                "[ arthur-store ] mint refused: two trees, and no private scope",
+                "[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere",
+                "[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree",
+                "[ arthur-store ] B: a private scope without the cap: no listing, no mint",
+                "[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur",
+                "[ arthur-store ] PASS",
+            ],
+            "the .arthur gate: neo-init's legs, in order",
+        )?;
     }
     if scenario.name == "desktop_arthur_scope" {
         require_serial_contains(

@@ -870,7 +870,14 @@ neo-test-mount-authority-control = ["neo-test-mount-authority"]
 # `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
 # still checked against its tree, so the cross-account leg reads the same.
 # Test only; never in a product image.
-neo-test-arthur-store-control = ["neo-test", "arthur-store"]
+neo-test-arthur-store-control = ["neo-test-arthur-store-gate"]
+# The `.arthur` gate's scenario (THINK §6): neo-init lays out the trees with
+# the every-tree cap, runs the mint's refusals, and four workers (a minted
+# cap bound to one home, Arthur's own inherit set, a cap-less private scope,
+# a cap-less /neofs scope). Test only: the bound caps carry GRANT and DERIVE,
+# so every transfer refusal can only be the kind's. `ipc-try-send` for the
+# SYS_TRY_GRANT leg.
+neo-test-arthur-store-gate = ["neo-test", "arthur-store", "ipc-try-send"]
 neo-test-cap-revoke-spawn-inheritance-descendants = ["neo-test"]
 neo-test-cap-survive-exit = ["neo-test"]
 # File-capability unification (I-15) live proof: a process opens a file (rooted
