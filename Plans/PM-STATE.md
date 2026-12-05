@@ -115,10 +115,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 516 | Jarvis | #177 .arthur gate code and syscall ABI review | queued |
 | 517 | Dexter | #177 security read | queued |
 
-Relays 441-515 returned and are banked; the relay queue has each verdict.
+Relays 441-516 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -148,7 +147,7 @@ Dispatch the next the moment the previous lands:
 | #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared and green** (Janus 503; run 47454413816). In the landing queue. |
 | #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | **Cleared and green** (Jarvis 498, Dexter 499; run 47455350089). In the landing queue. |
 | #155 | OT-88 F1b (Files as a desktop app) | `e70d9fe9` | **Cleared and green** (Chad 494, Janus 504; run 47458891013; body corrected). In the landing queue. Seat J opens the .arthur gate PR next. |
-| #177 | The kernel gate for Arthur's private tree (Seat J) | `2b9aef9b` | Full tier running. **Relays 516** (Jarvis, code and the new syscall) and **517** (Dexter, security). AAG by the PM at landing. Files' `/neofs` root follows once #155 lands. |
+| #177 | The kernel gate for Arthur's private tree (Seat J) | `2b9aef9b` | **Fixing (tests, not enforcement)** (Jarvis 516: no access bug found; missing kernel-behaviour tests, the ENOSYS sweep, the concurrency table, the binding bytes; the image-plan pairing with the Files flip after #155). Dexter 517 still out. AAG at landing. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #165 (the no-IOMMU rule in the Lenovo THINK and runbook, docs), #133 (the Workfield, `e012d2f9`, 22:12 UTC), #154 (`arthur-view-core`, `51789ff3`, 20:05 UTC), #161 (Seat M's Home and Spine note, `f3881a96`), #156 and #160 (two design docs: the clipboard, the kernel gate for Arthur's private tree; `74ffc961`), #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
