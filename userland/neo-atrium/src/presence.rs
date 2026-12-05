@@ -232,7 +232,8 @@ pub fn thread_coverage(shape: &Shape, x: usize, y: usize) -> u32 {
         .map_or(0, |d| 200 - d as u32 * 40)
 }
 
-/// Add the light at `level` to `dst` over `room`, in `clip`, except inside
+/// Add the light at `level` to `dst` over `room`, in `clip` (cut to the
+/// whole rows both buffers hold), except inside
 /// any of `glass` (the glass regions keep their cached pixels; their own
 /// vibrancy shift is the WM's, outside this module).
 #[allow(clippy::too_many_arguments)]
@@ -248,6 +249,16 @@ pub fn paint(
 ) {
     let level = level.min(FULL);
     let light = color(level);
+    // Only whole rows both buffers hold: a caller's rect past either buffer
+    // is cut to it, never indexed out of bounds.
+    let rows = |len: usize, stride: usize| len.checked_div(stride).unwrap_or(0);
+    let extent = Rect::new(
+        0,
+        0,
+        stride.min(room_stride),
+        rows(dst.len(), stride).min(rows(room.len(), room_stride)),
+    );
+    let clip = clip.intersect(&extent);
     for y in clip.y..clip.bottom() {
         for x in clip.x..clip.right() {
             let base = room[y * room_stride + x];
