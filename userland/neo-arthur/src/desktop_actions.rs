@@ -325,21 +325,21 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             Err(code) => Some(code),
         },
         // #138 re-check 4 (Dexter 515): the next yield (the script's Esc)
-        // takes the WM's reply 8 s late. The WM must deliver it before Home's
-        // resume, serving the lock meanwhile.
+        // takes the WM's reply 4 s late (inside the WM's 5 s bound). The WM must
+        // deliver it before Home's resume, serving the lock meanwhile.
         "yieldhold" => {
             crate::showcase_surface::HOLD_ACK_NS
-                .store(8_000_000_000, core::sync::atomic::Ordering::Relaxed);
+                .store(4_000_000_000, core::sync::atomic::Ordering::Relaxed);
             crate::stage_b_log_bytes(b"DESKTOP arthur yield hold armed");
             crate::stage_b_log_newline();
             reply.extend_from_slice(b"(yield hold armed)");
             Some(0)
         }
-        // The same for a destroy, sent now: Arthur takes its reply 8 s late,
+        // The same for a destroy, sent now: Arthur takes its reply 4 s late,
         // then exits. The WM must deliver it before it waits for his exit.
         "quithold" => {
             crate::showcase_surface::HOLD_ACK_NS
-                .store(8_000_000_000, core::sync::atomic::Ordering::Relaxed);
+                .store(4_000_000_000, core::sync::atomic::Ordering::Relaxed);
             Some(match surface.destroy() {
                 Ok(()) => {
                     crate::stage_b_log_bytes(b"DESKTOP arthur destroy acked");

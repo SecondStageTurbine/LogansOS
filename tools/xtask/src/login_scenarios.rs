@@ -336,19 +336,17 @@ const PERMISSION1: &[SerialScriptStep] = &[
     step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"DESKTOP arthur done stall status=", P1),
     // #138 re-check 4 (Dexter 515): Esc's yield, whose reply Arthur takes
-    // 8 s late. The WM delivers it before Home's resume, serving the lock
-    // meanwhile; then Home resumes the same Arthur with `hi`.
+    // 4 s late. The WM serves the lock meanwhile and delivers the reply
+    // (while still locked) before Home's resume; after the unlock, Home
+    // resumes the same Arthur with `hi`.
     step(b"LOCK unlocked", b"\x80yieldhold\n"),
     step(b"DESKTOP arthur yield hold armed", &[PAUSE, 0x1b]),
     step(
         b"DESKTOP arthur ack hold armed op=yield",
         &[PAUSE, HMP_SUPER_L],
     ),
-    step(b"LOCK prompt=password", P1),
-    step(
-        b"DESKTOP arthur yield focus=home held=true",
-        typed!(b'h', b'i'),
-    ),
+    step(b"DESKTOP arthur yield focus=home held=true", P1),
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
     step(
         b"DESKTOP home resume client=arthur intent_bytes=002",
         &[PAUSE],
@@ -461,16 +459,17 @@ const PERMISSION2: &[SerialScriptStep] = &[
     step(b"LOCK unlocked", b"\x80stallreply\n"),
     step(b"DESKTOP arthur reply stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"PERMISSION refused reason=undelivered", P1),
-    // #138 re-check 4 (Dexter 515): a destroy whose reply Arthur takes 8 s
-    // late, then his exit. The WM delivers it before it waits for the exit,
-    // serving the lock meanwhile; Home then launches a new Arthur.
+    // #138 re-check 4 (Dexter 515): a destroy whose reply Arthur takes 4 s
+    // late, then his exit. The WM serves the lock meanwhile and delivers the
+    // reply (while still locked) before it waits for the exit; after the
+    // unlock, Home launches a new Arthur.
     step(b"LOCK unlocked", b"\x80quithold\n"),
     step(
         b"DESKTOP arthur ack hold armed op=destroy",
         &[PAUSE, HMP_SUPER_L],
     ),
-    step(b"LOCK prompt=password", P1),
-    step(b"DESKTOP arthur exited code=0", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur exited code=0", P1),
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
     // #138 re-check 3 (Chad): the done whose reply Arthur takes late, as in
     // boot 1.
     step(b"DESKTOP arthur line=hi", b"\x80donestall\n"),
@@ -1603,8 +1602,8 @@ fn arthur_permission(
             "DESKTOP arthur ack hold armed op=yield",
             "LOCK locked reason=sak",
             "LOCK prompt=password",
-            "LOCK unlocked failures=0",
             "DESKTOP arthur yield focus=home held=true",
+            "LOCK unlocked failures=0",
             "DESKTOP home resume client=arthur intent_bytes=002",
             "DESKTOP arthur line=hi",
             // #248 bounce F1: a header without its path; the lock engages
@@ -1905,9 +1904,9 @@ fn arthur_permission(
             "DESKTOP arthur ack hold armed op=destroy",
             "LOCK locked reason=sak",
             "LOCK prompt=password",
-            "LOCK unlocked failures=0",
             "DESKTOP arthur destroy acked",
             "DESKTOP arthur exited code=0",
+            "LOCK unlocked failures=0",
             "DESKTOP arthur line=hi",
             // #138 re-check 3 (Chad): the done's reply is owed, not waited
             // for: the lock engages and draws before Arthur takes it.
