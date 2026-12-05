@@ -327,12 +327,14 @@ fn resolve(
     widgets: &[Widget],
     nid: u8,
     afg_pcm: u32,
+    avoid: Option<u8>,
     depth: usize,
     path: &mut Vec<Hop>,
 ) -> Option<u8> {
     let w = widget(widgets, nid)?;
     if dac_plays(w, afg_pcm) {
-        return Some(nid);
+        // A DAC the other route already plays from is skipped when asked.
+        return (avoid != Some(nid)).then_some(nid);
     }
     if depth + 1 >= MAX_DEPTH {
         return None;
@@ -351,7 +353,7 @@ fn resolve(
             index: i as u8,
             inputs: w.conn.len() as u8,
         });
-        if let Some(dac) = resolve(widgets, next, afg_pcm, depth + 1, path) {
+        if let Some(dac) = resolve(widgets, next, afg_pcm, avoid, depth + 1, path) {
             return Some(dac);
         }
         path.pop();
@@ -405,9 +407,9 @@ fn output_pins(widgets: &[Widget]) -> impl Iterator<Item = &Widget> {
     })
 }
 
-fn route_from(widgets: &[Widget], pin: &Widget, afg_pcm: u32) -> Option<Route> {
+fn route_from(widgets: &[Widget], pin: &Widget, afg_pcm: u32, avoid: Option<u8>) -> Option<Route> {
     let mut path = Vec::new();
-    let dac = resolve(widgets, pin.nid, afg_pcm, 0, &mut path)?;
+    let dac = resolve(widgets, pin.nid, afg_pcm, avoid, 0, &mut path)?;
     Some(Route {
         pin: pin.nid,
         pin_device: pin_device(pin.config),
@@ -417,22 +419,32 @@ fn route_from(widgets: &[Widget], pin: &Widget, afg_pcm: u32) -> Option<Route> {
     })
 }
 
-/// The first pin, in node order, among `pins` that reaches a DAC.
+/// The first pin, in node order, among `pins` that reaches a DAC (other
+/// than `avoid`).
 fn first_route<'a>(
     widgets: &[Widget],
     pins: impl Iterator<Item = &'a Widget>,
     afg_pcm: u32,
+    avoid: Option<u8>,
 ) -> Option<Route> {
     let mut pins: Vec<&Widget> = pins.collect();
     pins.sort_by_key(|w| w.nid);
     pins.into_iter()
-        .find_map(|p| route_from(widgets, p, afg_pcm))
+        .find_map(|p| route_from(widgets, p, afg_pcm, avoid))
 }
 
 /// Choose the routes from the pins' default configs:
 /// - speaker: the first connected speaker pin that reaches a DAC, else the
 ///   first line-out pin that does;
-/// - headphone: the first connected headphone pin that reaches a DAC.
+/// - headphone: the first connected headphone pin that reaches a DAC;
+/// - **separate DACs when the graph allows them.** If both routes found the
+///   same DAC, the speaker is searched again avoiding it, then (failing
+///   that) the headphone; only when neither has another DAC do they share
+///   one. On the Lenovo 80E3's CX20751/2 both pins list `[0x10, 0x11]`:
+///   this gives the speaker `0x11` and the headphone `0x10`, the pairing the
+///   firmware selected (`docs/NOTE-2026-12-05-lenovo-80e3-codec-facts.md`).
+///   Separate DACs keep a jack switch from touching the stream on the DAC it
+///   moves to.
 pub fn find_routes(widgets: &[Widget], afg_pcm: u32) -> Result<Routes, RouteError> {
     let of = |d: u8| output_pins(widgets).filter(move |w| pin_device(w.config) == d);
     if of(DEVICE_SPEAKER).next().is_none()
@@ -441,9 +453,22 @@ pub fn find_routes(widgets: &[Widget], afg_pcm: u32) -> Result<Routes, RouteErro
     {
         return Err(RouteError::NoOutputPin);
     }
-    let speaker = first_route(widgets, of(DEVICE_SPEAKER), afg_pcm)
-        .or_else(|| first_route(widgets, of(DEVICE_LINE_OUT), afg_pcm));
-    let headphone = first_route(widgets, of(DEVICE_HP_OUT), afg_pcm);
+    let speaker_with = |avoid| {
+        first_route(widgets, of(DEVICE_SPEAKER), afg_pcm, avoid)
+            .or_else(|| first_route(widgets, of(DEVICE_LINE_OUT), afg_pcm, avoid))
+    };
+    let mut speaker = speaker_with(None);
+    let mut headphone = first_route(widgets, of(DEVICE_HP_OUT), afg_pcm, None);
+    if let (Some(spk), Some(hp)) = (&speaker, &headphone)
+        && spk.dac == hp.dac
+    {
+        if let Some(other) = speaker_with(Some(hp.dac)) {
+            speaker = Some(other);
+        } else if let Some(other) = first_route(widgets, of(DEVICE_HP_OUT), afg_pcm, Some(spk.dac))
+        {
+            headphone = Some(other);
+        }
+    }
     if speaker.is_none() && headphone.is_none() {
         return Err(RouteError::NoDac);
     }
