@@ -51,16 +51,20 @@ Ours is `inference-latency-bench --bin scale -- 1.5b` (one production layer x 28
 three times with VNNI on and off alternating, the on build from the C1 branch (#183) with
 `init_vnni_decision()`. llama.cpp is `llama-bench -t 1 -p 0 -n 32 -r 3` on the GGUF.
 
+This host has AMX (`amx_int8`) and AVX-512 VNNI; the Zenbook has neither (AVX-VNNI only). llama.cpp's default
+loads the Q8_0 weights into an AMX buffer and runs them on the AMX tiles, so its default number is not one the
+Zenbook can reach. `--repack 0` turns that off.
+
 | runtime | ms/token | layer | lm_head |
 |---|---|---|---|
 | ours, today's AVX2 path | 395-439 | 12.1-13.3 ms | 55.6-76.2 ms |
-| ours, C1 VNNI | 303-318 | 9.1-9.6 ms | 48.6-49.6 ms |
-| llama.cpp `a2b30183` | 129 (7.74 +/- 0.30 tok/s) | | |
+| ours, C1 AVX-VNNI | 303-318 | 9.1-9.6 ms | 48.6-49.6 ms |
+| llama.cpp `a2b30183`, `--repack 0` (no AMX; may still use AVX-512) | 261-270 (3.71-3.83 tok/s) | | |
+| llama.cpp `a2b30183`, default (AMX tiles) | 125-129 (7.74-7.99 tok/s) | | |
 
-C1 takes about a quarter off the 1.5B token, and leaves us about 2.4x behind llama.cpp on one thread. Both
-read the same 1.64 GB per token, so llama.cpp streams it about 2.4x faster: the remaining gap is in the
-kernels, not the model. The host is a shared VM; the absolute numbers are not the Zenbook's, the ratios are
-the result.
+C1 takes about a quarter off the 1.5B token. Without AMX, llama.cpp is about 1.17x ahead of us on one thread,
+and some of that may be AVX-512, which the Zenbook doesn't have. The AMX row shows what a matrix unit buys on a
+machine that has one: about 2x. The host is a shared VM, so read the ratios, not the absolute numbers.
 
 ## Harness fix found on the way
 
