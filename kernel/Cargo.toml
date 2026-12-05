@@ -116,6 +116,17 @@ cap-rooted-open = ["file-caps"]
 # can't be derived, granted or inherited. EPERM for every other process,
 # whatever the root form allows them elsewhere. Off: no handle kind, no check.
 system-store = []
+# The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md). A
+# path with a `.arthur` component (any case, as FAT folds) is in Arthur's
+# private tree: it opens, loads, lists (through a handle scoped inside it)
+# and takes dir ops only for a holder of an `ArthurStore` cap bound to that
+# tree, or of the session root's every-tree cap. Arthur's bound cap is minted
+# only by SYS_SPAWN_ARTHUR_STORE, from the session root; the kind is never
+# derived, granted or inherited. A cap-less directory move whose subtree holds
+# a tree is refused, and FAT never resolves a reserved name by its short
+# name. Needs cap-rooted-open (private-scope inheritance) and neofs-dir-ops.
+# Off: no handle kind, no syscall (ENOSYS), no check: today's behaviour.
+arthur-store = ["cap-rooted-open", "neofs-dir-ops"]
 # Dexter #187 item 3a (J.c., option A): mounting and unmounting need the
 # `MountAuthority`, which the kernel mints into the session root (neo-init)
 # alone and which can't be derived, granted or inherited. SYS_MOUNT and

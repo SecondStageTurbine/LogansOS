@@ -37,6 +37,7 @@ members = [
     "tools/ai-ops-tests",
     "tools/neo-shell-logic-tests",
     "tools/fat-logic-tests",
+    "tools/private-tree-logic-tests",
     "tools/action-logic-tests",
     "tools/arthur-logic-tests",
     "tools/arthur-grant-logic-tests",

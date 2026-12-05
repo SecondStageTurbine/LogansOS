@@ -19,6 +19,9 @@ pub mod fat32;
 #[cfg(feature = "fat-fs")]
 pub mod fat_logic;
 pub mod neofs;
+/// The `.arthur` gate's pure rules (the fold FAT shares, the tree, the
+/// check, the mint). Always compiled: FAT's lookup uses its fold.
+pub mod private_tree_logic;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
