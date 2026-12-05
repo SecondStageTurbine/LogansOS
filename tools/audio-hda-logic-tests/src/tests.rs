@@ -748,6 +748,7 @@ fn every_stage_has_a_distinct_label() {
         Stage::Verb(VerbError::Unexpected),
         Stage::Verb(VerbError::Invalid),
         Stage::Verb(VerbError::BadField),
+        Stage::Verb(VerbError::Unfenced),
         Stage::MalformedCodec,
     ];
     let mut labels: Vec<&str> = stages.iter().map(|s| s.label()).collect();
@@ -1296,14 +1297,73 @@ fn a_late_answer_equal_to_the_vendor_id_is_caught_by_the_second_step() {
 }
 
 #[test]
-fn recovery_before_any_identity_is_known_is_only_for_the_vendor_query() {
-    // The driver's rule, checked in its source: with nothing to fence with,
-    // only the vendor query itself may be retried; any other verb refuses
-    // recovery and quarantines.
+fn relay552_first_vendor_retry_leaks_into_revision() {
+    // Chad, relay 552: codec 0's first vendor query timed out and the rings
+    // restarted. The original query's late answer is waiting, and a retry's
+    // own answer would be slow.
+    let vendor_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_VENDOR_ID).unwrap();
+    let revision_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+
+    // What an unfenced vendor retry did: it takes the late answer, and its
+    // own answer completes the revision query (0x1af40022, not 0x00100101).
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x1af4_0022));
+
+    // Now: nothing is known of codec 0, so the re-synchronisation refuses.
+    // No verb is resent; every later verb is refused, never answered with a
+    // wrong value (the driver quarantines on this error).
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(None, None);
+    assert_eq!(n, 0);
+    let sent_before = hw.commands.len();
+    assert_eq!(
+        resync(&mut hw, &mut t, 0, &known[..n]),
+        Err(VerbError::Unfenced)
+    );
+    assert_eq!(hw.commands.len(), sent_before);
+    assert_eq!(
+        send_verb(&mut hw, &mut t, vendor_q),
+        Err(VerbError::Invalid)
+    );
+    assert_eq!(
+        send_verb(&mut hw, &mut t, revision_q),
+        Err(VerbError::Invalid)
+    );
+
+    // With the vendor id known, the same restart re-synchronises through
+    // the fence and the revision query gets its own answer.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(Some(0x1af4_0022), None);
+    assert_eq!(resync(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+}
+
+#[test]
+fn the_driver_recovers_only_through_resync() {
+    // The driver's verb path resends nothing until `resync` succeeded, and
+    // quarantines when it doesn't: no vendor-query exception remains.
     let body = &HDA_RS[HDA_RS.find("    fn verb(&mut self, word: u32)").unwrap()..];
     let body = &body[..body.find("\n    }\n").unwrap()];
-    assert!(body.contains("let (known, n) = logic::fence_known(vendor, revision);"));
-    assert!(body.contains("self.quarantine(\"verb-recovery-unfenced\");"));
+    let resync_at = body
+        .find("if let Err(e) = logic::resync(&mut bus, &mut self.transport, cad, &known[..n]) {")
+        .expect("resync");
+    let resend_at = body
+        .find("let second = logic::send_verb(&mut bus, &mut self.transport, word);")
+        .expect("resend");
+    assert!(resync_at < resend_at);
+    assert!(body[resync_at..resend_at].contains("self.quarantine(Stage::Verb(e).label());"));
+    assert!(!body.contains("vendor_query"));
+    assert!(!body.contains("logic::fence("));
     assert!(body.contains("None => match self.identifying {"));
     let identify = &HDA_RS[HDA_RS.find("    fn identify(&mut self, cad: u8)").unwrap()..];
     let vendor_at = identify
