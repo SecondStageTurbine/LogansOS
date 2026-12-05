@@ -3,7 +3,7 @@
 # RESEARCH - AMD IOMMU (AMD-Vi): the specification, the containment path, and the traps
 
 **Date:** 2026-12-05. **Dispatch:** relay 509 (`Plans/DISPATCH-2026-12-05-relay-509-amd-vi-research.md`), research only, no code. **Branch:** `prometheus/amd-vi-research`.
-**Status:** sections 1-7 of 8 delivered; section 8 follows.
+**Status:** all 8 sections delivered.
 
 ## 0. Method and evidence marking
 
@@ -3891,5 +3891,143 @@ and it does not assume the AMD lane can share the VT-d driver's tables: the two
 architectures share the arena, the admission check, and the fault gate as concepts,
 but not the on-hardware layouts. Section 2 already made that distinction; the ladder
 keeps it.
+
+## 8. Recommendation, and what would prove it wrong
+
+### 8.1 The recommendation
+
+**Build the lane, in the VT-d build's shape, and stage it so that no hardware is
+bought before the hardware-free work is done.** Concretely:
+
+1. **Do rungs 0 and 5 first, and treat them as deliverables rather than
+   preparation.** The spec-pinned encoders, parsers, and malformed-table corpus need
+   no QEMU and no machine, and they are the part of the work that two independent
+   implementations can cross-check on the host. They also de-risk the two trap
+   families that are pure parsing (A and B) before any driver exists. This is the
+   cheapest rung and the only one that can close unconditionally.
+2. **Then do rung 1, with the gate's claim scoped exactly as section 5 defines it.**
+   A green QEMU run may be reported as "the driver's discovery, mapping, EFR decode,
+   command encoding, page-table construction, event-log consumption, and IVRS parsing
+   work against the QEMU model." It may not be reported as containment. The ledger in
+   5.9 is the boundary, and the RETURN should cite it rather than restate a stronger
+   claim.
+3. **Do not buy the AMD machine until rungs 0 and 1 have closed.** Those rungs will
+   change the driver - the IVRS parser, the DTE policy, the buffer setup, and the
+   fault path are all exercised there - and a machine bought before them would sit
+   idle while the free work finishes. Once rung 1 is green, buy to the requirement
+   list in 7.9, not to a product tier.
+4. **Ship DMA containment before interrupt remapping, and do not gate the first on
+   the second.** DMA-only containment has a shipped, permissively licensed precedent
+   (OpenBSD, 6.3) and is sufficient for the fence-domain model in ADR-050. Interrupt
+   remapping is the immediate next rung, not a prerequisite, because a DMA fence that
+   leaves the interrupt path open is a partial containment claim and should be
+   labelled as such rather than presented as complete.
+5. **Implement "blocked" as a valid DTE that maps nothing, never as an absent DTE.**
+   This is the single most important design rule to carry out of section 2 and Delta
+   7: `V=0` is pass-through on AMD, so a device with no DTE is not blocked, it is
+   unrestricted. A blocked device needs `V=1, TV=1` and a page table with no present
+   entries, or `V=1, TV=0` where that is honored, and the driver must never rely on
+   the absence of an entry as a fence.
+6. **Stay on v1 page tables and exclude v2, PASID, nested translation, and PPR.**
+   The prior art shows the scoped driver is tractable (3.5k-3.9k lines in two
+   permissive implementations); the excluded features are where the newest Linux
+   fixes are still landing and where QEMU's model is least faithful. None of them is
+   needed for the containment claim this document supports.
+
+The recommendation is conditional on one external input: **the operator's decision on
+the AMD machine**. If the machine is bought, the lane can reach rung 2 and make a
+containment claim. If it is not, the lane stops at rung 1 and its value is the host
+oracles, the table hardening, the QEMU ledger, and the trap bank - which is real value,
+but it is not a containment proof, and the RETURN should say so.
+
+### 8.2 What would prove the recommendation wrong
+
+Each item below is a named test with an observable outcome, so the recommendation can
+fail rather than be reinterpreted after the fact.
+
+**Falsifier 1 - the machine cannot describe the device we need.** If the target
+machine's IVRS omits, aliases, or mis-describes the DeviceID of the device to be
+fenced, and the firmware offers no way to correct it, then DMA containment on that
+machine is not achievable by driver policy, and the recommendation to buy that machine
+is wrong. *Test:* at rung 2, parse the IVRS, compare it against the PCI topology, and
+verify that every device to be fenced can be given a DTE. If the device's real
+DeviceID is not in the table and cannot be reached through an alias entry, the
+machine is the wrong purchase. This is trap family A/B and the discriminator already
+exists in 4.1-4.2.
+
+**Falsifier 2 - a silicon failure lands in a "faithful" row.** Section 5's ledger
+classifies the model's behavior. If the first silicon run fails on a row the ledger
+calls faithful, then the ledger is wrong, not just the driver, and the gate's scoped
+claim has to narrow again. *Test:* classify every silicon failure against the verdict
+column in 5.9. A failure in a faithful row falsifies the ledger; a failure in an
+omitted or divergent row confirms it. This is the test that keeps section 5 honest
+after the fact.
+
+**Falsifier 3 - the cycle budget is exceeded.** The estimates in 7.10 are ranges. If
+rung 1 exceeds nine cycles, or rung 2 exceeds twelve, the cost model is wrong and the
+ladder should be re-scoped before more is spent - not necessarily abandoned, but not
+continued on the same plan either. *Test:* count cycles as defined in 7.0. The
+thresholds are stated here before the work so they cannot be moved afterwards.
+
+**Falsifier 4 - the permissive prior art does not actually contain.** If FreeBSD or
+OpenBSD turns out to identity-map everything rather than translate to a restricted
+domain, then the "DMA-only is a shipped design" premise is false and the DMA-only
+first recommendation loses its existence proof. *Test:* read each driver's enable and
+map path and confirm that a device's DMA is confined to a restricted domain rather
+than an identity map. OpenBSD's identity mapping is limited to the MSI window
+(`acpidmar.c:2151-2158`); a broader identity map would falsify the premise.
+
+**Falsifier 5 - the threat model does not include interrupt injection.** If the
+PR #171 isolation state machine's adversary model excludes interrupt injection, then
+rung 4 is not required for the stated goal and the ladder is over-scoped; if it
+includes it, then DMA-only containment is insufficient as an end state and the
+recommendation must always lead to rung 4. *Test:* read the PR #171 threat model.
+This is a scope question for the operator and the state machine's owner, not a
+research question, and it should be answered before rung 4 is scheduled.
+
+**Falsifier 6 - `V=0` does not pass through on the target silicon.** The blocked-device
+rule in 8.1(5) assumes Delta 7: an absent DTE is a pass-through, so it is not a fence.
+If the target silicon faults instead, the rule is safe in the other direction - a
+`V=0` device would be blocked rather than unrestricted - but the reason changes and the
+trap bank's Delta 7 must be corrected. *Test:* at rung 2, leave one device's DTE clear
+and attempt DMA. Either outcome is safe under the recommended rule, because the rule
+does not rely on `V=0`; the test is about the documentation, not the design.
+
+**Falsifier 7 - the machine is not bought.** This is the honest one. If the operator
+declines the purchase, the recommended lane cannot reach rung 2, and the correct
+response is to stop at rung 1 and report the research value rather than to keep
+spending on a silicon plan with no silicon. The recommendation is conditional, and
+this is the condition.
+
+### 8.3 What this research does not settle
+
+Four limits should be carried into any follow-on dispatch:
+
+- **Spec revision 3.11.** Two independent implementations cite it (6.5), but this
+  dispatch studied Rev 3.06 and did not obtain 3.11. Any field added after 3.06 may
+  be missing from the cross-checks here. [U]
+- **The specific target machine.** Its firmware, IVRS, and pre-boot enable state are
+  unknown until it is bought and measured. Every trap-bank family has a discriminator
+  for exactly this reason. [U]
+- **Renoir-specific behavior.** Whether the target Renoir part supports guest vAPIC
+  and which errata apply is unconfirmed [U]; the recommendations do not depend on it,
+  but the rung-4 validation plan does.
+- **ERBT1312 timing.** The interrupt re-arm window is `[SM]` and cannot be reproduced
+  by the QEMU model; the rung-3 plan treats it as a silicon-only readback.
+
+### 8.4 One-paragraph summary
+
+AMD-Vi is a well-specified, actively implemented IOMMU with a bounded minimal path:
+a device table, three buffers, an invalidation handshake, and a page-table root per
+domain. The specification, the Linux driver, the permissive BSD drivers, and the
+emulator models all agree on that shape, and they disagree in exactly the places
+section 4's trap bank and section 5's fidelity ledger localize. The containment claim
+that matters - a device's own DMA cannot leave the arena - is achievable on hardware
+with a driver that is small by the standards of the existing VT-d work, provided the
+firmware describes the device and the driver never mistakes an absent DTE for a fence.
+QEMU can prove the encoding and the ordering; it cannot prove the containment. The
+ladder is therefore staged: host oracles and table hardening now, QEMU next, silicon
+only when the operator has decided on a machine, and interrupt remapping as the
+second axis after the DMA fence holds.
 
 <!-- APPEND-HERE -->
