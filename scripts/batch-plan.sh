@@ -9,8 +9,11 @@
 #      may only be a batch of one (a failed plan is full-alone);
 #   3. require it green ON THAT SHA, in the evidence its tier calls for: a
 #      completed, successful `CI` run whose `QEMU smoke (quick tier)` job
-#      succeeded (quick), or whose four `QEMU Integration Tests (shard i/4)`
-#      jobs all succeeded (full-alone: its own run was the full tier). Skipped,
+#      succeeded (quick), or whose eight `QEMU Integration Tests (shard i/8)`
+#      jobs all succeeded (full-alone: its own run was the full tier). A run
+#      from before the suite went from 4 shards to 8 (2026-12-05) counts with
+#      its complete set of four `(shard i/4)` jobs: it ran the same scenarios.
+#      Never a mix, and never part of either set. Skipped,
 #      neutral, cancelled or missing are not green. A smoke run never stands in
 #      for a full-alone PR (Dexter #47 item 2.1).
 # then assemble the batch tree and print the plan.
@@ -71,8 +74,11 @@ for pr in "${prs[@]}"; do
     want='(map(select(. == "QEMU smoke (quick tier)")) | length) > 0'
     what="a passing 'QEMU smoke (quick tier)' job"
   else
-    want='(map(select(startswith("QEMU Integration Tests (shard ") and endswith("/4)"))) | unique | length) == 4'
-    what="4 passing 'QEMU Integration Tests' shards"
+    # All 8 shards of today's suite, or all 4 of the suite as it was sharded
+    # before 2026-12-05 (drop the second half once no open PR has such a run).
+    want='((map(select(test("^QEMU Integration Tests \\(shard [1-8]/8\\)$"))) | unique | length) == 8)
+      or ((map(select(test("^QEMU Integration Tests \\(shard [1-4]/4\\)$"))) | unique | length) == 4)'
+    what="8 passing 'QEMU Integration Tests' shards"
   fi
   green_run=""
   for run in $(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${sha}&per_page=100" \

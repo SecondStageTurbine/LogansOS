@@ -593,7 +593,7 @@ from running *part* of the ritual. The script (and therefore the ritual) does fo
 **Two hard rules the ritual enforces — these are what actually gets "baked in":**
 
 - **"Green" without a CI URL is not done.** A RETURN MUST paste the **green CI run URL** — the push CI, and for
-  any kernel-touching build the **`workflow_dispatch` QEMU run** (all 4 shards + host + SPDX). A local
+  any kernel-touching build the **`workflow_dispatch` QEMU run** (all 8 shards + host + SPDX). A local
   `cargo`/`neo-test` pass is not the gate; the *CI run* is. (CSPRNG 10.1 was reported "Green. Pushed" while the
   branch CI was red — this rule is the fix.)
 - **The PM inspects the commit's OWN `git show --stat` before merge, always.** A "GREEN, ready" report is not
@@ -659,20 +659,32 @@ close-gate evidence and the AAG to match.
   - `base_sha` defaults to main's tip, and must be on `main`;
   - a batch is always the full tier: the plan job fails a batch dispatched with `tier: quick`.
 - **A member must be green on its exact head, in the evidence its `gate-plan` tier calls for:** its PR run's smoke
-  job passed (`tier=quick`), or its PR run's 4 shards passed (`full-alone`). A `full-alone` PR may only be a batch
+  job passed (`tier=quick`), or its PR run's 8 shards passed (`full-alone`). A `full-alone` PR may only be a batch
   of one.
   - **Approved change, not yet built (PL, 2026-12-04):** a `full-alone` PR that doesn't touch the SMP/concurrency
     core may share a batch of up to four. SMP-core PRs stay alone. Until the plan job and `batch-plan.sh` implement
     it (`Plans/DISPATCH-2026-12-04-seat-p-shared-full-batches.md`), the rule above is what the tooling enforces.
 - **A PR `gate-plan` puts in `full-alone` gets the full tier on its own PR run:** the plan job sees `full-alone` and
-  runs the 4 shards instead of the smoke job. That covers the SMP/concurrency core, the harness and xtask (except a
+  runs the 8 shards instead of the smoke job. That covers the SMP/concurrency core, the harness and xtask (except a
   scenario-only addition), `scripts/`, the workflows and the build configuration. That run is its close-gate
   evidence; **its merge evidence is still its batch-of-one run**, on the assembled tree (main at the base plus the PR).
 - Every job rebuilds the same tree with `scripts/batch-assemble.sh` and fails unless its hash is the plan's.
 - `batch-report` is the verdict. It is green, and prints "Merge evidence: yes", only for a full-tier batch with all
-  4 shards and every other job green. It classifies what failed: scenario failures, build failures (`FAIL-build`:
+  8 shards and every other job green. It classifies what failed: scenario failures, build failures (`FAIL-build`:
   the scenario never reached QEMU), timeouts that failed their re-run, timeouts that passed it, and QEMU jobs with no
   timing table (infra).
+
+**Eight shards, balanced by measured time (2026-12-05).** The full tier's QEMU suite runs as 8 shards, not 4: each
+of the 4 took 70 to 120 minutes, and nothing else in a run takes 10.
+- `xtask` gives each scenario its measured median wall time (`tools/xtask/data/shard-timings.tsv`, refreshed from
+  green runs' `[xtask] timing` lines) and fills the lightest shard longest-first, so the shards finish together.
+  Scenarios that share a large build stay in one shard.
+- The partition is derived, not listed: a new scenario needs no table row (it gets an estimate until it is
+  measured), so a scenario-only PR is still `quick`. `cargo xtask shard-coverage 8`, in the host job, proves every
+  scenario is in exactly one shard; a host test holds the workflow, the batch plan and the report to the one number.
+- Same scenarios, same assertions. Where this file still says "4 shards" or "4-shard gate" in older rules, read
+  "all the shards of a full tier".
+- A run from before the change counts as evidence with its complete set of 4 shards; never a mix of the two.
 
 **Merge bar.** It replaces "4-shard gate green on the exact SHA". The batch run's `batch-report` must say "Merge
 evidence: yes" for the batch tree. The merge report names:
@@ -715,9 +727,20 @@ applies to the named owner.
 - SMP-core PRs are `full-alone`, so they never share a batch, and their cross-family lens stays per PR.
 
 **QEMU stagger.** The "at most ~2-3 kernel-touching QEMU gates in flight" rule is **superseded for GitHub-hosted
-runs** by the 20-job limit. A quick tier is 3 jobs at once and a K = 4 batch is 8, so the PM dispatches a batch only
-while at most 4 quick tiers are running (4 × 3 + 8 = 20; THINK section 3). The stagger still applies if
-`QEMU_RUNNER_LABELS` points the QEMU jobs back at self-hosted runners.
+runs** by the account's limit on jobs running at once. A quick tier is 3 jobs at once and a full tier is 12 (8 shards
+and 4 others, which finish within about 10 minutes).
+- **The limit is 40 jobs running at once, not the 20 this rule first assumed.** Measured over the 12 hours to
+  2026-12-05 06:00 UTC (240 runs, 955 finished jobs): never more than 40 ran in any minute, 38 to 40 were running
+  in 223 of 600 minutes, and at 06:03 UTC exactly 40 were running with 25 queued. THINK section 3's tables use 20
+  and are out of date. (A queued job reports a start time equal to its creation time; count a job as running only
+  once it has a runner.)
+- **We are at that limit about a third of the time, so what matters is job-minutes, not job count.** More shards
+  don't add capacity: 8 shards of about 51 minutes are the same work as 4 of about 100. They make one run finish
+  sooner; when jobs queue, a run starts later.
+- The QEMU shards are 86% of all job-minutes. In that window, 45% of job-minutes went to full tiers on PR heads
+  that a later code push replaced (16% cancelled part-way, 29% run to green and then superseded). Push to a
+  `full-alone` PR when the change is ready, not as work in progress.
+- The stagger still applies if `QEMU_RUNNER_LABELS` points the QEMU jobs back at self-hosted runners.
 
 **Tree identity** (a docs-only rebase keeps a gate): compare everything **except** `Plans/`, `docs/` and `*.md`, not
 only `kernel`/`userland`/`tools`/`Cargo.*`.
