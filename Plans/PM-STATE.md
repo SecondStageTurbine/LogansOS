@@ -106,9 +106,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 496 | Dexter | #138 round-4 code re-check at `e0983e23` | queued |
 
-Relays 441-495 returned and are banked; the relay queue has each verdict.
+Relays 441-497 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -120,7 +119,7 @@ Dispatch the next the moment the previous lands:
 |---|---|---|---|
 | #134 | OT-127 I5a latency baseline | `0fc343ad` | **Cleared** (Dexter 449; his three notes applied, accepted by the PM without a re-check). Rebased on #133, 4 shards green (run 47437439169). In the landing queue after #108. Baseline on the CI runner under emulation: p50 117 ms, p99 119 ms. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Batch gate running: run 47453584266** (base `e5bd8a3d`, batch `152`). Cleared (Atlas 456). Next: #151, #108, #140, #142, #134. |
-| #138 | OT-125 A0a | `e0983e23` | **Fixing, round 5** (Chad 497): permission delivery is bounded, but image A's general `reply_send` still blocks forever on any reply (e.g. `OP_PERMISSION_DONE`), so the lock can still be held. Make every WM-to-Arthur send in image A bounded and lock-serving. Relay 496 (Dexter) still out. **Seat M's I1b waits on it.** |
+| #138 | OT-125 A0a | `e0983e23` | **Fixing, round 5** (Chad 497): permission delivery is bounded, but image A's general `reply_send` still blocks forever on any reply (e.g. `OP_PERMISSION_DONE`), so the lock can still be held. Make every WM-to-Arthur send in image A bounded and lock-serving. Dexter 496 PASS on round 4. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
 | #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Cleared** (Janus 475; body edited 21:48 UTC). In the landing queue, batch of one. One stale code comment (`desktop_session.rs:3372-3374`) is fixed in Seat J's next neo-init PR. |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
