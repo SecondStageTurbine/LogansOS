@@ -1,4 +1,9 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
+
+> **Read with its fact-check (2026-12-05).** Relay 563 (`Plans/RETURN-2026-12-05-trust-store-factcheck-atlas.md`) found
+> that `certdata.txt` alone is not a complete policy source (some applied constraints exist only in CCADB data, which
+> is CDLA-Permissive-2.0), that the snapshot used is archived, and several counts and API claims are wrong. The
+> architecture stands; the fact-check's corrections and its §8 list win. Any trust-store build cites both.
 # The public trust store, and how it stays current
 
 **Status:** all 8 sections delivered.
