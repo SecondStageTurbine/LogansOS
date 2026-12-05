@@ -34,6 +34,7 @@
         feature = "socket-teardown-test",
         feature = "obj-quota-test",
         feature = "exit-codes-test",
+        feature = "audio-playback-test",
         feature = "mount-authority-test",
         feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
@@ -564,6 +565,11 @@ pub extern "C" fn _start() -> ! {
         sys_exit(exit_codes_worker());
     }
 
+    #[cfg(feature = "audio-playback-test")]
+    {
+        sys_exit(audio_playback_worker());
+    }
+
     #[cfg(feature = "mount-authority-test")]
     {
         sys_exit(mount_authority_worker());
@@ -673,6 +679,7 @@ pub extern "C" fn _start() -> ! {
         feature = "socket-teardown-test",
         feature = "obj-quota-test",
         feature = "exit-codes-test",
+        feature = "audio-playback-test",
         feature = "mount-authority-test",
         feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
@@ -3264,4 +3271,58 @@ fn obj_quota_worker() -> i32 {
         }
         _ => 91,
     }
+}
+
+/// OT-126 rung 1B (the playback fixture's cross-process leg): receive a
+/// granted playback stream on `MAIN`, write one period through it, show a
+/// descendant can't widen its rights, report, then (once neo-init has
+/// revoked the playback cap above the stream) show the stream is gone here
+/// too. 0 on success; a distinct code per failing step.
+#[cfg(feature = "audio-playback-test")]
+fn audio_playback_worker() -> i32 {
+    use libneo::audio_abi as abi;
+    use libneo::{CapRights, meta_rights, sys_audio_query, sys_audio_write, sys_derive};
+    const EBADF: i64 = -9;
+    let Ok(stream) = libneo::sys_recv_grant(
+        MAIN,
+        CapRights {
+            meta: meta_rights::USE | meta_rights::DERIVE,
+            semantic: abi::rights::ALL,
+        },
+    ) else {
+        return 80;
+    };
+    if sys_audio_write(stream.0, &[0u8; 1920]) != 480 {
+        return 81;
+    }
+    if sys_audio_query(stream.0, abi::QUERY_STATE) != 0 {
+        return 82;
+    }
+    // Granted without CONTROL: a child can't add it.
+    if sys_derive(
+        stream,
+        CapRights {
+            meta: meta_rights::USE,
+            semantic: abi::rights::CONTROL,
+        },
+    )
+    .is_ok()
+    {
+        return 83;
+    }
+    if sys_send(MAIN, b"1") < 0 {
+        return 84;
+    }
+    let mut buf = [0u8; 8];
+    if sys_recv(MAIN, &mut buf) < 1 || buf[0] != b'R' {
+        return 85;
+    }
+    // The cap above the stream was revoked in neo-init.
+    if sys_audio_write(stream.0, &[0u8; 1920]) != EBADF {
+        return 86;
+    }
+    if sys_audio_query(stream.0, abi::QUERY_STATE) != EBADF {
+        return 87;
+    }
+    0
 }
