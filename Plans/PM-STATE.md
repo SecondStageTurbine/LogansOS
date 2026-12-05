@@ -94,7 +94,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 493.**
+**Next relay number: 494.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -103,6 +103,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 | 492 | Jarvis | OT-131 fact-check of the Qwen-written Wi-Fi findings | queued |
+
+| 493 | Dexter | .arthur gate design, revision 3 (#167), narrow re-read | queued |
 
 Relays 441-491 returned and are banked; the relay queue has each verdict.
 
@@ -133,7 +135,7 @@ Dispatch the next the moment the previous lands:
 | #139 | OT-122 seed path (OT-129 rung 0a) | `3e5c599f` | **Fixing** (Jarvis 486, Dexter 487): reach the permanent health thresholds; the boot gate must never test a stale ISO; state the hypervisor threat as out of scope. |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Batch gate running: run 47435735327** (base `e012d2f9`, batch `153`). Cleared (Atlas 457). Next: #152, #151, #108, #134. |
 | #155 | OT-88 F1b | `68bf337c` | **Fixing, round 3** (Chad 490, Janus 491): report a reopen after Files' own create unless provably the same folder; refuse the reserved names; refuse or escape U+2028/U+2029; Arthur's replies through the catalog; two body claims; the copy leg compares bytes. |
-| #167 | The .arthur kernel gate design, revision 2 (docs) | `38127dbe` | **Relay 478** (Dexter). PM answers: Q3 yes (`.system` gets the same case fold, own commit and KATs); Q4 yes (two requirements go into the L3 dispatch). |
+| #167 | The .arthur kernel gate design, revision 3 (docs) | `06f96917` | **Relay 493** (Dexter, narrow re-read). Adds a new syscall, `SYS_SPAWN_ARTHUR_STORE`, to mint the cap: the PM accepts it in the design, subject to Dexter's item 4 and a new-syscall ABI review at build time. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
 Landed 2026-12-04: #165 (the no-IOMMU rule in the Lenovo THINK and runbook, docs), #133 (the Workfield, `e012d2f9`, 22:12 UTC), #154 (`arthur-view-core`, `51789ff3`, 20:05 UTC), #161 (Seat M's Home and Spine note, `f3881a96`), #156 and #160 (two design docs: the clipboard, the kernel gate for Arthur's private tree; `74ffc961`), #102 (the tick diagnostic, `5c701c5c`, 17:55 UTC), #148, #149 and #159 (three design docs: the AVM2 seam, EHCI for the Lenovo, Arthur acts A0b-2; `85858836`), #110 (the persistence area on the boot stick, `ad19d18a`, 15:46 UTC), #141, #144 and #145 (three Lenovo fixes, one shared batch, `5746f08c`, 13:58 UTC), #129 (browser S2, `23873a79`), #114 (Files core, `bd97983d`), #132 (interface THINK), #130 (Lenovo THINK), #131 (Arthur acts THINK), #135 (parallel relay runner), #137 (J.c.'s answers in the Arthur THINK), #146 (the Lenovo runbook), #147 (the I1 design).
