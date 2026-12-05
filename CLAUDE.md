@@ -818,7 +818,7 @@ driver being built, which of the three vectors it touches and the guard:
   machine (we have no AMD-Vi driver) and, until OT-132 lands, Intel machines too (no shipped image turns VT-d on).
   J.c.'s conditions: the notice stays until OT-132 (Intel) and the AMD-Vi work (backlog B-4) actually close the gap,
   and this rule is **revisited the moment either lands**: it is not permanent policy.
-- **The firmware tables are unreadable or ambiguous (`tables-unreadable`):** refuse, as before. Only presence-but-
+- **The firmware tables are unreadable or ambiguous (`tables-unreadable`):** refuse, as before. This includes storage on a VT-d image (J.c., 2026-12-05): a damaged DMAR table can hide translation the firmware left on, and silent disk corruption is the one failure that can't be detected or undone. Any override for a specific machine is added deliberately, later. Only presence-but-
   undriven and true absence are relaxed, and both are decided from the firmware tables and PCI, never from a build
   flag.
 - We claim the full I-14 guarantee only on machines that provide (c2). The ledger row and any product text say so.
