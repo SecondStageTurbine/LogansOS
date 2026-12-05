@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Mail and news built into the OS: findings
 
-**Status:** sections 1-6 of 7 delivered; section 7 follows.
+**Status:** all 7 sections delivered.
 
 **Scope:** research only, per relay 510. This document says what it would take to
 build mail (backlog B-1) and feeds (B-2) into the OS as first-class views rather
@@ -1434,5 +1434,142 @@ tested together for the first time.
 an outbound queue. The OS is a client; delivery, spam filtering, and DKIM signing stay
 with the provider. It also does not include a calendar or contacts store, which is
 what a real personal-information client would grow into.
+
+## 7. Recommendation, and what would prove it wrong
+
+### 7.1 The recommendation
+
+**Build the network floor and the feed panel first, then read-only mail, then
+sending; run OAuth as a parallel branch; and do not call any of it safe until the
+parser worker exists.** Concretely:
+
+1. **Rung 0 first, and as its own small build.** The public root store, the TLS
+   1.2/1.3 client, and the timer are shared with the browser and are the only
+   prerequisite that blocks both features. Nothing else can be tested against a real
+   server until this lands. [S: section 5.1]
+2. **Then the feed panel (rung 1).** It is the cheapest end-to-end proof of the
+   network floor, the parser boundary, the app model, and the per-host grant model,
+   with no credentials and no irreversible act. If the panel cannot be made pleasant
+   and safe, mail will not be either. [S: sections 2.9, 4.5]
+3. **Then read-only mail for app-password accounts (rung 2), gated on the vault's
+   Phase B.** The big two providers are not in this rung; they are rung 4. Starting
+   with Gmail or Microsoft forces OAuth into the critical path before the reading path
+   exists, which is the wrong order.
+4. **Then sending (rung 3), with the WM confirm and the Sent copy.** Sending is the
+   first irreversible act; it should arrive after reading works and after the confirm
+   path is known to be available.
+5. **OAuth (rung 4) in parallel after rungs 0 and the vault.** It is the only path to
+   Gmail and Microsoft 365, and it is independent of the reading path except for the
+   account model. Doing it in parallel keeps it from blocking the app-password
+   accounts.
+6. **The parser worker (rung 5) before the feature is called safe.** The app model
+   already isolates a crash; the worker buys resource containment and a clean crash
+   boundary, and it is what turns "Rust is memory-safe" into "a hostile message
+   cannot take the app down."
+7. **Arthur reads and drafts (rung 6) last.** It is composition over the read and send
+   paths, and it is where the plan/quarantine split is exercised against real mail.
+
+**What not to do.** Do not build a mail server, a relay, or a spam filter; the OS is a
+client. Do not render HTML in the browser engine. Do not build JMAP, ActivityPub, or
+Matrix in the first lane; they are later, separate decisions. Do not add a credential
+workaround (a plaintext config file) to unblock mail while the vault's Phase B is
+missing; that would contradict the design that makes the feature trustworthy.
+
+**The single biggest enabler** is the public root store, because both features and the
+browser depend on it. **The single biggest risk** is the vault's Phase B, because two
+rungs wait on it and it is a separate build. **The second risk** is OAuth provider
+policy, because it is outside our control.
+
+### 7.2 What would prove the recommendation wrong
+
+Each item is a named test with an observable outcome, so the plan can fail rather than
+be reinterpreted after the fact.
+
+**Falsifier 1 - the root store cannot be shipped.** If the public trust store cannot be
+vendored under a compatible licence, or cannot be built into the image within the
+size budget, then rung 0 is not deliverable and neither feature can reach a real
+server. *Test:* build the store into the image, verify a known public chain, and check
+the licence and size. If it fails, the recommendation to start with rung 0 is wrong
+and the trust model has to change (for example, a curated pinning store, which is a
+different product decision).
+
+**Falsifier 2 - the vault's Phase B slips.** If Phase B is not green when rung 1
+closes, rung 2 cannot start without a credential workaround that the design forbids.
+*Test:* the rung-2 entry gate is a working vault process. If it is missing, mail moves
+to a later lane; the correct response is to wait, not to store the secret in a file.
+
+**Falsifier 3 - the IMAP codec cannot be stabilised.** If `imap-codec`'s alpha API
+costs more cycles than the rung's budget, or it cannot parse the responses two real
+servers send, the reading path is not as cheap as estimated. *Test:* implement the
+1.6 minimal set against two real servers; if more than a few cycles are lost to the
+codec, switch to `async-imap` and accept the runtime decision it forces. [S: section
+3.2]
+
+**Falsifier 4 - OAuth consent cannot complete in the system browser.** If a target
+provider rejects a loopback redirect (or requires an embedded web view, which RFC 8252
+discourages), that provider is app-password-only or out of scope. *Test:* a real
+consent flow against each target provider. If the redirect is rejected, rung 4's
+scope shrinks; it does not silently become an embedded browser. [S: RFC 8252]
+
+**Falsifier 5 - the per-feed grant UX is unusable.** If adding twenty feeds produces
+twenty prompts and the owner will not do it, the "one cap per feed in the app" choice
+is wrong. *Test:* a scenario that adds twenty feeds and counts prompts. If the count
+is unacceptable, move to a feed-fetch service that holds the caps and serves the
+panel; that is a scope change, not a security failure. [S: section 4.5]
+
+**Falsifier 6 - a hostile message can still take the app down.** If the 4.3 corpus
+finds a parse that hangs or exhausts memory despite the limits, the parser worker is a
+prerequisite of rung 2, not a later hardening rung. *Test:* the hostile corpus with
+the limits on, measuring app liveness and memory. If it fails, promote rung 5 and
+re-estimate rung 2.
+
+**Falsifier 7 - the confirm cannot be drawn.** If the WM cannot show the structured
+send confirmation (account, recipients, subject, attachments) on a channel Arthur
+cannot forge, sending waits. *Test:* the rung-3 confirm scenario. If the WM is not
+ready, the recommendation's ordering still holds; only sending's date moves.
+
+**Falsifier 8 - the Sent copy cannot be made reliable.** If `APPEND` semantics differ
+enough between providers that a message is duplicated or lost, the client needs a
+per-provider policy and an explicit "not filed" state. *Test:* send through two
+providers and inspect Sent. If the outcomes differ irreconcilably, document the policy
+rather than pretending one rule fits all.
+
+**Falsifier 9 - text-only mail is not readable enough.** If a sample of real messages
+loses essential content (tables, links, structure) when converted to text beyond a
+stated threshold, a sanitised rich-text renderer becomes a rung. *Test:* sample a
+hundred messages and measure. The renderer must still be our own layout, never the
+browser engine; the rendering boundary in 4.1 is not negotiable.
+
+### 7.3 What this research does not settle
+
+- **Provider app registration.** Each provider's console, redirect rules, and scope
+  strings are outside this dispatch; they are the first thing rung 4 must read. [U]
+- **The public root store's package and licence.** The mechanism is clear; the
+  vendorable artefact is not chosen here. [U]
+- **The IMAP codec's API stability.** Alpha today; the spike decides. [U]
+- **The vault's Phase B schedule.** It is a separate build with its own gate; this
+  document treats it as a dependency, not a deliverable. [SM]
+- **The mail cache and index format.** A design decision for the build, not a research
+  finding.
+- **Whether the WM confirm and the Home row are ready.** Read from the interface
+  documents; not verified against the current WM code. [SM]
+- **How common ActivityPub's authorised-fetch mode is.** The specification leaves
+  authorisation to servers; the deployed share is not measured here. [SM]
+- **Provider policy evolution.** Gmail and Microsoft could change or remove IMAP
+  access; that risk is real and outside our control. [U]
+
+### 7.4 One-paragraph summary
+
+Mail and feeds are two products sharing one network floor. Feeds are the cheap first
+proof: no credentials, three formats, one parser crate, and a panel that exercises the
+capability model. Mail is the expensive one: IMAP is a stateful text protocol,
+credentials force the vault's Phase B process, and the two biggest providers force
+OAuth. The OS already has the hard security primitives - `NetDialCap`, the vault core,
+the app model, and rustls - but it lacks the public root store, a non-HTTP network
+path, and the vault process itself. The recommendation is therefore staged: the
+network floor and the feed panel first, read-only mail for app-password accounts next,
+sending after that, OAuth in parallel, and the parser worker before the feature is
+called safe. The design rule that makes it safe is simple: no scripts, no remote
+content, no ambient authority, and no irreversible act without the owner's yes.
 
 <!-- APPEND-HERE -->
