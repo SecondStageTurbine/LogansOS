@@ -1112,16 +1112,28 @@ post-3.06 behavior is `[U]` because no newer spec is attested.
   treat reserved attribute bits as unknown; do not depend on HATDis-style behavior at the
   Rev 3.06 baseline.
 
-**Delta 2 - IVHD virtualization flags bit 6 ("PrefSup").**
+**Delta 2 - RETRACTED: IVHD virtualization flags bit 6 is defined for Type 10h.**
 
-- Spec: Table 94 (IVHD Flags Field, p286) defines bit 0 HtTunEn, 1 PassPW, 2 ResPassPW,
-  3 Isoc, 4 IotlbSup, 5 Coherent, and marks **bits 7:6 Reserved** [S: spec Table 94, p286].
-- QEMU: the Type 10h block sets `(1UL << 0) | (1UL << 4) | (1UL << 6)` - HtTunEn, iotblSup,
-  and a bit the comment labels `/* PrefSup */` (`acpi-build.c:1944-1948`, value 0x51); the
-  Type 11h block sets bits 0 and 4 only (`acpi-build.c:1973-1976`) [S: `acpi-build.c:1947`].
-- Delta: QEMU emits a flag bit that Rev 3.06 reserves; "PrefSup" appears nowhere in the 3.06
-  flag table - post-3.06 addition or QEMU invention `[U]`. Implication: ignore reserved flag
-  bits; never gate behavior on them.
+- Prior pass: recorded QEMU's Type 10h flags byte `(1UL << 0) | (1UL << 4) | (1UL << 6)` -
+  HtTunEn, iotblSup, and a bit the comment labels `/* PrefSup */` (`acpi-build.c:1944-1948`,
+  value 0x51) as emitting a flag bit that Rev 3.06 reserves, citing Table 94 (bits 7:6
+  Reserved) [S: `acpi-build.c:1947`].
+- Correction: the flags byte's meaning is type-dependent. Type 10h uses **Table 89** (IVHD
+  Flags Field): bit 7 PPRSup, **bit 6 PreFSup** - "Defines PREFETCH_IOMMU_PAGES support to
+  system software (see MMIO Offset 0030h[PreFSup])" - bit 5 Coherent, bit 4 IotlbSup, bit 3
+  Isoc, bit 2 ResPassPW, bit 1 PassPW, bit 0 HtTunEn [S: spec Table 89]. **Table 94** (bits
+  7:6 Reserved) governs the Type 11h/40h flags byte. QEMU sets bit 6 only in the Type 10h
+  block - the spec-defined PreFSup, which the QEMU comment abbreviates "PrefSup" - and its
+  Type 11h block sets bits 0 and 4 only (`acpi-build.c:1973-1976`), consistent with both
+  tables. No reserved bit is emitted; there is no delta. Sections 1.2 and 1.4 of this
+  document already decoded 0x51 correctly.
+- Residual observation [SM]: Linux stores the flags byte as "the recommended feature enable
+  bits from ACPI" (`iommu->acpi_flags = h->flags`, `init.c:1517`) and consumes it only in
+  `iommu_init_flags()` (`init.c:2876-2892`), which maps flag bits to Control-register
+  features - HT_TUN_EN (bit 0), PASSPW, RESPASSPW, ISOC - and ignores PreFSup (Type 10h bit
+  6) and IotlbSup (bit 4) entirely; nothing in DMA-translation init is gated on the flags
+  byte. Implication unchanged: feature gating belongs in EFR/EFR2/Attributes, not the flags
+  byte.
 
 **Delta 3 - the 7-level page-mode constant.**
 
@@ -1154,21 +1166,30 @@ post-3.06 behavior is `[U]` because no newer spec is attested.
   feature discovery must be EFR/EFR2-driven and treat unknown bits as absent - never as
   required.
 
-**Delta 5 - MMIO window size.**
+**Delta 5 - MMIO window size (corrected: Linux's window is EFR-conditional).**
 
-- Linux: `MMIO_REG_END_OFFSET 0x80000` (`amd_iommu_types.h:72`) - a 512 KiB register window
-  mapped via `mmio_phys_end` at `init.c:1981` and `init.c:1992`
-  [S: `amd_iommu_types.h:72`].
-- QEMU: `AMDVI_MMIO_SIZE 0x4000` (`amd_iommu.h:66`) - a 16 KiB window; out-of-range reads
-  and writes are rejected (`amd_iommu.c:1637-1638`, `amd_iommu.c:1812-1814`); the mmior,
-  w1cmask and romask state arrays are sized to it (`amd_iommu.h:370-372`); the memory region
-  is "amdvi-mmio" (`amd_iommu.c:2773`) [S: `amd_iommu.h:66`].
+- Linux: the mapped window's end is selected per IOMMU from the EFR image, not fixed.
+  Type 10h: full window `MMIO_REG_END_OFFSET 0x80000` only when `efr_attr != 0` and both the
+  PNCounters field [16:13] (`0xF << 13`) and the PNBanks field [22:17] (`0x3F << 17`) are
+  nonzero (Table 91 layout, section 1.4); otherwise `MMIO_CNTR_CONF_OFFSET 0x4000`
+  (`init.c:1978-1983`). Type 11h/40h: full window when bit 9 of the EFR Register Image
+  (**PCSup**, performance-counter support, section 1.7) is set, else 0x4000
+  (`init.c:1991-1994`) [S: `init.c:1978`, `init.c:1991`, `amd_iommu_types.h:70-72`].
+- QEMU: `AMDVI_MMIO_SIZE 0x4000` (`amd_iommu.h:66`) - a fixed 16 KiB window; out-of-range
+  reads and writes are rejected (`amd_iommu.c:1637-1638`, `amd_iommu.c:1812-1814`); the
+  mmior, w1cmask and romask state arrays are sized to it (`amd_iommu.h:370-372`); the memory
+  region is "amdvi-mmio" (`amd_iommu.c:2773`) [S: `amd_iommu.h:66`].
 - Spec: the Rev 3.06 register map extends beyond 16 KiB - the performance-counter registers
   at MMIO Offset 4000h, cross-referenced by the Table 95 PNBanks definition ("see MMIO
   Offset 4000h[NCounterBanks]", p286) [SM].
-- Implication: QEMU's window is a minimal subset (no performance counters); Linux's 512 KiB
-  map is conservative headroom. A LogansOS driver should size its MMIO mapping to the full
-  Rev 3.06 register map rather than to either implementation's choice.
+- Delta (corrected): QEMU's 16 KiB is exactly Linux's no-performance-counter case; the 512
+  KiB map appears only when the IOMMU reports PCSup / nonzero counter fields in EFR. The
+  prior pass's claim that Linux maps 512 KiB "as conservative headroom" was wrong - the
+  window is EFR-conditional, not a constant.
+- Implication: a LogansOS driver should size its mapping from the discovered register map
+  (or map the full 0x80000 as in Linux's full-window case - harmless when the region is
+  decoded); because QEMU rejects accesses beyond 16 KiB, register probing must tolerate
+  failures outside the mapped window [SM].
 
 **Delta 6 - the IOAPIC special device entry (Type 72) and its Handle.**
 
@@ -1220,12 +1241,15 @@ Linux's `EVENT_TYPE_RMP_FAULT 0xd` and `EVENT_TYPE_RMP_HW_ERR 0xe`
 Reverse Mapping Page (SEV-SNP) event codes from a newer revision `[U]`. Detailed in section
 1.11; recorded here as a delta for completeness.
 
-**Synthesis.** Deltas 1-4 and 8 point the same way: the pinned Linux (and QEMU's IVRS
-synthesis) track a post-3.06, SEV-SNP-era architecture - HATDis, PrefSup, a 7-level mode,
-EFR2 feature bits, RMP events - while Rev 3.06 reserves or omits each of them. Since only the
-3.06 text is available, every post-3.06 behavior stays `[U]`. A from-scratch LogansOS driver
-should: implement Rev 3.06 semantics exactly; gate any newer behavior behind EFR/EFR2 feature
-bits (never behind reserved-bit reads); and treat Delta 7 as an explicit design requirement -
-on AMD, containment is something you program, not something you inherit.
+**Synthesis.** Deltas 1, 3, 4 and 8 point the same way: the pinned Linux (and QEMU's IVRS
+synthesis) track a post-3.06, SEV-SNP-era architecture - HATDis, a 7-level mode, EFR2
+feature bits, RMP events - while Rev 3.06 reserves or omits each of them. Delta 2 is
+retracted (flags bit 6 is the spec-defined PreFSup of Type 10h, Table 89) and Delta 5 is
+corrected (Linux's MMIO window is EFR-conditional; QEMU's fixed 16 KiB equals Linux's
+no-performance-counter case). Since only the 3.06 text is available, every post-3.06
+behavior stays `[U]`. A from-scratch LogansOS driver should: implement Rev 3.06 semantics
+exactly; gate any newer behavior behind EFR/EFR2 feature bits (never behind reserved-bit
+reads); and treat Delta 7 as an explicit design requirement - on AMD, containment is
+something you program, not something you inherit.
 
 <!-- APPEND-HERE -->
