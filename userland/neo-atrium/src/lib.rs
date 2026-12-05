@@ -212,7 +212,13 @@ pub mod wide;
 // its KATs (a feature-only test step would put the PR on the full tier).
 #[cfg(any(test, feature = "workfield"))]
 pub mod workfield;
+// OT-127 I1c: the confirm for a consequential act, drawn as a trusted panel.
+// Also in the test build, for the same reason.
+#[cfg(any(test, feature = "confirm-glass"))]
+pub mod confirm_panel;
 
+#[cfg(test)]
+mod confirm_panel_tests;
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
 #[cfg(test)]
