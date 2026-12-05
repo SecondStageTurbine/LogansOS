@@ -73,8 +73,16 @@ impl Model {
             derive_model_config(&bytes, &validated).map_err(|err| format!("{err:?}"))?;
         let config =
             Qwen2LayerConfig::for_model_config(model_config).map_err(|err| format!("{err:?}"))?;
-        let schedule = resolve_schedule(&bytes, &validated.header, QWEN25_05B_LAYERS)
-            .map_err(|err| format!("{err:?}"))?;
+        // OT-128 M0: the layer count and vocabulary come from the model's own
+        // header config, so the harness runs any Qwen2-family size, not only
+        // the 0.5B (whose values these were hard-coded to, and stay the
+        // fallback for a .neom without header config).
+        let schedule = resolve_schedule(
+            &bytes,
+            &validated.header,
+            model_config.map_or(QWEN25_05B_LAYERS, |c| c.layer_count),
+        )
+        .map_err(|err| format!("{err:?}"))?;
         let all_attention = schedule
             .layers
             .iter()
@@ -96,7 +104,7 @@ impl Model {
                 tensors,
                 config,
                 layer_count: schedule.layers.len(),
-                vocab_size: QWEN25_05B_VOCAB,
+                vocab_size: model_config.map_or(QWEN25_05B_VOCAB, |c| c.vocab),
                 all_attention,
                 ops_cache: RefCell::new(HashMap::new()),
             },
