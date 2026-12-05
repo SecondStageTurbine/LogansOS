@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 use arthur_view_core::{Entry, Kind, Scope as ViewScope, VaultState, outcome};
 
 use crate::grants_panel::{
-    Geometry, Row, RowRef, Scope, Section, Slot, Vault, View, paint, revoke_target, rights_words,
-    step,
+    Geometry, Row, RowKey, RowRef, Scope, Section, Slot, Vault, View, paint, revoke_target,
+    rights_words, step,
 };
 use crate::layout::Rect;
 
@@ -60,13 +60,29 @@ fn geometry() -> Geometry {
     Geometry::new(SCREEN).expect("1080p holds the panel")
 }
 
+/// A view with the row at position `selected` selected, by its identity
+/// (the key is leaked: the tests' views borrow it).
 fn view<'a>(lent: &'a [Row<'a>], whenever: &'a [Row<'a>], selected: Option<usize>) -> View<'a> {
-    View {
+    let mut v = View {
         vault: Vault::NotSetUp,
         lent,
         whenever,
-        selected,
-    }
+        selected: None,
+    };
+    v.selected = selected
+        .and_then(|i| v.key(i))
+        .map(|k| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(k)));
+    v
+}
+
+/// `n` lends of distinct files, `file0.txt`…
+fn many(n: usize) -> Vec<Row<'static>> {
+    (0..n)
+        .map(|i| Row {
+            object: alloc::boxed::Box::leak(alloc::format!("file{i}.txt").into_boxed_str()),
+            ..NOTES
+        })
+        .collect()
 }
 
 #[test]
@@ -209,7 +225,7 @@ fn the_list_lays_out_headings_rows_and_empty_lines() {
 #[test]
 fn rows_that_dont_fit_are_counted_and_the_selection_stays_shown() {
     let g = geometry();
-    let lent = [NOTES; 20];
+    let lent = many(20);
     let top = g.slots(&view(&lent, &[], None));
     assert_eq!(top.len(), 16);
     assert_eq!(top[0].0, Slot::Head(Section::Lent));
@@ -250,12 +266,17 @@ fn a_click_lands_on_a_row_and_never_on_a_heading() {
 fn the_keys_move_the_selection_within_the_rows() {
     let lent = [NOTES];
     let whenever = [BOOK];
-    assert_eq!(step(&view(&lent, &whenever, None), true), Some(0));
-    assert_eq!(step(&view(&lent, &whenever, None), false), Some(0));
-    assert_eq!(step(&view(&lent, &whenever, Some(0)), true), Some(1));
-    assert_eq!(step(&view(&lent, &whenever, Some(1)), true), Some(1));
-    assert_eq!(step(&view(&lent, &whenever, Some(1)), false), Some(0));
-    assert_eq!(step(&view(&lent, &whenever, Some(0)), false), Some(0));
+    let at = |sel: Option<usize>, down: bool| {
+        let v = view(&lent, &whenever, sel);
+        let k = step(&v, down)?;
+        (0..v.len()).find(|&i| v.key(i).as_ref() == Some(&k))
+    };
+    assert_eq!(at(None, true), Some(0));
+    assert_eq!(at(None, false), Some(0));
+    assert_eq!(at(Some(0), true), Some(1));
+    assert_eq!(at(Some(1), true), Some(1));
+    assert_eq!(at(Some(1), false), Some(0));
+    assert_eq!(at(Some(0), false), Some(0));
     assert_eq!(step(&view(&[], &[], None), true), None);
 }
 
@@ -392,13 +413,147 @@ fn grants_preview() {
             cut: true,
         },
     ];
-    let v = View {
-        vault: Vault::NotSetUp,
-        lent: &lent,
-        whenever: &whenever,
-        selected: Some(0),
-    };
+    let v = view(&lent, &whenever, Some(0));
     let mut dst = room.clone();
     paint(&mut dst, W, SCREEN, &room, W, &v, &geometry(), SCREEN);
     crate::tests::write_ppm(&path, &dst, W, H);
+}
+
+/// Atlas's input: `lent = [A, B]` with B selected; the holdings change to
+/// `[A, C]`. Delete must not name C: B has left the list, so nothing is
+/// selected and Delete names nothing. If B is still there but moved, the
+/// selection follows it.
+#[test]
+fn a_selection_follows_its_row_and_never_lands_on_another() {
+    let a = Row {
+        object: "a.txt",
+        ..NOTES
+    };
+    let b = Row {
+        object: "b.txt",
+        ..NOTES
+    };
+    let c = Row {
+        object: "c.txt",
+        ..NOTES
+    };
+    let before = [a, b];
+    let picked = view(&before, &[], Some(1)).selected.unwrap();
+    assert_eq!(picked.object, "b.txt");
+    let after = [a, c];
+    let changed = View {
+        vault: Vault::NotSetUp,
+        lent: &after,
+        whenever: &[],
+        selected: Some(picked),
+    };
+    assert_eq!(changed.selected_index(), None);
+    assert_eq!(revoke_target(&changed), None, "C must never be named");
+    let moved = [b, a];
+    let follows = View {
+        lent: &moved,
+        ..changed
+    };
+    assert_eq!(follows.selected_index(), Some(0));
+    assert_eq!(
+        revoke_target(&follows),
+        Some(RowRef {
+            section: Section::Lent,
+            index: 0
+        })
+    );
+    // The same object standing rather than lent is a different row.
+    let standing = [Row {
+        scope: Scope::Whenever,
+        ..b
+    }];
+    let other = View {
+        lent: &[],
+        whenever: &standing,
+        ..changed
+    };
+    assert_eq!(revoke_target(&other), None);
+}
+
+/// A selection that is no longer in the list can't overflow a step: the
+/// next row comes from the current list (Atlas's `usize::MAX` case can't be
+/// expressed any more; this is its analogue).
+#[test]
+fn a_step_from_a_vanished_selection_starts_at_the_top() {
+    let gone = RowKey {
+        section: Section::Lent,
+        object: alloc::string::String::from("gone.txt"),
+        rights: alloc::string::String::from("read"),
+        scope: Scope::ThisRequest,
+    };
+    let lent = [NOTES];
+    let v = View {
+        vault: Vault::NotSetUp,
+        lent: &lent,
+        whenever: &[BOOK],
+        selected: Some(&gone),
+    };
+    assert_eq!(step(&v, true), v.key(0));
+    assert_eq!(step(&v, false), v.key(0));
+}
+
+fn transition(old: &View<'_>, new: &View<'_>) {
+    let room = room();
+    let g = geometry();
+    let mut dst = room.clone();
+    paint(&mut dst, W, SCREEN, &room, W, old, &g, SCREEN);
+    for r in g.damage(old, new) {
+        paint(&mut dst, W, SCREEN, &room, W, new, &g, r);
+    }
+    let mut full = room.clone();
+    paint(&mut full, W, SCREEN, &room, W, new, &g, SCREEN);
+    assert!(dst == full, "the damage repaint differs from a full paint");
+}
+
+/// Atlas's sequence: row 0 selected, then row 1. The damage is both rows'
+/// rectangles, and repainting only those matches a full paint.
+#[test]
+fn a_selection_change_repaint_matches_a_full_paint() {
+    let lent = [NOTES];
+    let whenever = [BOOK];
+    let (old, new) = (
+        view(&lent, &whenever, Some(0)),
+        view(&lent, &whenever, Some(1)),
+    );
+    let g = geometry();
+    assert_eq!(
+        g.damage(&old, &new),
+        vec![Rect::new(108, 184, 456, 56), Rect::new(108, 276, 456, 56)]
+    );
+    transition(&old, &new);
+    transition(&new, &view(&lent, &whenever, None));
+}
+
+/// The list changing (a row gone, a row cut, rows past the fold) repaints the
+/// whole list, and that matches a full paint.
+#[test]
+fn a_list_change_repaint_matches_a_full_paint() {
+    let two = [NOTES, BOOK];
+    let one = [NOTES];
+    transition(&view(&two, &[], Some(1)), &view(&one, &[], None));
+    let cut = [Row { cut: true, ..NOTES }];
+    let g = geometry();
+    assert_eq!(
+        g.damage(&view(&one, &[], None), &view(&cut, &[], None)),
+        vec![g.list()]
+    );
+    transition(&view(&one, &[], None), &view(&cut, &[], None));
+    let rows = many(20);
+    transition(&view(&rows, &[], Some(0)), &view(&rows, &[], Some(19)));
+    let locked = View {
+        vault: Vault::Locked,
+        ..view(&one, &[], None)
+    };
+    transition(&view(&one, &[], None), &locked);
+}
+
+#[test]
+fn geometry_refuses_what_would_overflow() {
+    assert!(Geometry::new(Rect::new(usize::MAX - 100, 0, 1920, 1080)).is_none());
+    assert!(Geometry::new(Rect::new(0, usize::MAX - 500, 1920, 1080)).is_none());
 }
