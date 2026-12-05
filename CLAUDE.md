@@ -1003,6 +1003,9 @@ feature new to this codebase**: an app (editor, file manager, terminal), a forma
      dtoa / Lucent permissive notice (David M. Gay's `dtoa.c`, as SpiderMonkey links it; PL, 2026-11-08), 0BSD
      (smoltcp; PL, 2026-12-02) or Unlicense/CC0. Keep the upstream license file and copyright, record the upstream URL and
      commit, and vendor under `third_party/<name>/` (the `third_party/acpi-loganfy` precedent).
+   - **CDLA-Permissive-2.0 is allowed for data only, never code (PL, 2026-12-05).** The case is Mozilla's CCADB
+     certificate data, which carries trust restrictions `certdata.txt` lacks (relay 563). Ship the licence text beside
+     the data and record the source and its snapshot or commit. Code under this licence is still not vendored.
    - **AMD GPU firmware may be shipped (PL, 2026-12-04):** J.c. approved shipping AMD's binary GPU microcode in our
      images. It is the `amdgpu`/`radeon` firmware from `linux-firmware`, under `LICENSE.amdgpu` / `LICENSE.radeon`
      (binary redistribution only). Conditions:
