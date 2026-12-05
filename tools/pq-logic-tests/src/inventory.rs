@@ -320,3 +320,109 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
         "a crate other than the tests depends on pq-core"
     );
 }
+
+/// The workspace crates that exist for the post-quantum work. Everything
+/// else is "the other crates" below.
+const PQ_CRATES: [&str; 2] = ["pq-core", "pq-logic-tests"];
+
+/// The features Cargo resolves for every package, as `name vX.Y.Z|a,b,c`
+/// lines, when the workspace is built without the crates in `exclude`.
+fn resolved_features(exclude: &[&str]) -> BTreeSet<String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(repo_root())
+        .args(["tree", "--workspace", "--prefix", "none", "-f", "{p}|{f}"])
+        .args(["--locked", "--offline"]);
+    for name in exclude {
+        command.args(["--exclude", name]);
+    }
+    let output = command.output().expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.replace(" (*)", "").replace(" (proc-macro)", ""))
+        .collect()
+}
+
+/// What changes for a crate both sides share: `(package, features without
+/// the post-quantum crates, features with them)`.
+fn feature_changes(without: &BTreeSet<String>, with: &BTreeSet<String>) -> Vec<String> {
+    without
+        .difference(with)
+        .map(|line| {
+            let package = line.split('|').next().unwrap();
+            let now: Vec<&str> = with
+                .iter()
+                .filter(|l| l.split('|').next() == Some(package))
+                .map(|l| l.split('|').nth(1).unwrap_or(""))
+                .collect();
+            format!("{line} -> {}", now.join(" / "))
+        })
+        .collect()
+}
+
+/// The kill-switch, as a regression test (relay 523): in a workspace-wide
+/// build Cargo unifies features, so a post-quantum crate can change how a
+/// crate it shares with the rest of the tree is built. This fails on any
+/// such change that is not listed here with its reason.
+///
+/// It compares the features resolved for every package with and without the
+/// post-quantum crates. A product build is one crate at a time and never
+/// includes them, so it gets the "without" side exactly.
+#[test]
+fn the_pq_crates_change_no_other_crates_features() {
+    let without = resolved_features(&PQ_CRATES);
+    let with = resolved_features(&[]);
+    assert!(
+        without.len() > 100,
+        "cargo tree listed only {} packages",
+        without.len()
+    );
+    // Sanity: the post-quantum side really is in the second listing only.
+    assert!(with.iter().any(|l| l.starts_with("ml-dsa ")));
+    assert!(!without.iter().any(|l| l.starts_with("ml-dsa ")));
+
+    let allowed = [
+        // fips203, the test-only comparator, turns on subtle's const-generic
+        // array impls. Additive, and host tests only.
+        "subtle v2.6.1|i128 -> const-generics,i128",
+        // hybrid-array (the backends' array type) needs typenum's const-generic
+        // conversions. Additive: more trait impls, no changed behaviour.
+        "typenum v1.20.1| -> const-generics",
+    ];
+    assert_eq!(
+        feature_changes(&without, &with),
+        allowed,
+        "a post-quantum crate changed another crate's features in a workspace-wide build"
+    );
+}
+
+/// The check above reports what it should: a feature added to a shared
+/// crate, and nothing for packages only one side has.
+#[test]
+fn a_changed_feature_is_reported() {
+    let set =
+        |lines: &[&str]| -> BTreeSet<String> { lines.iter().map(|l| (*l).to_owned()).collect() };
+    let without = set(&["sha2 v0.10.9|", "serde v1.0.0|std", "kernel v0.0.1|"]);
+    let same = set(&[
+        "sha2 v0.10.9|",
+        "serde v1.0.0|std",
+        "kernel v0.0.1|",
+        "ml-kem v0.3.4|alloc",
+    ]);
+    assert!(feature_changes(&without, &same).is_empty());
+    let leaked = set(&[
+        "sha2 v0.10.9|std",
+        "serde v1.0.0|std",
+        "kernel v0.0.1|",
+        "ml-kem v0.3.4|",
+    ]);
+    assert_eq!(feature_changes(&without, &leaked), ["sha2 v0.10.9| -> std"]);
+}

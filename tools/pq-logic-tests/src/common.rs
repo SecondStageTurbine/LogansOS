@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use pq_core::mldsa87::StackBounds;
 use pq_core::{Entropy, EntropyError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -183,12 +184,36 @@ impl Entropy for TestRng {
     }
 }
 
+const BIG_STACK: usize = 16 << 20;
+
+thread_local! {
+    static STACK: std::cell::Cell<Option<StackBounds>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bounds of the current test thread's stack. Only threads started by
+/// [`big_stack`] have them.
+pub fn stack() -> StackBounds {
+    STACK
+        .get()
+        .expect("an ML-DSA test must run inside big_stack")
+}
+
+/// Record the bounds of a thread a test created itself.
+pub fn set_stack(bounds: StackBounds) {
+    STACK.set(Some(bounds));
+}
+
 /// Run `f` on a thread with a stack large enough for ML-DSA-87 in an
-/// unoptimised test build.
+/// unoptimised test build, and record that thread's stack bounds.
 pub fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(f)
+        .stack_size(BIG_STACK)
+        .spawn(move || {
+            // The thread was just created with BIG_STACK bytes; leave a
+            // margin for what the runtime used before this frame.
+            STACK.set(Some(StackBounds::with_remaining(BIG_STACK - 64 * 1024)));
+            f()
+        })
         .expect("spawn")
         .join()
         .expect("the test thread panicked")

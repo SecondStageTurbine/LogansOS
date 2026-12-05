@@ -5,7 +5,7 @@
 
 use pq_core::{Error, Secret, mldsa87, mldsa87::Hedge, mlkem768};
 
-use crate::common::{Fixed, TestRng, big_stack};
+use crate::common::{Fixed, TestRng, big_stack, stack};
 
 #[test]
 fn mlkem768_wrong_lengths() {
@@ -78,15 +78,15 @@ fn mlkem768_every_altered_ciphertext_byte_changes_the_secret() {
 fn mldsa87_wrong_lengths_and_contexts() {
     big_stack(|| {
         let seed = Secret::from_bytes([31u8; 32]);
-        let vk = mldsa87::verifying_key(&seed);
-        let sig = mldsa87::sign(&seed, b"m", b"ctx", Hedge::Deterministic).unwrap();
-        mldsa87::verify(&vk, b"m", b"ctx", &sig).unwrap();
+        let vk = mldsa87::verifying_key(stack(), &seed).unwrap();
+        let sig = mldsa87::sign(stack(), &seed, b"m", b"ctx", Hedge::Deterministic).unwrap();
+        mldsa87::verify(stack(), &vk, b"m", b"ctx", &sig).unwrap();
 
         for len in [0, 1, 2591, 2593, 1952, 1312] {
             let mut key = vk.to_vec();
             key.resize(len, 0);
             assert_eq!(
-                mldsa87::verify(&key, b"m", b"ctx", &sig),
+                mldsa87::verify(stack(), &key, b"m", b"ctx", &sig),
                 Err(Error::InvalidLength)
             );
         }
@@ -94,29 +94,30 @@ fn mldsa87_wrong_lengths_and_contexts() {
             let mut wrong = sig.to_vec();
             wrong.resize(len, 0);
             assert_eq!(
-                mldsa87::verify(&vk, b"m", b"ctx", &wrong),
+                mldsa87::verify(stack(), &vk, b"m", b"ctx", &wrong),
                 Err(Error::InvalidLength)
             );
         }
 
         let long = [0u8; 256];
         assert_eq!(
-            mldsa87::verify(&vk, b"m", &long, &sig),
+            mldsa87::verify(stack(), &vk, b"m", &long, &sig),
             Err(Error::ContextTooLong)
         );
         assert_eq!(
-            mldsa87::sign(&seed, b"m", &long, Hedge::Deterministic).err(),
+            mldsa87::sign(stack(), &seed, b"m", &long, Hedge::Deterministic).err(),
             Some(Error::ContextTooLong)
         );
         let mut entropy = Fixed::new(&[0u8; 32]);
         assert_eq!(
-            mldsa87::sign(&seed, b"m", &long, Hedge::Random(&mut entropy)).err(),
+            mldsa87::sign(stack(), &seed, b"m", &long, Hedge::Random(&mut entropy)).err(),
             Some(Error::ContextTooLong)
         );
         assert_eq!(entropy.calls, 0);
         // 255 is the longest allowed.
-        let sig255 = mldsa87::sign(&seed, b"m", &long[..255], Hedge::Deterministic).unwrap();
-        mldsa87::verify(&vk, b"m", &long[..255], &sig255).unwrap();
+        let sig255 =
+            mldsa87::sign(stack(), &seed, b"m", &long[..255], Hedge::Deterministic).unwrap();
+        mldsa87::verify(stack(), &vk, b"m", &long[..255], &sig255).unwrap();
     });
 }
 
@@ -124,31 +125,59 @@ fn mldsa87_wrong_lengths_and_contexts() {
 fn mldsa87_wrong_key_message_or_context() {
     big_stack(|| {
         let seed = Secret::from_bytes([32u8; 32]);
-        let vk = mldsa87::verifying_key(&seed);
-        let other = mldsa87::verifying_key(&Secret::from_bytes([33u8; 32]));
-        let sig = mldsa87::sign(&seed, b"message", b"context", Hedge::Deterministic).unwrap();
+        let vk = mldsa87::verifying_key(stack(), &seed).unwrap();
+        let other = mldsa87::verifying_key(stack(), &Secret::from_bytes([33u8; 32])).unwrap();
+        let sig =
+            mldsa87::sign(stack(), &seed, b"message", b"context", Hedge::Deterministic).unwrap();
         let refused = Err(Error::InvalidSignature);
 
-        mldsa87::verify(&vk, b"message", b"context", &sig).unwrap();
+        mldsa87::verify(stack(), &vk, b"message", b"context", &sig).unwrap();
         assert_eq!(
-            mldsa87::verify(&other, b"message", b"context", &sig),
+            mldsa87::verify(stack(), &other, b"message", b"context", &sig),
             refused
         );
-        assert_eq!(mldsa87::verify(&vk, b"messagf", b"context", &sig), refused);
-        assert_eq!(mldsa87::verify(&vk, b"message!", b"context", &sig), refused);
-        assert_eq!(mldsa87::verify(&vk, b"", b"context", &sig), refused);
-        assert_eq!(mldsa87::verify(&vk, b"message", b"contexu", &sig), refused);
-        assert_eq!(mldsa87::verify(&vk, b"message", b"", &sig), refused);
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"messagf", b"context", &sig),
+            refused
+        );
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"message!", b"context", &sig),
+            refused
+        );
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"", b"context", &sig),
+            refused
+        );
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"message", b"contexu", &sig),
+            refused
+        );
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"message", b"", &sig),
+            refused
+        );
         // The context is bound with its length: moving bytes across the
         // boundary between context and message is a different statement.
-        assert_eq!(mldsa87::verify(&vk, b"textmessage", b"con", &sig), refused);
-        assert_eq!(mldsa87::verify(&vk, b"contextmessage", b"", &sig), refused);
-        assert_eq!(mldsa87::verify(&vk, b"context", b"message", &sig), refused);
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"textmessage", b"con", &sig),
+            refused
+        );
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"contextmessage", b"", &sig),
+            refused
+        );
+        assert_eq!(
+            mldsa87::verify(stack(), &vk, b"context", b"message", &sig),
+            refused
+        );
         // A verification key with one bit changed.
         for position in [0, 31, 32, 1000, 2591] {
             let mut key = vk;
             key[position] ^= 0x10;
-            assert_eq!(mldsa87::verify(&key, b"message", b"context", &sig), refused);
+            assert_eq!(
+                mldsa87::verify(stack(), &key, b"message", b"context", &sig),
+                refused
+            );
         }
     });
 }
@@ -159,8 +188,8 @@ fn mldsa87_wrong_key_message_or_context() {
 fn mldsa87_every_altered_signature_region_is_refused() {
     big_stack(|| {
         let seed = Secret::from_bytes([34u8; 32]);
-        let vk = mldsa87::verifying_key(&seed);
-        let sig = mldsa87::sign(&seed, b"message", b"", Hedge::Deterministic).unwrap();
+        let vk = mldsa87::verifying_key(stack(), &seed).unwrap();
+        let sig = mldsa87::sign(stack(), &seed, b"message", b"", Hedge::Deterministic).unwrap();
         let positions = (0..64)
             .chain((64..4544).step_by(37))
             .chain([4543])
@@ -171,7 +200,7 @@ fn mldsa87_every_altered_signature_region_is_refused() {
                 let mut altered = sig;
                 altered[position] ^= 1 << bit;
                 assert_eq!(
-                    mldsa87::verify(&vk, b"message", b"", &altered),
+                    mldsa87::verify(stack(), &vk, b"message", b"", &altered),
                     Err(Error::InvalidSignature),
                     "byte {position} bit {bit}"
                 );

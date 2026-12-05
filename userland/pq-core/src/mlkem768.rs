@@ -5,8 +5,10 @@
 //! 2400-byte decapsulation key is derived from it on each use and never
 //! accepted as input.
 
-use ml_kem::kem::{Decapsulate, KeyExport, KeyInit};
+use ml_kem::kem::{Decapsulate, KeyExport};
 use ml_kem::{B32, DecapsulationKey768, EncapsulationKey768, Seed, ml_kem_768};
+
+use zeroize::Zeroize;
 
 use crate::{Entropy, Error, Secret};
 
@@ -84,8 +86,15 @@ pub fn decapsulate(
 }
 
 fn decapsulation_key(seed: &Secret<SEED_LEN>) -> DecapsulationKey768 {
-    let seed_ref: &Seed = seed.as_bytes().into();
-    DecapsulationKey768::new(seed_ref)
+    // The backend takes the seed by value and does not wipe its copy
+    // (relay 524, note 1a). Hand it a copy this function owns and wipe that
+    // afterwards. This is best effort: the compiler may still pass the
+    // backend a temporary of its own. The backend's other temporaries can't
+    // be reached from here at all.
+    let mut copy: Seed = (*seed.as_bytes()).into();
+    let key = DecapsulationKey768::from_seed(copy);
+    copy.as_mut_slice().zeroize();
+    key
 }
 
 fn parse_encapsulation_key(bytes: &[u8]) -> Result<EncapsulationKey768, Error> {

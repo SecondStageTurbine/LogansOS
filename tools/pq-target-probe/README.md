@@ -21,6 +21,6 @@ arena). They are the same on both targets.
 | Linked | Bytes |
 |---|---:|
 | Nothing (the scaffolding) | 150 |
-| ML-KEM-768 only | 35,645 |
-| ML-DSA-87 only | 72,271 |
-| Both | 104,541 |
+| ML-KEM-768 only | 35,725 |
+| ML-DSA-87 only | 72,511 |
+| Both | 104,861 |
