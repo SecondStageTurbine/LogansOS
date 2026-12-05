@@ -15,3 +15,5 @@
 *.ttf  binary
 *.otf  binary
 *.woff binary
+# Device firmware blobs (third_party/firmware/), shipped byte-exact.
+*.ucode binary
