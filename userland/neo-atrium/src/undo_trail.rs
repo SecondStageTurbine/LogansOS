@@ -41,19 +41,37 @@ pub struct Bead {
     pub path: String,
 }
 
+/// What Seat L's `undo(log_seq)` returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UndoResult {
+    Undone,
+    /// Already used, or evicted: nothing to undo.
+    Gone,
+    /// Refused by Seat L's guards (a newer change to the same file, or the
+    /// file no longer what Arthur wrote).
+    Failed,
+}
+
 /// One Workfield's trail and its handle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Trail {
     pub turn: u64,
+    /// The beads the Workfield draws, and only those: at most
+    /// [`crate::workfield::MAX_STEPS`], so nothing is ever planned that the
+    /// owner can't see.
     pub beads: Vec<Bead>,
     /// Where the handle is: the beads at `point..` are previewed. Equal to
     /// `beads.len()` at "now".
     pub point: usize,
+    /// The step whose undo Seat L refused: the plan stops there.
+    pub refused: Option<u64>,
 }
 
 impl Trail {
     /// The trail of `turn` from the view model's entries: its actions in log
-    /// order, each armed or used by the undo entry with its `log_seq`.
+    /// order, the first [`crate::workfield::MAX_STEPS`] (the beads the
+    /// Workfield draws). A bead is armed only when its action completed
+    /// (`ACTION_DONE`) and the undo entry with its `log_seq` is available.
     pub fn of_turn(entries: &[Entry], turn: u64) -> Self {
         let mut actions: Vec<&Entry> = entries
             .iter()
@@ -67,6 +85,7 @@ impl Trail {
                     .iter()
                     .find(|e| e.kind == Kind::Undo && e.log_seq == a.log_seq && a.log_seq != 0);
                 let state = match undo.map(|u| u.outcome) {
+                    _ if a.outcome != outcome::ACTION_DONE => BeadState::Plain,
                     Some(outcome::UNDO_AVAILABLE) => BeadState::Armed,
                     Some(_) => BeadState::Used,
                     None => BeadState::Plain,
@@ -77,9 +96,15 @@ impl Trail {
                     path: a.path.clone(),
                 }
             })
+            .take(crate::workfield::MAX_STEPS)
             .collect();
         let point = beads.len();
-        Self { turn, beads, point }
+        Self {
+            turn,
+            beads,
+            point,
+            refused: None,
+        }
     }
 
     /// The handle is at "now".
@@ -107,9 +132,10 @@ impl Trail {
             .unwrap_or(self.beads.len());
     }
 
-    /// Back to "now" (release, Esc).
+    /// Back to "now" (release, Esc); a refusal is cleared.
     pub fn reset(&mut self) {
         self.point = self.beads.len();
+        self.refused = None;
     }
 
     /// Where a drag at fraction `num / den` of the trail's width puts the
@@ -119,7 +145,8 @@ impl Trail {
         if den == 0 || n == 0 {
             return;
         }
-        let at = (num.min(den) * n + den / 2) / den;
+        // In u128: `num · n` can't overflow (both fit in 64 bits).
+        let at = ((num.min(den) as u128 * n as u128 + den as u128 / 2) / den as u128) as usize;
         self.point = (at..n)
             .find(|&i| self.beads[i].state == BeadState::Armed)
             .unwrap_or(n);
@@ -134,11 +161,36 @@ impl Trail {
     }
 
     /// What Enter asks the WM to undo: the previewed steps' log sequences,
-    /// newest first, so no step is undone behind a newer one.
+    /// newest first, so no step is undone behind a newer one. Nothing after
+    /// a refusal, until the handle is reset.
     pub fn plan(&self) -> Vec<u64> {
+        if self.refused.is_some() {
+            return Vec::new();
+        }
         let mut seqs: Vec<u64> = self.previewed().map(|b| b.log_seq).collect();
         seqs.reverse();
         seqs
+    }
+
+    /// Take Seat L's result for `log_seq`; whether the WM may go on to the
+    /// next step of the plan. `Undone` and `Gone` mark the bead used;
+    /// `Failed` records the refusal and stops the plan there.
+    pub fn apply(&mut self, log_seq: u64, result: UndoResult) -> bool {
+        match result {
+            UndoResult::Undone | UndoResult::Gone => {
+                self.mark_used(log_seq);
+                true
+            }
+            UndoResult::Failed => {
+                self.refused = Some(log_seq);
+                false
+            }
+        }
+    }
+
+    /// The line the trail shows after a refusal ([`FAILED`]), if any.
+    pub fn refused_line(&self) -> Option<&'static str> {
+        self.refused.map(|_| FAILED)
     }
 
     /// Seat L's `undo(log_seq)` returned `Undone` or `Gone`: the bead is used.
