@@ -2996,6 +2996,19 @@ fn arthur_store_worker() -> i32 {
             if sys_try_grant(MAIN, cap, use_store) != EPERM {
                 return 39;
             }
+            // The mint's authority (THINK §1.5): neo-init now tries to drop
+            // its every-tree cap. This cap, minted from it, still reaches its
+            // tree afterwards.
+            if sys_send(MAIN, b"r") < 0 {
+                return 40;
+            }
+            let mut go = [0u8; 1];
+            if sys_recv(MAIN, &mut go) < 1 {
+                return 41;
+            }
+            if open_read("/neofs/home/a/.arthur/g").is_err() {
+                return 42;
+            }
             0
         }
         // D: Arthur's inherit set (memory folder, his scope, and /boot when

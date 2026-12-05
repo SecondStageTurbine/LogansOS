@@ -23681,10 +23681,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             scenario,
             observed,
             &[
+                "[ arthur-store ] complete_grant refuses an ArthurStore that carries GRANT",
                 "[ arthur-store ] trees laid out by the session root",
                 "[ arthur-store ] mint refused: two trees, and no private scope",
-                "[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere",
                 "[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree",
+                "[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere",
+                "[ arthur-store ] the root's cap can't be closed or revoked; C still reaches its tree",
                 "[ arthur-store ] B: a private scope without the cap: no listing, no mint",
                 "[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur",
                 "[ arthur-store ] PASS",
@@ -32381,6 +32383,55 @@ mod tests {
     /// The check is on the rows, not on "does the name appear anywhere in the
     /// file", so deleting one row fails even when the name is mentioned in a
     /// note. Falsified by deleting any non-test row: the missing list names it.
+    /// The `.arthur` gate's table reads (#177, Jarvis §4 row 3): every call
+    /// in the syscall layer that reads a store cap out of a handle table
+    /// takes the table lock inside `without_interrupts`, as the rest of the
+    /// table's users do (an interrupt on this CPU must not find the lock
+    /// held). The statement holding each call, read back to its start, must
+    /// name `without_interrupts`. Falsified by unwrapping any one of them:
+    /// the failure names its line.
+    #[test]
+    fn store_cap_table_reads_run_with_interrupts_off() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let src = fs::read_to_string(root.join("kernel/src/arch/x86_64/syscall.rs"))
+            .expect("read kernel/src/arch/x86_64/syscall.rs");
+        let lines: Vec<&str> = src.lines().collect();
+        let calls = [
+            ".holds_every_tree_arthur_store()",
+            ".arthur_store_permits(",
+            ".holds_arthur_store()",
+            ".holds_system_store()",
+        ];
+        let mut seen = 0;
+        let mut bare = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("//") || !calls.iter().any(|c| line.contains(c)) {
+                continue;
+            }
+            seen += 1;
+            // Back to the statement's start: at most six lines, stopping at
+            // the previous statement's end (unless that statement is the
+            // lock itself, taken into a local inside the same closure).
+            let wrapped = (i.saturating_sub(6)..=i)
+                .rev()
+                .take_while(|&j| {
+                    j == i
+                        || !lines[j].trim_end().ends_with(';')
+                        || lines[j].contains(".handles.lock()")
+                })
+                .any(|j| lines[j].contains("without_interrupts"));
+            if !wrapped {
+                bare.push(format!("syscall.rs:{}: {}", i + 1, line.trim()));
+            }
+        }
+        assert!(seen >= 5, "expected the gate's table reads, found {seen}");
+        assert!(
+            bare.is_empty(),
+            "table reads outside without_interrupts:\n{}",
+            bare.join("\n")
+        );
+    }
+
     #[test]
     fn sdk_abi_doc_covers_every_kernel_syscall() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

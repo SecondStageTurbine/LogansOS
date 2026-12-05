@@ -309,10 +309,10 @@ nothing is written.
   mover already holds the tree's authority, and it is the one that chose to move the folder in.
 - **The mint's authority is read once (Jarvis #177 §4, Dexter 517 §1).** `SYS_SPAWN_ARTHUR_STORE` checks
   condition 2 against the caller's table and keeps the answer; the minted cap is installed with no parent. So
-  authorization takes effect at that check: a close or revoke of the session root's every-tree cap after it
-  does not stop the spawn in flight, and does not revoke caps already minted. Only the session root can be
-  in that window, and it holds every tree anyway. A minted cap ends with its holder (Arthur's process), not
-  with the root's cap.
+  authorization takes effect at that check. The window after it can't be opened from userland: the every-tree
+  cap can't be closed (`SYS_CLOSE` is `EBADF` for the kind) or revoked (it carries no `REVOKE` right), so it
+  ends only with the session root's process. A minted cap has no parent, so it doesn't end with the root's
+  cap either: it ends with its holder (Arthur's process). The scenario checks both while a minted holder runs.
 - **Before L3 there is one account and one tree,** `/neofs/.arthur`, whose only ancestor is a mount root.
 
 ### 1.6 Arthur keeps his reach

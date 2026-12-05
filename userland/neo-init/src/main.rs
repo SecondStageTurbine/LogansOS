@@ -10374,9 +10374,11 @@ mod mount_authority_tests {
 /// - `D`: minted with Arthur's own inherit set (his memory folder, his
 ///   `.arthur` scope, `/boot`): one tree, so it mints, bound to his.
 ///
-/// C and D run first. Under the kernel's control
-/// (`neo-test-arthur-store-control`: a caller holding no `ArthurStore`
-/// passes the rule and the walk), C and D still pass, because a bound cap is
+/// D and C run first. While C runs, neo-init checks that its own
+/// every-tree cap can't be closed or revoked, and C then still reaches its
+/// tree. Under the kernel's control (`neo-test-arthur-store-control`: a
+/// caller holding no `ArthurStore` passes the rule and the walk), D and C
+/// still pass, because a bound cap is
 /// still checked against its tree, and B and A each run every cap-less leg
 /// and exit `CONTROL_SHAPE` (77): every leg opened exactly as the control
 /// predicts. The scenario then fails with B's code (66077). That is the
@@ -10450,6 +10452,7 @@ mod arthur_store_tests {
             let _ = sys_close(d);
         }
         for path in [
+            "/neofs/sync",
             "/neofs/.arthur/memory/probe.txt",
             "/neofs/home/a/.arthur/g",
             "/neofs/home/b/.arthur/g",
@@ -10485,6 +10488,59 @@ mod arthur_store_tests {
         }
     }
 
+    /// C, then the mint's authority (THINK §1.5): C runs its legs and waits,
+    /// holding the cap minted for it. neo-init tries to drop its own
+    /// every-tree cap, by close and by revoke: both are refused and the cap
+    /// stays, so no userland call opens the window between the mint's check
+    /// and the spawn. C, told to go on, still opens a file in its tree.
+    fn worker_c(home_a: FileHandle, home: FileHandle) -> Result<(), i32> {
+        use libneo::handle_info::HandleKind;
+        let fail = |code: i32| i32::from(b'C') * 1000 + 500 + code;
+        let (mine, theirs) = sys_chan_create().map_err(|_| fail(1))?;
+        let (_spare_mine, spare) = sys_chan_create().map_err(|_| fail(1))?;
+        let (_, child) =
+            sys_spawn_arthur_store("worker", &[theirs, spare, Handle(home_a.0), Handle(home.0)])
+                .map_err(|_| fail(2))?;
+        if sys_send(mine, b"C") < 0 {
+            return Err(fail(3));
+        }
+        // C's legs, then its "ready"; a failed leg exits instead.
+        let mut ready = [0u8; 1];
+        if sys_recv(mine, &mut ready) < 1 {
+            return match sys_wait(child, 0) {
+                Ok(code) => Err(i32::from(b'C') * 1000 + code),
+                Err(_) => Err(fail(4)),
+            };
+        }
+        let root_cap = || {
+            (0..64u32).find(|&i| {
+                matches!(libneo::sys_handle_info(i), Ok(info) if info.kind == HandleKind::ArthurStore)
+            })
+        };
+        // The root cap can't be dropped from userland: a close is EBADF for
+        // the kind and a revoke is refused (it carries no REVOKE right), and
+        // the cap is still there. So the window between the mint's check
+        // and the spawn can't be opened by a close or a revoke.
+        let idx = root_cap().ok_or(fail(5))?;
+        if sys_close(FileHandle(idx)) != libneo::EBADF {
+            return Err(fail(6));
+        }
+        if libneo::sys_revoke(Handle(idx)) >= 0 {
+            return Err(fail(7));
+        }
+        if root_cap() != Some(idx) {
+            return Err(fail(8));
+        }
+        if sys_send(mine, b"g") < 0 {
+            return Err(fail(9));
+        }
+        match sys_wait(child, 0) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(i32::from(b'C') * 1000 + code),
+            Err(_) => Err(fail(10)),
+        }
+    }
+
     fn steps() -> Result<(), i32> {
         lay_out()?;
         let read = FileRights::LOOKUP
@@ -10510,9 +10566,6 @@ mod arthur_store_tests {
         if unsafe { libneo::raw4(libneo::SYS_SPAWN_ARTHUR_STORE, 1, 6, 0, 0) } != libneo::EFAULT {
             return Err(13);
         }
-        // C: minted, bound to home/a's tree, with a scope above both homes.
-        worker(b'C', &[Handle(home_a.0), Handle(home.0)], true)?;
-        say(b"[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere\n");
         // D: Arthur's inherit set: his memory folder, his scope, /boot.
         let memory = sys_open(
             "/neofs/.arthur/memory",
@@ -10529,6 +10582,11 @@ mod arthur_store_tests {
         }
         worker(b'D', &set, true)?;
         say(b"[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree\n");
+        // C: minted, bound to home/a's tree, with a scope above both homes;
+        // then the session root drops its own cap while C still runs.
+        worker_c(home_a, home)?;
+        say(b"[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere\n");
+        say(b"[ arthur-store ] the root's cap can't be closed or revoked; C still reaches its tree\n");
         // B and A hold no cap. Both run whatever the other did, so the
         // control run (by hand) reports every cap-less leg of both: each
         // exits CONTROL_SHAPE there, and the scenario fails on B's.
@@ -10566,12 +10624,8 @@ mod arthur_store_tests {
     /// then holds its block buffers, which the audit reads as a leak of one
     /// to three frames (it did, on most first attempts, before this step).
     fn flush() -> Result<(), i32> {
-        let file = sys_open(
-            "/neofs/home/a/.arthur/g",
-            libneo::OPEN_ROOT_TEMPORARY,
-            FileRights::READ,
-        )
-        .map_err(|_| 60)?;
+        let file = sys_open("/neofs/sync", libneo::OPEN_ROOT_TEMPORARY, FileRights::READ)
+            .map_err(|_| 60)?;
         let synced = libneo::sys_fsync(file);
         let _ = sys_close(file);
         if synced != 0 {
