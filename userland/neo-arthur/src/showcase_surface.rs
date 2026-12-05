@@ -511,6 +511,8 @@ impl ArthurSurface {
             MAILBOX_BYTES, MAILBOX_HEIGHT, MAILBOX_STRIDE, MAILBOX_WIDTH, words,
         };
         let mut offer = [0u8; 1];
+        #[cfg(feature = "arthur-stall-probe")]
+        crate::stall::at(b'r');
         if sys_recv(session, &mut offer) != 1 || offer[0] != b'O' || sys_send(session, b"R") != 1 {
             return Err(70);
         }

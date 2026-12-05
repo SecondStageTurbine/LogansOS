@@ -1377,7 +1377,7 @@ pub fn run() -> i32 {
     #[cfg_attr(
         all(
             feature = "desktop-session-boot-test",
-            not(feature = "arthur-actions-test")
+            not(any(feature = "arthur-actions-test", feature = "arthur-stall-test"))
         ),
         allow(clippy::never_loop)
     )]
@@ -1410,7 +1410,7 @@ pub fn run() -> i32 {
         // his exit; they end at their last unlock (`lock::test::UNLOCKS`).
         #[cfg(all(
             feature = "desktop-session-boot-test",
-            not(feature = "arthur-actions-test")
+            not(any(feature = "arthur-actions-test", feature = "arthur-stall-test"))
         ))]
         return 0;
     }
@@ -2420,7 +2420,7 @@ fn arthur_session_turns(
     let _ = settings::set_wm(scene, settings_core::Key::IdleLockMinutes.id(), 5);
     #[cfg(feature = "arthur-actions-test")]
     permission::note_client(process);
-    #[cfg(feature = "lock-terminal-test")]
+    #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
     lock::note_arthur(process);
     // Zenbook ask-freeze: between 'G' and 'M' Arthur loads its vocab and
     // model, so the WM polls for 'M' and keeps the pointer live meanwhile.
@@ -3402,6 +3402,14 @@ fn arthur_session_turns(
             log(b"DESKTOP session end client=arthur exit=0\n");
             0
         }
+        // OT-133: an Arthur that ended badly (killed past his exit grace, or
+        // an exit code) is his failure, contained.
+        #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
+        _ => {
+            log_arthur_failed(30);
+            0
+        }
+        #[cfg(not(all(not(feature = "atrium-apps"), feature = "arthur-contained")))]
         _ => 30,
     }
 }
@@ -3585,7 +3593,37 @@ fn log_dropped(len: usize) {
 /// when one is provisioned (ephemeral otherwise — exactly the showcase rule).
 /// OT-66 K1b: with `cap-rooted-open`, his caps are `ARTHUR_SCOPES` (his own
 /// state and the boot modules), not a RootDirCap for all of `/`.
+/// OT-133's boot test: the point each launch's Arthur stalls at, in order:
+/// his handshake, `G`, the load (`M`), the handoff, the mailbox, Home's
+/// resume, his exit; then a healthy Arthur (`.`).
+#[cfg(feature = "arthur-stall-test")]
+mod stall_plan {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    const PLAN: &[u8] = b"hgmdryx";
+    static ROUND: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn next() {
+        let round = ROUND.fetch_add(1, Ordering::Relaxed);
+        let point = PLAN.get(round).copied().unwrap_or(b'.');
+        let written = super::login::write_whole("/neofs/.arthur/memory/stall", &[point]);
+        super::Line::new()
+            .s(b"DESKTOP arthur stall plan round=")
+            .n(round as u64)
+            .s(b" point=")
+            .s(&[point])
+            .s(if written {
+                b" written=1\n"
+            } else {
+                b" written=0\n"
+            })
+            .emit();
+    }
+}
+
 fn spawn_arthur(session_client: Handle) -> Result<libneo::ProcessHandle, i32> {
+    #[cfg(feature = "arthur-stall-test")]
+    stall_plan::next();
     match sys_open(
         MEMORY_DIR,
         OPEN_ROOT_TEMPORARY,
