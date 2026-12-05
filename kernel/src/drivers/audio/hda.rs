@@ -540,6 +540,10 @@ struct Controller {
     /// once read: what a ring restart fences with before the codec is
     /// cached.
     identifying: Option<(u8, Option<u32>, Option<u32>)>,
+    /// Pins whose external amplifier (EAPD) may be on: `(cad, pin)`, set
+    /// before EAPD is turned on and cleared only when its off was answered.
+    /// Stop and quarantine turn them off (Janus, relay 557 F2).
+    eapd_on: [Option<(u8, u8)>; 2],
 }
 
 static CTRL: SwitchMutex<Option<Controller>> =
@@ -651,6 +655,8 @@ impl Controller {
     /// in use) and every engine stopped. A `false` quarantines, so
     /// `State::Stopped` alone proves MSI Enable read back clear.
     fn stop_engines(&mut self) -> bool {
+        // The external amplifier first, while the command rings still run.
+        self.eapd_off_all();
         let regs = self.regs;
         regs.w32(reg::INTCTL, 0);
         // No more messages either: MSI off in the function's capability
@@ -1021,6 +1027,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
         seen_answered: 0,
         recovered: false,
         identifying: None,
+        eapd_on: [None; 2],
     };
     serial_println!(
         "audio-hda: dma={} sid={:#06x} domain={} bus_master={} irq={} corb={} rirb={} streams={}in/{}out/{}bidi addr64={}",
@@ -1094,6 +1101,12 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
             }
             serial_println!("audio-hda: route none ({})", why);
         }
+    }
+    // A readback during discovery may have quarantined it (Janus F1):
+    // never publish Running over that.
+    if state() == State::Quarantined {
+        *CTRL.lock() = Some(ctrl);
+        return Ok(());
     }
     ctrl.seen_answered = ctrl.transport.answered;
     ctrl.snapshot("running");
@@ -1306,6 +1319,28 @@ static TEARDOWNS: AtomicU64 = AtomicU64::new(0);
 static PERIODS_PLAYED: AtomicU64 = AtomicU64::new(0);
 static LAPS_LOST: AtomicU64 = AtomicU64::new(0);
 static READBACK_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static EAPD_UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
+
+/// The codec command path for `codec_logic`'s transitions: this
+/// controller's `verb`, with its one recovery and its quarantine on failure.
+struct Io<'a>(&'a mut Controller);
+
+impl codec::CodecIo for Io<'_> {
+    fn verb(&mut self, word: u32) -> Result<u32, ()> {
+        self.0.verb(word).map_err(|_| ())
+    }
+}
+
+fn report_mismatch(e: &codec::Expect, got: u32) {
+    serial_println!(
+        "audio-hda: readback {} nid={:#04x} got={:#x} want={:#x} mask={:#x}",
+        e.what,
+        e.nid,
+        got,
+        e.value,
+        e.mask
+    );
+}
 static ROUTE_SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Write the four playback descriptors into the list. Each period starts on
@@ -1470,7 +1505,12 @@ impl Controller {
         self.send_all(&words)?;
         let checks = codec::expectations(cad, afg, &widgets, &route, &amps, setting(true, false))
             .ok_or("bad-field")?;
-        self.check(&checks);
+        // A readback whose transport failed quarantined the controller:
+        // discovery fails with it (Janus, relay 557 F1).
+        self.readbacks(&checks).map_err(|_| "readback-transport")?;
+        if state() == State::Quarantined {
+            return Err("quarantined");
+        }
         print_routes(&routes, out, &amps);
         let sd_index = self.gcap.output_index(0).ok_or("no-output-stream")?;
         let sd = self
@@ -1501,42 +1541,75 @@ impl Controller {
         self.verb(word).map_err(|_| "verb-failed")
     }
 
-    /// Send each readback and compare. Every mismatch prints the node, what
-    /// was read and what was expected; the count is gate-read. Returns the
-    /// number of mismatches.
-    fn check(&mut self, checks: &[codec::Expect]) -> u64 {
-        let mut bad = 0;
-        for e in checks {
-            match self.verb(e.word) {
-                Ok(got) if got & e.mask == e.value => {}
-                Ok(got) => {
-                    bad += 1;
-                    serial_println!(
-                        "audio-hda: readback {} nid={:#04x} got={:#x} want={:#x} mask={:#x}",
-                        e.what,
-                        e.nid,
-                        got & e.mask,
-                        e.value,
-                        e.mask
-                    );
-                }
-                Err(_) => {
-                    bad += 1;
-                    serial_println!(
-                        "audio-hda: readback {} nid={:#04x} no answer",
-                        e.what,
-                        e.nid
-                    );
-                }
-            }
-        }
-        READBACK_MISMATCHES.fetch_add(bad, Ordering::Relaxed);
-        bad
+    /// Send each readback and compare. A mismatch prints the node, what was
+    /// read and what was expected, and is counted (a diagnostic). A command
+    /// that got no answer is `Err`: the transport failed and the controller
+    /// is quarantined (Janus, relay 557 F1).
+    fn readbacks(&mut self, checks: &[codec::Expect]) -> Result<u64, codec::RouteFail> {
+        let bad = codec::run_checks(&mut Io(self), checks, &mut report_mismatch)?;
+        READBACK_MISMATCHES.fetch_add(bad as u64, Ordering::Relaxed);
+        Ok(bad as u64)
     }
 
-    /// Move playback to the other route (the jack changed). A running
-    /// stream keeps running: both routes are muted for the move, and the
-    /// new one is unmuted at its attenuated step.
+    /// Note that `route`'s pin may have its amplifier on (before turning it
+    /// on), so stop and quarantine can turn it off.
+    fn track_eapd(&mut self, cad: u8, route: &codec::Route) {
+        if !route.pin_eapd || self.eapd_on.contains(&Some((cad, route.pin))) {
+            return;
+        }
+        if let Some(slot) = self.eapd_on.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((cad, route.pin));
+        }
+    }
+
+    /// `route`'s amplifier was turned off and the codec answered.
+    fn untrack_eapd(&mut self, cad: u8, route: &codec::Route) {
+        for slot in self.eapd_on.iter_mut() {
+            if *slot == Some((cad, route.pin)) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Turn off every amplifier that may be on, straight over the command
+    /// rings (no recovery: this runs on the way to a stop or quarantine). A
+    /// pin whose off can't be confirmed (the transport is gone) is printed
+    /// and counted: stopping DMA does not turn an amplifier off, so that is
+    /// reported, never assumed.
+    fn eapd_off_all(&mut self) {
+        let (Some(corb), Some(rirb)) = (self.corb.clone(), self.rirb.clone()) else {
+            return;
+        };
+        for i in 0..self.eapd_on.len() {
+            let Some((cad, pin)) = self.eapd_on[i] else {
+                continue;
+            };
+            let mut bus = Bus {
+                regs: self.regs,
+                corb: &corb,
+                rirb: &rirb,
+            };
+            let ok = logic::verb12(cad, pin, codec::verb::SET_EAPD, 0)
+                .is_some_and(|w| logic::send_verb(&mut bus, &mut self.transport, w).is_ok());
+            if ok {
+                self.eapd_on[i] = None;
+            } else {
+                EAPD_UNCONFIRMED.fetch_add(1, Ordering::Relaxed);
+                serial_println!(
+                    "audio-hda: eapd-off not confirmed cad={} pin={:#04x} (the command transport is gone)",
+                    cad,
+                    pin
+                );
+            }
+        }
+    }
+
+    /// Move playback to the other route (the jack changed), as
+    /// `codec::switch_route`'s three checked phases. Only a switch that
+    /// completed is recorded; any failure keeps the old route recorded,
+    /// marks both amplifiers as possibly on, and quarantines (fail closed:
+    /// the stream fails, both amplifiers are turned off) (Janus, relay 557
+    /// F5).
     fn switch_route(&mut self, play: &mut Playback, to: codec::Output) {
         let Some(next) = play.routes.get(to).cloned() else {
             return;
@@ -1556,51 +1629,43 @@ impl Controller {
             play.afg_amp_in,
             START_ATTENUATION,
         );
-        let mut words = Vec::new();
-        let ok = (|| -> Option<()> {
-            words.extend(codec::amp_verbs(cad, &play.amps, true)?);
-            words.extend(codec::eapd_verbs(cad, &play.route, false)?);
-            if play.route.pin != next.pin {
-                words.extend(codec::deselect_verbs(cad, &play.route, next.dac)?);
-            }
-            words.extend(codec::setup_verbs(
-                cad,
-                play.afg,
-                &play.widgets,
-                &next,
-                &next_amps,
-                STREAM_FORMAT,
-                STREAM_TAG,
-            )?);
-            if running {
-                words.extend(codec::eapd_verbs(cad, &next, true)?);
-                words.extend(codec::amp_verbs(cad, &next_amps, false)?);
-            }
-            Some(())
-        })()
-        .is_some();
-        let sent = ok && self.send_all(&words).is_ok();
+        self.track_eapd(cad, &next);
+        let result = codec::switch_route(
+            &mut Io(self),
+            cad,
+            play.afg,
+            &play.widgets,
+            (&play.route, &play.amps),
+            (&next, &next_amps),
+            STREAM_FORMAT,
+            STREAM_TAG,
+            running,
+            &mut report_mismatch,
+        );
         ROUTE_SWITCHES.fetch_add(1, Ordering::Relaxed);
         serial_println!(
-            "audio-hda: route switch to={} pin={:#04x} dac={:#04x} running={} sent={}",
+            "audio-hda: route switch to={} pin={:#04x} dac={:#04x} running={} result={:?}",
             output_label(to),
             next.pin,
             next.dac,
             running,
-            sent
+            result
         );
-        play.out = to;
-        play.route = next;
-        play.amps = next_amps;
-        if let Some(checks) = codec::expectations(
-            cad,
-            play.afg,
-            &play.widgets,
-            &play.route,
-            &play.amps,
-            setting(!running, running),
-        ) {
-            self.check(&checks);
+        match result {
+            Ok(bad) if state() == State::Running => {
+                READBACK_MISMATCHES.fetch_add(bad as u64, Ordering::Relaxed);
+                self.untrack_eapd(cad, &play.route);
+                if !running {
+                    self.untrack_eapd(cad, &next);
+                }
+                play.out = to;
+                play.route = next;
+                play.amps = next_amps;
+            }
+            _ => {
+                self.track_eapd(cad, &play.route.clone());
+                self.quarantine("route-switch-failed");
+            }
         }
     }
 
@@ -1669,30 +1734,39 @@ impl Controller {
             regs.w32(reg::INTCTL, self.intctl);
         }
         // EAPD before the amps open, so the external amplifier is powered
-        // when the signal arrives (and powered down after they close).
-        let eapd_on = match codec::eapd_verbs(play.cad, &play.route, true) {
-            Some(words) => self.send_all(&words).is_ok(),
-            None => false,
-        };
+        // when the signal arrives; then the readbacks. Any failure closes
+        // the route again (amps muted, EAPD off) and RUN is never written
+        // (Janus, relay 557 F1, F2).
+        self.track_eapd(play.cad, &play.route);
         #[allow(unused_mut)]
-        let mut opened = eapd_on && self.mute(play, false);
-        #[cfg(feature = "neo-test-audio-hda-revoke")]
-        if DEBUG_FAIL_UNMUTE.swap(false, Ordering::AcqRel) {
-            opened = false;
-        }
-        if !opened || state() != State::Running {
-            self.intctl &= !(1 << play.sd_index);
-            return false;
-        }
-        if let Some(checks) = codec::expectations(
+        let mut opened = codec::start_route(
+            &mut Io(self),
             play.cad,
             play.afg,
             &play.widgets,
             &play.route,
             &play.amps,
             setting(false, true),
-        ) {
-            self.check(&checks);
+            &mut report_mismatch,
+        );
+        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        if DEBUG_FAIL_UNMUTE.swap(false, Ordering::AcqRel) {
+            codec::close_route(&mut Io(self), play.cad, &play.route, &play.amps);
+            opened = Err(codec::RouteFail::Transport);
+        }
+        match opened {
+            Ok(bad) => {
+                READBACK_MISMATCHES.fetch_add(bad as u64, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.intctl &= !(1 << play.sd_index);
+                return false;
+            }
+        }
+        // Last check before RUN: nothing above quarantined the controller.
+        if state() != State::Running {
+            self.intctl &= !(1 << play.sd_index);
+            return false;
         }
         regs.w8(
             play.sd + reg::SD_CTL0,
@@ -1729,9 +1803,9 @@ impl Controller {
             }
         }
         self.intctl &= !(1 << play.sd_index);
-        self.mute(play, true);
-        if let Some(words) = codec::eapd_verbs(play.cad, &play.route, false) {
-            let _ = self.send_all(&words);
+        // Amps muted, then EAPD off; a confirmed off untracks the pin.
+        if codec::close_route(&mut Io(self), play.cad, &play.route, &play.amps) {
+            self.untrack_eapd(play.cad, &play.route);
         }
         STREAM_STOPS.fetch_add(1, Ordering::Relaxed);
         stopped

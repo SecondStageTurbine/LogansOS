@@ -176,12 +176,23 @@ const KILL_STALE_WRONG: &[u8] = b"[ neo-init ] BUG: sys_kill on stale did NOT re
 pub extern "C" fn _start() -> ! {
     #[cfg(feature = "wm-stack-watermark")]
     stack_watermark::paint();
-    // OT-126 R2A (PM decision A): the bring-up step runs first and closes
-    // the playback root before anything else starts.
-    #[cfg(feature = "audio-bringup")]
-    audio_bringup::run();
-    let code = run_selected_scenario();
-    sys_exit(code);
+    // OT-126 R2A (PM decision A, item 7): the Lenovo bring-up image runs the
+    // bring-up step and nothing else: it closes the playback root, then
+    // neo-init idles.
+    #[cfg(all(feature = "audio-bringup", not(feature = "audio-bringup-test")))]
+    {
+        audio_bringup::run();
+        audio_bringup::idle()
+    }
+    // Every other image; on QEMU (`audio-bringup-test`) the same step runs
+    // first and the scenario ends with its verdict.
+    #[cfg(not(all(feature = "audio-bringup", not(feature = "audio-bringup-test"))))]
+    {
+        #[cfg(feature = "audio-bringup-test")]
+        audio_bringup::run();
+        let code = run_selected_scenario();
+        sys_exit(code);
+    }
 }
 
 #[cfg(any(
@@ -11842,7 +11853,7 @@ mod audio_recovery_tests {
 /// machine.
 #[cfg(feature = "audio-bringup")]
 mod audio_bringup {
-    use core::sync::atomic::{AtomicI32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
     use libneo::audio_abi as abi;
     use libneo::audio_fixture as fixture;
     use libneo::{
@@ -11857,6 +11868,7 @@ mod audio_bringup {
 
     static VERDICT: AtomicI32 = AtomicI32::new(-1);
     static RESTARTS: AtomicI32 = AtomicI32::new(0);
+    static ROOT_GONE: AtomicBool = AtomicBool::new(false);
 
     fn say(line: &str) {
         sys_write(1, line.as_ptr(), line.len());
@@ -11945,20 +11957,46 @@ mod audio_bringup {
             }
             libneo::sys_sched_yield();
         }
+        // A repeat counts only when every frame of it completed (Janus,
+        // relay 557 F3). Everything is queued now: a stream that stops
+        // short is started again while it has frames staged (bounded);
+        // frames a lost lap dropped never complete, so that repeat fails, as
+        // does FAILED or a query error.
         let mut spins: u64 = 0;
-        while sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES) < fixture::FRAMES as i64 {
-            // Everything is queued: a stream that stopped early won't finish.
-            if sys_audio_query(s, abi::QUERY_STATE) != abi::State::Running as i64 {
+        loop {
+            let done = sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES);
+            if done < 0 {
+                let _ = sys_close(FileHandle(s));
+                return Err(18);
+            }
+            if done >= fixture::FRAMES as i64 {
                 break;
+            }
+            match sys_audio_query(s, abi::QUERY_STATE) {
+                x if x == abi::State::Running as i64 => {}
+                x if x == abi::State::Xrun as i64 && restarts < RESTARTS_MAX => {
+                    restarts += 1;
+                    if sys_audio_control(s, abi::ACTION_START) != 0 {
+                        let _ = sys_close(FileHandle(s));
+                        return Err(19);
+                    }
+                }
+                _ => {
+                    let _ = sys_close(FileHandle(s));
+                    return Err(14);
+                }
             }
             spins += 1;
             if spins > 50_000_000 {
                 let _ = sys_close(FileHandle(s));
-                return Err(14);
+                return Err(13);
             }
             libneo::sys_sched_yield();
         }
-        let _ = sys_audio_control(s, abi::ACTION_STOP);
+        if sys_audio_control(s, abi::ACTION_STOP) != 0 {
+            let _ = sys_close(FileHandle(s));
+            return Err(22);
+        }
         if sys_close(FileHandle(s)) != 0 {
             return Err(15);
         }
@@ -11966,6 +12004,7 @@ mod audio_bringup {
     }
 
     fn run_inner() -> Result<(), i32> {
+        // No root at all: nothing to play and nothing to close.
         let cap = find_cap().ok_or(1)?;
         let mut played = Ok(());
         let mut restarts = 0;
@@ -11979,13 +12018,17 @@ mod audio_bringup {
             }
         }
         RESTARTS.store(restarts as i32, Ordering::SeqCst);
-        // The root goes whatever happened: nothing started after this step
-        // may hold it.
-        if sys_close(FileHandle(cap)) != 0 {
-            return Err(20);
-        }
-        if sys_audio_open(cap, &config()) != EBADF || find_cap().is_some() {
+        // On every path from here, success or failure: close the root, then
+        // probe that it is gone (the slot refuses, and no slot answers as a
+        // playback cap), whatever the close returned (PM, item 7).
+        let closed = sys_close(FileHandle(cap)) == 0;
+        let gone = sys_audio_open(cap, &config()) == EBADF && find_cap().is_none();
+        ROOT_GONE.store(gone, Ordering::SeqCst);
+        if !gone {
             return Err(21);
+        }
+        if !closed {
+            return Err(20);
         }
         played
     }
@@ -12003,8 +12046,22 @@ mod audio_bringup {
             say(
                 "audio-bringup: played=3 with restarts (gaps; the service fell behind) root=closed\n",
             );
+        } else if ROOT_GONE.load(Ordering::SeqCst) || code == 1 {
+            say("audio-bringup: FAILED (see the audio-hda lines) root=closed\n");
         } else {
-            say("audio-bringup: FAILED (see the audio-hda lines) root=closed-or-absent\n");
+            say("audio-bringup: FAILED (see the audio-hda lines) root=STILL-HELD\n");
+        }
+    }
+
+    /// With `audio-bringup`, neo-init runs no other scenario after the step
+    /// (PM, item 7): it idles here for good. The machine stays up for the
+    /// photos; nothing else starts.
+    #[allow(dead_code)]
+    pub fn idle() -> ! {
+        static NEVER: AtomicU32 = AtomicU32::new(0);
+        say("audio-bringup: done; neo-init idles (nothing else starts in this image)\n");
+        loop {
+            let _ = libneo::sys_futex_wait(NEVER.as_ptr(), 0, libneo::FUTEX_DEADLINE_INFINITE);
         }
     }
 
