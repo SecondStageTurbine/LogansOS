@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "neo-sign"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+
+# OT-129 rung 2a: the host signer for root metadata and release manifests
+# (userland/signed-manifest-core). A build-host tool; no image carries it.
+[dependencies]
+signed-manifest-core = { path = "../../userland/signed-manifest-core", features = ["sign"] }
+pq-core = { path = "../../userland/pq-core", features = ["pq"] }
+sha2 = { version = "=0.10.9", default-features = false }
+
+[dev-dependencies]
+signed-manifest-tests = { path = "../signed-manifest-tests" }
