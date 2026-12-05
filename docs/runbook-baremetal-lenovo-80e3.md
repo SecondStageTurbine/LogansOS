@@ -154,9 +154,11 @@ the disk-write tests.
 ## The audio run (OT-126 R2 acceptance; later, needs J.c.)
 
 The driver is `audio-hda` (default off). The plan is on PR #157 ("OT-126 R2A plan"). This run is the acceptance step
-for the internal speaker and the headphone jack. It needs an image with `audio-hda`, `fb-progress-console` and the
-bring-up feature that plays a fixed program (its feature name is set when the PM decides plan item A). No product
-image holds the playback root.
+for the internal speaker and the headphone jack. It needs a non-product image built with the kernel feature `audio-bringup` (it pulls `audio-hda`,
+the playback root and `fb-progress-console`) and neo-init's feature `audio-bringup`. neo-init plays the program as
+its first step, then closes the playback root before it starts anything else; the line
+`audio-bringup: played=3 root=closed` says both happened. The kernel refuses to build the root into the product
+image.
 
 **Containment:** this machine has no IOMMU, so the audio controller's DMA runs in the fenced arena only, and the
 no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.

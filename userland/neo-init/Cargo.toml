@@ -483,6 +483,12 @@ audio-playback-test = []
 # OT-126 rung 1B: the recovery fixture (underflow, STOP/restart, exit while
 # running; the kernel's `neo-test-audio-hda-recovery`).
 audio-recovery-test = []
+# OT-126 R2A: the Lenovo bring-up step (PM decision A): play the R2
+# acceptance program three times, then close the playback root before
+# anything else starts. `audio-bringup-test` is the same on QEMU, ending the
+# scenario there.
+audio-bringup = []
+audio-bringup-test = ["audio-bringup"]
 # Dexter #187 item 3a: the mount_authority scenario.
 mount-authority-test = []
 # The `.arthur` gate's scenario (arthur_store_gate).

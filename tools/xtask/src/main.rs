@@ -6451,6 +6451,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    TestScenario {
+        // OT-126 R2A (PM decision A): neo-init's Lenovo bring-up step on
+        // QEMU: the program three times, then the playback root closed.
+        name: "audio_hda_bringup",
+        feature: "neo-test-audio-hda-bringup",
+        user_feature: Some("audio-bringup-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -21228,6 +21237,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_playback"
             | "audio_hda_recovery"
             | "audio_hda_revoke"
+            | "audio_hda_bringup"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"
