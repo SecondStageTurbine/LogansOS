@@ -4512,10 +4512,18 @@ fn prefill_persistent(
     state: &mut crate::ai::qwen_inventory::InventoryDecodeState,
     prompt: &[u32],
 ) -> Result<alloc::vec::Vec<f32>, i64> {
-    crate::ai::decode_logic::prefill_last_logits(prompt, |token, want_logits| {
-        state.step(model, token, want_logits)
-    })
-    .map_err(infer_errno)
+    // OT-128 C2: the prompt in batched chunks; off, one token at a time.
+    #[cfg(feature = "phase9-batched-prefill")]
+    {
+        state.prefill(model, prompt).map_err(infer_errno)
+    }
+    #[cfg(not(feature = "phase9-batched-prefill"))]
+    {
+        crate::ai::decode_logic::prefill_last_logits(prompt, |token, want_logits| {
+            state.step(model, token, want_logits)
+        })
+        .map_err(infer_errno)
+    }
 }
 
 /// The per-step logits source for inventory generation. Both variants drive the

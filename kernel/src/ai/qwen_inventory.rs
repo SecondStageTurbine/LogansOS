@@ -219,6 +219,28 @@ impl InventoryDecodeState {
         logits
     }
 
+    /// OT-128 C2: the whole prompt in batched chunks
+    /// ([`DecodeCursor::prefill`]); the last token's logits. Equals
+    /// `prefill_last_logits` over [`Self::step`], bit for bit.
+    #[cfg(feature = "phase9-batched-prefill")]
+    pub fn prefill(&mut self, model: &Model, prompt: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        let mut forward = InventoryForward {
+            model,
+            caches: &mut self.caches,
+            #[cfg(feature = "ot16-graph-walker")]
+            gdn_states: &mut self.gdn_states,
+            config: self.config,
+            layer_count: self.layer_count,
+            vocab_size: self.vocab_size,
+        };
+        self.cursor.prefill(
+            &mut forward,
+            prompt,
+            super::decode_logic::PREFILL_CHUNK,
+            InferenceError::InvalidInput,
+        )
+    }
+
     pub fn execution_stats(&self) -> InventoryExecutionStats {
         #[cfg(feature = "ot16-graph-walker")]
         let (gdn_min_steps, cross_token_state_carried) = (
@@ -283,6 +305,64 @@ impl TokenForward for InventoryForward<'_> {
 
     fn output(&mut self, hidden: &[f32]) -> Result<Vec<f32>, InferenceError> {
         token_output(self.model, hidden, self.config, self.vocab_size)
+    }
+
+    /// OT-128 C2: every layer over the whole chunk
+    /// ([`forward_logic::forward_layer_batch_cached`]). Only an all-attention
+    /// stack batches; a model with GDN (recurrent) layers returns `None` before
+    /// touching any state and takes the token-at-a-time path.
+    #[cfg(feature = "phase9-batched-prefill")]
+    fn layers_batch(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<Option<Vec<f32>>, InferenceError> {
+        #[cfg(feature = "ot16-graph-walker")]
+        {
+            let schedule = self.model.schedule().ok_or(InferenceError::InvalidGraph)?;
+            if schedule.layers.len() != self.layer_count
+                || schedule
+                    .layers
+                    .iter()
+                    .any(|entry| entry.kind != super::model_logic::LayerKind::Qwen2AttentionFFN)
+            {
+                return Ok(None);
+            }
+        }
+        if tokens.is_empty() {
+            return Err(InferenceError::InvalidInput);
+        }
+        let hidden_size = self.config.hidden_size;
+        let mut hidden = Vec::with_capacity(tokens.len() * hidden_size);
+        for &token in tokens {
+            hidden.extend_from_slice(&token_embedding(
+                self.model,
+                token,
+                hidden_size,
+                self.vocab_size,
+            )?);
+        }
+        #[cfg(feature = "prefill-perf")]
+        let perf_t0 = crate::ai::prefill_perf::tsc();
+        let mut layer_idx = 0usize;
+        while layer_idx < self.layer_count {
+            let cache = self.caches.layer_mut(layer_idx).map_err(map_forward)?;
+            let layer = LayerBuffers::new(self.model, layer_idx, self.config)?;
+            hidden = forward_logic::forward_layer_batch_cached(
+                &hidden,
+                tokens.len(),
+                layer.weights(),
+                self.config,
+                start as u64,
+                cache,
+                layer.attention_norms(),
+            )
+            .map_err(map_forward)?;
+            layer_idx += 1;
+        }
+        #[cfg(feature = "prefill-perf")]
+        crate::ai::prefill_perf::layers(crate::ai::prefill_perf::tsc().wrapping_sub(perf_t0));
+        Ok(Some(hidden[(tokens.len() - 1) * hidden_size..].to_vec()))
     }
 }
 
