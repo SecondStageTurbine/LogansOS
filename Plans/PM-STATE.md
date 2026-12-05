@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-05 02:25 UTC, `main` @ `782d3ae2` (+ this file).
+**Last updated:** 2026-12-05 04:30 UTC, `main` @ `782d3ae2` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -130,7 +130,7 @@ Dispatch the next the moment the previous lands:
 | #134 | OT-127 I5a latency baseline | `0fc343ad` | **Cleared** (Dexter 449; his three notes applied, accepted by the PM without a re-check). Rebased on #133, 4 shards green (run 47437439169). In the landing queue after #108. Baseline on the CI runner under emulation: p50 117 ms, p99 119 ms. |
 | #138 | OT-125 A0a | `6c22bdcd` | **Fixing, round 6** (Dexter 515): settle the owed reply before every blocking step in image A (the yield-focus resume and the destroy wait), as the client table already does. Chad 514 PASS. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
-| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Batch gate running: run 47467086451** (base `782d3ae2`). Next, reordered so EHCI E1 can rebase sooner: the shared quick batch #142 + #163 + #175, then #171, then #140, #143, #134, #139, #155, #174. |
+| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Batch red** (run 47467086451, cancelled once shard 3 failed): its own `desktop_apps_reuse_boot` failed 4 attempts with "A3p CP-61: no kernel wake on gen 1's keys", the step-2 error Seat J saw in CI before but not locally. Its PR run had passed. Back to Seat J: a real race, intermittent. **Now running: the shared batch #142 + #163 + #175** (run 47478290970). |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
