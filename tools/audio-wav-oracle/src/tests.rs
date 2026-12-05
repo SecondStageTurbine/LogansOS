@@ -203,3 +203,84 @@ fn audio_in_the_silence_is_rejected() {
     }
     rejected(&v, "tone in the silence");
 }
+
+fn program_from_fixture(p: fixture::Program) -> Vec<(i16, i16)> {
+    (0..fixture::SEGMENT_FRAMES)
+        .map(|n| fixture::program_frame(p, n))
+        .collect()
+}
+
+#[test]
+fn the_independent_generator_agrees_with_the_fixture() {
+    assert_eq!(
+        recovery_program(1000, 0),
+        program_from_fixture(fixture::RECOVERY_A)
+    );
+    assert_eq!(
+        recovery_program(0, 1500),
+        program_from_fixture(fixture::RECOVERY_B)
+    );
+    assert_eq!(
+        recovery_program(1500, 1000),
+        program_from_fixture(fixture::RECOVERY_C)
+    );
+    assert_eq!(
+        recovery_program(1000, 1500),
+        program_from_fixture(fixture::RECOVERY_D)
+    );
+}
+
+/// A plausible capture: A whole, a silent drain, 12,000 frames of B, C
+/// whole, a drain, 3,000 frames of D, a short tail.
+fn recovery_reference() -> Vec<(i16, i16)> {
+    let mut v = Vec::new();
+    v.extend(recovery_program(1000, 0));
+    v.extend(std::iter::repeat_n((0, 0), 480));
+    v.extend(recovery_program(0, 1500).into_iter().take(12_000));
+    v.extend(recovery_program(1500, 1000));
+    v.extend(std::iter::repeat_n((0, 0), 480));
+    v.extend(recovery_program(1000, 1500).into_iter().take(3_000));
+    v.extend(std::iter::repeat_n((0, 0), 48));
+    v
+}
+
+#[test]
+fn the_recovery_reference_is_accepted() {
+    let r = check_recovery(&wav(&recovery_reference())).unwrap();
+    // A prefix's length is known to one frame: B's frame 12,000 is (0, 0)
+    // (the 1.5 kHz table is 0 at n % 32 == 0), as is C's frame 0.
+    assert!((12_000..=12_001).contains(&r.b_frames), "{r:?}");
+    assert_eq!(r.d_frames, 3_000);
+}
+
+#[test]
+fn recovery_rejects_a_replay_a_resume_a_cut_and_noise() {
+    let reference = recovery_reference();
+    // A replayed period after A (stale audio after the underrun).
+    let mut v = reference.clone();
+    let replay: Vec<_> = recovery_program(1000, 0)[12_000..12_480].to_vec();
+    v.splice(24_000..24_000, replay);
+    assert!(check_recovery(&wav(&v)).is_err());
+    // B resuming after C.
+    let mut v = reference.clone();
+    let n = v.len() - 48;
+    v.splice(
+        n..n,
+        recovery_program(0, 1500).into_iter().skip(12_000).take(480),
+    );
+    assert!(check_recovery(&wav(&v)).is_err());
+    // A missing its tail.
+    let mut v = reference.clone();
+    v.drain(23_000..24_000);
+    assert!(check_recovery(&wav(&v)).is_err());
+    // B too short (stopped before 9,600 frames).
+    let mut v = recovery_program(1000, 0);
+    v.extend(recovery_program(0, 1500).into_iter().take(5_000));
+    v.extend(recovery_program(1500, 1000));
+    v.extend(recovery_program(1000, 1500).into_iter().take(3_000));
+    assert!(check_recovery(&wav(&v)).is_err());
+    // A sample off by one in C.
+    let mut v = reference.clone();
+    v[24_000 + 480 + 12_000 + 5_000].0 += 1;
+    assert!(check_recovery(&wav(&v)).is_err());
+}

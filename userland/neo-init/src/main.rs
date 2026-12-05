@@ -47,7 +47,7 @@
         feature = "socket-teardown-test",
         feature = "exit-codes-test",
         feature = "audio-playback-test",
-        feature = "audio-playback-test",
+        feature = "audio-recovery-test",
         feature = "mount-authority-test",
         feature = "arthur-store-test",
         feature = "user-copy-fault-test",
@@ -262,6 +262,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "audio-playback-test")]
 fn run_selected_scenario() -> i32 {
     audio_playback_tests::run()
+}
+
+#[cfg(feature = "audio-recovery-test")]
+fn run_selected_scenario() -> i32 {
+    audio_recovery_tests::run()
 }
 
 #[cfg(feature = "mount-authority-test")]
@@ -2193,6 +2198,7 @@ mod gpu_glass_slice6_tests {
     feature = "socket-teardown-test",
     feature = "exit-codes-test",
     feature = "audio-playback-test",
+    feature = "audio-recovery-test",
     feature = "mount-authority-test",
     feature = "arthur-store-test",
     feature = "user-copy-fault-test",
@@ -11587,6 +11593,154 @@ mod audio_playback_tests {
                 0
             }
             Err(code) => code,
+        }
+    }
+}
+
+/// OT-126 rung 1B, design §4.3 (underflow, STOP/restart, exit): program A
+/// plays whole and is starved into XRUN; an explicit START plays B, which
+/// is stopped mid-tone; C (a different program) plays whole and underruns;
+/// D is left running when this process exits. xtask matches the captured
+/// WAV against A, a prefix of B, C and a prefix of D, in that order, with
+/// nothing else but silence between them; the kernel checks the stream was
+/// torn down after the exit.
+#[cfg(feature = "audio-recovery-test")]
+mod audio_recovery_tests {
+    use super::*;
+    use libneo::audio_abi as abi;
+    use libneo::audio_fixture::{self as fixture, Program};
+    use libneo::{sys_audio_control, sys_audio_open, sys_audio_query, sys_audio_write};
+
+    const EAGAIN: i64 = -11;
+    const LIMIT: u64 = 50_000_000;
+
+    fn say(line: &str) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    fn config() -> [u8; abi::CONFIG_V1_SIZE] {
+        abi::encode_config(
+            abi::DIRECTION_PLAYBACK,
+            abi::Config {
+                rate_hz: 48_000,
+                channels: 2,
+                period_frames: 480,
+                period_count: 4,
+            },
+        )
+    }
+
+    fn find_cap() -> Option<u32> {
+        let mut bad = config();
+        bad[0] = 0;
+        (0..64).find(|&i| sys_audio_open(i, &bad) == -22)
+    }
+
+    fn q(s: u32, sel: u64) -> i64 {
+        sys_audio_query(s, sel)
+    }
+
+    fn check(code: i32, ok: bool) -> Result<(), i32> {
+        if ok { Ok(()) } else { Err(code) }
+    }
+
+    /// Write `p` from frame 0 up to `upto`, starting the stream once the
+    /// queue is full (or everything is written). Returns once all of it is
+    /// queued.
+    fn feed(s: u32, p: Program, upto: u32, code: i32) -> Result<(), i32> {
+        let mut buf = [0u8; 1920];
+        let mut next = 0;
+        let mut spins = 0;
+        let running = |s| q(s, abi::QUERY_STATE) == abi::State::Running as i64;
+        while next < upto {
+            let want = ((upto - next) as usize).min(480);
+            fixture::fill_program(p, next, &mut buf[..want * 4]);
+            let r = sys_audio_write(s, &buf[..want * 4]);
+            if r > 0 {
+                next += r as u32;
+                spins = 0;
+                continue;
+            }
+            check(code, r == EAGAIN)?;
+            if !running(s) {
+                check(code + 1, sys_audio_control(s, abi::ACTION_START) == 0)?;
+                continue;
+            }
+            spins += 1;
+            check(code + 2, spins < LIMIT)?;
+            libneo::sys_sched_yield();
+        }
+        if !running(s) {
+            check(code + 3, sys_audio_control(s, abi::ACTION_START) == 0)?;
+        }
+        Ok(())
+    }
+
+    fn wait(s: u32, code: i32, done: impl Fn(u32) -> bool) -> Result<(), i32> {
+        let mut spins = 0;
+        while !done(s) {
+            spins += 1;
+            check(code, spins < LIMIT)?;
+            libneo::sys_sched_yield();
+        }
+        Ok(())
+    }
+
+    fn run_inner() -> Result<(), i32> {
+        let cap = find_cap().ok_or(1)?;
+        let s = sys_audio_open(cap, &config());
+        check(2, s >= 0)?;
+        let s = s as u32;
+        let frames = fixture::SEGMENT_FRAMES as i64;
+
+        // A, whole, then nothing: the ring runs dry and the stream stops as
+        // an underrun.
+        feed(s, fixture::RECOVERY_A, fixture::SEGMENT_FRAMES, 10)?;
+        wait(s, 14, |s| q(s, abi::QUERY_STATE) == abi::State::Xrun as i64)?;
+        check(15, q(s, abi::QUERY_COMPLETED_FRAMES) == frames)?;
+        check(16, q(s, abi::QUERY_UNDERRUNS) == 1)?;
+        check(17, q(s, abi::QUERY_DISCONTINUITY) == 1)?;
+        // Stopped hardware stays stopped: XRUN needs an explicit START.
+        check(18, sys_audio_control(s, abi::ACTION_START) == EAGAIN)?;
+
+        // B: an explicit START, then STOP mid-tone.
+        feed(s, fixture::RECOVERY_B, fixture::RECOVERY_B_WRITTEN, 20)?;
+        wait(s, 24, |s| {
+            q(s, abi::QUERY_COMPLETED_FRAMES) >= frames + fixture::RECOVERY_B_STOP_AFTER as i64
+        })?;
+        check(25, sys_audio_control(s, abi::ACTION_STOP) == 0)?;
+        check(26, q(s, abi::QUERY_STATE) == abi::State::Stopped as i64)?;
+        let after_b = q(s, abi::QUERY_COMPLETED_FRAMES);
+        check(27, q(s, abi::QUERY_DISCONTINUITY) == 2)?;
+
+        // C, whole, then the second underrun. Nothing of B comes back.
+        feed(s, fixture::RECOVERY_C, fixture::SEGMENT_FRAMES, 30)?;
+        wait(s, 34, |s| q(s, abi::QUERY_STATE) == abi::State::Xrun as i64)?;
+        check(35, q(s, abi::QUERY_COMPLETED_FRAMES) == after_b + frames)?;
+        check(36, q(s, abi::QUERY_UNDERRUNS) == 2)?;
+        check(37, q(s, abi::QUERY_DISCONTINUITY) == 3)?;
+
+        // D: started, and left running when this process exits.
+        feed(s, fixture::RECOVERY_D, fixture::RECOVERY_D_WRITTEN, 40)?;
+        check(44, q(s, abi::QUERY_STATE) == abi::State::Running as i64)?;
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        match run_inner() {
+            Ok(()) => {
+                say("audio-recovery: a=underrun b=stopped c=underrun d=running-at-exit\n");
+                0
+            }
+            Err(code) => {
+                let mut line = alloc::string::String::new();
+                let _ = core::fmt::write(
+                    &mut line,
+                    format_args!("audio-recovery: failed step {code}\n"),
+                );
+                say(&line);
+                code
+            }
         }
     }
 }

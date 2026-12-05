@@ -243,10 +243,14 @@ fn sat_add(a: u64, b: u64) -> u64 {
 /// periods and fills every period it can, padding the rest with silence.
 ///
 /// Underrun (design §1.3): when a refill leaves the whole ring silent, the
-/// hardware is stopped before it reaches a period with nothing in it, the
-/// stream goes to XRUN, and only an explicit START (with two periods staged
-/// again) restarts it. Lost progress (more than a lap could have elapsed)
-/// is handled the same way rather than guessing which period is safe.
+/// hardware keeps running for one more period, a silent one, so the last
+/// real period drains out of the controller's FIFO and the codec; when that
+/// silent period completes, the hardware stops and the stream goes to XRUN
+/// (the underrun is counted then). XRUN therefore always means "stopped by
+/// an underrun", and only an explicit START (with two periods staged again)
+/// restarts it. Lost progress (more than a lap could
+/// have elapsed) stops at once instead, rather than guessing which period
+/// is safe.
 #[derive(Clone, Debug)]
 pub struct Queue {
     cfg: Config,
@@ -257,6 +261,9 @@ pub struct Queue {
     in_ring: [u32; SUPPORTED_PERIOD_COUNT as usize],
     /// The ring period the controller completes next.
     next: usize,
+    /// RUNNING with nothing real left in the ring: one silent period plays,
+    /// then the hardware stops (XRUN).
+    draining: bool,
     completed: u64,
     underruns: u64,
     overruns: u64,
@@ -288,6 +295,7 @@ impl Queue {
             staged: 0,
             in_ring: [0; SUPPORTED_PERIOD_COUNT as usize],
             next: 0,
+            draining: false,
             completed: 0,
             underruns: 0,
             overruns: 0,
@@ -301,6 +309,12 @@ impl Queue {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// Whether the hardware should be running (RUNNING, which includes the
+    /// silent period that drains before an underrun stop).
+    pub fn hardware_running(&self) -> bool {
+        self.state == State::Running
     }
 
     /// The ring period the controller completes next.
@@ -364,10 +378,17 @@ impl Queue {
     }
 
     /// The controller completed ring period `self.next`. Count its real
-    /// frames and decide what follows. `None` when not running.
+    /// frames and decide what follows. `None` when the hardware is stopped.
     pub fn period_done(&mut self) -> Option<Step> {
         if self.state != State::Running {
             return None;
+        }
+        if self.draining {
+            // The silent period after the last real one has played: stop.
+            self.draining = false;
+            self.underrun();
+            self.next = 0;
+            return Some(Step::StopUnderrun);
         }
         let p = self.next;
         self.completed = sat_add(self.completed, self.in_ring[p] as u64);
@@ -376,8 +397,9 @@ impl Queue {
         self.in_ring[p] = take;
         self.next = (p + 1) % self.cfg.period_count as usize;
         if self.in_ring.iter().all(|&f| f == 0) {
-            self.underrun();
-            return Some(Step::StopUnderrun);
+            // Silence from here on: let one silent period play so the last
+            // real one drains, then stop as an underrun.
+            self.draining = true;
         }
         Some(Step::Refill(Refill {
             period: p,
@@ -392,12 +414,13 @@ impl Queue {
             self.in_ring = [0; SUPPORTED_PERIOD_COUNT as usize];
             self.underrun();
         }
+        self.draining = false;
+        self.next = 0;
     }
 
     fn underrun(&mut self) {
         self.underruns = sat_add(self.underruns, 1);
         self.discontinuity = sat_add(self.discontinuity, 1);
-        self.next = 0;
         self.state = State::Xrun;
     }
 
@@ -407,6 +430,7 @@ impl Queue {
         if self.state == State::Failed {
             return;
         }
+        self.draining = false;
         if self.staged != 0 || self.in_ring.iter().any(|&f| f != 0) {
             self.discontinuity = sat_add(self.discontinuity, 1);
         }
@@ -418,6 +442,7 @@ impl Queue {
 
     /// The device failed or was quarantined: nothing more plays or stages.
     pub fn fail(&mut self) {
+        self.draining = false;
         self.staged = 0;
         self.in_ring = [0; SUPPORTED_PERIOD_COUNT as usize];
         self.state = State::Failed;

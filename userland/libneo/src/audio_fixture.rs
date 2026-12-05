@@ -88,3 +88,75 @@ pub fn fill(start: u32, out: &mut [u8]) -> usize {
     }
     frames
 }
+
+/// A tone on one channel of a recovery-cell program.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum Tone {
+    Silent,
+    Hz1000,
+    Hz1500,
+}
+
+/// One 24,000-frame program of the recovery cell (`audio_hda_recovery`):
+/// a tone per channel, with the same 5 ms ramps at both ends. Frame `n`'s
+/// phase is `n` within the program.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Program {
+    pub left: Tone,
+    pub right: Tone,
+}
+
+/// The recovery cell's schedule (design §4.3, underflow and STOP/restart):
+/// A plays whole and is starved into an underrun; B is stopped mid-tone; C
+/// (a different program from B) plays whole and underruns; D is left
+/// running when the process exits.
+pub const RECOVERY_A: Program = Program {
+    left: Tone::Hz1000,
+    right: Tone::Silent,
+};
+pub const RECOVERY_B: Program = Program {
+    left: Tone::Silent,
+    right: Tone::Hz1500,
+};
+pub const RECOVERY_C: Program = Program {
+    left: Tone::Hz1500,
+    right: Tone::Hz1000,
+};
+pub const RECOVERY_D: Program = Program {
+    left: Tone::Hz1000,
+    right: Tone::Hz1500,
+};
+/// B is written up to this many frames and stopped once this many have
+/// completed (so 9,600..=14,400 frames of B can be heard).
+pub const RECOVERY_B_WRITTEN: u32 = 14_400;
+pub const RECOVERY_B_STOP_AFTER: u32 = 9_600;
+/// D is written up to this many frames before the process exits.
+pub const RECOVERY_D_WRITTEN: u32 = 9_600;
+
+fn tone(t: Tone, n: u32) -> i16 {
+    match t {
+        Tone::Silent => 0,
+        Tone::Hz1000 => TONE_1000[(n % 48) as usize],
+        Tone::Hz1500 => TONE_1500[(n % 32) as usize],
+    }
+}
+
+/// Frame `n` of `p` (silence past 24,000).
+pub fn program_frame(p: Program, n: u32) -> (i16, i16) {
+    if n >= SEGMENT_FRAMES {
+        return (0, 0);
+    }
+    let e = envelope(n);
+    (shaped(tone(p.left, n), e), shaped(tone(p.right, n), e))
+}
+
+/// Fill `out` (whole frames) with `p` from frame `start`.
+pub fn fill_program(p: Program, start: u32, out: &mut [u8]) -> usize {
+    let frames = out.len() / 4;
+    for (i, chunk) in out.chunks_exact_mut(4).enumerate() {
+        let (l, r) = program_frame(p, start + i as u32);
+        chunk[0..2].copy_from_slice(&l.to_le_bytes());
+        chunk[2..4].copy_from_slice(&r.to_le_bytes());
+    }
+    frames
+}

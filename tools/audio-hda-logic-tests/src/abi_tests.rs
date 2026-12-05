@@ -223,7 +223,7 @@ fn refill(period: usize, frames: u32) -> Option<Step> {
 }
 
 #[test]
-fn completed_frames_count_only_real_audio_and_underrun_stops() {
+fn completed_frames_count_only_real_audio_and_underrun_drains_then_stops() {
     let mut q = Queue::new(supported());
     q.commit_write(1920);
     q.start().unwrap();
@@ -241,22 +241,32 @@ fn completed_frames_count_only_real_audio_and_underrun_stops() {
     }
     assert_eq!(q.query(QUERY_COMPLETED_FRAMES), Ok(1920));
     // Period 0 (refilled with the fifth period) plays, and its refill
-    // leaves nothing real in the ring: stop before silence plays.
-    assert_eq!(q.period_done(), Some(Step::StopUnderrun));
+    // leaves nothing real in the ring: the hardware runs one more (silent)
+    // period so the last real one drains; the stream still reads RUNNING.
+    assert_eq!(q.period_done(), refill(0, 0));
     assert_eq!(q.query(QUERY_COMPLETED_FRAMES), Ok(2400));
+    assert_eq!(q.state(), State::Running);
+    assert!(q.hardware_running());
+    assert_eq!(q.query(QUERY_UNDERRUNS), Ok(0));
+    // START while that silent period plays is a no-op; data staged now is
+    // kept for after the stop.
+    q.commit_write(960);
+    assert_eq!(q.start(), Ok(None));
+    // The silent period completes: stop, XRUN, the underrun counted.
+    assert_eq!(q.period_done(), Some(Step::StopUnderrun));
     assert_eq!(q.state(), State::Xrun);
+    assert!(!q.hardware_running());
     assert_eq!(q.query(QUERY_UNDERRUNS), Ok(1));
     assert_eq!(q.query(QUERY_DISCONTINUITY), Ok(1));
+    assert_eq!(q.query(QUERY_COMPLETED_FRAMES), Ok(2400));
+    assert_eq!(q.staged(), 960);
     // Stopped hardware completes nothing.
     assert_eq!(q.period_done(), None);
     // An explicit START, with two periods staged, restarts it.
-    q.commit_write(480);
-    assert_eq!(q.start(), Err(AbiError::Again));
-    q.commit_write(480);
     let plan = q.start().unwrap().unwrap();
     assert_eq!(plan.map(|r| r.frames), [480, 480, 0, 0]);
     assert_eq!(q.state(), State::Running);
-    assert_eq!(q.query(QUERY_UNDERRUNS), Ok(1));
+    assert_eq!(q.next_period(), 0);
 }
 
 #[test]
@@ -266,9 +276,13 @@ fn a_short_final_period_plays_before_the_underrun() {
     q.start().unwrap();
     assert_eq!(q.period_done(), refill(0, 0));
     assert_eq!(q.period_done(), refill(1, 0));
-    // Period 2 held the 100-frame tail; its refill empties the ring.
-    assert_eq!(q.period_done(), Some(Step::StopUnderrun));
+    // Period 2 held the 100-frame tail; its refill empties the ring, and
+    // the next (silent) period drains before the stop.
+    assert_eq!(q.period_done(), refill(2, 0));
+    assert_eq!(q.state(), State::Running);
     assert_eq!(q.query(QUERY_COMPLETED_FRAMES), Ok(1060));
+    assert_eq!(q.period_done(), Some(Step::StopUnderrun));
+    assert_eq!(q.state(), State::Xrun);
 }
 
 #[test]
