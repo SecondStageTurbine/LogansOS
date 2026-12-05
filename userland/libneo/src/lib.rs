@@ -1660,14 +1660,20 @@ pub fn sys_power(action: u64) -> i64 {
 /// OT-126 rung 1B: open a playback stream from the playback cap `cap` with
 /// an `AudioConfigV1`. The new stream handle, or `ENOTSUP` / `EINVAL` /
 /// `EBUSY` / `ENODEV` / `EPERM` / `EBADF`; `ENOSYS` without `audio-hda`.
+///
+/// The audio calls require every unused argument register to be zero, so
+/// these wrappers pass all six (`raw3` leaves r10, r8 and r9 as they were).
 pub fn sys_audio_open(cap: u32, config: &[u8; audio_abi::CONFIG_V1_SIZE]) -> i64 {
     // SAFETY: the kernel reads exactly 32 bytes from `config`.
     unsafe {
-        raw3(
+        raw6(
             audio_abi::SYS_AUDIO_OPEN,
             cap as u64,
             config.as_ptr() as u64,
             config.len() as u64,
+            0,
+            0,
+            0,
         )
     }
 }
@@ -1677,11 +1683,14 @@ pub fn sys_audio_open(cap: u32, config: &[u8; audio_abi::CONFIG_V1_SIZE]) -> i64
 pub fn sys_audio_write(stream: u32, pcm: &[u8]) -> i64 {
     // SAFETY: the kernel reads at most `pcm.len()` bytes (whole frames).
     unsafe {
-        raw3(
+        raw6(
             audio_abi::SYS_AUDIO_WRITE,
             stream as u64,
             pcm.as_ptr() as u64,
             (pcm.len() / 4) as u64,
+            0,
+            0,
+            0,
         )
     }
 }
@@ -1690,13 +1699,33 @@ pub fn sys_audio_write(stream: u32, pcm: &[u8]) -> i64 {
 /// [`audio_abi::ACTION_STOP`].
 pub fn sys_audio_control(stream: u32, action: u64) -> i64 {
     // SAFETY: two scalars; no user memory.
-    unsafe { raw3(audio_abi::SYS_AUDIO_CONTROL, stream as u64, action, 0) }
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_CONTROL,
+            stream as u64,
+            action,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
 /// One of the `audio_abi::QUERY_*` selectors.
 pub fn sys_audio_query(stream: u32, selector: u64) -> i64 {
     // SAFETY: two scalars; no user memory.
-    unsafe { raw3(audio_abi::SYS_AUDIO_QUERY, stream as u64, selector, 0) }
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_QUERY,
+            stream as u64,
+            selector,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
 /// OT-61 C2.2: the caller's memory account. A `mem-quota` kernel only.

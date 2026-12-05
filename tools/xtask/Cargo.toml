@@ -26,6 +26,8 @@ blake3 = { version = "1.8.2", default-features = false }
 # against its `.cargo-checksum.json`. Already in the workspace lock (kernel,
 # ai-ops-tests); `default-features = false` for the same reason as blake3.
 sha2 = { version = "0.10", default-features = false }
+# OT-126 rung 1B: the playback cell's WAV oracle (no dependencies of its own).
+audio-wav-oracle = { path = "../audio-wav-oracle" }
 # OT-87 R4.2: the ESP templates (THINK §4.3), formatted on the host. Vendored
 # (third_party/fatfs/VENDORED.md); no `chrono`: the builder stamps a fixed
 # time, so a template build is reproducible.

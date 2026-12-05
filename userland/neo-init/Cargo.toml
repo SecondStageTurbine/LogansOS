@@ -435,6 +435,10 @@ user-copy-bounds-test = []
 socket-teardown-test = []
 # OT-91: the exit_codes_bounded scenario.
 exit-codes-test = []
+# OT-126 rung 1B: the audio playback fixture (the kernel's
+# `neo-test-audio-hda-playback`): the ABI refusals, then the 2.000 s tone
+# program through the public syscalls, then close and revoke.
+audio-playback-test = []
 # Dexter #187 item 3a: the mount_authority scenario.
 mount-authority-test = []
 # The `.arthur` gate's scenario (arthur_store_gate).

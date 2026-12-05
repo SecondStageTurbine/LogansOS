@@ -2853,6 +2853,7 @@ name = "xtask"
 version = "0.0.1"
 dependencies = [
  "action-log-core",
+ "audio-wav-oracle",
  "blake3",
  "fatfs",
  "settings-core",
