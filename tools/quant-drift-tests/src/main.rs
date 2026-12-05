@@ -29,6 +29,12 @@ const HIDDEN_DUMP_MAGIC: &[u8; 4] = b"QDLH";
 const LOGIT_DUMP_VERSION: u32 = 1;
 
 fn main() -> ExitCode {
+    // Decide AVX2 once, the way the kernel's census does at boot. Without it
+    // every matmul call re-runs CPUID (`Avx2Decision::Undecided`), and CPUID
+    // exits to the hypervisor in a VM: the 1.5B ran ~25 s/token that way. The
+    // decision picks the same kernel the per-call check would, so outputs are
+    // unchanged.
+    quant_drift_tests::ops::qk_matmul::init_avx2_decision();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first() else {
         print_help();
