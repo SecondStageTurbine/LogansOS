@@ -158,6 +158,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-113 | **A mount's writable state flipped by one thread while mutations run on others** (OT-100 R3, 2026-11-12; tightened by #110's review). The drain worker, a foreground `fsync`, or the user's switch finds the volume lost while mutations on other CPUs are past their writable check: an Acquire/Release flag alone still lets an admitted mutation, a drain already waiting for its lock, or a direct large write reach the device after the flip | NeoFS (`NeoFsBlockCache::lost`, `pass_locked`, `with_io`, `lose_locked`, `NeoFsState::is_writable`), the persistence volume's read-only flip (THINK-2026-11-10 §4.2) | **Guard: the loss is decided only while holding the cache's `drain` lock, and every device write of the mount (each drain pass: worker, foreground, shutdown; each large-write chunk and flush) holds that lock and checks the loss after taking it. A failed pass or chunk latches the loss under the same hold. Guarantee: once a flip has returned, zero writes or flushes of that mount reach the device, a superblock included; a mutation admitted before it may stage blocks in the cache, which no pass writes; `fsync` then refuses** | **Yes: `usb_persist_flip_race_user` and `usb_persist_flip_race_failure` (4 CPUs, a healthy stick, a small create and a 128 KiB large write held past admission, then the user switch or a failing foreground `fsync`; a partition-side counter shows `writes_after_flip=0`), `usb_persist_unplug_midwrite` (lost exactly once, boot 2 mounts the last commit), `persist-logic-tests` `the_classifier`** |
 | CP-115 | **A lock on another CPU taken from an interrupt handler, then held for slow work** (OT-tick-1, #102 review, 2026-12-04). An ISR that `try_lock`s another CPU's scheduler lock cannot deadlock, but if it then prints (serial is slow), formats or allocates while holding it, that CPU spins for its own lock for milliseconds behind the ISR: the latency it adds can be the very gap being measured | Test diagnostics run from the timer tick (`scheduler::tick_diag_dump`, `neo-test-tick-diag`); any ISR-side reader of per-CPU scheduler state | **Guard: try, never wait (a busy lock is reported, not waited on); under the lock, only copy fixed-size values into a stack buffer (bounded rows, a count of the rest); release the lock, then print. Accepted from the tick only for test-only diagnostics** | **Review item (the copy-then-print shape is checkable by reading: no print, format or allocation between `try_lock` and the guard's drop); `tick_preempt_ring3` runs it at SMP=4** |
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
+| CP-117 | **Authority checked at lookup, used after the revoke returned** (OT-126 rung 1B, 2026-12-05). A syscall copies a handle's object out of the table (a transient `Arc`), then works outside the table lock; a revoke on another CPU removes the handle and returns, and the syscall then publishes through its copy. The object's lifetime is not its authority | Any handle whose object a syscall uses after dropping the table lock (streams, sockets, pipes) | **Designed out (audio streams):** table membership carries the count; the last removal clears ALIVE and waits out any publish already in its IF-off window; a publish starts only while ALIVE. No lock in the release path (CP-37), no hardware (the service stops the converter) | **Yes (`audio_hda_playback`: the stream revoked, then the cap above a second stream granted to another process: every later write and query is EBADF in both)** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. The bank has entries up to CP-112; #110 adds CP-113 and #115 adds CP-114 when they land.
 
@@ -4945,3 +4946,30 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **The general rule.** A boot probe publishes; threads start from the post-scheduler section of `_kernel_start`.
   Between the two, an interrupt source must be either off or self-masking.
 - **Source.** Ours. The touchpad (`touchpad::start_service`) and the USB port service already follow it.
+
+### CP-117 — Authority checked at lookup, used after the revoke returned
+
+- **Shape.** A syscall looks a handle up under the table lock, clones its object (`Arc`) and drops the lock, then
+  does slow work (a user copy, a wait for another lock). Meanwhile a revoke on another CPU removes the handle and
+  returns. The syscall still holds a live object and publishes through it: data that the revoker believes can no
+  longer arrive does arrive. Object lifetime (the `Arc`) is not authority, and a check at lookup is stale by the time
+  of use.
+- **The trap inside the fix.** Revalidating under the driver's lock in the release path looks natural, but the
+  release path (`Detached`'s) runs with interrupts off while the driver lock's holders run with interrupts on: a
+  holder preempted on the same CPU never gets back to release it (CP-37). And a revoke must not touch hardware
+  under `CAP_GRAPH` (design §3.3).
+- **Guard (audio streams, OT-126 rung 1B).** Table membership carries a count (`retain_audio` / `release_audio`, the
+  pipe and GEM `handle_count` model); a transient copy carries none. The last removal calls `AudioStream::kill`:
+  clear ALIVE, then wait until no publish is in its window. A publish (`AudioStream::publish`) runs with interrupts
+  off, enters only while ALIVE (a compare-and-swap that also counts it), and does one bounded copy into staging, under
+  the driver lock it already held. So a publish either completed before the revoke returned or never happens; the
+  wait is bounded by one copy on another CPU and takes no lock (no CP-2: the publisher can't be on this CPU, which
+  has interrupts off). The service thread notices the dead stream and stops the converter within one pass.
+- **Discriminator.** `audio_hda_playback`: after the stream is revoked its write and query are EBADF; a second stream
+  granted (without CONTROL) to another process loses its authority there when the playback cap above it is revoked,
+  and the kernel then finds both streams torn down and the converter stopped. `audio_hda_recovery`: a process exiting
+  with its stream running tears it down the same way.
+- **The general rule.** Use after lookup must re-prove authority at the point of publication, in a window the revoke
+  waits out, without taking a lock the revoke's context can't safely spin on.
+- **Source.** Ours (design §3.3 asked for the linearization; the shape is the classic TOCTOU between capability check
+  and use).
