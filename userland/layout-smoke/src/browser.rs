@@ -28,8 +28,10 @@
 //! 5. It logs the frame's FNV-1a hash over its RGB bytes, row by row, and
 //!    commits the frame (serial 2). The WM presents a shown client's commit
 //!    before replying, so after the reply the page is on screen. The
-//!    scenario hashes the screen's client rect the same way, and the two
-//!    must match.
+//!    scenario checks every pixel of the screen's client rect (except under
+//!    the pointer's arrow) against the hand-derived frame, and this hash
+//!    against the same hash of that frame, computed in xtask
+//!    (`check_browser_capture`).
 //!
 //! The browser never presents: the WM does. After the handshake it answers
 //! the WM's `K` (keyboard handed over) with `D`, as the probe app does, and
