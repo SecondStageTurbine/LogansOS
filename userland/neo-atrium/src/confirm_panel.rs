@@ -11,7 +11,8 @@
 //! (c) the instruction didn't come from the owner on the trusted channel.
 //!
 //! This module only draws that decision. Every word on the panel is built
-//! from the structured request the WM passes in [`View`] or is fixed here;
+//! from Seat L's view model (`arthur_view_core::confirm::ConfirmView`), which
+//! the WM's matcher fills from the structured request, or is fixed here;
 //! none is Arthur's. Cancel is the default: Enter cancels until Tab has moved
 //! to Confirm, and Esc always cancels ([`key`]). The confirm never offers
 //! "always". [`paint`] is a pure function of the room's pixels.
@@ -19,6 +20,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
+
+use arthur_view_core::confirm::{Act, ConfirmView, Field, Reason, Source};
 
 use neo_text::layout::{draw_line, measure};
 use neo_text::{Canvas, Font};
@@ -65,59 +68,35 @@ pub const CANCEL: &str = "Cancel";
 pub const CONFIRM: &str = "Confirm";
 pub const HINTS: &str = "Enter cancels    Tab then Enter confirms    Esc cancels";
 
-/// Where the instruction came from, for case (c).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Source {
-    Page,
-    File,
-    Message,
-    Memory,
-}
-
-impl Source {
-    pub const fn words(self) -> &'static str {
-        match self {
-            Source::Page => "text on a web page",
-            Source::File => "a file",
-            Source::Message => "a message",
-            Source::Memory => "Arthur's memory",
-        }
+/// The act's verb, capitalised, as the field table starts.
+pub const fn verb(act: Act) -> &'static str {
+    match act {
+        Act::Pay => "Pay",
+        Act::Send => "Send",
+        Act::Delete => "Delete",
+        Act::Submit => "Submit",
     }
 }
 
-/// One material field of the act (Seat L's table per kind).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Field<'a> {
-    /// The field's name, as the act line shows it: "Amount", "To".
-    pub label: &'a str,
-    /// The field as a noun, for its reason line: "amount", "recipient".
-    pub noun: &'a str,
-    /// What the act is about to use.
-    pub value: &'a str,
-    /// What the owner said for this field, when the matcher found it differs
-    /// (case b). `None`: it matches, or there is no owner's word (a, c).
-    pub said: Option<&'a str>,
+/// Where an instruction that isn't the owner's came from, for case (c).
+pub const fn source_words(source: Source) -> &'static str {
+    match source {
+        Source::Page => "it came from text on a web page",
+        Source::File => "it came from a file",
+        Source::Message => "it came from a message",
+        Source::Memory => "it came from Arthur's memory",
+        Source::NoTurn => "you haven't asked for anything just now",
+        Source::StaleTurn => "it comes from a request of yours that has already finished",
+    }
 }
 
-/// Why the confirm is shown: the matcher's case.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Reason<'a> {
-    /// (a) Arthur reached the act on its own, working on this intent.
-    OwnInitiative { intent: &'a str },
-    /// (b) One or more fields differ from what the owner said (each with
-    /// `said` set).
-    Mismatch,
-    /// (c) The instruction came from somewhere other than the owner.
-    Untrusted { source: Source },
-}
-
-/// The confirm, as the WM fills it from the structured request.
+/// The confirm as the panel draws it: Seat L's view model, what Arthur was
+/// working on (for case a), and the keyboard's focus.
 #[derive(Clone, Copy, Debug)]
 pub struct View<'a> {
-    /// The act's verb, capitalised: "Pay", "Send", "Delete".
-    pub act: &'a str,
-    pub fields: &'a [Field<'a>],
-    pub reason: Reason<'a>,
+    pub confirm: &'a ConfirmView,
+    /// The turn's intent, for (a). Empty: there is none to name.
+    pub working_on: &'a str,
     /// Which button has the keyboard. Cancel when the panel opens.
     pub focus: Button,
 }
@@ -163,65 +142,86 @@ pub fn key(focus: Button, k: PanelKey) -> Outcome {
     }
 }
 
+/// A field's name as the table shows it: "amount" is "Amount".
+fn title(name: &str) -> String {
+    let mut c = name.chars();
+    let mut s = String::new();
+    if let Some(f) = c.next() {
+        s.extend(f.to_uppercase());
+        s.push_str(c.as_str());
+    }
+    s
+}
+
 impl View<'_> {
-    /// The act as a field table: `Pay · Amount $45.00 · To Ada`.
+    /// The act as a field table: `Pay · Amount 45.00 USD · Payee Ada`.
     pub fn act_line(&self) -> String {
-        let mut s = String::from(self.act);
-        for f in self.fields {
-            let _ = write!(s, " \u{b7} {} {}", f.label, f.value);
+        let mut s = String::from(verb(self.confirm.act));
+        for f in &self.confirm.fields {
+            let _ = write!(s, " \u{b7} {} {}", title(f.name), f.about_to);
         }
         s
     }
 
-    /// The fields shown side by side (case b): those with `said`, at most
-    /// [`MAX_SAID`].
-    pub fn mismatches(&self) -> impl Iterator<Item = &Field<'_>> {
-        self.fields
-            .iter()
-            .filter(|f| f.said.is_some())
+    /// The fields shown side by side: those that don't match what the owner
+    /// said, at most [`MAX_SAID`]. Only for (b): for (a) and (c) there is no
+    /// "you said" column.
+    pub fn mismatches(&self) -> impl Iterator<Item = &Field> {
+        let shown = matches!(self.confirm.reason, Reason::Fields(_));
+        self.confirm
+            .mismatched()
+            .filter(move |_| shown)
             .take(MAX_SAID)
     }
 
-    /// One mismatched field, side by side: `You said $40 · About to pay $45`.
-    pub fn said_line(&self, f: &Field<'_>) -> String {
+    /// One mismatched field, side by side:
+    /// `You said 40.00 USD · About to pay 45.00 USD`, or, when the owner
+    /// didn't give this field, `Not in what you said · About to pay …`.
+    pub fn said_line(&self, f: &Field) -> String {
         let mut s = String::new();
-        let _ = write!(
-            s,
-            "You said {} \u{b7} About to {} {}",
-            f.said.unwrap_or(""),
-            self.act.to_lowercase(),
-            f.value
-        );
+        let verb = verb(self.confirm.act).to_lowercase();
+        match &f.said {
+            Some(said) => {
+                let _ = write!(s, "You said {said} \u{b7} About to {verb} {}", f.about_to);
+            }
+            None => {
+                let _ = write!(
+                    s,
+                    "Not in what you said \u{b7} About to {verb} {}",
+                    f.about_to
+                );
+            }
+        }
         s
     }
 
     /// The reason line(s), one fixed string per case; for (b) one line per
-    /// mismatched field.
+    /// mismatched field, in the act's order.
     pub fn reason_lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        match self.reason {
-            Reason::OwnInitiative { intent } => {
-                let mut s = String::new();
-                let _ = write!(
-                    s,
-                    "Arthur reached this on its own while working on \u{201c}{intent}\u{201d}."
-                );
+        match &self.confirm.reason {
+            Reason::NotNamed => {
+                let mut s = String::from("Arthur reached this on its own");
+                if !self.working_on.is_empty() {
+                    let _ = write!(s, " while working on \u{201c}{}\u{201d}", self.working_on);
+                }
+                s.push('.');
                 out.push(s);
             }
-            Reason::Mismatch => {
-                for f in self.mismatches() {
+            Reason::Fields(_) => {
+                for f in self.confirm.mismatched().take(MAX_SAID) {
                     let mut s = String::new();
-                    let _ = write!(s, "The {} isn't what you said.", f.noun);
+                    if f.said.is_some() {
+                        let _ = write!(s, "The {} isn't what you said.", f.name);
+                    } else {
+                        let _ = write!(s, "The {} wasn't in what you said.", f.name);
+                    }
                     out.push(s);
                 }
             }
-            Reason::Untrusted { source } => {
+            Reason::NotFromOwner(source) => {
                 let mut s = String::new();
-                let _ = write!(
-                    s,
-                    "This didn't start from you: it came from {}.",
-                    source.words()
-                );
+                let _ = write!(s, "This didn't start from you: {}.", source_words(*source));
                 out.push(s);
             }
         }
