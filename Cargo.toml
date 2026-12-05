@@ -75,6 +75,8 @@ members = [
     "tools/pq-logic-tests",
     # OT-129 rung 2a: host tests and the byte oracle for signed-manifest-core.
     "tools/signed-manifest-tests",
+    # OT-129 rung 2a: the host signer for signed-manifest-core.
+    "tools/neo-sign",
     "tools/lapic-timer-logic-tests",
     "tools/acpi-timer-logic-tests",
     "tools/dma-isolation-logic-tests",
