@@ -18,6 +18,8 @@
 //! controller the gate uses (it stops fetching commands when the response
 //! count is reached, until RINTFL is written back).
 
+extern crate alloc;
+
 // The kernel's logic files are included whole; the host tests do not call
 // every item the kernel does (a label, a helper the driver uses directly).
 #[allow(dead_code)]
@@ -32,8 +34,15 @@ mod audio_admit_logic;
 #[path = "../../../kernel/src/drivers/audio/abi_logic.rs"]
 mod abi_logic;
 
+#[allow(dead_code)]
+#[path = "../../../kernel/src/drivers/audio/codec_logic.rs"]
+mod codec_logic;
+
 #[cfg(test)]
 mod abi_tests;
+
+#[cfg(test)]
+mod codec_tests;
 
 #[cfg(test)]
 mod model;
