@@ -12,12 +12,19 @@ driver's loader rung.
 xHCI, with 128 pages (512 KiB); the RTL8125 asks for 64. Every connectivity device then shares one VT-d
 fence domain (`DID_FENCE`) that maps that whole arena.
 
-The BE211 needs, page-rounded (ledger, `dma_ledger_logic::first_rungs` over the pinned firmware):
+The BE211 needs, page-rounded (ledger, `dma_ledger_logic::first_rungs` over the pinned firmware).
+The RX buffer count follows the reference driver's accounting, as reconciled after relay 511: N − 1
+on the default queue, plus 6 per RX queue in the background allocator.
 
 | Configuration | Peak | Of which freed at ALIVE | Buddy block |
 |---|---|---|---|
-| first rungs, 512 RX buffers | 1077 pages (4.2 MiB) | 293 pages (the boot image and IML) | order 11, 8 MiB |
-| reference parity, 8192 RX buffers | 8795 pages (34.4 MiB) | 293 pages | order 14, 64 MiB |
+| **reference parity, one RX queue (the justified default)** | 8800 pages (34.4 MiB) | 293 pages (the boot image and IML) | **order 14, 64 MiB** |
+| reference upper bound, 16 RX queues | 9505 pages (37.1 MiB) | 293 pages | order 14, 64 MiB |
+| conditional: 512 RX buffers, one queue | 1082 pages (4.2 MiB) | 293 pages | order 11, 8 MiB |
+
+The 512 row is **not justified for use** (relay 511 finding 4; trap R5). No source and no hardware
+run shows that this firmware accepts a 512-entry completion ring. The design sizes from the parity
+row.
 
 Association adds one TX queue (about 12 pages plus frame buffers). Growing the shared arena to fit
 would work arithmetically, but it has two costs. Every connectivity device would reach the Wi-Fi
@@ -49,8 +56,9 @@ one `Arena` type (C) becomes a no-feature consolidation build with its own gate.
 way round. It is called at driver bind, only when the BE211 is present and the driver feature is on.
 An image without the feature has no Wi-Fi arena.
 
-- **Size:** order 11 (8 MiB) for the first rungs. Parity (order 14) only if R5 (the small RX ring)
-  fails on silicon.
+- **Size:** order 14 (64 MiB), from the parity row. A smaller arena (order 11, 8 MiB) only after a
+  source or a Zenbook run shows that the firmware accepts a 512-entry RX ring (trap R5). That run
+  would be a deliberate experiment with its own discriminator, not a default.
 - **Timing:** reserve at bind, early in boot (just after VT-d init), while large blocks are still
   free. If the block can't be had, the driver refuses to start and prints why. Governance is
   untouched (I-14(b)), and xHCI keeps its arena.
@@ -90,7 +98,7 @@ never added to `DID_WIFI`.
   can be built only from a Wi-Fi-arena address.
 - **(c2) Hardware fence.** `DID_WIFI` maps only the Wi-Fi arena. An errant device DMA faults in the
   IOMMU and is drained by the existing bounded fault path.
-- **The cost to the AI side.** 8 MiB (64 MiB at parity) of contiguous memory leaves the general pool
+- **The cost to the AI side.** 64 MiB (8 MiB only if R5 is ever proven) of contiguous memory leaves the general pool
   for as long as the driver runs. The residency daemon and the memory quota must see it as reserved
   memory, not discover it. The loader rung finds out how the graphics arena is accounted today and
   does the same, or says why it can't; this note doesn't claim either way.
@@ -110,7 +118,8 @@ never added to `DID_WIFI`.
 - **R12. The Wi-Fi function under a unit we don't drive.** If 00:14.3 falls under a DRHD that isn't
   the one translation was enabled on, the context-entry write does nothing.
   - *Discriminator:* `fence_wifi_source_id` reads back the context entry and refuses on a mismatch.
-- **R13. Late reservation fails from fragmentation.** An order-11 block taken late in boot can fail.
+- **R13. Late reservation fails from fragmentation.** An order-14 (64 MiB) block taken late in boot
+  can fail.
   - *Discriminator:* the refusal line names the order. The fix is an earlier reservation, not a
     smaller arena below the ledger's peak.
 
