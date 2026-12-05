@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-05 00:25 UTC, `main` @ `e5bd8a3d` (+ this file).
+**Last updated:** 2026-12-05 02:25 UTC, `main` @ `782d3ae2` (+ this file).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -119,10 +119,9 @@ Dispatch the next the moment the previous lands:
 | PR | Lane | Head | State |
 |---|---|---|---|
 | #134 | OT-127 I5a latency baseline | `0fc343ad` | **Cleared** (Dexter 449; his three notes applied, accepted by the PM without a re-check). Rebased on #133, 4 shards green (run 47437439169). In the landing queue after #108. Baseline on the CI runner under emulation: p50 117 ms, p99 119 ms. |
-| #152 | OT-61 vendored-table check | `a485d7a2` | **Batch gate running: run 47453584266** (base `e5bd8a3d`, batch `152`). Cleared (Atlas 456). Next: #151, #108, #140, #142, #134. |
 | #138 | OT-125 A0a | `e0983e23` | **Fixing, round 5** (Chad 497): permission delivery is bounded, but image A's general `reply_send` still blocks forever on any reply (e.g. `OP_PERMISSION_DONE`), so the lock can still be held. Make every WM-to-Arthur send in image A bounded and lock-serving. Dexter 496 PASS on round 4. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
-| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Cleared** (Janus 475; body edited 21:48 UTC). In the landing queue, batch of one. One stale code comment (`desktop_session.rs:3372-3374`) is fixed in Seat J's next neo-init PR. |
+| #108 | A3p, the WM's parked loop (Seat J carries it) | `e659885c` | **Batch gate running: run 47467086451** (base `782d3ae2`, batch `108`). Cleared. Next: #140, #142+#163 (quick, shared), #143, #134, #139, #171, #155, #151 once rebased. |
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
@@ -130,7 +129,7 @@ Dispatch the next the moment the previous lands:
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
 | #168, #169, #170 | OT-123 EHCI E1 (controller), E2 (high-speed hubs), E3 (split transactions); stacked drafts (Seat K) | `014b2eee`, `dc1ab1e6`, `c4117414` | E1's full tier running. Reviews queued as each is green; each rebases as the one below lands. No QEMU coverage of the hub or split path; the first proof is the Lenovo. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
-| #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
+| #151 | OT-61 S3a | `51c6cff4` | Cleared, but it no longer merges onto main after #152 (the one-line overlap). Seat D rebases; then its full tier and back in the queue. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
 | #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared** (Janus 503). Lands once its full tier (run 47454413816) is green. |
