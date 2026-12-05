@@ -431,6 +431,12 @@ audio-hda = ["tick-sleep", "dma-isolation"]
 # neo-test playback fixture pulls it (PM decision, 2026-12-05): no product
 # process gets audio authority in this rung.
 audio-playback-root = ["audio-hda"]
+# OT-126 R2A, PM decision A (2026-12-05): the Lenovo bring-up image. The
+# playback root goes only to neo-init's fixed bring-up step (its
+# `audio-bringup` feature), which plays the R2 acceptance program and
+# closes the root before anything else starts. Forbidden alongside
+# `product` (main.rs compile_error!): no image a user runs holds the root.
+audio-bringup = ["audio-hda", "audio-playback-root", "fb-progress-console"]
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
 verbose-boot = []
@@ -1062,6 +1068,9 @@ neo-test-audio-hda-playback-arena = ["neo-test-audio-hda-playback"]
 # recorded), the two-CPU write/revoke race, and START after a failed unmute.
 # Kernel-side, through the real cap graph; needs CPUs 1 and 2 (NEO_SMP>=3).
 neo-test-audio-hda-revoke = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
+# OT-126 R2A: the bring-up step on QEMU (three repeats, then the root
+# closed); the kernel checks the counts and that the root is gone.
+neo-test-audio-hda-bringup = ["neo-test", "audio-bringup", "vtd"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail

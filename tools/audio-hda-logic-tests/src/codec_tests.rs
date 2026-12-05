@@ -278,11 +278,18 @@ fn amp_payload_bits_are_the_specification_s() {
 const CONFIG_HP_JACK_DETECT: u32 = 0x0221_4020; // jack, HP, misc 0 (detect allowed)
 const CONFIG_HP_JACK_NO_DETECT: u32 = 0x0221_4120; // misc bit 0: jack detect override
 
+/// **SHAPE-ONLY FIXTURE (PM decision B, 2026-12-05). Not the board's bytes.**
 /// The CX20751/2 shape from research §1 (an ALSA dump of an 80E3): speaker
 /// pin 0x17 (fixed) and headphone pin 0x16 (jack, presence detect), DACs
 /// 0x10 and 0x11, mic pins 0x19/0x1a into ADCs 0x13/0x14. The caps and
-/// configs are the HDA specification's encodings of that shape, not the
-/// dump's bytes (the dump couldn't be fetched raw here; plan §10 B).
+/// configs below are the HDA specification's encodings of that shape; the
+/// raw dump couldn't be fetched (Launchpad is refused here and at the PM).
+/// The gate that supplies the real graph is the first Lenovo boot's
+/// `audio-hda: w ...` inventory lines, recorded in the R2 run before any
+/// route is called proven. If the raw attachment is fetched later, its
+/// SHA-256 must match design §8 [H] before this fixture is made exact, and
+/// only codec node caps and config bytes are copied (nothing that
+/// identifies a machine).
 fn cx20751() -> Vec<Widget> {
     let mut d10 = w(0x10, DAC_CAPS | wcap::POWER_CONTROL);
     d10.pcm = PCM_16_48;
