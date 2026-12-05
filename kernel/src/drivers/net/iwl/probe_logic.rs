@@ -412,6 +412,14 @@ pub fn platform_presence<'a>(blocks: impl IntoIterator<Item = &'a [u8]>) -> Pres
     p
 }
 
+/// The line printed when the DSDT/SSDTs can't be read at all (no RSDP, no
+/// root table, no or a bad DSDT, a checksum failure). Distinct from the
+/// presence lines: unreadable tables say nothing about what the platform
+/// carries (P16 in the groundwork note), while `has none` says it carries
+/// none of the objects (P14).
+pub const ACPI_UNREADABLE_LINE: &str =
+    "iwl: acpi UNREADABLE (no RSDP, root table or DSDT, or bad checksum)";
+
 /// Two screen lines: the summary, and the names found.
 pub fn platform_lines(p: &Presence) -> [Line; 2] {
     use core::fmt::Write;

@@ -224,3 +224,13 @@ fn command_write_never_replays_status() {
         assert_eq!(command_dword(c) as u16, c);
     }
 }
+
+#[test]
+fn acpi_unreadable_has_its_own_line() {
+    // never the same text as either presence line, and fits the screen
+    assert!(ACPI_UNREADABLE_LINE.starts_with("iwl: acpi UNREADABLE"));
+    assert!(ACPI_UNREADABLE_LINE.len() <= 80);
+    let none = platform_lines(&Presence::default());
+    assert_ne!(ACPI_UNREADABLE_LINE, none[0].as_str());
+    assert_ne!(ACPI_UNREADABLE_LINE, none[1].as_str());
+}

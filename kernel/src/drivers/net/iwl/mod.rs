@@ -172,11 +172,16 @@ pub fn identity_probe(rsdp_phys: u64) {
             ProbeStatus::Found(verdict)
         }
     };
-    let presence = crate::acpi::definition_blocks(rsdp_phys)
-        .map(|b| probe_logic::platform_presence(b.iter().copied()))
-        .unwrap_or_default();
-    for l in probe_logic::platform_lines(&presence).iter() {
-        say(l.as_str());
+    // Unreadable tables get their own line, never the "no Wi-Fi objects" one
+    // (relay 512 item 3: the two mean different next steps).
+    match crate::acpi::definition_blocks(rsdp_phys) {
+        Some(b) => {
+            let presence = probe_logic::platform_presence(b.iter().copied());
+            for l in probe_logic::platform_lines(&presence).iter() {
+                say(l.as_str());
+            }
+        }
+        None => say(probe_logic::ACPI_UNREADABLE_LINE),
     }
     *STATUS.lock() = status;
     crate::log::flush();
