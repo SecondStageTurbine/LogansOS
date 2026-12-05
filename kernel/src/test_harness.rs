@@ -4722,8 +4722,30 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if end.open || end.converter_running {
             fail("audio_recovery_kernel_teardown");
         }
+
+        // Last: a stream that won't stop. Its teardown quarantines the
+        // controller, which keeps exactly its spans and allocates nothing.
+        let used = crate::drivers::dma_arena::used_pages();
+        let obj = hda::open(cfg).unwrap_or_else(|_| fail("audio_recovery_stuck_open"));
+        for _ in 0..2 {
+            let _ = hda::write(&obj, &silence);
+        }
+        if hda::control(&obj, abi::ACTION_START).is_err() {
+            fail("audio_recovery_stuck_start");
+        }
+        hda::debug_stuck_stream(true);
+        hda::abandon(&obj);
+        if hda::state() != hda::State::Quarantined
+            || hda::quarantined_pages() != hda::DMA_PAGES
+            || crate::drivers::dma_arena::used_pages() != used
+        {
+            fail("audio_recovery_stuck_balance");
+        }
+        if hda::open(cfg).err() != Some(hda::CallError::NoDevice) {
+            fail("audio_recovery_open_after_quarantine");
+        }
         pass(
-            "audio_recovery=ran a=underrun b=stopped c=underrun d=exit-teardown fifo=counted lap=caught",
+            "audio_recovery=ran a=underrun b=stopped c=underrun d=exit-teardown fifo=counted lap=caught stuck=quarantined",
         );
     }
 
