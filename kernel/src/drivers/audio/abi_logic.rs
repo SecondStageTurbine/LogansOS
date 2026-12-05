@@ -454,3 +454,79 @@ pub fn control_action(action: u64) -> Result<u64, AbiError> {
 pub const fn stream_rights(cap_semantic: u8) -> u8 {
     cap_semantic & rights::ALL
 }
+
+/// The staging queue's bytes: a fixed-capacity ring, written by publishes
+/// and read by the service's refills.
+#[derive(Clone, Debug)]
+pub struct ByteRing<const N: usize> {
+    buf: [u8; N],
+    head: usize,
+    len: usize,
+}
+
+impl<const N: usize> Default for ByteRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> ByteRing<N> {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn free(&self) -> usize {
+        N - self.len
+    }
+
+    /// Append what fits of `bytes`; returns how many were taken.
+    pub fn push(&mut self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(self.free());
+        let tail = (self.head + self.len) % N.max(1);
+        let first = n.min(N - tail);
+        self.buf[tail..tail + first].copy_from_slice(&bytes[..first]);
+        self.buf[..n - first].copy_from_slice(&bytes[first..n]);
+        self.len += n;
+        n
+    }
+
+    /// Move up to `out.len()` bytes from the front into `out`; returns how
+    /// many were moved.
+    pub fn pop_into(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len);
+        let first = n.min(N - self.head);
+        out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        out[first..n].copy_from_slice(&self.buf[..n - first]);
+        self.head = (self.head + n) % N.max(1);
+        self.len -= n;
+        if self.len == 0 {
+            self.head = 0;
+        }
+        n
+    }
+
+    /// Discard everything and zero the storage (private PCM is cleared at
+    /// STOP and teardown).
+    pub fn clear(&mut self) {
+        self.buf = [0; N];
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+/// Bytes of staging for the supported configuration (four periods).
+pub const STAGING_BYTES: usize =
+    (SUPPORTED_PERIOD_FRAMES * SUPPORTED_PERIOD_COUNT * SUPPORTED_CHANNELS as u32 * SAMPLE_BYTES)
+        as usize;
