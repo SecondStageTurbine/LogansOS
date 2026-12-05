@@ -356,6 +356,8 @@ login-cut-test = ["login-boot-test"]
 # and the WM goes back to Home; every wait on him is bounded and serves the
 # lock. Off = a failure of his ends the WM's session, as before.
 arthur-contained = ["login", "desktop-pointer"]
+# OT-133's boot test: a short model-load floor, for the stalled-`M` leg.
+arthur-stall-test = ["arthur-contained"]
 lock-boot-test = ["login-boot-test"]
 # `login_record_guard` (Dexter #186 item 4): after the account exists, the WM
 # opens the record itself, then spawns a no-caps probe (neo-worker
