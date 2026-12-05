@@ -2614,6 +2614,19 @@ impl HandleTable {
             )
     }
 
+    /// The `.arthur` gate: does this table hold any usable `ArthurStore`?
+    #[cfg(feature = "arthur-store")]
+    pub fn holds_arthur_store(&self) -> bool {
+        self.entries.iter().flatten().any(|handle| {
+            matches!(
+                handle,
+                Handle::ArthurStore { rights, .. }
+                    if rights.has_meta(meta_rights::USE)
+                        && rights.has_semantic(arthur_store_rights::STORE)
+            )
+        })
+    }
+
     /// The `.arthur` gate: does this table hold the every-tree cap (the
     /// session root's; the mint's condition 2, and the ancestor walk's skip)?
     #[cfg(feature = "arthur-store")]

@@ -2043,8 +2043,14 @@ impl Inode for NeoInode {
     }
 
     #[cfg(feature = "neofs-dir-ops")]
-    fn rename_at(&self, name: &str, to: &dyn Inode, to_name: &str) -> Result<(), VfsError> {
-        dir_ops::rename(self, name, to, to_name)
+    fn rename_at(
+        &self,
+        name: &str,
+        to: &dyn Inode,
+        to_name: &str,
+        refuse_private: bool,
+    ) -> Result<(), VfsError> {
+        dir_ops::rename(self, name, to, to_name, refuse_private)
     }
 
     #[cfg(feature = "neofs-dir-ops")]

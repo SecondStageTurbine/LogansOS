@@ -8133,7 +8133,21 @@ fn rename_at_body((fd, name): (u32, &[u8]), (to_fd, to_name): (u32, &[u8])) -> i
         Ok(found) => found,
         Err(e) => return e,
     };
-    match vfs_body_if_on(|| file.rename_at(name, rights, &to, to_name, to_rights)) {
+    // The `.arthur` gate (THINK §1.4): a caller without the every-tree cap
+    // may not move a directory that holds a private tree. The control lifts
+    // this for a caller holding no ArthurStore at all, as the path rule.
+    #[cfg(feature = "arthur-store")]
+    let refuse_private = match current_process_for_syscall() {
+        Ok(proc) => crate::arch::x86_64::without_interrupts(|| {
+            let table = proc.handles.lock();
+            !table.holds_every_tree_arthur_store()
+                && !(cfg!(feature = "neo-test-arthur-store-control") && !table.holds_arthur_store())
+        }),
+        Err(e) => return e,
+    };
+    #[cfg(not(feature = "arthur-store"))]
+    let refuse_private = false;
+    match vfs_body_if_on(|| file.rename_at(name, rights, &to, to_name, to_rights, refuse_private)) {
         Ok(()) => 0,
         Err(e) => vfs_errno(e),
     }
@@ -8358,6 +8372,8 @@ pub(crate) fn vfs_errno(e: VfsError) -> i64 {
         VfsError::CrossDevice => crate::errno::EXDEV,
         #[cfg(feature = "neofs-dir-ops")]
         VfsError::Again => EAGAIN,
+        #[cfg(feature = "arthur-store")]
+        VfsError::PrivateTree => EPERM,
     }
 }
 

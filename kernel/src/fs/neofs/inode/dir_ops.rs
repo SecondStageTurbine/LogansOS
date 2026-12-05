@@ -224,6 +224,7 @@ impl NeoFsState {
         &self,
         (src_dir, src_name): (Option<&str>, &str),
         (dst_dir, dst_name): (Option<&str>, &str),
+        refuse_private: bool,
     ) -> Result<(), NeoFsError> {
         if !self.is_writable() {
             return Err(NeoFsError::ReadOnly);
@@ -266,6 +267,17 @@ impl NeoFsState {
                     return Err(NeoFsError::Exists);
                 }
             }
+            // The `.arthur` gate (THINK §1.4): a cap-less directory move whose
+            // subtree holds a private name is refused. Every directory move,
+            // at any depth (not only a deeper one), and here in the read
+            // phase, before the lock, as `subtree_height`: a concurrent
+            // commit re-runs it with the rest of the plan.
+            #[cfg(feature = "arthur-store")]
+            if refuse_private && self.subtree_holds_private(&moved, 0)? {
+                return Err(NeoFsError::PrivateTree);
+            }
+            #[cfg(not(feature = "arthur-store"))]
+            let _ = refuse_private;
             // Only a move deeper can break the depth limit: a subtree that
             // fit where it was fits at the same depth or above, so the walk
             // is skipped then.
@@ -416,6 +428,30 @@ impl NeoFsState {
     /// How many directory levels `entry` adds below its own: 0 for a file,
     /// 1 for an empty directory (its future entries), and one more than its
     /// tallest child directory otherwise. Bounded by the depth mount allows.
+    /// The `.arthur` gate (THINK §1.4): whether `entry`, or anything below
+    /// it, is named as a private tree (`.arthur`, any case). Read-only,
+    /// bounded in depth as `subtree_height`; runs before the lock.
+    #[cfg(feature = "arthur-store")]
+    fn subtree_holds_private(&self, entry: &DirEntry, depth: usize) -> Result<bool, NeoFsError> {
+        if crate::fs::private_tree_logic::is_private_name(&entry.name) {
+            return Ok(true);
+        }
+        if entry.kind != super::super::format::NeoFsKind::Directory {
+            return Ok(false);
+        }
+        if depth > logic::MAX_DEPTH {
+            return Err(NeoFsError::TooDeep);
+        }
+        let (record, _bytes) = self.read_cached_inode(entry.child_block)?;
+        let entries = self.read_cached_directory_entries(&record)?;
+        for child in &entries {
+            if self.subtree_holds_private(child, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn subtree_height(&self, entry: &DirEntry, depth: usize) -> Result<usize, NeoFsError> {
         if entry.kind != super::super::format::NeoFsKind::Directory {
             return Ok(0);
@@ -550,6 +586,7 @@ pub(super) fn rename(
     name: &str,
     to: &dyn Inode,
     to_name: &str,
+    refuse_private: bool,
 ) -> Result<(), VfsError> {
     directory(inode)?;
     if to.kind() != InodeKind::Directory {
@@ -561,7 +598,11 @@ pub(super) fn rename(
     }
     inode
         .state
-        .rename_at((inode.name.as_deref(), name), (to_dir, to_name))
+        .rename_at(
+            (inode.name.as_deref(), name),
+            (to_dir, to_name),
+            refuse_private,
+        )
         .map_err(to_vfs)
 }
 
@@ -793,6 +834,8 @@ fn to_vfs(error: NeoFsError) -> VfsError {
         NeoFsError::Stale => VfsError::Stale,
         NeoFsError::Pinned => VfsError::Busy,
         NeoFsError::Contended => VfsError::Again,
+        #[cfg(feature = "arthur-store")]
+        NeoFsError::PrivateTree => VfsError::PrivateTree,
         NeoFsError::UnsupportedType => VfsError::TypeForbidden,
         NeoFsError::BlockDevice | NeoFsError::NoDurableFlush => VfsError::Io,
         // A path component that is not a directory, a full directory (64
