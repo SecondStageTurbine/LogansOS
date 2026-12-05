@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Mail and news built into the OS: findings
 
-**Status:** section 1 of 7 delivered; sections 2-7 follow.
+**Status:** sections 1-2 of 7 delivered; sections 3-7 follow.
 
 **Scope:** research only, per relay 510. This document says what it would take to
 build mail (backlog B-1) and feeds (B-2) into the OS as first-class views rather
@@ -295,5 +295,218 @@ test:
 - Apple app-specific passwords: `https://support.apple.com/en-us/102654`
 - Fastmail developer protocols: `https://www.fastmail.com/dev/`
 - Proton Bridge / IMAP setup: `https://proton.me/support/imap-smtp-and-pop3-setup`
+
+## 2. Feeds: RSS, Atom, JSON Feed, and the later candidates
+
+### 2.0 What a feed panel actually needs
+
+A feed panel is smaller than a mail client but shares the same three layers: fetch,
+parse, and draw. Its job is:
+
+- keep a set of feed URLs with the last fetch state (`ETag`, `Last-Modified`, last
+  poll, last error);
+- fetch each one with a conditional request, on a schedule, with backoff;
+- parse RSS, Atom, or JSON Feed into one item model (`id`, `title`, `link`,
+  `published`, `content`, `source`);
+- deduplicate by the format's id, falling back to a stable hash when the feed omits
+  one;
+- and draw the items as text, opening a link in the browser when the owner asks.
+
+That is the whole product. The candidates differ in how much rope they give a
+malformed publisher, and that is the decision this section has to make.
+
+### 2.1 RSS 2.0
+
+RSS 2.0 is the most widely deployed feed format. It is a dialect of XML 1.0: the
+document is a `<rss>` element with a mandatory `version` attribute ("2.0"), and a
+single `<channel>` under it. [S: rssboard.org/rss-specification]
+
+**What a parser can rely on.** The channel requires `title`, `link`, and
+`description`. An item's elements are all optional, but "at least one of title or
+description must be present". The item's `guid` is an opaque string with no syntax
+rules - the feed is responsible for its uniqueness - and `isPermaLink` defaults to
+true, which means a reader may treat the guid as a URL unless the feed says
+otherwise. Dates (`pubDate`, `lastBuildDate`) use the RFC 822 date-time format, with
+the exception that the year may be two or four characters (four preferred). [S:
+rssboard.org/rss-specification]
+
+**What it does not give you.** There is no required update time, no required author,
+no standard content type, and no required unique id. Feeds in the wild:
+
+- omit `guid` entirely, so the reader must synthesise an id from `link` (and then
+  `title`, and then the description hash);
+- put HTML in `description` as entity-encoded text (the spec explicitly allows
+  this), so the reader must decode and sanitise it;
+- use ISO 8601 dates instead of RFC 822, or omit the timezone, or emit dates in the
+  future;
+- use relative links, which need a base URL;
+- publish the same item twice with different guids after an edit.
+
+Each of those is a real RSS 2.0 feed, not a broken one. The format's flexibility is
+why it won, and why every reader carries a pile of fallbacks.
+
+### 2.2 Atom
+
+Atom (RFC 4287, December 2005) is the better-specified format and the one to prefer
+when a publisher offers both. [S: RFC 4287]
+
+- A feed must contain exactly one `atom:id`; it also requires `title` and `updated`.
+  Entries follow the same shape: exactly one `id`, one `title`, one `updated`.
+  [S: RFC 4287 sections 4.1.1-4.1.2]
+- Content is typed: `type="text"`, `"html"`, or `"xhtml"`, with `src` for out-of-line
+  content. That is a real improvement over RSS's "description might be HTML".
+- Links are explicit (`rel="alternate"`, `rel="self"`, `rel="enclosure"`), and
+  `xml:base` gives relative-URI resolution a defined answer.
+- Dates are RFC 3339.
+- Atom is extensible by namespace, so foreign elements are legal and must be ignored,
+  not rejected.
+
+The cost is that Atom is stricter about what it emits and therefore a little more
+work to produce; the benefit is that a conforming Atom feed needs far fewer
+fallbacks than a conforming RSS 2.0 feed.
+
+### 2.3 JSON Feed 1.1
+
+JSON Feed is the newest of the three and the easiest to parse safely, because it is
+JSON rather than XML. [S: jsonfeed.org/version/1.1]
+
+- The document has a `version` URL, `title`, and `items`.
+- Each item needs an `id` ("unique for that item for that feed over time"), and
+  `content_html` and `content_text` are each optional but "one or both must be
+  present". `date_published` is RFC 3339. [S: jsonfeed.org/version/1.1]
+- The format explicitly says the only place HTML is allowed is `content_html`, which
+  makes the sanitisation boundary clearer than RSS's.
+
+JSON Feed is a good third parser and a cheap one: if the OS already has a JSON
+parser (it does), adding JSON Feed is a data-model mapping rather than a new parser
+family. It has no XML entity surface at all.
+
+### 2.4 RSS 1.0 and the also-rans
+
+RSS 1.0 is RDF/XML, with Dublin Core metadata; it is a different parser and a
+different data model from RSS 2.0 despite the shared name. It survives in a minority
+of feeds. Recommendation: not in the first parser set; add it only if a target feed
+requires it. [SM from the RSS 1.0 specification's RDF structure]
+
+RSS 0.91 and 0.92 are historical; RSS 2.0 parsers usually accept them because the
+element set is a subset. Atom 0.3 is pre-standard and should be treated as Atom 1.0
+with a different namespace, or dropped. [SM]
+
+### 2.5 Polling, caching, and push
+
+**Conditional GET is mandatory.** RFC 7232 defines `ETag`/`If-None-Match` and
+`Last-Modified`/`If-Modified-Since`; a reader that re-downloads every feed on every
+poll wastes bandwidth and gets rate-limited. The feed panel should store both
+validators per feed and treat `304 Not Modified` as success. [S: RFC 7232]
+
+**Polling is the right first rung.** A desktop OS behind NAT cannot receive a push
+callback without an inbound listener, so WebSub (W3C Recommendation, 2026) is a later
+option, not a first one: it needs a public callback URL, a hub, and a subscription
+lifecycle. [S: w3.org/TR/websub]
+
+**Autodiscovery** is a nicety: an HTML page can advertise a feed with
+`<link rel="alternate" type="application/rss+xml" href="...">`. Supporting it means
+fetching and parsing the page's head, which the browser path already does; it is not
+required if the owner pastes the feed URL.
+
+**Backoff matters.** A feed that returns 500, or a host that returns 429, must not be
+retried on the normal schedule. Exponential backoff with a cap, and a visible "last
+error" per feed, is the honest behaviour.
+
+### 2.6 ActivityPub: read-only following
+
+ActivityPub is a W3C Recommendation (23 January 2018) built on ActivityStreams 2.0.
+It defines a client-to-server API for creating content and a federated
+server-to-server API for delivering it. An actor has an `outbox`; reading someone's
+outbox is a `GET`, "or at least the ones you're authorized to see". [S:
+w3.org/TR/activitypub]
+
+That last clause is the whole problem. Read-only following looks like a feed: fetch
+the actor, fetch its outbox pages, parse the `Create`/`Note` objects. But:
+
+- **Authorization is not standardised away.** Many instances run "authorized fetch"
+  (secure mode), which requires HTTP Signatures on `GET` requests too, not just on
+  delivery. A reader without an actor identity and a signing key is refused. [SM:
+  the ActivityPub specification leaves authorization to the server, and the secure
+  mode behaviour is an implementation convention]
+- **There is no polling contract.** Outboxes are paginated collections without a
+  standard "since" parameter or conditional-GET semantics, so a reader polls pages
+  and diffs them, which is exactly what RSS avoids.
+- **Receiving new posts properly means running an inbox.** That is a public HTTPS
+  endpoint, a key pair, signature verification, and the federation failure modes
+  (retries, blocked instances). It is a server, not a panel.
+- **The payload is JSON-LD.** It needs context handling, and the content is often
+  HTML that must be sanitised.
+
+Verdict: not worth it for the first feed panel. It becomes worth revisiting only if
+the OS has a public identity and an inbox, which is a different product decision.
+
+### 2.7 Matrix
+
+Matrix's client-server API is authenticated: a client logs in, receives an access
+token, and calls `/sync` to receive room events. The API is designed for clients that
+either lazy-load state or keep a full local copy. [S: spec.matrix.org client-server
+API]
+
+It is not a feed protocol. There is no item model, no unread-count contract beyond
+read receipts, and public read-only following effectively requires joining a room
+with an account. End-to-end encryption, where enabled, means the client must decrypt
+room events, which is a large cryptographic dependency of its own.
+
+Verdict: no for feeds. It might be a later chat integration, and it should not be
+confused with news.
+
+### 2.8 The feed traps
+
+- **XML entity attacks.** XML 1.0 permits DTDs and entity declarations, which is
+  enough for external-entity (XXE) and entity-expansion attacks. A feed parser must
+  disable DTD processing and external entity resolution, not merely "not use" them.
+  [S: OWASP XML External Entity Prevention Cheat Sheet; the XML feature that enables
+  it is in the XML 1.0 specification]
+- **Date formats.** RSS 822 dates with missing zones, two-digit years, or an ISO 8601
+  string in a `pubDate` field. Parse leniently, store UTC, and show "unknown" rather
+  than a wrong date.
+- **Missing or reused guids.** Synthesise a stable id from the link, then title, then
+  content hash; keep it stable across polls so an item is not re-shown as new.
+- **Relative URLs and `xml:base`.** Resolve against the feed URL, then the site URL.
+- **HTML in content.** Sanitise to a small allowlist before display; never fetch
+  remote images automatically (a tracking pixel is a read receipt). Section 4 sets
+  the policy.
+- **Encoding.** The XML declaration, the HTTP `Content-Type`, and a BOM can disagree;
+  prefer the transport charset and fall back to the declaration, then UTF-8.
+- **Malformed XML.** Real feeds are broken. A strict parser turns one bad byte into
+  an empty panel, so the parser needs a recoverable mode and a per-feed error state.
+- **Huge feeds.** Some feeds publish everything ever written. Cap the parsed items
+  per fetch (for example the newest few hundred) and keep the rest out of memory.
+- **Redirects and loops.** Follow a small number of redirects, and cap the response
+  size before parsing.
+
+### 2.9 The smallest feed panel, in dependency order
+
+1. **A conditional HTTP GET** with TLS, a redirect cap, and a size cap. This is the
+   same fetch primitive the mail client needs.
+2. **A safe XML parser** with DTD and external entities disabled, plus a JSON parser
+   (already present).
+3. **Three format adapters** - RSS 2.0, Atom, JSON Feed - into one item model. RSS 1.0
+   is optional.
+4. **A store** keyed by feed URL and item id, with `ETag`, `Last-Modified`, last poll,
+   and last error per feed.
+5. **A scheduler** with backoff, and no polling while the machine is asleep.
+6. **A text-first renderer** with an explicit "open in browser" action, and a
+   sanitisation policy for the item detail.
+7. **Optional later:** autodiscovery, WebSub, podcast enclosures, RSS 1.0,
+   ActivityPub-read, Matrix.
+
+### 2.10 Sources for this section
+
+- RSS 2.0 specification: `https://www.rssboard.org/rss-specification`
+- RSS 1.0 specification: `https://web.resource.org/rss/1.0/spec`
+- RFC 4287 (Atom): `https://www.rfc-editor.org/rfc/rfc4287.txt`
+- JSON Feed 1.1: `https://www.jsonfeed.org/version/1.1/`
+- RFC 7232 (conditional requests): `https://www.rfc-editor.org/rfc/rfc7232.txt`
+- WebSub (W3C Recommendation): `https://www.w3.org/TR/websub/`
+- ActivityPub (W3C Recommendation): `https://www.w3.org/TR/activitypub/`
+- Matrix client-server API: `https://spec.matrix.org/latest/client-server-api/`
+- OWASP XXE prevention: `https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html`
 
 <!-- APPEND-HERE -->
