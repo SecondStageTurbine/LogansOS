@@ -64,6 +64,12 @@ Xe3. The differences matter (§2.2): different firmware files, a newer ISA, and 
 The last Zenbook timing run (2026-11-09, release `zenbook-timing-2026-11-09`, AVX2, 16 CPUs, 10 clean runs, five
 short commands from the 30-prompt KAT, greedy, 32-token cap) measured, for **Qwen2.5-0.5B**:
 
+*How to reproduce:* the image is tag `zenbook-timing-2026-11-09` (`79d72ce2`), built with `cargo xtask iso
+--quant-timing` (feature `arthur-quant-timing`, the Q4_K_M and Q8_0 files pinned side by side) and booted on the
+Zenbook per `docs/runbook-baremetal-zenbook-s14.md` (its timing-image section at that tag). Each run prints one
+`TIMING model=… prompt=… prefill_ms=… tokens=… decode_ms=… ms_per_token=…` line; the medians below are over those
+lines. Dispatch: `Plans/DISPATCH-2026-11-09-seat-f-arthur-q8-zenbook-timing.md`.
+
 | Weights | Decode, median | Tokens per second | Time to first token, median |
 |---|---:|---:|---:|
 | Q4_K_M | 16.5 ms/token | 61 | 375.9 ms |
@@ -79,7 +85,18 @@ was A8/A9 on Q4_K_M in October, before the hardware-float and attention levers: 
 
 ### 1.3 Where the time goes (host, measured today)
 
-Host: a 4-vCPU Xeon at 2.1 GHz with AVX2 and AVX-VNNI. Every number is the **production kernel code** (the bench
+Host: a cloud VM, 4 vCPUs of an Intel Xeon reporting family 6, model 207 (0xCF, the Emerald Rapids family), stepping
+2, "@ 2.10GHz", with AVX2, AVX-VNNI and AVX-512; 15 GB RAM; Linux 6.18; `rustc 1.97.0-nightly (e8e4541ff
+2026-04-15)` (the repo's pinned toolchain). It is shared hardware, so repeat runs vary by roughly ±10–20%; tables
+give one run, and the C1 PR gives alternating before/after runs. Commands, from `tools/inference-latency-bench/`:
+
+```
+F=phase9-avx2-matmul,phase9-quantized-matmul,phase9-real-quant
+cargo run --release --features $F --bin scale -- all          # POS=32 by default
+cargo run --release --features $F --bin prefill_ceiling
+```
+
+Every number is the **production kernel code** (the bench
 `#[path]`-includes `forward_logic.rs` and `ops/`), one thread, opt-level 3, the boot-time AVX2 decision, synthetic
 Q8_0 weights (timing doesn't depend on values), KV cache over positions 0..32.
 
@@ -511,7 +528,7 @@ All licences below were read from the LICENSE file at HEAD of a shallow clone, a
 | xetla (`intel/xetla`) | Apache-2.0 | `7a1acbd`, 2024-12-17 | **unmaintained** per README | XMX GEMM templates | design reading only |
 | ipex-llm (`intel/ipex-llm`) | Apache-2.0 | `de6bce2`, 2026-01-28 | **archived** per README | iGPU int4/int8 LLM kernels | design reading only |
 | OpenVINO (`openvinotoolkit/openvino`) | Apache-2.0 | `8a56a23`, 2026-12-04 | alive | GPU and NPU plugins | design |
-| Linux `xe` driver | **MIT** on the files checked (`xe_device.h`, `xe_execlist.c`, `xe_guc.c`, `xe_exec_queue.c`, `xe_uc_fw.c`); per-file check required | mainline (SHA not recorded) | upstream | `xe_device_uc_enabled()` returns `true` unconditionally: **submission is always through GuC**; the execlist code exists but is unreachable. `xe_uc_fw.c` pins Panther Lake GuC ≥ 70.54.0 with HuC and GSC | **Principle, per the dispatch**, until J.c. rules otherwise (§7 Q7): the files checked are MIT, which would make borrowing legal, file by file |
+| Linux `xe` driver | **MIT** on the files checked (`xe_device.h`, `xe_execlist.c`, `xe_guc.c`, `xe_exec_queue.c`, `xe_uc_fw.c`); per-file check required | `drivers/gpu/drm/xe`: `768b0a41`, 2026-12-02 (torvalds/linux master @ `28a23309`, 2026-12-04) | upstream, alive | `xe_device_uc_enabled()` returns `true` unconditionally: **submission is always through GuC**; the execlist code exists but is unreachable. `xe_uc_fw.c` pins Panther Lake GuC ≥ 70.54.0 with HuC and GSC | **Principle, per the dispatch**, until J.c. rules otherwise (§7 Q7): the files checked are MIT, which would make borrowing legal, file by file |
 
 **Intel NPU**
 
@@ -519,7 +536,7 @@ All licences below were read from the LICENSE file at HEAD of a shallow clone, a
 |---|---|---|---|---|
 | linux-npu-driver (`intel/linux-npu-driver`) | MIT | `ad10c53`, 2026-11-19 | alive | user-mode driver; Panther Lake (`0xb03e`, `vpu_50xx`) since v1.28.0; job and command-buffer format, ELF loading |
 | npu_compiler (`openvinotoolkit/npu_compiler`) | Apache-2.0 | `0ce4ad6`, 2026-11-19 | alive | **the NPU compiler is open source** (MLIR); targets NPU 37xx–60xx |
-| Linux `accel/ivpu` | GPL | — | upstream | boot and IPC protocol: principle only |
+| Linux `accel/ivpu` | GPL | `drivers/accel/ivpu`: `ce29b8f9`, 2026-11-21 (same master) | upstream, alive | boot and IPC protocol: principle only |
 
 **Firmware** (`linux-firmware` @ `5ae5dd3`, 2026-12-03)
 
@@ -551,11 +568,26 @@ never through a summarizing fetch.
 Each rung is one PR, with `scripts/worker-close-gate.sh`, the gate its `gate-plan` tier calls for, a kill-switch,
 and the oracle that fits it.
 
+**The kill-switch of each rung, and what "off" must equal.** Every rung's switch is a compile-time feature (off ⇒
+not compiled) plus, where it runs on silicon, a runtime switch. "Off" is proven equal to the layer before it:
+
+| Rung | Off means | Equals, bit for bit | Proof |
+|---|---|---|---|
+| C0 | feature `arthur-perf-probe` off | the product image, unchanged | product build hash/size check, as the timing image did |
+| M0 | per-candidate import features off | today's single-model image | product build check; a variant's forward graph is selected by the model's metadata, and the shipped model's graph is untouched (its logit KAT unchanged) |
+| C1 | feature `phase9-vnni-matmul` off, or runtime `Q8_0_VNNI_ENABLE` false | today's per-column AVX2/scalar Q8_0 matmul | host KAT: off-path vs scalar bytes; **and** on-path vs scalar bytes over every model shape (the on-state is also byte-identical, so off ≡ on ≡ today) |
+| C2 | feature off: prompts go through `advance` one token at a time | today's token-at-a-time prefill | host KAT and QEMU scenario: logits **and** every layer's KV bytes equal for every KAT prompt, batched vs token-at-a-time |
+| C3 | the new model file absent | today's model, today's pins | boot reply and logit KAT unchanged |
+| C3b | feature off: one model, no preemption | today's generate loop | each model's tokens identical to running alone; the off build's scheduler unchanged (product build check) |
+| T0 | feature off: the boot model is today's fixed choice | today's model selection | product build check; same measurements ⇒ same tier (host KAT) |
+| G1 | feature off: no probe | today's image (GOP only) | product build check; QEMU proves the probe inert |
+| G2…G7 | feature off, or runtime GPU switch off, or the logit oracle failing at load | the CPU path at that point in the ladder (C1–C2 included) | QEMU scenario: logit and token bytes of the GPU-feature kernel with the switch off equal the product kernel's; each G rung's own on-state is checked against the previous rung's (G5's integer kernel byte-exact vs CPU, G6+ by the logit oracle within its stated tolerance) |
+
 | Rung | What | Oracle | Gate tier | Review |
 |---|---|---|---|---|
 | **C0** | **Measurement probe, rides the next Zenbook run.** Default-off feature, not buildable into the product image. Prints: streaming read GB/s at 1, 4, 8, 16 threads and per core type; the `vpdpbusd` peak per core type; Arthur's Q8_0 per-piece split (`lm= mv= sw= at=`) at prompt lengths 30 and 512. Failure-mode/discriminator table per the blind-hardware rule. | Line format, in a QEMU scenario | quick | contained code (GPT-6-Luna, high) |
 | **M0 (speed half)** | **Per-candidate speed, owned here (the task half is Seat L's).** Candidates agreed with Seat L through the PM (today's list: Qwen2.5-1.5B/7B, Qwen3.5-2B/4B, Qwen3-4B-Instruct-2507/8B, Phi-4-mini). For each: host-harness top-1 parity against llama.cpp (`tools/quant-drift-tests`), the importer and any forward-graph variant it needs (dense Qwen3's per-head q/k norm; Qwen3.5's hybrid at 2B/4B, run today at 0.8B; Phi-4-mini's architecture), then ms/token and prefill at 30 and 2,000 prompt tokens on the host and on the Zenbook (the same run as C0). Each variant is its own small PR. | llama.cpp top-1 parity (bar A) per candidate; the timing line format in QEMU | quick per variant; full-alone if the forward graph's core changes | contained code |
-| **C1** | Tiled Q8_0 matvec: AVX-VNNI, AVX2 and SSE4.1 forms, F16C scales, rows in parallel, each row's sum in today's order. | **Byte equality** with today's dot: host KAT over random and edge blocks, all 65,536 f16 scales, every shape Arthur uses; QEMU scenario on the real model logits | quick (full-alone if `par_matmul` changes) | contained code |
+| **C1** | Tiled Q8_0 matvec (AVX-VNNI first; AVX2 and SSE4.1 forms later), exact f16 scales, rows in parallel, each row's sum in today's order. The byte-identity proof (integer accumulation and its overflow bounds, the exact scale conversion, the f32 operation order) is written out in the C1 PR and in `mod vnni`'s doc comment. | **Byte equality** with today's dot: host KAT over random and edge blocks, all 65,536 f16 scales, every shape Arthur uses; QEMU scenario on the real model logits | quick (full-alone if `par_matmul` changes) | contained code |
 | **C2** | Batched prefill: the prompt as a matrix through each layer; causal attention per position in decode order. | **Logits and KV bytes** equal token-at-a-time, for every prompt in the KAT | full-alone if it touches the fork-join core | SMP/memory-core reviewer (GPT-6.1-Sol, high) if `par_matmul` changes |
 | **C3** | Model scale-up, with Seat L's choice: import, pins, untied output, NeoFS large-file KAT, KV budget. | quant-drift bars A and B on the new model; the boot reply | full | contained code |
 | **C3b** | Two resident models with token-boundary preemption: the quick-reply model interleaves into a long generation. | Each model's tokens byte-identical to running alone; quick-reply latency under load measured | full-alone (scheduler) | SMP/scheduler cross-family (GPT-6.1-Sol, high) |
