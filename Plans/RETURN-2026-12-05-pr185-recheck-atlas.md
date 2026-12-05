@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN: Relay 534 — PR #185 narrow re-check (atlas)
+
+Reviewed `claude/ot127-i1a-grants-panel` at `68a9b0251b60b6616fe3617c7fb30bf8f372feca`, fix range `435d514b..68a9b025`, against the three FAILs in `Plans/RETURN-2026-12-05-i1a-grants-panel-atlas.md`. Seat M's numbered mapping in PR #185's body matches the items below. File lines refer to the reviewed head. This is a re-check of those failures; the original PASS items were not reopened.
+
+- **Targets — CLOSED / PASS.** `userland/neo-atrium/src/grants_panel.rs:243` defines `RowKey` using section, object, rights and scope; selection now borrows that key (`:270`). `selected_index` searches the current list (`:315`), and `revoke_target` resolves through that search (`:342`). Original input: select B in `[A,B]`, then replace holdings with `[A,C]` while retaining selection. B's key is absent, so Delete returns `None`, never C. If B moves, selection follows B. The regression KAT exercises replacement, movement and a section/scope change at `userland/neo-atrium/src/grants_panel_tests.rs:427`.
+- **Bounds — CLOSED / PASS.** The original `selected=Some(usize::MAX)` input is no longer representable by `View::selected` (`userland/neo-atrium/src/grants_panel.rs:270`). `step` obtains its index only from the current list, checks the empty case before subtracting from length, and clamps the next index (`:325`). A found index is below length, so its increment cannot overflow. A missing key selects the first current row in either direction; the regression KAT is `userland/neo-atrium/src/grants_panel_tests.rs:482`. The additional checked screen-origin/far-edge arithmetic is at `userland/neo-atrium/src/grants_panel.rs:374`, covered at `userland/neo-atrium/src/grants_panel_tests.rs:556`.
+- **Repaint — CLOSED / PASS.** `Geometry::damage(old,new)` at `userland/neo-atrium/src/grants_panel.rs:388` supplies both old and new selected-row rectangles (`:407`), the whole list if rows or laid-out slots change (`:399`), and the vault region if its state changes (`:391`). For the original row-0-to-row-1 sequence, the KAT asserts both numeric damage rectangles at `userland/neo-atrium/src/grants_panel_tests.rs:524`. The transition helper paints the old view, repaints only the returned damage with the new view, then compares every pixel against a fresh full paint (`:500`). Selection change/clear is covered at `:516`; row removal, cut, scrolling and vault change are covered at `:535`. These transition KATs close the original coverage gap. Callers must use the returned damage regions.
+
+Validation at the exact reviewed head in a detached worktree:
+
+`cargo test -p neo-atrium --lib --features grants-panel grants_panel_tests`
+
+Result: **20 passed, 0 failed, 1 ignored** (the opt-in host preview), 93 filtered out. All three original FAILs are closed; none remain open in this re-check.
