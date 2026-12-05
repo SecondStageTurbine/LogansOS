@@ -4871,7 +4871,7 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // Super+L locks and draws while he stalls, he is ended at the bound
         // with the screen still locked, and Home is back; then a healthy one.
         name: login_scenarios::ARTHUR_CONTAINED_SCENARIO,
-        feature: "neo-test-arthur-permission",
+        feature: "neo-test-arthur-contained",
         user_feature: Some("arthur-stall-test"),
         ignored: false,
         limine_kaslr: None,

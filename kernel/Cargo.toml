@@ -1309,6 +1309,8 @@ neo-test-settings-cut = ["neo-test-login-cut"]
 # `cap-rooted-open`, the product image's (Arthur reaches only his scopes, so a
 # file reaches him only through the picker's lent cap).
 neo-test-arthur-permission = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward", "ipc-try-send"]
+# OT-133: `login_arthur_contained`, on the same kernel as the permission scenario.
+neo-test-arthur-contained = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward", "ipc-try-send"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial
