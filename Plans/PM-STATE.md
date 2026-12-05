@@ -140,7 +140,7 @@ Dispatch the next the moment the previous lands:
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
 | #168, #169, #170 | OT-123 EHCI E1, E2, E3 (Seat K) | `4f76b84d`, `e586cbf9`, `20da8276` | E1: all fixes but the isolation-state gate pushed (fenced buffer pointers, fatal status stops the controller, pages kept for the controller's life, the 64-bit layout bug fixed); quick tier running. The gate and the re-checks (Atlas, Depak) follow its rebase after #163 and #171 land. E2, E3 after E1. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
-| #174 | OT-61 S3a (rebased; replaces #151, closed) | `bfcaa71f` | Cleared (Janus 455, 461, 470 on #151; the rebase needed a one-line merge and one moved row, PM-checked, no re-review). Full tier running (run 47469575395). In the landing queue. S3b stacks on it. |
+| #174 | OT-61 S3a (rebased; replaces #151) | `bfcaa71f` | **Cleared and green** (run 47469575395). In the landing queue. S3b follows once it lands. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
 | #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared and green** (Janus 503; run 47454413816). In the landing queue. |
