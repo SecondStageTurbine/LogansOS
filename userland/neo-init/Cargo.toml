@@ -379,6 +379,10 @@ login-cut-test = ["login-boot-test"]
 # OT-66 L2 boot tests (`lock_session`, `lock_idle`): the session goes on
 # past sign-in, the lock logs its prompts, and neo-init exits once the
 # scenario's last unlock is done.
+# OT-133: in image A (no `atrium-apps`), a failure of Arthur's ends him alone
+# and the WM goes back to Home; every wait on him is bounded and serves the
+# lock. Off = a failure of his ends the WM's session, as before.
+arthur-contained = ["login", "desktop-pointer"]
 lock-boot-test = ["login-boot-test"]
 # `login_record_guard` (Dexter #186 item 4): after the account exists, the WM
 # opens the record itself, then spawns a no-caps probe (neo-worker

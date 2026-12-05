@@ -2070,17 +2070,21 @@ fn arthur_session(
         broker,
         &mut serving,
     );
-    #[cfg(not(feature = "atrium-apps"))]
+    #[cfg(not(any(feature = "atrium-apps", feature = "arthur-contained")))]
     let _ = serving;
     // PR #15 review item 3: a session that ended early (his channel failing,
     // his reply never taken) ends Arthur the way any client ends: his session
     // closed, killed, reaped without waiting past the grace, his handles
     // released. (The other clients went with `apps::Session`.)
-    #[cfg(feature = "atrium-apps")]
+    // OT-133 (`arthur-contained`): image A ends him the same way.
+    #[cfg(any(feature = "atrium-apps", feature = "arthur-contained"))]
     if let Some(arthur) = clients.slots[ARTHUR].as_ref() {
         let _ = libneo::sys_channel_close(arthur.session);
         let _ = libneo::sys_kill(arthur.process);
+        #[cfg(feature = "atrium-apps")]
         let _ = apps::reap_bounded(arthur.process);
+        #[cfg(not(feature = "atrium-apps"))]
+        let _ = sys_wait(arthur.process, 0);
         for handle in [
             arthur.surface,
             arthur.surface_peer,
@@ -2091,7 +2095,10 @@ fn arthur_session(
         ] {
             let _ = libneo::sys_channel_close(handle);
         }
+        #[cfg(feature = "atrium-apps")]
         log(b"DESKTOP apps arthur ended early\n");
+        #[cfg(not(feature = "atrium-apps"))]
+        log(b"DESKTOP arthur ended early\n");
     }
     // Chad #177 item 4: Arthur's entry (and with it his buffer mapping, so
     // its pin and charge) is cleared on every path, an early error included.
@@ -2101,6 +2108,11 @@ fn arthur_session(
     // launch handoff's discard) ends him alone too (`connect` or the block
     // above ended him): the WM goes back to Home rather than ending the
     // desktop. (Failures once his session serves are contained in it.)
+    #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
+    if !serving && arthur_failed_starting(code) {
+        log_arthur_failed(code);
+        return 0;
+    }
     #[cfg(feature = "atrium-apps")]
     if !serving && arthur_failed_starting(code) {
         Line::new()
@@ -2148,6 +2160,26 @@ fn settle_arthur_a(
     }
 }
 
+/// OT-133: end a failed Arthur in image A: killed, then reaped (the wait
+/// after a kill returns).
+#[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
+#[inline(never)]
+fn end_arthur(process: libneo::ProcessHandle) -> Result<i32, i64> {
+    let _ = libneo::sys_kill(process);
+    sys_wait(process, 0)
+}
+
+/// OT-133: Arthur failed and was ended; the WM goes on (back to Home).
+#[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
+#[inline(never)]
+fn log_arthur_failed(code: i32) {
+    Line::new()
+        .s(b"DESKTOP arthur failed code=")
+        .n(code as u64)
+        .s(b" contained=1\n")
+        .emit();
+}
+
 /// Image A: the wait for Arthur's exit, which can't start with his reply
 /// owed (he waits on it before he exits). Unbounded as before; OT-133
 /// bounds it.
@@ -2175,7 +2207,7 @@ fn wait_arthur(
 /// failure, not the WM's: his handshake (but its channel creation `6` and the
 /// mapping checks `14`/`15`), its first commit (`50`-`52`), his `G`/`M`
 /// (`21`), and his launch handoff's intent and discard (`23`, `31`, `35`).
-#[cfg(feature = "atrium-apps")]
+#[cfg(any(feature = "atrium-apps", feature = "arthur-contained"))]
 fn arthur_failed_starting(code: i32) -> bool {
     matches!(code, 5 | 7..=13 | 16..=21 | 23 | 31 | 35 | 50..=52)
 }
@@ -3080,16 +3112,25 @@ fn arthur_session_turns(
     // #138 re-check 4 (Dexter 515): his destroy's reply is delivered before
     // the wait for his exit, which takes the proof; he waits on that reply
     // before he exits.
+    // OT-133 (`arthur-contained`): a failure of Arthur's ends him alone (he
+    // is killed below, his session released as on any end, and the WM goes
+    // back to Home); without it, it ends the WM's session as before.
     #[cfg(not(feature = "atrium-apps"))]
-    let settled = match fault {
+    let ended: Result<arthur_reply::Settled, i32> = match fault {
+        #[cfg(not(feature = "arthur-contained"))]
         Some(code) => return code,
+        #[cfg(feature = "arthur-contained")]
+        Some(code) => Err(code),
         None => match settle_arthur_a(
             scene,
             #[cfg(feature = "desktop-pointer")]
             (activator, home_focus, &mut escaped),
         ) {
-            Ok(Some(settled)) => settled,
+            Ok(Some(settled)) => Ok(settled),
+            #[cfg(not(feature = "arthur-contained"))]
             Ok(None) => return 24,
+            #[cfg(feature = "arthur-contained")]
+            Ok(None) => Err(24),
             Err(code) => return code,
         },
     };
@@ -3128,7 +3169,14 @@ fn arthur_session_turns(
         None => apps::reap_bounded(process),
     };
     #[cfg(not(feature = "atrium-apps"))]
-    let exit = wait_arthur(process, settled);
+    let (exit, failed) = match ended {
+        Ok(settled) => (wait_arthur(process, settled), None),
+        #[cfg(feature = "arthur-contained")]
+        Err(code) => (end_arthur(process), Some(code)),
+        // (Only built with `arthur-contained`: a failure returned above.)
+        #[cfg(not(feature = "arthur-contained"))]
+        Err(code) => return code,
+    };
     // OT-127 I0: Arthur's client is gone: it leaves its Workfield.
     #[cfg(feature = "desktop-workfield")]
     if let Err(code) = workfield::released(
@@ -3187,6 +3235,14 @@ fn arthur_session_turns(
     #[cfg(feature = "atrium-apps")]
     drop(apps);
     clients.slots[ARTHUR] = None;
+    // OT-133: his failure was his alone; the WM goes back to Home.
+    #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
+    if let Some(code) = failed {
+        log_arthur_failed(code);
+        return 0;
+    }
+    #[cfg(all(not(feature = "atrium-apps"), not(feature = "arthur-contained")))]
+    let _: Option<i32> = failed;
     #[cfg(feature = "atrium-apps")]
     if let Some(code) = fault {
         Line::new()
