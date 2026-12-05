@@ -1552,8 +1552,10 @@ const CONTAINED: &[SerialScriptStep] = &[
     // y: Home's resume (he yields, then never takes the intent).
     step(b"LOCK unlocked", typed!(b'h', b'i')),
     step(b"DESKTOP arthur line=hi", &[PAUSE, 0x1b]),
+    // Typed once Home holds the keyboard (keys before the hold are Home's
+    // to discard).
     step(
-        b"DESKTOP arthur stalled at=y",
+        b"DESKTOP home hold client=arthur",
         &[PAUSE, b'h', b'i', b'\n', PAUSE, HMP_SUPER_L],
     ),
     step(b"LOCK prompt=password", &[PAUSE]),
