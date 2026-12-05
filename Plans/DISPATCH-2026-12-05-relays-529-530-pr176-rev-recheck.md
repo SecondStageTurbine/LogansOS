@@ -5,7 +5,7 @@ Read the documents at the stated head, from the repo. Pass or fail per item of y
 section; a concrete case for any fail. Push each RETURN to its branch
 (`git fetch origin && git checkout -B <branch> origin/main`). Design review only; no OT-132 code exists yet.
 
-- **PR / head:** #176, `5e926f51` (docs only). Summary of changes:
+- **PR / head:** #176, `a4faca54` (docs only; relay 520's rows now sit in the OT-132 note's §12 table as rows 520-1 to 520-9, and the arena note's §11 points there). Summary of changes:
   https://github.com/SecondStageTurbine/LogansOS/pull/176#issuecomment-7432937179
 - **OT-132 note** (`docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`), revision 2: its §12 maps relay 519's ten items;
   §11 is the new prior-art section. **Arena note** (`docs/DESIGN-2026-12-05-be211-dma-arena.md`), revision 3: its §11
