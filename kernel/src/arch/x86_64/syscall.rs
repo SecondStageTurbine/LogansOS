@@ -6961,6 +6961,13 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         channel.fail_recv_grant(side);
         return EPERM;
     }
+    // OT-66 L1 (relay 478): nor the system store, as `sys_grant` refuses it.
+    // Only the missing GRANT right stopped it here before.
+    #[cfg(feature = "system-store")]
+    if matches!(source, Handle::SystemStore { .. }) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
     // The `.arthur` gate (THINK §1.2, relay 478): `SYS_TRY_GRANT` refuses an
     // ArthurStore by its kind, as `sys_grant` does. Only the missing GRANT
     // right stopped one here before.
