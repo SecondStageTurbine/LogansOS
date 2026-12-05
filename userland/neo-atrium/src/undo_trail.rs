@@ -12,7 +12,8 @@
 //!
 //! This module decides nothing about authority: it only says which steps the
 //! owner pointed at. An undo entry is matched to its action by `log_seq`, the
-//! NAL1 record both come from (Seat L's §4b).
+//! NAL1 record both come from (Seat L's §4b; confirmed by Seat L: the undo
+//! entry carries the Done record's sequence).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -140,7 +141,7 @@ impl Trail {
         seqs
     }
 
-    /// Seat L's `undo(log_seq)` returned Undone (or Gone): the bead is used.
+    /// Seat L's `undo(log_seq)` returned `Undone` or `Gone`: the bead is used.
     pub fn mark_used(&mut self, log_seq: u64) {
         if let Some(b) = self.beads.iter_mut().find(|b| b.log_seq == log_seq)
             && b.state == BeadState::Armed
@@ -207,6 +208,13 @@ impl Trail {
         }
     }
 }
+
+/// What the trail says when Seat L's `undo` returns `Failed`: its two guards
+/// refuse when a newer, not-undone change to the same file exists, or when
+/// the file no longer matches what Arthur wrote. Either way, the file has
+/// changed since. (`Gone`, an entry already used or evicted, is drawn as used:
+/// [`Trail::mark_used`].)
+pub const FAILED: &str = "can't undo: the file has changed since";
 
 /// The trail's last bead after an undo: `you undid 2 steps`.
 pub fn undid_line(n: usize) -> String {
