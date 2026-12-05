@@ -34,6 +34,10 @@ pub enum Refusal {
     /// The machine-wide isolation state was not decided before this driver
     /// started (`dma_isolation::init` did not run first).
     IsolationUnknown,
+    /// An AMD/ATI controller's snoop control (config byte 0x42) did not
+    /// read back "snoop on" after it was set: its DMA would not see the
+    /// CPU's caches, and the arena's buffers are cached memory (rung 2A).
+    SnoopNotSet,
     /// Proof of remapping was asked of a kernel built without `vtd`. Not
     /// reached today: the machine-wide decision asks for proof only when
     /// `vtd` is built.
@@ -73,6 +77,7 @@ impl Refusal {
         match self {
             Refusal::FirmwareTablesUnreadable => "firmware-tables-unreadable",
             Refusal::IsolationUnknown => "isolation-unknown",
+            Refusal::SnoopNotSet => "snoop-not-set",
             Refusal::NoVtd => "no-vtd-build",
             Refusal::NotInitialised => "vtd-not-initialised",
             Refusal::MultipleUnits => "multiple-remapping-units",
