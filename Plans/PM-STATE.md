@@ -95,7 +95,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 513.**
+**Next relay number: 514.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -112,6 +112,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 509 | Prometheus (J.c.'s local Qwen) | Backlog B-4, AMD-Vi research | waiting for J.c. to start it |
 | 510 | Prometheus | Backlog B-1/B-2, mail and news research | after 509 |
 
+
+| 513 | Depak | #176 BE211 DMA arena and domain design, containment read | queued |
 
 Relays 441-512 returned and are banked; the relay queue has each verdict.
 
@@ -133,6 +135,7 @@ Dispatch the next the moment the previous lands:
 | #171 | OT-123 machine-wide device-isolation state (Seat K) | `b99b0336` | **Cleared** (Atlas 505, Chad 506). Lands when its full tier (run 47461660845) is green; before #157. |
 | #172 | OT-131 BE211 groundwork (Seat R) | `8e0db9cf` | **Fixing** (Jarvis 511): the probe's COMMAND write must not clear PCI status bits; validate the whole embedded PNVM stream; the DMA counts as conditional until justified. Dexter 512: probe safe; the photo table needs one ambiguity fixed and three rows added. |
 | #175 | OT-131 the pinned Intel BE211 firmware (Seat R) | `e8fde2cc` | PM-verified: the SHA-256 matches the fact-check's independent fetch; full licence, provenance, nothing loads it yet. Quick tier: lands in a shared batch with #142 and #163. |
+| #176 | OT-131 BE211 DMA arena and VT-d domain design (docs, Seat R) | (docs) | **Relay 513** (Depak). A third arena, `wifi_arena` (8 MiB), with its own domain, copying the graphics pattern. |
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
 | #168, #169, #170 | OT-123 EHCI E1, E2, E3 (Seat K) | `8f817dfb`, `e586cbf9`, `20da8276` | E1: **fixing, substantial** (Atlas 507; Depak 508 bounced on containment: out-of-fence qTD page pointers, no halt on host-system-error or failure, a queue head freed while still linked, the isolation state not consulted). E2/E3 rebase after. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
