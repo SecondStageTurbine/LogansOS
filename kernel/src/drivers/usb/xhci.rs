@@ -1808,7 +1808,6 @@ fn read_dma_u16(buf: &DmaBuffer, offset: usize) -> u16 {
     u16::from_le_bytes([read_dma_u8(buf, offset), read_dma_u8(buf, offset + 1)])
 }
 
-#[cfg(any(feature = "mt7601u", feature = "usb-storage"))]
 fn read_dma_u32(buf: &DmaBuffer, offset: usize) -> u32 {
     u32::from_le_bytes([
         read_dma_u8(buf, offset),
@@ -1956,10 +1955,8 @@ pub struct ClaimedDevice {
     csz64: bool,
     db: VirtAddr,
     dcbaa: Arc<DmaBuffer>,
-    // Held for RAII (keeps the Output Device Context alive for the xHC) and read
-    // by `endpoint_state` (CB-2) only under `mt7601u`; without it the field is
-    // RAII-only, so allow the never-read lint in that configuration.
-    #[cfg_attr(not(feature = "mt7601u"), allow(dead_code))]
+    // Keeps the Output Device Context alive for the xHC; read by
+    // `endpoint_state` (CB-2) and `link` (the USB address and TT).
     out_ctx: Arc<DmaBuffer>,
     input: Arc<DmaBuffer>,
     input_addr: FencedDmaAddr,
@@ -2063,6 +2060,17 @@ fn ring_index(base: u64, trb_pointer: u64) -> Option<usize> {
 }
 
 impl ClaimedDevice {
+    /// The device's USB address and, for a full/low-speed device behind a
+    /// high-speed hub, its TT hub's slot id and port, from the Slot Context
+    /// the controller maintains (`ring::slot_link`).
+    pub fn link(&self) -> (u8, Option<(u8, u8)>) {
+        let (address, hub, port) = ring::slot_link(
+            read_dma_u32(&self.out_ctx, 8),
+            read_dma_u32(&self.out_ctx, 12),
+        );
+        (address, (hub != 0).then_some((hub, port)))
+    }
+
     /// CB-2: read endpoint `dci`'s current EP State (xHCI §6.2.3) from the
     /// Output Device Context the xHC maintains. This IS the recovery
     /// discriminator (capture-before-you-need-it): `EP_STATE_HALTED` ⇒ a

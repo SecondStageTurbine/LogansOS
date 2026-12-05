@@ -63,6 +63,26 @@ pub struct Completion {
     pub residue: u32,
 }
 
+/// A device's place on the bus: what a host controller needs to build its
+/// endpoints (review 485). `address` is its USB device address; `speed` its
+/// speed; `tt` the transaction translator a full/low-speed device behind a
+/// high-speed hub is reached through.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub address: u8,
+    pub speed: super::UsbSpeed,
+    pub tt: Option<TtPort>,
+}
+
+/// A transaction translator: its hub and the hub's downstream port. `hub`
+/// names the hub as its controller does: its USB address on EHCI, its slot
+/// id on xHCI (which keeps the TT in the Slot Context itself).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TtPort {
+    pub hub: u8,
+    pub port: u8,
+}
+
 /// A claimed device: handed to exactly one class driver by the offer, and
 /// owned by it for the device's lifetime.
 pub enum Claimed {
@@ -191,39 +211,71 @@ impl Claimed {
         }
     }
 
-    /// Bulk recovery step 1 (`msc_logic::HaltClear::stop_endpoint`): bring
-    /// the pipe host-side to a state where it can be requeued. `Ok((state,
-    /// done))` as [`xhci::ClaimedDevice::recover_endpoint_stop`] reports it.
+    /// Clear a halted bulk endpoint on both sides, controller-neutral (review
+    /// 485): whatever the host controller needs to restart the pipe's queue
+    /// empty, then `CLEAR_FEATURE(ENDPOINT_HALT)` to the device, sequenced and
+    /// bounded by `msc_logic::clear_halt_by` (every step starts only while
+    /// `deadline` hasn't passed). True when the queue restarted and the device
+    /// cleared its halt. On xHCI the steps are the previous ones, unchanged:
+    /// Reset or Stop Endpoint, Set TR Dequeue, then the CLEAR_FEATURE.
     #[cfg(feature = "usb-storage")]
-    pub fn recover_endpoint_stop(
-        &self,
-        pipe: &Pipe,
-        enabled: bool,
-        until: Option<u64>,
-    ) -> Result<(u8, bool), u8> {
-        match (self, pipe) {
-            (Claimed::Xhci(c), Pipe::Xhci(p)) => c.recover_endpoint_stop(p, enabled, until),
-        }
-    }
-
-    /// Bulk recovery step 2: restart the pipe's transfer queue empty.
-    #[cfg(feature = "usb-storage")]
-    pub fn recover_endpoint_requeue(&self, pipe: &mut Pipe, until: Option<u64>) -> bool {
-        match (self, pipe) {
-            (Claimed::Xhci(c), Pipe::Xhci(p)) => c.recover_endpoint_requeue(p, until),
-        }
-    }
-
-    /// Bulk recovery step 3: `CLEAR_FEATURE(ENDPOINT_HALT)` to the device for
-    /// the pipe's endpoint.
-    #[cfg(feature = "usb-storage")]
-    pub fn clear_endpoint_halt_until(
+    pub fn recover(
         &mut self,
-        pipe: &Pipe,
-        until: Option<u64>,
-    ) -> Result<(), &'static str> {
-        match (self, pipe) {
-            (Claimed::Xhci(c), Pipe::Xhci(p)) => c.clear_endpoint_halt_until(p.dci, until),
+        pipe: &mut Pipe,
+        deadline: Option<super::msc_logic::Deadline>,
+        now: fn() -> u64,
+    ) -> bool {
+        struct Steps<'a> {
+            claimed: &'a mut Claimed,
+            pipe: &'a mut Pipe,
+            now: fn() -> u64,
+        }
+        impl super::msc_logic::HaltClear for Steps<'_> {
+            fn now(&mut self) -> u64 {
+                (self.now)()
+            }
+            fn stop_endpoint(&mut self, until: Option<u64>) -> bool {
+                match (&*self.claimed, &*self.pipe) {
+                    (Claimed::Xhci(c), Pipe::Xhci(p)) => {
+                        matches!(c.recover_endpoint_stop(p, true, until), Ok((_, true)))
+                    }
+                }
+            }
+            fn set_dequeue(&mut self, until: Option<u64>) -> bool {
+                match (&*self.claimed, &mut *self.pipe) {
+                    (Claimed::Xhci(c), Pipe::Xhci(p)) => c.recover_endpoint_requeue(p, until),
+                }
+            }
+            fn clear_feature(&mut self, until: Option<u64>) -> bool {
+                match (&mut *self.claimed, &*self.pipe) {
+                    (Claimed::Xhci(c), Pipe::Xhci(p)) => {
+                        c.clear_endpoint_halt_until(p.dci, until).is_ok()
+                    }
+                }
+            }
+        }
+        super::msc_logic::clear_halt_by(
+            &mut Steps {
+                claimed: self,
+                pipe,
+                now,
+            },
+            deadline,
+        )
+    }
+
+    /// The device's place on the bus (review 485), what a host needs to build
+    /// its endpoints: see [`Link`].
+    pub fn link(&self, speed: super::UsbSpeed) -> Link {
+        match self {
+            Claimed::Xhci(c) => {
+                let (address, tt) = c.link();
+                Link {
+                    address,
+                    speed,
+                    tt: tt.map(|(hub, port)| TtPort { hub, port }),
+                }
+            }
         }
     }
 }

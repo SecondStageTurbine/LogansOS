@@ -264,7 +264,12 @@ impl Transport {
     /// before.
     fn clear(&mut self, inbound: bool) -> bool {
         let deadline = self.deadline();
-        msc_logic::clear_halt_by(&mut HaltOps { t: self, inbound }, deadline)
+        let pipe = if inbound {
+            &mut self.bulk_in
+        } else {
+            &mut self.bulk_out
+        };
+        self.claimed.recover(pipe, deadline, ticks_now)
     }
 
     /// The write-path attempt's deadline, if one is running; `None` off the
@@ -346,51 +351,6 @@ impl Transport {
 /// The timer tick.
 fn ticks_now() -> u64 {
     crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed)
-}
-
-/// One bulk endpoint's halt-clear steps on the real controller
-/// (`msc_logic::HaltClear`).
-struct HaltOps<'a> {
-    t: &'a mut Transport,
-    inbound: bool,
-}
-
-impl msc_logic::HaltClear for HaltOps<'_> {
-    fn now(&mut self) -> u64 {
-        ticks_now()
-    }
-
-    fn stop_endpoint(&mut self, until: Option<u64>) -> bool {
-        let dci_pipe = if self.inbound {
-            &self.t.bulk_in
-        } else {
-            &self.t.bulk_out
-        };
-        matches!(
-            self.t.claimed.recover_endpoint_stop(dci_pipe, true, until),
-            Ok((_, true))
-        )
-    }
-
-    fn set_dequeue(&mut self, until: Option<u64>) -> bool {
-        let t = &mut *self.t;
-        let pipe = if self.inbound {
-            &mut t.bulk_in
-        } else {
-            &mut t.bulk_out
-        };
-        t.claimed.recover_endpoint_requeue(pipe, until)
-    }
-
-    fn clear_feature(&mut self, until: Option<u64>) -> bool {
-        let t = &mut *self.t;
-        let pipe = if self.inbound {
-            &t.bulk_in
-        } else {
-            &t.bulk_out
-        };
-        t.claimed.clear_endpoint_halt_until(pipe, until).is_ok()
-    }
 }
 
 struct PipeView<'a>(&'a mut Transport);

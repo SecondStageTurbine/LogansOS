@@ -249,6 +249,12 @@ pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<
         device.protocol,
         device.configurations.len(),
     );
+    // The device's place on the bus as the host seam carries it (review 485).
+    let link = claimed.link(device.speed);
+    let _ = write!(line, " address={}", link.address);
+    if let Some(tt) = link.tt {
+        let _ = write!(line, " tt={}:{}", tt.hub, tt.port);
+    }
     crate::serial_println!("{}", line);
     crate::log::flush();
 
