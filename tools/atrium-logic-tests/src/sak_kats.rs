@@ -138,8 +138,10 @@ fn every_chord_key_has_a_distinct_latch_bit() {
     let bits: Vec<u8> = SAK_KEYS.iter().map(|&k| sak_bit(k)).collect();
     #[cfg(not(feature = "sak-lock"))]
     assert_eq!(bits, vec![1, 2, 4]);
-    #[cfg(feature = "sak-lock")]
+    #[cfg(all(feature = "sak-lock", not(feature = "sak-grants")))]
     assert_eq!(bits, vec![1, 2, 4, 8]);
+    #[cfg(feature = "sak-grants")]
+    assert_eq!(bits, vec![1, 2, 4, 8, 0x20]);
     assert_eq!(sak_bit(KEY_A), 0);
     assert_eq!(MOD_SUPER, LGUI | RGUI);
 }
@@ -253,4 +255,77 @@ fn lock_word_transitions_match_the_hand_laid_words() {
     assert_eq!(dropped(0b1_0011, 9), Some(0));
     assert_eq!(dropped(0b1_0011, 5), None);
     assert_eq!(engage(dropped(0b1_0010, 9).unwrap()), None);
+}
+
+/// OT-127 I1a, the kill-switch: without `sak-grants` the table and every
+/// latch bit are `sak-lock`'s, and Super+G is an ordinary keystroke that the
+/// client receives whole (G is 0x0a). The default workspace run builds this.
+#[cfg(all(feature = "sak-lock", not(feature = "sak-grants")))]
+#[test]
+fn without_sak_grants_super_g_reaches_the_client_and_the_latch_is_unchanged() {
+    const G: u8 = 0x0a;
+    assert_eq!(SAK_KEYS, [KEY_TAB, KEY_SPACE, KEY_ESCAPE, KEY_L]);
+    assert_eq!(sak_bit(G), 0);
+    let bits: Vec<u8> = (0..=255u8).map(sak_bit).filter(|&b| b != 0).collect();
+    assert_eq!(
+        bits,
+        vec![8, 4, 1, 2],
+        "by keycode: L 0x0f, Escape 0x29, Tab 0x2b, Space 0x2c"
+    );
+    let (delivered, chords) = run(&[
+        report(LGUI, &[]),
+        report(LGUI, &[G]),
+        report(LGUI, &[]),
+        report(0, &[]),
+    ]);
+    assert!(chords.is_empty());
+    assert_eq!(delivered, vec![(G, true), (G, false)]);
+}
+
+/// OT-127 I1a (`sak-grants`): Super+G is a chord, latched as bit 0x20, which
+/// no other chord and not the activity bit uses. Its press and release reach
+/// no client; plain G, Shift+G and G pressed before Super are the client's.
+#[cfg(feature = "sak-grants")]
+#[test]
+fn super_g_is_the_grants_chord() {
+    assert_eq!(KEY_G, 0x0a);
+    assert_eq!(sak_bit(KEY_G), 0x20);
+    assert_eq!(sak_bit(KEY_G) & ACTIVITY_BIT, 0);
+    assert!(
+        SAK_KEYS
+            .iter()
+            .filter(|&&k| k != KEY_G)
+            .all(|&k| sak_bit(k) & sak_bit(KEY_G) == 0)
+    );
+    for sup in [LGUI, RGUI] {
+        let (delivered, chords) = run(&[
+            report(sup, &[]),
+            report(sup, &[KEY_G]),
+            report(sup, &[]),
+            report(0, &[]),
+        ]);
+        assert_eq!(chords, vec![KEY_G]);
+        assert!(delivered.is_empty(), "{delivered:?}");
+    }
+    let (delivered, chords) = run(&[
+        report(0, &[KEY_G]),
+        report(0, &[]),
+        report(LSHIFT, &[KEY_G]),
+        report(0, &[]),
+        report(0, &[KEY_G]),
+        report(LGUI, &[KEY_G]),
+        report(0, &[]),
+    ]);
+    assert!(chords.is_empty());
+    assert_eq!(
+        delivered,
+        vec![
+            (KEY_G, true),
+            (KEY_G, false),
+            (KEY_G, true),
+            (KEY_G, false),
+            (KEY_G, true),
+            (KEY_G, false)
+        ]
+    );
 }

@@ -3555,3 +3555,8 @@ pub fn sys_input_sak_op(op: u64, h: Handle) -> i64 {
 
 /// A lock op's success ([`sys_input_sak_op`]).
 pub const SAK_LOCK_OK: i64 = 0x100;
+
+/// OT-127 I1a: the grants chord's bit from [`sys_input_sak_take`] (Super+G,
+/// the kernel's `sak-grants`): the WM opens What Arthur holds. At the end of
+/// the file, like [`SAK_LOCK`].
+pub const SAK_GRANTS: u8 = 0x20;

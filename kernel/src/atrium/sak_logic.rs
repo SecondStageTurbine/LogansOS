@@ -30,12 +30,20 @@ pub const KEY_SPACE: u8 = 0x2c;
 /// OT-66 L2: Super+L locks the session (`sak-lock`).
 #[cfg(feature = "sak-lock")]
 pub const KEY_L: u8 = 0x0f;
+/// OT-127 I1a: Super+G opens What Arthur holds, the WM's grants view
+/// (`sak-grants`).
+#[cfg(feature = "sak-grants")]
+pub const KEY_G: u8 = 0x0a;
 /// Super + one of these: next window, summon the Spine, escape.
 #[cfg(not(feature = "sak-lock"))]
 pub const SAK_KEYS: [u8; 3] = [KEY_TAB, KEY_SPACE, KEY_ESCAPE];
 /// Super + one of these: next window, summon the Spine, escape, lock.
-#[cfg(feature = "sak-lock")]
+#[cfg(all(feature = "sak-lock", not(feature = "sak-grants")))]
 pub const SAK_KEYS: [u8; 4] = [KEY_TAB, KEY_SPACE, KEY_ESCAPE, KEY_L];
+/// Super + one of these: next window, summon the Spine, escape, lock, the
+/// grants view.
+#[cfg(feature = "sak-grants")]
+pub const SAK_KEYS: [u8; 5] = [KEY_TAB, KEY_SPACE, KEY_ESCAPE, KEY_L, KEY_G];
 
 /// OT-66 L2 (`sak-lock`): the latch bit for "a key or pointer event was
 /// produced since the last take" (`focus::note_activity`). Not a chord: the
@@ -51,6 +59,9 @@ pub const fn sak_bit(key: u8) -> u8 {
         KEY_ESCAPE => 4,
         #[cfg(feature = "sak-lock")]
         KEY_L => 8,
+        // 0x10 is the activity bit (`ACTIVITY_BIT`), no chord's.
+        #[cfg(feature = "sak-grants")]
+        KEY_G => 0x20,
         _ => 0,
     }
 }
