@@ -438,9 +438,7 @@ fn open_with(
         .open_file(&request.path, false, request.rights)?;
     let mut line: Vec<u8> = Vec::from(&b"FILES open-with name="[..]);
     // Escaped: a name may hold any byte NeoFS allows, and the log is lines.
-    libneo::atrium_launch::log_escape(name.as_bytes(), |piece| {
-        line.extend_from_slice(piece)
-    });
+    libneo::atrium_launch::log_escape(name.as_bytes(), |piece| line.extend_from_slice(piece));
     line.extend_from_slice(b" module=");
     push_dec(&mut line, u64::from(module_id));
     line.extend_from_slice(b" rights=");
@@ -627,6 +625,9 @@ pub struct Volume {
     path: String,
     /// Files' own creates by path so far (see [`Dir`]).
     creates: u64,
+    /// The names Files created by path, each with its folder's path, not yet
+    /// checked by a listing of that folder (relay 490 item 3).
+    created: Vec<(String, String)>,
     /// A listing reopened a folder another app changed (see [`Dir`]).
     changed: bool,
 }
@@ -636,6 +637,7 @@ impl Volume {
         Self {
             path: String::new(),
             creates: 0,
+            created: Vec::new(),
             changed: false,
         }
     }
@@ -666,6 +668,12 @@ impl Volume {
 /// listing reopens the folder by its path first (`seen` behind
 /// `Volume::creates`).
 ///
+/// That reopen is checked too (relay 490 item 3): the reopened listing must
+/// hold exactly the names the handle last listed plus the names Files created
+/// in the folder since (`files_core::fs::same_after_own_creates`). Otherwise
+/// another app replaced or changed the folder between the create and the
+/// listing, and the window says so, as below.
+///
 /// An `ESTALE` with no own create behind it means another app changed the
 /// folder: the editor saving a file in it is enough. The listing reopens the
 /// folder by its path once. That may be a different folder now at the old
@@ -678,6 +686,12 @@ pub struct Dir {
     path: String,
     rights: Rights,
     seen: core::cell::Cell<u64>,
+    /// The names of this handle's last complete listing.
+    listed: core::cell::RefCell<Vec<String>>,
+    /// The listing under way, and (after an own-create reopen) the names it
+    /// must hold.
+    listing: core::cell::RefCell<Vec<String>>,
+    expect: core::cell::RefCell<Option<Vec<String>>>,
 }
 
 impl Dir {
@@ -726,6 +740,9 @@ impl Fs for Volume {
             path: at,
             rights: r,
             seen: core::cell::Cell::new(self.creates),
+            listed: core::cell::RefCell::new(Vec::new()),
+            listing: core::cell::RefCell::new(Vec::new()),
+            expect: core::cell::RefCell::new(None),
         })
     }
 
@@ -736,6 +753,9 @@ impl Fs for Volume {
         out: &mut Vec<DirEntry>,
     ) -> Result<usize, FsError> {
         let mut buf = alloc::vec![0u8; READDIR_BUF];
+        if *cursor == 0 {
+            dir.listing.borrow_mut().clear();
+        }
         if *cursor == 0 && dir.seen.get() != self.creates {
             // Files created in a folder by path since this handle last
             // listed: the handle is stale by Files' own change.
@@ -750,6 +770,20 @@ impl Fs for Volume {
                 })?;
             let _ = libneo::sys_close(dir.handle());
             dir.fd.set(fresh.0);
+            // What the reopened folder must list: the last listing, plus
+            // what Files created in it (relay 490 item 3).
+            let mut mine = Vec::new();
+            self.created.retain(|(at, name)| {
+                if *at == dir.path {
+                    mine.push(name.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut want = dir.listed.borrow().clone();
+            want.append(&mut mine);
+            *dir.expect.borrow_mut() = Some(want);
         }
         let mut n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
         if n == libneo::ESTALE && *cursor == 0 {
@@ -767,6 +801,19 @@ impl Fs for Volume {
         if n < 0 {
             return Err(failed(b"readdir", n));
         }
+        if n == 0 {
+            // The listing is complete: check an own-create reopen, and keep
+            // the names for the next one.
+            let now = core::mem::take(&mut *dir.listing.borrow_mut());
+            if let Some(want) = dir.expect.borrow_mut().take()
+                && !files_core::fs::same_after_own_creates(&want, &[], &now)
+            {
+                log(b"FILES fs reopen after own create: the folder differs");
+                self.changed = true;
+            }
+            *dir.listed.borrow_mut() = now;
+            return Ok(0);
+        }
         let mut off = 0usize;
         let mut added = 0usize;
         while off < n as usize {
@@ -780,6 +827,7 @@ impl Fs for Volume {
             ) else {
                 continue;
             };
+            dir.listing.borrow_mut().push(String::from(name));
             out.push(DirEntry {
                 name: String::from(name),
                 kind,
@@ -851,6 +899,10 @@ impl Fs for Volume {
         let file = libneo::sys_open(at, flags, rights(r)).map_err(|e| failed(op, e))?;
         if create {
             self.creates += 1;
+            if let Some((name, parent)) = path.split_last() {
+                let folder = String::from(self.at(parent));
+                self.created.push((folder, name.clone()));
+            }
         }
         Ok(file)
     }

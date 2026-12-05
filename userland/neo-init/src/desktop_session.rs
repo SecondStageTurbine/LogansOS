@@ -5376,9 +5376,13 @@ mod apps {
     /// 4. after every client's turn, launches the editor with that handle in
     ///    place of `editor_launch`'s, and replies.
     ///
-    /// Every step is a try bounded by `DISCARD_NS` (THINK §2.3 item 7: the
-    /// WM never waits on a client). A refusal drops whatever was taken; the
-    /// broker never holds a directory, and never lends Files anything back.
+    /// Every step is a try with a deadline (THINK §2.3 item 7: the WM never
+    /// waits on a client): the name, the `R` and the grant share one
+    /// `DISCARD_NS`; the lend to the editor has its own `DISCARD_NS`; the
+    /// editor's handshake has `HANDSHAKE_NS`; the reply to Files goes through
+    /// the pending-reply retry, bounded by `REPLY_NS`. A refusal drops
+    /// whatever was taken; the broker never holds a directory, and never
+    /// lends Files anything back.
     #[cfg(feature = "atrium-files")]
     mod open_with {
         #[cfg(feature = "atrium-open-with")]

@@ -1604,3 +1604,54 @@ fn a_random_operation_sequence_matches_the_model() {
     std::eprintln!("changed {changed}, stale {stale}, opened {opened}, listings checked {checked}");
     assert!(changed > 500 && stale > 20 && opened > 20 && checked > 2000);
 }
+
+/// Relay 490 item 3: the listing after Files' own create is checked against
+/// the folder's last listing plus Files' creates. Chad's interleaving: Files
+/// pastes `notes.txt` into `a`, and before its listing another app renames
+/// `a` away and makes a new `a` holding `other.txt`.
+#[test]
+fn a_folder_replaced_during_a_paste_is_reported_changed() {
+    use crate::fs::same_after_own_creates;
+    let v = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| String::from(n)).collect() };
+    // The paste alone: the folder lists what it did, plus the copy.
+    assert!(same_after_own_creates(
+        &v(&["x.txt"]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt", "x.txt"])
+    ));
+    assert!(same_after_own_creates(
+        &v(&[]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt"])
+    ));
+    // Order doesn't matter, and a create of a name already listed is one name.
+    assert!(same_after_own_creates(
+        &v(&["b", "a"]),
+        &v(&["a"]),
+        &v(&["a", "b"])
+    ));
+    // Chad's interleaving: the new `a` holds other.txt, and not the copy.
+    assert!(!same_after_own_creates(
+        &v(&[]),
+        &v(&["notes.txt"]),
+        &v(&["other.txt"])
+    ));
+    // The replacement holds the copy's name too, and more.
+    assert!(!same_after_own_creates(
+        &v(&[]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt", "other.txt"])
+    ));
+    // Something the folder listed is gone.
+    assert!(!same_after_own_creates(
+        &v(&["x.txt"]),
+        &v(&["notes.txt"]),
+        &v(&["notes.txt"])
+    ));
+    // The copy itself is missing.
+    assert!(!same_after_own_creates(
+        &v(&["x.txt"]),
+        &v(&["notes.txt"]),
+        &v(&["x.txt"])
+    ));
+}

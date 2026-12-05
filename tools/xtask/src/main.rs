@@ -27455,6 +27455,16 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
                 }
             }
         }
+        // The copy holds the source's bytes, not only its size (relay 490
+        // item 6), and the source is untouched.
+        for path in ["Documents/gone/notes.txt", "Documents/notes.txt"] {
+            let bytes = files_volume_extract(&disk, path).map_err(fail)?;
+            if bytes != EDITOR_NOTES {
+                return Err(fail(format!(
+                    "volume: {path} holds {bytes:?}, want {EDITOR_NOTES:?}"
+                )));
+            }
+        }
     } else {
         // The WM's chain: each "open with" judged, the fifth launched.
         in_order(&[

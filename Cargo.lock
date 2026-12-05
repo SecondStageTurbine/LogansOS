@@ -1195,6 +1195,7 @@ name = "neo-arthur"
 version = "0.0.1"
 dependencies = [
  "chacha20poly1305",
+ "i18n-core",
  "libneo",
  "neo-text",
 ]
