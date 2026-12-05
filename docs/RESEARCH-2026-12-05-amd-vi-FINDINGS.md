@@ -3,7 +3,7 @@
 # RESEARCH - AMD IOMMU (AMD-Vi): the specification, the containment path, and the traps
 
 **Date:** 2026-12-05. **Dispatch:** relay 509 (`Plans/DISPATCH-2026-12-05-relay-509-amd-vi-research.md`), research only, no code. **Branch:** `prometheus/amd-vi-research`.
-**Status:** sections 1-4 of 8 delivered; sections 5-8 follow.
+**Status:** sections 1-5 of 8 delivered; sections 6-8 follow.
 
 ## 0. Method and evidence marking
 
@@ -2567,10 +2567,12 @@ interrupts sees the bit never set under QEMU, but set under silicon with the sam
 configuration. Divergence 2: an overflow in QEMU does not stall command processing -
 QEMU's logging is synchronous and non-blocking, and Delta 14 in 4.4 recorded that the
 fetch-halt state has no QEMU counterpart, leaving the driver's buffer reset
-(amd_iommu_reset_cmd_buffer, init.c:836-846) dead code there. Two more gaps: whether a
-QEMU W1C write to EVT_OVF clears and re-arms the bit was not verified this dispatch
-[U], and ERBT1312's timing window - hardware re-setting the interrupt bit after a W1C
-write - has no counterpart in QEMU's synchronous MSI path [SM]. Discriminator: on QEMU,
+(amd_iommu_reset_cmd_buffer, init.c:836-846) dead code there. The first gap is now
+closed: a W1C write to EVT_OVF clears and re-arms the bit, because the status register
+is installed with a 0x67 write-1-to-clear mask that covers bit 0 (amd_iommu.c:2564)
+and the spec defines the clear the same way (spec_event.txt:125-126, p135) [S]. The
+remaining gap is ERBT1312's timing window - hardware re-setting the interrupt bit
+after a W1C write - which has no counterpart in QEMU's synchronous MSI path [SM]. Discriminator: on QEMU,
 fill the log with evtlog_intr disabled and confirm no status-bit change; on silicon,
 confirm the bit sets. Divergence 1 is a fidelity item for section 5.
 
@@ -2687,5 +2689,698 @@ Deltas 14-15, the two E3 divergences, the EVT_OVF W1C question [U], the IommuEn 
 line (4.3), the HPET Type 72 asymmetry noted at B3, and the unrepresentable state
 inventory (fetch halt, warm start, ERBT1312, the three errata, guest-mode IRTE, IRTE
 cache) - hand off to section 5's fidelity ledger.
+
+## 5. QEMU: what the amd-iommu device emulates, and what it does not
+
+### 5.0 Purpose, sources, and claim marks
+
+Section 4 closes with an explicit handoff: the trap bank's emulation gaps - Deltas
+14-15, the two event-log divergences, the EVT_OVF write-1-to-clear question, the
+IommuEn reset line, the HPET Type 72 asymmetry, and the inventory of unrepresentable
+state - belong to "section 5's fidelity ledger" (4.6). This section is that ledger.
+Its question is the dispatch's: what does QEMU's `amd-iommu` emulate and not emulate,
+so that the proof gate in 2.10 can be told apart from a real-silicon acceptance test?
+
+The answer is organized as a fidelity ledger, not as a second Delta list. Section
+1.12 already carries Deltas 1-8 (specification versus implementation, mostly on the
+Linux side), 3.8 carries Deltas 9-12 (interrupt remapping), and 4 carries Deltas
+13-17 (traps). The new Deltas here start at 18 and are reserved for emulator-fidelity
+divergences - a different axis from "the spec says X and Linux does Y": here the spec
+and Linux can agree and QEMU still cannot exhibit the behavior at all. [S]
+
+Evidence for this section is the pinned QEMU clone at `1774f2209b`:
+`hw/i386/amd_iommu.c` (2904 lines), `hw/i386/amd_iommu.h` (399), the 26-line
+`hw/i386/amd_iommu-stub.c`, `hw/i386/acpi-build.c` (IVRS and IVHD emission),
+`hw/i386/acpi-common.[ch]`, and `hw/i386/pc_q35.c` (wiring). Specification claims
+continue to use the Rev 3.06 extraction. One dating note matters for 5.8:
+`acpi-build.c:1748` says the IVRS table follows "AMD IOMMU Specification v2.62,
+Section 5.2," while this dispatch studies Rev 3.06. The IVHD structures exercised
+here are stable across those revisions, but the comment is stale and is recorded as
+such rather than treated as a spec citation. [S]
+
+Claim marks follow the dispatch convention. [S] was read verbatim in a primary source
+during this dispatch; [SM] is indirect (layout inferred from surrounding text, or an
+alignment the source does not state); [U] is unverified.
+
+### 5.1 Device model and instantiation
+
+Three QOM types make up the model: `amd-iommu` (the sysbus device, `AMDVIState`),
+`AMDVI-PCI` (the PCI function that carries the capability block, `AMDVIPCIState`),
+and `amd-iommu-iommu-memory-region` (the memory region through which DMA is
+translated) (`amd_iommu.h:310-316`). [S]
+
+The device is not created by default. q35 only *permits* it as a dynamic sysbus
+device - `machine_class_allow_dynamic_sysbus_dev(m, TYPE_AMD_IOMMU_DEVICE)`
+(`pc_q35.c:367`), alongside the Intel IOMMU, RAMFB, and vmbus bridge. A guest
+therefore sees no AMD-Vi unless the machine is launched with the device added
+explicitly. This is the first gate-relevant fact: an AMD-Vi scenario under QEMU is
+opt-in, so a gate that does not add the device proves nothing about AMD-Vi, and a
+gate that adds it exercises a different device model from a default q35 boot. [S]
+
+`amdvi_pci_realize` (`amd_iommu.c:2567-2608`) builds the capability block: a
+vendor-specific capability (`AMDVI_CAPAB_ID_SEC 0xf`, `AMDVI_CAPAB_SIZE 0x18`), an
+MSI capability, and a HyperTransport capability, then `msi_init(pdev, 0, 1, true,
+false, errp)` for one vector. The header image is `AMDVI_CAPAB_FEATURES`, which
+includes `AMDVI_CAPAB_EFR_SUP` (bit 27) - the device advertises that the Extended
+Feature Register is valid, which is what licenses its own EFR reads. [S]
+
+Two capability-image fields are hard-coded and worth naming, because a consumer could
+mistake them for facts about the host:
+
+- The BAR range field is the literal `0xff000000` (`amd_iommu.c:2603-2604`). The code
+  does not derive a window size from it, and it is unrelated to `AMDVI_MMIO_SIZE`.
+  Record it as a literal; do not read it as a 16 MB aperture claim. [S]
+- The MISC field advertises 52-bit physical, 48-bit guest-virtual, and 64-bit virtual
+  address sizes (`AMDVI_PA_SIZE_52 | AMDVI_GVA_SIZE_48 | AMDVI_VA_SIZE_64`,
+  `amd_iommu.c:2605-2607`). The first write at `:2605` is immediately overwritten by
+  the second at `:2606-2607`; only the second image is observable. [S]
+
+The MMIO aperture is one fixed region of `AMDVI_MMIO_SIZE 0x4000` (`amd_iommu.h:66`)
+at `AMDVI_BASE_ADDR 0xfed80000`. This is the Delta 5 axis from 1.12: Linux's mapped
+window is EFR-conditional and can be larger when the performance-counter and
+extended-MMIO fields are present, while QEMU's device exposes exactly 16 KB. A
+consumer that only ever sees QEMU will never observe a window larger than 0x4000, and
+a driver that hard-codes 0x4000 will still meet real silicon that reports more. [S]
+
+`hw/i386/amd_iommu-stub.c` is **not** a reduced emulator. It is a link-time shim of
+exactly one symbol:
+
+    uint64_t amdvi_extended_feature_register(AMDVIState *s)
+    {
+        return 0;
+    }
+
+(`amd_iommu-stub.c:23-26`.) It exists so `acpi-build.c` can call the EFR accessor
+when the AMD IOMMU device is not compiled in. It emulates no register, no command,
+and no translation; reading it as "QEMU has a partial AMD-Vi model for non-x86
+builds" would be wrong. [S]
+
+### 5.2 Register map and access control
+
+The device decodes 16 MMIO offsets (`amd_iommu.h:49-64`): device table base 0x0000,
+command buffer base 0x0008, event log base 0x0010, control 0x0018, exclusion base
+0x0020, exclusion limit 0x0028, extended features 0x0030, PPR log base 0x0038, XT
+interrupt generation 0x0170, command head 0x2000, command tail 0x2008, event head
+0x2010, event tail 0x2018, status 0x2020, PPR head 0x2030, and PPR tail 0x2038. [S]
+
+Access control is thin, and this is the single most useful fact for the gate. In
+`amdvi_init` only two registers receive read-only or write-1-to-clear masks:
+
+    amdvi_set_quad(s, AMDVI_MMIO_EXT_FEATURES,
+                   amdvi_extended_feature_register(s),
+                   0xffffffffffffffef, 0);
+    amdvi_set_quad(s, AMDVI_MMIO_STATUS, 0, 0x98, 0x67);
+
+(`amd_iommu.c:2561-2564`.) The EFR mask `0xffffffffffffffef` makes every EFR bit
+read-only except bit 4 (GTSup); the STATUS mask makes bits 3, 4, and 7 read-only and
+bits 0, 1, 2, 5, and 6 write-1-to-clear. Every other register in the table is fully
+writable, with no reserved-bit enforcement and no size or alignment rejection beyond
+the memory-region ops' own limits (1 to 8 bytes, unaligned accesses refused,
+`amd_iommu.c:2488-2501`). A guest can therefore write device-table, command, event,
+and control images that real hardware would reject or mask; the model accepts them
+and acts on the fields it understands. A negative gate test - "the driver writes a
+reserved bit and the IOMMU rejects it" - cannot be validated under QEMU. [S]
+
+A related check: the capability-image values a driver might sanity check are pure
+constants in QEMU (`AMDVI_CAPAB_FEATURES`, the BAR image, MISC), so they are worth
+testing for *presence* but cannot reveal a spec-violating host.
+
+Two smaller asymmetries belong here rather than in the ledger:
+
+- `amdvi_handle_evtbase_write` returns early while STATUS[EventLogInt] is set
+  (`amd_iommu.c:1739-1751`), so the event-log base cannot be rewritten with an
+  interrupt pending. The spec's discipline is different: software must wait for
+  `EventLogRun = 0` before modifying the event-log registers
+  (`spec_event.txt:111-113`, p135). QEMU keys the guard on the interrupt bit, not the
+  run bit. The same handler also zeroes the head and tail pointers whenever the base
+  is rewritten (`:1751-1752`), which the spec nowhere asks for. [S]
+- `ga_enabled` is set from the control register (`amd_iommu.c:1666`) and appears in
+  the PCI variant's migration state, but `amdvi_init` (`:2541-2565`) does not reset
+  it. The sysbus device is `.unmigratable = 1` (`:2827-2830`), so this is not a
+  sysbus migration bug, but it is a reset-state asymmetry: a reset leaves the
+  guest-virtual-APIC enable latched from the previous run. [S]
+
+### 5.3 Feature advertisement: the Extended Feature Register
+
+`amdvi_extended_feature_register` (`amd_iommu.c:136-147`) starts from
+`AMDVI_DEFAULT_EXT_FEATURES` and adds two conditional bits:
+
+    AMDVI_DEFAULT_EXT_FEATURES =
+        AMDVI_FEATURE_PREFETCH | AMDVI_FEATURE_IA | AMDVI_FEATURE_GT |
+        AMDVI_GATS_MODE | AMDVI_HATS_MODE | AMDVI_FEATURE_GA
+
+(`amd_iommu.h:229-232`.) The function then sets `AMDVI_FEATURE_XT` when the `xtsup`
+property is on (`:139-141`), and replaces HATS with `AMDVI_HATS_MODE_RESERVED` (11b)
+when `dma_translation` is off (`:142-145`). Nothing else is ever set. [S]
+
+The bit positions are worth fixing exactly, because the extraction's EFR figure is
+visually garbled while its per-bit descriptions are not. Reading the descriptions
+(`spec_mmio.txt:738-855`) gives: 0 PreFSup, 1 PPRSup, 2 XTSup, 3 NXSup, 4 GTSup, 5
+Reserved, 6 IASup, 7 GASup, 8 HESup, 9 PCSup, 11:10 HATS, 13:12 GATS, 15:14 GLXSup,
+17:16 SmiFSup, 20:18 SmiFRC, 23:21 GAMSup, 25:24 DualPprLogSup, 27:26 Reserved, 29:28
+DualEventLogSup, 30 Reserved, 31 SATSSup; and in the upper half 36:32 PASmax, 37
+USSup, 39:38 DevTblSegSup, 40 PprOvrflwEarlySup, 41 PPRAutoRspSup, 43:42 MarcSup, 44
+BlkStopMrkSup, 45 PerfOptSup, 46 MsiCapMmioSup, 47 Reserved, 48 GIoSup, 49 HASup, 50
+EPHSup, 51 AttrFWSup, 52 HDSup, 53 Reserved, 54 InvIotlbTypeSup, 55 vIommuSup, 60:56
+Reserved, 61 GAUpdateDisSup, 62 ForcePhyDestSup, 63 SNPSup. The figure spells bit 40
+`PPREarlyOFSup` where the description spells it `PprOvrflwEarlySup`; the bit is the
+same and the description's spelling is used here. [S]
+
+Against that list, QEMU's defines land exactly: `PREFETCH (1<<0)` is PreFSup, `PPR
+(1<<1)` is PPRSup, `XT (1<<2)` is XTSup, `GT (1<<4)` is GTSup, `IA (1<<6)` is IASup,
+`GA (1<<7)` is GASup, `HE (1<<8)` is HESup, and `PC (1<<9)` is PCSup
+(`amd_iommu.h:161-168`); `AMDVI_HATS_MODE_SHIFT 10` with mask `3<<10` and
+`AMDVI_GATS_MODE (2<<12)` with mask `3<<12` (`amd_iommu.h:178-183`) match HATS at
+11:10 and GATS at 13:12. The EFR *layout* is therefore a genuine fidelity positive,
+and it can be stated at [S] rather than inferred. [S]
+
+What QEMU never advertises is the more important list: PPRSup, NXSup, SNPSup,
+vIommuSup, InvIotlbTypeSup, HDSup, AttrFWSup, EPHSup, HASup, GIoSup, MsiCapMmioSup,
+PerfOptSup, BlkStopMrkSup, MarcSup, PPRAutoRspSup, PprOvrflwEarlySup, DevTblSegSup,
+USSup, PASmax, SATSSup, DualEventLogSup, DualPprLogSup, GAMSup, SmiFRC, and SmiFSup
+are all left clear. The model advertises prefetch, INVALIDATE_IOMMU_ALL,
+guest-translation support, the two translation-size fields, guest virtual APIC,
+hardware error registers, performance counters, and - with `xtsup` - x2APIC, and
+nothing else. [S]
+
+Two consequences become new Deltas here.
+
+**Delta 18 - the exclusion range is vestigial.** The device decodes an exclusion base
+(0x0020) and limit (0x0028), and the header defines `EXCL_ENABLED_MASK`,
+`EXCL_ALLOW_MASK`, and the limit mask (`amd_iommu.h:93-96`). But the only exclusion
+case in the write dispatch is `AMDVI_MMIO_EXCL_LIMIT` (`amd_iommu.c:1865-1868`);
+there is no `AMDVI_MMIO_EXCL_BASE` case at all. `amdvi_handle_excllim_write` merely
+stores a masked `excl_limit` (`:1732-1737`), and `excl_enabled`, `excl_allow`, and
+`mmio_enabled` are only ever reset to false in `amdvi_init` (`:2551-2553`). No
+translation path consults any of them. An access inside the exclusion range is
+therefore translated like any other, the opposite of the range's purpose. The gate
+cannot use QEMU to prove exclusion-range containment, and a driver that relies on the
+range being honored will look correct under QEMU while bypassing translation on
+silicon. [S]
+
+**Delta 19 - control and status omit the vIOMMU, dual-log, and PPR fields.** The spec
+defines `vIommuEn` at control bit 56, `DualEventLogEn`, and the PPR log enable(s) in
+control 0x0018, and `PPRLogRun` in status 0x2020 (`spec_mmio.txt:151`, `:166`,
+`:385-388`). QEMU's `amd_iommu.h:99-107` defines none of them, and
+`amdvi_handle_control_write` (`amd_iommu.c:1654-1693`) reads only AMDVIEN, HTTUNEN,
+EVENTLOGEN, EVENTINTEN, COMWAITINTEN, CMDBUFLEN, GAEN, XTEN, and INTCAPXTEN. The
+consequence is structural: no virtualized IOMMU state, exactly one event log, and no
+PPR log, so a gate cannot exercise any of those spec paths. Delta 22 in 5.7 extends
+this to the PPR path end to end. [S]
+
+A third divergence is about event codes rather than features and is recorded as
+**Delta 20 in 5.5**. The EFR also has one thing to answer for: it sets GTSup by
+default, and the spec says that bit means guest address translation is implemented
+(`spec_mmio.txt:835-838`), while QEMU's walk is single-stage host translation only
+(`fetch_pte`, `amd_iommu.c:773-830`). That mismatch is **Delta 21 in 5.6**, where the
+walk is described. [S]
+
+### 5.4 The command processor
+
+Commands are fixed 16-byte little-endian structures whose opcode is bits 63:60 of
+the first quadword (`amd_iommu.h:116-117`, `AMDVI_COMMAND_SIZE 16`). Eight opcodes
+are defined (`amd_iommu.h:119-126`), and `amdvi_cmdbuf_exec` dispatches them
+(`amd_iommu.c:1530-1602`): a failed read of the command logs COMMAND_HW_ERROR, the
+two quadwords are converted from little-endian once (`:1547-1548`), and the `default`
+branch logs ILLEGAL_COMMAND_ERROR (`:1575-1579`). The handler map is:
+
+| Opcode | Command | What QEMU actually does |
+|---|---|---|
+| 0x01 | COMPLETION_WAIT | Validates reserved bits, optionally writes 8 bytes to guest memory, optionally sets STATUS[ComWaitInt] and raises the MSI (`:553-580`) |
+| 0x02 | INVAL_DEVTAB_ENTRY | Logs reserved bits; otherwise only re-derives the address-space translation mode (`:1293-1314`) |
+| 0x03 | INVAL_AMDVI_PAGES | Decodes the range from S and address, flushes IOTLB entries by domain, re-syncs shadow page tables for every matching address space (`:1460-1477`, `:1412-1457`) |
+| 0x04 | INVAL_IOTLB_PAGES | Flushes by device ID, or one page when S=0 (`:1505-1527`) |
+| 0x05 | INVAL_INTR_TABLE | Notifies the interrupt-remapping change listeners; no table is stored (`:1491-1503`) |
+| 0x06 | PREFETCH_AMDVI_PAGES | Validates reserved bits and emits a trace event; no prefetch occurs (`:1479-1489`) |
+| 0x07 | COMPLETE_PPR_REQUEST | Validates reserved bits and emits a trace event; no PPR entry is written (`:1316-1325`) |
+| 0x08 | INVAL_AMDVI_ALL | Notifies a global IR change, resets the IOTLB, and replays every address space (`:1333-1352`) |
+
+Three fidelity points come out of that map.
+
+**Delta 15 - completion wait is synchronous.** `amdvi_completion_wait` performs its
+optional memory write and its optional interrupt immediately, inside the command
+execution, and returns (`amd_iommu.c:553-580`). There is no completion-wait state
+machine, no timeout, and no window in which the command has been fetched but not
+completed. The whole command buffer is likewise drained synchronously from
+`amdvi_cmdbuf_run` (`:1583-1601`) while the guest's tail-register MMIO write is still
+on the stack. A driver cannot observe "IOMMU busy" from this model, and the
+`Completion-Wait loop timed out` branch that Linux carries (`iommu.c:1129-1130`) is
+unreachable under QEMU. This is the section-4 Delta 15 (4.4) restated on the emulator
+side; the earlier entry recorded the *consequence*, this one records the mechanism. [S]
+
+**Delta 14 - there is no fetch-halt state.** The spec says the IOMMU stops fetching
+commands after certain faults and requires software to reset `CmdBufEn` before it
+resumes (`spec_cmd.txt:1163-1178`, p133). QEMU's buffer loop has no halted state: an
+illegal command, an illegal devtab entry, or a failed command fetch each log an event
+and the loop advances the head (`amd_iommu.c:1591-1600`). The command buffer state is
+thus a two-state machine - running or not enabled - where the spec has three. This is
+Delta 14's mechanism; the trap-bank entry in 4.4 covers what a driver should do about
+it. [S]
+
+**Delta 12 (restated for completeness) - invalidation has nothing to invalidate.**
+INVAL_INTR_TABLE notifies listeners and stores nothing (`amd_iommu.c:1491-1503`),
+because there is no IRTE cache; INVAL_DEVTAB_ENTRY likewise has no internal cache and
+only recomputes a translation mode (`:1300-1313`, and the comment says as much).
+Section 3.8 recorded the driver-facing consequence - invalidation is unobservable -
+and asked for it to be carried here; the ledger entry is that the device has the
+commands but not the caches. [S]
+
+Two smaller shortcuts belong in the record. `iommu_inval_iotlb` carries a `FIXME`
+that it does not honor the specified size: with S=1 it drops every entry for the
+device ID rather than the requested range (`amd_iommu.c:1505-1527`), which is
+conservative (an over-flush) and therefore performance-only. And
+`amdvi_decode_invalidation_size` has a careful comment about Linux issuing
+`(1 << 63) - 1` to mean "all pages," while the spec's whole-cache encoding is
+`(1ULL << 51) - 1`; QEMU treats any first-zero bit at 51 or above as all-pages, so
+the Linux shortcut is accepted (`:1378-1392`). [S]
+
+### 5.5 The event log
+
+An event record is 16 bytes (`AMDVI_EVENT_LEN`, `amd_iommu.h:157`).
+`amdvi_encode_event` lays it out as DeviceID in bits 0:15, the 16-bit info field
+- event code in its top nibble - in bits 48:63, and a related address in bits 64:127
+(`amd_iommu.c:331-346`). The spec's record is 128 bits with the same field split
+(`spec_event.txt:139`, `:149-156`, p136), so the record geometry is a fidelity
+positive and the `AMDVI_EVENT_LEN 16` constant matches the spec's record size
+exactly. [S]
+
+Event-code coverage is where the model narrows. Table 42 defines nine codes:
+`0001b` through `1001b`, with `1001b` printed twice in the extraction and `1010b`
+through `1111b` marked reserved (`spec_event.txt:172-233`, p137). Two further codes,
+`1101b` RMP_PAGE_FAULT and `1110b` RMP_HARDWARE_ERROR, appear in Tables 54-55
+(`spec_event.txt:612`, `:630`) even though Table 42 calls that range reserved - an
+internal inconsistency in the revision, already handled with Delta 8 and not
+re-litigated here. QEMU defines six codes and they are exactly the first six:
+`0x1` ILLEGAL_DEVTAB_ENTRY, `0x2` IOPF with the I flag at info bit 3, `0x3`
+DEV_TAB_HW_ERROR, `0x4` PAGE_TAB_HW_ERROR, `0x5` ILLEGAL_COMMAND_ERROR, and `0x6`
+COMMAND_HW_ERROR (`amd_iommu.h:149-155`). The value-to-meaning correspondence is
+exact, including the 0x5/0x6 ordering. [S]
+
+**Delta 20 - event-code coverage is 6 of 9 (11 with the RMP pair).** The three
+missing codes are `0111b` IOTLB_INV_TIMEOUT, `1000b` INVALID_DEVICE_REQUEST, and
+`1001b` INVALID_PPR_REQUEST / EVENT_COUNTER_ZERO. No QEMU path can produce any of
+them: there is no IOTLB invalidation timer to time out, no "device not in a valid
+request state" check that logs instead of faulting, and no PPR request path at all.
+The RMP pair is out of scope per Delta 8. The gate consequence is that an
+event-log consumer's per-code handling can only be validated for six codes under
+QEMU; the remaining three need silicon or a synthetic event-injection harness. [S]
+
+The logging gate has two behaviors that 4.5 recorded as the "E3 divergences," and
+both are visible in one function. `amdvi_log_event` returns immediately when the log
+is not enabled or when STATUS[EventOverflow] is already set (`amd_iommu.c:286-289`).
+When the tail would meet the head - a full log - it sets EventOverflow and raises the
+MSI **only if `evtlog_intr` is set**, then returns (`:294-301`). Two consequences:
+
+- The overflow bit depends on the interrupt-enable bit. A guest that runs with
+  EventIntEn clear can fill the log indefinitely and never see EventOverflow from
+  QEMU, while the spec makes the overflow a log-state property independent of the
+  interrupt enable. This is the first E3 divergence, restated as a mechanism: the
+  spec's `EventLogEn` and `EventIntEn` are independent (`spec_mmio.txt:457-465`,
+  p207), and the model ties the overflow flag to the second. [S]
+- Once overflow is set, every subsequent event is discarded at the top of the
+  function until software writes 1 to clear it. That matches the spec's
+  "events are discarded after overflow" (`spec_event.txt:106-108`, p135), so the
+  discard path is faithful; what is not faithful is the condition under which the bit
+  first appears. [S]
+
+The write-1-to-clear mechanism that section 4.5 carried as [U] can be closed here.
+The spec says software clears EventOverflow by writing 1 to it in the status register
+at MMIO offset 2020h (`spec_event.txt:125-126`, p135), and QEMU implements exactly
+that: the only status mask installed is `amdvi_set_quad(s, AMDVI_MMIO_STATUS, 0,
+0x98, 0x67)`, whose `0x67` write-1-to-clear mask includes bit 0 (`amd_iommu.c:2564`).
+The observation is therefore [S] on both sides. The E3 item in 4.5 is upgraded
+accordingly in this section's ledger, and the remaining caveat is cosmetic: QEMU's
+write-1-to-clear mask also covers status bits 5 and 6 and its read-only mask covers
+bit 7, all of which the spec leaves reserved. [S]
+
+Two logging omissions are worth naming, both already Deltas from earlier sections:
+
+- Every IO_PAGE_FAULT is tagged as an interrupt transaction. `amdvi_page_fault`
+  unconditionally ORs `AMDVI_EVENT_IOPF_I` into the info field
+  (`amd_iommu.c:351-361`), so the I bit is 1 even for a pure DMA fault. This is
+  Delta 11 (3.8) on the emulator side: a consumer that discriminates on I would
+  conclude every fault came from interrupt remapping. [S]
+- A failed interrupt remap logs nothing. The `remap_fail` label returns the error
+  directly (`amd_iommu.c:2340-2341`), and `amdvi_mem_ir_write` reacts with an
+  `error_report_once` and a `TODO: log the event using IOMMU log event interface`
+  (`:2371-2375`). Delta 9 (3.8) is the driver-facing consequence; the ledger entry is
+  that the event interface exists and the remap path does not call it. [S]
+
+### 5.6 DMA translation and the page walk
+
+The walk is single-stage host translation. `amdvi_page_walk` (`amd_iommu.c:1893-1955`)
+requires DTE[TV]=1, rejects `Mode >= 7` with a trace only, treats `Mode == 0` as
+identity mapping with the DTE's permissions (`:1950-1954`), and otherwise calls
+`fetch_pte`. `fetch_pte` (`:773-830`) starts from the DTE's page-table root pointer,
+reads one PTE per level, ANDs permissions at every level including the DTE
+(`:805-811`), returns "no mapping" for a clear present bit (`:813-816`), stops on a
+leaf or large page whose next level is 0 or 7 (`:821-824`), and rejects a next level
+that is not strictly smaller than the current one (`:826-829`). There is no second
+walk, no guest CR3 table, and no GV/GLX/GCR3 field consumption anywhere in the
+translation path. [S]
+
+Three DTE outcomes are worth recording separately, because they differ:
+
+- **DTE[V]=0 is passthrough.** `amdvi_as_to_dte` returns `-AMDVI_FR_DTE_V`
+  (`amd_iommu.c:676-679`), and `amdvi_do_translate` handles that specific code by
+  emitting an identity 4 KB mapping with `IOMMU_RW` (`:1976-1982`, `:1993-1997`).
+  A device with no valid DTE is therefore untranslated and unrestricted. This is
+  Delta 7 from 1.12, the inverse of the VT-d default; it is a model behavior that
+  matches the AMD rule, and the gate must not treat "no DTE" as containment. [S]
+- **DTE[V]=1 with DTE[TV]=0 returns nothing and logs nothing.**
+  `amdvi_page_walk`'s comment is explicit that it deliberately does not fall through
+  to passthrough (`amd_iommu.c:1902-1912`). But the early `return` leaves `ret.perm`
+  as `IOMMU_NONE` from `amdvi_translate`'s initializer (`:2010-2016`) and no event is
+  logged, so the request fails silently rather than as an IO_PAGE_FAULT. The spec's
+  ILLEGAL_DEV_TABLE_ENTRY is the natural event here; the model emits none. [S]
+- **`Mode >= 7` is also silent.** `amdvi_page_walk` traces and returns (`:1914-1918`),
+  again with no event. The spec treats a reserved mode as an illegal DTE. [S]
+
+**Delta 21 - the EFR advertises guest translation that the walk does not perform.**
+`AMDVI_DEFAULT_EXT_FEATURES` sets GTSup (bit 4) unconditionally
+(`amd_iommu.h:230-232`, written through `amd_iommu.c:136-147`), and the spec defines
+that bit as "guest address translation is supported", with 0 meaning "only nested
+address translation is supported" (`spec_mmio.txt:835-838`). The model has no guest
+walk: `fetch_pte` is a single host-table walk, and the interrupt path rejects
+guest-mode IRTEs with `error_report_once("guest mode is not zero")` (`:2085-2088`,
+`:2148-2149`). A guest that reads EFR and concludes GCR3-based translation is
+available will be wrong on QEMU in a way it would not be on hardware that clears
+GTSup. This is not the same claim as "QEMU does not implement nested translation" -
+it is that the feature register overstates the implementation, which is a fidelity
+divergence a consumer can observe by reading MMIO 0030h. [S]
+
+One fidelity positive belongs here. When the IOMMU is disabled (`IommuEn=0`), QEMU
+returns a 4 KB identity mapping with read-write permission and a comment noting that
+this corresponds to `iommu=off` rather than to a failure to supply a parameter
+(`amd_iommu.c:2018-2026`). The spec says `IommuEn=0` means "no upstream transactions
+are translated or remapped by the IOMMU" (`spec_mmio.txt:480-484`), so the model's
+behavior is correct. The interrupt window is handled separately and maps identity
+write-only (`:2027-2033`), which keeps the IOAPIC/MSI window reachable while a DMA
+mapping is in place. [S]
+
+### 5.7 Interrupt remapping and the PPR path
+
+The model remaps MSI and MSI-X only. Two entry points exist: the x86-iommu callback
+`amdvi_int_remap` (`amd_iommu.c:2344-2351`), which an emulated device's MSI message
+takes, and `amdvi_mem_ir_write` (`:2353-2382`), which intercepts guest writes into
+the xAPIC MSI window and constructs the message itself. `amdvi_mem_ir_write` defaults
+the source ID to `AMDVI_IOAPIC_SB_DEVID` and overrides it with
+`attrs.requester_id` when the attribute is specified, so an IO-APIC-originated
+message is attributed to the special IVHD device (`:2359-2369`). [S]
+
+IRTE layout follows the GA enable. With `ga_enabled` clear, a 32-bit IRTE is read at
+`irte_root + (data & 0x7ff) * 4`; with GA enabled, a 128-bit IRTE at `irte_root +
+(data & 0x7ff) * 16` (`amd_iommu.c:2041-2061`, `:2105-2124`). The field layouts are
+`VALID` bit 0, `SUP_IOPF` bit 1, `INT_TYPE` bits 4:2, `RQ_EOI` bit 5, `DM` bit 6,
+`GUEST_MODE` bit 7, then destination and vector; the GA form moves the vector and the
+high destination byte into the second quadword (`:107-134`). The IRTE base comes from
+the DTE's interrupt-remap root pointer, masked to bits 51:6 (`:2046`, `:2110`;
+`AMDVI_IR_PHYS_ADDR_MASK`, `amd_iommu.h:283`). [S]
+
+What the model consumes from the DTE is narrow. `amdvi_int_remap_msi` reads the
+remap-enable bit from the third DTE quadword and passes the message through
+unmodified when it is clear (`amd_iommu.c:2247-2251`); otherwise it enters the
+delivery-mode switch, which dispatches fixed and arbitrated interrupts to
+`__amdvi_int_remap_msi`, handles SMI with `error_report("SMI is not supported!")`,
+and passes NMI, INIT, and EINT through the corresponding DTE pass bits
+(`:2274-2309`). `__amdvi_int_remap_msi` then applies `IntCtl`: 00b aborts, 01b passes
+the original message through, 10b remaps, 11b is a reserved error
+(`:2175-2200`). Destination mode comes from MSI address bit 2 and only physical
+destination is accepted (`:2320-2325`). [S]
+
+Five findings follow, four of them already Deltas from earlier sections:
+
+- **Delta 10 (3.8) - the intercept geometry is the xAPIC window, not the spec's HT
+  base.** `AMDVI_INT_ADDR_FIRST 0xfee00000` and `AMDVI_INT_ADDR_LAST 0xfeefffff`
+  (`amd_iommu.h:264-266`) describe the legacy local-APIC MSI window, and
+  `amdvi_mem_ir_write` reconstructs the sender address as `addr +
+  AMDVI_INT_ADDR_FIRST` (`amd_iommu.c:2361`). The spec composes the remap address
+  from the HyperTransport interrupt base (`FD_F800_0000h | IRTE[23:2]`,
+  `spec_intremap.txt:11-21`, p85), while QEMU synthesizes the delivered address from
+  the xAPIC window and takes the IRTE index solely from MSI data bits 10:0
+  (`amd_iommu.c:2047`, `:2111`). The two addressing models do not coincide, so the
+  model cannot exercise the spec's addressing at all; this is the mechanism behind the
+  3.8 entry. [S]
+- **Delta 9 (3.8) - a failed remap produces no event.** All end-of-path failures pass
+  through `remap_fail`, which returns the error code and nothing else
+  (`amd_iommu.c:2340-2341`); the memory-write wrapper adds only an
+  `error_report_once` and a `TODO` (`:2371-2375`). The event log is available and the
+  remap path does not use it. [S]
+- **Delta 12 (3.8) - there is no IRTE cache.** Invalidation notifies listeners and
+  stores nothing (`amd_iommu.c:1491-1503`), and every remap reads the IRTE from guest
+  memory. An IRTE rewritten without an INV_IRT therefore takes effect immediately
+  under QEMU, which is the opposite of the stale-entry hazard that 3.7 and 4.6's
+  third validation item ask about. [S]
+- **Guest-mode IRTEs are rejected, not modeled.** Both the legacy and GA paths check
+  `GUEST_MODE` and fail with `error_report_once("guest mode is not zero")`
+  (`amd_iommu.c:2085-2088`, `:2148-2151`). QEMU can therefore never deliver a
+  virtual-APIC interrupt through an IRTE, so Delta 10's guest-mode validation item in
+  4.6 is silicon-only by construction. [S]
+- **A reserved `INT_TYPE` is an error with no event.** Both paths treat `INT_TYPE >
+  1` as reserved and return `-AMDVI_IR_ERR` (`amd_iommu.c:2090-2094`,
+  `:2153-2157`). [S]
+
+One behavior needs a flag rather than a Delta. `__amdvi_int_remap_msi` implements
+`IntCtl=01b` ("pass") by copying the original message into the output and returning
+success (`amd_iommu.c:2189-2191`), but its caller for fixed and arbitrated interrupts
+then unconditionally re-encodes the output from the `X86IOMMUIrq` structure
+(`:2280-2286`), which in that path was never filled - it is zero-initialized at
+`:2220`. `x86_iommu_irq_to_msi_message` derives the address and data from exactly
+those fields (`hw/i386/x86-iommu.c`, the function body near the file's end), so the
+pass-through copy appears to be discarded and replaced by a destination-zero,
+vector-zero message. This is a source-level inference, not something this dispatch
+ran, so it is marked [SM]; if it holds, a driver that programs `IntCtl=01b` for a
+fixed interrupt cannot validate pass-through under QEMU. It is recorded as an
+observation, not numbered as a Delta, because the gate consequence is narrow. [SM]
+
+**Delta 22 - the PPR path exists in name only.** The device decodes the PPR log base,
+head, and tail (0x0038, 0x2030, 0x2038) and writes them back (`amd_iommu.c:1869-1883`
+and the handlers those cases call), but nothing else uses them: `PPRSup` is never set
+in the EFR, `PPRLogEn` and `PPREn` are not defined in the control register, there is
+no `PPRLogRun` status bit, `COMPLETE_PPR_REQUEST` only validates and traces
+(`:1316-1325`), and `INVALID_PPR_REQUEST` is one of the missing event codes from
+5.5. A driver's PPR-log enable sequence will therefore appear to succeed - the MMIO
+writes are accepted - while no PPR request can ever arrive and no log entry can ever
+be written. This is Delta 22; it supersedes the looser "PPR non-functional" note in
+the section-4 handoff with a mechanism-by-mechanism account. [S]
+
+### 5.8 IVRS and IVHD emission
+
+The ACPI table is built by `build_amd_iommu` (`acpi-build.c:1883-2007`) from the
+device's current state, and it is called once during machine table construction
+(`:2180`). Its shape is:
+
+- **IVinfo** carries `EFRSup` bit 0 and the address-size encodings: GVASize 48 bits,
+  PASize 52 bits, VASize 64 bits (`:1897-1902`).
+- **IVHD entries** come from a PCI bus walk (`add_ivhd_entries_from_bus`,
+  `:1772-1852`), which emits a "select" entry (type `0x2`) per device (`:1763-1765`),
+  start-of-range (`0x3`) and end-of-range (`0x4`) pairs for a bus behind a bridge
+  (`:1804-1809`), and an 8-byte alias-start-of-range entry (type `0x43`) plus an
+  end-of-range for conventional secondary buses (`:1833-1839`). If the walk produced
+  nothing, a type-`0x1` entry covering all devices is emitted (`:1916-1923`).
+- **The IO-APIC special device** is emitted only when interrupt remapping is
+  supported: an 8-byte entry whose low byte is `0x48` - decimal 72, the "Type 72"
+  entry examined at B3 - whose device-type field (bits 63:56) is 1 for IO-APIC and
+  whose DeviceID field carries `IOAPIC_SB_DEVID` (`acpi-build.c:1933-1939`). The
+  comment cites Linux commit `c2ff5cf5294b`, which is the section 6 prior-art pin
+  already found in source. No HPET special entry is emitted; the asymmetry against
+  the HPET is the B3 item and is not re-argued here. [S]
+- **The Type 10h IVHD** has virtualization flags `HtTunEn` bit 0, `iotblSup` bit 4,
+  and `PrefSup` bit 6 (`:1943-1948`), then length, DeviceID, capability offset, MMIO
+  base, segment group, IOMMU info, and a 32-bit feature report (`:1950-1965`).
+- **The Type 11h IVHD** repeats the same blob with a 40-byte header and carries the
+  extended attributes, the EFR image, and an EFR2 image that is hard-coded to zero
+  (`:1970-2000`).
+
+The feature report is a projection, not a copy. `get_amd_ivhd_feature_report`
+(`acpi-build.c:1858-1880`) extracts only HATS, GATS, IASup, GASup, GTSup, and XTSup
+from the EFR and places them at the IVHD shifts defined in `amd_iommu.h:303-308`
+(HATS 30, GATS 28, GASup 6, IASup 5, GTSup 2, XTSup 0). Because the EFR that feeds it
+is already a subset of the spec's register (5.3), the IVHD feature report is a subset
+of a subset: a consumer reading the IVRS learns less than one reading MMIO 0030h, and
+both are narrower than hardware. This is the mechanism behind Delta 17 (4.2) - the
+firmware table describing the IOMMU rather than the IOMMU describing itself. [S]
+
+Two configuration facts matter for interpretation. `dma-translation` is a base-class
+property that defaults to true (`x86-iommu.c:148`), so on a default launch the EFR
+keeps HATS at 6 levels and the IVHD attributes do not set HATDis; the `HATDis` bit is
+emitted only when that property is turned off (`acpi-build.c:1991-1996`), in which
+case the EFR's HATS field is forced to 11b at the same time
+(`amd_iommu.c:142-145`). The two descriptions therefore stay consistent with each
+other - a fidelity positive - but both describe the *configured* device, not a
+capability ceiling. And `dma-remap` is a separate device property, default false
+(`amd_iommu.c:2821-2825`); a MAP notifier registered without it fails realization
+with `ENOTSUP` and the message `device %02x.%02x.%x requires dma-remap=1`
+(`:2503-2539`). A vIOMMU-style consumer must therefore set `dma-remap=1`, while a
+guest that drives the IOMMU natively does not. [S]
+
+### 5.9 The fidelity ledger
+
+The verdict vocabulary is fixed here and used in the table: *faithful* means the
+model's behavior matches the spec or the AMD rule; *narrowed* means it implements a
+subset without contradicting the spec; *approximated* means it implements the
+behavior with reduced precision; *omitted* means the spec-defined behavior is absent;
+*divergent* means the behavior is present and contradicts the spec; *model artifact*
+means the behavior belongs to QEMU's host plumbing rather than to the device
+contract. [S]
+
+| Area | Spec or AMD rule | QEMU | Verdict | Delta / ref |
+|---|---|---|---|---|
+| Presence on q35 | Firmware enumerates an IOMMU when the platform has one | Opt-in dynamic sysbus device only | Omitted by default | `pc_q35.c:367` |
+| MMIO aperture | EFR-conditional, can exceed 16 KB | Fixed `0x4000` | Narrowed | Delta 5; `amd_iommu.h:66` |
+| Reserved-bit enforcement | Per-register masks | Only EFR and STATUS masked | Omitted | `amd_iommu.c:2561-2564` |
+| EFR bit layout | Figure 0030h | Exact match, all bits | Faithful | `amd_iommu.h:161-168`; `spec_mmio.txt:738-855` |
+| EFR content | Full feature set | Subset; 25 fields clear | Narrowed | 5.3 |
+| GTSup | 1 means guest translation implemented | 1, but no guest walk | Divergent | Delta 21 |
+| Exclusion range | Accesses bypass translation | Registers only, no consumer | Omitted | Delta 18 |
+| Control 0018h | vIommuEn, DualEventLogEn, PPRLogEn | None defined | Omitted | Delta 19 |
+| Status 2020h | Includes PPRLogRun | Absent | Omitted | Delta 19 |
+| Command decode | Eight opcodes | Eight opcodes, exact meanings | Faithful | `amd_iommu.c:1550-1580` |
+| Completion wait | Asynchronous, can time out | Synchronous and immediate | Divergent | Delta 15 |
+| Fetch-halt state | Running / halted / disabled | Running / disabled | Omitted | Delta 14 |
+| INVALIDATE_IOTLB_PAGES | Honors the S-bit range | Over-flushes by device ID | Approximated | `amd_iommu.c:1505-1527` |
+| INVALIDATE_DEVTAB_ENTRY | Invalidates internal caches | No caches exist | Omitted | Delta 12 |
+| INVALIDATE_INTR_TABLE | Invalidates the IRTE cache | Notifies listeners only | Omitted | Delta 12 |
+| PREFETCH_IOMMU_PAGES | Prefetches page tables | Validates and traces | Omitted | `amd_iommu.c:1479-1489` |
+| Event record | 128 bits, code/operand split | 16 bytes, same split | Faithful | `amd_iommu.c:331-346`; `spec_event.txt:139-156` |
+| Event codes | 9 codes, plus the 2 RMP codes | 6 codes | Narrowed | Delta 20 |
+| EventOverflow clear | Write-1-to-clear | Write-1-to-clear | Faithful | `spec_event.txt:125-126`; `amd_iommu.c:2564` |
+| Overflow condition | Set on a full log, independent of interrupt enable | Set only when EventIntEn is on | Divergent | 4.5/E3; `:294-301` |
+| Overflow discard | Discard until cleared | Discard until cleared | Faithful | `:286-289` |
+| IO_PAGE_FAULT I bit | Reflects the transaction type | Always 1 | Divergent | Delta 11 |
+| IR remap failure | Event logged | No event | Omitted | Delta 9; `:2340-2341`, `:2373` |
+| IRTE cache | Cached; invalidation is meaningful | No cache | Omitted | Delta 12 |
+| Guest-mode IRTE | Supported with a virtual APIC | Rejected | Omitted | `:2085-2088` |
+| Interrupt addressing | HyperTransport base, IRTE-derived | xAPIC window, data-indexed | Divergent | Delta 10 |
+| IntCtl=01b pass | Original message passes through | Copy appears overwritten | Suspected divergence | `:2189-2191`, `:2280-2286` [SM] |
+| Destination mode | Physical and logical | Physical only | Narrowed | `:2320-2325` |
+| SMI delivery | Supported | Explicitly unsupported | Omitted | `:2289-2292` |
+| PPR log and requests | Full log plus request handling | Registers only | Omitted | Delta 22 |
+| Page walk | Guest plus host stages | Single host stage | Omitted | Delta 21 |
+| Permission ANDing | Every level, including the DTE | Every level, including the DTE | Faithful | `:805-811` |
+| DTE[V]=0 | Pass through untranslated | Identity, read-write | Faithful | Delta 7; `:1976-1982` |
+| DTE[V]=1, TV=0 | Illegal DTE event | Silent failure, no event | Divergent | `:1902-1912` |
+| Reserved page mode | Illegal DTE event | Silent failure, no event | Divergent | `:1914-1918` |
+| IommuEn=0 | No translation or remapping | Identity read-write | Faithful | `:2018-2026`; `spec_mmio.txt:480-484` |
+| IVRS and IVHD shape | Firmware describes the platform | Type 10h and 11h emitted | Faithful | `acpi-build.c:1941-2000` |
+| IVHD feature report | Full feature set | Six EFR fields | Narrowed | Delta 17; `:1858-1880` |
+| IO-APIC special device | Type 72 entry | Emitted when IR is on | Faithful | `acpi-build.c:1933-1939` |
+| HPET special device | Type 72 entry possible | Not emitted | Omitted | B3; same range |
+| HATDis | Attribute of the described unit | Tied to `dma-translation` | Consistent | `acpi-build.c:1991-1996`; `amd_iommu.c:142-145` |
+| EFR2 image | SEV-SNP image when supported | Zero | Omitted | Delta 4; `acpi-build.c:1999-2000` |
+| Migration | Device state is migratable | Sysbus is unmigratable | Model artifact | `:2827-2830` |
+| Reset completeness | All state returns to reset values | `ga_enabled` is not cleared | Model artifact | `:2541-2565` |
+| Errata workarounds | 63, 746, SEV-SNP | None | Omitted | Delta 16; 4.5 |
+| x2APIC/xtsup mismatch | Graceful report | `exit(EXIT_FAILURE)` | Model artifact | `:2804-2815` |
+| MAP notifier without `dma-remap` | Not applicable | Realization fails with `ENOTSUP` | Model artifact | `:2519-2524` |
+
+Three readings of the table are worth stating explicitly.
+
+First, the faithful rows cluster in the *encoding* layer: the MMIO offsets, the EFR
+bit positions, the command opcodes, the event-record geometry, the W1C mechanism, the
+permission ANDing, and the IVHD type codes. That is exactly the layer a driver gets
+wrong first, and it is the layer QEMU is genuinely useful for testing. [S]
+
+Second, the divergent rows cluster in the *state and timing* layer: completion-wait
+timing, the overflow trigger condition, the I bit, exclusive-range behavior, guest
+translation, and interrupt addressing. These are the behaviors a containment proof
+actually depends on, and they are the ones the model does not reproduce. [S]
+
+Third, "omitted" is not automatically a defect in QEMU - a partial device model is
+useful - but it is a defect in any gate that reports a green AMD-Vi result as
+evidence for the omitted behavior. The gate's claim has to be scoped to the faithful
+and narrowed rows. [S]
+
+### 5.10 What the gate can and cannot prove
+
+Section 2.10's proof gate asks whether the minimal path - discovery, mapping, EFR
+validation, buffer allocation, DTE policy, register programming, enable order,
+invalidation, completion - is correctly programmed, and whether the containment
+outcome follows. Under QEMU the answer splits cleanly along the ledger.
+
+**What a QEMU gate can establish (necessary conditions).**
+
+- The driver finds and maps the MMIO region at the documented base and reads a
+  coherent EFR. The EFR's bit layout is faithful, so a driver that mis-decodes
+  GTSup, HATS, GATS, IASup, or GASup fails here for the right reason. [S]
+- The driver encodes all eight commands correctly, and the IOMMU decodes the opcode
+  field and logs ILLEGAL_COMMAND_ERROR for an unknown one. [S]
+- The driver builds a device table and a page table that the model can walk, with
+  permissions ANDed down to the leaf; an out-of-fence DMA produces an IO_PAGE_FAULT
+  with the right record geometry. [S]
+- The driver consumes the event log: head/tail discipline, 16-byte records, the
+  write-1-to-clear overflow path, and the discard-until-cleared rule. The overflow
+  *trigger* is divergent (E3), so the gate must set `EventIntEn` to exercise it; with
+  `EventIntEn` clear the model will not raise the bit, and a test that expects it to
+  will fail for the wrong reason. [S]
+- The driver parses the firmware description: IVRS presence, IVHD Type 10h and 11h,
+  IO-APIC Type 72, and the relationship between the IVHD feature report and the
+  device's own EFR. [S]
+- The driver's negative path works: DTE[V]=0 passes through (Delta 7), `IommuEn=0`
+  passes through (a fidelity positive), and a clear present bit faults rather than
+  silently succeeding. [S]
+- The enable and disable ordering can be smoke-tested, including the reset path and
+  the command-buffer pointer discipline short of the fetch-halt state (Delta 14). [S]
+
+**What a QEMU gate cannot establish (the omitted and divergent rows).**
+
+- Exclusion-range containment (Delta 18): no path honors the range, so a driver that
+  relies on it looks correct against a model that ignores it.
+- Guest or nested translation (Delta 21): GTSup is advertised but not implemented,
+  and guest-mode IRTEs are rejected outright.
+- PPR handling end to end (Delta 22): the log registers exist and nothing writes them.
+- Dual event logs and virtualized IOMMU state (Delta 19): the fields do not exist.
+- IRTE staleness and invalidation semantics (Delta 12): no cache exists, so the
+  hazard the driver must defend against cannot be reproduced.
+- Completion-wait timeout and fetch-halt recovery (Deltas 14-15): both states are
+  unrepresentable, and the Linux branches that handle them are unreachable.
+- Errata-driven behavior (Delta 16): no erratum is modeled.
+- Event codes `0111b`, `1000b`, and `1001b` (Delta 20): no path produces them.
+- Interrupt-address composition, logical destination mode, SMI delivery, and the
+  `IntCtl=01b` pass-through path (Delta 10 and 5.7): each is absent, restricted, or
+  suspected broken.
+- Silent-failure semantics for `TV=0` and reserved page modes (5.6): the model fails
+  without an event, so a gate cannot distinguish "driver handled the fault" from
+  "no fault was reported."
+- HPET special-device coverage (B3) and EFR2/SEV-SNP (Delta 4): not emitted.
+- The dynamic relationship between the IVRS and a running guest: the table is built
+  once, so HATDis cannot be observed to change as the guest programs DTEs.
+
+**How to keep the gate honest.** Three rules follow from the table, and they are
+what the dispatch's question is really asking for:
+
+1. **Scope the claim to the row.** A green AMD-Vi gate should be reported as "the
+   driver's discovery, mapping, EFR decode, command encoding, page-table
+   construction, event-log consumption, and IVRS parsing work against the QEMU
+   model." It must not be reported as "AMD-Vi containment works." The two statements
+   differ by every omitted and divergent row above.
+2. **Tag every acceptance test with its ledger tier.** The PR #171 isolation state
+   machine's per-device tests should carry a QEMU-representable, QEMU-approximated,
+   or silicon-only tag, derived from the verdict column. That turns section 4.6's
+   five-item silicon plan and this ledger into one classification table instead of
+   two overlapping lists.
+3. **Use the model for what it is good at.** The faithful encoding layer is the
+   cheapest place to catch a real driver bug - a wrong EFR bit, a wrong opcode, a
+   wrong event-record offset, a wrong permission AND. The divergent state layer is
+   where a QEMU pass is actively misleading, and where the gate must say so in
+   advance rather than after a silicon surprise.
+
+**Relation to 4.6's smoke-test list.** Section 4.6 named four things QEMU can still
+smoke-test: the event log's presence and discard path (with the E3 caveats), Type 72
+byte parsing against QEMU's own emissions, illegal-command event logging, and
+command-buffer pointer handling short of the fetch-halt state. This section confirms
+all four and adds five more that the ledger makes defensible: EFR bit-position
+decoding, event-record geometry, the write-1-to-clear overflow clear, permission
+ANDing including the DTE, and the `IommuEn=0` and DTE[V]=0 pass-through paths. Those
+nine are the complete list of what a hardware-free gate may claim. Everything else in
+sections 1-4 that depends on IOMMU state - the trap bank's families C, D, and E, the
+errata, the IRTE staleness hazard, and the guest-mode validation - is silicon-only. [S]
+
+**Bottom line for the dispatch.** QEMU's `amd-iommu` emulates enough of the
+*programming surface* to catch driver-side encoding and ordering defects, and not
+enough of the *state machine* to stand in for a containment proof. The gate can prove
+that a driver says the right things to an AMD-Vi-shaped device; it cannot prove that
+an AMD-Vi-shaped device contains anything. Section 2.10's gate remains necessary and
+becomes cheaper and more honest when scoped this way; it does not become sufficient.
 
 <!-- APPEND-HERE -->
