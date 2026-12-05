@@ -91,7 +91,8 @@ pub fn signal_ap_ready() {
     feature = "threaded-matmul",
     feature = "freeze-watchdog",
     feature = "phase9-quantized-matmul",
-    feature = "phase9-real-quant"
+    feature = "phase9-real-quant",
+    feature = "neo-test-audio-hda-storm"
 ))]
 pub fn online_cpu_count() -> usize {
     MP_REQUEST

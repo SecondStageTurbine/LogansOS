@@ -31503,6 +31503,16 @@ fn run_audio_hda_dma_fault() -> ! {
 /// allocated.
 #[cfg(feature = "neo-test-audio-hda-storm")]
 fn run_audio_hda_storm() -> ! {
+    // Depak #157 note 4: the storm holds one CPU while the inference runs on
+    // another; on one CPU the cell would prove less than it says. Refuse by
+    // name instead of passing weakly.
+    let cpus = crate::arch::x86_64::smp::online_cpu_count();
+    if cpus < 2 {
+        fail(&alloc::format!(
+            "reason=audio_hda_storm_needs_2_cpus online={}",
+            cpus
+        ));
+    }
     use alloc::format;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
