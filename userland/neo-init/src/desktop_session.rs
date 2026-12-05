@@ -4143,10 +4143,8 @@ mod apps {
     /// named here is a live client's (CP-61).
     ///
     /// A client that sends on its session unprompted breaks the protocol;
-    /// `turns` drops the message (logged `session-dropped`), so the wait
-    /// parks again. A message too long to drop that way keeps the session
-    /// ready, and the loop polls (as before A3p) until the client ends. That
-    /// costs CPU, never a missed request.
+    /// `turns` drops the message, whatever its length (logged
+    /// `session-dropped`), so the wait parks again.
     #[cfg(feature = "desktop-park")]
     pub fn wait_items(apps: &Apps, out: &mut [libneo::WaitItem]) -> usize {
         use libneo::{WAIT_KIND_CHANNEL, WaitItem};
