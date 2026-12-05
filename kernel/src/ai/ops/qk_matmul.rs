@@ -842,18 +842,22 @@ pub fn matmul_q8_0_q8_0_with_kernel(
         return Err(QKMatmulError::Length);
     }
 
-    let mut row = 0usize;
-    while row < rows {
-        let lhs_base = row * blocks_per_dot;
-        let lhs = &lhs_q8[lhs_base..lhs_base + blocks_per_dot];
-        let mut col = 0usize;
-        while col < cols {
-            let rhs_base = col * blocks_per_dot * Q8_0_BLOCK_BYTES;
-            let rhs = &rhs_q8[rhs_base..rhs_base + blocks_per_dot * Q8_0_BLOCK_BYTES];
+    // Columns outside, rows inside: each weight column is read once and
+    // serves every activation row while it is still in cache (OT-128 C2,
+    // batched prefill). Every output element is the same `vec_dot` call as
+    // before, so the bytes do not depend on the loop order.
+    let mut col = 0usize;
+    while col < cols {
+        let rhs_base = col * blocks_per_dot * Q8_0_BLOCK_BYTES;
+        let rhs = &rhs_q8[rhs_base..rhs_base + blocks_per_dot * Q8_0_BLOCK_BYTES];
+        let mut row = 0usize;
+        while row < rows {
+            let lhs_base = row * blocks_per_dot;
+            let lhs = &lhs_q8[lhs_base..lhs_base + blocks_per_dot];
             out[row * cols + col] = vec_dot_q8_0_q8_0_with_kernel(rhs, lhs, kernel)?;
-            col += 1;
+            row += 1;
         }
-        row += 1;
+        col += 1;
     }
     Ok(())
 }
