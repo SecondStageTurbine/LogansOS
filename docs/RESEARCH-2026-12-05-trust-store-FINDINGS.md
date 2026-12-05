@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The public trust store, and how it stays current
 
-**Status:** section 1 of 8 delivered; sections 2-8 follow.
+**Status:** sections 1-2 of 8 delivered; sections 3-8 follow.
 
 **Scope:** research only, per relay 559. This document answers what root list
 LogansOS should carry, how it stays current without an update service, what
@@ -269,5 +269,189 @@ generator is deemed too much for the first rung.
 - `rustls-platform-verifier`:
   `https://docs.rs/rustls-platform-verifier/0.7.1/rustls_platform_verifier/`
 - crates.io metadata: `https://crates.io/api/v1/crates/<name>`
+
+## 2. Keeping it current without an updater
+
+### 2.0 The problem, stated precisely
+
+An OS image carries a snapshot of the store. The snapshot is correct on the day it is
+built and decays in two directions:
+
+- **It misses a root that was added**, so sites chaining to it fail with "unknown
+  issuer" even though the OS is otherwise fine.
+- **It keeps a root that Mozilla has distrusted or is retiring**, so certificates
+  that Mozilla would reject are accepted. This is the security direction, and it is
+  silent.
+
+The second direction is the reason a build-time list with no lifecycle plan is not
+enough, even if the image is rebuilt often.
+
+### 2.1 How often the store changes
+
+Three different snapshots, counted separately because they answer different
+questions:
+
+| Source and date | Roots / certificates | TLS-trusted | TLS distrust-after dates |
+|---|---|---|---|
+| `certdata.txt` @ `bc977a80f4` (2025-07-07) | 176 certificates | 143 | 10 |
+| CCADB `IncludedCACertificateReportPEMCSV` (fetched 2026-12-05) | 167 rows | 112 (82 websites-only + 30 both) | 7 |
+| `webpki-roots` 1.0.12 (2026-11-10) | 114 anchors | 114 | applied at build time, not carried |
+
+[S: the parsed files; the counts and the distrust dates are in section 1.1 and were
+recomputed for this section]
+
+The CCADB report's trust-bit split is itself a lifecycle signal: 82 roots are
+websites-only, 53 are email-only, 30 still carry both, and 2 have all trust bits
+turned off. Mozilla's policy says roots added after 2025-03-15 are trusted for one
+purpose only, and existing dual-purpose roots must transition by 2028-12-31. [S:
+CCADB report; `rootstore/policy.md` section 7.5]
+
+**Scheduled removals are the dominant source of change, not incidents.** Mozilla's
+lifecycle policy removes the websites trust bit when a root's key material is more
+than 15 years old, on a published schedule:
+
+| Key material created | Websites trust bit removed |
+|---|---|
+| Before 2006 | 2025-04-15 |
+| 2006-2007 | 2026-04-15 |
+| 2008-2009 | 2027-04-15 |
+| 2010-2011 | 2028-04-15 |
+| 2012 to 2014-04-14 | 2029-04-15 |
+| 2014-04-15 onward | 15 years from creation |
+
+[S: `wiki.mozilla.org/CA/Root_CA_Lifecycles`, transition schedule]
+
+The page's own removal lists name **14 roots** for 2026-04-15 and **19 roots** for
+2027-04-15 (counted from the 64-hex hashes in each section of the wiki source). Those
+are scheduled events that any image older than the date gets wrong. [S:
+`CA/Root_CA_Lifecycles?action=raw`]
+
+On top of the schedule there are incident-driven changes. Mozilla's own trust-change
+record documents the Symantec distrust (2018), the removal of ten Symantec/GeoTrust/
+Thawte roots from NSS 3.60 (2020), and the distrust-after mechanism introduced in
+2020. The current `certdata.txt` carries ten real distrust-after dates, seven of them
+2024-11-30, and the CCADB report has dates at 2024-11-19, 2024-11-30, 2026-04-15,
+2026-08-06 and 2026-11-16. [S: `CA/Additional_Trust_Changes`; the parsed date lists]
+
+**What a one-year-old image looks like.** If the image is from mid-2026 and the
+current date is late 2026, it already misses the 2026-04-15 removals (14 roots) and
+the 2026-08-06 and 2026-11-16 distrust dates (one root each), and it may miss roots
+added during the year. If it is from before April 2026, it is worse. The failure is
+asymmetric: newly added roots produce visible connection failures, while the retained
+distrusted roots produce silent acceptance, which is the one that matters. [S: counts
+above; the asymmetry is [SM]]
+
+### 2.2 The two failure directions, and why "rebuild the image" is not a plan
+
+Rebuilding the image on every release is the simplest answer, and it is what many
+small distributions do. It has three limits:
+
+1. **The release cadence is not the store's cadence.** A root can be distrusted
+   between releases; waiting for the next image leaves a window measured in the
+   release interval, not in days.
+2. **The image is not always reflashed.** An installed OS can run for a long time
+   without a reinstall; a store pinned to the image is pinned to the install date.
+3. **There is no signal.** Nothing in the OS says "my store is old"; the failure
+   appears as a site that will not load, or as a site that loads when it should not.
+
+So the design needs a way to move the store independently of the image, and a way to
+notice when it has not moved.
+
+### 2.3 The options
+
+**A. Rebuild-only.** The store is a build input; a new image carries a new store.
+Cost: nothing new. Weakness: the three limits above; it is a fallback, not a plan.
+
+**B. A signed store file, updated separately.** The store becomes a data file with a
+detached (or attached) signature, a version, and a validity window. The OS verifies
+the signature against a key pinned in the image, checks the version is newer than the
+one it has (rollback protection), and installs it. The file can arrive over the
+network from an update service, or by side-loading from removable media. The
+signature scheme is the one OT-129 is already choosing for signed admission
+(ML-DSA-87 for our own signatures); the store is a natural first consumer. [S:
+`Plans/DECISION-2026-12-04-ot129-post-quantum.md`, the signed-admission decision]
+
+This is the TUF-shaped answer. TUF's threat model names rollback, freeze,
+mix-and-match and arbitrary-installation attacks, and its defence is signed metadata
+with version numbers and expiration dates; a store file with a monotone version and a
+`not_after` is the same idea in miniature. [S: `theupdateframework.io/docs/security/`]
+
+**C. An expiry date on the store.** The store carries the date it was built (or the
+date by which it should be replaced). After that date, the OS refuses new TLS
+connections (or warns, then refuses). This is the "notice" mechanism: it converts a
+silent staleness into a visible one. It needs a trusted clock (section 7), and it
+must not brick a machine whose owner cannot update it; a grace period and an override
+are part of the design.
+
+**D. A refusal mode for a store that is too old.** Distinct from C only in severity:
+C warns, D refuses. The right shape is a ladder: fresh, aging (warn), stale (refuse
+new connections, allow an owner override), expired (refuse, with the override
+documented). The exact thresholds are a policy decision; the mechanism is the same.
+
+**E. Do nothing and rely on the platform.** Not available: section 1.3 showed there
+is no platform to rely on. It is listed only to close the option.
+
+**The shape that fits this OS** is B plus C, with A as the bootstrap:
+
+- the image ships a store with a build date and a version;
+- a signed store file can replace it without an OS update;
+- the store declares `not_after`; the OS warns at a soft threshold and refuses new
+  connections at a hard one, with an owner override;
+- the file lives in a system directory with a capability that only the update path
+  (and the owner, via Settings) may write;
+- every install is logged in the NAL1 action log with the file's version and hash.
+
+### 2.4 What other systems do
+
+- **Firefox and Chrome** do not depend on the OS store for their own trust decisions:
+  they ship their own roots and update revocation data through a component channel.
+  Chrome's CRLSets are the documented example: the list is generated from crawled
+  CRLs, pushed by the component updater, and the browser says online OCSP/CRL checks
+  are "not generally performed." [S: `chromium.org/Home/chromium-security/crlsets/`]
+- **Linux distributions** ship `ca-certificates`, usually Mozilla-derived, and update
+  it through the package manager; the set and cadence differ per distribution. [SM]
+- **Android** has a system store plus updatable components, so roots can move without
+  a full OS image. [SM]
+- **Embedded and offline devices** commonly pin a store for the product's life and
+  rely on firmware updates; the failure mode is a device that cannot reach a site
+  whose chain changed. The Let's Encrypt DST Root CA X3 expiry in September 2021 is
+  the best-known example: the root expired, and old Android devices survived only
+  because a cross-sign had been arranged in advance. It is a reminder that expiry and
+  distrust are different events, and that a store can keep an expired root. [S:
+  `letsencrypt.org/docs/dst-root-ca-x3-expiration-september-2021/`]
+- **Small Rust clients** commonly compile in `webpki-roots`, which the crate's own
+  README says is for software that "can always be recompiled and instantly
+  deployed" - the opposite of an installed OS. [S: `webpki-roots/README.md`]
+
+### 2.5 What the store file should carry
+
+If option B is taken, the file is not just a certificate bundle. It should carry:
+
+- the root set, each entry with its trust bits (TLS / email / code signing);
+- the distrust-after date per root, if any;
+- the applied name constraints per root, if any;
+- a store version (monotone integer) and an epoch (to survive a key rotation);
+- `built_at` and `not_after` dates;
+- a detached signature over all of the above, by a key pinned in the image;
+- optionally, a hash of the previous store for a chain, which makes a rollback
+  visible even if the version check is bypassed.
+
+That is a small, versioned, signed data format. It is also exactly what the generator
+in section 1.6 would emit, which is convenient: the build-time store and the updated
+store share one format and one parser.
+
+### 2.6 Sources for this section
+
+- CCADB `IncludedCACertificateReportPEMCSV`:
+  `https://ccadb.my.salesforce-sites.com/mozilla/IncludedCACertificateReportPEMCSV`
+- Mozilla lifecycle schedule: `https://wiki.mozilla.org/CA/Root_CA_Lifecycles`
+- Mozilla trust changes and distrust-after semantics:
+  `https://wiki.mozilla.org/CA/Additional_Trust_Changes`
+- Mozilla Root Store Policy: `https://raw.githubusercontent.com/mozilla/pkipolicy/master/rootstore/policy.md`
+- Chrome CRLSets: `https://www.chromium.org/Home/chromium-security/crlsets/`
+- TUF security model: `https://theupdateframework.io/docs/security/`
+- Let's Encrypt DST Root CA X3 expiry:
+  `https://letsencrypt.org/docs/dst-root-ca-x3-expiration-september-2021/`
+- `webpki-roots` README: `https://github.com/rustls/webpki-roots`
 
 <!-- APPEND-HERE -->
