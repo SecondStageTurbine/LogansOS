@@ -3,7 +3,8 @@
 //! `dma-isolation`; the decision is `dma_isolation_logic::decide`).
 //!
 //! `init` reads which IOMMU tables the firmware published, decides, logs one
-//! `dma:` line, and on a machine with no IOMMU prints the notice once. Drivers
+//! `dma:` line, and on a machine with no IOMMU, or one this kernel does not
+//! drive, prints the notice once. Drivers
 //! and Settings read [`state`] and [`notice_raised`]; nobody decides again.
 //!
 //! Off (the kill-switch): nothing here is built, nothing is read or printed,

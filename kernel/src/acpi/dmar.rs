@@ -31,6 +31,15 @@ pub struct DmarInfo {
     /// identity-mapped or their scoped device breaks when translation enables
     /// (V2 — the GPU aperture / USB legacy region is the canary).
     pub rmrrs: Vec<(u64, u64)>,
+    /// Each DRHD structure's bytes, header included, index-parallel with
+    /// `drhd_bases`: the audio admission check reads its segment and device
+    /// scopes.
+    #[cfg(feature = "audio-hda")]
+    pub drhd_structs: Vec<Vec<u8>>,
+    /// Each RMRR structure's bytes, header included, so the audio admission
+    /// check can read its device scopes.
+    #[cfg(feature = "audio-hda")]
+    pub rmrr_structs: Vec<Vec<u8>>,
 }
 
 impl DmarInfo {
@@ -43,6 +52,10 @@ impl DmarInfo {
         let mut drhd_bases = Vec::new();
         let mut drhd_include_all = Vec::new();
         let mut rmrrs = Vec::new();
+        #[cfg(feature = "audio-hda")]
+        let mut drhd_structs = Vec::new();
+        #[cfg(feature = "audio-hda")]
+        let mut rmrr_structs = Vec::new();
 
         for s in DmarStructs::new(table) {
             match s.kind {
@@ -50,9 +63,13 @@ impl DmarInfo {
                     if let Some(base) = drhd_register_base(&s) {
                         drhd_bases.push(base);
                         drhd_include_all.push(drhd_include_pci_all(&s).unwrap_or(false));
+                        #[cfg(feature = "audio-hda")]
+                        drhd_structs.push(s.bytes.to_vec());
                     }
                 }
                 DMAR_TYPE_RMRR => {
+                    #[cfg(feature = "audio-hda")]
+                    rmrr_structs.push(s.bytes.to_vec());
                     if let Some(region) = rmrr_base_limit(&s) {
                         rmrrs.push(region);
                     }
@@ -71,6 +88,10 @@ impl DmarInfo {
             drhd_bases,
             drhd_include_all,
             rmrrs,
+            #[cfg(feature = "audio-hda")]
+            drhd_structs,
+            #[cfg(feature = "audio-hda")]
+            rmrr_structs,
         })
     }
 }

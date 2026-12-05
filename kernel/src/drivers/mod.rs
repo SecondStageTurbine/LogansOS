@@ -11,6 +11,10 @@
 //! `net/` (Phase 4).
 
 pub mod accel;
+/// OT-126: audio (the HD Audio controller, rung 1A). Compiled out by default
+/// (the kill-switch); `audio-hda` turns it on.
+#[cfg(feature = "audio-hda")]
+pub mod audio;
 pub mod block;
 pub mod console;
 /// Phase 7.5 BUILD-0 (ADR-045): the fenced DMA arena — the I-14(c1) guard.

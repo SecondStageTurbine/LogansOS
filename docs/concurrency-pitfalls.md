@@ -157,6 +157,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-112 | **Per-process state a child must see from its first instruction, published after it can run** (L1a.1 step 2b, 2026-11-08). A field set on a `Process` after `spawn_user` returns (or after `try_push_ready`) races the child's first syscall: the child can act on the old value (stdio on the console instead of its pipe) | Spawn (`spawn_user_body!`): `Process.stdio` today; any future spawn-time attribute (a cwd, an environment, a budget the child reads) | **Guard: store it on the `Process` before `register` and `try_push_ready`, inside the spawn transaction (not afterwards, as `obj_spawn`'s parent-side charge may be)** | **Yes: `pipe_stdio` leg 1 plus `neo-test-pipe-stdio-late-control` (must fail: `pipe_stdio_prompt_not_in_pipe`, or `pipe_stdio_late_window_not_hit`)** |
 | CP-113 | **A mount's writable state flipped by one thread while mutations run on others** (OT-100 R3, 2026-11-12; tightened by #110's review). The drain worker, a foreground `fsync`, or the user's switch finds the volume lost while mutations on other CPUs are past their writable check: an Acquire/Release flag alone still lets an admitted mutation, a drain already waiting for its lock, or a direct large write reach the device after the flip | NeoFS (`NeoFsBlockCache::lost`, `pass_locked`, `with_io`, `lose_locked`, `NeoFsState::is_writable`), the persistence volume's read-only flip (THINK-2026-11-10 §4.2) | **Guard: the loss is decided only while holding the cache's `drain` lock, and every device write of the mount (each drain pass: worker, foreground, shutdown; each large-write chunk and flush) holds that lock and checks the loss after taking it. A failed pass or chunk latches the loss under the same hold. Guarantee: once a flip has returned, zero writes or flushes of that mount reach the device, a superblock included; a mutation admitted before it may stage blocks in the cache, which no pass writes; `fsync` then refuses** | **Yes: `usb_persist_flip_race_user` and `usb_persist_flip_race_failure` (4 CPUs, a healthy stick, a small create and a 128 KiB large write held past admission, then the user switch or a failing foreground `fsync`; a partition-side counter shows `writes_after_flip=0`), `usb_persist_unplug_midwrite` (lost exactly once, boot 2 mounts the last commit), `persist-logic-tests` `the_classifier`** |
 | CP-115 | **A lock on another CPU taken from an interrupt handler, then held for slow work** (OT-tick-1, #102 review, 2026-12-04). An ISR that `try_lock`s another CPU's scheduler lock cannot deadlock, but if it then prints (serial is slow), formats or allocates while holding it, that CPU spins for its own lock for milliseconds behind the ISR: the latency it adds can be the very gap being measured | Test diagnostics run from the timer tick (`scheduler::tick_diag_dump`, `neo-test-tick-diag`); any ISR-side reader of per-CPU scheduler state | **Guard: try, never wait (a busy lock is reported, not waited on); under the lock, only copy fixed-size values into a stack buffer (bounded rows, a count of the rest); release the lock, then print. Accepted from the tick only for test-only diagnostics** | **Review item (the copy-then-print shape is checkable by reading: no print, format or allocation between `try_lock` and the guard's drop); `tick_preempt_ring3` runs it at SMP=4** |
+| CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. The bank has entries up to CP-112; #110 adds CP-113 and #115 adds CP-114 when they land.
 
@@ -4920,3 +4921,27 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `persist-logic-tests` `the_classifier`.
 - **Source.** `docs/THINK-2026-11-10-ot100-usb-persistence.md` §4.2 and §5.1 ("new seam, no CP entry yet"), Dexter's
   relay 385 F2, and Chad's relay 411 on #110 (`Plans/RETURN-2026-11-12-pr110-review-chad.md`, F1 to F3).
+
+### CP-116 — A driver that starts its service thread from its boot probe, before the scheduler exists
+
+- **Shape.** A driver's `init()` is called from `_kernel_start` among the device probes, which run before
+  `sched::init_bsp()`. If `init()` ends with `sched::spawn(service)`, it panics on the first machine that has the
+  device: `current_scheduler: cpu_id=0 not initialized`. A machine without the device never reaches the spawn, so a
+  kernel can carry this for a long time.
+- **The mirror trap on the interrupt side.** The probe also enables the device's interrupts, so the device can
+  interrupt from that moment, before any thread exists to service it. A handler that leaves work for a service
+  thread, and a device that re-raises until it is serviced, would storm through the rest of boot.
+- **Where it bit.** OT-126 rung 1A, the first QEMU run of the HD Audio driver with a controller attached
+  (`audio_hda_codec_identity`, 2026-12-04): the probe admitted the controller, read the codec, and panicked at the
+  spawn.
+- **Guard (HD Audio).** `hda::init()` only publishes the controller. `hda::start_service()` runs after
+  `sched::init_bsp()` (beside the USB port service and the touchpad's), spawns once, and does nothing unless the
+  controller is running. The handler masks the controller's interrupt enables on entry and takes no lock, so an
+  interrupt taken before the service exists leaves the controller masked until the service's first pass re-enables
+  it. Nothing in the probe depends on that interrupt: verbs are polled with a deadline.
+- **Discriminator.** Every `audio_hda_*` scenario with a controller boots through the probe. `audio_hda_codec_identity`
+  and `audio_hda_no_iommu` see `irqs=1 masks=1` at the end of the probe (one interrupt, taken and masked, before the
+  service existed) and then require `rearms > 0`.
+- **The general rule.** A boot probe publishes; threads start from the post-scheduler section of `_kernel_start`.
+  Between the two, an interrupt source must be either off or self-masking.
+- **Source.** Ours. The touchpad (`touchpad::start_service`) and the USB port service already follow it.

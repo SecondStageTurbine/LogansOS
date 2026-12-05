@@ -196,6 +196,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio-hda-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
