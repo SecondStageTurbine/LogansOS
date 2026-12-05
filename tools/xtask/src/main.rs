@@ -18392,9 +18392,10 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         // OT-126 rung 1B (design §4.1): QEMU's HDA timers and WAV writer run
         // on the virtual clock; with instruction counting the tone's rate
         // and duration never depend on how fast the host is.
-        "audio_hda_playback" | "audio_hda_playback_arena" | "audio_hda_recovery" => {
-            Some("shift=0,align=off,sleep=off")
-        }
+        "audio_hda_playback"
+        | "audio_hda_playback_arena"
+        | "audio_hda_recovery"
+        | "audio_hda_bringup" => Some("shift=0,align=off,sleep=off"),
         _ => None,
     }
 }
@@ -18650,6 +18651,7 @@ fn run_qemu_test_invocation(
     if scenario.name == "audio_hda_playback"
         || scenario.name == "audio_hda_playback_arena"
         || scenario.name == "audio_hda_recovery"
+        || scenario.name == "audio_hda_bringup"
     {
         // OT-126 rung 1B: the same controller and codec, recorded to a WAV
         // in this cell's own output file (design §4.1). Fixed 48 kHz stereo

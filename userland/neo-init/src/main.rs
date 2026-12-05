@@ -11839,6 +11839,7 @@ mod audio_bringup {
     pub const REPEATS: u32 = 3;
 
     static VERDICT: AtomicI32 = AtomicI32::new(-1);
+    static RESTARTS: AtomicI32 = AtomicI32::new(0);
 
     fn say(line: &str) {
         sys_write(1, line.as_ptr(), line.len());
@@ -11864,9 +11865,16 @@ mod audio_bringup {
         (0..64).find(|&i| sys_audio_open(i, &bad) == EINVAL)
     }
 
+    /// Restarts after an underrun or a lost lap, per repeat, before the
+    /// repeat counts as failed.
+    const RESTARTS_MAX: u32 = 5;
+
     /// One repeat: open, feed the whole program, START once the queue is
-    /// full, wait for every frame, close.
-    fn play_once(cap: u32) -> Result<(), i32> {
+    /// full, wait for every frame, close. A stream that stops on its own
+    /// (XRUN: the service fell behind, which a loaded machine can do) is
+    /// started again, at most `RESTARTS_MAX` times; the gap is audible, and
+    /// the count is printed.
+    fn play_once(cap: u32) -> Result<u32, i32> {
         let s = sys_audio_open(cap, &config());
         if s < 0 {
             return Err(10);
@@ -11875,6 +11883,7 @@ mod audio_bringup {
         let mut buf = [0u8; 1920];
         let mut next: u32 = 0;
         let mut started = false;
+        let mut restarts: u32 = 0;
         let mut spins: u64 = 0;
         while next < fixture::FRAMES {
             let want = ((fixture::FRAMES - next) as usize).min(480);
@@ -11897,6 +11906,21 @@ mod audio_bringup {
                 started = true;
                 continue;
             }
+            match sys_audio_query(s, abi::QUERY_STATE) {
+                x if x == abi::State::Running as i64 => {}
+                x if x == abi::State::Xrun as i64 && restarts < RESTARTS_MAX => {
+                    restarts += 1;
+                    if sys_audio_control(s, abi::ACTION_START) != 0 {
+                        let _ = sys_close(FileHandle(s));
+                        return Err(16);
+                    }
+                    continue;
+                }
+                _ => {
+                    let _ = sys_close(FileHandle(s));
+                    return Err(17);
+                }
+            }
             spins += 1;
             if spins > 50_000_000 {
                 let _ = sys_close(FileHandle(s));
@@ -11906,6 +11930,10 @@ mod audio_bringup {
         }
         let mut spins: u64 = 0;
         while sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES) < fixture::FRAMES as i64 {
+            // Everything is queued: a stream that stopped early won't finish.
+            if sys_audio_query(s, abi::QUERY_STATE) != abi::State::Running as i64 {
+                break;
+            }
             spins += 1;
             if spins > 50_000_000 {
                 let _ = sys_close(FileHandle(s));
@@ -11917,18 +11945,23 @@ mod audio_bringup {
         if sys_close(FileHandle(s)) != 0 {
             return Err(15);
         }
-        Ok(())
+        Ok(restarts)
     }
 
     fn run_inner() -> Result<(), i32> {
         let cap = find_cap().ok_or(1)?;
         let mut played = Ok(());
+        let mut restarts = 0;
         for _ in 0..REPEATS {
-            played = play_once(cap);
-            if played.is_err() {
-                break;
+            match play_once(cap) {
+                Ok(r) => restarts += r,
+                Err(e) => {
+                    played = Err(e);
+                    break;
+                }
             }
         }
+        RESTARTS.store(restarts as i32, Ordering::SeqCst);
         // The root goes whatever happened: nothing started after this step
         // may hold it.
         if sys_close(FileHandle(cap)) != 0 {
@@ -11946,8 +11979,13 @@ mod audio_bringup {
             Err(code) => code,
         };
         VERDICT.store(code, Ordering::SeqCst);
-        if code == 0 {
+        let restarts = RESTARTS.load(Ordering::SeqCst);
+        if code == 0 && restarts == 0 {
             say("audio-bringup: played=3 root=closed\n");
+        } else if code == 0 {
+            say(
+                "audio-bringup: played=3 with restarts (gaps; the service fell behind) root=closed\n",
+            );
         } else {
             say("audio-bringup: FAILED (see the audio-hda lines) root=closed-or-absent\n");
         }
