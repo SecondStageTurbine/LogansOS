@@ -638,10 +638,19 @@ pub struct Expect {
     pub what: &'static str,
 }
 
+/// The state a route was left in, for [`expectations`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Setting {
+    pub muted: bool,
+    pub eapd: bool,
+    pub format: u16,
+    pub tag: u8,
+}
+
 /// What a configured route reads back: power state D0 (actual state, bits
 /// 7:4) where power is controllable, each selector's choice, the pin
 /// control bits we set, the converter's format and stream, every amp's
-/// mute and gain on both channels, and EAPD (`eapd` as set). "Answered" is
+/// mute and gain on both channels, and EAPD, as `set` says. "Answered" is
 /// not "took"; these are the readbacks that tell them apart.
 pub fn expectations(
     cad: u8,
@@ -649,11 +658,14 @@ pub fn expectations(
     widgets: &[Widget],
     route: &Route,
     amps: &[(u8, bool, u8, u8)],
-    muted: bool,
-    format: u16,
-    tag: u8,
-    eapd: bool,
+    set: Setting,
 ) -> Option<Vec<Expect>> {
+    let Setting {
+        muted,
+        eapd,
+        format,
+        tag,
+    } = set;
     let mut v = Vec::new();
     let power = |nid: u8| -> Option<Expect> {
         Some(Expect {

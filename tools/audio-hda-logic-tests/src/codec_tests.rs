@@ -444,7 +444,20 @@ fn readback_expectations_are_the_hand_laid_get_words() {
     let r = find_routes(&g, 0).unwrap();
     let spk = r.speaker.as_ref().unwrap();
     let amps = [(0x10u8, true, 0u8, 0x36u8)];
-    let e = expectations(0, 1, &g, spk, &amps, false, 0x0011, 1, true).unwrap();
+    let e = expectations(
+        0,
+        1,
+        &g,
+        spk,
+        &amps,
+        Setting {
+            muted: false,
+            eapd: true,
+            format: 0x0011,
+            tag: 1,
+        },
+    )
+    .unwrap();
     let words: Vec<(u32, u32, u32, &str)> = e
         .iter()
         .map(|x| (x.word, x.mask, x.value, x.what))
@@ -464,14 +477,40 @@ fn readback_expectations_are_the_hand_laid_get_words() {
         ]
     );
     // Muted, EAPD off.
-    let e = expectations(0, 1, &g, spk, &amps, true, 0x0011, 1, false).unwrap();
+    let e = expectations(
+        0,
+        1,
+        &g,
+        spk,
+        &amps,
+        Setting {
+            muted: true,
+            eapd: false,
+            format: 0x0011,
+            tag: 1,
+        },
+    )
+    .unwrap();
     assert!(e.iter().any(|x| x.what == "amp-left" && x.value == 0xb6));
     assert!(e.iter().any(|x| x.what == "eapd" && x.value == 0));
     // An input amp on a mixer reads with its index and no output bit.
     let l = laptop();
     let r = find_route(&l, 0).unwrap();
     let a = route_amps(&l, &r, 0, 0, 0);
-    let e = expectations(0, 1, &l, &r, &a, true, 0x0011, 1, false).unwrap();
+    let e = expectations(
+        0,
+        1,
+        &l,
+        &r,
+        &a,
+        Setting {
+            muted: true,
+            eapd: false,
+            format: 0x0011,
+            tag: 1,
+        },
+    )
+    .unwrap();
     assert!(e.iter().any(|x| x.word == 0x021b_2001 && x.value == 0x97));
 }
 
