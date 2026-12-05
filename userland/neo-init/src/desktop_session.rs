@@ -3852,7 +3852,7 @@ mod apps {
 
     /// OT-67 E2: the editor's launches this session (the test table's index).
     #[cfg(feature = "atrium-editor")]
-    static EDITOR_LAUNCHES: AtomicU32 = AtomicU32::new(0);
+    static EDITOR_LAUNCHES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     /// OT-67 E2: the file the editor just spawned is to be lent, once its
     /// handshake is done: `handle << 32 | rights`, or `u64::MAX` for none.
     #[cfg(feature = "atrium-editor")]
