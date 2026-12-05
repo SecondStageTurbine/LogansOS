@@ -1005,6 +1005,13 @@ feature new to this codebase**: an app (editor, file manager, terminal), a forma
      - keep the full license text with the files, and ship it in the image alongside them;
      - never disassemble or modify the microcode (the license forbids it);
      - load it only behind the Radeon driver's feature, so an image without that feature carries no blob.
+   - **Intel Wi-Fi firmware may be shipped (PL, 2026-12-05):** J.c. approved shipping Intel's Wi-Fi firmware for the
+     BE211 (OT-131) under the same rule as AMD's: the `iwlwifi` files from `linux-firmware` under the licence file
+     that covers them; pin the commit and each file's SHA-256 and fetch with `git`/`curl`; store them under
+     `third_party/firmware/intel/`; keep and ship the full licence text with them; never modify, disassemble or
+     decompile them (the licence forbids it); load them only behind the Wi-Fi driver's feature. The licence's patent
+     grant covers use with an operating system under an OSI-approved licence; ours is MPL-2.0, which is (relay 492's
+     reading of the text, not legal advice).
    - **Build-time Python is allowed (PL, 2026-10-31):** a vendored crate's `build.rs` may run the host's `python3`
      (Stylo's property generator is the case). It must not fetch anything over the network.
    - **GPL, LGPL and AGPL code is never copied.** Read it for the principle only (same as the concurrency rule).
