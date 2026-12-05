@@ -18,9 +18,10 @@
 //! trailing bytes, unknown identifiers and anything that would re-encode
 //! differently.
 //!
-//! ML-DSA-87 verification needs more stack than a userland main thread has:
-//! call [`verify`] from a thread with at least
-//! [`pq_core::mldsa87::STACK_BYTES_VERIFY`].
+//! ML-DSA-87 verification needs more stack than a userland main thread has.
+//! Every function here that checks a signature takes the calling thread's
+//! [`StackBounds`] and returns [`Error::StackTooSmall`], before reading the
+//! object, when less than [`pq_core::mldsa87::STACK_BYTES_VERIFY`] is left.
 //!
 //! No image links this crate yet. Admission at install and boot is rung 2b.
 
@@ -37,6 +38,8 @@ pub mod root;
 pub mod sign;
 pub mod verify;
 mod wire;
+
+pub use pq_core::mldsa87::StackBounds;
 
 /// Why an object was refused. One value per rule, so a caller can log the
 /// rule; none says which of the two signatures failed.
@@ -73,4 +76,8 @@ pub enum Error {
     UnknownArtifact,
     /// The artifact's length or digest is not the manifest's.
     ArtifactMismatch,
+    /// The calling thread has too little stack left to verify an ML-DSA-87
+    /// signature. Nothing was checked. This is never reported as a bad
+    /// signature.
+    StackTooSmall,
 }
