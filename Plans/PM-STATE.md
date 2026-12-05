@@ -95,7 +95,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 509.**
+**Next relay number: 511.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -109,6 +109,9 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 | 508 | Depak | #168 containment read | queued |
+
+| 509 | Prometheus (J.c.'s local Qwen) | Backlog B-4, AMD-Vi research | waiting for J.c. to start it |
+| 510 | Prometheus | Backlog B-1/B-2, mail and news research | after 509 |
 
 Relays 441-506 returned and are banked; the relay queue has each verdict.
 
