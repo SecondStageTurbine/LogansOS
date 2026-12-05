@@ -237,14 +237,37 @@ pub struct RowRef {
     pub index: usize,
 }
 
+/// A row's identity, which survives the list changing under it: its list,
+/// its object, its rights and its scope (the grant `revoke` would name).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowKey {
+    pub section: Section,
+    pub object: String,
+    pub rights: String,
+    pub scope: Scope,
+}
+
+impl Row<'_> {
+    /// This row's identity in `section`.
+    pub fn key(&self, section: Section) -> RowKey {
+        RowKey {
+            section,
+            object: String::from(self.object),
+            rights: String::from(self.rights),
+            scope: self.scope,
+        }
+    }
+}
+
 /// What the panel shows.
 #[derive(Clone, Copy, Debug)]
 pub struct View<'a> {
     pub vault: Vault,
     pub lent: &'a [Row<'a>],
     pub whenever: &'a [Row<'a>],
-    /// The selected row, counted over `lent` then `whenever`.
-    pub selected: Option<usize>,
+    /// The selected row, by identity. When the list changes the selection
+    /// follows the row; a row that left the list leaves nothing selected.
+    pub selected: Option<&'a RowKey>,
 }
 
 impl<'a> View<'a> {
@@ -280,26 +303,44 @@ impl<'a> View<'a> {
             Section::Whenever => self.whenever.get(r.index),
         }
     }
+
+    /// The `i`-th row's identity.
+    pub fn key(&self, i: usize) -> Option<RowKey> {
+        let r = self.row_ref(i)?;
+        Some(self.row(r)?.key(r.section))
+    }
+
+    /// Where the selected row is now (over `lent` then `whenever`), if it is
+    /// still in the list.
+    pub fn selected_index(&self) -> Option<usize> {
+        let want = self.selected?;
+        (0..self.len()).find(|&i| self.key(i).as_ref() == Some(want))
+    }
 }
 
-/// The selection after Down (`down`) or Up, clamped to the rows; with no
-/// selection, either key selects the first row.
-pub fn step(view: &View<'_>, down: bool) -> Option<usize> {
+/// The selection after Down (`down`) or Up, clamped to the rows. With no
+/// selection, or one whose row has left the list, either key selects the
+/// first row. The index comes from the current list, so it is always in
+/// range.
+pub fn step(view: &View<'_>, down: bool) -> Option<RowKey> {
     let len = view.len();
     if len == 0 {
         return None;
     }
-    Some(match view.selected {
+    let i = match view.selected_index() {
         None => 0,
         Some(i) if down => (i + 1).min(len - 1),
-        Some(i) => i.saturating_sub(1).min(len - 1),
-    })
+        Some(i) => i.saturating_sub(1),
+    };
+    view.key(i)
 }
 
-/// The row Delete asks to revoke: the selected row, unless it is already cut.
-/// The WM passes it to Seat L's `revoke()`; this decides nothing else.
+/// The row Delete asks to revoke: the selected row, found by its identity in
+/// the current list, unless it is cut. If the selected row has left the
+/// list, nothing: Delete never names a row the owner didn't select. The WM
+/// passes the row to Seat L's `revoke()`; this decides nothing else.
 pub fn revoke_target(view: &View<'_>) -> Option<RowRef> {
-    let r = view.row_ref(view.selected?)?;
+    let r = view.row_ref(view.selected_index()?)?;
     (!view.row(r)?.cut).then_some(r)
 }
 
@@ -322,17 +363,55 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// The panel docked beside the Spine, below the bar, on `screen` (at the
-    /// origin), or `None` if the screen can't hold it.
+    /// The panel docked beside the Spine, below the bar, on `screen`, or
+    /// `None` if the screen can't hold it or its far edge would overflow.
     pub fn new(screen: Rect) -> Option<Self> {
         let x = SPINE_W + GAP;
         let y = BAR_H + GAP;
         if screen.w < x + PANEL_W + GAP || screen.h < y + LIST_TOP + MIN_LIST_H + FOOT_H + GAP {
             return None;
         }
+        let px = screen.x.checked_add(x)?;
+        let py = screen.y.checked_add(y)?;
+        let h = screen.h - y - GAP;
+        px.checked_add(PANEL_W + HALO_OUT + 1)?;
+        py.checked_add(h + HALO_OUT + 1)?;
         Some(Self {
-            panel: Rect::new(screen.x + x, screen.y + y, PANEL_W, screen.h - y - GAP),
+            panel: Rect::new(px, py, PANEL_W, h),
         })
+    }
+
+    /// What changing the panel from `old` to `new` repaints. When the laid-
+    /// out lines are the same, only the old and the new selected rows; when
+    /// they differ (a row came, went or changed, or the list scrolled), the
+    /// whole list with its "more" line; a vault change adds the vault line.
+    pub fn damage(&self, old: &View<'_>, new: &View<'_>) -> Vec<Rect> {
+        let (a, b) = (self.slots(old), self.slots(new));
+        let mut out = Vec::new();
+        if old.vault != new.vault {
+            out.push(Rect::new(
+                self.panel.x,
+                self.panel.y + TITLE_BASE,
+                self.panel.w,
+                LIST_TOP - TITLE_BASE,
+            ));
+        }
+        let same_rows = a == b
+            && (0..old.len()).all(|i| {
+                old.row_ref(i).and_then(|r| old.row(r)) == new.row_ref(i).and_then(|r| new.row(r))
+            });
+        if !same_rows {
+            out.push(self.list());
+            return out;
+        }
+        for v in [old, new] {
+            if let Some(i) = v.selected_index()
+                && let Some((_, r)) = a.iter().find(|(s, _)| *s == Slot::Row(i))
+            {
+                out.push(*r);
+            }
+        }
+        out
     }
 
     /// The panel with its outer hairline: every pixel the panel draws.
@@ -391,7 +470,7 @@ impl Geometry {
             n
         };
         let sel = view
-            .selected
+            .selected_index()
             .and_then(|i| all.iter().position(|s| *s == Slot::Row(i)));
         let mut first = 0;
         if let Some(sel) = sel {
@@ -481,7 +560,7 @@ pub fn paint(
     ));
     let edge = Ring::new(panel.clone());
     let slots = g.slots(view);
-    let lit = view.selected.and_then(|sel| {
+    let lit = view.selected_index().and_then(|sel| {
         slots.iter().find_map(|(s, r)| {
             (*s == Slot::Row(sel)).then(|| RoundRect::new(r.x, r.y + 2, r.w, r.h - 4, 8))
         })
