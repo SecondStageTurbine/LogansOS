@@ -1374,6 +1374,8 @@ fn the_driver_recovers_only_through_resync() {
         .find("let revision = get(self, 0, logic::PARAM_REVISION_ID)?;")
         .unwrap();
     assert!(vendor_at < revision_read);
+}
+
 // --- rung 2A: AMD/ATI snoop ---------------------------------------------------------------------
 
 #[test]
@@ -1436,4 +1438,34 @@ fn no_vendor_verb_is_sent() {
     // And the driver builds verbs only from that module or the transport's
     // GetParameter.
     assert!(!HDA_RS.contains("0x410"));
+}
+
+#[test]
+fn no_image_a_user_runs_holds_the_playback_root() {
+    // PM decision A (2026-12-05): the root goes only to a neo-test fixture
+    // or the Lenovo bring-up step, and never into the product image.
+    let cargo = include_str!("../../../kernel/Cargo.toml");
+    let main = include_str!("../../../kernel/src/main.rs");
+    assert!(main.contains(
+        "#[cfg(all(feature = \"audio-playback-root\", feature = \"product\"))]\ncompile_error!("
+    ));
+    // Every feature that pulls the root is a neo-test cell or audio-bringup.
+    for line in cargo.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let Some((name, deps)) = line.split_once(" = [") else {
+            continue;
+        };
+        if deps.contains("\"audio-playback-root\"") || deps.contains("\"audio-bringup\"") {
+            let name = name.trim();
+            assert!(
+                name.starts_with("neo-test-audio-hda-") || name == "audio-bringup",
+                "`{name}` pulls the playback root"
+            );
+        }
+    }
+    // And the product feature list names neither.
+    let start = cargo.find("\nproduct = [").expect("product feature");
+    let product = &cargo[start..];
+    let product = &product[..product.find(']').expect("product list end")];
+    assert!(product.lines().count() > 1, "the product list spans lines");
+    assert!(!product.contains("audio-playback-root") && !product.contains("audio-bringup"));
 }

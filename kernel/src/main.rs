@@ -31,6 +31,11 @@
 ))]
 compile_error!("integrated Arthur must render through its G1 surface, not framebuffer-console");
 
+// OT-126 (PM decisions 2026-12-05): the audio playback root goes only to a
+// test fixture or the Lenovo bring-up step. No image a user runs holds it.
+#[cfg(all(feature = "audio-playback-root", feature = "product"))]
+compile_error!("audio-playback-root (and audio-bringup) can't be built into the product image");
+
 extern crate alloc;
 
 // Phase 7.5 BUILD-V: ACPI/DMAR discovery for the VT-d driver. Compiled only
