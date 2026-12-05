@@ -430,4 +430,120 @@ mod tests {
             "no credited entropy source: jitter=disabled rdrand=absent cpu=amd family=0x16"
         );
     }
+
+    // --- Review F1 (#139): the collector keeps health state across retries ---
+
+    /// Run the real collector over a scripted delta stream; count what it
+    /// absorbed into the final attempt's hash.
+    fn run(mut stream: impl FnMut(u64) -> u64) -> (JitterStatus, JitterStats, u32, u32) {
+        let mut i = 0u64;
+        let mut begins = 0u32;
+        let mut raws_since_begin = 0u32;
+        let (status, stats) = collect_jitter(
+            || {
+                let d = stream(i);
+                i += 1;
+                d
+            },
+            |a| match a {
+                Absorb::Begin => {
+                    begins += 1;
+                    raws_since_begin = 0;
+                }
+                Absorb::Raw(_) => raws_since_begin += 1,
+            },
+        );
+        (status, stats, begins, raws_since_begin)
+    }
+
+    /// A deterministic stream of distinct-ish deltas that the health tests
+    /// accept (a 64-bit LCG, values 1000..9000).
+    fn good(i: u64) -> u64 {
+        let x = i
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        1000 + (x >> 33) % 8000
+    }
+
+    #[test]
+    fn a_stuck_source_reaches_the_permanent_rct_cutoff_through_the_collector() {
+        // Every delta is 7 (Jarvis's input): GCD 7, so every normalised
+        // delta is 1 and every second derivative is 0. Before the fix each
+        // attempt rebuilt Health and stopped at count=90, attempts=3.
+        let (status, stats, begins, _) = run(|_| 7);
+        assert_eq!(
+            status,
+            JitterStatus::Failed(HealthFailure::Rct {
+                permanent: true,
+                count: 180
+            })
+        );
+        assert_eq!(stats.attempts, 1, "a permanent failure ends the collection");
+        assert_eq!(begins, 1);
+        assert_eq!(stats.rct_max, 180);
+    }
+
+    #[test]
+    fn a_biased_source_reaches_the_permanent_apt_cutoff_through_the_collector() {
+        // Nineteen deltas of 5, then one distinct one: about 486 of every 512
+        // are the window's base, past the permanent cutoff (479). The
+        // distinct deltas keep the RCT far from its cutoff.
+        let (status, stats, _, _) = run(|i| if i % 20 < 19 { 5 } else { 1000 + i });
+        assert_eq!(
+            status,
+            JitterStatus::Failed(HealthFailure::Apt {
+                permanent: true,
+                count: 479
+            })
+        );
+        assert_eq!(stats.attempts, 1);
+        assert!(stats.rct_max < 90, "rct_max={}", stats.rct_max);
+    }
+
+    #[test]
+    fn nine_in_ten_bias_stays_intermittent_and_never_credits() {
+        // Jarvis's second input: nine of ten repeat. About 461 of 512 is past
+        // the intermittent cutoff (459) and short of the permanent one (479),
+        // so every attempt fails intermittently and nothing is credited.
+        let (status, stats, begins, _) = run(|i| if i % 10 < 9 { 5 } else { 1000 + i });
+        assert!(
+            matches!(
+                status,
+                JitterStatus::Failed(HealthFailure::Apt {
+                    permanent: false,
+                    ..
+                })
+            ),
+            "{status:?}"
+        );
+        assert_eq!((stats.attempts, begins), (MAX_ATTEMPTS, MAX_ATTEMPTS));
+    }
+
+    #[test]
+    fn a_source_that_recovers_is_credited_on_a_later_attempt() {
+        // 1024 calibration deltas, then 100 stuck deltas in the first
+        // attempt's start-up test (RCT intermittent at 90), then good ones.
+        // The first attempt's output is withheld; the second is credited, and
+        // its hash holds exactly its own collection deltas.
+        let (status, stats, begins, raws) = run(|i| {
+            if (1030..1130).contains(&i) {
+                7
+            } else {
+                good(i)
+            }
+        });
+        assert_eq!(status, JitterStatus::Ok);
+        assert_eq!((stats.attempts, begins), (2, 2));
+        assert!(raws >= SAMPLES_PER_SEED, "raws={raws}");
+        assert_eq!(raws, stats.samples);
+    }
+
+    #[test]
+    fn a_healthy_source_is_credited_first_time() {
+        let (status, stats, begins, raws) = run(good);
+        assert_eq!(status, JitterStatus::Ok);
+        assert_eq!((stats.attempts, begins), (1, 1));
+        assert_eq!(raws, stats.samples);
+        assert_eq!(stats.gcd, 1);
+    }
 }

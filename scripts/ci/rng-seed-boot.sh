@@ -31,20 +31,32 @@ AMD_CPU='qemu64,vendor=AuthenticAMD,family=22,model=48,stepping=1,+sse4.1,+sse4.
 ready='[ kernel ] rng: CSPRNG initialized'
 failed_closed='[ kernel ] rng: FAIL-CLOSED at init: no credited entropy source'
 
-build() { # features -> ISO path
-    local features=$1 iso="$out/${1//,/_}.iso"
-    if [ ! -f "$iso" ]; then
-        cargo xtask iso --features "$features" >&2
-        cp boot/neoplutarch.iso "$iso"
-    fi
-    echo "$iso"
+# Every image is built fresh, at the top level, so `set -e` stops the job on
+# any build or copy failure (review F2, #139: a build inside `$(...)` lost
+# errexit, and a cached ISO skipped the build, so a broken revision could
+# boot an old image). Each image carries its own NEO_BUILD_ID (xtask lets the
+# caller's win), and each case checks the booted kernel printed that id, so a
+# case can only pass on the image built in this run.
+run_id="rsb-$(date +%s)-$$"
+iso_for() { echo "$out/${1//,/_}.iso"; }
+id_for() { echo "$run_id-${1//,/_}"; }
+build() { # features
+    local features=$1 iso
+    iso=$(iso_for "$features")
+    rm -f "$iso" boot/neoplutarch.iso
+    NEO_BUILD_ID=$(id_for "$features") cargo xtask iso --features "$features" >&2
+    cp boot/neoplutarch.iso "$iso"
+    test -s "$iso"
 }
+for features in kernel-rng,rng-jitter-seed kernel-rng kernel-rng,rng-fail-closed-witness; do
+    build "$features"
+done
 
 overall=PASS
 run_case() { # name features cpu expect(seeded|fail-closed) [extra grep]
     local name=$1 features=$2 cpu=$3 expect=$4 extra=${5:-}
     local iso log verdict=FAIL reason=timeout
-    iso=$(build "$features")
+    iso=$(iso_for "$features")
     log="$out/$name.serial.log"
     rm -f "$log"
     qemu-system-x86_64 \
@@ -74,6 +86,11 @@ run_case() { # name features cpu expect(seeded|fail-closed) [extra grep]
     done
     kill "$qemu" 2>/dev/null || true
     wait "$qemu" 2>/dev/null || true
+    # The booted kernel must be this run's image (its banner's build id).
+    if [ "$verdict" = PASS ] && ! grep -qF "  build $(id_for "$features") " "$log"; then
+        verdict=FAIL
+        reason="image identity: no 'build $(id_for "$features")' banner"
+    fi
     if [ "$verdict" = PASS ] && [ -n "$extra" ] && ! grep -qE "$extra" "$log"; then
         verdict=FAIL
         reason="missing: $extra"

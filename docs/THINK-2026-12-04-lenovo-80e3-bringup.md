@@ -364,6 +364,26 @@ Licences and last commits checked on 2026-12-04 through the GitHub REST API and 
 6. **Gate:** host KATs for each health test against fixed inputs (including a stuck source and an all-ones RDRAND),
    plus the rehearsal scenario (§5 item 3) booting the product RNG path on `-rdrand`, and a scenario where every
    source is disabled and the boot fails closed.
+7. **Health state across retries and reseeds (review F1, #139).** One health-test state serves every attempt of a
+   collection. An intermittent failure (RCT 90, APT 459) withholds that attempt's output, but testing goes on with
+   the same counters, so a source that stays bad reaches the permanent cutoffs (RCT 180, APT 479) and stops the
+   collection. Every APT observation counts toward its 512-sample window, failing ones included. **Nothing carries
+   across reseeds:** each collection starts fresh. A permanent failure has already failed closed by then, and a source
+   that recovered is tested anew from its start-up test. The collector loop is pure code (`seed_logic::collect_jitter`),
+   host-tested through its retry path.
+8. **Threat model: what the jitter source does not defend against (security read 487, item 2).** An attacker who
+   controls the CPU's timing environment can make the jitter source look healthy while predictable. A hostile
+   hypervisor is the main case: it can present a steady, scripted TSC. The health tests catch stuck and heavily biased
+   timers, not a well-designed deterministic one; a stream like `1,2,1,2,…` passes them (review 486's qualification
+   limit). **This is outside the threat model.** A hypervisor that controls timing can also read the seed and the DRBG
+   state straight out of guest memory, so no in-guest entropy source protects against it. On bare metal (the 80E3),
+   the timing environment is the CPU's own. The H = 1/3 bit per sample figure is upstream's design floor, not a
+   measurement of our loop on this CPU; a measurement on the 80E3 is a follow-up, before shipping long-term
+   post-quantum secrets (OT-129).
+9. **The kill-switch build credits RDRAND on pre-Zen AMD (accepted, PM 2026-12-04).** With `rng-jitter-seed` off, the
+   seed comes from RDRAND as it did before OT-122, now with the CPUID check and the all-ones rejection. That is the
+   previous behaviour, kept so the kill-switch is the previous layer. The product image builds the new path, which
+   never credits RDRAND below family 17h.
 
 ### 4.2 EHCI (Phase 2 item 4)
 

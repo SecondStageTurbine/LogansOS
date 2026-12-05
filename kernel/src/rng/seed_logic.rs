@@ -356,17 +356,21 @@ impl Health {
                 self.apt_observations = 1;
             }
             Some(base) => {
+                // Every observation counts toward the window, a failing one
+                // included: returning before counting it (the old order)
+                // froze the window on repeats past the intermittent cutoff,
+                // so a 9-in-10 bias crept up to the permanent one.
+                let mut failure = None;
                 if delta == base {
                     self.apt_count += 1;
                     self.apt_max = self.apt_max.max(self.apt_count);
                     if self.apt_count >= APT_CUTOFF_PERMANENT {
-                        return Err(HealthFailure::Apt {
+                        failure = Some(HealthFailure::Apt {
                             permanent: true,
                             count: self.apt_count,
                         });
-                    }
-                    if self.apt_count >= APT_CUTOFF {
-                        return Err(HealthFailure::Apt {
+                    } else if self.apt_count >= APT_CUTOFF {
+                        failure = Some(HealthFailure::Apt {
                             permanent: false,
                             count: self.apt_count,
                         });
@@ -376,10 +380,126 @@ impl Health {
                 if self.apt_observations >= APT_WINDOW {
                     self.apt_base = None;
                 }
+                if let Some(f) = failure {
+                    return Err(f);
+                }
             }
         }
         Ok(verdict)
     }
+}
+
+/// What the jitter collector reports for the boot log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitterStats {
+    pub gcd: u64,
+    pub samples: u32,
+    pub stuck: u32,
+    pub rct_max: u32,
+    pub apt_max: u32,
+    pub attempts: u32,
+}
+
+/// What the collector hands its conditioner: a fresh hash per attempt, and
+/// every raw collection delta of that attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absorb {
+    /// Start a new attempt's hash (the previous one is discarded).
+    Begin,
+    /// One raw collection delta, with its low bits.
+    Raw(u64),
+}
+
+/// The jitter collector, minus the timer and the hash (host-tested).
+///
+/// `next` returns one raw timer delta (after the noise loop); `absorb` feeds
+/// the conditioner. The verdict is `Ok` only when one attempt ran its
+/// start-up test and collected [`SAMPLES_PER_SEED`] good samples with no
+/// health failure; that attempt's hash is the one to keep.
+///
+/// **Health state across retries (review F1, #139).** One [`Health`] serves
+/// every attempt of a collection. An intermittent failure (RCT 90, APT 459)
+/// withholds that attempt's output, but testing continues on the same state
+/// until the attempt's budget ends, so a source that stays bad reaches the
+/// permanent cutoffs (RCT 180, APT 479) and stops the collection. Recreating
+/// the state per attempt (the old code) made the permanent cutoffs
+/// unreachable. **Across reseeds** nothing carries: each collection (boot
+/// seed or reseed) starts a fresh `Health`. A permanent failure has already
+/// failed closed by then (the DRBG halts), and a source that recovered
+/// between reseeds is tested anew from its start-up test.
+pub fn collect_jitter(
+    mut next: impl FnMut() -> u64,
+    mut absorb: impl FnMut(Absorb),
+) -> (JitterStatus, JitterStats) {
+    let mut stats = JitterStats::default();
+    // The timer's step: GCD of the calibration deltas. A timer that never
+    // moves gives no source at all.
+    let mut g = 0u64;
+    for _ in 0..STARTUP_SAMPLES {
+        g = gcd(g, next());
+    }
+    stats.gcd = g;
+    if g == 0 {
+        return (JitterStatus::NoTimer, stats);
+    }
+
+    let mut health = Health::new();
+    let mut last = JitterStatus::Disabled;
+    for attempt in 1..=MAX_ATTEMPTS {
+        stats.attempts = attempt;
+        absorb(Absorb::Begin);
+        // The first failure of this attempt; the attempt's output is withheld
+        // once it is set, but every sample is still tested.
+        let mut failed: Option<HealthFailure> = None;
+        let mut permanent = None;
+        // SP 800-90B start-up test: tested, then discarded.
+        for _ in 0..STARTUP_SAMPLES {
+            if let Err(f) = health.insert(next() / g) {
+                failed.get_or_insert(f);
+                if f.permanent() {
+                    permanent = Some(f);
+                    break;
+                }
+            }
+        }
+        let mut good = 0u32;
+        let mut total = 0u32;
+        if permanent.is_none() {
+            while total < SAMPLE_BUDGET && (failed.is_some() || good < SAMPLES_PER_SEED) {
+                let raw = next();
+                total += 1;
+                if failed.is_none() {
+                    // Every delta is hashed (with its raw low bits); only
+                    // good ones are credited.
+                    absorb(Absorb::Raw(raw));
+                }
+                match health.insert(raw / g) {
+                    Ok(Sample::Good) => good += 1,
+                    Ok(_) => {}
+                    Err(f) => {
+                        failed.get_or_insert(f);
+                        if f.permanent() {
+                            permanent = Some(f);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        stats.samples = total;
+        stats.stuck = health.stuck;
+        stats.rct_max = health.rct_max;
+        stats.apt_max = health.apt_max;
+        if let Some(f) = permanent {
+            return (JitterStatus::Failed(f), stats);
+        }
+        match failed {
+            Some(f) => last = JitterStatus::Failed(f),
+            None if good < SAMPLES_PER_SEED => last = JitterStatus::Starved { good, total },
+            None => return (JitterStatus::Ok, stats),
+        }
+    }
+    (last, stats)
 }
 
 /// How the jitter source ended.

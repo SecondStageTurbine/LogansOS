@@ -219,10 +219,7 @@ fn timer_jitter_64() -> u64 {
 mod jitter {
     use sha2::Digest;
 
-    use super::super::seed_logic::{
-        self, Health, JitterStatus, MAX_ATTEMPTS, SAMPLE_BUDGET, SAMPLES_PER_SEED, STARTUP_SAMPLES,
-        Sample,
-    };
+    use super::super::seed_logic::{self, Absorb, JitterStatus};
     use super::rdtsc;
 
     /// The memory the access loop walks: larger than a cache line set's
@@ -232,15 +229,7 @@ mod jitter {
     /// so successive accesses land on different lines and offsets).
     const STRIDE: usize = 7 * 64 - 1;
 
-    #[derive(Clone, Copy, Debug, Default)]
-    pub struct Stats {
-        pub gcd: u64,
-        pub samples: u32,
-        pub stuck: u32,
-        pub rct_max: u32,
-        pub apt_max: u32,
-        pub attempts: u32,
-    }
+    pub use super::super::seed_logic::JitterStats as Stats;
 
     /// The noise loop: a timer-dependent number of read-modify-writes over
     /// `mem`, through volatile accesses so none is optimised away.
@@ -264,74 +253,32 @@ mod jitter {
         d
     }
 
-    /// Collect one credited 256-bit digest, or the reason it failed.
+    /// Collect one credited 256-bit digest, or the reason it failed. The
+    /// attempts and the health state are `seed_logic::collect_jitter`'s; this
+    /// supplies the timer and the conditioner.
     pub fn collect() -> (JitterStatus, [u8; 32], Stats) {
         let mut mem = [0u8; MEM_BYTES];
         let mut pos = 0usize;
         let mut prev = rdtsc();
-        let mut stats = Stats::default();
-
-        // The timer's step: GCD of the start-up deltas. A timer that never
-        // moves gives no source at all.
-        let mut g = 0u64;
-        for _ in 0..STARTUP_SAMPLES {
-            g = seed_logic::gcd(g, delta(&mut mem, &mut pos, &mut prev));
-        }
-        stats.gcd = g;
-        if g == 0 {
-            return (JitterStatus::NoTimer, [0; 32], stats);
-        }
-
-        let mut last = JitterStatus::Disabled;
-        for attempt in 1..=MAX_ATTEMPTS {
-            stats.attempts = attempt;
-            let mut health = Health::new();
-            let mut hash = sha2::Sha256::new();
-            hash.update(b"LogansOS jitter v1");
-            // SP 800-90B start-up test: tested, then discarded.
-            let mut failed = None;
-            for _ in 0..STARTUP_SAMPLES {
-                if let Err(f) = health.insert(delta(&mut mem, &mut pos, &mut prev) / g) {
-                    failed = Some(f);
-                    break;
+        let mut hash = None;
+        let (status, stats) = seed_logic::collect_jitter(
+            || delta(&mut mem, &mut pos, &mut prev),
+            |a| match a {
+                Absorb::Begin => {
+                    let mut h = sha2::Sha256::new();
+                    h.update(b"LogansOS jitter v1");
+                    hash = Some(h);
                 }
-            }
-            let mut good = 0u32;
-            let mut total = 0u32;
-            if failed.is_none() {
-                while good < SAMPLES_PER_SEED && total < SAMPLE_BUDGET {
-                    let raw = delta(&mut mem, &mut pos, &mut prev);
-                    total += 1;
-                    // Every delta is hashed (with its raw low bits); only
-                    // good ones are credited.
-                    hash.update(raw.to_le_bytes());
-                    match health.insert(raw / g) {
-                        Ok(Sample::Good) => good += 1,
-                        Ok(_) => {}
-                        Err(f) => {
-                            failed = Some(f);
-                            break;
-                        }
+                Absorb::Raw(raw) => {
+                    if let Some(h) = hash.as_mut() {
+                        h.update(raw.to_le_bytes());
                     }
                 }
-            }
-            stats.samples = total;
-            stats.stuck = health.stuck;
-            stats.rct_max = health.rct_max;
-            stats.apt_max = health.apt_max;
-            match failed {
-                Some(f) => {
-                    last = JitterStatus::Failed(f);
-                    if f.permanent() {
-                        break;
-                    }
-                }
-                None if good < SAMPLES_PER_SEED => {
-                    last = JitterStatus::Starved { good, total };
-                }
-                None => return (JitterStatus::Ok, hash.finalize().into(), stats),
-            }
+            },
+        );
+        match (status, hash) {
+            (JitterStatus::Ok, Some(h)) => (status, h.finalize().into(), stats),
+            _ => (status, [0; 32], stats),
         }
-        (last, [0; 32], stats)
     }
 }

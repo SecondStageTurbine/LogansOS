@@ -805,6 +805,11 @@ jobs:
                 --target x86_64-unknown-none,aarch64-unknown-none
           fi
 
+      # Review F2 (#139): the gate must only ever boot the image this run
+      # built. A fake cargo/QEMU self-test, seconds, before the real boots.
+      - name: Self-test the seed-boot gate (no stale image)
+        run: bash scripts/ci/rng-seed-boot-selftest.sh
+
       - name: Boot a non-test kernel-rng kernel to a seeded DRBG
         run: |
           docker compose run --rm \
