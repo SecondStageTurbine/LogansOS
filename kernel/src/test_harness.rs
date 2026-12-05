@@ -1062,6 +1062,51 @@ const SCENARIO: &str = "tensor_create_query_drop";
 const SCENARIO: &str = "mount_authority";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
+
+/// The `.arthur` gate's `complete_grant` arm (THINK §1.7 item 6), reached
+/// directly: every grant path installs through `complete_grant`, so its
+/// kind arm is the last refusal. The bound cap carries `GRANT` (this
+/// scenario's rights) and the offer is within its rights, so only the kind
+/// arm can refuse it: delete the arm and the grant installs.
+#[cfg(feature = "neo-test-arthur-store-gate")]
+fn arthur_store_complete_grant_refuses_the_kind() -> Result<(), &'static str> {
+    use crate::sched::process::{self, Handle};
+    let grantor = process::register(process::Process::new_user(
+        "as-grantor",
+        crate::mm::pmap::Pmap::new().map_err(|_| "pmap")?,
+    ));
+    let recipient = process::register(process::Process::new_user(
+        "as-recipient",
+        crate::mm::pmap::Pmap::new().map_err(|_| "pmap")?,
+    ));
+    let cap = process::bound_arthur_store_cap(alloc::string::String::from("neofs/.arthur"));
+    let (cap_id, rights) = match &cap {
+        Handle::ArthurStore { cap_id, rights, .. } => (*cap_id, *rights),
+        _ => return Err("not_arthur_store"),
+    };
+    if !rights.has_meta(crate::sched::process::meta_rights::GRANT) {
+        return Err("cap_lacks_grant");
+    }
+    process::install_cap(&grantor, cap, None).map_err(|_| "install")?;
+    let count = |p: &process::Process| {
+        crate::arch::x86_64::without_interrupts(|| p.handles.lock().live_count())
+    };
+    let before = count(&recipient);
+    let r = process::complete_grant(grantor.pid, cap_id, rights, recipient.pid, rights);
+    let after = count(&recipient);
+    process::unregister_for_test(grantor.pid);
+    process::unregister_for_test(recipient.pid);
+    drop(grantor);
+    drop(recipient);
+    process::drop_deferred_processes();
+    if r != Err(process::GrantInstallError::GrantorMissingGrant) {
+        return Err("not_refused");
+    }
+    if after != before {
+        return Err("installed");
+    }
+    Ok(())
+}
 #[cfg(feature = "neo-test-model-load-cascade")]
 const SCENARIO: &str = "model_load_cascade";
 #[cfg(feature = "neo-test-infer-mlp-forward")]
@@ -1433,8 +1478,13 @@ const SCENARIO: &str = "neofs_rejects_doubled_block";
 const SCENARIO: &str = "neofs_grow_write";
 #[cfg(feature = "neo-test-neofs-file-replace")]
 const SCENARIO: &str = "neofs_file_replace";
-#[cfg(feature = "neo-test-neofs-dir-ops")]
+#[cfg(all(
+    feature = "neo-test-neofs-dir-ops",
+    not(feature = "neo-test-neofs-dir-ops-arthur")
+))]
 const SCENARIO: &str = "neofs_dir_ops";
+#[cfg(feature = "neo-test-neofs-dir-ops-arthur")]
+const SCENARIO: &str = "neofs_dir_ops_arthur";
 #[cfg(feature = "neo-test-neofs-read-recheck")]
 const SCENARIO: &str = "neofs_read_recheck";
 #[cfg(feature = "neo-test-neofs-truncate")]
@@ -5763,10 +5813,21 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if crate::fs::mount_neofs_from_device0_readwrite().is_err() {
             fail("reason=arthur_store_gate_mount_neofs_rw_failed");
         }
+        if let Err(why) = arthur_store_complete_grant_refuses_the_kind() {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=arthur_store_complete_grant detail={}",
+                SCENARIO,
+                why
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        serial_println!(
+            "[ arthur-store ] complete_grant refuses an ArthurStore that carries GRANT"
+        );
         let exit_code = _ipc_smoke();
         if exit_code == 0 {
             pass(
-                "arthur_store_gate=ok mint=refused:two-trees,no-scope,not-root bound=home-a-only kind=refused:spawn,derive,grant,try-grant arthur-set=minted capless=eperm listing=named walk=eperm",
+                "arthur_store_gate=ok complete_grant=refused mint=refused:two-trees,no-scope,not-root bound=home-a-only kind=refused:spawn,derive,grant,try-grant arthur-set=minted capless=eperm listing=named walk=eperm",
             );
         }
         serial_println!(
@@ -34867,6 +34928,86 @@ fn run_neofs_dir_ops() -> ! {
         0,
         "neofs_dir_ops_contended_cleanup",
     );
+
+    // The `.arthur` gate's ancestor walk (THINK §1.4; Jarvis #177 §4, the
+    // first two rows), in the build with `arthur-store`: this harness holds
+    // no ArthurStore, so every directory rename below walks the moved
+    // subtree (`f1/w/x/y`) for a private name, in `after_reads`' read phase.
+    // - On a cold cache the walk reads the device, and never with `entries`
+    //   held: a walk moved under the lock reads there (`held_reads`).
+    // - Eight publishes between the walk and the lock: the plan is thrown
+    //   away each time and the rename is EAGAIN, nothing moved. A walk whose
+    //   result outlived a publish would rename here.
+    // - Two publishes: the third attempt walks the tree as it then is and
+    //   the rename goes through.
+    #[cfg(feature = "neo-test-neofs-dir-ops-arthur")]
+    {
+        expect(
+            ops::mkdir_at(f1_fd, b"w"),
+            0,
+            "neofs_dir_ops_arthur_mkdir_w",
+        );
+        let w_fd = scope("/neofs/f1/w", lrw);
+        expect(ops::mkdir_at(w_fd, b"x"), 0, "neofs_dir_ops_arthur_mkdir_x");
+        let x_fd = scope("/neofs/f1/w/x", lrw);
+        expect(ops::mkdir_at(x_fd, b"y"), 0, "neofs_dir_ops_arthur_mkdir_y");
+        let _ = crate::fs::debug_neofs_dir_op_reads();
+        cold();
+        expect(
+            ops::rename_at(f1_fd, b"w", f1_fd, b"w2"),
+            0,
+            "neofs_dir_ops_arthur_walk_rename",
+        );
+        let (walk_reads, held_reads, contended, _) = crate::fs::debug_neofs_dir_op_reads();
+        if walk_reads == 0 {
+            fail("reason=neofs_dir_ops_arthur_walk_read_nothing");
+        }
+        if held_reads != 0 {
+            fail_with_hex(
+                "reason=neofs_dir_ops_arthur_walk_under_entries count",
+                held_reads,
+            );
+        }
+        if contended != 0 {
+            fail_with_hex(
+                "reason=neofs_dir_ops_arthur_walk_contended count",
+                contended,
+            );
+        }
+        cold();
+        crate::fs::debug_neofs_interleave_dir_op_commits(8);
+        expect(
+            ops::rename_at(f1_fd, b"w2", f1_fd, b"w3"),
+            EAGAIN,
+            "neofs_dir_ops_arthur_contended_rename",
+        );
+        let (_, held_reads, contended, interleaved) = crate::fs::debug_neofs_dir_op_reads();
+        if interleaved != 8 || contended != 1 || held_reads != 0 {
+            fail("reason=neofs_dir_ops_arthur_contended_counts");
+        }
+        if stat(f1_fd, b"w2").0 != KIND_DIRECTORY || ops::stat_at(f1_fd, b"w3") != Err(ENOENT) {
+            fail("reason=neofs_dir_ops_arthur_contended_moved");
+        }
+        cold();
+        crate::fs::debug_neofs_interleave_dir_op_commits(2);
+        expect(
+            ops::rename_at(f1_fd, b"w2", f1_fd, b"w3"),
+            0,
+            "neofs_dir_ops_arthur_rewalked_rename",
+        );
+        let (_, held_reads, contended, interleaved) = crate::fs::debug_neofs_dir_op_reads();
+        if interleaved != 2 || contended != 0 || held_reads != 0 {
+            fail("reason=neofs_dir_ops_arthur_rewalk_counts");
+        }
+        if stat(f1_fd, b"w3").0 != KIND_DIRECTORY
+            || ops::stat_at(root_fd, b"f2-writer") != Err(ENOENT)
+        {
+            fail("reason=neofs_dir_ops_arthur_rewalk_tree");
+        }
+        serial_println!(
+            "[ neofs-dir-ops ] arthur walk: cold reads outside the lock, re-walked after a publish"
+        );
+    }
 
     // #106 relay 403: the commit itself reads nothing under `entries`. A
     // superblock copy is 512 bytes of a 4 KiB block; its blocks stay cached

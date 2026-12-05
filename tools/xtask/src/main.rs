@@ -6371,7 +6371,8 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // folder holding a tree, and at the same depth: EPERM; a plain
         // folder moves). Control (run by hand):
         // NEO_TEST_EXTRA_FEATURES=neo-test-arthur-store-control, under which
-        // C and D still pass and B fails at leg 21 (a cap-less caller passes).
+        // C and D still pass, and B and A run every cap-less leg and exit 77
+        // (each leg opened as the control predicts): the scenario fails 66077.
         name: "arthur_store_gate",
         feature: "neo-test-arthur-store-gate",
         user_feature: Some("arthur-store-test"),
@@ -8055,6 +8056,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // directories cut before its publish leaves the old tree for boot 2.
         name: "neofs_dir_ops",
         feature: "neo-test-neofs-dir-ops",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // neofs_dir_ops with `arthur-store`: every directory rename walks the
+        // moved subtree for `.arthur` (THINK §1.4). Its extra leg measures the
+        // walk with the dir-ops probes: on a cold cache it reads outside the
+        // namespace lock, eight publishes between walk and lock make the
+        // rename EAGAIN with nothing moved, and two make it re-walk and pass.
+        name: "neofs_dir_ops_arthur",
+        feature: "neo-test-neofs-dir-ops-arthur",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -13546,6 +13559,7 @@ fn is_reboot_persistence_scenario(scenario: TestScenario) -> bool {
         || scenario.name == "neofs_overwrite_frees"
         || scenario.name == "neofs_file_replace"
         || scenario.name == "neofs_dir_ops"
+        || scenario.name == "neofs_dir_ops_arthur"
         || scenario.name == "phase3_neofs_superblock_rotation_recovery"
         || scenario.name == "phase3_neofs_crash_mid_create_recovery"
         || scenario.name == "phase3_neofs_gc_reboot_persistence"
@@ -20208,7 +20222,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         NEOFS_GROW_WRITE_SCENARIO => Some("normal"),
         "neofs_file_replace" => Some("normal"),
         "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
-        "neofs_dir_ops" => Some("normal"),
+        "neofs_dir_ops" | "neofs_dir_ops_arthur" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
         "model_load_cascade" => Some("normal"),

@@ -1524,6 +1524,7 @@ jobs:
     #                 rule with and without `.system`'s, and `.system`'s alone (each
     #                 rule compiled under its own feature; both off is the default)
     #   arthur-store-gate: the gate's scenario (its test-only grantable cap)
+    #   neofs-dir-ops-arthur: F0's scenario with the gate's ancestor walk measured
     #
     # -A dead_code is deliberate: cross-feature scaffolding gated at the umbrella
     # level is "never used" when only a subset of features is enabled in one build.
@@ -1551,6 +1552,7 @@ jobs:
             "arthur-store-system-store|arthur-store,system-store"
             "system-store|system-store"
             "arthur-store-gate|neo-test-arthur-store-gate"
+            "neofs-dir-ops-arthur|neo-test-neofs-dir-ops-arthur"
           )
           failed=()
           for entry in "${configs[@]}"; do
