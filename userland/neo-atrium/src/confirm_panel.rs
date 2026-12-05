@@ -34,7 +34,7 @@ use crate::shape::RoundRect;
 use crate::wide::{Wide, dither, mix, widen};
 
 pub const PANEL_W: usize = 760;
-pub const PANEL_H: usize = 360;
+pub const PANEL_H: usize = 420;
 const MARGIN: usize = 32;
 const PAD: usize = 32;
 const RADIUS: usize = 16;
@@ -44,8 +44,8 @@ const HALO_OUT: usize = 4;
 const ACT_BASE: usize = 58;
 const SAID_TOP: usize = 84;
 const SAID_ROW_H: usize = 36;
-const REASON_BASE: usize = 236;
-const BUTTON_TOP: usize = 280;
+const REASON_BASE: usize = 296;
+const BUTTON_TOP: usize = 340;
 const BUTTON_W: usize = 140;
 const BUTTON_H: usize = 44;
 const BUTTON_GAP: usize = 16;
@@ -61,12 +61,19 @@ const BUTTON_C: u32 = 60;
 const ACT_PX: f32 = 20.0;
 const ROW_PX: f32 = 16.0;
 const SMALL_PX: f32 = 13.0;
-/// The most mismatched fields shown side by side (the panel's height).
+/// The most mismatched fields shown side by side (the panel's height). Past
+/// it the rest are counted and Confirm is off ([`View::confirmable`]).
 pub const MAX_SAID: usize = 3;
 
 pub const CANCEL: &str = "Cancel";
 pub const CONFIRM: &str = "Confirm";
 pub const HINTS: &str = "Enter cancels    Tab then Enter confirms    Esc cancels";
+/// In place of the hints when the panel can't show everything in full:
+/// Confirm is off, so nothing can be confirmed that the owner can't see.
+pub const NOT_SHOWN: &str =
+    "Too much to show here in full, so Confirm is off. Cancel, and ask again.";
+/// The text width inside the panel.
+const TEXT_W: usize = PANEL_W - 2 * PAD;
 
 /// The act's verb, capitalised, as the field table starts.
 pub const fn verb(act: Act) -> &'static str {
@@ -126,20 +133,46 @@ pub enum PanelKey {
     BackTab,
 }
 
-/// A key on the panel. Esc always cancels; Enter acts on the focused button,
-/// which is Cancel until Tab moves it; Tab and Shift+Tab move between the two.
-pub fn key(focus: Button, k: PanelKey) -> Outcome {
+/// A key on the panel. Esc always cancels. Enter acts on the focused button,
+/// which is Cancel until Tab moves it. Only Tab moves to Confirm, and only
+/// when the panel is `confirmable` ([`View::confirmable`]); Shift+Tab always
+/// goes to Cancel, so no key run that starts with Shift+Tab can confirm.
+pub fn key(focus: Button, k: PanelKey, confirmable: bool) -> Outcome {
     match k {
         PanelKey::Escape => Outcome::Cancel,
         PanelKey::Enter => match focus {
-            Button::Cancel => Outcome::Cancel,
-            Button::Confirm => Outcome::Confirm,
+            Button::Confirm if confirmable => Outcome::Confirm,
+            _ => Outcome::Cancel,
         },
-        PanelKey::Tab | PanelKey::BackTab => Outcome::Focus(match focus {
-            Button::Cancel => Button::Confirm,
-            Button::Confirm => Button::Cancel,
+        PanelKey::Tab => Outcome::Focus(match focus {
+            Button::Cancel if confirmable => Button::Confirm,
+            _ => Button::Cancel,
         }),
+        PanelKey::BackTab => Outcome::Focus(Button::Cancel),
     }
+}
+
+/// `s` cut to fit `width` pixels at `px` in Inter, with "…" when cut; and
+/// whether it was cut.
+pub fn fit(s: &str, px: f32, width: usize) -> (String, bool) {
+    let Some(font) = Font::from_bytes(neo_text::fonts::INTER_REGULAR) else {
+        return (String::from(s), false);
+    };
+    if measure(&font, px, s) <= width as f32 {
+        return (String::from(s), false);
+    }
+    let mut cut = String::new();
+    for c in s.chars() {
+        cut.push(c);
+        let mut probe = cut.clone();
+        probe.push('\u{2026}');
+        if measure(&font, px, &probe) > width as f32 {
+            cut.pop();
+            break;
+        }
+    }
+    cut.push('\u{2026}');
+    (cut, true)
 }
 
 /// A field's name as the table shows it: "amount" is "Amount".
@@ -172,6 +205,51 @@ impl View<'_> {
             .mismatched()
             .filter(move |_| shown)
             .take(MAX_SAID)
+    }
+
+    /// The reason lines as drawn: at most [`MAX_SAID`], then a count of any
+    /// mismatch the panel has no row for.
+    pub fn reason_display(&self) -> Vec<String> {
+        let mut reasons: Vec<String> = self.reason_lines().into_iter().take(MAX_SAID).collect();
+        let hidden = self.hidden_mismatches();
+        if hidden > 0 {
+            let mut s = String::new();
+            let _ = write!(
+                s,
+                "And {hidden} more difference{} not shown here.",
+                if hidden == 1 { "" } else { "s" }
+            );
+            reasons.push(s);
+        }
+        reasons
+    }
+
+    /// Mismatched fields the panel has no room to show.
+    pub fn hidden_mismatches(&self) -> usize {
+        if matches!(self.confirm.reason, Reason::Fields(_)) {
+            self.confirm.mismatched().count().saturating_sub(MAX_SAID)
+        } else {
+            0
+        }
+    }
+
+    /// Every line the panel draws, at its size, before fitting.
+    fn lines(&self) -> Vec<(f32, String)> {
+        let mut v = Vec::new();
+        v.push((ACT_PX, self.act_line()));
+        for f in self.mismatches() {
+            v.push((ROW_PX, self.said_line(f)));
+        }
+        for l in self.reason_lines() {
+            v.push((SMALL_PX, l));
+        }
+        v
+    }
+
+    /// The owner may confirm only what the panel shows in full: no hidden
+    /// mismatch and no line cut short.
+    pub fn confirmable(&self) -> bool {
+        self.hidden_mismatches() == 0 && self.lines().iter().all(|(px, l)| !fit(l, *px, TEXT_W).1)
     }
 
     /// One mismatched field, side by side:
@@ -246,19 +324,25 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// The panel centred on `screen`, or `None` if the screen can't hold it.
+    /// The panel centred on `screen`, or `None` if the screen can't hold it
+    /// or the panel's far edge would overflow.
     pub fn new(screen: Rect) -> Option<Self> {
         if screen.w < PANEL_W + 2 * MARGIN || screen.h < PANEL_H + 2 * MARGIN {
             return None;
         }
+        let x = screen.x.checked_add((screen.w - PANEL_W) / 2)?;
+        let y = screen.y.checked_add((screen.h - PANEL_H) / 2)?;
+        x.checked_add(PANEL_W + HALO_OUT + 1)?;
+        y.checked_add(PANEL_H + HALO_OUT + 1)?;
         Some(Self {
-            panel: Rect::new(
-                screen.x + (screen.w - PANEL_W) / 2,
-                screen.y + (screen.h - PANEL_H) / 2,
-                PANEL_W,
-                PANEL_H,
-            ),
+            panel: Rect::new(x, y, PANEL_W, PANEL_H),
         })
+    }
+
+    /// What a focus change repaints: both buttons.
+    pub fn focus_damage(&self) -> Rect {
+        self.button(Button::Cancel)
+            .union(&self.button(Button::Confirm))
     }
 
     pub fn frame(&self) -> Rect {
@@ -277,15 +361,18 @@ impl Geometry {
         Rect::new(x, p.y + BUTTON_TOP, BUTTON_W, BUTTON_H)
     }
 
-    /// The `i`-th side-by-side row.
-    pub fn said_row(&self, i: usize) -> Rect {
+    /// The `i`-th side-by-side row (`None` past [`MAX_SAID`]).
+    pub fn said_row(&self, i: usize) -> Option<Rect> {
+        if i >= MAX_SAID {
+            return None;
+        }
         let p = self.panel;
-        Rect::new(
+        Some(Rect::new(
             p.x + PAD - 8,
             p.y + SAID_TOP + i * SAID_ROW_H,
             PANEL_W - 2 * (PAD - 8),
             SAID_ROW_H - 6,
-        )
+        ))
     }
 
     /// What a click at `(x, y)` lands on.
@@ -344,21 +431,31 @@ pub fn paint(
         RADIUS + HALO_OUT,
     ));
     let edge = Ring::new(panel.clone());
-    let buttons: Vec<(RoundRect, Ring, bool)> = [Button::Cancel, Button::Confirm]
+    let confirmable = view.confirmable();
+    // The focused button is lit; Confirm, when it is off, is drawn without
+    // a fill (its outline only).
+    let buttons: Vec<(RoundRect, Ring, u32)> = [Button::Cancel, Button::Confirm]
         .into_iter()
         .map(|b| {
             let r = g.button(b);
             let rr = RoundRect::new(r.x, r.y, r.w, r.h, 10);
-            (rr.clone(), Ring::new(rr), b == view.focus)
+            let fill = if b == Button::Confirm && !confirmable {
+                0
+            } else if b == view.focus {
+                FOCUS_C
+            } else {
+                BUTTON_C
+            };
+            (rr.clone(), Ring::new(rr), fill)
         })
         .collect();
     // Each mismatched field's row is outlined in the denied material's colour.
     let outlines: Vec<Ring> = view
         .mismatches()
         .enumerate()
-        .map(|(i, _)| {
-            let r = g.said_row(i);
-            Ring::new(RoundRect::new(r.x, r.y, r.w, r.h, 8))
+        .filter_map(|(i, _)| {
+            let r = g.said_row(i)?;
+            Some(Ring::new(RoundRect::new(r.x, r.y, r.w, r.h, 8)))
         })
         .collect();
     let glassed = p.intersect(&clip);
@@ -387,8 +484,7 @@ pub fn paint(
                     glass(b.at(x, y), FROST, VIBRANCY, ELECTRIC_BLUE),
                     DEEPEN_C,
                 );
-                for (fill, ring, focused) in &buttons {
-                    let c = if *focused { FOCUS_C } else { BUTTON_C };
+                for (fill, ring, c) in &buttons {
                     px = mix(blue, px, fill.coverage(x, y) * c / 255);
                     px = mix(line, px, ring.coverage(x, y) * HAIRLINE_C / 255);
                 }
@@ -426,14 +522,31 @@ pub fn paint(
     let mut text = |px: f32, s: &str, x: f32, base: usize, color: u32| {
         draw_line(&mut canvas, &mut font, px, s, x, base as i32, color, clip_t);
     };
-    text(ACT_PX, &view.act_line(), x0, p.y + ACT_BASE, LABEL_PRIMARY);
+    text(
+        ACT_PX,
+        &fit(&view.act_line(), ACT_PX, TEXT_W).0,
+        x0,
+        p.y + ACT_BASE,
+        LABEL_PRIMARY,
+    );
     for (i, f) in view.mismatches().enumerate() {
-        let r = g.said_row(i);
-        text(ROW_PX, &view.said_line(f), x0, r.y + 21, LABEL_PRIMARY);
+        if let Some(r) = g.said_row(i) {
+            let line = fit(&view.said_line(f), ROW_PX, TEXT_W).0;
+            text(ROW_PX, &line, x0, r.y + 21, LABEL_PRIMARY);
+        }
     }
-    for (i, l) in view.reason_lines().iter().take(MAX_SAID).enumerate() {
-        let base = p.y + REASON_BASE - (view.reason_lines().len().min(MAX_SAID) - 1 - i) * 20;
-        text(SMALL_PX, l, x0, base, LABEL_SECONDARY);
+    // The reason lines, bottom-aligned above the buttons.
+    let reasons = view.reason_display();
+    let n = reasons.len();
+    for (i, l) in reasons.iter().enumerate() {
+        let base = p.y + REASON_BASE - (n - 1 - i) * 20;
+        text(
+            SMALL_PX,
+            &fit(l, SMALL_PX, TEXT_W).0,
+            x0,
+            base,
+            LABEL_SECONDARY,
+        );
     }
     for (b, words, w) in [
         (Button::Cancel, CANCEL, widths[0]),
@@ -441,7 +554,16 @@ pub fn paint(
     ] {
         let r = g.button(b);
         let x = r.x as f32 + (r.w as f32 - w) / 2.0;
-        text(ROW_PX, words, x, r.y + 28, LABEL_PRIMARY);
+        let color = if b == Button::Confirm && !confirmable {
+            LABEL_SECONDARY
+        } else {
+            LABEL_PRIMARY
+        };
+        text(ROW_PX, words, x, r.y + 28, color);
     }
-    text(SMALL_PX, HINTS, x0, p.y + BUTTON_TOP + 28, LABEL_SECONDARY);
+    if confirmable {
+        text(SMALL_PX, HINTS, x0, p.y + BUTTON_TOP + 28, LABEL_SECONDARY);
+    } else {
+        text(SMALL_PX, NOT_SHOWN, x0, p.y + BUTTON_TOP - 8, LABEL_PRIMARY);
+    }
 }
