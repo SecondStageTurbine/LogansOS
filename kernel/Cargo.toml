@@ -444,6 +444,10 @@ audio-hda = ["tick-sleep", "dma-isolation"]
 # mastering, never writes an MMIO register, binds no driver. Its `iwl:` lines
 # are re-printed above the touchpad check for the photo. Off => not compiled.
 iwl-be211-probe = []
+# OT-126 rung 1B: install the playback root cap into neo-init. Only the
+# neo-test playback fixture pulls it (PM decision, 2026-12-05): no product
+# process gets audio authority in this rung.
+audio-playback-root = ["audio-hda"]
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
 verbose-boot = []
@@ -1065,6 +1069,10 @@ neo-test-audio-hda-storm = ["neo-test", "audio-hda", "vtd", "accel-sim"]
 # The kill-switch: an HDA function attached, `audio-hda` off. Nothing
 # touched it: MSI not enabled, rings not running, no DMA arena reserved.
 neo-test-audio-hda-off = ["neo-test"]
+# OT-126 rung 1B: the playback cell, under intel-iommu. neo-init (built with
+# `audio-playback-test`) holds only the playback cap; QEMU records the codec's
+# output to a WAV that xtask's oracle (tools/audio-wav-oracle) checks.
+neo-test-audio-hda-playback = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail

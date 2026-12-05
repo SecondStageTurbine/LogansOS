@@ -912,6 +912,8 @@ const SCENARIO: &str = "rtl8125_absent";
 const SCENARIO: &str = "rtl8125_vtd";
 #[cfg(feature = "neo-test-audio-hda-codec-identity")]
 const SCENARIO: &str = "audio_hda_codec_identity";
+#[cfg(feature = "neo-test-audio-hda-playback")]
+const SCENARIO: &str = "audio_hda_playback";
 #[cfg(feature = "neo-test-audio-hda-no-iommu")]
 const SCENARIO: &str = "audio_hda_no_iommu";
 #[cfg(feature = "neo-test-audio-hda-no-vtd")]
@@ -1760,6 +1762,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-storm",
     feature = "neo-test-audio-hda-off",
     feature = "neo-test-iwl-be211-absent",
+    feature = "neo-test-audio-hda-playback",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
@@ -4574,6 +4577,72 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             after
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // OT-126 rung 1B: neo-init holds only the playback cap. It proves the
+    // ABI's refusals, plays the 2.000 s program through the public calls
+    // (xtask's oracle checks the WAV QEMU captured), then revokes the stream
+    // and the cap. Afterwards the driver must hold no stream: both were
+    // torn down, the converter is stopped, and nothing was quarantined.
+    #[cfg(feature = "neo-test-audio-hda-playback")]
+    {
+        use crate::drivers::audio::{hda, stream};
+        let exit_code = _ipc_smoke();
+        // The service tears a dead stream down within a pass; give it a few.
+        let mut report = hda::playback_report();
+        for _ in 0..50 {
+            if !report.open {
+                break;
+            }
+            crate::sched::tick_sleep::sleep_ticks(1);
+            report = hda::playback_report();
+        }
+        serial_println!(
+            "[ kernel ] audio-playback: code={} route={:?} open={} starts={} stops={} teardowns={} periods={} laps_lost={} converter_running={} kills={} quarantined_pages={}",
+            exit_code,
+            report.route,
+            report.open,
+            report.starts,
+            report.stops,
+            report.teardowns,
+            report.periods,
+            report.laps_lost,
+            report.converter_running,
+            stream::kills(),
+            hda::quarantined_pages()
+        );
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        if exit_code != 0 {
+            fail("audio_playback_fixture");
+        }
+        if report.route != Some((0x03, 0x02)) {
+            fail("audio_playback_route");
+        }
+        if report.open || report.converter_running {
+            fail("audio_playback_stream_left_open");
+        }
+        if report.teardowns < 2 || stream::kills() < 2 {
+            fail("audio_playback_teardowns");
+        }
+        if report.laps_lost != 0 {
+            fail("audio_playback_lap_lost");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_playback_quarantined");
+        }
+        // 96,000 frames is 200 periods.
+        if report.periods < 200 {
+            fail("audio_playback_periods");
+        }
+        pass("audio_playback=ran refusals=ok program=96000 revoke=ok teardowns=2");
     }
 
     // Socket teardown: neo-init's legs (exit, kill, revoke) each retake the

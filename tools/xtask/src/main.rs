@@ -6414,6 +6414,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    TestScenario {
+        // OT-126 rung 1B: the playback fixture plays the 2.000 s program
+        // through the public syscalls; QEMU records it to a WAV that
+        // `host_check_audio_playback` checks with tools/audio-wav-oracle.
+        name: "audio_hda_playback",
+        feature: "neo-test-audio-hda-playback",
+        user_feature: Some("audio-playback-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -14069,6 +14079,8 @@ fn run_test_scenario_with_retries(
                     host_check_neofs_large_write()
                 } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
                     host_check_neofs_grow_write()
+                } else if scenario.name == "audio_hda_playback" {
+                    host_check_audio_playback(scenario.name)
                 } else {
                     Ok(())
                 }
@@ -18487,6 +18499,10 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         // CP-50: a LAPIC timer swept across the syscall exit, one count
         // (1 ns = one instruction) at a time.
         "syscall_exit_irq_window" => Some("shift=0,sleep=off"),
+        // OT-126 rung 1B (design §4.1): QEMU's HDA timers and WAV writer run
+        // on the virtual clock; with instruction counting the tone's rate
+        // and duration never depend on how fast the host is.
+        "audio_hda_playback" => Some("shift=0,align=off,sleep=off"),
         _ => None,
     }
 }
@@ -18742,7 +18758,32 @@ fn run_qemu_test_invocation(
         ]);
     }
 
-    if scenario.name.starts_with("audio_hda_") {
+    if scenario.name == "audio_hda_playback" {
+        // OT-126 rung 1B: the same controller and codec, recorded to a WAV
+        // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
+        // S16 so the backend never converts. Hermetic: no host sound device.
+        //
+        // `use-timer=false` departs from the design's argument list, with
+        // evidence: in QEMU's timer mode the codec's own buffer replayed the
+        // first 40 ms lap into the WAV, while LPIB showed the controller
+        // consuming each ring period once and every refill landing within a
+        // tick. With the codec pulling on the backend's demand, the capture
+        // is the program bit-for-bit (95,472 of 96,000 frames before STOP;
+        // the rest is the final silence's last 11 ms).
+        let wav = audio_playback_wav_path(scenario.name);
+        let _ = fs::remove_file(&wav);
+        qemu.args([
+            "-audiodev",
+            &format!(
+                "wav,id=audio0,path={},timer-period=1000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16",
+                wav.display()
+            ),
+            "-device",
+            "intel-hda,id=hda0",
+            "-device",
+            "hda-duplex,bus=hda0.0,audiodev=audio0,use-timer=false",
+        ]);
+    } else if scenario.name.starts_with("audio_hda_") {
         // OT-126: the emulated HD Audio controller and a duplex codec on a
         // backend that discards audio. Hermetic: no host sound device.
         qemu.args([
@@ -21098,11 +21139,40 @@ fn prepare_log_sink_storage_disk(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+/// Where the playback cell's WAV goes: its own file in the test output.
+fn audio_playback_wav_path(scenario_name: &str) -> PathBuf {
+    workspace_root()
+        .join(TEST_OUTPUT_REL)
+        .join(format!("{scenario_name}.wav"))
+}
+
+/// OT-126 rung 1B: check the WAV QEMU recorded with the design §4.2
+/// oracle. QEMU has exited (the guest passed), so the RIFF sizes are final.
+fn host_check_audio_playback(scenario_name: &str) -> Result<(), String> {
+    let path = audio_playback_wav_path(scenario_name);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let report = audio_wav_oracle::check(&bytes)
+        .map_err(|e| format!("audio oracle on {}: {e}", path.display()))?;
+    eprintln!(
+        "[xtask] neo-test: audio oracle PASS wav={} frames={} onset_ms={} active_ms={} end_ms={} rms={:?} peaks_hz={:?} max_abs={}",
+        path.display(),
+        report.frames,
+        report.onset_frames / 48,
+        report.active_frames / 48,
+        report.end_after_onset_frames / 48,
+        report.rms,
+        report.peaks_hz,
+        report.max_abs
+    );
+    Ok(())
+}
+
 /// The audio scenarios that run under the emulated IOMMU.
 fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
         "audio_hda_codec_identity"
+            | "audio_hda_playback"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"
