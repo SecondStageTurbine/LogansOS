@@ -449,6 +449,7 @@ fn spawn_neo_init() -> i32 {
         feature = "system-store",
         feature = "mount-authority",
         feature = "power-cap",
+        feature = "audio-playback-root",
         feature = "neo-test-gpu-glass-slice6"
     )))]
     // Written as `&[][..]` (not `&[]`) to match the pre-C1.1 expression
@@ -471,7 +472,8 @@ fn spawn_neo_init() -> i32 {
             feature = "atrium-compositor-g1",
             feature = "system-store",
             feature = "mount-authority",
-            feature = "power-cap"
+            feature = "power-cap",
+            feature = "audio-playback-root"
         )
     ))]
     let inherited_vec: alloc::vec::Vec<process::InheritedHandle> = root_inherited_caps();
@@ -500,6 +502,7 @@ fn spawn_neo_init() -> i32 {
         feature = "system-store",
         feature = "mount-authority",
         feature = "power-cap",
+        feature = "audio-playback-root",
         feature = "neo-test-gpu-glass-slice6"
     ))]
     let inherited = &inherited_vec[..];
@@ -1179,7 +1182,8 @@ extern "C" fn _kernel_start() -> ! {
         feature = "atrium-compositor-g1",
         feature = "system-store",
         feature = "mount-authority",
-        feature = "power-cap"
+        feature = "power-cap",
+        feature = "audio-playback-root"
     )
 ))]
 #[allow(clippy::vec_init_then_push)]
@@ -1265,6 +1269,13 @@ pub(crate) fn root_inherited_caps() -> alloc::vec::Vec<sched::process::Inherited
     #[cfg(feature = "arthur-store")]
     caps.push(process::InheritedHandle {
         handle: process::root_arthur_store_cap(),
+        parent: None,
+    });
+    // OT-126 rung 1B: the playback root, for the neo-test audio fixture
+    // only (PM decision, 2026-12-05). Last; the fixture finds it by kind.
+    #[cfg(feature = "audio-playback-root")]
+    caps.push(process::InheritedHandle {
+        handle: process::root_audio_playback_cap(),
         parent: None,
     });
     caps
