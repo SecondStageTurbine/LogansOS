@@ -25,16 +25,66 @@ pub const MAX_CONTEXT_LEN: usize = 255;
 /// Random bytes one hedged signature consumes (`rnd`, FIPS 204 Algorithm 2).
 pub const SIGNING_RANDOMNESS_LEN: usize = 32;
 
-/// The stack to give a thread that generates keys or signs, in an optimised
-/// build. **It is larger than the 64 KiB userland main stack**: run these on
-/// a thread created with at least this much. Measured on an x86-64 host
-/// (`tools/pq-logic-tests`, `stack`): about 205 to 220 KiB for key
-/// generation and signing. The backend keeps its largest values on the heap;
-/// this is what remains on the stack.
+/// The stack key generation and signing need, in an optimised build.
+/// **It is larger than the 64 KiB userland main stack.** Measured on an
+/// x86-64 host (`tools/pq-logic-tests`, `stack`): about 205 to 220 KiB. The
+/// backend keeps its largest values on the heap; this is what remains on the
+/// stack.
 pub const STACK_BYTES: usize = 320 * 1024;
-/// The stack for a thread that only verifies. Measured: about 75 to 105 KiB,
-/// so verification does not fit the main stack either.
+/// The stack verification needs. Measured: about 75 to 105 KiB, so it does
+/// not fit the main stack either.
 pub const STACK_BYTES_VERIFY: usize = 160 * 1024;
+
+/// Where the calling thread's stack ends. Every operation in this module
+/// takes one and refuses to start, with [`Error::StackTooSmall`], unless the
+/// stack still has the operation's budget below the current frame. A caller
+/// can't forget the requirement: without the bounds there is nothing to call.
+///
+/// The check is only as good as the bounds. Build them from what the kernel
+/// reports for the *current* thread (its lowest mapped stack address), or, on
+/// a thread just created with a known stack size, from that size.
+#[derive(Clone, Copy, Debug)]
+pub struct StackBounds {
+    lowest: usize,
+}
+
+impl StackBounds {
+    /// The lowest usable address of the calling thread's stack (stacks grow
+    /// downwards: the stack is exhausted when it reaches this address).
+    pub const fn from_lowest_address(lowest: usize) -> Self {
+        Self { lowest }
+    }
+
+    /// For a caller that knows how much stack is left below the point of this
+    /// call, for example at the top of a thread it created with a known size.
+    #[inline(never)]
+    pub fn with_remaining(bytes: usize) -> Self {
+        Self {
+            lowest: here().saturating_sub(bytes),
+        }
+    }
+
+    /// The stack left below the current frame, in bytes.
+    #[inline(never)]
+    pub fn remaining(&self) -> usize {
+        here().saturating_sub(self.lowest)
+    }
+
+    fn require(&self, bytes: usize) -> Result<(), Error> {
+        if self.remaining() >= bytes {
+            Ok(())
+        } else {
+            Err(Error::StackTooSmall)
+        }
+    }
+}
+
+/// An address inside the current stack frame.
+#[inline(never)]
+fn here() -> usize {
+    let marker = 0u8;
+    core::hint::black_box(&raw const marker) as usize
+}
 
 /// How a signature gets its per-signature randomness.
 pub enum Hedge<'a> {
@@ -49,16 +99,30 @@ pub enum Hedge<'a> {
 
 /// Generate a key pair. Reads 32 bytes from `entropy`.
 pub fn keygen(
+    stack: StackBounds,
     entropy: &mut dyn Entropy,
 ) -> Result<(Secret<SEED_LEN>, [u8; VERIFYING_KEY_LEN]), Error> {
+    stack.require(STACK_BYTES)?;
     let mut seed = Secret::<SEED_LEN>::zeroed();
     entropy.fill(seed.as_mut())?;
-    let vk = verifying_key(&seed);
+    let vk = verifying_key_unchecked(&seed);
     Ok((seed, vk))
 }
 
 /// The verification key that belongs to a seed.
-pub fn verifying_key(seed: &Secret<SEED_LEN>) -> [u8; VERIFYING_KEY_LEN] {
+pub fn verifying_key(
+    stack: StackBounds,
+    seed: &Secret<SEED_LEN>,
+) -> Result<[u8; VERIFYING_KEY_LEN], Error> {
+    stack.require(STACK_BYTES)?;
+    Ok(verifying_key_unchecked(seed))
+}
+
+// The workers below are never inlined into their checked entry points: the
+// stack check has to run in a small frame, before the large one exists.
+
+#[inline(never)]
+fn verifying_key_unchecked(seed: &Secret<SEED_LEN>) -> [u8; VERIFYING_KEY_LEN] {
     let sk = signing_key(seed);
     let mut out = [0u8; VERIFYING_KEY_LEN];
     out.copy_from_slice(sk.verifying_key().encode().as_slice());
@@ -67,14 +131,26 @@ pub fn verifying_key(seed: &Secret<SEED_LEN>) -> [u8; VERIFYING_KEY_LEN] {
 
 /// Sign `message` under `context`.
 pub fn sign(
+    stack: StackBounds,
     seed: &Secret<SEED_LEN>,
     message: &[u8],
     context: &[u8],
     hedge: Hedge<'_>,
 ) -> Result<[u8; SIGNATURE_LEN], Error> {
+    stack.require(STACK_BYTES)?;
     if context.len() > MAX_CONTEXT_LEN {
         return Err(Error::ContextTooLong);
     }
+    sign_unchecked(seed, message, context, hedge)
+}
+
+#[inline(never)]
+fn sign_unchecked(
+    seed: &Secret<SEED_LEN>,
+    message: &[u8],
+    context: &[u8],
+    hedge: Hedge<'_>,
+) -> Result<[u8; SIGNATURE_LEN], Error> {
     let sk = signing_key(seed);
     let key = sk.expanded_key();
     let signature = match hedge {
@@ -110,17 +186,29 @@ pub fn sign(
 /// encoding, a coefficient out of range) and a well-formed one that does not
 /// verify both give [`Error::InvalidSignature`].
 pub fn verify(
+    stack: StackBounds,
     verifying_key: &[u8],
     message: &[u8],
     context: &[u8],
     signature: &[u8],
 ) -> Result<(), Error> {
+    stack.require(STACK_BYTES_VERIFY)?;
     let vk: &EncodedVerifyingKey<MlDsa87> =
         verifying_key.try_into().map_err(|_| Error::InvalidLength)?;
     let sig: &EncodedSignature<MlDsa87> = signature.try_into().map_err(|_| Error::InvalidLength)?;
     if context.len() > MAX_CONTEXT_LEN {
         return Err(Error::ContextTooLong);
     }
+    verify_unchecked(vk, message, context, sig)
+}
+
+#[inline(never)]
+fn verify_unchecked(
+    vk: &EncodedVerifyingKey<MlDsa87>,
+    message: &[u8],
+    context: &[u8],
+    sig: &EncodedSignature<MlDsa87>,
+) -> Result<(), Error> {
     let sig = Signature::<MlDsa87>::decode(sig).ok_or(Error::InvalidSignature)?;
     let vk = VerifyingKey::<MlDsa87>::decode(vk);
     if vk.verify_with_context(message, context, &sig) {

@@ -21,8 +21,10 @@
 //!   accepted: the backend does not validate an expanded ML-DSA key.
 //! - **`pq` is off by default** and no image enables it yet.
 //!
-//! ML-DSA-87 needs far more stack than the 64 KiB a userland main thread has:
-//! see [`mldsa87::STACK_BYTES`].
+//! ML-DSA-87 needs far more stack than the 64 KiB a userland main thread has.
+//! Every [`mldsa87`] operation therefore takes the calling thread's
+//! [`mldsa87::StackBounds`] and returns [`Error::StackTooSmall`], before
+//! computing anything, when too little stack is left.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -57,6 +59,9 @@ pub enum Error {
     /// Signing found no valid signature within the backend's attempt bound,
     /// or did not consume the randomness it was given.
     SigningFailed,
+    /// The calling thread has less stack left than the operation needs.
+    /// Nothing was computed. See [`mldsa87::StackBounds`].
+    StackTooSmall,
 }
 
 /// The caller's random source failed.
