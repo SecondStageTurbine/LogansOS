@@ -84,6 +84,9 @@ pub struct Controller {
     pub stream_srst_dead: bool,
     /// Before the next solicited response, write this many unsolicited ones.
     pub unsolicited_first: u32,
+    /// Before the next solicited response, write these solicited ones: late
+    /// answers to verbs abandoned before a ring restart.
+    pub stale_first: Vec<u32>,
     /// The next solicited response reports this codec address instead.
     pub answer_as: Option<u8>,
     /// Set the overrun bit with the next response.
@@ -140,6 +143,7 @@ impl Controller {
             stream_run_stuck: false,
             stream_srst_dead: false,
             unsolicited_first: 0,
+            stale_first: Vec::new(),
             answer_as: None,
             overrun_next: false,
             irq_seen: 0,
@@ -199,6 +203,9 @@ impl Controller {
             self.respond(cad, 0xdead_0000, true);
         }
         self.unsolicited_first = 0;
+        for late in core::mem::take(&mut self.stale_first) {
+            self.respond(cad, late, false);
+        }
         let response = if verb == 0xf00 {
             match (nid, payload) {
                 (0, 0x00) => codec.vendor,

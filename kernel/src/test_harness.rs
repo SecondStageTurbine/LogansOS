@@ -31993,11 +31993,42 @@ fn run_audio_hda_admit_fail() -> ! {
         }
     }
     iommu::AUDIO_ADMIT_INJECT.store(0, Ordering::Release);
+    // Depak #157 note 3: the machine-wide states QEMU can't produce. Each
+    // refuses by name before anything is allocated.
+    {
+        use crate::drivers::dma_isolation_logic::Isolation;
+        for (forced, want) in [
+            (Isolation::Unreadable, "firmware-tables-unreadable"),
+            (Isolation::Unknown, "isolation-unknown"),
+        ] {
+            hda::debug_force_isolation(Some(forced));
+            hda::init();
+            let label = hda::last_refusal().map(|r| r.label()).unwrap_or("none");
+            if hda::state() != State::Refused || label != want {
+                fail(&format!(
+                    "reason=audio_hda_forced_isolation_refusal state={:?} got={} want={}",
+                    hda::state(),
+                    label,
+                    want
+                ));
+            }
+            if hda::bus_master_set(dev) || hda::bus_master_grants() != 0 {
+                fail("reason=audio_hda_bus_master_after_isolation_refusal");
+            }
+            if hda::debug_rings_running(dev) != Some((false, false)) {
+                fail("reason=audio_hda_rings_running_after_isolation_refusal");
+            }
+            if crate::drivers::dma_arena::used_pages() != 0 {
+                fail("reason=audio_hda_allocated_after_isolation_refusal");
+            }
+        }
+        hda::debug_force_isolation(None);
+    }
     hda::init();
     hda::start_service();
     audio_hda_running();
     pass(
-        "audio_hda=admit_fail unit_not_translating=refused invalidation_timeout=refused bus_master=clear_on_each rings=never_started allocations=0 uninjected=admitted",
+        "audio_hda=admit_fail unit_not_translating=refused invalidation_timeout=refused tables_unreadable=refused isolation_unknown=refused bus_master=clear_on_each rings=never_started allocations=0 uninjected=admitted",
     );
 }
 
