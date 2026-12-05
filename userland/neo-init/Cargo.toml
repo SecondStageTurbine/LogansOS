@@ -97,6 +97,11 @@ atrium-apps = ["desktop-pointer", "neo-atrium/app-chips"]
 # OT-61 L5: the browser takes slot 2 of the client table (MODULE_BROWSER,
 # /modules/neo-browser), connected like the probe app.
 atrium-apps-browser = ["atrium-apps"]
+# OT-61 S4a: the browser slot runs the browser with script (S3's engine,
+# script-closure-probe's `browser-script` bin, which xtask stages as
+# /modules/neo-browser), under a 512 MiB frame account instead of 256 MiB
+# (docs/THINK-2026-12-05-ot61-s4-into-the-window.md D3). Off: L5's, unchanged.
+browser-script = ["atrium-apps-browser"]
 # L1a.3: the terminal window in the client table (module 4), launched from
 # Arthur's `open terminal` line; an unlock that gives the route back to the
 # client in front runs that client's discard step

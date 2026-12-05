@@ -103,7 +103,11 @@ fn must<T>(code: i32, what: &str, r: std::io::Result<T>) -> T {
 /// in `a`'s colour, white elsewhere. Written from the page's rectangle alone,
 /// sharing no code with the renderer.
 fn expected(a: [u8; 3], x: usize, y: usize) -> [u8; 3] {
-    if x < 100 && y < 100 { a } else { [0xFF, 0xFF, 0xFF] }
+    if x < 100 && y < 100 {
+        a
+    } else {
+        [0xFF, 0xFF, 0xFF]
+    }
 }
 const RED: [u8; 3] = [0xFF, 0x00, 0x00];
 const BLUE: [u8; 3] = [0x00, 0x00, 0xFF];
@@ -191,7 +195,8 @@ impl Window {
             atrium::commit_damage(self.buffer, 0, 0, W as u16, H as u16),
         );
         let id = self.next();
-        let m = nmc1_client::commit_damage(id, self.identity, self.serial, (0, 0, W as u16, H as u16));
+        let m =
+            nmc1_client::commit_damage(id, self.identity, self.serial, (0, 0, W as u16, H as u16));
         check(code, "send COMMIT_DAMAGE", send(self.surface, &m));
         reply(code + 1, self.surface, OP_COMMIT_DAMAGE, id);
     }
@@ -418,7 +423,11 @@ fn run() -> i32 {
     host.paint.lock().expect("the paint log").keep_lists = true;
     check(1, "ScriptThread::create returned", true);
     let sent = host.spawn_sized(page(), W as f32, H as f32);
-    check(2, "SpawnPipeline with S3's page was sent (640x400 viewport)", sent);
+    check(
+        2,
+        "SpawnPipeline with S3's page was sent (640x400 viewport)",
+        sent,
+    );
 
     // 3. The OT-88 loop: pump, then poll the session, until the timer's
     // change has been displayed and the load has completed.
@@ -450,7 +459,11 @@ fn run() -> i32 {
         started.elapsed()
     );
     let ready = logged(&host, "ready");
-    check(3, "the page's script ran (console.log \"ready\")", ready.is_some());
+    check(
+        3,
+        "the page's script ran (console.log \"ready\")",
+        ready.is_some(),
+    );
     host.print_load_log();
     check(
         4,
