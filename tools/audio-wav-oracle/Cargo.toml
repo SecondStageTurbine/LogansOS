@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "audio-wav-oracle"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# OT-126 rung 1B: the host oracle for the playback cell's captured WAV
+# (design §4.2). No dependencies for the verdict; `sha2` only in tests, to
+# check the fixture program's committed hash.
+[dependencies]
+
+[dev-dependencies]
+sha2 = { version = "0.10", default-features = false }

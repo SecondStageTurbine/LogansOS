@@ -2022,10 +2022,10 @@ pub mod obj_weights {
             // OT-126 rung 1B: the stream object and its staging (design
             // §3.1: audio is not a hole in I-18).
             #[cfg(feature = "audio-hda")]
-            Handle::AudioStream { .. } => (ARC
-                + size_of::<crate::drivers::audio::stream::AudioStream>()
-                + crate::drivers::audio::abi_logic::STAGING_BYTES)
-                as u64,
+            Handle::AudioStream { .. } => {
+                (ARC + size_of::<crate::drivers::audio::stream::AudioStream>()
+                    + crate::drivers::audio::abi_logic::STAGING_BYTES) as u64
+            }
             _ => 0,
         }
     }
