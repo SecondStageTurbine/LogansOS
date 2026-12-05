@@ -7,6 +7,10 @@ This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
 something changes:** a seat starts or stops, a relay is queued or returns, a PR lands, J.c. decides something.
 
+**Relays run themselves (J.c., 2026-12-05).** The Codex and DeepSeek reviewers run on the Linux box and take relays
+straight from `Plans/RELAY-QUEUE.md`. The PM queues a relay there and that is all: never ask J.c. to paste one, and
+never tell him reviews are waiting on him. Watch every PR's comments for seat reports, not only the seat messages.
+
 The durable layers this file sits on:
 - `CLAUDE.md` holds the standing rules;
 - `docs/OPEN-THREADS.md` holds each thread's state and history;
