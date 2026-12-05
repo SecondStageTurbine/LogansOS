@@ -238,10 +238,15 @@ fn sat_add(a: u64, b: u64) -> u64 {
 ///
 /// The DMA ring has `period_count` periods. While running, the controller
 /// plays them in order and interrupts as each completes; the service then
-/// refills that period with the next staged period (or silence, an
-/// underrun) and counts the real frames it held as completed. START needs
-/// two staged periods and fills every period it can, padding the rest with
-/// silence.
+/// refills that period with the next staged period (padded with silence)
+/// and counts the real frames it held as completed. START needs two staged
+/// periods and fills every period it can, padding the rest with silence.
+///
+/// Underrun (design §1.3): when a refill leaves the whole ring silent, the
+/// hardware is stopped before it reaches a period with nothing in it, the
+/// stream goes to XRUN, and only an explicit START (with two periods staged
+/// again) restarts it. Lost progress (more than a lap could have elapsed)
+/// is handled the same way rather than guessing which period is safe.
 #[derive(Clone, Debug)]
 pub struct Queue {
     cfg: Config,
@@ -258,13 +263,21 @@ pub struct Queue {
     discontinuity: u64,
 }
 
-/// What the service does with one ring period: copy `frames` staged frames
-/// into it (from the front of the staging queue) and fill the rest with
-/// silence.
+/// One ring period to fill: copy `frames` staged frames into it (from the
+/// front of the staging queue) and fill the rest with silence.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct Refill {
     pub period: usize,
     pub frames: u32,
+}
+
+/// What the service does after a period completes.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum Step {
+    /// Refill this period and keep running.
+    Refill(Refill),
+    /// Nothing real is left in the ring: stop the hardware now (XRUN).
+    StopUnderrun,
 }
 
 impl Queue {
@@ -288,6 +301,11 @@ impl Queue {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// The ring period the controller completes next.
+    pub fn next_period(&self) -> usize {
+        self.next
     }
 
     /// Staging holds at most this many frames (as many as the ring).
@@ -314,19 +332,15 @@ impl Queue {
         self.staged += frames.min(self.free_frames());
     }
 
-    /// START: needs two staged periods. Returns the ring periods to fill, in
-    /// order, from period 0; the controller is then started. Starting a
-    /// running stream is a no-op.
-    pub fn start(&mut self) -> Result<[Refill; SUPPORTED_PERIOD_COUNT as usize], AbiError> {
+    /// START, from STOPPED or XRUN: needs two staged periods. Returns the
+    /// ring periods to fill, in order, from period 0; the controller is then
+    /// started. `None` when already running (a no-op).
+    #[allow(clippy::type_complexity)]
+    pub fn start(&mut self) -> Result<Option<[Refill; SUPPORTED_PERIOD_COUNT as usize]>, AbiError> {
         match self.state {
             State::Failed => return Err(AbiError::Invalid),
-            State::Running | State::Xrun => {
-                return Ok([Refill {
-                    period: 0,
-                    frames: 0,
-                }; 4]);
-            }
-            State::Stopped => {}
+            State::Running => return Ok(None),
+            State::Stopped | State::Xrun => {}
         }
         if self.staged < 2 * self.cfg.period_frames {
             return Err(AbiError::Again);
@@ -346,13 +360,13 @@ impl Queue {
         }
         self.next = 0;
         self.state = State::Running;
-        Ok(plan)
+        Ok(Some(plan))
     }
 
     /// The controller completed ring period `self.next`. Count its real
-    /// frames, decide its refill, and advance. `None` when not running.
-    pub fn period_done(&mut self) -> Option<Refill> {
-        if !matches!(self.state, State::Running | State::Xrun) {
+    /// frames and decide what follows. `None` when not running.
+    pub fn period_done(&mut self) -> Option<Step> {
+        if self.state != State::Running {
             return None;
         }
         let p = self.next;
@@ -360,25 +374,31 @@ impl Queue {
         let take = self.staged.min(self.cfg.period_frames);
         self.staged -= take;
         self.in_ring[p] = take;
-        // Underrun: this period will play nothing but silence. A whole
-        // silent period after real audio, or a short one, both count.
-        let ring_empty = self.in_ring.iter().all(|&f| f == 0);
-        if take < self.cfg.period_frames {
-            if self.state == State::Running && ring_empty {
-                self.underruns = sat_add(self.underruns, 1);
-                self.discontinuity = sat_add(self.discontinuity, 1);
-                self.state = State::Xrun;
-            }
-        } else if self.state == State::Xrun {
-            // Audio again after silence: a new, counted discontinuity.
-            self.discontinuity = sat_add(self.discontinuity, 1);
-            self.state = State::Running;
-        }
         self.next = (p + 1) % self.cfg.period_count as usize;
-        Some(Refill {
+        if self.in_ring.iter().all(|&f| f == 0) {
+            self.underrun();
+            return Some(Step::StopUnderrun);
+        }
+        Some(Step::Refill(Refill {
             period: p,
             frames: take,
-        })
+        }))
+    }
+
+    /// Progress was lost (more than a lap could have elapsed): stop as an
+    /// underrun, dropping what the ring held, rather than guess.
+    pub fn lap_lost(&mut self) {
+        if self.state == State::Running {
+            self.in_ring = [0; SUPPORTED_PERIOD_COUNT as usize];
+            self.underrun();
+        }
+    }
+
+    fn underrun(&mut self) {
+        self.underruns = sat_add(self.underruns, 1);
+        self.discontinuity = sat_add(self.discontinuity, 1);
+        self.next = 0;
+        self.state = State::Xrun;
     }
 
     /// STOP: discard everything staged or in the ring. Authority is kept; a
