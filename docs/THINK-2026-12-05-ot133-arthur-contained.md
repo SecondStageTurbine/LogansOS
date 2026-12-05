@@ -46,16 +46,47 @@ The five points, each moved onto it:
 | # | Point (Chad §2) | Today | After | Bound | Failure code |
 |---|---|---|---|---|---|
 | 1 | Handshake: surface, buffer, focus (`connect`, `Link::Blocking`) | blocking send/recv/grant | `Link::Served` | `HANDSHAKE_NS` (2 s, as the client table) | 7-13, 16-20 (existing) |
-| 1b | `G` and `M` (`M` follows the model load) | `G` blocking; `M` lock-serving, no bound | both served | `G`: `HANDSHAKE_NS`; `M`: a model-load bound (below) | 21 |
+| 1b | `G` and `M` (`M` follows the model load) | `G` blocking; `M` lock-serving, no bound | both served | `G`: `HANDSHAKE_NS`; `M`: `bound_ns(size)` (below) | 21 |
 | 2 | Handoff: `K`, the intent, `D` | blocking | served | `DISCARD_NS` (1 s) | 23, 31, 35 |
 | 3 | Mailbox grant (`resize::mint`, `grant_over`) | blocking | `link.grant_over` | `DISCARD_NS` | new code, counted as Arthur's |
 | 4 | Home's `send_intent` / resume `D` | blocking in image A | served (the `atrium-apps` branch, with the lock served too) | `DISCARD_NS` | 33, 36 |
 | 5 | `sys_wait` on Arthur's exit | no bound | `reap_bounded`, lock served while polling | `EXIT_NS` (1 s), then kill | none: he is killed, the session ends normally |
 
-**The model-load bound.** Between `G` and `M`, Arthur loads his vocabulary and model, which takes real time on slow
-machines (the Zenbook ask-freeze). Its bound is generous, for example 120 s, and the lock is served throughout, so a
-long bound never holds off the lock. The value goes in a named constant, and the scenario uses a test-only shorter
-one.
+**The model-load bound (PM, 2026-12-05).** Between `G` and `M`, Arthur loads his vocabulary and model. The lock is
+served throughout, so this bound only decides when a hung Arthur is declared dead. It is generous, and it grows with
+the model, because backlog B-12 has Arthur loading larger models on capable machines:
+
+```
+bound_ns(size) = FLOOR_NS + ceil(min(size, MODEL_BYTES_MAX) / MiB) * NS_PER_MIB
+FLOOR_NS        = 120 s
+NS_PER_MIB      = 250 ms        (4 MiB/s)
+MODEL_BYTES_MAX = 64 GiB
+```
+
+- **The rate** is for the slowest machine we target: the Lenovo 80E3 (AMD A8-6410), reading the model from a USB 2.0
+  stick and preparing it on its CPU. 4 MiB/s is an assumed, deliberately low figure, not a measurement. When Seat N's
+  measured baseline (OT-128 phase 1) has the Lenovo's load time, `NS_PER_MIB` becomes the measured time per MiB,
+  doubled for margin. The KAT changes with it.
+- **The size** comes from Arthur's `G`. It grows from `G` to `G` plus the model file's size, a little-endian u64. The
+  WM clamps the size to `MODEL_BYTES_MAX`, so a lying or hung Arthur gets a finite bound, about 4.6 hours at most.
+  That costs nothing but his own session: the lock and the input are served throughout, and Super+Escape gives the
+  keyboard back to Home.
+- An old Arthur that sends a bare `G` gets `FLOOR_NS`.
+- The arithmetic saturates: no size can overflow it.
+- The function is a pure `const fn` in a host-testable crate, and the KAT pins it.
+
+| Size (bytes) | MiB (ceil) | `bound_ns` |
+|---|---|---|
+| 0 (a bare `G`) | 0 | 120 000 000 000 |
+| 1 | 1 | 120 250 000 000 |
+| 1 048 576 (1 MiB) | 1 | 120 250 000 000 |
+| 1 048 577 | 2 | 120 500 000 000 |
+| 531 000 000 (about Qwen2.5-0.5B Q8_0, today's model) | 507 | 246 750 000 000 |
+| 4 294 967 296 (4 GiB) | 4 096 | 1 144 000 000 000 |
+| 68 719 476 736 (64 GiB) | 65 536 | 16 504 000 000 000 |
+| `u64::MAX` (clamped to 64 GiB) | 65 536 | 16 504 000 000 000 |
+
+The scenario's legs use a test-only floor (a few seconds) so a stalled-`M` leg doesn't wait two minutes.
 
 **Also audited.** Before the PR goes up, I check the DS-1b LaunchCap mint (`launch::mint`, `PROOF_DEADLINE_NS`) and
 the Lens: whether either waits on Arthur's channel without serving the lock. If one does, it moves onto the served
