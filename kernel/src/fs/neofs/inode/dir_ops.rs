@@ -425,33 +425,32 @@ impl NeoFsState {
         Ok((inode_block, record))
     }
 
-    /// How many directory levels `entry` adds below its own: 0 for a file,
-    /// 1 for an empty directory (its future entries), and one more than its
-    /// tallest child directory otherwise. Bounded by the depth mount allows.
     /// The `.arthur` gate (THINK §1.4): whether `entry`, or anything below
     /// it, is named as a private tree (`.arthur`, any case). Read-only,
     /// bounded in depth as `subtree_height`; runs before the lock.
     #[cfg(feature = "arthur-store")]
     fn subtree_holds_private(&self, entry: &DirEntry, depth: usize) -> Result<bool, NeoFsError> {
-        if crate::fs::private_tree_logic::is_private_name(&entry.name) {
-            return Ok(true);
-        }
-        if entry.kind != super::super::format::NeoFsKind::Directory {
-            return Ok(false);
-        }
-        if depth > logic::MAX_DEPTH {
-            return Err(NeoFsError::TooDeep);
-        }
-        let (record, _bytes) = self.read_cached_inode(entry.child_block)?;
-        let entries = self.read_cached_directory_entries(&record)?;
-        for child in &entries {
-            if self.subtree_holds_private(child, depth + 1)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        // The pure walk (host-tested in `tools/private-tree-logic-tests`)
+        // over NeoFS's cached reads.
+        crate::fs::private_tree_logic::subtree_holds_private(
+            entry,
+            depth,
+            logic::MAX_DEPTH,
+            &|e: &DirEntry| e.name.as_str(),
+            &mut |e: &DirEntry| {
+                if e.kind != super::super::format::NeoFsKind::Directory {
+                    return Ok(None);
+                }
+                let (record, _bytes) = self.read_cached_inode(e.child_block)?;
+                self.read_cached_directory_entries(&record).map(Some)
+            },
+            &|| NeoFsError::TooDeep,
+        )
     }
 
+    /// How many directory levels `entry` adds below its own: 0 for a file,
+    /// 1 for an empty directory (its future entries), and one more than its
+    /// tallest child directory otherwise. Bounded by the depth mount allows.
     fn subtree_height(&self, entry: &DirEntry, depth: usize) -> Result<usize, NeoFsError> {
         if entry.kind != super::super::format::NeoFsKind::Directory {
             return Ok(0);

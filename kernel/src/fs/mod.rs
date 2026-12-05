@@ -2461,10 +2461,8 @@ pub fn is_system_store_path(path: &str) -> bool {
     // A child mount's `.system` (`/neofs/.system`), or the root mount's own
     // (`/.system`; Dexter #187 qualifier A): the record must stay closed if
     // it ever lives on the root volume.
-    normalize_absolute_path(path).is_ok_and(|normalized| {
-        let mut parts = normalized.split('/');
-        parts.next() == Some(".system") || parts.next() == Some(".system")
-    })
+    normalize_absolute_path(path)
+        .is_ok_and(|normalized| private_tree_logic::is_system_store_normalized(&normalized))
 }
 
 /// OT-66 K1b: is `path` at or beneath `scope`? Both normalized (no leading

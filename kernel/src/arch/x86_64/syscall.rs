@@ -10299,21 +10299,6 @@ fn installer_inheritable_by(name: &str) -> bool {
     name == "shell"
 }
 
-/// OT-66 L1 (Dexter #186 item 4): a root-form path under a mount's
-/// `.system/` is the sign-in record's store, so it is `EPERM` unless `proc`
-/// holds the `SystemStore` cap (the session root alone). Checked on the
-/// normalized path (`//`, `.` and `..` folded) before anything resolves, so
-/// a refusal says nothing about what exists there.
-#[cfg(feature = "system-store")]
-fn system_store_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> Result<(), i64> {
-    if !fs::is_system_store_path(path) {
-        return Ok(());
-    }
-    let holds =
-        crate::arch::x86_64::without_interrupts(|| proc.handles.lock().holds_system_store());
-    if holds { Ok(()) } else { Err(EPERM) }
-}
-
 /// The `.arthur` gate (THINK §1.3): a path in a private tree (a `.arthur`
 /// component, any case) is `EPERM` unless `proc` holds an `ArthurStore` that
 /// reaches that tree: the session root's every-tree cap, or a cap bound to
@@ -10334,17 +10319,45 @@ fn arthur_store_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> 
     if ok { Ok(()) } else { Err(EPERM) }
 }
 
-/// Both stores' rules, each under its own feature (THINK §4): `.system` with
-/// `system-store`, `.arthur` with `arthur-store`. Neither is tested when its
-/// feature is off, so a build with one doesn't refuse the other's names.
+/// Both stores' rules, each under its own feature (THINK §4), decided by the
+/// pure `private_tree_logic::store_check` (whose host KAT pins that with
+/// `arthur-store` off it is `.system`'s old rule exactly):
+/// - `.system` with `system-store` (OT-66 L1, Dexter #186 item 4): a path
+///   under a mount's `.system/` is `EPERM` unless `proc` holds the
+///   `SystemStore` cap (the session root alone);
+/// - `.arthur` with `arthur-store`: a path in a private tree is `EPERM`
+///   unless `proc` holds an `ArthurStore` that reaches that tree.
+///
+/// A store that isn't compiled refuses nothing, so a build with one doesn't
+/// refuse the other's names. Checked on the normalized path before anything
+/// resolves, so a refusal says nothing about what exists there; the table
+/// is read only for a path a store covers.
 #[cfg(any(feature = "system-store", feature = "arthur-store"))]
 fn private_tree_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> Result<(), i64> {
+    let normalized = fs::normalize_absolute_path(path).ok();
     #[cfg(feature = "system-store")]
-    system_store_check(proc, path)?;
+    let system = Some(match normalized.as_deref() {
+        Some(p) if fs::private_tree_logic::is_system_store_normalized(p) => {
+            crate::arch::x86_64::without_interrupts(|| proc.handles.lock().holds_system_store())
+        }
+        _ => false,
+    });
+    #[cfg(not(feature = "system-store"))]
+    let system = None;
     #[cfg(feature = "arthur-store")]
-    arthur_store_check(proc, path)?;
-    let _ = (proc, path);
-    Ok(())
+    let arthur = Some(match normalized.as_deref() {
+        Some(p) if fs::private_tree_logic::tree_of(p).is_some() => {
+            crate::arch::x86_64::without_interrupts(|| proc.handles.lock().arthur_store_permits(p))
+        }
+        _ => true,
+    });
+    #[cfg(not(feature = "arthur-store"))]
+    let arthur = None;
+    if fs::private_tree_logic::store_check(normalized.as_deref(), system, arthur) {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
 }
 
 /// Dexter #187 item 3a (J.c., option A): `EPERM` unless the caller holds the

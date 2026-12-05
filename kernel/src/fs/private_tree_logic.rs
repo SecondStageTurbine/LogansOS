@@ -6,11 +6,14 @@
 //!
 //! **One fold.** A name is compared with case folded exactly as FAT folds it
 //! (`char::to_uppercase`, character by character, both sides) and otherwise
-//! as bytes. FAT's own lookup (`fs::fat`'s `same_name`) calls [`fold_eq`] too,
-//! so no name FAT would resolve to `.arthur` escapes the path rule. Nothing
-//! here normalizes Unicode, because no filesystem in the tree does; a
-//! filesystem that resolves a name by anything but its own bytes may not be
-//! mounted until it applies the same refusal (the mount condition, §1.1).
+//! as bytes. FAT's own lookup (`fs::fat`'s `find`) matches through
+//! [`fat_matches`], which uses [`fold_eq`] too, so no name FAT would resolve
+//! to `.arthur` escapes the path rule. A bound cap's tree is then compared as
+//! exact bytes ([`permits`]): the fold decides what is private, not which tree
+//! a cap reaches. Nothing here normalizes Unicode, because no filesystem in
+//! the tree does; a filesystem that resolves a name by anything but its own
+//! bytes may not be mounted until it applies the same refusal (the mount
+//! condition, §1.1).
 
 use alloc::string::String;
 
@@ -119,4 +122,78 @@ pub fn mint_tree<'a>(scopes: impl IntoIterator<Item = &'a str>) -> Result<String
 /// which the path rule sees.
 pub fn short_name_refused(long_name: &str, by_long: bool, by_short: bool) -> bool {
     by_short && !by_long && (fold_eq(long_name, ARTHUR) || fold_eq(long_name, SYSTEM))
+}
+
+/// FAT's lookup, one entry at a time: does the entry with `long` and
+/// `short` names answer a lookup of `name`? Either name matches under the
+/// shared fold; with `refuse_reserved` (the kernel passes
+/// `cfg!(feature = "arthur-store")`), an entry reached **only** by its short
+/// name whose long name is reserved does not (§1.1). FAT's `find` returns the
+/// first entry this accepts, so a refused entry is skipped and a later one
+/// can still match. Off, this is exactly the old match.
+pub fn fat_matches(long: &str, short: &str, name: &str, refuse_reserved: bool) -> bool {
+    let by_long = fold_eq(long, name);
+    let by_short = fold_eq(short, name);
+    if refuse_reserved && short_name_refused(long, by_long, by_short) {
+        return false;
+    }
+    by_long || by_short
+}
+
+/// A directory's entries for [`subtree_holds_private`]: `Ok(None)` for
+/// anything that isn't a directory.
+pub type Children<'a, E, X> = dyn FnMut(&E) -> Result<Option<alloc::vec::Vec<E>>, X> + 'a;
+
+/// The ancestor walk (§1.4): whether `entry`, or anything below it, is named
+/// as a private tree. `children` reads a directory's entries (`None` for
+/// anything that isn't a directory); the walk stops at the first private
+/// name. Deeper than `max_depth` is `too_deep()`, as NeoFS's own
+/// `subtree_height`. NeoFS calls this with its cached reads, before the lock.
+pub fn subtree_holds_private<E, X>(
+    entry: &E,
+    depth: usize,
+    max_depth: usize,
+    name: &dyn Fn(&E) -> &str,
+    children: &mut Children<'_, E, X>,
+    too_deep: &dyn Fn() -> X,
+) -> Result<bool, X> {
+    if is_private_name(name(entry)) {
+        return Ok(true);
+    }
+    let Some(kids) = children(entry)? else {
+        return Ok(false);
+    };
+    if depth > max_depth {
+        return Err(too_deep());
+    }
+    for kid in &kids {
+        if subtree_holds_private(kid, depth + 1, max_depth, name, children, too_deep)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `.system`'s rule on a normalized path: a mount's top-level `.system`
+/// (the first or second component). The kernel's `fs::is_system_store_path`
+/// normalizes, then calls this.
+pub fn is_system_store_normalized(normalized: &str) -> bool {
+    let mut parts = normalized.split('/');
+    parts.next() == Some(SYSTEM) || parts.next() == Some(SYSTEM)
+}
+
+/// The combined check (`private_tree_check`), as a decision over what each
+/// compiled store answers (§4): `system` is `Some(holds SystemStore)` when
+/// `system-store` is compiled, `arthur` is `Some(the table permits this
+/// path)` when `arthur-store` is. A store that isn't compiled is `None` and
+/// refuses nothing, so with `arthur` off this is `.system`'s rule alone,
+/// exactly. `normalized` is `None` for a path that doesn't normalize (its
+/// open fails on its own).
+pub fn store_check(normalized: Option<&str>, system: Option<bool>, arthur: Option<bool>) -> bool {
+    let Some(path) = normalized else {
+        return true;
+    };
+    let system_ok = system.is_none_or(|holds| holds || !is_system_store_normalized(path));
+    let arthur_ok = arthur.unwrap_or(true);
+    system_ok && arthur_ok
 }

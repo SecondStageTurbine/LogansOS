@@ -303,30 +303,21 @@ fn find<'a>(dir: &FatDir<'a>, name: &str) -> Result<Option<FatEntry<'a>>, VfsErr
         if is_dot(&entry) {
             continue;
         }
-        let long = entry.file_name();
-        let by_long = same_name(&long, name);
-        let by_short = same_name(&entry.short_file_name(), name);
-        // The `.arthur` gate (THINK §1.1): an entry whose long name is
-        // reserved (`.arthur`, `.system`) never resolves by its 8.3 short
-        // name, a component the path rule wouldn't see as reserved. Skip it
-        // and keep looking: a later entry may match by its own name.
-        #[cfg(feature = "arthur-store")]
-        if crate::fs::private_tree_logic::short_name_refused(&long, by_long, by_short) {
-            continue;
-        }
-        if by_long || by_short {
+        // The match is the `.arthur` gate's pure rule (host-tested over real
+        // FAT images in `tools/fat-logic-tests`): either name under the
+        // shared fold and, with `arthur-store`, never an entry reached only
+        // by its short name whose long name is reserved (THINK §1.1). A
+        // refused entry is skipped; a later one may still match.
+        if crate::fs::private_tree_logic::fat_matches(
+            &entry.file_name(),
+            &entry.short_file_name(),
+            name,
+            cfg!(feature = "arthur-store"),
+        ) {
             return Ok(Some(entry));
         }
     }
     Ok(None)
-}
-
-/// FAT names compare case-insensitively: both sides folded to uppercase
-/// character by character (rust-fatfs's own rule for its path walk). The
-/// fold is the `.arthur` gate's own (`private_tree_logic::fold_eq`), so the
-/// path rule and FAT agree on what names `.arthur`.
-fn same_name(a: &str, b: &str) -> bool {
-    crate::fs::private_tree_logic::fold_eq(a, b)
 }
 
 fn is_dot(entry: &FatEntry<'_>) -> bool {
