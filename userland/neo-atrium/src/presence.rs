@@ -35,6 +35,10 @@ pub const DECAY: u32 = 8;
 pub const CYAN: u32 = 0x0040_E0FF;
 /// The light's peak added brightness, in 8-bit units, at the full level.
 pub const PEAK: u32 = 70;
+/// The thread's peak, added on top of the pool so it reads as a line of
+/// light even where it crosses the pool. It runs above the windows, never
+/// over text.
+pub const THREAD_PEAK: u32 = 150;
 
 /// What Arthur reported since the last frame (`None`: nothing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,8 +137,49 @@ pub struct Shape {
     pub centre: (usize, usize),
     /// Its radius.
     pub radius: usize,
-    /// The surface he is touching, if any: the thread runs to its centre.
-    pub thread_to: Option<(usize, usize)>,
+    /// The thread to the surface Arthur is touching, if any.
+    pub thread: Option<Thread>,
+}
+
+/// The thread of light, routed above the windows as I0's tethers are, so it
+/// never runs under glass: up from the top edge of Arthur's window, across
+/// at `over_y`, and down to the top edge of what he touches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Thread {
+    /// The top-centre of Arthur's window.
+    pub from: (usize, usize),
+    /// The top-centre of the surface he touches.
+    pub to: (usize, usize),
+    /// The row the thread crosses at, above both tops.
+    pub over_y: usize,
+}
+
+impl Thread {
+    /// The thread's three segments.
+    pub fn segments(&self) -> [((i64, i64), (i64, i64)); 3] {
+        let (fx, fy) = (self.from.0 as i64, self.from.1 as i64);
+        let (tx, ty) = (self.to.0 as i64, self.to.1 as i64);
+        let oy = self.over_y as i64;
+        [
+            ((fx, fy), (fx, oy)),
+            ((fx, oy), (tx, oy)),
+            ((tx, oy), (tx, ty)),
+        ]
+    }
+}
+
+/// The squared distance from `(px, py)` to the segment `a`-`b`, in pixels².
+fn dist2_to_segment(px: i64, py: i64, a: (i64, i64), b: (i64, i64)) -> i64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if len2 == 0 {
+        return (px - a.0).pow(2) + (py - a.1).pow(2);
+    }
+    let t = ((px - a.0) * dx + (py - a.1) * dy).clamp(0, len2);
+    // The nearest point is a + t/len2 · (b - a); compare in len2 units.
+    let ex = (px - a.0) * len2 - t * dx;
+    let ey = (py - a.1) * len2 - t * dy;
+    (ex * ex + ey * ey) / (len2 * len2)
 }
 
 /// How much of the light falls on `(x, y)`, 0..=255 at the full level: a
@@ -144,29 +189,28 @@ pub fn coverage(shape: &Shape, x: usize, y: usize) -> u32 {
     let (px, py) = (x as i64, y as i64);
     let d2 = (px - cx).pow(2) + (py - cy).pow(2);
     let r2 = (shape.radius as i64).pow(2);
-    let mut c = if r2 > 0 && d2 < r2 {
+    let c = if r2 > 0 && d2 < r2 {
         let q = ((r2 - d2) * 255 / r2) as u32;
         q * q / 255
     } else {
         0
     };
-    if let Some((tx, ty)) = shape.thread_to {
-        let (tx, ty) = (tx as i64, ty as i64);
-        let (dx, dy) = (tx - cx, ty - cy);
-        let len2 = dx * dx + dy * dy;
-        if len2 > 0 {
-            let t = ((px - cx) * dx + (py - cy) * dy).clamp(0, len2);
-            let (qx, qy) = (cx * len2 + t * dx, cy * len2 + t * dy);
-            // Distance from the segment, in pixels, times len2.
-            let ex = px * len2 - qx;
-            let ey = py * len2 - qy;
-            let dist2 = (ex * ex + ey * ey) / (len2 * len2).max(1);
-            if dist2 < 4 {
-                c = c.max(200 - dist2 as u32 * 40);
-            }
-        }
-    }
-    c
+    c.max(thread_coverage(shape, x, y))
+}
+
+/// The thread's own coverage at `(x, y)`: 200 on its line, falling to 0
+/// two pixels off it.
+pub fn thread_coverage(shape: &Shape, x: usize, y: usize) -> u32 {
+    let Some(t) = shape.thread else {
+        return 0;
+    };
+    let (px, py) = (x as i64, y as i64);
+    t.segments()
+        .iter()
+        .map(|&(a, b)| dist2_to_segment(px, py, a, b))
+        .min()
+        .filter(|&d| d < 4)
+        .map_or(0, |d| 200 - d as u32 * 40)
 }
 
 /// Add the light at `level` to `dst` over `room`, in `clip`, except inside
@@ -190,7 +234,9 @@ pub fn paint(
             let out = if level == 0 || glass.iter().any(|g| g.contains(x, y)) {
                 base
             } else {
-                let amount = coverage(shape, x, y) * level / FULL * PEAK / 255;
+                let amount = (coverage(shape, x, y) * level / FULL * PEAK
+                    + thread_coverage(shape, x, y) * level / FULL * THREAD_PEAK)
+                    / 255;
                 if amount == 0 {
                     base
                 } else {

@@ -8,8 +8,8 @@ use crate::backdrop::{THRESHOLD, VOID};
 use crate::layout::Rect;
 use crate::material::ELECTRIC_BLUE;
 use crate::presence::{
-    CYAN, DECAY, FULL, Presence, Sample, Shape, TOKENS_FULL, color, coverage, legible_at, paint,
-    target,
+    CYAN, DECAY, FULL, Presence, Sample, Shape, TOKENS_FULL, Thread, color, coverage, legible_at,
+    paint, target,
 };
 use crate::scene::LABEL_PRIMARY;
 
@@ -93,29 +93,43 @@ fn primary_text_stays_legible_at_every_level() {
     }
 }
 
+/// Arthur's window's top-centre at (400, 250), the touched surface's at
+/// (800, 250); the thread crosses at row 200.
 const SHAPE: Shape = Shape {
     centre: (400, 300),
     radius: 200,
-    thread_to: Some((800, 300)),
+    thread: Some(Thread {
+        from: (400, 250),
+        to: (800, 250),
+        over_y: 200,
+    }),
 };
 
 #[test]
-fn the_light_pools_round_its_centre_and_threads_to_what_it_touches() {
+fn the_light_pools_round_its_centre_and_threads_above_to_what_it_touches() {
     assert_eq!(coverage(&SHAPE, 400, 300), 255);
-    assert_eq!(
-        coverage(&SHAPE, 600, 300),
-        200,
-        "the radius meets the thread"
-    );
     assert_eq!(coverage(&SHAPE, 400, 100), 0, "the pool ends at its radius");
-    assert_eq!(coverage(&SHAPE, 700, 300), 200, "on the thread");
-    assert_eq!(coverage(&SHAPE, 700, 303), 0, "3 px off the thread");
-    assert_eq!(coverage(&SHAPE, 900, 300), 0, "past what it touches");
+    // The thread: up from Arthur's top, across at row 200, down to the
+    // touched surface's top.
+    assert_eq!(coverage(&SHAPE, 650, 200), 200, "across, above both");
+    assert_eq!(coverage(&SHAPE, 800, 225), 200, "down to the touched top");
+    assert_eq!(coverage(&SHAPE, 650, 203), 0, "3 px below the crossing");
+    assert_eq!(
+        coverage(&SHAPE, 650, 250),
+        0,
+        "nothing straight across at window height"
+    );
+    assert_eq!(
+        coverage(&SHAPE, 800, 260),
+        0,
+        "it stops at the touched surface's top"
+    );
+    assert_eq!(coverage(&SHAPE, 900, 200), 0, "not past what it touches");
     let alone = Shape {
-        thread_to: None,
+        thread: None,
         ..SHAPE
     };
-    assert_eq!(coverage(&alone, 700, 300), 0);
+    assert_eq!(coverage(&alone, 650, 200), 0);
     assert!(coverage(&alone, 450, 300) > coverage(&alone, 550, 300));
 }
 
@@ -196,7 +210,11 @@ fn presence_preview() {
     let shape = Shape {
         centre: (f.x + f.w / 2, f.y + f.h / 2),
         radius: 620,
-        thread_to: Some((lens.x + lens.w / 2, lens.y + lens.h / 2)),
+        thread: Some(Thread {
+            from: (f.x + f.w / 2, f.y),
+            to: (lens.x + lens.w / 2, lens.y),
+            over_y: f.y.min(lens.y) - 24,
+        }),
     };
     let glass = [layout.bar, layout.spine, f, lens];
     let mut p = Presence::default();
@@ -209,4 +227,16 @@ fn presence_preview() {
         paint(&mut dst, 1920, &room, 1920, &shape, level, &glass, screen);
         crate::tests::write_ppm(&std::format!("{dir}/presence-{name}.ppm"), &dst, 1920, 1080);
     }
+}
+
+/// The thread is added on top of the pool, so it is brighter than the pool
+/// beside it where it crosses it.
+#[test]
+fn the_thread_reads_over_the_pool() {
+    let full = Rect::new(0, 0, W, H);
+    let out = painted(FULL, &[], &[full]);
+    // (420, 200) is on the crossing, inside the pool; (420, 210) is beside it.
+    let on = out[200 * W + 420] & 0xFF;
+    let beside = out[210 * W + 420] & 0xFF;
+    assert!(on > beside + 20, "thread {on} vs pool {beside}");
 }
