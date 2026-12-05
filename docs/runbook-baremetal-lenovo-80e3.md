@@ -151,6 +151,44 @@ the disk-write tests.
 - The installer image and its exact steps are a separate dispatch. This runbook gets that section once the first
   USB boot has passed.
 
+## The audio run (OT-126 R2 acceptance; later, needs J.c.)
+
+The driver is `audio-hda` (default off). The plan is on PR #157 ("OT-126 R2A plan"). This run is the acceptance step
+for the internal speaker and the headphone jack. It needs an image with `audio-hda`, `fb-progress-console` and the
+bring-up feature that plays a fixed program (its feature name is set when the PM decides plan item A). No product
+image holds the playback root.
+
+**Containment:** this machine has no IOMMU, so the audio controller's DMA runs in the fenced arena only, and the
+no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.
+
+**Procedure:**
+1. Boot with nothing in the headphone jack. Our driver sets the gain itself, starting 20 dB below each amp's 0 dB
+   point, so the laptop's volume keys do nothing here.
+2. The program plays three times: 0.5 s of 1 kHz on the left, 0.5 s of 1.5 kHz on the right, 0.5 s of both, 0.5 s of
+   silence, then STOP.
+3. Listen: left then right then both, no pop at start or stop, silence after. Photograph the `audio-hda:` lines.
+4. Plug headphones in during a repeat: a `jack ... hp=in` line and a `route switch to=hp` line appear, and the
+   sound moves to the headphones. Unplug: `hp=out`, back to the speaker. Photograph those lines.
+5. Warm reboot (from the OS, no power-off) and repeat step 3 once.
+
+**What the audio lines mean (boot order):**
+
+| Line | Normal | If it goes wrong | Bank |
+|---|---|---|---|
+| `audio-hda: controller 1022:780d ... at 00:14.2` | The FCH controller | `is not a supported controller, not bound` names what was found instead | A3 |
+| `audio-hda: snoop 0x42=0x.. (was 0x..) set, read back` | Low three bits read `010` | `did not read back`, then a `refused ... snoop-not-set` line: no DMA was started | A1 |
+| `dma-isolation: ... no-iommu ...` | The platform notice | Missing: photograph the early lines | |
+| `audio-hda: codec cad=0 14f1510f ssid=17aa:....` | The Conexant CX20751/2 | Only an HDMI codec, or none: A2/A3. The `ssid` is new evidence for us: record it | A2, A3 |
+| `audio-hda: w .. caps=.. pin=.. cfg=.. conn=[..]` | One line per widget: the real graph | Photograph all of them on the first run; they replace the research shape in the host fixture | A4 |
+| `audio-hda: graph differs from CX20751/2 profile: <what>` | Absent | Present: the BIOS pin configs differ from the expected shape; the route still uses the generic choice | A4 |
+| `audio-hda: jack pin=0x16 sense=0x........ hp=out` | `hp=out` with nothing plugged in | `hp=in` with nothing plugged in: sense stuck or inverted | A8 |
+| `audio-hda: route spk pin=0x17 ...`, `route hp pin=0x16 ...`, `active=spk ... attenuation_qdb=80` | Both routes found | `route none (...)` names the reason | A4 |
+| `audio-hda: readback <what> nid=.. got=.. want=..` | Absent | A setting that didn't take: the node and the values point at power, select, pin control, EAPD, format, stream or an amp | A5, A6 |
+| `audio-hda: stream ... closed stopped=true completed=...` | After each program | `stopped=false`, then `quarantined`: the stream wouldn't stop | |
+
+**Silent with no readback line:** the stream ran and every setting took, so suspect EAPD polarity (A6) or the
+physical amplifier, not the driver's route. Say so in the run's notes.
+
 ## Recording a run
 
 Add a row below in the PR that reads the run's photos.

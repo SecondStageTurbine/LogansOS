@@ -4630,6 +4630,20 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if report.laps_lost != 0 {
             fail("audio_playback_lap_lost");
         }
+        // Rung 2A: every setting with a get form read back as set, at
+        // setup and after each START, and the emulated codec (no jack
+        // detect) never switched route.
+        serial_println!(
+            "[ kernel ] audio-playback: readback_mismatches={} route_switches={}",
+            report.readback_mismatches,
+            report.route_switches
+        );
+        if report.readback_mismatches != 0 {
+            fail("audio_playback_readback_mismatch");
+        }
+        if report.route_switches != 0 {
+            fail("audio_playback_route_switched");
+        }
         if hda::quarantined_pages() != 0 {
             fail("audio_playback_quarantined");
         }

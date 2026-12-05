@@ -1043,6 +1043,7 @@ fn every_refusal_has_a_distinct_label() {
     let all = [
         FirmwareTablesUnreadable,
         IsolationUnknown,
+        SnoopNotSet,
         NoVtd,
         NotInitialised,
         MultipleUnits,
@@ -1390,4 +1391,49 @@ fn the_snoop_byte_keeps_bits_7_to_3_and_sets_2_to_0_to_on() {
     assert!(!snoop_is_on(0x03)); // another low value is not "on"
     assert!(!snoop_is_on(0xf8));
     assert_eq!(SNOOP_VENDORS, [0x1002, 0x1022]);
+}
+
+#[test]
+fn rung_2a_controller_and_codec_rules_hold_in_the_source() {
+    // TCSEL (PCI config 0x44) is never written: Linux skips it for the AMD
+    // preset, and nothing here needs it.
+    assert!(!HDA_RS.contains("TCSEL"));
+    assert!(!HDA_RS.contains("config_write16(dev, 0x44"));
+    // The snoop byte is written in one place, only for the snoop vendors,
+    // and refuses DMA when it doesn't read back.
+    assert_eq!(HDA_RS.matches("set_snoop(dev)").count(), 1);
+    assert!(HDA_RS.contains("if logic::SNOOP_VENDORS.contains(&dev.vendor_id) {"));
+    assert!(HDA_RS.contains("return Err(Refused::Dma(Refusal::SnoopNotSet));"));
+    // Attenuation 0 (unity) only in a neo-test build.
+    let unity = HDA_RS
+        .find("const START_ATTENUATION: u32 = 0;")
+        .expect("test attenuation");
+    assert!(HDA_RS[..unity].ends_with("#[cfg(feature = \"neo-test\")]\n"));
+    assert!(HDA_RS.contains(
+        "#[cfg(not(feature = \"neo-test\"))]\nconst START_ATTENUATION: u32 = codec::START_ATTENUATION_QDB;"
+    ));
+}
+
+const CODEC_RS: &str = include_str!("../../../kernel/src/drivers/audio/codec_logic.rs");
+
+#[test]
+fn no_vendor_verb_is_sent() {
+    // Every 12-bit verb the codec module names is in the specification's
+    // generic range (0x7xx set, 0xfxx get); the 4-bit ones are 0x2, 0x3,
+    // 0xa and 0xb. A vendor verb (e.g. Linux's 0x410 headset mode for this
+    // codec) would fall outside.
+    let verbs = &CODEC_RS[CODEC_RS.find("pub mod verb {").unwrap()..];
+    let verbs = &verbs[..verbs.find("\n}\n").unwrap()];
+    for line in verbs.lines().filter(|l| l.contains("pub const")) {
+        let value = line.split('=').nth(1).unwrap().trim().trim_end_matches(';');
+        let v = u16::from_str_radix(value.trim_start_matches("0x"), 16).unwrap();
+        let generic = (0x700..=0x7ff).contains(&v)
+            || (0xf00..=0xfff).contains(&v)
+            || [0x2, 0x3, 0xa, 0xb].contains(&v);
+        assert!(generic, "non-generic verb: {line}");
+        assert_ne!(v, 0x410);
+    }
+    // And the driver builds verbs only from that module or the transport's
+    // GetParameter.
+    assert!(!HDA_RS.contains("0x410"));
 }
