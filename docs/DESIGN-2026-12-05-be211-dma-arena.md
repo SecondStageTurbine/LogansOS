@@ -243,18 +243,5 @@ Consolidation C is separate, after.
 
 ## 11. Relay 520, item by item
 
-| # | Finding | What changed |
-|---|---|---|
-| 1 Separation (PASS, qualified) | the sid isn't removed on the arena-only path; the sweep's snapshot race | §3, §5 step 0: the sid is removed on every path, at step 0, under the state lock; OT-132 deletes the sweep, and if a gate keeps it, it runs before any Wi-Fi bind |
-| 2a Step 0 can leave bus mastering on | refusal isn't containment | §5: FLR and re-read; then an **uncontained** row in both failure tables, a named line, no I-14(c2) claim |
-| 2b Step 7 invalidation unchecked | stale identity context under a granted bus master | §5 step 7: OT-132 §4.3's checked update; a timeout leaves the entry not present and refuses; its own failure-table row |
-| 2c No arena-only rows | the table said `DID_WIFI` with no domain | §5: a second table for `NotDriven`/`NoIommu`, with no domain on any row |
-| 2d "Bounded by c1 alone" | overclaim | §5: c1 bounds the driver's addresses; the card is not hardware-contained; the notice says so |
-| 2f Clearing BM doesn't drain | in-flight DMA | §5: the step-0 quiesce (FLR, or a probe-proven idle MAC, else refuse) |
-| 3 Bluetooth (PASS, qualified) | non-duplicate aliases | §6: the alias case and the scope check that covers it on the Zenbook |
-| 4 R11 residual | segment, alignment, overlap | §7 R11 and §5 step 5: segment kept, OT-132's preflight, overlap with any arena or allocator memory refuses |
-| 4 R12 (FAIL) | the segment check is vacuous; no KAT | §7 R12 and §5 step 4: the covering unit by segment and scope, unique, `TES = 1`; the KAT with his case and a QEMU refusal scenario |
-| 5a The 16-queue "upper bound" | only under a shared pool | §1: relabelled with the assumption; not an upper bound |
-| 5b Order-14 availability | a feature risk | §4: named for the loader dispatch |
-| 5c The fence covers the withheld page | a witness for the last page | §4: `fence` validates against `covered − 1` |
-| 9 Lock order | "already a leaf" is false | §9(a): the domain is built outside the lock; the claim corrected |
+Mapped in the single review table: `docs/DESIGN-2026-12-05-ot132-vtd-in-images.md` §12, rows `520-…`
+(one table for both re-checks, PM 2026-12-05).

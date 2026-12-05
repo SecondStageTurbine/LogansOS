@@ -474,7 +474,11 @@ Read for principle only: no code is copied. GPL sources are never copied into ou
 | T12 a USB RMRR needed after the OS owns the controller | Linux `device_rmrr_is_relaxable` | §5 (relaxed after a passed quiesce only) | V5 |
 | T13 a device DMAing before any domain exists | our boot order | §2 | the census; the order is in code, checked by the scenarios |
 
-## 12. Janus's review (relay 519), item by item
+## 12. The reviews, item by item: relay 519 (Janus, this note) and relay 520 (Depak, the arena note)
+
+Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's re-check of the arena note
+(`Plans/RETURN-2026-12-05-pr176-arena-rev2-depak.md`, read at `98d8365d`), whose sections are cited as
+"arena §n".
 
 | # | Finding | What changed |
 |---|---|---|
@@ -488,6 +492,19 @@ Read for principle only: no code is copied. GPL sources are never copied into ou
 | 8 Kill-switch | assertion only; `desktop` can't be built without `vtd` | §9: `vtd` goes in image A's list, not `desktop`; previous layer and rollback build named; a structural, binary and behavioural recipe; runtime "no DMAR" is not the kill-switch |
 | 9 Invalidation / CPUs / pitfall bank | silent timeouts; two live stores; other writers | §4.3: checked invalidation per unit, not-present-first update, a failure leaves the entry not present and refuses; §10: three new pitfall rows, each with a discriminator; the writers named and pinned to the boot phase with an assertion |
 | 10 Prior art | section missing | §11: sources with revisions, licences and dates, and thirteen traps each mapped to a guard and a discriminator |
+| 520-1 Separation (PASS, qualified) | the sid isn't removed on the arena-only path; the sweep's snapshot race | arena §3, arena §5 step 0: the sid is removed on every path, at step 0, under the state lock; OT-132 deletes the sweep, and if a gate keeps it, it runs before any Wi-Fi bind |
+| 520-2a Step 0 can leave bus mastering on | refusal isn't containment | arena §5: FLR and re-read; then an **uncontained** row in both failure tables, a named line, no I-14(c2) claim |
+| 520-2b Step 7 invalidation unchecked | stale identity context under a granted bus master | arena §5 step 7: this note's §4.3's checked update; a timeout leaves the entry not present and refuses; its own failure-table row |
+| 520-2c No arena-only rows | the table said `DID_WIFI` with no domain | arena §5: a second table for `NotDriven`/`NoIommu`, with no domain on any row |
+| 520-2d "Bounded by c1 alone" | overclaim | arena §5: c1 bounds the driver's addresses; the card is not hardware-contained; the notice says so |
+| 520-2f Clearing BM doesn't drain | in-flight DMA | arena §5: the step-0 quiesce (FLR, or a probe-proven idle MAC, else refuse) |
+| 520-3 Bluetooth (PASS, qualified) | non-duplicate aliases | arena §6: the alias case and the scope check that covers it on the Zenbook |
+| 520-4 R11 residual | segment, alignment, overlap | arena §7 R11 and arena §5 step 5: segment kept, OT-132's preflight, overlap with any arena or allocator memory refuses |
+| 520-4 R12 (FAIL) | the segment check is vacuous; no KAT | arena §7 R12 and arena §5 step 4: the covering unit by segment and scope, unique, `TES = 1`; the KAT with his case and a QEMU refusal scenario |
+| 520-5a The 16-queue "upper bound" | only under a shared pool | arena §1: relabelled with the assumption; not an upper bound |
+| 520-5b Order-14 availability | a feature risk | arena §4: named for the loader dispatch |
+| 520-5c The fence covers the withheld page | a witness for the last page | arena §4: `fence` validates against `covered − 1` |
+| 520-9 Lock order | "already a leaf" is false | arena §9(a): the domain is built outside the lock; the claim corrected |
 
 **Where I disagree, and why:**
 - **Item 6, USB RMRRs.** Janus asks for scoped preservation for every device. For USB host controllers
