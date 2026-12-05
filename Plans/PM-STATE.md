@@ -46,6 +46,11 @@ When this file and a source disagree, the source wins. Check the source, then fi
 - **No seat waits idle (2026-12-05, after Seat N sat 9 hours on an unqueued review):** every "waiting on review" a
   seat reports must have a relay line in the queue the same turn; check it. Every seat's standing rule: when blocked on
   a review or another PR, take the next rung that doesn't depend on it and say what it's waiting on.
+- **LANDING MODE (J.c., 2026-12-05 ~06:50 UTC), in force until the PM lifts it:** no new code PRs; pushes to open
+  PRs only to fix a failed review or a red run; seats do no-CI work or idle. Seat P is the exception (#158 shared
+  batches, then the 8-shard split). Lift it when the landing queue is down to a few PRs or shared batches land.
+  Landing order the PM is working through: #171 (run 47490554957), then #138 (when its run is green), #177, #174,
+  #179, the quick-tier trio #184/#185/#186 as one batch, #108, then the rest.
 - **Commit trailer:** the Co-Authored-By and Claude-Session lines. No model identifiers anywhere in repo text.
 
 ## The seats (Claude sessions)
