@@ -644,6 +644,179 @@ pub fn narrow_graphics() -> usize {
     count
 }
 
+// ── audio admission (OT-126 rung 1A) ─────────────────────────────────────────────
+
+/// Proof that one requester's context entry names the arena-only fence
+/// domain on a translating unit, with both caches flushed.
+#[cfg(feature = "audio-hda")]
+#[derive(Copy, Clone, Debug)]
+pub struct AudioAdmitted {
+    pub source_id: u16,
+    pub domain_id: u16,
+    pub domain_root: u64,
+    pub arena: (u64, u64),
+}
+
+/// Test seam: make the next admission see its unit as not translating (1)
+/// or its IOTLB invalidation as timed out (2).
+#[cfg(feature = "neo-test-audio-hda-admit-fail")]
+pub static AUDIO_ADMIT_INJECT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Global context-cache invalidation that reports a timeout.
+#[cfg(feature = "audio-hda")]
+fn invalidate_context_global_checked(unit: &Unit) -> bool {
+    unit.regs
+        .write64(regs::REG_CCMD, regs::CCMD_ICC | regs::CCMD_CIRG_GLOBAL);
+    for _ in 0..SPIN_MAX {
+        if unit.regs.read64(regs::REG_CCMD) & regs::CCMD_ICC == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Global IOTLB invalidation that reports a timeout.
+#[cfg(feature = "audio-hda")]
+fn invalidate_iotlb_global_checked(unit: &Unit) -> bool {
+    let off = (logic::ecap_iotlb_offset(unit.ecap) + regs::IOTLB_REG_OFFSET) as usize;
+    unit.regs
+        .write64(off, regs::IOTLB_IVT | regs::IOTLB_IIRG_GLOBAL);
+    for _ in 0..SPIN_MAX {
+        if unit.regs.read64(off) & regs::IOTLB_IVT == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// The audio admission check: move the requester `bus:dev.func` into the
+/// arena-only fence domain and prove it is there. `Ok` only when the DMAR
+/// describes one unit on segment 0 that covers the requester (INCLUDE_PCI_ALL
+/// or a device scope naming it), no RMRR names the
+/// requester, that unit translates, the arena fits its address width, the
+/// context entry reads back as the fence domain's, and both invalidations
+/// completed. On a refusal after the context entry was written, the entry is
+/// left pointing at the fence domain (the narrower state); it is never put
+/// back to identity here.
+#[cfg(feature = "audio-hda")]
+pub fn admit_audio_requester(
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Result<AudioAdmitted, crate::drivers::audio::admit_logic::Refusal> {
+    use crate::drivers::audio::admit_logic::{self as admit, Refusal};
+
+    let sid = logic::source_id(bus, dev, func);
+    let Some(topology) = crate::acpi::with_dmar(|info| {
+        let (segment, covers) = info
+            .drhd_structs
+            .first()
+            .map(|d| admit::drhd_coverage(d, bus, dev, func))
+            .unwrap_or((u16::MAX, false));
+        admit::Topology {
+            units: info.drhd_bases.len(),
+            covers,
+            segment,
+            rmrr: admit::combine(
+                info.rmrr_structs
+                    .iter()
+                    .map(|r| admit::rmrr_verdict(r, bus, dev, func)),
+            ),
+        }
+    }) else {
+        return Err(Refusal::NotInitialised);
+    };
+
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else {
+        return Err(Refusal::NotInitialised);
+    };
+    // The unit this requester is behind: the only one (checked by
+    // `precheck` against the DMAR; the driver's own count must agree).
+    if state.units.len() != topology.units {
+        return Err(Refusal::MultipleUnits);
+    }
+    #[allow(unused_mut)]
+    let mut unit_translating = state
+        .units
+        .first()
+        .is_some_and(|u| u.regs.read32(regs::REG_GSTS) & regs::GSTS_TES != 0);
+    #[cfg(feature = "neo-test-audio-hda-admit-fail")]
+    if AUDIO_ADMIT_INJECT.load(Ordering::Acquire) == 1 {
+        unit_translating = false;
+    }
+    let arena = crate::drivers::dma_arena::bounds();
+    let width = state
+        .units
+        .first()
+        .map(|u| logic::cap_mgaw_bits(u.cap).min(state.agaw.addr_width))
+        .unwrap_or(0);
+    admit::precheck(topology, unit_translating, arena, width)?;
+    let Some(arena) = arena else {
+        return Err(Refusal::ArenaUnset);
+    };
+
+    // The fence domain over the arena (built on first use, as
+    // `fence_source_id` does).
+    let fence = match state.fence {
+        Some(d) => d,
+        None => {
+            let Some(d) =
+                build_translated_domain(arena.0, arena.1, DID_FENCE, state.agaw, state.coherent)
+            else {
+                return Err(Refusal::DomainUnavailable);
+            };
+            crate::serial_println!(
+                "[ kernel ] vtd: fence domain built over arena [{:#x},{:#x})",
+                arena.0,
+                arena.0 + arena.1
+            );
+            state.fence = Some(d);
+            d
+        }
+    };
+
+    // Write the context entry. `init` gave every enumerated function's bus
+    // a context table; a bus without one is not a requester we placed.
+    let root_low = read_slot(state.root_table_phys, (bus as usize) * 2);
+    if root_low & logic::ROOT_PRESENT == 0 {
+        return Err(Refusal::ContextMismatch);
+    }
+    let ctx_phys = root_low & logic::ADDR_4K_MASK;
+    let devfn = logic::source_id_devfn(sid) as usize;
+    let entry = logic::context_entry(fence.root_phys, fence.id, state.agaw.aw_field, true);
+    write_slot(ctx_phys, devfn * 2, entry[0], state.coherent);
+    write_slot(ctx_phys, devfn * 2 + 1, entry[1], state.coherent);
+    core::sync::atomic::fence(Ordering::SeqCst);
+
+    let mut context_ok = true;
+    #[allow(unused_mut)]
+    let mut iotlb_ok = true;
+    for unit in &state.units {
+        context_ok &= invalidate_context_global_checked(unit);
+        iotlb_ok &= invalidate_iotlb_global_checked(unit);
+    }
+    #[cfg(feature = "neo-test-audio-hda-admit-fail")]
+    if AUDIO_ADMIT_INJECT.load(Ordering::Acquire) == 2 {
+        iotlb_ok = false;
+    }
+
+    // Read the entry back from the table the hardware walks.
+    let readback = [
+        read_slot(ctx_phys, devfn * 2),
+        read_slot(ctx_phys, devfn * 2 + 1),
+    ];
+    admit::postcheck(readback, fence.root_phys, fence.id, context_ok, iotlb_ok)?;
+    Ok(AudioAdmitted {
+        source_id: sid,
+        domain_id: fence.id,
+        domain_root: fence.root_phys,
+        arena,
+    })
+}
+
 /// Restore a device to the identity domain (+ context invalidation).
 pub fn identity_source_id(sid: u16) -> bool {
     let mut guard = STATE.lock();

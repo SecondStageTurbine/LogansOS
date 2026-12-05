@@ -1503,9 +1503,13 @@ jobs:
     # feature sets (real-lm, inference-stack) that the single neo-test step in
     # host-checks never compiles, and B1c's scenario landed clippy-red unseen.
     #
-    # Feature matrix design (7 subsystem builds covering every non-default feature, plus 7 scenario builds):
+    # Feature matrix design (9 subsystem builds covering every non-default feature, plus 7 scenario builds):
     #   wifi-usb:     mt7601u,wpa3-sae          -> mt7601u, wifi, usb-host, wpa3-sae, kernel-rng
     #   gpu-iommu:    accel-intel,vtd           -> accel-intel, vtd (ACPI/DMAR)
+    #   audio:        audio-hda,vtd             -> the HD Audio driver with the VT-d admission
+    #                 path (OT-126 rung 1A), tick-sleep
+    #   audio-no-vtd: audio-hda                 -> the same driver with no IOMMU driver built
+    #                 (its admission stub, and the acpi module without `vtd`)
     #   atrium-ai:    atrium-compositor-g1,threaded-matmul,forward-perf,ot16-graph-walker,phase9-data-driven-config
     #                 -> atrium-compositor-g1, threaded-matmul, phase9-real-quant, gguf, ai-generate,
     #                    forward-perf, ot16-graph-walker, phase9-data-driven-config
@@ -1543,6 +1547,8 @@ jobs:
           configs=(
             "wifi-usb|mt7601u,wpa3-sae"
             "gpu-iommu|accel-intel,vtd"
+            "audio|audio-hda,vtd"
+            "audio-no-vtd|audio-hda"
             "atrium-ai|atrium-compositor-g1,threaded-matmul,forward-perf,ot16-graph-walker,phase9-data-driven-config"
             "misc|browser-runtime,net-dial-cap,net-dial-public-only,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info"
             "boot-eth0|boot-eth0,net-info"

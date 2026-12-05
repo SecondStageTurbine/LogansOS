@@ -66,4 +66,10 @@ pub mod lock_order {
     /// USB lock.
     #[cfg(feature = "rtl8125")]
     pub const NET_DRIVER: u8 = 29;
+    /// The HD Audio controller lock (OT-126): above every AI-governance
+    /// level, like the USB and NIC bands, so acquiring a governance lock
+    /// while holding it is a lockdep panic (I-14(a)). Never nested with a
+    /// USB or NIC lock. The interrupt handler takes no lock.
+    #[cfg(feature = "audio-hda")]
+    pub const AUDIO_DRIVER: u8 = 29;
 }

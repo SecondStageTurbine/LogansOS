@@ -411,6 +411,18 @@ rtl8125 = []
 # carries it with `rtl8125`, by PL decision (J.c., 2026-10-24); a device in
 # the VT-d fence domain still takes the IOMMU path (`containment`).
 rtl8125-dma-without-iommu = ["rtl8125"]
+# OT-126 audio rung 1A: the Intel HD Audio controller driver's containment
+# and command transport (reset, codec discovery over CORB/RIRB, a bounded
+# interrupt and service path). Every DMA structure is in the fenced arena and
+# bus mastering is granted only after the audio admission check proves this
+# requester is remapped to the arena by VT-d; with no IOMMU (or no `vtd`)
+# the driver refuses DMA and leaves bus mastering off. No playback, no
+# capture, no syscall: those are later rungs. Never implied by another
+# feature. Off (the kill-switch) => not compiled, bit-for-bit today.
+# Pulls `tick-sleep`: the service thread naps a tick at a time, and without a
+# timed park that nap would be a yield loop for the life of the system
+# (CP-81).
+audio-hda = ["tick-sleep", "dma-isolation"]
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
 verbose-boot = []
@@ -965,6 +977,49 @@ neo-test-rtl8125-absent-control = ["neo-test-rtl8125-absent"]
 # The VT-d leg on QEMU's intel-iommu: the stand-in is fenced, mode `iommu`,
 # Bus Master Enable clear after bind and set only by the grant.
 neo-test-rtl8125-vtd = ["neo-test", "rtl8125", "vtd"]
+# OT-126 audio rung 1A, on QEMU's intel-hda + hda-duplex with `-audiodev none`.
+# The three containment outcomes each have a cell, decided from the firmware
+# tables QEMU builds:
+# - remapped (`-device intel-iommu`: a DMAR): `audio_hda_codec_identity`.
+#   Admitted, bus mastering granted after admission, the codec's vendor word
+#   read through CORB/RIRB DMA, a real MSI counted and masked by the handler,
+#   then a clean stop that releases the spans.
+neo-test-audio-hda-codec-identity = ["neo-test", "audio-hda", "vtd"]
+# - no IOMMU on the machine (no DMAR, no IVRS): `audio_hda_no_iommu`. The
+#   controller runs under the fenced arena alone, the notice is raised once,
+#   and the same transport works. `vtd` is built in: the outcome follows the
+#   machine, not the build.
+neo-test-audio-hda-no-iommu = ["neo-test", "audio-hda", "vtd"]
+# - an IOMMU this kernel does not drive runs like no IOMMU (J.c., 2026-12-05):
+#   `audio_hda_no_vtd` (intel-iommu is there and `vtd` is not built) and
+#   `audio_hda_amd_iommu` (`-device amd-iommu`: an IVRS). Arena alone, the
+#   notice raised, the same transport works, with the mode named
+#   `iommu-not-driven`.
+# - refused: `audio_hda_admit_fail`: intel-iommu with admission failures
+#   injected (the unit not translating; an invalidation timing out), then
+#   the same call uninjected, which admits. Every refusal is by name, with
+#   Bus Master Enable clear, the rings never started and nothing allocated.
+neo-test-audio-hda-no-vtd = ["neo-test", "audio-hda"]
+neo-test-audio-hda-amd-iommu = ["neo-test", "audio-hda", "vtd"]
+neo-test-audio-hda-admit-fail = ["neo-test", "audio-hda", "vtd"]
+# The blocked-DMA cells for this requester: a test-only raw base points the
+# RIRB (a device write), the CORB (a device read) and a stream's descriptor
+# list (a device read) at an out-of-arena canary page. Each must fault with
+# this requester's source-id at that address, and the canary must not change.
+neo-test-audio-hda-dma-fault = ["neo-test", "audio-hda", "vtd"]
+# Its control: the requester is put back in the identity domain before the
+# first attempt, so nothing blocks it. Must FAIL (`audio_hda_no_fault`, or
+# `audio_hda_canary_changed`): the cell can tell a blocked DMA from an
+# unblocked one.
+neo-test-audio-hda-dma-fault-control = ["neo-test-audio-hda-dma-fault"]
+# I-14(b), the `usb_storm` shape at NEO_SMP=4: inference bytes identical
+# while one CPU drives the interrupt handler in a loop; the service
+# quarantines the controller after three fruitless intervals (with a stop
+# injected as stuck), keeping its spans and allocating nothing more.
+neo-test-audio-hda-storm = ["neo-test", "audio-hda", "vtd", "accel-sim"]
+# The kill-switch: an HDA function attached, `audio-hda` off. Nothing
+# touched it: MSI not enabled, rings not running, no DMA arena reserved.
+neo-test-audio-hda-off = ["neo-test"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail
@@ -2399,11 +2454,12 @@ neo-test-log-sink-target-nvme = []
 # NEO_TEST/1 event=PASS when all three pass. Requires RDRAND passthrough in QEMU.
 neo-test-kernel-rng-selftest = ["neo-test", "kernel-rng"]
 # OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
-# an IVRS), and the no-IOMMU notice exactly once.
-# `_none` also builds the progress console: the notice must reach it.
+# an IVRS), and the notice exactly once wherever the arena alone is allowed
+# (no IOMMU, or one this kernel does not drive: J.c., 2026-12-05). All three
+# build the progress console: the notice must reach it.
 neo-test-dma-isolation-none = ["neo-test", "dma-isolation", "fb-progress-console"]
-neo-test-dma-isolation-dmar = ["neo-test", "dma-isolation"]
-neo-test-dma-isolation-ivrs = ["neo-test", "dma-isolation"]
+neo-test-dma-isolation-dmar = ["neo-test", "dma-isolation", "fb-progress-console"]
+neo-test-dma-isolation-ivrs = ["neo-test", "dma-isolation", "fb-progress-console"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
 neo-test-ot90-s5-exits-qemu = ["neo-test", "power-control"]
