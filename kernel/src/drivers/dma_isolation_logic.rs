@@ -5,9 +5,12 @@
 //! J.c.'s rule (2026-12-04, `CLAUDE.md` I-14): a driver's DMA needs the
 //! IOMMU (I-14(c2)) on a machine that has one we drive; on a machine that
 //! exposes **no IOMMU at all** (no DMAR and no IVRS) it may run under the
-//! fenced arena alone (I-14(c1)), and the OS says so once, plainly; an IOMMU
-//! that is present but not driven, or tables that can't be read, refuse.
-//! Absence is decided from the firmware tables, never from a build flag.
+//! fenced arena alone (I-14(c1)), and the OS says so once, plainly. J.c.,
+//! 2026-12-05: an IOMMU that is present but not driven is treated the same
+//! way, with the same notice, until OT-132 (VT-d in shipped images) and the
+//! AMD-Vi work close the gap; tables that can't be read still refuse.
+//! Presence and absence are decided from the firmware tables and PCI, never
+//! from a build flag.
 //!
 //! This module is that decision, in one place, so drivers (USB now, audio
 //! next) and Settings read it instead of deciding again.
@@ -139,14 +142,17 @@ pub const fn decide(
 
 impl Isolation {
     /// Whether a driver may run its DMA under the fenced arena alone
-    /// (I-14(c1) without (c2)). Only on a machine with no IOMMU at all.
+    /// (I-14(c1) without (c2)): on a machine with no IOMMU at all, and (J.c.,
+    /// 2026-12-05, CLAUDE.md I-14) on one whose IOMMU this kernel doesn't
+    /// drive, until OT-132 and the AMD-Vi work close that gap.
     pub const fn arena_only_allowed(self) -> bool {
-        matches!(self, Isolation::NoIommu)
+        matches!(self, Isolation::NoIommu | Isolation::NotDriven)
     }
 
-    /// Whether the boot log carries the no-IOMMU notice for this state.
+    /// Whether the boot log and Settings carry the notice: exactly the states
+    /// where DMA runs under the fenced arena alone.
     pub const fn needs_notice(self) -> bool {
-        matches!(self, Isolation::NoIommu)
+        self.arena_only_allowed()
     }
 
     /// A short name for log and summary lines.
@@ -183,6 +189,8 @@ impl Isolation {
     }
 }
 
-/// The notice, as J.c. worded the Settings text, for the boot log.
-pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU): \
+/// The notice, for the boot log and Settings. Worded to be true in both
+/// states that raise it: no IOMMU at all, and an IOMMU this kernel doesn't
+/// drive (J.c., 2026-12-05).
+pub const NOTICE: &str = "this machine's devices are not isolated from memory: \
 device DMA runs in the fenced arena only";

@@ -49829,8 +49829,9 @@ fn cap_graph_two_cpu_grant_leg() -> Result<(), &'static str> {
 /// the firmware tables (`drivers::dma_isolation`). QEMU q35 publishes no DMAR
 /// and no IVRS by default (`dma_isolation_none`); `-device intel-iommu` adds a
 /// DMAR (`_dmar`, and without `vtd` built that is an IOMMU we don't drive);
-/// `-device amd-iommu` adds an IVRS (`_ivrs`). The notice is raised exactly
-/// when the machine has no IOMMU.
+/// `-device amd-iommu` adds an IVRS (`_ivrs`). The notice is raised when DMA
+/// runs under the fenced arena alone: no IOMMU, or one this kernel doesn't
+/// drive (J.c., 2026-12-05, CLAUDE.md I-14).
 #[cfg(any(
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
@@ -49860,7 +49861,8 @@ fn run_dma_isolation() -> ! {
     );
     // Every glyph of the notice's line was drawn on the progress console,
     // as recorded by the console write itself (review 488: not just that the
-    // console was on). Built in `_none`, the only case with a notice.
+    // console was on). All three legs build the console now: `_none` and
+    // `_dmar`/`_ivrs` (iommu-not-driven, J.c., 2026-12-05) raise the notice.
     let on_console = dma_isolation::notice_on_progress_console();
     serial_println!(
         "[ kernel ] dma-isolation scenario: notice_on_progress_console={}",

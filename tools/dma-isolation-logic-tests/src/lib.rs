@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn only_no_iommu_allows_the_arena_alone_and_raises_the_notice() {
+    fn no_iommu_and_not_driven_allow_the_arena_alone_and_raise_the_notice() {
         let all = [
             Isolation::Unknown,
             Isolation::Remapping,
@@ -154,9 +154,12 @@ mod tests {
             Isolation::Unreadable,
         ];
         for s in all {
-            let no = s == Isolation::NoIommu;
-            assert_eq!(s.arena_only_allowed(), no, "{s:?}");
-            assert_eq!(s.needs_notice(), no, "{s:?}");
+            // J.c., 2026-12-05 (CLAUDE.md I-14): an IOMMU present but not
+            // driven runs like none, with the same notice. Remapping needs the
+            // IOMMU; unreadable and unknown tables refuse.
+            let arena = matches!(s, Isolation::NoIommu | Isolation::NotDriven);
+            assert_eq!(s.arena_only_allowed(), arena, "{s:?}");
+            assert_eq!(s.needs_notice(), arena, "{s:?}");
         }
     }
 
@@ -180,7 +183,9 @@ mod tests {
 
     #[test]
     fn the_notice_says_it_plainly() {
-        assert!(NOTICE.starts_with("this machine can't isolate devices from memory"));
+        // True in both states that raise it (it no longer says "no IOMMU").
+        assert!(NOTICE.starts_with("this machine's devices are not isolated from memory"));
+        assert!(!NOTICE.contains("no IOMMU"));
         assert!(NOTICE.contains("fenced arena"));
     }
 }

@@ -51,8 +51,9 @@ pub fn init(rsdp_phys: u64) {
     }
     if let Some(t) = tables {
         crate::serial_println!(
-            "[ kernel ] dma: isolation={} dmar={} ivrs={} iommu_pci={} vtd_built={}",
+            "[ kernel ] dma: isolation={} notice={} dmar={} ivrs={} iommu_pci={} vtd_built={}",
             state.name(),
+            state.needs_notice(),
             t.dmar,
             t.ivrs,
             iommu_pci.is_some(),
@@ -60,8 +61,9 @@ pub fn init(rsdp_phys: u64) {
         );
     } else {
         crate::serial_println!(
-            "[ kernel ] dma: isolation={} (ACPI root, FADT or a child table unreadable or damaged)",
-            state.name()
+            "[ kernel ] dma: isolation={} notice={} (ACPI root, FADT or a child table unreadable or damaged)",
+            state.name(),
+            state.needs_notice()
         );
     }
     if state.needs_notice() {
@@ -107,7 +109,8 @@ pub fn notice_on_progress_console() -> bool {
     NOTICE_ON_CONSOLE.load(Ordering::Acquire)
 }
 
-/// Whether the no-IOMMU notice was raised (what a Settings line reads).
+/// Whether the notice is up: devices are not isolated from memory (no IOMMU,
+/// or one this kernel doesn't drive). What a Settings line reads.
 pub fn notice_raised() -> bool {
     NOTICE_RAISED.load(Ordering::Acquire)
 }
