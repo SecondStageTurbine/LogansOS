@@ -200,6 +200,11 @@ fn log_answer(kind: u16, path: &str, status: u32) {
 /// after the header (the Super+Escape lands while the WM waits for it);
 /// `badidentity` names another surface (see [`bad_identity`]). `Some(0)`: handled (the
 /// reply in `reply`); `Some(code)`: the channel failed; `None`: not a probe.
+/// [`probe`]'s answer for `quithold`: the surface is destroyed, and Arthur
+/// ends his session (exit 0).
+#[cfg(feature = "desktop-actions-probe")]
+pub const PROBE_QUIT: i32 = i32::MIN;
+
 #[cfg(feature = "desktop-actions-probe")]
 pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Option<i32> {
     reply.clear();
@@ -319,6 +324,31 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             }
             Err(code) => Some(code),
         },
+        // #138 re-check 4 (Dexter 515): the next yield (the script's Esc)
+        // takes the WM's reply 8 s late. The WM must deliver it before Home's
+        // resume, serving the lock meanwhile.
+        "yieldhold" => {
+            crate::showcase_surface::HOLD_ACK_NS
+                .store(8_000_000_000, core::sync::atomic::Ordering::Relaxed);
+            crate::stage_b_log_bytes(b"DESKTOP arthur yield hold armed");
+            crate::stage_b_log_newline();
+            reply.extend_from_slice(b"(yield hold armed)");
+            Some(0)
+        }
+        // The same for a destroy, sent now: Arthur takes its reply 8 s late,
+        // then exits. The WM must deliver it before it waits for his exit.
+        "quithold" => {
+            crate::showcase_surface::HOLD_ACK_NS
+                .store(8_000_000_000, core::sync::atomic::Ordering::Relaxed);
+            Some(match surface.destroy() {
+                Ok(()) => {
+                    crate::stage_b_log_bytes(b"DESKTOP arthur destroy acked");
+                    crate::stage_b_log_newline();
+                    PROBE_QUIT
+                }
+                Err(code) => code,
+            })
+        }
         "badidentity" => match bad_identity(surface) {
             Ok(()) => {
                 reply.extend_from_slice(b"(identity probe answered)");

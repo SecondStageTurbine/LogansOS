@@ -1233,6 +1233,10 @@ fn run_desktop_session(
                     .ok()
                     .and_then(|line| desktop_actions::probe(surface, line, reply))
                 {
+                    // `quithold`: the surface is destroyed; the session ends.
+                    if code == desktop_actions::PROBE_QUIT {
+                        return 0;
+                    }
                     if code != 0 {
                         return code;
                     }

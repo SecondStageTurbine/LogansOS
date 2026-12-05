@@ -1667,6 +1667,38 @@ mod arthur_reply {
         ARTHUR_OWED.with(|owed| owed.is_some())
     }
 
+    /// Proof that nothing is owed to Arthur (#138 re-check 4, Dexter 515).
+    /// A step that leaves his session loop and can wait on him (Home's
+    /// resume, the wait for his exit) takes one, so it can't start with his
+    /// reply still owed: only [`settle`] makes it.
+    pub struct Settled(());
+
+    /// The image-A bound on an owed reply before a step that leaves the loop:
+    /// past it, Arthur is hung (his failure).
+    #[cfg(not(feature = "atrium-apps"))]
+    pub const SETTLE_NS: u64 = 5_000_000_000;
+
+    /// Deliver the reply owed to Arthur, if any, before a step that leaves
+    /// his session loop. Between tries it runs `between`, which serves the
+    /// lock and the input. `Ok(Err(why))`: owed past `bound` ("hung") or his
+    /// channel gone ("gone"); the reply is dropped and the caller ends his
+    /// session. `Err(code)`: `between` failed (the WM's own failure).
+    pub fn settle(
+        bound: u64,
+        mut between: impl FnMut() -> Result<(), i32>,
+    ) -> Result<Result<Settled, &'static [u8]>, i32> {
+        loop {
+            if let Err(why) = flush(Some(bound)) {
+                ARTHUR_OWED.with(|owed| *owed = None);
+                return Ok(Err(why));
+            }
+            if !owed() {
+                return Ok(Ok(Settled(())));
+            }
+            between()?;
+        }
+    }
+
     /// Retry the reply owed to Arthur: delivered, still owed, or his channel
     /// gone (`Err`). `bound`: with the client table, owed past it is Arthur
     /// hung, his failure, contained. Image A has no bound (`None`): an Arthur
@@ -2033,6 +2065,51 @@ fn arthur_session(
         return 0;
     }
     code
+}
+
+/// Image A's [`arthur_reply::settle`] (#138 re-check 4, Dexter 515): the
+/// reply owed to Arthur is delivered before a step that leaves his session
+/// loop, and between tries the lock and the pointer are served as the loop
+/// serves them. `Ok(None)`: owed past [`arthur_reply::SETTLE_NS`], or his
+/// channel gone (logged; his failure).
+#[cfg(not(feature = "atrium-apps"))]
+fn settle_arthur_a(
+    scene: &mut Scene,
+    #[cfg(feature = "desktop-pointer")] input: (Handle, &home::HomeFocus, &mut bool),
+) -> Result<Option<arthur_reply::Settled>, i32> {
+    #[cfg(feature = "desktop-pointer")]
+    let (activator, home_focus, escaped) = input;
+    match arthur_reply::settle(arthur_reply::SETTLE_NS, || {
+        #[cfg(feature = "login")]
+        lock::service(scene)?;
+        #[cfg(feature = "desktop-pointer")]
+        scene.pointer_tick(activator, home_focus, escaped)?;
+        #[cfg(not(any(feature = "login", feature = "desktop-pointer")))]
+        let _ = &scene;
+        libneo::sys_sched_yield();
+        Ok(())
+    })? {
+        Ok(settled) => Ok(Some(settled)),
+        Err(why) => {
+            Line::new()
+                .s(b"DESKTOP arthur reply ")
+                .s(why)
+                .s(b" before leaving his session\n")
+                .emit();
+            Ok(None)
+        }
+    }
+}
+
+/// Image A: the wait for Arthur's exit, which can't start with his reply
+/// owed (he waits on it before he exits). Unbounded as before; OT-133
+/// bounds it.
+#[cfg(not(feature = "atrium-apps"))]
+fn wait_arthur(
+    process: libneo::ProcessHandle,
+    _settled: arthur_reply::Settled,
+) -> Result<i32, i64> {
+    sys_wait(process, 0)
 }
 
 /// PR #15 re-check item 3: the codes of a session's start that are Arthur's
@@ -2577,8 +2654,8 @@ fn arthur_session_turns(
                         escaped: &mut escaped,
                     },
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => break 'serve Some(24),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break 'serve Some(24),
                     Err(code) => return code,
                 }
                 break 'serve None;
@@ -2629,8 +2706,8 @@ fn arthur_session_turns(
                         escaped: &mut escaped,
                     },
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => break 'serve Some(24),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break 'serve Some(24),
                     Err(code) => return code,
                 }
                 // A0a: the path lent (the owner's pick) goes first.
@@ -2792,9 +2869,11 @@ fn arthur_session_turns(
                     break 'serve Some(32);
                 }
                 // Home's loop doesn't retry his reply, and its resume
-                // follows the reply on his session: deliver it first.
+                // follows the reply on his session: deliver it first, in
+                // both builds (#138 re-check 4, Dexter 515: image A left it
+                // owed and blocked in the resume). The resume takes the proof.
                 #[cfg(feature = "atrium-apps")]
-                match apps::settle_arthur(
+                let settled = match apps::settle_arthur(
                     scene,
                     &mut apps,
                     activator,
@@ -2804,10 +2883,20 @@ fn arthur_session_turns(
                         escaped: &mut escaped,
                     },
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => break 'serve Some(24),
+                    Ok(Some(settled)) => settled,
+                    Ok(None) => break 'serve Some(24),
                     Err(code) => return code,
-                }
+                };
+                #[cfg(not(feature = "atrium-apps"))]
+                let settled = match settle_arthur_a(
+                    scene,
+                    #[cfg(feature = "desktop-pointer")]
+                    (activator, home_focus, &mut escaped),
+                ) {
+                    Ok(Some(settled)) => settled,
+                    Ok(None) => break 'serve Some(24),
+                    Err(code) => return code,
+                };
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
@@ -2828,7 +2917,7 @@ fn arthur_session_turns(
                 // brings Arthur back).
                 #[cfg(feature = "desktop-workfield")]
                 scene.turn.begin(intent.as_bytes());
-                match home::resume(scene, activator, session, intent.as_bytes()) {
+                match home::resume(scene, activator, session, intent.as_bytes(), settled) {
                     Ok(()) => {}
                     // His intent send, or his discard ack: his failure.
                     Err(code @ (33 | 36)) => break 'serve Some(code),
@@ -2879,10 +2968,22 @@ fn arthur_session_turns(
 
     // Without the client table, a failure of Arthur's ends the session as
     // it always has (the kill-switch: no change off `atrium-apps`).
+    // #138 re-check 4 (Dexter 515): his destroy's reply is delivered before
+    // the wait for his exit, which takes the proof; he waits on that reply
+    // before he exits.
     #[cfg(not(feature = "atrium-apps"))]
-    if let Some(code) = fault {
-        return code;
-    }
+    let settled = match fault {
+        Some(code) => return code,
+        None => match settle_arthur_a(
+            scene,
+            #[cfg(feature = "desktop-pointer")]
+            (activator, home_focus, &mut escaped),
+        ) {
+            Ok(Some(settled)) => settled,
+            Ok(None) => return 24,
+            Err(code) => return code,
+        },
+    };
     // PR #15 re-check item 3: a failure of Arthur's is his alone. He is
     // ended; the other clients keep running and are served here until each
     // has exited (or failed), and then the session ends as his destroy would
@@ -2918,7 +3019,16 @@ fn arthur_session_turns(
         None => apps::reap_bounded(process),
     };
     #[cfg(not(feature = "atrium-apps"))]
-    let exit = sys_wait(process, 0);
+    let exit = wait_arthur(process, settled);
+    #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-actions-test"))]
+    Line::new()
+        .s(b"DESKTOP arthur exited code=")
+        .n(match exit {
+            Ok(code) => code as u64,
+            Err(_) => u64::MAX,
+        })
+        .s(b"\n")
+        .emit();
     // OT-127 I0: Arthur's client is gone: it leaves its Workfield.
     #[cfg(feature = "desktop-workfield")]
     if let Err(code) = workfield::released(
@@ -3506,7 +3616,7 @@ mod apps {
 
     /// Deliver the reply owed to Arthur before a step that must follow it on
     /// his channel (his destroy's exit, a permission's lent cap). The other
-    /// clients keep their turns meanwhile; bounded by [`REPLY_NS`]. `Ok(false)`:
+    /// clients keep their turns meanwhile; bounded by [`REPLY_NS`]. `Ok(None)`:
     /// Arthur is hung or gone (his failure, contained by the caller); `Err` is
     /// the WM's own.
     pub fn settle_arthur(
@@ -3515,24 +3625,23 @@ mod apps {
         arthur_activator: Handle,
         arthur_pixels: &SharedPixels,
         input: Input,
-    ) -> Result<bool, i32> {
+    ) -> Result<Option<super::arthur_reply::Settled>, i32> {
         let Input {
             home_focus,
             escaped,
         } = input;
-        while arthur_owed() {
-            if let Err(why) = flush_arthur() {
-                log_client(why, ARTHUR, 0);
-                return Ok(false);
-            }
-            if !arthur_owed() {
-                break;
-            }
+        match super::arthur_reply::settle(REPLY_NS, || {
             turns(scene, apps, arthur_activator, arthur_pixels)?;
             serve_input(scene, apps, arthur_activator, home_focus, escaped)?;
             libneo::sys_sched_yield();
+            Ok(())
+        })? {
+            Ok(settled) => Ok(Some(settled)),
+            Err(why) => {
+                log_client(why, ARTHUR, 0);
+                Ok(None)
+            }
         }
-        Ok(true)
     }
 
     /// The WM's own input, for a wait that spans loop turns: the lock and
@@ -6919,6 +7028,9 @@ mod home {
         activator: Handle,
         session: Handle,
         intent: &[u8],
+        // Nothing is owed to Arthur: his reply can't be stranded behind the
+        // intent this sends (#138 re-check 4).
+        _settled: super::arthur_reply::Settled,
     ) -> Result<(), i32> {
         hand_over(
             &mut Steps {

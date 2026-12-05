@@ -335,7 +335,25 @@ const PERMISSION1: &[SerialScriptStep] = &[
     step(b"LOCK unlocked", b"\x80donestall\n"),
     step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"DESKTOP arthur done stall status=", P1),
-    step(b"LOCK unlocked", b"\x80stall\n"),
+    // #138 re-check 4 (Dexter 515): Esc's yield, whose reply Arthur takes
+    // 8 s late. The WM delivers it before Home's resume, serving the lock
+    // meanwhile; then Home resumes the same Arthur with `hi`.
+    step(b"LOCK unlocked", b"\x80yieldhold\n"),
+    step(b"DESKTOP arthur yield hold armed", &[PAUSE, 0x1b]),
+    step(
+        b"DESKTOP arthur ack hold armed op=yield",
+        &[PAUSE, HMP_SUPER_L],
+    ),
+    step(b"LOCK prompt=password", P1),
+    step(
+        b"DESKTOP arthur yield focus=home held=true",
+        typed!(b'h', b'i'),
+    ),
+    step(
+        b"DESKTOP home resume client=arthur intent_bytes=002",
+        &[PAUSE],
+    ),
+    step(b"DESKTOP arthur line=hi", b"\x80stall\n"),
     // #248 bounce F1: a header without its path; Super+L must still lock,
     // and the lock screen still unlock, while the WM waits for it.
     step(
@@ -443,9 +461,19 @@ const PERMISSION2: &[SerialScriptStep] = &[
     step(b"LOCK unlocked", b"\x80stallreply\n"),
     step(b"DESKTOP arthur reply stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"PERMISSION refused reason=undelivered", P1),
+    // #138 re-check 4 (Dexter 515): a destroy whose reply Arthur takes 8 s
+    // late, then his exit. The WM delivers it before it waits for the exit,
+    // serving the lock meanwhile; Home then launches a new Arthur.
+    step(b"LOCK unlocked", b"\x80quithold\n"),
+    step(
+        b"DESKTOP arthur ack hold armed op=destroy",
+        &[PAUSE, HMP_SUPER_L],
+    ),
+    step(b"LOCK prompt=password", P1),
+    step(b"DESKTOP arthur exited code=0", typed!(b'h', b'i')),
     // #138 re-check 3 (Chad): the done whose reply Arthur takes late, as in
     // boot 1.
-    step(b"LOCK unlocked", b"\x80donestall\n"),
+    step(b"DESKTOP arthur line=hi", b"\x80donestall\n"),
     step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"DESKTOP arthur done stall status=", P1),
 ];
@@ -1568,6 +1596,17 @@ fn arthur_permission(
             "LOCK prompt=password",
             "DESKTOP arthur done stall status=0",
             "LOCK unlocked failures=0",
+            // #138 re-check 4 (Dexter 515): the yield's reply is delivered
+            // before Home's resume, and the lock engages and draws while it
+            // is owed; Home then resumes the same Arthur.
+            "DESKTOP arthur yield hold armed",
+            "DESKTOP arthur ack hold armed op=yield",
+            "LOCK locked reason=sak",
+            "LOCK prompt=password",
+            "LOCK unlocked failures=0",
+            "DESKTOP arthur yield focus=home held=true",
+            "DESKTOP home resume client=arthur intent_bytes=002",
+            "DESKTOP arthur line=hi",
             // #248 bounce F1: a header without its path; the lock engages
             // and unlocks while the WM waits, then the request is refused.
             "DESKTOP arthur permission stall sent",
@@ -1860,6 +1899,16 @@ fn arthur_permission(
             "LOCK prompt=password",
             "PERMISSION refused reason=undelivered action=read path=/neofs/todo.txt",
             "LOCK unlocked failures=0",
+            // #138 re-check 4 (Dexter 515): the destroy's reply is delivered
+            // before the wait for Arthur's exit, and the lock engages and
+            // draws while it is owed; Home then launches a new Arthur.
+            "DESKTOP arthur ack hold armed op=destroy",
+            "LOCK locked reason=sak",
+            "LOCK prompt=password",
+            "LOCK unlocked failures=0",
+            "DESKTOP arthur destroy acked",
+            "DESKTOP arthur exited code=0",
+            "DESKTOP arthur line=hi",
             // #138 re-check 3 (Chad): the done's reply is owed, not waited
             // for: the lock engages and draws before Arthur takes it.
             "DESKTOP arthur done stall armed",

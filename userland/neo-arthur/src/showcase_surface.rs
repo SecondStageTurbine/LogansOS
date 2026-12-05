@@ -345,7 +345,11 @@ impl ArthurSurface {
                 identity: self.identity,
                 final_client_serial: self.client_serial,
             }),
-        ) || recv_reply(self.surface, OP_DESTROY_SURFACE, request_id)
+        ) || {
+            #[cfg(feature = "desktop-actions-probe")]
+            hold_ack(b"destroy");
+            false
+        } || recv_reply(self.surface, OP_DESTROY_SURFACE, request_id)
             .is_none_or(|reply| reply.status != 0)
         {
             return Err(42);
@@ -359,6 +363,22 @@ impl ArthurSurface {
     pub fn yield_focus(&mut self) -> Result<(), i32> {
         let request_id = self.next_request_id();
         let serial = self.client_serial.max(1);
+        #[cfg(feature = "desktop-actions-probe")]
+        if HOLD_ACK_NS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            use libneo::atrium_protocol::{OP_YIELD_FOCUS, YieldFocus};
+            let request = Request::Yield(YieldFocus {
+                identity: self.identity,
+                yield_serial: serial,
+            });
+            if !send_request(self.surface, request_id, request) {
+                return Err(46);
+            }
+            hold_ack(b"yield");
+            return match recv_reply(self.surface, OP_YIELD_FOCUS, request_id) {
+                Some(reply) if reply.status == 0 => Ok(()),
+                _ => Err(46),
+            };
+        }
         libneo::atrium_client::yield_focus(self.surface, request_id, self.identity, serial)
             .map_err(|_| 46)
     }
@@ -1187,6 +1207,30 @@ pub static HOLD_PATH_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 /// armed` first.
 #[cfg(feature = "desktop-actions-probe")]
 pub static HOLD_LEND_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// #138 re-check 4 (Dexter 515): the next yield or destroy waits this long
+/// after its request before taking the WM's reply (the reply is owed
+/// meanwhile, and the WM must deliver it before it leaves the session loop),
+/// and logs `DESKTOP arthur ack hold armed op=<op>` first.
+#[cfg(feature = "desktop-actions-probe")]
+pub static HOLD_ACK_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// [`HOLD_ACK_NS`]'s hold, taken once: whether there was one.
+#[cfg(feature = "desktop-actions-probe")]
+fn hold_ack(op: &[u8]) -> bool {
+    let hold = HOLD_ACK_NS.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if hold == 0 {
+        return false;
+    }
+    crate::stage_b_log_bytes(b"DESKTOP arthur ack hold armed op=");
+    crate::stage_b_log_bytes(op);
+    crate::stage_b_log_newline();
+    let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+    let until = now().saturating_add(hold);
+    while now() < until {
+        libneo::sys_sched_yield();
+    }
+    true
+}
 #[cfg(feature = "desktop-actions-probe")]
 pub static FLIP_IDENTITY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);

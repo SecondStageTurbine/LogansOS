@@ -689,9 +689,11 @@ mod test {
     /// re-check's lock leg (Chad 2): a kept cap, the lock, and a request sent
     /// behind it; and the re-check 2 leg: the lock while the WM waits for
     /// Arthur to take a lend (boot 1, Dexter D3) or a reply (boot 2, Chad 5);
-    /// and the re-check 3 leg, each boot: a done's reply Arthur takes late.
+    /// and the re-check 3 leg, each boot: a done's reply Arthur takes late;
+    /// and the re-check 4 leg: the lock while a yield's (boot 1) or a
+    /// destroy's (boot 2) reply is owed.
     #[cfg(feature = "arthur-actions-test")]
-    pub const UNLOCKS: u32 = 7;
+    pub const UNLOCKS: u32 = 8;
     #[cfg(any(
         feature = "lock-idle-test",
         feature = "lock-stall-test",
