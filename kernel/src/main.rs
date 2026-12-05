@@ -1195,5 +1195,13 @@ pub(crate) fn root_inherited_caps() -> alloc::vec::Vec<sched::process::Inherited
         handle: process::root_power_control_cap(),
         parent: None,
     });
+    // The `.arthur` gate (THINK §1.2): the every-tree ArthurStore, neo-init's
+    // alone. Last, so every cap above keeps its index. (`arthur-store`
+    // implies `cap-rooted-open`, so this function is compiled with it.)
+    #[cfg(feature = "arthur-store")]
+    caps.push(process::InheritedHandle {
+        handle: process::root_arthur_store_cap(),
+        parent: None,
+    });
     caps
 }

@@ -440,6 +440,16 @@ pub const SYS_INSTALL_LIST: u64 = 0x1C0;
 /// `Installer` cap; ENOSYS without `installer`.
 #[cfg(feature = "installer")]
 pub const SYS_INSTALL_RUN: u64 = 0x1C1;
+/// The `.arthur` gate (THINK §1.2, §1.7): `SYS_SPAWN_ARTHUR_STORE(name, len,
+/// handles, n)` → `SYS_SPAWN`'s return. `SYS_SPAWN` with exactly its
+/// arguments, plus a mint: the child also receives an `ArthurStore` bound to
+/// the one private tree its inherited directory caps lie in, at index `n`
+/// (after the inherited handles). `EPERM`, with nothing spawned, unless the
+/// caller holds the every-tree `ArthurStore` (condition 2) and the inherited
+/// private scopes name exactly one tree (condition 3). No tree argument: the
+/// tree is derived, never supplied. `ENOSYS` without `arthur-store`.
+#[cfg(feature = "arthur-store")]
+pub const SYS_SPAWN_ARTHUR_STORE: u64 = 0x1C2;
 /// `rtc-offset` (THINK-2026-11-02-time-zones §2.1):
 /// `SYS_CLOCK_CONFIRM_REALTIME(offset_s)`: the session confirms realtime as
 /// UTC, once (input-system authority).
@@ -1131,6 +1141,22 @@ extern "C" fn syscall_dispatch(
             None,
             #[cfg(feature = "pipe")]
             None,
+            #[cfg(feature = "arthur-store")]
+            false,
+        ),
+        #[cfg(feature = "arthur-store")]
+        SYS_SPAWN_ARTHUR_STORE => sys_spawn_impl(
+            a0 as *const u8,
+            a1 as usize,
+            a2 as *const u32,
+            a3 as usize,
+            #[cfg(feature = "mem-quota")]
+            None,
+            #[cfg(feature = "obj-quota")]
+            None,
+            #[cfg(feature = "pipe")]
+            None,
+            true,
         ),
         SYS_CHAN_CREATE => sys_chan_create_impl(),
         SYS_SEND => sys_send_impl(a0 as u32, a1, a2 as usize),
@@ -1470,6 +1496,8 @@ extern "C" fn syscall_dispatch(
             #[cfg(feature = "obj-quota")]
             None,
             Some(a4),
+            #[cfg(feature = "arthur-store")]
+            false,
         ),
         #[cfg(feature = "pipe")]
         SYS_STDIO_INFO => sys_stdio_info_impl(a0, a1 as usize),
@@ -2049,6 +2077,8 @@ fn sys_spawn_impl(
     #[cfg(feature = "obj-quota")] obj_budget: Option<u64>,
     // L1a.1 step 2b: `Some(word)` from `SYS_SPAWN_STDIO`.
     #[cfg(feature = "pipe")] stdio_word: Option<u64>,
+    // The `.arthur` gate: `true` from `SYS_SPAWN_ARTHUR_STORE` (THINK §1.2).
+    #[cfg(feature = "arthur-store")] mint_arthur: bool,
 ) -> i64 {
     if name_len == 0 || name_len > MAX_SPAWN_NAME_LEN {
         return EINVAL;
@@ -2182,6 +2212,31 @@ fn sys_spawn_impl(
     if !stdio_roles_ok(stdio_sel, &inherited) {
         return EINVAL;
     }
+    // The `.arthur` gate (THINK §1.2, §1.7 item 4): the mint, decided before
+    // anything is built, so a refusal leaves no child, no parent-side handle
+    // and no cap. Condition 2: the caller holds the every-tree cap (only the
+    // session root does). Condition 3: the inherited private scopes name one
+    // tree. The cap goes in after the inherited handles, at index `n`.
+    #[cfg(feature = "arthur-store")]
+    if mint_arthur {
+        let every = crate::arch::x86_64::without_interrupts(|| {
+            caller.handles.lock().holds_every_tree_arthur_store()
+        });
+        if !every {
+            return EPERM;
+        }
+        let scopes = inherited.iter().filter_map(|ih| match &ih.handle {
+            Handle::File { file, .. } => file.scope(),
+            _ => None,
+        });
+        match fs::private_tree_logic::mint_tree(scopes) {
+            Ok(tree) => inherited.push(InheritedHandle {
+                handle: process::bound_arthur_store_cap(tree),
+                parent: None,
+            }),
+            Err(_) => return EPERM,
+        }
+    }
     // The late-control stores the stdio only after the child can run.
     #[cfg(feature = "neo-test-pipe-stdio-late-control")]
     let (stdio_sel, late_sel) = (process::SpawnStdio::NONE, stdio_sel);
@@ -2287,6 +2342,8 @@ fn sys_spawn_budgeted_impl(
         None,
         #[cfg(feature = "pipe")]
         None,
+        #[cfg(feature = "arthur-store")]
+        false,
     )
 }
 
@@ -2319,6 +2376,8 @@ fn sys_spawn_budgeted2_impl(
         Some(obj_bytes),
         #[cfg(feature = "pipe")]
         None,
+        #[cfg(feature = "arthur-store")]
+        false,
     )
 }
 
