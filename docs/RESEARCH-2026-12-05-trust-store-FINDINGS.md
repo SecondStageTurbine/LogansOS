@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The public trust store, and how it stays current
 
-**Status:** sections 1-7 of 8 delivered; section 8 follows.
+**Status:** all 8 sections delivered.
 
 **Scope:** research only, per relay 559. This document answers what root list
 LogansOS should carry, how it stays current without an update service, what
@@ -1282,5 +1282,142 @@ otherwise.**
   `userland/libneo/src/lib.rs:2519-2530`
 - OT-85 wall-clock record: `docs/OPEN-THREADS.md`, the OT-85 row
 - NTS: `https://www.rfc-editor.org/rfc/rfc8915.txt`
+
+## 8. Recommendation, and what would prove it wrong
+
+### 8.1 The recommendation
+
+**Derive the store from Mozilla's `certdata.txt` ourselves, enforce the dates and
+constraints in a small verifier over `webpki`, and make TLS fail closed until the
+clock is confirmed.** Concretely:
+
+1. **Use `certdata.txt` as the source, not `webpki-roots`.** It is MPL-2.0, which is
+   already on the vendoring allow-list; it carries the trust bits, the distrust-after
+   dates, and the applied constraints; and a generator keeps them. `webpki-roots`
+   would need a PL decision to add CDLA-Permissive-2.0 to the allow-list, and even
+   then its dates are applied at crate-build time, not at verification. [S: sections
+   1.1, 1.2, 1.6]
+2. **Ship a small, versioned store format**: anchors, per-root trust bits, a
+   SPKI-keyed `distrust_after`, name constraints, a store version, `built_at`, and
+   `not_after`. The build-time store and the future signed update share one format
+   and one parser. [S: sections 2.5, 6.1]
+3. **Write a custom `ServerCertVerifier` over webpki**, using
+   `PathBuilder::with_path_verification` to reject an end entity whose `notBefore` is
+   later than its anchor's distrust date. webpki already enforces the name
+   constraints and the validity period. Do not pre-filter roots, because that breaks
+   certificates issued before the date. [S: sections 4.1, 4.3]
+4. **Make the clock a prerequisite, not an afterthought.** A production
+   `TimeProvider` returns `Some(now)` only when `SYS_CLOCK_REALTIME_STATUS` is true
+   and the reading is plausible; otherwise `None`, which rustls turns into
+   `FailedToGetCurrentTime` and a failed handshake. Remove `FixedTime` from the
+   production path and keep it behind a test feature. [S: sections 7.1, 7.4]
+5. **Give the store an expiry and a refusal mode** (rung 4), with a warning before
+   the hard date and an owner override. That is the staleness protection until a
+   signed update path exists. Use the trusted clock for the check, and report a clock
+   error as a clock error. [S: sections 2.3, 7.4]
+6. **Do the owner's private roots early** (rung 6), because they are the feature that
+   makes the store useful for a home server, and they exercise the same verifier,
+   constraints, and confirmation path. The `TrustStoreCap` and the separate
+   `owner.store` keep an update from erasing them. [S: section 5]
+7. **Add the signed update (rung 5) when OT-129 rung 2b lands.** Until then, rebuild
+   the image on the release cadence and keep the store's `not_after` short enough
+   that a stale image is visible. [S: sections 2.3, 6.6]
+8. **Defer revocation, and say so.** No live OCSP, no full CRL set, no CRLite
+   pipeline in the first store. Add a small signed emergency list when the update
+   channel exists, and never claim "revocation checked" before it is enforced. [S:
+   section 3.5]
+
+**What not to do:** do not ship `webpki-roots` without the licence decision; do not
+use the build time as a production clock; do not put roots in the vault; do not rely
+on `rustls-platform-verifier` on our own OS; do not pre-filter distrusted roots; do
+not turn on online OCSP.
+
+### 8.2 What would prove the recommendation wrong
+
+Each item is a named test with an observable outcome.
+
+**Falsifier 1 - `certdata.txt` cannot produce what the verifier needs.** If the
+generator cannot reproduce the trust bits, dates, and constraints (for example because
+the applied constraints live only in the CCADB report and not in `certdata.txt`), then
+the MPL-only path is incomplete. *Test:* generate from `certdata.txt`, generate from
+the CCADB report, and diff the two sets field by field. If the CCADB-only fields are
+load-bearing, the source becomes the CCADB data and the licence question returns.
+
+**Falsifier 2 - the webpki hook cannot carry the date without a fork.** If
+`with_path_verification` cannot see the end entity's `notBefore` (or cannot be reached
+from a rustls `ServerCertVerifier` without private APIs), the custom verifier requires
+more work than estimated. *Test:* a one-file spike that rejects a certificate issued
+after a known date and accepts one before it. If it needs a fork, the ladder's rung 3
+is wrong.
+
+**Falsifier 3 - the target clock cannot be trusted.** If the Zenbook's RTC is not
+seeded, or the confirm is unavailable in the mode the OS boots in, then TLS fails
+closed on real hardware and the store is useless there. *Test:* boot the target, read
+the status, and confirm. If the status never becomes true, a manual time-set path or
+NTP/NTS becomes a prerequisite of the store, not a later rung.
+
+**Falsifier 4 - the expiry mode bricks a machine.** If an image older than
+`not_after` refuses connections and the owner cannot discover or use the override,
+the policy is too harsh. *Test:* a year-old store with no network, an owner who does
+not know the override. If the result is a machine that cannot reach anything, soften
+the default (warn first, refuse only after a much longer grace).
+
+**Falsifier 5 - the signed update cannot land.** If OT-129 rung 2b is not ready, rung
+5 waits. *Test:* the availability of the signing key and the admission path. If they
+are far off, the fallback is rebuild-only plus expiry; if that is unacceptable for
+the product, the recommendation to ship a store without an update channel is wrong.
+
+**Falsifier 6 - the distrust policy rejects a site the owner needs.** A certificate
+issued after a distrusted root's date will be rejected. *Test:* a real site on the
+distrust list. If the owner needs it, the answer is a logged, explicit override, not
+a default acceptance; if overrides become the norm, the policy is unworkable.
+
+**Falsifier 7 - the owner flow is unusable.** If adding a home-server root takes more
+than a few steps or the confirm does not make the fingerprint legible, the feature
+will not be used, and the store remains vendor-only. *Test:* a first-time add of a
+constrained private root, observed end to end.
+
+**Falsifier 8 - a year-old image is not actually dangerous.** If the roots removed in
+the last year are ones no real site chains to, the urgency of the update path is
+lower. *Test:* take the actual 2026 and 2027 removal lists and check which are in the
+top-site chains. The counts (14 and 19 roots) suggest otherwise, but the test decides.
+
+**Falsifier 9 - the write-once confirm locks an owner out.** A mistaken confirm
+requires a restart. *Test:* confirm the wrong offset, then try to correct it without
+rebooting. If the only recovery is a restart, the UI must preview the resulting UTC
+time before confirming, and a re-confirm path should be considered.
+
+### 8.3 What this research does not settle
+
+- **The store's exact byte size and parse cost.** The raw `certdata.txt` is 1.4 MB;
+  the generated store's size and the verifier's per-handshake cost were not measured.
+  [U]
+- **The signing scheme and key management.** That is OT-129's signed-admission work;
+  this document assumes ML-DSA-87 and a pinned key but does not design the key
+  lifecycle. [S: the OT-129 decision; U for the lifecycle]
+- **The update channel.** A signed store file needs a transport and a policy; B-3 (the
+  read-only update system) is the likely home. [U]
+- **The target's RTC.** The Zenbook RTC proof is an open OT-85 item. [S: the OT-85
+  row]
+- **NTP/NTS.** No network time exists today; adding it is a separate rung with its own
+  trust question. [S: the time-zones THINK]
+- **The CDLA-Permissive-2.0 reading.** Whether the licence fits the project's
+  allow-list is a PL decision, not a legal opinion from this seat. [U]
+- **The UI design.** The flow in section 5 is a shape, not a mock-up.
+
+### 8.4 One-paragraph summary
+
+The store is a small, versioned, signed data file, not a certificate bundle: it
+carries Mozilla's trust bits, distrust-after dates, and name constraints, and the
+verifier enforces them. The Rust stack already has most of the machinery - webpki
+enforces name constraints and has a path-verification hook, rustls fails closed when
+the clock is absent, and the OS already has an RTC with a write-once UTC confirmation.
+What is missing is a generator from `certdata.txt`, a store format, a small custom
+verifier for the dates, a production clock provider that refuses to guess, an expiry
+and refusal policy, a signed update path, and the owner's private-root flow. Build the
+generator and the clock first, then the dates and constraints, then the expiry, then
+the owner's roots, and add the signed update when OT-129's admission work lands. The
+revocation story is honestly "not yet", with short-lived certificates shrinking the
+window until a revocation channel exists.
 
 <!-- APPEND-HERE -->
