@@ -614,6 +614,9 @@ const SCENARIO: &str = "desktop_apps_boot";
 /// OT-61 L5: the first page in a LogansOS window.
 #[cfg(feature = "neo-test-desktop-browser-boot")]
 const SCENARIO: &str = "desktop_browser_boot";
+/// OT-61 S4a: S3's page, with script, in the browser's window.
+#[cfg(feature = "neo-test-desktop-browser-script-boot")]
+const SCENARIO: &str = "desktop_browser_script_boot";
 #[cfg(feature = "neo-test-desktop-apps-fault-boot")]
 const SCENARIO: &str = "desktop_apps_fault_boot";
 /// L1a.3: the pointer session with the terminal window as a second client.
@@ -729,6 +732,8 @@ const DESKTOP_PASS: &str =
     "desktop_drag_cross_control_boot=ok view=home drag=probe_app damage=union";
 #[cfg(feature = "neo-test-desktop-browser-boot")]
 const DESKTOP_PASS: &str = "desktop_browser_boot=ok view=home clients=arthur,browser page=oracle_640x400 screen=hand_derived_frame";
+#[cfg(feature = "neo-test-desktop-browser-script-boot")]
+const DESKTOP_PASS: &str = "desktop_browser_script_boot=ok view=home clients=arthur,browser page=s3_640x400 script=servo_0.8.0 frames=f0,f1 screen=hand_derived_f1";
 #[cfg(feature = "neo-test-desktop-apps-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_boot=ok view=home clients=arthur,probe_app front=launch_then_sak_tab keys=front_client_only probe_app_end=with_session";
 #[cfg(feature = "neo-test-desktop-launch-chip-boot")]

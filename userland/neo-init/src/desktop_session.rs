@@ -4432,7 +4432,13 @@ mod apps {
         // threads can't take more than that, and an allocation past it
         // aborts the browser alone (exit 134), which the WM sees as the
         // client's death (ADR-073), not the session's.
+        #[cfg(not(feature = "browser-script"))]
         const BROWSER_BUDGET: u64 = 256 * 1024 * 1024;
+        // OT-61 S4a (D3): the browser with script runs S3's engine
+        // (SpiderMonkey, Servo's script and layout threads, WebRender on
+        // SWGL), which S3's probes ran under 512 MiB.
+        #[cfg(feature = "browser-script")]
+        const BROWSER_BUDGET: u64 = 512 * 1024 * 1024;
         let spawned =
             libneo::sys_spawn_budgeted("browser", &[session_client, runtime], BROWSER_BUDGET);
         let _ = libneo::sys_close(libneo::FileHandle(runtime.0));

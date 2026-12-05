@@ -1293,6 +1293,11 @@ neo-test-desktop-apps-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", 
 # kernel-rng: std's HashMap RandomState; mem-quota: the browser's own
 # bounded frame account (SYS_SPAWN_BUDGETED, 256 MiB, neo-init).
 neo-test-desktop-browser-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "browser-runtime", "kernel-rng", "mem-quota"]
+# OT-61 S4a: the same session, with the browser running S3's page with script
+# (Servo 0.8.0's script thread and layout, WebRender on SWGL) in its window.
+# The kernel side is L5's; the userland stages a different browser
+# (docs/THINK-2026-12-05-ot61-s4-into-the-window.md).
+neo-test-desktop-browser-script-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "browser-runtime", "kernel-rng", "mem-quota"]
 neo-test-desktop-apps-fault-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 # L1a.3: the DS-1 session with the terminal window as a second client
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §8): the apps kernel plus the
