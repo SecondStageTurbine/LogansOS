@@ -255,6 +255,26 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_stays_inside_its_fenced_buffer() {
+        // Review 508 on #168: a FencedDmaAddr of 8 bytes in the arena's last
+        // page; submit(addr, 4096) must be refused, submit(addr, 8) names
+        // that page only.
+        assert_eq!(transfer_buffers(8, 0x7f87_f000, 4096), None);
+        assert_eq!(
+            transfer_buffers(8, 0x7f87_f000, 8),
+            Some([0x7f87_f000, 0, 0, 0, 0])
+        );
+        // Exactly the fenced length is allowed; one byte more is not.
+        assert_eq!(
+            transfer_buffers(0x1000, 0x0012_3000, 0x1000),
+            Some([0x0012_3000, 0, 0, 0, 0])
+        );
+        assert_eq!(transfer_buffers(0x1000, 0x0012_3000, 0x1001), None);
+        // A fenced buffer bigger than a qTD's reach still caps at five pages.
+        assert_eq!(transfer_buffers(0x10000, 0x0012_3000, 0x5001), None);
+    }
+
+    #[test]
     fn sixty_four_bit_layout() {
         // qtd_next, qtd_altnext, qtd_status, buffer[5], buffer_hi[5]:
         // 3 + 5 = 8 dwords = 0x20 before the high words; 13 dwords = 0x34.

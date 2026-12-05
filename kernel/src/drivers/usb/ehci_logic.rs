@@ -424,6 +424,18 @@ pub const fn qtd_buffers(addr: u32, len: u32) -> Option<[u32; 5]> {
     Some(out)
 }
 
+/// The buffer words for a transfer of `len` bytes into a fenced buffer of
+/// `fenced_len` bytes at `addr`: `None` when the transfer would run past the
+/// fenced buffer (review 508 on #168: `submit(addr, 4096)` on an 8-byte
+/// witness) or past one qTD's reach. Every word it returns names a page
+/// inside the fenced span.
+pub const fn transfer_buffers(fenced_len: u64, addr: u32, len: u32) -> Option<[u32; 5]> {
+    if len as u64 > fenced_len {
+        return None;
+    }
+    qtd_buffers(addr, len)
+}
+
 // --- Timing (trap E5 and the handoff) ----------------------------------------
 
 /// Port reset is held this long (USB 2.0 §7.1.7.5: at least 10 ms from a
