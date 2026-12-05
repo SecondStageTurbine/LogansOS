@@ -333,7 +333,11 @@ fn resolved_features(exclude: &[&str]) -> BTreeSet<String> {
     command
         .current_dir(repo_root())
         .args(["tree", "--workspace", "--prefix", "none", "-f", "{p}|{f}"])
-        .args(["--locked", "--offline"]);
+        // Not `--offline`: resolving the whole workspace reads the manifest
+        // of every package in the lockfile, and a build that excludes the
+        // kernel has not fetched them all. `--locked` keeps the answer
+        // fixed; the crates come from the same registry the build uses.
+        .arg("--locked");
     for name in exclude {
         command.args(["--exclude", name]);
     }
