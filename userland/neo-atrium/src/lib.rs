@@ -212,7 +212,13 @@ pub mod wide;
 // its KATs (a feature-only test step would put the PR on the full tier).
 #[cfg(any(test, feature = "workfield"))]
 pub mod workfield;
+// OT-127 I4: one hue per app chip, clear of the colours that carry meaning.
+// Also in the test build.
+#[cfg(any(test, feature = "app-hues"))]
+pub mod app_hues;
 
+#[cfg(test)]
+mod app_hues_tests;
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
 #[cfg(test)]
