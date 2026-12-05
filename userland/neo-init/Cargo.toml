@@ -480,6 +480,9 @@ exit-codes-test = []
 # `neo-test-audio-hda-playback`): the ABI refusals, then the 2.000 s tone
 # program through the public syscalls, then close and revoke.
 audio-playback-test = []
+# OT-126 rung 1B: the recovery fixture (underflow, STOP/restart, exit while
+# running; the kernel's `neo-test-audio-hda-recovery`).
+audio-recovery-test = []
 # Dexter #187 item 3a: the mount_authority scenario.
 mount-authority-test = []
 # The `.arthur` gate's scenario (arthur_store_gate).

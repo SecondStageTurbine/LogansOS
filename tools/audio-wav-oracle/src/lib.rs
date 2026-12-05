@@ -322,5 +322,101 @@ pub fn check(bytes: &[u8]) -> Result<Report, String> {
     })
 }
 
+/// A program of the recovery cell, generated here independently of the
+/// guest's asset: `round(4096 sin(2 pi f n / 48000))` per channel (silent
+/// when `f` is 0), 24,000 frames, with a 240-frame linear ramp at both ends
+/// (floor division, as the design's integer program specifies).
+pub fn recovery_program(left_hz: u32, right_hz: u32) -> Vec<(i16, i16)> {
+    const N: i64 = 24_000;
+    const RAMP: i64 = 240;
+    let tone = |hz: u32, n: i64| -> i64 {
+        if hz == 0 {
+            return 0;
+        }
+        let phase = 2.0 * core::f64::consts::PI * hz as f64 * n as f64 / RATE as f64;
+        (4096.0 * phase.sin()).round() as i64
+    };
+    (0..N)
+        .map(|n| {
+            let e = if n < RAMP {
+                n
+            } else if n >= N - RAMP {
+                N - 1 - n
+            } else {
+                RAMP
+            };
+            let l = (tone(left_hz, n) * e).div_euclid(RAMP) as i16;
+            let r = (tone(right_hz, n) * e).div_euclid(RAMP) as i16;
+            (l, r)
+        })
+        .collect()
+}
+
+/// What the recovery cell captured of each program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub frames: usize,
+    pub b_frames: usize,
+    pub d_frames: usize,
+}
+
+/// The recovery cell's schedule (design §4.3): A (1 kHz left) whole, then a
+/// prefix of B (1.5 kHz right) of 9,600..=14,400 frames, then C (1.5 kHz
+/// left, 1 kHz right) whole, then a prefix of D (both tones) of at most
+/// 9,600 frames; only silence between them and after. Anything else (a
+/// replayed period, B resuming after C, a missing tail) fails.
+pub fn check_recovery(bytes: &[u8]) -> Result<RecoveryReport, String> {
+    let (l, r) = parse(bytes)?;
+    let frames: Vec<(i16, i16)> = l.into_iter().zip(r).collect();
+    let a = recovery_program(1000, 0);
+    let b = recovery_program(0, 1500);
+    let c = recovery_program(1500, 1000);
+    let d = recovery_program(1000, 1500);
+    let mut pos = 0;
+    // Each program's frame 0 is silent (the ramp starts at 0), so a
+    // program is found at its first non-silent frame, frame 1.
+    let skip_silence = |pos: &mut usize| {
+        while *pos < frames.len() && frames[*pos] == (0, 0) {
+            *pos += 1;
+        }
+    };
+    let matched = |pos: usize, p: &[(i16, i16)]| -> usize {
+        frames[pos..]
+            .iter()
+            .zip(&p[1..])
+            .take_while(|(x, y)| x == y)
+            .count()
+    };
+    let mut take = |name: &str, p: &[(i16, i16)], min: usize, max: usize| {
+        skip_silence(&mut pos);
+        let n = matched(pos, p);
+        // Frames heard, counting the silent frame 0.
+        let heard = n + 1;
+        if n == 0 || heard < min || heard > max {
+            return Err(format!(
+                "program {name} at frame {pos}: {heard} frames match, want {min}..={max}"
+            ));
+        }
+        pos += n;
+        Ok(heard)
+    };
+    take("A", &a, 24_000, 24_000)?;
+    let b_frames = take("B", &b, 9_600, 14_400)?;
+    take("C", &c, 24_000, 24_000)?;
+    let d_frames = take("D", &d, 1, 9_600)?;
+    skip_silence(&mut pos);
+    if pos != frames.len() {
+        return Err(format!(
+            "non-silent audio at frame {pos} after D (of {})",
+            frames.len()
+        ));
+    }
+    Ok(RecoveryReport {
+        frames: frames.len(),
+        b_frames,
+        d_frames,
+    })
+}
+
 #[cfg(test)]
 mod tests;

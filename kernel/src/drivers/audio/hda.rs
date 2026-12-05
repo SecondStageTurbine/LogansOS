@@ -1041,6 +1041,15 @@ pub fn start_service() {
 extern "C" fn service_thread() -> ! {
     loop {
         nap(SERVICE_TICKS);
+        // The recovery cell's missed-service injection: one long nap, as a
+        // starved service thread would take.
+        #[cfg(feature = "neo-test-audio-hda-recovery")]
+        {
+            let stall = DEBUG_STALL_TICKS.swap(0, Ordering::AcqRel);
+            if stall != 0 {
+                nap(stall);
+            }
+        }
         let mut guard = CTRL.lock();
         if let Some(ctrl) = guard.as_mut()
             && state() == State::Running
@@ -1373,7 +1382,7 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     if sdsts & bit::SD_STS_FIFOE != 0 {
         slot.queue.note_overrun();
     }
-    if slot.queue.state() != abi::State::Running {
+    if !slot.queue.hardware_running() {
         return false;
     }
     let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
@@ -1689,6 +1698,22 @@ pub fn debug_read_vendor(cad: u8) -> Result<u32, Stage> {
 }
 
 /// The storm seam: one interrupt-handler pass, callable in a tight loop.
+/// The recovery cell's seams (design §4.3, underflow row): a FIFO error as
+/// the controller would report it, and a service pass that comes late
+/// enough that the ring could have lapped.
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+static DEBUG_STALL_TICKS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+pub fn debug_inject_fifo_error() {
+    IRQ_SDSTS.fetch_or(bit::SD_STS_FIFOE, Ordering::AcqRel);
+}
+
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+pub fn debug_stall_service(ticks: u64) {
+    DEBUG_STALL_TICKS.store(ticks, Ordering::Release);
+}
+
 #[cfg(feature = "neo-test-audio-hda-storm")]
 pub fn debug_simulate_isr_pass() {
     handle_interrupt();

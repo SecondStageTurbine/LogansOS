@@ -914,6 +914,8 @@ const SCENARIO: &str = "rtl8125_vtd";
 const SCENARIO: &str = "audio_hda_codec_identity";
 #[cfg(feature = "neo-test-audio-hda-playback")]
 const SCENARIO: &str = "audio_hda_playback";
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+const SCENARIO: &str = "audio_hda_recovery";
 #[cfg(feature = "neo-test-audio-hda-no-iommu")]
 const SCENARIO: &str = "audio_hda_no_iommu";
 #[cfg(feature = "neo-test-audio-hda-no-vtd")]
@@ -1763,6 +1765,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-off",
     feature = "neo-test-iwl-be211-absent",
     feature = "neo-test-audio-hda-playback",
+    feature = "neo-test-audio-hda-recovery",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
@@ -4643,6 +4646,112 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             fail("audio_playback_periods");
         }
         pass("audio_playback=ran refusals=ok program=96000 revoke=ok teardowns=2");
+    }
+
+    // OT-126 rung 1B, design §4.3: neo-init's recovery legs (xtask checks
+    // the WAV), then the exit with D running must have torn the stream down;
+    // then two injected faults on a kernel-held stream of silence.
+    #[cfg(feature = "neo-test-audio-hda-recovery")]
+    {
+        use crate::drivers::audio::abi_logic as abi;
+        use crate::drivers::audio::{hda, stream};
+        let exit_code = _ipc_smoke();
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        let settle = |pred: &dyn Fn(&hda::PlaybackReport) -> bool| {
+            let mut r = hda::playback_report();
+            for _ in 0..100 {
+                if pred(&r) {
+                    break;
+                }
+                crate::sched::tick_sleep::sleep_ticks(1);
+                r = hda::playback_report();
+            }
+            r
+        };
+        // The exit ended D's authority; the service stopped it.
+        let report = settle(&|r| !r.open);
+        serial_println!(
+            "[ kernel ] audio-recovery: code={} open={} starts={} stops={} teardowns={} kills={} converter_running={} laps_lost={}",
+            exit_code,
+            report.open,
+            report.starts,
+            report.stops,
+            report.teardowns,
+            stream::kills(),
+            report.converter_running,
+            report.laps_lost
+        );
+        if exit_code != 0 {
+            fail("audio_recovery_fixture");
+        }
+        if report.open || report.converter_running || report.teardowns != 1 || stream::kills() != 1
+        {
+            fail("audio_recovery_exit_teardown");
+        }
+        // A, B, C and D each started once.
+        if report.starts != 4 {
+            fail("audio_recovery_starts");
+        }
+
+        // Injected faults, on a stream of silence the kernel holds.
+        let cfg = abi::Config {
+            rate_hz: 48_000,
+            channels: 2,
+            period_frames: 480,
+            period_count: 4,
+        };
+        let obj = hda::open(cfg).unwrap_or_else(|_| fail("audio_recovery_kernel_open"));
+        let silence = [0u8; 1920];
+        for _ in 0..4 {
+            if hda::write(&obj, &silence) != Ok(480) {
+                fail("audio_recovery_kernel_write");
+            }
+        }
+        if hda::control(&obj, abi::ACTION_START).is_err() {
+            fail("audio_recovery_kernel_start");
+        }
+        // A FIFO error is counted, and nothing stops.
+        hda::debug_inject_fifo_error();
+        crate::sched::tick_sleep::sleep_ticks(3);
+        if hda::query(&obj, abi::QUERY_OVERRUNS) != Ok(1) {
+            fail("audio_recovery_fifo_error_not_counted");
+        }
+        // Keep it fed, then make one service pass come 6 ticks late: the
+        // ring could have lapped, so the stream stops as an underrun rather
+        // than refill a period the controller may be reading.
+        for _ in 0..4 {
+            let _ = hda::write(&obj, &silence);
+        }
+        let laps_before = hda::playback_report().laps_lost;
+        hda::debug_stall_service(6);
+        let after = settle(&|r| r.laps_lost > laps_before && !r.converter_running);
+        if after.laps_lost != laps_before + 1 || after.converter_running {
+            fail("audio_recovery_lap_not_caught");
+        }
+        if hda::query(&obj, abi::QUERY_STATE) != Ok(abi::State::Xrun as u64)
+            || hda::query(&obj, abi::QUERY_UNDERRUNS) != Ok(1)
+        {
+            fail("audio_recovery_lap_state");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_recovery_quarantined");
+        }
+        hda::abandon(&obj);
+        let end = settle(&|r| !r.open);
+        if end.open || end.converter_running {
+            fail("audio_recovery_kernel_teardown");
+        }
+        pass(
+            "audio_recovery=ran a=underrun b=stopped c=underrun d=exit-teardown fifo=counted lap=caught",
+        );
     }
 
     // Socket teardown: neo-init's legs (exit, kill, revoke) each retake the
