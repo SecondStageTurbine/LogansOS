@@ -12,7 +12,11 @@ use alloc::vec::Vec;
 
 use arthur_view_core::{Entry, Kind, Scope, outcome};
 
+use crate::layout::Rect;
+use crate::material::Mode;
+use crate::scene::BaseScene;
 use crate::undo_trail::{BeadState, Trail, undid_line};
+use crate::workfield::{Surface, Workfield, handle};
 
 fn e(kind: Kind, out: u8, turn: u64, log_seq: u64, action: u16, path: &str) -> Entry {
     Entry {
@@ -179,4 +183,177 @@ fn another_turn_and_unrecorded_actions_are_never_armed() {
 fn the_undo_bead_counts_steps() {
     assert_eq!(undid_line(1), "you undid 1 step");
     assert_eq!(undid_line(2), "you undid 2 steps");
+}
+
+// The trail drawn on the Workfield (OT-127 I2): the 1080p Lens desktop with
+// turn 4's Workfield open, its five steps as beads.
+
+fn scene_with_turn4() -> BaseScene {
+    let mut scene = BaseScene::with_lens(1920, 1080, 640, 400, Mode::Glass).unwrap();
+    assert!(scene.set_lens(true));
+    let wf = Workfield {
+        turn: 4,
+        intent: String::from("tidy my notes"),
+        trail: ["read", "write", "list", "write", "write"]
+            .iter()
+            .map(|s| String::from(*s))
+            .collect(),
+        undo_note: String::from("drag back to undo"),
+        members: vec![Surface::client(0, 0), Surface::Lens],
+    };
+    assert!(scene.open_workfield(wf));
+    scene.take_workfield_damage();
+    scene
+}
+
+fn paint(scene: &BaseScene) -> Vec<u32> {
+    let mut buf = vec![0u32; 1920 * 1080];
+    scene.paint(&mut buf, 1920, true);
+    buf
+}
+
+fn bead(scene: &BaseScene, i: usize) -> (usize, usize) {
+    scene.workfield_geometry().unwrap().bead(i, 5)
+}
+
+fn at(buf: &[u32], (x, y): (usize, usize)) -> (u32, u32, u32) {
+    let c = buf[y * 1920 + x];
+    ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
+}
+
+#[test]
+fn no_marks_draws_the_i0_trail_bit_for_bit() {
+    let mut scene = scene_with_turn4();
+    let plain = paint(&scene);
+    scene.set_trail_marks(4, None);
+    assert!(paint(&scene) == plain);
+    let t = Trail::of_turn(&entries(), 4);
+    scene.set_trail_marks(4, Some(t.marks()));
+    assert!(paint(&scene) != plain);
+    scene.set_trail_marks(4, None);
+    assert!(
+        paint(&scene) == plain,
+        "clearing the marks restores the I0 trail"
+    );
+    // Marks for another turn draw nothing on this one.
+    scene.set_trail_marks(5, Some(t.marks()));
+    assert!(paint(&scene) == plain);
+}
+
+#[test]
+fn setting_marks_damages_the_trail_only() {
+    let mut scene = scene_with_turn4();
+    let trail = scene.workfield_geometry().unwrap().trail;
+    let t = Trail::of_turn(&entries(), 4);
+    scene.set_trail_marks(4, Some(t.marks()));
+    assert_eq!(scene.take_workfield_damage(), vec![trail]);
+    scene.set_trail_marks(4, Some(t.marks()));
+    assert!(
+        scene.take_workfield_damage().is_empty(),
+        "unchanged: no damage"
+    );
+    scene.set_trail_marks(9, Some(t.marks()));
+    assert!(
+        scene.take_workfield_damage().is_empty(),
+        "another turn's marks: this trail is untouched"
+    );
+}
+
+/// Bead 1 is armed (a warm shadow around it), bead 4 used (hollow), bead 0
+/// plain. With the handle back at bead 1, bead 1 is previewed (dimmer).
+#[test]
+fn armed_used_previewed_and_the_handle_each_show() {
+    let mut scene = scene_with_turn4();
+    let plain = paint(&scene);
+    let mut t = Trail::of_turn(&entries(), 4);
+    scene.set_trail_marks(4, Some(t.marks()));
+    let now = paint(&scene);
+    // The warm shadow: 9 px right of the armed bead's centre, outside the
+    // bead, redder than the plain trail there.
+    let (bx, by) = bead(&scene, 1);
+    let (r0, _, _) = at(&plain, (bx + 9, by));
+    let (r1, _, _) = at(&now, (bx + 9, by));
+    assert!(r1 > r0 + 30, "no undo shadow: red {r0} -> {r1}");
+    // The used bead is hollow: its centre is far less blue than a plain one.
+    let (_, _, b_plain) = at(&plain, bead(&scene, 4));
+    let (_, _, b_used) = at(&now, bead(&scene, 4));
+    assert!(
+        b_used + 60 < b_plain,
+        "used bead not hollow: {b_plain} -> {b_used}"
+    );
+    // A plain bead is unchanged.
+    assert_eq!(at(&plain, bead(&scene, 0)), at(&now, bead(&scene, 0)));
+    // The handle at "now", after the last bead.
+    let g = scene.workfield_geometry().unwrap().clone();
+    let h_now = handle(&g, 5, 5);
+    assert_eq!(h_now, (bead(&scene, 4).0 + 18, by));
+    let (hr, hg, hb) = at(&now, h_now);
+    assert!(hr > 200 && hg > 200 && hb > 200, "no handle at now");
+    // Back twice: the handle stands between beads 0 and 1, and bead 1 is
+    // previewed: its centre is dimmer than at now.
+    t.back();
+    t.back();
+    scene.set_trail_marks(4, Some(t.marks()));
+    let back = paint(&scene);
+    let h_back = handle(&g, 5, 1);
+    assert_eq!(h_back.0, (bead(&scene, 0).0 + bead(&scene, 1).0) / 2);
+    let (hr, _, _) = at(&back, h_back);
+    assert!(hr > 200, "no handle between beads 0 and 1");
+    let (_, _, b_now) = at(&now, bead(&scene, 1));
+    let (_, _, b_back) = at(&back, bead(&scene, 1));
+    assert!(
+        b_back + 20 < b_now,
+        "previewed bead not dimmed: {b_now} -> {b_back}"
+    );
+    assert!(at(&back, h_now).0 < 200, "the handle left now");
+}
+
+#[test]
+fn a_damage_repaint_of_the_trail_matches_a_full_paint() {
+    let mut scene = scene_with_turn4();
+    let mut t = Trail::of_turn(&entries(), 4);
+    t.back();
+    scene.set_trail_marks(4, Some(t.marks()));
+    scene.take_workfield_damage();
+    let full = paint(&scene);
+    let mut pieces = vec![0u32; 1920 * 1080];
+    scene.paint(&mut pieces, 1920, true);
+    let trail = scene.workfield_geometry().unwrap().trail;
+    let halves = [
+        Rect::new(trail.x, trail.y, trail.w / 2, trail.h),
+        Rect::new(
+            trail.x + trail.w / 2,
+            trail.y,
+            trail.w - trail.w / 2,
+            trail.h,
+        ),
+    ];
+    for h in halves {
+        for y in h.y..h.bottom() {
+            for x in h.x..h.right() {
+                pieces[y * 1920 + x] = 0;
+            }
+        }
+        scene.paint_rect(&mut pieces, 1920, true, h);
+    }
+    assert!(full == pieces);
+}
+
+/// `NEO_ATRIUM_UNDO_PREVIEW=out.ppm cargo test -p neo-atrium --lib --
+/// --ignored undo_preview`: turn 4's Workfield with the handle back two
+/// steps, as a PPM.
+#[test]
+#[ignore = "host preview: writes a PPM only when NEO_ATRIUM_UNDO_PREVIEW is set"]
+fn undo_preview() {
+    extern crate std;
+    let Ok(path) = std::env::var("NEO_ATRIUM_UNDO_PREVIEW") else {
+        return;
+    };
+    let mut scene = scene_with_turn4();
+    let mut t = Trail::of_turn(&entries(), 4);
+    t.back();
+    t.back();
+    scene.set_trail_marks(4, Some(t.marks()));
+    let buf = paint(&scene);
+    crate::tests::write_ppm(&path, &buf, 1920, 1080);
 }

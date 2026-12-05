@@ -37,9 +37,10 @@ confirm-glass = ["dep:arthur-view-core"]
 # (`src/grants_panel.rs`). Off: no code; the scene bit for bit. The WM rung
 # that opens it (Super+G, a chip click) and calls Seat L's revoke comes later.
 grants-panel = ["dep:arthur-view-core"]
-# OT-127 I2a: the undo trail as a model (`src/undo_trail.rs`): beads from
-# Seat L's view model, the handle, the preview and the undo plan. Off: no code.
-undo-trail = ["dep:arthur-view-core"]
+# OT-127 I2a: the undo trail (`src/undo_trail.rs`): beads from Seat L's view
+# model, the handle, the preview and the undo plan, drawn on the Workfield's
+# trail (`BaseScene::set_trail_marks`). Off: no code, the I0 trail bit for bit.
+undo-trail = ["workfield", "dep:arthur-view-core"]
 
 [dependencies]
 # Exact-area corner coverage (sqrt/asin) and the focus-light distance field.
