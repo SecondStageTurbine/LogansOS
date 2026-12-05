@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Intel HD Audio controller driver, rung 1A (OT-126): containment and the
+//! Intel HD Audio controller driver (OT-126). Rung 1A: containment and the
 //! command transport. It binds one supported controller, proves its DMA is
 //! contained, resets it, starts the command rings, and reads each codec's
-//! identity through them. No stream runs, nothing plays, and there is no
-//! process interface: those are later rungs.
+//! identity through them. Rung 1B: the codec's playback route (configured
+//! muted at bring-up), one output stream over a fixed four-period ring, and
+//! the calls the audio syscalls make ([`open`], [`write`], [`control`],
+//! [`query`]). Capture is never started.
 //!
 //! **Kill-switch.** Compiled only under `audio-hda`; off, nothing here exists.
 //!
@@ -57,8 +59,11 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use x86_64::VirtAddr;
 use x86_64::instructions::port::Port;
 
+use super::abi_logic as abi;
 use super::admit_logic::Refusal;
+use super::codec_logic as codec;
 use super::hda_logic::{self as logic, Hw, Stage, bit, reg};
+use super::stream::AudioStream;
 use crate::drivers::block::DmaBuffer;
 use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::drivers::pci::{self, Device, PciBar};
@@ -73,10 +78,24 @@ const PCI_COMMAND: u8 = 0x04;
 /// Pages asked of the arena if no earlier driver reserved it.
 const ARENA_PAGES: u64 = 64;
 /// One page each for the CORB (1 KiB used), the RIRB (2 KiB) and the buffer
-/// descriptor list (4 KiB at 256 entries). The design's budget is 16 pages a
+/// descriptor list (4 KiB at 256 entries), and two for the playback ring
+/// (four 1,920-byte periods, 7,680 bytes). The design's budget is 16 pages a
 /// controller.
 const RING_PAGE: usize = 4096;
-pub const DMA_PAGES: u64 = 3;
+const PCM_BYTES: usize = 7680;
+const PERIOD_BYTES: u32 = 1920;
+const PERIODS: usize = 4;
+pub const DMA_PAGES: u64 = 5;
+
+/// The playback stream's tag on the link (1..=15; not a descriptor index).
+const STREAM_TAG: u8 = 1;
+/// The stream format word: 48 kHz, 16-bit, stereo (design §1.2).
+const STREAM_FORMAT: u16 = 0x0011;
+/// Service passes this many ticks apart (30 ms or more) may have let the
+/// controller lap the ring, so a stream that saw one stops as an underrun
+/// rather than guess which period is safe to refill (design §1.3). With a
+/// 10 ms tick, a gap between 20 and 30 ms is not caught by this check.
+const LAP_TICKS: u64 = 4;
 
 /// Controllers this rung binds: `(vendor, device)`. Others are reported and
 /// left alone; a class match alone is not enough (an HDMI audio function has
@@ -462,8 +481,13 @@ struct Controller {
     bdl: Option<Arc<DmaBuffer>>,
     corb_addr: FencedDmaAddr,
     rirb_addr: FencedDmaAddr,
-    #[allow(dead_code)] // programmed by the stream path (the DMA-fault cell today)
     bdl_addr: FencedDmaAddr,
+    /// The playback ring the descriptor list points at.
+    pcm: Option<Arc<DmaBuffer>>,
+    #[allow(dead_code)] // read back by the gate
+    pcm_addr: FencedDmaAddr,
+    /// The playback route and the stream on it; `None` when no route.
+    play: Option<Playback>,
     transport: logic::Transport,
     codecs: Vec<logic::CodecId>,
     irq_mode: IrqMode,
@@ -589,6 +613,7 @@ impl Controller {
             return;
         }
         let stopped = self.stop_engines();
+        self.fail_stream();
         let held = self.held_pages();
         QUARANTINED_PAGES.store(held, Ordering::Release);
         set_state(State::Quarantined);
@@ -603,10 +628,11 @@ impl Controller {
     }
 
     fn held_pages(&self) -> u64 {
-        [&self.corb, &self.rirb, &self.bdl]
+        [&self.corb, &self.rirb, &self.bdl, &self.pcm]
             .iter()
-            .filter(|b| b.is_some())
-            .count() as u64
+            .filter_map(|b| b.as_ref())
+            .map(|b| b.len().div_ceil(RING_PAGE) as u64)
+            .sum()
     }
 
     /// One bounded line of state, printed from thread context only.
@@ -758,17 +784,28 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
     let admitted = admit(dev).map_err(Refused::Dma)?;
 
     // 5. The spans, each fenced whole.
-    let alloc = || DmaBuffer::alloc_in_arena(RING_PAGE).ok();
-    let (Some(corb), Some(rirb), Some(bdl)) = (alloc(), alloc(), alloc()) else {
-        return Err(Refused::Dma(Refusal::ArenaUnset));
-    };
-    let (Some(corb_addr), Some(rirb_addr), Some(bdl_addr)) = (
-        fence_span(&corb, RING_PAGE),
-        fence_span(&rirb, RING_PAGE),
-        fence_span(&bdl, RING_PAGE),
+    let alloc = |len| DmaBuffer::alloc_in_arena(len).ok();
+    let (Some(corb), Some(rirb), Some(bdl), Some(pcm)) = (
+        alloc(RING_PAGE),
+        alloc(RING_PAGE),
+        alloc(RING_PAGE),
+        alloc(PCM_BYTES),
     ) else {
         return Err(Refused::Dma(Refusal::ArenaUnset));
     };
+    let (Some(corb_addr), Some(rirb_addr), Some(bdl_addr), Some(pcm_addr)) = (
+        fence_span(&corb, RING_PAGE),
+        fence_span(&rirb, RING_PAGE),
+        fence_span(&bdl, RING_PAGE),
+        fence_span(&pcm, PCM_BYTES),
+    ) else {
+        return Err(Refused::Dma(Refusal::ArenaUnset));
+    };
+    // The playback descriptor list: four periods, each interrupting on
+    // completion. Written once; never changed while a stream runs.
+    if !write_playback_bdl(&bdl, pcm_addr, gcap.ok64) {
+        return Err(Refused::Dma(Refusal::ArenaUnset));
+    }
 
     // 6. Reset, then the rings, then (and only then) bus mastering.
     let present = logic::controller_reset(&mut hw)?;
@@ -804,6 +841,9 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
         corb_addr,
         rirb_addr,
         bdl_addr,
+        pcm: Some(pcm),
+        pcm_addr,
+        play: None,
         transport,
         codecs: Vec::new(),
         irq_mode,
@@ -859,6 +899,31 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
                 *CTRL.lock() = Some(ctrl);
                 return Ok(());
             }
+        }
+    }
+    // 9. The playback route, configured muted. No route is not a failure:
+    //    the controller runs, and opening a stream says ENODEV.
+    match ctrl.discover_route() {
+        Ok(play) => {
+            serial_println!(
+                "audio-hda: route cad={} pin={:#04x} device={} dac={:#04x} hops={} amps={} sd={} eapd={}",
+                play.cad,
+                play.route.pin,
+                play.route.pin_device,
+                play.route.dac,
+                play.route.hops.len(),
+                play.amps.len(),
+                play.sd_index,
+                play.route.pin_eapd
+            );
+            ctrl.play = Some(play);
+        }
+        Err(why) => {
+            if state() == State::Quarantined {
+                *CTRL.lock() = Some(ctrl);
+                return Ok(());
+            }
+            serial_println!("audio-hda: route none ({})", why);
         }
     }
     ctrl.seen_answered = ctrl.transport.answered;
@@ -943,8 +1008,12 @@ fn service_pass(ctrl: &mut Controller) {
         drained = logic::drain_idle(&mut bus, &mut ctrl.transport);
     }
     let answered = ctrl.transport.answered;
-    let progress = drained > 0 || answered != ctrl.seen_answered;
+    let played = playback_pass(ctrl);
+    let progress = drained > 0 || answered != ctrl.seen_answered || played;
     ctrl.seen_answered = answered;
+    if state() != State::Running {
+        return;
+    }
 
     match ctrl.gate.observe(delta, progress) {
         logic::ServiceVerdict::Idle => {}
@@ -998,11 +1067,14 @@ pub fn stop() -> State {
     if state() != State::Running {
         return state();
     }
-    if ctrl.stop_engines() {
+    let stopped = ctrl.stop_engines();
+    ctrl.fail_stream();
+    if stopped {
         MMIO.store(0, Ordering::Release);
         ctrl.corb = None;
         ctrl.rirb = None;
         ctrl.bdl = None;
+        ctrl.pcm = None;
         set_state(State::Stopped);
         serial_println!(
             "audio-hda: stopped bus_master={} pages_held=0",
@@ -1012,6 +1084,537 @@ pub fn stop() -> State {
         ctrl.quarantine("stop-timeout");
     }
     state()
+}
+
+// --- playback (rung 1B) ---------------------------------------------------------------------
+
+/// The playback route and its one stream slot.
+struct Playback {
+    cad: u8,
+    route: codec::Route,
+    amps: Vec<(u8, bool, u8, u8)>,
+    /// The first output stream descriptor: its register offset and index.
+    sd: usize,
+    sd_index: u8,
+    slot: Option<Slot>,
+}
+
+/// The one open stream (design §3.1: one active playback stream).
+struct Slot {
+    obj: Arc<AudioStream>,
+    queue: abi::Queue,
+    staging: alloc::boxed::Box<abi::ByteRing<{ abi::STAGING_BYTES }>>,
+    last_tick: u64,
+}
+
+static STREAM_STARTS: AtomicU64 = AtomicU64::new(0);
+static STREAM_STOPS: AtomicU64 = AtomicU64::new(0);
+static TEARDOWNS: AtomicU64 = AtomicU64::new(0);
+static PERIODS_PLAYED: AtomicU64 = AtomicU64::new(0);
+static LAPS_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Write the four playback descriptors into the list. Each period starts on
+/// a 128-byte boundary (1,920 = 15 x 128) inside the fenced span.
+fn write_playback_bdl(bdl: &DmaBuffer, pcm: FencedDmaAddr, ok64: bool) -> bool {
+    let base = pcm.phys();
+    let buffers: Vec<(u64, u32)> = (0..PERIODS)
+        .map(|i| (base + (i as u64) * PERIOD_BYTES as u64, PERIOD_BYTES))
+        .collect();
+    let Ok(geometry) = logic::bdl_geometry(&buffers, 4, ok64) else {
+        return false;
+    };
+    if geometry.cbl as usize != PCM_BYTES || geometry.lvi as usize != PERIODS - 1 {
+        return false;
+    }
+    for (i, &(addr, len)) in buffers.iter().enumerate() {
+        let entry = logic::bdl_entry_bytes(addr, len, true);
+        // SAFETY: the list span is owned by this driver, HHDM-mapped, and
+        // four 16-byte entries fit its page; the controller is not running
+        // any stream yet.
+        unsafe { core::ptr::copy_nonoverlapping(entry.as_ptr(), bdl.as_mut_ptr().add(i * 16), 16) };
+    }
+    fence(Ordering::Release);
+    true
+}
+
+impl Controller {
+    fn get_param(&mut self, cad: u8, nid: u8, param: u8) -> Result<u32, &'static str> {
+        let word = logic::verb12(cad, nid, logic::VERB_GET_PARAMETER, param).ok_or("bad-field")?;
+        self.verb(word).map_err(|_| "verb-failed")
+    }
+
+    fn send_all(&mut self, words: &[u32]) -> Result<(), &'static str> {
+        for &w in words {
+            self.verb(w).map_err(|_| "verb-failed")?;
+        }
+        Ok(())
+    }
+
+    /// Read the first audio function group's widgets, choose the route and
+    /// configure it muted, on stream tag 1 at 48 kHz/16-bit/stereo.
+    fn discover_route(&mut self) -> Result<Playback, &'static str> {
+        let Some((cad, afg)) = self
+            .codecs
+            .iter()
+            .find_map(|c| c.audio_fg.map(|fg| (c.cad, fg)))
+        else {
+            return Err("no-audio-function-group");
+        };
+        let afg_pcm = self.get_param(cad, afg, codec::param::PCM)?;
+        let afg_amp_out = self.get_param(cad, afg, codec::param::AMP_OUT_CAP)?;
+        let afg_amp_in = self.get_param(cad, afg, codec::param::AMP_IN_CAP)?;
+        let nodes = self.get_param(cad, afg, logic::PARAM_SUB_NODE_COUNT)?;
+        let (start, count) = logic::sub_nodes(nodes).ok_or("malformed-node-count")?;
+        let mut widgets = Vec::new();
+        for i in 0..count {
+            let Some(nid) = start.checked_add(i).filter(|&n| n <= logic::MAX_NID) else {
+                break;
+            };
+            let caps = self.get_param(cad, nid, codec::param::AUDIO_WIDGET_CAP)?;
+            let kind = codec::WidgetType::decode(caps);
+            let mut w = codec::Widget {
+                nid,
+                caps,
+                pin_caps: 0,
+                config: 0,
+                pcm: 0,
+                amp_out: 0,
+                amp_in: 0,
+                conn: Vec::new(),
+            };
+            if kind == codec::WidgetType::Pin {
+                w.pin_caps = self.get_param(cad, nid, codec::param::PIN_CAP)?;
+                let word = logic::verb12(cad, nid, codec::verb::GET_CONFIG_DEFAULT, 0)
+                    .ok_or("bad-field")?;
+                w.config = self.verb(word).map_err(|_| "verb-failed")?;
+            }
+            if kind == codec::WidgetType::AudioOut && caps & codec::wcap::FORMAT_OVERRIDE != 0 {
+                w.pcm = self.get_param(cad, nid, codec::param::PCM)?;
+            }
+            if caps & codec::wcap::AMP_OVERRIDE != 0 {
+                w.amp_out = self.get_param(cad, nid, codec::param::AMP_OUT_CAP)?;
+                w.amp_in = self.get_param(cad, nid, codec::param::AMP_IN_CAP)?;
+            }
+            if caps & codec::wcap::CONN_LIST != 0 {
+                let len = self.get_param(cad, nid, codec::param::CONN_LIST_LEN)?;
+                let (long, n) = codec::conn_list_len(len);
+                if !long && (n as usize) <= codec::MAX_CONNECTIONS {
+                    let mut responses = Vec::new();
+                    for index in (0..n).step_by(4) {
+                        let word = logic::verb12(cad, nid, codec::verb::GET_CONNECTION_LIST, index)
+                            .ok_or("bad-field")?;
+                        responses.push(self.verb(word).map_err(|_| "verb-failed")?);
+                    }
+                    // A list that doesn't decode leaves the widget unconnected.
+                    w.conn = codec::expand_conn_list(len, &responses).unwrap_or_default();
+                }
+            }
+            widgets.push(w);
+        }
+        let route = codec::find_route(&widgets, afg_pcm).map_err(|e| match e {
+            codec::RouteError::NoOutputPin => "no-output-pin",
+            codec::RouteError::NoDac => "no-dac",
+        })?;
+        let amps = codec::route_amps(&widgets, &route, afg_amp_out, afg_amp_in);
+        let words =
+            codec::setup_verbs(cad, afg, &widgets, &route, &amps, STREAM_FORMAT, STREAM_TAG)
+                .ok_or("bad-field")?;
+        self.send_all(&words)?;
+        let sd_index = self.gcap.output_index(0).ok_or("no-output-stream")?;
+        let sd = self
+            .gcap
+            .stream_offset(sd_index)
+            .ok_or("no-output-stream")?;
+        Ok(Playback {
+            cad,
+            route,
+            amps,
+            sd,
+            sd_index,
+            slot: None,
+        })
+    }
+
+    /// Program the output descriptor (stopped) with the fenced list.
+    fn program_stream(&mut self, play: &Playback) -> Result<(), Stage> {
+        let setup = logic::StreamSetup {
+            tag: STREAM_TAG,
+            format: STREAM_FORMAT,
+            geometry: logic::BdlGeometry {
+                cbl: PCM_BYTES as u32,
+                lvi: (PERIODS - 1) as u16,
+            },
+            bdl_base: self.bdl_addr.phys(),
+        };
+        logic::stream_program(&mut RegsOnly(self.regs), play.sd, setup, self.gcap.ok64)
+    }
+
+    /// Fill one ring period: `frames` staged frames, then silence.
+    fn fill_period(&self, slot: &mut Slot, refill: abi::Refill) {
+        let Some(pcm) = self.pcm.as_ref() else {
+            return;
+        };
+        let mut period = [0u8; PERIOD_BYTES as usize];
+        let want = refill.frames as usize * 4;
+        let got = slot.staging.pop_into(&mut period[..want]);
+        debug_assert_eq!(got, want);
+        let off = refill.period * PERIOD_BYTES as usize;
+        // SAFETY: the PCM span is owned by this driver, HHDM-mapped, and
+        // `off + 1920` is inside its 7,680 bytes. The controller is not
+        // fetching this period: it was just completed, or the stream is
+        // stopped.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                period.as_ptr(),
+                pcm.as_mut_ptr().add(off),
+                PERIOD_BYTES as usize,
+            )
+        };
+        // The samples are in memory before the controller can reach them.
+        fence(Ordering::Release);
+    }
+
+    fn mute(&mut self, play: &Playback, mute: bool) -> bool {
+        match codec::amp_verbs(play.cad, &play.amps, mute) {
+            Some(words) => self.send_all(&words).is_ok(),
+            None => false,
+        }
+    }
+
+    fn hw_start(&mut self, play: &Playback) {
+        let regs = self.regs;
+        regs.w8(play.sd + reg::SD_STS, bit::SD_STS_RW1C);
+        IRQ_SDSTS.store(0, Ordering::Release);
+        self.intctl |= 1 << play.sd_index;
+        if self.irq_mode == IrqMode::Msi {
+            regs.w32(reg::INTCTL, self.intctl);
+        }
+        self.mute(play, false);
+        regs.w8(
+            play.sd + reg::SD_CTL0,
+            bit::SD_CTL_RUN | bit::SD_CTL_IOCE | bit::SD_CTL_FEIE | bit::SD_CTL_DEIE,
+        );
+        STREAM_STARTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stop the converter's stream and mute the route. False if the stream
+    /// did not read back stopped.
+    fn hw_stop(&mut self, play: &Playback) -> bool {
+        let stopped = logic::stream_stop(&mut RegsOnly(self.regs), play.sd);
+        self.intctl &= !(1 << play.sd_index);
+        self.mute(play, true);
+        STREAM_STOPS.fetch_add(1, Ordering::Relaxed);
+        stopped
+    }
+
+    /// Stop and forget the slot: staging and the ring are cleared. A stream
+    /// that won't stop quarantines the controller (its spans are kept).
+    fn teardown(&mut self, play: &mut Playback) {
+        let Some(mut slot) = play.slot.take() else {
+            return;
+        };
+        let stopped = self.hw_stop(play);
+        slot.staging.clear();
+        if let Some(pcm) = self.pcm.as_ref() {
+            // SAFETY: as in `fill_period`; the stream is stopped.
+            unsafe { core::ptr::write_bytes(pcm.as_mut_ptr(), 0, PCM_BYTES) };
+        }
+        TEARDOWNS.fetch_add(1, Ordering::Relaxed);
+        serial_println!(
+            "audio-hda: stream gen={} closed stopped={} completed={}",
+            slot.obj.generation(),
+            stopped,
+            slot.queue.query(abi::QUERY_COMPLETED_FRAMES).unwrap_or(0)
+        );
+        if !stopped {
+            // The ring may still be reachable: keep every span.
+            self.quarantine("stream-stop-timeout");
+        }
+    }
+
+    /// The controller stopped or was quarantined: the open stream fails.
+    fn fail_stream(&mut self) {
+        if let Some(slot) = self.play.as_mut().and_then(|p| p.slot.as_mut()) {
+            slot.queue.fail();
+            slot.staging.clear();
+        }
+    }
+}
+
+/// The service's playback step. Returns whether the stream made progress.
+fn playback_pass(ctrl: &mut Controller) -> bool {
+    let Some(mut play) = ctrl.play.take() else {
+        return false;
+    };
+    let progress = playback_step(ctrl, &mut play);
+    if ctrl.play.is_none() {
+        ctrl.play = Some(play);
+    }
+    progress
+}
+
+fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
+    let Some(slot) = play.slot.as_ref() else {
+        return false;
+    };
+    if !slot.obj.alive() {
+        ctrl.teardown(play);
+        return true;
+    }
+    let sdsts = IRQ_SDSTS.swap(0, Ordering::AcqRel) | ctrl.regs.r8(play.sd + reg::SD_STS);
+    if sdsts & bit::SD_STS_DESE != 0 {
+        // The controller could not fetch a descriptor: never guess.
+        ctrl.quarantine("stream-descriptor-error");
+        return false;
+    }
+    let Some(slot) = play.slot.as_mut() else {
+        return false;
+    };
+    if sdsts & bit::SD_STS_FIFOE != 0 {
+        slot.queue.note_overrun();
+    }
+    if slot.queue.state() != abi::State::Running {
+        return false;
+    }
+    let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    let elapsed = now.wrapping_sub(slot.last_tick);
+    slot.last_tick = now;
+    if elapsed >= LAP_TICKS {
+        slot.queue.lap_lost();
+        LAPS_LOST.fetch_add(1, Ordering::Relaxed);
+        ctrl.hw_stop(play);
+        return true;
+    }
+    let lpib = ctrl.regs.r32(play.sd + reg::SD_LPIB);
+    let current = ((lpib / PERIOD_BYTES) as usize).min(PERIODS - 1);
+    let mut done = (current + PERIODS - slot.queue.next_period()) % PERIODS;
+    let mut played = false;
+    while done > 0 {
+        done -= 1;
+        let Some(slot) = play.slot.as_mut() else {
+            break;
+        };
+        match slot.queue.period_done() {
+            Some(abi::Step::Refill(r)) => {
+                ctrl.fill_period(slot, r);
+                PERIODS_PLAYED.fetch_add(1, Ordering::Relaxed);
+                played = true;
+            }
+            Some(abi::Step::StopUnderrun) => {
+                PERIODS_PLAYED.fetch_add(1, Ordering::Relaxed);
+                ctrl.hw_stop(play);
+                return true;
+            }
+            None => break,
+        }
+    }
+    played
+}
+
+/// Why a stream call failed, before it becomes an errno.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CallError {
+    /// No controller running, or no playback route: ENODEV.
+    NoDevice,
+    /// Another stream is open: EBUSY.
+    Busy,
+    /// This stream's authority ended (closed or revoked): EBADF.
+    Gone,
+    Abi(abi::AbiError),
+}
+
+fn with_slot<R>(
+    obj: &AudioStream,
+    f: impl FnOnce(&mut Controller, &mut Playback) -> Result<R, CallError>,
+) -> Result<R, CallError> {
+    let mut guard = CTRL.lock();
+    let ctrl = guard.as_mut().ok_or(CallError::NoDevice)?;
+    let mut play = ctrl.play.take().ok_or(CallError::NoDevice)?;
+    let result = match play.slot.as_ref() {
+        Some(slot) if core::ptr::eq(Arc::as_ptr(&slot.obj), obj) && obj.alive() => {
+            if state() == State::Running {
+                f(ctrl, &mut play)
+            } else {
+                // The controller stopped under the stream: it reads FAILED.
+                Err(CallError::NoDevice)
+            }
+        }
+        _ => Err(CallError::Gone),
+    };
+    if ctrl.play.is_none() {
+        ctrl.play = Some(play);
+    }
+    result
+}
+
+/// Open the one playback stream for a validated configuration. The caller
+/// installs the handle; if that fails it calls [`abandon`].
+pub fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
+    let mut guard = CTRL.lock();
+    let ctrl = guard.as_mut().ok_or(CallError::NoDevice)?;
+    if state() != State::Running {
+        return Err(CallError::NoDevice);
+    }
+    let mut play = ctrl.play.take().ok_or(CallError::NoDevice)?;
+    let result = (|| {
+        if let Some(slot) = play.slot.as_ref() {
+            if slot.obj.alive() {
+                return Err(CallError::Busy);
+            }
+            // Dead but not yet torn down by the service: do it now.
+            ctrl.teardown(&mut play);
+            if state() != State::Running {
+                return Err(CallError::NoDevice);
+            }
+        }
+        ctrl.program_stream(&play)
+            .map_err(|_| CallError::NoDevice)?;
+        let obj = Arc::new(AudioStream::new());
+        play.slot = Some(Slot {
+            obj: obj.clone(),
+            queue: abi::Queue::new(cfg),
+            staging: alloc::boxed::Box::new(abi::ByteRing::new()),
+            last_tick: 0,
+        });
+        serial_println!("audio-hda: stream gen={} opened", obj.generation());
+        Ok(obj)
+    })();
+    if ctrl.play.is_none() {
+        ctrl.play = Some(play);
+    }
+    result
+}
+
+/// The handle never made it into a table: end the stream now.
+pub fn abandon(obj: &AudioStream) {
+    obj.kill();
+    let mut guard = CTRL.lock();
+    if let Some(ctrl) = guard.as_mut()
+        && let Some(mut play) = ctrl.play.take()
+    {
+        if play
+            .slot
+            .as_ref()
+            .is_some_and(|s| core::ptr::eq(Arc::as_ptr(&s.obj), obj))
+        {
+            ctrl.teardown(&mut play);
+        }
+        if ctrl.play.is_none() {
+            ctrl.play = Some(play);
+        }
+    }
+}
+
+/// Publish `pcm` (whole frames, at most one period, already copied out of
+/// the caller's memory) into the stream's staging. Returns frames taken.
+pub fn write(obj: &AudioStream, pcm: &[u8]) -> Result<u32, CallError> {
+    with_slot(obj, |_ctrl, play| {
+        let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
+        let frames = (pcm.len() / 4) as u32;
+        let free = slot.queue.free_frames();
+        if frames == 0 {
+            return Ok(0);
+        }
+        if free == 0 {
+            return Err(CallError::Abi(abi::AbiError::Again));
+        }
+        let n = frames.min(free);
+        let bytes = &pcm[..n as usize * 4];
+        let queue = &mut slot.queue;
+        let staging = &mut slot.staging;
+        // Revalidated inside the publish window: a revoke that returned
+        // first wins, and one that starts now waits for this copy.
+        obj.publish(|| {
+            let pushed = staging.push(bytes);
+            debug_assert_eq!(pushed, bytes.len());
+            queue.commit_write(n);
+        })
+        .ok_or(CallError::Gone)?;
+        Ok(n)
+    })
+}
+
+/// START or STOP.
+pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
+    abi::control_action(action).map_err(CallError::Abi)?;
+    with_slot(obj, |ctrl, play| {
+        let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
+        if action == abi::ACTION_START {
+            let plan = slot.queue.start().map_err(CallError::Abi)?;
+            let Some(plan) = plan else {
+                return Ok(());
+            };
+            for r in plan {
+                ctrl.fill_period(slot, r);
+            }
+            slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+            // The descriptor was reset at open or by the last stop.
+            if ctrl.program_stream(play).is_err() {
+                if let Some(slot) = play.slot.as_mut() {
+                    slot.queue.fail();
+                }
+                return Err(CallError::NoDevice);
+            }
+            ctrl.hw_start(play);
+        } else {
+            slot.queue.stop();
+            slot.staging.clear();
+            if !ctrl.hw_stop(play) {
+                ctrl.quarantine("stream-stop-timeout");
+                return Err(CallError::NoDevice);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `audio_query`.
+pub fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
+    let mut guard = CTRL.lock();
+    let ctrl = guard.as_mut().ok_or(CallError::NoDevice)?;
+    let slot = ctrl
+        .play
+        .as_ref()
+        .and_then(|p| p.slot.as_ref())
+        .filter(|s| core::ptr::eq(Arc::as_ptr(&s.obj), obj) && obj.alive())
+        .ok_or(CallError::Gone)?;
+    // A stream whose controller stopped still answers: it reads FAILED.
+    slot.queue.query(selector).map_err(CallError::Abi)
+}
+
+/// What the playback cells read back.
+#[derive(Copy, Clone, Debug, Default)]
+#[allow(dead_code)] // gate-consumed
+pub struct PlaybackReport {
+    pub route: Option<(u8, u8)>,
+    pub open: bool,
+    pub starts: u64,
+    pub stops: u64,
+    pub teardowns: u64,
+    pub periods: u64,
+    pub laps_lost: u64,
+    pub converter_running: bool,
+}
+
+#[allow(dead_code)] // gate-consumed
+pub fn playback_report() -> PlaybackReport {
+    let guard = CTRL.lock();
+    let mut r = PlaybackReport {
+        starts: STREAM_STARTS.load(Ordering::Relaxed),
+        stops: STREAM_STOPS.load(Ordering::Relaxed),
+        teardowns: TEARDOWNS.load(Ordering::Relaxed),
+        periods: PERIODS_PLAYED.load(Ordering::Relaxed),
+        laps_lost: LAPS_LOST.load(Ordering::Relaxed),
+        ..Default::default()
+    };
+    if let Some(ctrl) = guard.as_ref()
+        && let Some(play) = ctrl.play.as_ref()
+    {
+        r.route = Some((play.route.pin, play.route.dac));
+        r.open = play.slot.is_some();
+        r.converter_running = ctrl.regs.r8(play.sd + reg::SD_CTL0) & bit::SD_CTL_RUN != 0;
+    }
+    r
 }
 
 // --- gate seams ----------------------------------------------------------------------------

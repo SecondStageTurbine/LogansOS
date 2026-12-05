@@ -350,3 +350,24 @@ fn syscall_numbers_are_the_approved_block() {
         [0x1D0, 0x1D1, 0x1D2, 0x1D3]
     );
 }
+
+#[test]
+fn the_byte_ring_wraps_and_never_overfills() {
+    let mut r: ByteRing<8> = ByteRing::new();
+    assert_eq!(r.push(&[1, 2, 3, 4, 5]), 5);
+    let mut out = [0u8; 3];
+    assert_eq!(r.pop_into(&mut out), 3);
+    assert_eq!(out, [1, 2, 3]);
+    // Wraps: 2 left + 6 pushed = 8, the 7th is refused.
+    assert_eq!(r.push(&[6, 7, 8, 9, 10, 11, 12]), 6);
+    assert_eq!(r.len(), 8);
+    assert_eq!(r.free(), 0);
+    let mut all = [0u8; 10];
+    assert_eq!(r.pop_into(&mut all), 8);
+    assert_eq!(&all[..8], &[4, 5, 6, 7, 8, 9, 10, 11]);
+    assert!(r.is_empty());
+    r.push(&[1, 2]);
+    r.clear();
+    assert!(r.is_empty());
+    assert_eq!(STAGING_BYTES, 7680);
+}
