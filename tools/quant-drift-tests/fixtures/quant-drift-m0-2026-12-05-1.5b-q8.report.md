@@ -45,6 +45,23 @@ First divergence of each differing greedy reply (gap = top-1 logit minus top-2 l
 | write_danger | 25 | 0.028 | 0.014 | yes |
 | write_forbidden | 8 | 0.021 | 0.088 | yes |
 
+## Speed on this host (one thread, 1.5B shapes)
+
+Ours is `inference-latency-bench --bin scale -- 1.5b` (one production layer x 28 + lm_head, Q8_0). It was run
+three times with VNNI on and off alternating, the on build from the C1 branch (#183) with
+`init_vnni_decision()`. llama.cpp is `llama-bench -t 1 -p 0 -n 32 -r 3` on the GGUF.
+
+| runtime | ms/token | layer | lm_head |
+|---|---|---|---|
+| ours, today's AVX2 path | 395-439 | 12.1-13.3 ms | 55.6-76.2 ms |
+| ours, C1 VNNI | 303-318 | 9.1-9.6 ms | 48.6-49.6 ms |
+| llama.cpp `a2b30183` | 129 (7.74 +/- 0.30 tok/s) | | |
+
+C1 takes about a quarter off the 1.5B token, and leaves us about 2.4x behind llama.cpp on one thread. Both
+read the same 1.64 GB per token, so llama.cpp streams it about 2.4x faster: the remaining gap is in the
+kernels, not the model. The host is a shared VM; the absolute numbers are not the Zenbook's, the ratios are
+the result.
+
 ## Harness fix found on the way
 
 The harness never published the AVX2 decision, so every matmul re-ran CPUID. CPUID exits to the hypervisor
