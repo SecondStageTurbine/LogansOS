@@ -24,35 +24,46 @@ fn parity_totals() {
     let t = totals(&items).unwrap();
     // boot only: lmac 164 + umac 125 + iml 4 (13944 B) = 293
     assert_eq!(t.boot_only_pages, 293);
-    // runtime: paging 181 + pnvm 9 + ctxt 1 + scratch 1 + prph info 1
-    //   + cmdq tfd 8 + first-tb 2 + byte-count 2 + cmd buffers 64
-    //   + rx rings 41 (8192*16 + 8192*4 + 4 = 163844 B) + rx buffers 8192 = 8502
-    assert_eq!(t.runtime_pages, 8502);
-    assert_eq!(t.peak_pages, 8795); // 34.4 MiB
-    // one buddy block: next power of two of 8795 is 16384 pages = 64 MiB
+    // runtime, non-RX: paging 181 + pnvm 9 + ctxt 1 + scratch 1 + prph info 1
+    //   + cmdq tfd 8 + first-tb 2 + byte-count 2 + cmd buffers 64 = 269
+    // RX, one queue: rings 41 pages (8192*16 + 8192*4 + 4 = 163844 B)
+    //   + buffers 8191 + 6 (the reference allocator's extra) = 8197
+    assert_eq!(Config::PARITY.rx_buffers(), 8197);
+    assert_eq!(t.runtime_pages, 269 + 41 + 8197); // 8507
+    assert_eq!(t.peak_pages, 8800); // 34.4 MiB
+    // one buddy block: next power of two of 8800 is 16384 pages = 64 MiB
     assert_eq!(arena_order(t.peak_pages), Some(14));
 }
 
 #[test]
-fn small_rx_totals() {
-    let items = first_rungs(&PINNED_FW, &Config::SMALL_RX);
-    let t = totals(&items).unwrap();
-    // as parity, but rx rings 3 pages (512*20 + 4 = 10244 B) and 512 buffers
-    assert_eq!(t.runtime_pages, 8502 - 41 - 8192 + 3 + 512);
-    assert_eq!(t.peak_pages, 1077); // 4.2 MiB
+fn reference_upper_bound_totals() {
+    // 16 RX queues: 16 ring sets of 41 pages, buffers 8191 + 16 * 6 = 8287
+    let t = totals(&first_rungs(&PINNED_FW, &Config::PARITY_16Q)).unwrap();
+    assert_eq!(Config::PARITY_16Q.rx_buffers(), 8287);
+    assert_eq!(t.runtime_pages, 269 + 16 * 41 + 8287); // 9212
+    assert_eq!(t.peak_pages, 9505);
+    assert_eq!(arena_order(t.peak_pages), Some(14)); // still 64 MiB
+}
+
+#[test]
+fn small_rx_totals_conditional() {
+    // CONDITIONAL (trap R5): only if the firmware is shown to accept 512.
+    let t = totals(&first_rungs(&PINNED_FW, &Config::SMALL_RX_CONDITIONAL)).unwrap();
+    // rings 3 pages (512*20 + 4 = 10244 B), buffers 511 + 6 = 517
+    assert_eq!(t.runtime_pages, 269 + 3 + 517); // 789
+    assert_eq!(t.peak_pages, 1082); // 4.2 MiB
     assert_eq!(arena_order(t.peak_pages), Some(11)); // 2048 pages = 8 MiB
 }
 
 #[test]
 fn todays_arena_is_far_too_small() {
     // xhci.rs initialises the one shared arena first, at 128 pages (512 KiB).
-    // Even the BE211's boot image alone (293 pages) does not fit: the arena
-    // has to be sized for the sum of its drivers before this driver can load.
-    let items = first_rungs(&PINNED_FW, &Config::SMALL_RX);
+    // Even the BE211's boot image alone (293 pages) does not fit.
+    let items = first_rungs(&PINNED_FW, &Config::PARITY);
     assert_eq!(
         place(0x1_0000_0000, 128 * PAGE, &items, true, |_| {}),
         Err(LedgerError::TooSmall {
-            need_pages: 1077,
+            need_pages: 8800,
             have_pages: 128
         })
     );
@@ -60,7 +71,7 @@ fn todays_arena_is_far_too_small() {
 
 #[test]
 fn placement_checks_every_buffer() {
-    let items = first_rungs(&PINNED_FW, &Config::SMALL_RX);
+    let items = first_rungs(&PINNED_FW, &Config::SMALL_RX_CONDITIONAL);
     // an 8 MiB arena at 6 GiB: everything placed, nothing crosses
     let mut n = 0u64;
     let mut last = 0u64;
@@ -72,7 +83,7 @@ fn placement_checks_every_buffer() {
     })
     .unwrap();
     // 164 + 125 + 181 one-page section slots, 10 single buffers, 512 rx buffers
-    assert_eq!(n, 470 + 10 + 512);
+    assert_eq!(n, 470 + 10 + 517);
     assert_eq!(totals(&items).unwrap().buffers, n);
 }
 
