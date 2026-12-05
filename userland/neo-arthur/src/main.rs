@@ -525,6 +525,42 @@ pub extern "C" fn _start() -> ! {
     sys_exit(run())
 }
 
+/// OT-133: the size in bytes of the model file Arthur will load, when its
+/// directory can be looked into (his scope may not reach it: then `None`).
+#[cfg(all(
+    feature = "arthur-compositor",
+    any(not(feature = "agentic-actions"), feature = "arthur-real-vocab")
+))]
+fn model_bytes(backend: &SyscallBackend) -> Option<u64> {
+    let path = backend.active_model_entry().path;
+    let (dir, name) = path.rsplit_once('/')?;
+    let dir =
+        libneo::sys_open(dir, libneo::OPEN_ROOT_TEMPORARY, libneo::FileRights::LOOKUP).ok()?;
+    let mut out = [0u8; libneo::stat_at::LEN];
+    let r = libneo::sys_stat_at(dir, name.as_bytes(), &mut out);
+    let _ = libneo::sys_close(dir);
+    if r < 0 {
+        return None;
+    }
+    libneo::stat_at::StatAt::decode(&out)
+        .filter(|stat| {
+            matches!(
+                stat.kind,
+                libneo::stat_at::Kind::Regular | libneo::stat_at::Kind::Model
+            )
+        })
+        .map(|stat| stat.size)
+}
+
+/// Without a model registry, no size to report.
+#[cfg(all(
+    feature = "arthur-compositor",
+    not(any(not(feature = "agentic-actions"), feature = "arthur-real-vocab"))
+))]
+fn model_bytes(_backend: &SyscallBackend) -> Option<u64> {
+    None
+}
+
 #[cfg_attr(feature = "arthur-compositor", allow(unreachable_code))]
 fn run() -> i32 {
     #[cfg(feature = "arthur-memory-encryption")]
@@ -540,8 +576,16 @@ fn run() -> i32 {
     };
     #[cfg(feature = "arthur-compositor")]
     {
+        // OT-133: `G` carries the size of the model he is about to load, when
+        // he can learn it, so the WM bounds the load to it; a bare `G`
+        // otherwise (the WM then allows for a large model).
+        let ready = model_bytes(&backend).map(libneo::arthur_ready::encode_ready);
+        let ready: &[u8] = match &ready {
+            Some(sized) => sized,
+            None => &[libneo::arthur_ready::READY],
+        };
         if showcase_logic::output_route(true, true) != showcase_logic::OutputRoute::G1ClientSurface
-            || sys_send(CONVERSATION, b"G") != 1
+            || sys_send(CONVERSATION, ready) != ready.len() as i64
         {
             return 35;
         }
