@@ -3602,8 +3602,8 @@ fn sys_model_load_impl(path_ptr: *const u8, path_len: usize, flags: u32) -> i64 
 
 /// `sys_model_load` after the user copy.
 fn model_load_path(proc: &alloc::sync::Arc<process::Process>, path: &str, flags: u32) -> i64 {
-    #[cfg(feature = "system-store")]
-    if let Err(e) = system_store_check(proc, path) {
+    #[cfg(any(feature = "system-store", feature = "arthur-store"))]
+    if let Err(e) = private_tree_check(proc, path) {
         return e;
     }
     // OT-66 K1a: a model load names a root-form path (a boot module, a
@@ -6697,6 +6697,8 @@ fn ipc_lookup(
             Handle::Installer { .. } => Err(EBADF),
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => Err(EBADF),
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { .. } => Err(EBADF),
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => Err(EBADF),
             #[cfg(feature = "power-cap")]
@@ -6750,6 +6752,8 @@ fn channel_lookup(
             Handle::Installer { .. } => Err(EBADF),
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => Err(EBADF),
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { .. } => Err(EBADF),
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => Err(EBADF),
             #[cfg(feature = "power-cap")]
@@ -6819,6 +6823,8 @@ fn process_handle_lookup_pinned(
             Handle::Installer { .. } => Err(EBADF),
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => Err(EBADF),
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { .. } => Err(EBADF),
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => Err(EBADF),
             #[cfg(feature = "power-cap")]
@@ -7295,8 +7301,8 @@ fn open_path_and_install(
     flags: u32,
     rights: u32,
 ) -> i64 {
-    #[cfg(feature = "system-store")]
-    if let Err(e) = system_store_check(proc, path) {
+    #[cfg(any(feature = "system-store", feature = "arthur-store"))]
+    if let Err(e) = private_tree_check(proc, path) {
         return e;
     }
     // Dexter #187 item 3a: a plain open no longer carries `MOUNT` (it has no
@@ -7518,6 +7524,22 @@ fn sys_readdir_impl(fd: u32, out_ptr: *mut u8, out_len: usize, cursor_ptr: *mut 
         Ok(found) => found,
         Err(e) => return e,
     };
+    // The `.arthur` gate (THINK §1.3): listing through a handle whose own
+    // scope is inside a private tree needs the cap for that tree. The
+    // handle's scope, not each row: a listing of `/neofs` still names
+    // `.arthur`.
+    #[cfg(feature = "arthur-store")]
+    if let Some(scope) = file.scope().filter(|scope| !scope.is_empty()) {
+        let mut path = alloc::string::String::from("/");
+        path.push_str(scope);
+        let proc = match current_process_for_syscall() {
+            Ok(proc) => proc,
+            Err(e) => return e,
+        };
+        if let Err(e) = arthur_store_check(&proc, &path) {
+            return e;
+        }
+    }
     let entry = match vfs_body_if_on(|| file.readdir_one(cursor, rights)) {
         Ok(Some(entry)) => entry,
         Ok(None) => return 0,
@@ -7950,7 +7972,7 @@ fn dir_op_user_name(ptr: *const u8, len: usize) -> Result<alloc::vec::Vec<u8>, i
 #[cfg(feature = "neofs-dir-ops")]
 fn dir_op_handle(fd: u32, name: &[u8]) -> Result<(alloc::sync::Arc<OpenFile>, FileRights), i64> {
     let (file, rights) = file_lookup_with_rights(fd)?;
-    #[cfg(feature = "system-store")]
+    #[cfg(any(feature = "system-store", feature = "arthur-store"))]
     {
         let mut path = alloc::string::String::from("/");
         if let Some(scope) = file.scope().filter(|scope| !scope.is_empty()) {
@@ -7959,9 +7981,9 @@ fn dir_op_handle(fd: u32, name: &[u8]) -> Result<(alloc::sync::Arc<OpenFile>, Fi
         }
         path.push_str(core::str::from_utf8(name).map_err(|_| EINVAL)?);
         let proc = current_process_for_syscall()?;
-        system_store_check(&proc, &path)?;
+        private_tree_check(&proc, &path)?;
     }
-    #[cfg(not(feature = "system-store"))]
+    #[cfg(not(any(feature = "system-store", feature = "arthur-store")))]
     let _ = name;
     Ok((file, rights))
 }
@@ -10188,6 +10210,39 @@ fn system_store_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> 
     let holds =
         crate::arch::x86_64::without_interrupts(|| proc.handles.lock().holds_system_store());
     if holds { Ok(()) } else { Err(EPERM) }
+}
+
+/// The `.arthur` gate (THINK §1.3): a path in a private tree (a `.arthur`
+/// component, any case) is `EPERM` unless `proc` holds an `ArthurStore` that
+/// reaches that tree: the session root's every-tree cap, or a cap bound to
+/// that tree. Checked on the normalized path before anything resolves, so a
+/// refusal says nothing about what exists there.
+#[cfg(feature = "arthur-store")]
+fn arthur_store_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> Result<(), i64> {
+    let Ok(normalized) = fs::normalize_absolute_path(path) else {
+        // Unnormalizable: the open itself fails as `Invalid`.
+        return Ok(());
+    };
+    if fs::private_tree_logic::tree_of(&normalized).is_none() {
+        return Ok(());
+    }
+    let ok = crate::arch::x86_64::without_interrupts(|| {
+        proc.handles.lock().arthur_store_permits(&normalized)
+    });
+    if ok { Ok(()) } else { Err(EPERM) }
+}
+
+/// Both stores' rules, each under its own feature (THINK §4): `.system` with
+/// `system-store`, `.arthur` with `arthur-store`. Neither is tested when its
+/// feature is off, so a build with one doesn't refuse the other's names.
+#[cfg(any(feature = "system-store", feature = "arthur-store"))]
+fn private_tree_check(proc: &alloc::sync::Arc<process::Process>, path: &str) -> Result<(), i64> {
+    #[cfg(feature = "system-store")]
+    system_store_check(proc, path)?;
+    #[cfg(feature = "arthur-store")]
+    arthur_store_check(proc, path)?;
+    let _ = (proc, path);
+    Ok(())
 }
 
 /// Dexter #187 item 3a (J.c., option A): `EPERM` unless the caller holds the

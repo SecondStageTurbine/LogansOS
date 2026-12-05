@@ -866,6 +866,11 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 neo-test-mount-authority = ["neo-test", "mount-authority"]
 # Revert-check: every process passes the authority check, as before.
 neo-test-mount-authority-control = ["neo-test-mount-authority"]
+# The `.arthur` gate's revert-check (THINK §4): a caller holding no
+# `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
+# still checked against its tree, so the cross-account leg reads the same.
+# Test only; never in a product image.
+neo-test-arthur-store-control = ["neo-test", "arthur-store"]
 neo-test-cap-revoke-spawn-inheritance-descendants = ["neo-test"]
 neo-test-cap-survive-exit = ["neo-test"]
 # File-capability unification (I-15) live proof: a process opens a file (rooted

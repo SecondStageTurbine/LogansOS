@@ -217,6 +217,13 @@ pub mod system_store_rights {
     pub const STORE: u8 = 1 << 0;
 }
 
+/// The `.arthur` gate: semantic rights for the `ArthurStore` cap, the
+/// authority to reach a private tree (`docs/THINK-2026-12-04-arthur-private-tree-gate.md`).
+#[cfg(feature = "arthur-store")]
+pub mod arthur_store_rights {
+    pub const STORE: u8 = 1 << 0;
+}
+
 /// Dexter #187 item 3a (J.c., option A): semantic rights for the
 /// `MountAuthority` cap, the authority to mount and unmount volumes. Minted
 /// only by the kernel root path.
@@ -394,6 +401,14 @@ pub const fn installer_cap_rights() -> CapRights {
 #[cfg(feature = "system-store")]
 pub const fn system_store_cap_rights() -> CapRights {
     CapRights::new(meta_rights::USE, system_store_rights::STORE)
+}
+
+/// An `ArthurStore`'s only rights: `USE` and `STORE`. No `DERIVE` and no
+/// `GRANT`, ever (THINK §1.2): the kind is also refused by kind wherever a
+/// handle crosses processes.
+#[cfg(feature = "arthur-store")]
+pub const fn arthur_store_cap_rights() -> CapRights {
+    CapRights::new(meta_rights::USE, arthur_store_rights::STORE)
 }
 
 /// The mount authority's only rights: `USE` and `MOUNT`. No `DERIVE` and no
@@ -1057,6 +1072,18 @@ pub enum Handle {
     /// into neo-init at spawn; no create syscall, never inherited or granted.
     #[cfg(feature = "system-store")]
     SystemStore { cap_id: CapId, rights: CapRights },
+    /// The `.arthur` gate: the authority to reach a private tree. No object.
+    /// `tree` is `None` for the session root's every-tree cap (minted only by
+    /// `root_arthur_store_cap()` into neo-init), or the normalized path of
+    /// the one tree it reaches (minted only by `SYS_SPAWN_ARTHUR_STORE` into
+    /// the child, bound to the tree of its inherited private scopes). No
+    /// create syscall; never derived, granted or inherited (refused by kind).
+    #[cfg(feature = "arthur-store")]
+    ArthurStore {
+        cap_id: CapId,
+        rights: CapRights,
+        tree: Option<alloc::string::String>,
+    },
     /// Dexter #187 item 3a: the mount authority. No object: it IS the
     /// authority to `SYS_MOUNT` and `SYS_UMOUNT`. Minted only by
     /// `root_mount_authority_cap()` into neo-init at spawn; no create
@@ -1134,6 +1161,8 @@ impl Handle {
             Handle::Installer { cap_id, .. } => *cap_id,
             #[cfg(feature = "system-store")]
             Handle::SystemStore { cap_id, .. } => *cap_id,
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { cap_id, .. } => *cap_id,
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { cap_id, .. } => *cap_id,
             #[cfg(feature = "power-cap")]
@@ -1165,6 +1194,8 @@ impl Handle {
             Handle::Installer { rights, .. } => *rights,
             #[cfg(feature = "system-store")]
             Handle::SystemStore { rights, .. } => *rights,
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { rights, .. } => *rights,
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { rights, .. } => *rights,
             #[cfg(feature = "power-cap")]
@@ -1216,6 +1247,8 @@ impl Handle {
             Handle::Installer { .. } => hi::KIND_INSTALLER,
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => hi::KIND_SYSTEM_STORE,
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { .. } => hi::KIND_ARTHUR_STORE,
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => hi::KIND_MOUNT_AUTHORITY,
             #[cfg(feature = "power-cap")]
@@ -1328,6 +1361,12 @@ impl Handle {
             Handle::Installer { .. } => Handle::Installer { cap_id, rights },
             #[cfg(feature = "system-store")]
             Handle::SystemStore { .. } => Handle::SystemStore { cap_id, rights },
+            #[cfg(feature = "arthur-store")]
+            Handle::ArthurStore { tree, .. } => Handle::ArthurStore {
+                cap_id,
+                rights,
+                tree,
+            },
             #[cfg(feature = "mount-authority")]
             Handle::MountAuthority { .. } => Handle::MountAuthority { cap_id, rights },
             #[cfg(feature = "power-cap")]
@@ -1476,6 +1515,29 @@ pub fn root_system_store_cap() -> Handle {
     Handle::SystemStore {
         cap_id: alloc_cap_id(),
         rights: system_store_cap_rights(),
+    }
+}
+
+/// The `.arthur` gate: mint the session root's every-tree `ArthurStore`.
+/// Kernel-only, no syscall twin; installed into neo-init at spawn (THINK
+/// §1.2). Arthur's bound copy is minted by `SYS_SPAWN_ARTHUR_STORE` alone.
+#[cfg(feature = "arthur-store")]
+pub fn root_arthur_store_cap() -> Handle {
+    Handle::ArthurStore {
+        cap_id: alloc_cap_id(),
+        rights: arthur_store_cap_rights(),
+        tree: None,
+    }
+}
+
+/// The `.arthur` gate: Arthur's bound cap, for `SYS_SPAWN_ARTHUR_STORE`'s
+/// mint only (the tree comes from the child's inherited private scopes).
+#[cfg(feature = "arthur-store")]
+pub fn bound_arthur_store_cap(tree: alloc::string::String) -> Handle {
+    Handle::ArthurStore {
+        cap_id: alloc_cap_id(),
+        rights: arthur_store_cap_rights(),
+        tree: Some(tree),
     }
 }
 
@@ -2518,6 +2580,52 @@ impl HandleTable {
                 _ => None,
             })
             .fold(0, |acc, r| acc | r)
+    }
+
+    /// The `.arthur` gate: may this table's holder reach the normalized
+    /// `path` (THINK §1.2, §4)? Any usable `ArthurStore` that permits it is
+    /// enough. The control (`neo-test-arthur-store-control`) lifts only the
+    /// refusal of a table that holds **no** `ArthurStore`: a bound cap is
+    /// still checked against its tree.
+    #[cfg(feature = "arthur-store")]
+    pub fn arthur_store_permits(&self, path: &str) -> bool {
+        use crate::fs::private_tree_logic::{Holder, permits};
+        let mut held = false;
+        for handle in self.entries.iter().flatten() {
+            if let Handle::ArthurStore { rights, tree, .. } = handle
+                && rights.has_meta(meta_rights::USE)
+                && rights.has_semantic(arthur_store_rights::STORE)
+            {
+                held = true;
+                let holder = match tree {
+                    None => Holder::EveryTree,
+                    Some(t) => Holder::Tree(t),
+                };
+                if permits(path, holder, false) {
+                    return true;
+                }
+            }
+        }
+        !held
+            && permits(
+                path,
+                Holder::Nothing,
+                cfg!(feature = "neo-test-arthur-store-control"),
+            )
+    }
+
+    /// The `.arthur` gate: does this table hold the every-tree cap (the
+    /// session root's; the mint's condition 2, and the ancestor walk's skip)?
+    #[cfg(feature = "arthur-store")]
+    pub fn holds_every_tree_arthur_store(&self) -> bool {
+        self.entries.iter().flatten().any(|handle| {
+            matches!(
+                handle,
+                Handle::ArthurStore { rights, tree: None, .. }
+                    if rights.has_meta(meta_rights::USE)
+                        && rights.has_semantic(arthur_store_rights::STORE)
+            )
+        })
     }
 
     #[cfg(feature = "system-store")]
