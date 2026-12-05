@@ -282,3 +282,261 @@ mod tests {
         assert_eq!(host_slot_id(1, 63), 0xff);
     }
 }
+
+/// A scripted EHCI controller for the bring-up KATs. It models only what the
+/// sequence depends on: HCHalted follows RS (when `obeys_rs`; RS = 0 is ignored when
+/// `ignores_stop`), HCRESET
+/// clears itself (when `resets`), ASS/PSS follow ASE/PSE (when `schedules`),
+/// and PORTSC.PR clears and the port enables (per the port fields). Waits
+/// and delays take no time: each wait reads the register once, after the
+/// writes it follows have taken effect.
+#[cfg(test)]
+struct Fake {
+    usbcmd: u32,
+    usbsts: u32,
+    portsc: u32,
+    obeys_rs: bool,
+    ignores_stop: bool,
+    resets: bool,
+    schedules: bool,
+    pr_clears: bool,
+    high_speed: bool,
+    writes: Vec<(usize, u32)>,
+}
+
+#[cfg(test)]
+impl Fake {
+    /// A controller the BIOS left running with both schedules on.
+    fn running() -> Self {
+        Fake {
+            usbcmd: 0x0008_0031,
+            usbsts: 0x0000_c000,
+            portsc: 0x0000_1003, // PP | CSC | CS
+            obeys_rs: true,
+            ignores_stop: false,
+            resets: true,
+            schedules: true,
+            pr_clears: true,
+            high_speed: true,
+            writes: Vec::new(),
+        }
+    }
+    fn settle(&mut self) {
+        use ehci_logic::*;
+        let rs = self.usbcmd & CMD_RS != 0;
+        if self.obeys_rs {
+            if rs {
+                self.usbsts &= !STS_HCH;
+            } else if !self.ignores_stop {
+                self.usbsts |= STS_HCH;
+            }
+        }
+        let running = self.usbsts & STS_HCH == 0;
+        for (cmd, sts) in [(CMD_ASE, STS_ASS), (CMD_PSE, STS_PSS)] {
+            if self.usbcmd & cmd != 0 && running && self.schedules {
+                self.usbsts |= sts;
+            } else if self.usbcmd & cmd == 0 || !running {
+                self.usbsts &= !sts;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl ehci_logic::OpRegs for Fake {
+    fn read(&mut self, offset: usize) -> u32 {
+        match offset {
+            ehci_logic::OP_USBCMD => self.usbcmd,
+            ehci_logic::OP_USBSTS => self.usbsts,
+            0x44 => self.portsc,
+            _ => panic!("unexpected read {offset:#x}"),
+        }
+    }
+    fn write(&mut self, offset: usize, value: u32) {
+        use ehci_logic::*;
+        self.writes.push((offset, value));
+        match offset {
+            OP_USBCMD => {
+                self.usbcmd = value;
+                if value & CMD_HCRESET != 0 && self.resets {
+                    // Reset: every command bit back to its default (ITC 8),
+                    // halted, schedules off.
+                    self.usbcmd = 0x0008_0000;
+                    self.usbsts = STS_HCH;
+                }
+            }
+            0x44 => {
+                // Change bits are write-1-to-clear; PR and PE as written,
+                // except that PR clears itself and enables a high-speed port.
+                let ack = value & PS_CHANGE_MASK;
+                let mut v = (self.portsc & !ack & PS_CHANGE_MASK) | (value & !PS_CHANGE_MASK);
+                if value & PS_PR == 0 && self.portsc & PS_PR != 0 {
+                    if self.pr_clears {
+                        if self.high_speed {
+                            v |= PS_PE;
+                        }
+                    } else {
+                        v |= PS_PR;
+                    }
+                }
+                self.portsc = v;
+            }
+            _ => panic!("unexpected write {offset:#x}"),
+        }
+        self.settle();
+    }
+    fn wait(&mut self, _ms: u64, offset: usize, mask: u32, want: u32) -> bool {
+        self.read(offset) & mask == want
+    }
+    fn delay(&mut self, _ms: u64) {}
+}
+
+#[cfg(test)]
+mod bring_up {
+    use super::Fake;
+    use super::ehci_logic::*;
+
+    /// Halted, by the registers: RS, ASE and PSE all clear in USBCMD and
+    /// HCHalted (bit 12, 0x1000) set in USBSTS.
+    fn left_halted(f: &Fake) -> bool {
+        f.usbcmd & 0x31 == 0 && f.usbsts & 0x1000 != 0
+    }
+
+    #[test]
+    fn success_writes_the_hand_laid_command_words() {
+        let mut f = Fake::running();
+        assert_eq!(halt_and_reset(&mut f), Ok(()));
+        assert_eq!(start(&mut f), Ok(()));
+        // 0x0008_0031 & !0x31 = 0x0008_0000 (stop);
+        // 0x0000_0002 (HCRESET alone);
+        // 0x0008_0001 (ITC = 8 in bits 23:16, RS);
+        // 0x0008_0031 (+ ASE bit 5, PSE bit 4).
+        assert_eq!(
+            f.writes,
+            [
+                (0x00, 0x0008_0000),
+                (0x00, 0x0000_0002),
+                (0x00, 0x0008_0001),
+                (0x00, 0x0008_0031),
+            ]
+        );
+        // Running, both schedules confirmed: HCH clear, ASS (bit 15) and
+        // PSS (bit 14) set.
+        assert_eq!(f.usbsts & 0xd000, 0xc000);
+    }
+
+    #[test]
+    fn would_not_halt_before_reset_is_reported_unconfirmed() {
+        let mut f = Fake::running();
+        f.obeys_rs = false;
+        let e = halt_and_reset(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Halt,
+                halted: false
+            }
+        );
+        // Never reset a controller that hasn't halted: one write, the stop.
+        assert_eq!(f.writes, [(0x00, 0x0008_0000)]);
+        assert_eq!(e.message(), "controller would not halt");
+    }
+
+    #[test]
+    fn reset_timeout_stops_and_confirms_the_halt() {
+        let mut f = Fake::running();
+        f.resets = false;
+        let e = halt_and_reset(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Reset,
+                halted: true
+            }
+        );
+        assert!(left_halted(&f));
+        assert_eq!(e.message(), "controller reset timed out; left halted");
+    }
+
+    #[test]
+    fn would_not_run_stops_again() {
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        // RS accepted, but HCHalted never clears.
+        f.obeys_rs = false;
+        let e = start(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Run,
+                halted: true
+            }
+        );
+        // The last write takes RS back off: 0x0008_0001 & !0x31.
+        assert_eq!(f.writes.last(), Some(&(0x00, 0x0008_0000)));
+        assert!(left_halted(&f));
+    }
+
+    #[test]
+    fn schedules_that_never_start_leave_the_controller_halted() {
+        // Atlas's case on #168: RS accepted, HCH clears, PSS never asserts.
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        f.schedules = false;
+        let e = start(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Schedules,
+                halted: true
+            }
+        );
+        // The stop clears RS, ASE and PSE in one write: 0x0008_0031 & !0x31.
+        assert_eq!(f.writes.last(), Some(&(0x00, 0x0008_0000)));
+        assert!(left_halted(&f));
+        assert_eq!(e.message(), "schedules would not start; left halted");
+    }
+
+    #[test]
+    fn a_stop_that_never_halts_is_reported_unconfirmed() {
+        // Runs, schedules never start, and RS = 0 is then ignored: the
+        // command bits are still cleared, and the refusal says the halt was
+        // not confirmed.
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        f.schedules = false;
+        f.ignores_stop = true;
+        let e = start(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Schedules,
+                halted: false
+            }
+        );
+        assert_eq!(f.usbcmd & 0x31, 0);
+        assert_eq!(f.usbsts & 0x1000, 0);
+        assert_eq!(e.message(), "schedules would not start; halt not confirmed");
+    }
+
+    #[test]
+    fn port_reset_outcomes() {
+        // High speed: PR on with PE off and every change bit acked, then PR
+        // off. From 0x1003 (PP bit 12 | CSC bit 1 | CS bit 0): change bits
+        // dropped -> 0x1001; PR (bit 8) set -> 0x1101; the three change bits
+        // written 1 to clear (CSC 0x02 | PEC 0x08 | OCC 0x20 = 0x2a) ->
+        // 0x112b. Then PR off, change bits written 0 -> 0x1001.
+        let mut f = Fake::running();
+        assert_eq!(reset_port(&mut f, 1), PortReset::Enabled);
+        assert_eq!(f.writes, [(0x44, 0x0000_112b), (0x44, 0x0000_1001)]);
+
+        let mut f = Fake::running();
+        f.high_speed = false;
+        assert_eq!(reset_port(&mut f, 1), PortReset::NotEnabled);
+
+        // PR stuck at 1: the port is skipped, never enumerated.
+        let mut f = Fake::running();
+        f.pr_clears = false;
+        assert_eq!(reset_port(&mut f, 1), PortReset::Stuck);
+    }
+}
