@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Identity-probe KATs: register field decoding, every verdict branch, and
+//! the exact screen lines.
+
+use crate::probe_logic::*;
+
+/// SC A-step (type 0x048, step 0) and WH B-step (type 0x113, step 1).
+const REV_SC_A: u32 = 0x0000_0480;
+const RF_WH_B: u32 = 0x0011_3100;
+
+fn csrs(hw_rev: u32, rf_id: u32) -> Csrs {
+    Csrs {
+        hw_if_config: 0x0080_0000,
+        gp_cntrl: 0x0800_0000,
+        hw_rev,
+        rf_id,
+    }
+}
+
+#[test]
+fn field_decoding() {
+    assert_eq!(mac_type(REV_SC_A), 0x048);
+    assert_eq!(mac_step(REV_SC_A), 0);
+    assert_eq!(rf_type(RF_WH_B), 0x113);
+    assert_eq!(rf_step(RF_WH_B), 1);
+    assert!(!rf_cdb(RF_WH_B));
+    assert!(rf_cdb(RF_WH_B | 0x1000_0000));
+    assert!(rf_jacket(0x2000_0000));
+    assert_eq!(step_letter(0), b'a');
+    assert_eq!(step_letter(2), b'c');
+    assert_eq!(step_letter(0xE), b'a');
+    assert_eq!(step_letter(0xF), b'z');
+    // subsystem 0x0114: RF id nibble 1, not bandwidth-limited
+    assert_eq!(subsys_rf_id(0x0114), 1);
+    assert!(!subsys_bw_limited(0x0114));
+    assert!(subsys_bw_limited(0x0314));
+}
+
+#[test]
+fn verdict_branches() {
+    assert_eq!(verdict(&csrs(REV_SC_A, RF_WH_B)), Verdict::Pinned);
+    assert_eq!(
+        verdict(&csrs(0xFFFF_FFFF, 0xFFFF_FFFF)),
+        Verdict::NoResponse
+    );
+    assert_eq!(verdict(&csrs(0, 0)), Verdict::HwRevZero);
+    assert_eq!(
+        verdict(&csrs(0x0000_0470, RF_WH_B)),
+        Verdict::UnexpectedMac { mac: 0x047 }
+    );
+    assert_eq!(verdict(&csrs(REV_SC_A, 0)), Verdict::RfBlank);
+    assert_eq!(
+        verdict(&csrs(REV_SC_A, 0x0011_2100)),
+        Verdict::UnexpectedRf { rf: 0x112 }
+    );
+    // WH C-step: SC/WH, but no pinned image for it
+    assert_eq!(
+        verdict(&csrs(REV_SC_A, 0x0011_3200)),
+        Verdict::NotPinnedStep
+    );
+    // SC B-step
+    assert_eq!(verdict(&csrs(0x0000_0481, RF_WH_B)), Verdict::NotPinnedStep);
+    // CDB
+    assert_eq!(
+        verdict(&csrs(REV_SC_A, RF_WH_B | 0x1000_0000)),
+        Verdict::NotPinnedStep
+    );
+}
+
+#[test]
+fn firmware_prefix() {
+    let mut b = [0u8; 32];
+    let n = fw_prefix(&csrs(REV_SC_A, RF_WH_B), &mut b).unwrap();
+    assert_eq!(&b[..n], PINNED_PREFIX.as_bytes());
+    assert_eq!(&b[..n], b"iwlwifi-sc-a0-wh-b0");
+    let n = fw_prefix(&csrs(REV_SC_A, 0x0011_3200 | 0x1000_0000), &mut b).unwrap();
+    assert_eq!(&b[..n], b"iwlwifi-sc-a0-wh4-c0");
+    let n = fw_prefix(&csrs(0x0000_0490, 0x0011_2200), &mut b).unwrap();
+    assert_eq!(&b[..n], b"iwlwifi-sc2-a0-fm-c0");
+    assert_eq!(fw_prefix(&csrs(0x0000_0470, RF_WH_B), &mut b), None);
+}
+
+#[test]
+fn bar0_decoding() {
+    assert_eq!(bar0_base(0x8410_0004, 0x0000_0040), Ok(0x40_8410_0000));
+    assert_eq!(bar0_base(0x8410_0000, 0xdead), Ok(0x8410_0000));
+    assert_eq!(bar0_base(0x0000_0004, 0), Err(Verdict::Bar0Unassigned));
+    assert_eq!(bar0_base(0x0000_e001, 0), Err(Verdict::Bar0NotMem));
+    assert_eq!(bar0_base(0x8410_0006, 0), Err(Verdict::Bar0NotMem));
+}
+
+fn raw() -> Raw {
+    Raw {
+        bdf: (0, 0x14, 3),
+        vendor: 0x8086,
+        device: 0xE340,
+        subsys_vendor: 0x8086,
+        subsys: 0x0114,
+        revision: 0,
+        class: 0x02_80_00,
+        command: 0x0406,
+        bar0_lo: 0x8410_0004,
+        bar0_hi: 0x0000_0040,
+        csrs: Some(csrs(REV_SC_A, RF_WH_B)),
+    }
+}
+
+#[test]
+fn screen_lines_exact() {
+    let l = lines(&raw(), false);
+    assert_eq!(
+        l[0].as_str(),
+        "iwl: 00:14.3 8086:e340 sub 8086:0114 rev 00 cls 028000"
+    );
+    assert_eq!(
+        l[1].as_str(),
+        "iwl: cmd 0406 bar0 00000040:84100004 mem-set-by-probe no"
+    );
+    assert_eq!(
+        l[2].as_str(),
+        "iwl: if 00800000 gp 08000000 rev 00000480 rf 00113100"
+    );
+    assert_eq!(
+        l[3].as_str(),
+        "iwl: mac 048/a rf 113/b cdb 0 fw iwlwifi-sc-a0-wh-b0 PINNED-IMAGE-MATCHES"
+    );
+    for x in &l {
+        assert!(x.as_str().len() <= 80, "{} too wide", x.as_str());
+    }
+}
+
+#[test]
+fn screen_lines_without_csrs() {
+    let mut r = raw();
+    r.bar0_lo = 0x0000_0004;
+    r.bar0_hi = 0;
+    r.csrs = None;
+    let l = lines(&r, true);
+    assert_eq!(
+        l[1].as_str(),
+        "iwl: cmd 0406 bar0 00000000:00000004 mem-set-by-probe yes"
+    );
+    assert_eq!(l[2].as_str(), "iwl: csr not read");
+    assert_eq!(l[3].as_str(), "iwl: verdict BAR0-UNASSIGNED");
+}
+
+#[test]
+fn screen_line_for_blank_rf() {
+    let mut r = raw();
+    r.csrs = Some(csrs(REV_SC_A, 0));
+    let l = lines(&r, false);
+    assert_eq!(
+        l[3].as_str(),
+        "iwl: mac 048/a rf 000/a cdb 0 fw - RF-BLANK-OTP"
+    );
+}
