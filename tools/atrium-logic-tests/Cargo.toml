@@ -16,6 +16,10 @@ atrium-pointer-wheel = []
 sak-lock = []
 # OT-66 L2b: the kernel lock route word's transitions (`sak_logic::lock_word`).
 sak-lock-route = ["sak-lock"]
+# OT-127 I1a: Super+G in the SAK table, as the kernel feature gates it. Off
+# by default, so the workspace run is the kill-switch witness (the table and
+# the latch as `sak-lock` has them); CI also runs the crate with it on.
+sak-grants = ["sak-lock"]
 dw2-scene-policy = []
 atrium-yield = []
 atrium-launch = []

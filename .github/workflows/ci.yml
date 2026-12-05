@@ -1062,6 +1062,10 @@ jobs:
         run: |
           cargo test -p settings-core --features keyboard-layouts
           cargo test -p setup-core --features keyboard-layouts
+      # OT-127 I1a: the SAK table with Super+G (kernel `sak-grants`), feature
+      # on; the default workspace run is its kill-switch witness.
+      - name: cargo test -p atrium-logic-tests --features sak-grants (blocking)
+        run: cargo test -p atrium-logic-tests --features sak-grants
           cargo test -p neo-atrium --features keyboard-layouts
           cargo test -p arthur-logic-tests --features keyboard-layouts
       # F11 S6b: the catalog wired in, with the Language page (`i18n-catalog`):
@@ -1560,6 +1564,7 @@ jobs:
             "system-store|system-store"
             "arthur-store-gate|neo-test-arthur-store-gate"
             "neofs-dir-ops-arthur|neo-test-neofs-dir-ops-arthur"
+            "sak-grants|sak-grants,sak-lock-route"
           )
           failed=()
           for entry in "${configs[@]}"; do
