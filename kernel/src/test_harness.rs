@@ -18457,6 +18457,24 @@ fn run_usb_storage_read() -> ! {
                     d.speed.name(),
                     d.port
                 );
+                // Review 508 on #168: every queue head the controller can
+                // reach is kept for its life (the stick's control, bulk-in
+                // and bulk-out queues at least), so none can be freed.
+                let (reachable, unkept) = crate::drivers::usb::ehci::schedule_audit(0);
+                serial_println!(
+                    "USB_EHCI schedule reachable_qh={} unkept={}",
+                    reachable,
+                    unkept
+                );
+                if reachable < 3 || unkept != 0 {
+                    serial_println!(
+                        "NEO_TEST/1 event=FAIL name={} reason=ehci_reachable_page_not_kept reachable={} unkept={}",
+                        SCENARIO,
+                        reachable,
+                        unkept
+                    );
+                    debug_exit(EXIT_FAILURE);
+                }
             }
             other => {
                 serial_println!(
