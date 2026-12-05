@@ -31,6 +31,22 @@ remain, and this revision answers them, along with the notes Dexter raised besid
 | 9: gate legs | The control build contradicted the cross-account leg; no raw `readdir` of `/neofs` | §4, §6 |
 | Notes | The ancestor walk runs *before* the lock, not under it. The tree of a nested `.arthur` is the first one. The `arthur-store` prerequisites. The flag with the feature off. Q4(a) was too weak. Mounts belong outside a home. The `dir_ops.rs` path. | §1.1, §1.4, §4, §7 |
 
+**Revision 4 (after Dexter's re-read of revision 3, relay 493,
+`Plans/RETURN-2026-12-05-arthur-gate-design-r3-dexter.md`: all four items pass).** This revision fixes three stale
+lines and folds in his notes and his ABI checklist, so the build carries them:
+- **Stale lines:**
+  - §6's prior art said the walk runs under the lock;
+  - §3's guard list lacked `SYS_TRY_GRANT` and `derive_handle`;
+  - §1.2's `spawn_arthur` lines were stale.
+- **Notes folded in:**
+  - §1.1: the fold is one shared function, and FAT's `find` skips past a refused short name;
+  - §1.2: the kernel call is a variant of `SYS_SPAWN`, with a libneo wrapper; `complete_grant` refuses too;
+  - §1.4: the walk runs for every directory move, not only a deeper one;
+  - §1.7: the ABI checklist;
+  - §4: the control's shape;
+  - §6: the mint leg isolates condition 2, and the cross-account child has a private scope;
+  - §7: Q1 is not a listing filter; Q4 says "any ancestor".
+
 **The one-line finding.**
 - **The gap:** nothing in the kernel keeps a process out of `/neofs/.arthur` if it holds any scope above it.
   - Arthur's memory, grants and undo copies live there (`libneo::ARTHUR_SCOPES`, `lib.rs:1239`).
@@ -82,7 +98,21 @@ A path is **private** when one of its normalized components names `.arthur` (`is
   `.arthur` (or `.system`, §7 Q3): the result is `NotFound`. That entry is still found by its long name, which
   the path rule sees.
   - One check in `find`, with a host KAT over a FAT fixture: `.arthur` by its long name resolves, and is
-    private; by `ARTHUR~1` it is `NotFound`.
+    private; by `ARTHUR~1` it is `NotFound`; by `.ARTHUR` it resolves (FAT folds), and is private.
+  - `find` **skips past** a refused short-name match and keeps looking, rather than returning `NotFound` at
+    once: a later entry whose own name matches must still resolve.
+  - FAT refuses the short name of a `.system` entry at any depth. That is stricter than the kernel's
+    `.system` rule (a mount's top level only), and intended: it is the one-name policy of Q1 and Q3. A user's
+    nested `.system` folder is still reached by its long name.
+- **One fold function, shared.** The path rule and FAT's `same_name` (`fat.rs:315-319`) must fold the same way:
+  `a.chars().flat_map(char::to_uppercase)` against the same for `b`, never `to_uppercase().next()` and never
+  ASCII-only. The build moves the fold into one function that both call. Then a long name FAT would fold to
+  `.arthur` is already private by the path rule, and a name that differs after the fold matches in neither.
+  - The look-alike KAT picks bytes that differ *after* the fold. A character whose full uppercase is a
+    reserved letter (e.g. U+1D00, if the toolchain maps it to `A`) is private by the rule.
+- **Trailing dots and spaces aren't aliases here.** `normalize_absolute_path` doesn't trim them, and FAT returns
+  the long name verbatim, so `.arthur.` and `.arthur ` are different entries and different names. A driver that
+  trimmed on lookup would be an alias, under the mount condition below.
 - **The mount condition, stated generally:** no filesystem that resolves a name by anything but its own bytes (a
   short name, a hard-linked directory, Unicode normalization, a case fold other than FAT's) may be mounted until
   it applies the same refusal.
@@ -121,9 +151,15 @@ The same FAT alias exists for `.system`, which compares exact bytes today. That'
 **The mint: Arthur's copy is made only inside a new spawn syscall, and only when all of these hold** (F2;
 relay 478 item 2).
 1. **The spawn asks for it explicitly, through its own syscall.** `SYS_SPAWN_ARTHUR_STORE` is a variant of
-   `sys_spawn_scoped`, with the same arguments and the mint added. It follows the budgeted and stdio precedent:
-   `sys_spawn_impl` has no flags word today (`syscall.rs:2040-2060`), and overloading an existing feature word
-   could let an old caller set the mint by accident.
+   `SYS_SPAWN` (`sys_spawn_impl`), with exactly its arguments and the mint added. It follows the budgeted and
+   stdio precedent: `sys_spawn_impl` has no flags word today (`syscall.rs:2040-2060`), and overloading an
+   existing feature word could let an old caller set the mint by accident.
+   - It takes **no tree or path argument**: the tree comes from the inherited private scopes, never from the
+     caller.
+   - `sys_spawn_scoped` is userland (`libneo/src/lib.rs:1262-1283`). The build adds a libneo wrapper,
+     `sys_spawn_arthur_store_scoped`, that opens the scopes exactly as `sys_spawn_scoped` does and then calls the
+     new number. It never falls back to a plain spawn.
+   - §1.7 is the ABI checklist.
    - The kernel never mints one because of the child's executable name. Names are resolved with no ACL
      (`spawn_user_by_name`, `process.rs:4727-4736`), so a name-keyed mint is the spread relay 471 found.
    - With `arthur-store` off, the syscall number is not compiled, so the call is `ENOSYS`. A caller that asks for
@@ -137,7 +173,7 @@ relay 478 item 2).
 3. **The inherited private scopes name exactly one tree.** The inherited handles include at least one directory
    cap whose scope is private, and every such cap's scope is under the same tree (§1.1's first `.arthur`). The
    minted cap's `tree` is that tree.
-   - **Arthur's real spawn meets this.** `spawn_arthur` (`desktop_session.rs:2905-2927`) passes his memory
+   - **Arthur's real spawn meets this.** `spawn_arthur` (`desktop_session.rs:2955-2982`) passes his memory
      folder (`/neofs/.arthur/memory`, `LOOKUP|READDIR`), and `sys_spawn_scoped` adds the `/neofs/.arthur` scope
      and `/boot`. Two private scopes, one tree. Revision 2's "exactly one cap" would have refused it.
    - Two private scopes in *different* trees are `EPERM`: no cap could be bound to both.
@@ -163,6 +199,11 @@ relay 478 item 2).
     A later change that gave the kind `GRANT` would then still not open delegation.
   - `SystemStore` has the same gap at `SYS_TRY_GRANT` today. It is not live (no `GRANT`), and the build adds its
     arm too, in its own commit.
+  - **And `complete_grant`** (`process.rs:4068`), as defence in depth. It installs only what a donor-side
+    syscall put in the channel, so the two donor arms are sufficient today; but it is the one place every future
+    grant path shares.
+  - In `sys_spawn`'s inherit loop, the kind arm comes **before** the generic `GRANT` branch (`:2155`). A KAT pins
+    the order, with the test-only `GRANT` cap.
 - **By rights.** `derive_handle` refuses without `DERIVE` (`process.rs:3603-3605`), and `sys_grant` without
   `GRANT` (`syscall.rs:9240-9243`).
 
@@ -205,6 +246,9 @@ names (§1.5), so it is gated as well.
 **The rule.** A `rename_at` whose source is a directory, by a caller that does not hold the every-tree cap, walks
 the moved subtree. If any entry's name is a private component (§1.1's comparison), the rename is `EPERM` and
 nothing is written.
+- It runs for **every** such directory move, at any depth. `subtree_height` runs only for a move deeper
+  (`if dst_parts.len() > src_parts.len()`, around `:273`). The name walk sits beside that call, not inside its
+  `if`. A same-depth move (`/neofs/home/a` → `/neofs/home/c`) is the KAT's case, and the scenario's.
 - **The walk** is NeoFS's own `subtree_height` pattern (`kernel/src/fs/neofs/inode/dir_ops.rs:419-433`), bounded in depth by `MAX_DEPTH`
   (16). It runs where `subtree_height` already runs (`:273`): **in the read phase, before the lock.**
   - `after_reads` (`:94-114`) runs its reads with no lock held, takes `DirOpLock` after, and re-runs the reads if
@@ -259,6 +303,58 @@ checks pass and his reach is unchanged. **His scopes stay at his own tree and `/
 handed Arthur a scope above his tree would still not reach another tree (§1.5), but it would let him list and
 reach everything else under that scope. That is a scope decision, reviewed as one.
 
+### 1.7 The ABI checklist for the build (relay 493)
+
+The build's ABI review checks each of these, and its PR lists them.
+1. **Number and gate.**
+   - The number is free; 0x1C2 to 0x1C7 are the next free slots.
+   - It is the same in the kernel and in libneo.
+   - Its dispatch arm is `#[cfg(feature = "arthur-store")]`, so with the feature off it reaches the `ENOSYS`
+     default (`syscall.rs:1542`).
+   - The libneo wrapper never falls back to a plain spawn.
+2. **Arguments.** Exactly `SYS_SPAWN`'s `(name, len, handles, n)`. No tree, no path, no flags, no scope list. The
+   tree is derived, never supplied.
+3. **Validation, reused.** It goes through `sys_spawn_impl`'s checks and the same inherit loop, with no second
+   path that skips one:
+   - the name length;
+   - the user buffers;
+   - `MAX_SPAWN_HANDLES`;
+   - the stdio role;
+   - the budget and the object quota.
+4. **Failure is atomic.** Any of §1.2's three conditions failed is `EPERM`, with no child registered, no
+   parent-side `Process` handle, and no partly built cap. Success returns `SYS_SPAWN`'s packed pid and handle
+   index.
+5. **The cap's shape.**
+   - Its rights are exactly `USE|STORE`.
+   - Its `tree` is the normalized first-`.arthur` prefix of the inherited private scopes.
+   - It is installed after the inherited handles, at a documented index.
+   - `handle_info` reports `KIND_ARTHUR_STORE = 21`.
+6. **The transfer refusals.** Each of these refuses it, and the test-only `GRANT` cap proves the kind is the
+   reason:
+   - `sys_spawn` (its kind arm before the generic `GRANT` branch);
+   - `sys_grant`;
+   - `SYS_TRY_GRANT`;
+   - `derive_handle`;
+   - `complete_grant`.
+7. **Feature composition.**
+   - `arthur-store` implies `cap-rooted-open` and `neofs-dir-ops` (the latter already implies the former,
+     `kernel/Cargo.toml`).
+   - The image plan rejects the feature without them, and rejects `files-root-volume` without `arthur-store`.
+   - The control feature never ships in a product image.
+8. **Tests.** The host KATs include:
+   - the real `spawn_arthur` inherit set;
+   - each condition failed alone;
+   - two trees;
+   - no private scope;
+   - a plain spawn minting nothing;
+   - the kind refusals.
+
+   The scenario's raw `readdir` of `/neofs` is the positive leg.
+9. **Documentation.**
+   - The syscall table and ABI doc include the new number, and so does the "every number is implemented or
+     `ENOSYS`" sweep.
+   - `SYS_HANDLE_INFO`'s v1 record stays 16 bytes, with no tree field.
+
 ## 2. Alternative considered: a scope-rooted rule with no new cap
 
 Under this rule, a path beneath a `.arthur` component opens only through a scope at or beneath that `.arthur`, or
@@ -281,7 +377,8 @@ for the root cap.
 what a file handle confers; this is a second authority, checked on a path, in front of it.
 - **The guard ships in the same build (Rule 2):**
   - the path-rule and walk KATs;
-  - the kind's arms in `sys_spawn` and `sys_grant`;
+  - the kind's arms in `sys_spawn`, `sys_grant`, `SYS_TRY_GRANT` and `complete_grant`, and `derive_handle`'s
+    refusal, each tested with a test-only cap that carries `GRANT` (§1.2, §1.7 item 6);
   - the mint KATs;
   - the scenario below.
 - If the PM reads it as a new invariant, the I-14/I-15 page-fit alarm applies first (`complexity-governance.md`
@@ -334,6 +431,10 @@ the `.arthur` check and the ancestor walk. That is the `neo-test-mount-authority
 the scenario's cap-less refusals come from the rule.
 - **The tree match is not opened.** A caller that holds a *bound* cap is still checked against its tree under the
   control.
+  - So the check's shape is: no `ArthurStore` held → the control passes (otherwise `EPERM`); a cap held → its
+    `tree` is compared.
+  - The control must not return `Ok` at the top of the function, before it looks for a cap. If it did, the
+    cross-account leg would read 0 in the control build and prove nothing.
 - So the control lifts "no cap" refusals and keeps "the wrong tree" refusals, and the cross-account leg has the
   same expectation in both builds (§6).
 - The mint and the kind refusals don't depend on the path rule, so they are also unchanged.
@@ -409,16 +510,24 @@ the scenario's cap-less refusals come from the rule.
   - he still writes and reads back a memory record;
   - he spawns a test child with his scope handle: the child's `SYS_READDIR` and `stat_at` through it are
     `EPERM`, and its `handle_info` shows no `KIND_ARTHUR_STORE`.
-- **The mint, refused:**
-  - a test client spawned with `sys_spawn_client` (so it holds a `/` cap) calls `SYS_SPAWN_ARTHUR_STORE` for
-    `arthur`: `EPERM`, on condition 2;
+- **The mint, refused, on condition 2 alone:**
+  - a test client is spawned with `sys_spawn_client` (so it holds a `/` cap) and with a private scope under
+    `/neofs/.arthur` in its inherited set. So condition 3 holds for it, and only condition 2 can refuse;
+  - its `SYS_SPAWN_ARTHUR_STORE` for `arthur`, passing that scope, is `EPERM`;
   - its plain spawn of `arthur` runs, and `handle_info` shows no `ArthurStore`.
-- **Across accounts:** a test child the WM spawns with a cap bound to `/neofs/home/a/.arthur` and a scope on
-  `/neofs/home` opens `home/a/.arthur/g` (0) and is refused `home/b/.arthur/g` (`EPERM`). That is the boundary
-  coming from the cap, not the scope.
+  - Without the private scope the leg would also fail condition 3, and wouldn't show that condition 2 is
+    enforced.
+- **Across accounts:**
+  - The WM spawns a test child through `SYS_SPAWN_ARTHUR_STORE`, passing two caps:
+    - a private scope at `/neofs/home/a/.arthur`, so condition 3 holds and the cap is bound to that tree;
+    - a scope on `/neofs/home`.
+  - The child opens `home/a/.arthur/g` (0) and is refused `home/b/.arthur/g` (`EPERM`). The two opens differ
+    only by the cap's tree, so this is the boundary coming from the cap, not the scope.
+  - A `/neofs/home` scope alone would fail condition 3, and the child would never be spawned.
 - **The control build has its own expectations:**
   - every *cap-less* refusal above (Files' legs, the child of Arthur's legs, the ancestor rename) becomes 0, or
-    the operation's own error, and Files' listing shows the `.arthur` row;
+    the operation's own error, and Files' listing shows the `.arthur` row. Files lists every `readdir` row and
+    skips only a row whose `stat_at` is refused (§5, Q1), so under the control the row shows;
   - **the cross-account leg is unchanged:** that child holds a cap bound to `home/a`, so it is still refused
     `home/b` (`EPERM`). This is the leg that shows the boundary comes from the cap;
   - the mint and the kind refusals are unchanged.
@@ -429,8 +538,8 @@ the scenario's cap-less refusals come from the rule.
 - the AAG: kernel-touching, though not the SMP core.
 
 **Prior art:**
-- The pitfall bank doesn't apply: no new lock, atomic or cross-CPU path. The check runs where `.system`'s does,
-  and the walk under the rename's existing lock.
+- The pitfall bank doesn't apply: no new lock, atomic or cross-CPU path. The check runs where `.system`'s does.
+  The walk runs in the read phase, **before** the rename's lock (§1.4); it never holds `DirOpLock`.
 - The trap-mining pass is `.system`'s own history, plus this read:
   - the normalization cases;
   - the destination side of a rename;
@@ -444,7 +553,9 @@ the scenario's cap-less refusals come from the rule.
   - Files refuses `.arthur` and `.system`, by the same case fold as §1.1, with "That name is reserved."
   - It refuses them as a create name, a rename target, and a copy or paste destination name (a pasted folder
     named `.arthur` must not surface a raw `EPERM`).
-  - The list is one list, shared with the picker's hide list.
+  - The list is one list, shared with the picker's hide list. In Files it is a **name policy** (create, rename,
+    paste) and never a listing filter: Files lists every `readdir` row and skips only a row whose `stat_at` is
+    refused (§5). The picker's hiding stays the picker's policy.
   - Files refusing `.system` at any depth is stricter than the kernel, which reserves only a mount's top-level
     `.system`. That is intended: one rule for the owner to learn.
 - **Q2. Where Files roots (accepted, with two conditions):**
@@ -457,7 +568,7 @@ the scenario's cap-less refusals come from the rule.
   - It keeps `.system`'s scope: a mount's top level only. Adding the fold must not make it any-component.
   - FAT's short-name refusal (§1.1) covers `.system` as well.
 - **Q4. Requirements on L3** (strengthened after relay 478):
-  - **The broker never renames an account home, or its parent, at all.** Revision 2 said "while a session for
+  - **The broker never renames an account home, or any ancestor of it, at all.** Revision 2 said "while a session for
     that account is live", which was too weak. With both accounts signed out it allowed `home/a` →
     `home/a.old` and `home/b` → `home/a`. A's next sign-in would then get a cap bound to `/neofs/home/a/.arthur`,
     which is B's tree. A cap is bound to the path the broker gives it, and can't tell the path was re-pointed.
