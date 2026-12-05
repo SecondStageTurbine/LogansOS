@@ -80,14 +80,9 @@ fn the_fixture_program_hashes_to_its_committed_digest() {
 #[test]
 fn the_reference_is_accepted() {
     let report = check(&wav(&reference())).unwrap();
-    assert_eq!(
-        report.onset_frames.abs_diff(4800) <= 480,
-        true,
-        "{report:?}"
-    );
-    for (l, r) in [report.rms[0], report.rms[2]] {
+    assert!(report.onset_frames.abs_diff(4800) <= 480, "{report:?}");
+    for (l, _) in [report.rms[0], report.rms[2]] {
         assert!((2750.0..=2950.0).contains(&l), "{report:?}");
-        let _ = r;
     }
     assert_eq!(report.peaks_hz.len(), 4);
 }

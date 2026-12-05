@@ -460,10 +460,10 @@ pub const SYS_CLOCK_REALTIME_STATUS: u64 = 0x1C9;
 /// OT-126 rung 1B (`audio-hda`): the playback ABI, design §3.2 as approved
 /// on 2026-12-05. `0x1D4` is reserved for `audio_read` (rung 3) and is not
 /// dispatched (ENOSYS). Every number is ENOSYS with `audio-hda` off.
-pub const SYS_AUDIO_OPEN: u64 = 0x1D0;
-pub const SYS_AUDIO_WRITE: u64 = 0x1D1;
-pub const SYS_AUDIO_CONTROL: u64 = 0x1D2;
-pub const SYS_AUDIO_QUERY: u64 = 0x1D3;
+#[cfg(feature = "audio-hda")]
+pub use crate::drivers::audio::abi_logic::{
+    SYS_AUDIO_CONTROL, SYS_AUDIO_OPEN, SYS_AUDIO_QUERY, SYS_AUDIO_WRITE,
+};
 #[cfg(feature = "wait-multiplex")]
 pub(crate) use crate::sched::wait_any_logic::{WAIT_KIND_CHANNEL, WAIT_KIND_INPUT, WAIT_KIND_SAK};
 /// CP-43 test-only: return with a kernel address in both `rcx` and `r11`, so

@@ -1143,9 +1143,24 @@ fn ring_bases_reach_the_controller_only_as_fenced_addresses() {
     assert!(start_rings.contains("corb: FencedDmaAddr"));
     assert!(start_rings.contains("rirb: FencedDmaAddr"));
     assert!(start_rings.contains("logic::rings_start("));
-    // No stream is programmed or run by production code in this rung.
-    assert_eq!(production.matches("logic::stream_program(").count(), 0);
-    assert_eq!(production.matches("SD_CTL_RUN").count(), 0);
+    // Rung 1B programs and runs one stream. The stream's descriptor list
+    // reaches the controller only as the fenced `bdl_addr`, from exactly one
+    // production call; RUN is set in exactly one place; and the list's
+    // entries are written only from a `FencedDmaAddr` (the PCM span).
+    assert_eq!(production.matches("logic::stream_program(").count(), 1);
+    let program = fn_body("fn program_stream(");
+    assert!(program.contains("logic::stream_program("));
+    assert!(program.contains("bdl_base: self.bdl_addr.phys()"));
+    assert!(HDA_RS.contains("bdl_addr: FencedDmaAddr,"));
+    let start = fn_body("fn hw_start(");
+    assert!(start.contains("bit::SD_CTL_RUN"));
+    // SD_CTL_RUN is set (OR-ed into a write) only in `hw_start`; elsewhere it
+    // is only cleared or read.
+    assert_eq!(production.matches("bit::SD_CTL_RUN | ").count(), 1);
+    let bdl = fn_body("fn write_playback_bdl(");
+    assert!(bdl.contains("pcm: FencedDmaAddr"));
+    assert!(bdl.contains("logic::bdl_entry_bytes("));
+    assert_eq!(production.matches("logic::bdl_entry_bytes(").count(), 1);
     // The raw module exists only under the scenario's feature.
     let gate = production
         .rfind("#[cfg(feature = \"neo-test-audio-hda-dma-fault\")]")
