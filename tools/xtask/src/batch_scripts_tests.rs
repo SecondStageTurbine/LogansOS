@@ -181,13 +181,13 @@ fn a_batch_is_always_the_full_tier() {
     let qemu = &ci[ci.find("\n  neo-test:\n").unwrap()..ci.find("\n  rng-seed-boot:\n").unwrap()];
     assert!(qemu.contains("rerun=--rerun-timeouts"));
     assert!(qemu.contains("exec cargo neo-test $SCENARIOS --keep-going $rerun"));
-    assert!(qemu.contains("exec cargo neo-test --shard \"$SHARD/4\" --keep-going $rerun"));
+    assert!(qemu.contains("exec cargo neo-test --shard \"$SHARD/8\" --keep-going $rerun"));
     // The quick branch can only be taken by the quick shard value.
     assert!(qemu.contains("if [ \"$SHARD\" = quick ]; then"));
 
     let report = &ci[ci.find("\n  batch-report:\n").expect("batch-report")..];
     assert!(report.contains(
-        "[ \"$MODE\" = full ] && [ \"$FULL\" = true ] && [ \"$k\" -eq 4 ] || green=false"
+        "[ \"$MODE\" = full ] && [ \"$FULL\" = true ] && [ \"$k\" -eq 8 ] || green=false"
     ));
     assert!(report.contains("Merge evidence: yes"));
     for job in [
@@ -213,4 +213,39 @@ fn a_failed_batch_plan_fails_the_plan_step() {
     assert!(step.contains("shell: bash"));
     assert!(step.contains("set -euo pipefail"));
     assert!(!step.contains("| tee"));
+}
+
+/// The shard count is one number, `CI_QEMU_SHARDS`, and everything that
+/// names it agrees: the workflow's matrix (both places), the job name, both
+/// `--shard I/N` calls, the `shard-coverage N` step, the batch report's
+/// verdict, and the batch plan's evidence rule. A shard added to the matrix
+/// but not to the coverage step (or the reverse) would run, or check, a
+/// different partition.
+#[test]
+fn every_place_that_names_the_shard_count_agrees() {
+    let n = super::CI_QEMU_SHARDS;
+    let ci = workflow();
+    let list: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+    let matrix = format!("echo 'shards=[{}]' >> \"$GITHUB_OUTPUT\"", list.join(","));
+    assert_eq!(ci.matches(&matrix).count(), 2, "{matrix}");
+    // No other numeric shard list.
+    assert_eq!(ci.matches("echo 'shards=[1").count(), 2);
+    assert!(ci.contains(&format!(
+        "format('QEMU Integration Tests (shard {{0}}/{n})', matrix.shard)"
+    )));
+    assert_eq!(
+        ci.matches(&format!("cargo neo-test --shard \"$SHARD/{n}\""))
+            .count(),
+        2
+    );
+    assert_eq!(ci.matches("cargo neo-test --shard").count(), 2);
+    assert!(ci.contains(&format!("run: cargo run -p xtask -- shard-coverage {n}\n")));
+    assert_eq!(ci.matches("xtask -- shard-coverage").count(), 1);
+    assert!(ci.contains(&format!("[ \"$k\" -eq {n} ] || green=false")));
+    assert!(ci.contains(&format!("GREEN, full tier ({n} shards + host")));
+
+    let plan = fs::read_to_string(workspace_root().join("scripts/batch-plan.sh")).unwrap();
+    assert!(plan.contains(&format!(
+        "(shard [1-{n}]/{n}\\\\)$\"))) | unique | length) == {n})"
+    )));
 }

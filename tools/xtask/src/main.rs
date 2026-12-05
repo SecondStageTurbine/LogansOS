@@ -13986,31 +13986,46 @@ fn shard_partition(scenarios: &[TestScenario], spec: ShardSpec) -> Vec<TestScena
 
     let mut shards: Vec<Vec<(usize, TestScenario)>> = vec![Vec::new(); spec.count];
     let mut loads = vec![0u64; spec.count];
-    // One item per scenario, or per affinity group: (first position, members,
-    // total weight). A group is placed whole.
-    let mut items: Vec<(usize, Vec<(usize, TestScenario)>, u64)> = Vec::new();
+    // One item per scenario, or per affinity group; a group is placed whole.
+    struct Item {
+        first_pos: usize,
+        members: Vec<(usize, TestScenario)>,
+        weight: u64,
+    }
+    let mut items: Vec<Item> = Vec::new();
     let mut group_item: Vec<(&'static str, usize)> = Vec::new();
     for (pos, scenario) in scenarios.iter().copied().enumerate() {
         let weight = scenario_shard_weight(scenario);
         let group = scenario_shard_affinity_group(scenario);
         match group.and_then(|g| group_item.iter().find(|(name, _)| *name == g)) {
             Some(&(_, at)) => {
-                items[at].1.push((pos, scenario));
-                items[at].2 = items[at].2.saturating_add(weight);
+                items[at].members.push((pos, scenario));
+                items[at].weight = items[at].weight.saturating_add(weight);
             }
             None => {
                 if let Some(g) = group {
                     group_item.push((g, items.len()));
                 }
-                items.push((pos, vec![(pos, scenario)], weight));
+                items.push(Item {
+                    first_pos: pos,
+                    members: vec![(pos, scenario)],
+                    weight,
+                });
             }
         }
     }
 
     // Longest first, each into the lightest shard that may hold it.
-    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    items.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| a.first_pos.cmp(&b.first_pos))
+    });
 
-    for (_, members, weight) in items {
+    for Item {
+        members, weight, ..
+    } in items
+    {
         let target = (0..spec.count)
             .filter(|&idx| {
                 !shards[idx].iter().any(|(_, existing)| {
