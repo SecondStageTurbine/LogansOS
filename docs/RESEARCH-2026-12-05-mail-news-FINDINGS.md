@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Mail and news built into the OS: findings
 
-**Status:** sections 1-5 of 7 delivered; sections 6-7 follow.
+**Status:** sections 1-6 of 7 delivered; section 7 follows.
 
 **Scope:** research only, per relay 510. This document says what it would take to
 build mail (backlog B-1) and feeds (B-2) into the OS as first-class views rather
@@ -1212,5 +1212,227 @@ channel to the parser worker and a third to the vault.
   `kernel/src/sched/net_dial_cap_logic.rs:14-21`; `kernel/Cargo.toml:287-291`
 - Threads, futex, clock: `userland/libneo/src/lib.rs:194-202`, `:2505-2510`
 - DNS: `kernel/src/net/dns.rs`
+
+## 6. The ladder: a feed panel, then read-only mail, then sending
+
+### 6.0 Units and ordering rule
+
+The units are the project's: **dependency depth** (the longest prerequisite chain),
+**cycles** (build, gate, diagnose loops, not a schedule), **gates** (host, QEMU,
+close-gate, four-shard where kernel-touching, and bare-metal where the claim needs
+it), **uncertainty** (low, medium, high, with the named unknown), and
+**parallelism** (what can run at once). No human-labour time is used. [S: CLAUDE.md,
+the no-human-time rule]
+
+The ladder is ordered by **risk retired per cycle**, not by user-visible value. Feeds
+come first because they need no credentials, no vault, and no interactive session:
+they exercise the shared network floor and the parser boundary with the least
+authority at stake. Read-only mail comes next because it adds authentication, the
+vault, and a stateful protocol. Sending comes last because it is the first
+irreversible act and the first thing the owner must confirm.
+
+### 6.1 Rung 0 - the shared network floor
+
+**What it delivers.** A public trust store loaded into rustls; a TLS client that
+speaks 1.3 and 1.2 with SNI and hostname verification; a timer built from a futex
+deadline or a clock-polling thread; and a hermetic HTTPS fixture for the gate. This
+rung is shared by feeds, mail, and the browser, and it is the only one that must
+happen before anything else. [S: the test-root-only state in 5.1]
+
+**Why it is first.** Without a public root store, neither feature can connect to a
+real server, and no amount of mail code changes that. It is also small and testable
+without credentials.
+
+- Dependency depth: 0.
+- Cycles: 1 to 2 (the root store and the fixture; the TIMER is the only design
+  choice).
+- Gates: host tests (a known public certificate verifies; a wrong host name does
+  not); the QEMU hermetic fixture; the close-gate.
+- Uncertainty: low to medium. The unknown is the root-store package and its licence
+  and size, not the mechanism.
+- Parallelism: blocks rungs 1, 2, and 4; can run beside the vault's Phase B work.
+- Hardware: none.
+
+### 6.2 Rung 1 - the read-only feed panel
+
+**What it delivers.** A feed list the owner can add to; conditional GET with `ETag`
+and `Last-Modified`; RSS 2.0, Atom, and JSON Feed parsing into one item model;
+deduplication by id with a stable fallback; a text-first list and detail view; links
+that open in the browser; and per-host `NetDialCap`s granted when a feed is added.
+[S: sections 2.9 and 4.5]
+
+**Why it is second.** It is the smallest end-to-end exercise of the network floor, the
+parser boundary, and the app model with no credentials and no irreversible act. If the
+panel cannot be made pleasant and safe, mail will not be either.
+
+- Dependency depth: 1.
+- Cycles: 2 to 4. Real feeds are malformed in creative ways; the parser corpus is the
+  cost, and `feed-rs` removes most of the format work.
+- Gates: host parser tests over a corpus of real and hostile feeds; the QEMU fixture
+  with a local feed server; the close-gate. No kernel change, so no four-shard gate
+  unless the app model changes.
+- Uncertainty: low to medium. The unknown is the per-feed grant UX (one prompt per
+  host) and how bad real feeds are.
+- Parallelism: after rung 0; independent of the vault and mail work.
+- Hardware: none.
+
+**What it proves:** the network floor, the parser boundary, the panel, and the
+per-host grant model. **What it does not prove:** authentication, the vault, IMAP, or
+sending.
+
+### 6.3 Rung 2 - read-only mail for app-password accounts
+
+**What it delivers.** An IMAP client (codec plus our transport), a mailbox list and
+message list, a body view through MIME and HTML-to-text, a local cache keyed by
+`UIDVALIDITY` and `UID`, `IDLE` for new mail, and an account secret held in the vault.
+The first accounts are the app-password providers (Yahoo, iCloud, Fastmail, Proton
+through Bridge, self-hosted), not Gmail or Microsoft 365. [S: sections 1.5 and 1.6]
+
+**Why it is here.** It is the first rung that needs a long-lived secret, a stateful
+protocol, and the vault. It is also the rung where the parser handles the most hostile
+input, so the limits from 4.3 are mandatory even before the parser worker exists.
+
+**Prerequisites:** rung 0, the vault's Phase B process (5.4), and the app manifest,
+module id, and Home intent for mail (5.5). The vault is the one that can slip
+independently.
+
+- Dependency depth: 3 (rung 0, vault Phase B, app model).
+- Cycles: 4 to 8. `imap-codec` is alpha; literals, continuations, and server quirks
+  will cost loops. The cache design will cost one or two.
+- Gates: host byte-oracles for the command/response encoding; a hermetic IMAP fixture
+  in QEMU; the close-gate; a manual real-provider read test outside the gate (the
+  first evidence that the wire works against a real server).
+- Uncertainty: high. The named unknowns are the alpha codec, the vault's Phase B
+  schedule, and the first real server's quirks.
+- Parallelism: after rung 0 and the vault; can run beside rung 1's parser work.
+- Hardware: none for the gate; a real account for the manual test.
+
+**What it proves:** reading mail without giving the app ambient authority and without
+holding the secret longer than the authentication. **What it does not prove:** sending,
+Gmail/Microsoft, or Arthur.
+
+### 6.4 Rung 3 - sending, with the owner's yes
+
+**What it delivers.** SMTP submission with TLS and authentication; message
+composition with a MIME builder; `APPEND` to the `\Sent` mailbox; the WM-drawn
+confirmation showing the account, recipients, subject, and attachment names; and a
+NAL1 record for every send. [S: sections 1.3 and 4.6]
+
+**Why it is after read-only mail.** Sending is the first irreversible act. It needs
+the compose path, the confirm channel, and the Sent-folder behaviour, and it is the
+rung where a bug is visible to other people.
+
+- Dependency depth: 4 (rung 2 plus the WM confirm path).
+- Cycles: 3 to 5. The traps are the Sent copy, duplicate submission on retry, and the
+  confirm UI.
+- Gates: host tests for the SMTP conversation and the MIME builder; a hermetic
+  submission fixture in QEMU; a scenario that asserts the confirm shows the structured
+  act and that a forged answer from Arthur's channel is ignored; the close-gate.
+- Uncertainty: medium to high. The unknown is the confirm flow's availability in the
+  WM and the Sent-folder variance between providers.
+- Parallelism: after rung 2; the confirm UI can be built in parallel.
+- Hardware: none for the gate; a real account for the manual test.
+
+**What it proves:** sending under confirmation, with a copy in Sent and a log entry.
+**What it does not prove:** Gmail/Microsoft accounts, Arthur drafting, or the panel.
+
+### 6.5 Rung 4 - OAuth 2.0 for the two big providers
+
+**What it delivers.** The consent flow in the system browser with PKCE; a token
+service with a `NetDialCap` for the provider's token endpoint; refresh-token storage
+in the vault; access-token minting to the mail app; and revocation on account
+removal. [S: sections 1.5, 4.4, and 5.3]
+
+**Why it is its own rung.** It is a per-provider integration, not a protocol feature,
+and it is the only way to reach the accounts most users will try first. It also
+depends on the vault's Phase B and on a `POST`-capable network path, neither of which
+read-only mail needs.
+
+- Dependency depth: 3 (rung 0, vault Phase B, a token transport).
+- Cycles: 3 to 6, dominated by provider registration and redirect handling.
+- Gates: host byte-oracles for the PKCE and token requests; a hermetic token fixture
+  in QEMU; a manual consent test against each provider, which is the only real
+  evidence.
+- Uncertainty: high. Provider consoles, redirect policies, and provider-side changes
+  are outside our control; the named unknown is whether a loopback redirect is
+  accepted for a desktop app under each provider's current rules.
+- Parallelism: after rung 0 and the vault; independent of rungs 1-3 except for the
+  account model.
+- Hardware: none.
+
+**What it proves:** Gmail and Microsoft 365 accounts are reachable without an app
+password. **What it does not prove:** anything about sending or Arthur.
+
+### 6.6 Rung 5 - the parser worker and hostile-message hardening
+
+**What it delivers.** A separate parse process with no caps, a memory and time cap, a
+small output schema, and a corpus of hostile messages (deep MIME nesting, huge
+headers, entity attacks in feeds, decompression bombs, bidi spoofing, malformed
+charsets). [S: sections 4.1-4.3]
+
+**Why it can lag.** The first rung's app process is already isolated by the app model,
+and the Rust parsers are memory-safe; the worker buys CPU/memory containment and a
+clean crash boundary, not a fix for a known exploit. It becomes mandatory before the
+feature is called safe against hostile mail.
+
+- Dependency depth: 2 (rung 1 or 2, plus the process and channel model).
+- Cycles: 2 to 4.
+- Gates: host fuzz and limit tests; a QEMU scenario that feeds the hostile corpus and
+  asserts the app survives and the worker dies; a security AAG read.
+- Uncertainty: medium. The unknown is how much the parsers' own limits already cover.
+- Parallelism: can start after rung 1.
+- Hardware: none.
+
+### 6.7 Rung 6 - Arthur reads and drafts, and the panel/Home row
+
+**What it delivers.** A read cap for Arthur scoped to admitted accounts and feeds; a
+draft store; NAL1 records for reads, drafts, and sends; and the Home "3 new" row (and
+the panel only if the WM opens the slot). [S: sections 4.6 and 5.5]
+
+**Why it is last.** It is composition, not new protocol. It needs the read and send
+paths to exist, and it is where the plan/quarantine split is exercised against real
+mail.
+
+- Dependency depth: 5 (rungs 2 and 3, plus the Arthur grant model).
+- Cycles: 2 to 4.
+- Gates: scenario tests for the injection battery (a message that asks Arthur to
+  forward, delete, or reveal), the revoke-mid-task test, and the AAG.
+- Uncertainty: medium. The unknown is the WM's readiness for the confirm and the row.
+- Parallelism: last.
+- Hardware: none.
+
+### 6.8 Deliberately off the ladder
+
+- **JMAP.** A better protocol and a smaller audience. It is the second read path, not
+  the first, and only if a JMAP account is a real target.
+- **ActivityPub.** Needs an identity, signed fetches, and either polling outboxes or a
+  public inbox; it is a server, not a panel (section 2.6).
+- **Matrix.** A chat protocol with a large dependency and E2EE; not news.
+- **Rich HTML mail.** The rendering boundary in 4.1 is the reason the feature is safe;
+  a sanitised rich-text subset is a later, separate decision.
+- **Calendar, contacts, Sieve, PGP/S-MIME.** Each is its own protocol and product.
+
+### 6.9 Cost summary
+
+| Rung | Depends on | Depth | Cycles | Gates | Uncertainty | Hardware |
+|---|---|---|---|---|---|---|
+| 0 - network floor | - | 0 | 1-2 | host, QEMU, close-gate | Low-medium | none |
+| 1 - feed panel | 0 | 1 | 2-4 | host, QEMU, close-gate | Low-medium | none |
+| 2 - read-only mail | 0, vault B, app model | 3 | 4-8 | host, QEMU, close-gate, real provider | High | none |
+| 3 - sending | 2, WM confirm | 4 | 3-5 | host, QEMU, confirm scenario | Medium-high | none |
+| 4 - OAuth | 0, vault B, POST path | 3 | 3-6 | host, QEMU, real consent | High | none |
+| 5 - parser worker | 1 or 2 | 2 | 2-4 | host, QEMU, AAG | Medium | none |
+| 6 - Arthur and panel | 2, 3 | 5 | 2-4 | host, QEMU, AAG | Medium | none |
+
+**The critical path** is 0 -> 2 -> 3 -> 6, with the vault's Phase B as an external
+dependency on rung 2 and OAuth (rung 4) as a parallel branch that unlocks the big two
+providers. Rung 1 is the cheapest proof that the whole shape works and should not be
+skipped: it is where the network floor, the parser boundary, and the app model are
+tested together for the first time.
+
+**What the ladder does not include.** It does not include a mail server, a relay, or
+an outbound queue. The OS is a client; delivery, spam filtering, and DKIM signing stay
+with the provider. It also does not include a calendar or contacts store, which is
+what a real personal-information client would grow into.
 
 <!-- APPEND-HERE -->
