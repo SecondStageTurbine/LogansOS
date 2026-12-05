@@ -15,7 +15,7 @@ use arthur_view_core::{Entry, Kind, Scope, outcome};
 use crate::layout::Rect;
 use crate::material::Mode;
 use crate::scene::BaseScene;
-use crate::undo_trail::{BeadState, FAILED, Trail, undid_line};
+use crate::undo_trail::{BeadState, FAILED, Trail, UndoResult, undid_line};
 use crate::workfield::{Surface, Workfield, handle};
 
 fn e(kind: Kind, out: u8, turn: u64, log_seq: u64, action: u16, path: &str) -> Entry {
@@ -274,9 +274,15 @@ fn setting_marks_damages_the_trail_only() {
         "unchanged: no damage"
     );
     scene.set_trail_marks(9, Some(t.marks()));
+    assert_eq!(
+        scene.take_workfield_damage(),
+        vec![trail],
+        "another turn's marks replace this trail's: it is repainted without them"
+    );
+    scene.set_trail_marks(7, Some(t.marks()));
     assert!(
         scene.take_workfield_damage().is_empty(),
-        "another turn's marks: this trail is untouched"
+        "neither the old marks (turn 9) nor the new (turn 7) are the shown trail's"
     );
 }
 
@@ -377,4 +383,140 @@ fn undo_preview() {
     scene.set_trail_marks(4, Some(t.marks()));
     let buf = paint(&scene);
     crate::tests::write_ppm(&path, &buf, 1920, 1080);
+}
+
+/// Jarvis's input: a failed action (outcome `ACTION_FAILED`) with an
+/// available undo entry of the same sequence is not offered.
+#[test]
+fn only_a_completed_action_is_armed() {
+    let es = vec![
+        e(
+            Kind::Action,
+            outcome::ACTION_FAILED,
+            4,
+            11,
+            3,
+            "/neofs/notes.txt",
+        ),
+        e(
+            Kind::Undo,
+            outcome::UNDO_AVAILABLE,
+            4,
+            11,
+            4,
+            "/neofs/notes.txt",
+        ),
+    ];
+    let mut t = Trail::of_turn(&es, 4);
+    assert_eq!(states(&t), vec![(11, BeadState::Plain)]);
+    t.back();
+    assert!(t.plan().is_empty());
+}
+
+/// Jarvis's input: seqs 13 and 11 previewed, `undo(13)` refused. The plan
+/// stops there: 11 is not asked for, the trail says why, and only a reset
+/// clears it.
+#[test]
+fn a_refused_undo_stops_the_plan() {
+    let mut t = Trail::of_turn(&entries(), 4);
+    t.back();
+    t.back();
+    assert_eq!(t.plan(), vec![13, 11]);
+    assert!(!t.apply(13, UndoResult::Failed));
+    assert!(t.plan().is_empty(), "nothing after a refusal");
+    assert_eq!(t.refused_line(), Some(FAILED));
+    assert_eq!(t.beads[3].state, BeadState::Armed, "the refused step stays");
+    t.reset();
+    assert_eq!(t.refused_line(), None);
+    t.back();
+    t.back();
+    assert!(t.apply(13, UndoResult::Undone));
+    assert!(
+        t.apply(11, UndoResult::Gone),
+        "gone is drawn as used, and goes on"
+    );
+    assert_eq!(t.beads[1].state, BeadState::Used);
+    assert!(t.plan().is_empty());
+}
+
+/// Jarvis's input: seven armed actions. The Workfield draws six, so the
+/// trail holds six, and no plan ever names the seventh.
+#[test]
+fn nothing_past_the_drawn_beads_is_planned() {
+    let mut es = Vec::new();
+    for seq in 20..27 {
+        es.push(e(
+            Kind::Action,
+            outcome::ACTION_DONE,
+            8,
+            seq,
+            3,
+            "/neofs/a.txt",
+        ));
+        es.push(e(
+            Kind::Undo,
+            outcome::UNDO_AVAILABLE,
+            8,
+            seq,
+            4,
+            "/neofs/a.txt",
+        ));
+    }
+    let mut t = Trail::of_turn(&es, 8);
+    assert_eq!(t.beads.len(), crate::workfield::MAX_STEPS);
+    for _ in 0..10 {
+        t.back();
+        assert!(!t.plan().contains(&26));
+    }
+    assert_eq!(t.plan(), vec![25, 24, 23, 22, 21, 20]);
+}
+
+/// Jarvis's input: `drag_to(usize::MAX, usize::MAX)` on a two-bead trail.
+#[test]
+fn a_drag_at_the_far_end_does_not_overflow() {
+    let es = vec![
+        e(Kind::Action, outcome::ACTION_DONE, 4, 11, 3, "/neofs/a.txt"),
+        e(
+            Kind::Undo,
+            outcome::UNDO_AVAILABLE,
+            4,
+            11,
+            4,
+            "/neofs/a.txt",
+        ),
+        e(Kind::Action, outcome::ACTION_DONE, 4, 12, 3, "/neofs/b.txt"),
+        e(
+            Kind::Undo,
+            outcome::UNDO_AVAILABLE,
+            4,
+            12,
+            4,
+            "/neofs/b.txt",
+        ),
+    ];
+    let mut t = Trail::of_turn(&es, 4);
+    t.drag_to(usize::MAX, usize::MAX);
+    assert!(t.at_now());
+    t.drag_to(0, usize::MAX);
+    assert_eq!(t.point, 0);
+    t.drag_to(usize::MAX / 2, usize::MAX);
+    assert_eq!(t.point, 1);
+}
+
+/// Jarvis's sequence: turn 4 shown with marks, then marks for turn 5 set.
+/// The shown trail is damaged, and repainting only that matches a full
+/// paint of the trail without marks.
+#[test]
+fn replacing_the_shown_marks_repaints_the_trail() {
+    let mut scene = scene_with_turn4();
+    let plain = paint(&scene);
+    let t = Trail::of_turn(&entries(), 4);
+    scene.set_trail_marks(4, Some(t.marks()));
+    scene.take_workfield_damage();
+    let mut buf = paint(&scene);
+    scene.set_trail_marks(5, Some(t.marks()));
+    for r in scene.take_workfield_damage() {
+        scene.paint_rect(&mut buf, 1920, true, r);
+    }
+    assert!(buf == plain);
 }

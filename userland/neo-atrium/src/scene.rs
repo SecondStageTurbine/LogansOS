@@ -484,9 +484,11 @@ impl BaseScene {
         if next == self.trail_marks {
             return;
         }
+        // The shown trail changes if the old marks or the new ones are its.
+        let old_turn = self.trail_marks.as_ref().map(|(t, _)| *t);
         self.trail_marks = next;
         if let Some((t, g)) = &self.workfield
-            && *t == turn
+            && (*t == turn || Some(*t) == old_turn)
         {
             self.workfield_damage.push(g.trail);
         }
