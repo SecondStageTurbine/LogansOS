@@ -3,7 +3,7 @@
 # RESEARCH - AMD IOMMU (AMD-Vi): the specification, the containment path, and the traps
 
 **Date:** 2026-12-05. **Dispatch:** relay 509 (`Plans/DISPATCH-2026-12-05-relay-509-amd-vi-research.md`), research only, no code. **Branch:** `prometheus/amd-vi-research`.
-**Status:** sections 1-5 of 8 delivered; sections 6-8 follow.
+**Status:** sections 1-6 of 8 delivered; sections 7-8 follow.
 
 ## 0. Method and evidence marking
 
@@ -3382,5 +3382,253 @@ enough of the *state machine* to stand in for a containment proof. The gate can 
 that a driver says the right things to an AMD-Vi-shaped device; it cannot prove that
 an AMD-Vi-shaped device contains anything. Section 2.10's gate remains necessary and
 becomes cheaper and more honest when scoped this way; it does not become sufficient.
+
+## 6. Prior art: what already implements AMD-Vi, and under what licence
+
+### 6.0 Scope and method
+
+The dispatch asks for "Linux (`drivers/iommu/amd/`), the BSDs, any Rust or
+permissively licensed implementation, with licence and last commit date for each."
+This section answers that literally and then says what each implementation is good
+for. Two kinds of prior art are separated throughout, because they answer different
+questions:
+
+- **Guest-side drivers** program the IOMMU. They are prior art for the minimal path,
+  the DTE policy, the enable order, and the fault/event handling that sections 2-4
+  describe.
+- **Device models** emulate the IOMMU. They are prior art for the register and
+  bitfield layout and for the fidelity ledger in section 5, but not for driver
+  policy.
+
+The date convention is the last commit that touched the implementation's directory,
+queried from the GitHub API on the date of this dispatch. A commit date and an author
+date can differ by a few days when a change lands through a maintainer tree; both are
+given where they differ. Where the most recent change is a tree-wide cleanup rather
+than a change to the driver, that is stated, because it would otherwise overstate how
+active the driver is. [S]
+
+The licence rule from the project instructions applies: GPL code is read for
+principle and never copied; permissively licensed code may in principle be reused, but
+this dispatch is research-only, so nothing from any implementation is copied here. The
+distinction that matters for sections 7-8 is narrower: only the permissive
+implementations could ever be a source of code, and only the GPL ones can be a source
+of *ideas about behavior* without also being a licensing problem. [S]
+
+### 6.1 Linux: drivers/iommu/amd/
+
+**Licence:** GPL-2.0 WITH Linux-syscall-note (`COPYING`, first lines). **Last commit
+touching the directory:** `10bcc637f7a`, authored 2026-11-20 and committed
+2026-11-27, "iommu/amd: Mark v2 page tables incoherent on Cezanne". The pinned clone
+head is `2076c0591` (2026-12-04). [S]
+
+**Size and shape:** thirteen files, 9,262 lines in total:
+
+| File | Lines | Role |
+|---|---|---|
+| `init.c` | 3,516 | IVRS parsing, hardware init, enable/disable, errata |
+| `iommu.c` | 3,522 | DMA-API ops, map/unmap, fault and event handling, IRQ |
+| `amd_iommu_types.h` | 888 | All structures and feature bits |
+| `quirks.c` | 93 | Three quirk sets, four DMI matches |
+| `ppr.c` | 217 | PPR log handling |
+| `pasid.c` | 155 | PASID support |
+| `nested.c` | 239 | Nested (vIOMMU) support |
+| `debugfs.c` | 315 | Debugfs exposure |
+| `iommufd.c` / `iommufd.h` | 59 / 17 | iommufd integration |
+| `amd_iommu.h` | 190 | Internal prototypes |
+| `Kconfig` / `Makefile` | 47 / 4 | Build glue |
+
+**What it covers:** v1 and v2 page tables, interrupt remapping, PPR, PASID, nested
+translation, iommufd, debugfs, and a quirks table. It is by a wide margin the most
+complete implementation, and it is the one sections 1-4 already mined for behavior:
+the DTE change procedure (2.3.2), the event-log restart and ERBT1312 workaround, the
+erratum gates, and the quirk sets. [S]
+
+**What the last commit says about the prior art's health:** the most recent change is
+a real functional fix for a specific family/model - v2 page tables are marked
+incoherent on one 19h model because the IOMMU walks them without observing cached CPU
+writes. That is a new erratum-class workaround landing in late 2026, which is direct
+evidence that the errata surface in Delta 16 is not a historical artifact; new ones
+still arrive. It is also a warning for the ladder in section 7: any implementation
+that chooses v2 page tables inherits a coherency axis that v1 does not have. [S]
+
+**Licensing consequence:** ideas only. Nothing in this document is copied from it,
+and a future implementation must not be either. [S]
+
+### 6.2 FreeBSD: sys/x86/iommu/amd_*
+
+**Licence:** BSD-2-Clause (SPDX header, `amd_drv.c:2`). **Last commit touching the
+directory:** `d6fd89254`, authored 2026-11-26 and committed 2026-12-03, "acpi:
+acpivar.h: Include ACPICA's acpi.h, remove the latter in consumers". That is a
+tree-wide include cleanup, not an AMD change, so the date overstates recent AMD
+activity; the file headers carry a 2024 copyright, which dates the driver's
+introduction. [S]
+
+**Size and shape:** eight files, 3,919 lines:
+
+| File | Lines | Role |
+|---|---|---|
+| `amd_drv.c` | 1,147 | Attach, IVRS iteration, hardware setup |
+| `amd_reg.h` | 704 | Register and bitfield definitions |
+| `amd_ctx.c` | 547 | Context (device table entry) management |
+| `amd_idpgtbl.c` | 386 | Identity page tables |
+| `amd_intrmap.c` | 351 | Interrupt remapping table |
+| `amd_cmd.c` | 308 | Command buffer |
+| `amd_event.c` | 283 | Event log |
+| `amd_iommu.h` | 193 | Internal definitions |
+
+**What it covers:** a complete DMA and interrupt-remapping driver integrated with
+`busdma(9)`. The IVRS iterator validates subtable lengths and handles the Type 10h,
+11h, and 12h forms (`amd_drv.c:83-129`), which is a useful cross-check on the
+length-validation trap in 4.1: a real production driver treats a truncated or
+corrupted IVRS as a hard error rather than trusting the table. [S]
+
+**Why it matters more than its size suggests:** it is permissively licensed, it is
+newer than Linux's driver, and it is scoped to roughly the same problem the minimal
+path in section 2 addresses. A 3.9k-line BSD-2 implementation of DMA translation plus
+interrupt remapping is a concrete existence proof that the scope is tractable without
+the full Linux feature surface. [S]
+
+**Licensing consequence:** permissive. Its ideas may be reused; this dispatch still
+copies nothing. [S]
+
+### 6.3 OpenBSD: sys/dev/acpi/acpidmar.c
+
+**Licence:** ISC (permission-to-use notice, `acpidmar.c:2-10`). **Last commit:**
+`b35a524b`, 2026-11-25, "improve intel S3 suspend/resume", which moves Intel queued
+invalidation to a wait-completion indication and carries "various register and
+descriptor definition fixes" - again a mixed commit, not an AMD-specific one. The
+copyright line is 2015. [S]
+
+**Size and shape:** one 3,539-line driver plus a 10,047-byte register/DTE header
+(`amd_iommu.h`). The same file implements both Intel VT-d and AMD-Vi behind one
+`bus_dma(9)` domain abstraction. [S]
+
+**What it covers, and the one design choice that matters here:** identity and
+passthrough mappings, domains, command issue with a real completion-wait
+(`acpidmar.c:3121`), event polling (`:2998`), and DTE mode 3 (three-level page table)
+for AMD (`:2468`). Interrupt remapping is deliberately not used: the file defines the
+MSI window `MSI_BASE_ADDRESS 0xFEE00000L` (`:61`) with a comment that the IOMMU is not
+wanted to remap MSI, and it identity-maps that window instead
+(`:2151-2158`). [S]
+
+That is the cleanest existing precedent for the section-3 question "does containment
+need interrupt remapping on day one?" - OpenBSD answers no, and contains DMA without
+it. It is not evidence that interrupt remapping is unnecessary for *all* containment
+(a device that can inject an interrupt outside the fence is still a problem), but it
+is evidence that the DMA-only minimal path is a shipped design, not a shortcut. [S]
+
+**Licensing consequence:** permissive, and the closest in scope to our target. [S]
+
+### 6.4 NetBSD
+
+There is no in-tree AMD-Vi driver. The project wiki carries "Add IOMMU support in x86
+native ports" as an active project proposal, last edited 2025-01-15, describing the
+work as implementing machine-dependent IOMMU support for VT-d and AMD-Vi, requires
+specific hardware, and notes that NetBSD already has machine-independent
+`bus_space(9)` and `bus_dma(9)` layers used for IOMMU on other architectures. [S]
+
+So there is no licence or commit date to record for an implementation. The absence is
+recorded as `[SM]`: a project page describing work to be done is strong evidence that
+the work is not done, but it is not a source-tree search. [SM]
+
+### 6.5 Rust and other implementations
+
+**OpenVMM: `vm/devices/iommu/amd_iommu`.** **Licence:** MIT (repository `LICENSE`;
+the GitHub API reports SPDX `MIT`). **Last commit:** `266bf3cb`, 2026-12-04,
+"amd_iommu: expose MSI capability MMIO shadows", which advertises
+`MsiCapMmioSup` and routes the MMIO aliases of the MSI capability through the PCI
+capability so both interfaces share state. [S]
+
+**Size and shape:** `src/lib.rs` is 7,135 lines (287,773 bytes), plus a `src/spec`
+subdirectory of layout definitions. It is a **device emulator** - its own module
+documentation says it provides "emulated DMA address translation (IOVA to GPA via
+device table and page table walking) and interrupt remapping for emulated PCI
+devices" - so it is a newer sibling of QEMU's model rather than a guest driver. Its
+commit message reports 181 `amd_iommu` unit tests. [S]
+
+**The 3.11 question.** OpenVMM's commit message says its shadow layouts follow "AMD
+IOMMU specification revision 3.11 section 3.4.8". That is a second independent
+attestation that a revision 3.11 exists, alongside the crate note recorded earlier in
+this dispatch. It does not establish that 3.11 is publicly obtainable; this dispatch
+studied Rev 3.06 and did not obtain 3.11, so the revision's availability remains [U]
+even though its use is now attested in two places. The practical consequence is that
+any field added after 3.06 - the OpenVMM commit is about MSI capability MMIO shadows -
+can be missing from this document's spec cross-checks, and that is a known scope limit
+rather than an error. [S]
+
+**Xen: `xen/drivers/passthrough/amd/`.** **Licence:** GPL-2.0. **Last commit:**
+`37b3e8e7`, 2026-11-30, "AMD/IOMMU: check fault-reported dev ID against table limit",
+which refuses to index the device table with a fault-reported ID beyond the table
+limit. Nine source and header files plus a Makefile, 5,897 lines. It is a guest-side
+driver and is therefore idea-only prior art under the project's licence rule. Its
+last commit is itself a trap-bank-relevant hardening: a fault can report an
+out-of-range ID, and the handler must not trust it. [S]
+
+**Other Rust candidates.** A crate named `iommu-rs` appears in earlier project notes
+as claiming a newer spec revision. This dispatch did not verify it, so it is recorded
+as [U] and is not counted as prior art here. No other Rust AMD-Vi implementation was
+found in this pass; the OpenVMM emulator is the Rust entry, and it is a model, not a
+driver. [U]
+
+### 6.6 What the prior art converges on, and where it diverges
+
+**Convergence (strong evidence for the shape of section 2).** All four guest-side
+implementations - Linux, FreeBSD, OpenBSD, Xen - share the same skeleton: a device
+table indexed by DeviceID, a command buffer with a completion-wait handshake, an
+event log with a write-1-to-clear overflow bit, and a page-table root per DTE. That
+is four independent implementations agreeing on the minimal path's structure, which
+is the best evidence available without hardware that section 2's eight steps are the
+real shape of the programming surface rather than an artifact of one driver. [S]
+
+**Divergence 1 - page-table formats.** Only Linux implements v2 page tables and the
+features that come with them (PASID, nested translation). FreeBSD's
+`amd_idpgtbl.c` builds identity page tables; OpenBSD sets DTE mode 3 and maps three
+levels (`acpidmar.c:2468`). The minimal path's v1 DTE is therefore aligned with two
+independent permissive implementations, not just with our reading of the spec. [S]
+
+**Divergence 2 - interrupt remapping.** Linux and FreeBSD implement it; OpenBSD
+deliberately does not and identity-maps the MSI window instead (`acpidmar.c:61`,
+`:2151-2158`); QEMU implements it partially and divergently (section 5). So the
+section-3 question has two production "yes" answers and one production "no", and the
+"no" is from the implementation closest to our scope. [S]
+
+**Divergence 3 - firmware-table trust.** FreeBSD validates IVRS subtable lengths and
+rejects truncated or corrupted tables (`amd_drv.c:96-129`); Linux carries the
+southbridge IO-APIC check that commit `c2ff5cf5294b` introduced in 2012, which
+disables interrupt remapping when the IVRS lacks the expected IO-APIC entry. Both are
+trap-bank behavior in production form: the table is treated as untrusted input, which
+is exactly the stance 4.1 and B3 recommend. [S]
+
+**Divergence 4 - maturity.** Linux is the outlier in feature breadth and review
+depth; FreeBSD and OpenBSD are focused, permissively licensed, and recent; OpenVMM is
+a well-tested emulator. None of this is a reason to copy; it is a reason to trust the
+*behavioral* consensus where the four agree, and to treat their differences as the
+places where the spec is genuinely ambiguous or underspecified. [S]
+
+**On staleness:** every implementation above was touched between 2026-11-20 and
+2026-12-04, so none of this prior art is stale relative to the dispatch date. The
+2024 FreeBSD introduction date is the youngest guest-side driver; the 2015 OpenBSD
+copyright is the oldest header, but the file is still actively patched. [S]
+
+### 6.7 What this means for sections 7 and 8
+
+Three conclusions carry forward.
+
+1. **The minimal path has a permissive existence proof.** FreeBSD (BSD-2, 3.9k lines)
+   and OpenBSD (ISC, 3.5k lines, DMA-only) show that a scoped AMD-Vi driver is a
+   bounded problem. That sets the low rung of the ladder in section 7: the DMA-only
+   rung is not speculative, and its cost is bounded by two shipped implementations of
+   comparable scope.
+2. **Interrupt remapping is a genuine fork in the ladder, not a detail.** With two
+   production "yes" implementations and one production "no", section 7 can price both
+   rungs honestly: DMA-only containment (OpenBSD-shaped) versus DMA plus interrupt
+   remapping (FreeBSD-shaped). Section 3 already argued the second axis is needed for
+   full containment; the prior art shows it is optional for a first rung.
+3. **There is no Rust guest-side prior art.** The only Rust implementation found is a
+   VMM device model. A Rust AMD-Vi guest driver would have no same-language prior art
+   to borrow structure from, which is a risk to name in section 8 rather than to
+   paper over: the register and bitfield definitions can be cross-checked against
+   OpenVMM and QEMU, but the driver's ownership, locking, and buffer lifecycle
+   patterns would be new work.
 
 <!-- APPEND-HERE -->
