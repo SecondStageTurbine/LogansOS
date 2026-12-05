@@ -36,11 +36,16 @@ When this file and a source disagree, the source wins. Check the source, then fi
   the gated SHA's code subtrees against the assembled tree, check the own-stat and that nothing is deleted, push,
   comment, close. Kernel-touching: full tier on the exact head plus the cross-family review(s).
 - **CI capacity:** this public repo runs only on GitHub-hosted runners (never self-hosted: J.c.'s rule, since anyone
-  can open a PR here). The limit is about 20 jobs at once. A full tier is about 11 jobs, so about two full tiers fit;
+  can open a PR here). The limit was thought to be about 20 jobs at once, but on 2026-12-05 05:36 UTC seven runs had
+  all 28 QEMU shard jobs running with nothing queued, so it's higher; the wall-clock is the shards themselves (70-120+
+  min each). Seat P is splitting 4 shards into 8 by measured time and will report the real limit if jobs queue. A full tier is about 11 jobs, so about two full tiers fit;
   more just queue. `CLAUDE.md`'s "QEMU stagger" paragraph has the rule. The old "2-3 gates" rule applies only to
   self-hosted runners.
 - **Before every push to this public repo:** scan for personal details (names other than J.c., addresses,
   hostnames, serials, LAN addresses). Never write the scan's patterns into the repo.
+- **No seat waits idle (2026-12-05, after Seat N sat 9 hours on an unqueued review):** every "waiting on review" a
+  seat reports must have a relay line in the queue the same turn; check it. Every seat's standing rule: when blocked on
+  a review or another PR, take the next rung that doesn't depend on it and say what it's waiting on.
 - **Commit trailer:** the Co-Authored-By and Claude-Session lines. No model identifiers anywhere in repo text.
 
 ## The seats (Claude sessions)
