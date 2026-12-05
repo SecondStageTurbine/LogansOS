@@ -1150,7 +1150,14 @@ fn ring_bases_reach_the_controller_only_as_fenced_addresses() {
     assert_eq!(production.matches("logic::stream_program(").count(), 1);
     let program = fn_body("fn program_stream(");
     assert!(program.contains("logic::stream_program("));
-    assert!(program.contains("bdl_base: self.bdl_addr.phys()"));
+    assert!(program.contains("bdl: FencedDmaAddr"));
+    assert!(program.contains("dma_arena::fence(bdl.phys(), list_bytes)"));
+    assert!(program.contains("bdl_base: whole.phys()"));
+    // Every caller passes the controller's fenced list.
+    assert_eq!(
+        HDA_RS.matches(".program_stream(").count(),
+        HDA_RS.matches("ctrl.bdl_addr)").count()
+    );
     assert!(HDA_RS.contains("bdl_addr: FencedDmaAddr,"));
     let start = fn_body("fn hw_start(");
     assert!(start.contains("bit::SD_CTL_RUN"));
@@ -1171,4 +1178,44 @@ fn ring_bases_reach_the_controller_only_as_fenced_addresses() {
             .ends_with("#[cfg(feature = \"neo-test-audio-hda-dma-fault\")]")
     );
     assert!(test_only.contains("logic::rings_start("));
+}
+
+#[test]
+fn a_fence_discards_late_answers_before_the_known_one() {
+    // Depak #157 note 2: after a ring restart, late answers to abandoned
+    // verbs arrive before the fence's own; they are discarded, counted, and
+    // the next real verb gets its own answer.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x0000_0001, 0x0000_0040];
+    hw.rint_cnt = 3;
+    assert_eq!(fence(&mut hw, &mut t, 0, 0x1af4_0022), Ok(()));
+    assert_eq!(t.stray, 2);
+    hw.rint_cnt = 1;
+    let word = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+    assert_eq!(send_verb(&mut hw, &mut t, word), Ok(0x0010_0101));
+
+    // Without the fence, the first late answer would complete the verb.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x0000_0001];
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, word), Ok(0x0000_0001));
+
+    // More late answers than the bound, or a codec that never gives the
+    // known one: the transport is invalid, never resynchronised by guess.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![1; FENCE_STALE_MAX as usize + 1];
+    hw.rint_cnt = 1;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, 0x1af4_0022),
+        Err(VerbError::Unexpected)
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
+    // The known answer never comes: the fence waits for it, times out, and
+    // the transport is invalid.
+    let (mut hw, mut t) = started();
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, 0x1234_5678),
+        Err(VerbError::Timeout)
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
 }
