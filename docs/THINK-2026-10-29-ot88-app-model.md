@@ -210,11 +210,13 @@ it. These four apps are that need.
    does now. It resets if that window's client dies or is minimised (CP-52, below).
 5. **Launch by manifest.** The broker's `judge` reads the manifest and calls `sys_spawn_client(binary, caps)` with
    exactly the listed caps. Then it runs the handshake Arthur's code does. Each spawn gets a LaunchCap only if its
-   manifest says so: Files does ("open with"), the terminal doesn't. Module ids stay an enumeration:
+   manifest says so: Files does ("open with"), the terminal doesn't. Module ids stay an enumeration
+   (`userland/libneo/src/atrium_launch.rs`; corrected 2026-12-05, OT-61 S4a: this list had Files at 5, which the
+   browser took at L5):
    - `MODULE_TERMINAL = 4`
-   - `MODULE_FILES = 5`
-   - `MODULE_SETTINGS = 6`
+   - `MODULE_BROWSER = 5`
    - `MODULE_EDITOR = 7`
+   - Files and Settings get theirs when they land (6 is free).
 6. **One instance per app** in the MVP. Launching a running app focuses and raises its window, un-minimising it.
 7. **The WM never blocks on a client (Chad #144 item 2).** A kernel chord only latches: the WM has to *run* to act
    on Super+Space, Super+Escape or the Spine's End (DS:4579). Today three things can park it on one app:

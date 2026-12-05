@@ -289,6 +289,15 @@ const DESKTOP_BROWSER_BOOT_MID_REL: &str = "target/neo-test/desktop_browser_boot
 /// The browser's page frame is on screen: the WM presents a shown client's
 /// commit before it replies, and the browser logs this on the reply.
 const DESKTOP_BROWSER_FRONT_PROMPT: &[u8] = b"[ neo-browser ] ok(96) the WM took the page frame";
+/// OT-61 S4a: the end view, and the capture with the browser with script in
+/// front once F1 (the frame after the page's timer) is on screen.
+const DESKTOP_BROWSER_SCRIPT_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_browser_script_boot.ppm";
+const DESKTOP_BROWSER_SCRIPT_BOOT_MID_REL: &str =
+    "target/neo-test/desktop_browser_script_boot_f1.ppm";
+/// F1 is on screen: the browser logs this on the WM's reply to F1's commit,
+/// and the WM presents a shown client's commit before it replies.
+const DESKTOP_BROWSER_SCRIPT_F1_PROMPT: &[u8] = b"[ browser-script ] ok(16) F1 on screen";
 const DESKTOP_APPS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_fault_boot.ppm";
 const DESKTOP_TERMINAL_SHELL_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_shell_boot.ppm";
 const DESKTOP_TERMINAL_ECHO_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_echo_boot.ppm";
@@ -733,6 +742,17 @@ const DESKTOP_BROWSER_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         b"open browser\n",
     ),
     step(DESKTOP_BROWSER_FRONT_PROMPT, &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
+];
+/// OT-61 S4a: as L5's, with the capture once F1 is on screen.
+const DESKTOP_BROWSER_SCRIPT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open browser\n",
+    ),
+    step(DESKTOP_BROWSER_SCRIPT_F1_PROMPT, &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
 /// L1a.3: the terminal window, opened from Home by Arthur's `open terminal`.
@@ -1570,6 +1590,20 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
             "desktop_browser_boot",
             DESKTOP_BROWSER_BOOT_HID_STEPS,
             DESKTOP_BROWSER_BOOT_CAPTURE_REL,
+            b"again\n",
+        )
+    },
+    // OT-61 S4a: S3's page, with script, in the browser's window.
+    DesktopScenario {
+        mid: Some((
+            DESKTOP_BROWSER_SCRIPT_F1_PROMPT,
+            DESKTOP_BROWSER_SCRIPT_BOOT_MID_REL,
+        )),
+        long_timeout: true,
+        ..desktop(
+            "desktop_browser_script_boot",
+            DESKTOP_BROWSER_SCRIPT_BOOT_HID_STEPS,
+            DESKTOP_BROWSER_SCRIPT_BOOT_CAPTURE_REL,
             b"again\n",
         )
     },
@@ -4988,6 +5022,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_browser_boot",
         feature: "neo-test-desktop-browser-boot",
         user_feature: Some("desktop-browser-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-61 S4a: the browser with script (`browser-script`). Arthur opens
+        // it; S3's page runs in its 640x400 window, and the frame after the
+        // page's timer, on screen, is every pixel of the hand-derived frame.
+        name: "desktop_browser_script_boot",
+        feature: "neo-test-desktop-browser-script-boot",
+        user_feature: Some("desktop-browser-script-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9695,6 +9739,7 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "swgl_grant_smoke" => &[SWGL_GRANT_CLIENT_BIN, SWGL_GRANT_COMPOSITOR_BIN],
         "browser_io_smoke" => &[BROWSER_IO_BIN, BROWSER_IO_PEER_BIN],
         "desktop_browser_boot" => &[BROWSER_BIN],
+        "desktop_browser_script_boot" => &[BROWSER_SCRIPT_BIN],
         _ => &[],
     }
 }
@@ -10184,6 +10229,11 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-browser-boot-test") => {
             vec!["atrium-apps-browser", "desktop-home-boot-test"]
         }
+        // OT-61 S4a: the browser slot runs the browser with script, under its
+        // 512 MiB account.
+        Some("desktop-browser-script-boot-test") => {
+            vec!["browser-script", "desktop-home-boot-test"]
+        }
         // L1a.3: Home's WM with the terminal in its client table.
         Some("desktop-terminal-shell-boot-test")
         | Some("desktop-terminal-echo-boot-test")
@@ -10300,6 +10350,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-session-boot-test")
         // OT-61 L5: the browser is its own module; neo-worker plays no role.
         | Some("desktop-browser-boot-test")
+        | Some("desktop-browser-script-boot-test")
         | Some("desktop-glass")
         | Some("reduce-transparency")
         | Some("desktop-glass-boot-test")
@@ -10565,8 +10616,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-home",
             "atrium-apps-probe",
         ],
-        // OT-61 L5: Home's Arthur, who opens the browser on its line.
-        Some("desktop-browser-boot-test") => vec![
+        // OT-61 L5: Home's Arthur, who opens the browser on its line (S4a's
+        // too: the browser it opens is the WM's business).
+        Some("desktop-browser-boot-test") | Some("desktop-browser-script-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-apps-browser",
@@ -11379,6 +11431,10 @@ fn build_user_members(
         if std_real_staged_bins().contains(&SCRIPT_CLICK_BIN) {
             build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_CLICK_BIN], SCRIPT_PROBE_DIR)?;
         }
+        // OT-61 S4a: its sixth, the browser with script.
+        if std_real_staged_bins().contains(&BROWSER_SCRIPT_BIN) {
+            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[BROWSER_SCRIPT_BIN], SCRIPT_PROBE_DIR)?;
+        }
         if std_real_staged_bins().contains(&WEBRENDER_BIN) {
             build_standalone_std_smoke(WEBRENDER_BIN, &[WEBRENDER_BIN], WEBRENDER_DIR)?;
         }
@@ -11446,6 +11502,10 @@ const SCRIPT_LAYOUT_BIN: &str = "script-layout-probe";
 const SCRIPT_RENDER_BIN: &str = "script-render-probe";
 /// OT-61 S3b: a usb-mouse click reaches the page's script (the same crate).
 const SCRIPT_CLICK_BIN: &str = "script-click-probe";
+/// OT-61 S4a: the browser with script, in a window (the same crate). Staged
+/// as `/modules/neo-browser`, the WM's browser module, in place of L5's
+/// ([`std_real_module_name`]).
+const BROWSER_SCRIPT_BIN: &str = "browser-script";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -11492,7 +11552,7 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
             Some(MOZJS_DIR)
         }
         SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN | SCRIPT_RENDER_BIN
-        | SCRIPT_CLICK_BIN => Some(SCRIPT_PROBE_DIR),
+        | SCRIPT_CLICK_BIN | BROWSER_SCRIPT_BIN => Some(SCRIPT_PROBE_DIR),
         _ => None,
     }
 }
@@ -11834,6 +11894,7 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
                 SCRIPT_LAYOUT_BIN,
                 SCRIPT_RENDER_BIN,
                 SCRIPT_CLICK_BIN,
+                BROWSER_SCRIPT_BIN,
             ],
             SCRIPT_PROBE_DIR,
         ),
@@ -12276,6 +12337,17 @@ fn std_real_smoke_path() -> PathBuf {
 
 /// The built ELF of a staged std bin: the closure smoke from its own crate,
 /// every other one from `userland/std-real-smoke`.
+/// The boot module a staged real-std bin is, `/modules/neo-<name>`: the bin's
+/// own name, except S4a's browser with script, which is the WM's browser
+/// module (libneo's `MODULE_BROWSER`, spawned as `"browser"`).
+fn std_real_module_name(bin: &str) -> &str {
+    if bin == BROWSER_SCRIPT_BIN {
+        BROWSER_BIN
+    } else {
+        bin
+    }
+}
+
 fn std_real_bin_path(bin: &str) -> PathBuf {
     if let Some(dir) = standalone_std_dir(bin) {
         workspace_root()
@@ -12945,7 +13017,7 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
     for bin in std_real_staged_bins() {
         copy_user_elf_into(
             &std_real_bin_path(bin),
-            &staging_modules.join(format!("neo-{bin}")),
+            &staging_modules.join(format!("neo-{}", std_real_module_name(bin))),
         )?;
     }
     if STAGE_LOGIN_CUT.load(std::sync::atomic::Ordering::SeqCst) {
@@ -19122,6 +19194,10 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // A9-D: the desktop's planes beside the real-LM heap tier.
         | "desktop_busy_boot" => "4096M",
         "arthur_real_brain_boot_15b" => "6144M",
+        // OT-61 S4a: the desktop's planes, Servo's script + SpiderMonkey image
+        // as a boot module and its copy in the browser, and the browser's
+        // 512 MiB account (S3's probes alone took 2048M).
+        "desktop_browser_script_boot" => "4096M",
         // Desktop S1: three full-screen 1080p planes + Arthur's showcase heap.
         name if is_desktop_session_scenario(name) => "2048M",
         // OT-66 L1: the desktop's planes plus the sign-in KDF's 64 MiB.
@@ -24755,6 +24831,62 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         check_browser_capture(scenario, &serial)?;
         require_framebuffer_capture(scenario, DESKTOP_BROWSER_BOOT_CAPTURE_REL)?;
     }
+    if scenario.name == "desktop_browser_script_boot" {
+        if let Ok(serial) = read_serial(observed) {
+            for line in serial.lines().filter(|l| {
+                l.contains("browser-script") || l.contains("DESKTOP apps") || l.contains("browser")
+            }) {
+                eprintln!("[xtask] desktop_browser_script_boot: {line}");
+            }
+        }
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP launchcap minted client=arthur",
+                "DESKTOP arthur line=open browser",
+                "DESKTOP apps browser budget=536870912",
+                "DESKTOP apps client connected client=2 value=1",
+                "DESKTOP apps front client=2 via=launch",
+                "DESKTOP apps front client=0",
+                "DESKTOP arthur line=again\n",
+            ],
+            "OT-61 S4a: the browser with script connects as client 2 under its 512 MiB account and takes the front, then Arthur has his",
+        )?;
+        // The browser's own lines (another process, so not ordered against
+        // the WM's): the handshake, the engine, both frames, the teardown.
+        for needle in [
+            "[ browser-script ] ok(33) the WM took the first (white) frame",
+            "[ browser-script ] ready",
+            "[ browser-script ] turn: discarded",
+            "[ browser-script ] ok(1) ScriptThread::create returned",
+            "[ browser-script ] ok(2) SpawnPipeline with S3's page was sent (640x400 viewport)",
+            "[ browser-script ] ok(3) the page's script ran (console.log \"ready\")",
+            "[ browser-script ] ok(4) the load completed (LoadStatus::Complete)",
+            "[ browser-script ] ok(5) the setTimeout fired (console.log \"timer\")",
+            "[ browser-script ] ok(6) F0 is drawn by WebRender on SWGL at 640x400",
+            "[ browser-script ] ok(7) every pixel of F0 == the hand-derived frame, top row first",
+            "[ browser-script ] ok(10) F0 on screen",
+            "[ browser-script ] ok(11) F1 is drawn by WebRender on SWGL at 640x400",
+            "[ browser-script ] ok(12) every pixel of F1 == the hand-derived frame, top row first",
+            "[ browser-script ] ok(15) both frames' WebRender instances shut down",
+            "[ browser-script ] ok(16) F1 on screen",
+            "[ browser-script ] ok(17) ExitScriptThread: the script thread joined, then the font service exited",
+            "[ browser-script ] done",
+            "DESKTOP arthur browser opened",
+            "DESKTOP apps client ended client=2 value=0",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "OT-61 S4a: the browser with script",
+            )?;
+        }
+        let serial = read_serial(observed)?;
+        check_browser_script_capture(scenario, &serial)?;
+        require_framebuffer_capture(scenario, DESKTOP_BROWSER_SCRIPT_BOOT_CAPTURE_REL)?;
+    }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
         let ended = if fault {
@@ -27816,6 +27948,100 @@ fn check_browser_capture(scenario: TestScenario, serial: &str) -> Result<(), Str
     Ok(())
 }
 
+/// OT-61 S4a's hand-derived frames of S3's page at the browser's 640 x 400,
+/// as `0x00RRGGBB`: `#a` (0..100 x 0..100) red in F0, blue in F1, white
+/// elsewhere. Written from the page's rectangle alone.
+fn browser_script_frame(f1: bool, x: usize, y: usize) -> u32 {
+    if x < 100 && y < 100 {
+        if f1 { 0x00_00FF } else { 0xFF_0000 }
+    } else {
+        0xFF_FFFF
+    }
+}
+
+/// FNV-1a 64 over a 640 x 400 frame's RGB bytes, top row first: the hash the
+/// browser logs (L5's, `browser.rs` `frame_hash`).
+fn browser_script_frame_hash(f1: bool) -> u64 {
+    let (_, _, w, h) = BROWSER_CLIENT;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for y in 0..h {
+        for x in 0..w {
+            let p = browser_script_frame(f1, x, y);
+            for b in [(p >> 16) as u8, (p >> 8) as u8, p as u8] {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+/// OT-61 S4a: F0 and F1 are the hand-derived frames in the browser's buffer
+/// (each logged hash equals the hash computed here), and F1 is on screen: the
+/// capture taken once the browser logged `ok(16) F1 on screen` shows, in the
+/// client rect, every pixel of the hand-derived F1 but the pointer's arrow.
+/// F0 is checked in the buffer only: F1 follows it within the page's 50 ms
+/// timer plus a frame, too soon for a screendump to be keyed to F0 alone.
+fn check_browser_script_capture(scenario: TestScenario, serial: &str) -> Result<(), String> {
+    for (frame, f1) in [("F0", false), ("F1", true)] {
+        let needle = format!("[ browser-script ] {frame} fnv1a64=");
+        let logged = serial
+            .lines()
+            .find_map(|l| l.split(needle.as_str()).nth(1))
+            .map(|h| h.trim().to_string())
+            .ok_or_else(|| {
+                format!(
+                    "`{}` the browser never logged {frame}'s hash",
+                    scenario.name
+                )
+            })?;
+        let want = browser_script_frame_hash(f1);
+        if logged != format!("{want:016x}") {
+            return Err(format!(
+                "`{}` the hand-derived {frame} hashes {want:016x}, the browser's buffer {logged}",
+                scenario.name
+            ));
+        }
+    }
+    let (capture, raster) = load_capture(
+        scenario,
+        DESKTOP_BROWSER_SCRIPT_BOOT_MID_REL,
+        (
+            "browser F1 capture",
+            "browser F1 capture",
+            ", not 1920x1080",
+        ),
+    )?;
+    let (cx, cy, cw, ch) = BROWSER_CLIENT;
+    let (sx, sy, sw, sh) = BROWSER_SCENE_SPRITE;
+    let in_sprite = |x: usize, y: usize| x >= sx && x < sx + sw && y >= sy && y < sy + sh;
+    let mut wrong = 0usize;
+    let mut first = None;
+    for y in 0..ch {
+        for x in 0..cw {
+            if in_sprite(cx + x, cy + y) {
+                continue;
+            }
+            let got = rgb(&raster, cx + x, cy + y);
+            if got != browser_script_frame(true, x, y) {
+                wrong += 1;
+                first.get_or_insert((x, y, got));
+            }
+        }
+    }
+    if let Some((x, y, got)) = first {
+        return Err(format!(
+            "`{}` browser client rect: {wrong} pixels differ from the hand-derived F1; first at client ({x},{y}) = screen ({},{}): 0x{got:06x}, want 0x{:06x}; capture={}",
+            scenario.name,
+            cx + x,
+            cy + y,
+            browser_script_frame(true, x, y),
+            capture.display()
+        ));
+    }
+    Ok(())
+}
+
 fn load_capture(
     scenario: TestScenario,
     rel: &str,
@@ -30286,7 +30512,7 @@ fn inject_std_real_smoke_module(conf: &str, bins: &[&str]) -> Result<String, Str
             for bin in bins {
                 out.push_str(&line[..indent_len]);
                 out.push_str("module_path: boot():/modules/neo-");
-                out.push_str(bin);
+                out.push_str(std_real_module_name(bin));
                 out.push('\n');
             }
         }
@@ -33253,6 +33479,38 @@ mod tests {
     }
 
     #[test]
+    fn browser_script_frames_are_s3s_page_at_640x400() {
+        // OT-61 S4a: `#a` is 0..100 x 0..100, red in F0 and blue in F1, and
+        // white everywhere else, including the pixel just past each edge.
+        for (f1, a) in [(false, 0xFF_0000), (true, 0x00_00FF)] {
+            assert_eq!(browser_script_frame(f1, 0, 0), a);
+            assert_eq!(browser_script_frame(f1, 99, 99), a);
+            assert_eq!(browser_script_frame(f1, 100, 50), 0xFF_FFFF);
+            assert_eq!(browser_script_frame(f1, 50, 100), 0xFF_FFFF);
+            assert_eq!(browser_script_frame(f1, 639, 399), 0xFF_FFFF);
+        }
+        // The two frames hash apart, and neither is the all-white frame's
+        // hash (a browser that drew nothing would log that).
+        let white = {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for _ in 0..640 * 400 * 3 {
+                h ^= 0xFF;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        };
+        let (f0, f1) = (
+            browser_script_frame_hash(false),
+            browser_script_frame_hash(true),
+        );
+        assert_ne!(f0, f1);
+        assert_ne!(f0, white);
+        assert_ne!(f1, white);
+        // The client rect is the browser's buffer's size.
+        assert_eq!((BROWSER_CLIENT.2, BROWSER_CLIENT.3), (640, 400));
+    }
+
+    #[test]
     fn desktop_session_scenario_is_wired_and_resolution_pin_is_scoped() {
         let scenario = TEST_SCENARIOS
             .iter()
@@ -33312,8 +33570,13 @@ mod tests {
             assert_eq!(script.screenshot_rel, Some(d.capture), "{}", d.name);
             assert!(scenario_needs_qemu_max(d.name), "{}", d.name);
             // A9-D: the busy scenario carries the real-LM heap tier too, and
-            // the Atrium installer an install boot's (the model modules).
-            let want = if d.name == "desktop_busy_boot" || d.name.starts_with("install_atrium") {
+            // the Atrium installer an install boot's (the model modules), and
+            // OT-61 S4a's browser with script Servo's image and its 512 MiB
+            // account.
+            let want = if d.name == "desktop_busy_boot"
+                || d.name.starts_with("install_atrium")
+                || d.name == "desktop_browser_script_boot"
+            {
                 "4096M"
             } else {
                 "2048M"
