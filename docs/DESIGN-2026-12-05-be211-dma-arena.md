@@ -93,7 +93,7 @@ leaves the pool, as a tracked requirement on the loader dispatch (not an I-14 ch
 | 0 | Read COMMAND; **write it with bus mastering clear** (a dword with a zero STATUS half, groundwork note R14); read back | bus mastering didn't clear |
 | 1 | Identity probe (OT-131 item 1) | verdict isn't `PINNED-IMAGE-MATCHES` |
 | 2 | Bluetooth check: enumerate `8086:E376`; compare BDFs (§6) | the BT BDF equals the Wi-Fi BDF |
-| 3 | `dma_isolation::state() == Remapping` (OT-132 §3: every unit TES = 1) **and** `iommu::enabled()` | either is false. Not a literal copy of `fence_graphics_source_id`, which checks only that VT-d state exists |
+| 3 | Branch on `dma_isolation::state()` (OT-132 §2.4, §3). `Remapping` (every unit TES = 1) **and** `iommu::enabled()`: continue with steps 4–7. `NotDriven` or `NoIommu` (J.c.'s rule, CLAUDE.md I-14): **skip steps 4, 5 and 7**, arena-only (I-14(c1)) with the plain notice. | the state is `Unreadable` or `RemapFailed`, or `Remapping` without `iommu::enabled()`. Not a literal copy of `fence_graphics_source_id`, which checks only that VT-d state exists |
 | 4 | R12: the function's segment is 0, and the unit covering it is known (§7, R12) | segment ≠ 0, or the covering unit can't be named |
 | 5 | Parse the DMAR RMRRs scoped to this BDF (R11) | a scope can't be resolved |
 | 6 | `wifi_arena::init` (order 14) | the block can't be had (R13) |
@@ -111,6 +111,10 @@ leaves the pool, as a tracked requirement on the loader dispatch (not an I-14 ch
 | 7 | identity, or `DID_WIFI` if the re-point landed | off | **reserved; never freed** (it may be mapped) |
 | 8 | `DID_WIFI` | off | reserved; partial spans returned to the arena, never the buddy |
 | 9 or later (incl. an ALIVE timeout) | `DID_WIFI` | **cleared** (device taken down) | reserved |
+
+On a `NotDriven` or `NoIommu` machine, steps 4, 5 and 7 don't run: the card is never re-pointed,
+and its DMA is bounded by the arena discipline (c1) alone, with the notice. That is the decided
+relaxation; the full I-14 guarantee is claimed only on `Remapping`.
 
 No step ever returns arena memory to general use. Every refusal leaves bus mastering off and prints
 one line naming the step.

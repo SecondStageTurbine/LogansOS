@@ -34,7 +34,7 @@ until it is reviewed (PM, 2026-12-05). It needs a Zenbook proof run with J.c. (�
 2. **`iommu::init` moves before every DMA-capable driver**: before `drivers::net::init`,
    `drivers::usb::init`, and the touchpad (which is PIO-only, but keeping one rule is simpler).
    Nothing in `iommu::init` depends on those drivers: it enumerates PCI itself.
-3. `dma_isolation` **records the outcome** (§3): `Remapping` only if translation enabled on
+3. `dma_isolation` **records the outcome** (§3): `Remapping` only if translation enabled on every DRHD unit; `NotDriven` only if every unit was proven left with translation off; otherwise `RemapFailed`, which refuses.
    **every** DRHD unit. Otherwise `NotDriven`.
 4. The drivers start. Each one that bus-masters **fences itself at bind**, the RTL8125 pattern, and
    none relies on a later sweep.
@@ -54,15 +54,20 @@ In `xhci::bring_up`, under `vtd`, replacing the immediate `enable_memory_and_bus
 3. **Clear bus mastering.** Read COMMAND back and refuse if the bit didn't clear. From here the
    controller can start no DMA.
 4. Reset the controller (HCRST, as today), so nothing from the BIOS's schedule survives.
-5. **Fence:** `iommu::fence_source_id(sid)`. Refuse if `dma_isolation::state()` isn't `Remapping`
-   (§3), or if the call fails.
+5. **Fence, by state** (§2.4, §3):
+   - `Remapping`: `iommu::fence_source_id(sid)`; refuse if it fails.
+   - `NotDriven` or `NoIommu`: no fence; arena-only, with the notice.
+   - `Unreadable` or `RemapFailed`: refuse.
 6. Build the rings in the arena (unchanged), then **grant bus mastering**. That is the only place
    USB sets it.
 
 **Without `vtd`, or with state `NoIommu`:** today's path (arena-only, I-14(c1)), with #171's notice.
 
-**With state `NotDriven` or `Unreadable`:** USB DMA is refused under J.c.'s rule (§3). The
-controller is left with memory decode on and bus mastering off.
+**With state `NotDriven`** (an IOMMU we don't drive, or one proven fully off after a failed start, §3):
+today's path, arena-only (I-14(c1)) with the plain notice, under J.c.'s rule (§6).
+
+**With state `Unreadable` or `RemapFailed`:** USB DMA is refused. The controller is left with memory
+decode on and bus mastering off.
 
 **The second xHCI.** The Zenbook has two: `8086:E37D` (PCH, the USB-A ports) and `8086:E331`
 (Type-C/TCSS). `silicon::census_and_choose` binds one. The other is not bound, so it stays in the
@@ -83,17 +88,13 @@ Lenovo (no IOMMU) the order costs nothing.
 | Machine | IOMMU | `iommu::init` | State | USB | Other DMA |
 |---|---|---|---|---|---|
 | Zenbook S14 | VT-d (DMAR) | enables | `Remapping` | fenced (§2.2) | identity, see §4 |
-| Main PC (AMD) | AMD-Vi (IVRS) | `no DMAR` → false | `NotDriven` | refused under the rule | RTL8125: J.c.'s `rtl8125-dma-without-iommu` opt-in (2026-10-24) still applies |
+| Main PC (AMD) | AMD-Vi (IVRS) | `no DMAR` → false | `NotDriven` | arena-only + notice (J.c.'s rule, §6) | RTL8125: arena-only, as today |
 | Lenovo 80E3 | none | `no DMAR` | `NoIommu` | arena-only + notice | — |
 | QEMU q35, default | none | `no DMAR` | `NoIommu` | arena-only + notice | gate unchanged |
 | QEMU q35 + `intel-iommu` | VT-d | enables | `Remapping` | fenced | the existing `vtd_fence` / `rtl8125_vtd` scenarios |
 
-- **The AMD row needs J.c.** Under his rule, a machine with an IOMMU we don't drive refuses DMA that
-  needs isolation, and USB is that. His main PC has USB keyboards. Today USB runs there arena-only
-  without asking, because nothing checks. The rule, applied, takes its USB away. That is an AMD-Vi
-  driver (on the backlog) or an explicit decision from J.c. (§6). Until one exists, the
-  implementation applies the state to **the Zenbook path only**: `vtd` built, DMAR present. The AMD
-  path keeps today's behaviour, and the line says `isolation=not-driven` so it isn't hidden.
+- **The AMD row follows J.c.'s rule (§6):** an IOMMU we don't drive runs like no IOMMU, with the
+  fenced arena and the notice, until the AMD-Vi work lands.
 
 ### 2.4 What a boot does if VT-d fails
 
@@ -107,20 +108,45 @@ Lenovo (no IOMMU) the order costs nothing.
 There is also a sixth case: init returns `true` because at least one unit enabled, but a unit ended
 with TES = 0.
 
-Under §3 every one of these makes the state `NotDriven`. The table says what that does:
+Which state a failed start maps to, and what each state does:
 
-| Device | On `NotDriven` |
-|---|---|
-| xHCI (USB) | refused: memory decode on, bus mastering off, line `xhci: dma refused (isolation=not-driven)` |
-| RTL8125 | its existing table: refused unless the opt-in is built |
-| BE211 | refused at its bind (#176) |
-| internal keyboard (PS/2), touchpad (I2C, PIO) | unaffected: no DMA |
-| NVMe behind VMD, iGPU scanout | unaffected: firmware/identity substrate, as today |
+| What happened | State | DMA |
+|---|---|---|
+| `iommu::init` stopped before programming any unit (no DMAR, no DRHD, no AGAW, no 1 GiB pages, an allocation failure), **and** every DRHD unit reads `GSTS.TES = 0` | `NotDriven` | arena-only + the notice (J.c.'s rule) |
+| some unit enabled and some didn't; the failure path disabled every unit, and every unit then reads `TES = 0` | `NotDriven` | arena-only + the notice |
+| any unit still reads `TES = 1` after the failure path: firmware left translation on, or a disable didn't take | `RemapFailed` | **refused**: a device may be walking tables we didn't finish or don't own |
+| every unit `TES = 1` | `Remapping` | fenced (§2.2) |
 
-On the Zenbook that boot still has its keyboard, touchpad and screen, so it is usable and says why
-USB is down. **A fallback that runs USB arena-only on this machine would relax I-14(c2) for "an IOMMU
-we failed to start".** That is J.c.'s call, not this note's (CLAUDE.md, "Still J.c.'s: anything that
-relaxes an invariant"). §6 asks him.
+Per device on the two relaxed and refused outcomes:
+
+| Device | `NotDriven` | `RemapFailed` |
+|---|---|---|
+| xHCI (USB) | arena-only, notice | refused: decode on, bus mastering off, line `xhci: dma refused (isolation=remap-failed)` |
+| RTL8125 | arena-only, as today | refused |
+| BE211 | arena-only, at its bind (#176) | refused |
+| internal keyboard (PS/2), touchpad (I2C, PIO) | unaffected | unaffected |
+| NVMe behind VMD, iGPU scanout | unaffected | unaffected (firmware substrate; their DMA is outside this rule) |
+
+**How the code proves "fully off".** `NotDriven` after a failed start is decided from hardware
+reads, not from which branch of `iommu::init` returned:
+
+1. On any failure after the first `enable_unit`, the failure path calls the existing `disable()` on
+   **every** unit (it clears `GCMD.TE` and waits for `GSTS.TES` to clear, bounded by `SPIN_MAX`).
+2. Then, for every DRHD base in the DMAR (mapped already, or mapped now if init stopped before
+   mapping), it reads `GSTS` once more.
+3. A pure function, `vtd_logic::outcome(init_ok, &[tes_per_unit]) -> Isolation`, makes the
+   decision: `Remapping` iff `init_ok` and all `TES = 1`; `NotDriven` iff all `TES = 0`;
+   `RemapFailed` otherwise. Host KATs cover every row above, including the empty-unit list
+   (`RemapFailed`) and firmware-left `TES = 1` with `init_ok = false` (`RemapFailed`).
+4. "No device sits in a half-built domain" follows from step 2. With translation off on every unit,
+   no context entry is walked, so DMA is physical and bounded only by the arena discipline (c1).
+   That is exactly what `NotDriven` claims. The fence and Wi-Fi domains are built only after `init`
+   succeeds, so a failed start never has one.
+5. The state is written once, after step 2, before any driver binds (§3).
+
+`RemapFailed` is a new state next to #171's five. It refuses like `Unreadable` but names its
+different cause. It is added in the OT-132 implementation, as a follow-up to #171 and to Seat K's
+notice.
 
 ## 3. The isolation state must reflect the hardware
 
@@ -128,10 +154,11 @@ relaxes an invariant"). §6 asks him.
 IOMMU actually did:
 
 - `Remapping` requires **`iommu::init` returned true and every DRHD unit reports `GSTS.TES = 1`**. A
-  partial enable is `NotDriven`. Until DRHD device scopes are parsed (relay 513 §4, R12), we can't
+  partial enable is disabled everywhere and then proven off (§2.4), giving `NotDriven`; if it can't be
+  proven off, `RemapFailed`. Until DRHD device scopes are parsed (relay 513 §4, R12), we can't
   tell which unit covers which function, so all units must be on.
 - `iommu::init` runs once. Its result is written into the state before any driver binds. The state
-  is never upgraded later, so there's no window where a driver saw `NotDriven` and another saw
+  is never upgraded later, so there's no window where a driver saw one state and another saw
   `Remapping`.
 
 This changes #171's decision rule from "built" to "built and enabled". It is a follow-up to #171
@@ -190,7 +217,8 @@ the USB summary.
 | V4 | the boot stops after `unit base set` | something bus-mastering faulted or hung when translation turned on, before any driver | the last `vtd:` line and the fault-status line decide: an identity gap (a device DMAing above 512 GiB) or a unit-level failure |
 | V5 | a VT-d fault on the xHCI's sid at an address outside the arena, right after the fence | the BIOS handoff didn't finish (SMM still DMAing to its RMRR) | print USBLEGSUP before and after; extend the handoff wait. Never map the RMRR into the shared `DID_FENCE` |
 | V6 | a fault on the xHCI's sid inside normal RAM, later | a USB buffer escaped the arena | a code bug: the fault address names the allocation; the `FencedDmaAddr` discipline says where |
-| V7 | `xhci: dma refused (isolation=not-driven)` with V1–V3 absent | the state/enable wiring is wrong (§3) | a code bug |
+| V7 | `dma: isolation=not-driven` or `remap-failed` on the Zenbook with V1–V3 absent | the state/enable wiring is wrong (§3) | a code bug |
+| V10 | `remap-failed` with a unit's `TES=1` that we never set | firmware left translation on at handoff (pre-boot DMA protection) | J.c. checks the firmware's DMA-protection setting; we never adopt tables we didn't build |
 | V8 | the screen goes black when translation enables | the iGPU's scanout is not identity-covered | the framebuffer address vs. the 512 GiB identity range; a GOP above it would need 4 KiB identity mappings |
 | V9 | USB works but the fault counter is non-zero | another, identity-mapped function faulted (an unbound controller at an address above 512 GiB) | the faulting sid names it; §4's next step |
 
@@ -199,31 +227,33 @@ the existing QEMU `vtd_fence` scenario's negative control (a real vIOMMU fault).
 proves the domain assignment (`did=2` read back from the context entry the unit walks), that USB
 still works inside it, and the absence of faults.
 
-## 6. Decision for J.c. (one question, with a recommendation)
+## 6. The rule when the IOMMU isn't driven (decided)
 
-> On a machine whose IOMMU we don't drive or failed to start (your main PC's AMD-Vi, or a Zenbook
-> where VT-d didn't enable), may USB keep running with only the software arena (I-14(c1)) and a
-> plain notice, as it does today without asking?
+J.c., 2026-12-05 (CLAUDE.md, I-14, "An IOMMU is present but not driven"): `iommu-not-driven` runs
+like no IOMMU at all, **for every driver**. That means the fenced arena (I-14(c1)) and the same plain
+notice. It holds until OT-132 (Intel) and the AMD-Vi work (backlog B-4) close the gap, and is
+revisited the moment either lands. `tables-unreadable` refuses.
 
-**Recommendation: yes, with the notice, until the AMD-Vi driver exists**, for USB only. A USB
-keyboard is how a desktop is used. The arena already holds every USB buffer, and the honest notice
-makes the weaker guarantee visible. This relaxes I-14(c2) for a named case, so it is his to make.
-
-If he says no, the AMD main PC loses USB until AMD-Vi is driven, and a Zenbook with VT-d off in setup
-keeps only its built-in keyboard and touchpad.
+This design applies it as follows:
+- **The AMD main PC** (IVRS) and an Intel image without `vtd` are `NotDriven`: arena plus notice.
+- **A Zenbook whose VT-d failed to start** is `NotDriven` only when every unit is proven off (§2.4).
+  Otherwise it is `RemapFailed` and refuses, like `tables-unreadable`. A half-started IOMMU is
+  ambiguous in the same way unreadable tables are.
+- **Once OT-132 lands on the Zenbook** (`Remapping`), the relaxation no longer applies there. That is
+  the moment J.c. asked to revisit the rule.
 
 ## 7. Invariants, gates, order of work
 
 - **No new invariant.** This delivers I-14(c2) in images, and §3 makes the state honest. The ledger
   row's claim "full I-14 only on (c2) machines" becomes true on the Zenbook.
-- **Kill-switch:** the `vtd` feature, as today. A runtime failure is fail-closed under the rule
-  (§2.4), or arena-only if J.c. says yes in §6.
+- **Kill-switch:** the `vtd` feature, as today. A failed start is `NotDriven` (arena plus notice,
+  J.c.'s rule) when every unit is proven off, and `RemapFailed` (refuse) otherwise (§2.4).
 - **Concurrency pitfall bank:** the change moves an init call and adds one bind-time step under the
   existing leaf VT-d lock. CP-77 (no bus mastering before the DMA targets are fenced) is exactly what
   §2.2 enforces for xHCI. No cross-CPU code.
 - **Gates:** the full tier, plus two QEMU scenarios. One is new: q35 + `intel-iommu` + `qemu-xhci`.
   It checks USB enumerates with the xHCI in `DID_FENCE`, and that a forced out-of-arena TRB faults
-  (the negative control). The other is `NotDriven` with USB refused. Then the Zenbook run (§5). It
+  (the negative control). The others cover the failed-start outcomes: `NotDriven` (q35 with `intel-iommu` forced to fail before any unit is programmed: USB arena-only, the notice printed) and `RemapFailed` (a unit left with `TES = 1` by the harness: USB refused). Then the Zenbook run (§5). It
   gets a cross-family review (a containment change).
 - **Order (dependencies):**
   1. #171 lands.
