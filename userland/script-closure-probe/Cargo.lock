@@ -1652,6 +1652,10 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 
 [[package]]
+name = "nmc1-client"
+version = "0.0.1"
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 dependencies = [
@@ -2297,6 +2301,7 @@ dependencies = [
  "neo-crt",
  "neo-font-store",
  "neo-std-pal",
+ "nmc1-client",
  "rayon",
  "servo-background-hang-monitor-api",
  "servo-base",
