@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-04 22:50 UTC, `main` @ `e012d2f9` (+ docs).
+**Last updated:** 2026-12-05 00:15 UTC, `main` @ `e012d2f9` (+ docs).
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -100,20 +100,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 |---|---|---|---|
 
 
-| 478 | Dexter | Re-read of the .arthur gate design (#167, docs) | queued (behind 476) |
-| 479 | Prometheus (J.c.'s local Qwen, on his PC) | OT-131 Wi-Fi research | started by J.c. in OpenCode; RETURN on `prometheus/zenbook-wifi-research` |
-| 480 | Janus | OT-61 S3b code review at `e5678790` (stacked on #151; no PR yet) | queued |
-| 481 | Depak | OT-61 S3b security read of the input grant (Muse stand-in) | queued |
-| 482 | Chad | #142 second re-check at `6901104d` | queued |
-| 483 | Depak | #140 re-check at `c7932ceb` | queued |
-| 484 | Janus | #143 re-check at `29215aab` | queued |
-| 485 | Atlas | #163 EHCI E0 review at `b790b4a5` | queued |
-| 486 | Jarvis | #139 seed path code review | queued |
-| 487 | Dexter | #139 security read (Muse stand-in) | queued |
-| 488 | Atlas | #171 device-isolation state code review | queued |
-| 489 | Chad (Daybreak Blue) | #171 security read (Muse stand-in) | queued |
 
-Relays 441-477 returned and are banked; the relay queue has each verdict.
+Relays 441-489 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -131,15 +119,15 @@ Dispatch the next the moment the previous lands:
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
-| #171 | OT-123, the machine-wide device-isolation state and the no-IOMMU notice (Seat K) | `4b72a100` | Full tier running. **Relays 488** (Atlas) and **489** (Chad, security). Seat O's #157 consumes `dma_isolation::state()` on rebase. |
-| #163 | OT-123 EHCI E0, a host-neutral USB seam (Seat K) | `b790b4a5` | Quick tier green. **Relay 485** (Atlas). Lands first of the EHCI stack. |
+| #171 | OT-123 machine-wide device-isolation state (Seat K) | `4b72a100` | **Fixing** (Atlas 488, Chad 489): the notice on the progress console; an IOMMU PCI function or an unreadable table entry never gives `no-iommu`; firmware trust stated. |
+| #163 | OT-123 EHCI E0 (Seat K) | `b790b4a5` | **Fixing** (Atlas 485): the seam must carry address, speed and the hub/port tuple; the MT7601U exception stated or removed. |
 | #168, #169, #170 | OT-123 EHCI E1 (controller), E2 (high-speed hubs), E3 (split transactions); stacked drafts (Seat K) | `014b2eee`, `dc1ab1e6`, `c4117414` | E1's full tier running. Reviews queued as each is green; each rebases as the one below lands. No QEMU coverage of the hub or split path; the first proof is the Lenovo. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
 | #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
-| #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | Fix in, full tier green (run 47415678988). **Relay 483** (Depak). |
-| #142 | OT-123 HPET 32-bit | `6901104d` | Second fix in, quick tier green (run 47428036814). **Relay 482** (Chad). Quick tier. |
-| #143 | OT-123 PS/2 mouse | `29215aab` | Fix in, full tier green (run 47415635142). **Relay 484** (Janus). |
-| #139 | OT-122 seed path (OT-129 rung 0a) | `3e5c599f` | Full tier green (run 47415735945). **Relays 486** (Jarvis, code) and **487** (Dexter, security). |
+| #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
+| #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
+| #143 | OT-123 PS/2 mouse | `29215aab` | **Fixing** (Janus 484): one edge left, a failed initial inhibit. |
+| #139 | OT-122 seed path (OT-129 rung 0a) | `3e5c599f` | **Fixing** (Jarvis 486, Dexter 487): reach the permanent health thresholds; the boot gate must never test a stale ISO; state the hypervisor threat as out of scope. |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Batch gate running: run 47435735327** (base `e012d2f9`, batch `153`). Cleared (Atlas 457). Next: #152, #151, #108, #134. |
 | #155 | OT-88 F1b | `68bf337c` | Three timing fixes in (all the seat's own); full tier running. Then Chad and the security read re-check. |
 | #167 | The .arthur kernel gate design, revision 2 (docs) | `38127dbe` | **Relay 478** (Dexter). PM answers: Q3 yes (`.system` gets the same case fold, own commit and KATs); Q4 yes (two requirements go into the L3 dispatch). |
