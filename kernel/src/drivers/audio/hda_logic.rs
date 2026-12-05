@@ -1282,7 +1282,9 @@ pub const SNOOP_VENDORS: [u16; 2] = [0x1002, 0x1022];
 /// The config byte, the bits it owns (2:0) and the "snoop on" value.
 /// Provenance: FreeBSD `sys/dev/sound/pci/hda/hdac.c` (`hdac_pcie_snoop`:
 /// register 0x42, keep mask 0xf8, enable 0x02; BSD-2-Clause) at
-/// `de89d4ab0773cc0b68ed191c2184621e2db060f6`; Linux's HDA controller
+/// `de89d4ab0773cc0b68ed191c2184621e2db060f6` (file SHA-256
+/// `7f6069563b2c3bf21c45632f8700d285c4a80a65baebacfc8085c60fe7dc394a`,
+/// fetched raw); Linux's HDA controller
 /// driver agrees (read for behaviour only).
 pub const SNOOP_REG: u8 = 0x42;
 pub const SNOOP_KEEP: u8 = 0xf8;

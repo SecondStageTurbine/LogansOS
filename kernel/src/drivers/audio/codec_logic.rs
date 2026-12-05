@@ -166,16 +166,18 @@ pub const fn amp_step_quarter_db(amp_cap: u32) -> u32 {
 pub const START_ATTENUATION_QDB: u32 = 80;
 
 /// The step `atten_qdb` (0.25 dB units) below the amp's 0 dB step, rounded
-/// to the nearest step and clamped to the amp's range. An amp whose 0 dB
-/// lies above its range starts from its highest step clamped the same
-/// way, so it is never louder than the request.
+/// to the nearest step, never below step 0. An amp whose 0 dB point lies
+/// outside its range (offset above its highest step) stays at its lowest
+/// step, as R2A's plan §5 says (Janus, relay 557 F6).
 pub const fn attenuated_step(amp_cap: u32, atten_qdb: u32) -> u8 {
     let zero = amp_zero_db_step(amp_cap) as u32;
     let steps = amp_steps(amp_cap) as u32;
+    if zero > steps {
+        return 0;
+    }
     let step = amp_step_quarter_db(amp_cap);
     let down = (atten_qdb + step / 2) / step;
-    let target = zero.saturating_sub(down);
-    (if target > steps { steps } else { target }) as u8
+    zero.saturating_sub(down) as u8
 }
 
 /// One widget as the codec reported it.
@@ -816,4 +818,157 @@ pub fn release_verbs(cad: u8, route: &Route) -> Option<Vec<u32>> {
         verb::SET_CONVERTER_STREAM,
         0
     )?])
+}
+
+// --- route transitions (Janus, relay 557 F1, F2, F5) ---------------------------------------
+
+/// The codec command path a transition runs over. `Err` means the command
+/// transport failed (the driver has quarantined, or will), not that a
+/// setting read back different.
+pub trait CodecIo {
+    fn verb(&mut self, word: u32) -> Result<u32, ()>;
+}
+
+/// Why a transition stopped. Every one leaves the caller to fail closed.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum RouteFail {
+    /// A command got no answer: the transport is gone.
+    Transport,
+    /// A field didn't pack (a bad graph value).
+    BadField,
+    /// The old route's pin still drives after it was turned off, so the
+    /// new route can't safely be opened (a shared DAC would feed both).
+    OldPinStillDriving,
+}
+
+fn send_words(io: &mut impl CodecIo, words: Option<Vec<u32>>) -> Result<(), RouteFail> {
+    for w in words.ok_or(RouteFail::BadField)? {
+        io.verb(w).map_err(|()| RouteFail::Transport)?;
+    }
+    Ok(())
+}
+
+/// Send each readback; a transport failure is fatal, a value that differs is
+/// a diagnostic, reported through `mismatch` and counted.
+pub fn run_checks(
+    io: &mut impl CodecIo,
+    checks: &[Expect],
+    mismatch: &mut impl FnMut(&Expect, u32),
+) -> Result<u32, RouteFail> {
+    let mut bad = 0;
+    for e in checks {
+        let got = io.verb(e.word).map_err(|()| RouteFail::Transport)?;
+        if got & e.mask != e.value {
+            bad += 1;
+            mismatch(e, got & e.mask);
+        }
+    }
+    Ok(bad)
+}
+
+/// Close a route: mute its amps, then EAPD off. Best effort: every word is
+/// tried even after one fails. True only if every word was answered.
+pub fn close_route(
+    io: &mut impl CodecIo,
+    cad: u8,
+    route: &Route,
+    amps: &[(u8, bool, u8, u8)],
+) -> bool {
+    let mut ok = true;
+    let words = amp_verbs(cad, amps, true)
+        .into_iter()
+        .flatten()
+        .chain(eapd_verbs(cad, route, false).into_iter().flatten());
+    for w in words {
+        ok &= io.verb(w).is_ok();
+    }
+    ok && amp_verbs(cad, amps, true).is_some() && eapd_verbs(cad, route, false).is_some()
+}
+
+/// Open a configured route for START: EAPD on, unmute, then the readbacks.
+/// Any failure closes the route again (amps muted, EAPD off) before it
+/// returns, so a failed START never leaves the amplifier on. `Ok` carries
+/// the readback mismatches (diagnostics).
+#[allow(clippy::too_many_arguments)]
+pub fn start_route(
+    io: &mut impl CodecIo,
+    cad: u8,
+    afg: u8,
+    widgets: &[Widget],
+    route: &Route,
+    amps: &[(u8, bool, u8, u8)],
+    set: Setting,
+    mismatch: &mut impl FnMut(&Expect, u32),
+) -> Result<u32, RouteFail> {
+    let opened = send_words(io, eapd_verbs(cad, route, true))
+        .and_then(|()| send_words(io, amp_verbs(cad, amps, false)))
+        .and_then(|()| {
+            let checks =
+                expectations(cad, afg, widgets, route, amps, set).ok_or(RouteFail::BadField)?;
+            run_checks(io, &checks, mismatch)
+        });
+    if opened.is_err() {
+        close_route(io, cad, route, amps);
+    }
+    opened
+}
+
+/// Move playback from `from` to `to`, in three phases, each checked before
+/// the next:
+/// 1. close `from` (amps muted, EAPD off);
+/// 2. take `from` out (pin control 0; its DAC off the stream unless shared)
+///    and read its pin control back: it must be 0, or a shared DAC would
+///    feed both outputs;
+/// 3. configure `to` (muted) and, when the stream is running, open it.
+///
+/// On `Err` nothing is committed: the caller keeps `from` as the recorded
+/// route (both are cleaned up by quarantine) and fails closed. A failure in
+/// phase 3 closes `to` again first. `Ok` carries readback mismatches.
+#[allow(clippy::too_many_arguments)]
+pub fn switch_route(
+    io: &mut impl CodecIo,
+    cad: u8,
+    afg: u8,
+    widgets: &[Widget],
+    from: (&Route, &[(u8, bool, u8, u8)]),
+    to: (&Route, &[(u8, bool, u8, u8)]),
+    format: u16,
+    tag: u8,
+    running: bool,
+    mismatch: &mut impl FnMut(&Expect, u32),
+) -> Result<u32, RouteFail> {
+    let (old, old_amps) = from;
+    let (new, new_amps) = to;
+    if !close_route(io, cad, old, old_amps) {
+        return Err(RouteFail::Transport);
+    }
+    if old.pin != new.pin {
+        send_words(io, deselect_verbs(cad, old, new.dac))?;
+        let word = verb12(cad, old.pin, verb::GET_PIN_CONTROL, 0).ok_or(RouteFail::BadField)?;
+        let pin_ctl = io.verb(word).map_err(|()| RouteFail::Transport)?;
+        if pin_ctl & (PIN_CONTROL_OUT | PIN_CONTROL_HP) as u32 != 0 {
+            return Err(RouteFail::OldPinStillDriving);
+        }
+    }
+    let setup = send_words(
+        io,
+        setup_verbs(cad, afg, widgets, new, new_amps, format, tag),
+    );
+    if let Err(e) = setup {
+        close_route(io, cad, new, new_amps);
+        return Err(e);
+    }
+    let set = Setting {
+        muted: !running,
+        eapd: running,
+        format,
+        tag,
+    };
+    if running {
+        start_route(io, cad, afg, widgets, new, new_amps, set, mismatch)
+    } else {
+        let checks =
+            expectations(cad, afg, widgets, new, new_amps, set).ok_or(RouteFail::BadField)?;
+        run_checks(io, &checks, mismatch)
+    }
 }

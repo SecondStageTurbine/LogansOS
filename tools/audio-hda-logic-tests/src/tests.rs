@@ -1469,3 +1469,107 @@ fn no_image_a_user_runs_holds_the_playback_root() {
     assert!(product.lines().count() > 1, "the product list spans lines");
     assert!(!product.contains("audio-playback-root") && !product.contains("audio-bringup"));
 }
+
+#[test]
+fn the_driver_fails_closed_around_the_route_transitions() {
+    // Janus, relay 557 F1: a readback that lost the transport fails START
+    // before RUN, and fails discovery before Running is published.
+    let start = fn_body_method("    fn hw_start(&mut self, play: &Playback) -> bool {");
+    let open = start.find("codec::start_route(").expect("start_route");
+    let err = start.find("Err(_) => {").expect("start failure arm");
+    let last = start
+        .find("if state() != State::Running {")
+        .expect("state check");
+    let run = start
+        .find("bit::SD_CTL_RUN | bit::SD_CTL_IOCE")
+        .expect("RUN write");
+    assert!(open < err && err < last && last < run);
+    let discover =
+        fn_body_method("    fn discover_route(&mut self) -> Result<Playback, &'static str> {");
+    assert!(discover.contains(".map_err(|_| \"readback-transport\")?;"));
+    let bring = &HDA_RS[HDA_RS.find("fn bring_up(dev: Device)").unwrap()..];
+    let quarantined = bring
+        .find("// A readback during discovery may have quarantined it")
+        .unwrap();
+    let running = bring.find("set_state(State::Running);").unwrap();
+    assert!(quarantined < running);
+    // F2: every stop and quarantine turns the tracked amplifiers off first,
+    // while the rings run.
+    let stop = fn_body_method("    fn stop_engines(&mut self) -> bool {");
+    let off = stop.find("self.eapd_off_all();").expect("eapd off");
+    assert!(off < stop.find("regs.w32(reg::INTCTL, 0);").unwrap());
+    assert!(off < stop.find("logic::rings_stop(").unwrap());
+    // F5: the route is recorded only in the switch's success arm.
+    let switch =
+        fn_body_method("    fn switch_route(&mut self, play: &mut Playback, to: codec::Output) {");
+    let ok_arm = switch
+        .find("Ok(bad) if state() == State::Running => {")
+        .unwrap();
+    let commit = switch.find("play.route = next;").unwrap();
+    let fail_arm = switch
+        .find("self.quarantine(\"route-switch-failed\");")
+        .unwrap();
+    assert!(ok_arm < commit && commit < fail_arm);
+    assert_eq!(switch.matches("play.route = ").count(), 1);
+}
+
+/// The body of an `impl` method whose signature line is `signature`.
+fn fn_body_method(signature: &str) -> &'static str {
+    let start = HDA_RS
+        .find(signature)
+        .unwrap_or_else(|| panic!("`{signature}` not found in hda.rs"));
+    let rest = &HDA_RS[start..];
+    let end = rest.find("\n    }\n").expect("method end");
+    &rest[..end]
+}
+
+#[test]
+fn the_bring_up_step_is_the_only_thing_its_image_runs() {
+    // PM, relay 557 item 7: with `audio-bringup`, neo-init runs no other
+    // scenario after the step (it idles; the QEMU cell ends with the
+    // verdict), and the root is closed and probed on every path.
+    let init = include_str!("../../../userland/neo-init/src/main.rs");
+    let start = &init[init.find("pub extern \"C\" fn _start() -> ! {").unwrap()..];
+    let start = &start[..start.find("\n}\n").unwrap()];
+    // The Lenovo image: the step, then idle; no scenario in that branch.
+    let lenovo = start
+        .find("#[cfg(all(feature = \"audio-bringup\", not(feature = \"audio-bringup-test\")))]\n    {\n        audio_bringup::run();\n        audio_bringup::idle()\n    }")
+        .expect("the Lenovo branch: run, then idle");
+    let others = start
+        .find(
+            "#[cfg(not(all(feature = \"audio-bringup\", not(feature = \"audio-bringup-test\"))))]",
+        )
+        .unwrap();
+    assert!(lenovo < others);
+    assert_eq!(start.matches("run_selected_scenario()").count(), 1);
+    assert!(start[others..].contains("let code = run_selected_scenario();"));
+    let module = &init[init.find("mod audio_bringup {").unwrap()..];
+    let inner = &module[module.find("fn run_inner()").unwrap()..];
+    let inner = &inner[..inner.find("\n    }\n").unwrap()];
+    // After the repeats, no `?` or `return` before the close and the probe.
+    let after_loop = &inner[inner.find("RESTARTS.store(").unwrap()..];
+    let close = after_loop
+        .find("let closed = sys_close(FileHandle(cap)) == 0;")
+        .unwrap();
+    let probe = after_loop
+        .find("let gone = sys_audio_open(cap, &config()) == EBADF")
+        .unwrap();
+    assert!(close < probe);
+    let code = |text: &str| -> String {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let before_probe = code(&after_loop[..probe]);
+    assert!(!before_probe.contains("return") && !before_probe.contains('?'));
+    // The repeats loop breaks, never returns, on failure.
+    let repeats = &inner
+        [inner.find("for _ in 0..REPEATS {").unwrap()..inner.find("RESTARTS.store(").unwrap()];
+    let repeats = code(repeats);
+    assert!(!repeats.contains("return") && !repeats.contains('?'));
+    // A repeat counts only when every frame completed.
+    let play = &module[module.find("fn play_once(cap: u32)").unwrap()..];
+    assert!(play.contains("if done >= fixture::FRAMES as i64 {\n                break;"));
+    assert!(play.contains("if sys_audio_control(s, abi::ACTION_STOP) != 0 {"));
+}

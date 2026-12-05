@@ -304,7 +304,10 @@ fn cx20751() -> Vec<Widget> {
     let mut spk = w(0x17, PIN_CAPS_WIDGET);
     spk.pin_caps = PIN_CAP_OUTPUT | PIN_CAP_EAPD;
     spk.config = CONFIG_SPEAKER_FIXED;
-    spk.conn = vec![0x10, 0x11];
+    // Research §1's one known edge: the speaker plays from converter 0x11
+    // (Janus, relay 557 F4). The headphone's inputs aren't known; it is
+    // given both DACs, so the default shape has separate DACs.
+    spk.conn = vec![0x11];
     let mut ext_mic = w(0x19, 0x0040_0001);
     ext_mic.pin_caps = 1 << 5;
     ext_mic.config = 0x02a1_4030;
@@ -326,14 +329,15 @@ fn the_cx20751_shape_gives_a_speaker_and_a_detecting_headphone_route() {
     let hp = r.headphone.as_ref().unwrap();
     assert_eq!(
         (spk.pin, spk.dac, spk.pin_device),
-        (0x17, 0x10, DEVICE_SPEAKER)
+        (0x17, 0x11, DEVICE_SPEAKER)
     );
     assert_eq!((hp.pin, hp.dac, hp.pin_device), (0x16, 0x10, DEVICE_HP_OUT));
     assert!(r.hp_detect);
     assert_eq!(cx20751_2_shape(&g, &r), Ok(()));
     assert_eq!(r.active(false).0, Output::Speaker);
     assert_eq!(r.active(true).0, Output::Headphone);
-    // Both pins select index 0 (DAC 0x10): a pin with two inputs selects.
+    // The headphone pin has two inputs, so it selects (index 0, DAC 0x10);
+    // the speaker pin has one and doesn't.
     let v = setup_verbs(0, 1, &g, hp, &[], 0x0011, 1).unwrap();
     assert!(v.contains(&0x0167_0100)); // pin 0x16 select index 0
     assert!(v.contains(&0x0167_07c0)); // pin 0x16 OUT|HP
@@ -390,20 +394,23 @@ fn an_hdmi_only_codec_has_no_route() {
 
 #[test]
 fn separate_dacs_leave_the_stream_on_deselect_and_a_shared_one_does_not() {
+    // The default shape: speaker on DAC 0x11, headphone on DAC 0x10.
+    let r = find_routes(&cx20751(), 0).unwrap();
+    let spk = r.speaker.as_ref().unwrap();
+    let hp = r.headphone.as_ref().unwrap();
+    assert_eq!((spk.dac, hp.dac), (0x11, 0x10));
+    // Speaker out: pin 0x17 control 0, DAC 0x11 off the stream.
+    assert_eq!(
+        deselect_verbs(0, spk, hp.dac).unwrap(),
+        [0x0177_0700, 0x0117_0600]
+    );
+    // Shared: the headphone also plays from 0x11, which stays on.
     let mut g = cx20751();
     g.iter_mut().find(|w| w.nid == 0x16).unwrap().conn = vec![0x11];
     let r = find_routes(&g, 0).unwrap();
+    assert_eq!(r.headphone.as_ref().unwrap().dac, 0x11);
     let spk = r.speaker.as_ref().unwrap();
-    let hp = r.headphone.as_ref().unwrap();
-    assert_eq!((spk.dac, hp.dac), (0x10, 0x11));
-    // Speaker out: pin 0x17 control 0, DAC 0x10 off the stream.
-    assert_eq!(
-        deselect_verbs(0, spk, hp.dac).unwrap(),
-        [0x0177_0700, 0x0107_0600]
-    );
-    let r = find_routes(&cx20751(), 0).unwrap();
-    let spk = r.speaker.as_ref().unwrap();
-    assert_eq!(deselect_verbs(0, spk, 0x10).unwrap(), [0x0177_0700]);
+    assert_eq!(deselect_verbs(0, spk, 0x11).unwrap(), [0x0177_0700]);
 }
 
 #[test]
@@ -433,16 +440,21 @@ fn attenuation_is_counted_in_the_amp_s_own_steps() {
     // Not enough range below 0 dB: the lowest step.
     let short = (3 << 16) | (0x10 << 8) | 0x08;
     assert_eq!(attenuated_step(short, START_ATTENUATION_QDB), 0);
-    // 0 dB above the range: never above the highest step.
+    // 0 dB outside the range (offset above the highest step): the lowest
+    // step, as the plan says (Janus F6's input).
     let high = (3 << 16) | (0x10 << 8) | 0x40;
-    assert_eq!(attenuated_step(high, START_ATTENUATION_QDB), 0x10);
+    assert_eq!(attenuated_step(high, START_ATTENUATION_QDB), 0);
+    assert_eq!(attenuated_step(high, 0), 0);
+    // 0.25 dB steps (field 0), 0 dB at 100 of 127: 80 steps down.
+    let quarter = (0x7f << 8) | 100;
+    assert_eq!(attenuated_step(quarter, START_ATTENUATION_QDB), 20);
     // A fixed-gain amp (no steps).
     assert_eq!(attenuated_step(0x8000_0000, START_ATTENUATION_QDB), 0);
-    // Through the route: DAC 0x10 out amp 20 steps down.
+    // Through the route: the speaker's DAC 0x11 out amp 20 steps down.
     let g = cx20751();
     let r = find_routes(&g, 0).unwrap();
     let amps = route_amps(&g, r.speaker.as_ref().unwrap(), 0, 0, START_ATTENUATION_QDB);
-    assert_eq!(amps, [(0x10, true, 0, 0x4a - 20)]);
+    assert_eq!(amps, [(0x11, true, 0, 0x4a - 20)]);
 }
 
 #[test]
@@ -450,7 +462,7 @@ fn readback_expectations_are_the_hand_laid_get_words() {
     let g = cx20751();
     let r = find_routes(&g, 0).unwrap();
     let spk = r.speaker.as_ref().unwrap();
-    let amps = [(0x10u8, true, 0u8, 0x36u8)];
+    let amps = [(0x11u8, true, 0u8, 0x36u8)];
     let e = expectations(
         0,
         1,
@@ -473,14 +485,13 @@ fn readback_expectations_are_the_hand_laid_get_words() {
         words,
         [
             (0x001f_0500, 0xf0, 0x00, "power"),       // AFG 1 GetPowerState
-            (0x010f_0500, 0xf0, 0x00, "power"),       // DAC 0x10 GetPowerState
-            (0x017f_0100, 0xff, 0x00, "select"),      // pin 0x17 GetConnectionSelect
+            (0x011f_0500, 0xf0, 0x00, "power"),       // DAC 0x11 GetPowerState
             (0x017f_0700, 0xc0, 0x40, "pin-control"), // pin 0x17 GetPinControl
             (0x017f_0c00, 0x02, 0x02, "eapd"),        // pin 0x17 GetEAPD
-            (0x010a_0000, 0xffff, 0x11, "format"),    // DAC 0x10 GetConverterFormat
-            (0x010f_0600, 0xff, 0x10, "stream"),      // DAC 0x10 GetConverterStream
-            (0x010b_a000, 0xff, 0x36, "amp-left"),    // out, left, index 0
-            (0x010b_8000, 0xff, 0x36, "amp-right"),   // out, right, index 0
+            (0x011a_0000, 0xffff, 0x11, "format"),    // DAC 0x11 GetConverterFormat
+            (0x011f_0600, 0xff, 0x10, "stream"),      // DAC 0x11 GetConverterStream
+            (0x011b_a000, 0xff, 0x36, "amp-left"),    // out, left, index 0
+            (0x011b_8000, 0xff, 0x36, "amp-right"),   // out, right, index 0
         ]
     );
     // Muted, EAPD off.
@@ -532,4 +543,278 @@ fn the_jack_changes_after_two_equal_reads() {
     assert_eq!(j.sample(true), None);
     assert_eq!(j.sample(false), None);
     assert_eq!(j.sample(false), Some(false));
+}
+
+// --- route transitions under failure (Janus, relay 557 F1, F2, F5) -------------------------
+
+/// A codec that keeps the state the SET verbs write and answers the GETs
+/// from it. It can fail the n-th command (no answer: the transport is
+/// gone) and can ignore pin-control writes to one pin (answered, not
+/// taken).
+#[derive(Default)]
+struct Mock {
+    log: Vec<u32>,
+    fail_at: Option<usize>,
+    ignore_pin_ctl: Option<u8>,
+    pin_ctl: std::collections::HashMap<u8, u32>,
+    eapd: std::collections::HashMap<u8, u32>,
+    amp: std::collections::HashMap<(u8, bool, bool, u8), u32>,
+    stream: std::collections::HashMap<u8, u32>,
+    format: std::collections::HashMap<u8, u32>,
+    select: std::collections::HashMap<u8, u32>,
+}
+
+impl CodecIo for Mock {
+    fn verb(&mut self, word: u32) -> Result<u32, ()> {
+        let n = self.log.len();
+        self.log.push(word);
+        if self.fail_at.is_some_and(|f| n >= f) {
+            return Err(());
+        }
+        let nid = ((word >> 20) & 0x7f) as u8;
+        if (word >> 16) & 0xf != 0xf && (word >> 16) & 0xf != 0x7 {
+            // A 4-bit verb (16-bit payload).
+            let verb = (word >> 16) & 0xf;
+            let p = word & 0xffff;
+            match verb {
+                0x2 => {
+                    self.format.insert(nid, p);
+                }
+                0x3 => {
+                    let idx = (p >> 8) as u8 & 0xf;
+                    for left in [true, false] {
+                        if p & if left { 0x2000 } else { 0x1000 } != 0 {
+                            self.amp.insert((nid, p & 0x8000 != 0, left, idx), p & 0xff);
+                        }
+                    }
+                }
+                0xa => return Ok(*self.format.get(&nid).unwrap_or(&0)),
+                0xb => {
+                    let key = (nid, p & 0x8000 != 0, p & 0x2000 != 0, p as u8 & 0xf);
+                    return Ok(*self.amp.get(&key).unwrap_or(&0x80));
+                }
+                _ => {}
+            }
+            return Ok(0);
+        }
+        let verb = (word >> 8) & 0xfff;
+        let p = word & 0xff;
+        match verb {
+            0x701 => {
+                self.select.insert(nid, p);
+            }
+            0x706 => {
+                self.stream.insert(nid, p);
+            }
+            0x707 if self.ignore_pin_ctl != Some(nid) => {
+                self.pin_ctl.insert(nid, p);
+            }
+            0x70c => {
+                self.eapd.insert(nid, p);
+            }
+            0xf01 => return Ok(*self.select.get(&nid).unwrap_or(&0)),
+            0xf05 => return Ok(0),
+            0xf06 => return Ok(*self.stream.get(&nid).unwrap_or(&0)),
+            0xf07 => return Ok(*self.pin_ctl.get(&nid).unwrap_or(&0)),
+            0xf0c => return Ok(*self.eapd.get(&nid).unwrap_or(&0)),
+            _ => {}
+        }
+        Ok(0)
+    }
+}
+
+type Amps = Vec<(u8, bool, u8, u8)>;
+
+/// The CX shape's graph, then its speaker and headphone routes with amps.
+fn cx_routes() -> (Vec<Widget>, Route, Amps, Route, Amps) {
+    let g = cx20751();
+    let r = find_routes(&g, 0).unwrap();
+    let spk = r.speaker.clone().unwrap();
+    let hp = r.headphone.clone().unwrap();
+    let spk_amps = route_amps(&g, &spk, 0, 0, START_ATTENUATION_QDB);
+    let hp_amps = route_amps(&g, &hp, 0, 0, START_ATTENUATION_QDB);
+    (g, spk, spk_amps, hp, hp_amps)
+}
+
+const RUNNING: Setting = Setting {
+    muted: false,
+    eapd: true,
+    format: 0x0011,
+    tag: 1,
+};
+
+fn nothing(_: &Expect, _: u32) {}
+
+/// Configure `route` (muted) the way discovery does.
+fn setup(io: &mut Mock, g: &[Widget], route: &Route, amps: &[(u8, bool, u8, u8)]) {
+    for w in setup_verbs(0, 1, g, route, amps, 0x0011, 1).unwrap() {
+        io.verb(w).unwrap();
+    }
+}
+
+#[test]
+fn a_start_that_fails_after_eapd_on_turns_it_off_again() {
+    // F2: EAPD on is answered; the unmute after it gets no answer. The
+    // route is closed again: the speaker's EAPD-off word is sent.
+    let (g, spk, amps, _, _) = cx_routes();
+    let mut io = Mock {
+        fail_at: Some(1),
+        ..Default::default()
+    };
+    let r = start_route(&mut io, 0, 1, &g, &spk, &amps, RUNNING, &mut nothing);
+    assert_eq!(r, Err(RouteFail::Transport));
+    assert_eq!(io.log[0], 0x0177_0c02); // EAPD on
+    assert!(io.log[1..].contains(&0x0177_0c00)); // EAPD off tried after
+    // With a codec that answers, the off is taken.
+    let mut io = Mock::default();
+    setup(&mut io, &g, &spk, &amps);
+    assert_eq!(
+        start_route(&mut io, 0, 1, &g, &spk, &amps, RUNNING, &mut nothing),
+        Ok(0)
+    );
+    assert_eq!(io.eapd.get(&0x17), Some(&0x02));
+    assert!(close_route(&mut io, 0, &spk, &amps));
+    assert_eq!(io.eapd.get(&0x17), Some(&0x00));
+}
+
+#[test]
+fn a_readback_without_an_answer_fails_the_start_and_a_wrong_value_only_counts() {
+    // F1: the transport failing during the readbacks is fatal (the driver
+    // then never writes RUN); a value that differs is a diagnostic.
+    let (g, spk, amps, _, _) = cx_routes();
+    let opened_words =
+        eapd_verbs(0, &spk, true).unwrap().len() + amp_verbs(0, &amps, false).unwrap().len();
+    let mut io = Mock::default();
+    setup(&mut io, &g, &spk, &amps);
+    io.fail_at = Some(io.log.len() + opened_words); // the first readback
+    assert_eq!(
+        start_route(&mut io, 0, 1, &g, &spk, &amps, RUNNING, &mut nothing),
+        Err(RouteFail::Transport)
+    );
+    // A pin that ignores its control: answered, read back wrong, counted.
+    let mut io = Mock {
+        ignore_pin_ctl: Some(0x17),
+        ..Default::default()
+    };
+    setup(&mut io, &g, &spk, &amps);
+    let mut seen = Vec::new();
+    let r = start_route(
+        &mut io,
+        0,
+        1,
+        &g,
+        &spk,
+        &amps,
+        RUNNING,
+        &mut |e: &Expect, got| seen.push((e.what, e.nid, got)),
+    );
+    assert_eq!(r, Ok(1));
+    assert_eq!(seen, [("pin-control", 0x17, 0)]);
+}
+
+#[test]
+fn a_switch_commits_only_when_every_phase_completed() {
+    let (g, spk, spk_amps, hp, hp_amps) = cx_routes();
+    let run = |io: &mut Mock| {
+        // The speaker is playing first.
+        let set = setup_verbs(0, 1, &g, &spk, &spk_amps, 0x0011, 1).unwrap();
+        for w in set {
+            io.verb(w).unwrap();
+        }
+        start_route(io, 0, 1, &g, &spk, &spk_amps, RUNNING, &mut nothing).unwrap();
+        let before = io.log.len();
+        (
+            before,
+            switch_route(
+                io,
+                0,
+                1,
+                &g,
+                (&spk, &spk_amps),
+                (&hp, &hp_amps),
+                0x0011,
+                1,
+                true,
+                &mut nothing,
+            ),
+        )
+    };
+    // A clean switch: the speaker muted, EAPD off, pin 0, DAC 0x11 off the
+    // stream; the headphone set up, EAPD on, unmuted.
+    let mut io = Mock::default();
+    let (_, r) = run(&mut io);
+    assert_eq!(r, Ok(0));
+    assert_eq!(io.eapd.get(&0x17), Some(&0));
+    assert_eq!(io.pin_ctl.get(&0x17), Some(&0));
+    assert_eq!(io.stream.get(&0x11), Some(&0));
+    assert_eq!(io.pin_ctl.get(&0x16), Some(&0xc0));
+    assert_eq!(io.eapd.get(&0x16), Some(&0x02));
+    assert_eq!(io.stream.get(&0x10), Some(&0x10));
+
+    // F5: the speaker's EAPD-off gets no answer. The switch fails before it
+    // touches the headphone: nothing of the new route is sent.
+    let mut probe = Mock::default();
+    let (before, _) = run(&mut probe);
+    let eapd_off_at = probe.log[before..]
+        .iter()
+        .position(|&w| w == 0x0177_0c00)
+        .unwrap()
+        + before;
+    let mut io = Mock {
+        fail_at: Some(eapd_off_at),
+        ..Default::default()
+    };
+    // `run` fails the switch at that command (the earlier ones answer).
+    let (before, r) = run(&mut io);
+    assert_eq!(r, Err(RouteFail::Transport));
+    assert!(!io.log[before..].iter().any(|&w| (w >> 20) & 0x7f == 0x16));
+
+    // F5, shared DAC: the old pin acknowledges pin control 0 but keeps
+    // driving. The switch stops there: the shared DAC is never unmuted into
+    // both pins.
+    let mut g2 = g.clone();
+    g2.iter_mut().find(|w| w.nid == 0x16).unwrap().conn = vec![0x11];
+    let r2 = find_routes(&g2, 0).unwrap();
+    let hp2 = r2.headphone.clone().unwrap();
+    assert_eq!(hp2.dac, spk.dac);
+    let hp2_amps = route_amps(&g2, &hp2, 0, 0, START_ATTENUATION_QDB);
+    let mut io = Mock {
+        ignore_pin_ctl: Some(0x17),
+        ..Default::default()
+    };
+    io.pin_ctl.insert(0x17, 0x40); // playing
+    start_route(&mut io, 0, 1, &g2, &spk, &spk_amps, RUNNING, &mut nothing).unwrap_or(0);
+    let before = io.log.len();
+    let r = switch_route(
+        &mut io,
+        0,
+        1,
+        &g2,
+        (&spk, &spk_amps),
+        (&hp2, &hp2_amps),
+        0x0011,
+        1,
+        true,
+        &mut nothing,
+    );
+    assert_eq!(r, Err(RouteFail::OldPinStillDriving));
+    // After the refusal the shared DAC's amp was never unmuted again.
+    let unmute = amp_verbs(0, &hp2_amps, false).unwrap();
+    assert!(!io.log[before..].iter().any(|w| unmute.contains(w)));
+
+    // A failure while opening the new route closes it again.
+    let mut probe = Mock::default();
+    let (before, _) = run(&mut probe);
+    let hp_eapd_on = probe.log[before..]
+        .iter()
+        .position(|&w| w == 0x0167_0c02)
+        .unwrap()
+        + before;
+    let mut io = Mock {
+        fail_at: Some(hp_eapd_on + 1),
+        ..Default::default()
+    };
+    let (_, r) = run(&mut io);
+    assert_eq!(r, Err(RouteFail::Transport));
+    assert!(io.log.contains(&0x0167_0c00)); // the headphone's EAPD off tried
 }
