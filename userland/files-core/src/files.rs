@@ -136,6 +136,7 @@ pub fn name_note(e: NameError) -> Note {
         NameError::Slash => Note::of(Msg::FilesNameSlash),
         NameError::Control => Note::of(Msg::FilesNameControl),
         NameError::Dot => Note::of(Msg::FilesNameDot),
+        NameError::Reserved => Note::of(Msg::FilesNameReserved),
     }
 }
 

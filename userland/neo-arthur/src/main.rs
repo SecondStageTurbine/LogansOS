@@ -1590,13 +1590,19 @@ fn open_files(surface: &mut showcase_surface::ArthurSurface, cap: libneo::Handle
     const TOKEN: u64 = 0x4649_4C45_4F50_4E31;
     let module = libneo::atrium_launch::MODULE_FILES;
     match surface.launch(cap, module, TOKEN, Some(TOKEN)) {
+        // The catalog's rows, in English: Arthur isn't told the session's
+        // language yet (relay 490).
         Ok(()) => {
             stage_b_log_line(b"DESKTOP arthur files opened");
-            surface.write_text(b"I opened Files.");
+            surface.write_text(
+                i18n_core::text(i18n_core::Lang::En, i18n_core::Msg::ArthurFilesOpened).as_bytes(),
+            );
         }
         Err(_) => {
             stage_b_log_line(b"DESKTOP arthur files refused");
-            surface.write_text(b"I could not open Files.");
+            surface.write_text(
+                i18n_core::text(i18n_core::Lang::En, i18n_core::Msg::ArthurFilesRefused).as_bytes(),
+            );
         }
     }
 }

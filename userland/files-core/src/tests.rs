@@ -531,6 +531,42 @@ fn the_name_check_is_f0s() {
     assert_eq!(name::check(" spaced "), Ok(()));
 }
 
+/// The PM's ruling (the `.arthur` gate THINK, Q1): `.arthur` and `.system`
+/// are refused, with case folded as FAT folds it; near names are not.
+#[test]
+fn the_reserved_names_are_refused_in_any_case() {
+    for name in [
+        ".arthur", ".system", ".ARTHUR", ".Arthur", ".SYSTEM", ".sYsTeM",
+    ] {
+        assert_eq!(name::check(name), Err(NameError::Reserved), "{name:?}");
+    }
+    for name in [
+        "arthur",
+        ".arthurx",
+        ".arthur ",
+        " .arthur",
+        ".system2",
+        "system",
+        ".arthur.txt",
+        ".systém",
+    ] {
+        assert_eq!(name::check(name), Ok(()), "{name:?}");
+    }
+    // A paste of a file with a reserved name (made by another app) takes the
+    // next free name, which is not reserved.
+    assert_eq!(
+        name::numbered(".arthur", true, |_| false).as_deref(),
+        Some(".arthur 2")
+    );
+    assert_eq!(
+        name_note(NameError::Reserved),
+        Note {
+            msg: Msg::FilesNameReserved,
+            arg: None
+        }
+    );
+}
+
 #[test]
 fn rename_validates_first_and_refuses_a_taken_name() {
     let mut files = files_with(|fs| {
@@ -546,11 +582,13 @@ fn rename_validates_first_and_refuses_a_taken_name() {
             text: "a.txt".into()
         }
     );
-    let cases: [(&str, Msg); 5] = [
+    let cases: [(&str, Msg); 7] = [
         ("", Msg::FilesNameEmpty),
         ("a/b", Msg::FilesNameSlash),
         ("..", Msg::FilesNameDot),
         ("x\u{7}", Msg::FilesNameControl),
+        (".arthur", Msg::FilesNameReserved),
+        (".System", Msg::FilesNameReserved),
         ("b.txt", Msg::FilesErrExists),
     ];
     for (name, msg) in cases {
@@ -1273,6 +1311,7 @@ fn every_name_message_has_its_own_row() {
         NameError::Slash,
         NameError::Control,
         NameError::Dot,
+        NameError::Reserved,
     ];
     let msgs: Vec<Msg> = all.iter().map(|&e| name_note(e).msg).collect();
     for (i, m) in msgs.iter().enumerate() {

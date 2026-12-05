@@ -134,3 +134,5 @@ ClockDidYouMean	Did you mean:
 ClockSavedLocal	Saved: this computer's clock keeps local time.
 ClockSavedUtc	Saved: this computer's clock keeps UTC.
 ClockReadoutZoneNotSet	 (zone not set)
+ArthurFilesOpened	I opened Files.
+ArthurFilesRefused	I could not open Files.

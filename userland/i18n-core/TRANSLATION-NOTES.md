@@ -185,6 +185,7 @@ the card.
 | `FilesNameSlash` | A name can't contain /. | Un nombre no puede contener /. | F1a. |
 | `FilesNameControl` | A name can't contain control characters. | Un nombre no puede contener caracteres de control. | F1a. |
 | `FilesNameDot` | A name can't be . or .. | Un nombre no puede ser . ni .. | F1a. Ends without a period after "..", which is the name itself. |
+| `FilesNameReserved` | That name is reserved. | Ese nombre está reservado. | F1b round 3. `.arthur` and `.system`, which the system keeps; the PM's wording. "Reservado" is the plain word, as in a reserved seat. |
 | `FilesErrStale` | That folder moved or was removed. Files opened the nearest folder above it. | Esa carpeta se movió o se eliminó. Archivos abrió la carpeta más cercana por encima. | F1a. Shown after Files falls back to an ancestor (Muse's path-binding case). "Archivos abrió la carpeta más cercana por encima": Files already opened the nearest folder above (PM ruling on #114: the row says what Files did). |
 | `FilesErrExists` | Something here already has that name. | Ya hay algo aquí con ese nombre. | F1a. |
 | `FilesErrNotEmpty` | That folder isn't empty. Empty it first. | Esa carpeta no está vacía. Vacíala primero. | F1a. "Vacíala primero": empty it (the folder) first. |

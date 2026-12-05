@@ -39,6 +39,9 @@ const NEO_FILES_KEYS: &str = include_str!("../../neo-files/src/keys.rs");
 const NEO_FILES_PAINT: &str = include_str!("../../neo-files/src/paint.rs");
 const NEO_FILES_WINDOW: &str = include_str!("../../neo-files/src/window.rs");
 const FILES_APP: &str = include_str!("../../neo-worker/src/files_app.rs");
+// F1b round 3 (relay 490): Arthur's answer to the `files` intent. His replies
+// are byte strings, so this block is read with byte strings counted.
+const ARTHUR: &str = include_str!("../../neo-arthur/src/main.rs");
 
 /// Literals that hold a word but are not the user's language, and why.
 const ALLOWED: &[(&str, &str)] = &[
@@ -77,6 +80,13 @@ const ALLOWED: &[(&str, &str)] = &[
     ("language", "a page's log name"),
     ("keyboard", "a page's log name"),
     ("network", "a page's log name"),
+    // F1b round 3: the reserved names Files refuses (`files-core` name.rs),
+    // which are names on the volume, the same in every language.
+    (".arthur", "a reserved folder name (Arthur's private tree)"),
+    (".system", "a reserved folder name (the sign-in store)"),
+    // F1b round 3: Arthur's log tags for the `files` intent.
+    ("DESKTOP arthur files opened", "a log tag the gates read"),
+    ("DESKTOP arthur files refused", "a log tag the gates read"),
     ("timezone", "a page's log name"),
     ("comfort", "a page's log name"),
     ("try", "a page's log name, and the done line's action"),
@@ -235,6 +245,16 @@ fn block<'a>(src: &'a str, marker: &str) -> &'a str {
 
 /// Every string literal in `code` that holds a word, with its line.
 fn worded_literals(code: &str) -> Vec<(usize, String)> {
+    literals(code, false)
+}
+
+/// As [`worded_literals`], with byte strings counted too: for code whose
+/// user-visible text is bytes (Arthur's surface takes `&[u8]`).
+fn worded_literals_with_bytes(code: &str) -> Vec<(usize, String)> {
+    literals(code, true)
+}
+
+fn literals(code: &str, bytes_too: bool) -> Vec<(usize, String)> {
     let code = without_tests(&strip_comments(code));
     let b = code.as_bytes();
     let mut out = Vec::new();
@@ -256,7 +276,7 @@ fn worded_literals(code: &str) -> Vec<(usize, String)> {
             || prefix.trim_end().ends_with("include_str!(")
             || prefix.trim_end().ends_with("panic!(");
         let lit = &code[i + 1..end - 1];
-        if !byte_string && !attribute && !not_shown && has_word(lit) {
+        if (bytes_too || !byte_string) && !attribute && !not_shown && has_word(lit) {
             out.push((code[..i].matches('\n').count() + 1, String::from(lit)));
         }
         i = end;
@@ -320,6 +340,13 @@ fn no_user_visible_literal_outside_the_catalog() {
             if !ALLOWED.iter().any(|&(a, _)| a == lit) {
                 stray.push(format!("{name}:{line}: {lit:?}"));
             }
+        }
+    }
+    // Arthur's `files` answers, byte strings included (relay 490).
+    let name = "neo-arthur/src/main.rs fn open_files";
+    for (line, lit) in worded_literals_with_bytes(block(ARTHUR, "fn open_files(")) {
+        if !ALLOWED.iter().any(|&(a, _)| a == lit) {
+            stray.push(format!("{name}:{line}: {lit:?}"));
         }
     }
     assert!(

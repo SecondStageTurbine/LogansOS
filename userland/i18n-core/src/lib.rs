@@ -359,6 +359,12 @@ catalog! {
     /// S6b: Home's readout, after the time while the zone isn't set (S6a
     /// missed it: the literal sat in neo-init's clock module).
     ClockReadoutZoneNotSet = " (zone not set)", " (zona sin definir)";
+
+    // ---- F1b: Arthur's answer to the `files` intent (`neo-arthur` open_files) ----
+    /// Shown in English for now: Arthur isn't told the session's language
+    /// yet (`SetupBodyLanguageArthur`).
+    ArthurFilesOpened = "I opened Files.", "Abrí Archivos.";
+    ArthurFilesRefused = "I could not open Files.", "No pude abrir Archivos.";
 }
 
 /// The table for `lang`.
@@ -575,6 +581,8 @@ pub mod files {
         FilesNameControl = "A name can't contain control characters.",
             "Un nombre no puede contener caracteres de control.";
         FilesNameDot = "A name can't be . or ..", "Un nombre no puede ser . ni ..";
+        /// F1b round 3: `.arthur` and `.system`, in any case (the PM's ruling).
+        FilesNameReserved = "That name is reserved.", "Ese nombre está reservado.";
         FilesErrStale = "That folder moved or was removed. Files opened the nearest folder above it.",
             "Esa carpeta se movió o se eliminó. Archivos abrió la carpeta más cercana por encima.";
         FilesErrExists = "Something here already has that name.", "Ya hay algo aquí con ese nombre.";

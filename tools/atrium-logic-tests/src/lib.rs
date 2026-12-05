@@ -1925,8 +1925,43 @@ mod tests {
             "a\u{200e}",
             "a\u{200f}",
             "a\u{61c}",
+            // Relay 490 item 3: the line and paragraph separators.
+            "notes\u{2028}EDIT forged.txt",
+            "notes\u{2029}EDIT forged.txt",
         ] {
             assert!(!open_with_name_ok(bad), "{bad:?}");
+        }
+    }
+
+    /// Relay 490 item 3: a name logged through `log_escape` is one line of
+    /// printable ASCII, whatever it holds; printable ASCII but `\` is kept.
+    #[test]
+    fn a_logged_name_is_escaped_to_printable_ascii() {
+        use super::atrium_launch::log_escape;
+        let escape = |name: &str| {
+            let mut out = Vec::new();
+            log_escape(name.as_bytes(), |piece| out.extend_from_slice(piece));
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(escape("notes.txt"), "notes.txt");
+        assert_eq!(escape("a b~"), "a b~");
+        assert_eq!(escape("a\\b"), "a\\x5cb");
+        assert_eq!(escape("a\nb"), "a\\x0ab");
+        // U+2028 is E2 80 A8, U+2029 is E2 80 A9.
+        assert_eq!(
+            escape("notes\u{2028}EDIT forged.txt"),
+            "notes\\xe2\\x80\\xa8EDIT forged.txt"
+        );
+        assert_eq!(escape("x\u{2029}"), "x\\xe2\\x80\\xa9");
+        assert_eq!(escape("é"), "\\xc3\\xa9");
+        for name in [
+            "\u{2028}", "\u{2029}", "\u{202e}", "\u{85}", "\u{7f}", "\r\n",
+        ] {
+            let s = escape(name);
+            assert!(
+                s.bytes().all(|b| (0x20..0x7f).contains(&b)),
+                "{name:?} -> {s:?}"
+            );
         }
     }
 

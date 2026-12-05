@@ -438,19 +438,9 @@ fn open_with(
         .open_file(&request.path, false, request.rights)?;
     let mut line: Vec<u8> = Vec::from(&b"FILES open-with name="[..]);
     // Escaped: a name may hold any byte NeoFS allows, and the log is lines.
-    for &byte in name.as_bytes() {
-        if (0x20..0x7f).contains(&byte) && byte != b'\\' {
-            line.push(byte);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            line.extend_from_slice(&[
-                b'\\',
-                b'x',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 15)],
-            ]);
-        }
-    }
+    libneo::atrium_launch::log_escape(name.as_bytes(), |piece| {
+        line.extend_from_slice(piece)
+    });
     line.extend_from_slice(b" module=");
     push_dec(&mut line, u64::from(module_id));
     line.extend_from_slice(b" rights=");

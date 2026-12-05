@@ -439,17 +439,41 @@ pub const fn granted_matches(
 }
 
 /// Whether an "open with" name may be shown and logged as it is: no control
-/// characters (C0, DEL, C1) and no bidirectional formatting characters, which
-/// would break the WM's log lines or reorder the editor's title (relay 463
-/// item 4). A name with any is refused (`STATUS_OPEN_WITH_HANDLE`); NeoFS
-/// allows them in names, but an app's title is no place for them.
+/// characters (C0, DEL, C1), no line or paragraph separator (U+2028, U+2029;
+/// relay 490 item 3: neither is `char::is_control`), and no bidirectional
+/// formatting characters, which would break the WM's log lines or reorder
+/// the editor's title (relay 463 item 4). A name with any is refused
+/// (`STATUS_OPEN_WITH_HANDLE`); NeoFS allows them in names, but an app's
+/// title is no place for them.
 #[cfg(feature = "atrium-open-with")]
 pub fn open_with_name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.chars().all(|c| {
             !c.is_control()
-                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
         })
+}
+
+/// A name for a log line, in pieces passed to `out`: printable ASCII as it
+/// is, except `\`, and every other byte as `\xNN`. So no name (a control, a
+/// bidi mark, U+2028 or U+2029, any byte past ASCII) can split or reorder a
+/// log line (relay 490 item 3: the editor logged the name verbatim). The
+/// editor and Files log names through this; the broker's `escaped` is the
+/// same rule.
+pub fn log_escape(name: &[u8], mut out: impl FnMut(&[u8])) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in name {
+        if (0x20..0x7f).contains(&byte) && byte != b'\\' {
+            out(&[byte]);
+        } else {
+            out(&[
+                b'\\',
+                b'x',
+                HEX[usize::from(byte >> 4)],
+                HEX[usize::from(byte & 15)],
+            ]);
+        }
+    }
 }
 
 /// Files' reply once the broker has launched the editor: success only when

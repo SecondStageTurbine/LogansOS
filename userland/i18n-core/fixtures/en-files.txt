@@ -24,6 +24,7 @@ FilesNameTooLong	A name can be at most {} bytes long.
 FilesNameSlash	A name can't contain /.
 FilesNameControl	A name can't contain control characters.
 FilesNameDot	A name can't be . or ..
+FilesNameReserved	That name is reserved.
 FilesErrStale	That folder moved or was removed. Files opened the nearest folder above it.
 FilesErrExists	Something here already has that name.
 FilesErrNotEmpty	That folder isn't empty. Empty it first.
