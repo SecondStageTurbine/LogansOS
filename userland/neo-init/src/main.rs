@@ -10268,10 +10268,40 @@ mod mount_authority_tests {
         }
     }
 
+    /// Live handles in neo-init's table (`SYS_HANDLE_INFO` answers for each).
+    fn live_handles() -> usize {
+        (0..64)
+            .filter(|&i| libneo::sys_handle_info(i).is_ok())
+            .count()
+    }
+
+    /// The `.arthur` gate's ENOSYS sweep (THINK §1.7 item 1): this build has
+    /// no `arthur-store`, so `SYS_SPAWN_ARTHUR_STORE` (0x1C2) is `ENOSYS`
+    /// before any argument is read, even with every pointer invalid, and
+    /// leaves no child and no cap (a spawn would add a `Process` handle).
+    fn arthur_store_is_enosys() -> Result<(), i32> {
+        let before = live_handles();
+        for (name, len, handles, n) in
+            [(1u64, 6u64, 1u64, 1u64), (0, 0, 0, 0), (u64::MAX, 6, 8, 64)]
+        {
+            // SAFETY: the kernel validates every pointer; none is dereferenced here.
+            let rc = unsafe { libneo::raw4(0x1C2, name, len, handles, n) };
+            if rc != libneo::ENOSYS {
+                return Err(40);
+            }
+        }
+        if live_handles() != before {
+            return Err(41);
+        }
+        say(b"[ mount-authority ] 0x1C2 without arthur-store: ENOSYS, nothing created\n");
+        Ok(())
+    }
+
     fn steps() -> Result<(), i32> {
         if !neofs_mounted() {
             return Err(1);
         }
+        arthur_store_is_enosys()?;
         // 1. The worker, without the authority: its exit code is its result.
         let (mine, theirs) = sys_chan_create().map_err(|_| 2)?;
         let (_, worker) = sys_spawn("worker", &[theirs]).map_err(|_| 3)?;
@@ -10347,7 +10377,9 @@ mod mount_authority_tests {
 /// C and D run first. Under the kernel's control
 /// (`neo-test-arthur-store-control`: a caller holding no `ArthurStore`
 /// passes the rule and the walk), C and D still pass, because a bound cap is
-/// still checked against its tree, and B then fails at its first leg: the
+/// still checked against its tree, and B and A each run every cap-less leg
+/// and exit `CONTROL_SHAPE` (77): every leg opened exactly as the control
+/// predicts. The scenario then fails with B's code (66077). That is the
 /// revert-check, run by hand, as `mount_authority`'s.
 #[cfg(feature = "arthur-store-test")]
 mod arthur_store_tests {
@@ -10358,6 +10390,9 @@ mod arthur_store_tests {
     };
 
     const EEXIST: i64 = -17;
+    /// neo-worker's `CONTROL_SHAPE`: a cap-less role whose every leg opened
+    /// as the kernel's control predicts.
+    const CONTROL_SHAPE: i32 = 77;
 
     fn say(line: &[u8]) {
         sys_write(1, line.as_ptr(), line.len());
@@ -10469,6 +10504,12 @@ mod arthur_store_tests {
             _ => return Err(11),
         }
         say(b"[ arthur-store ] mint refused: two trees, and no private scope\n");
+        // The raw call takes the implemented arm: a bad name pointer is
+        // spawn's own EFAULT, not ENOSYS (THINK §1.7 item 1).
+        // SAFETY: the kernel validates the pointer; nothing is dereferenced here.
+        if unsafe { libneo::raw4(libneo::SYS_SPAWN_ARTHUR_STORE, 1, 6, 0, 0) } != libneo::EFAULT {
+            return Err(13);
+        }
         // C: minted, bound to home/a's tree, with a scope above both homes.
         worker(b'C', &[Handle(home_a.0), Handle(home.0)], true)?;
         say(b"[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere\n");
@@ -10488,13 +10529,29 @@ mod arthur_store_tests {
         }
         worker(b'D', &set, true)?;
         say(b"[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree\n");
+        // B and A hold no cap. Both run whatever the other did, so the
+        // control run (by hand) reports every cap-less leg of both: each
+        // exits CONTROL_SHAPE there, and the scenario fails on B's.
+        let control_shape = |role: u8, result: &Result<(), i32>| {
+            if *result == Err(i32::from(role) * 1000 + CONTROL_SHAPE) {
+                say(b"[ arthur-store ] control shape: every cap-less leg opened as the control predicts\n");
+            }
+        };
         // B: cap-less, a scope inside Arthur's tree.
-        worker(b'B', &[Handle(arthur.0)], false)?;
-        say(b"[ arthur-store ] B: a private scope without the cap: no listing, no mint\n");
+        let b = worker(b'B', &[Handle(arthur.0)], false);
+        control_shape(b'B', &b);
+        if b.is_ok() {
+            say(b"[ arthur-store ] B: a private scope without the cap: no listing, no mint\n");
+        }
         // A: cap-less, a /neofs scope.
         let neofs = scope("/neofs", lrw())?;
-        worker(b'A', &[Handle(neofs.0)], false)?;
-        say(b"[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur\n");
+        let a = worker(b'A', &[Handle(neofs.0)], false);
+        control_shape(b'A', &a);
+        if a.is_ok() {
+            say(b"[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur\n");
+        }
+        b?;
+        a?;
         for h in [arthur, home_a, home, neofs, memory]
             .into_iter()
             .chain(boot)
@@ -10504,8 +10561,29 @@ mod arthur_store_tests {
         Ok(())
     }
 
+    /// Flush the volume before exiting, on every path: the kernel's frame
+    /// audit runs when neo-init is reaped, and a write-back still in flight
+    /// then holds its block buffers, which the audit reads as a leak of one
+    /// to three frames (it did, on most first attempts, before this step).
+    fn flush() -> Result<(), i32> {
+        let file = sys_open(
+            "/neofs/home/a/.arthur/g",
+            libneo::OPEN_ROOT_TEMPORARY,
+            FileRights::READ,
+        )
+        .map_err(|_| 60)?;
+        let synced = libneo::sys_fsync(file);
+        let _ = sys_close(file);
+        if synced != 0 {
+            return Err(61);
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
-        match steps() {
+        let result = steps();
+        let flushed = flush();
+        match result.and(flushed) {
             Ok(()) => {
                 say(b"[ arthur-store ] PASS\n");
                 0
