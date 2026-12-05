@@ -1273,3 +1273,27 @@ pub const fn bind_command(current: u16) -> u16 {
     const INTX_DISABLE: u16 = 1 << 10;
     (current | MEMORY | INTX_DISABLE) & !(IO | PCI_COMMAND_BUS_MASTER)
 }
+
+// --- AMD/ATI snoop (rung 2A) -------------------------------------------------------------------
+
+/// PCI vendors whose HD Audio controllers keep a snoop control in config
+/// byte `0x42` (ATI SB450 onward and AMD "Hudson" FCH, `1022:780d`).
+pub const SNOOP_VENDORS: [u16; 2] = [0x1002, 0x1022];
+/// The config byte, the bits it owns (2:0) and the "snoop on" value.
+/// Provenance: FreeBSD `sys/dev/sound/pci/hda/hdac.c` (`hdac_pcie_snoop`:
+/// register 0x42, keep mask 0xf8, enable 0x02; BSD-2-Clause) at
+/// `de89d4ab0773cc0b68ed191c2184621e2db060f6`; Linux's HDA controller
+/// driver agrees (read for behaviour only).
+pub const SNOOP_REG: u8 = 0x42;
+pub const SNOOP_KEEP: u8 = 0xf8;
+pub const SNOOP_ON: u8 = 0x02;
+
+/// The byte to write: bits 7:3 kept, bits 2:0 set to "snoop on".
+pub const fn snoop_byte(current: u8) -> u8 {
+    (current & SNOOP_KEEP) | SNOOP_ON
+}
+
+/// Whether a readback shows snoop on.
+pub const fn snoop_is_on(readback: u8) -> bool {
+    readback & !SNOOP_KEEP == SNOOP_ON
+}
