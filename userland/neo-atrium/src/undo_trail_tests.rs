@@ -15,7 +15,7 @@ use arthur_view_core::{Entry, Kind, Scope, outcome};
 use crate::layout::Rect;
 use crate::material::Mode;
 use crate::scene::BaseScene;
-use crate::undo_trail::{BeadState, Trail, undid_line};
+use crate::undo_trail::{BeadState, FAILED, Trail, undid_line};
 use crate::workfield::{Surface, Workfield, handle};
 
 fn e(kind: Kind, out: u8, turn: u64, log_seq: u64, action: u16, path: &str) -> Entry {
@@ -183,6 +183,27 @@ fn another_turn_and_unrecorded_actions_are_never_armed() {
 fn the_undo_bead_counts_steps() {
     assert_eq!(undid_line(1), "you undid 1 step");
     assert_eq!(undid_line(2), "you undid 2 steps");
+    assert_eq!(FAILED, "can't undo: the file has changed since");
+}
+
+/// An Undone record (an `ACTION_UNDO` action, action 4, with its own
+/// sequence) is a plain bead: nothing undoes an undo.
+#[test]
+fn an_undone_record_is_a_plain_bead() {
+    let mut es = entries();
+    es.push(e(
+        Kind::Action,
+        outcome::ACTION_DONE,
+        4,
+        16,
+        4,
+        "/neofs/notes.txt",
+    ));
+    let t = Trail::of_turn(&es, 4);
+    assert_eq!(
+        t.beads.last().map(|b| (b.log_seq, b.state)),
+        Some((16, BeadState::Plain))
+    );
 }
 
 // The trail drawn on the Workfield (OT-127 I2): the 1080p Lens desktop with
