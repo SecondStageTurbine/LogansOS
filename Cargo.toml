@@ -33,6 +33,7 @@ members = [
     "userland/neo-font-store",
     "userland/std-pal-smoke",
     "tools/neofs-mkfs",
+    "tools/audio-wav-oracle",
     "tools/neo-extract-log",
     "tools/model-logic-tests",
     "tools/tensor-logic-tests",

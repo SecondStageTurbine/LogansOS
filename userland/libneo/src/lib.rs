@@ -39,11 +39,6 @@ use linked_list_allocator::Heap;
 use spin::Mutex;
 
 pub mod action;
-/// OT-126 rung 1B: the audio playback ABI (numbers, `AudioConfigV1`,
-/// selectors), one source with the kernel.
-#[path = "../../../kernel/src/drivers/audio/abi_logic.rs"]
-#[allow(dead_code)]
-pub mod audio_abi;
 #[cfg(feature = "atrium-yield")]
 pub mod atrium_client;
 #[cfg(any(feature = "atrium-configure", test))]
@@ -57,6 +52,13 @@ pub mod atrium_launch;
 pub mod atrium_lend;
 pub mod atrium_protocol;
 pub mod atrium_wm;
+/// OT-126 rung 1B: the audio playback ABI (numbers, `AudioConfigV1`,
+/// selectors), one source with the kernel.
+#[path = "../../../kernel/src/drivers/audio/abi_logic.rs"]
+#[allow(dead_code)]
+pub mod audio_abi;
+/// OT-126 rung 1B: the playback fixture's integer tone program.
+pub mod audio_fixture;
 /// L7.1: the `SYS_BOOT_TIMES` record and the boot-time lines, one source
 /// with the kernel's encoder.
 #[path = "../../../kernel/src/boot_time_logic.rs"]
