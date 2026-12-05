@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The public trust store, and how it stays current
 
-**Status:** sections 1-4 of 8 delivered; sections 5-8 follow.
+**Status:** sections 1-5 of 8 delivered; sections 6-8 follow.
 
 **Scope:** research only, per relay 559. This document answers what root list
 LogansOS should carry, how it stays current without an update service, what
@@ -759,5 +759,169 @@ hooks exist, and the policy is ours.
 - Mozilla applied constraints (CCADB column) and the generator:
   `https://github.com/rustls/webpki-roots`, `webpki-ccadb/src/lib.rs`
 - CCADB report: `https://ccadb.my.salesforce-sites.com/mozilla/IncludedCACertificateReportPEMCSV`
+
+## 5. The owner's control: adding, removing, and seeing what is trusted
+
+### 5.0 The three stores the owner interacts with
+
+A usable design separates three things that are easy to conflate:
+
+1. **The Mozilla-derived store**, which ships with the image and is replaced by a
+   signed update (section 2). The owner does not edit it entry by entry; they may
+   see it and may distrust a root locally as an override.
+2. **The private-root store**, which the owner creates: a home server, a lab CA, a
+   corporate root. It is small, explicitly added, and never overwritten by a Mozilla
+   update.
+3. **The per-connection trust decision**, which is the verifier's output. The owner
+   sees it as "this site was trusted because of root X", not as a store entry.
+
+The first is data from a vendor, the second is owner state, and the third is
+ephemeral. Section 2's signed file and this section's private roots must not share a
+file, or an update will either erase the owner's roots or carry them into every
+image.
+
+### 5.1 Where the state lives
+
+The roots are public data, so the **vault is the wrong place for them**. The vault is
+built to hold secrets, has no network capability, and exposes them only through
+one-shot least-rights grants (`docs/ADR-075-cap-bounded-password-vault.md:14-20`,
+`:48-50`). A certificate is not a secret, and making the verifier ask the vault on
+every handshake would put the vault in the TLS data path for no gain.
+
+The right shape is a system directory with a capability:
+
+- `.system/trust/base.store` - the image's Mozilla-derived store, read-only after
+  boot, replaced only by a signed update with a higher version;
+- `.system/trust/owner.store` - the owner's private roots, written only through the
+  Settings flow;
+- `.system/trust/overrides.store` - optional: local distrust of a Mozilla root;
+- a `TrustStoreCap` with `READ`, `ADD`, and `REMOVE` rights, held by the Settings app
+  (and the update path for `base.store` only), never ambient.
+
+The app model already gives Settings its own module and manifest
+(`MODULE_SETTINGS = 6`, `docs/THINK-2026-10-29-ot88-app-model.md:214-216`), and every
+app holds only its manifest's caps (`:338-350`). A `TrustStoreCap` fits that model
+without a new kernel primitive: the store is a file capability plus a directory, and
+the rights are ordinary derivation and revocation.
+
+The **update path** is the one exception: installing `base.store` is part of the
+signed-admission flow (OT-129 rung 2b), so it does not need the owner's per-update
+confirmation, but it must be logged and version-checked. A private root can never be
+installed by the update path.
+
+### 5.2 Who may change what
+
+| Change | Who | Confirmation | Logged |
+|---|---|---|---|
+| Install a newer Mozilla store | the signed update path | the update policy's own confirm; never a silent downgrade | yes, with version and hash |
+| Add a private root | the owner, through Settings | WM-drawn confirm showing the fingerprint | yes |
+| Remove a private root | the owner | WM-drawn confirm | yes |
+| Distrust a Mozilla root locally | the owner | WM-drawn confirm, with the sites it will break named | yes |
+| Read the store / explain a decision | any app with `READ` | none | no |
+| Add or remove a root | Arthur | never; Arthur may only explain | n/a |
+
+The confirmation is the Arthur safety pattern applied to a settings act: a WM-drawn
+view whose text the WM builds from the structured request, answered on a channel the
+model cannot forge (`docs/THINK-2026-12-04-arthur-acts.md:605-613`). A web page or a
+mail message cannot open it, because neither has the `TrustStoreCap` and neither can
+draw in the WM's confirm channel. That is the concrete answer to "could a page add a
+root?": no, not even if the page convinces Arthur, because the capability and the
+confirm are both outside its reach.
+
+### 5.3 The add flow
+
+1. **The owner opens Settings > Trust** and chooses "Add a root". The input is a PEM
+   or DER file from a directory the owner grants, not a URL the app fetches.
+2. **The app parses it with limits** (size, one certificate, no chain following, no
+   AIA fetch) and checks it is a CA: `basicConstraints` with `cA = true`, and
+   `keyUsage` with `keyCertSign` if the extension is present. A leaf certificate is
+   refused with an explanation.
+3. **The app shows the facts**: subject, issuer, SPKI SHA-256, validity, and whether
+   it is self-signed. It warns if the certificate is expired or not yet valid.
+4. **The owner names the purpose and the scope**: TLS only (the only purpose this
+   section is about), and an optional name constraint (one host, a domain, or
+   `home.arpa`). The constraint is what keeps a home root from becoming a
+   trust-everything root.
+5. **The WM confirm** shows the same facts, especially the fingerprint, and the
+   owner answers on the keyboard or pointer.
+6. **The store writes the entry** with a source (`owner`), the fingerprint, the
+   purpose, the constraint, and the time. The NAL1 log records the same fields
+   (`docs/THINK-2026-12-04-arthur-acts.md:615-619`).
+7. **The verifier picks it up** on the next connection; there is no cached "trusted"
+   decision to invalidate beyond the connection that is already open.
+
+The parse-and-show step is a security control, not decoration: the fingerprint is the
+only thing that distinguishes the owner's home server from a look-alike, and the
+confirm is the last place a human can catch a mistake.
+
+### 5.4 Seeing what is trusted
+
+A Settings view that answers four questions:
+
+- **What is in the store?** A list by source (Mozilla, owner), with subject, SPKI
+  SHA-256, purpose, distrust date if any, and constraint if any.
+- **How old is it?** The base store's version, `built_at`, `not_after`, and the last
+  install (section 2).
+- **Why was this site trusted?** A "show the chain" view for the last connection (or
+  a pasted host) that names the root and the path. This is the feature that makes a
+  trust store legible to a non-expert owner.
+- **What changed?** The NAL1 entries for store installs, private-root adds and
+  removals, and local distrusts.
+
+The view itself is not a security boundary; the `READ` right is. A public list of
+trusted roots is not sensitive, which is why `READ` can be broad.
+
+### 5.5 Removal, distrust, and the awkward cases
+
+- **Remove a private root.** Confirm, delete the entry, log it. Connections that used
+  it fail on the next handshake with "unknown issuer" - the honest outcome, and the
+  reason the confirm should say which hosts will be affected if the store knows.
+- **Distrust a Mozilla root locally.** This is an override list, not an edit of the
+  base store, so a later update does not resurrect the root. It is a legitimate
+  owner act (a root the owner does not want to trust) and a dangerous one (it can
+  break sites); the confirm says both.
+- **A private root that is compromised.** Remove it. A private CA is small enough
+  that revocation lists are unnecessary; removal is the revocation.
+- **An expired private root.** The store should warn in the list, and the verifier
+  will reject its certificates by validity; no special case.
+- **A root added by mistake.** The confirm shows the fingerprint before it is stored;
+  after the fact, removal is the recovery. There is no "undo" on trust; that is the
+  correct default.
+
+### 5.6 The awkward policy questions
+
+Three questions do not have a research answer and should be decided by the owner or
+the PM, not assumed:
+
+1. **Does the owner's local distrust override Mozilla, or does Mozilla win?** The
+   recommendation is that the owner can always distrust locally (it only reduces
+   trust), while adding trust requires the explicit flow. Reducing trust is safe;
+   increasing it is the act that needs care.
+2. **Can a private root be trusted without a name constraint?** The UI should allow
+   it (some labs need it) but default to a constraint and require a second,
+   explicit step to remove the constraint.
+3. **What happens to private roots on a factory reset or a new image?** They live in
+   the owner store, which is separate from the image, so a new base store keeps them;
+   a reset should offer to erase them with the rest of the owner state.
+
+### 5.7 What exists and what is missing
+
+Exists: the capability model (`NetDialCap` shows the shape), the app model with
+Settings as an app, the WM confirm channel, the NAL1 log, and the vault for secrets.
+Missing: the `TrustStoreCap`, the three store files, the Settings view, the confirm
+flow for a certificate, and the verifier that reads the owner store. None of these is
+a kernel primitive; they are userland and UI work on an existing model. [S: the
+app-model and Arthur-safety documents above]
+
+### 5.8 Sources for this section
+
+- Vault boundary and no-network invariant:
+  `docs/ADR-075-cap-bounded-password-vault.md:14-20`, `:48-50`
+- App model, Settings module, per-app caps:
+  `docs/THINK-2026-10-29-ot88-app-model.md:214-216`, `:338-350`
+- WM confirm and NAL1 log:
+  `docs/THINK-2026-12-04-arthur-acts.md:595-643`
+- Capability examples: `userland/libneo/src/lib.rs:734`, `:2038`;
+  `kernel/src/sched/net_dial_cap_logic.rs:14-21`
 
 <!-- APPEND-HERE -->
