@@ -151,32 +151,38 @@ fn the_speaker_is_preferred_and_resolved_through_mixer_and_selector() {
     let g = laptop();
     let r = find_route(&g, 0).unwrap();
     assert_eq!(r.pin, 0x17);
-    assert_eq!(r.dac, 0x10);
+    // The headphone also reaches 0x10 through the same selector, so the
+    // speaker takes the other DAC, 0x11 (separate DACs when the graph
+    // allows them; R2A, after the 80E3's real graph).
+    assert_eq!(r.dac, 0x11);
     assert!(r.pin_eapd);
     assert_eq!(
         r.hops
             .iter()
             .map(|h| (h.nid, h.index, h.inputs))
             .collect::<Vec<_>>(),
-        [(0x17, 0, 1), (0x21, 1, 2), (0x20, 0, 2)]
+        [(0x17, 0, 1), (0x21, 1, 2), (0x20, 1, 2)]
     );
     let amps = route_amps(&g, &r, 0, 0, 0);
-    assert_eq!(amps, [(0x10, true, 0, 0x4a), (0x21, false, 1, 0x17)]);
+    // DAC 0x11 overrides its amp caps with none (no steps): step 0.
+    assert_eq!(amps, [(0x11, true, 0, 0), (0x21, false, 1, 0x17)]);
     let v = setup_verbs(0, 1, &g, &r, &amps, 0x0011, 1).unwrap();
     assert_eq!(
         v,
         [
             0x0017_0500, // AFG D0
             0x0207_0500, // selector 0x20 D0 (power control)
-            0x0107_0500, // DAC 0x10 D0 (power control)
-            0x0207_0100, // selector 0x20 select index 0 (mixer: no select)
-            0x0103_b0ca, // DAC 0x10 out amp muted at 0x4a
+            0x0207_0101, // selector 0x20 select index 1 (mixer: no select)
+            0x0113_b080, // DAC 0x11 out amp muted at step 0
             0x0213_7197, // mixer 0x21 in amp index 1 muted at 0x17
             0x0177_0740, // speaker pin OUT (EAPD follows START/STOP, rung 2A)
-            0x0102_0011, // DAC 0x10 format
-            0x0107_0610, // DAC 0x10 stream tag 1
+            0x0112_0011, // DAC 0x11 format
+            0x0117_0610, // DAC 0x11 stream tag 1
         ]
     );
+    // The headphone keeps DAC 0x10 through the same selector.
+    let rs = find_routes(&g, 0).unwrap();
+    assert_eq!(rs.headphone.as_ref().unwrap().dac, 0x10);
 }
 
 #[test]
@@ -275,50 +281,133 @@ fn amp_payload_bits_are_the_specification_s() {
 
 // --- rung 2A: the Lenovo 80E3's CX20751/2 shape ------------------------------------------------
 
-const CONFIG_HP_JACK_DETECT: u32 = 0x0221_4020; // jack, HP, misc 0 (detect allowed)
 const CONFIG_HP_JACK_NO_DETECT: u32 = 0x0221_4120; // misc bit 0: jack detect override
 
-/// **SHAPE-ONLY FIXTURE (PM decision B, 2026-12-05). Not the board's bytes.**
-/// The CX20751/2 shape from research §1 (an ALSA dump of an 80E3): speaker
-/// pin 0x17 (fixed) and headphone pin 0x16 (jack, presence detect), DACs
-/// 0x10 and 0x11, mic pins 0x19/0x1a into ADCs 0x13/0x14. The caps and
-/// configs below are the HDA specification's encodings of that shape; the
-/// raw dump couldn't be fetched (Launchpad is refused here and at the PM).
-/// The gate that supplies the real graph is the first Lenovo boot's
-/// `audio-hda: w ...` inventory lines, recorded in the R2 run before any
-/// route is called proven. If the raw attachment is fetched later, its
-/// SHA-256 must match design §8 [H] before this fixture is made exact, and
-/// only codec node caps and config bytes are copied (nothing that
-/// identifies a machine).
+/// **The Lenovo 80E3's CX20751/2, exact** (replaces the shape-only fixture).
+/// Every widget's caps, pin caps, pin default config, amp caps and
+/// connection list are copied from `docs/NOTE-2026-12-05-lenovo-80e3-codec-facts.md`,
+/// which reproduces the raw ALSA dump (SHA-256
+/// `23b01a75cd591eb98904347d5707f56a140413ab38bb0fe25ac1d16bb4998cf2`, matching
+/// design §8 [H]); only codec node values, nothing that identifies a
+/// machine. One value is not in the dump: the two DACs override their
+/// format (wcaps bit 4) but the note gives no per-node PCM word, so they
+/// carry the codec default the note gives (rates `0x160`, bits `0xe`).
+/// The first boot's `audio-hda: w ...` inventory is still the gate on the
+/// real machine.
+const CX_AFG_PCM: u32 = 0x000e_0160;
+
 fn cx20751() -> Vec<Widget> {
-    let mut d10 = w(0x10, DAC_CAPS | wcap::POWER_CONTROL);
-    d10.pcm = PCM_16_48;
-    d10.amp_out = AMP_CAPS;
-    let mut d11 = w(0x11, DAC_CAPS | wcap::POWER_CONTROL);
-    d11.pcm = PCM_16_48;
-    d11.amp_out = AMP_CAPS;
-    let mut hp = w(0x16, PIN_CAPS_WIDGET);
-    hp.pin_caps = PIN_CAP_OUTPUT | PIN_CAP_PRESENCE | PIN_CAP_EAPD;
-    hp.config = CONFIG_HP_JACK_DETECT;
-    hp.conn = vec![0x10, 0x11];
-    let mut spk = w(0x17, PIN_CAPS_WIDGET);
-    spk.pin_caps = PIN_CAP_OUTPUT | PIN_CAP_EAPD;
-    spk.config = CONFIG_SPEAKER_FIXED;
-    // Research §1's one known edge: the speaker plays from converter 0x11
-    // (Janus, relay 557 F4). The headphone's inputs aren't known; it is
-    // given both DACs, so the default shape has separate DACs.
-    spk.conn = vec![0x11];
-    let mut ext_mic = w(0x19, 0x0040_0001);
-    ext_mic.pin_caps = 1 << 5;
-    ext_mic.config = 0x02a1_4030;
-    let mut int_mic = w(0x1a, 0x0040_0001);
-    int_mic.pin_caps = 1 << 5;
-    int_mic.config = 0x90a7_0140;
-    let mut adc13 = w(0x13, 0x0010_011b);
-    adc13.conn = vec![0x19, 0x1a];
-    let mut adc14 = w(0x14, 0x0010_011b);
-    adc14.conn = vec![0x19, 0x1a];
-    vec![d10, d11, adc13, adc14, hp, spk, ext_mic, int_mic]
+    let node =
+        |nid: u8, caps: u32, pin_caps: u32, config: u32, amp_in: u32, amp_out: u32, conn: &[u8]| {
+            Widget {
+                nid,
+                caps,
+                pin_caps,
+                config,
+                pcm: 0,
+                amp_out,
+                amp_in,
+                conn: conn.to_vec(),
+            }
+        };
+    // Amp caps: (mute << 31) | (step size << 16) | (steps << 8) | offset.
+    let dac_out = 0x8003_4a4a; // ofs 0x4a, nsteps 0x4a, stepsize 3, mute
+    let mut d10 = node(0x10, 0x0000_0c1d, 0, 0, 0, dac_out, &[]);
+    let mut d11 = node(0x11, 0x0000_0c1d, 0, 0, 0, dac_out, &[]);
+    d10.pcm = CX_AFG_PCM;
+    d11.pcm = CX_AFG_PCM;
+    let beep = node(0x12, 0x0070_000c, 0, 0, 0, 0x000f_0707, &[]);
+    let adc_in = 0x8003_504a; // ofs 0x4a, nsteps 0x50, stepsize 3, mute
+    let adc13 = node(0x13, 0x0010_0d1b, 0, 0, adc_in, 0, &[0x18, 0x1a, 0x19]);
+    let adc14 = node(0x14, 0x0010_0d1b, 0, 0, adc_in, 0, &[0x19, 0x1a, 0x15]);
+    let mixer = node(0x15, 0x0020_050b, 0, 0, 0x8003_4a4a, 0, &[0x10, 0x11]);
+    let hp = node(
+        0x16,
+        0x0040_0581,
+        0x0000_001c,
+        0x0421_1040,
+        0,
+        0,
+        &[0x10, 0x11],
+    );
+    let spk = node(
+        0x17,
+        0x0040_0501,
+        0x0000_0010,
+        0x9017_0110,
+        0,
+        0,
+        &[0x10, 0x11],
+    );
+    let pin_in = 0x002f_0300; // ofs 0, nsteps 3, stepsize 0x2f, no mute
+    let p18 = node(0x18, 0x0040_048b, 0x0000_1124, 0x40f0_01f0, pin_in, 0, &[]);
+    let p19 = node(0x19, 0x0040_048b, 0x0000_1124, 0x04a1_1030, pin_in, 0, &[]);
+    let p1a = node(0x1a, 0x0040_048b, 0x0000_0020, 0x95a7_0120, pin_in, 0, &[]);
+    let v1b = node(0x1b, 0x00f0_0000, 0, 0, 0, 0, &[]);
+    let v1c = node(0x1c, 0x00f0_0000, 0, 0, 0, 0, &[]);
+    vec![
+        d10, d11, beep, adc13, adc14, mixer, hp, spk, p18, p19, p1a, v1b, v1c,
+    ]
+}
+
+/// Not this board: the same graph with EAPD on both output pins, as other
+/// Conexant boards have it, for the amplifier tests (the 80E3's pins don't
+/// advertise EAPD, so on it those steps send nothing).
+fn cx20751_eapd() -> Vec<Widget> {
+    let mut g = cx20751();
+    for w in g.iter_mut().filter(|w| w.nid == 0x16 || w.nid == 0x17) {
+        w.pin_caps |= PIN_CAP_EAPD;
+    }
+    g
+}
+
+#[test]
+fn the_exact_80e3_graph_gives_the_firmware_s_pairing() {
+    // Both output pins list [0x10, 0x11]. The first usable DAC for each is
+    // 0x10; the search then prefers separate DACs and lands on the pairing
+    // the firmware selected: speaker 0x11, headphone 0x10.
+    let g = cx20751();
+    let r = find_routes(&g, CX_AFG_PCM).unwrap();
+    let spk = r.speaker.as_ref().unwrap();
+    let hp = r.headphone.as_ref().unwrap();
+    assert_eq!((spk.pin, spk.dac), (0x17, 0x11));
+    assert_eq!((hp.pin, hp.dac), (0x16, 0x10));
+    // The speaker selects its second input (index 1), the headphone its first.
+    assert_eq!(spk.hops[0].index, 1);
+    assert_eq!(hp.hops[0].index, 0);
+    assert!(r.hp_detect);
+    assert_eq!(cx20751_2_shape(&g, &r), Ok(()));
+    // No EAPD on this board's output pins: those steps send nothing.
+    assert!(!spk.pin_eapd && !hp.pin_eapd);
+    assert!(eapd_verbs(0, spk, true).unwrap().is_empty());
+    // The configuration words, hand-laid.
+    let amps = route_amps(&g, spk, 0, 0, START_ATTENUATION_QDB);
+    assert_eq!(amps, [(0x11, true, 0, 0x4a - 20)]);
+    let v = setup_verbs(0, 1, &g, spk, &amps, 0x0011, 1).unwrap();
+    assert_eq!(
+        v,
+        [
+            0x0017_0500, // AFG 1 SetPowerState D0
+            0x0177_0500, // pin 0x17 D0 (power control)
+            0x0117_0500, // DAC 0x11 D0 (power control)
+            0x0177_0101, // pin 0x17 select index 1 (DAC 0x11)
+            0x0113_b0b6, // DAC 0x11 out amp, both, muted, step 0x36
+            0x0177_0740, // pin 0x17 OUT
+            0x0112_0011, // DAC 0x11 format 48 kHz S16 stereo
+            0x0117_0610, // DAC 0x11 stream tag 1
+        ]
+    );
+    // If only one DAC were left, both would share it.
+    let mut one = cx20751();
+    one.retain(|w| w.nid != 0x11);
+    let r = find_routes(&one, CX_AFG_PCM).unwrap();
+    assert_eq!(
+        (
+            r.speaker.as_ref().unwrap().dac,
+            r.headphone.as_ref().unwrap().dac
+        ),
+        (0x10, 0x10)
+    );
 }
 
 #[test]
@@ -336,8 +425,7 @@ fn the_cx20751_shape_gives_a_speaker_and_a_detecting_headphone_route() {
     assert_eq!(cx20751_2_shape(&g, &r), Ok(()));
     assert_eq!(r.active(false).0, Output::Speaker);
     assert_eq!(r.active(true).0, Output::Headphone);
-    // The headphone pin has two inputs, so it selects (index 0, DAC 0x10);
-    // the speaker pin has one and doesn't.
+    // The headphone pin has two inputs and selects index 0 (DAC 0x10).
     let v = setup_verbs(0, 1, &g, hp, &[], 0x0011, 1).unwrap();
     assert!(v.contains(&0x0167_0100)); // pin 0x16 select index 0
     assert!(v.contains(&0x0167_07c0)); // pin 0x16 OUT|HP
@@ -404,9 +492,11 @@ fn separate_dacs_leave_the_stream_on_deselect_and_a_shared_one_does_not() {
         deselect_verbs(0, spk, hp.dac).unwrap(),
         [0x0177_0700, 0x0117_0600]
     );
-    // Shared: the headphone also plays from 0x11, which stays on.
+    // Shared: both pins can reach only 0x11, which stays on.
     let mut g = cx20751();
-    g.iter_mut().find(|w| w.nid == 0x16).unwrap().conn = vec![0x11];
+    for w in g.iter_mut().filter(|w| w.nid == 0x16 || w.nid == 0x17) {
+        w.conn = vec![0x11];
+    }
     let r = find_routes(&g, 0).unwrap();
     assert_eq!(r.headphone.as_ref().unwrap().dac, 0x11);
     let spk = r.speaker.as_ref().unwrap();
@@ -415,7 +505,7 @@ fn separate_dacs_leave_the_stream_on_deselect_and_a_shared_one_does_not() {
 
 #[test]
 fn eapd_follows_start_and_stop_only_where_the_pin_has_it() {
-    let r = find_routes(&cx20751(), 0).unwrap();
+    let r = find_routes(&cx20751_eapd(), 0).unwrap();
     let spk = r.speaker.as_ref().unwrap();
     assert_eq!(eapd_verbs(0, spk, true).unwrap(), [0x0177_0c02]);
     assert_eq!(eapd_verbs(0, spk, false).unwrap(), [0x0177_0c00]);
@@ -485,9 +575,10 @@ fn readback_expectations_are_the_hand_laid_get_words() {
         words,
         [
             (0x001f_0500, 0xf0, 0x00, "power"),       // AFG 1 GetPowerState
+            (0x017f_0500, 0xf0, 0x00, "power"),       // pin 0x17 GetPowerState
             (0x011f_0500, 0xf0, 0x00, "power"),       // DAC 0x11 GetPowerState
+            (0x017f_0100, 0xff, 0x01, "select"),      // pin 0x17 GetConnectionSelect: 0x11
             (0x017f_0700, 0xc0, 0x40, "pin-control"), // pin 0x17 GetPinControl
-            (0x017f_0c00, 0x02, 0x02, "eapd"),        // pin 0x17 GetEAPD
             (0x011a_0000, 0xffff, 0x11, "format"),    // DAC 0x11 GetConverterFormat
             (0x011f_0600, 0xff, 0x10, "stream"),      // DAC 0x11 GetConverterStream
             (0x011b_a000, 0xff, 0x36, "amp-left"),    // out, left, index 0
@@ -510,7 +601,28 @@ fn readback_expectations_are_the_hand_laid_get_words() {
     )
     .unwrap();
     assert!(e.iter().any(|x| x.what == "amp-left" && x.value == 0xb6));
-    assert!(e.iter().any(|x| x.what == "eapd" && x.value == 0));
+    // No EAPD readback on this board's speaker (no EAPD cap); with one:
+    assert!(!e.iter().any(|x| x.what == "eapd"));
+    let ge = cx20751_eapd();
+    let re = find_routes(&ge, 0).unwrap();
+    let e = expectations(
+        0,
+        1,
+        &ge,
+        re.speaker.as_ref().unwrap(),
+        &amps,
+        Setting {
+            muted: true,
+            eapd: false,
+            format: 0x0011,
+            tag: 1,
+        },
+    )
+    .unwrap();
+    assert!(
+        e.iter()
+            .any(|x| x.word == 0x017f_0c00 && x.what == "eapd" && x.value == 0)
+    );
     // An input amp on a mixer reads with its index and no output bit.
     let l = laptop();
     let r = find_route(&l, 0).unwrap();
@@ -627,7 +739,7 @@ type Amps = Vec<(u8, bool, u8, u8)>;
 
 /// The CX shape's graph, then its speaker and headphone routes with amps.
 fn cx_routes() -> (Vec<Widget>, Route, Amps, Route, Amps) {
-    let g = cx20751();
+    let g = cx20751_eapd();
     let r = find_routes(&g, 0).unwrap();
     let spk = r.speaker.clone().unwrap();
     let hp = r.headphone.clone().unwrap();
@@ -773,9 +885,13 @@ fn a_switch_commits_only_when_every_phase_completed() {
     // driving. The switch stops there: the shared DAC is never unmuted into
     // both pins.
     let mut g2 = g.clone();
-    g2.iter_mut().find(|w| w.nid == 0x16).unwrap().conn = vec![0x11];
+    for w in g2.iter_mut().filter(|w| w.nid == 0x16 || w.nid == 0x17) {
+        w.conn = vec![0x11];
+    }
     let r2 = find_routes(&g2, 0).unwrap();
     let hp2 = r2.headphone.clone().unwrap();
+    let spk = r2.speaker.clone().unwrap();
+    let spk_amps = route_amps(&g2, &spk, 0, 0, START_ATTENUATION_QDB);
     assert_eq!(hp2.dac, spk.dac);
     let hp2_amps = route_amps(&g2, &hp2, 0, 0, START_ATTENUATION_QDB);
     let mut io = Mock {
