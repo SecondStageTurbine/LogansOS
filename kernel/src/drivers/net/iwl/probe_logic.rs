@@ -16,8 +16,6 @@
 //!   which needs NIC access (register writes). The probe does not.
 //! - The firmware prefix is `iwlwifi-<mac>-<mac step>0-<rf><cdb ? "4">-<rf step>0`.
 
-#![allow(dead_code)] // the kernel probe consumes a subset; the rest is host-tested
-
 pub const VENDOR_INTEL: u16 = 0x8086;
 pub const DEVICE_BE211: u16 = 0xE340;
 

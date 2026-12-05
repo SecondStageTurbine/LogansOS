@@ -12,8 +12,6 @@
 //! The real firmware file is **not** in this repository. `real_image` runs
 //! only when `IWL_UCODE_PATH` names a copy; see that module.
 
-#![allow(dead_code)]
-
 #[path = "../../../kernel/src/drivers/net/iwl/ucode_logic.rs"]
 pub mod ucode_logic;
 
