@@ -8080,6 +8080,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Review 508 on #168: an EHCI controller on a machine whose IOMMU this
+    // kernel doesn't drive (intel-iommu, no vtd) runs in the fenced arena
+    // under the plain notice (J.c., 2026-12-05).
+    TestScenario {
+        name: "usb_ehci_iommu",
+        feature: "neo-test-usb-ehci-iommu",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -17698,8 +17708,11 @@ fn run_qemu_test_invocation(
             .arg("intel-iommu,intremap=off,caching-mode=on");
     }
     // OT-123: a DMAR, or an IVRS, for the device-isolation decision.
-    if scenario.name == "dma_isolation_dmar" {
+    if scenario.name == "dma_isolation_dmar" || scenario.name == "usb_ehci_iommu" {
         qemu.arg("-device").arg("intel-iommu,intremap=off");
+    }
+    if scenario.name == "usb_ehci_iommu" {
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
     }
     if scenario.name == "dma_isolation_ivrs" {
         qemu.arg("-device").arg("amd-iommu,intremap=off");

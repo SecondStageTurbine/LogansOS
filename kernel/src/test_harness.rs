@@ -1238,6 +1238,8 @@ const SCENARIO: &str = "dma_isolation_none";
 const SCENARIO: &str = "dma_isolation_dmar";
 #[cfg(feature = "neo-test-dma-isolation-ivrs")]
 const SCENARIO: &str = "dma_isolation_ivrs";
+#[cfg(feature = "neo-test-usb-ehci-iommu")]
+const SCENARIO: &str = "usb_ehci_iommu";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
 const SCENARIO: &str = "ot90_s5_exits_qemu";
 #[cfg(feature = "neo-test-ot90-restart-second-boot")]
@@ -1904,7 +1906,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-threads-cap-compose",
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
-    feature = "neo-test-dma-isolation-ivrs"
+    feature = "neo-test-dma-isolation-ivrs",
+    feature = "neo-test-usb-ehci-iommu"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6059,6 +6062,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-dma-isolation-ivrs"
     ))]
     run_dma_isolation();
+
+    #[cfg(feature = "neo-test-usb-ehci-iommu")]
+    run_usb_ehci_iommu();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -49980,6 +49986,43 @@ fn cap_graph_two_cpu_grant_leg() -> Result<(), &'static str> {
         "[ cap-graph ] two-CPU grant: the revoke on CPU 2 waited for the grant on CPU 1, then removed its child"
     );
     Ok(())
+}
+
+/// Review 508 item 4 on #168, under J.c.'s rule of 2026-12-05 (CLAUDE.md
+/// I-14): QEMU's intel-iommu publishes a DMAR and this kernel is built without
+/// `vtd`, so the state is iommu-not-driven. EHCI runs there like on a machine
+/// with no IOMMU, in the fenced arena, and the plain notice is up. (The
+/// refusing states, remapping, tables-unreadable and unknown, are KAT legs:
+/// QEMU can't make the tables unreadable without a build flag, which the rule
+/// forbids.)
+#[cfg(feature = "neo-test-usb-ehci-iommu")]
+fn run_usb_ehci_iommu() -> ! {
+    use crate::drivers::dma_isolation_logic::Isolation;
+    use crate::drivers::usb::ehci;
+
+    let state = crate::drivers::dma_isolation::state();
+    let notice = crate::drivers::dma_isolation::notice_raised();
+    let (running, refused) = (ehci::controllers(), ehci::refused());
+    serial_println!(
+        "USB_EHCI isolation={} notice={} running={} refused={}",
+        state.name(),
+        notice,
+        running,
+        refused
+    );
+    if state != Isolation::NotDriven || !notice || running != 1 || refused != 0 {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=ehci_not_driven_under_notice state={} notice={} running={} refused={}",
+            SCENARIO,
+            state.name(),
+            notice,
+            running,
+            refused
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
+    debug_exit(EXIT_SUCCESS);
 }
 
 /// OT-123: the machine-wide device-isolation state, decided once at boot from
