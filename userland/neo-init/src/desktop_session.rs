@@ -2495,13 +2495,19 @@ fn arthur_session_turns(
     // bounded in image A; it and the present share the scene, one at a time.
     #[cfg(feature = "desktop-home")]
     let cell = core::cell::RefCell::new(&mut *scene);
-    #[cfg(feature = "arthur-contained")]
+    #[cfg(all(
+        feature = "arthur-contained",
+        not(feature = "arthur-contained-control")
+    ))]
     let link = Link::served(ARTHUR_STEP_NS);
     #[cfg(feature = "desktop-home")]
     if let Err(code) = libneo::atrium_handoff::hand_over(
         &mut libneo::atrium_handoff::Steps {
             swap: || home::swap_to(activator, 22),
-            #[cfg(not(feature = "arthur-contained"))]
+            #[cfg(any(
+                not(feature = "arthur-contained"),
+                feature = "arthur-contained-control"
+            ))]
             discard: || {
                 if sys_send(session, &k_msg) != k_msg.len() as i64 {
                     return Err(23);
@@ -2516,7 +2522,10 @@ fn arthur_session_turns(
                 }
                 Ok(())
             },
-            #[cfg(feature = "arthur-contained")]
+            #[cfg(all(
+                feature = "arthur-contained",
+                not(feature = "arthur-contained-control")
+            ))]
             discard: || {
                 let mut scene = cell.borrow_mut();
                 let failed = |code| Err(take_wm_fault().unwrap_or(code));
