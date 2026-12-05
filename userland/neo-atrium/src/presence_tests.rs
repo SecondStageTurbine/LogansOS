@@ -315,3 +315,86 @@ fn levels_past_full_are_full() {
     let mut p = Presence { level: u32::MAX };
     assert_eq!(p.step(Some(Sample::Tokens { per_s: TOKENS_FULL })), FULL);
 }
+
+/// Atlas's inputs (#187 review): a clip past the buffers panicked. The clip
+/// is cut to the whole rows both buffers hold now.
+#[test]
+fn a_clip_past_the_buffers_is_cut_not_indexed() {
+    let one = Shape {
+        centre: (0, 0),
+        radius: 4,
+        thread: None,
+    };
+    // A one-pixel room, clip one pixel to its right.
+    let room = [0x0010_1010u32];
+    let mut dst = [0u32];
+    paint(
+        &mut dst,
+        1,
+        &room,
+        1,
+        &one,
+        FULL,
+        &[],
+        Rect::new(1, 0, 1, 1),
+    );
+    assert_eq!(dst, [0]);
+    // An empty destination.
+    paint(&mut [], 1, &room, 1, &one, FULL, &[], Rect::new(0, 0, 1, 1));
+    // A zero stride, and a rect at the end of usize.
+    paint(
+        &mut dst,
+        0,
+        &room,
+        0,
+        &one,
+        FULL,
+        &[],
+        Rect::new(0, 0, 1, 1),
+    );
+    paint(
+        &mut dst,
+        1,
+        &room,
+        1,
+        &one,
+        FULL,
+        &[],
+        Rect::new(usize::MAX - 1, usize::MAX, 9, 9),
+    );
+    assert_eq!(dst, [0]);
+    // A room narrower than the destination: only its columns are painted.
+    let room4 = [0x0010_1010u32; 4];
+    let mut wide = [0u32; 8];
+    paint(
+        &mut wide,
+        4,
+        &room4,
+        2,
+        &one,
+        FULL,
+        &[],
+        Rect::new(0, 0, 4, 2),
+    );
+    assert!(wide[0] != 0 && wide[1] != 0 && wide[4] != 0 && wide[5] != 0);
+    assert_eq!([wide[2], wide[3], wide[6], wide[7]], [0; 4]);
+}
+
+/// A full-buffer paint through an oversized clip equals the exact one.
+#[test]
+fn an_oversized_clip_paints_what_the_exact_one_does() {
+    let full = Rect::new(0, 0, W, H);
+    let huge = Rect::new(0, 0, usize::MAX, usize::MAX);
+    assert!(painted(FULL, &[], &[huge]) == painted(FULL, &[], &[full]));
+}
+
+/// Rect's edges saturate at the end of usize (layout.rs).
+#[test]
+fn rect_edges_saturate() {
+    let r = Rect::new(usize::MAX - 2, usize::MAX - 2, 9, 9);
+    assert_eq!((r.right(), r.bottom()), (usize::MAX, usize::MAX));
+    assert!(r.contains(usize::MAX - 1, usize::MAX - 2));
+    assert!(!r.contains(0, 0));
+    assert_eq!(Rect::new(2, 3, 4, 5).right(), 6);
+    assert_eq!(Rect::new(2, 3, 4, 5).bottom(), 8);
+}
