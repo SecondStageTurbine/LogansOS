@@ -10425,11 +10425,14 @@ mod arthur_store_tests {
         Ok(())
     }
 
-    /// Spawn `worker` with `handles` after its channel, plainly or through
-    /// the mint, send `role`, and wait: its exit code is its result.
+    /// Spawn `worker` with `handles` after its channel and a spare channel,
+    /// plainly or through the mint, send `role`, and wait: its exit code is
+    /// its result. The spare holds index 1, which the kernel reserves for
+    /// stdout (a file handle there is `EBADF`), so the scopes start at 2.
     fn worker(role: u8, handles: &[Handle], mint: bool) -> Result<(), i32> {
         let (mine, theirs) = sys_chan_create().map_err(|_| 5)?;
-        let mut all = alloc::vec![theirs];
+        let (_spare_mine, spare) = sys_chan_create().map_err(|_| 5)?;
+        let mut all = alloc::vec![theirs, spare];
         all.extend_from_slice(handles);
         let spawned = if mint {
             sys_spawn_arthur_store("worker", &all)
@@ -10476,12 +10479,14 @@ mod arthur_store_tests {
             FileRights::LOOKUP.union(FileRights::READDIR),
         )
         .map_err(|_| 12)?;
-        let boot = scope("/boot", read)?;
-        worker(
-            b'D',
-            &[Handle(memory.0), Handle(arthur.0), Handle(boot.0)],
-            true,
-        )?;
+        // `/boot` joins when it opens, as `sys_spawn_scoped` leaves out a
+        // scope that doesn't (this image has no boot volume to scope).
+        let boot = scope("/boot", read).ok();
+        let mut set = alloc::vec![Handle(memory.0), Handle(arthur.0)];
+        if let Some(boot) = boot {
+            set.push(Handle(boot.0));
+        }
+        worker(b'D', &set, true)?;
         say(b"[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree\n");
         // B: cap-less, a scope inside Arthur's tree.
         worker(b'B', &[Handle(arthur.0)], false)?;
@@ -10490,7 +10495,10 @@ mod arthur_store_tests {
         let neofs = scope("/neofs", lrw())?;
         worker(b'A', &[Handle(neofs.0)], false)?;
         say(b"[ arthur-store ] A: a /neofs scope reaches no tree, and lists .arthur\n");
-        for h in [arthur, home_a, home, neofs, memory, boot] {
+        for h in [arthur, home_a, home, neofs, memory]
+            .into_iter()
+            .chain(boot)
+        {
             let _ = sys_close(h);
         }
         Ok(())

@@ -83,6 +83,9 @@ desktop-home-cycle-test = ["desktop-home-boot-test"]
 # OT-66 K1b: desktop_arthur_scope, DS-1's Home session on a `cap-rooted-open`
 # kernel, the WM spawning Arthur with his scopes only.
 desktop-arthur-scope-test = ["desktop-home-boot-test", "cap-rooted-open"]
+# The `.arthur` gate on the real path: Arthur spawned through
+# SYS_SPAWN_ARTHUR_STORE (desktop_arthur_store).
+desktop-arthur-store-test = ["desktop-arthur-scope-test", "arthur-store"]
 # DI-1a B-ref (kernel `atrium-pointer-forward`): the WM claims the pointer
 # route, draws the sprite, forwards clicks in Arthur's client area, and the
 # SAK / a Spine click / a window click move the keyboard. Off = DS-1 exactly.

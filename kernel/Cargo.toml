@@ -1149,6 +1149,10 @@ neo-test-desktop-home-cycle-control = ["neo-test-desktop-home-cycle"]
 # `/neofs` succeeds.
 neo-test-desktop-arthur-scope = ["neo-test-desktop-home", "cap-rooted-open"]
 neo-test-desktop-arthur-scope-control = ["neo-test-desktop-arthur-scope"]
+# The `.arthur` gate on the real path: desktop_arthur_scope with `arthur-store`.
+# Arthur's root-form open of his memory directory then needs the ArthurStore
+# the WM's SYS_SPAWN_ARTHUR_STORE bound to his tree; `/neofs` stays EPERM.
+neo-test-desktop-arthur-store = ["neo-test-desktop-arthur-scope", "arthur-store"]
 # OT-66 L1: the sign-in scenarios' kernel: the desktop (NeoFS mounted at
 # boot, the WM's own focus) with `kernel-rng` (the salts, account id and
 # recovery code come from SYS_GETRANDOM, which `desktop` does not carry),

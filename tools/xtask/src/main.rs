@@ -1299,7 +1299,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 60] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 61] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1354,6 +1354,17 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 60] = [
         band: Some(true),
         ..desktop(
             "desktop_arthur_scope",
+            DESKTOP_HOME_BOOT_HID_STEPS,
+            DESKTOP_HOME_BOOT_CAPTURE_REL,
+            b"\n",
+        )
+    },
+    // The `.arthur` gate: the same, Arthur spawned through
+    // SYS_SPAWN_ARTHUR_STORE.
+    DesktopScenario {
+        band: Some(true),
+        ..desktop(
+            "desktop_arthur_store",
             DESKTOP_HOME_BOOT_HID_STEPS,
             DESKTOP_HOME_BOOT_CAPTURE_REL,
             b"\n",
@@ -4398,6 +4409,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_arthur_scope",
         feature: "neo-test-desktop-arthur-scope",
         user_feature: Some("desktop-arthur-scope-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // The `.arthur` gate on the real path: desktop_arthur_scope with
+        // `arthur-store`. The WM spawns Arthur through
+        // SYS_SPAWN_ARTHUR_STORE (his memory folder and his `.arthur` scope:
+        // one tree), so his open of `/neofs/.arthur/memory` passes only with
+        // the cap bound to his tree; his open of `/neofs` is still EPERM.
+        name: "desktop_arthur_store",
+        feature: "neo-test-desktop-arthur-store",
+        user_feature: Some("desktop-arthur-store-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10017,7 +10040,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             vec!["desktop-session-boot-test", "desktop-home"]
         }
         Some("desktop-home-cycle-test") => vec!["desktop-home-cycle-test"],
-        Some("desktop-arthur-scope-test") => vec!["arthur-scope-probe-test"],
+        Some("desktop-arthur-scope-test" | "desktop-arthur-store-test") => {
+            vec!["arthur-scope-probe-test"]
+        }
         // OT-88 A1a: Home's Arthur, who opens the probe app on its line.
         Some("desktop-apps-boot-test")
         | Some("desktop-apps-fault-boot-test")
@@ -19191,6 +19216,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "mount_authority"
         || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
+        || scenario.name == "desktop_arthur_store"
         || scenario.name == "infer_mlp_forward"
         || scenario.name == "infer_transformer_forward"
         || scenario.name == "inference_preemptible_liveness"
@@ -20201,6 +20227,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "arthur_grants_persist" => Some("arthur-memory"),
         "arthur_memory" => Some("arthur-memory"),
         "desktop_arthur_scope" => Some("arthur-memory"),
+        "desktop_arthur_store" => Some("arthur-memory"),
         "boot_neofs_userland_persistence" => Some("arthur-memory"),
         "product_integration" => Some("arthur-memory"),
         "boot_neofs_unexpected_error" => Some("normal"),
@@ -23650,7 +23677,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "the .arthur gate: neo-init's legs, in order",
         )?;
     }
-    if scenario.name == "desktop_arthur_scope" {
+    if scenario.name == "desktop_arthur_scope" || scenario.name == "desktop_arthur_store" {
         require_serial_contains(
             scenario,
             observed,

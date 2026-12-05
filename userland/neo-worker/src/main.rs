@@ -2819,7 +2819,9 @@ fn arthur_store_worker() -> i32 {
     if sys_recv(MAIN, &mut buf) < 1 {
         return 90;
     }
-    let scope1 = FileHandle(1);
+    // Index 1 is a spare channel (the kernel reserves it for stdout), so the
+    // first inherited scope is at 2.
+    let scope1 = FileHandle(2);
     let want = |rc: i64, _control: bool| rc == EPERM;
     let open_read = |path: &str| sys_open(path, OPEN_ROOT_TEMPORARY, FileRights::READ);
     let lists = |dir: FileHandle, name: &[u8]| -> Result<bool, i64> {
@@ -2924,7 +2926,7 @@ fn arthur_store_worker() -> i32 {
                 return 22;
             }
             // Its own mint: a private scope, but not the every-tree cap.
-            match sys_spawn_arthur_store("worker", &[libneo::Handle(1)]) {
+            match sys_spawn_arthur_store("worker", &[libneo::Handle(2)]) {
                 Err(EPERM) => {}
                 _ => return 23,
             }
@@ -2934,9 +2936,10 @@ fn arthur_store_worker() -> i32 {
             0
         }
         // C: minted, bound to home/a's tree; a scope on /neofs/home too.
+        // Handles: channel, spare, home/a/.arthur, /neofs/home, the cap (4).
         b'C' => {
-            let cap = libneo::Handle(3);
-            match sys_handle_info(3) {
+            let cap = libneo::Handle(4);
+            match sys_handle_info(4) {
                 Ok(info) if info.kind == HandleKind::ArthurStore => {
                     // The scenario's cap carries GRANT and DERIVE, so the
                     // refusals below can only be the kind's.
@@ -2955,8 +2958,11 @@ fn arthur_store_worker() -> i32 {
                 Err(EPERM) => {}
                 _ => return 34,
             }
-            if lists(FileHandle(1), b"g") != Ok(true) {
-                return 35;
+            match lists(FileHandle(2), b"g") {
+                Ok(true) => {}
+                Ok(false) => return 35,
+                // The errno, for the log (neo-init adds the role's 1000s).
+                Err(e) => return 300 + e.unsigned_abs() as i32,
             }
             match sys_spawn("worker", &[cap]) {
                 Err(EPERM) => {}
@@ -2975,11 +2981,14 @@ fn arthur_store_worker() -> i32 {
             }
             0
         }
-        // D: Arthur's inherit set (memory folder, his scope, /boot).
+        // D: Arthur's inherit set (memory folder, his scope, and /boot when
+        // it opens), then the cap: the one ArthurStore in its table.
         b'D' => {
-            match sys_handle_info(4) {
-                Ok(info) if info.kind == HandleKind::ArthurStore => {}
-                _ => return 41,
+            let caps = (0..8)
+                .filter(|&i| matches!(sys_handle_info(i), Ok(info) if info.kind == HandleKind::ArthurStore))
+                .count();
+            if caps != 1 {
+                return 41;
             }
             // Its cap reaches its tree (the binding's cross-tree refusal is
             // C's leg: D's scopes don't reach another tree at all).
