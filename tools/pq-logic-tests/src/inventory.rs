@@ -329,7 +329,12 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
 
 /// The workspace crates that exist for the post-quantum work. Everything
 /// else is "the other crates" below.
-const PQ_CRATES: [&str; 2] = ["pq-core", "pq-logic-tests"];
+const PQ_CRATES: [&str; 4] = [
+    "pq-core",
+    "pq-logic-tests",
+    "signed-manifest-core",
+    "signed-manifest-tests",
+];
 
 /// The features Cargo resolves for every package, as `name vX.Y.Z|a,b,c`
 /// lines, when the workspace is built without the crates in `exclude`.
