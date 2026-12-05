@@ -525,6 +525,49 @@ pub extern "C" fn _start() -> ! {
     sys_exit(run())
 }
 
+/// OT-133's boot test (`arthur-stall-probe`): the one point this Arthur
+/// stalls at, read from the file the WM's test wrote before launching him.
+/// At it he logs `DESKTOP arthur stalled at=<point>` and never answers again.
+#[cfg(feature = "arthur-stall-probe")]
+pub mod stall {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static POINT: AtomicU8 = AtomicU8::new(0);
+    const PATH: &str = "/neofs/.arthur/memory/stall";
+
+    pub fn load() {
+        let mut byte = [0u8; 1];
+        if let Ok(file) =
+            libneo::sys_open(PATH, libneo::OPEN_ROOT_TEMPORARY, libneo::FileRights::READ)
+        {
+            if libneo::sys_read(file, &mut byte) == 1 {
+                POINT.store(byte[0], Ordering::Relaxed);
+            }
+            let _ = libneo::sys_close(file);
+        }
+        crate::stage_b_log_bytes(b"DESKTOP arthur stall point=");
+        crate::stage_b_log_bytes(&[if byte[0] == 0 { b'-' } else { byte[0] }]);
+        crate::stage_b_log_newline();
+    }
+
+    pub fn is(point: u8) -> bool {
+        POINT.load(Ordering::Relaxed) == point
+    }
+
+    /// Stall here, for good, if this is the point.
+    pub fn at(point: u8) {
+        if !is(point) {
+            return;
+        }
+        crate::stage_b_log_bytes(b"DESKTOP arthur stalled at=");
+        crate::stage_b_log_bytes(&[point]);
+        crate::stage_b_log_newline();
+        loop {
+            libneo::sys_sched_yield();
+        }
+    }
+}
+
 /// OT-133: the size in bytes of the model file Arthur will load, when its
 /// directory can be looked into (his scope may not reach it: then `None`).
 #[cfg(all(
@@ -532,6 +575,12 @@ pub extern "C" fn _start() -> ! {
     any(not(feature = "agentic-actions"), feature = "arthur-real-vocab")
 ))]
 fn model_bytes(backend: &SyscallBackend) -> Option<u64> {
+    // The stalled-load leg reports an empty model, so the WM's bound is its
+    // test floor.
+    #[cfg(feature = "arthur-stall-probe")]
+    if stall::is(b'm') {
+        return Some(0);
+    }
     let path = backend.active_model_entry().path;
     let (dir, name) = path.rsplit_once('/')?;
     let dir =
@@ -569,6 +618,11 @@ fn run() -> i32 {
     let mut reply = Vec::new();
     let mut state = ConversationState::new(DEFAULT_CONTEXT_WINDOW_TOKENS);
     let mut backend = SyscallBackend::new();
+    #[cfg(feature = "arthur-stall-probe")]
+    {
+        stall::load();
+        stall::at(b'h');
+    }
     #[cfg(feature = "arthur-compositor")]
     let mut showcase = match showcase_surface::ArthurSurface::create() {
         Ok(surface) => surface,
@@ -579,6 +633,8 @@ fn run() -> i32 {
         // OT-133: `G` carries the size of the model he is about to load, when
         // he can learn it, so the WM bounds the load to it; a bare `G`
         // otherwise (the WM then allows for a large model).
+        #[cfg(feature = "arthur-stall-probe")]
+        stall::at(b'g');
         let ready = model_bytes(&backend).map(libneo::arthur_ready::encode_ready);
         let ready: &[u8] = match &ready {
             Some(sized) => sized,
@@ -1053,9 +1109,13 @@ fn run_desktop_session(
         }
         stage_b_log_line(b"DESKTOP arthur lock stall over");
     }
+    #[cfg(feature = "arthur-stall-probe")]
+    stall::at(b'm');
     if sys_send(CONVERSATION, b"M") != 1 {
         return 50;
     }
+    #[cfg(feature = "arthur-stall-probe")]
+    stall::at(b'd');
     // F8: under the WM's `desktop-clock` the `K` carries the user's zone id
     // (`[K, lo, hi]`); a bare `K` means no zone (UTC).
     let mut command = [0u8; 3];
@@ -1525,10 +1585,18 @@ fn run_desktop_session(
             // new intent.
             #[cfg(feature = "desktop-home")]
             0x1b => {
+                // OT-133's boot test: the exit leg destroys and never exits.
+                #[cfg(feature = "arthur-stall-probe")]
+                if stall::is(b'x') {
+                    let _ = surface.destroy();
+                    stall::at(b'x');
+                }
                 if let Err(code) = surface.yield_focus() {
                     return code;
                 }
                 stage_b_log_line(b"DESKTOP arthur yield focus=home held=true");
+                #[cfg(feature = "arthur-stall-probe")]
+                stall::at(b'y');
                 match recv_intent(surface, input, b"resume intent") {
                     Ok((len, inject)) => {
                         input_len = len;
