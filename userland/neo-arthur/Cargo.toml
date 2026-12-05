@@ -95,6 +95,9 @@ desktop-actions = ["desktop-home", "libneo/atrium-permission"]
 # Boot test only: after each action, read through the lent cap again and log
 # the result (the WM's revoke must have taken it).
 desktop-actions-probe = ["desktop-actions"]
+# OT-133's boot test: Arthur stalls at the point the WM's test wrote to
+# `/neofs/.arthur/memory/stall` before launching him, and never answers there.
+arthur-stall-probe = ["desktop-home", "desktop-resize"]
 # OT-88 A1a boot test: the line `open probe app` launches the probe app (a
 # second WM client) through Arthur's LaunchCap.
 atrium-apps-probe = ["desktop-home"]
