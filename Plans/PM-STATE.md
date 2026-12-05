@@ -94,12 +94,15 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 490.**
+**Next relay number: 492.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
 
 
+
+| 490 | Chad | #155 code and wording re-check at `68bf337c` | queued |
+| 491 | Janus (Daybreak Blue) | #155 security re-read | queued |
 
 Relays 441-489 returned and are banked; the relay queue has each verdict.
 
@@ -129,7 +132,7 @@ Dispatch the next the moment the previous lands:
 | #143 | OT-123 PS/2 mouse | `29215aab` | **Fixing** (Janus 484): one edge left, a failed initial inhibit. |
 | #139 | OT-122 seed path (OT-129 rung 0a) | `3e5c599f` | **Fixing** (Jarvis 486, Dexter 487): reach the permanent health thresholds; the boot gate must never test a stale ISO; state the hypervisor threat as out of scope. |
 | #153 | OT-61 guard: no `neo-test*` feature in a product image | `aa1b51f5` | **Batch gate running: run 47435735327** (base `e012d2f9`, batch `153`). Cleared (Atlas 457). Next: #152, #151, #108, #134. |
-| #155 | OT-88 F1b | `68bf337c` | Three timing fixes in (all the seat's own); full tier running. Then Chad and the security read re-check. |
+| #155 | OT-88 F1b | `68bf337c` | All fixes in, 4 shards green (run 47429061976). **Relays 490** (Chad) and **491** (Janus, security). |
 | #167 | The .arthur kernel gate design, revision 2 (docs) | `38127dbe` | **Relay 478** (Dexter). PM answers: Q3 yes (`.system` gets the same case fold, own commit and KATs); Q4 yes (two requirements go into the L3 dispatch). |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
