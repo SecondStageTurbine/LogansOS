@@ -1,0 +1,18 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN 541 — #187 bounds re-check (Atlas)
+
+Dispatch: `Plans/DISPATCH-2026-12-05-relays-537-538-pr187-pr188.md`, section 537; narrow follow-up to `Plans/RETURN-2026-12-05-pr187-presence-atlas.md`.
+Reviewed source at `71cc0f870d9756b47283dfe14f9c2bf09d763f90` (`claude/ot127-i3-presence`). All source line references below are at that head. RETURN branch/path follow relay 541's explicit instructions.
+
+**Bounds — OPEN overall. The arithmetic overflow findings are CLOSED; the previously reported unchecked paint clip/stride/buffer extent remains OPEN.** Rust slice checks prevent memory corruption, but these inputs still panic rather than being clipped or rejected.
+
+- **Radius and coordinates — CLOSED / PASS.** `userland/neo-atrium/src/presence.rs:46,169-183,206-213,226` clamps geometry and sample coordinates, including radius, to 32768 before signed arithmetic. Squared distance is at most 2^31; radius squared at most 2^30; the radial numerator is at most 255·2^30, safely in i64. Zero radius skips division. The exact former failure, `Shape { centre: (0, 0), radius: 1_000_000_000, thread: None }` with `coverage(&shape, 0, 0)`, now returns 255. Extreme/off-screen shape coordinates cannot drive the painter's iteration or buffer indices.
+- **Segment cross terms — CLOSED / PASS.** `userland/neo-atrium/src/presence.rs:189-200` keeps bounded differences, length and dot product in i64, then widens before projection products and squaring. Even a conservative bound of 2^47 per residual gives a squared sum at most 2^95, safely in i128; the quotient is a squared distance at most 2^31 and fits i64. Zero-length segments take the bounded endpoint branch. The 4K/far-pixel regression is at `userland/neo-atrium/src/presence_tests.rs:287-302`.
+- **Levels and rates — CLOSED / PASS.** `userland/neo-atrium/src/presence.rs:66-74,93-100,112-117,124-126,249-259` bounds rates and levels before multiplication/addition. A manually set `u32::MAX` level is normalized before stepping; paint and legibility treat it as FULL. Coverage stays at most 255 and thread coverage at most 200, so their paint products fit u32. Added extreme-input KATs are at `userland/neo-atrium/src/presence_tests.rs:244-317`.
+- **Paint clip/stride/buffer extent — OPEN / FAIL.** `userland/neo-atrium/src/presence.rs:251-253,266` still loops over the supplied rectangle and indexes without checking buffer extent or stride. Concrete input: `paint(&mut [0u32; 1], 1, &[0u32; 1], 1, &Shape { centre: (usize::MAX, usize::MAX), radius: usize::MAX, thread: None }, FULL, &[], Rect::new(1, 0, 1, 1))` panics at `:253` (room index 1, length 1). With `dst = &mut []`, one-pixel room, both strides 1, and clip `Rect::new(0, 0, 1, 1)`, it panics at `:266`. Additionally, rectangle endpoints use unchecked usize addition in `userland/neo-atrium/src/layout.rs:21-30`. Geometry clamping does not validate these independent painter inputs. Closing the full prior bounds finding requires extent validation/clipping or an explicit accepted caller precondition narrowing the claim.
+- **Nothing weakened — PASS within this re-check.** The correction changes only `presence.rs` and `presence_tests.rs`; the existing KAT assertions remain and four regression tests are added. Other relay-537 verdicts were not reopened.
+
+Validation on a detached worktree at the reviewed head:
+
+- `cargo test -p neo-atrium --lib presence_tests`: 15 passed, 0 failed, 1 preview ignored.
+- Temporary integration tests with `--features presence --test relay541 -- --nocapture`: exact original radius case passed; two expected-panic reproducers confirmed the room and destination bounds failures at `presence.rs:253` and `:266`. These review-only tests are not part of this RETURN commit.
