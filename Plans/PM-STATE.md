@@ -118,7 +118,7 @@ Dispatch the next the moment the previous lands:
 
 | PR | Lane | Head | State |
 |---|---|---|---|
-| #134 | OT-127 I5a latency | `662ccfdb` | **Cleared** (Dexter 449). Full-alone. Conflicts trivially with #133 in `DESKTOP_SCENARIOS`. |
+| #134 | OT-127 I5a latency baseline | `0fc343ad` | **Cleared** (Dexter 449; his three notes applied, accepted by the PM without a re-check). Rebased on #133, 4 shards green (run 47437439169). In the landing queue after #108. Baseline on the CI runner under emulation: p50 117 ms, p99 119 ms. |
 | #152 | OT-61 vendored-table check | `a485d7a2` | **Batch gate running: run 47453584266** (base `e5bd8a3d`, batch `152`). Cleared (Atlas 456). Next: #151, #108, #140, #142, #134. |
 | #138 | OT-125 A0a (Arthur's actions in image A) | `d1456dd4` | **Fixing, round 3** (Dexter 476, Chad 477). **Pre-ship blocker:** in image A (no `atrium-apps`) the reply, path and lend steps block, so a stalling Arthur delays the lock indefinitely and a misbehaving one can end the WM's session. Fix: one bounded, lock-serving lend for both images. Plus a literal byte oracle for `G`/`N` and a QEMU leg for the `N` path. **Seat M's I1b waits on it.** |
 | #150 | OT-125 `Picker::view()` for Seat M's glass picker | `f988418c` | Stacked on #138; waits for #138 to land, then rebases and gets its review. |
