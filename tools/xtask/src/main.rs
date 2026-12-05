@@ -9820,6 +9820,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-home-boot-test")
         | Some("desktop-home-cycle-test")
         | Some("desktop-arthur-scope-test")
+        | Some("desktop-arthur-store-test")
         | Some("atrium-app-icons-boot-test")
         | Some("desktop-busy-boot-test")
         // OT-66 L1: sign-in is neo-init's; the worker plays no part.

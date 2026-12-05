@@ -534,8 +534,13 @@ const SCENARIO: &str = "desktop_home_boot";
 const SCENARIO: &str = "desktop_icons_boot";
 #[cfg(feature = "neo-test-desktop-home-cycle")]
 const SCENARIO: &str = "desktop_home_cycle";
-#[cfg(feature = "neo-test-desktop-arthur-scope")]
+#[cfg(all(
+    feature = "neo-test-desktop-arthur-scope",
+    not(feature = "neo-test-desktop-arthur-store")
+))]
 const SCENARIO: &str = "desktop_arthur_scope";
+#[cfg(feature = "neo-test-desktop-arthur-store")]
+const SCENARIO: &str = "desktop_arthur_store";
 #[cfg(feature = "neo-test-login-kdf-timing")]
 const SCENARIO: &str = "login_kdf_timing";
 #[cfg(feature = "neo-test-login-record-guard")]
@@ -694,8 +699,15 @@ const DESKTOP_PASS: &str = "desktop_home_boot=ok view=home scene=independent_ora
 const DESKTOP_PASS: &str = "desktop_icons_boot=ok view=home scene=independent_oracle_digest labels=ink icon=arthur_blob_over_chip";
 #[cfg(feature = "neo-test-desktop-home-cycle")]
 const DESKTOP_PASS: &str = "desktop_home_cycle=ok view=home scene=independent_oracle_digest labels=ink arthur_rounds_past_pin_cap=ok";
-#[cfg(feature = "neo-test-desktop-arthur-scope")]
+#[cfg(all(
+    feature = "neo-test-desktop-arthur-scope",
+    not(feature = "neo-test-desktop-arthur-store")
+))]
 const DESKTOP_PASS: &str = "desktop_arthur_scope=ok view=home scene=independent_oracle_digest labels=ink arthur_scopes_only=ok";
+// The `.arthur` gate: the same session, Arthur spawned through
+// SYS_SPAWN_ARTHUR_STORE (his memory open passed only by his bound cap).
+#[cfg(feature = "neo-test-desktop-arthur-store")]
+const DESKTOP_PASS: &str = "desktop_arthur_store=ok view=home scene=independent_oracle_digest labels=ink arthur_scopes_only=ok arthur_store=bound";
 #[cfg(feature = "neo-test-desktop-drag-perf-boot")]
 const DESKTOP_PASS: &str = "desktop_drag_perf_boot=ok view=home drag=measured damage=edges";
 #[cfg(feature = "neo-test-desktop-drag-perf-control-boot")]

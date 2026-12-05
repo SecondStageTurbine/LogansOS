@@ -8141,7 +8141,7 @@ fn rename_at_body((fd, name): (u32, &[u8]), (to_fd, to_name): (u32, &[u8])) -> i
         Ok(proc) => crate::arch::x86_64::without_interrupts(|| {
             let table = proc.handles.lock();
             !table.holds_every_tree_arthur_store()
-                && !(cfg!(feature = "neo-test-arthur-store-control") && !table.holds_arthur_store())
+                && (!cfg!(feature = "neo-test-arthur-store-control") || table.holds_arthur_store())
         }),
         Err(e) => return e,
     };
