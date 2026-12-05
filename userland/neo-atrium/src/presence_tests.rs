@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MPL-2.0
+//! KATs for Arthur's presence light (OT-127 I3).
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::backdrop::{THRESHOLD, VOID};
+use crate::layout::Rect;
+use crate::material::ELECTRIC_BLUE;
+use crate::presence::{
+    CYAN, DECAY, FULL, Presence, Sample, Shape, TOKENS_FULL, color, coverage, legible_at, paint,
+    target,
+};
+use crate::scene::LABEL_PRIMARY;
+
+#[test]
+fn the_target_comes_only_from_a_measured_sample() {
+    assert_eq!(target(None), 0);
+    assert_eq!(target(Some(Sample::Waiting)), 63);
+    assert_eq!(target(Some(Sample::Tokens { per_s: 0 })), 0);
+    // 8 of 32 tokens/s: sqrt(1/4) of full, 127 (isqrt(8·255²/32) = isqrt(16256)).
+    assert_eq!(target(Some(Sample::Tokens { per_s: 8 })), 127);
+    assert_eq!(target(Some(Sample::Tokens { per_s: TOKENS_FULL })), FULL);
+    assert_eq!(target(Some(Sample::Tokens { per_s: 10_000 })), FULL);
+    let mut last = 0;
+    for per_s in 0..=40 {
+        let t = target(Some(Sample::Tokens { per_s }));
+        assert!(t >= last, "not monotone at {per_s}");
+        last = t;
+    }
+}
+
+#[test]
+fn with_no_sample_the_light_never_rises() {
+    let mut p = Presence::default();
+    for _ in 0..1000 {
+        assert_eq!(p.step(None), 0);
+    }
+    assert!(p.at_rest());
+}
+
+#[test]
+fn it_rises_quickly_and_falls_slowly_to_rest() {
+    let mut p = Presence::default();
+    let full = Some(Sample::Tokens { per_s: TOKENS_FULL });
+    let rising: Vec<u32> = (0..9).map(|_| p.step(full)).collect();
+    assert_eq!(rising, vec![32, 64, 96, 128, 160, 192, 224, 255, 255]);
+    let mut frames = 0;
+    while !p.at_rest() {
+        let before = p.level;
+        p.step(None);
+        assert!(before - p.level <= DECAY);
+        frames += 1;
+    }
+    assert_eq!(frames, 32, "255 falls to rest in ceil(255 / 8) frames");
+}
+
+#[test]
+fn a_wait_holds_a_low_steady_light() {
+    let mut p = Presence { level: FULL };
+    for _ in 0..100 {
+        p.step(Some(Sample::Waiting));
+    }
+    assert_eq!(p.level, 63);
+    p.step(Some(Sample::Waiting));
+    assert_eq!(p.level, 63, "steady, not pulsing");
+}
+
+#[test]
+fn the_colour_shifts_from_blue_to_cyan_as_it_brightens() {
+    assert_eq!(color(0), ELECTRIC_BLUE);
+    assert_eq!(color(FULL), CYAN);
+    let g = |c: u32| (c >> 8) & 0xFF;
+    let mut last = g(color(0));
+    for l in 1..=FULL {
+        assert!(g(color(l)) >= last, "green falls at {l}");
+        last = g(color(l));
+    }
+}
+
+/// Primary text stays legible over the room with the light at any level,
+/// on both ends of the Threshold backdrop (the Void at the top, the rise at
+/// the bottom).
+#[test]
+fn primary_text_stays_legible_at_every_level() {
+    for room in [VOID, THRESHOLD] {
+        for level in 0..=FULL {
+            assert!(
+                legible_at(LABEL_PRIMARY, room, level),
+                "{room:06x} at {level}"
+            );
+        }
+    }
+}
+
+const SHAPE: Shape = Shape {
+    centre: (400, 300),
+    radius: 200,
+    thread_to: Some((800, 300)),
+};
+
+#[test]
+fn the_light_pools_round_its_centre_and_threads_to_what_it_touches() {
+    assert_eq!(coverage(&SHAPE, 400, 300), 255);
+    assert_eq!(
+        coverage(&SHAPE, 600, 300),
+        200,
+        "the radius meets the thread"
+    );
+    assert_eq!(coverage(&SHAPE, 400, 100), 0, "the pool ends at its radius");
+    assert_eq!(coverage(&SHAPE, 700, 300), 200, "on the thread");
+    assert_eq!(coverage(&SHAPE, 700, 303), 0, "3 px off the thread");
+    assert_eq!(coverage(&SHAPE, 900, 300), 0, "past what it touches");
+    let alone = Shape {
+        thread_to: None,
+        ..SHAPE
+    };
+    assert_eq!(coverage(&alone, 700, 300), 0);
+    assert!(coverage(&alone, 450, 300) > coverage(&alone, 550, 300));
+}
+
+const W: usize = 1000;
+const H: usize = 600;
+
+fn room() -> Vec<u32> {
+    (0..W * H)
+        .map(|i| {
+            let (x, y) = (i % W, i / W);
+            0x0008_0A20 + ((x * 16 / W) as u32) + (((y * 16 / H) as u32) << 8)
+        })
+        .collect()
+}
+
+fn painted(level: u32, glass: &[Rect], clips: &[Rect]) -> Vec<u32> {
+    let room = room();
+    let mut dst = room.clone();
+    for &c in clips {
+        paint(&mut dst, W, &room, W, &SHAPE, level, glass, c);
+    }
+    dst
+}
+
+#[test]
+fn at_rest_the_room_is_unchanged() {
+    let full = Rect::new(0, 0, W, H);
+    assert!(painted(0, &[], &[full]) == room());
+}
+
+#[test]
+fn glass_keeps_its_pixels_and_the_light_adds_elsewhere() {
+    let full = Rect::new(0, 0, W, H);
+    let glass = [Rect::new(350, 250, 100, 100)];
+    let out = painted(FULL, &glass, &[full]);
+    let room = room();
+    for y in 250..350 {
+        for x in 350..450 {
+            assert_eq!(out[y * W + x], room[y * W + x], "glass at ({x},{y})");
+        }
+    }
+    let i = 300 * W + 500;
+    assert!(
+        out[i] & 0xFF > room[i] & 0xFF,
+        "the pool beside the glass is lit"
+    );
+    let far = 50 * W + 950;
+    assert_eq!(out[far], room[far], "outside the pool and thread");
+}
+
+#[test]
+fn a_damage_repaint_matches_a_full_paint() {
+    let full = Rect::new(0, 0, W, H);
+    let a = painted(180, &[], &[full]);
+    let tiles: Vec<Rect> = (0..3)
+        .flat_map(|j| (0..4).map(move |i| Rect::new(i * 250, j * 200, 250, 200)))
+        .collect();
+    assert!(a == painted(180, &[], &tiles));
+}
+
+/// `NEO_ATRIUM_PRESENCE_PREVIEW=<dir> cargo test -p neo-atrium --lib --
+/// --ignored presence_preview`: the 1080p Lens desktop at rest and
+/// mid-answer (16 tokens/s held for 8 frames), the light pooled on Arthur's
+/// window with a thread to the Lens; the window frame, bar and Spine are
+/// glass and keep their pixels. Two PPMs.
+#[test]
+#[ignore = "host preview: writes PPMs only when NEO_ATRIUM_PRESENCE_PREVIEW is set"]
+fn presence_preview() {
+    extern crate std;
+    let Ok(dir) = std::env::var("NEO_ATRIUM_PRESENCE_PREVIEW") else {
+        return;
+    };
+    let mut scene = crate::BaseScene::with_lens(1920, 1080, 640, 400, crate::Mode::Glass).unwrap();
+    assert!(scene.set_lens(true));
+    let (room, layout) = crate::tests::render_scene(&scene, true);
+    let f = layout.frame;
+    let lens = layout.lens.unwrap().frame;
+    let shape = Shape {
+        centre: (f.x + f.w / 2, f.y + f.h / 2),
+        radius: 620,
+        thread_to: Some((lens.x + lens.w / 2, lens.y + lens.h / 2)),
+    };
+    let glass = [layout.bar, layout.spine, f, lens];
+    let mut p = Presence::default();
+    for _ in 0..8 {
+        p.step(Some(Sample::Tokens { per_s: 16 }));
+    }
+    for (name, level) in [("rest", 0), ("answering", p.level)] {
+        let mut dst = room.clone();
+        let screen = Rect::new(0, 0, 1920, 1080);
+        paint(&mut dst, 1920, &room, 1920, &shape, level, &glass, screen);
+        crate::tests::write_ppm(&std::format!("{dir}/presence-{name}.ppm"), &dst, 1920, 1080);
+    }
+}

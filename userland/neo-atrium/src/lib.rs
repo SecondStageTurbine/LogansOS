@@ -217,6 +217,11 @@ pub mod workfield;
 #[cfg(any(test, feature = "confirm-glass"))]
 pub mod confirm_panel;
 
+// OT-127 I3: Arthur's presence as the room's light, from a measured channel.
+// Also in the test build.
+#[cfg(any(test, feature = "presence"))]
+pub mod presence;
+
 // OT-127 I2a: the undo trail you drag back along, as a model. Also in the
 // test build, for the same reason.
 #[cfg(any(test, feature = "undo-trail"))]
@@ -234,6 +239,8 @@ pub mod grants_panel;
 mod grants_panel_tests;
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
+#[cfg(test)]
+mod presence_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

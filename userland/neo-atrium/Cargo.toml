@@ -41,6 +41,9 @@ grants-panel = ["dep:arthur-view-core"]
 # model, the handle, the preview and the undo plan, drawn on the Workfield's
 # trail (`BaseScene::set_trail_marks`). Off: no code, the I0 trail bit for bit.
 undo-trail = ["workfield", "dep:arthur-view-core"]
+# OT-127 I3: Arthur's presence as the room's light (`src/presence.rs`), from a
+# measured channel only. Off: no code; the busy emblem stays.
+presence = []
 
 [dependencies]
 # Exact-area corner coverage (sqrt/asin) and the focus-light distance field.
