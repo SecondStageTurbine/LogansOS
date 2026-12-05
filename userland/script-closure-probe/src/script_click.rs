@@ -222,8 +222,28 @@ fn run() -> i32 {
     let mut live = false;
     let mut events = Vec::new();
     let mut all_sent = true;
+    let mut wm_gone = false;
     loop {
         host.pump(Duration::from_millis(10), |_, _| false);
+        // The WM never sends on the channel; it holds its end until this
+        // process exits. A closed end means the WM died, and its pointer
+        // route with it (`InputFocus::drop`: the mouse falls back to ADR-074's
+        // kind-2 reports, which `decode` ignores). Say so now rather than
+        // wait out the click's bound.
+        if let Some(wm) = wm {
+            match channel::try_recv(wm, &mut [0u8; 1]) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                    println!(
+                        "{TAG} the WM's channel closed after {:?}, before the click was drawn: the WM exited and its pointer route is gone (events so far: {events:?})",
+                        granted_at.elapsed()
+                    );
+                    wm_gone = true;
+                    break;
+                }
+                other => println!("{TAG} channel::try_recv(the WM's channel): {other:?}"),
+            }
+        }
         loop {
             match input::recv(focus) {
                 Ok(raw) => {
@@ -270,8 +290,8 @@ fn run() -> i32 {
     );
     check(
         9,
-        "the click arrived through the kernel's pointer route as forwarded events: one press and one release, both at (50,50)",
-        one_click_at(&events, CLICK_AT),
+        "the click arrived through the kernel's pointer route as forwarded events: one press and one release, both at (50,50), with the WM up throughout",
+        one_click_at(&events, CLICK_AT) && !wm_gone,
     );
     check(
         10,
