@@ -39,7 +39,12 @@ claim's source as before.
 5. **The owner's control.** Adding a private root (a home server), removing one, and showing what's trusted; where
    that state lives and who may change it (the vault, a capability, the owner's yes).
 6. **A ladder** in our units (cycles, dependencies, gates): the minimal store first, then updates, then revocation.
-7. **Recommendation** and what would prove it wrong.
+7. **The validation clock.** Both TLS helpers check certificate dates against a fixed 2026-05-30 time
+   (`FIXED_TIME_2026_05_30` in `userland/libneo/src/tls.rs` and `userland/fetch-broker/src/tls.rs`), a first-build
+   placeholder. Say what a trusted wall clock needs to be before it replaces that (the realtime clock and its
+   confirm/status calls, `SYS_CLOCK_CONFIRM_REALTIME`, `SYS_CLOCK_REALTIME_STATUS`), and what TLS should do when the
+   clock isn't trusted yet. Relay 558's fact-check raised this.
+8. **Recommendation** and what would prove it wrong.
 
 ## Rules
 Research only: no code, no dependency changes. Exact bytes, hashes or certificate data come from raw sources fetched

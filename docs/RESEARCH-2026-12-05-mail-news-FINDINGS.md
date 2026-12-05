@@ -1,4 +1,10 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
+
+> **Read with its fact-check (2026-12-05).** Relay 558 (`Plans/RETURN-2026-12-05-mail-news-factcheck-chad.md`) found
+> that the TLS helpers check certificate dates against a fixed 2026-05-30 time (so rung 0 also needs the trusted wall
+> clock), that the first mail rung does put the password in the app's hands during SASL, and that cache privacy,
+> quotas and purge are missing. Its corrections and its §7 list win where they differ. Any mail or news build
+> dispatch cites both.
 # Mail and news built into the OS: findings
 
 **Status:** all 7 sections delivered.
