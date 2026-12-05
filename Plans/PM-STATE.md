@@ -49,8 +49,9 @@ When this file and a source disagree, the source wins. Check the source, then fi
 - **LANDING MODE (J.c., 2026-12-05 ~06:50 UTC), in force until the PM lifts it:** no new code PRs; pushes to open
   PRs only to fix a failed review or a red run; seats do no-CI work or idle. Seat P is the exception (#158 shared
   batches, then the 8-shard split). Lift it when the landing queue is down to a few PRs or shared batches land.
-  Landing order the PM is working through: #171 (run 47490554957), then #138 (when its run is green), #177, #174,
-  #179, the quick-tier trio #184/#185/#186 as one batch, #108, then the rest.
+  Landing order the PM is working through (updated 08:30 UTC): #171 (run 47490554957 running), then #138, #177, #108,
+  #174, #172, #179, #155, then #139/#140/#143, then the quick-tier batch #184/#185/#186/#187/#188. All of those have
+  cleared review; each full-alone PR needs its own batch-of-one run on main, one after another, until #158 lands.
 - **Decided 2026-12-05 by J.c.: storage on `Unreadable` under OT-132 REFUSES.** On a VT-d image whose DMAR table
   can't be read, storage DMA is refused (no bind, no BME, no Identify) and the reason is held on screen before block
   init. J.c.'s reasons: the failure it prevents is silent corruption, which can't be detected, undone or debugged;
