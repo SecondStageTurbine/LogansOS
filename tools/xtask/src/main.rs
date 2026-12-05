@@ -6200,6 +6200,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    TestScenario {
+        // OT-126 rung 1B, design §4.3: underflow, STOP/restart and exit with
+        // a stream running; `host_check_audio_recovery` matches the WAV.
+        name: "audio_hda_recovery",
+        feature: "neo-test-audio-hda-recovery",
+        user_feature: Some("audio-recovery-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -13404,6 +13413,8 @@ fn run_test_scenario_with_retries(
                     host_check_neofs_grow_write()
                 } else if scenario.name == "audio_hda_playback" {
                     host_check_audio_playback(scenario.name)
+                } else if scenario.name == "audio_hda_recovery" {
+                    host_check_audio_recovery(scenario.name)
                 } else {
                     Ok(())
                 }
@@ -17739,7 +17750,7 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         // OT-126 rung 1B (design §4.1): QEMU's HDA timers and WAV writer run
         // on the virtual clock; with instruction counting the tone's rate
         // and duration never depend on how fast the host is.
-        "audio_hda_playback" => Some("shift=0,align=off,sleep=off"),
+        "audio_hda_playback" | "audio_hda_recovery" => Some("shift=0,align=off,sleep=off"),
         _ => None,
     }
 }
@@ -17992,7 +18003,7 @@ fn run_qemu_test_invocation(
         ]);
     }
 
-    if scenario.name == "audio_hda_playback" {
+    if scenario.name == "audio_hda_playback" || scenario.name == "audio_hda_recovery" {
         // OT-126 rung 1B: the same controller and codec, recorded to a WAV
         // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
         // S16 so the backend never converts. Hermetic: no host sound device.
@@ -20309,12 +20320,30 @@ fn host_check_audio_playback(scenario_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// OT-126 rung 1B, design §4.3: the recovery cell's WAV is A, a prefix of
+/// B, C and a prefix of D, in order, with only silence between and after.
+fn host_check_audio_recovery(scenario_name: &str) -> Result<(), String> {
+    let path = audio_playback_wav_path(scenario_name);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let report = audio_wav_oracle::check_recovery(&bytes)
+        .map_err(|e| format!("audio recovery oracle on {}: {e}", path.display()))?;
+    eprintln!(
+        "[xtask] neo-test: audio recovery oracle PASS wav={} frames={} b_frames={} d_frames={}",
+        path.display(),
+        report.frames,
+        report.b_frames,
+        report.d_frames
+    );
+    Ok(())
+}
+
 /// The audio scenarios that run under the emulated IOMMU.
 fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
         "audio_hda_codec_identity"
             | "audio_hda_playback"
+            | "audio_hda_recovery"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"
