@@ -90,8 +90,11 @@ below prints a distinct verdict tag, and each names the next step.
 | P11 | `PINNED-IMAGE-MATCHES` | SC-A + WH-B, not CDB: `iwlwifi-sc-a0-wh-b0-c109.ucode` applies | proceed to the loader rung |
 | P12 | `me-own 1` or `amt-up 1` | the management engine holds the device (trap A5) | expect card preparation to fail; plan the ME hand-off |
 | P13 | `rf-switch-on 0` | hardware RF-kill engaged | J.c. turns Wi-Fi on (airplane key) |
-| P14 | `dsm-uuid no` and `has none` | the platform carries no Wi-Fi regulatory/SAR objects | first rungs run with firmware defaults (§6) |
+| P14 | `acpi blocks N` with N ≥ 1, `dsm-uuid no`, and `has none` | the tables were read and name none of the Wi-Fi regulatory/SAR objects | first rungs run with firmware defaults (§6) |
 | P15 | the lines scroll away before the photo | hold missing from the image | the image needs `boot-evidence-holds` |
+| P16 | `iwl: acpi UNREADABLE (…)` instead of the two `acpi`/`has` lines | the DSDT/SSDTs couldn't be read: no RSDP, no root table, no or a bad DSDT, or a checksum failure. **This says nothing about what the platform carries.** | don't treat it as P14. Do not assume firmware defaults are safe; fix table access (the ACPI lane) and re-run before any transmit rung |
+| P17 | `verdict BAR0-NOT-MEM` | BAR0 is an I/O BAR or a reserved memory type, which is not this device's layout | stop: the function at this id is not the radio the research describes; photograph the `cmd`/`bar0` line and re-check the PCI identity |
+| P18 | `NO-RESPONSE` with `pm D1`, `pm D2` or `pm none` | CSRs read all-ones while the function is in a light sleep state, or has no PM capability to say | D1/D2: the same next step as P4 (a later rung moves it to D0). `none`: not expected for this part; treat as P5 (check `cmd`) and note the missing capability |
 
 ## 2. Item 2: the firmware container
 
