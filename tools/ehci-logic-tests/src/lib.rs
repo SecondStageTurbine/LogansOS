@@ -286,7 +286,7 @@ mod tests {
         // the overlay's last high word, 0x40-0x43, was qTD 0's next pointer).
         assert_eq!(QH_PAGE_QTD_BASE, 0x80);
         assert_eq!(QH_PAGE_QTD_STRIDE, 0x40);
-        assert!(QH_BYTES_64 <= QH_PAGE_QTD_BASE);
+        const { assert!(QH_BYTES_64 <= QH_PAGE_QTD_BASE) };
     }
 
     /// Trap E6: the controller must reach the whole arena.
