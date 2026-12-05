@@ -398,7 +398,18 @@ fn admit_remapped(_dev: Device) -> Result<Admitted, Refusal> {
 /// unreadable tables, or a state not yet decided, refuse.
 fn admit(dev: Device) -> Result<Admitted, Refusal> {
     use crate::drivers::dma_isolation_logic::Isolation;
-    let mode = match crate::drivers::dma_isolation::state() {
+    #[allow(unused_mut)]
+    let mut isolation = crate::drivers::dma_isolation::state();
+    // The admit-fail cell's override (Depak #157 note 3): the machine-wide
+    // states the QEMU machine can't produce (unreadable tables, undecided).
+    #[cfg(feature = "neo-test-audio-hda-admit-fail")]
+    {
+        let forced = DEBUG_ISOLATION.load(Ordering::Acquire);
+        if forced != DEBUG_ISOLATION_NONE {
+            isolation = Isolation::from_code(forced);
+        }
+    }
+    let mode = match isolation {
         Isolation::Unreadable => return Err(Refusal::FirmwareTablesUnreadable),
         Isolation::Unknown => return Err(Refusal::IsolationUnknown),
         Isolation::Remapping => None,
@@ -421,6 +432,21 @@ fn admit(dev: Device) -> Result<Admitted, Refusal> {
         domain_root: 0,
         arena,
     })
+}
+
+#[cfg(feature = "neo-test-audio-hda-admit-fail")]
+const DEBUG_ISOLATION_NONE: u8 = 0xff;
+#[cfg(feature = "neo-test-audio-hda-admit-fail")]
+static DEBUG_ISOLATION: AtomicU8 = AtomicU8::new(DEBUG_ISOLATION_NONE);
+
+/// Make admission see `isolation` instead of the machine's state (`None`
+/// restores it). The admit-fail cell only.
+#[cfg(feature = "neo-test-audio-hda-admit-fail")]
+pub fn debug_force_isolation(isolation: Option<crate::drivers::dma_isolation_logic::Isolation>) {
+    DEBUG_ISOLATION.store(
+        isolation.map_or(DEBUG_ISOLATION_NONE, |i| i.code()),
+        Ordering::Release,
+    );
 }
 
 /// The single place this driver sets Bus Master Enable. It cannot be called
@@ -537,6 +563,16 @@ impl Controller {
                         self.quarantine(stage.label());
                         return Err(first);
                     }
+                }
+                // Depak #157 note 2: a late answer to the abandoned verb
+                // must not complete the resent one. Fence with the codec's
+                // known vendor id first (once it has been read).
+                let cad = (word >> 28) as u8;
+                if let Some(vendor) = self.codecs.iter().find(|c| c.cad == cad).map(|c| c.vendor)
+                    && let Err(e) = logic::fence(&mut bus, &mut self.transport, cad, vendor)
+                {
+                    self.quarantine(Stage::Verb(e).label());
+                    return Err(e);
                 }
                 let second = logic::send_verb(&mut bus, &mut self.transport, word);
                 if let Err(again) = second
@@ -1244,16 +1280,24 @@ impl Controller {
         })
     }
 
-    /// Program the output descriptor (stopped) with the fenced list.
-    fn program_stream(&mut self, play: &Playback) -> Result<(), Stage> {
+    /// Program the output descriptor (stopped) with the fenced list. The
+    /// list's whole span (every entry the controller will fetch, not just
+    /// its base) is fenced again here, and only that fenced address reaches
+    /// the controller (Depak #157 note 1).
+    fn program_stream(&mut self, play: &Playback, bdl: FencedDmaAddr) -> Result<(), Stage> {
+        let geometry = logic::BdlGeometry {
+            cbl: PCM_BYTES as u32,
+            lvi: (PERIODS - 1) as u16,
+        };
+        let list_bytes = (geometry.lvi as u64 + 1) * 16;
+        let Ok(whole) = dma_arena::fence(bdl.phys(), list_bytes) else {
+            return Err(Stage::StreamSetupInvalid);
+        };
         let setup = logic::StreamSetup {
             tag: STREAM_TAG,
             format: STREAM_FORMAT,
-            geometry: logic::BdlGeometry {
-                cbl: PCM_BYTES as u32,
-                lvi: (PERIODS - 1) as u16,
-            },
-            bdl_base: self.bdl_addr.phys(),
+            geometry,
+            bdl_base: whole.phys(),
         };
         logic::stream_program(&mut RegsOnly(self.regs), play.sd, setup, self.gcap.ok64)
     }
@@ -1482,7 +1526,7 @@ pub fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
                 return Err(CallError::NoDevice);
             }
         }
-        ctrl.program_stream(&play)
+        ctrl.program_stream(&play, ctrl.bdl_addr)
             .map_err(|_| CallError::NoDevice)?;
         let obj = Arc::new(AudioStream::new());
         play.slot = Some(Slot {
@@ -1564,7 +1608,7 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
             }
             slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
             // The descriptor was reset at open or by the last stop.
-            if ctrl.program_stream(play).is_err() {
+            if ctrl.program_stream(play, ctrl.bdl_addr).is_err() {
                 if let Some(slot) = play.slot.as_mut() {
                     slot.queue.fail();
                 }

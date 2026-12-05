@@ -491,7 +491,13 @@ pub fn send_verb<H: Hw>(hw: &mut H, t: &mut Transport, word: u32) -> Result<u32,
     hw.corb_put(slot, word);
     hw.w16(reg::CORBWP, slot);
     t.corb_wp = slot;
+    await_response(hw, t, cad)
+}
 
+/// Wait for the next solicited response from `cad` (one verb outstanding).
+/// Unsolicited entries are counted and skipped; a solicited one from
+/// another codec, an overrun or the deadline invalidates the transport.
+fn await_response<H: Hw>(hw: &mut H, t: &mut Transport, cad: u8) -> Result<u32, VerbError> {
     let mut left = polls(VERB_DEADLINE_US);
     loop {
         let status = hw.r8(reg::RIRBSTS) | hw.take_irq_rirbsts();
@@ -528,6 +534,35 @@ pub fn send_verb<H: Hw>(hw: &mut H, t: &mut Transport, word: u32) -> Result<u32,
         left -= 1;
         hw.delay_us(POLL_STEP_US);
     }
+}
+
+/// Late answers a fence discards before it gives up.
+pub const FENCE_STALE_MAX: u32 = 4;
+
+/// After a ring restart, re-synchronise with codec `cad` before any real
+/// verb: HDA responses carry no tag, so a late answer to a verb abandoned
+/// before the restart would otherwise complete the next verb. Send a verb
+/// whose answer is known (the codec's vendor id, read at bring-up) and
+/// discard solicited answers until it arrives, at most `FENCE_STALE_MAX`
+/// of them (counted in `t.stray`). A codec answers in order, so everything
+/// before the known answer is stale. Anything else invalidates the
+/// transport.
+pub fn fence<H: Hw>(hw: &mut H, t: &mut Transport, cad: u8, vendor: u32) -> Result<(), VerbError> {
+    let Some(word) = verb12(cad, 0, VERB_GET_PARAMETER, PARAM_VENDOR_ID) else {
+        return Err(VerbError::BadField);
+    };
+    let mut answer = send_verb(hw, t, word)?;
+    let mut stale = 0;
+    while answer != vendor {
+        if stale == FENCE_STALE_MAX {
+            t.invalid = true;
+            return Err(VerbError::Unexpected);
+        }
+        stale += 1;
+        t.stray += 1;
+        answer = await_response(hw, t, cad)?;
+    }
+    Ok(())
 }
 
 /// With no verb outstanding, consume whatever the RIRB holds: unsolicited
