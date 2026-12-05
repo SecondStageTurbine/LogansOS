@@ -112,7 +112,6 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 | 509 | Prometheus (J.c.'s local Qwen) | Backlog B-4, AMD-Vi research | waiting for J.c. to start it |
 | 510 | Prometheus | Backlog B-1/B-2, mail and news research | after 509 |
 
-| 511 | Jarvis | #172 BE211 groundwork code review | queued |
 | 512 | Dexter | #172 identity probe safety read | queued |
 
 Relays 441-508 returned and are banked; the relay queue has each verdict.
@@ -133,7 +132,7 @@ Dispatch the next the moment the previous lands:
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
 | #171 | OT-123 machine-wide device-isolation state (Seat K) | `b99b0336` | **Cleared** (Atlas 505, Chad 506). Lands when its full tier (run 47461660845) is green; before #157. |
-| #172 | OT-131 BE211 groundwork (Seat R) | `8e0db9cf` | 4 shards green (run 47456616524). **Relays 511** (Jarvis) and **512** (Dexter, probe safety). Finding: today's DMA arena (128 pages, taken by xHCI) can't hold this driver (boot image 293 pages, peak about 1,077): a design item for the driver rung. |
+| #172 | OT-131 BE211 groundwork (Seat R) | `8e0db9cf` | **Fixing** (Jarvis 511): the probe's COMMAND write must not clear PCI status bits; validate the whole embedded PNVM stream; the DMA counts as conditional until justified. Dexter 512 (probe safety) still out. |
 | #175 | OT-131 the pinned Intel BE211 firmware (Seat R) | `e8fde2cc` | PM-verified: the SHA-256 matches the fact-check's independent fetch; full licence, provenance, nothing loads it yet. Quick tier: lands in a shared batch with #142 and #163. |
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
 | #168, #169, #170 | OT-123 EHCI E1, E2, E3 (Seat K) | `8f817dfb`, `e586cbf9`, `20da8276` | E1: **fixing, substantial** (Atlas 507; Depak 508 bounced on containment: out-of-fence qTD page pointers, no halt on host-system-error or failure, a queue head freed while still linked, the isolation state not consulted). E2/E3 rebase after. |
