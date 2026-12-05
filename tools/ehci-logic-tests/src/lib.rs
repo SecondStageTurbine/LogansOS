@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Host KATs for `kernel/src/drivers/usb/ehci_logic.rs` (OT-123 E1).
+//!
+//! The real module is mounted through `#[path]`, so these tests exercise the
+//! exact code the kernel runs. Every expected word is laid out by hand from
+//! the register and structure tables in two BSD-2-Clause headers, fetched raw
+//! (NetBSD `sys/dev/usb/ehcireg.h`, trunk `9bb4f1d9e9dc`; FreeBSD
+//! `sys/dev/usb/controller/ehcireg.h` and `ehci.h`, main `b82b4c2fab47`),
+//! not computed from the code under test. The bit arithmetic is written out
+//! next to each value.
+
+#![allow(dead_code)]
+
+#[path = "../../../kernel/src/drivers/usb/ehci_logic.rs"]
+mod ehci_logic;
+
+#[cfg(test)]
+mod tests {
+    use super::ehci_logic::*;
+
+    #[test]
+    fn register_offsets_and_bits() {
+        assert_eq!(
+            [OP_USBCMD, OP_USBSTS, OP_USBINTR, OP_FRINDEX],
+            [0x00, 0x04, 0x08, 0x0c]
+        );
+        assert_eq!(
+            [
+                OP_CTRLDSSEGMENT,
+                OP_PERIODICLISTBASE,
+                OP_ASYNCLISTADDR,
+                OP_CONFIGFLAG
+            ],
+            [0x10, 0x14, 0x18, 0x40]
+        );
+        // Ports are 1-based: port 1 right after CONFIGFLAG.
+        assert_eq!(op_portsc(1), 0x44);
+        assert_eq!(op_portsc(4), 0x50);
+        assert_eq!(
+            [CMD_RS, CMD_HCRESET, CMD_PSE, CMD_ASE, CMD_IAAD],
+            [0x1, 0x2, 0x10, 0x20, 0x40]
+        );
+        assert_eq!(CMD_ITC_8, 0x0008_0000);
+        assert_eq!([STS_HCH, STS_PSS, STS_ASS], [0x1000, 0x4000, 0x8000]);
+        // INT | ERRINT | PCD | HSE | IAA = 0x01 | 0x02 | 0x04 | 0x10 | 0x20.
+        assert_eq!(INTR_ENABLE, 0x37);
+        assert_eq!(
+            [PS_CS, PS_CSC, PS_PE, PS_PEC, PS_OCC],
+            [0x1, 0x2, 0x4, 0x8, 0x20]
+        );
+        assert_eq!([PS_PR, PS_PP, PS_PO], [0x100, 0x1000, 0x2000]);
+        assert_eq!(
+            [LEGSUP_BIOS_OWNED, LEGSUP_OS_OWNED],
+            [0x0001_0000, 0x0100_0000]
+        );
+    }
+
+    #[test]
+    fn capability_params() {
+        // 0x14: N_PORTS = 4, PPC (bit 4) set, N_CC (15:12) = 0.
+        assert_eq!(
+            hcs_params(0x0000_0014),
+            HcsParams {
+                ports: 4,
+                port_power_control: true,
+                companions: 0
+            }
+        );
+        // 0x0010_3206: N_PORTS = 6, bit 4 clear, N_CC = 3.
+        assert_eq!(
+            hcs_params(0x0010_3206),
+            HcsParams {
+                ports: 6,
+                port_power_control: false,
+                companions: 3
+            }
+        );
+        // 0xA006: bit 0 clear, EECP (15:8) = 0xA0.
+        assert_eq!(
+            hcc_params(0x0000_A006),
+            HccParams {
+                addr64: false,
+                eecp: 0xa0
+            }
+        );
+        assert_eq!(
+            hcc_params(0x0000_6871),
+            HccParams {
+                addr64: true,
+                eecp: 0x68
+            }
+        );
+    }
+
+    #[test]
+    fn portsc_writes_never_clear_a_change_by_accident() {
+        // Read 0x100B = PP 0x1000 | PEC 0x8 | CSC 0x2 | CS 0x1.
+        // Set PR, clear PE, ack nothing: change bits written as 0.
+        // 0x100B & !0x2A = 0x1001; | 0x100 = 0x1101; & !0x4 = 0x1101.
+        assert_eq!(portsc_write(0x100B, PS_PR, PS_PE, 0), 0x1101);
+        // Ack only CSC: 0x1001 | 0x2 = 0x1003 (PEC stays pending).
+        assert_eq!(portsc_write(0x100B, 0, 0, PS_CSC), 0x1003);
+        // An ack outside the change bits is ignored.
+        assert_eq!(portsc_write(0x1001, 0, 0, PS_PE), 0x1001);
+    }
+
+    #[test]
+    fn port_states() {
+        assert_eq!(port_state(0x0000_1000), PortState::Empty);
+        // CS, line state 00 (SE0): connected, not reset yet.
+        assert_eq!(port_state(0x0000_1001), PortState::Connected);
+        // CS, line state 01 (K): low speed, which EHCI can't drive.
+        assert_eq!(port_state(0x0000_1401), PortState::LowSpeed);
+        // CS | PE: a high-speed device after reset.
+        assert_eq!(port_state(0x0000_1005), PortState::Enabled);
+    }
+
+    /// Trap E1: no frame-list entry may be a bare terminate.
+    #[test]
+    fn every_frame_list_entry_points_at_the_dummy_qh() {
+        assert_eq!(link_qh(0x1234_5680), 0x1234_5682);
+        let mut list = [0u32; FRAME_LIST_ENTRIES];
+        fill_frame_list(&mut list, 0x0010_0040);
+        assert!(list.iter().all(|&e| e == 0x0010_0042));
+        assert!(list.iter().all(|&e| e & LINK_TERMINATE == 0));
+        assert_eq!(list.len(), 1024);
+    }
+
+    #[test]
+    fn qtd_tokens() {
+        // SETUP, 8 bytes, toggle 0, no IOC:
+        // 8 << 16 = 0x0008_0000 | CERR 3 << 10 = 0xC00 | PID 2 << 8 = 0x200
+        // | active 0x80 = 0x0008_0E80.
+        assert_eq!(qtd_token(Pid::Setup, 8, false, false), 0x0008_0E80);
+        // IN, 512 bytes, toggle 1, IOC:
+        // 0x8000_0000 | 0x0200_0000 | 0x8000 | 0xC00 | 0x100 | 0x80.
+        assert_eq!(qtd_token(Pid::In, 512, true, true), 0x8200_8D80);
+        // OUT, 0 bytes (a status stage), toggle 1, IOC: 0x8000_8C80.
+        assert_eq!(qtd_token(Pid::Out, 0, true, true), 0x8000_8C80);
+        assert_eq!(qtd_residue(0x0100_0D00), 0x100);
+    }
+
+    #[test]
+    fn qtd_completions_in_the_neutral_numbering() {
+        // Still active.
+        assert_eq!(qtd_completion(0x0008_0E80, 8), None);
+        // Retired, residue 0: success (1).
+        assert_eq!(qtd_completion(0x0000_0D00, 512), Some(1));
+        // Retired, 256 of 512 left: short packet (13).
+        assert_eq!(qtd_completion(0x0100_0D00, 512), Some(13));
+        // A zero-length transfer is never short.
+        assert_eq!(qtd_completion(0x0000_0D00, 0), Some(1));
+        // Halted with no error bit: STALL (6).
+        assert_eq!(qtd_completion(0x0000_0D40, 64), Some(6));
+        // Halted + babble 0x10: 3. Halted + buffer error 0x20: 2.
+        assert_eq!(qtd_completion(0x0000_0D50, 64), Some(3));
+        assert_eq!(qtd_completion(0x0000_0D60, 64), Some(2));
+        // Halted + transaction error 0x08, error counter run down to 0: 4.
+        assert_eq!(qtd_completion(0x0000_0148, 64), Some(4));
+    }
+
+    #[test]
+    fn qh_endpoint_characteristics() {
+        // High-speed bulk: address 5, endpoint 2, DTC, MPS 512, NAK reload 4.
+        // 5 | 2 << 8 = 0x200 | 2 << 12 = 0x2000 | DTC 0x4000
+        // | 512 << 16 = 0x0200_0000 | 4 << 28 = 0x4000_0000 = 0x4200_6205.
+        let bulk = EndpointChars {
+            address: 5,
+            endpoint: 2,
+            speed: Eps::High,
+            toggle_from_qtd: true,
+            head_of_list: false,
+            max_packet: 512,
+            nak_reload: 4,
+        };
+        assert_eq!(qh_chars(bulk), 0x4200_6205);
+        // High-speed EP0 at address 0, head of the async list, MPS 64:
+        // 0x2000 | 0x4000 | 0x8000 | 64 << 16 = 0x0040_0000 | 0x4000_0000.
+        // No control bit: it is set only for non-high-speed control.
+        let ep0 = EndpointChars {
+            address: 0,
+            endpoint: 0,
+            speed: Eps::High,
+            toggle_from_qtd: true,
+            head_of_list: true,
+            max_packet: 64,
+            nak_reload: 4,
+        };
+        assert_eq!(qh_chars(ep0), 0x4040_E000);
+        // Full-speed EP0 at address 3, MPS 8, no NAK reload (E3 shape):
+        // 3 | 0 << 12 | 0x4000 | 8 << 16 = 0x0008_0000 | control 1 << 27.
+        let fs = EndpointChars {
+            address: 3,
+            endpoint: 0,
+            speed: Eps::Full,
+            toggle_from_qtd: true,
+            head_of_list: false,
+            max_packet: 8,
+            nak_reload: 0,
+        };
+        assert_eq!(qh_chars(fs), 0x0808_4003);
+    }
+
+    #[test]
+    fn qh_endpoint_capabilities() {
+        // High-speed interrupt, microframe 0, no hub: S-mask 1, mult 1 << 30.
+        assert_eq!(qh_caps(HS_INTERRUPT_SMASK, 0, 0, 0), 0x4000_0001);
+        // Split shape (E3): S-mask 0x01, C-mask 0x1C, hub 2, port 1:
+        // 1 | 0x1C << 8 | 2 << 16 = 0x2_0000 | 1 << 23 = 0x80_0000 | 1 << 30.
+        assert_eq!(qh_caps(0x01, 0x1c, 2, 1), 0x4082_1C01);
+    }
+
+    #[test]
+    fn structure_offsets_and_buffer_pages() {
+        assert_eq!(
+            [QH_HLINK, QH_CHARS, QH_CAPS, QH_CUR_QTD, QH_OVERLAY],
+            [0, 4, 8, 0xc, 0x10]
+        );
+        assert_eq!(
+            [QTD_NEXT, QTD_ALT_NEXT, QTD_TOKEN, QTD_BUFFER0],
+            [0, 4, 8, 0xc]
+        );
+        // Page 0 carries the offset; each later word is a page boundary the
+        // transfer reaches, and words for pages it doesn't reach are 0.
+        // 0x0012_3456 is 0x456 into its page: 0x1000 - 0x456 = 0xbaa bytes
+        // fit page 0.
+        assert_eq!(
+            qtd_buffers(0x0012_3456, 0xbaa),
+            Some([0x0012_3456, 0, 0, 0, 0])
+        );
+        // One byte more crosses into 0x0012_4000.
+        assert_eq!(
+            qtd_buffers(0x0012_3456, 0xbab),
+            Some([0x0012_3456, 0x0012_4000, 0, 0, 0])
+        );
+        // The most a qTD reaches from this offset: 0x5000 - 0x456 = 0x4baa
+        // bytes, every page.
+        assert_eq!(
+            qtd_buffers(0x0012_3456, 0x4baa),
+            Some([
+                0x0012_3456,
+                0x0012_4000,
+                0x0012_5000,
+                0x0012_6000,
+                0x0012_7000
+            ])
+        );
+        assert_eq!(qtd_buffers(0x0012_3456, 0x4bab), None);
+        // Zero length (a status stage): page 0 only.
+        assert_eq!(qtd_buffers(0x0012_3000, 0), Some([0x0012_3000, 0, 0, 0, 0]));
+        // Review 508's case: 8 bytes in the arena's last page (0x7f000 into a
+        // 128-page arena at 0x7f80_0000) name that page only, never
+        // 0x7f88_0000 and beyond.
+        assert_eq!(qtd_buffers(0x7f87_f000, 8), Some([0x7f87_f000, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn a_transfer_stays_inside_its_fenced_buffer() {
+        // Review 508 on #168: a FencedDmaAddr of 8 bytes in the arena's last
+        // page; submit(addr, 4096) must be refused, submit(addr, 8) names
+        // that page only.
+        assert_eq!(transfer_buffers(8, 0x7f87_f000, 4096), None);
+        assert_eq!(
+            transfer_buffers(8, 0x7f87_f000, 8),
+            Some([0x7f87_f000, 0, 0, 0, 0])
+        );
+        // Exactly the fenced length is allowed; one byte more is not.
+        assert_eq!(
+            transfer_buffers(0x1000, 0x0012_3000, 0x1000),
+            Some([0x0012_3000, 0, 0, 0, 0])
+        );
+        assert_eq!(transfer_buffers(0x1000, 0x0012_3000, 0x1001), None);
+        // A fenced buffer bigger than a qTD's reach still caps at five pages.
+        assert_eq!(transfer_buffers(0x10000, 0x0012_3000, 0x5001), None);
+    }
+
+    #[test]
+    fn sixty_four_bit_layout() {
+        // qtd_next, qtd_altnext, qtd_status, buffer[5], buffer_hi[5]:
+        // 3 + 5 = 8 dwords = 0x20 before the high words; 13 dwords = 0x34.
+        assert_eq!(QTD_BUFFER_HI0, 0x20);
+        assert_eq!(QTD_BYTES_64, 0x34);
+        // A QH: link, endp, endphub, curqtd (0x10), then the overlay qTD.
+        assert_eq!(QH_BYTES_64, 0x44);
+        // The qTD ring starts past it, 64-byte aligned (review 508: at 0x40
+        // the overlay's last high word, 0x40-0x43, was qTD 0's next pointer).
+        assert_eq!(QH_PAGE_QTD_BASE, 0x80);
+        assert_eq!(QH_PAGE_QTD_STRIDE, 0x40);
+        const { assert!(QH_BYTES_64 <= QH_PAGE_QTD_BASE) };
+    }
+
+    /// Trap E6: the controller must reach the whole arena.
+    #[test]
+    fn arena_addressing() {
+        // A 512 KiB arena at 0x7F80_0000 ends at 0x7FFF_FFFF: low.
+        assert_eq!(
+            addressing(0x7f80_0000, 0x8_0000, false),
+            Ok(Addressing::Low)
+        );
+        // Ending exactly at 4 GiB - 1 is still low.
+        assert_eq!(
+            addressing(0xfff8_0000, 0x8_0000, false),
+            Ok(Addressing::Low)
+        );
+        // At 0x1_2000_0000 (6 GB machine, high allocation): 32-bit refuses,
+        // a 64-bit controller takes segment 1.
+        assert_eq!(
+            addressing(0x1_2000_0000, 0x8_0000, false),
+            Err(AddressingRefusal::AboveFourGib)
+        );
+        assert_eq!(
+            addressing(0x1_2000_0000, 0x8_0000, true),
+            Ok(Addressing::Segment(1))
+        );
+        // Straddling 4 GiB: 0xFFFC_0000 + 0x8_0000 ends at 0x1_0003_FFFF.
+        assert_eq!(
+            addressing(0xfffc_0000, 0x8_0000, true),
+            Err(AddressingRefusal::SpansSegments)
+        );
+    }
+
+    #[test]
+    fn ehci_slot_ids_stay_clear_of_xhci_slots() {
+        // 0x80 | 0 << 6 | 1 = 0x81; 0x80 | 1 << 6 | 63 = 0xFF.
+        assert_eq!(host_slot_id(0, 1), 0x81);
+        assert_eq!(host_slot_id(0, 63), 0xbf);
+        assert_eq!(host_slot_id(1, 1), 0xc1);
+        assert_eq!(host_slot_id(1, 63), 0xff);
+    }
+}
+
+/// A scripted EHCI controller for the bring-up KATs. It models only what the
+/// sequence depends on: HCHalted follows RS (when `obeys_rs`; RS = 0 is ignored when
+/// `ignores_stop`), HCRESET
+/// clears itself (when `resets`), ASS/PSS follow ASE/PSE (when `schedules`),
+/// and PORTSC.PR clears and the port enables (per the port fields). Waits
+/// and delays take no time: each wait reads the register once, after the
+/// writes it follows have taken effect.
+#[cfg(test)]
+struct Fake {
+    usbcmd: u32,
+    usbsts: u32,
+    portsc: u32,
+    obeys_rs: bool,
+    ignores_stop: bool,
+    resets: bool,
+    schedules: bool,
+    pr_clears: bool,
+    high_speed: bool,
+    /// Status bits that stay set whatever the command says.
+    sticky_status: u32,
+    writes: Vec<(usize, u32)>,
+}
+
+#[cfg(test)]
+impl Fake {
+    /// A controller the BIOS left running with both schedules on.
+    fn running() -> Self {
+        Fake {
+            usbcmd: 0x0008_0031,
+            usbsts: 0x0000_c000,
+            portsc: 0x0000_1003, // PP | CSC | CS
+            obeys_rs: true,
+            ignores_stop: false,
+            resets: true,
+            schedules: true,
+            pr_clears: true,
+            high_speed: true,
+            sticky_status: 0,
+            writes: Vec::new(),
+        }
+    }
+    fn settle(&mut self) {
+        use ehci_logic::*;
+        let rs = self.usbcmd & CMD_RS != 0;
+        if self.obeys_rs {
+            if rs {
+                self.usbsts &= !STS_HCH;
+            } else if !self.ignores_stop {
+                self.usbsts |= STS_HCH;
+            }
+        }
+        let running = self.usbsts & STS_HCH == 0;
+        for (cmd, sts) in [(CMD_ASE, STS_ASS), (CMD_PSE, STS_PSS)] {
+            if self.usbcmd & cmd != 0 && running && self.schedules {
+                self.usbsts |= sts;
+            } else if self.usbcmd & cmd == 0 || !running {
+                self.usbsts &= !sts;
+            }
+        }
+        self.usbsts |= self.sticky_status;
+    }
+}
+
+#[cfg(test)]
+impl ehci_logic::OpRegs for Fake {
+    fn read(&mut self, offset: usize) -> u32 {
+        match offset {
+            ehci_logic::OP_USBCMD => self.usbcmd,
+            ehci_logic::OP_USBSTS => self.usbsts,
+            0x44 => self.portsc,
+            _ => panic!("unexpected read {offset:#x}"),
+        }
+    }
+    fn write(&mut self, offset: usize, value: u32) {
+        use ehci_logic::*;
+        self.writes.push((offset, value));
+        match offset {
+            OP_USBCMD => {
+                self.usbcmd = value;
+                if value & CMD_HCRESET != 0 && self.resets {
+                    // Reset: every command bit back to its default (ITC 8),
+                    // halted, schedules off.
+                    self.usbcmd = 0x0008_0000;
+                    self.usbsts = STS_HCH;
+                }
+            }
+            0x44 => {
+                // Change bits are write-1-to-clear; PR and PE as written,
+                // except that PR clears itself and enables a high-speed port.
+                let ack = value & PS_CHANGE_MASK;
+                let mut v = (self.portsc & !ack & PS_CHANGE_MASK) | (value & !PS_CHANGE_MASK);
+                if value & PS_PR == 0 && self.portsc & PS_PR != 0 {
+                    if self.pr_clears {
+                        if self.high_speed {
+                            v |= PS_PE;
+                        }
+                    } else {
+                        v |= PS_PR;
+                    }
+                }
+                self.portsc = v;
+            }
+            _ => panic!("unexpected write {offset:#x}"),
+        }
+        self.settle();
+    }
+    fn wait(&mut self, _ms: u64, offset: usize, mask: u32, want: u32) -> bool {
+        self.read(offset) & mask == want
+    }
+    fn delay(&mut self, _ms: u64) {}
+}
+
+#[cfg(test)]
+mod bring_up {
+    use super::Fake;
+    use super::ehci_logic::*;
+
+    /// Halted, by the registers: RS, ASE and PSE all clear in USBCMD and
+    /// HCHalted (bit 12, 0x1000) set in USBSTS.
+    fn left_halted(f: &Fake) -> bool {
+        f.usbcmd & 0x31 == 0 && f.usbsts & 0x1000 != 0
+    }
+
+    #[test]
+    fn success_writes_the_hand_laid_command_words() {
+        let mut f = Fake::running();
+        assert_eq!(halt_and_reset(&mut f), Ok(()));
+        assert_eq!(start(&mut f), Ok(()));
+        // 0x0008_0031 & !0x31 = 0x0008_0000 (stop);
+        // 0x0000_0002 (HCRESET alone);
+        // 0x0008_0001 (ITC = 8 in bits 23:16, RS);
+        // 0x0008_0031 (+ ASE bit 5, PSE bit 4).
+        assert_eq!(
+            f.writes,
+            [
+                (0x00, 0x0008_0000),
+                (0x00, 0x0000_0002),
+                (0x00, 0x0008_0001),
+                (0x00, 0x0008_0031),
+            ]
+        );
+        // Running, both schedules confirmed: HCH clear, ASS (bit 15) and
+        // PSS (bit 14) set.
+        assert_eq!(f.usbsts & 0xd000, 0xc000);
+    }
+
+    #[test]
+    fn would_not_halt_before_reset_is_reported_unconfirmed() {
+        let mut f = Fake::running();
+        f.obeys_rs = false;
+        let e = halt_and_reset(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Halt,
+                halted: false
+            }
+        );
+        // Never reset a controller that hasn't halted: one write, the stop.
+        assert_eq!(f.writes, [(0x00, 0x0008_0000)]);
+        assert_eq!(e.message(), "controller would not halt");
+    }
+
+    #[test]
+    fn reset_timeout_stops_and_confirms_the_halt() {
+        let mut f = Fake::running();
+        f.resets = false;
+        let e = halt_and_reset(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Reset,
+                halted: true
+            }
+        );
+        assert!(left_halted(&f));
+        assert_eq!(e.message(), "controller reset timed out; left halted");
+    }
+
+    #[test]
+    fn would_not_run_stops_again() {
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        // RS accepted, but HCHalted never clears.
+        f.obeys_rs = false;
+        let e = start(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Run,
+                halted: true
+            }
+        );
+        // The last write takes RS back off: 0x0008_0001 & !0x31.
+        assert_eq!(f.writes.last(), Some(&(0x00, 0x0008_0000)));
+        assert!(left_halted(&f));
+    }
+
+    #[test]
+    fn schedules_that_never_start_leave_the_controller_halted() {
+        // Atlas's case on #168: RS accepted, HCH clears, PSS never asserts.
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        f.schedules = false;
+        let e = start(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Schedules,
+                halted: true
+            }
+        );
+        // The stop clears RS, ASE and PSE in one write: 0x0008_0031 & !0x31.
+        assert_eq!(f.writes.last(), Some(&(0x00, 0x0008_0000)));
+        assert!(left_halted(&f));
+        assert_eq!(e.message(), "schedules would not start; left halted");
+    }
+
+    #[test]
+    fn a_stop_that_never_halts_is_reported_unconfirmed() {
+        // Runs, schedules never start, and RS = 0 is then ignored: the
+        // command bits are still cleared, and the refusal says the halt was
+        // not confirmed.
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        f.schedules = false;
+        f.ignores_stop = true;
+        let e = start(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            StartFailure {
+                step: StartStep::Schedules,
+                halted: false
+            }
+        );
+        assert_eq!(f.usbcmd & 0x31, 0);
+        assert_eq!(f.usbsts & 0x1000, 0);
+        assert_eq!(e.message(), "schedules would not start; halt not confirmed");
+    }
+
+    #[test]
+    fn pause_and_resume_each_schedule() {
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        start(&mut f).unwrap();
+        f.writes.clear();
+        // Async: ASE (bit 5) off -> 0x0008_0011; ASS (bit 15) follows.
+        assert!(pause(&mut f, Schedule::Async));
+        assert_eq!(f.usbsts & 0x8000, 0);
+        assert!(resume(&mut f, Schedule::Async));
+        assert_eq!(f.usbsts & 0x8000, 0x8000);
+        // Periodic: PSE (bit 4) off -> 0x0008_0021; PSS (bit 14) follows.
+        assert!(pause(&mut f, Schedule::Periodic));
+        assert_eq!(f.usbsts & 0x4000, 0);
+        assert!(resume(&mut f, Schedule::Periodic));
+        assert_eq!(
+            f.writes,
+            [
+                (0x00, 0x0008_0011),
+                (0x00, 0x0008_0031),
+                (0x00, 0x0008_0021),
+                (0x00, 0x0008_0031),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_schedule_that_wont_pause_is_reported() {
+        let mut f = Fake::running();
+        halt_and_reset(&mut f).unwrap();
+        start(&mut f).unwrap();
+        // ASS stuck at 1 after ASE is cleared: the caller must not touch the
+        // descriptors.
+        f.sticky_status = 0x8000;
+        assert!(!pause(&mut f, Schedule::Async));
+    }
+
+    #[test]
+    fn failed_reads_hse_and_a_self_halt() {
+        // Running with both schedules: 0xc000. HSE is bit 4 (0x10), HCHalted
+        // bit 12 (0x1000).
+        assert!(!failed(0x0000_c000));
+        assert!(failed(0x0000_c010));
+        assert!(failed(0x0000_1000));
+        // The other interrupt bits (USBINT, ERRINT, PCD, FLR, IAA) are not
+        // failures.
+        assert!(!failed(0x0000_c02f));
+    }
+
+    #[test]
+    fn port_reset_outcomes() {
+        // High speed: PR on with PE off and every change bit acked, then PR
+        // off. From 0x1003 (PP bit 12 | CSC bit 1 | CS bit 0): change bits
+        // dropped -> 0x1001; PR (bit 8) set -> 0x1101; the three change bits
+        // written 1 to clear (CSC 0x02 | PEC 0x08 | OCC 0x20 = 0x2a) ->
+        // 0x112b. Then PR off, change bits written 0 -> 0x1001.
+        let mut f = Fake::running();
+        assert_eq!(reset_port(&mut f, 1), PortReset::Enabled);
+        assert_eq!(f.writes, [(0x44, 0x0000_112b), (0x44, 0x0000_1001)]);
+
+        let mut f = Fake::running();
+        f.high_speed = false;
+        assert_eq!(reset_port(&mut f, 1), PortReset::NotEnabled);
+
+        // PR stuck at 1: the port is skipped, never enumerated.
+        let mut f = Fake::running();
+        f.pr_clears = false;
+        assert_eq!(reset_port(&mut f, 1), PortReset::Stuck);
+    }
+}

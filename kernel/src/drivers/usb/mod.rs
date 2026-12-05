@@ -6,7 +6,8 @@
 //!
 //! The claim contract (BUILD-B): a registered class driver is offered every
 //! newly enumerated device. `probe` is a pure descriptor match; on a match,
-//! `bind` receives the live [`xhci::ClaimedDevice`] — claiming it keeps the
+//! `bind` receives the live [`host::Claimed`] (the host-neutral seam over
+//! [`xhci::ClaimedDevice`], OT-123 E0) — claiming it keeps the
 //! slot, rings, and contexts alive for the driver's lifetime. A declined or
 //! unprobed device takes the BUILD-A path bit-for-bit: census, then
 //! teardown (DCBAA entry zeroed before the backing context drops). The
@@ -39,12 +40,19 @@ pub mod boot_eth0;
 #[cfg(feature = "boot-eth0")]
 pub mod boot_eth0_logic;
 pub mod cdc_ecm;
+// OT-123 E1: the EHCI register map and structure encodings (pure, host-tested).
+#[cfg(feature = "usb-ehci")]
+pub mod ehci;
+#[cfg(feature = "usb-ehci")]
+pub mod ehci_logic;
 #[cfg(feature = "usb-hid")]
 pub mod hid_keyboard;
 #[cfg(feature = "usb-hid")]
 pub mod hid_logic;
 #[cfg(feature = "usb-hid-mouse")]
 pub mod hid_mouse;
+// OT-123 E0: the host-controller-neutral seam the class drivers program against.
+pub mod host;
 // L3u: USB mass storage (Bulk-Only Transport + SCSI), read-only.
 #[cfg(feature = "usb-storage")]
 pub mod msc;
@@ -136,11 +144,7 @@ pub trait UsbClassDriver: Send + Sync {
     fn probe(&self, device: &UsbDevice) -> bool;
     // clippy-bank: oversized ClaimedDevice errors are a CB-4 USB error-type refactor.
     #[allow(clippy::result_large_err)]
-    fn bind(
-        &self,
-        device: &Arc<UsbDevice>,
-        claimed: xhci::ClaimedDevice,
-    ) -> Result<(), xhci::ClaimedDevice> {
+    fn bind(&self, device: &Arc<UsbDevice>, claimed: host::Claimed) -> Result<(), host::Claimed> {
         let _ = device;
         Err(claimed)
     }
@@ -234,10 +238,7 @@ pub fn register_class_driver(driver: Arc<dyn UsbClassDriver>) {
 /// and offer it to the registered class drivers. Returns the claimed-slot
 /// state back to the caller when NO driver kept it — the caller then runs
 /// the BUILD-A teardown. Returning `None` means a driver owns the slot now.
-pub(crate) fn offer_device(
-    device: UsbDevice,
-    claimed: xhci::ClaimedDevice,
-) -> Option<xhci::ClaimedDevice> {
+pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<host::Claimed> {
     let mut line = String::new();
     use core::fmt::Write as _;
     let _ = write!(
@@ -253,6 +254,12 @@ pub(crate) fn offer_device(
         device.protocol,
         device.configurations.len(),
     );
+    // The device's place on the bus as the host seam carries it (review 485).
+    let link = claimed.link(device.speed);
+    let _ = write!(line, " address={}", link.address);
+    if let Some(tt) = link.tt {
+        let _ = write!(line, " tt={}:{}", tt.hub, tt.port);
+    }
     crate::serial_println!("{}", line);
     crate::log::flush();
 
@@ -342,6 +349,9 @@ pub fn init() {
     #[cfg(feature = "mt7601u")]
     mt7601u::init();
     xhci::init();
+    // OT-123 E1: the EHCI controllers (the 80E3's USB 2.0 sockets).
+    #[cfg(feature = "usb-ehci")]
+    ehci::init();
     // F11 S4: the setup menu's Network gate boots the product's bring-up too
     // (`neo-test-setup-net-boot`: its page reads the lease this takes).
     #[cfg(all(

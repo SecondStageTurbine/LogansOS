@@ -922,14 +922,14 @@ pub fn capability(dev: Device, cap_id: u8) -> Option<u8> {
 }
 
 /// Read a 32-bit config register of `dev` (the I2C-HID touchpad's raw BAR
-/// dwords across its D3hot -> D0 transition).
-#[cfg(feature = "i2c-hid-touchpad")]
+/// dwords across its D3hot -> D0 transition; EHCI's USBLEGSUP handoff).
+#[cfg(any(feature = "i2c-hid-touchpad", feature = "usb-ehci"))]
 pub fn config_read32(dev: Device, offset: u8) -> u32 {
     config_read_u32(dev.bus, dev.device, dev.function, offset)
 }
 
 /// Write a 32-bit config register of `dev`. See [`config_read32`].
-#[cfg(feature = "i2c-hid-touchpad")]
+#[cfg(any(feature = "i2c-hid-touchpad", feature = "usb-ehci"))]
 pub fn config_write32(dev: Device, offset: u8, value: u32) {
     config_write_u32(dev.bus, dev.device, dev.function, offset, value)
 }
