@@ -35,7 +35,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 
 use spin::Mutex;
 use x86_64::VirtAddr;
@@ -53,10 +53,13 @@ const ARENA_PAGES: u64 = 128;
 const BAR_WINDOW: u32 = 0x1000;
 /// qTDs in each endpoint's ring.
 pub const RING_QTDS: usize = 32;
-/// Where the qTDs start in an endpoint's page, and their stride (64 bytes:
-/// a 64-bit qTD is 52, and no structure may cross a 4 KiB page).
-const QTD_BASE: usize = 0x40;
-const QTD_STRIDE: usize = 0x40;
+/// Where the qTDs start in an endpoint's page, and their stride
+/// (`ehci_logic`: past the 64-bit QH, 64 bytes each).
+const QTD_BASE: usize = logic::QH_PAGE_QTD_BASE;
+const QTD_STRIDE: usize = logic::QH_PAGE_QTD_STRIDE;
+// The QH (with its 64-bit overlay) ends before qTD 0, and the ring fits the page.
+const _: () = assert!(logic::QH_BYTES_64 <= QTD_BASE);
+const _: () = assert!(QTD_BASE + RING_QTDS * QTD_STRIDE <= 4096);
 /// A control transfer's data stage starts here in the device's data page;
 /// the 8-byte SETUP packet is at 0.
 const CONTROL_DATA: usize = 0x100;
@@ -211,10 +214,69 @@ struct Controller {
     /// (trap E1); interrupt queue heads are linked after it.
     dummy: Arc<DmaBuffer>,
     _frame_list: Arc<DmaBuffer>,
+    /// Every page the controller has been given an address in (each linked
+    /// queue head and its qTDs, each control data page). E1 never unlinks
+    /// (trap E10), so these stay allocated for the controller's life: a
+    /// page the controller can still reach is never returned to the arena
+    /// (review 508 on #168). Bounded: port_scan runs once per root port.
+    keep: Vec<Arc<DmaBuffer>>,
     next_address: u8,
 }
 
 static CONTROLLERS: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
+
+/// Controllers stopped after a failure (host system error, a self-halt, or a
+/// schedule that wouldn't pause): nothing more is driven on them.
+static DEAD: [AtomicBool; MAX_CONTROLLERS] = [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
+
+/// Serializes USBCMD read-modify-writes (schedule pause and resume, stop)
+/// across class drivers.
+static CMD_LOCK: Mutex<()> = Mutex::new(());
+
+/// Stop controller `ctrl` for good: clear RS, ASE and PSE, confirm HCHalted
+/// (bounded), mark it dead. Its pages stay kept, so even an unconfirmed halt
+/// never frees memory it can reach.
+fn kill(ctrl: usize, op: VirtAddr, why: &str) {
+    let _cmd = CMD_LOCK.lock();
+    if DEAD[ctrl].swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let halted = logic::stop(&mut Mmio(op));
+    crate::serial_println!(
+        "ehci: controller {} stopped ({}): halted={} sts={:#x} - not driven",
+        ctrl,
+        why,
+        halted,
+        mmio_read32(op, logic::OP_USBSTS)
+    );
+}
+
+/// Whether controller `ctrl` may still be driven. A host system error or a
+/// controller that halted itself kills it here.
+fn healthy(ctrl: usize, op: VirtAddr) -> bool {
+    if DEAD[ctrl].load(Ordering::SeqCst) {
+        return false;
+    }
+    let sts = mmio_read32(op, logic::OP_USBSTS);
+    if logic::failed(sts) {
+        kill(
+            ctrl,
+            op,
+            if sts & logic::STS_HSE != 0 {
+                "host system error"
+            } else {
+                "halted by itself"
+            },
+        );
+        return false;
+    }
+    true
+}
+
+/// Keep `page` for the controller's life (see `Controller::keep`).
+fn keep(ctrl: usize, page: &Arc<DmaBuffer>) {
+    CONTROLLERS.lock()[ctrl].keep.push(page.clone());
+}
 
 /// Bring up every EHCI controller. Called from `usb::init`.
 pub fn init() {
@@ -362,7 +424,16 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
     mmio_write32(op, logic::OP_ASYNCLISTADDR, head_lo);
     // Run, then both schedules, each confirmed (trap E5). A failure stops
     // the controller again: a refused bring-up never leaves it running.
-    logic::start(&mut regs).map_err(|f| refusal(&mut regs, f))?;
+    if let Err(f) = logic::start(&mut regs) {
+        if !f.halted {
+            // The base registers still point at these pages and the halt
+            // was not confirmed: never return them to the arena.
+            core::mem::forget(dummy);
+            core::mem::forget(frame_list);
+            core::mem::forget(async_head);
+        }
+        return Err(refusal(&mut regs, f));
+    }
     // Route every port to this controller (trap E7: no companion to hand
     // anything to when N_CC = 0).
     mmio_write32(op, logic::OP_CONFIGFLAG, logic::CONFIGFLAG_CF);
@@ -387,6 +458,7 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
         async_head,
         dummy,
         _frame_list: frame_list,
+        keep: Vec::new(),
         next_address: 1,
     });
     let index = list.len() - 1;
@@ -446,6 +518,9 @@ struct Queue {
     page: Arc<DmaBuffer>,
     page_addr: FencedDmaAddr,
     seg: Addressing,
+    ctrl: usize,
+    op: VirtAddr,
+    schedule: logic::Schedule,
     /// Next qTD to fill.
     head: usize,
     /// Oldest qTD not yet reported complete.
@@ -455,12 +530,24 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(seg: Addressing, chars: u32, caps: u32) -> Result<Self, &'static str> {
+    fn new(
+        ctrl: usize,
+        schedule: logic::Schedule,
+        chars: u32,
+        caps: u32,
+    ) -> Result<Self, &'static str> {
+        let (seg, op) = {
+            let list = CONTROLLERS.lock();
+            (list[ctrl].seg, list[ctrl].op)
+        };
         let (page, page_addr) = arena_page()?;
         let q = Queue {
             page,
             page_addr,
             seg,
+            ctrl,
+            op,
+            schedule,
             head: 0,
             tail: 0,
             posted: [0; RING_QTDS],
@@ -507,9 +594,9 @@ impl Queue {
         if self.in_flight() >= RING_QTDS - 1 {
             return None;
         }
+        let buffers = logic::qtd_buffers(lo(self.seg, phys), len)?;
         let i = self.head;
         let at = self.qtd_offset(i);
-        let buffers = logic::qtd_buffers(lo(self.seg, phys));
         for (k, b) in buffers.iter().enumerate() {
             dma_write32(&self.page, at + logic::QTD_BUFFER0 + 4 * k, *b);
             dma_write32(&self.page, at + logic::QTD_BUFFER_HI0 + 4 * k, hi(self.seg));
@@ -543,9 +630,23 @@ impl Queue {
         })
     }
 
-    /// Recovery after a halt: drop whatever is queued and restart the queue
-    /// head idle at the next free qTD (data toggle back to 0).
-    fn reset(&mut self) {
+    /// Recovery after a halt or a timeout: drop whatever is queued and
+    /// restart the queue head idle at the next free qTD (data toggle back to
+    /// 0). The descriptors are rewritten only while this queue's schedule is
+    /// paused and confirmed off, so never under the controller (review 508
+    /// on #168). If the pause isn't confirmed, the controller is stopped and
+    /// nothing is rewritten.
+    fn reset(&mut self) -> Result<(), &'static str> {
+        if !healthy(self.ctrl, self.op) {
+            return Err("controller stopped");
+        }
+        let cmd = CMD_LOCK.lock();
+        let mut regs = Mmio(self.op);
+        if !logic::pause(&mut regs, self.schedule) {
+            drop(cmd);
+            kill(self.ctrl, self.op, "schedule would not pause");
+            return Err("controller stopped");
+        }
         for i in 0..RING_QTDS {
             dma_write32(&self.page, self.qtd_offset(i) + logic::QTD_TOKEN, 0);
         }
@@ -557,6 +658,13 @@ impl Queue {
             logic::QH_OVERLAY + logic::QTD_NEXT,
             self.qtd_lo(self.head),
         );
+        compiler_fence(Ordering::SeqCst);
+        if !logic::resume(&mut regs, self.schedule) {
+            drop(cmd);
+            kill(self.ctrl, self.op, "schedule would not resume");
+            return Err("controller stopped");
+        }
+        Ok(())
     }
 
     fn set_address(&self, address: u8) {
@@ -571,10 +679,14 @@ impl Queue {
 
 /// Link `queue` after the controller's async head (control and bulk) or
 /// after the periodic dummy (interrupt). One 32-bit store publishes it.
-fn link(ctrl: usize, queue: &Queue, periodic: bool) {
-    let list = CONTROLLERS.lock();
-    let c = &list[ctrl];
-    let after = if periodic { &c.dummy } else { &c.async_head };
+fn link(queue: &Queue) {
+    let mut list = CONTROLLERS.lock();
+    let c = &mut list[queue.ctrl];
+    c.keep.push(queue.page.clone());
+    let after = match queue.schedule {
+        logic::Schedule::Periodic => &c.dummy,
+        logic::Schedule::Async => &c.async_head,
+    };
     dma_write32(
         &queue.page,
         logic::QH_HLINK,
@@ -617,9 +729,15 @@ fn ep0_chars(address: u8) -> u32 {
 impl Device {
     fn new(ctrl: usize) -> Result<Self, &'static str> {
         let seg = CONTROLLERS.lock()[ctrl].seg;
-        let ep0 = Queue::new(seg, ep0_chars(0), logic::qh_caps(0, 0, 0, 0))?;
+        let ep0 = Queue::new(
+            ctrl,
+            logic::Schedule::Async,
+            ep0_chars(0),
+            logic::qh_caps(0, 0, 0, 0),
+        )?;
         let (data, data_addr) = arena_page()?;
-        link(ctrl, &ep0, false);
+        link(&ep0);
+        keep(ctrl, &data);
         Ok(Device {
             ctrl,
             address: 0,
@@ -641,6 +759,9 @@ impl Device {
         if len > CONTROL_MAX {
             return Err("control transfer too long");
         }
+        if !healthy(self.ctrl, self.ep0.op) {
+            return Err("controller stopped");
+        }
         let dir_in = setup[0] & 0x80 != 0;
         for (i, b) in setup.iter().enumerate() {
             // SAFETY: the data page is exclusively ours; 8 < 4096.
@@ -655,7 +776,7 @@ impl Device {
             }
         }
         if self.ep0.in_flight() != 0 {
-            self.ep0.reset();
+            self.ep0.reset()?;
         }
         let base = self.data_addr.phys();
         self.ep0
@@ -678,11 +799,16 @@ impl Device {
             .ok_or("control ring full")?;
         let at = self.ep0.qtd_offset(status);
         let page = self.ep0.page.clone();
+        let (ctrl, op) = (self.ctrl, self.ep0.op);
         let finished = wait_ms(CONTROL_TIMEOUT_MS, || {
             let t = dma_read32(&page, at + logic::QTD_TOKEN);
-            // Done when the status stage retired, or anything halted.
-            t & logic::QTD_ACTIVE == 0 || self_halted(&page)
+            // Done when the status stage retired, anything halted, or the
+            // controller failed.
+            t & logic::QTD_ACTIVE == 0 || self_halted(&page) || !healthy(ctrl, op)
         });
+        if !healthy(ctrl, op) {
+            return Err("controller stopped");
+        }
         let mut transferred = 0;
         let mut result = Ok(());
         while let Some(c) = self.ep0.pop() {
@@ -694,7 +820,7 @@ impl Device {
             }
         }
         if !finished || self.ep0.in_flight() != 0 {
-            self.ep0.reset();
+            self.ep0.reset()?;
             return Err(if finished {
                 "control transfer halted"
             } else {
@@ -787,8 +913,13 @@ impl Device {
             } else {
                 logic::qh_caps(0, 0, 0, 0)
             };
-            let queue = Queue::new(self.seg, chars, caps)?;
-            link(self.ctrl, &queue, ep.is_interrupt());
+            let schedule = if ep.is_interrupt() {
+                logic::Schedule::Periodic
+            } else {
+                logic::Schedule::Async
+            };
+            let queue = Queue::new(self.ctrl, schedule, chars, caps)?;
+            link(&queue);
             pipes.push(Pipe {
                 queue,
                 pid: if ep.is_in() { Pid::In } else { Pid::Out },
@@ -820,14 +951,30 @@ fn setup_packet(bm: u8, req: u8, value: u16, index: u16, len: u16) -> [u8; 8] {
 
 impl Pipe {
     pub fn submit(&mut self, addr: FencedDmaAddr, len: u32) -> usize {
-        // A full ring is a class-driver bug (each posts fewer than
-        // RING_QTDS - 1); report it as a slot that never completes.
+        // Refusals are reported as a slot that never completes, so the class
+        // driver's own timeout ends the wait: a full ring (a class-driver
+        // bug: each posts fewer than RING_QTDS - 1), a length past the fenced
+        // buffer or past one qTD's reach (review 508 on #168), or a stopped
+        // controller.
+        if u64::from(len) > addr.len() {
+            crate::serial_println!(
+                "ehci: submit of {} bytes refused: the fenced buffer is {} bytes",
+                len,
+                addr.len()
+            );
+            return RING_QTDS - 1;
+        }
+        if !healthy(self.queue.ctrl, self.queue.op) {
+            return RING_QTDS - 1;
+        }
         self.queue
             .push(self.pid, addr.phys(), len, false, true)
             .unwrap_or(RING_QTDS - 1)
     }
 
     pub fn completions(&mut self) -> Vec<super::host::Completion> {
+        // A host system error is noticed here too, between transfers.
+        let _ = healthy(self.queue.ctrl, self.queue.op);
         let mut out = Vec::new();
         while let Some(c) = self.queue.pop() {
             out.push(c);
@@ -835,9 +982,10 @@ impl Pipe {
         out
     }
 
-    /// Restart a halted queue empty (bulk recovery, `msc`).
+    /// Restart a halted queue empty (bulk recovery, `msc`). On a stopped
+    /// controller nothing is rewritten; the next transfer fails the same way.
     pub fn requeue(&mut self) {
-        self.queue.reset();
+        let _ = self.queue.reset();
     }
 }
 
@@ -955,8 +1103,10 @@ fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
         product_id
     );
     // An unclaimed device keeps its idle control queue linked (E1 does not
-    // unlink: that needs the async-advance doorbell, trap E10); it costs two arena
-    // pages and nothing runs on it.
+    // unlink: that needs the async-advance doorbell, trap E10). Its pages are
+    // kept by the controller (`Controller::keep`), so dropping `dev` frees
+    // nothing the controller can reach; it costs two arena pages and nothing
+    // runs on it.
     let _ = super::offer_device(device, super::host::Claimed::Ehci(dev));
     Ok(())
 }
