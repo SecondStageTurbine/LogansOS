@@ -3,7 +3,7 @@
 # RESEARCH - AMD IOMMU (AMD-Vi): the specification, the containment path, and the traps
 
 **Date:** 2026-12-05. **Dispatch:** relay 509 (`Plans/DISPATCH-2026-12-05-relay-509-amd-vi-research.md`), research only, no code. **Branch:** `prometheus/amd-vi-research`.
-**Status:** section 1 of 8 delivered in this commit; sections 2-8 follow.
+**Status:** sections 1-4 of 8 delivered; sections 5-8 follow.
 
 ## 0. Method and evidence marking
 
@@ -1212,7 +1212,9 @@ post-3.06 behavior is `[U]` because no newer spec is attested.
   (`acpi-build.c:1751`, `acpi-build.c:1925-1939`) [S: `acpi-build.c:1934`].
 - Delta: a prior pass recorded that QEMU's Handle byte is 0x00. Whether that equals the IOAPIC
   ID reported by QEMU's own MADT cannot be resolved from the garbled Type 72 field
-  extraction; the byte-level detail is carried to section 5 `[SM]`/`[U]`. Also noted: QEMU's
+  extraction; the byte-level detail was resolved in section 4 (B3, "Delta 6 closure") - handle
+  0x00 is QEMU's own MADT IOAPIC ID (ACPI_BUILD_IOAPIC_ID = 0x0, acpi-common.h:9) [S]. Also
+  noted: QEMU's
   comment cites "Table 95: IVHD Device Entry Type Codes", but in Rev 3.06 the type codes are
   Table 104 and Table 95 is the IOMMU Attributes table - a stale citation. Implication:
   Linux's interrupt-remapping gating depends on this entry's fidelity; the LogansOS driver
@@ -1870,7 +1872,7 @@ WRITE_ONCE(dte->data[2], new);
 
 **When the specification requires it.** The IRTE-side analogue of the 2.2.2.2 DTE procedure is section 2.3.2 "Making Guest Interrupt Virtualization Changes": if RemapEn=0 before the change, "changes can be made in any order as long as the last change is to set RemapEn=1"; if RemapEn=1 before the change, software must (1) "Set RemapEn=0 in the entry to disable interrupt virtualization; device-initiated interrupt requests for the DeviceID and vector are processed as IO_PAGE_FAULT events", (2) "Update the fields in the IRTE and invalidate the interrupt table (see Section 2.4.5 [INVALIDATE_INTERRUPT_TABLE])", and (3) "Set RemapEn=1 to virtualize interrupts from the device." [S: spec_cmd.txt:43-60, p115]. Note the built-in observability: while RemapEn=0, in-flight interrupts for that vector generate IO_PAGE_FAULT events (Table 44, 3.6) rather than being silently dropped. Ordering is further constrained by 2.4.11.1: "When an INVALIDATE_IOMMU_PAGES or INVALIDATE_INTERRUPT_TABLE command is received, the IOMMU must ensure that all cache entries associated with any prior INVALIDATE_DEVTAB_ENTRY commands are invalidated from the cache before executing the command." [S: spec_cmd.txt:1104-1116, p132]. And by 2.4.11.2: invalidation commands "are considered complete only when the IOMMU can ensure there are no DMA transactions in flight anywhere in the system fabric that relied on translation cache contents prior to invalidation", with read-response collection, write push-through, and upstream fence/flush required before a subsequent COMPLETION_WAIT executes [S: spec_cmd.txt:1117-1157, p132-133]. The command buffer itself gives no ordering by position: "Although the IOMMU fetches commands in order, it may execute them concurrently. Software may use the COMPLETION_WAIT command when synchronization is required." [S: spec_cmd.txt:94-98, p116].
 
-**The Linux flush path.** Every IRTE content change funnels through `iommu_flush_irt_and_complete()`, called from the three irq-remapping ops: `modify_irte()` (32-bit table store), `modify_irte_ga()`, and `free_irte()` (clears the allocated entry) [S: iommu.c:3596-3643]. The function skips entirely when `iommu->irtcachedis_enabled`; otherwise under `iommu->lock` it takes a monotonic completion-sequence value (`get_cmdsem_val()`), builds a COMPLETION_WAIT command targeting the per-IOMMU semaphore page, queues an INV_IRT for the devid and for every DMA alias (`pci_for_each_dma_alias(pdev, iommu_flush_dev_irt, iommu)`, each queued with `__iommu_queue_command_sync(..., true)`), queues the completion wait last, unlocks, and blocks in `wait_on_sem()` [S: iommu.c:3310-3346, :1447-1450, :1212-1239]. Buffer order is invalidations-then-wait, matching the specification's completion semantics. Queueing itself is bounded: when the command buffer has 0x20 bytes or less free the driver polls the head register with `udelay(1)` and fails with "Command buffer timeout" (-EIO) after LOOP_TIMEOUT iterations [S: iommu.c:1391-1426]; the semaphore wait similarly fails with "Completion wait timeout" [S: iommu.c:1212-1239]. An async variant exists for bulk paths: `iommu_flush_irt()` queues without waiting, and `amd_iommu_flush_irt_all()` loops devid 0..last_bdf followed by one completion wait [S: iommu.c:1606-1627]. `amd_iommu_flush_all_caches()` uses INVALIDATE_IOMMU_ALL (08h) when `FEATURE_IA` is present and otherwise falls back to the explicit flush-all-DTE / flush-all-IRT / flush-all-TLB sequence [S: iommu.c:1629-1638].
+**The Linux flush path.** Every IRTE content change funnels through `iommu_flush_irt_and_complete()`, called from the three irq-remapping ops: `modify_irte()` (32-bit table store), `modify_irte_ga()`, and `free_irte()` (clears the allocated entry) [S: iommu.c:3596-3643]. The function skips entirely when `iommu->irtcachedis_enabled`; otherwise under `iommu->lock` it takes a monotonic completion-sequence value (`get_cmdsem_val()`), builds a COMPLETION_WAIT command targeting the per-IOMMU semaphore page, queues an INV_IRT for the devid and for every DMA alias (`pci_for_each_dma_alias(pdev, iommu_flush_dev_irt, iommu)`, each queued with `__iommu_queue_command_sync(..., true)`), queues the completion wait last, unlocks, and blocks in `wait_on_sem()` [S: iommu.c:3310-3346, :1447-1450, :1212-1239]. Buffer order is invalidations-then-wait, matching the specification's completion semantics. Queueing itself is bounded: when the command buffer has 0x20 bytes or less free the driver polls the head register with `udelay(1)` and fails with "Command buffer timeout" (-EIO) after LOOP_TIMEOUT iterations [S: iommu.c:1391-1426]; the semaphore wait similarly fails with "Completion-Wait loop timed out" [S: iommu.c:1212-1239]. An async variant exists for bulk paths: `iommu_flush_irt()` queues without waiting, and `amd_iommu_flush_irt_all()` loops devid 0..last_bdf followed by one completion wait [S: iommu.c:1606-1627]. `amd_iommu_flush_all_caches()` uses INVALIDATE_IOMMU_ALL (08h) when `FEATURE_IA` is present and otherwise falls back to the explicit flush-all-DTE / flush-all-IRT / flush-all-TLB sequence [S: iommu.c:1629-1638].
 
 **IRTcacheDis - the escape hatch.** MMIO 0018h bit 59, verbatim: "IRTCachedDis: 1=Disable IRTE caching. When caching is disabled, software may modify IRTEs in memory without issuing INVALIDATE_INTERRUPT_TABLE commands. Writing this register to 1 does not invalidate prior cached IRTEs. Software must invalidate those using appropriate invalidation commands. Software may detect the presence of this feature by checking that this register bit is writable." [S: spec_mmio.txt:214-218, p203]. Linux exposes it as the `irtcachedis` boot parameter [S: init.c:3883-3884]; `iommu_enable_irtcachedis()` sets the bit, reads the control register back, and only then declares `irtcachedis_enabled = true` - detection is purely by writability, as the spec allows [S: init.c:2971-2991]. It is enabled in `early_enable_iommu()` before `iommu_enable()`, cleared by `iommu_disable()`, and re-established in the kdump path around command-buffer re-init [S: init.c:3004-3017, :492, :3055-3080]. When the flag is set, both `amd_iommu_flush_irt_all()` and `iommu_flush_irt_and_complete()` return immediately [S: iommu.c:1620-1621, :3319-3320] - IRTE stores then take effect without any command traffic, but entries cached before the bit was set remain stale until invalidated by other means.
 
@@ -1901,5 +1903,789 @@ WRITE_ONCE(dte->data[2], new);
 5. **Ordering discipline.** Any transition that touches the interrupt half of a live DTE follows section 2.2.2.2 (3.4): with `IV=0` before, make all changes and set `IV=1` last; with `IV=1` before, block via `IntCtl=00b`, update, invalidate the interrupt table if one was in use, unblock, then INVALIDATE_DEVTAB_ENTRY [S: spec_dte_pt.txt:1009-1041, p73-74]. IRTE rewrites in a populated table follow section 2.3.2's RemapEn=0-first sequence with INV_IRT plus COMPLETION_WAIT (3.7) [S: spec_cmd.txt:43-60, p115]. Commands execute concurrently; only the completion wait synchronizes [S: spec_cmd.txt:94-98, p116].
 6. **Validation split.** QEMU can smoke-test DTE and `IV` programming and the `IV=0` forward path, but Deltas 9-12 remove the evidence and staleness axes from emulation: interrupt-fault events, stale-IRTE behavior, `I`/`PR` discrimination, and guest-mode IRTEs are all untestable there. Real silicon - the operator's ThinkPad T14 Gen 1 AMD (Renoir) target carried over from the 2026-12-04 bare-metal research - is required to confirm the interrupt axis end to end. Deltas 9-12 and this split are carried into sections 4 (trap bank) and 5 (QEMU fidelity).
 7. **Relation to the existing driver.** Prometheus's iommu driver today is DMA-only: identity and fence domains, no interrupt remapping (ADR-050). The two-axis recipe extends the fence-domain concept rather than replacing it - Delta 7's "containment is programmed, not inherited" applies to both axes, and a fence DTE that leaves `IV=0` still leaks interrupt injection. The PR #171 isolation state machine gains a second per-device axis to program; Delta 8's RMP event codes (0xd/0xe) stay out of scope, as they are SEV-SNP-era additions outside Rev 3.06 semantics.
+
+## 4. Trap bank: documented failure modes and their discriminators
+
+### 4.0 Scope, method, and one premise correction
+
+A *trap* here means a failure mode in which the IOMMU, or the firmware description
+of the IOMMU, is configured such that the containment outcome diverges from intent
+- usually silently. Each trap is given in three parts: the mechanism (what breaks,
+with source), the symptom (what an operator or a driver observes), and the
+discriminator (the minimal check that attributes the failure to a layer - firmware
+table, silicon erratum, driver policy, or emulator gap). Traps are organized into
+five families: A - the IOMMU is absent or rejected before anything is parsed (4.1);
+B - wrong or missing IVRS device entries (4.2); C - firmware left the IOMMU
+enabled (4.3); D - the command buffer (4.4); E - the event log and silicon errata
+(4.5), plus a synthesis with a discriminator table and the real-silicon validation
+plan that section 3.8 asked for (4.6). Every item named in the dispatch brief maps
+onto a family: "IOMMU disabled in firmware setup" and wrong or missing IVRS
+entries -> A and B; aliases and special devices such as the IOAPIC and HPET -> B;
+command-buffer completion-wait -> D; event-log overflow -> E; the Ryzen 2000
+quirks -> the premise correction below.
+
+Evidence for this section: the pinned Linux clone (`drivers/iommu/amd/init.c`,
+`iommu.c`, `quirks.c`), the pinned QEMU clone (`hw/i386/acpi-build.c`,
+`acpi-common.[ch]`, `amd_iommu.c`), and specification 48882 Rev 3.06 sections
+2.3-2.5, the IOMMU Control Register (pp206-207), and the IVRS chapter (pp276-281
+and pp291-292; Tables 86, 104, 105, 106). Delta numbering continues from section
+3: this section adds Deltas 13-17 and closes Delta 6 (recorded at 1.12) at B3 in 4.2.
+Section 3.8 left two debts here: a real-silicon validation plan for Deltas 9-12
+(delivered at 4.6) and the instruction to "carry the quirks concept forward"
+(delivered below and in B3).
+
+**Premise correction - "the Ryzen 2000 quirks".** The dispatch item for this
+section names Ryzen 2000 quirks. Linux's AMD-Vi quirk surface is
+`drivers/iommu/amd/quirks.c` - 105 lines, entirely under `CONFIG_DMI`
+[S: quirks.c:1-105]. It contains exactly three quirk sets and four DMI matches,
+and none is keyed to a Ryzen 2000 CPU:
+
+- `ivrs_ioapic_quirks[][3]` (quirks.c:27-45): DELL_INSPIRON_7375 maps IOAPIC id 4
+  to devid 0xa0 and id 5 to 0x2 (the in-tree comment gives the equivalent command
+  line `ivrs_ioapic[4]=00:14.0 ivrs_ioapic[5]=00:00.2`); DELL_LATITUDE_5495 maps
+  id 4 to 0xa0; LENOVO_IDEAPAD_330S_15ARR maps id 32 to 0xa0 [S: quirks.c:27-45].
+- The DMI match table (quirks.c:57-99) adds a fourth machine that reuses an
+  existing workaround: the Acer Aspire A315-41 rides on the Dell Latitude 5495
+  entry, and the ideapad 330S-15ARR is matched by `DMI_PRODUCT_NAME "81FB"`
+  rather than by a product-family string [S: quirks.c:57-99].
+- Every entry funnels into the same transformation: `ivrs_ioapic_quirk_cb`
+  (quirks.c:47-55) loops over the machine's row calling
+  `add_special_device(IVHD_SPECIAL_IOAPIC, i->id, &devid, 0)` - the trailing
+  argument is `cmd_line` (0), so a user-supplied `ivrs_ioapic=` override always
+  wins over the quirk (init.c:1383-1418). The applier is
+  `amd_iommu_apply_ivrs_quirks()`, a bare `dmi_check_system()`
+  [S: quirks.c:47-55, :101-104].
+
+The pinned clone is depth-1 and cannot show history, so the file's commit log was
+queried through the GitHub API: only two commits have ever touched `quirks.c` -
+`a45627baa7` ("iommu/amd: Include PCI segment ID when initialize IOMMU") and
+`ad8694bac4` ("iommu/amd: Move AMD IOMMU driver into subdirectory"). No
+Ryzen-2000-specific quirk exists in the file's history [SM: history query via
+api.github.com, run 2026-12-05].
+
+What survives of the premise is the quirk *class*, and it is load-bearing:
+firmware that reports the IOAPIC under a nonstandard MADT id, or the southbridge
+under a nonstandard DeviceID, breaks the Type 72 -> interrupt-remapping gating
+chain (B4 in 4.2), and the kernel's answer on affected machines is exactly this table
+plus the `ivrs_ioapic=` command-line override (init.c:3903-3936, cited in
+Delta 6). Two of the four matched machines - the Latitude 5495 and the ideapad
+330S-15ARR - are AMD mobile platforms, which is the closest thing in-tree to
+"Ryzen laptop quirks". The operator's ThinkPad T14 Gen 1 AMD (Renoir, carried
+over from the 2026-12-04 bare-metal research) has no entry; if its firmware
+misreports the SB IOAPIC, the field remedy is the command-line override, not a
+driver change [SM].
+
+### 4.1 Trap family A - the IOMMU is absent or rejected before anything is parsed
+
+Family A traps all terminate before a single IVHD block is parsed. The arbiter is
+`state_next()` (init.c:3588-3615): from `IOMMU_START_STATE` it evaluates, in this
+order, (1) the kernel command line, (2) the SME gate, (3) the presence of the IVRS
+table; only a table that passes all three reaches `IOMMU_IVRS_DETECTED`, which runs
+`early_amd_iommu_init()` - a second table fetch plus the CMPXCHG16B and checksum
+gates (init.c:3607-3610). The order matters for attribution: an SME-blocked
+machine reports A5 even when no IVRS exists, and a CMPXCHG16B failure (A7) is only
+reachable when the table is present. Most Family A traps speak up in dmesg; the one
+that does not is A1 (Delta 13).
+
+**A1 - No IVRS table: the observable form of "disabled in firmware setup".** When
+the firmware setup toggle is off, or the platform simply omits the table, ACPI has
+nothing to hand over: `acpi_get_table("IVRS", 0, ...)` returns `AE_NOT_FOUND`,
+`detect_ivrs()` returns false *with no log line at all* (init.c:3475-3477), and
+`state_next()` maps that to `IOMMU_NOT_FOUND` with `ret = -ENODEV`
+(init.c:3600-3602). The second fetch in `early_amd_iommu_init()` repeats the silent
+`-ENODEV` (init.c:3340-3342). The symptom is the *absence* of AMD-Vi lines in
+dmesg. The firmware toggle itself is never visible from the OS - the observable
+consequence is the missing table, and the kernel treats it as "no IOMMU here", not
+"an IOMMU was switched off" [SM]. Discriminator: the ACPI table directory
+(`/sys/firmware/acpi/tables/IVRS`); absent table plus silent dmesg is A1.
+
+**A2 - Corrupt IVRS: the checksum rule.** The spec's IVRS header field table has a
+"Check" field at offset 09h, 1 byte: "Checksum of entire structure must equal
+zero" [S: spec_ivrs.txt:147-150, p278]. Linux validates it early - the in-tree
+comment reads "Validate checksum here so we don't need to do it when we actually
+parse the table" (init.c:3355-3358) - via `check_ivrs_checksum()`, which sums
+`table->length` bytes and on a nonzero result emits `pr_err(FW_BUG "IVRS invalid
+checksum\n")` and returns `-ENODEV` (init.c:608-622). The symptom is one
+unambiguous dmesg line; the `FW_BUG` tag means the kernel blames the firmware, not
+itself. Discriminator: recompute the byte sum over the fetched table; a nonzero sum
+plus the FW_BUG line is A2.
+
+**A3 - The table exists but ACPI refuses to hand it over.** Any `ACPI_FAILURE`
+other than `AE_NOT_FOUND` (a bad region mapping, an ACPI subsystem error) prints
+`"IVRS table error: %s"` with the decoded exception string and returns `-EINVAL` /
+false (init.c:3343-3347; `detect_ivrs()` repeats the same handling at
+:3478-3481). The symptom is a dmesg line naming the ACPI exception. Discriminator:
+the exception string - this is an ACPI-layer or firmware-region problem, not an
+IOMMU problem.
+
+**A4 - Hardware blacklist: Stoney Ridge graphics.** After releasing the table,
+`detect_ivrs()` scans PCI bus 0 functions 0-31 device 0 via
+`read_pci_config(0, i, 0, 0)`; a vendor 0x1002 / device 0x98e4 hit (the Stoney
+Ridge APU's graphics function) triggers the comment "Don't use IOMMU if there is
+Stoney Ridge graphics" and `pr_info("Disable IOMMU on Stoney Ridge\n")` -> false
+(init.c:3489-3498). Note the level: `pr_info`, not `pr_err` - this is deliberate
+policy, not a firmware complaint. The `amd_iommu=force_enable` option
+(init.c:3873-3874) short-circuits the scan (init.c:3486-3487). Discriminator: the
+dmesg line plus `lspci -nn` showing 1002:98e4. The scan covers only bus 0,
+function 0 of each device - a Stoney Ridge part behind a bridge escapes it [S:
+the scan loop, init.c:3490-3498].
+
+**A5 - SME active with insufficient microcode (Family 17h).**
+`amd_iommu_sme_check()` (init.c:3792-3809) passes unless the host has memory
+encryption active *and* the CPU is Family 17h; in that combination it requires
+microcode `>= 0x08001205` or within `[0x08001126, 0x080011ff]`, and otherwise
+emits `pr_notice("IOMMU not currently supported when SME is active\n")`.
+`state_next()` maps false -> `IOMMU_INIT_ERROR`, `-EINVAL` (init.c:3597-3599).
+Note the level again: `pr_notice` - a policy statement, not a firmware bug. This
+gate is about legacy Family 17h SME, not about SNP; the SNP event codes 0xd/0xe
+are a separate matter (Delta 8, 3.8). Discriminator: the dmesg line plus CPUID
+family 0x17 plus SME active plus the running microcode revision.
+
+**A6 - The kernel command line disables the IOMMU.** `amd_iommu=off` sets
+`amd_iommu_disabled = true` (init.c:3875-3876), and the first check in
+`state_next()` - `no_iommu || amd_iommu_disabled` - maps to
+`IOMMU_CMDLINE_DISABLED` with `-EINVAL` (init.c:3594-3596). The same parse loop
+handles the sibling options: `fullflush` (deprecated, maps to
+`iommu_set_dma_strict`, init.c:3870-3872), `force_enable` (:3873-3874),
+`force_isolation` (:3877-3878), and `pgtbl_v1`/`pgtbl_v2` (:3879-3882). The
+symptom is total dmesg silence *even though the table is present and healthy*.
+Discriminator: `/proc/cmdline`. Containment note: this gate fires before the SME
+gate and before the table check, so on a kernel booted with `amd_iommu=off` the
+firmware state is unobservable from inside - the trap bank must not conclude "no
+IOMMU in firmware" from a disabled kernel.
+
+**A7 - CMPXCHG16B missing.** `early_amd_iommu_init()` gates on
+`X86_FEATURE_CX16`: `pr_err("Failed to initialize. The CMPXCHG16B feature is
+required.\n")` -> `-EINVAL` (init.c:3349-3353). The driver states the requirement
+but not the reason. Because this gate sits behind `IOMMU_IVRS_DETECTED`, a
+machine with both a missing CX16 *and* no IVRS reports A1's silence, not this
+line - a small ordering trap of its own. Discriminator: the dmesg line;
+CPUID.1:EDX[26] (CX16).
+
+**A8 - QEMU: the device simply does not exist.** QEMU creates an AMD-Vi device
+only when the command line asks for one; the q35 machine merely permits the IOMMU
+devices to be created dynamically (pc_q35.c:367-368). Without `-device
+amd-iommu`, guest firmware finds no IOMMU, emits no IVRS, and the guest falls
+into A1 - the emulator's absence trap surfaces as the firmware's absence trap,
+indistinguishable from inside. The device types are "amd-iommu" (sysbus) and
+"AMDVI-PCI" (PCI) (amd_iommu.h:310, :313). Discriminator: must come from outside
+the guest - the QEMU command line or the QOM tree.
+
+**Delta 13 - Absence is silent.** The `AE_NOT_FOUND` paths log nothing
+(init.c:3340-3342, :3475-3477); only A2 (checksum), A3 (ACPI error), A4
+(Stoney Ridge, `pr_info`), A5 (SME, `pr_notice`), and A7 (CX16) speak up. An
+operator, or a containment driver, learns that the IOMMU is missing solely from
+the absence of log lines - which is indistinguishable from "the driver never ran"
+or "the kernel predates AMD-Vi support". Consequence for LogansOS: the discovery
+step (2.2) must log its own negative result ("no IVRS table found"), otherwise the
+single most common field failure - the firmware setup toggle - leaves no trace at
+all. And per A8, in emulation the same silence covers two different causes (no
+device, no table); the discriminator has to come from outside the guest.
+
+### 4.2 Trap family B - wrong or missing IVRS device entries
+
+Family B traps exist after the table has passed Family A's gates: the IVRS is
+present, checksummed, and of a supported type - but its device entries are wrong,
+missing, or misleading. The specification is unusually prescriptive about what an
+IVHD must enumerate (B0 below), and that prescriptiveness is what makes these
+traps documentable. The Linux parse path and the QEMU build path bracket the
+failure space from opposite directions: Linux is lenient where the spec is strict
+(a missing entry silently becomes an unmanaged device, B1), while QEMU is strict
+where the spec leaves room (a bus walk that always produces alias coverage,
+falling back to a single ALL entry only when no aliases are present,
+acpi-build.c:1906-1923).
+
+**B0 - What the spec requires (pp280-281, 292).** Eight rules, verbatim
+(curly quotes from the extraction straightened; sic markers preserved):
+
+1. **Coverage.** "All peripherals that can generate transactions processed by an
+   IOMMU must be defined in the IVHD." (spec_ivrs.txt:269, p280). Reinforced
+   twice more: "All possible Device IDs must be defined, whether the DeviceID is
+   actually populated or not." (:279-281, p280), and an Implementation Note that
+   spans a page break: "all DeviceID values served by an IOMMU must be reported
+   in an IVHD block including DeviceIDs not yet populated (including, but not
+   limited to, virtual functions and empty hot-plug slots)." (:288-290 + :332,
+   pp280-281).
+2. **One exemption.** "If a given DeviceID exists but can generate neither DMA
+   nor interrupts (ever), it need not be listed in the IVHD block."
+   (:284-285, p280).
+3. **Aliases must be listed.** "A DeviceID used as an alias must be included in
+   the device list (either 'select' or 'range')." (:285-286, p280); "For
+   peripherals that use source identification other than their own DeviceID,
+   alias entries must be used." (:341-342, p281); and the rationale on p292: "An
+   Alias device type entry is used for each peripheral that does not use its own
+   DeviceID information in bus transactions. For example, peripherals downstream
+   of a bridge device that use the DeviceID of the bridge must have a
+   corresponding Alias Select or Alias Start of Range entry to inform system
+   software which IOMMU Device Table entry will be used for translation
+   information." (:1256-1259).
+4. **No overlap.** "When an Alias device type entry is used, the IVHD block
+   cannot contain a device type entry of type 1 (ALL), 2 (Select), or 3 (Start
+   of Range) that includes the same peripherals." (:1260-1261, p292).
+5. **Packing order.** "If a mixed format IVRS includes both fixed length and
+   variable length device entries, the fixed length device entries must appear
+   first in the data structure, followed by the variable length device entries."
+   (:274-276, p280).
+6. **One segment group.** "An IOMMU and the peripherals it serves must be on the
+   same PCI Segment Group defined in the IVHD block. At this time, only PCI
+   Segment Group 0 is supported." (:342-343, p281).
+7. **Ranges are paired and inclusive.** "When a IVHD device entry defines the
+   start of a range, a second device entry, immediately following the first,
+   defines the end of the range. The range definition is inclusive of the first
+   and last device specified." (:336-338, p281; "a IVHD" sic).
+8. **Special devices.** "A peripheral not identified in the normal enumeration
+   process requires a Special Device table entry of type 72. The variety of the
+   peripheral and the associated tag are provided as show in Table 106."
+   (:1265-1266, p292; "as show" sic). Table 106 (:1288-1300, p292) defines
+   variety 01h = IOAPIC with handle "The I/O APIC ID from the APCI MADT."
+   (:1295-1297; "APCI" sic, already flagged in Delta 6), and variety 02h = HPET
+   with handle "The HPET Number from the HPET table." (:1298-1300).
+
+The spec also publishes its own anti-trap: "The simplest IVRS contains one
+DeviceID range for each IOMMU; a system with one IOMMU may report as little as a
+single range covering all DeviceIDs (0000h-FFFFh)." (:286-287, p280).
+
+**B1 - An unlisted DeviceID is silently unmanaged.** Mechanism: Linux programs a
+DTE only for DeviceIDs that appear in IVHD entries. The parse loop
+(init.c:1533-1537, `while (p < end)` over `switch (e->type)`) dispatches each
+entry to a case handler, and the handlers call `set_dev_entry_from_acpi()`
+(defined at :1377) for single devices or `set_dev_entry_from_acpi_range()`
+(defined at :1322) for ranges - call sites at :1541, :1552, :1580-1581, :1610,
+:1637, :1674, :1741. A device whose DeviceID appears in no entry gets no DTE and
+no error; whether the IOMMU then blocks or passes its transactions is decided by
+the default DTE policy, the core decision of section 2.6. The spec-side trap:
+firmware that applies the exemption (rule 2) to a device that *can* generate DMA
+violates the coverage rule (rule 1), and the violation is invisible until the
+device misbehaves - there is no "unlisted device" event, because the IOMMU never
+learns the device exists. Discriminator: compare the enumerated DeviceID set
+(from the parsed IVHD entries) against live PCI enumeration; a device in the
+latter but not the former is unmanaged. The full-range anti-trap (:286-287)
+eliminates the class by construction - and QEMU emits exactly that pattern: when
+the bus walk produces nothing, the builder appends a single Type 1 ALL entry
+`0x0000001`, "which is sufficient when no aliases are present"
+(acpi-build.c:1906-1923), and Linux parses `IVHD_DEV_ALL` as
+`set_dev_entry_from_acpi_range(iommu, 0, pci_seg->last_bdf, e->flags, 0)` - DTEs
+for the entire range (init.c:1538-1542).
+
+**B2 - A missing alias entry resolves to the identity default.** Mechanism
+(Linux): the alias table is pre-initialized so every slot points to itself -
+"/* let all alias entries point to itself */", looping
+`pci_seg->alias_table[i] = i` over 0..last_bdf (init.c:733-742).
+`IVHD_DEV_ALIAS` (:1567-1583) reads devid = e->devid and devid_to = e->ext >> 8,
+programs the DTE for both (:1580-1581), and records alias_table[devid] =
+devid_to; `IVHD_DEV_ALIAS_RANGE` (:1584-1600) does the same for a range start
+with alias = true; the range completes at `IVHD_DEV_RANGE_END` (:1626-1640),
+which when alias is set fills every slot in [devid_start, devid] with devid_to
+and programs the target's DTE (:1634-1638), then covers the range itself (:1639).
+Consequence of a missing entry: nothing crashes and nothing logs - the identity
+default stands, and the transaction-DeviceID-to-DTE mapping silently becomes
+"self". A peripheral that does not use its own DeviceID (a bridged device, the
+example in rule 3) then resolves to the wrong translation domain. Discriminator:
+compare the IVHD's alias set against the real topology (everything behind a
+bridge that uses the bridge's ID); on a running Linux, diff alias_table against
+DTE assignments. QEMU's side of the same trap: the builder walks the PCI bus to
+create "a complete set of IVHD entries" into a separate blob, and falls back to
+the single Type 1 ALL entry only "when no aliases are present"
+(acpi-build.c:1906-1923, comment verbatim) - so an emulated platform with
+aliases always gets alias coverage, and one without aliases gets B1's
+simplest-IVRS pattern. Both QEMU fallback comments cite "Table 95" for the entry
+type codes (acpi-build.c:1920, :1928) - the stale citation Delta 6 flagged; the
+Rev 3.06 device-entry rules live in the "IVHD Device Entries" section, p289 (the
+spec's own cross-reference at spec_ivrs.txt:340).
+
+**B3 - Type 72 special devices: the IOAPIC and HPET entries, and the Delta 6
+handle question, resolved.** Spec rule 8 (B0) requires a Special Device entry of
+type 72 for "A peripheral not identified in the normal enumeration process",
+with variety and tag per Table 106 (spec_ivrs.txt:1265-1266, :1288-1300, p292):
+variety 01h = IOAPIC, handle "The I/O APIC ID from the APCI MADT."
+(:1295-1297; "APCI" sic); variety 02h = HPET, handle "The HPET Number from the
+HPET table." (:1298-1300). Linux parses these at `IVHD_DEV_SPECIAL`
+(init.c:1641-1677): handle = e->ext & 0xff (:1647); devid =
+PCI_SEG_DEVID_TO_SBDF(seg_id, (e->ext >> 8)) (:1648); type = (e->ext >> 24) &
+0xff (:1649), rendered as "IOAPIC" / "HPET" / "UNKNOWN" (:1651-1656); then
+`add_special_device(type, handle, &devid, false)` (:1665, function at
+:1383-1418) registers the device under the handle - and, per the comment at
+:1669-1673, "add_special_device might update the devid in case a command-line
+override is present. So call set_dev_entry_from_acpi after add_special_device."
+- the DTE is programmed at :1674 with the possibly-overridden devid.
+
+The override machinery is now fully visible: `add_early_maps()` (:1456-1488)
+injects the command-line maps (early_ioapic_map / early_hpet_map, filled by
+ivrs_ioapic= / ivrs_hpet= parsing, init.c:3903-3936, :4068, per Delta 6) into
+the same special-device tables before table parsing runs - init_iommu_from_acpi
+calls it first (:1508-1510), then `amd_iommu_apply_ivrs_quirks()` (:1512, the
+quirks.c injection of section 4.0). The cmd_line argument of add_special_device
+governs precedence, and its "Command-line override present for %s id %d -
+ignoring" message sits inside the function (:1383-1418). The false argument at
+:1665 means a table-sourced entry yields to any command-line override.
+
+**Delta 6 closure - the handle byte, resolved at byte level.** Delta 6 (section
+1.12) flagged the "APCI" typo and deferred the byte-level question - whether
+QEMU's Type 72 handle byte actually matches the IOAPIC's MADT ID - to section 5.
+It resolves here instead [S]:
+
+- QEMU builds its MADT with ACPI_BUILD_IOAPIC_ID = 0x0 (acpi-common.h:9;
+  build_ioapic call at acpi-common.c:121); a second IOAPIC (ID 1) exists only on
+  microvm with ioapic2 (acpi-common.c:122-125).
+- QEMU emits the Type 72 entry gated on x86_iommu_ir_supported()
+  (acpi-build.c:1933-1939): an 8-byte append of (0x1ull << 56) |
+  (IOAPIC_SB_DEVID << 40) | 0x48, where IOAPIC_SB_DEVID =
+  PCI_BUILD_BDF(0, PCI_DEVFN(0x14, 0)) = 0x00A0 (acpi-build.c:1751). The
+  little-endian bytes are 48 00 00 00 00 A0 00 01 - exactly the sequence Delta 6
+  recorded.
+- Read back through the Linux parse: ext (bytes 4-7) = 0x0100A000, so
+  type = ext >> 24 = 0x01 (IVHD_SPECIAL_IOAPIC), devid = ext >> 8 = 0x00A0
+  (southbridge device 00:14.0), handle = ext & 0xff = 0x00 - which is QEMU's own
+  MADT IOAPIC ID. The emission comment even cites Linux commit
+  c2ff5cf5294bcbd7fa50f7d860e90a66db7e5059 ("Linux IOMMU driver checks for the
+  special IVHD device (type IOAPIC)", acpi-build.c:1925-1932) - the same commit
+  Delta 6 cited.
+- Verdict: on the emulated platform the chain is self-consistent (MADT ID 0
+  <-> handle 0x00 <-> device-side AMDVI_IOAPIC_SB_DEVID, amd_iommu.c:2232,
+  :2359, :2801). On real firmware the handle must match the real MADT; a wrong
+  or missing handle silently disables interrupt remapping in Linux (B4), with no
+  dedicated error. Discriminator: dump the Type 72 entry and compare its handle
+  byte against the IOAPIC ID in the MADT. One asymmetry for section 5: no HPET
+  Type 72 emission was found in the QEMU build path - the IOAPIC one at
+  acpi-build.c:1933-1939 is the only special-device emission - while Linux
+  accepts HPET entries fully (init.c:1653; IVHD_SPECIAL_HPET, variety 02h).
+  Section 5 should confirm whether that is a fidelity gap.
+
+**B4 - The IR gating chain: what happens when the special device is wrong or
+missing.** Mechanism (Linux): interrupt remapping is conditional, and the
+condition is checked at boot. The call site is init.c:3421-3422 - "if
+(amd_iommu_irq_remap) amd_iommu_irq_remap = check_ioapic_information();"
+(preceded at :3417-3419 by "Disable any previously enabled IOMMUs" ->
+disable_iommus() outside kdump). check_ioapic_information (init.c:3236-3293)
+validates each registered IOAPIC special device (ioapic_map, init.c:1389):
+get_sb_ioapic_id (:3222-3234) requires a MADT IOAPIC with GSI base 0 - comment:
+"The Southbridge IOAPIC is assigned a GSI Base of 0 (handling interrupts 0
+through 23)." - and check_sb_ioapic (:3206-3220) requires the entry's devid to
+be the southbridge IOAPIC, which "is integrated into the FCH (Southbridge),
+which is exposed as an SMBus or ISA bridge in PCI config space." (comment
+verbatim; class check PCI_CLASS_SERIAL_SMBUS or PCI_CLASS_BRIDGE_ISA). If
+validation fails, amd_iommu_irq_remap goes false: the IRQ domain is never
+created (init_iommu_one_late gates amd_iommu_create_irq_domain on it,
+init.c:2050-2054), the downstream enable chain (amd_iommu_prepare :3720-3733;
+amd_iommu_enable :3735-3745) runs without remapping, and the informational
+pr_info "Interrupt remapping enabled" (:2402) simply never fires. The trap:
+firmware that omits the Type 72 entry, or emits it with a handle that does not
+match the MADT, leaves the platform with DMA isolation but no interrupt
+isolation - interrupts from assigned or pass-through devices can target
+arbitrary vectors. This is a silent downgrade, not a failure: the IOMMU still
+translates DMA (the DTEs are programmed by the same parse loop, B1), so only the
+interrupt path is missing. Discriminator: on real hardware, compare the Type 72
+handle against the MADT ID (B3); on a running Linux, check the pr_info at
+init.c:2402 and the presence of the IRTE tables. QEMU side: the emission is
+gated on x86_iommu_ir_supported() (acpi-build.c:1933) and the device-side checks
+use the same SB devid constant (AMDVI_IOAPIC_SB_DEVID, amd_iommu.c:2232, :2359,
+:2801) - an emulated platform cannot trip this trap; section 5 should record it
+as a real-silicon-only trap under QEMU.
+
+**B5 - ACPI HID variable-length entries: string matching, not DeviceIDs.** The
+second IVHD class identifies devices by ACPI HID rather than DeviceID
+(spec_ivrs.txt:270-272, p280; packing rules in B0 rule 5). The Linux entry case
+(:1678-1699) validates the entry - rejecting malformed ones with FW_BUG messages
+("Invalid IVHD device type %#x\n" :1684-1687; empty HID "Invalid HID.\n"
+:1694-1697) - then decodes the unique-ID field per e->uidf (:1700-1720):
+UID_NOT_PRESENT warns "Invalid UID length." when the length byte is nonzero
+(:1701-1706); UID_IS_INTEGER formats the uid as decimal (:1707-1711);
+UID_IS_CHARACTER copies uidl bytes (:1712-1717). The devid comes from e->devid
+via PCI_SEG_DEVID_TO_SBDF (:1722), the (hid, uid) pair is registered through
+add_acpi_hid_device(hid, uid, &devid, false) (:1732), and the DTE is programmed
+at :1741 - the same override-then-program order as B3 (the comment at
+:1736-1740 even repeats the add_special_device wording; a source artifact, the
+call is add_acpi_hid_device).
+
+add_acpi_hid_device (:1420-1454) is where the trap lives: lookup is strcmp on
+the hid string and, when both are present, on the uid (:1426-1430), and
+command-line entries take precedence ("Command-line override for hid:%s uid:%s\n"
+:1432-1433, taking entry->devid :1434). Table-sourced entries are recorded with
+root_devid = devid & ~0x7 (:1446) and announced in dmesg - "ivrs, add hid:%s,
+uid:%s, rdevid:%#x\n" (:1448-1450) - which is the observable discriminator:
+every HID the firmware actually contributed is printed at boot. A firmware HID
+typo, or a uid whose integer/character encoding disagrees with what later code
+expects, misses the map silently: the DTE at :1741 is still programmed (the
+entry's own devid is valid), but the hid-to-devid resolution used downstream
+resolves to nothing. Note also that the uidf switch's default case (:1718-1719)
+accepts unknown uidf values without a word.
+
+**B6 - Unsupported IVHD block types: the one loud trap.** In contrast to Family
+A's silence, a firmware IVRS whose block type is not one of the two fixed-length
+types the spec defines (Type 10h and Type 11h, spec_ivrs.txt:345, p281) is
+rejected loudly, at two sites, both fatal for that block:
+find_last_devid_from_ivhd (init.c:567-582; get_ivhd_header_size at :573;
+pr_err("Unsupported IVHD type %#x\n", h->type) at :576; return -EINVAL at :577)
+and init_iommu_from_acpi (init.c:1522-1526; same message, same -EINVAL). Both
+are plain pr_err - notably not FW_BUG, so the log does not even carry a
+firmware-bug marker. The entry-type switch likewise ends in a default case
+(:1745) for unknown device-entry types. Discriminator: dmesg "Unsupported IVHD
+type" is the single clearest firmware-bug signal in the whole IVRS path; when it
+appears, the block is skipped entirely and every device it would have covered
+falls into B1's unmanaged class.
+
+**B7 - The IVRS lies about the IOMMU itself. Delta 17.** The last trap in
+Family B is not a firmware error at all - it is a documentation artifact that
+Linux defends against with a one-line write. In init_iommu_one_late
+(init.c:2030-2063), after buffer allocation, translation-status handling, and
+the gated IRQ-domain creation, comes the comment at :2056-2059, verbatim:
+
+> Make sure IOMMU is not considered to translate itself. The IVRS
+> table tells us so, but this is a lie!
+
+followed by `iommu->pci_seg->rlookup_table[iommu->devid] = NULL;` (:2060). The
+reverse-lookup map (devid -> IOMMU) is the structure that answers "which IOMMU
+translates this device?"; the IOMMU hardware's own DeviceID must never resolve
+through it, or the IOMMU would be asked to translate transactions for itself.
+Whether firmware lists the IOMMU's own DeviceID varies - the spec's coverage
+rules (B0) make listing plausible, while the Implementation Note's "DeviceID
+values served by an IOMMU" phrasing arguably excludes the IOMMU itself - so
+Linux clears the entry unconditionally rather than trusting the table either
+way. **Delta 17 - The IVRS lies about the IOMMU itself.** The discriminator is
+code reading, not measurement: any OS that builds a devid-to-device map from
+IVRS (LogansOS's own parser, when it gets one) must apply the same
+self-exclusion, or the IOMMU's DeviceID will appear in the device list and
+receive DTE treatment it should never have. This is the only trap in the bank
+where the correct behavior is to distrust the table's literal content.
+
+### 4.3 Trap family C - firmware left the IOMMU enabled
+
+Family C is the mirror of Family A's silence: instead of the IOMMU being
+absent, translation is already running when the OS takes over. The spec's
+startup procedure assumes a cold start - "To start the IOMMU and activate table
+walking, etc., use the following procedure after a system reset."
+(spec_start.txt:35, p114) - and its final step enables everything in one write:
+"Write the IOMMU Control Register [MMIO Offset 0018h] with EventLogEn=1b (if
+used), CmdBufEn=1b, and IommuEn=1b." (spec_cmd.txt:22-24, p115), after which
+"The IOMMU is now operational; it processes device transactions and fetches
+command buffer entries." (:41-42, p115). Firmware that left IommuEn=1 - a
+firmware-setup toggle, or firmware's own use of the IOMMU - hands the OS a warm
+machine: the table-walk structures behind the live translation may be stale or
+absent, the command buffer may hold firmware's commands, and the event log may
+already hold events. The dispatch's "IOMMU disabled in firmware setup" case is
+the same coin's other face: setup OFF typically means firmware never publishes
+the IVRS at all [SM], which lands in Family A's silent IOMMU_NOT_FOUND (4.1),
+not in an error message - the toggle itself is invisible to the OS beyond that
+absence.
+
+Mechanism (Linux): detection is a single register read - init_translation_status
+(init.c:247-254): reads MMIO_CONTROL_OFFSET (0018h) and, if the
+CONTROL_IOMMU_EN bit is set, raises AMD_IOMMU_FLAG_TRANS_PRE_ENABLED. The
+response sits in init_iommu_one_late (init.c:2040-2048): when
+translation_pre_enabled(iommu) and the kernel is not a kdump kernel, Linux calls
+iommu_disable(), clears the pre-enabled flag, and warns - "Translation was
+enabled for IOMMU:%d but we are not in kdump mode\n" (:2041-2046) - then updates
+a global amd_iommu_pre_enabled tracker per IOMMU (:2047-2048). Note the
+asymmetry: in a kdump kernel the pre-enabled state is kept and no warning is
+printed. The driver states no reason for the exception, so this document records
+the asymmetry as an observable fact, not a mechanism.
+
+Discriminator: read MMIO 0018h bit 0 before initialization, or look for the
+pr_warn above in dmesg. The spec-side check is structural: a correct cold-start
+procedure ends with OS software writing IommuEn=1 itself (spec_cmd.txt:22-24),
+so a set bit at OS entry means someone else wrote it.
+
+QEMU side: the model does not preserve IommuEn across reset, so the warm-start
+state is unrepresentable in emulation (section 5 to pin the exact reset line).
+Real firmware - including PSP-managed flows and kdump-adjacent handoffs - can
+arrive warm; the trap is real-silicon-only under QEMU.
+
+### 4.4 Trap family D - the command buffer
+
+Spec mechanics, verbatim (extraction spacing artifacts straightened; sic
+markers preserved). The buffer model: "The host software controls the IOMMU
+through a shared circular buffer in system memory. The host software writes
+commands into the buffer and then notifies the IOMMU of their presence by
+writing a new value to the tail pointer. The IOMMU then reads the commands and
+executes them at its own pace. The shared command buffer organization was chosen
+to allow the host software to send commands in batches to the IOMMU, while
+allowing the IOMMU to set the pace at which commands are actually executed."
+(spec_cmd.txt:61-65 + :72-74, pp115-116). Geometry: base register [MMIO Offset
+0008h]; "The size of the command buffer must be a multiple of 4 Kbytes (to
+facilitate 'modulo N' indexing for circularity) and can be as large as 32768
+entries (corresponding to a 512-Kbyte buffer)." (:76-81, p116). Pointers: head
+[2000h] is "the next command that the IOMMU can fetch", tail [2008h] "the next
+command to be written by software"; writing the base register resets both to 0;
+"the command buffer is empty" when they are equal (:82-93, p116). Ordering:
+"The IOMMU fetches commands in FIFO order from the command buffer. The IOMMU
+must never refetch a command. ... Although the IOMMU fetches commands in order,
+it may execute them concurrently. Software may use the COMPLETION_WAIT command
+when synchronization is required." (:94-98, p116). The stop condition is the one
+that generates the trap class: CmdBufEn "Starts or resumes command buffer
+processing... The IOMMU stops fetching commands on reset and after events as
+specified in Section 2.5 [Event Logging]." (spec_mmio.txt:399-409, p206), while
+"Event log entry writing is independently controlled by EventLogEn." (:406). And
+the completion ordering: "The invalidation completion must wait for the Flush
+response to be received." / "The IOMMU must ensure that both of these
+requirements are met prior to executing a subsequent COMPLETION_WAIT command."
+(spec_cmd.txt:1155-1157, p133).
+
+**D1 - Buffer-full timeout when fetching stops.** Linux's queue path
+(__iommu_queue_command_sync, iommu.c:1391-1426, comment at :1387-1389 "Writes
+the command to the IOMMUs command buffer and informs the hardware about the new
+command."): if the space left is 0x20 bytes or less, it busy-waits, re-reading
+the MMIO head pointer with udelay(1) between rounds, and after LOOP_TIMEOUT
+gives up with pr_err("Command buffer timeout\n") and -EIO (:1402-1411). The
+trap: a stop-on-event IOMMU (spec 2.5 overflow halting fetching, 4.5) never
+drains the tail, and every subsequent queue call times out. Discriminator:
+dmesg "Command buffer timeout", correlated with the MMIO 2020h status bits - an
+overflow bit there explains the stall; without one, the buffer or the pointers
+are corrupted.
+
+**D2 - Completion-wait timeout.** wait_on_sem (iommu.c:1212-1239): the command
+semaphore "holds a monotonically non-decreasing completion sequence number"
+(comment :1216-1219); the waiter busy-loops with udelay(1) up to LOOP_TIMEOUT
+and, on expiry, prints pr_alert("IOMMU %04x:%02x:%02x.%01x: Completion-Wait
+loop timed out\n") (:1228-1230), optionally dumps the whole command buffer when
+amd_iommu_dump is set (:1232-1233; dumper at :1205-1209), and returns -EIO.
+The trap: the IOMMU stops fetching (or dies) after a command that requires
+completion, so the semaphore never advances - the classic symptom of firmware or
+hardware wedging mid-batch. Discriminator: the pr_alert names the IOMMU by
+SBDF; pair it with the D1 dump and the status-register overflow bits.
+
+**D3 - Recovery: reset the buffer, not the OS.** amd_iommu_reset_cmd_buffer
+(init.c:836-846, comment :832-835: "This function resets the command buffer if
+the IOMMU stopped fetching commands from it."): disable CONTROL_CMDBUF_EN,
+write 0 to both MMIO pointer registers (MMIO_CMD_HEAD_OFFSET,
+MMIO_CMD_TAIL_OFFSET), zero the software head/tail, re-enable. This mirrors the
+spec's own reset semantics - writing the base register resets head and tail to
+0 (spec_cmd.txt:87-89, p116) - by writing the pointers directly. The trap it
+guards: an IOMMU left in the stopped state by firmware or by a previous event
+(4.5) silently queues every command until D1 fires; the reset converts a
+permanent stall into a one-time flush. Discriminator: after a reset, head ==
+tail == 0 in MMIO while the buffer still holds stale commands - any consumer of
+those stale commands is the bug to chase.
+
+**Delta 14 - The stop-on-event fetch state is unrepresentable in QEMU.**
+amdvi_cmdbuf_run (amd_iommu.c:1583-1602) drains the entire buffer synchronously
+inside one MMIO-write context - `while (s->cmdbuf_head != s->cmdbuf_tail) {
+amdvi_cmdbuf_exec(s); ... }` - gated only on cmdbuf_enabled (:1585-1588, which
+traces a command error and returns when disabled). There is no fetch-halt state
+in the model, so the spec's "stops fetching commands on reset and after events"
+behavior, Linux's "Command buffer timeout" class (D1), and the very trigger
+condition of amd_iommu_reset_cmd_buffer (D3) can never occur under emulation:
+the recovery path is dead code in QEMU. Section 5 records this as a fidelity
+gap; real-silicon validation must cover D1-D3.
+
+**Delta 15 - Completion-wait under emulation is immediate, and its failure
+paths are trace-only.** amdvi_completion_wait (amd_iommu.c:553-580) stores the
+completion data into guest memory when the store bit is set (:566-572) and
+raises the COMP_INT status plus an MSI when the interrupt bit is set
+(:574-578) - immediately, with no wait state machine, because the synchronous
+drain has already completed every earlier command and the spec's
+Flush-before-COMPLETION_WAIT ordering (spec_cmd.txt:1155-1157) is trivially
+satisfied. A failed DMA write is traced, never propagated
+(trace_amdvi_completion_wait_fail, :566-572), and an out-of-band error flag on
+the command logs an illegal-command event (:562-565); unknown opcodes likewise
+fall to the processor's default case and are logged as illegal-command events
+(:1575-1580). Linux's "Completion-Wait loop timed out" class (D2) is therefore
+unrepresentable under QEMU, and QEMU reports command errors as event-log
+entries rather than as stalls - a cross-reference into family E (4.5).
+
+### 4.5 Trap family E - the event log and silicon errata
+
+The command path (3.7, 4.4) is the input side; the event log is the IOMMU's only
+channel for reporting faults once translation is live. The specification gives the
+mechanics in one paragraph (spec_cmd.txt:1164-1169, p133, section 2.5): "The IOMMU
+reports events to the host software by means of a shared circular buffer in system
+memory. The IOMMU writes event records into the buffer. If the IOMMU needs to report
+an event but finds that the event log is already full, it sets MMIO Offset
+2020h[EventOverflow]. The IOMMU can be configured to signal an interrupt whenever the
+event log is written or overflows using Capability Offset 10h[MsiNum]. The host
+software increments the IOMMU's head pointer to indicate to the IOMMU that it has
+consumed event log entries."
+
+Three mechanics drive the traps below. First, the overflow bit is set unconditionally
+when the buffer is full - the interrupt is separately configurable and can be off while
+the bit still sets. Second, logging is dead after reset and after an overflow, and
+events are discarded until software runs the restart procedure (spec_event.txt:106-109,
+p135): "The IOMMU event logging is disabled after system reset and when the event log
+overflows. The IOMMU discards event reports until event logging is enabled, setting the
+EventOverflow bit in the IOMMU Status Register [MMIO Offset 2020h] to indicate the loss
+of event information." Third, the control register gates the whole path: EventLogEn
+(MMIO 0018h) - "0 = Event logging is not enabled. Events are discarded when the event
+log is not enabled." (spec_mmio.txt:461-464, p207) - while EventIntEn gates only the
+interrupt: "1 = An interrupt is signalled when MMIO Offset 2020h[EventLogInt] = 1 or
+when MMIO Offset 2020h[EventOverflow] = 1 using Capability Offset 10h[MsiNum]."
+(:457-459, p207). Flipping EventLogEn 0->1 clears EventOverflow and sets EventLogRun
+(:465-467, p207); the base, head, and tail pointers "must be set prior to enabling the
+event log" (:471-473, p207); and command fetching "is independently controlled by
+CmdBufEn" (:470, p207). Linux allocates the buffer in the IOMMU_ENABLED state, after
+the SNP erratum runs (init.c:3616-3626).
+
+**E1 - Overflow discards events until the restart procedure runs.** Spec 2.5.1
+(spec_event.txt:104-130, p135) gives the restart as five steps: wait until EventLogRun=0b
+"so that all log entries are completed as circumstances allow" (:111-113); "Write
+EventLogEn=0b in the IOMMU Control Register [MMIO Offset 0018h]." (:115); set the base,
+head, and tail registers (:117-123); "Write the IOMMU Status Register [MMIO Offset
+2020h] with EventOverflow = 1b to clear the bit (W1C)." (:125-126); and re-enable
+logging, after which "The IOMMU now creates event log entries for new events." (:130).
+Linux mirrors the procedure in amd_iommu_restart_log (init.c:789-808): a single-read
+gate returns early while the run bit is still set - "if (status & status_run_mask)
+return;" (:795-797) - where the spec asks software to wait; then logging and the
+interrupt are disabled (:801-802), the overflow mask is written to clear it (:804), the
+interrupt and logging are re-enabled (:806-807), and the restart is logged with
+pr_info_ratelimited("IOMMU %s log restarting\n", evt_type) (:799). The comment states
+the contract: "Interrupt handler has processed all pending events and adjusted head and
+tail pointer. Reset overflow mask and restart logging again." (:785-788). Three log
+types wire the same shape: event (init.c:814-819; iommu.c:1149-1156), PPR
+(iommu.c:1158-1165), and GA (init.c:821-830; iommu.c:1167-1176 under
+CONFIG_IRQ_REMAP); the restart is reached through an overflow_handler callback invoked
+when the status word carries the overflow mask (iommu.c:1129-1130). The trap: with
+EventIntEn=0 and a full log, the hardware still sets EventOverflow but raises no
+interrupt, so nothing wakes software; the log stays dead and every subsequent event is
+discarded - the absence of event-log lines is itself the symptom. Discriminator: read
+MMIO 2020h; EventOverflow=1 with EventLogRun=0 means the log is dead and owes the
+restart procedure.
+
+**E2 - ERBT1312: the write-1-to-clear re-enable race.** The driver carries a
+hardware-bug comment that the cited spec text does not mention - section 2.5.1 has no
+ERBT reference (spec_event.txt:104-130): "Hardware bug: ERBT1312. When re-enabling
+interrupt (by writing 1 to clear the bit), the hardware might also try to set the
+interrupt bit in the event status register. In this scenario, the bit will be set, and
+disable subsequent interrupts." The prescribed workaround: "The IOMMU driver should read
+back the status register and check if the interrupt bits are cleared. If not, driver
+will need to go through the interrupt handler again and re-clear the bits"
+(iommu.c:1132-1144) - and the driver performs the readback (iommu.c:1145). The trap: on
+real silicon, a restart that skips the readback can leave the interrupt bit set,
+silently disabling all subsequent event interrupts; the log fills, overflows again, and
+stays dead with no further interrupts. Discriminator: after any restart, read MMIO
+2020h and confirm the interrupt bit reads back 0; if it reads 1, re-run the handler
+pass. Note the asymmetry with E1: this bug is documented in the driver's comments
+rather than in the cited spec text, so a spec-only reader will not know to check.
+
+**E3 - QEMU models the overflow, and diverges from the spec twice.** QEMU's
+amdvi_log_event (hw/i386/amd_iommu.c:280-310) drops the event when logging is off or the
+overflow bit is already set: "if (!s->evtlog_enabled || amdvi_test_mask(s,
+AMDVI_MMIO_STATUS, AMDVI_MMIO_STATUS_EVT_OVF)) return;" (:285-289). When the buffer is
+full (:294), it checks the interrupt enable and, only if set, raises the overflow bit
+and the MSI (:296-299); otherwise it returns with no status write at all (:300).
+Divergence 1: the spec sets EventOverflow unconditionally on a full buffer
+(spec_cmd.txt:1164-1169); QEMU sets it only when evtlog_intr is enabled
+(hw/i386/amd_iommu.c:296-298). A guest driver that polls MMIO 2020h instead of taking
+interrupts sees the bit never set under QEMU, but set under silicon with the same
+configuration. Divergence 2: an overflow in QEMU does not stall command processing -
+QEMU's logging is synchronous and non-blocking, and Delta 14 in 4.4 recorded that the
+fetch-halt state has no QEMU counterpart, leaving the driver's buffer reset
+(amd_iommu_reset_cmd_buffer, init.c:836-846) dead code there. Two more gaps: whether a
+QEMU W1C write to EVT_OVF clears and re-arms the bit was not verified this dispatch
+[U], and ERBT1312's timing window - hardware re-setting the interrupt bit after a W1C
+write - has no counterpart in QEMU's synchronous MSI path [SM]. Discriminator: on QEMU,
+fill the log with evtlog_intr disabled and confirm no status-bit change; on silicon,
+confirm the bit sets. Divergence 1 is a fidelity item for section 5.
+
+**Delta 16 - Silicon errata are part of the trap surface, and none are modeled in
+QEMU.** Three erratum workarounds in the Linux driver change observable behavior, and
+all three are silicon-only with no counterpart in the QEMU device model [SM]. Erratum
+63 keys on the DTE being built: when the SYSMGT field of data[1] equals 0x1,
+DTE_FLAG_IW is OR'd into data[0], under the comment "/* Apply erratum 63, which needs
+info in initial_dte */" (init.c:1356-1358); there is no dmesg line and no family gate
+at the application point. Erratum 746 - the driver's comment reads "Family15h Model
+10h-1fh erratum 746 (IOMMU Logging May Stall Translations)" and the workaround is
+nominally BIOS-side: "BIOS should disable L2B micellaneous clock gating by setting
+L2_L2B_CK_GATE_CONTROL[CKGateL2BMiscDisable](D0F2xF4_x90[2]) = 1b" [sic]
+(init.c:1882-1887) - and the driver applies it anyway, gated to family 0x15h models
+0x10h-0x1fh (init.c:1892-1895), selecting NB indirect register 0x90, setting bit 2, and
+logging pci_info(iommu->dev, "Applying erratum 746 workaround\n") (init.c:1907); called
+from the per-IOMMU init path (init.c:2339). The SNP erratum (init.c:3553-3578, under
+CONFIG_KVM_AMD_SEV) requires SEV enabled (init.c:3556-3557) and family 0x19h
+("/* Errata fix for Family 0x19 */", init.c:3559-3561), then raises the event log size
+to max with pr_info("Applying erratum: Increase Event log size to 0x%x\n", ...)
+(init.c:3563-3566) and, for models >= 0x10h, the PPR log size with a matching line,
+under the comment "(Family 0x19, model < 0x10 doesn't support PPR when SNP is enabled)"
+(init.c:3568-3576); called from the IOMMU_ENABLED state (init.c:3616-3620). The trap:
+these lines are the only dmesg evidence that an erratum fired; the gates key on CPU
+family and model the operator's platform will not match (Renoir is Zen 2, family 0x17h
+[SM], so neither the 746 nor the SNP gate fires); and erratum 63 leaves no trace at
+all. A containment rule that reads "no erratum lines in dmesg" as "no errata apply" is
+wrong for 63. Discriminator: family/model check plus the two pr_info/pci_info strings;
+erratum 63 must be evaluated from DTE content, not from logs.
+
+### 4.6 Synthesis: the discriminator table, Deltas 13-17, and the real-silicon validation plan
+
+Section 4.0 promised a synthesis: a discriminator table attributing an observed symptom
+to a layer, plus the real-silicon validation plan that section 3.8 asked for. Of the
+two debts 3.8 left section 4, the quirks concept was delivered in the premise
+correction above and at B3; this section pays the other - the validation plan - and
+adds the table.
+
+| Family | First observable | Minimal discriminator | Attribution layer |
+|---|---|---|---|
+| A - absent or rejected (4.1) | No AMD-Vi lines in dmesg (A1, A6), or a single attributed line | ACPI table directory for IVRS; /proc/cmdline; checksum recompute; CPUID family and microcode | Firmware table or platform policy |
+| B - wrong or missing device entries (4.2) | A device silently unmanaged; interrupt remapping silently off; no error for a missing entry | Parse IVHD entries against enumerated DeviceIDs; Type 72 handle vs MADT ID; coverage and alias rules (B0) | Firmware table |
+| C - firmware left the IOMMU enabled (4.3) | "Translation was enabled for IOMMU:%d but we are not in kdump mode" | MMIO 0018h bit 0 (IommuEn) at OS entry | Firmware state |
+| D - the command buffer (4.4) | "Command buffer timeout" (pr_err); "Completion-Wait loop timed out" (pr_alert) | Head/tail pointers; MMIO 2020h status; buffer reset clears stale state (D3) | Silicon halt or driver |
+| E - event log and errata (4.5) | Missing events with no error; "IOMMU %s log restarting"; "Applying erratum ..." lines | MMIO 2020h EventOverflow/EventLogRun; family/model gates; ERBT1312 readback | Silicon erratum, firmware, or consumer bug |
+
+**Deltas added by this section.** Each is stated and sourced in the subsection where it
+was found; Delta 6 closes at B3.
+
+- **Delta 13** (4.1, A1): absence is silent - an absent or rejected IVRS produces no
+  error line, and the failure is the silence itself.
+- **Delta 14** (4.4): the fetch-halt state has no QEMU counterpart, and the driver's
+  buffer reset is dead code there.
+- **Delta 15** (4.4): QEMU's completion-wait executes synchronously and reports
+  failures as event-log entries rather than stalls.
+- **Delta 16** (4.5): the errata class is part of the trap surface and unmodeled in
+  QEMU.
+- **Delta 17** (4.2): the IVRS self-reference - the table tells the driver the IOMMU
+  translates itself, and the driver nulls its own rlookup entry anyway ("Make sure IOMMU
+  is not considered to translate itself. The IVRS table tells us so, but this is a
+  lie!", init.c:2060).
+
+**The real-silicon validation plan.** The operator's Renoir platform settles the claims
+below; QEMU cannot.
+
+1. Interrupt-fault issuance (Delta 9). Program a fence DTE exactly as 3.8's Delta 9
+   entry specifies (IV=1, IntCtl=00b, IG=0, five pass fields zeroed), trigger an MSI
+   through it, and expect an IO_PAGE_FAULT with I=1 per the remap flow's step 7
+   (spec_intremap.txt:301-302, p89) and the event layout (spec_event.txt:336-340,
+   p139). This settles the [SM] caveat recorded there, which treats exact issuance for
+   this case as unconfirmed until real silicon. If silicon does not log, containment
+   must not rely on interrupt-fault evidence.
+2. I-bit discrimination (Delta 11). Produce one memory fault (DMA outside the fence
+   root, IO_PAGE_FAULT with I=0) and one interrupt fault (I=1), and confirm the events
+   differ in the I bit and that the memory-fault consumer path fires. This validates the
+   evidence-ownership item in 3.8.
+3. Stale IRTE (Delta 12). With IRTCachedDis=0 where writable - the writability
+   detection at init.c:2971-2991 - rewrite a live IRTE without INV_IRT and observe the
+   stale delivery; then run the 2.3.2 discipline (RemapEn=0 first, update, INV_IRT plus
+   COMPLETION_WAIT, RemapEn=1; spec_cmd.txt:43-60, p115) and confirm the hazard closes.
+4. Guest-mode IRTE (Delta 10). QEMU rejects GuestMode=1 ("guest mode is not zero");
+   silicon exercises this only where the platform supports guest vAPIC - Renoir support
+   is unconfirmed [U], otherwise record N/A. While there, verify the remap address
+   composition follows the spec's HyperTransport base (FD_F800_0000h | IRTE[23:2],
+   spec_intremap.txt:11-21 p85 and :64-69 p86) rather than QEMU's xAPIC window
+   intercept point.
+5. Families C, D, and E fields. C: pre-enabled cannot be produced under QEMU (4.3); on
+   silicon, sample MMIO 0018h bit 0 early at boot and across a warm restart. D: the
+   fetch-halt state (D1, D3) is silicon-only; fill the command buffer or induce a
+   completion-wait timeout and confirm "Command buffer timeout" / "Completion-Wait loop
+   timed out" and the reset recovery. E: fill the event log with EventIntEn on, confirm
+   EventOverflow sets, run the restart, and perform the ERBT1312 readback; then repeat
+   with EventIntEn off to confirm the bit still sets on silicon (the E3 divergence
+   discriminator). Record which "Applying erratum" lines fire: the 746 and SNP gates
+   key on family 0x15h/0x19h (init.c:1892-1895, init.c:3560-3561) and will not fire on
+   Renoir (family 0x17h [SM]); erratum 63 must be checked from DTE content.
+
+**What QEMU can still smoke-test.** Everything above is silicon-or-nothing except a
+short list: the event log's presence and discard path, with the E3 caveats; Type 72 byte
+parsing against QEMU's own emissions (the B3 closure); illegal-command event logging
+(4.4); and command-buffer pointer handling short of the fetch-halt state (Deltas 14-15).
+The remainder of Deltas 9-17 are fidelity items for section 5, not test targets.
+
+**Containment implications.** Delta 7's rule from 3.8 - "containment is programmed, not
+inherited" - now has a concrete negative-space checklist. At init time, a consumer of
+this platform should: validate the IVRS table and its checksum (A); compute DeviceID
+coverage including aliases and Type 72 handles rather than trusting the table's
+self-description (B); sample IommuEn before assuming a cold start (C); keep
+command-buffer pointer and CmdBufEn hygiene, and treat a completion-wait timeout as a
+stop condition, not a retry (D); and consume the event log with the overflow restart,
+the ERBT1312 readback, and the erratum gates above (E). The PR #171 isolation state
+machine gains each family as an acceptance test, and the trap bank's emulation gaps -
+Deltas 14-15, the two E3 divergences, the EVT_OVF W1C question [U], the IommuEn reset
+line (4.3), the HPET Type 72 asymmetry noted at B3, and the unrepresentable state
+inventory (fetch halt, warm start, ERBT1312, the three errata, guest-mode IRTE, IRTE
+cache) - hand off to section 5's fidelity ledger.
 
 <!-- APPEND-HERE -->
