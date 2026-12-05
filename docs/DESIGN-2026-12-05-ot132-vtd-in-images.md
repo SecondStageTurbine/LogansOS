@@ -191,11 +191,22 @@ rewrite a present entry in place; §11):
 4. Invalidate both again, checked, on every unit.
 5. Return `Ok` only if every invalidation completed.
 
-On any timeout `repoint` returns `Err(unit, which)`: the entry is left **not present** (step 1), so
-the device's DMA faults, the bind refuses, bus mastering stays off, and the domain is not reported
-armed. That closes Janus's item 9 case (a cached identity translation surviving a timed-out
-invalidation while the bind grants bus mastering): the grant now waits on a completed invalidation,
-and a failed one leaves a not-present entry rather than a stale one.
+On any timeout `repoint` returns `Err`, the bind refuses, bus mastering stays off, and the domain is
+not reported armed. What the entry is left as depends on **where** the timeout happened:
+
+| Timeout at | Then | Entry left | IOTLB |
+|---|---|---|---|
+| step 2 (before the new entry) | stop | **not present** (step 1); the device's DMA faults | unconfirmed on that unit, but no present entry points anywhere |
+| step 4 (after the new entry) | roll back: write `P = 0` again, flush, and invalidate both caches again, checked | **not present**, if the rollback's invalidations complete | confirmed clear |
+| step 4, and the rollback's invalidation also times out | stop | **present or unknown** (`P = 0` was written, but no unit has confirmed it) | **unconfirmed**: may hold old identity translations |
+
+The last row is recorded on the device as `vtd-unconfirmed`. That device's bus mastering is **never
+granted** for the rest of the boot (the grant checks the mark), its line says
+`<dev>: dma refused (vtd-unconfirmed unit=<k>)`, and the census shows it. That closes Janus's item 9
+case (a cached identity translation surviving a timed-out invalidation while the bind grants bus
+mastering): the grant waits on a completed invalidation, and a failed one never grants. Host KATs
+cover a timeout at each of the three positions (the completion predicate and the rollback decision
+are pure).
 
 Domain construction (allocating the fence domain's tables) happens **before** taking the state lock
 for the re-point, then the state is re-checked under it. That keeps the lock a leaf and short.
@@ -494,7 +505,7 @@ Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's r
 | 10 Prior art | section missing | §11: sources with revisions, licences and dates, and thirteen traps each mapped to a guard and a discriminator |
 | 520-1 Separation (PASS, qualified) | the sid isn't removed on the arena-only path; the sweep's snapshot race | arena §3, arena §5 step 0: the sid is removed on every path, at step 0, under the state lock; OT-132 deletes the sweep, and if a gate keeps it, it runs before any Wi-Fi bind |
 | 520-2a Step 0 can leave bus mastering on | refusal isn't containment | arena §5: FLR and re-read; then an **uncontained** row in both failure tables, a named line, no I-14(c2) claim |
-| 520-2b Step 7 invalidation unchecked | stale identity context under a granted bus master | arena §5 step 7: this note's §4.3's checked update; a timeout leaves the entry not present and refuses; its own failure-table row |
+| 520-2b Step 7 invalidation unchecked | stale identity context under a granted bus master | arena §5 step 7: this note's §4.3's checked update. Relay 530 found the "left not present" claim false for a timeout after the new entry: §4.3 now rolls back to not present, and when that rollback also times out records `vtd-unconfirmed` (entry present or unknown, IOTLB unconfirmed, bus mastering off, never granted); the arena failure table splits the row by position; KATs at each position |
 | 520-2c No arena-only rows | the table said `DID_WIFI` with no domain | arena §5: a second table for `NotDriven`/`NoIommu`, with no domain on any row |
 | 520-2d "Bounded by c1 alone" | overclaim | arena §5: c1 bounds the driver's addresses; the card is not hardware-contained; the notice says so |
 | 520-2f Clearing BM doesn't drain | in-flight DMA | arena §5: the step-0 quiesce (FLR, or a probe-proven idle MAC, else refuse) |
@@ -503,7 +514,8 @@ Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's r
 | 520-4 R12 (FAIL) | the segment check is vacuous; no KAT | arena §7 R12 and arena §5 step 4: the covering unit by segment and scope, unique, `TES = 1`; the KAT with his case and a QEMU refusal scenario |
 | 520-5a The 16-queue "upper bound" | only under a shared pool | arena §1: relabelled with the assumption; not an upper bound |
 | 520-5b Order-14 availability | a feature risk | arena §4: named for the loader dispatch |
-| 520-5c The fence covers the withheld page | a witness for the last page | arena §4: `fence` validates against `covered − 1` |
+| 520-5c The fence covers the withheld page | a witness for the last page | arena §4: the last page is withheld **always** (not only on a 4 GiB line), and the span table and `fence` share one bound, `covered − 1` (relay 530 §5c) |
+| 530 residuals | FLR verified? one FLR; step 0 reads the MAC bits before the probe; FLR vs. Bluetooth; R12 KAT layer; RMRR vs. `wifi_arena` at step 5; the only-writer sentence; the step-3 refusal row | arena §5 step 0 (one FLR, verified by `COMMAND.MEM` returning to 0; the no-FLR branch's limit stated; BAR0 mapped for two bits only); arena §6 (read the Bluetooth census after the Wi-Fi bind); arena §7 R12 (selector KAT, `NotDriven` end to end, a second case that hard-refuses at step 4, the DMAR-injection hook); arena §5 step 5 (cites this note's §5 row, re-checked after step 6); arena §3; arena §5 |
 | 520-9 Lock order | "already a leaf" is false | arena §9(a): the domain is built outside the lock; the claim corrected |
 
 **Where I disagree, and why:**
