@@ -107,9 +107,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 
 
-| 498-503 | Jarvis, Dexter, Atlas (x2), Chad, Janus | Re-checks of Seat K's fixes: #139, #171, #163, #143 | queued |
 
-Relays 441-497 returned and are banked; the relay queue has each verdict.
+Relays 441-503 returned and are banked; the relay queue has each verdict.
 
 ## PRs in flight
 Landing needs a batch run on the assembled tree (`CLAUDE.md`, OT-58). These three are `full-alone`, so each is a
@@ -128,14 +127,14 @@ Dispatch the next the moment the previous lands:
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
 | #171 | OT-123 machine-wide device-isolation state (Seat K) | `b9ccdad4` | **Fixing, small** (Atlas 500, Chad 501): the FADT lookup must apply the width check before reading any child; the scenario must assert the notice itself was drawn, not only that the console was active. |
-| #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | Fixes in, quick tier green. **Relay 502** (Atlas). E1-E3 (#168-#170) cascaded onto it and running. |
+| #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | **Cleared** (Atlas 502), quick tier green. Quick-tier: batch it with #142. Then E1-E3 rebase onto it. |
 | #168, #169, #170 | OT-123 EHCI E1 (controller), E2 (high-speed hubs), E3 (split transactions); stacked drafts (Seat K) | `014b2eee`, `dc1ab1e6`, `c4117414` | E1's full tier running. Reviews queued as each is green; each rebases as the one below lands. No QEMU coverage of the hub or split path; the first proof is the Lenovo. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
 | #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
 | #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared** (Janus 503). Lands once its full tier (run 47454413816) is green. |
-| #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | Jarvis 498 PASS. Waiting on Dexter 499 and the full tier (run 47455350089). |
+| #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | **Cleared** (Jarvis 498, Dexter 499). Lands when its full tier (run 47455350089) is green. |
 | #155 | OT-88 F1b | `e70d9fe9` | Round-4 logger fix in; full tier running. **Relay 504** (Janus, the one change). Chad 494 PASS. Then it lands. Seat J's .arthur gate build is on `claude/arthur-store-gate`, passing locally; its PR opens after #155 lands. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
