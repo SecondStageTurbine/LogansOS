@@ -8866,6 +8866,269 @@ mod tests {
         );
     }
 
+    /// OT-128 C2: `DecodeCursor::prefill` (batched chunks through
+    /// `TokenForward::layers_batch`) equals `prefill_last_logits` over
+    /// `DecodeCursor::step`: the logits, every layer's K/V and the position,
+    /// for chunk sizes that split the prompt, one chunk, a forward that cannot
+    /// batch, a prompt past the context bound (same error, same partial
+    /// state), the empty prompt, and a decode step after the prefill.
+    #[cfg(feature = "phase9-real-quant")]
+    #[test]
+    fn batched_prefill_cursor_matches_token_at_a_time() {
+        use super::decode_logic::{DecodeCursor, TokenForward, prefill_last_logits};
+        use super::forward_logic::{
+            Qwen2KvCacheLayer, Qwen2LayerConfig, Qwen2LayerDtypes, Qwen2LayerWeights,
+            Qwen2OutputWeights, Qwen2QuantizedLayerWeights, QwenAttentionNormWeights, TensorDtype,
+            forward_layer_batch_cached, forward_layer_with_gqa_attention_with_norms,
+            qwen2_output_logits,
+        };
+        ops::qk_matmul::init_avx2_decision();
+        const LAYERS: usize = 2;
+        const VOCAB: usize = 512;
+        let config = Qwen2LayerConfig::qwen25_05b();
+        let (h, kv, ff) = (
+            config.hidden_size,
+            config.kv_len(),
+            config.intermediate_size,
+        );
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut q8 = |shared: usize, cols: usize| -> Vec<u8> {
+            let mut w: Vec<u8> = (0..cols * shared / 32 * 34)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for b in w.chunks_mut(34) {
+                b[0] = 0x00;
+                b[1] = 0x20;
+            }
+            w
+        };
+        let layers: Vec<[Vec<u8>; 7]> = (0..LAYERS)
+            .map(|_| {
+                [
+                    q8(h, h),
+                    q8(h, kv),
+                    q8(h, kv),
+                    q8(h, h),
+                    q8(h, ff),
+                    q8(h, ff),
+                    q8(ff, h),
+                ]
+            })
+            .collect();
+        let lm_head = q8(h, VOCAB);
+        let norm = vec![1.0f32; h];
+        let q_bias = vec![0.01f32; h];
+        let kv_bias = vec![0.02f32; kv];
+        let dtypes = Qwen2LayerDtypes {
+            attn_q: TensorDtype::Q8_0,
+            attn_k: TensorDtype::Q8_0,
+            attn_v: TensorDtype::Q8_0,
+            attn_o: TensorDtype::Q8_0,
+            ffn_gate: TensorDtype::Q8_0,
+            ffn_up: TensorDtype::Q8_0,
+            ffn_down: TensorDtype::Q8_0,
+        };
+        let weights = |i: usize| Qwen2LayerWeights {
+            attn_norm: &norm,
+            attn_q: &[],
+            attn_k: &[],
+            attn_v: &[],
+            attn_q_bias: Some(&q_bias),
+            attn_k_bias: Some(&kv_bias),
+            attn_v_bias: Some(&kv_bias),
+            attn_o: &[],
+            ffn_norm: &norm,
+            ffn_gate: &[],
+            ffn_up: &[],
+            ffn_down: &[],
+            dtypes,
+            quantized: Qwen2QuantizedLayerWeights {
+                attn_q: Some(&layers[i][0]),
+                attn_k: Some(&layers[i][1]),
+                attn_v: Some(&layers[i][2]),
+                attn_o: Some(&layers[i][3]),
+                ffn_gate: Some(&layers[i][4]),
+                ffn_up: Some(&layers[i][5]),
+                ffn_down: Some(&layers[i][6]),
+            },
+        };
+        let embed = |token: u32| -> Vec<f32> {
+            (0..h)
+                .map(|i| (((i as u32 * 31 + token * 17) % 97) as f32 - 48.0) * 0.004)
+                .collect()
+        };
+
+        struct Fwd<'a, W, E> {
+            caches: Vec<Qwen2KvCacheLayer>,
+            can_batch: bool,
+            batch_calls: usize,
+            weights: &'a W,
+            embed: &'a E,
+            config: Qwen2LayerConfig,
+            norm: &'a [f32],
+            lm_head: &'a [u8],
+        }
+        impl<'a, W, E> TokenForward for Fwd<'a, W, E>
+        where
+            W: Fn(usize) -> Qwen2LayerWeights<'a>,
+            E: Fn(u32) -> Vec<f32>,
+        {
+            type Error = &'static str;
+            fn layers(&mut self, token: u32, position: usize) -> Result<Vec<f32>, &'static str> {
+                let mut hidden = (self.embed)(token);
+                for (i, cache) in self.caches.iter_mut().enumerate() {
+                    hidden = forward_layer_with_gqa_attention_with_norms(
+                        &hidden,
+                        (self.weights)(i),
+                        self.config,
+                        position as u64,
+                        true,
+                        Some(cache),
+                        None,
+                        QwenAttentionNormWeights::NONE,
+                    )
+                    .map_err(|_| "layer")?
+                    .ffn
+                    .residual;
+                }
+                Ok(hidden)
+            }
+            fn output(&mut self, hidden: &[f32]) -> Result<Vec<f32>, &'static str> {
+                qwen2_output_logits(
+                    hidden,
+                    Qwen2OutputWeights {
+                        output_norm: self.norm,
+                        output: &[],
+                        output_dtype: TensorDtype::Q8_0,
+                        output_quantized: Some(self.lm_head),
+                        output_bias: None,
+                    },
+                    self.config,
+                    VOCAB,
+                )
+                .map_err(|_| "output")
+            }
+            fn layers_batch(
+                &mut self,
+                tokens: &[u32],
+                start: usize,
+            ) -> Result<Option<Vec<f32>>, &'static str> {
+                if !self.can_batch {
+                    return Ok(None);
+                }
+                self.batch_calls += 1;
+                let h = self.config.hidden_size;
+                let mut hidden: Vec<f32> = tokens.iter().flat_map(|&t| (self.embed)(t)).collect();
+                for (i, cache) in self.caches.iter_mut().enumerate() {
+                    hidden = forward_layer_batch_cached(
+                        &hidden,
+                        tokens.len(),
+                        (self.weights)(i),
+                        self.config,
+                        start as u64,
+                        cache,
+                        QwenAttentionNormWeights::NONE,
+                    )
+                    .map_err(|_| "batch")?;
+                }
+                Ok(Some(hidden[(tokens.len() - 1) * h..].to_vec()))
+            }
+        }
+        let fwd = |max_ctx: usize, can_batch: bool| Fwd {
+            caches: (0..LAYERS)
+                .map(|_| Qwen2KvCacheLayer::new(config, max_ctx).unwrap())
+                .collect(),
+            can_batch,
+            batch_calls: 0,
+            weights: &weights,
+            embed: &embed,
+            config,
+            norm: &norm,
+            lm_head: &lm_head,
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let same_caches = |a: &Fwd<_, _>, b: &Fwd<_, _>, what: &str| {
+            for (layer, (x, y)) in a.caches.iter().zip(&b.caches).enumerate() {
+                assert_eq!(x.used_len(), y.used_len(), "{what} layer {layer}: used");
+                assert_eq!(
+                    bits(&x.active_key().unwrap()),
+                    bits(&y.active_key().unwrap()),
+                    "{what} layer {layer}: K"
+                );
+                assert_eq!(
+                    bits(&x.active_value().unwrap()),
+                    bits(&y.active_value().unwrap()),
+                    "{what} layer {layer}: V"
+                );
+            }
+        };
+        let prompt = [151_644u32 % VOCAB as u32, 8, 198, 40, 77, 5, 301];
+
+        // (max context, can batch, chunk, expected batch calls)
+        for &(max_ctx, can_batch, chunk, calls) in &[
+            (16usize, true, 3usize, 3usize),
+            (16, true, 64, 1),
+            (16, true, 1, 7),
+            (16, false, 3, 0),
+        ] {
+            let what = format!("ctx {max_ctx} batch {can_batch} chunk {chunk}");
+            let mut ref_fwd = fwd(max_ctx, true);
+            let mut ref_cursor = DecodeCursor::new(max_ctx);
+            let ref_logits = prefill_last_logits(&prompt, |token, want| {
+                ref_cursor.step(&mut ref_fwd, token, want, "full")
+            })
+            .unwrap();
+            let mut new_fwd = fwd(max_ctx, can_batch);
+            let mut cursor = DecodeCursor::new(max_ctx);
+            let logits = cursor
+                .prefill(&mut new_fwd, &prompt, chunk, "full")
+                .unwrap();
+            assert_eq!(bits(&logits), bits(&ref_logits), "{what}: logits");
+            assert_eq!(cursor.position(), ref_cursor.position(), "{what}: position");
+            assert_eq!(new_fwd.batch_calls, calls, "{what}: batch calls");
+            same_caches(&ref_fwd, &new_fwd, &what);
+            // The next decode step continues from identical state.
+            let a = ref_cursor
+                .step(&mut ref_fwd, 9, true, "full")
+                .unwrap()
+                .unwrap();
+            let b = cursor.step(&mut new_fwd, 9, true, "full").unwrap().unwrap();
+            assert_eq!(bits(&a), bits(&b), "{what}: decode after prefill");
+            same_caches(&ref_fwd, &new_fwd, &what);
+        }
+
+        // Past the context bound: the same error after the same partial state.
+        let mut ref_fwd = fwd(5, true);
+        let mut ref_cursor = DecodeCursor::new(5);
+        let ref_err = prefill_last_logits(&prompt, |token, want| {
+            ref_cursor.step(&mut ref_fwd, token, want, "full")
+        });
+        let mut new_fwd = fwd(5, true);
+        let mut cursor = DecodeCursor::new(5);
+        let err = cursor.prefill(&mut new_fwd, &prompt, 3, "full");
+        assert_eq!(err, ref_err);
+        assert_eq!(err, Err("full"));
+        assert_eq!(cursor.position(), ref_cursor.position());
+        assert_eq!(new_fwd.batch_calls, 0);
+        same_caches(&ref_fwd, &new_fwd, "full");
+
+        // The empty prompt: empty logits, nothing advanced.
+        let mut new_fwd = fwd(4, true);
+        let mut cursor = DecodeCursor::new(4);
+        assert!(
+            cursor
+                .prefill(&mut new_fwd, &[], 3, "full")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(cursor.position(), 0);
+    }
+
     /// OT-128 C2 oracle: `forward_layer_batch_cached` over a prompt chunk equals
     /// the same tokens one at a time through
     /// `forward_layer_with_gqa_attention_with_norms`, bit for bit: every

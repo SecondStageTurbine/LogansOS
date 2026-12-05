@@ -24,7 +24,24 @@ pub trait TokenForward {
     fn layers(&mut self, token: u32, position: usize) -> Result<Vec<f32>, Self::Error>;
     /// The output projection of a final hidden state: norm + lm_head.
     fn output(&mut self, hidden: &[f32]) -> Result<Vec<f32>, Self::Error>;
+    /// OT-128 C2: embed `tokens` and run them through every layer as one batch
+    /// at positions `start..start + tokens.len()`, writing each layer's K/V for
+    /// every position. Returns the LAST token's final hidden state, which must
+    /// equal what `layers` returns for it after the earlier tokens one at a
+    /// time. `Ok(None)` means this forward cannot batch (a recurrent layer, or
+    /// the feature off) and nothing was changed; the caller then uses `layers`.
+    fn layers_batch(
+        &mut self,
+        _tokens: &[u32],
+        _start: usize,
+    ) -> Result<Option<Vec<f32>>, Self::Error> {
+        Ok(None)
+    }
 }
+
+/// OT-128 C2: prompt tokens per batched chunk. Bounds the activation buffers
+/// (rows x FFN width) while one weight load still serves many tokens.
+pub const PREFILL_CHUNK: usize = 64;
 
 /// Where the decode is: the next position, and the context bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +76,76 @@ impl DecodeCursor {
         if self.position >= self.max_context {
             return Err(full);
         }
+        self.step_unchecked(forward, token, want_logits)
+    }
+
+    /// OT-128 C2: the prompt through the layer stack in chunks of at most
+    /// `chunk` tokens ([`TokenForward::layers_batch`]), then the output
+    /// projection of the last token only. The result and every layer's state
+    /// equal [`prefill_last_logits`] over [`Self::step`]: the last token's
+    /// logits, or an empty vector for an empty prompt. A forward that cannot
+    /// batch, or a prompt that does not fit the context bound, takes that
+    /// token-at-a-time path itself, so the errors and the partial state on a
+    /// full context are the same as before.
+    pub fn prefill<F: TokenForward>(
+        &mut self,
+        forward: &mut F,
+        prompt: &[u32],
+        chunk: usize,
+        full: F::Error,
+    ) -> Result<Vec<f32>, F::Error> {
+        let fits = self
+            .position
+            .checked_add(prompt.len())
+            .is_some_and(|end| end <= self.max_context);
+        if prompt.is_empty() || chunk == 0 || !fits {
+            return self.prefill_one_at_a_time(forward, prompt, full);
+        }
+        let mut hidden = Vec::new();
+        let mut done = 0usize;
+        while done < prompt.len() {
+            let end = prompt.len().min(done + chunk);
+            match forward.layers_batch(&prompt[done..end], self.position)? {
+                Some(last) => {
+                    hidden = last;
+                    self.position += end - done;
+                    done = end;
+                }
+                None => {
+                    return self.prefill_one_at_a_time(forward, &prompt[done..], full);
+                }
+            }
+        }
+        forward.output(&hidden)
+    }
+
+    fn prefill_one_at_a_time<F: TokenForward>(
+        &mut self,
+        forward: &mut F,
+        prompt: &[u32],
+        full: F::Error,
+    ) -> Result<Vec<f32>, F::Error> {
+        // `prefill_last_logits` over `step`, written out so `full` can move
+        // into the one error it becomes.
+        let mut logits = Vec::new();
+        for (idx, &token) in prompt.iter().enumerate() {
+            if self.position >= self.max_context {
+                return Err(full);
+            }
+            if let Some(out) = self.step_unchecked(forward, token, idx + 1 == prompt.len())? {
+                logits = out;
+            }
+        }
+        Ok(logits)
+    }
+
+    /// [`Self::step`] after its context-bound check.
+    fn step_unchecked<F: TokenForward>(
+        &mut self,
+        forward: &mut F,
+        token: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, F::Error> {
         let hidden = forward.layers(token, self.position)?;
         let logits = if want_logits {
             Some(forward.output(&hidden)?)
