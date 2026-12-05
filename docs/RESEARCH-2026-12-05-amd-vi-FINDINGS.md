@@ -1252,4 +1252,351 @@ exactly; gate any newer behavior behind EFR/EFR2 feature bits (never behind rese
 reads); and treat Delta 7 as an explicit design requirement - on AMD, containment is
 something you program, not something you inherit.
 
+## 2. The smallest path to containment
+
+Section 1 established what the hardware is. This section is the design question
+the rest of the document serves: the smallest sequence of steps that turns an
+AMD IOMMU from "present, not driven" into "driven, and provably fencing", in
+dependency order, with an acceptance test per step.
+
+### 2.0 What containment means here
+
+**The two-fence model.** ADR-045 and ADR-050 split the DMA threat in two: (c1)
+our own errant programming, bounded in software by the fenced arena, and (c2) a
+misbehaving device, bounded in hardware at the bus. AMD-Vi is the (c2)
+mechanism. Both ADR stages gate on the same property: a device that is not
+trusted cannot reach memory the arena does not cover, and the block is
+observable. [S: ADR-045, ADR-050]
+
+**Containment is not remapping.** The minimal path needs no translation engine
+for trusted devices beyond the identity mode the hardware already provides, and
+it needs no interrupt remapping to prove itself. It needs three things: every
+DeviceID that is not explicitly trusted is blocked in hardware; the block is
+provable through the event log; and the proof works identically on QEMU (Stage
+A) and on real silicon (Stage B).
+
+**Where LogansOS stands today.** The unmerged isolation-state machine (PR
+#171, `dma_isolation_logic.rs`) decides from firmware tables alone: a readable
+ACPI root, FADT and intact child tables, no DMAR, no IVRS, and no PCI function
+of class 08h subclass 06h yields `NoIommu` (arena-only permitted, notice
+raised); an IOMMU PCI function present, or IVRS present, without a driven VT-d
+driver yields `NotDriven` (isolation-required DMA refused); DMAR with the `vtd`
+feature built yields `Remapping`. [S: dma_isolation_logic.rs `decide()`] On an
+AMD laptop today the answer is `NotDriven`: the machine has an IVRS, nobody
+drives it, and DMA that needs (c2) is refused. This section is the path from
+`NotDriven` to a driven fence; section 2.12 is where the new outcome slots back
+into that decision table.
+
+### 2.1 The dependency ladder
+
+Nine steps. The order is forced: discovery before mapping, mapping before
+registers, buffers before DTEs, DTEs before enable, enable before proof.
+
+| # | Step | Why it is here | Acceptance |
+|---|------|----------------|------------|
+| 1 | Discover IVRS and IVHD blocks | Everything keys off `mmio_phys`, `devid`, EFR | Real and synthetic IVRS parse; no MMIO written |
+| 2 | Map the MMIO window | Size is EFR-conditional (delta 5) | Window mapped; feature registers decode |
+| 3 | Validate EFR/EFR2 | Feature decisions must come from attested bits only | No reserved-bit reads; gates recorded |
+| 4 | Allocate device table, command buffer, event log | DTEs and enables need registered buffers | Physically contiguous, below 4 GiB |
+| 5 | Program fence DTEs | The table is unsafe until every entry fences | Readback: no V=0 entry remains |
+| 6 | Program MMIO registers | Bases and sizes before enable | Readback matches; IOMMUEn still 0 |
+| 7 | Enable, event log before IOMMUEn | The first fault must be visible (2.8) | IOMMUEn=1; log armed |
+| 8 | Invalidate and completion-wait | Cached DTEs must be flushed before reliance | Completion word observed, no timeout |
+| 9 | Proof gate | The Stage A acceptance of the ladder (2.10) | Fenced DMA logs IO_PAGE_FAULT; identity DMA does not |
+
+### 2.2 Step 1 - Discovery
+
+**What discovery yields.** The IVRS root (section 1.2) gives IVInfo; each IVHD
+block (section 1.4) gives one IOMMU: `devid`, capability offset, the MMIO base
+at header +8, the flags byte (spec Table 89), and `efr_attr`/`efr_reg` on types
+11h and 40h. Linux parses exactly this: `iommu->devid/cap_ptr/mmio_phys =
+h->devid/cap_ptr/h->mmio_phys` (init.c:1971-1973), then maps the window
+(init.c:2017). [S: init.c:1971-1973, init.c:2017]
+
+**Table-sizing input.** Per PCI segment, Linux records `last_bdf` - the highest
+DeviceID seen in that segment's IVHD device entries - via `find_last_devid_acpi`
+(init.c:1782, used at init.c:633 and init.c:647), and sizes the device table
+from it (2.5). [S: init.c:1782]
+
+**QEMU's synthetic IVRS** (section 5): IVinfo 0x00203441, IOAPIC_SB_DEVID
+0x00A0, and a dynamic sysbus device with no fixed BDF - so Stage A discovery
+must not assume a hardcoded DeviceID. [S: acpi-build.c:1883, amd_iommu.c:2848]
+
+**Acceptance.** A real or synthetic IVRS parses end to end; per-IOMMU records
+devid, MMIO base, EFR, segment, and `last_bdf`; nothing has been written to MMIO.
+
+### 2.3 Step 2 - Map the MMIO window
+
+**Size is EFR-conditional.** Type 10h gets the full 0x80000 window only when
+`efr_attr` reports performance counters ((0xF << 13) non-zero) and banks ((0x3F
+<< 17) non-zero); types 11h/40h only when `efr_reg` bit 9 (PCSup) is set;
+otherwise 0x4000 (init.c:1975-1994). [S: init.c:1975-1994] QEMU's window is
+0x4000 (`AMDVI_MMIO_SIZE`, amd_iommu.h:370-372) - exactly Linux's no-counters
+case, so a 0x4000 map works on both. [S: amd_iommu.h:370-372]
+
+**Acceptance.** The window is mapped and the feature/ID registers decode
+(section 1.7 gives the offsets).
+
+### 2.4 Step 3 - Validate EFR
+
+**The gates that matter for this path.** IASup chooses INV_ALL versus
+per-device invalidation loops (2.9). HATS bounds the DTE Mode field: "invalid
+level encoding in a page table entry, including exceeding limit specified by
+MMIO Offset 0030h[GATS, HATS]" is an IO_PAGE_FAULT cause (spec Table 44). GASup
+chooses legacy versus guest interrupt remapping (init.c:1985-1987). EFR2
+handling per delta 4. Reserved bits are never read. [S: spec Table 44, p139,
+init.c:1985-1987]
+
+**Acceptance.** Every feature decision in the driver traces to an attested
+EFR/EFR2 bit, recorded once at discovery.
+
+### 2.5 Step 4 - Allocate the three buffers
+
+**Device table.** Zeroed on allocation (`iommu_alloc_pages_sz` allocates a
+zeroed page, iommu-pages.h:91-99). Size: `max(roundup_pow_of_two((last_bdf +
+1) * DEV_TABLE_ENTRY_SIZE), SZ_4K)`, or `SZ_2M` when forced
+(init.c:1792-1800). [S: iommu-pages.h:91-99, init.c:1792-1800]
+
+**Geometry.** 256-bit entries indexed by DeviceID, up to 65,536 entries = 2
+MiB; 4 KiB aligned; a multiple of 4 KiB; contiguous unless segmentation is
+enabled. The IOMMU reads an entry in two 128-bit transactions or one 256-bit
+transaction (spec section 2.2.2, p59) - the torn-read hazard that dictates the
+ordered write protocol in 2.6. [S: spec section 2.2.2, p59]
+
+**Zeroed means passthrough.** A zeroed DTE has V=0, and "all addresses are
+forwarded without translation" (Table 8 row V=0). Delta 7's inversion is
+therefore load-bearing: before IOMMUEn is set, the table must contain fence DTEs
+(2.6), not zeros. [S: spec Table 8, p70]
+
+**Out-of-range DeviceIDs are hardware-blocked.** "When the IOMMU is enabled,
+any I/O device whose DeviceID is beyond the end of the Device Table is denied
+I/O permission (the IOMMU target aborts the access) and all attempted accesses
+by such I/O devices are logged when event logging is enabled" (spec section
+2.2.2, p59). But the table is rounded up to at least 4 KiB = 128 entries, so
+DeviceIDs between `last_bdf + 1` and the table end land on zeroed V=0 entries =
+passthrough. That gap is exactly what step 5 closes by fencing every entry in
+the table. [S: spec section 2.2.2, p59]
+
+**Command buffer.** 8 KiB, 512 entries, base 4 KiB aligned (MMIO 0008h plus
+size field). Ring discipline: the queue checks `left = (head - next_tail) %
+CMD_BUFFER_SIZE`; at 32 entries free it polls the head register and gives up
+with "Command buffer timeout" (-EIO) (iommu.c:1400-1418). [S: iommu.c:1400-1418]
+
+**Event log.** 16-byte entries; base and length mask at MMIO 0010h; head and
+tail reset to zero at enable (init.c:920-946). [S: init.c:920-946]
+
+**Below 4 GiB.** Linux allocates the table with GFP_KERNEL and a comment about
+keeping tables below 4 GiB for kdump reuse (init.c:665-685); the minimal path
+adopts the same constraint as a hard rule. [S: init.c:665-685]
+
+**Acceptance.** Three contiguous physical buffers, all under 4 GiB, addresses
+known; the device table still zeroed (fencing is step 5).
+
+### 2.6 Step 5 - DTE policy, the core decision
+
+**Torn writes are real.** The IOMMU reads a DTE in two 128-bit transactions
+(section 2.5), so the write order matters. Linux's `update_dte256` (iommu.c:148-182)
+writes upper-then-lower 128 bits when the existing DTE is invalid (V=0) and
+lower-then-upper when the new DTE is invalid, under a per-device lock, then
+flushes the DTE cache synchronously - the hardware never observes a V=1 DTE with
+a half-written body. [S: iommu.c:148-182, spec section 2.2.2, p59]
+
+**Three recipes**, all attested in Linux and the spec:
+
+| Recipe | DTE contents | Spec behavior | QEMU behavior |
+|--------|--------------|---------------|---------------|
+| Identity (trusted) | V=1, TV=1, IR, IW; Mode=000b; DomainID | "Translation disabled (Access controlled by IR and IW bits. SPA=GPA.)" (Table 7, p69) | `no_remap` path; perms from DTE bits 61/62 (amd_iommu.c:1919-1921) |
+| Blocked (Linux's blocked domain) | V=1 only; TV=0; DomainID kept for events | "If the request requires a table walk, the table walk is terminated" (Table 8 row V=1/TV=0, p70); "TV bit not set in Device Table entry for untranslated non-interrupt transaction" is an IO_PAGE_FAULT cause (Table 44, p139) | Silent: `amdvi_page_walk` returns with no event on TV=0 (amd_iommu.c:1903-1911) |
+| Fault fence (recommended) | V=1, TV=1, Mode=001b (1 level), TRP -> one shared zeroed 4 KiB page | "Valid bit not set in page table entry" -> IO_PAGE_FAULT; "Access is blocked and an event log entry is created" (Table 44, p139) | Walk reads zeros -> `!IOMMU_PTE_PRESENT` -> `amdvi_page_fault` (amd_iommu.c:1931-1936): event + PCI target-abort status on the IOMMU function (amd_iommu.c:351-361) |
+
+The fault fence is the only recipe that produces event evidence on both QEMU and
+real silicon. Linux's blocked recipe is evidence-bearing on real hardware (the
+TV-not-set fault cause) but silent in QEMU, which would blind the Stage A proof
+gate. [S: spec Table 7, p69; spec Table 8, p70; spec Table 44, p139; iommu.c:2169-2179,
+iommu.c:2218-2224, amd_iommu.h:202-219, amd_iommu.c:1903-1936]
+
+**Rejected alternative: Mode=111b (reserved).** Real hardware reports it -
+"Mode=111b is reported as an event when V=1 and TV=1" (spec Table 7, p69), and
+"reserved paging mode in Device Table entry" is a Table 44 cause (p139) - but
+QEMU is silent (`mode >= 7` -> trace only, amd_iommu.c:1914-1918), so it gives
+no Stage A evidence. The root pointer is ignored when Mode=111b anyway (spec
+Table 7, p69). Mode encodings: 000b translation disabled; 001b-110b 1-6 level
+page tables; 111b reserved (spec Table 7, p69). [S: spec Table 7, p69, spec
+Table 44, p139, amd_iommu.c:1914-1918]
+
+**Coverage: fence every entry.** The table is fenced from entry 0 to
+table_size/32 (a 4 KiB table = 128 entries; a forced 2 MiB table = 65,536).
+DeviceIDs beyond the table end are hardware-blocked and logged (section 2.5),
+so there is no gap above the table. This is Delta 7's default-deny inversion
+stated as policy: "no DTE" is not safe; "fence DTE everywhere, identity only
+where proven" is the safe default. Uniform fencing also satisfies the phantom
+function rule - "software must replicate Device Table entries such that index
+calculations retrieve the correct entries for any phantom function used by the
+I/O device" (spec section 2.2.2, p59) - because every entry carries the same
+fence. [S: spec section 2.2.2, p59]
+
+**DomainID.** "DomainID must be valid when V=1" (Table 8 software note, p70).
+Use a dedicated fence domain ID (example: 0x0FFF, example value) so fenced
+faults are attributable at a glance.
+
+**Acceptance.** Readback of every fence DTE; no V=0 entry remains anywhere in
+the table when IOMMUEn is set.
+
+### 2.7 Step 6 - Register programming
+
+**MMIO 0000h, device table base and size.** Linux writes `entry =
+iommu_virt_to_phys(dev_table)` then `entry |= (dev_table_size >> 12) - 1`, so
+the size field holds the table length in 4 KiB units minus one (init.c:384-405).
+The base is "bits [51:12] of the 4-Kbyte aligned base address" of the first
+level Device Table (spec section 3.4, MMIO Offset 0000h); when segmentation is
+not supported or not enabled this register is the base of the single unified
+table. [S: init.c:384-405, spec section 3.4]
+
+**MMIO 0008h and 0010h.** Command buffer base and size; event log base and
+length mask (sections 1.7 and 1.10). [S: init.c:852-870, init.c:920-946]
+
+**MMIO 0020h/0028h, exclusion range.** QEMU does not enforce exclusion ranges
+(section 5), so the minimal path skips them; they are not load-bearing for
+Stage A containment. [S: amd_iommu.c:2551-2552]
+
+**MMIO 0018h, control.** Linux derives feature bits from the IVHD flags byte:
+HT_TUN_EN, PASSPW, RESPASSPW, ISOC (init.c:2876-2892); PreFSup and IotlbSup are
+ignored (Delta 2, corrected). All are optional for the minimal path; IOMMUEn is
+set in step 7, never here.
+
+**Acceptance.** Every programmed register reads back; IOMMUEn still 0.
+
+### 2.8 Step 7 - Enable order, and one deliberate deviation
+
+**Linux's per-IOMMU order** (`early_enable_iommu`, init.c:3004-3017):
+`iommu_disable` (clears CMDBUF_EN, EVT_INT_EN, EVT_LOG_EN, GALOG_EN, GAINT_EN,
+PPRLOG_EN, PPRINT_EN, IOMMU_EN, IRTACHEDIS - init.c:466-497) -> `iommu_init_flags`
+-> `iommu_set_device_table` -> `iommu_enable_command_buffer` (disable CMDBUF_EN,
+zero head and tail at MMIO 2000h/2008h, re-enable - init.c:836-846) -> GT/GA/XT
+(interrupt remapping, section 3) -> `iommu_enable_irtcachedis` -> 2K interrupt
+setup -> `iommu_enable` (CONTROL_IOMMU_EN - init.c:430-433) ->
+`amd_iommu_flush_all_caches` (init.c:3016). [S: init.c:3004-3017, init.c:466-497,
+init.c:836-846, init.c:430-433]
+
+**Then the ENABLED state step** (init.c:3616-3632): allocate the event buffer,
+enable it (EVT_LOG_EN - init.c:920-946), then `amd_iommu_init_pci` moves to
+PCI_INIT, which calls `amd_iommu_enable_interrupts` (MSI or x2APIC intcapxt,
+CONTROL_EVT_INT_EN - init.c:2695-2713), then INTERRUPTS_EN, then INITIALIZED.
+Full chain: START -> IVRS_DETECTED -> ACPI_FINISHED -> ENABLED -> PCI_INIT ->
+INTERRUPTS_EN -> INITIALIZED (init.c:203-207, init.c:3588-3646). [S: init.c:203-207,
+init.c:3588-3646, init.c:3616-3632, init.c:2695-2713]
+
+**The gap.** Between CONTROL_IOMMU_EN and EVT_LOG_EN the IOMMU intercepts but
+faults are not logged; QEMU drops them silently while the event log is disabled
+(amd_iommu.c:282-284). Linux tolerates the window because its DTEs start as
+passthrough - there is nothing to fault. A fence-first design cannot: the first
+fenced access must be visible or the proof gate has nothing to prove.
+
+**The deviation.** Enable the event log (MMIO 0010h plus EVT_LOG_EN) before
+CONTROL_IOMMU_EN. The two are independent control bits and the spec states no
+ordering requirement between them [SM]. Interrupts (EVT_INT_EN plus MSI) follow
+immediately, or are replaced by polling in Stage A (2.10).
+
+**Acceptance.** IOMMUEn=1; event log armed; a deliberate fence violation
+produces a logged event (step 9).
+
+### 2.9 Step 8 - Invalidate and completion-wait
+
+**Why.** Hardware caches DTEs; after writing the table in memory, a
+`INV_DEV_ENTRY` command (02h, data[0]=devid - build_inv_dte, iommu.c:1273-1278)
+plus a `COMPLETION_WAIT` (01h) are required before the new DTEs are relied on.
+The completion-wait stores a monotonically increasing sequence value
+(`++cmd_sem_val`, iommu.c:1447-1455) to the semaphore page the IOMMU writes on
+completion (build_completion_wait, iommu.c:1259-1271); software spins on that
+word (wait_on_sem, iommu.c:1212-1239 - the timeout trap is section 4). [S:
+iommu.c:1259-1278, iommu.c:1447-1491, iommu.c:1212-1239]
+
+**Linux's discipline.** Every DTE update is followed by a per-device sync
+flush: `amd_iommu_update_dte` = `update_dte256` -> `clone_aliases` ->
+`device_flush_dte` -> `iommu_completion_wait` (iommu.c:214-222). Queueing is
+under a raw spinlock with the ring-space check of 2.5 (iommu.c:1400-1445). [S:
+iommu.c:214-222, iommu.c:1400-1445]
+
+**Bulk alternative when IASup.** `INV_ALL` (amd_iommu_flush_all,
+iommu.c:1596-1604) replaces the loops; without it, Linux loops `INV_DEV_ENTRY`
+over 0..last_bdf with one completion wait (iommu.c:1526-1535), flushes the
+interrupt remapping table unless irtcachedis (iommu.c:1615-1627), and flushes
+per-domain TLBs with a PDE-masked `INV_IOMMU_PAGES` (iommu.c:1541-1555);
+`amd_iommu_flush_all_caches` picks the branch (iommu.c:1629-1638). [S:
+iommu.c:1526-1555, iommu.c:1596-1638]
+
+**Acceptance.** The completion word is observed with no timeout; the first
+fenced probe access faults (step 9 confirms).
+
+### 2.10 Step 9 - The proof gate
+
+**Expected evidence.** IO_PAGE_FAULT, type 02h (Linux `EVENT_TYPE_IO_FAULT`,
+amd_iommu_types.h:136; QEMU `AMDVI_EVENT_IOPF = 0x2 << 12`, amd_iommu.h:150);
+extraction uses `EVENT_TYPE_SHIFT` 28 / `EVENT_TYPE_MASK` 0xf
+(amd_iommu_types.h:133-134); entry format per sections 1.10-1.11. [S:
+amd_iommu_types.h:133-136, amd_iommu.h:150]
+
+**QEMU emission path.** Walk failure -> `amdvi_page_fault` (amd_iommu.c:351-361,
+which also sets the PCI target-abort status on the IOMMU function) ->
+`amdvi_log_event` (amd_iommu.c:280-321): 16-byte little-endian write, tail
+advance, EVENT_INT status bit, MSI if evtlog_intr is on; on overflow, EVT_OVF
+is set and further events are dropped. [S: amd_iommu.c:280-321, amd_iommu.c:351-361]
+
+**Real silicon.** "Signal interrupt if enabled (see Capability Offset
+10h[MsiNum])" (spec Table 44, p139). The Stage A minimal path needs no
+interrupt plumbing: poll the event log tail against the head and read the
+status register [SM]. Section 3 covers MSI and interrupt remapping properly.
+
+**Gate assertions** (example DeviceIDs are example values):
+
+1. A fenced DeviceID performs DMA -> a decodable IO_PAGE_FAULT appears with the
+   matching DeviceID.
+2. An identity DeviceID performs DMA -> no fault is logged.
+3. Negative control: IOMMUEn=0 -> the same DMA is unrestricted again.
+4. A DeviceID beyond the table end -> target abort and a logged event (spec
+   section 2.2.2, p59); testable by shrinking the table or by a device with a
+   high DeviceID.
+
+This gate is the Stage A acceptance of the section 7 ladder, and the bridge to
+section 3 (interrupt remapping for MSI) and section 4 (traps: completion-wait
+timeout, event-log overflow, log-before-enable).
+
+### 2.11 What the minimal path excludes
+
+- Real translation for trusted DMA - arena integration; ADR-045's (c1) stays
+  software-side and (c2) is this fence.
+- Interrupt remapping (section 3); PPR, GA, x2APIC, and guest translation
+  (GCR3/GV - the Table 8 GV rows, p70).
+- ATS/PRI (the DTE IOTLB and PPR bits, amd_iommu_types.h:346-367) and the
+  exclusion range (QEMU does not enforce it - section 5).
+- SNP/TIO, and kdump table reuse (`old_dev_tbl_cpy` skips reprogramming the
+  device table - init.c:384-405).
+- Multi-IOMMU and multi-segment scaling - Linux's per-segment table and
+  per-IOMMU buffer model is the reference (init.c:1782-1800).
+- 7-level page tables, EFR2, HATDis - gated behind feature bits (Deltas 1, 3,
+  4), and RMP fault events (Delta 8).
+
+Each exclusion is a named later step, not forgotten work.
+
+### 2.12 Integration with the isolation state machine (PR #171)
+
+**Today's decision.** IVRS present, or a class 08h/06h PCI function present,
+without a driven VT-d driver -> `NotDriven`, isolation-required DMA refused;
+neither -> `NoIommu`, arena-only with the notice. [S: dma_isolation_logic.rs
+`decide()`]
+
+**The new outcome.** A driven AMD-Vi fence adds a third state for AMD machines:
+the machine has an IOMMU and we drive it, so isolation-required DMA is allowed
+under fence DTEs plus identity DTEs for proven devices. The decision module
+stays pure and host-tested (`tools/dma-isolation-logic-tests`); the new state
+slots into the same table, and the IVRS check that today forces `NotDriven`
+becomes the input that enables the AMD path.
+
+**Edges.** IVRS present but no IVHD for a segment -> partial discovery; PR
+#171 already refuses (`NotDriven`), which is the correct default until step 1's
+acceptance passes per segment. An AMD IOMMU function present without an IVRS ->
+`NotDriven` via the class-code check; Linux likewise fails `detect_ivrs` and
+lands in NOT_FOUND (init.c:3593-3605). Refuse; do not guess. [S:
+dma_isolation_logic.rs, init.c:3593-3605]
+
 <!-- APPEND-HERE -->
