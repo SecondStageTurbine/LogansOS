@@ -13,7 +13,8 @@ items to what changed, or why it didn't. Line references to code are at `main` `
 `Plans/RETURN-2026-12-05-pr176-ot132-recheck-janus.md`, F1–F6 and the register citation) and Depak's
 (relay 530, `Plans/RETURN-2026-12-05-pr176-arena-recheck-depak.md`, 2b and residuals), with the PM's
 two decisions (2026-12-05): USB RMRRs are retired after a **passing** quiesce only, and storage DMA is
-refused on `RemapFailed`. §12 has one table for all of it.
+refused on `RemapFailed`. After relays 539 and 540, J.c. decided the one open point (2026-12-05):
+storage is refused on `Unreadable` too, in VT-d images (§6). §12 has one table for all of it.
 
 ## 1. Today, on `main`
 
@@ -336,8 +337,8 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 | EHCI (OT-123) | as xHCI | as xHCI | as xHCI |
 | RTL8125 | `DID_FENCE` at bind | today's table: arena-only only with the `rtl8125-dma-without-iommu` opt-in, else refused | refused |
 | BE211 (#176) | `DID_WIFI` | arena-only + notice (arena note §5 step 3), under J.c.'s rule; the device is not hardware-contained on this path | refused |
-| virtio-net, virtio-blk | identity (paravirtual exception, below) | physical | `Unreadable`: physical, as today; `RemapFailed`: **refused** (below) |
-| AHCI, NVMe (incl. behind VMD) | identity | physical | `Unreadable`: physical, as today; `RemapFailed`: **refused** (below) |
+| virtio-net, virtio-blk | identity (paravirtual exception, below) | physical | **refused** (below) |
+| AHCI, NVMe (incl. behind VMD) | identity | physical | **refused** (below) |
 | iGPU (GOP scanout) | identity, or `DID_GRAPHICS` when narrowing is on (default off) | physical | as firmware left it (we don't start or stop scanout) |
 | PS/2, I2C touchpad (PIO) | unaffected | unaffected | unaffected |
 
@@ -353,11 +354,20 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
   (`isolation=remap-failed`, the unit, its `gsts`/`pmen`), then each block driver prints
   `block: dma refused (isolation=remap-failed)` and binds nothing. The screen needs no storage: it is
   the GOP framebuffer, and image A's model is a boot module.
-- **Storage on `Unreadable` is unchanged: it runs physically, as today.** This is an open question
-  for the PM, not a settled point. The units are unknown there, but proving them off would mean reading
-  registers at addresses taken from a table we just called unreadable, which is unsafe in its own
-  right. And refusing storage would take the disks away from any machine whose only fault is a damaged
-  ACPI table, including one with no IOMMU at all.
+- **Storage on `Unreadable` (decided, J.c. 2026-12-05; CLAUDE.md I-14, `tables-unreadable`).** On an
+  image with `vtd` built, storage DMA is **refused** there too: no block driver binds, sets bus
+  mastering or issues Identify. Before `drivers::block::init` the boot prints the reason and holds it
+  on screen (`isolation=unreadable reason=<what>`, then
+  `block: dma refused (isolation=unreadable)`). The state stays `Unreadable`; nothing reclassifies it.
+  - **Why** (J.c.): a damaged DMAR can hide translation the firmware left on, silent disk corruption is
+    the one failure that can't be detected or undone, refusing costs nothing on the machines that boot
+    today, and every other DMA driver already refuses on this state.
+  - **No unit reads decide it.** We don't read registers at addresses from a table we called
+    unreadable, so "the units happen to be off" doesn't let storage run. It would take a proof that
+    doesn't come from that table, and this design has none.
+  - **Overrides** for a specific machine are added later, deliberately, by J.c.; none exists.
+  - **Images without `vtd`** are unchanged (today's path): this rule is about what a VT-d image does
+    when it can't read the tables it depends on.
 - **The paravirtual exception (virtio-net, virtio-blk).** Their "device" is the hypervisor, which
   already holds all guest memory; an IOMMU can't contain it, so they stay identity under `Remapping`.
   `pci::iommu_class` puts virtio-net in `Connectivity` because it's class `0x02`; with the sweep
@@ -464,7 +474,7 @@ unpolled zero can't pass.
 
 | # | Screen shows | Meaning | Discriminator, and next |
 |---|---|---|---|
-| V1 | `isolation=no-iommu reason=no-iommu-table` | no DMAR: VT-d off in setup (or absent) | the ACPI table list line shows no DMAR; J.c. turns VT-d on in setup. A *damaged* DMAR reads `tables-unreadable` instead, a different line |
+| V1 | `isolation=no-iommu reason=no-iommu-table` | no DMAR: VT-d off in setup (or absent) | the ACPI table list line shows no DMAR; J.c. turns VT-d on in setup. A *damaged* DMAR reads `isolation=unreadable` instead, a different line, and that boot refuses storage and holds the reason on screen (§6) |
 | V2 | `reason=unsupported:<field>:<unit>` | the units lack, or disagree on, what identity needs | the per-unit cap line names the field; design change (4 KiB identity, or per-unit AGAW). USB runs arena-only + notice meanwhile (J.c.'s rule) |
 | V3 | `TES=0` on a unit after enabling | translation didn't start there | the line's `gsts`/`fsts` and the unit index; the run ends `startup-failed:te` or `remap-failed` |
 | V4 | the screen stops at a unit's `enabling` line | a device's DMA hung or the unit wedged when translation turned on | the last line names the unit. J.c. reboots into `vtd=preflight`: its framebuffer and RMRR lines (and the census, which it also prints) show what that unit covers. A bounded wait (`SPIN_MAX`) on every status bit turns a slow unit into `startup-failed:te` rather than a hang, so a true hang means the CPU itself stalled (a DMA write to something live); the preflight boot is the next-boot discriminator |
@@ -534,6 +544,14 @@ writers, not a device mid-DMA.
   arena-only, the notice printed;
 - `vtd_remap_failed`: a unit left `TES = 1` by the harness; the failure is held on screen before block
   init, USB **and storage** are refused, and the boot continues to the screen without them;
+- `vtd_unreadable_active_storage`: a damaged DMAR (bad checksum, supplied by the DMAR-injection hook)
+  while the harness leaves a unit translating storage with tables of its own (`TES = 1`, the firmware's
+  case). Expects the state `Unreadable`, **no** storage bind, bus mastering or Identify (the harness
+  checks each disk controller's COMMAND and that no Identify reached the device), and the reason held
+  on screen before block init;
+- `vtd_unreadable_units_off`: the same damaged DMAR with every unit actually off. Storage is
+  **refused just the same**: the units being off isn't evidence we may use, since the only route to
+  them is the unreadable table. Same expectations;
 - `vtd_quiesce_fail_bme`: the harness sets bus mastering on the second `qemu-xhci` and makes its halt
   (Q4) fail; Q5 still runs, bus mastering reads 0, the controller is `quiesce-failed`, never bound,
   stays identity, keeps its RMRR, and the `isolation: partial` line names it. A second leg fails Q1
@@ -589,6 +607,7 @@ Read for principle only: no code is copied. GPL sources are never copied into ou
 | T15 an invalidation ignored, not completed (actual granularity 0, or a queue error) | VT-d §§11.4.6.1, 6.5 | §4.4 | the completion KAT; the round's failure line names the field |
 | T16 an early quiesce failure leaves firmware's bus mastering on | relay 529 F2 | §4.1 (Q5 always runs) | `vtd_quiesce_fail_bme`; the `isolation: partial` line |
 | T17 storage run under tables we don't own | relay 529 F1 | §6 (refused on `RemapFailed`) | `vtd_remap_failed`; V10 |
+| T18 storage run behind a damaged DMAR that hides firmware translation | relays 529 and 539; J.c. 2026-12-05 | §6 (refused on `Unreadable` in VT-d images) | `vtd_unreadable_active_storage`, `vtd_unreadable_units_off`; V1's `tables-unreadable` line |
 
 ## 12. The reviews, item by item: relay 519 (Janus, this note) and relay 520 (Depak, the arena note)
 
@@ -607,7 +626,7 @@ Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's r
 | 7 Zenbook run | channels; V4/V5/V6/V8/V9 not discriminating; no fault polling | §8: runbook referenced; per-unit lines before `TE`; a `vtd=preflight` boot entry as the next-boot discriminator for a hang or black screen; the framebuffer range checked before `TE`; an allocation log for V6; a polled fault hold with a poll count; V7 and V9 list their causes. The disk restriction kept |
 | 8 Kill-switch | assertion only; `desktop` can't be built without `vtd` | §9: `vtd` goes in image A's list, not `desktop`; previous layer and rollback build named; a structural, binary and behavioural recipe; runtime "no DMAR" is not the kill-switch |
 | 9 Invalidation / CPUs / pitfall bank | silent timeouts; two live stores; other writers | §4.3: checked invalidation per unit, not-present-first update, a failure leaves the entry not present and refuses; §10: three new pitfall rows, each with a discriminator; the writers named and pinned to the boot phase with an assertion |
-| 10 Prior art | section missing | §11: sources with revisions, licences and dates, and seventeen traps (thirteen in revision 2) each mapped to a guard and a discriminator |
+| 10 Prior art | section missing | §11: sources with revisions, licences and dates, and eighteen traps (thirteen in revision 2) each mapped to a guard and a discriminator |
 | 520-1 Separation (PASS, qualified) | the sid isn't removed on the arena-only path; the sweep's snapshot race | arena §3, arena §5 step 0: the sid is removed on every path, at step 0, under the state lock; OT-132 deletes the sweep, and if a gate keeps it, it runs before any Wi-Fi bind |
 | 520-2a Step 0 can leave bus mastering on | refusal isn't containment | arena §5: FLR and re-read; then an **uncontained** row in both failure tables, a named line, no I-14(c2) claim |
 | 520-2b Step 7 invalidation unchecked | stale identity context under a granted bus master | arena §5 step 7: this note's §4.3 checked update; the failure contract was corrected again in revision 3: see row 529-F5 / 530-2b below |
@@ -628,7 +647,7 @@ Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's r
 | # | Finding | What changed in revision 3 |
 |---|---|---|
 | 529-A USB RMRRs | accepted by Janus with prerequisites; **decided (PM)** | §5: retired only after a quiesce that read back as passed; never after a failed one; frames stay reserved; the Linux helper cited as a conditional principle |
-| 529-B Storage on `RemapFailed` | rejected by Janus; **decided (PM): refuse** | §6: storage runs only on `Remapping`, all-units-proven-off `NotDriven`, or with no unit to translate; refused on `RemapFailed`, with the failure held on screen before block init. `Unreadable` is left as today and raised as an open question (§6) |
+| 529-B Storage on `RemapFailed` | rejected by Janus; **decided (PM): refuse** | §6: storage runs only on `Remapping`, all-units-proven-off `NotDriven`, or with no unit to translate; refused on `RemapFailed`, with the failure held on screen before block init. On `Unreadable` storage is refused too (J.c., 2026-12-05; row 539) |
 | 529-F1 Surviving translation, V10 | storage under unowned tables; the gate observed one boot | §3 "proven off" (two `TES` reads, no pending command, PMRs cleared); §3.2; §6; V10 holds before block init; `vtd_remap_failed` now expects storage refused |
 | 529-F2 Early quiesce refusal | a Q1–Q4 failure left firmware's bus mastering on | §4.1: Q5 always runs as cleanup and is read back; three outcomes (quiesced / quiesce-failed / uncontained), only the first relaxes RMRRs or is blocked or counted; `isolation: partial` line; `vtd_quiesce_fail_bme` with Q4 and Q1 legs |
 | 529-F3 Selector vs census | `0x0C/0x03` caught USB4 routers | §4.1: progif `0x30` and `0x20` only; `0x40` and the rest skipped with a line; §6 row |
@@ -639,6 +658,7 @@ Rows `1`–`10` are Janus's checklist on this note; rows `520-…` are Depak's r
 | 529 item 4 wording | "no partial enable survives" read as a hardware guarantee | §3: "a partial enable is never reported as a working state"; `RemapFailed` is where units may not be off |
 | 529 item 7 V6 | "no owner, then firmware" | §8 V6: `unattributed` until phase and descriptor evidence decide |
 | 529 V9 and PMRs | PMR blocks aren't fault records | §8 V9 and T5: a PMR shows on the `pmen` line, and a stuck one is `RemapFailed` |
+| 539 Storage on `Unreadable` (Janus: not provably safe) | **decided (J.c.): refuse** in VT-d images | §6: no bind, bus mastering or Identify; the reason held before block init; the state stays `Unreadable`; no unit reads from the damaged table; images without `vtd` unchanged; gates `vtd_unreadable_active_storage` and `vtd_unreadable_units_off`; trap T18 |
 | 530 residuals | FLR, R12 KAT layer, `wifi_arena` overlap, the withheld page | the arena note §4, §5, §6, §7 (see the `530 residuals` row above) |
 
 **Decided, no longer disagreements** (revision 2 argued two points; the PM decided both on
