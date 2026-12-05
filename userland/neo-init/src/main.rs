@@ -48,6 +48,7 @@
         feature = "exit-codes-test",
         feature = "mount-authority-test",
         feature = "arthur-store-test",
+        feature = "arthur-store-console-test",
         feature = "user-copy-fault-test",
         feature = "interface-cap-derive-revoke",
         feature = "arthur-grant-revoke",
@@ -261,6 +262,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "arthur-store-test")]
 fn run_selected_scenario() -> i32 {
     arthur_store_tests::run()
+}
+
+#[cfg(feature = "arthur-store-console-test")]
+fn run_selected_scenario() -> i32 {
+    arthur_store_console_tests::run()
 }
 
 #[cfg(feature = "user-copy-fault-test")]
@@ -2183,6 +2189,7 @@ mod gpu_glass_slice6_tests {
     feature = "exit-codes-test",
     feature = "mount-authority-test",
     feature = "arthur-store-test",
+    feature = "arthur-store-console-test",
     feature = "user-copy-fault-test",
     feature = "interface-cap-derive-revoke",
     feature = "arthur-grant-revoke",
@@ -10350,6 +10357,92 @@ mod mount_authority_tests {
             }
             Err(code) => {
                 say(b"[ mount-authority ] FAIL\n");
+                code
+            }
+        }
+    }
+}
+
+/// A console Arthur under the `.arthur` gate (`arthur_store_console`, the
+/// PM's ruling on #177's follow-ups). neo-init, the session root, makes
+/// Arthur's tree with its every-tree cap, then spawns Arthur as a client,
+/// as the shell's `/arthur` does: no ArthurStore. Arthur says in one line
+/// that he has no memory, and his probe of his tree is `EPERM` (the serial
+/// check reads both). neo-init then checks the child holds no cap it could
+/// have passed on, and shuts him down.
+#[cfg(feature = "arthur-store-console-test")]
+mod arthur_store_console_tests {
+    use super::*;
+    use libneo::{FileRights, OPEN_SCOPE_DIR, sys_close, sys_mkdir_at, sys_open, sys_wait};
+
+    fn say(line: &[u8]) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    fn steps() -> Result<(), i32> {
+        let neofs = sys_open(
+            "/neofs",
+            OPEN_SCOPE_DIR,
+            FileRights::LOOKUP
+                .union(FileRights::READDIR)
+                .union(FileRights::WRITE),
+        )
+        .map_err(|_| 1)?;
+        match sys_mkdir_at(neofs, b".arthur") {
+            0 | -17 => {}
+            _ => return Err(2),
+        }
+        let _ = sys_close(neofs);
+        say(b"[ arthur-store-console ] the session root made Arthur's tree\n");
+        let (local, child) = sys_chan_create().map_err(|_| 3)?;
+        let (_s1, s1c) = sys_chan_create().map_err(|_| 3)?;
+        let (_s2, s2c) = sys_chan_create().map_err(|_| 3)?;
+        let (_pid, process) =
+            libneo::sys_spawn_client("arthur", &[child, s1c, s2c]).map_err(|_| 4)?;
+        if sys_send(local, b"exit") < 0 {
+            return Err(5);
+        }
+        let mut bye = [0u8; 32];
+        if sys_recv(local, &mut bye) < 0 {
+            return Err(6);
+        }
+        match sys_wait(process, 0) {
+            Ok(0) => {}
+            Ok(_) => return Err(7),
+            Err(_) => return Err(8),
+        }
+        say(b"[ arthur-store-console ] the console Arthur ran and exited\n");
+        Ok(())
+    }
+
+    /// Flush the volume before exiting, on every path, as `arthur_store_gate`
+    /// does: write-back still in flight when neo-init is reaped reads as a
+    /// frame leak.
+    fn flush() -> Result<(), i32> {
+        let file = sys_open(
+            "/neofs/sync",
+            libneo::OPEN_CREATE_REGULAR,
+            FileRights::READ.union(FileRights::WRITE),
+        )
+        .map_err(|_| 60)?;
+        let synced = libneo::sys_fsync(file);
+        let _ = sys_close(file);
+        if synced != 0 {
+            return Err(61);
+        }
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        let result = steps();
+        let flushed = flush();
+        match result.and(flushed) {
+            Ok(()) => {
+                say(b"[ arthur-store-console ] PASS\n");
+                0
+            }
+            Err(code) => {
+                say(b"[ arthur-store-console ] FAIL\n");
                 code
             }
         }

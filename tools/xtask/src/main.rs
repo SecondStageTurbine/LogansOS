@@ -6547,6 +6547,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // A console Arthur under the `.arthur` gate (the PM's ruling on
+        // #177's follow-ups): spawned as a client, as the shell's `/arthur`
+        // is, he holds no ArthurStore, says in one line that he has no
+        // memory, and his probe of /neofs/.arthur is EPERM.
+        name: "arthur_store_console",
+        feature: "neo-test-arthur-store-console",
+        user_feature: Some("arthur-store-console-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // user-copy-fixup: syscalls whose user buffer is unmapped, crosses
         // into an unmapped page, or is read-only return EFAULT, commit
         // nothing (SYS_READ's offset, a join), and the kernel keeps running;
@@ -10056,6 +10067,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-home-cycle-test")
         | Some("desktop-arthur-scope-test")
         | Some("desktop-arthur-store-test")
+        | Some("arthur-store-console-test")
         | Some("atrium-app-icons-boot-test")
         | Some("desktop-busy-boot-test")
         // OT-66 L1: sign-in is neo-init's; the worker plays no part.
@@ -10227,6 +10239,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         }
         Some("arthur-grants") => vec!["arthur-real-infer", "arthur-grants"],
         Some("arthur-memory") => vec!["arthur-memory"],
+        Some("arthur-store-console-test") => vec!["arthur-store"],
         Some("boot-neofs-userland-persistence") => vec!["arthur-memory"],
         Some("arthur-memory-encryption") => vec!["arthur-memory-encryption"],
         Some("arthur-memory-delegation") => vec!["arthur-memory-delegation"],
@@ -10285,9 +10298,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             vec!["desktop-session-boot-test", "desktop-home"]
         }
         Some("desktop-home-cycle-test") => vec!["desktop-home-cycle-test"],
-        Some("desktop-arthur-scope-test" | "desktop-arthur-store-test") => {
-            vec!["arthur-scope-probe-test"]
-        }
+        Some("desktop-arthur-scope-test") => vec!["arthur-scope-probe-test"],
+        // The desktop's Arthur under the gate logs that he holds his cap.
+        Some("desktop-arthur-store-test") => vec!["arthur-scope-probe-test", "arthur-store"],
         // OT-88 A1a: Home's Arthur, who opens the probe app on its line.
         Some("desktop-apps-boot-test")
         | Some("desktop-apps-fault-boot-test")
@@ -19501,6 +19514,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
         || scenario.name == "arthur_store_gate"
+        || scenario.name == "arthur_store_console"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "desktop_arthur_store"
         || scenario.name == "infer_mlp_forward"
@@ -20475,7 +20489,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
-        "arthur_store_gate" => Some("normal"),
+        "arthur_store_gate" | "arthur_store_console" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
         "phase3_neofs_gc_waits_for_clean_cache" => Some("normal"),
@@ -23985,6 +23999,20 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         let serial = read_serial(observed)?;
         check_wheel_sequence(&serial).map_err(|e| format!("`{}` {e}", scenario.name))?;
     }
+    if scenario.name == "arthur_store_console" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "[ arthur-store-console ] the session root made Arthur's tree",
+                "this Arthur has no memory; open him from the desktop for that",
+                "ARTHUR store=none tree_probe=-1",
+                "[ arthur-store-console ] the console Arthur ran and exited",
+                "[ arthur-store-console ] PASS",
+            ],
+            "a console Arthur under the .arthur gate: no cap, the notice, his tree EPERM",
+        )?;
+    }
     if scenario.name == "arthur_store_gate" {
         require_serial_sequence(
             scenario,
@@ -24011,6 +24039,21 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "ARTHUR scope outside=eperm inside=ok dotdot=eperm sibling=eperm narrow=eacces",
             "K1b: Arthur's root-form opens reach only his scopes",
         )?;
+    }
+    if scenario.name == "desktop_arthur_store" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "ARTHUR store=bound",
+            "the .arthur gate: the desktop's Arthur holds the cap the session root minted",
+        )?;
+        let serial = read_serial(observed)?;
+        if serial.contains("this Arthur has no memory") || serial.contains("ARTHUR store=none") {
+            return Err(format!(
+                "`{}`: the desktop's Arthur reported no ArthurStore",
+                scenario.name
+            ));
+        }
     }
     if scenario.name == "desktop_home_boot"
         || scenario.name == "desktop_icons_boot"

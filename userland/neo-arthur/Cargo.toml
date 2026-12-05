@@ -30,6 +30,11 @@ neo-text = { path = "../neo-text", features = ["inter", "plex-mono"] }
 i18n-core = { path = "../i18n-core", optional = true }
 
 [features]
+# The `.arthur` gate (kernel `arthur-store`): at start, an Arthur that holds
+# no ArthurStore says, in one line, that he has no memory (a console or
+# shell `/arthur` is spawned without the cap; only the session root mints
+# it, for the desktop's Arthur).
+arthur-store = ["libneo/arthur-store"]
 default = []
 console-interactive = []
 v1-console-surface = []

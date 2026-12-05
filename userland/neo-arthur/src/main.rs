@@ -525,10 +525,68 @@ pub extern "C" fn _start() -> ! {
     sys_exit(run())
 }
 
+/// What a console or shell `/arthur` says when it starts without his
+/// tree's cap (the PM's ruling on #177's follow-ups): it runs, without
+/// memory.
+#[cfg(feature = "arthur-store")]
+const NO_MEMORY_NOTICE: &[u8] = b"this Arthur has no memory; open him from the desktop for that\n";
+
+/// The `.arthur` gate, at start: whether this Arthur holds an ArthurStore
+/// (the session root mints one only for the desktop's Arthur). Without one,
+/// a console Arthur says so in one line; the desktop's Arthur (spawned
+/// plain only when no tree exists) just logs it. Either way the log line
+/// carries a probe of his tree, so a test can see it is out of reach.
+#[cfg(feature = "arthur-store")]
+fn store_notice() {
+    use libneo::handle_info::HandleKind;
+    let holds = (0..64u32).any(
+        |i| matches!(libneo::sys_handle_info(i), Ok(info) if info.kind == HandleKind::ArthurStore),
+    );
+    if holds {
+        let line = b"ARTHUR store=bound\n";
+        let _ = libneo::sys_write(1, line.as_ptr(), line.len());
+        return;
+    }
+    if !cfg!(feature = "desktop-session") {
+        let _ = libneo::sys_write(1, NO_MEMORY_NOTICE.as_ptr(), NO_MEMORY_NOTICE.len());
+    }
+    let probe = match libneo::sys_open(
+        libneo::ARTHUR_TREE,
+        libneo::OPEN_SCOPE_DIR,
+        libneo::FileRights::LOOKUP,
+    ) {
+        Ok(dir) => {
+            let _ = libneo::sys_close(dir);
+            0
+        }
+        Err(e) => e,
+    };
+    let mut line = alloc::vec::Vec::from(&b"ARTHUR store=none tree_probe="[..]);
+    if probe < 0 {
+        line.push(b'-');
+    }
+    let mut digits = [0u8; 20];
+    let mut n = probe.unsigned_abs();
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    line.extend_from_slice(&digits[i..]);
+    line.push(b'\n');
+    let _ = libneo::sys_write(1, line.as_ptr(), line.len());
+}
+
 #[cfg_attr(feature = "arthur-compositor", allow(unreachable_code))]
 fn run() -> i32 {
     #[cfg(feature = "arthur-memory-encryption")]
     ot43_log_process(b"first_instruction", 0);
+    #[cfg(feature = "arthur-store")]
+    store_notice();
     let mut input = [0u8; MAX_INPUT_BYTES];
     let mut reply = Vec::new();
     let mut state = ConversationState::new(DEFAULT_CONTEXT_WINDOW_TOKENS);

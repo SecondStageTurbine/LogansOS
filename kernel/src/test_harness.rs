@@ -1074,6 +1074,8 @@ const SCENARIO: &str = "tensor_create_query_drop";
 const SCENARIO: &str = "mount_authority";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
+#[cfg(feature = "neo-test-arthur-store-console")]
+const SCENARIO: &str = "arthur_store_console";
 
 /// The `.arthur` gate's `complete_grant` arm (THINK §1.7 item 6), reached
 /// directly: every grant path installs through `complete_grant`, so its
@@ -1645,6 +1647,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
     feature = "neo-test-arthur-store-gate",
+    feature = "neo-test-arthur-store-console",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
     feature = "neo-test-arthur-grant-revoke",
@@ -5830,6 +5833,24 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }
         serial_println!(
             "NEO_TEST/1 event=FAIL name={} reason=mount_authority code={}",
+            SCENARIO,
+            exit_code
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
+    // A console Arthur under the `.arthur` gate: no cap, no memory, says so.
+    #[cfg(feature = "neo-test-arthur-store-console")]
+    {
+        if crate::fs::mount_neofs_from_device0_readwrite().is_err() {
+            fail("reason=arthur_store_console_mount_neofs_rw_failed");
+        }
+        let exit_code = _ipc_smoke();
+        if exit_code == 0 {
+            pass("arthur_store_console=ok cap=none notice=printed tree=eperm");
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=arthur_store_console code={}",
             SCENARIO,
             exit_code
         );

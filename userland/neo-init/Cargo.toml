@@ -454,6 +454,7 @@ exit-codes-test = []
 mount-authority-test = []
 # The `.arthur` gate's scenario (arthur_store_gate).
 arthur-store-test = ["arthur-store"]
+arthur-store-console-test = ["arthur-store"]
 # The user_copy_fault scenario (user-copy-fixup).
 user-copy-fault-test = ["libneo/neo-test"]
 # OT-66 K1a: hand Arthur and the shell a derived RootDirCap at spawn (for a

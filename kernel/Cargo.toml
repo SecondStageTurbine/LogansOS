@@ -892,6 +892,10 @@ neo-test-arthur-store-control = ["neo-test-arthur-store-gate"]
 # so every transfer refusal can only be the kind's. `ipc-try-send` for the
 # SYS_TRY_GRANT leg.
 neo-test-arthur-store-gate = ["neo-test", "arthur-store", "ipc-try-send"]
+# A console Arthur under the gate (the PM's ruling on #177's follow-ups):
+# spawned as a client, as the shell's `/arthur` is, he gets no cap, says he
+# has no memory, and his tree is out of reach.
+neo-test-arthur-store-console = ["neo-test", "arthur-store"]
 neo-test-cap-revoke-spawn-inheritance-descendants = ["neo-test"]
 neo-test-cap-survive-exit = ["neo-test"]
 # File-capability unification (I-15) live proof: a process opens a file (rooted
