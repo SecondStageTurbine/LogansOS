@@ -31205,6 +31205,10 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
     if hda::bus_master_set(report.dev) {
         fail("reason=audio_hda_bus_master_after_stop");
     }
+    // Janus #157 F6: MSI off after a clean stop (it was on while running).
+    if report.irq_mode == hda::IrqMode::Msi && crate::drivers::pci::msi_enabled(report.dev) {
+        fail("reason=audio_hda_msi_enabled_after_stop");
+    }
     if dma_arena::used_pages() + hda::DMA_PAGES != used {
         fail(&format!(
             "reason=audio_hda_stop_page_balance before={} after={}",
@@ -31618,6 +31622,10 @@ fn run_audio_hda_storm() -> ! {
 
     if hda::bus_master_set(report.dev) {
         fail("reason=audio_hda_storm_bus_master_after_quarantine");
+    }
+    // Janus #157 F6: quarantine turns MSI off too.
+    if report.irq_mode == hda::IrqMode::Msi && crate::drivers::pci::msi_enabled(report.dev) {
+        fail("reason=audio_hda_storm_msi_enabled_after_quarantine");
     }
     if hda::report().map(|r| r.intctl_now) != Some(0) {
         fail("reason=audio_hda_storm_intctl_not_masked");
