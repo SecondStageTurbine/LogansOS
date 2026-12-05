@@ -1,7 +1,7 @@
-﻿<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The public trust store, and how it stays current
 
-**Status:** sections 1-3 of 8 delivered; sections 4-8 follow.
+**Status:** sections 1-4 of 8 delivered; sections 5-8 follow.
 
 **Scope:** research only, per relay 559. This document answers what root list
 LogansOS should carry, how it stays current without an update service, what
@@ -592,5 +592,172 @@ checked. The three are different properties.
   `https://cabforum.org/working-groups/server/baseline-requirements/requirements/`
 - rustls verifier source:
   `https://github.com/rustls/rustls/blob/main/rustls/src/webpki/server_verifier.rs`
+
+## 4. Distrust and partial trust: carrying dates and constraints
+
+### 4.0 The three things to carry
+
+Section 1 separated four properties of a root entry. Three of them need code at
+verification time, not just data at build time:
+
+1. **A distrust-after date**: the root stays trusted for certificates issued before
+   the date, and is not trusted for certificates issued after it.
+2. **Name constraints**: the root (or an intermediate) may only issue for a namespace.
+3. **A trust purpose**: the root is trusted for TLS, or for S/MIME, or both; a root
+   without the TLS trust bit must not validate a TLS connection.
+
+The fourth property (the certificate itself) is data. This section asks what the Rust
+stack already does for the other three, and what has to be written.
+
+### 4.1 What `rustls-webpki` already does
+
+**Name constraints are enforced.** The path builder reads name constraints from the
+trust anchor *and* from certificates in the path, and checks the subject names against
+them; the work is budgeted with a `MaximumNameConstraintComparisonsExceeded` error, so
+a hostile chain cannot make the check unbounded. A `TrustAnchor` carries an optional
+`name_constraints` field, and `anchor_from_trusted_cert` copies a v1 certificate's
+embedded constraints into it. [S: `webpki/src/verify_cert.rs`,
+`check_signed_chain_name_constraints`; `webpki/src/trust_anchor.rs`]
+
+That is a real positive: if our store carries Mozilla's applied constraints (section
+1.2 showed the generator emits them), the validator enforces them with no extra code.
+
+**There is a static distrusted-SPKI list.** `verify_cert.rs` defines
+`const DISTRUSTED_SPKIS: &[&[u8]] = &[include_bytes!("data/distrusted/*.spki.der")]`
+with eight SPKIs. Path building checks the end entity and the intermediates against
+it and returns `Error::CertDistrusted`; the tests exercise both a distrusted
+intermediate and a cross-sign that shares the SPKI. This is a *hardcoded* list, not a
+date table, and it is not configurable by the caller. [S: `verify_cert.rs` lines
+1045-1053; the `distrusted_spki` tests]
+
+**Certificate validity is checked against the supplied `UnixTime`.** The caller passes
+the time; webpki does not read a clock. That is the hook section 7 fills. [S:
+`PathBuilder::build(end_entity, time)`]
+
+**Distrust-after dates are not supported.** There is no per-anchor date field, no
+"issued after" check, and no API to supply one. The static SPKI list is the only
+distrust mechanism, and it is all-or-nothing. [S: the trust anchor and path builder
+APIs]
+
+### 4.2 What `rustls` and the platform verifier add
+
+`rustls`'s `WebPkiServerVerifier` wraps webpki: it builds a path, checks the server
+name, and optionally checks CRLs (section 3). It adds no date table and no policy
+beyond that. [S: `rustls/src/webpki/server_verifier.rs`]
+
+`rustls-platform-verifier` delegates the whole decision to the OS, so on Windows,
+macOS, iOS and Android the platform's distrust dates, name constraints and revocation
+apply. On LogansOS there is no platform to delegate to, so the crate falls back to
+webpki and native certificate loading, which is the problem again. It is the right
+answer for software running on those platforms, not for the OS itself. [S: the crate
+documentation, section 1.3]
+
+### 4.3 Carrying distrust-after into a rustls verifier
+
+The webpki API has the exact hook this needs: `PathBuilder::with_path_verification`
+takes a callback that runs after a path is built, and `VerifiedPath` exposes the
+trust anchor (`anchor()`), the end entity (`end_entity()`), the intermediates
+(`intermediate_certificates()`), and the issuer SPKI (`issuer_spki()`). The callback
+can reject a path, and path building then tries other paths. [S:
+`webpki/src/verify_cert.rs`, `with_path_verification`, `VerifiedPath`]
+
+That gives three designs:
+
+**A. A custom `ServerCertVerifier` over webpki, with a date callback (recommended).**
+The verifier builds the path for the server-auth EKU at the current time, and the
+callback:
+
+1. reads the path's trust anchor (`path.anchor()`);
+2. looks up the anchor's SPKI in a table of `(spki, distrust_after)` loaded from the
+   store;
+3. if the end entity's `notBefore` is later than the date, returns an error;
+4. otherwise returns `Ok(())`, and webpki's own name-constraint and validity checks
+   stand.
+
+The end entity's `notBefore` is available from the DER the verifier already holds
+(the `end_entity` argument of `verify_server_cert`), parsed with a small X.509 reader.
+This design keeps one path builder and one policy table, and the table is data from
+the store file.
+
+**B. Pre-filter the roots at load.** Drop every anchor whose distrust date has passed.
+This is one line and no callback, but it breaks certificates issued before the date:
+they become "unknown issuer" because the root is gone. That is the failure mode
+section 1.1 warned about, and it is not acceptable for a store that is supposed to
+keep old sites working.
+
+**C. Keep two stores.** A "current" store for new connections and an "archive" store
+for old certificates, chosen by the certificate's notBefore. This is correct in
+principle but doubles the state and the policy; it is what design A does with one
+store and one table, so A dominates.
+
+**What the date table is keyed on.** Not the subject name: the same CA can appear
+under several roots and cross-signs, and the distrust decision is about the key. The
+SPKI is the identity, which is also why webpki's static list is a list of SPKIs. The
+store therefore maps `SHA-256(SPKI) -> distrust_after`. [S: the static list's shape;
+the multiple-cross-sign test]
+
+### 4.4 Carrying name constraints and purpose
+
+Both are data problems with a verification consequence:
+
+- **Name constraints** go into the `TrustAnchor.name_constraints` field, exactly as
+  the CCADB generator does. For a private root, a constraint such as `home.arpa` or a
+  single host name is the way to trust a home server without trusting it for the
+  whole internet. [S: the generator's `mozilla_applied_constraints`; the trust-anchor
+  field]
+- **Purpose** is a filter at load: a root without the websites trust bit never enters
+  the TLS store, even if it is in the same file for S/MIME. The CCADB split (82
+  websites-only, 53 email-only, 30 both) is the data; the loader is the enforcement.
+  [S: section 2's CCADB counts]
+
+A store that mixes purposes and filters only at the UI is a bug: an email-only root
+must not be able to validate a TLS certificate, and the verifier is the last place
+that can enforce it.
+
+### 4.5 The traps
+
+- **Dates are not times.** A distrust-after date in `certdata.txt` is an ASN.1
+  `GeneralizedTime`-style string (for example `241130235959Z`), and the end entity's
+  `notBefore` is a certificate validity field with its own encoding rules (UTCTime
+  before 2050, GeneralizedTime after). Compare them as UTC instants after parsing,
+  not as strings.
+- **The date can pass while the OS runs.** The check must use the current time on
+  every verification, not a value cached when the store was loaded. A connection that
+  was valid at 23:59 is not valid at 00:01.
+- **A root can have several SPKIs.** The same key can appear in a self-signed root and
+  in a cross-signed certificate; the date is per key, so the table is keyed on the
+  SPKI and a cross-sign inherits the date.
+- **The name-constraint budget is a DoS surface.** webpki bounds the comparisons;
+  a custom verifier must not add an unbounded loop on top of it.
+- **The clock is not trustworthy yet.** Every date check depends on section 7. A
+  verifier that trusts a bad clock is worse than one that refuses.
+
+### 4.6 What this means for the build
+
+The code to write is small and well-shaped:
+
+1. a store loader that emits `TrustAnchor` values with `name_constraints`, plus a
+   `(spki, distrust_after)` table and a per-purpose filter;
+2. a `ServerCertVerifier` that builds a webpki path with
+   `with_path_verification` and applies the table;
+3. a clock source that returns `None` (or an error) until realtime is trusted
+   (section 7);
+4. tests for: a date before/after the boundary, a cross-signed key, a
+   name-constrained private root, and an email-only root refused for TLS.
+
+Nothing in that list requires forking webpki or rustls. That is the finding: the
+hooks exist, and the policy is ours.
+
+### 4.7 Sources for this section
+
+- `rustls-webpki` path building, name constraints, static distrusted SPKIs:
+  `https://github.com/rustls/webpki/blob/main/src/verify_cert.rs`,
+  `https://github.com/rustls/webpki/blob/main/src/trust_anchor.rs`
+- `rustls` server verifier: `https://github.com/rustls/rustls/blob/main/rustls/src/webpki/server_verifier.rs`
+- `rustls-platform-verifier`:
+  `https://docs.rs/rustls-platform-verifier/0.7.1/rustls_platform_verifier/`
+- Mozilla applied constraints (CCADB column) and the generator:
+  `https://github.com/rustls/webpki-roots`, `webpki-ccadb/src/lib.rs`
+- CCADB report: `https://ccadb.my.salesforce-sites.com/mozilla/IncludedCACertificateReportPEMCSV`
 
 <!-- APPEND-HERE -->
