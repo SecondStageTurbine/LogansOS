@@ -38,6 +38,9 @@ names its cause on screen):
 | #143 | The touchpad as a mouse |
 | #144 | CPUID max-leaf guards |
 | #145 | `usb-summary` names the EHCI controllers it doesn't drive |
+| #163 | The USB host seam (the EHCI work below needs it; on its own it changes nothing on screen) |
+| #171 | `dma: isolation=no-iommu …` and the no-IOMMU notice |
+| #168, #169, #170 | EHCI: the USB 2.0 sockets, the hub behind them, USB keyboards and mice there. Only in the `--usb-ehci` image (below) |
 
 An image without some of them still boots. It just shows less, as the trap bank says.
 
@@ -66,11 +69,26 @@ Open setup: with the machine **off**, press the **Novo button**, a pinhole on th
 
 ## Preparing the stick (on the PL's PC)
 
-1. Build the image from `main`. It's the same command as the Zenbook's product image:
+1. Build the **Lenovo run image** from `main`. It's the product image (`desktop` and the product extras, the same
+   image as the Zenbook's) plus the named extras below. The exact command:
 
-       cargo xtask iso --with-model <neom>
+       cargo xtask iso --with-model <neom>                # until #170 has landed
+       cargo xtask iso --with-model <neom> --usb-ehci     # once #170 is on main
 
    This produces `boot/neoplutarch.iso`. `<neom>` is the same model file the Zenbook runs use.
+
+   | Extra | Flag | Why | Without it |
+   |---|---|---|---|
+   | `usb-ehci` | `--usb-ehci` (arrives with #170) | The two USB 2.0 sockets, the card reader, the webcam and Bluetooth sit behind EHCI and its rate-matching hub | The image still boots from the USB 3.0 socket; the USB 2.0 sockets stay `present, NOT driven` |
+
+   `usb-ehci` stays out of the product default until this machine proves it on silicon (merge bar vs acceptance
+   bar). The no-IOMMU notice (`dma-isolation`) is already in `desktop`. xtask refuses a flag it doesn't know, so
+   `--usb-ehci` on a `main` without #170 fails the build instead of quietly leaving EHCI out.
+
+   **Write down the image's identity** for the run record: `git rev-parse --short HEAD` (the `main` commit) and
+   `sha256sum boot/neoplutarch.iso` (or `Get-FileHash` on Windows), and which command was used. The kernel's own
+   build id prints before the progress console starts, so it isn't on the screen yet (a one-line follow-up after
+   #140 lands puts it on the `cpu:`/`fb:` lines).
 2. Write it to the stick as a raw image: Rufus in **DD image mode**, or `dd if=neoplutarch.iso of=/dev/sdX bs=4M
    conv=fsync` on Linux. **Check the target is the stick**, by its size, not the PC's own disk.
 
@@ -126,7 +144,7 @@ of the area around the blank row if the text is small.
 | `i8042: aux … live=true`, `i8042: present=yes … kbd=Ack` | Both | `live=false` with a reason (`absent`, `self-test-timeout`, …): no touchpad, keyboard fine | T10, T11 |
 | `BOOTMODEL preload … stage=start` … `ok=true … ticks=` | Can take a while (scalar code on this CPU) | Corner overlay frozen = hang; moving = wait | T12 |
 | `block: WRITE REFUSED … table=gpt` | Expected on the first boot | — | T14 |
-| The no-IOMMU notice (when it's built; not in the code as of 2026-12-04) | One line saying this machine can't isolate devices from memory | Its absence once it's built: photograph the early lines | — |
+| `dma: isolation=no-iommu dmar=false ivrs=false iommu_pci=false …`, then `NOTICE: this machine can't isolate devices from memory (no IOMMU): device DMA runs in the fenced arena only` | Both, once (#171) | `isolation=iommu-not-driven` or `tables-unreadable`: the firmware tables or a PCI function aren't what the table at the top says. Photograph the `dma:` lines | — |
 | `usb-summary:` | The stick on xHCI root port 1; `ehci … present, NOT driven` twice | `keyboard=none mouse=none` is fine (built-in PS/2 is not USB) | T1 |
 | The desktop | | Pointer doesn't move: photograph the `i8042: aux` line | T11 |
 
@@ -134,6 +152,48 @@ of the area around the blank row if the text is small.
 probably doesn't offer it. I expect Limine to fall back to its automatic choice, and the desktop sizes itself from
 the real framebuffer (`SYS_FB_OUTPUT_QUERY`). The `fb:` line shows what was set. If the picture is cropped,
 stretched or blank while the progress console was fine, that's this trap: photograph it.
+
+## Dry run: the first boot, stage by stage
+
+The first run is **conclusive whether it boots or not** when the photos tell which stage it reached and why it
+stopped there. Walk this list before the run, and keep it open during it. Each stage names what its photo should
+show. A stage that doesn't appear is the stop. The **last stage reached** plus **the line on screen at the stop**
+is the result.
+
+**Before power-on (no photos):**
+- [ ] Firmware settings recorded as found, then set as in the table above.
+- [ ] Image identity written down: the `main` commit, the ISO's SHA-256, and the command (with or without
+      `--usb-ehci`).
+- [ ] The stick is in the **USB 3.0 socket**. A USB keyboard or mouse goes in only through a hub on that socket,
+      or (in the `--usb-ehci` image) in a USB 2.0 socket.
+
+| # | Stage | Photo | Pass looks like | A stop here means | Trap |
+|---|---|---|---|---|---|
+| 1 | Boot menu | Only if the stick isn't listed | The stick's **EFI** entry is listed | Secure Boot on, legacy mode, or a stick not written as a raw image | T2, T3 |
+| 2 | Limine | Only on a stop | Limine's screen, then text within a few seconds | A hang before the kernel's first line | R1 |
+| 3 | First lines on screen | **Yes, always** (the identity photo) | `fb-progress: on 1366x768 …`, `cpu: vendor=AuthenticAMD family=0x16 model=0x30 …`, `fb: 1366x768 pitch=5632 …` | A blank or garbled screen after Limine: the framebuffer (T4/T6), or a hang before the console started | T4, T6, R1 |
+| 4 | Entropy | On a stop | `rng: cpu=amd family=0x16 rdrand=ok credited=false jitter=ok …` | `rng: FAIL-CLOSED at init: … jitter=FAIL <test> count=<n>` and the panic screen. **Correct behaviour, by design**; the two lines are the diagnosis | T5, T16 |
+| 5 | DMA isolation | **Yes** (once #171 is on main) | `dma: isolation=no-iommu dmar=false ivrs=false iommu_pci=false`, then the `NOTICE:` line | Another `isolation=` value: photograph it (see the table above) | — |
+| 6 | Boot CPU and storage | On a stop | `apic: mode=xAPIC …`; `pci: AHCI controller …` or the `IDE (legacy) mode` line | A hang in the APIC or PCI scan | T8, T9 |
+| 7 | USB and keyboard | On a stop | xHCI found and the stick on it; `i8042: present=yes … kbd=Ack`; `i8042: aux … live=true` | `live=false (reason)` is not a stop: the boot goes on without the touchpad | T1, T10, T11 |
+| 8 | Other CPUs | On a stop | `smp: AP cpu_id=1..3 ready`, `AP ready-barrier cleared (3/3)` | An AP missing, or a hang after `starting AP n` | T8 |
+| 9 | Timer | On a stop | `timer: hpet … counter=32-bit`, `tsc rate=… (within 5%)`, `LAPIC tick mode=periodic` | `implausible period`, `rate MISMATCH`, `demoting`, `NO TICK SOURCE` | T7 |
+| 10 | Model preload | **The corner, twice, about 10 s apart**, if the console sits still | `BOOTMODEL preload … stage=start`, later `ok=true …` | Corner `t=` frozen in both photos: a hang. Moving: slow, wait | T12 |
+| 11 | USB summary | **Yes** | `usb-summary:` block: the stick on xHCI; `machine dma isolation=no-iommu`; EHCI `present, NOT driven` (or, with `--usb-ehci`, the `ehci:` lines: hub `0438:7900 ports=4`, then devices in the USB 2.0 sockets) | — | T1 |
+| 12 | Desktop | **Yes**, plus one of the pointer moved off-centre | The desktop at the panel's resolution; the touchpad moves the pointer; the keyboard types | Cropped, stretched or blank while the console was fine: T17. Pointer doesn't move: photograph the `i8042: aux` line | T11, T17 |
+
+**Reading the result:**
+- **It booted:** stage 12 passed. Record the run with photos 3, 5, 11 and 12.
+- **It stopped:** the last stage that passed, the stop photo (the newest line is just above the blank row), and
+  photo 3. Each stop above names a trap, so the next build targets that trap.
+- **A stop the table doesn't name:** that's new knowledge, not a failed run. Photograph the screen, the corner
+  overlay twice, and the stage-3 lines if they're still visible. It becomes a new trap row.
+- Photos of a stop are enough. Don't reboot to "try again" before they're taken: a second boot can stop
+  somewhere else and hide the first stop.
+
+**What to send back:** the photos named above, the image identity (commit, SHA-256, command), the firmware
+settings as found, and which socket the stick was in. The Seat K PR that reads them fills in the run record
+below.
 
 ## The installer run (later, after the USB boot works)
 
