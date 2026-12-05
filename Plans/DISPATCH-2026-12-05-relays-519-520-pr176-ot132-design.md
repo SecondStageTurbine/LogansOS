@@ -6,13 +6,13 @@ enforcing section (and `file:line` for any code claim), and give a concrete case
 its named branch (`git fetch origin && git checkout -B <branch> origin/main`). These are design reviews: no code
 exists yet for OT-132, and none is written until the note is reviewed.
 
-- **PR / head:** #176, `5640c999` on `claude/ot131-wifi-arena-design` (docs only).
+- **PR / head:** #176, `98d8365d` on `claude/ot131-wifi-arena-design` (docs only).
 - **Files:** `docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`, `docs/DESIGN-2026-12-05-be211-dma-arena.md`.
 - **The thread:** OT-132 in `docs/OPEN-THREADS.md` (the `vtd` feature is in no product image; USB comes up before
   `iommu::init` and is never fenced; `fence_connectivity()` has no production caller).
 - **Decided policy, not under review:** J.c. (2026-12-05, CLAUDE.md, the I-14 section): when an IOMMU is present but
   not driven (`iommu-not-driven`), drivers run under the fenced arena alone with a plain notice, until OT-132 and the
-  AMD-Vi work land; `tables-unreadable` refuses. The note's §6 question is answered by this; don't review it as open.
+  AMD-Vi work land; `tables-unreadable` refuses. §6 now states this rule and adds a refusing state, `RemapFailed` (a VT-d that failed to start with any unit left translating, or firmware-left TES=1; V10); review that mapping and its proof in §2.4.
 
 ## Section 519: Janus, the OT-132 design
 **MODEL** GPT-6.1-Sol, **EFFORT** high. Why: it reorders DMA bring-up and turns on remapping for every device, which
@@ -23,6 +23,7 @@ is memory-isolation core.
   the reset; the controller is fenced into its domain before bus mastering is granted again. Name any window in which
   the device can DMA to memory outside its domain, and any device state that survives the reset.
 - [ ] **The isolation state** reads `remapping` only when every unit has TES = 1, and the note says what happens on a
+- [ ] **`RemapFailed` vs `iommu-not-driven`** (§2.4): after a failed init every unit is disabled and GSTS re-read; the decision is the host-tested `vtd_logic::outcome`; the state is written once before any driver binds. Name any path where a device could bind while a unit still translates, or where NotDriven is reported with TES=1 anywhere.
   machine with several units where one fails.
 - [ ] **Failure behaviour:** for each device class in the note, what it does when VT-d fails to start is stated and
   consistent with the I-14 rule above (arena with notice, or refuse).
