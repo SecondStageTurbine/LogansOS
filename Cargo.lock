@@ -2339,6 +2339,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "signed-manifest-core"
+version = "0.0.1"
+dependencies = [
+ "ed25519-dalek",
+ "pq-core",
+ "sha2",
+]
+
+[[package]]
+name = "signed-manifest-tests"
+version = "0.0.1"
+dependencies = [
+ "fips204",
+ "pq-core",
+ "serde_json",
+ "sha2",
+ "signed-manifest-core",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

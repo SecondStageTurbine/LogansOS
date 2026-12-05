@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The signed-manifest contract (OT-129 rung 2a).
+//!
+//! Two signed objects, in one envelope ([`envelope`]):
+//! - **root metadata** ([`root`]): which key pair is the root, and which key
+//!   pair may sign releases;
+//! - **a release manifest** ([`release`]): exactly which bytes make up a
+//!   release, for which product, and where it sits in the order of releases.
+//!
+//! Every object is signed by **Ed25519 and ML-DSA-87, both required**. There
+//! is no mode with one signature, no unsigned mode, and the verifier does not
+//! say which signature failed.
+//!
+//! The byte layouts are in `docs/THINK-2026-12-05-ot129-2a-signed-manifest.md`
+//! and are pinned by hand-laid fixtures in `tools/signed-manifest-tests`.
+//! Every valid object has exactly one encoding: integers are little-endian
+//! and fixed-width, nothing is optional, and a decoder refuses padding,
+//! trailing bytes, unknown identifiers and anything that would re-encode
+//! differently.
+//!
+//! ML-DSA-87 verification needs more stack than a userland main thread has:
+//! call [`verify`] from a thread with at least
+//! [`pq_core::mldsa87::STACK_BYTES_VERIFY`].
+//!
+//! No image links this crate yet. Admission at install and boot is rung 2b.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod envelope;
+pub mod keys;
+pub mod release;
+pub mod root;
+#[cfg(feature = "sign")]
+pub mod sign;
+pub mod verify;
+mod wire;
+
+/// Why an object was refused. One value per rule, so a caller can log the
+/// rule; none says which of the two signatures failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Not a well-formed object: a wrong length, magic, reserved byte,
+    /// ordering, character, count, or bytes left over.
+    Malformed,
+    /// An envelope version, suite tag or artifact kind this code does not
+    /// know. Never read as a default.
+    Unsupported,
+    /// The object's role is not the one asked for.
+    WrongRole,
+    /// A key identifier is not the expected key's, or a signature does not
+    /// verify. Both signatures are always checked.
+    BadSignature,
+    /// A step of the root chain breaks a rule: a version gap, a field that
+    /// went down, or a release key change without a new key version.
+    RootChain,
+    /// The manifest is not signed by the release pair the trusted root
+    /// authorises, or names a release key version that root has retired.
+    UntrustedReleaseKey,
+    /// The sequence number is not above the installed one.
+    Rollback,
+    /// The installed release is older than this one may be applied over.
+    TooOldToUpgrade,
+    /// The policy epoch is below the installed one or the root's.
+    PolicyEpoch,
+    /// The product or the platform is not this device's.
+    WrongDevice,
+    /// The manifest's expiry time has passed.
+    Expired,
+    /// No artifact with that kind and name is in the manifest.
+    UnknownArtifact,
+    /// The artifact's length or digest is not the manifest's.
+    ArtifactMismatch,
+}
