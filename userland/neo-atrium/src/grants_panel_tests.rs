@@ -7,11 +7,15 @@
 //!   1020 − 100 − 44 = 876 tall;
 //! - a heading is 36 tall, a row or an empty line 56, the "and N more" line 28.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use arthur_view_core::{Entry, Kind, Scope as ViewScope, VaultState, outcome};
+
 use crate::grants_panel::{
-    Geometry, Row, RowRef, Scope, Section, Slot, Vault, View, paint, revoke_target, step,
+    Geometry, Row, RowRef, Scope, Section, Slot, Vault, View, paint, revoke_target, rights_words,
+    step,
 };
 use crate::layout::Rect;
 
@@ -105,6 +109,71 @@ fn a_chip_reads_object_rights_and_scope() {
         ..NOTES
     };
     assert_eq!(turn.chip(), "notes.txt \u{b7} read \u{b7} this turn");
+}
+
+fn entry(kind: Kind, outcome: u8, rights: u16, scope: ViewScope) -> Entry {
+    Entry {
+        kind,
+        outcome,
+        turn: 3,
+        log_seq: 17,
+        time_s: 1_796_356_800,
+        action: 1,
+        rights,
+        scope,
+        path: String::from("/neofs/todo.txt"),
+        intent: String::from("read /neofs/todo.txt"),
+    }
+}
+
+/// Seat L's AVM2 worked example (a standing read grant on /neofs/todo.txt)
+/// becomes a `whenever` row; a revoked one is cut; a live write lend reads
+/// "read and change · this turn"; actions, undo entries and scope-less
+/// entries are no rows.
+#[test]
+fn view_model_entries_become_rows() {
+    let standing = entry(Kind::Grant, outcome::GRANT_ACTIVE, 1, ViewScope::Standing);
+    let row = Row::from_entry(&standing, "granted in turn 3").unwrap();
+    assert_eq!(row.chip(), "/neofs/todo.txt \u{b7} read \u{b7} whenever");
+    assert!(!row.cut);
+    let revoked = entry(Kind::Grant, outcome::GRANT_REVOKED, 1, ViewScope::Standing);
+    assert!(Row::from_entry(&revoked, "").unwrap().cut);
+    let lend = entry(
+        Kind::Grant,
+        outcome::GRANT_ACTIVE,
+        0b11,
+        ViewScope::ThisTurn,
+    );
+    assert_eq!(
+        Row::from_entry(&lend, "").unwrap().chip(),
+        "/neofs/todo.txt \u{b7} read and change \u{b7} this turn"
+    );
+    assert!(Row::from_entry(&entry(Kind::Action, 0, 1, ViewScope::ThisRequest), "").is_none());
+    assert!(Row::from_entry(&entry(Kind::Undo, 0, 0, ViewScope::None), "").is_none());
+    assert!(Row::from_entry(&entry(Kind::Grant, 0, 1, ViewScope::None), "").is_none());
+    assert_eq!(rights_words(1 << 3), "list");
+    assert_eq!(rights_words(0), "use");
+}
+
+#[test]
+fn the_vault_state_becomes_its_line() {
+    let local = |s: u64| (((s / 3600) % 24) as u8, ((s / 60) % 60) as u8);
+    assert_eq!(
+        Vault::from_state(VaultState::NotSetUp, local),
+        Vault::NotSetUp
+    );
+    assert_eq!(Vault::from_state(VaultState::Locked, local), Vault::Locked);
+    // 1796356800 is 04:00:00 UTC (Seat L's worked example); +12 min.
+    assert_eq!(
+        Vault::from_state(
+            VaultState::Unlocked {
+                since_s: 1_796_357_520
+            },
+            local
+        )
+        .line(),
+        "Passwords: unlocked at sign-in, 04:12. Super+L locks them."
+    );
 }
 
 #[test]
