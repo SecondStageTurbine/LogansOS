@@ -23717,7 +23717,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "[ script-click ] ok(6) the probe's own input focus refuses input until the WM makes it live (input::recv: PermissionDenied)",
             "[ script-click ] ok(7) the ACTIVATE-only activator was granted to the stand-in WM over the probe's one channel",
             "[ script-click ] ok(8) the WM made the focus live (input::recv stopped refusing)",
-            "[ script-click ] ok(9) the click arrived through the kernel's pointer route as forwarded events: one press and one release, both at (50,50)",
+            "[ script-click ] ok(9) the click arrived through the kernel's pointer route as forwarded events: one press and one release, both at (50,50), with the WM up throughout",
             "[ script-click ] ok(10) every forwarded event was handed to the script thread (SendInputEvent)",
             "[ script-click ] ok(11) script fired click on #a, once (console.log \"click\")",
             "[ script-click ] ok(12) a display list was sent after the click's log",
