@@ -219,6 +219,8 @@ pub mod app_hues;
 
 #[cfg(test)]
 mod app_hues_tests;
+#[cfg(test)]
+mod colour_vision_tests;
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
 #[cfg(test)]
