@@ -2,10 +2,10 @@
 //! KATs for the confirm panel (OT-127 I1c), drawing Seat L's
 //! `arthur_view_core::confirm::ConfirmView`. The 1080p geometry is derived by
 //! hand from the module's constants:
-//! - panel = ((1920 − 760)/2, (1080 − 360)/2) = (580, 360), 760 × 360;
-//! - Cancel = (580 + 760 − 32 − 140, 360 + 280) = (1168, 640), 140 × 44;
-//! - Confirm = (1168 − 16 − 140, 640) = (1012, 640), 140 × 44;
-//! - side-by-side row i = (580 + 24, 360 + 84 + 36·i), 712 × 30.
+//! - panel = ((1920 − 760)/2, (1080 − 420)/2) = (580, 330), 760 × 420;
+//! - Cancel = (580 + 760 − 32 − 140, 330 + 340) = (1168, 670), 140 × 44;
+//! - Confirm = (1168 − 16 − 140, 670) = (1012, 670), 140 × 44;
+//! - side-by-side row i = (580 + 24, 330 + 84 + 36·i), 712 × 30, for i < 3.
 
 use alloc::string::String;
 use alloc::vec;
@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 use arthur_view_core::confirm::{Act, ConfirmView, Field, Reason, Source};
 
 use crate::confirm_panel::{
-    Button, CANCEL, CONFIRM, Geometry, HINTS, Outcome, PanelKey, View, done_line, key, paint,
-    source_words,
+    Button, CANCEL, CONFIRM, Geometry, HINTS, MAX_SAID, NOT_SHOWN, Outcome, PanelKey, View,
+    done_line, fit, key, paint, source_words,
 };
 use crate::layout::Rect;
 
@@ -88,13 +88,14 @@ fn geometry() -> Geometry {
 #[test]
 fn the_panel_is_centred_with_cancel_at_the_right() {
     let g = geometry();
-    assert_eq!(g.panel, Rect::new(580, 360, 760, 360));
-    assert_eq!(g.button(Button::Cancel), Rect::new(1168, 640, 140, 44));
-    assert_eq!(g.button(Button::Confirm), Rect::new(1012, 640, 140, 44));
-    assert_eq!(g.said_row(0), Rect::new(604, 444, 712, 30));
-    assert_eq!(g.said_row(2), Rect::new(604, 516, 712, 30));
+    assert_eq!(g.panel, Rect::new(580, 330, 760, 420));
+    assert_eq!(g.button(Button::Cancel), Rect::new(1168, 670, 140, 44));
+    assert_eq!(g.button(Button::Confirm), Rect::new(1012, 670, 140, 44));
+    assert_eq!(g.said_row(0), Some(Rect::new(604, 414, 712, 30)));
+    assert_eq!(g.said_row(2), Some(Rect::new(604, 486, 712, 30)));
+    assert_eq!(g.said_row(3), None);
     assert!(Geometry::new(Rect::new(0, 0, 800, 600)).is_none());
-    assert!(Geometry::new(Rect::new(0, 0, 824, 424)).is_some());
+    assert!(Geometry::new(Rect::new(0, 0, 824, 484)).is_some());
 }
 
 #[test]
@@ -172,22 +173,75 @@ fn an_act_done_on_the_owners_word_leaves_a_line() {
 
 #[test]
 fn cancel_is_the_default_and_esc_always_cancels() {
-    assert_eq!(key(Button::Cancel, PanelKey::Enter), Outcome::Cancel);
-    assert_eq!(key(Button::Cancel, PanelKey::Escape), Outcome::Cancel);
-    assert_eq!(key(Button::Confirm, PanelKey::Escape), Outcome::Cancel);
+    assert_eq!(key(Button::Cancel, PanelKey::Enter, true), Outcome::Cancel);
+    assert_eq!(key(Button::Cancel, PanelKey::Escape, true), Outcome::Cancel);
     assert_eq!(
-        key(Button::Cancel, PanelKey::Tab),
+        key(Button::Confirm, PanelKey::Escape, true),
+        Outcome::Cancel
+    );
+    assert_eq!(
+        key(Button::Cancel, PanelKey::Tab, true),
         Outcome::Focus(Button::Confirm)
     );
     assert_eq!(
-        key(Button::Confirm, PanelKey::BackTab),
+        key(Button::Confirm, PanelKey::Tab, true),
         Outcome::Focus(Button::Cancel)
     );
-    assert_eq!(key(Button::Confirm, PanelKey::Enter), Outcome::Confirm);
-    // A stray Enter can't confirm: from the opening focus, any run of Enters
-    // or Escapes cancels at its first key.
-    for k in [PanelKey::Enter, PanelKey::Escape] {
-        assert_eq!(key(Button::Cancel, k), Outcome::Cancel);
+    assert_eq!(
+        key(Button::Confirm, PanelKey::Enter, true),
+        Outcome::Confirm
+    );
+}
+
+/// Chad's input: Shift+Tab from the opening focus, then Enter, cancels.
+/// Shift+Tab never moves to Confirm, from either button.
+#[test]
+fn shift_tab_then_enter_cancels() {
+    assert_eq!(
+        key(Button::Cancel, PanelKey::BackTab, true),
+        Outcome::Focus(Button::Cancel)
+    );
+    assert_eq!(key(Button::Cancel, PanelKey::Enter, true), Outcome::Cancel);
+    assert_eq!(
+        key(Button::Confirm, PanelKey::BackTab, true),
+        Outcome::Focus(Button::Cancel)
+    );
+}
+
+/// Every run of up to five keys from the opening focus: it confirms only if
+/// a Tab (not Shift+Tab) put the focus on Confirm before the Enter, and
+/// never when the panel isn't confirmable.
+#[test]
+fn only_tab_then_enter_can_confirm() {
+    const KEYS: [PanelKey; 4] = [
+        PanelKey::Enter,
+        PanelKey::Escape,
+        PanelKey::Tab,
+        PanelKey::BackTab,
+    ];
+    for len in 1..=5u32 {
+        for code in 0..4usize.pow(len) {
+            for confirmable in [true, false] {
+                let mut focus = Button::Cancel;
+                let mut c = code;
+                let mut tabbed = false;
+                for _ in 0..len {
+                    let k = KEYS[c % 4];
+                    c /= 4;
+                    match key(focus, k, confirmable) {
+                        Outcome::Focus(f) => {
+                            tabbed = k == PanelKey::Tab && f == Button::Confirm;
+                            focus = f;
+                        }
+                        Outcome::Confirm => {
+                            assert!(confirmable && tabbed && k == PanelKey::Enter, "{code}");
+                            break;
+                        }
+                        Outcome::Cancel => break,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -202,10 +256,10 @@ fn the_panel_never_offers_always() {
 #[test]
 fn a_click_lands_on_a_button_only() {
     let g = geometry();
-    assert_eq!(g.hit(1200, 660), Some(Button::Cancel));
-    assert_eq!(g.hit(1050, 660), Some(Button::Confirm));
-    assert_eq!(g.hit(1160, 660), None);
-    assert_eq!(g.hit(700, 660), None);
+    assert_eq!(g.hit(1200, 690), Some(Button::Cancel));
+    assert_eq!(g.hit(1050, 690), Some(Button::Confirm));
+    assert_eq!(g.hit(1160, 690), None);
+    assert_eq!(g.hit(700, 690), None);
 }
 
 fn painted(v: &View<'_>, clips: &[Rect]) -> Vec<u32> {
@@ -249,7 +303,7 @@ fn the_room_behind_is_dimmed() {
 }
 
 /// A mismatched field's row is outlined in the denied colour; with no
-/// mismatch the same pixel isn't. (604, 459) is row 0's left edge.
+/// mismatch the same pixel isn't. (604, 429) is row 0's left edge.
 #[test]
 fn a_mismatched_field_is_outlined_as_denied() {
     let magenta = |c: u32| {
@@ -257,19 +311,19 @@ fn a_mismatched_field_is_outlined_as_denied() {
         r > g + 80 && b > g + 80
     };
     let c = pay_mismatch();
-    let with = painted(&view(&c, Button::Cancel), &[SCREEN])[459 * W + 604];
+    let with = painted(&view(&c, Button::Cancel), &[SCREEN])[429 * W + 604];
     let n = pay_with(Reason::NotNamed);
-    let without = painted(&view(&n, Button::Cancel), &[SCREEN])[459 * W + 604];
+    let without = painted(&view(&n, Button::Cancel), &[SCREEN])[429 * W + 604];
     assert!(magenta(with), "{with:06x}");
     assert!(!magenta(without), "{without:06x}");
 }
 
-/// The focused button is filled brighter. (1175, 646) is inside Cancel,
+/// The focused button is filled brighter. (1175, 676) is inside Cancel,
 /// clear of its word.
 #[test]
 fn the_focused_button_is_lit() {
     let c = pay_mismatch();
-    let at = |f: Button| painted(&view(&c, f), &[SCREEN])[646 * W + 1175];
+    let at = |f: Button| painted(&view(&c, f), &[SCREEN])[676 * W + 1175];
     let focused = at(Button::Cancel);
     let other = at(Button::Confirm);
     assert!(
@@ -301,4 +355,103 @@ fn confirm_preview() {
         SCREEN,
     );
     crate::tests::write_ppm(&path, &dst, W, H);
+}
+
+/// Chad's input: four mismatched fields. Three get rows; the fourth is
+/// counted on the panel, and Confirm is off, so the owner can never confirm
+/// over a difference the panel doesn't show.
+#[test]
+fn a_mismatch_with_no_row_is_counted_and_confirm_is_off() {
+    let c = ConfirmView::for_fields(
+        Act::Pay,
+        vec![
+            field("amount", Some("40.00 USD"), "45.00 USD"),
+            field("payee", Some("Ada"), "Bob"),
+            field("item", Some("invoice 1"), "invoice 2"),
+            field("date", Some("today"), "tomorrow"),
+        ],
+    )
+    .unwrap();
+    let v = view(&c, Button::Cancel);
+    assert_eq!(v.mismatches().count(), MAX_SAID);
+    assert_eq!(v.hidden_mismatches(), 1);
+    assert!(!v.confirmable());
+    assert_eq!(
+        v.reason_display().last().map(String::as_str),
+        Some("And 1 more difference not shown here.")
+    );
+    assert_eq!(
+        key(Button::Cancel, PanelKey::Tab, v.confirmable()),
+        Outcome::Focus(Button::Cancel)
+    );
+    assert_eq!(
+        key(Button::Confirm, PanelKey::Enter, v.confirmable()),
+        Outcome::Cancel
+    );
+    let three = ConfirmView::for_fields(Act::Pay, c.fields[..3].to_vec()).unwrap();
+    assert!(view(&three, Button::Cancel).confirmable());
+}
+
+/// Chad's input: an amount of 2000 characters. The line is cut with "…" to
+/// the panel's width, and the panel won't confirm what it can't show whole.
+#[test]
+fn a_line_too_long_to_show_whole_is_marked_and_confirm_is_off() {
+    let long = "X".repeat(2000);
+    let c =
+        ConfirmView::for_fields(Act::Pay, vec![field("amount", Some("40.00 USD"), &long)]).unwrap();
+    let v = view(&c, Button::Cancel);
+    assert!(!v.confirmable());
+    let (cut, was_cut) = fit(&v.act_line(), 20.0, 696);
+    assert!(was_cut);
+    assert!(cut.ends_with('\u{2026}'));
+    assert!(cut.chars().count() < 2000);
+    let (short, was) = fit("Pay \u{b7} Amount 45.00 USD", 20.0, 696);
+    assert!(!was);
+    assert_eq!(short, "Pay \u{b7} Amount 45.00 USD");
+    let out = painted(&v, &[SCREEN]);
+    assert_eq!(out.len(), W * H, "painted without a panic");
+    assert!(NOT_SHOWN.contains("Confirm is off"));
+}
+
+/// Chad's inputs: a screen at the far end of the address range, and a row
+/// index past the last. Both are refused, not computed.
+#[test]
+fn geometry_refuses_what_would_overflow() {
+    assert!(Geometry::new(Rect::new(usize::MAX - 100, 0, 824, 484)).is_none());
+    assert!(Geometry::new(Rect::new(0, usize::MAX - 100, 824, 484)).is_none());
+    let g = geometry();
+    assert_eq!(g.said_row(usize::MAX), None);
+    assert_eq!(g.said_row(MAX_SAID), None);
+}
+
+/// A focus change repaints only the buttons (`focus_damage`), and that
+/// gives the same pixels as a full paint with the new focus.
+#[test]
+fn a_focus_change_repaint_matches_a_full_paint() {
+    let c = pay_mismatch();
+    let room = room();
+    let g = geometry();
+    let mut dst = room.clone();
+    paint(
+        &mut dst,
+        W,
+        SCREEN,
+        &room,
+        W,
+        &view(&c, Button::Cancel),
+        &g,
+        SCREEN,
+    );
+    paint(
+        &mut dst,
+        W,
+        SCREEN,
+        &room,
+        W,
+        &view(&c, Button::Confirm),
+        &g,
+        g.focus_damage(),
+    );
+    let full = painted(&view(&c, Button::Confirm), &[SCREEN]);
+    assert!(dst == full);
 }
