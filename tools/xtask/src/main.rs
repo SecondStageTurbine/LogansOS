@@ -1402,7 +1402,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 61] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
