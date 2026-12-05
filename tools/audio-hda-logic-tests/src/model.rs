@@ -87,6 +87,10 @@ pub struct Controller {
     /// Before the next solicited response, write these solicited ones: late
     /// answers to verbs abandoned before a ring restart.
     pub stale_first: Vec<u32>,
+    /// Hold back the next verb's answer until the verb after it is posted
+    /// (a slow codec): it then arrives just before that verb's own.
+    pub defer_next: bool,
+    deferred: Option<(u8, u32)>,
     /// The next solicited response reports this codec address instead.
     pub answer_as: Option<u8>,
     /// Set the overrun bit with the next response.
@@ -144,6 +148,8 @@ impl Controller {
             stream_srst_dead: false,
             unsolicited_first: 0,
             stale_first: Vec::new(),
+            defer_next: false,
+            deferred: None,
             answer_as: None,
             overrun_next: false,
             irq_seen: 0,
@@ -206,6 +212,9 @@ impl Controller {
         for late in core::mem::take(&mut self.stale_first) {
             self.respond(cad, late, false);
         }
+        if let Some((from, late)) = self.deferred.take() {
+            self.respond(from, late, false);
+        }
         let response = if verb == 0xf00 {
             match (nid, payload) {
                 (0, 0x00) => codec.vendor,
@@ -218,6 +227,11 @@ impl Controller {
             0
         };
         let from = self.answer_as.take().unwrap_or(cad);
+        if self.defer_next {
+            self.defer_next = false;
+            self.deferred = Some((from, response));
+            return;
+        }
         self.respond(from, response, false);
     }
 

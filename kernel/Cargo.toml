@@ -1054,6 +1054,14 @@ neo-test-audio-hda-playback = ["neo-test", "audio-hda", "vtd", "audio-playback-r
 # matches the WAV against them in order. Then the kernel injects a FIFO error
 # and a late service pass (a possible lap) on a stream of silence.
 neo-test-audio-hda-recovery = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
+# OT-126 R1B, Dexter F4: the playback cell's program and WAV oracle with no
+# IOMMU in the machine: DMA in the fenced arena alone (the note-5 ruling).
+neo-test-audio-hda-playback-arena = ["neo-test-audio-hda-playback"]
+# OT-126 R1B, relays 550/551: the revoke bound (DMA stops within 100 ms of
+# the service pass that sees a revoke; a starved service's residual is
+# recorded), the two-CPU write/revoke race, and START after a failed unmute.
+# Kernel-side, through the real cap graph; needs CPUs 1 and 2 (NEO_SMP>=3).
+neo-test-audio-hda-revoke = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail

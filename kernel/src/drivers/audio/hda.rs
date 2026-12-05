@@ -524,6 +524,10 @@ struct Controller {
     seen_answered: u32,
     /// One ring recovery is allowed; a second failure quarantines.
     recovered: bool,
+    /// The codec `identify` is reading, with its vendor and revision ids
+    /// once read: what a ring restart fences with before the codec is
+    /// cached.
+    identifying: Option<(u8, Option<u32>, Option<u32>)>,
 }
 
 static CTRL: SwitchMutex<Option<Controller>> =
@@ -565,11 +569,30 @@ impl Controller {
                     }
                 }
                 // Depak #157 note 2: a late answer to the abandoned verb
-                // must not complete the resent one. Fence with the codec's
-                // known vendor id first (once it has been read).
+                // must not complete the resent one. Fence with what this
+                // codec already answered: its cached identity, or what
+                // `identify` has read of it so far (Chad, relay 550 item
+                // 6). Before even its vendor id is known, the only verb
+                // this codec has been sent is that query itself, so a late
+                // answer is the same answer; any other unfenced verb
+                // refuses recovery.
                 let cad = (word >> 28) as u8;
-                if let Some(vendor) = self.codecs.iter().find(|c| c.cad == cad).map(|c| c.vendor)
-                    && let Err(e) = logic::fence(&mut bus, &mut self.transport, cad, vendor)
+                let (vendor, revision) = match self.codecs.iter().find(|c| c.cad == cad) {
+                    Some(c) => (Some(c.vendor), Some(c.revision)),
+                    None => match self.identifying {
+                        Some((c, v, r)) if c == cad => (v, r),
+                        _ => (None, None),
+                    },
+                };
+                let (known, n) = logic::fence_known(vendor, revision);
+                if n == 0 {
+                    let vendor_query =
+                        logic::verb12(cad, 0, logic::VERB_GET_PARAMETER, logic::PARAM_VENDOR_ID);
+                    if Some(word) != vendor_query {
+                        self.quarantine("verb-recovery-unfenced");
+                        return Err(first);
+                    }
+                } else if let Err(e) = logic::fence(&mut bus, &mut self.transport, cad, &known[..n])
                 {
                     self.quarantine(Stage::Verb(e).label());
                     return Err(e);
@@ -593,8 +616,12 @@ impl Controller {
                 .ok_or(Stage::Verb(logic::VerbError::BadField))?;
             c.verb(word).map_err(Stage::Verb)
         };
+        // What has been read so far fences a ring restart mid-identify.
+        self.identifying = Some((cad, None, None));
         let vendor = get(self, 0, logic::PARAM_VENDOR_ID)?;
+        self.identifying = Some((cad, Some(vendor), None));
         let revision = get(self, 0, logic::PARAM_REVISION_ID)?;
+        self.identifying = Some((cad, Some(vendor), Some(revision)));
         let nodes = get(self, 0, logic::PARAM_SUB_NODE_COUNT)?;
         let (fg_start, fg_count) = logic::sub_nodes(nodes).ok_or(Stage::MalformedCodec)?;
         let mut audio_fg = None;
@@ -891,6 +918,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
         seen_irqs: 0,
         seen_answered: 0,
         recovered: false,
+        identifying: None,
     };
     serial_println!(
         "audio-hda: dma={} sid={:#06x} domain={} bus_master={} irq={} corb={} rirb={} streams={}in/{}out/{}bidi addr64={}",
@@ -1082,7 +1110,10 @@ extern "C" fn service_thread() -> ! {
         nap(SERVICE_TICKS);
         // The recovery cell's missed-service injection: one long nap, as a
         // starved service thread would take.
-        #[cfg(feature = "neo-test-audio-hda-recovery")]
+        #[cfg(any(
+            feature = "neo-test-audio-hda-recovery",
+            feature = "neo-test-audio-hda-revoke"
+        ))]
         {
             let stall = DEBUG_STALL_TICKS.swap(0, Ordering::AcqRel);
             if stall != 0 {
@@ -1338,7 +1369,9 @@ impl Controller {
         }
     }
 
-    fn hw_start(&mut self, play: &Playback) {
+    /// Open the route and set RUN. False, with RUN never written, if a verb
+    /// failed or the controller is no longer running.
+    fn hw_start(&mut self, play: &Playback) -> bool {
         let regs = self.regs;
         regs.w8(play.sd + reg::SD_STS, bit::SD_STS_RW1C);
         IRQ_SDSTS.store(0, Ordering::Release);
@@ -1346,12 +1379,22 @@ impl Controller {
         if self.irq_mode == IrqMode::Msi {
             regs.w32(reg::INTCTL, self.intctl);
         }
-        self.mute(play, false);
+        #[allow(unused_mut)]
+        let mut opened = self.mute(play, false);
+        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        if DEBUG_FAIL_UNMUTE.swap(false, Ordering::AcqRel) {
+            opened = false;
+        }
+        if !opened || state() != State::Running {
+            self.intctl &= !(1 << play.sd_index);
+            return false;
+        }
         regs.w8(
             play.sd + reg::SD_CTL0,
             bit::SD_CTL_RUN | bit::SD_CTL_IOCE | bit::SD_CTL_FEIE | bit::SD_CTL_DEIE,
         );
         STREAM_STARTS.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Stop the converter's stream and mute the route. False if the stream
@@ -1363,6 +1406,22 @@ impl Controller {
         #[cfg(feature = "neo-test-audio-hda-recovery")]
         if DEBUG_STUCK_STREAM.load(Ordering::Acquire) {
             stopped = false;
+        }
+        // The revoke cell (Dexter F2): when RUN read back clear, and a
+        // stalled mute verb after it (the mute isn't DMA, so it sits
+        // outside the 100 ms bound).
+        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        {
+            if stopped {
+                RUN_CLEAR_TICK.store(
+                    crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed),
+                    Ordering::Release,
+                );
+            }
+            let stall = DEBUG_STALL_MUTE_MS.load(Ordering::Acquire);
+            if stall != 0 {
+                udelay(stall * 1_000);
+            }
         }
         self.intctl &= !(1 << play.sd_index);
         self.mute(play, true);
@@ -1404,15 +1463,44 @@ impl Controller {
     }
 }
 
+/// Put the playback slot back after it was taken out for a call or a
+/// service pass. If the controller stopped or was quarantined meanwhile
+/// (`quarantine`'s own `fail_stream` couldn't see the slot then), the
+/// stream fails here: it reads FAILED, never RUNNING or STOPPED (Chad,
+/// relay 550 item 4).
+fn restore(ctrl: &mut Controller, mut play: Playback) {
+    if state() != State::Running
+        && let Some(slot) = play.slot.as_mut()
+    {
+        slot.queue.fail();
+        slot.staging.clear();
+    }
+    if ctrl.play.is_none() {
+        ctrl.play = Some(play);
+    }
+}
+
+/// Stop the stream's converter; if RUN doesn't read back clear, the
+/// stream fails and the controller is quarantined (its spans are kept).
+fn stop_or_quarantine(ctrl: &mut Controller, play: &mut Playback) -> bool {
+    if ctrl.hw_stop(play) {
+        return true;
+    }
+    if let Some(slot) = play.slot.as_mut() {
+        slot.queue.fail();
+        slot.staging.clear();
+    }
+    ctrl.quarantine("stream-stop-timeout");
+    false
+}
+
 /// The service's playback step. Returns whether the stream made progress.
 fn playback_pass(ctrl: &mut Controller) -> bool {
     let Some(mut play) = ctrl.play.take() else {
         return false;
     };
     let progress = playback_step(ctrl, &mut play);
-    if ctrl.play.is_none() {
-        ctrl.play = Some(play);
-    }
+    restore(ctrl, play);
     progress
 }
 
@@ -1421,6 +1509,11 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
         return false;
     };
     if !slot.obj.alive() {
+        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        REVOKE_SEEN_TICK.store(
+            crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed),
+            Ordering::Release,
+        );
         ctrl.teardown(play);
         return true;
     }
@@ -1445,7 +1538,7 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     if elapsed >= LAP_TICKS {
         slot.queue.lap_lost();
         LAPS_LOST.fetch_add(1, Ordering::Relaxed);
-        ctrl.hw_stop(play);
+        stop_or_quarantine(ctrl, play);
         return true;
     }
     let lpib = ctrl.regs.r32(play.sd + reg::SD_LPIB);
@@ -1465,7 +1558,7 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
             }
             Some(abi::Step::StopUnderrun) => {
                 PERIODS_PLAYED.fetch_add(1, Ordering::Relaxed);
-                ctrl.hw_stop(play);
+                stop_or_quarantine(ctrl, play);
                 return true;
             }
             None => break,
@@ -1504,9 +1597,7 @@ fn with_slot<R>(
         }
         _ => Err(CallError::Gone),
     };
-    if ctrl.play.is_none() {
-        ctrl.play = Some(play);
-    }
+    restore(ctrl, play);
     result
 }
 
@@ -1542,9 +1633,7 @@ pub fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
         serial_println!("audio-hda: stream gen={} opened", obj.generation());
         Ok(obj)
     })();
-    if ctrl.play.is_none() {
-        ctrl.play = Some(play);
-    }
+    restore(ctrl, play);
     result
 }
 
@@ -1562,9 +1651,7 @@ pub fn abandon(obj: &AudioStream) {
         {
             ctrl.teardown(&mut play);
         }
-        if ctrl.play.is_none() {
-            ctrl.play = Some(play);
-        }
+        restore(ctrl, play);
     }
 }
 
@@ -1618,12 +1705,22 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
                 }
                 return Err(CallError::NoDevice);
             }
-            ctrl.hw_start(play);
+            if !ctrl.hw_start(play) {
+                // The route didn't open (a verb failed, or the controller
+                // was quarantined by it): RUN was never written.
+                if let Some(slot) = play.slot.as_mut() {
+                    slot.queue.fail();
+                    slot.staging.clear();
+                }
+                if state() == State::Running {
+                    ctrl.quarantine("stream-start-failed");
+                }
+                return Err(CallError::NoDevice);
+            }
         } else {
             slot.queue.stop();
             slot.staging.clear();
-            if !ctrl.hw_stop(play) {
-                ctrl.quarantine("stream-stop-timeout");
+            if !stop_or_quarantine(ctrl, play) {
                 return Err(CallError::NoDevice);
             }
         }
@@ -1755,7 +1852,10 @@ pub fn debug_read_vendor(cad: u8) -> Result<u32, Stage> {
 /// The recovery cell's seams (design §4.3, underflow row): a FIFO error as
 /// the controller would report it, and a service pass that comes late
 /// enough that the ring could have lapped.
-#[cfg(feature = "neo-test-audio-hda-recovery")]
+#[cfg(any(
+    feature = "neo-test-audio-hda-recovery",
+    feature = "neo-test-audio-hda-revoke"
+))]
 static DEBUG_STALL_TICKS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "neo-test-audio-hda-recovery")]
@@ -1763,7 +1863,10 @@ pub fn debug_inject_fifo_error() {
     IRQ_SDSTS.fetch_or(bit::SD_STS_FIFOE, Ordering::AcqRel);
 }
 
-#[cfg(feature = "neo-test-audio-hda-recovery")]
+#[cfg(any(
+    feature = "neo-test-audio-hda-recovery",
+    feature = "neo-test-audio-hda-revoke"
+))]
 pub fn debug_stall_service(ticks: u64) {
     DEBUG_STALL_TICKS.store(ticks, Ordering::Release);
 }
@@ -1775,6 +1878,39 @@ static DEBUG_STUCK_STREAM: core::sync::atomic::AtomicBool =
 #[cfg(feature = "neo-test-audio-hda-recovery")]
 pub fn debug_stuck_stream(stuck: bool) {
     DEBUG_STUCK_STREAM.store(stuck, Ordering::Release);
+}
+
+/// The revoke cell's seams and readings (Dexter F2, Chad item 4).
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+static DEBUG_STALL_MUTE_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+static DEBUG_FAIL_UNMUTE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+static REVOKE_SEEN_TICK: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+static RUN_CLEAR_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Every mute after a stream stop takes this long first (a codec that
+/// stalls the mute verbs).
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+pub fn debug_stall_mute(ms: u32) {
+    DEBUG_STALL_MUTE_MS.store(ms, Ordering::Release);
+}
+
+/// The next START's unmute fails (as a verb that timed out would).
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+pub fn debug_fail_unmute() {
+    DEBUG_FAIL_UNMUTE.store(true, Ordering::Release);
+}
+
+/// `(tick the service saw the stream dead, tick RUN read back clear)`.
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+pub fn debug_revoke_ticks() -> (u64, u64) {
+    (
+        REVOKE_SEEN_TICK.load(Ordering::Acquire),
+        RUN_CLEAR_TICK.load(Ordering::Acquire),
+    )
 }
 
 #[cfg(feature = "neo-test-audio-hda-storm")]
