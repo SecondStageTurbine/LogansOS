@@ -478,6 +478,12 @@ impl Host {
     /// Send `SpawnPipeline` with `page` as `about:srcdoc`, in an 800 × 600
     /// viewport at scale 1. Whether the message was sent.
     pub fn spawn(&self, page: String) -> bool {
+        self.spawn_sized(page, 800.0, 600.0)
+    }
+
+    /// [`Host::spawn`] in a `width` × `height` viewport (OT-61 S4a: the
+    /// browser app's 640 × 400 window).
+    pub fn spawn_sized(&self, page: String, width: f32, height: f32) -> bool {
         let mut load_data =
             LoadData::new_for_new_unrelated_webview(ServoUrl::parse("about:srcdoc").expect("url"));
         load_data.srcdoc = page;
@@ -491,9 +497,9 @@ impl Host {
         // relative URL, so about:blank: it resolves nothing anywhere.
         load_data.about_base_url = Some(ServoUrl::parse("about:blank").expect("url"));
         let viewport = ViewportDetails {
-            size: Size2D::new(800.0, 600.0),
+            size: Size2D::new(width, height),
             hidpi_scale_factor: Scale::new(1.0),
-            device_size: Size2D::new(800.0, 600.0),
+            device_size: Size2D::new(width, height),
         };
         let info = NewPipelineInfo {
             webview_state: WebViewState {

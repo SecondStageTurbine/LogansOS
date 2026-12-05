@@ -52,9 +52,21 @@ path = "src/script_click.rs"
 test = false
 bench = false
 
+# OT-61 S4a: the browser app with script, in a LogansOS window. With
+# `browser-script` on, xtask stages it as /modules/neo-browser in place of
+# layout-smoke's browser (src/browser_script.rs;
+# docs/THINK-2026-12-05-ot61-s4-into-the-window.md).
+[[bin]]
+name = "browser-script"
+path = "src/browser_script.rs"
+test = false
+bench = false
+
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
+# S4a: the client side of the WM's NMC1 records (L5's browser uses the same).
+nmc1-client = { path = "../nmc1-client" }
 # S2: the paint host checks an added font's name against the bundle.
 neo-font-store = { path = "../neo-font-store" }
 layout = { package = "servo-layout", version = "=0.8.0" }
