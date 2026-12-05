@@ -11,7 +11,8 @@ mod dma_isolation_logic;
 #[cfg(test)]
 mod tests {
     use super::dma_isolation_logic::{
-        Child, Isolation, NOTICE, PCI_CLASS_SYSTEM, PCI_SUBCLASS_IOMMU, Tables, decide, tables_from,
+        Child, Isolation, NOTICE, PCI_CLASS_SYSTEM, PCI_SUBCLASS_IOMMU, Tables, decide,
+        in_phys_range, tables_from,
     };
 
     const NONE: Tables = Tables {
@@ -91,12 +92,50 @@ mod tests {
     }
 
     #[test]
+    fn a_child_outside_the_physical_width_is_never_read() {
+        // Review 489 re-check (Chad): a child entry of 1 << 51 on a CPU with
+        // 48 physical address bits is out of range before any byte is read,
+        // so the walk marks it damaged and the tables are unreadable.
+        assert!(!in_phys_range(1 << 51, 36, 48));
+        assert!(!in_phys_range((1 << 48) - 35, 36, 48)); // its last byte past the width
+        assert!(in_phys_range((1 << 48) - 36, 36, 48)); // ends exactly at the width
+        assert!(in_phys_range(0x7FE1_4000, 0x100, 48)); // a usual table address
+        assert!(!in_phys_range(0, 36, 48)); // zero is never a table
+        assert!(!in_phys_range(u64::MAX - 10, 36, 52)); // no overflow
+        // The walk's outcome for his XSDT: the out-of-width entry, then a valid FADT.
+        let walk = [child(&[0; 4], false), child(b"FACP", true)];
+        assert_eq!(tables_from(walk), None);
+        assert_eq!(
+            decide(tables_from(walk), false, true),
+            Isolation::Unreadable
+        );
+    }
+
+    #[test]
+    fn no_intact_fadt_means_unreadable() {
+        // The FADT is found in the same checked walk; a root without one (or
+        // with a damaged one) is not an ACPI system we can judge.
+        assert_eq!(tables_from([child(b"APIC", true)]), None);
+        assert_eq!(
+            tables_from([child(b"FACP", false), child(b"APIC", true)]),
+            None
+        );
+    }
+
+    #[test]
     fn intact_children_say_which_iommu_tables_exist() {
         let t = |c: &[Child]| tables_from(c.iter().copied());
         assert_eq!(t(&[child(b"FACP", true), child(b"APIC", true)]), Some(NONE));
         assert_eq!(t(&[child(b"FACP", true), child(b"DMAR", true)]), Some(DMAR));
         assert_eq!(t(&[child(b"IVRS", true), child(b"FACP", true)]), Some(IVRS));
-        assert_eq!(t(&[child(b"DMAR", true), child(b"IVRS", true)]), Some(BOTH));
+        assert_eq!(
+            t(&[
+                child(b"DMAR", true),
+                child(b"IVRS", true),
+                child(b"FACP", true)
+            ]),
+            Some(BOTH)
+        );
         // A DMAR the firmware cleanly left out of the root is absence: the
         // firmware is in the trusted base (stated in the module docs).
         assert_eq!(

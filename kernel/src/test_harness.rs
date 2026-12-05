@@ -49858,8 +49858,9 @@ fn run_dma_isolation() -> ! {
         notice,
         state.arena_only_allowed()
     );
-    // The notice reached the progress console (built in `_none`, which is
-    // the only case with a notice).
+    // Every glyph of the notice's line was drawn on the progress console,
+    // as recorded by the console write itself (review 488: not just that the
+    // console was on). Built in `_none`, the only case with a notice.
     let on_console = dma_isolation::notice_on_progress_console();
     serial_println!(
         "[ kernel ] dma-isolation scenario: notice_on_progress_console={}",

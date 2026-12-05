@@ -68,21 +68,34 @@ pub struct Child {
 pub const PCI_CLASS_SYSTEM: u8 = 0x08;
 pub const PCI_SUBCLASS_IOMMU: u8 = 0x06;
 
+/// Whether `len` bytes at physical `phys` lie inside a CPU with `phys_bits`
+/// physical address bits (checked before any byte is read; review 489
+/// re-check). Zero is never a table address. `phys_bits` outside 32..=52 is
+/// clamped to that range.
+pub fn in_phys_range(phys: u64, len: u64, phys_bits: u32) -> bool {
+    let limit = 1u64 << phys_bits.clamp(32, 52);
+    phys != 0 && len != 0 && phys.checked_add(len).is_some_and(|end| end <= limit)
+}
+
 /// Which IOMMU tables the root's children hold, or `None` if any child is
-/// damaged or unreadable (it could have been an IOMMU table).
+/// damaged or unreadable (it could have been an IOMMU table), or if no intact
+/// FADT is among them (every ACPI system has one: without it, "no IOMMU
+/// table" would not mean "no IOMMU").
 pub fn tables_from(children: impl IntoIterator<Item = Child>) -> Option<Tables> {
     let mut t = Tables {
         dmar: false,
         ivrs: false,
     };
+    let mut fadt = false;
     for c in children {
         if !c.intact {
             return None;
         }
+        fadt |= &c.signature == b"FACP";
         t.dmar |= &c.signature == b"DMAR";
         t.ivrs |= &c.signature == b"IVRS";
     }
-    Some(t)
+    fadt.then_some(t)
 }
 
 /// The decision. `tables` is `None` when the ACPI root, the FADT every ACPI

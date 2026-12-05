@@ -19,6 +19,10 @@ use super::dma_isolation_logic::{self as logic, Isolation};
 static STATE: AtomicU8 = AtomicU8::new(0);
 static NOTICE_RAISED: AtomicBool = AtomicBool::new(false);
 static NOTICE_ON_CONSOLE: AtomicBool = AtomicBool::new(false);
+/// How many times the notice tries a busy progress console before giving up
+/// (each try is one `try_lock` and a spin hint; a line draws in microseconds).
+#[cfg(feature = "fb-progress-console")]
+const CONSOLE_ATTEMPTS: u32 = 1_000_000;
 static DONE: AtomicBool = AtomicBool::new(false);
 
 /// Read the firmware tables and decide. Called once, from `kernel_main`,
@@ -68,8 +72,26 @@ pub fn init(rsdp_phys: u64) {
         // and the Lenovo run image build it (`fb-progress-console`) and
         // start it before this point; a build without it has no progress
         // console to reach (review 488).
+        //
+        // With a progress console, the notice records whether its own line was
+        // drawn there, every glyph (review 488): the serial port and the log
+        // sink get it as usual, and the console write waits for a busy console
+        // instead of dropping the line. A line that still wasn't drawn says so.
         #[cfg(feature = "fb-progress-console")]
-        NOTICE_ON_CONSOLE.store(crate::drivers::fb::progress::is_active(), Ordering::Release);
+        {
+            fn emit(line: core::fmt::Arguments) -> bool {
+                crate::drivers::console::serial::print_except_progress(line);
+                crate::drivers::fb::progress::write_fmt_drawn(line, CONSOLE_ATTEMPTS)
+            }
+            let drawn = emit(format_args!("[ kernel ] NOTICE: {}\n", logic::NOTICE));
+            NOTICE_ON_CONSOLE.store(drawn, Ordering::Release);
+            if !drawn {
+                crate::serial_println!(
+                    "[ kernel ] dma: the notice was not drawn on the progress console"
+                );
+            }
+        }
+        #[cfg(not(feature = "fb-progress-console"))]
         crate::serial_println!("[ kernel ] NOTICE: {}", logic::NOTICE);
     }
 }
@@ -79,8 +101,8 @@ pub fn state() -> Isolation {
     Isolation::from_code(STATE.load(Ordering::Acquire))
 }
 
-/// Whether the notice was printed while the progress console was drawing
-/// (so it reached the screen). Always false without `fb-progress-console`.
+/// Whether every glyph of the notice's line was drawn on the progress console
+/// (recorded by the write itself). Always false without `fb-progress-console`.
 pub fn notice_on_progress_console() -> bool {
     NOTICE_ON_CONSOLE.load(Ordering::Acquire)
 }

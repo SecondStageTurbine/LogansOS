@@ -274,25 +274,39 @@ pub fn init(rsdp_phys: u64) {
 /// IOMMU table, so "no IOMMU table" would not mean "no IOMMU").
 #[cfg(feature = "dma-isolation")]
 pub fn iommu_tables(rsdp_phys: u64) -> Option<crate::drivers::dma_isolation_logic::Tables> {
-    use crate::drivers::dma_isolation_logic::{Child, tables_from};
+    use crate::drivers::dma_isolation_logic::{Child, in_phys_range, tables_from};
     if rsdp_phys == 0 {
         return None;
     }
-    let (root_phys, is_xsdt) = locate_root_table(rsdp_phys)?;
-    find_table(root_phys, is_xsdt, b"FACP")?;
-    // The root itself: `find_table` above already checked its signature,
-    // length and checksum.
-    // SAFETY: the root table the RSDP names, read as `find_table_in` reads it.
-    let header = unsafe { phys_slice(root_phys, 36) };
-    let length = rd_u32(header, 4)? as usize;
-    // SAFETY: as above, for its checked length.
-    let table = unsafe { phys_slice(root_phys, length) };
     let phys_bits = if core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008 {
         core::arch::x86_64::__cpuid(0x8000_0008).eax & 0xff
     } else {
         36
     };
-    let limit = 1u64 << phys_bits.clamp(32, 52);
+    let (root_phys, is_xsdt) = locate_root_table(rsdp_phys)?;
+    // One checked walk (review 489 re-check): the root and every child are
+    // range-checked against the CPU's physical width before any byte of them
+    // is read, and the FADT is found among the intact children, not by a
+    // separate unchecked search.
+    if !in_phys_range(root_phys, 36, phys_bits) {
+        return None;
+    }
+    // SAFETY: the root table the RSDP names, inside the CPU's physical width;
+    // `phys_slice` maps what it touches; only read.
+    let header = unsafe { phys_slice(root_phys, 36) };
+    let length = rd_u32(header, 4)? as usize;
+    let expect_sig: &[u8; 4] = if is_xsdt { SIG_XSDT } else { SIG_RSDT };
+    if &header[0..4] != expect_sig
+        || !(36..=MAX_ROOT_LEN).contains(&length)
+        || !in_phys_range(root_phys, length as u64, phys_bits)
+    {
+        return None;
+    }
+    // SAFETY: as above, for its checked length.
+    let table = unsafe { phys_slice(root_phys, length) };
+    if !checksum_ok(table) {
+        return None;
+    }
     let entry_size = if is_xsdt { 8 } else { 4 };
     let children = (0..(length - 36) / entry_size).map(|i| {
         let off = 36 + i * entry_size;
@@ -305,7 +319,7 @@ pub fn iommu_tables(rsdp_phys: u64) -> Option<crate::drivers::dma_isolation_logi
             signature: [0; 4],
             intact: false,
         };
-        if phys == 0 || phys.saturating_add(36) > limit {
+        if !in_phys_range(phys, 36, phys_bits) {
             return damaged;
         }
         // SAFETY: an address the checksum-valid root names, inside the CPU's
@@ -314,7 +328,7 @@ pub fn iommu_tables(rsdp_phys: u64) -> Option<crate::drivers::dma_isolation_logi
         let mut signature = [0u8; 4];
         signature.copy_from_slice(&h[0..4]);
         let len = rd_u32(h, 4).map_or(0, |l| l as usize);
-        if !(36..=MAX_ROOT_LEN).contains(&len) || phys.saturating_add(len as u64) > limit {
+        if !(36..=MAX_ROOT_LEN).contains(&len) || !in_phys_range(phys, len as u64, phys_bits) {
             return Child {
                 signature,
                 intact: false,
