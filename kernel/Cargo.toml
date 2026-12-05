@@ -437,6 +437,13 @@ rtl8125-dma-without-iommu = ["rtl8125"]
 # timed park that nap would be a yield loop for the life of the system
 # (CP-81).
 audio-hda = ["tick-sleep", "dma-isolation"]
+# OT-131 item 1: the Intel Wi-Fi 7 BE211 (8086:E340) identity probe for the
+# first Zenbook run. Read-only: PCI config reads, at most a transient
+# MEMORY-decode bit (restored), four CSR reads through BAR0, and a byte
+# search of the DSDT/SSDTs for the Wi-Fi platform objects. Never sets bus
+# mastering, never writes an MMIO register, binds no driver. Its `iwl:` lines
+# are re-printed above the touchpad check for the photo. Off => not compiled.
+iwl-be211-probe = []
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
 verbose-boot = []
@@ -1005,6 +1012,13 @@ neo-test-ps2-key-repeat-control = ["neo-test-ps2-key-repeat"]
 # Control: the opt-in forced on => FAIL `bus_master_set`.
 neo-test-rtl8125-absent = ["neo-test", "rtl8125"]
 neo-test-rtl8125-absent-control = ["neo-test-rtl8125-absent"]
+# OT-131 item 1 (QEMU has no BE211). `iwl_be211_absent`: the probe reports
+# absent and its platform-data lines, then its CSR read runs against a
+# stand-in (QEMU's rtl8139, memory decode cleared first) and must leave PCI
+# COMMAND exactly as found, bus mastering untouched, no DMA. Control: the
+# COMMAND restore skipped => FAIL `command_not_restored`.
+neo-test-iwl-be211-absent = ["neo-test", "iwl-be211-probe"]
+neo-test-iwl-be211-absent-control = ["neo-test-iwl-be211-absent"]
 # The VT-d leg on QEMU's intel-iommu: the stand-in is fenced, mode `iommu`,
 # Bus Master Enable clear after bind and set only by the grant.
 neo-test-rtl8125-vtd = ["neo-test", "rtl8125", "vtd"]

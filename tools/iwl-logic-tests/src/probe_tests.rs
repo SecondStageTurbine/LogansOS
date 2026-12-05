@@ -101,6 +101,7 @@ fn raw() -> Raw {
         command: 0x0406,
         bar0_lo: 0x8410_0004,
         bar0_hi: 0x0000_0040,
+        pmcsr: Some(0x0008),
         csrs: Some(csrs(REV_SC_A, RF_WH_B)),
     }
 }
@@ -124,6 +125,11 @@ fn screen_lines_exact() {
         l[3].as_str(),
         "iwl: mac 048/a rf 113/b cdb 0 fw iwlwifi-sc-a0-wh-b0 PINNED-IMAGE-MATCHES"
     );
+    // if 0x00800000: neither ME bit; gp 0x08000000: switch on, clock not ready
+    assert_eq!(
+        l[4].as_str(),
+        "iwl: pm D0 me-own 0 amt-up 0 rf-switch-on 1 mac-clk 0 init-done 0"
+    );
     for x in &l {
         assert!(x.as_str().len() <= 80, "{} too wide", x.as_str());
     }
@@ -142,6 +148,10 @@ fn screen_lines_without_csrs() {
     );
     assert_eq!(l[2].as_str(), "iwl: csr not read");
     assert_eq!(l[3].as_str(), "iwl: verdict BAR0-UNASSIGNED");
+    r.pmcsr = Some(0x0003);
+    assert_eq!(lines(&r, false)[4].as_str(), "iwl: pm D3hot");
+    r.pmcsr = None;
+    assert_eq!(lines(&r, false)[4].as_str(), "iwl: pm none");
 }
 
 #[test]
@@ -153,4 +163,46 @@ fn screen_line_for_blank_rf() {
         l[3].as_str(),
         "iwl: mac 048/a rf 000/a cdb 0 fw - RF-BLANK-OTP"
     );
+}
+
+#[test]
+fn platform_presence_scan() {
+    // a DSDT fragment naming WRDS and WGDS as methods (0x14 MethodOp), and an
+    // SSDT holding the Wi-Fi _DSM UUID buffer and GLAI
+    #[rustfmt::skip]
+    let dsdt: &[u8] = &[
+        b'D', b'S', b'D', b'T', 0, 0, 0, 0,
+        0x14, 0x08, b'W', b'R', b'D', b'S', 0x00, 0xa4, 0x00,
+        0x14, 0x08, b'W', b'G', b'D', b'S', 0x00, 0xa4, 0x00,
+    ];
+    #[rustfmt::skip]
+    let ssdt: &[u8] = &[
+        b'S', b'S', b'D', b'T', 0x11, 0x13, 0x0a, 0x10,
+        0xbf, 0x02, 0x12, 0xf2, 0x78, 0x8f, 0xc6, 0x4d,
+        0xa5, 0xb3, 0x1f, 0x73, 0x8e, 0x28, 0x5a, 0xde,
+        0x08, b'G', b'L', b'A', b'I', 0x01,
+    ];
+    let p = platform_presence([dsdt, ssdt]);
+    // WRDS bit 0, WGDS bit 2, GLAI bit 13
+    assert_eq!(p.names, 0b0010_0000_0000_0101);
+    assert!(p.dsm_uuid);
+    assert_eq!((p.blocks, p.bytes), (2, dsdt.len() + ssdt.len()));
+    let l = platform_lines(&p);
+    assert_eq!(
+        l[0].as_str(),
+        "iwl: acpi blocks 2 bytes 56 dsm-uuid yes names 2005"
+    );
+    assert_eq!(l[1].as_str(), "iwl: has WRDS WGDS GLAI");
+    // QEMU-like tables: nothing
+    let q = platform_presence([&b"DSDT____nothing here"[..]]);
+    assert_eq!((q.names, q.dsm_uuid), (0, false));
+    assert_eq!(platform_lines(&q)[1].as_str(), "iwl: has none");
+    // the worst case still fits one line
+    let all = Presence {
+        names: 0x3fff,
+        dsm_uuid: true,
+        blocks: 12,
+        bytes: 1_234_567,
+    };
+    assert!(platform_lines(&all)[1].as_str().len() <= 80);
 }

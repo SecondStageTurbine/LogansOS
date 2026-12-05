@@ -897,12 +897,20 @@ unsafe fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
 }
 
 /// PCI Power Management capability ID (PCI PM 1.2 §3.2).
-#[cfg(any(feature = "xhci-silicon", feature = "i2c-hid-touchpad"))]
+#[cfg(any(
+    feature = "xhci-silicon",
+    feature = "i2c-hid-touchpad",
+    feature = "iwl-be211-probe"
+))]
 const PCI_CAP_ID_PM: u8 = 0x01;
 
 /// The function's PMCSR (Power Management Control/Status, PM capability +
 /// 4), or `None` when it has no PM capability. Zenbook USB input lane.
-#[cfg(any(feature = "xhci-silicon", feature = "i2c-hid-touchpad"))]
+#[cfg(any(
+    feature = "xhci-silicon",
+    feature = "i2c-hid-touchpad",
+    feature = "iwl-be211-probe"
+))]
 pub fn power_management_csr(dev: Device) -> Option<u16> {
     let cap = find_capability(dev, PCI_CAP_ID_PM)?;
     Some(config_read_u16(dev.bus, dev.device, dev.function, cap + 4))
@@ -924,18 +932,21 @@ pub fn write_power_management_csr(dev: Device, value: u16) {
 }
 
 /// Read a 16-bit config register of `dev` (the RTL8125 bind: COMMAND, PMCSR,
-/// PCIe Link Control). Feature-gated so `rtl8125`-off builds are unchanged.
-#[cfg(any(feature = "rtl8125", feature = "audio-hda"))]
+/// PCIe Link Control; the HD Audio controller; the BE211 identity probe:
+/// COMMAND, subsystem). Feature-gated so builds without any are unchanged.
+#[cfg(any(feature = "rtl8125", feature = "audio-hda", feature = "iwl-be211-probe"))]
 pub fn config_read16(dev: Device, offset: u8) -> u16 {
     config_read_u16(dev.bus, dev.device, dev.function, offset)
 }
 
 /// Write a 16-bit config register of `dev`. See [`config_read16`]. Also the
-/// I2C-HID touchpad's command register around its BAR restore.
+/// I2C-HID touchpad's command register around its BAR restore, and the
+/// BE211 identity probe's memory-decode bit around its CSR reads.
 #[cfg(any(
     feature = "rtl8125",
     feature = "i2c-hid-touchpad",
-    feature = "audio-hda"
+    feature = "audio-hda",
+    feature = "iwl-be211-probe"
 ))]
 pub fn config_write16(dev: Device, offset: u8, value: u16) {
     config_write_u16(dev.bus, dev.device, dev.function, offset, value)
@@ -948,11 +959,13 @@ pub fn capability(dev: Device, cap_id: u8) -> Option<u8> {
 }
 
 /// Read a 32-bit config register of `dev` (the I2C-HID touchpad's raw BAR
-/// dwords across its D3hot -> D0 transition; EHCI's USBLEGSUP handoff).
+/// dwords across its D3hot -> D0 transition; EHCI's USBLEGSUP handoff; the
+/// BE211 probe's BAR0).
 #[cfg(any(
     feature = "i2c-hid-touchpad",
     feature = "neo-test-audio-hda-off",
-    feature = "usb-ehci"
+    feature = "usb-ehci",
+    feature = "iwl-be211-probe"
 ))]
 pub fn config_read32(dev: Device, offset: u8) -> u32 {
     config_read_u32(dev.bus, dev.device, dev.function, offset)

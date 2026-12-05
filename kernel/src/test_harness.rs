@@ -921,6 +921,8 @@ const SCENARIO: &str = "audio_hda_dma_fault";
 const SCENARIO: &str = "audio_hda_storm";
 #[cfg(feature = "neo-test-audio-hda-off")]
 const SCENARIO: &str = "audio_hda_off";
+#[cfg(feature = "neo-test-iwl-be211-absent")]
+const SCENARIO: &str = "iwl_be211_absent";
 #[cfg(feature = "neo-test-i2c-hid-absent")]
 const SCENARIO: &str = "i2c_hid_absent";
 #[cfg(feature = "neo-test-input-queue-flood")]
@@ -1752,6 +1754,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-dma-fault",
     feature = "neo-test-audio-hda-storm",
     feature = "neo-test-audio-hda-off",
+    feature = "neo-test-iwl-be211-absent",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
@@ -2165,6 +2168,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-audio-hda-dma-fault",
         feature = "neo-test-audio-hda-storm",
         feature = "neo-test-audio-hda-off",
+        feature = "neo-test-iwl-be211-absent",
         feature = "neo-test-i2c-hid-absent",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
@@ -5789,6 +5793,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_audio_hda_storm();
     #[cfg(feature = "neo-test-audio-hda-off")]
     run_audio_hda_off();
+    #[cfg(feature = "neo-test-iwl-be211-absent")]
+    run_iwl_be211_absent();
     #[cfg(feature = "neo-test-i2c-hid-absent")]
     run_i2c_hid_absent();
 
@@ -31261,6 +31267,94 @@ fn rtl8125_stand_in() -> crate::drivers::pci::Device {
         fail("stand_in_missing (no 10ec:8139 on the bus)");
     };
     dev
+}
+
+/// OT-131 item 1 on QEMU (no BE211): the identity probe reported absent and
+/// printed its platform-data lines; then its CSR read, run against a
+/// stand-in with memory decode cleared, must leave PCI COMMAND exactly as
+/// found, bus mastering clear, and no DMA admitted. Control
+/// (`neo-test-iwl-be211-absent-control`): the restore is skipped and this
+/// must FAIL `command_not_restored`.
+#[cfg(feature = "neo-test-iwl-be211-absent")]
+fn run_iwl_be211_absent() -> ! {
+    use crate::drivers::net::iwl::{self, ProbeStatus};
+    use crate::drivers::pci;
+    use alloc::format;
+
+    if iwl::status() != ProbeStatus::Absent {
+        fail(&format!("not_absent status={:?}", iwl::status()));
+    }
+    let kept = iwl::kept_lines();
+    let reprinted = iwl::evidence_summary();
+    serial_println!(
+        "IWLSUMMARY kept={} reprinted={} first={:?} last={:?}",
+        kept.len(),
+        reprinted,
+        kept.first(),
+        kept.last()
+    );
+    // absent + (no Intel net-class functions on q35) + the two platform lines
+    if reprinted != kept.len()
+        || kept.len() != 3
+        || kept[0] != "iwl: pci 8086:e340 absent"
+        || !kept[1].starts_with("iwl: acpi blocks ")
+        || kept[2] != "iwl: has none"
+    {
+        fail(&format!(
+            "summary_lines kept={:?} reprinted={}",
+            kept, reprinted
+        ));
+    }
+    if !kept[1].contains("dsm-uuid no") || kept[1].contains("blocks 0 ") {
+        fail(&format!("platform_scan line={:?}", kept[1]));
+    }
+
+    let Some(dev) = pci::enumerate_all()
+        .into_iter()
+        .find(|d| d.vendor_id == 0x10ec && d.device_id == 0x8139)
+    else {
+        fail("stand_in_missing (no 10ec:8139 on the bus)");
+    };
+    let original = pci::config_read16(dev, 0x04);
+    // Firmware may leave memory decode off; start the stand-in there, with
+    // bus mastering off too.
+    let start = original & !((1 << 1) | pci::COMMAND_BUS_MASTER);
+    pci::config_write16(dev, 0x04, start);
+    let admits_before = crate::drivers::dma_arena::fence_admits();
+    // The rtl8139's MMIO registers are BAR1 (BAR0 is its I/O window).
+    let got = iwl::read_csrs(dev, 1);
+    let after = pci::config_read16(dev, 0x04);
+    let admits = crate::drivers::dma_arena::fence_admits() - admits_before;
+    pci::config_write16(dev, 0x04, original);
+    serial_println!(
+        "IWLABSENT start={:#06x} after={:#06x} read={:?} fence_admits={}",
+        start,
+        after,
+        got,
+        admits
+    );
+    let Some((csrs, set)) = got else {
+        fail("stand_in_bar_unmapped");
+    };
+    if !set {
+        fail("memory_decode_not_needed (stand-in started with it on)");
+    }
+    if after != start {
+        fail(&format!(
+            "command_not_restored start={:#06x} after={:#06x}",
+            start, after
+        ));
+    }
+    if after & pci::COMMAND_BUS_MASTER != 0 {
+        fail("bus_master_set");
+    }
+    if csrs.hw_if_config == 0xFFFF_FFFF && csrs.hw_rev == 0xFFFF_FFFF {
+        fail("stand_in_no_response (decode was not on during the reads)");
+    }
+    if admits != 0 {
+        fail(&format!("dma_touched fence_admits={}", admits));
+    }
+    pass("iwl=absent platform-scan=ok command=restored bme=0 dma=none");
 }
 
 /// RTL8125 rung 1, no device: the boot probe reported absent, and the

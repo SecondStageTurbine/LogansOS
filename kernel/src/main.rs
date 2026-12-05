@@ -46,7 +46,8 @@ extern crate alloc;
     feature = "i2c-hid-touchpad",
     feature = "power-control",
     feature = "boot-time",
-    feature = "dma-isolation"
+    feature = "dma-isolation",
+    feature = "iwl-be211-probe"
 ))]
 #[allow(dead_code)]
 mod acpi;
@@ -204,7 +205,8 @@ static EXECUTABLE_FILE_REQUEST: limine::request::ExecutableFileRequest =
     feature = "ps2-keyboard",
     feature = "i2c-hid-touchpad",
     feature = "power-control",
-    feature = "dma-isolation"
+    feature = "dma-isolation",
+    feature = "iwl-be211-probe"
 ))]
 #[used]
 #[unsafe(link_section = ".requests")]
@@ -846,6 +848,15 @@ extern "C" fn _kernel_start() -> ! {
             .map(|r| r.address as u64)
             .unwrap_or(0),
     );
+    // OT-131: the BE211's read-only identity probe (feature
+    // `iwl-be211-probe`; off => not compiled). Binds nothing.
+    #[cfg(feature = "iwl-be211-probe")]
+    drivers::net::iwl::identity_probe(
+        RSDP_REQUEST
+            .response()
+            .map(|r| r.address as u64)
+            .unwrap_or(0),
+    );
 
     // Phase 7.5 BUILD-V (ISC-3): bring up VT-d after the device probes.
     // Identity-domains every enumerated device (GPA==HPA — no regression) and
@@ -1072,6 +1083,9 @@ extern "C" fn _kernel_start() -> ! {
         // just above the touchpad check, whose hold keeps them on screen.
         #[cfg(all(feature = "rtl8125", feature = "fb-progress-console"))]
         drivers::net::rtl8125::evidence_summary();
+        // The BE211 identity lines, likewise kept on screen by that hold.
+        #[cfg(all(feature = "iwl-be211-probe", feature = "fb-progress-console"))]
+        drivers::net::iwl::evidence_summary();
         // The touchpad's check: the last thing on the boot console. Without
         // `boot-evidence-holds`, its lines only (no 6 s check, no 30 s hold).
         #[cfg(all(
