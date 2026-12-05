@@ -221,6 +221,11 @@ pub mod windows;
 #[cfg(any(test, feature = "confirm-glass"))]
 pub mod confirm_panel;
 
+// OT-127 I2a: the undo trail you drag back along, as a model. Also in the
+// test build, for the same reason.
+#[cfg(any(test, feature = "undo-trail"))]
+pub mod undo_trail;
+
 #[cfg(test)]
 mod confirm_panel_tests;
 
@@ -235,6 +240,8 @@ mod grants_panel_tests;
 mod keys_layout_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_trail_tests;
 #[cfg(test)]
 mod workfield_tests;
 
