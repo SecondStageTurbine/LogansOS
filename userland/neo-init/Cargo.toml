@@ -432,6 +432,9 @@ user-copy-fault-test = ["libneo/neo-test"]
 # OT-66 K1a: hand Arthur and the shell a derived RootDirCap at spawn (for a
 # `cap-rooted-open` kernel).
 cap-rooted-open = ["libneo/cap-rooted-open"]
+# The `.arthur` gate: Arthur is spawned through SYS_SPAWN_ARTHUR_STORE, so he
+# holds an ArthurStore bound to his tree (the kernel's `arthur-store`).
+arthur-store = ["cap-rooted-open", "libneo/arthur-store"]
 # Phase 7.5 CB-3 (ISC-4): the interface-capability live proof. neo-init opens
 # /net/if/eth0 (a synthetic Handle::File), derives an attenuated read-only cap, then
 # revokes the parent and asserts the descendant dies — proving the interface cap is a

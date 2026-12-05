@@ -150,6 +150,7 @@ mod tests {
             ),
             (kernel::KIND_POWER_CONTROL, libneo::HandleKind::PowerControl),
             (kernel::KIND_PIPE, libneo::HandleKind::Pipe),
+            (kernel::KIND_ARTHUR_STORE, libneo::HandleKind::ArthurStore),
         ] {
             assert_eq!(libneo::HandleKind::from_code(code), kind, "code {code}");
         }
