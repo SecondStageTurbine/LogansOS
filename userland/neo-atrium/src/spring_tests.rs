@@ -3,7 +3,7 @@
 //! form of a critically damped spring, evaluated in floating point here,
 //! independent of the stepper's integer matrix.
 
-use crate::spring::{A11, A12, A21, A22, OMEGA_MILLI, Spring};
+use crate::spring::{A11, A12, A21, A22, MAX_POS, MAX_Q, MAX_SETTLE_FRAMES, OMEGA_MILLI, Spring};
 
 const W: f64 = OMEGA_MILLI as f64 / 1000.0;
 
@@ -109,4 +109,88 @@ fn at_rest_it_stays_put() {
     }
     s.set_target(42);
     assert!(s.settled());
+}
+
+/// Frames until `s` settles, or `None` past twice the bound.
+fn settle(s: &mut Spring) -> Option<u32> {
+    (1..=2 * MAX_SETTLE_FRAMES).find(|_| {
+        s.step();
+        s.settled()
+    })
+}
+
+/// Chad's input (#188 review): `set_target(1 << 47)` overflowed
+/// `target * ONE`. Targets are clamped to MAX_POS now; so are positions.
+#[test]
+fn targets_and_positions_are_clamped_to_the_range() {
+    let mut s = Spring::at(0);
+    s.set_target(1 << 47);
+    assert_eq!(s.target(), MAX_POS);
+    assert!(settle(&mut s).is_some());
+    assert_eq!(s.position(), MAX_POS);
+    for p in [i64::MIN, i64::MAX, -(1 << 47)] {
+        let mut s = Spring::at(p);
+        assert_eq!(s.position(), p.clamp(-MAX_POS, MAX_POS));
+        let q = p.checked_neg().unwrap_or(i64::MAX);
+        s.set_target(q);
+        assert_eq!(s.target(), q.clamp(-MAX_POS, MAX_POS));
+    }
+}
+
+/// Retargeting back and forth across the whole range, mid-flight, every
+/// frame or every few: the offset and velocity stay within MAX_Q (so
+/// `.abs()` never meets `i64::MIN`), and it still settles in the bound.
+#[test]
+fn hard_retargeting_stays_in_range_and_settles() {
+    for every in [1usize, 2, 3, 5, 8, 13] {
+        let mut s = Spring::at(-MAX_POS);
+        for i in 0..200 {
+            if i % every == 0 {
+                s.set_target(if (i / every) % 2 == 0 {
+                    MAX_POS
+                } else {
+                    -MAX_POS
+                });
+            }
+            s.step();
+            assert!(s.velocity_q16().abs() <= MAX_Q);
+            assert!(
+                s.position().abs() <= 3 * MAX_POS,
+                "every {every}, frame {i}"
+            );
+        }
+        let f = settle(&mut s);
+        assert!(
+            f.is_some_and(|f| f <= MAX_SETTLE_FRAMES),
+            "every {every}: {f:?}"
+        );
+    }
+}
+
+/// Termination over the whole range: a move of every size, from a pixel to
+/// the full width either way (every small size, then each power of two),
+/// settles exactly on its target within MAX_SETTLE_FRAMES, with no
+/// rounding cycle short of rest.
+#[test]
+fn every_move_in_the_range_settles_in_the_bound() {
+    let sizes = (1..=2048)
+        .chain((11..=21).map(|k| 1i64 << k))
+        .chain([2 * MAX_POS - 1]);
+    let mut worst = 0;
+    for d in sizes {
+        for (from, to) in [(-MAX_POS, -MAX_POS + d), (MAX_POS, MAX_POS - d)] {
+            let to = to.clamp(-MAX_POS, MAX_POS);
+            let mut s = Spring::at(from);
+            s.set_target(to);
+            let f = settle(&mut s);
+            assert!(
+                f.is_some_and(|f| f <= MAX_SETTLE_FRAMES),
+                "{from} -> {to}: {f:?}"
+            );
+            assert_eq!(s.position(), to);
+            worst = worst.max(f.unwrap());
+        }
+    }
+    // The bound is close to the real worst case, not slack.
+    assert!(worst + 4 >= MAX_SETTLE_FRAMES, "worst {worst}");
 }
