@@ -212,9 +212,15 @@ pub mod wide;
 // its KATs (a feature-only test step would put the PR on the full tier).
 #[cfg(any(test, feature = "workfield"))]
 pub mod workfield;
+// OT-127 I3: Arthur's presence as the room's light, from a measured channel.
+// Also in the test build.
+#[cfg(any(test, feature = "presence"))]
+pub mod presence;
 
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
+#[cfg(test)]
+mod presence_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
