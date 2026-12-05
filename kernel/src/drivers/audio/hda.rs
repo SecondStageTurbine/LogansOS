@@ -616,19 +616,22 @@ impl Controller {
         })
     }
 
-    /// Mask, stop every engine, and clear bus mastering. Returns whether
-    /// every engine read back stopped.
+    /// Mask, turn MSI off, stop every engine, and clear bus mastering.
+    /// Returns whether all of it read back: MSI Enable clear (when MSI was
+    /// in use) and every engine stopped. A `false` quarantines, so
+    /// `State::Stopped` alone proves MSI Enable read back clear.
     fn stop_engines(&mut self) -> bool {
         let regs = self.regs;
         regs.w32(reg::INTCTL, 0);
         // No more messages either: MSI off in the function's capability
         // (with INTCTL masked first, nothing is in flight to lose). The IDT
         // entry for `HDA_MSI_VECTOR` stays installed; see `handle_interrupt`.
-        if self.irq_mode == IrqMode::Msi && !pci::disable_msi(self.dev) {
+        let msi_off = self.irq_mode != IrqMode::Msi || pci::disable_msi(self.dev);
+        if !msi_off {
             serial_println!("audio-hda: MSI Enable did not read back clear");
         }
         let mut hw = RegsOnly(regs);
-        let mut stopped = true;
+        let mut stopped = msi_off;
         for index in 0..self.gcap.streams() {
             if let Some(sd) = self.gcap.stream_offset(index) {
                 stopped &= logic::stream_stop(&mut hw, sd);
@@ -1101,8 +1104,9 @@ extern "C" fn service_thread() -> ! {
 
 // --- stop ----------------------------------------------------------------------------------
 
-/// Stop the controller. If every engine read back stopped, the spans are
-/// released; if not, the controller is quarantined and keeps them.
+/// Stop the controller. If MSI Enable read back clear and every engine read
+/// back stopped, the spans are released and the result is `Stopped`; if not,
+/// the controller is quarantined and keeps them.
 #[allow(dead_code)] // the stop path: gate-consumed until a later rung calls it
 pub fn stop() -> State {
     let mut guard = CTRL.lock();
@@ -1126,7 +1130,7 @@ pub fn stop() -> State {
             bus_master_set(ctrl.dev)
         );
     } else {
-        ctrl.quarantine("stop-timeout");
+        ctrl.quarantine("stop-incomplete");
     }
     state()
 }
