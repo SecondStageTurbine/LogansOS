@@ -125,3 +125,7 @@ N1 runs in QEMU, so it proves the gate at run time on the same build.
   sums whatever comes, so the click point holds either way. The record count is printed, not asserted.
 - Whether the client must be the *keyboard* route too: `input::recv` needs its focus live, so the WM activates it.
   If pointer delivery to a non-active client is allowed, the activation is still harmless.
+- **Follow-up (PM, 2026-12-05): a leg that kills the WM on purpose.** S3b reports a WM that dies mid-route (the
+  CP-53 row in §6) but doesn't cause one. A leg that does needs either a second Servo scenario, with its own build
+  in every gate, or a two-WM sequence in this one (a second channel, a WM variant that exits after `route live`,
+  and kernel ordering). Neither is worth it now. Take it up when a later slice adds a WM-restart scenario anyway.
