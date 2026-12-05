@@ -134,7 +134,7 @@ Dispatch the next the moment the previous lands:
 | #151 | OT-61 S3a | `51c6cff4` | **Cleared** (Janus 470). Known and accepted: its `Cargo.toml.head` lacks the `rayon` line the generated `Cargo.toml` has, so a hand regeneration would fail to compile (loudly; nothing in CI regenerates). S3b fixes it; S3b (`claude/ot61-s3b-click`) is built and stacked, PR after #151 lands. |
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
-| #143 | OT-123 PS/2 mouse | `3cff98d2` | Fix in; full tier running. **Relay 503** (Janus). |
+| #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared** (Janus 503). Lands once its full tier (run 47454413816) is green. |
 | #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | Fixes in (and a second health-test bug found by the new tests); full tier running. **Relays 498** (Jarvis) and **499** (Dexter). |
 | #155 | OT-88 F1b | `86d09cc9` | Chad 494 PASS. Janus 495: one last fix, Files' view logger must escape names (a crafted name could forge a log line, and our scenarios read the log). Then Janus re-checks that alone and a full tier on the new head. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
