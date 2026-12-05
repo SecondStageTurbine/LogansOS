@@ -3707,6 +3707,12 @@ pub fn derive_handle(pid: ProcessId, h: u32, child_rights: CapRights) -> Result<
             return Err(EINVAL);
         }
         let parent = handles.get(h).ok_or(EBADF)?;
+        // The `.arthur` gate (THINK §1.2): an ArthurStore is never derived,
+        // by its kind, whatever its rights.
+        #[cfg(feature = "arthur-store")]
+        if matches!(parent, Handle::ArthurStore { .. }) {
+            return Err(EPERM);
+        }
         let parent_rights = parent.rights();
         if !parent_rights.has_meta(meta_rights::DERIVE) {
             return Err(EPERM);
@@ -4204,6 +4210,13 @@ pub fn complete_grant(
             .ok_or(GrantInstallError::GrantorBadCap)?;
         #[cfg(feature = "neo-test-cap-graph-revoke")]
         cap_graph_race::grant_barrier();
+        // The `.arthur` gate (THINK §1.2): defence in depth. Every grant
+        // path installs here, so an ArthurStore is refused by its kind even
+        // if a donor-side syscall ever let one into a channel.
+        #[cfg(feature = "arthur-store")]
+        if matches!(source, Handle::ArthurStore { .. }) {
+            return Err(GrantInstallError::GrantorMissingGrant);
+        }
         let source_rights = source.rights();
         if !source_rights.has_meta(meta_rights::GRANT) {
             return Err(GrantInstallError::GrantorMissingGrant);

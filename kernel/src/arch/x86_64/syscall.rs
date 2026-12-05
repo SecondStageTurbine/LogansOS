@@ -2121,6 +2121,12 @@ fn sys_spawn_impl(
                     // OT-66 L1: the system store never leaves the session root.
                     #[cfg(feature = "system-store")]
                     Some(Handle::SystemStore { .. }) => return Err(EPERM),
+                    // The `.arthur` gate (THINK §1.2): an ArthurStore is never
+                    // inherited, whatever its rights. This arm comes before
+                    // the generic GRANT branch below, so a cap that carried
+                    // GRANT would still be refused by its kind.
+                    #[cfg(feature = "arthur-store")]
+                    Some(Handle::ArthurStore { .. }) => return Err(EPERM),
                     // Dexter #187 item 3a: nor does the mount authority.
                     #[cfg(feature = "mount-authority")]
                     Some(Handle::MountAuthority { .. }) => return Err(EPERM),
@@ -6955,6 +6961,14 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         channel.fail_recv_grant(side);
         return EPERM;
     }
+    // The `.arthur` gate (THINK §1.2, relay 478): `SYS_TRY_GRANT` refuses an
+    // ArthurStore by its kind, as `sys_grant` does. Only the missing GRANT
+    // right stopped one here before.
+    #[cfg(feature = "arthur-store")]
+    if matches!(source, Handle::ArthurStore { .. }) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
     let payload = crate::ipc::GrantPayload {
         grantor_pid: donor_pid,
         source_cap_id: source.cap_id(),
@@ -9273,6 +9287,12 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
     // OT-66 L1: nor does the system store, ever.
     #[cfg(feature = "system-store")]
     if matches!(source, Handle::SystemStore { .. }) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
+    // The `.arthur` gate (THINK §1.2): nor an ArthurStore, by its kind.
+    #[cfg(feature = "arthur-store")]
+    if matches!(source, Handle::ArthurStore { .. }) {
         channel.fail_recv_grant(side);
         return EPERM;
     }
