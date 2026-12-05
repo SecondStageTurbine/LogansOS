@@ -4,7 +4,8 @@
 //! §2), worked by hand, not computed from the function under test.
 
 use super::arthur_ready::{
-    FLOOR_NS, MODEL_BYTES_MAX, NS_PER_MIB, decode_ready, encode_ready, load_bound_ns,
+    FLOOR_NS, MODEL_BYTES_MAX, NS_PER_MIB, UNREPORTED_MODEL_BYTES, decode_ready, encode_ready,
+    load_bound_ns, ready_bound_ns,
 };
 
 #[test]
@@ -12,6 +13,14 @@ fn the_constants_are_the_think_s() {
     assert_eq!(FLOOR_NS, 120_000_000_000);
     assert_eq!(NS_PER_MIB, 250_000_000);
     assert_eq!(MODEL_BYTES_MAX, 68_719_476_736);
+    assert_eq!(UNREPORTED_MODEL_BYTES, 4_294_967_296);
+}
+
+#[test]
+fn a_bare_g_is_bounded_as_a_4_gib_model() {
+    assert_eq!(ready_bound_ns(None), 1_144_000_000_000);
+    assert_eq!(ready_bound_ns(Some(0)), 120_000_000_000);
+    assert_eq!(ready_bound_ns(Some(531_000_000)), 246_750_000_000);
 }
 
 #[test]
@@ -50,7 +59,7 @@ fn g_bytes_are_hand_laid() {
     );
     assert_eq!(
         decode_ready(&[0x47, 0xC0, 0x6A, 0xA6, 0x1F, 0x00, 0x00, 0x00, 0x00]),
-        Some(531_000_000)
+        Some(Some(531_000_000))
     );
     assert_eq!(
         encode_ready(u64::MAX),
@@ -60,7 +69,8 @@ fn g_bytes_are_hand_laid() {
 
 #[test]
 fn a_bare_g_reports_no_size_and_others_are_not_a_g() {
-    assert_eq!(decode_ready(&[0x47]), Some(0));
+    assert_eq!(decode_ready(&[0x47]), Some(None));
+    assert_eq!(decode_ready(&[0x47, 0, 0, 0, 0, 0, 0, 0, 0]), Some(Some(0)));
     assert_eq!(decode_ready(&[]), None);
     assert_eq!(decode_ready(&[0x4D]), None);
     // A size of the wrong length isn't a G.

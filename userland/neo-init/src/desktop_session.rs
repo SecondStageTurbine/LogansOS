@@ -2280,19 +2280,19 @@ fn arthur_ready(scene: &mut Scene, session: Handle) -> Result<(), i32> {
     if let Some(code) = take_wm_fault() {
         return Err(code);
     }
-    let Some(size) = usize::try_from(n)
+    let Some(reported) = usize::try_from(n)
         .ok()
         .and_then(|n| g.get(..n))
         .and_then(libneo::arthur_ready::decode_ready)
     else {
         return Err(21);
     };
-    let bound = libneo::arthur_ready::load_bound_ns(size)
+    let bound = libneo::arthur_ready::ready_bound_ns(reported)
         .saturating_sub(libneo::arthur_ready::FLOOR_NS)
         .saturating_add(LOAD_FLOOR_NS);
     Line::new()
         .s(b"DESKTOP arthur ready model_bytes=")
-        .n(size)
+        .n(reported.unwrap_or(u64::MAX))
         .s(b" load_bound_ms=")
         .n(bound / 1_000_000)
         .s(b"\n")

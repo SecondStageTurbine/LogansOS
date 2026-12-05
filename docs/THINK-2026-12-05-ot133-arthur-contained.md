@@ -71,18 +71,20 @@ MODEL_BYTES_MAX = 64 GiB
   WM clamps the size to `MODEL_BYTES_MAX`, so a lying or hung Arthur gets a finite bound, about 4.6 hours at most.
   That costs nothing but his own session: the lock and the input are served throughout, and Super+Escape gives the
   keyboard back to Home.
-- An old Arthur that sends a bare `G` gets `FLOOR_NS`.
+- A bare `G` (an Arthur that couldn't learn his model's size) is bounded as a 4 GiB model (`UNREPORTED_MODEL_BYTES`):
+  1 144 s. Giving it only the floor would declare a slow, healthy Arthur dead: today's model needs about 247 s at the
+  assumed rate.
 - The arithmetic saturates: no size can overflow it.
 - The function is a pure `const fn` in a host-testable crate, and the KAT pins it.
 
 | Size (bytes) | MiB (ceil) | `bound_ns` |
 |---|---|---|
-| 0 (a bare `G`) | 0 | 120 000 000 000 |
+| 0 | 0 | 120 000 000 000 |
 | 1 | 1 | 120 250 000 000 |
 | 1 048 576 (1 MiB) | 1 | 120 250 000 000 |
 | 1 048 577 | 2 | 120 500 000 000 |
 | 531 000 000 (about Qwen2.5-0.5B Q8_0, today's model) | 507 | 246 750 000 000 |
-| 4 294 967 296 (4 GiB) | 4 096 | 1 144 000 000 000 |
+| 4 294 967 296 (4 GiB; also a bare `G`) | 4 096 | 1 144 000 000 000 |
 | 68 719 476 736 (64 GiB) | 65 536 | 16 504 000 000 000 |
 | `u64::MAX` (clamped to 64 GiB) | 65 536 | 16 504 000 000 000 |
 
