@@ -118,6 +118,11 @@ mod handoff_kats;
 #[cfg(test)]
 #[path = "../../../userland/libneo/src/atrium_lend.rs"]
 mod atrium_lend;
+// OT-133: Arthur's `G` and the bound on his model load.
+#[path = "../../../userland/libneo/src/arthur_ready.rs"]
+mod arthur_ready;
+#[cfg(test)]
+mod arthur_ready_kats;
 #[cfg(test)]
 mod lend_kats;
 
