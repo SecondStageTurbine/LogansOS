@@ -314,7 +314,11 @@ pub fn q8_0_vnni_self_check() -> bool {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            rhs[off + 2 + lane] = if (idx + lane) % 11 == 0 { 0x80 } else { seed as u8 };
+            rhs[off + 2 + lane] = if (idx + lane).is_multiple_of(11) {
+                0x80
+            } else {
+                seed as u8
+            };
             lane += 1;
         }
         idx += 1;
@@ -328,7 +332,11 @@ pub fn q8_0_vnni_self_check() -> bool {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            lhs[b].qs[lane] = if lane == 5 { -127 } else { ((seed as u8) % 255) as i8 };
+            lhs[b].qs[lane] = if lane == 5 {
+                -127
+            } else {
+                ((seed as u8) % 255) as i8
+            };
             lane += 1;
         }
         b += 1;
@@ -346,8 +354,16 @@ pub fn q8_0_vnni_self_check() -> bool {
         QKMatmulKernel::AutoAvx2,
     )
     .is_ok();
-    let ok_ref = matmul_q8_0_q8_0_per_column(&lhs, &rhs, ROWS, COLS, BLOCKS, &mut reference, QKMatmulKernel::AutoAvx2)
-        .is_ok();
+    let ok_ref = matmul_q8_0_q8_0_per_column(
+        &lhs,
+        &rhs,
+        ROWS,
+        COLS,
+        BLOCKS,
+        &mut reference,
+        QKMatmulKernel::AutoAvx2,
+    )
+    .is_ok();
     let same = ok_tiled
         && ok_ref
         && tiled
@@ -1332,10 +1348,9 @@ mod vnni {
         __cpuid_count, __m128, __m128i, __m256i, _mm_add_epi32, _mm_add_ps, _mm_and_si128,
         _mm_andnot_si128, _mm_castps_si128, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_cvtepi32_ps,
         _mm_mul_ps, _mm_or_si128, _mm_set_epi32, _mm_set1_epi32, _mm_set1_ps, _mm_setzero_ps,
-        _mm_slli_epi32, _mm_storeu_ps, _mm_sub_ps, _mm256_castsi256_si128,
-        _mm256_dpbusd_avx_epi32, _mm256_extracti128_si256, _mm256_hadd_epi32,
-        _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_slli_epi32,
-        _mm256_sub_epi32, _mm256_xor_si256,
+        _mm_slli_epi32, _mm_storeu_ps, _mm_sub_ps, _mm256_castsi256_si128, _mm256_dpbusd_avx_epi32,
+        _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_set1_epi8,
+        _mm256_setzero_si256, _mm256_slli_epi32, _mm256_sub_epi32, _mm256_xor_si256,
     };
 
     use super::{BlockQ8Zero, Q8_0_BLOCK_BYTES};
@@ -1427,7 +1442,12 @@ mod vnni {
                     // of each of the four rows is inside `rhs`.
                     let (p0, p1, p2, p3) = unsafe {
                         let p0 = base.add(b * Q8_0_BLOCK_BYTES);
-                        (p0, p0.add(row_bytes), p0.add(2 * row_bytes), p0.add(3 * row_bytes))
+                        (
+                            p0,
+                            p0.add(row_bytes),
+                            p0.add(2 * row_bytes),
+                            p0.add(3 * row_bytes),
+                        )
                     };
                     // SAFETY: as above; unaligned loads are allowed.
                     let (w0, w1, w2, w3) = unsafe {
@@ -1480,8 +1500,8 @@ mod vnni {
             while col < cols {
                 let w = &rhs[col * row_bytes..(col + 1) * row_bytes];
                 // SAFETY: AVX2/XCR0 was proven by the caller; lengths match.
-                out[row * cols + col] = unsafe { super::avx2::vec_dot_q8_0_q8_0(w, act) }
-                    .unwrap_or(f32::NAN);
+                out[row * cols + col] =
+                    unsafe { super::avx2::vec_dot_q8_0_q8_0(w, act) }.unwrap_or(f32::NAN);
                 col += 1;
             }
             row += 1;
@@ -1536,7 +1556,11 @@ mod vnni_tests {
             };
             for (k, got) in out.iter().enumerate() {
                 let bits = (h + k as u32).min(0xffff) as u16;
-                assert_eq!(got.to_bits(), f16_bits_to_f32(bits).to_bits(), "f16 bits {bits:#06x}");
+                assert_eq!(
+                    got.to_bits(),
+                    f16_bits_to_f32(bits).to_bits(),
+                    "f16 bits {bits:#06x}"
+                );
             }
             h += 4;
         }
@@ -1547,8 +1571,17 @@ mod vnni_tests {
         for (i, block) in w.chunks_mut(Q8_0_BLOCK_BYTES).enumerate() {
             let r = xorshift(seed);
             let scale: u16 = if edge_scales {
-                [0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x7bff, 0x3c00, 0x2e66, r as u16 & 0x7bff]
-                    [i % 9]
+                [
+                    0x0000,
+                    0x8000,
+                    0x0001,
+                    0x03ff,
+                    0x0400,
+                    0x7bff,
+                    0x3c00,
+                    0x2e66,
+                    r as u16 & 0x7bff,
+                ][i % 9]
             } else {
                 // Typical model scales: normal f16 around 1e-3 .. 1e-1.
                 0x1800 + (r as u16 % 0x1000)
@@ -1586,8 +1619,16 @@ mod vnni_tests {
         let a = random_activations(rows, bpd, seed);
         let mut scalar = vec![0f32; rows * cols];
         let mut tiled = vec![0f32; rows * cols];
-        matmul_q8_0_q8_0_with_kernel(&a, &w, rows, cols, shared, &mut scalar, QKMatmulKernel::Scalar)
-            .unwrap();
+        matmul_q8_0_q8_0_with_kernel(
+            &a,
+            &w,
+            rows,
+            cols,
+            shared,
+            &mut scalar,
+            QKMatmulKernel::Scalar,
+        )
+        .unwrap();
         // SAFETY: the caller checked AVX2 + AVX-VNNI; lengths match by construction.
         unsafe { vnni::matmul_q8_0_q8_0(&a, &w, rows, cols, bpd, &mut tiled) };
         for i in 0..rows * cols {
@@ -1607,12 +1648,19 @@ mod vnni_tests {
     #[test]
     fn ot128_c1_tiled_equals_per_column_all_model_shapes() {
         if !local_vnni_check() {
-            eprintln!("SKIPPED ot128_c1_tiled_equals_per_column_all_model_shapes: no AVX-VNNI on this host");
+            eprintln!(
+                "SKIPPED ot128_c1_tiled_equals_per_column_all_model_shapes: no AVX-VNNI on this host"
+            );
             return;
         }
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         // (hidden, kv, ffn) for 0.5B, 1.5B, 3B, 7B.
-        let models = [(896, 128, 4864), (1536, 256, 8960), (2048, 256, 11008), (3584, 512, 18944)];
+        let models = [
+            (896, 128, 4864),
+            (1536, 256, 8960),
+            (2048, 256, 11008),
+            (3584, 512, 18944),
+        ];
         for &(h, kv, ff) in &models {
             for &(shared, cols) in &[(h, h), (h, kv), (h, ff), (ff, h)] {
                 check_equal(1, cols, shared, &mut seed, false);
@@ -1641,16 +1689,44 @@ mod vnni_tests {
         let w = random_weights(cols, bpd, &mut seed, true);
         let a = random_activations(rows, bpd, &mut seed);
         let mut scalar = vec![0f32; rows * cols];
-        matmul_q8_0_q8_0_with_kernel(&a, &w, rows, cols, shared, &mut scalar, QKMatmulKernel::Scalar)
-            .unwrap();
+        matmul_q8_0_q8_0_with_kernel(
+            &a,
+            &w,
+            rows,
+            cols,
+            shared,
+            &mut scalar,
+            QKMatmulKernel::Scalar,
+        )
+        .unwrap();
         let mut off = vec![0f32; rows * cols];
-        matmul_q8_0_q8_0_per_column(&a, &w, rows, cols, bpd, &mut off, QKMatmulKernel::AutoAvx2).unwrap();
-        assert!(off.iter().zip(&scalar).all(|(x, y)| x.to_bits() == y.to_bits()));
-        let mut auto = vec![0f32; rows * cols];
-        matmul_q8_0_q8_0_with_kernel(&a, &w, rows, cols, shared, &mut auto, QKMatmulKernel::AutoAvx2)
+        matmul_q8_0_q8_0_per_column(&a, &w, rows, cols, bpd, &mut off, QKMatmulKernel::AutoAvx2)
             .unwrap();
-        assert!(auto.iter().zip(&scalar).all(|(x, y)| x.to_bits() == y.to_bits()));
-        assert!(q8_0_vnni_self_check(), "boot self-check must pass on this host");
+        assert!(
+            off.iter()
+                .zip(&scalar)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+        );
+        let mut auto = vec![0f32; rows * cols];
+        matmul_q8_0_q8_0_with_kernel(
+            &a,
+            &w,
+            rows,
+            cols,
+            shared,
+            &mut auto,
+            QKMatmulKernel::AutoAvx2,
+        )
+        .unwrap();
+        assert!(
+            auto.iter()
+                .zip(&scalar)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+        );
+        assert!(
+            q8_0_vnni_self_check(),
+            "boot self-check must pass on this host"
+        );
     }
 }
 

@@ -12,6 +12,8 @@ phase9-quantized-matmul = []
 # Kill-switch of the path-`mod`'d kernel `soft_f32.rs`: integer add/sub/mul only.
 soft-f32-only = []
 phase9-avx2-matmul = ["phase9-quantized-matmul"]
+# OT-128 C1 (declared because this crate path-includes ops/qk_matmul.rs).
+phase9-vnni-matmul = ["phase9-avx2-matmul"]
 phase9-real-quant = []
 
 [dependencies]
