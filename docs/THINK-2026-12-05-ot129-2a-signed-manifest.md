@@ -141,7 +141,8 @@ against the newest root; both signatures on the manifest; then policy:
 
 `check_artifact(verified_manifest, kind, name, bytes)` then checks one artifact's length and digest.
 The verifier never reports a partially verified manifest, and has no "accept unsigned" path. ML-DSA-87
-verification needs a 160 KiB stack (rung 0b); the crate documents it and its tests run on a sized thread.
+verification needs a 160 KiB stack (rung 0b). Every verifying function takes the caller's stack bounds and
+refuses, with an error of its own, when too little is left (added after relay 523).
 
 ### 3.6 The crate
 

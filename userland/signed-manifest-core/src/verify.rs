@@ -4,6 +4,7 @@
 //! Nothing here has an "accept unsigned" path, and a caller only ever holds
 //! a [`TrustedRoot`] or a [`VerifiedRelease`] that passed every check.
 
+use pq_core::mldsa87::{STACK_BYTES_VERIFY, StackBounds};
 use sha2::{Digest, Sha512};
 
 use crate::Error;
@@ -16,7 +17,15 @@ use crate::root::RootMetadata;
 ///
 /// Both are always checked, with the key identifiers, and the result is one
 /// yes or no: a caller can't learn which signature failed.
-fn check_signatures(envelope: &Envelope<'_>, role: Role, pair: &PublicPair) -> Result<(), Error> {
+fn check_signatures(
+    envelope: &Envelope<'_>,
+    role: Role,
+    pair: &PublicPair,
+    stack: StackBounds,
+) -> Result<(), Error> {
+    // Too little stack is its own answer: it must never look like a
+    // signature that failed.
+    require_stack(stack)?;
     if envelope.role != role {
         return Err(Error::WrongRole);
     }
@@ -32,6 +41,7 @@ fn check_signatures(envelope: &Envelope<'_>, role: Role, pair: &PublicPair) -> R
         Err(_) => false,
     };
     let mldsa87_ok = pq_core::mldsa87::verify(
+        stack,
         pair.mldsa87.as_slice(),
         &message,
         role.mldsa_context(),
@@ -45,6 +55,23 @@ fn check_signatures(envelope: &Envelope<'_>, role: Role, pair: &PublicPair) -> R
         Err(Error::BadSignature)
     }
 }
+
+/// The stack a signature check needs, checked before anything is read. The
+/// margin covers this crate's own frames above the ML-DSA-87 call.
+fn require_stack(stack: StackBounds) -> Result<(), Error> {
+    if stack.remaining() >= STACK_BYTES_VERIFY + STACK_MARGIN {
+        Ok(())
+    } else {
+        Err(Error::StackTooSmall)
+    }
+}
+
+/// What this crate's own frames may use between its entry points and the
+/// ML-DSA-87 verification.
+const STACK_MARGIN: usize = 16 * 1024;
+
+/// The stack a thread needs to call the verifying functions in this module.
+pub const STACK_BYTES: usize = STACK_BYTES_VERIFY + 2 * STACK_MARGIN;
 
 /// Root metadata this device trusts. It can only be made by [`anchor`] or by
 /// advancing an existing one with a verified rotation.
@@ -62,13 +89,14 @@ impl TrustedRoot {
     /// came from.** Call this only with bytes taken from the verified image
     /// itself (compiled in, or from a volume already admitted), never with
     /// bytes from the network or from an update.
-    pub fn anchor(object: &[u8]) -> Result<Self, Error> {
+    pub fn anchor(object: &[u8], stack: StackBounds) -> Result<Self, Error> {
+        require_stack(stack)?;
         let envelope = Envelope::decode(object)?;
         if envelope.role != Role::Root {
             return Err(Error::WrongRole);
         }
         let metadata = RootMetadata::decode(envelope.body)?;
-        check_signatures(&envelope, Role::Root, &metadata.root)?;
+        check_signatures(&envelope, Role::Root, &metadata.root, stack)?;
         Ok(Self(metadata))
     }
 
@@ -79,7 +107,8 @@ impl TrustedRoot {
     /// So a rotation needs both algorithms under the old root and under the
     /// new one. The new version must be exactly this one plus one, and no
     /// counter may go down.
-    pub fn advance(&self, rotation: &[u8]) -> Result<Self, Error> {
+    pub fn advance(&self, rotation: &[u8], stack: StackBounds) -> Result<Self, Error> {
+        require_stack(stack)?;
         let (by_new, rest) = Envelope::decode_prefix(rotation)?;
         let by_old = Envelope::decode(rest)?;
         if by_new.role != Role::Root || by_old.role != Role::Root {
@@ -92,8 +121,8 @@ impl TrustedRoot {
 
         // Both pairs are checked before any rule is reported, so an
         // unauthenticated object can't be used to probe the rules.
-        let new_ok = check_signatures(&by_new, Role::Root, &next.root);
-        let old_ok = check_signatures(&by_old, Role::Root, &self.0.root);
+        let new_ok = check_signatures(&by_new, Role::Root, &next.root, stack);
+        let old_ok = check_signatures(&by_old, Role::Root, &self.0.root, stack);
         new_ok.and(old_ok)?;
 
         let current = &self.0;
@@ -113,10 +142,10 @@ impl TrustedRoot {
     }
 
     /// Apply each rotation in order. Any failure leaves nothing changed.
-    pub fn advance_all(&self, rotations: &[&[u8]]) -> Result<Self, Error> {
+    pub fn advance_all(&self, rotations: &[&[u8]], stack: StackBounds) -> Result<Self, Error> {
         let mut root = self.clone();
         for rotation in rotations {
-            root = root.advance(rotation)?;
+            root = root.advance(rotation, stack)?;
         }
         Ok(root)
     }
@@ -151,7 +180,9 @@ pub fn verify_release(
     object: &[u8],
     device: &Device<'_>,
     now: Option<u64>,
+    stack: StackBounds,
 ) -> Result<VerifiedRelease, Error> {
+    require_stack(stack)?;
     let envelope = Envelope::decode(object)?;
     if envelope.role != Role::Release {
         return Err(Error::WrongRole);
@@ -166,7 +197,7 @@ pub fn verify_release(
     {
         return Err(Error::UntrustedReleaseKey);
     }
-    check_signatures(&envelope, Role::Release, &trusted.release)?;
+    check_signatures(&envelope, Role::Release, &trusted.release, stack)?;
 
     // From here on the manifest is authentic; these are policy.
     if manifest.policy_epoch < device.policy_epoch || manifest.policy_epoch < trusted.policy_epoch {

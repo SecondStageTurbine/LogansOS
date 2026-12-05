@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use ed25519_dalek::Signer;
-use pq_core::mldsa87::{self, Hedge};
+use pq_core::mldsa87::{self, Hedge, StackBounds};
 use pq_core::{Entropy, Secret};
 
 use crate::envelope::{Envelope, MAX_BODY_LEN, Role};
@@ -17,45 +17,60 @@ use crate::keys::PublicPair;
 pub enum SignError {
     /// The body is longer than a verifier accepts.
     BodyTooLong,
-    /// The random source failed, or ML-DSA-87 signing failed.
+    /// The random source failed, ML-DSA-87 signing failed, or the calling
+    /// thread has too little stack.
     Primitive(pq_core::Error),
 }
 
-/// One signer's private keys, as seeds. Wiped on drop.
+/// One signer's private keys, as seeds, with the public pair they give.
+/// The seeds are wiped on drop.
 pub struct SigningPair {
     ed25519: Secret<32>,
     mldsa87: Secret<32>,
+    public: PublicPair,
 }
 
 impl SigningPair {
-    pub fn from_seeds(ed25519: Secret<32>, mldsa87: Secret<32>) -> Self {
-        Self { ed25519, mldsa87 }
+    pub fn from_seeds(
+        ed25519: Secret<32>,
+        mldsa87: Secret<32>,
+        stack: StackBounds,
+    ) -> Result<Self, SignError> {
+        let public = PublicPair {
+            ed25519: ed25519_key(&ed25519).verifying_key().to_bytes(),
+            mldsa87: Box::new(
+                mldsa87::verifying_key(stack, &mldsa87).map_err(SignError::Primitive)?,
+            ),
+        };
+        Ok(Self {
+            ed25519,
+            mldsa87,
+            public,
+        })
     }
 
     /// Make a new pair. Reads 64 bytes from `entropy`: the Ed25519 seed,
     /// then the ML-DSA-87 seed.
-    pub fn generate(entropy: &mut dyn Entropy) -> Result<Self, SignError> {
-        let mut ed25519 = [0u8; 32];
-        entropy
-            .fill(&mut ed25519)
-            .map_err(|e| SignError::Primitive(e.into()))?;
-        let (mldsa87, _) = mldsa87::keygen(entropy).map_err(SignError::Primitive)?;
-        Ok(Self {
-            ed25519: Secret::from_bytes(ed25519),
-            mldsa87,
-        })
+    pub fn generate(entropy: &mut dyn Entropy, stack: StackBounds) -> Result<Self, SignError> {
+        let mut ed25519 = Secret::from_bytes([0u8; 32]);
+        let mut mldsa87 = Secret::from_bytes([0u8; 32]);
+        for seed in [&mut ed25519, &mut mldsa87] {
+            let mut bytes = [0u8; 32];
+            entropy
+                .fill(&mut bytes)
+                .map_err(|e| SignError::Primitive(e.into()))?;
+            *seed = Secret::from_bytes(bytes);
+        }
+        Self::from_seeds(ed25519, mldsa87, stack)
     }
 
     pub fn public(&self) -> PublicPair {
-        PublicPair {
-            ed25519: self.ed25519_key().verifying_key().to_bytes(),
-            mldsa87: Box::new(mldsa87::verifying_key(&self.mldsa87)),
-        }
+        self.public.clone()
     }
+}
 
-    fn ed25519_key(&self) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(self.ed25519.as_bytes())
-    }
+fn ed25519_key(seed: &Secret<32>) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(seed.as_bytes())
 }
 
 /// Sign `body` as `role` with both keys of `pair`; returns the envelope.
@@ -68,15 +83,17 @@ pub fn sign(
     body: &[u8],
     pair: &SigningPair,
     hedge: Hedge<'_>,
+    stack: StackBounds,
 ) -> Result<Vec<u8>, SignError> {
     if body.len() > MAX_BODY_LEN {
         return Err(SignError::BodyTooLong);
     }
-    let public = pair.public();
+    let public = &pair.public;
     let message = crate::envelope::signed_message(role, body);
-    let ed25519_signature = pair.ed25519_key().sign(&message).to_bytes();
-    let mldsa87_signature = mldsa87::sign(&pair.mldsa87, &message, role.mldsa_context(), hedge)
-        .map_err(SignError::Primitive)?;
+    let ed25519_signature = ed25519_key(&pair.ed25519).sign(&message).to_bytes();
+    let mldsa87_signature =
+        mldsa87::sign(stack, &pair.mldsa87, &message, role.mldsa_context(), hedge)
+            .map_err(SignError::Primitive)?;
     Ok(Envelope {
         role,
         body,
@@ -94,8 +111,15 @@ pub fn sign_rotation(
     body: &[u8],
     new_root: &SigningPair,
     old_root: &SigningPair,
+    stack: StackBounds,
 ) -> Result<Vec<u8>, SignError> {
-    let mut out = sign(Role::Root, body, new_root, Hedge::Deterministic)?;
-    out.extend(sign(Role::Root, body, old_root, Hedge::Deterministic)?);
+    let mut out = sign(Role::Root, body, new_root, Hedge::Deterministic, stack)?;
+    out.extend(sign(
+        Role::Root,
+        body,
+        old_root,
+        Hedge::Deterministic,
+        stack,
+    )?);
     Ok(out)
 }
