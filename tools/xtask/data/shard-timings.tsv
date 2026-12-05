@@ -6,6 +6,10 @@
 # then ran in; `runs` is how many of the ten ran it.
 #   runs: 47470106753 47469575395 47463802691 47463798194 47461660845
 #         47459429526 47458891013 47458664348 47458498934 47456616524
+# The `mozjs_smoke*` and `script_*_smoke` rows are from run 47487297294
+# instead, the first with each group in one shard: there only the group's
+# first scenario pays for the shared build, and the ten runs above had each
+# member pay for it.
 # A scenario with no row gets the default weight. To refresh: take the
 # `[xtask] timing` lines from newer green runs and keep the columns.
 # This table sets no tier and no budget; `hosted-timings.tsv` does that.
@@ -248,11 +252,11 @@ login_two_boot	178.8	224.4	10
 mem_quota	13.2	31.3	10
 model_load_cascade	13.6	15.4	10
 mount_authority	12.6	15.1	10
-mozjs_smoke	588.2	775.3	10
-mozjs_smoke_crash	593.3	815.4	10
-mozjs_smoke_exit	462.1	813.7	10
-mozjs_smoke_oom	164.9	823.8	10
-mozjs_smoke_single	574.3	801.1	10
+mozjs_smoke	423.4	423.4	1
+mozjs_smoke_crash	109.0	109.0	1
+mozjs_smoke_exit	112.0	112.0	1
+mozjs_smoke_oom	120.7	120.7	1
+mozjs_smoke_single	101.4	101.4	1
 mt7601u_wlan0_dora	14.6	18.0	10
 neo_shell_builtins	14.9	16.8	10
 neo_shell_repl	10.4	15.2	10
@@ -449,8 +453,8 @@ rtl8125_absent	12.7	13.4	10
 rtl8125_vtd	11.7	13.3	10
 sched_ready_queue_capacity_pressure	16.6	18.7	10
 sched_spawn_reap_spawn_heavy	14.8	17.4	10
-script_layout_smoke	892.7	1255.5	10
-script_page_smoke	1054.8	1250.2	10
+script_layout_smoke	177.5	177.5	1
+script_page_smoke	1008.5	1008.5	1
 servo_closure_smoke	94.3	114.5	10
 servo_closure_smoke_avx	89.4	103.9	10
 servo_host_smoke	22.8	29.6	10
