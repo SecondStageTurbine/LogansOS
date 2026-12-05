@@ -6118,6 +6118,78 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-126 audio rung 1A, on QEMU's intel-hda + hda-duplex (`-audiodev
+    // none`: no host sound device). How the controller's DMA is contained
+    // follows the firmware tables, and each outcome has a cell:
+    // - remapped (intel-iommu): admitted, the codec's identity read through
+    //   CORB/RIRB DMA, a real MSI counted and masked, a clean stop
+    //   (`_codec_identity`); a raw out-of-arena base for the RIRB, the CORB
+    //   and a descriptor list each faulted with this requester's source-id
+    //   (`_dma_fault`); inference bytes held under a storm of handler passes
+    //   and the controller quarantined with its spans kept (`_storm`, needs
+    //   NEO_SMP>=2);
+    // - no IOMMU on the machine: the arena alone, with the notice
+    //   (`_no_iommu`);
+    // - an IOMMU this kernel does not drive, run like no IOMMU: intel-iommu
+    //   without `vtd` built (`_no_vtd`), amd-iommu (`_amd_iommu`);
+    // - refused: injected admission failures (`_admit_fail`).
+    // With the feature off an attached controller is untouched (`_off`).
+    TestScenario {
+        name: "audio_hda_codec_identity",
+        feature: "neo-test-audio-hda-codec-identity",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_no_iommu",
+        feature: "neo-test-audio-hda-no-iommu",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_no_vtd",
+        feature: "neo-test-audio-hda-no-vtd",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_amd_iommu",
+        feature: "neo-test-audio-hda-amd-iommu",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_admit_fail",
+        feature: "neo-test-audio-hda-admit-fail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_dma_fault",
+        feature: "neo-test-audio-hda-dma-fault",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_storm",
+        feature: "neo-test-audio-hda-storm",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_off",
+        feature: "neo-test-audio-hda-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -17794,15 +17866,17 @@ fn run_qemu_test_invocation(
     if scenario.name == "vtd_fence"
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "rtl8125_vtd"
+        || audio_hda_scenario_uses_iommu(scenario.name)
     {
         qemu.arg("-device")
             .arg("intel-iommu,intremap=off,caching-mode=on");
     }
-    // OT-123: a DMAR, or an IVRS, for the device-isolation decision.
+    // OT-123: a DMAR, or an IVRS, for the device-isolation decision. The
+    // audio cell with an IOMMU this kernel has no driver for uses the IVRS.
     if scenario.name == "dma_isolation_dmar" {
         qemu.arg("-device").arg("intel-iommu,intremap=off");
     }
-    if scenario.name == "dma_isolation_ivrs" {
+    if scenario.name == "dma_isolation_ivrs" || scenario.name == "audio_hda_amd_iommu" {
         qemu.arg("-device").arg("amd-iommu,intremap=off");
     }
 
@@ -17899,6 +17973,19 @@ fn run_qemu_test_invocation(
             "hubport,id=neo1,hubid=4",
             "-device",
             "virtio-net-pci,netdev=neo1,disable-legacy=on,disable-modern=off,mac=52:54:00:12:34:57",
+        ]);
+    }
+
+    if scenario.name.starts_with("audio_hda_") {
+        // OT-126: the emulated HD Audio controller and a duplex codec on a
+        // backend that discards audio. Hermetic: no host sound device.
+        qemu.args([
+            "-audiodev",
+            "none,id=audio0",
+            "-device",
+            "intel-hda,id=hda0",
+            "-device",
+            "hda-duplex,bus=hda0.0,audiodev=audio0",
         ]);
     }
 
@@ -20151,6 +20238,18 @@ fn prepare_log_sink_storage_disk(path: &Path) -> Result<PathBuf, String> {
     file.sync_all()
         .map_err(|e| format!("sync log sink disk {}: {e}", path.display()))?;
     Ok(path.to_path_buf())
+}
+
+/// The audio scenarios that run under the emulated IOMMU.
+fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
+    matches!(
+        scenario_name,
+        "audio_hda_codec_identity"
+            | "audio_hda_no_vtd"
+            | "audio_hda_admit_fail"
+            | "audio_hda_dma_fault"
+            | "audio_hda_storm"
+    )
 }
 
 fn scenario_uses_fat32_disk(scenario_name: &str) -> bool {

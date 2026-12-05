@@ -139,14 +139,19 @@ pub const fn decide(
 
 impl Isolation {
     /// Whether a driver may run its DMA under the fenced arena alone
-    /// (I-14(c1) without (c2)). Only on a machine with no IOMMU at all.
+    /// (I-14(c1) without (c2)): on a machine with no IOMMU at all, and on one
+    /// whose IOMMU this kernel does not drive (J.c., 2026-12-05: "runs like
+    /// no-iommu" until OT-132 and the AMD-Vi work close the gap; revisit this
+    /// the moment either lands). Never where we drive the IOMMU, and never
+    /// when the tables are unreadable or the state is not yet decided.
     pub const fn arena_only_allowed(self) -> bool {
-        matches!(self, Isolation::NoIommu)
+        matches!(self, Isolation::NoIommu | Isolation::NotDriven)
     }
 
-    /// Whether the boot log carries the no-IOMMU notice for this state.
+    /// Whether the boot log carries the notice for this state: exactly the
+    /// states where the arena alone is allowed.
     pub const fn needs_notice(self) -> bool {
-        matches!(self, Isolation::NoIommu)
+        self.arena_only_allowed()
     }
 
     /// A short name for log and summary lines.
@@ -184,5 +189,5 @@ impl Isolation {
 }
 
 /// The notice, as J.c. worded the Settings text, for the boot log.
-pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU): \
-device DMA runs in the fenced arena only";
+pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU that \
+this system drives): device DMA runs in the fenced arena only";

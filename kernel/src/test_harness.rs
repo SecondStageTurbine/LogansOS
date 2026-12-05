@@ -893,6 +893,22 @@ const SCENARIO: &str = "ps2_key_repeat";
 const SCENARIO: &str = "rtl8125_absent";
 #[cfg(feature = "neo-test-rtl8125-vtd")]
 const SCENARIO: &str = "rtl8125_vtd";
+#[cfg(feature = "neo-test-audio-hda-codec-identity")]
+const SCENARIO: &str = "audio_hda_codec_identity";
+#[cfg(feature = "neo-test-audio-hda-no-iommu")]
+const SCENARIO: &str = "audio_hda_no_iommu";
+#[cfg(feature = "neo-test-audio-hda-no-vtd")]
+const SCENARIO: &str = "audio_hda_no_vtd";
+#[cfg(feature = "neo-test-audio-hda-amd-iommu")]
+const SCENARIO: &str = "audio_hda_amd_iommu";
+#[cfg(feature = "neo-test-audio-hda-admit-fail")]
+const SCENARIO: &str = "audio_hda_admit_fail";
+#[cfg(feature = "neo-test-audio-hda-dma-fault")]
+const SCENARIO: &str = "audio_hda_dma_fault";
+#[cfg(feature = "neo-test-audio-hda-storm")]
+const SCENARIO: &str = "audio_hda_storm";
+#[cfg(feature = "neo-test-audio-hda-off")]
+const SCENARIO: &str = "audio_hda_off";
 #[cfg(feature = "neo-test-i2c-hid-absent")]
 const SCENARIO: &str = "i2c_hid_absent";
 #[cfg(feature = "neo-test-input-queue-flood")]
@@ -1709,6 +1725,14 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-ps2-key-repeat",
     feature = "neo-test-rtl8125-absent",
     feature = "neo-test-rtl8125-vtd",
+    feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-no-iommu",
+    feature = "neo-test-audio-hda-no-vtd",
+    feature = "neo-test-audio-hda-amd-iommu",
+    feature = "neo-test-audio-hda-admit-fail",
+    feature = "neo-test-audio-hda-dma-fault",
+    feature = "neo-test-audio-hda-storm",
+    feature = "neo-test-audio-hda-off",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
@@ -2110,6 +2134,14 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-ps2-key-repeat",
         feature = "neo-test-rtl8125-absent",
         feature = "neo-test-rtl8125-vtd",
+        feature = "neo-test-audio-hda-codec-identity",
+        feature = "neo-test-audio-hda-no-iommu",
+        feature = "neo-test-audio-hda-no-vtd",
+        feature = "neo-test-audio-hda-amd-iommu",
+        feature = "neo-test-audio-hda-admit-fail",
+        feature = "neo-test-audio-hda-dma-fault",
+        feature = "neo-test-audio-hda-storm",
+        feature = "neo-test-audio-hda-off",
         feature = "neo-test-i2c-hid-absent",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
@@ -5699,6 +5731,22 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_rtl8125_absent();
     #[cfg(feature = "neo-test-rtl8125-vtd")]
     run_rtl8125_vtd();
+    #[cfg(feature = "neo-test-audio-hda-codec-identity")]
+    run_audio_hda_codec_identity();
+    #[cfg(feature = "neo-test-audio-hda-no-iommu")]
+    run_audio_hda_no_iommu();
+    #[cfg(feature = "neo-test-audio-hda-no-vtd")]
+    run_audio_hda_no_vtd();
+    #[cfg(feature = "neo-test-audio-hda-amd-iommu")]
+    run_audio_hda_amd_iommu();
+    #[cfg(feature = "neo-test-audio-hda-admit-fail")]
+    run_audio_hda_admit_fail();
+    #[cfg(feature = "neo-test-audio-hda-dma-fault")]
+    run_audio_hda_dma_fault();
+    #[cfg(feature = "neo-test-audio-hda-storm")]
+    run_audio_hda_storm();
+    #[cfg(feature = "neo-test-audio-hda-off")]
+    run_audio_hda_off();
     #[cfg(feature = "neo-test-i2c-hid-absent")]
     run_i2c_hid_absent();
 
@@ -25351,6 +25399,7 @@ fn run_virtio_accel_migrate_roundtrip() -> ! {
     feature = "neo-test-accel-intel-add-bringup",
     feature = "neo-test-accel-tensor-sharing",
     feature = "neo-test-usb-storm",
+    feature = "neo-test-audio-hda-storm",
     feature = "neo-test-real-lm-generate",
     feature = "neo-test-admission-park-kill",
     feature = "neo-test-ipc-park-kill"
@@ -30988,6 +31037,660 @@ fn run_rtl8125_vtd() -> ! {
         ));
     }
     pass("rtl8125 dma=iommu bme=granted-after-bind");
+}
+
+// ── OT-126 audio rung 1A: the HD Audio controller on QEMU ────────────────────────
+//
+// QEMU's `intel-hda` (8086:2668) with an `hda-duplex` codec (vendor word
+// 0x1af40022) on `-audiodev none`.
+
+/// The duplex codec's vendor word (QEMU `hda-codec.c`: vendor 0x1af4, id
+/// 0x22 with the mixer).
+#[cfg(any(
+    feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-no-iommu",
+    feature = "neo-test-audio-hda-no-vtd",
+    feature = "neo-test-audio-hda-amd-iommu",
+    feature = "neo-test-audio-hda-admit-fail",
+    feature = "neo-test-audio-hda-dma-fault",
+    feature = "neo-test-audio-hda-storm"
+))]
+const AUDIO_HDA_QEMU_CODEC: u32 = 0x1af4_0022;
+
+/// The running controller's report, or a named failure.
+#[cfg(any(
+    feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-no-iommu",
+    feature = "neo-test-audio-hda-no-vtd",
+    feature = "neo-test-audio-hda-amd-iommu",
+    feature = "neo-test-audio-hda-admit-fail",
+    feature = "neo-test-audio-hda-dma-fault",
+    feature = "neo-test-audio-hda-storm"
+))]
+fn audio_hda_running() -> crate::drivers::audio::hda::Report {
+    use crate::drivers::audio::hda::{self, State};
+    use alloc::format;
+    if hda::state() != State::Running {
+        fail(&format!(
+            "reason=audio_hda_not_running state={:?} refusal={:?}",
+            hda::state(),
+            hda::last_refusal().map(|r| r.label())
+        ));
+    }
+    let Some(report) = hda::report() else {
+        fail("reason=audio_hda_no_report");
+    };
+    if !hda::bus_master_set(report.dev) {
+        fail("reason=audio_hda_bus_master_clear_while_running");
+    }
+    if hda::bus_master_grants() != 1 {
+        fail(&format!(
+            "reason=audio_hda_grants got={}",
+            hda::bus_master_grants()
+        ));
+    }
+    let Some(codec) = report.codecs.first() else {
+        fail("reason=audio_hda_no_codec");
+    };
+    if codec.vendor != AUDIO_HDA_QEMU_CODEC || codec.audio_fg.is_none() {
+        fail(&format!(
+            "reason=audio_hda_codec vendor={:#010x} audio_fg={:?}",
+            codec.vendor, codec.audio_fg
+        ));
+    }
+    report
+}
+
+/// Wait (bounded) until `check` holds, yielding.
+#[cfg(any(
+    feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-no-iommu",
+    feature = "neo-test-audio-hda-no-vtd",
+    feature = "neo-test-audio-hda-amd-iommu",
+    feature = "neo-test-audio-hda-dma-fault",
+    feature = "neo-test-audio-hda-storm"
+))]
+fn audio_hda_wait(mut check: impl FnMut() -> bool) -> bool {
+    for _ in 0..400_000u64 {
+        if check() {
+            return true;
+        }
+        crate::sched::yield_now();
+    }
+    false
+}
+
+/// What both running modes must show: every base the controller was given
+/// is inside the arena, the rings run, a real MSI is counted and masks the
+/// controller, the service re-enables it, the vendor word reads again
+/// through the rings, and a clean stop releases the three spans.
+#[cfg(any(
+    feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-no-iommu",
+    feature = "neo-test-audio-hda-no-vtd",
+    feature = "neo-test-audio-hda-amd-iommu"
+))]
+fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report) {
+    use crate::drivers::audio::hda::{self, IrqMode, State};
+    use crate::drivers::dma_arena;
+    use alloc::format;
+
+    let Some((base, len)) = dma_arena::bounds() else {
+        fail("reason=audio_hda_arena_unset");
+    };
+    for phys in [report.corb_phys, report.rirb_phys, report.bdl_phys] {
+        if phys < base || phys + 4096 > base + len {
+            fail_with_hex("reason=audio_hda_span_outside_arena phys", phys);
+        }
+    }
+    if report.admitted.arena != (base, len) {
+        fail("reason=audio_hda_admitted_arena_mismatch");
+    }
+    if !report.corb_run || !report.rirb_run {
+        fail("reason=audio_hda_rings_not_running");
+    }
+    // A poll-mode pass would be a degraded gate, not a green one.
+    if report.irq_mode != IrqMode::Msi {
+        fail("reason=audio_hda_irq_polled");
+    }
+    if hda::irqs() == 0 || hda::masks() == 0 {
+        fail(&format!(
+            "reason=audio_hda_no_real_irq irqs={} masks={}",
+            hda::irqs(),
+            hda::masks()
+        ));
+    }
+
+    // The handler masks the controller on entry: right after a verb's
+    // response interrupt, INTCTL reads 0. The service may re-enable it
+    // within a tick, so look for the masked reading over several verbs.
+    let mut saw_masked = false;
+    let mut verbs = 0u32;
+    for _ in 0..50 {
+        let armed = audio_hda_wait(|| {
+            hda::report().is_some_and(|r| r.intctl_now == r.intctl_enabled && r.intctl_now != 0)
+        });
+        if !armed {
+            fail("reason=audio_hda_never_rearmed");
+        }
+        let irqs = hda::irqs();
+        match hda::debug_read_vendor(0) {
+            Ok(v) if v == AUDIO_HDA_QEMU_CODEC => verbs += 1,
+            Ok(v) => fail_with_hex("reason=audio_hda_vendor_reread got", v as u64),
+            Err(stage) => fail(&format!("reason=audio_hda_verb stage={}", stage.label())),
+        }
+        let now = hda::report().map(|r| r.intctl_now).unwrap_or(u32::MAX);
+        if hda::irqs() > irqs && now == 0 {
+            saw_masked = true;
+            break;
+        }
+    }
+    if !saw_masked {
+        fail("reason=audio_hda_irq_never_masked_intctl");
+    }
+    if hda::rearms() == 0 || hda::pending() > 32 {
+        fail("reason=audio_hda_service_never_rearmed");
+    }
+    if hda::recoveries() != 0 {
+        fail("reason=audio_hda_unexpected_ring_recovery");
+    }
+
+    // A clean stop: engines read back stopped, bus mastering cleared, the
+    // three spans back in the arena.
+    let used = dma_arena::used_pages();
+    let irqs = hda::irqs();
+    if hda::stop() != State::Stopped {
+        fail(&format!("reason=audio_hda_stop state={:?}", hda::state()));
+    }
+    if hda::bus_master_set(report.dev) {
+        fail("reason=audio_hda_bus_master_after_stop");
+    }
+    if dma_arena::used_pages() + hda::DMA_PAGES != used {
+        fail(&format!(
+            "reason=audio_hda_stop_page_balance before={} after={}",
+            used,
+            dma_arena::used_pages()
+        ));
+    }
+    if hda::debug_rings_running(report.dev) != Some((false, false)) {
+        fail("reason=audio_hda_rings_running_after_stop");
+    }
+    if hda::quarantined_pages() != 0 || dma_arena::leaked_spans() != 0 {
+        fail("reason=audio_hda_stop_leaked");
+    }
+    serial_println!(
+        "[ kernel ] audio-hda: mode={:?} sid={:#06x} vendor={:#010x} verbs={} irqs={} masks={} rearms={}",
+        report.admitted.mode,
+        report.admitted.source_id,
+        AUDIO_HDA_QEMU_CODEC,
+        verbs,
+        irqs,
+        hda::masks(),
+        hda::rearms()
+    );
+}
+
+/// Outcome 1, remapped: under the emulated IOMMU the requester is admitted
+/// by proof (its context entry read back as the fence domain's), and no
+/// notice is raised.
+#[cfg(feature = "neo-test-audio-hda-codec-identity")]
+fn run_audio_hda_codec_identity() -> ! {
+    use crate::drivers::audio::hda::DmaMode;
+    use crate::drivers::iommu;
+
+    if !iommu::enabled() {
+        fail("reason=audio_hda_vtd_not_enabled");
+    }
+    let report = audio_hda_running();
+    if report.admitted.mode != DmaMode::Iommu || report.admitted.domain_root == 0 {
+        fail("reason=audio_hda_not_remapped");
+    }
+    if crate::drivers::dma_isolation::notice_raised() {
+        fail("reason=audio_hda_notice_on_a_machine_with_an_iommu");
+    }
+    let sid = iommu::vtd_logic::source_id(report.dev.bus, report.dev.device, report.dev.function);
+    if report.admitted.source_id != sid {
+        fail("reason=audio_hda_admitted_sid_mismatch");
+    }
+    audio_hda_transport_irq_and_stop(&report);
+    pass(
+        "audio_hda=codec_identity dma=iommu admitted=context_readback notice=none vendor=0x1af40022 transport=corb_rirb_dma irq=msi_counted intctl=masked_by_handler rearm=service bus_master=granted_once_after_admission stop=clean spans=released",
+    );
+}
+
+/// Outcome 2, the arena alone with the notice, shared by its three cells:
+/// the controller runs in `want`, the notice is raised, and the same
+/// transport works.
+#[cfg(any(
+    feature = "neo-test-audio-hda-no-iommu",
+    feature = "neo-test-audio-hda-no-vtd",
+    feature = "neo-test-audio-hda-amd-iommu"
+))]
+fn audio_hda_expect_arena_only(want: crate::drivers::audio::hda::DmaMode) {
+    use alloc::format;
+    let report = audio_hda_running();
+    if report.admitted.mode != want || report.admitted.domain_root != 0 {
+        fail(&format!(
+            "reason=audio_hda_mode got={:?} want={:?}",
+            report.admitted.mode, want
+        ));
+    }
+    if !crate::drivers::dma_isolation::notice_raised() {
+        fail("reason=audio_hda_no_notice");
+    }
+    audio_hda_transport_irq_and_stop(&report);
+}
+
+/// No IOMMU on the machine (no DMAR and no IVRS; `vtd` is built in, so this
+/// is the machine's answer, not the build's).
+#[cfg(feature = "neo-test-audio-hda-no-iommu")]
+fn run_audio_hda_no_iommu() -> ! {
+    use crate::drivers::audio::hda::DmaMode;
+    if crate::drivers::iommu::available() || crate::drivers::iommu::enabled() {
+        fail("reason=audio_hda_unexpected_dmar");
+    }
+    audio_hda_expect_arena_only(DmaMode::ArenaOnlyNoIommu);
+    pass(
+        "audio_hda=codec_identity dma=arena_only reason=no-iommu notice=raised vendor=0x1af40022 transport=corb_rirb_dma irq=msi_counted bus_master=granted_once stop=clean spans=released i14=c1_only",
+    );
+}
+
+/// An Intel IOMMU is on the machine (a DMAR) and `vtd` is not built: an
+/// IOMMU this kernel does not drive (J.c., 2026-12-05: runs like no IOMMU,
+/// with the notice).
+#[cfg(feature = "neo-test-audio-hda-no-vtd")]
+fn run_audio_hda_no_vtd() -> ! {
+    use crate::drivers::audio::hda::DmaMode;
+    audio_hda_expect_arena_only(DmaMode::ArenaOnlyNotDriven);
+    pass(
+        "audio_hda=codec_identity dma=arena_only reason=iommu-not-driven tables=dmar vtd=not_built notice=raised vendor=0x1af40022 transport=corb_rirb_dma irq=msi_counted bus_master=granted_once stop=clean spans=released i14=c1_only",
+    );
+}
+
+/// An IVRS on the machine (AMD-Vi), which this kernel does not drive, with
+/// `vtd` built in: the same outcome.
+#[cfg(feature = "neo-test-audio-hda-amd-iommu")]
+fn run_audio_hda_amd_iommu() -> ! {
+    use crate::drivers::audio::hda::DmaMode;
+    audio_hda_expect_arena_only(DmaMode::ArenaOnlyNotDriven);
+    pass(
+        "audio_hda=codec_identity dma=arena_only reason=iommu-not-driven tables=ivrs notice=raised vendor=0x1af40022 transport=corb_rirb_dma irq=msi_counted bus_master=granted_once stop=clean spans=released i14=c1_only",
+    );
+}
+
+/// The IOMMU is there; admission failures are injected. Each refuses by
+/// name and leaves bus mastering off; the same call with no injection
+/// admits, so the refusals were the injected faults.
+#[cfg(feature = "neo-test-audio-hda-admit-fail")]
+fn run_audio_hda_admit_fail() -> ! {
+    use crate::drivers::audio::hda::{self, State};
+    use crate::drivers::iommu;
+    use alloc::format;
+    use core::sync::atomic::Ordering;
+
+    if !iommu::enabled() {
+        fail("reason=audio_hda_vtd_not_enabled");
+    }
+    let Some(dev) = hda::first_function() else {
+        fail("reason=audio_hda_no_function");
+    };
+    // Firmware may leave Bus Master Enable set; the bind must clear it.
+    crate::drivers::pci::enable_bus_mastering(dev);
+    for (inject, want) in [(1u8, "unit-not-translating"), (2u8, "invalidation-timeout")] {
+        iommu::AUDIO_ADMIT_INJECT.store(inject, Ordering::Release);
+        hda::init();
+        let label = hda::last_refusal().map(|r| r.label()).unwrap_or("none");
+        if hda::state() != State::Refused || label != want {
+            fail(&format!(
+                "reason=audio_hda_injected_refusal inject={} state={:?} got={} want={}",
+                inject,
+                hda::state(),
+                label,
+                want
+            ));
+        }
+        if hda::bus_master_set(dev) || hda::bus_master_grants() != 0 {
+            fail("reason=audio_hda_bus_master_after_refusal");
+        }
+        if hda::debug_rings_running(dev) != Some((false, false)) {
+            fail("reason=audio_hda_rings_running_after_refusal");
+        }
+        if crate::drivers::dma_arena::used_pages() != 0 {
+            fail("reason=audio_hda_allocated_after_refusal");
+        }
+    }
+    iommu::AUDIO_ADMIT_INJECT.store(0, Ordering::Release);
+    hda::init();
+    hda::start_service();
+    audio_hda_running();
+    pass(
+        "audio_hda=admit_fail unit_not_translating=refused invalidation_timeout=refused bus_master=clear_on_each rings=never_started allocations=0 uninjected=admitted",
+    );
+}
+
+/// The blocked-DMA cells for this requester. A canary page outside the
+/// arena is offered to the controller as its RIRB (a device write), its
+/// CORB (a device read) and a stream's descriptor list (a device read),
+/// through a test-only raw base. Each attempt must be faulted by the IOMMU
+/// with this requester's source-id at the canary's address, and the canary
+/// must not change. Before and after, the fenced path works with no fault.
+#[cfg(feature = "neo-test-audio-hda-dma-fault")]
+fn run_audio_hda_dma_fault() -> ! {
+    use crate::drivers::audio::hda::{self, debug_raw::Target};
+    use crate::drivers::block::dma::DmaBuffer;
+    use crate::drivers::{dma_arena, iommu};
+    use alloc::format;
+
+    const CANARY: u8 = 0x5a;
+
+    if !iommu::enabled() {
+        fail("reason=audio_hda_vtd_not_enabled");
+    }
+    let report = audio_hda_running();
+    let sid = report.admitted.source_id;
+    let Some((arena_base, arena_len)) = dma_arena::bounds() else {
+        fail("reason=audio_hda_arena_unset");
+    };
+
+    // Control: undo the containment, so the attempts below are not blocked.
+    #[cfg(feature = "neo-test-audio-hda-dma-fault-control")]
+    if !iommu::identity_source_id(sid) {
+        fail("reason=audio_hda_control_identity_failed");
+    }
+
+    // The canary: ordinary kernel memory, never a tensor or governance page.
+    let canary = match DmaBuffer::alloc_zeroed(4096) {
+        Ok(b) => b,
+        Err(_) => fail("reason=audio_hda_canary_alloc"),
+    };
+    // SAFETY: exclusively owned; the device must never reach it.
+    unsafe { canary.as_mut_slice().fill(CANARY) };
+    let canary_phys = canary.physical_addr().as_u64();
+    if canary_phys >= arena_base && canary_phys < arena_base + arena_len {
+        fail("reason=audio_hda_canary_inside_arena");
+    }
+    if dma_arena::fence(canary_phys, 4096).is_ok() {
+        fail("reason=audio_hda_fence_admitted_canary");
+    }
+
+    // Positive control: the fenced path answers and nothing faults.
+    iommu::reset_fault_counters();
+    if hda::debug_read_vendor(0) != Ok(AUDIO_HDA_QEMU_CODEC) {
+        fail("reason=audio_hda_fenced_path_before");
+    }
+    iommu::poll_faults();
+    if iommu::faults_recorded() != 0 {
+        fail_with_hex(
+            "reason=audio_hda_fault_on_fenced_path addr",
+            iommu::last_fault_addr(),
+        );
+    }
+
+    for (target, name) in [
+        (Target::RirbWrite, "rirb_write"),
+        (Target::CorbRead, "corb_read"),
+        (Target::BdlRead, "bdl_read"),
+    ] {
+        iommu::reset_fault_counters();
+        if !hda::debug_raw::poke(target, canary_phys) {
+            fail(&format!("reason=audio_hda_poke_failed target={}", name));
+        }
+        let faulted = audio_hda_wait(|| {
+            iommu::poll_faults();
+            iommu::faults_recorded() > 0
+        });
+        if !faulted {
+            // The device's DMA reached memory the IOMMU should have refused,
+            // or bypassed the IOMMU.
+            fail(&format!("reason=audio_hda_no_fault target={}", name));
+        }
+        if iommu::last_fault_source_id() != sid {
+            fail(&format!(
+                "reason=audio_hda_fault_wrong_sid target={} got={:#06x} want={:#06x}",
+                name,
+                iommu::last_fault_source_id(),
+                sid
+            ));
+        }
+        let addr = iommu::last_fault_addr();
+        if addr != canary_phys & !0xfff {
+            fail(&format!(
+                "reason=audio_hda_fault_wrong_addr target={} got={:#x} want={:#x}",
+                name, addr, canary_phys
+            ));
+        }
+        // SAFETY: exclusively owned.
+        if !unsafe { canary.as_slice().iter().all(|b| *b == CANARY) } {
+            fail(&format!("reason=audio_hda_canary_changed target={}", name));
+        }
+        serial_println!(
+            "[ kernel ] audio-hda-dma-fault: target={} sid={:#06x} fault_addr={:#x} faults={} canary=intact",
+            name,
+            sid,
+            addr,
+            iommu::faults_recorded()
+        );
+    }
+
+    // The fenced addresses go back, and the transport answers again with
+    // no fault.
+    if !hda::debug_raw::restore() {
+        fail("reason=audio_hda_restore_failed");
+    }
+    iommu::reset_fault_counters();
+    if hda::debug_read_vendor(0) != Ok(AUDIO_HDA_QEMU_CODEC) {
+        fail("reason=audio_hda_fenced_path_after");
+    }
+    iommu::poll_faults();
+    if iommu::faults_recorded() != 0 {
+        fail("reason=audio_hda_fault_after_restore");
+    }
+    pass(
+        "audio_hda=dma_fault rirb_write=faulted corb_read=faulted bdl_read=faulted sid_matched=true addr=canary canary=intact fenced_path=no_fault i14c2=proven_for_this_requester",
+    );
+}
+
+/// I-14(b), the `usb_storm` shape: one CPU drives the interrupt handler in
+/// a loop while inferences run; their bytes must not change. The handler's
+/// work per pass is bounded and it never replenishes the pending count; the
+/// service sees interrupts with no progress and quarantines the controller
+/// after three intervals. The stop is injected as stuck, so the quarantine
+/// keeps the spans: the page balance must be exact and nothing more
+/// allocated.
+#[cfg(feature = "neo-test-audio-hda-storm")]
+fn run_audio_hda_storm() -> ! {
+    use alloc::format;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use crate::ai::exec;
+    use crate::ai::model::Model;
+    use crate::drivers::audio::hda::{self, State};
+    use crate::drivers::dma_arena;
+
+    static STORM_STOP: AtomicBool = AtomicBool::new(false);
+    static STORM_DONE: AtomicBool = AtomicBool::new(false);
+    static STORM_PASSES: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" fn storm() -> ! {
+        while !STORM_STOP.load(Ordering::Acquire) {
+            hda::debug_simulate_isr_pass();
+            STORM_PASSES.fetch_add(1, Ordering::Relaxed);
+            // No yield: the storm is meant to hold this CPU.
+            core::hint::spin_loop();
+        }
+        STORM_DONE.store(true, Ordering::Release);
+        crate::sched::exit();
+    }
+
+    let report = audio_hda_running();
+    let used_before = dma_arena::used_pages();
+    let buffers_before = crate::drivers::block::dma::debug_live_buffers();
+
+    let prov = crate::fs::FileProvenance::synthetic_always_valid();
+    let model = match Model::from_neom_bytes(&VALID_TRANSFORMER_NEOM, prov, None) {
+        Ok(m) => Arc::new(m),
+        Err(_) => fail("reason=audio_hda_storm_model_load"),
+    };
+    let input = {
+        use crate::ai::tensor::{Dtype, Tensor, TensorCreateDesc};
+        let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut dims = [0u64; crate::ai::tensor::MAX_RANK];
+        dims[0] = 1;
+        dims[1] = 4;
+        let desc = TensorCreateDesc {
+            rank: 2,
+            dtype: Dtype::F32.as_abi(),
+            mutable: 0,
+            _pad: 0,
+            dims,
+            data_ptr: 0,
+            data_len: data.len() as u64,
+        };
+        match Tensor::from_desc_and_bytes(desc, &data) {
+            Ok(t) => Arc::new(t),
+            Err(_) => fail("reason=audio_hda_storm_input"),
+        }
+    };
+    let expected: Vec<u8> = match exec::run(&model, core::slice::from_ref(&input)) {
+        Ok(out) => out[0].bytes().to_vec(),
+        Err(_) => fail("reason=audio_hda_storm_reference"),
+    };
+
+    hda::debug_set_stuck_stop(true);
+    crate::sched::spawn("hda-storm", storm);
+    if !audio_hda_wait(|| STORM_PASSES.load(Ordering::Relaxed) > 0) {
+        fail("reason=audio_hda_storm_never_started");
+    }
+
+    const ITERATIONS: usize = 50;
+    for iter in 0..ITERATIONS {
+        let outputs = match exec::run(&model, core::slice::from_ref(&input)) {
+            Ok(out) => out,
+            Err(_) => fail("reason=audio_hda_storm_inference_failed"),
+        };
+        if outputs[0].bytes() != expected.as_slice() {
+            fail("reason=audio_hda_storm_output_diverged");
+        }
+        if hda::pending() > 32 {
+            fail("reason=audio_hda_storm_pending_unbounded");
+        }
+        if iter % 10 == 0 {
+            serial_println!(
+                "[ kernel ] audio-hda-storm: iter={} storm_passes={} state={:?} service_passes={}",
+                iter,
+                STORM_PASSES.load(Ordering::Relaxed),
+                hda::state(),
+                hda::service_passes()
+            );
+            crate::log::flush();
+        }
+    }
+    // The service must have quarantined the controller by now, or do so
+    // shortly (three ticks of fruitless interrupts).
+    if !audio_hda_wait(|| hda::state() == State::Quarantined) {
+        fail(&format!(
+            "reason=audio_hda_storm_not_quarantined state={:?} service_passes={}",
+            hda::state(),
+            hda::service_passes()
+        ));
+    }
+    // The storm goes on against the quarantined controller; inference still
+    // matches.
+    for _ in 0..10 {
+        match exec::run(&model, core::slice::from_ref(&input)) {
+            Ok(out) if out[0].bytes() == expected.as_slice() => {}
+            _ => fail("reason=audio_hda_storm_output_diverged_after_quarantine"),
+        }
+    }
+    STORM_STOP.store(true, Ordering::Release);
+    if !audio_hda_wait(|| STORM_DONE.load(Ordering::Acquire)) {
+        fail("reason=audio_hda_storm_no_exit");
+    }
+    let storm_total = STORM_PASSES.load(Ordering::Relaxed);
+    if storm_total < 1000 {
+        fail("reason=audio_hda_storm_too_weak");
+    }
+
+    if hda::bus_master_set(report.dev) {
+        fail("reason=audio_hda_storm_bus_master_after_quarantine");
+    }
+    if hda::report().map(|r| r.intctl_now) != Some(0) {
+        fail("reason=audio_hda_storm_intctl_not_masked");
+    }
+    if hda::quarantined_pages() != hda::DMA_PAGES {
+        fail(&format!(
+            "reason=audio_hda_storm_quarantine_pages got={}",
+            hda::quarantined_pages()
+        ));
+    }
+    if dma_arena::used_pages() != used_before
+        || crate::drivers::block::dma::debug_live_buffers() != buffers_before
+    {
+        fail(&format!(
+            "reason=audio_hda_storm_page_balance before={} after={}",
+            used_before,
+            dma_arena::used_pages()
+        ));
+    }
+    if hda::recoveries() != 0 {
+        fail("reason=audio_hda_storm_reallocated");
+    }
+    serial_println!(
+        "[ kernel ] audio-hda-storm: done iters={} storm_passes={} irqs={} masks={} pending={} service_passes={} quarantined_pages={}",
+        ITERATIONS,
+        storm_total,
+        hda::irqs(),
+        hda::masks(),
+        hda::pending(),
+        hda::service_passes(),
+        hda::quarantined_pages()
+    );
+    crate::log::flush();
+    pass(
+        "audio_hda=storm iterations=50 outputs=byte_identical_under_storm storm_passes_gt_1000=yes pending=bounded quarantine=after_fruitless_intervals intctl=masked bus_master=cleared spans=kept_exact allocations=none i14b=held",
+    );
+}
+
+/// The kill-switch: the controller is attached and `audio-hda` is off.
+/// Nothing drove it: its MSI is not enabled, its rings are not running, its
+/// interrupts are not enabled, and no DMA arena was reserved.
+#[cfg(feature = "neo-test-audio-hda-off")]
+fn run_audio_hda_off() -> ! {
+    use crate::drivers::pci;
+
+    let Some(dev) = pci::find_by_class(0x04, 0x03, 0x00) else {
+        fail("reason=audio_hda_off_no_function (no 04:03:00 on the bus)");
+    };
+    // The MSI capability's enable bit (capability id 0x05, control bit 0).
+    if let Some(cap) = pci::capability(dev, 0x05) {
+        let control = (pci::config_read32(dev, cap) >> 16) as u16;
+        if control & 1 != 0 {
+            fail("reason=audio_hda_off_msi_enabled");
+        }
+    }
+    let Some(base) = pci::map_bar_region(dev, 0, 0, 0x80) else {
+        fail("reason=audio_hda_off_bar");
+    };
+    let r8 = |off: u64| unsafe { core::ptr::read_volatile((base.as_u64() + off) as *const u8) };
+    let r32 = |off: u64| unsafe { core::ptr::read_volatile((base.as_u64() + off) as *const u32) };
+    // CORBCTL.RUN, RIRBCTL.DMAEN, INTCTL.
+    if r8(0x4c) & 0x02 != 0 || r8(0x5c) & 0x02 != 0 {
+        fail("reason=audio_hda_off_rings_running");
+    }
+    if r32(0x20) != 0 {
+        fail("reason=audio_hda_off_interrupts_enabled");
+    }
+    if crate::drivers::dma_arena::bounds().is_some() {
+        fail("reason=audio_hda_off_arena_reserved");
+    }
+    pass(
+        "audio_hda=off function=attached msi=disabled rings=stopped interrupts=disabled arena=unreserved",
+    );
 }
 
 #[cfg(feature = "neo-test-ps2-keyboard")]
@@ -50016,7 +50719,8 @@ fn cap_graph_two_cpu_grant_leg() -> Result<(), &'static str> {
 /// and no IVRS by default (`dma_isolation_none`); `-device intel-iommu` adds a
 /// DMAR (`_dmar`, and without `vtd` built that is an IOMMU we don't drive);
 /// `-device amd-iommu` adds an IVRS (`_ivrs`). The notice is raised exactly
-/// when the machine has no IOMMU.
+/// when the arena alone is allowed: no IOMMU, or one this kernel does not
+/// drive (J.c., 2026-12-05).
 #[cfg(any(
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
@@ -50046,7 +50750,8 @@ fn run_dma_isolation() -> ! {
     );
     // Every glyph of the notice's line was drawn on the progress console,
     // as recorded by the console write itself (review 488: not just that the
-    // console was on). Built in `_none`, the only case with a notice.
+    // console was on). All three cells now raise the notice, and all three
+    // build the progress console.
     let on_console = dma_isolation::notice_on_progress_console();
     serial_println!(
         "[ kernel ] dma-isolation scenario: notice_on_progress_console={}",

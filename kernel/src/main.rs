@@ -862,6 +862,16 @@ extern "C" fn _kernel_start() -> ! {
     #[cfg(feature = "rtl8125")]
     drivers::net::rtl8125::init();
 
+    // The HD Audio controller (OT-126 rung 1A): after VT-d and the
+    // machine-wide isolation decision (`dma_isolation::init` above). Proven
+    // remapping to the DMA arena where the machine has an IOMMU we drive, the
+    // arena alone where it has none or one we don't drive, and otherwise no
+    // DMA at all, with bus mastering left off. Off => not compiled.
+    // (`neo-test-audio-hda-admit-fail` calls `init` itself, with a failure
+    // injected first.)
+    #[cfg(all(feature = "audio-hda", not(feature = "neo-test-audio-hda-admit-fail")))]
+    drivers::audio::hda::init();
+
     // I-14(c) for the iGPU (Slice-4 AAG bounce, 2026-08-01). The Intel accel
     // driver is a real bus-mastering DMA master, so its containment must be a
     // hardware fact BEFORE the probe runs — `accel::init()` is reached later
@@ -918,6 +928,10 @@ extern "C" fn _kernel_start() -> ! {
     // ports and enumerates devices that connect after the boot scan.
     #[cfg(feature = "usb-hotplug")]
     drivers::usb::start_port_service();
+    // The HD Audio controller's service thread (re-enables its interrupts
+    // once per tick; quarantines it on a storm).
+    #[cfg(feature = "audio-hda")]
+    drivers::audio::hda::start_service();
     // The touchpad's service thread (drains the report on each interrupt).
     #[cfg(feature = "i2c-hid-touchpad")]
     drivers::i2c_hid::touchpad::start_service();
