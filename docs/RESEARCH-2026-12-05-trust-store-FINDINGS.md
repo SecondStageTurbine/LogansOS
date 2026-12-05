@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # The public trust store, and how it stays current
 
-**Status:** sections 1-5 of 8 delivered; sections 6-8 follow.
+**Status:** sections 1-6 of 8 delivered; sections 7-8 follow.
 
 **Scope:** research only, per relay 559. This document answers what root list
 LogansOS should carry, how it stays current without an update service, what
@@ -923,5 +923,180 @@ app-model and Arthur-safety documents above]
   `docs/THINK-2026-12-04-arthur-acts.md:595-643`
 - Capability examples: `userland/libneo/src/lib.rs:734`, `:2038`;
   `kernel/src/sched/net_dial_cap_logic.rs:14-21`
+
+## 6. The ladder, in our units
+
+### 6.0 Units and ordering
+
+**Dependency depth** is the longest prerequisite chain, counting rungs. **Cycles** is
+the expected number of build, gate, diagnose loops, not a schedule. **Gates** names
+which gate kinds apply: host tests, the QEMU scenario, the close-gate, the four-shard
+workflow gate where the change is kernel-touching or otherwise gated, and the
+bare-metal run where the claim needs hardware. **Uncertainty** is low, medium, or high
+with the named unknown. **Parallelism** names what can run at once. No human-labour
+time is used. [S: CLAUDE.md, the no-human-time rule]
+
+The order is driven by one rule: **the store is useless until the clock is
+trustworthy**, because every certificate's validity (and every distrust date) is
+compared against it. The ladder therefore puts the clock beside the minimal store,
+not after the update machinery.
+
+### 6.1 Rung 0 - the store generator (host only)
+
+**What it delivers.** A build-time generator that reads a pinned `certdata.txt` and
+emits the store format: trust anchors, per-root trust bits, distrust-after dates,
+name constraints, a version, and a build date. Host tests pin the parse with hand-laid
+fixtures (a root, a root with a distrust date, a root with a constraint, a root
+without the websites bit). Nothing in the TLS path changes yet. [S: sections 1.1, 2.5]
+
+- Dependency depth: 0.
+- Cycles: 1 to 2.
+- Gates: host tests only.
+- Uncertainty: low. The data format is pinned; the unknown is how to represent the
+  dates and constraints in our store, which is a design choice.
+- Parallelism: can run beside rung 7 and the Settings work.
+- Hardware: none.
+
+### 6.2 Rung 1 - the minimal store in TLS
+
+**What it delivers.** A `RootCertStore` loaded from the generated store instead of
+the phase-4 test root, and a real handshake against a known public host in the QEMU
+fixture. The clock is still the fixed test time at this rung, so the claim is scoped
+to "the anchors load and a chain validates", not "production TLS works". [S:
+`userland/libneo/src/tls.rs:27`, `userland/fetch-broker/src/main.rs:53-55`]
+
+- Dependency depth: 1.
+- Cycles: 1 to 2.
+- Gates: host tests; the QEMU hermetic fixture; the close-gate.
+- Uncertainty: low to medium. The unknown is the certificate fixtures and whether the
+  generated anchors reproduce the chains the test expects.
+- Parallelism: after rung 0; independent of the Settings work.
+- Hardware: none.
+
+### 6.3 Rung 2 - the trusted clock
+
+**What it delivers.** A `TimeProvider` that returns `CLOCK_REALTIME` only when
+`SYS_CLOCK_REALTIME_STATUS` says the clock is confirmed UTC, and `None` otherwise;
+the fixed 2026 time becomes a test-only feature, not the production path. Section 7
+is the design. [S: the `rtc-offset` model and the rustls `TimeProvider` contract]
+
+- Dependency depth: 1.
+- Cycles: 1 to 2.
+- Gates: host tests (confirmed, unconfirmed, status `ENOSYS`); the QEMU scenario; the
+  close-gate.
+- Uncertainty: medium. The unknown is the target's RTC: a dead battery or a VM that
+  never seeds it leaves the clock unconfirmed, and the OS then has no usable time
+  until the owner acts.
+- Parallelism: after rung 1's anchors load; it can be built beside rung 1 but must
+  land before rung 3's dates are meaningful.
+- Hardware: none for the gate; the Zenbook RTC proof is a hardware check.
+
+### 6.4 Rung 3 - distrust dates and name constraints
+
+**What it delivers.** The store fields from rung 0 are enforced: a custom
+`ServerCertVerifier` that builds a webpki path and applies a SPKI-keyed
+`distrust_after` table, with the anchor's `name_constraints` enforced by webpki
+itself. Tests cover before/after the boundary, a cross-signed key, a constrained
+private root, and an email-only root refused for TLS. [S: section 4.3]
+
+- Dependency depth: 3 (rungs 0, 1, 2).
+- Cycles: 2 to 3.
+- Gates: host tests; the QEMU fixture; the close-gate.
+- Uncertainty: medium to high. The unknown is the boundary behaviour: a certificate
+  issued exactly at the distrust instant, and the same key under two roots.
+- Parallelism: after rungs 1 and 2; independent of rung 4.
+- Hardware: none.
+
+### 6.5 Rung 4 - store expiry and the refusal mode
+
+**What it delivers.** The store carries `not_after`; the OS warns at a soft
+threshold and refuses new connections at a hard one, with an owner override. The
+Settings view shows the store version, age, and last install. The check uses the
+trusted clock; when the clock is unconfirmed the error says "clock", not "store".
+[S: section 2.3]
+
+- Dependency depth: 3 (rungs 0, 2, and the Settings status view).
+- Cycles: 1 to 2.
+- Gates: host tests for the thresholds; a QEMU scenario that sets the store date and
+  observes the warning/refusal; the close-gate.
+- Uncertainty: low to medium. The unknown is the policy numbers, not the mechanism.
+- Parallelism: after rung 2; can run beside rung 3.
+- Hardware: none.
+
+### 6.6 Rung 5 - the signed store update
+
+**What it delivers.** The store as a signed file with a monotone version, an epoch,
+`built_at`, `not_after`, and a detached signature; an install path that verifies the
+signature against a key pinned in the image, refuses a rollback, writes the base
+store, and logs the version and hash. It depends on the signed-admission work
+(OT-129 rung 2b) for the key and the admission rules; if that is not ready, the rung
+waits, and the store is rebuilt with the image (option A). [S: section 2.3; the OT-129
+decision]
+
+- Dependency depth: 4 (rungs 0, 2, 4, and OT-129 2b).
+- Cycles: 2 to 3.
+- Gates: host tests for the signature, version, and rollback; a QEMU scenario that
+  installs a signed file and rejects a stale or forged one; the close-gate; an AAG
+  read because it is a trust-root update path.
+- Uncertainty: medium. The unknown is the signing-key and admission integration, not
+  the format.
+- Parallelism: after rung 4; the key work is shared with the update system.
+- Hardware: none.
+
+### 6.7 Rung 6 - the owner's private roots
+
+**What it delivers.** The `TrustStoreCap`, the owner store, the Settings add/remove/
+show flow, the fingerprint confirm, and the NAL1 records. It uses the verifier from
+rung 3, so a private root can be name-constrained and distrusted like any other. [S:
+section 5]
+
+- Dependency depth: 3 (rungs 1, 3, and the Settings app).
+- Cycles: 2 to 3.
+- Gates: host tests for the store format and the cap; a QEMU scenario that adds a
+  constrained private root, connects to a fixture server, removes it, and observes
+  the refusal; the close-gate; an AAG read for the capability.
+- Uncertainty: medium. The unknown is the confirm UI and how much of the chain view
+  is worth building.
+- Parallelism: after rung 3; beside rung 5.
+- Hardware: none.
+
+### 6.8 Rung 7 - revocation (optional, later)
+
+**What it delivers.** A small signed emergency list (OneCRL-shaped) for revoked
+intermediates and high-profile serials, checked before the handshake; or a
+CRLite-shaped filter if a pipeline exists. It is not required for the first useful
+store, and it should not be claimed until it is enforced. [S: section 3.5]
+
+- Dependency depth: 4 (rungs 0, 1, 2, and the signed update path).
+- Cycles: 2 to 3.
+- Gates: host tests; the QEMU scenario; the close-gate.
+- Uncertainty: high. The unknown is the data source and its freshness.
+- Parallelism: after rung 5; independent of rung 6.
+- Hardware: none.
+
+### 6.9 Summary
+
+| Rung | Depends on | Depth | Cycles | Gates | Uncertainty | Hardware |
+|---|---|---|---|---|---|---|
+| 0 - store generator | - | 0 | 1-2 | host | Low | none |
+| 1 - minimal store | 0 | 1 | 1-2 | host, QEMU, close-gate | Low-medium | none |
+| 2 - trusted clock | 0 (and 1 for use) | 1 | 1-2 | host, QEMU, close-gate | Medium | none |
+| 3 - dates and constraints | 0, 1, 2 | 3 | 2-3 | host, QEMU, close-gate | Medium-high | none |
+| 4 - store expiry | 0, 2 | 3 | 1-2 | host, QEMU, close-gate | Low-medium | none |
+| 5 - signed update | 0, 2, 4, OT-129 2b | 4 | 2-3 | host, QEMU, close-gate, AAG | Medium | none |
+| 6 - private roots | 1, 3, Settings | 3 | 2-3 | host, QEMU, close-gate, AAG | Medium | none |
+| 7 - revocation | 0, 1, 2, 5 | 4 | 2-3 | host, QEMU, close-gate | High | none |
+
+**The critical path** is 0 -> 1 -> 2 -> 3 -> 4 -> 5, with 6 branching after 3 and 7
+off the critical path. Rungs 0-4 are all host-and-QEMU work; none needs hardware.
+Rung 2 is the one that can surprise on the target: an unconfirmed RTC makes every
+date check unusable, and the fix may be a hardware or firmware matter rather than
+code.
+
+**Not on the ladder:** the platform verifier (no platform), full CRL sets (section
+3.5), live OCSP (the ecosystem is leaving it), the CRLite pipeline (a project, not a
+rung), client certificates and S/MIME (different products), and the browser's own
+store (the browser can share this store later, but its needs are not this ladder's
+driver).
 
 <!-- APPEND-HERE -->
