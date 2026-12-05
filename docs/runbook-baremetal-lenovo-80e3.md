@@ -176,7 +176,7 @@ no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.
 | Line | Normal | If it goes wrong | Bank |
 |---|---|---|---|
 | `audio-hda: controller 1022:780d ... at 00:14.2` | The FCH controller | `is not a supported controller, not bound` names what was found instead | A3 |
-| `audio-hda: snoop 0x42=0x.. (was 0x..) set, read back` | Low three bits read `010` | `did not read back`, then a `refused ... snoop-not-set` line: no DMA was started | A1 |
+| `audio-hda: snoop 0x42=0x.. (was 0x..) set, read back` | Low three bits read `010` | `did not read back`, then `dma=refused (snoop-not-set) ... rings=never-started`: no DMA was started | A1 |
 | `dma-isolation: ... no-iommu ...` | The platform notice | Missing: photograph the early lines | |
 | `audio-hda: codec cad=0 14f1510f ssid=17aa:....` | The Conexant CX20751/2 | Only an HDMI codec, or none: A2/A3. The `ssid` is new evidence for us: record it | A2, A3 |
 | `audio-hda: w .. caps=.. pin=.. cfg=.. conn=[..]` | One line per widget: the real graph | Photograph all of them on the first run; they replace the research shape in the host fixture | A4 |
