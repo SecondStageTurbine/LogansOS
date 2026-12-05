@@ -127,6 +127,39 @@ fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
     unsafe { core::ptr::write_volatile((base.as_u64() + offset as u64) as *mut u32, value) }
 }
 
+/// The operational registers, for the bring-up sequence in `ehci_logic`.
+struct Mmio(VirtAddr);
+
+impl logic::OpRegs for Mmio {
+    fn read(&mut self, offset: usize) -> u32 {
+        mmio_read32(self.0, offset)
+    }
+    fn write(&mut self, offset: usize, value: u32) {
+        mmio_write32(self.0, offset, value)
+    }
+    fn wait(&mut self, ms: u64, offset: usize, mask: u32, want: u32) -> bool {
+        let op = self.0;
+        wait_ms(ms, || mmio_read32(op, offset) & mask == want)
+    }
+    fn delay(&mut self, ms: u64) {
+        spin_ms(ms)
+    }
+}
+
+/// Log a refused bring-up with the registers as it left them, and return
+/// the refusal.
+fn refusal(regs: &mut Mmio, f: logic::StartFailure) -> &'static str {
+    use logic::OpRegs;
+    crate::serial_println!(
+        "ehci: bring-up refused at {:?}: cmd={:#x} sts={:#x} halted={}",
+        f.step,
+        regs.read(logic::OP_USBCMD),
+        regs.read(logic::OP_USBSTS),
+        f.halted
+    );
+    f.message()
+}
+
 fn dma_read32(buf: &DmaBuffer, offset: usize) -> u32 {
     debug_assert!(offset + 4 <= buf.len());
     // SAFETY: `buf` is an exclusively owned arena page and `offset + 4` is
@@ -258,20 +291,10 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
     legacy_handoff(dev, hcc.eecp);
 
     let op = base + caplength as u64;
-    // Halt, then reset (EHCI requires a halted controller before HCRESET).
-    let cmd = mmio_read32(op, logic::OP_USBCMD);
-    mmio_write32(op, logic::OP_USBCMD, cmd & !logic::CMD_RS);
-    if !wait_ms(logic::HALT_TIMEOUT_MS, || {
-        mmio_read32(op, logic::OP_USBSTS) & logic::STS_HCH != 0
-    }) {
-        return Err("controller would not halt");
-    }
-    mmio_write32(op, logic::OP_USBCMD, logic::CMD_HCRESET);
-    if !wait_ms(250, || {
-        mmio_read32(op, logic::OP_USBCMD) & logic::CMD_HCRESET == 0
-    }) {
-        return Err("controller reset timed out");
-    }
+    let mut regs = Mmio(op);
+    // Halt, then reset; a reset leaves the controller halted, so the `?`
+    // refusals below (arena pages) never leave it running.
+    logic::halt_and_reset(&mut regs).map_err(|f| refusal(&mut regs, f))?;
 
     // The periodic schedule: 1024 entries, every one at the dummy QH (E1).
     let (dummy, dummy_addr) = arena_page()?;
@@ -337,22 +360,9 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
         lo(seg, frame_list_addr.phys()),
     );
     mmio_write32(op, logic::OP_ASYNCLISTADDR, head_lo);
-    // Run, 1024-entry frame list, threshold one frame; then both schedules,
-    // each confirmed by its status bit before going on (trap E5).
-    mmio_write32(op, logic::OP_USBCMD, logic::CMD_ITC_8 | logic::CMD_RS);
-    if !wait_ms(logic::HALT_TIMEOUT_MS, || {
-        mmio_read32(op, logic::OP_USBSTS) & logic::STS_HCH == 0
-    }) {
-        return Err("controller would not run");
-    }
-    let cmd = mmio_read32(op, logic::OP_USBCMD);
-    mmio_write32(op, logic::OP_USBCMD, cmd | logic::CMD_ASE | logic::CMD_PSE);
-    if !wait_ms(logic::HALT_TIMEOUT_MS, || {
-        let sts = mmio_read32(op, logic::OP_USBSTS);
-        sts & logic::STS_ASS != 0 && sts & logic::STS_PSS != 0
-    }) {
-        return Err("schedules would not start");
-    }
+    // Run, then both schedules, each confirmed (trap E5). A failure stops
+    // the controller again: a refused bring-up never leaves it running.
+    logic::start(&mut regs).map_err(|f| refusal(&mut regs, f))?;
     // Route every port to this controller (trap E7: no companion to hand
     // anything to when N_CC = 0).
     mmio_write32(op, logic::OP_CONFIGFLAG, logic::CONFIGFLAG_CF);
@@ -851,31 +861,24 @@ fn port_scan(ctrl: usize) {
             );
             continue;
         }
-        // Reset: PR on (PE off), hold, PR off, wait for it to read back 0.
-        mmio_write32(
-            op,
-            logic::op_portsc(port),
-            logic::portsc_write(v, logic::PS_PR, logic::PS_PE, logic::PS_CHANGE_MASK),
-        );
-        spin_ms(logic::PORT_RESET_MS);
-        let v = mmio_read32(op, logic::op_portsc(port));
-        mmio_write32(
-            op,
-            logic::op_portsc(port),
-            logic::portsc_write(v, 0, logic::PS_PR, 0),
-        );
-        let _ = wait_ms(10, || {
-            mmio_read32(op, logic::op_portsc(port)) & logic::PS_PR == 0
-        });
-        spin_ms(10); // reset recovery (USB 2.0 §7.1.7.5: 10 ms)
-        let v = mmio_read32(op, logic::op_portsc(port));
-        if logic::port_state(v) != logic::PortState::Enabled {
-            crate::serial_println!(
-                "ehci: controller {} port {} full-speed device: no companion controller - not driven",
-                ctrl,
-                port
-            );
-            continue;
+        match logic::reset_port(&mut Mmio(op), port) {
+            logic::PortReset::Enabled => {}
+            logic::PortReset::NotEnabled => {
+                crate::serial_println!(
+                    "ehci: controller {} port {} full-speed device: no companion controller - not driven",
+                    ctrl,
+                    port
+                );
+                continue;
+            }
+            logic::PortReset::Stuck => {
+                crate::serial_println!(
+                    "ehci: controller {} port {} reset did not complete (PR stuck) - not driven",
+                    ctrl,
+                    port
+                );
+                continue;
+            }
         }
         if let Err(reason) = enumerate(ctrl, port) {
             crate::serial_println!(
@@ -952,7 +955,7 @@ fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
         product_id
     );
     // An unclaimed device keeps its idle control queue linked (E1 does not
-    // unlink: that needs the async-advance doorbell); it costs two arena
+    // unlink: that needs the async-advance doorbell, trap E10); it costs two arena
     // pages and nothing runs on it.
     let _ = super::offer_device(device, super::host::Claimed::Ehci(dev));
     Ok(())

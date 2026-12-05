@@ -418,3 +418,155 @@ pub const HALT_TIMEOUT_MS: u64 = 20;
 pub const fn host_slot_id(controller: u8, address: u8) -> u8 {
     0x80 | ((controller & 1) << 6) | (address & 0x3f)
 }
+
+// --- Bring-up sequence (trap E5, and the failure state) ------------------------
+
+/// HCRESET must clear itself within this long.
+pub const RESET_TIMEOUT_MS: u64 = 250;
+/// PORTSC.PR must read back 0 within this long after software writes it 0
+/// (USB 2.0 root ports: 2 ms; we allow five times that).
+pub const PORT_RESET_CLEAR_MS: u64 = 10;
+/// Reset recovery before the first transfer (USB 2.0 §7.1.7.5).
+pub const PORT_RESET_RECOVERY_MS: u64 = 10;
+
+/// The operational registers the bring-up sequence touches, plus a bounded
+/// wait and a delay. The kernel implements it over MMIO and the TSC; the host
+/// KATs over a scripted controller, so every failure point is tested.
+pub trait OpRegs {
+    fn read(&mut self, offset: usize) -> u32;
+    fn write(&mut self, offset: usize, value: u32);
+    /// Poll until `read(offset) & mask == want`, for at most `ms`; true once
+    /// it held.
+    fn wait(&mut self, ms: u64, offset: usize, mask: u32, want: u32) -> bool;
+    fn delay(&mut self, ms: u64);
+}
+
+/// The bring-up step that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartStep {
+    /// HCHalted never followed RS = 0, before the reset.
+    Halt,
+    /// HCRESET never cleared itself.
+    Reset,
+    /// HCHalted never cleared after RS = 1.
+    Run,
+    /// ASS and PSS never both followed ASE and PSE.
+    Schedules,
+}
+
+/// A failed bring-up: the step, and whether the controller was then
+/// confirmed halted (RS, ASE and PSE clear and HCHalted read back set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartFailure {
+    pub step: StartStep,
+    pub halted: bool,
+}
+
+impl StartFailure {
+    /// The refusal the driver returns, naming the step and the state it
+    /// left the controller in.
+    pub const fn message(self) -> &'static str {
+        match (self.step, self.halted) {
+            (StartStep::Halt, _) => "controller would not halt",
+            (StartStep::Reset, true) => "controller reset timed out; left halted",
+            (StartStep::Reset, false) => "controller reset timed out; halt not confirmed",
+            (StartStep::Run, true) => "controller would not run; left halted",
+            (StartStep::Run, false) => "controller would not run; halt not confirmed",
+            (StartStep::Schedules, true) => "schedules would not start; left halted",
+            (StartStep::Schedules, false) => "schedules would not start; halt not confirmed",
+        }
+    }
+}
+
+/// Stop the controller: clear RS, ASE and PSE in one write (the other
+/// command bits kept), then wait, bounded, for HCHalted. True once it is
+/// confirmed halted.
+pub fn stop<R: OpRegs>(r: &mut R) -> bool {
+    let cmd = r.read(OP_USBCMD);
+    r.write(OP_USBCMD, cmd & !(CMD_RS | CMD_ASE | CMD_PSE));
+    r.wait(HALT_TIMEOUT_MS, OP_USBSTS, STS_HCH, STS_HCH)
+}
+
+/// Halt, then reset (EHCI requires a halted controller before HCRESET). A
+/// reset leaves the controller halted with every schedule off.
+pub fn halt_and_reset<R: OpRegs>(r: &mut R) -> Result<(), StartFailure> {
+    if !stop(r) {
+        return Err(StartFailure {
+            step: StartStep::Halt,
+            halted: false,
+        });
+    }
+    r.write(OP_USBCMD, CMD_HCRESET);
+    if !r.wait(RESET_TIMEOUT_MS, OP_USBCMD, CMD_HCRESET, 0) {
+        let halted = stop(r);
+        return Err(StartFailure {
+            step: StartStep::Reset,
+            halted,
+        });
+    }
+    Ok(())
+}
+
+/// Run, then both schedules, each confirmed by its status bit before going
+/// on (trap E5). The lists and their base registers must already be valid.
+/// Any failure stops the controller again before returning, so a refused
+/// bring-up never leaves it running.
+pub fn start<R: OpRegs>(r: &mut R) -> Result<(), StartFailure> {
+    // Run, 1024-entry frame list, threshold one frame.
+    r.write(OP_USBCMD, CMD_ITC_8 | CMD_RS);
+    if !r.wait(HALT_TIMEOUT_MS, OP_USBSTS, STS_HCH, 0) {
+        let halted = stop(r);
+        return Err(StartFailure {
+            step: StartStep::Run,
+            halted,
+        });
+    }
+    let cmd = r.read(OP_USBCMD);
+    r.write(OP_USBCMD, cmd | CMD_ASE | CMD_PSE);
+    if !r.wait(
+        HALT_TIMEOUT_MS,
+        OP_USBSTS,
+        STS_ASS | STS_PSS,
+        STS_ASS | STS_PSS,
+    ) {
+        let halted = stop(r);
+        return Err(StartFailure {
+            step: StartStep::Schedules,
+            halted,
+        });
+    }
+    Ok(())
+}
+
+/// How a root-port reset ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortReset {
+    /// The port came out enabled: a high-speed device.
+    Enabled,
+    /// The reset completed but the port stayed disabled: a full-speed device,
+    /// which only a companion controller could drive.
+    NotEnabled,
+    /// PR never read back 0: the reset did not complete, so the port is
+    /// skipped, never enumerated.
+    Stuck,
+}
+
+/// Reset root port `port`: PR on (PE off, the change bits cleared), hold,
+/// PR off, confirm PR reads 0, recover, then read the port's state.
+pub fn reset_port<R: OpRegs>(r: &mut R, port: u8) -> PortReset {
+    let reg = op_portsc(port);
+    let v = r.read(reg);
+    r.write(reg, portsc_write(v, PS_PR, PS_PE, PS_CHANGE_MASK));
+    r.delay(PORT_RESET_MS);
+    let v = r.read(reg);
+    r.write(reg, portsc_write(v, 0, PS_PR, 0));
+    if !r.wait(PORT_RESET_CLEAR_MS, reg, PS_PR, 0) {
+        return PortReset::Stuck;
+    }
+    r.delay(PORT_RESET_RECOVERY_MS);
+    if port_state(r.read(reg)) == PortState::Enabled {
+        PortReset::Enabled
+    } else {
+        PortReset::NotEnabled
+    }
+}
