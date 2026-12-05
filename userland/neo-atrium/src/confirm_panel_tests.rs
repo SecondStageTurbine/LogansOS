@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
-//! KATs for the confirm panel (OT-127 I1c). The 1080p geometry is derived by
+//! KATs for the confirm panel (OT-127 I1c), drawing Seat L's
+//! `arthur_view_core::confirm::ConfirmView`. The 1080p geometry is derived by
 //! hand from the module's constants:
 //! - panel = ((1920 − 760)/2, (1080 − 360)/2) = (580, 360), 760 × 360;
 //! - Cancel = (580 + 760 − 32 − 140, 360 + 280) = (1168, 640), 140 × 44;
 //! - Confirm = (1168 − 16 − 140, 640) = (1012, 640), 140 × 44;
 //! - side-by-side row i = (580 + 24, 360 + 84 + 36·i), 712 × 30.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use arthur_view_core::confirm::{Act, ConfirmView, Field, Reason, Source};
+
 use crate::confirm_panel::{
-    Button, CANCEL, CONFIRM, Field, Geometry, HINTS, Outcome, PanelKey, Reason, Source, View,
-    done_line, key, paint,
+    Button, CANCEL, CONFIRM, Geometry, HINTS, Outcome, PanelKey, View, done_line, key, paint,
+    source_words,
 };
 use crate::layout::Rect;
 
@@ -36,51 +40,46 @@ fn room() -> Vec<u32> {
     px
 }
 
-/// The THINK's example: the owner said $40, the act is about to pay $45.
-const PAY: [Field<'static>; 3] = [
+fn field(name: &'static str, said: Option<&str>, about_to: &str) -> Field {
     Field {
-        label: "Amount",
-        noun: "amount",
-        value: "$45.00",
-        said: Some("$40"),
-    },
-    Field {
-        label: "To",
-        noun: "recipient",
-        value: "Ada",
-        said: None,
-    },
-    Field {
-        label: "For",
-        noun: "invoice",
-        value: "invoice 1043",
-        said: None,
-    },
-];
-
-fn mismatch(focus: Button) -> View<'static> {
-    View {
-        act: "Pay",
-        fields: &PAY,
-        reason: Reason::Mismatch,
-        focus,
+        name,
+        said: said.map(String::from),
+        about_to: String::from(about_to),
     }
 }
 
-const PAY_PLAIN: [Field<'static>; 2] = [
-    Field {
-        label: "Amount",
-        noun: "amount",
-        value: "$45.00",
-        said: None,
-    },
-    Field {
-        label: "To",
-        noun: "recipient",
-        value: "Ada",
-        said: None,
-    },
-];
+/// Seat L's A5.1 example: the owner said 40.00 USD to Ada, the act is about to
+/// pay 45.00 USD to Ada for invoice 1182 (an item he didn't name).
+fn pay_mismatch() -> ConfirmView {
+    ConfirmView::for_fields(
+        Act::Pay,
+        vec![
+            field("amount", Some("40.00 USD"), "45.00 USD"),
+            field("payee", Some("Ada"), "Ada"),
+            field("item", None, "invoice 1182"),
+        ],
+    )
+    .expect("two fields differ")
+}
+
+fn pay_with(reason: Reason) -> ConfirmView {
+    ConfirmView {
+        act: Act::Pay,
+        fields: vec![
+            field("amount", None, "45.00 USD"),
+            field("payee", None, "Ada"),
+        ],
+        reason,
+    }
+}
+
+fn view(c: &ConfirmView, focus: Button) -> View<'_> {
+    View {
+        confirm: c,
+        working_on: "tidy my downloads",
+        focus,
+    }
+}
 
 fn geometry() -> Geometry {
     Geometry::new(SCREEN).expect("1080p holds the confirm")
@@ -100,69 +99,66 @@ fn the_panel_is_centred_with_cancel_at_the_right() {
 
 #[test]
 fn the_act_reads_as_a_field_table() {
+    let c = pay_mismatch();
     assert_eq!(
-        mismatch(Button::Cancel).act_line(),
-        "Pay \u{b7} Amount $45.00 \u{b7} To Ada \u{b7} For invoice 1043"
+        view(&c, Button::Cancel).act_line(),
+        "Pay \u{b7} Amount 45.00 USD \u{b7} Payee Ada \u{b7} Item invoice 1182"
     );
 }
 
 #[test]
 fn a_mismatch_is_shown_side_by_side_with_one_reason_per_field() {
-    let v = mismatch(Button::Cancel);
+    let c = pay_mismatch();
+    let v = view(&c, Button::Cancel);
     let rows: Vec<_> = v.mismatches().map(|f| v.said_line(f)).collect();
-    assert_eq!(rows, vec!["You said $40 \u{b7} About to pay $45.00"]);
-    assert_eq!(v.reason_lines(), vec!["The amount isn't what you said."]);
-    let two = [
-        PAY[0],
-        Field {
-            said: Some("Bob"),
-            ..PAY[1]
-        },
-    ];
-    let v2 = View {
-        fields: &two,
-        ..mismatch(Button::Cancel)
-    };
     assert_eq!(
-        v2.reason_lines(),
+        rows,
+        vec![
+            "You said 40.00 USD \u{b7} About to pay 45.00 USD",
+            "Not in what you said \u{b7} About to pay invoice 1182"
+        ]
+    );
+    assert_eq!(
+        v.reason_lines(),
         vec![
             "The amount isn't what you said.",
-            "The recipient isn't what you said."
+            "The item wasn't in what you said."
         ]
     );
 }
 
 #[test]
-fn own_initiative_and_untrusted_have_no_you_said_column() {
-    let a = View {
-        act: "Pay",
-        fields: &PAY_PLAIN,
-        reason: Reason::OwnInitiative {
-            intent: "tidy my downloads",
-        },
-        focus: Button::Cancel,
-    };
-    assert_eq!(a.mismatches().count(), 0);
+fn not_named_and_not_from_owner_have_no_you_said_column() {
+    let a = pay_with(Reason::NotNamed);
+    let v = view(&a, Button::Cancel);
+    assert_eq!(v.mismatches().count(), 0);
     assert_eq!(
-        a.reason_lines(),
+        v.reason_lines(),
         vec!["Arthur reached this on its own while working on \u{201c}tidy my downloads\u{201d}."]
     );
-    let c = View {
-        reason: Reason::Untrusted {
-            source: Source::Page,
-        },
-        ..a
+    let bare = View {
+        working_on: "",
+        ..v
     };
+    assert_eq!(bare.reason_lines(), vec!["Arthur reached this on its own."]);
+    let c = pay_with(Reason::NotFromOwner(Source::Page));
+    let v = view(&c, Button::Cancel);
+    assert_eq!(v.mismatches().count(), 0);
     assert_eq!(
-        c.reason_lines(),
+        v.reason_lines(),
         vec!["This didn't start from you: it came from text on a web page."]
     );
     for (s, words) in [
-        (Source::File, "a file"),
-        (Source::Message, "a message"),
-        (Source::Memory, "Arthur's memory"),
+        (Source::File, "it came from a file"),
+        (Source::Message, "it came from a message"),
+        (Source::Memory, "it came from Arthur's memory"),
+        (Source::NoTurn, "you haven't asked for anything just now"),
+        (
+            Source::StaleTurn,
+            "it comes from a request of yours that has already finished",
+        ),
     ] {
-        assert_eq!(s.words(), words);
+        assert_eq!(source_words(s), words);
     }
 }
 
@@ -224,7 +220,8 @@ fn painted(v: &View<'_>, clips: &[Rect]) -> Vec<u32> {
 
 #[test]
 fn a_damage_repaint_matches_a_full_paint() {
-    let v = mismatch(Button::Confirm);
+    let c = pay_mismatch();
+    let v = view(&c, Button::Confirm);
     let full = painted(&v, &[SCREEN]);
     let tiles: Vec<Rect> = (0..4)
         .flat_map(|j| (0..4).map(move |i| Rect::new(i * 480, j * 270, 480, 270)))
@@ -239,7 +236,8 @@ fn a_damage_repaint_matches_a_full_paint() {
 
 #[test]
 fn the_room_behind_is_dimmed() {
-    let out = painted(&mismatch(Button::Cancel), &[SCREEN]);
+    let c = pay_mismatch();
+    let out = painted(&view(&c, Button::Cancel), &[SCREEN]);
     let room = room();
     let luma = |c: u32| ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
     for (x, y) in [(10, 10), (1900, 1070), (300, 700)] {
@@ -258,15 +256,10 @@ fn a_mismatched_field_is_outlined_as_denied() {
         let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
         r > g + 80 && b > g + 80
     };
-    let with = painted(&mismatch(Button::Cancel), &[SCREEN])[459 * W + 604];
-    let without = painted(
-        &View {
-            fields: &PAY_PLAIN,
-            reason: Reason::OwnInitiative { intent: "x" },
-            ..mismatch(Button::Cancel)
-        },
-        &[SCREEN],
-    )[459 * W + 604];
+    let c = pay_mismatch();
+    let with = painted(&view(&c, Button::Cancel), &[SCREEN])[459 * W + 604];
+    let n = pay_with(Reason::NotNamed);
+    let without = painted(&view(&n, Button::Cancel), &[SCREEN])[459 * W + 604];
     assert!(magenta(with), "{with:06x}");
     assert!(!magenta(without), "{without:06x}");
 }
@@ -275,7 +268,8 @@ fn a_mismatched_field_is_outlined_as_denied() {
 /// clear of its word.
 #[test]
 fn the_focused_button_is_lit() {
-    let at = |f: Button| painted(&mismatch(f), &[SCREEN])[646 * W + 1175];
+    let c = pay_mismatch();
+    let at = |f: Button| painted(&view(&c, f), &[SCREEN])[646 * W + 1175];
     let focused = at(Button::Cancel);
     let other = at(Button::Confirm);
     assert!(
@@ -285,7 +279,7 @@ fn the_focused_button_is_lit() {
 }
 
 /// `NEO_ATRIUM_CONFIRM_PREVIEW=out.ppm cargo test -p neo-atrium --lib --
-/// --ignored confirm_preview`: the THINK's $40/$45 example over the desktop.
+/// --ignored confirm_preview`: Seat L's A5.1 example over the desktop.
 #[test]
 #[ignore = "host preview: writes a PPM only when NEO_ATRIUM_CONFIRM_PREVIEW is set"]
 fn confirm_preview() {
@@ -302,7 +296,7 @@ fn confirm_preview() {
         SCREEN,
         &room,
         W,
-        &mismatch(Button::Cancel),
+        &view(&pay_mismatch(), Button::Cancel),
         &geometry(),
         SCREEN,
     );
