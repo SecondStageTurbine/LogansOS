@@ -132,7 +132,7 @@ Dispatch the next the moment the previous lands:
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
-| #171 | OT-123 machine-wide device-isolation state (Seat K) | `b99b0336` | **Cleared** (Atlas 505, Chad 506). Lands when its full tier (run 47461660845) is green; before #157. |
+| #171 | OT-123 machine-wide device-isolation state (Seat K) | `b99b0336` | **Cleared and green** (Atlas 505, Chad 506; run 47461660845). Next after the #142+#163+#175 batch. |
 | #172 | OT-131 BE211 groundwork (Seat R) | `8e0db9cf` | **Fixing** (Jarvis 511): the probe's COMMAND write must not clear PCI status bits; validate the whole embedded PNVM stream; the DMA counts as conditional until justified. Dexter 512: probe safe; the photo table needs one ambiguity fixed and three rows added. |
 | #175 | OT-131 the pinned Intel BE211 firmware (Seat R) | `e8fde2cc` | PM-verified: the SHA-256 matches the fact-check's independent fetch; full licence, provenance, nothing loads it yet. Quick tier: lands in a shared batch with #142 and #163. |
 | #176 | OT-131 BE211 DMA arena and VT-d domain design (docs, Seat R) | (docs) | **Relay 513** (Depak). A third arena, `wifi_arena` (8 MiB), with its own domain, copying the graphics pattern. |
