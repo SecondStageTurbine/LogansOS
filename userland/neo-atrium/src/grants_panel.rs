@@ -3,7 +3,9 @@
 //! docked beside the Spine (`docs/THINK-2026-12-04-interface-i1-capabilities.md`
 //! §1; the docked slot of the interface THINK §6a).
 //!
-//! Seat L owns what a grant is, what revoking does and the words of each mode.
+//! Seat L owns what a grant is, what revoking does and the words of each mode;
+//! its view model (`arthur_view_core`) feeds this one through [`Row::from_entry`]
+//! and [`Vault::from_state`].
 //! This module only draws a [`View`] of the WM's report and says which row a
 //! key or a click chose. [`revoke_target`] names the row the owner asked to
 //! revoke; the WM hands it to Seat L's `revoke()` and draws the result it gets
@@ -23,6 +25,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use arthur_view_core::{Entry, Kind, VaultState, outcome};
 use neo_text::layout::draw_line;
 use neo_text::{Canvas, Font};
 
@@ -110,6 +113,39 @@ impl Vault {
     }
 }
 
+impl Vault {
+    /// The panel's form of Seat L's `VaultState`. `local` turns the sign-in
+    /// time (wall-clock seconds) into the owner's local hour and minute; the
+    /// WM has the time zone.
+    pub fn from_state(state: VaultState, local: impl Fn(u64) -> (u8, u8)) -> Self {
+        match state {
+            VaultState::NotSetUp => Vault::NotSetUp,
+            VaultState::Locked => Vault::Locked,
+            VaultState::Unlocked { since_s } => {
+                let (hour, minute) = local(since_s);
+                Vault::Unlocked { hour, minute }
+            }
+        }
+    }
+}
+
+/// The rights lent (`FileRights` bits) in the picker's mode words: write
+/// means "read and change", read alone "read", a listing alone "list".
+pub const fn rights_words(bits: u16) -> &'static str {
+    const READ: u16 = 1 << 0;
+    const WRITE: u16 = 1 << 1;
+    const READDIR: u16 = 1 << 3;
+    if bits & WRITE != 0 {
+        "read and change"
+    } else if bits & READ != 0 {
+        "read"
+    } else if bits & READDIR != 0 {
+        "list"
+    } else {
+        "use"
+    }
+}
+
 /// How long a grant lasts (Seat L's addition 1, `scope`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -124,6 +160,18 @@ impl Scope {
             Scope::ThisRequest => "this request",
             Scope::ThisTurn => "this turn",
             Scope::Whenever => "whenever",
+        }
+    }
+}
+
+impl Scope {
+    /// Seat L's scope, or `None` for an entry that has none.
+    pub const fn from_view(s: arthur_view_core::Scope) -> Option<Self> {
+        match s {
+            arthur_view_core::Scope::ThisRequest => Some(Scope::ThisRequest),
+            arthur_view_core::Scope::ThisTurn => Some(Scope::ThisTurn),
+            arthur_view_core::Scope::Standing => Some(Scope::Whenever),
+            arthur_view_core::Scope::None => None,
         }
     }
 }
@@ -143,7 +191,23 @@ pub struct Row<'a> {
     pub cut: bool,
 }
 
-impl Row<'_> {
+impl<'a> Row<'a> {
+    /// A row from a view-model entry, if it is a grant (active or revoked)
+    /// with a scope. `context` is the second line, which the WM words (the
+    /// turn's intent, or when it was granted).
+    pub fn from_entry(entry: &'a Entry, context: &'a str) -> Option<Self> {
+        if entry.kind != Kind::Grant {
+            return None;
+        }
+        Some(Self {
+            object: &entry.path,
+            rights: rights_words(entry.rights),
+            scope: Scope::from_view(entry.scope)?,
+            context,
+            cut: entry.outcome == outcome::GRANT_REVOKED,
+        })
+    }
+
     /// The chip's words: `object · rights · scope`. The same words the chip
     /// on the tether shows.
     pub fn chip(&self) -> String {
