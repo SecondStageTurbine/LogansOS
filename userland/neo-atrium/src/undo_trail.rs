@@ -189,6 +189,25 @@ impl Trail {
     }
 }
 
+impl Trail {
+    /// How the Workfield draws this trail: each bead's look and the handle.
+    pub fn marks(&self) -> crate::workfield::Marks {
+        use crate::workfield::Mark;
+        crate::workfield::Marks {
+            beads: self
+                .beads
+                .iter()
+                .map(|b| match b.state {
+                    BeadState::Plain => Mark::Plain,
+                    BeadState::Armed => Mark::Armed,
+                    BeadState::Used => Mark::Used,
+                })
+                .collect(),
+            point: self.point,
+        }
+    }
+}
+
 /// The trail's last bead after an undo: `you undid 2 steps`.
 pub fn undid_line(n: usize) -> String {
     let mut s = String::new();

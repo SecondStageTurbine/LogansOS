@@ -257,6 +257,32 @@ fn disc_coverage(x: usize, y: usize, c: (usize, usize), r: f32) -> u32 {
     ((r + 0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
 }
 
+/// OT-127 I2 (`undo-trail`): how each bead of the trail is drawn, and where
+/// the handle is. `beads[i]` is bead `i`'s look (missing: plain); the handle
+/// stands before bead `point` (`point` = the bead count: "now", after the
+/// last). Built by `undo_trail::Trail::marks`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Marks {
+    pub beads: Vec<Mark>,
+    pub point: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mark {
+    Plain,
+    /// Can be undone: a warm shadow under the bead; dimmed while previewed
+    /// (at or after the handle).
+    Armed,
+    /// Undone: a hollow bead.
+    Used,
+}
+
+/// The undo shadow's colour (the interface THINK's warm undo light).
+const UNDO_GOLD: u32 = 0x00F2_C14E;
+/// The handle's half height, and its offset from a bead when at an end.
+const HANDLE_HALF: usize = 13;
+const HANDLE_END: usize = 18;
+
 /// Paint `wf` at `g` into `dst`, clipped to `clip` (the damage being
 /// repainted; the base under it is already there).
 pub fn paint(
@@ -266,6 +292,19 @@ pub fn paint(
     wf: &Workfield,
     g: &Geometry,
     clip: Rect,
+) {
+    paint_marked(dst, stride, screen, wf, g, clip, None);
+}
+
+/// [`paint`], with the trail drawn by `marks` (`None`: exactly [`paint`]).
+pub fn paint_marked(
+    dst: &mut [u32],
+    stride: usize,
+    screen: Rect,
+    wf: &Workfield,
+    g: &Geometry,
+    clip: Rect,
+    marks: Option<&Marks>,
 ) {
     let Some(mut font) = Font::from_bytes(neo_text::fonts::INTER_REGULAR) else {
         return;
@@ -302,14 +341,36 @@ pub fn paint(
                     } else {
                         (5.0, ELECTRIC_BLUE)
                     };
-                    blend(
-                        dst,
-                        stride,
-                        x,
-                        y,
-                        color,
-                        disc_coverage(x, y, g.bead(i, n), r),
-                    );
+                    let centre = g.bead(i, n);
+                    let mark =
+                        marks.map(|m| (m.beads.get(i).copied().unwrap_or(Mark::Plain), m.point));
+                    let cov = match mark {
+                        None | Some((Mark::Plain, _)) => disc_coverage(x, y, centre, r),
+                        Some((Mark::Armed, point)) => {
+                            blend(
+                                dst,
+                                stride,
+                                x,
+                                y,
+                                UNDO_GOLD,
+                                disc_coverage(x, y, centre, r + 6.0) * 110 / 255,
+                            );
+                            let full = disc_coverage(x, y, centre, r);
+                            if i >= point { full / 2 } else { full }
+                        }
+                        Some((Mark::Used, _)) => disc_coverage(x, y, centre, r)
+                            .saturating_sub(disc_coverage(x, y, centre, r - 1.8)),
+                    };
+                    blend(dst, stride, x, y, color, cov);
+                }
+                if let Some(m) = marks
+                    && n > 0
+                {
+                    let (hx, hy) = handle(g, n, m.point);
+                    if x + 1 >= hx && x <= hx + 1 && y + HANDLE_HALF >= hy && y <= hy + HANDLE_HALF
+                    {
+                        blend(dst, stride, x, y, LABEL_PRIMARY, 230);
+                    }
                 }
             }
         }
@@ -384,6 +445,21 @@ pub fn paint(
             trail,
         );
     }
+}
+
+/// The handle's centre column and row: halfway between the beads either side
+/// of `point`, or [`HANDLE_END`] beyond the first or last bead.
+pub fn handle(g: &Geometry, n: usize, point: usize) -> (usize, usize) {
+    let (fx, y) = g.bead(0, n);
+    let (lx, _) = g.bead(n.saturating_sub(1), n);
+    let x = if point == 0 {
+        fx.saturating_sub(HANDLE_END)
+    } else if point >= n {
+        lx + HANDLE_END
+    } else {
+        (g.bead(point - 1, n).0 + g.bead(point, n).0) / 2
+    };
+    (x, y)
 }
 
 /// Append `n` in decimal (no formatting machinery in `no_std`).
