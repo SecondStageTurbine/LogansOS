@@ -1,0 +1,45 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# Relay 561 — Audio R2A narrow re-check (Janus)
+
+**Verdict: PASS for this re-check. F1–F6 and dispatch item 7 are CLOSED under the recorded PM rulings.** This is source/host-test sign-off on the fixes, not Lenovo hardware acceptance.
+
+Reviewed only `eba97888e864bd018dba7fc0cd357fc51f718507..f43f2c6417b49dad9b3a857f1638001c0a247f11` on `claude/ot126-audio-r2a`: one commit, eight files, 899 insertions / 140 deletions. Read inherited callers only to establish the changed control flow. All file:line references below identify **f43f2c641**, not the RETURN branch's source tree. No R1B re-review or review of the separate acceptance-sheet branch.
+
+RETURN branch: `codex/r2a-recheck-janus`, based on `origin/main` at `59200c7393a7f1ce7f4366b3d64fbc2e704043f4`; RETURN path follows the relay-561 instruction, superseding the relay-557 dispatch's original branch/path. Read `Plans/DISPATCH-2026-12-05-relay-557-audio-r2a.md` from fetched `origin/main` and the prior Janus RETURN.
+
+## Rulings applied
+
+Read PR #157's accessible issue comments, including the [plan](https://github.com/SecondStageTurbine/LogansOS/pull/157#issuecomment-7445406363), [A–C disposition](https://github.com/SecondStageTurbine/LogansOS/pull/157#issuecomment-7446147930), and [relay-557 fix report and recorded PM rulings](https://github.com/SecondStageTurbine/LogansOS/pull/157#issuecomment-7446996564). The fetched comments record the rulings through Seat O's reports; no separate PM-authored ruling text was returned by the issue/review/inline-comment endpoints. Applied those recorded rulings, also made explicit at `Plans/PR-BODY-2026-12-05-ot126-r2a.md:16` and `:48`:
+
+- Shared and separate DACs and headphone-only codecs are accepted; profile differences are logged. HDMI-only and excessive-depth graphs still refuse. This supersedes the old dispatch's literal negative-graph refusal wording.
+- neo-init's fixed first step is accepted instead of a separate process, provided the root is closed and probed after success or failure, and nothing else starts afterward. The Lenovo variant idles; the QEMU variant ends with its verdict. This supersedes the original literal process-exit requirement.
+
+## Closure results
+
+| Item | Status | Evidence at reviewed head |
+|---|---|---|
+| **F1 — readbacks undo quarantine / START writes RUN afterward** | **CLOSED** | `kernel/src/drivers/audio/codec_logic.rs:853` returns a transport error immediately while retaining diagnostic-only value mismatches. Discovery propagates it at `kernel/src/drivers/audio/hda.rs:1510`; publication is guarded at `:1107`. START handles the fallible transition at `:1742`, returns on error, and rechecks `State::Running` at `:1767` before RUN. Behavioral failure/mismatch cases: `tools/audio-hda-logic-tests/src/codec_tests.rs:681`; caller ordering guard: `tools/audio-hda-logic-tests/src/tests.rs:1474`. The original post-quarantine RUN/publication paths are removed. |
+| **F2 — amplifier left on after failed START / quarantine** | **CLOSED, with explicit transport limitation** | `kernel/src/drivers/audio/codec_logic.rs:903` opens EAPD before unmute; failure invokes `close_route` at `:910`. `close_route` at `:871` tries every mute/off command even after an error. `kernel/src/drivers/audio/hda.rs:1740` tracks the pin before opening it; `:1632` tracks the candidate before a switch. `stop_engines` invokes tracked EAPD cleanup before stopping rings at `:659`. `eapd_off_all` at `:1579` uses the bounded transport without recursive recovery and logs/counts an unconfirmed off at `:1597`. Normal STOP closes mute-then-EAPD at `:1807`. Failed-unmute behavioral case: `tools/audio-hda-logic-tests/src/codec_tests.rs:656`. This satisfies the original finding's permitted explicit-reporting fallback: a dead transport can still leave physical EAPD on; DMA shutdown is not treated as proof of amplifier shutdown. |
+| **F3 — incomplete repeat reported as successfully played** | **CLOSED** | `userland/neo-init/src/main.rs:11950` rejects a failed completion query and exits the drain loop only after all 96,000 frames completed (`:11955`). Early XRUN recovery consumes the same five-restart allowance as feeding (`:11960`); FAILED/other states fail at `:11967`. STOP is checked at `:11979`, then close at `:11983`. The original 94,080-completed/XRUN input now fails, as do FAILED, completion-query error and STOP error; see independent exact-function probe below. |
+| **F4 — fixture uses wrong DAC / graph-policy conflict** | **CLOSED under PM ruling** | `tools/audio-hda-logic-tests/src/codec_tests.rs:310` gives speaker `0x17` only DAC `0x11`; the assertion at `:330` requires that edge and HP `0x16`. Shape-only/first-inventory qualification remains at `:281`. Headphone-only acceptance at `:377` and separate/shared handling at `:396` agree with the recorded ruling and `Plans/PR-BODY-2026-12-05-ot126-r2a.md:16`. HDMI-only refusal at `codec_tests.rs:384` and the cycle/depth regression pass. No hard-coded board route was added to the driver. |
+| **F5 — failed jack switch publishes new route / old pin still drives** | **CLOSED** | `kernel/src/drivers/audio/codec_logic.rs:942` closes the old route before proceeding. At `:946`, deselection must answer and the old pin's OUT/HP bits must read clear before setup/unmute of the candidate; otherwise `OldPinStillDriving` is fatal. Setup/open failure cleans the candidate (`:957`, `:968`). `kernel/src/drivers/audio/hda.rs:1655` commits `out/route/amps` only on success with a running controller; failure retains the old route and quarantines at `:1665`. Both possible EAPD pins remain tracked until cleanup. `tools/audio-hda-logic-tests/src/codec_tests.rs:716` covers clean separate-DAC switching, old EAPD-off failure, an ignored old-pin disable with a shared DAC, and failure opening the new route. Value mismatches other than the safety-critical old pin remain diagnostics as approved. |
+| **F6 — no-0-dB fallback contradicts plan** | **CLOSED** | `kernel/src/drivers/audio/codec_logic.rs:175` returns step 0 when offset exceeds maximum step. The original caps `(3 << 16) | (16 << 8) | 64` now return 0 at both −20 dB and requested unity; `tools/audio-hda-logic-tests/src/codec_tests.rs:443` asserts this. The 0.25-dB offset-100/max-127 case still returns 20 (`:448`); normal nearest-step arithmetic remains intact. |
+| **Dispatch item 7 — Decision A / root and bounded program lifecycle** | **CLOSED under PM ruling** | `kernel/Cargo.toml:435` pulls the root; `kernel/src/main.rs:36` rejects root plus product. `userland/neo-init/src/main.rs:178` runs only bring-up then idle on Lenovo; `:187` runs the test variant before its selected verdict scenario. At `:11994`, repeat failure breaks to common root cleanup; `:12007` closes the root and `:12008` probes EBADF and absence of another root. Failure is reported honestly, including `root=STILL-HELD` at `:12035`. `:12043` idles without starting a desktop. Restarts are bounded to five per repeat (`:11882`, `:11923`, `:11960`); feed/drain waits have finite spin bounds and feeding can make positive progress only across the finite fixture. Source guards at `tools/audio-hda-logic-tests/src/tests.rs:1444` and `:1527` pass. The permanent idle is intentional under the ruling, not an unbounded playback restart. |
+
+The related documentary omissions are also supplied: B and C now appear in the PR-body draft (`Plans/PR-BODY-2026-12-05-ot126-r2a.md:56`, `:59`), and the pinned FreeBSD file SHA-256 is alongside the commit in `kernel/src/drivers/audio/hda_logic.rs:1285`. These are observations within the supplied diff, not a renewed review of all ten original checklist items.
+
+## Independent validation
+
+- `cargo test -p audio-hda-logic-tests` in detached worktree `/tmp/janus-r2a-recheck-561` at the exact reviewed head: **86 passed, 0 failed**; doc-tests: 0. The codec transition tests execute production pure functions over a mock; the driver integration and item-7 tests are source guards, not hardware execution.
+- `git diff --check eba97888e f43f2c641`: clean.
+- Temporary probe `/tmp/janus-561-playback-probe.rs` extracts the exact updated `play_once()` function body and stubs its syscall/fixture boundaries. It asserts these results, with exactly one stream close in each case:
+
+| Stubbed drain result after all frames queued | Result | START calls |
+|---|---|---|
+| 94,080 completed, persistent XRUN | `Err(14)` | 6: initial plus five restarts |
+| 94,080 completed, FAILED | `Err(14)` | 1 |
+| Completion query returns −19 | `Err(18)` | 1 |
+| 96,000 completed, STOP and close succeed | `Ok(0)` | 1 |
+| 96,000 completed, STOP returns −19 | `Err(22)` | 1 |
+
+RAG health returned connection refused; used direct reads and exact-symbol searches. No source fixes, close gate, disk reclaim, QEMU/CI run, bare-metal run, or feature-off binary rebuild was performed. The author's QEMU/build/equality reports remain author evidence. Real Lenovo inventory, physical EAPD/STOP/pop behavior and jack routing remain hardware acceptance gates. No finding from the seven requested items remains open under the recorded rulings.
