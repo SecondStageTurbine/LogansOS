@@ -3158,8 +3158,14 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_terminal_lock"
         | "login_switch_lock"
         | "login_settings_store"
-        | "login_settings_refused"
-        | "login_arthur_permission" => Duration::from_secs(600),
+        | "login_settings_refused" => Duration::from_secs(600),
+        // #138's two boots: about 449 s each on a main runner (75% of 600 s),
+        // and a slower runner sent the last step at 590 s and timed out (#179's
+        // run 47531051175, against 439 s on main). Most of a boot is fixed waits
+        // (the stall legs' 10-12 s holds, the idle lock, the 48 s of Backspaces),
+        // the rest the KDF on each unlock and Arthur's answers, which scale with
+        // the runner. 900 s is 2x the main-runner time.
+        "login_arthur_permission" => Duration::from_secs(900),
         // B1b: the hermetic fixture run measured 132 s locally (most of it the
         // 5.4 MB vocab parse under TCG); 420 s is headroom. A real 0.5B model
         // (NEO_STAGE_B_*) gets the real-brain budget: the in-kernel BLAKE3 of
