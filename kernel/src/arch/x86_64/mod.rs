@@ -256,6 +256,9 @@ pub unsafe fn enable_sse() -> bool {
     // `ops::qk_matmul`, published after `bring_up_aps`).
     #[cfg(any(feature = "phase9-quantized-matmul", feature = "phase9-real-quant"))]
     crate::ai::ops::qk_matmul::report_cpu_avx2();
+    // OT-128 C1: this CPU's own AVX-VNNI answer, the same census rule.
+    #[cfg(feature = "phase9-vnni-matmul")]
+    crate::ai::ops::qk_matmul::report_cpu_vnni();
     // Arthur latency round 2: HWP with the performance preference, on every
     // CPU as it starts (IA32_PM_ENABLE and IA32_HWP_REQUEST are per logical
     // CPU). Off ⇒ not compiled, and the kernel never writes a power MSR.

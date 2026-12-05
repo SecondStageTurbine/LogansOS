@@ -963,6 +963,24 @@ extern "C" fn _kernel_start() -> ! {
         );
     }
 
+    // OT-128 C1: the AVX-VNNI census, then the boot self-check: the tiled
+    // kernel must equal the per-column path bit for bit on fixed blocks, or it
+    // is switched off for this boot.
+    #[cfg(feature = "phase9-vnni-matmul")]
+    {
+        let online = arch::x86_64::smp::online_cpu_count() as u32;
+        let decision = crate::ai::ops::qk_matmul::publish_vnni_decision(online);
+        let self_check = crate::ai::ops::qk_matmul::q8_0_vnni_self_check();
+        serial_println!(
+            "[ kernel ] ai: matmul vnni={:?} (census: {}/{} cpus reported) self_check={} active={}",
+            decision,
+            crate::ai::ops::qk_matmul::VNNI_CENSUS.reported(),
+            online,
+            if self_check { "pass" } else { "FAIL, switched off" },
+            crate::ai::ops::qk_matmul::q8_0_vnni_active()
+        );
+    }
+
     // Arthur perf lane (OT-7): calibrate the TSC→time conversion against the 100 Hz
     // PIT now — interrupts are enabled (line 442) so the PIT is ticking, and this
     // is the safe (IRQ-on) place to do it (the forward runs IRQ-off). Idempotent;
