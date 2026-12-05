@@ -72,3 +72,17 @@ What changes for us:
    same policy seam as the key exchange, so a new certificate type is an addition, not a rewrite. A research relay
    on the certificate format follows when its specification is stable.
 3. **Nothing here changes the hybrid choice** for key exchange.
+
+## Requirements before `pq` goes into any image (from the reviews of #162, 2026-12-05)
+Recorded by Seat Q from relay 524 (Dexter, the security read) and relay 523 (Jarvis). Rung 0b is host-only and
+passed; these bind the first rung that links `pq-core` into an image.
+1. **Secret temporaries.** The pinned backends wipe their key types on drop but not every secret local: `ml-kem`'s
+   by-value seed copy and its decapsulation intermediates, and `ml-dsa`'s signing-loop values. `pq-core` wipes
+   what it holds; the rest needs a backend that wipes them or a patched vendored copy.
+2. **Constant time.** There is no independent constant-time evidence for the backends, and they are unaudited.
+   Timing evidence on our hardware, or an audited backend, comes first.
+3. **Stack.** ML-DSA-87 needs 320 KiB of stack to generate keys or sign and 160 KiB to verify. `pq-core` refuses
+   with an error when the caller's stack bounds show less. The caller must take those bounds from the kernel's
+   description of its own thread.
+4. **The random source** (rung 0a) is qualified, as already required above.
+

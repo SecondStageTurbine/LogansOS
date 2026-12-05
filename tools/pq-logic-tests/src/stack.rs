@@ -10,9 +10,10 @@
 //! published constant, or when a constant is more than three times what is
 //! needed.
 
-use pq_core::{Secret, mldsa87, mldsa87::Hedge, mlkem768};
+use pq_core::mldsa87::{Hedge, StackBounds};
+use pq_core::{Error, Secret, mldsa87, mlkem768};
 
-use crate::common::TestRng;
+use crate::common::{Fixed, TestRng, big_stack, set_stack, stack};
 
 const THREAD_STACK: usize = 4 << 20;
 /// How much of the thread's stack is painted and watched.
@@ -59,6 +60,8 @@ fn peak<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> (u
         .spawn(move || {
             let anchor = 0u8;
             let top = std::hint::black_box(&anchor) as *const u8 as usize;
+            // The watched region is mapped stack below this frame.
+            set_stack(StackBounds::with_remaining(WATCHED));
             paint(top);
             let result = operation();
             (deepest(top), result)
@@ -102,10 +105,12 @@ fn mlkem768_fits_the_userland_main_stack() {
 
 #[test]
 fn mldsa87_stays_within_its_published_stack() {
-    let (keygen, vk) = peak(|| mldsa87::verifying_key(&Secret::from_bytes([43u8; 32])));
+    let (keygen, vk) =
+        peak(|| mldsa87::verifying_key(stack(), &Secret::from_bytes([43u8; 32])).unwrap());
     let (sign, sig) = peak(|| {
         let seed = Secret::from_bytes([43u8; 32]);
         mldsa87::sign(
+            stack(),
             &seed,
             b"message",
             b"context",
@@ -113,7 +118,8 @@ fn mldsa87_stays_within_its_published_stack() {
         )
         .unwrap()
     });
-    let (verify, ()) = peak(move || mldsa87::verify(&vk, b"message", b"context", &sig).unwrap());
+    let (verify, ()) =
+        peak(move || mldsa87::verify(stack(), &vk, b"message", b"context", &sig).unwrap());
 
     report("ML-DSA-87 keygen", keygen, mldsa87::STACK_BYTES);
     report("ML-DSA-87 sign", sign, mldsa87::STACK_BYTES);
@@ -128,4 +134,124 @@ fn mldsa87_stays_within_its_published_stack() {
     );
     // The reason the constants exist: none of this fits a 64 KiB main stack.
     assert!(keygen.min(sign).min(verify) > 64 * 1024);
+}
+
+/// Every ML-DSA-87 operation refuses, before doing anything, when the
+/// calling thread has less stack left than the operation's budget. This is
+/// what stops a caller running it on the 64 KiB main stack: the error comes
+/// back instead of a stack overflow.
+#[test]
+fn mldsa87_refuses_a_stack_below_its_budget() {
+    big_stack(|| {
+        let seed = Secret::from_bytes([45u8; 32]);
+        let vk = mldsa87::verifying_key(stack(), &seed).unwrap();
+        let sig = mldsa87::sign(stack(), &seed, b"m", b"", Hedge::Deterministic).unwrap();
+        let too_small = Err(Error::StackTooSmall);
+
+        // What a userland main thread has, at best.
+        for bytes in [0, 4096, 64 * 1024, mldsa87::STACK_BYTES_VERIFY - 32 * 1024] {
+            let small = StackBounds::with_remaining(bytes);
+            let mut entropy = Fixed::new(&[1u8; 64]);
+            assert_eq!(
+                mldsa87::keygen(small, &mut entropy).err(),
+                Some(Error::StackTooSmall)
+            );
+            assert_eq!(
+                mldsa87::verifying_key(small, &seed).err(),
+                Some(Error::StackTooSmall)
+            );
+            assert_eq!(
+                mldsa87::sign(small, &seed, b"m", b"", Hedge::Random(&mut entropy)).err(),
+                Some(Error::StackTooSmall)
+            );
+            assert_eq!(
+                mldsa87::verify(small, &vk, b"m", b"", &sig),
+                too_small,
+                "{bytes} bytes"
+            );
+            assert_eq!(entropy.calls, 0, "randomness drawn before the stack check");
+        }
+
+        // Enough to verify is not enough to sign.
+        let verify_only = StackBounds::with_remaining(mldsa87::STACK_BYTES_VERIFY + 32 * 1024);
+        assert_eq!(mldsa87::verify(verify_only, &vk, b"m", b"", &sig), Ok(()));
+        assert_eq!(
+            mldsa87::sign(verify_only, &seed, b"m", b"", Hedge::Deterministic).err(),
+            Some(Error::StackTooSmall)
+        );
+        assert_eq!(
+            mldsa87::verifying_key(verify_only, &seed).err(),
+            Some(Error::StackTooSmall)
+        );
+
+        // The full budget is enough for everything.
+        let full = StackBounds::with_remaining(mldsa87::STACK_BYTES + 32 * 1024);
+        assert!(mldsa87::sign(full, &seed, b"m", b"", Hedge::Deterministic).is_ok());
+        assert!(mldsa87::keygen(full, &mut Fixed::new(&[1u8; 32])).is_ok());
+    });
+}
+
+/// On a thread that really is too small, with truthful bounds, the calls
+/// come back with the error and the thread ends normally. Without the check
+/// this thread would overflow its stack.
+#[test]
+fn a_small_thread_gets_an_error_not_an_overflow() {
+    const SMALL: usize = 128 * 1024;
+    let (vk, sig) = big_stack(|| {
+        let seed = Secret::from_bytes([46u8; 32]);
+        (
+            mldsa87::verifying_key(stack(), &seed).unwrap().to_vec(),
+            mldsa87::sign(stack(), &seed, b"m", b"", Hedge::Deterministic)
+                .unwrap()
+                .to_vec(),
+        )
+    });
+    let results = std::thread::Builder::new()
+        .stack_size(SMALL)
+        .spawn(move || {
+            let bounds = StackBounds::with_remaining(SMALL - 16 * 1024);
+            let seed = Secret::from_bytes([46u8; 32]);
+            (
+                mldsa87::sign(bounds, &seed, b"m", b"", Hedge::Deterministic).err(),
+                mldsa87::verify(bounds, &vk, b"m", b"", &sig).err(),
+                mldsa87::verifying_key(bounds, &seed).err(),
+            )
+        })
+        .expect("spawn")
+        .join()
+        .expect("the small thread overflowed or panicked");
+    let refused = Some(Error::StackTooSmall);
+    assert_eq!(results, (refused, refused, refused));
+}
+
+/// The bounds measure the real stack: deeper frames have less left, and
+/// bounds built from an address agree with bounds built from a size.
+#[test]
+fn stack_bounds_follow_the_stack() {
+    #[inline(never)]
+    fn deeper(bounds: StackBounds, levels: usize) -> usize {
+        let pad = std::hint::black_box([0u8; 1024]);
+        if levels == 0 {
+            std::hint::black_box(pad[0]);
+            bounds.remaining()
+        } else {
+            deeper(bounds, levels - 1) + usize::from(std::hint::black_box(pad[1]))
+        }
+    }
+    let bounds = StackBounds::with_remaining(1 << 20);
+    let here = bounds.remaining();
+    assert!(here <= 1 << 20 && here > (1 << 20) - 4096, "{here}");
+    let down = deeper(bounds, 16);
+    assert!(
+        down + 16 * 1024 <= here,
+        "16 KiB of frames used {} bytes",
+        here - down
+    );
+
+    let anchor = 0u8;
+    let address = std::hint::black_box(&anchor) as *const u8 as usize;
+    let by_address = StackBounds::from_lowest_address(address - 4096);
+    assert!(by_address.remaining().abs_diff(4096) < 1024);
+    // An address above the current frame means nothing is left, not a wrap.
+    assert_eq!(StackBounds::from_lowest_address(usize::MAX).remaining(), 0);
 }

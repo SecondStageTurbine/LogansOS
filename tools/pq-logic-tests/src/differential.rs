@@ -9,7 +9,7 @@ use fips204::ml_dsa_87 as dsa2;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use pq_core::{Secret, mldsa87, mldsa87::Hedge, mlkem768};
 
-use crate::common::{Fixed, TestRng, big_stack};
+use crate::common::{Fixed, TestRng, big_stack, stack};
 
 #[test]
 fn mlkem768_agrees_with_the_second_implementation() {
@@ -81,7 +81,7 @@ fn mldsa87_agrees_with_the_second_implementation() {
             let context = rng.vec(context_len);
 
             let seed = Secret::from_bytes(xi);
-            let vk = mldsa87::verifying_key(&seed);
+            let vk = mldsa87::verifying_key(stack(), &seed).unwrap();
             let (vk2, sk2) = dsa2::KG::keygen_from_seed(&xi);
             assert_eq!(
                 vk,
@@ -90,6 +90,7 @@ fn mldsa87_agrees_with_the_second_implementation() {
             );
 
             let hedged = mldsa87::sign(
+                stack(),
                 &seed,
                 &message,
                 &context,
@@ -99,7 +100,8 @@ fn mldsa87_agrees_with_the_second_implementation() {
             let hedged2 = sk2.try_sign_with_seed(&rnd, &message, &context).unwrap();
             assert_eq!(hedged, hedged2, "round {round}: hedged signature");
 
-            let det = mldsa87::sign(&seed, &message, &context, Hedge::Deterministic).unwrap();
+            let det =
+                mldsa87::sign(stack(), &seed, &message, &context, Hedge::Deterministic).unwrap();
             let det2 = sk2
                 .try_sign_with_seed(&[0u8; 32], &message, &context)
                 .unwrap();
@@ -107,11 +109,11 @@ fn mldsa87_agrees_with_the_second_implementation() {
 
             // Each side accepts the other's signature, and both refuse the
             // same single-bit change.
-            mldsa87::verify(&vk, &message, &context, &hedged2).unwrap();
+            mldsa87::verify(stack(), &vk, &message, &context, &hedged2).unwrap();
             assert!(vk2.verify(&message, &hedged, &context));
             let mut altered = hedged;
             altered[(rng.next() % 4627) as usize] ^= 1 << (rng.next() % 8);
-            assert!(mldsa87::verify(&vk, &message, &context, &altered).is_err());
+            assert!(mldsa87::verify(stack(), &vk, &message, &context, &altered).is_err());
             assert!(!vk2.verify(&message, &altered, &context));
         }
     });

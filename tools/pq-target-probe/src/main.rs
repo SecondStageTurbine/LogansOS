@@ -110,11 +110,14 @@ mod ops {
     #[cfg(feature = "dsa")]
     #[inline(never)]
     pub fn mldsa() -> Result<(), pq_core::Error> {
-        use pq_core::{mldsa87, mldsa87::Hedge};
-        let (seed, vk) = mldsa87::keygen(&mut Opaque)?;
-        let hedged = mldsa87::sign(&seed, b"probe", b"ctx", Hedge::Random(&mut Opaque))?;
-        let fixed = mldsa87::sign(&seed, b"probe", b"ctx", Hedge::Deterministic)?;
-        mldsa87::verify(&vk, b"probe", b"ctx", &hedged)?;
+        use pq_core::mldsa87::{self, Hedge, StackBounds};
+        // The probe is never run; a real caller gets its bounds from the
+        // kernel's description of the current thread.
+        let stack = StackBounds::with_remaining(mldsa87::STACK_BYTES);
+        let (seed, vk) = mldsa87::keygen(stack, &mut Opaque)?;
+        let hedged = mldsa87::sign(stack, &seed, b"probe", b"ctx", Hedge::Random(&mut Opaque))?;
+        let fixed = mldsa87::sign(stack, &seed, b"probe", b"ctx", Hedge::Deterministic)?;
+        mldsa87::verify(stack, &vk, b"probe", b"ctx", &hedged)?;
         keep(&fixed);
         Ok(())
     }

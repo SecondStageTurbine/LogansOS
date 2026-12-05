@@ -4,7 +4,7 @@
 
 use pq_core::{Entropy, EntropyError, Error, Secret, mldsa87, mldsa87::Hedge, mlkem768};
 
-use crate::common::{Fixed, TestRng, big_stack};
+use crate::common::{Fixed, TestRng, big_stack, stack};
 
 /// Fails on call number `fail_on` (counting from 1); before that it behaves
 /// like `TestRng`.
@@ -56,7 +56,10 @@ fn mlkem_encapsulate_fails_with_its_source() {
 fn mldsa_keygen_fails_with_its_source() {
     big_stack(|| {
         let mut source = failing();
-        assert_eq!(mldsa87::keygen(&mut source).err(), Some(Error::Entropy));
+        assert_eq!(
+            mldsa87::keygen(stack(), &mut source).err(),
+            Some(Error::Entropy)
+        );
         assert_eq!(source.calls, 1);
     });
 }
@@ -68,7 +71,7 @@ fn mldsa_hedged_sign_fails_with_its_source() {
     big_stack(|| {
         let seed = Secret::from_bytes([3u8; 32]);
         let mut source = failing();
-        let result = mldsa87::sign(&seed, b"message", b"", Hedge::Random(&mut source));
+        let result = mldsa87::sign(stack(), &seed, b"message", b"", Hedge::Random(&mut source));
         assert_eq!(result.err(), Some(Error::Entropy));
         assert_eq!(source.calls, 1);
     });
@@ -89,13 +92,13 @@ fn a_short_source_fails() {
             Some(Error::Entropy)
         );
         assert_eq!(
-            mldsa87::keygen(&mut Fixed::new(&[5u8; 31])).err(),
+            mldsa87::keygen(stack(), &mut Fixed::new(&[5u8; 31])).err(),
             Some(Error::Entropy)
         );
         let seed = Secret::from_bytes([3u8; 32]);
         let mut short = Fixed::new(&[5u8; 31]);
         assert_eq!(
-            mldsa87::sign(&seed, b"m", b"", Hedge::Random(&mut short)).err(),
+            mldsa87::sign(stack(), &seed, b"m", b"", Hedge::Random(&mut short)).err(),
             Some(Error::Entropy)
         );
     });
@@ -116,13 +119,14 @@ fn each_operation_draws_once_and_exactly() {
         assert_eq!(k1.as_bytes(), k2.as_bytes());
 
         let mut source = Fixed::new(&TestRng(8).vec(32));
-        let (dsa_seed, vk) = mldsa87::keygen(&mut source).unwrap();
+        let (dsa_seed, vk) = mldsa87::keygen(stack(), &mut source).unwrap();
         assert_eq!((source.calls, source.taken), (1, 32));
 
         let mut source = Fixed::new(&TestRng(9).vec(32));
-        let sig = mldsa87::sign(&dsa_seed, b"m", b"c", Hedge::Random(&mut source)).unwrap();
+        let sig =
+            mldsa87::sign(stack(), &dsa_seed, b"m", b"c", Hedge::Random(&mut source)).unwrap();
         assert_eq!((source.calls, source.taken), (1, 32));
-        mldsa87::verify(&vk, b"m", b"c", &sig).unwrap();
+        mldsa87::verify(stack(), &vk, b"m", b"c", &sig).unwrap();
     });
 }
 
@@ -132,17 +136,29 @@ fn each_operation_draws_once_and_exactly() {
 fn hedged_signatures_use_their_randomness() {
     big_stack(|| {
         let seed = Secret::from_bytes([3u8; 32]);
-        let vk = mldsa87::verifying_key(&seed);
-        let a =
-            mldsa87::sign(&seed, b"m", b"", Hedge::Random(&mut Fixed::new(&[1u8; 32]))).unwrap();
-        let b =
-            mldsa87::sign(&seed, b"m", b"", Hedge::Random(&mut Fixed::new(&[2u8; 32]))).unwrap();
-        let d1 = mldsa87::sign(&seed, b"m", b"", Hedge::Deterministic).unwrap();
-        let d2 = mldsa87::sign(&seed, b"m", b"", Hedge::Deterministic).unwrap();
+        let vk = mldsa87::verifying_key(stack(), &seed).unwrap();
+        let a = mldsa87::sign(
+            stack(),
+            &seed,
+            b"m",
+            b"",
+            Hedge::Random(&mut Fixed::new(&[1u8; 32])),
+        )
+        .unwrap();
+        let b = mldsa87::sign(
+            stack(),
+            &seed,
+            b"m",
+            b"",
+            Hedge::Random(&mut Fixed::new(&[2u8; 32])),
+        )
+        .unwrap();
+        let d1 = mldsa87::sign(stack(), &seed, b"m", b"", Hedge::Deterministic).unwrap();
+        let d2 = mldsa87::sign(stack(), &seed, b"m", b"", Hedge::Deterministic).unwrap();
         assert!(a != b && a != d1 && b != d1);
         assert!(d1 == d2);
         for sig in [a, b, d1] {
-            mldsa87::verify(&vk, b"m", b"", &sig).unwrap();
+            mldsa87::verify(stack(), &vk, b"m", b"", &sig).unwrap();
         }
     });
 }

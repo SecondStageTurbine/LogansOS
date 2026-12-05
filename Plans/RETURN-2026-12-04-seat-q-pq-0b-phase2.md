@@ -157,3 +157,45 @@ crates is additive: workspace members, an exclude, and dev-profile optimisation 
    names, and timing evidence on real hardware. This rung tested function and layout, not side channels. Neither
    backend has an independent audit.
 5. Fixture size: 8.4 MB of JSON under `third_party/acvp-vectors`.
+
+## Addendum, 2026-12-05: the two review findings and the security read's residuals
+
+Reviews at `167461d1f`: relay 523 (Jarvis, code) 6 pass, 2 fail; relay 524 (Dexter, security) pass on all five,
+with residuals. This addendum supersedes the sections above where they differ.
+
+**Finding 1, the kill-switch had no regression test. Fixed, and my earlier claim is corrected.**
+- New test `the_pq_crates_change_no_other_crates_features` (`tools/pq-logic-tests/src/inventory.rs`): it resolves
+  every package's features for the workspace with and without the post-quantum crates and fails on any difference
+  that is not listed with its reason. A negative fixture shows a leaked feature is reported. Run against the first
+  phase-2 head, it reports the `sha2` `std` leak the close-gate caught.
+- **Correction.** The byte-identical `cargo tree` above was taken with the post-quantum crates excluded. That is
+  what a product build gets (one crate at a time), and it still holds. A workspace-wide build (host tests, clippy)
+  is different: two shared crates gain one additive feature each, `typenum` (`const-generics`, from the backends'
+  array type) and `subtle` (`const-generics`, from the test-only comparator). Both only add trait
+  implementations. They are the test's allow-list; anything else fails it.
+
+**Finding 2, nothing stopped ML-DSA-87 running on too small a stack. Fixed in the interface.**
+- Every `mldsa87` operation now takes the calling thread's `StackBounds` and returns `Error::StackTooSmall`,
+  before drawing randomness or computing anything, when less than its budget is left (320 KiB to generate keys or
+  sign, 160 KiB to verify). There is no way to call the module without the bounds.
+- The check runs in a small frame and the work in a separate non-inlined function. A release build first folded
+  them together, which made the check count the worker's own frame; the split fixed that, and the tests run in
+  both profiles.
+- Tests: refusal at 0, 4 KiB, 64 KiB and just under the verify budget, with no randomness drawn; enough to verify
+  is not enough to sign; a real 128 KiB thread gets the error and ends normally instead of overflowing.
+- **Limit:** the check is only as good as the bounds the caller supplies. The intended source is the kernel's
+  description of the current thread (its lowest stack address); a caller that passes another thread's bounds
+  defeats it. ML-KEM-768 is unchanged: it fits the main stack and has no check.
+
+**Security read, done now:** `mlkem768` hands the backend a seed copy it owns and wipes it afterwards (note 1a).
+This is best effort; the compiler may still give the backend a temporary of its own. The manifest comment about
+pins now says which dependencies are exact and which are held by the lockfile (note 5a).
+
+**Security read, carried forward as requirements before `pq` goes into any image** (also recorded in
+`Plans/DECISION-2026-12-04-ot129-post-quantum.md`):
+1. The backends do not wipe their temporaries: `ml-kem`'s decapsulation locals and seed copy, and `ml-dsa`'s
+   signing-loop values. Closing it needs a backend that wipes them, or a patched vendored copy.
+2. There is no independent constant-time evidence. The backends are unaudited and make no formal claim.
+
+**Figures after the fixes:** code size 35,725 bytes (ML-KEM-768), 72,511 (ML-DSA-87), 104,861 (both); stack
+figures unchanged. Tests: 45 in `pq-logic-tests`, 3 in `pq-core`.

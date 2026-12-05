@@ -6,7 +6,7 @@ use pq_core::{Secret, mldsa87, mldsa87::Hedge};
 use rand_core::{TryCryptoRng, TryRng};
 use serde_json::Value;
 
-use crate::common::{Fixed, array, big_stack, cases, field, fixture, group, passed};
+use crate::common::{Fixed, array, big_stack, cases, field, fixture, group, passed, stack};
 
 // The backend deprecates its expanded-key encodings in favour of seeds; the
 // official vectors that carry an expanded key still need them.
@@ -42,11 +42,11 @@ fn keygen_all_cases() {
         for case in cases(group(&doc, 3), 25) {
             let xi = field(case, "seed");
             let mut entropy = Fixed::new(&xi);
-            let (seed, vk) = mldsa87::keygen(&mut entropy).expect("keygen");
+            let (seed, vk) = mldsa87::keygen(stack(), &mut entropy).expect("keygen");
             assert!(entropy.exhausted() && entropy.calls == 1);
             assert_eq!(vk.as_slice(), field(case, "pk"), "tc {}", case["tcId"]);
             assert_eq!(seed.as_bytes().as_slice(), xi);
-            assert_eq!(mldsa87::verifying_key(&seed), vk);
+            assert_eq!(mldsa87::verifying_key(stack(), &seed).unwrap(), vk);
             let sk = SigningKey::<MlDsa87>::from_seed(&(*seed.as_bytes()).into());
             assert_eq!(
                 sk.expanded_key().to_expanded().as_slice(),
@@ -70,14 +70,23 @@ fn sign_external_seed_group(doc: &Value, tg: u64, hedged: bool) {
         let message = field(case, "message");
         let context = field(case, "context");
         context_lengths.insert(context.len());
-        assert_eq!(mldsa87::verifying_key(&seed).as_slice(), field(case, "pk"));
+        assert_eq!(
+            mldsa87::verifying_key(stack(), &seed).unwrap().as_slice(),
+            field(case, "pk")
+        );
         let signature = if hedged {
             let mut entropy = Fixed::new(&field(case, "rnd"));
-            let s = mldsa87::sign(&seed, &message, &context, Hedge::Random(&mut entropy));
+            let s = mldsa87::sign(
+                stack(),
+                &seed,
+                &message,
+                &context,
+                Hedge::Random(&mut entropy),
+            );
             assert!(entropy.exhausted() && entropy.calls == 1);
             s
         } else {
-            mldsa87::sign(&seed, &message, &context, Hedge::Deterministic)
+            mldsa87::sign(stack(), &seed, &message, &context, Hedge::Deterministic)
         }
         .expect("sign");
         assert_eq!(
@@ -86,7 +95,8 @@ fn sign_external_seed_group(doc: &Value, tg: u64, hedged: bool) {
             "tg {tg} tc {}",
             case["tcId"]
         );
-        mldsa87::verify(&field(case, "pk"), &message, &context, &signature).expect("verify");
+        mldsa87::verify(stack(), &field(case, "pk"), &message, &context, &signature)
+            .expect("verify");
     }
     assert!(context_lengths.contains(&0) && context_lengths.contains(&255));
 }
@@ -115,7 +125,8 @@ fn sign_external_expanded_group(doc: &Value, tg: u64, hedged: bool) {
             "tg {tg} tc {}",
             case["tcId"]
         );
-        mldsa87::verify(&field(case, "pk"), &message, &context, &signature).expect("verify");
+        mldsa87::verify(stack(), &field(case, "pk"), &message, &context, &signature)
+            .expect("verify");
     }
 }
 
@@ -181,6 +192,7 @@ fn verification_all_cases() {
         // External pure: through pq-core.
         for case in cases(group(&doc, 5), 15) {
             let result = mldsa87::verify(
+                stack(),
                 &field(case, "pk"),
                 &field(case, "message"),
                 &field(case, "context"),

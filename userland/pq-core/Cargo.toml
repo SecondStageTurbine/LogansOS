@@ -13,8 +13,10 @@ license.workspace = true
 default = []
 pq = ["dep:ml-kem", "dep:ml-dsa", "dep:rand_core", "dep:zeroize"]
 
-# Exact pins: a version change is a re-qualification (the KATs, the byte
-# oracle and crypto-inventory.toml all name these versions).
+# The two backends are pinned exactly (`=`). `rand_core` and `zeroize` are
+# ranges here; `Cargo.lock` holds their exact versions and checksums, and
+# crypto-inventory.json names them, so a change to any of the four fails the
+# inventory test. A version change is a re-qualification.
 [dependencies]
 ml-kem = { version = "=0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"], optional = true }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }

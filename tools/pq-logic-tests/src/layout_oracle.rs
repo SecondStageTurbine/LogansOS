@@ -17,7 +17,7 @@ use pq_core::{Error, Secret, mldsa87, mldsa87::Hedge, mlkem768};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::{Digest, Sha3_512, Shake256};
 
-use crate::common::{Fixed, TestRng, array, big_stack, cases, field, fixture, group};
+use crate::common::{Fixed, TestRng, array, big_stack, cases, field, fixture, group, stack};
 
 // ---- bit packing, FIPS 203 Algorithms 3 to 6 and FIPS 204 Algorithms 9 to 19:
 // value i occupies stream bits [i*width, (i+1)*width), least significant bit
@@ -213,7 +213,7 @@ fn mldsa87_verifying_key_layout() {
         let mut rng = TestRng(12);
         for _ in 0..20 {
             let xi: [u8; 32] = rng.bytes();
-            let vk = mldsa87::verifying_key(&Secret::from_bytes(xi));
+            let vk = mldsa87::verifying_key(stack(), &Secret::from_bytes(xi)).unwrap();
             check_verifying_key_layout(&vk, &xi);
         }
     });
@@ -287,7 +287,8 @@ fn mldsa87_hand_laid_signature_faults_are_refused() {
         let mut rng = TestRng(13);
         for _ in 0..10 {
             let seed = Secret::from_bytes(rng.bytes());
-            let sig = mldsa87::sign(&seed, b"layout", b"", Hedge::Random(&mut rng)).unwrap();
+            let sig =
+                mldsa87::sign(stack(), &seed, b"layout", b"", Hedge::Random(&mut rng)).unwrap();
             assert_eq!(signature_layout_fault(&sig), None);
         }
 
@@ -297,11 +298,11 @@ fn mldsa87_hand_laid_signature_faults_are_refused() {
         let message = field(case, "message");
         let context = field(case, "context");
         let good: [u8; 4627] = array(case, "signature");
-        mldsa87::verify(&vk, &message, &context, &good).unwrap();
+        mldsa87::verify(stack(), &vk, &message, &context, &good).unwrap();
         let refused = |sig: &[u8], fault: Option<&'static str>| {
             assert_eq!(signature_layout_fault(sig), fault);
             assert_eq!(
-                mldsa87::verify(&vk, &message, &context, sig),
+                mldsa87::verify(stack(), &vk, &message, &context, sig),
                 Err(Error::InvalidSignature),
                 "{fault:?}"
             );
