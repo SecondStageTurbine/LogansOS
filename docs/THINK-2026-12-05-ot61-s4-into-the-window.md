@@ -47,6 +47,11 @@ frames are on the **screen** (QEMU's screendump, read by xtask), not just in the
 
 ## 3. Decisions for the PL
 
+> **Decided (the PM, 2026-12-05, under the PL's delegation), all as recommended:** **D1 (a)**, a new app bin on S3's
+> closure, staged only with `browser-script` on; **D2 (a)**, the gate at 640 × 400 with L5's screen check, and the
+> ladder's S4 row reworded to it; **D3 (a)**, `BROWSER_BUDGET` 512 MiB with the feature on; **D4 (b)**, S4a then
+> S4b. S4a is built on a branch stacked on S3b, since it can't land before S3 does.
+
 - **D1: where the engine-in-a-window lives.**
   - (a) **A new app bin in `script-closure-probe`'s crate** (S3's host and closure), speaking NMC1 the way
     `browser.rs` does. With `browser-script` on, xtask stages it as `/modules/neo-browser`; off, it stages today's
@@ -156,19 +161,19 @@ table.
 - **No input-system grant to the app.** Unlike S3b's stand-in, the real WM holds it; the app holds only its focus
   and grants the activator, as L5 does.
 
-## 9. Found on the way (not changed here)
+## 9. Found on the way (fixed in S4a)
 
 - `browser.rs:30-32` says the scenario "hashes the screen's client rect the same way". It doesn't:
   `check_browser_capture` hashes the hand-derived frame and compares the browser's logged hash with that, and
   separately checks every screen pixel except under the pointer sprite. Together the two checks are as strong as the
-  comment claims outside the sprite. The comment should say what the check does; that is a one-line docs fix for
-  whoever next touches the file.
+  comment claims outside the sprite. S4a corrects the comment to say what the check does.
 - The app-model note lists Files as module 5 (`:214-217`); the code has the browser at 5 and the terminal at 4.
+  S4a corrects the note to the code's ids (the PM's ruling: these two fixes go in S4a, not a separate docs PR).
 
 ## 10. Steps
 
-1. PL: D1-D4.
-2. S4a on `claude/ot61-s4a-window`, cut from `main` once S3b has landed: the app bin, the staging switch, the budget,
+1. D1-D4: decided (§3).
+2. S4a on `claude/ot61-s4a-window`, stacked on S3b (it lands after S3): the app bin, the staging switch, the budget,
    the scenario (a copy of `desktop_browser_boot`'s flow with `browser-script` on) and F0/F1's screen checks.
    Full-alone tier (xtask and harness).
 3. S4b: the click, F2.
