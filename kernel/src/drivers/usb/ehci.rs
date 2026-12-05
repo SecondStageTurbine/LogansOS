@@ -273,6 +273,52 @@ fn healthy(ctrl: usize, op: VirtAddr) -> bool {
     true
 }
 
+/// Walk controller `ctrl`'s two schedules (the async ring from its head, the
+/// periodic chain from the dummy QH) and count the queue heads the
+/// controller can reach, and how many of those are not in `keep` (review
+/// 508 on #168: never free a page the controller can still see). The
+/// `usb_ehci_hs` scenario requires the second number to be 0.
+pub fn schedule_audit(ctrl: usize) -> (usize, usize) {
+    let list = CONTROLLERS.lock();
+    let Some(c) = list.get(ctrl) else {
+        return (0, 0);
+    };
+    let kept = |qh: u32| {
+        c.keep
+            .iter()
+            .any(|p| lo(c.seg, p.physical_addr().as_u64()) == qh)
+    };
+    let (mut reachable, mut unkept) = (0, 0);
+    let head = lo(c.seg, c.async_head.physical_addr().as_u64());
+    let dummy = lo(c.seg, c.dummy.physical_addr().as_u64());
+    for (start, end) in [(&c.async_head, Some(head)), (&c.dummy, None)] {
+        let mut link = dma_read32(start, logic::QH_HLINK);
+        let mut hops = 0;
+        while link & logic::LINK_TERMINATE == 0 && hops < 256 {
+            let qh = link & !0x1f;
+            if Some(qh) == end || qh == dummy {
+                break;
+            }
+            reachable += 1;
+            if !kept(qh) {
+                unkept += 1;
+            }
+            // Follow the link through the kept page; an unkept one is not
+            // ours to read, so the walk stops there.
+            let Some(page) = c
+                .keep
+                .iter()
+                .find(|p| lo(c.seg, p.physical_addr().as_u64()) == qh)
+            else {
+                break;
+            };
+            link = dma_read32(page, logic::QH_HLINK);
+            hops += 1;
+        }
+    }
+    (reachable, unkept)
+}
+
 /// Keep `page` for the controller's life (see `Controller::keep`).
 fn keep(ctrl: usize, page: &Arc<DmaBuffer>) {
     CONTROLLERS.lock()[ctrl].keep.push(page.clone());
@@ -311,8 +357,10 @@ pub fn init() {
 
 /// The number of controllers brought up.
 #[allow(dead_code)] // usb_ehci_hs scenario
+/// Controllers running now (one stopped after a failure no longer counts).
 pub fn controllers() -> usize {
-    CONTROLLERS.lock().len()
+    let n = CONTROLLERS.lock().len();
+    (0..n).filter(|&i| !DEAD[i].load(Ordering::SeqCst)).count()
 }
 
 fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, &'static str> {
@@ -956,7 +1004,7 @@ impl Pipe {
         // bug: each posts fewer than RING_QTDS - 1), a length past the fenced
         // buffer or past one qTD's reach (review 508 on #168), or a stopped
         // controller.
-        if u64::from(len) > addr.len() {
+        if logic::transfer_buffers(addr.len(), lo(self.queue.seg, addr.phys()), len).is_none() {
             crate::serial_println!(
                 "ehci: submit of {} bytes refused: the fenced buffer is {} bytes",
                 len,
