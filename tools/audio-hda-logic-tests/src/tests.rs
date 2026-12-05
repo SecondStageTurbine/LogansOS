@@ -1188,7 +1188,10 @@ fn a_fence_discards_late_answers_before_the_known_one() {
     let (mut hw, mut t) = started();
     hw.stale_first = vec![0x0000_0001, 0x0000_0040];
     hw.rint_cnt = 3;
-    assert_eq!(fence(&mut hw, &mut t, 0, 0x1af4_0022), Ok(()));
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Ok(())
+    );
     assert_eq!(t.stray, 2);
     hw.rint_cnt = 1;
     let word = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
@@ -1206,7 +1209,7 @@ fn a_fence_discards_late_answers_before_the_known_one() {
     hw.stale_first = vec![1; FENCE_STALE_MAX as usize + 1];
     hw.rint_cnt = 1;
     assert_eq!(
-        fence(&mut hw, &mut t, 0, 0x1af4_0022),
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
         Err(VerbError::Unexpected)
     );
     assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
@@ -1214,8 +1217,100 @@ fn a_fence_discards_late_answers_before_the_known_one() {
     // the transport is invalid.
     let (mut hw, mut t) = started();
     assert_eq!(
-        fence(&mut hw, &mut t, 0, 0x1234_5678),
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1234_5678)]),
         Err(VerbError::Timeout)
     );
     assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
+}
+
+#[test]
+fn chads_ordered_sequence_during_first_identify_is_fenced() {
+    // Chad, relay 550 item 6: during codec 0's first identify the vendor
+    // query succeeds, the revision query is abandoned at a ring restart, and
+    // its late answer is waiting; the retry's own answer is slow.
+    let vendor_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_VENDOR_ID).unwrap();
+    let revision_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+    let nodes_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_SUB_NODE_COUNT).unwrap();
+
+    // Unfenced (what R1B did before a codec was cached): the retry takes
+    // the late answer, its own answer completes the node-count query, and
+    // that is decoded as start=0x10, count=1. Every reply is solicited,
+    // from codec 0 and in order.
+    let (mut hw, mut t) = started();
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    hw.stale_first = vec![0x0010_0101];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+    hw.rint_cnt = 2;
+    let wrong = send_verb(&mut hw, &mut t, nodes_q).unwrap();
+    assert_eq!(wrong, 0x0010_0101);
+    assert_eq!(sub_nodes(wrong), Some((0x10, 1)));
+
+    // Fenced with what identify has read (the vendor id): the late answer
+    // is discarded before the fence's own, and every later query gets its
+    // own answer.
+    let (mut hw, mut t) = started();
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    hw.stale_first = vec![0x0010_0101];
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(Some(0x1af4_0022), None);
+    assert_eq!(n, 1);
+    assert_eq!(fence(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    assert_eq!(t.stray, 1);
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x0001_0001));
+}
+
+#[test]
+fn a_late_answer_equal_to_the_vendor_id_is_caught_by_the_second_step() {
+    // QEMU's codec answers its subsystem id with its vendor id. If that
+    // answer is the late one, the vendor step ends on it with its own
+    // answer still in line; the revision step discards that.
+    let nodes_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_SUB_NODE_COUNT).unwrap();
+    let (mut hw, mut t) = started();
+    // The late answer is waiting, and the fence's own vendor answer is
+    // slow: it arrives only once the next query is posted.
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 3; // the late answer, then both steps' own
+    let (known, n) = fence_known(Some(0x1af4_0022), Some(0x0010_0101));
+    assert_eq!(n, 2);
+    assert_eq!(fence(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x0001_0001));
+    // With the vendor step alone, the next verb would get the vendor id.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 3;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Ok(())
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x1af4_0022));
+    // Nothing known: no steps. A revision equal to the vendor adds none.
+    assert_eq!(fence_known(None, Some(1)).1, 0);
+    assert_eq!(fence_known(Some(7), Some(7)).1, 1);
+}
+
+#[test]
+fn recovery_before_any_identity_is_known_is_only_for_the_vendor_query() {
+    // The driver's rule, checked in its source: with nothing to fence with,
+    // only the vendor query itself may be retried; any other verb refuses
+    // recovery and quarantines.
+    let body = &HDA_RS[HDA_RS.find("    fn verb(&mut self, word: u32)").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    assert!(body.contains("let (known, n) = logic::fence_known(vendor, revision);"));
+    assert!(body.contains("self.quarantine(\"verb-recovery-unfenced\");"));
+    assert!(body.contains("None => match self.identifying {"));
+    let identify = &HDA_RS[HDA_RS.find("    fn identify(&mut self, cad: u8)").unwrap()..];
+    let vendor_at = identify
+        .find("self.identifying = Some((cad, Some(vendor), None));")
+        .unwrap();
+    let revision_read = identify
+        .find("let revision = get(self, 0, logic::PARAM_REVISION_ID)?;")
+        .unwrap();
+    assert!(vendor_at < revision_read);
 }

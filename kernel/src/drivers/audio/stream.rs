@@ -14,8 +14,17 @@
 //!
 //! The release path runs after `CAP_GRAPH` is dropped (where `Detached`
 //! releases), with interrupts off, so it takes no lock and touches no
-//! hardware: the service thread sees the stream dead and stops the
-//! converter within one service pass (bounded residual audio, design §3.3).
+//! hardware (CP-37: no `CTRL` here). The hardware stop is the service
+//! thread's.
+//!
+//! **The bound (design §3.3, as restated for relay 551 F2).** DMA stops
+//! (the stream's RUN reads back clear) within 100 ms of the service pass
+//! that sees the stream dead; with the service running normally that pass
+//! is the next tick. The mute verbs sent after RUN clears aren't DMA and sit
+//! outside the bound. A starved service thread delays the pass itself: that
+//! is the I-14(b) class, and its residual is measured and recorded by the
+//! `audio_hda_revoke` cell, not claimed to be 100 ms. The guard on the
+//! write side is this module's atomic window (CP-117), not a lock.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -78,6 +87,8 @@ impl AudioStream {
         if before & ALIVE != 0 {
             KILLS.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        race::killed();
     }
 
     /// Run `f` (one copy into staging) only while the stream is alive, in a
@@ -99,8 +110,13 @@ impl AudioStream {
                     Err(now) => s = now,
                 }
             }
+            // The revoke cell's barrier: inside the window, before the copy.
+            #[cfg(feature = "neo-test-audio-hda-revoke")]
+            race::in_window();
             let r = f();
             self.state.fetch_sub(1, Ordering::AcqRel);
+            #[cfg(feature = "neo-test-audio-hda-revoke")]
+            race::published();
             Some(r)
         })
     }
@@ -109,5 +125,78 @@ impl AudioStream {
 impl Default for AudioStream {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The revoke cell's two-CPU race (Dexter F5): an armed publish stops in
+/// its window until released, so a kill on another CPU can be seen waiting
+/// for it; and the order in which the publish and the kill finish.
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+pub mod race {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static REACHED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    static PUBLISH_DONE: AtomicU64 = AtomicU64::new(0);
+    static KILL_DONE: AtomicU64 = AtomicU64::new(0);
+    static LAST_KILL_TICK: AtomicU64 = AtomicU64::new(0);
+
+    pub fn arm() {
+        REACHED.store(false, Ordering::SeqCst);
+        RELEASE.store(false, Ordering::SeqCst);
+        PUBLISH_DONE.store(0, Ordering::SeqCst);
+        KILL_DONE.store(0, Ordering::SeqCst);
+        ARMED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn reached() -> bool {
+        REACHED.load(Ordering::SeqCst)
+    }
+
+    pub fn release() {
+        RELEASE.store(true, Ordering::SeqCst);
+    }
+
+    /// `(publish finished, kill finished)` sequence numbers (0: not yet).
+    pub fn order() -> (u64, u64) {
+        (
+            PUBLISH_DONE.load(Ordering::SeqCst),
+            KILL_DONE.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The tick of the last kill that ended a stream's authority.
+    pub fn last_kill_tick() -> u64 {
+        LAST_KILL_TICK.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn in_window() {
+        if ARMED.swap(false, Ordering::SeqCst) {
+            REACHED.store(true, Ordering::SeqCst);
+            // Bounded: a cell that never releases fails on its own clock.
+            for _ in 0..2_000_000_000u64 {
+                if RELEASE.load(Ordering::SeqCst) {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            PUBLISH_DONE.store(u64::MAX, Ordering::SeqCst); // marks "the armed one"
+        }
+    }
+
+    pub(super) fn published() {
+        if PUBLISH_DONE.load(Ordering::SeqCst) == u64::MAX {
+            PUBLISH_DONE.store(SEQ.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn killed() {
+        LAST_KILL_TICK.store(
+            crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed),
+            Ordering::SeqCst,
+        );
+        KILL_DONE.store(SEQ.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
     }
 }
