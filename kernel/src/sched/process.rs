@@ -2098,6 +2098,7 @@ impl Detached {
             HandleTable::release_net(handle);
             HandleTable::release_process(handle);
             HandleTable::release_pipe(handle);
+            #[cfg(feature = "audio-hda")]
             HandleTable::release_audio(handle);
         }
     }
@@ -2324,10 +2325,10 @@ impl HandleTable {
         }
     }
 
-    /// OT-126 rung 1B: a stream handle entered a table.
-    #[cfg_attr(not(feature = "audio-hda"), allow(unused_variables))]
+    /// OT-126 rung 1B: a stream handle entered a table. (Compiled only with
+    /// `audio-hda`, with its calls, so the default kernel is unchanged.)
+    #[cfg(feature = "audio-hda")]
     fn retain_audio(h: &Handle) {
-        #[cfg(feature = "audio-hda")]
         if let Handle::AudioStream { stream, .. } = h {
             stream.retain();
         }
@@ -2337,9 +2338,8 @@ impl HandleTable {
     /// authority before this returns (no lock, no hardware; the driver's
     /// service stops the converter). Runs where `Detached` releases, after
     /// the `CAP_GRAPH` section.
-    #[cfg_attr(not(feature = "audio-hda"), allow(unused_variables))]
+    #[cfg(feature = "audio-hda")]
     fn release_audio(h: &Handle) {
-        #[cfg(feature = "audio-hda")]
         if let Handle::AudioStream { stream, .. } = h {
             stream.release();
         }
@@ -2370,6 +2370,7 @@ impl HandleTable {
         Self::retain_net(&h);
         Self::retain_process(&h);
         Self::retain_pipe(&h);
+        #[cfg(feature = "audio-hda")]
         Self::retain_audio(&h);
         for (i, slot) in self.entries.iter_mut().enumerate() {
             if slot.is_none() {
@@ -2432,6 +2433,7 @@ impl HandleTable {
         Self::retain_net(&h);
         Self::retain_process(&h);
         Self::retain_pipe(&h);
+        #[cfg(feature = "audio-hda")]
         Self::retain_audio(&h);
         for (i, slot) in self.entries.iter_mut().enumerate() {
             if slot.is_none() && !excluded.contains(&(i as u32)) {
