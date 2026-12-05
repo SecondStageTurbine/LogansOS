@@ -842,6 +842,9 @@ fn admission_precheck_refusals_in_order() {
         Err(Refusal::AddressWidth)
     );
     assert_eq!(precheck(GOOD, true, ARENA, 0), Err(Refusal::AddressWidth));
+    // A width past 63 bits can't be a shift count: refused, not wrapped.
+    assert_eq!(precheck(GOOD, true, ARENA, 64), Err(Refusal::AddressWidth));
+    assert_eq!(precheck(GOOD, true, ARENA, 63), Ok(()));
     // The first failing check is the one reported.
     assert_eq!(
         precheck(

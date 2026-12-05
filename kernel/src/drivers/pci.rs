@@ -822,6 +822,28 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
     true
 }
 
+/// Turn a function's MSI off (clear MSI Enable in its capability), so it can
+/// signal no more messages. Returns whether the bit reads back clear (`true`
+/// too when the function has no MSI capability). OT-126: the HD Audio
+/// driver's stop and quarantine.
+#[cfg(feature = "audio-hda")]
+pub fn disable_msi(dev: Device) -> bool {
+    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI) else {
+        return true;
+    };
+    let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
+    config_write_u16(dev.bus, dev.device, dev.function, cap + 2, control & !1);
+    config_read_u16(dev.bus, dev.device, dev.function, cap + 2) & 1 == 0
+}
+
+/// Whether a function's MSI Enable bit is set (gate-read).
+#[cfg(feature = "audio-hda")]
+#[allow(dead_code)] // gate-consumed
+pub fn msi_enabled(dev: Device) -> bool {
+    find_capability(dev, PCI_CAP_ID_MSI)
+        .is_some_and(|cap| config_read_u16(dev.bus, dev.device, dev.function, cap + 2) & 1 != 0)
+}
+
 pub fn configure_msix_fixed_vector(dev: Device, vector: u8, table_entry: u16) -> bool {
     let Some(cap) = find_capability(dev, PCI_CAP_ID_MSIX) else {
         return false;

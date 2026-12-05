@@ -561,6 +561,12 @@ impl Controller {
     fn stop_engines(&mut self) -> bool {
         let regs = self.regs;
         regs.w32(reg::INTCTL, 0);
+        // No more messages either: MSI off in the function's capability
+        // (with INTCTL masked first, nothing is in flight to lose). The IDT
+        // entry for `HDA_MSI_VECTOR` stays installed; see `handle_interrupt`.
+        if self.irq_mode == IrqMode::Msi && !pci::disable_msi(self.dev) {
+            serial_println!("audio-hda: MSI Enable did not read back clear");
+        }
         let mut hw = RegsOnly(regs);
         let mut stopped = true;
         for index in 0..self.gcap.streams() {
@@ -866,6 +872,17 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
 
 /// The interrupt body (IF=0). No lock. Bounded: one summary read, one mask
 /// write, at most 30 stream status bytes and the RIRB status byte.
+///
+/// **After stop.** The vector's IDT entry is installed once at boot and is
+/// never removed (the vector is reserved for this driver, and rewriting a
+/// live IDT entry under other CPUs buys nothing). A clean stop masks INTCTL,
+/// clears MSI Enable (so the device sends nothing more), stops the engines,
+/// and then clears `MMIO`: a message already in flight before that finds the
+/// registers still mapped and does what any entry does, and any entry after
+/// it finds `MMIO == 0`, counts itself and returns, touching no register;
+/// the caller's EOI completes it. A quarantined controller also has MSI off;
+/// its `MMIO` stays set (its registers are still mapped), so a late entry
+/// does what any entry does: read the summary, mask, acknowledge.
 pub fn handle_interrupt() {
     IRQS.fetch_add(1, Ordering::Relaxed);
     let base = MMIO.load(Ordering::Acquire);
