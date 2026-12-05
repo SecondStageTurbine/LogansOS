@@ -200,7 +200,10 @@ Notes:
 - `SYS_OPEN` root form: `rights` is the `FileRights` bit set — `READ=1<<0`, `WRITE=1<<1`,
   `LOOKUP=1<<2`, `READDIR=1<<3`, `EXECUTE=1<<4`, `MOUNT=1<<27`. With `system-store` (image A) a
   normalized path under a mount's `.system/` opens only for a holder of the `SystemStore` authority
-  (the session root); every other process gets `EPERM` before anything resolves. With
+  (the session root); every other process gets `EPERM` before anything resolves. With `arthur-store`
+  (off in image A) a path with a `.arthur` component (any case) opens, loads, lists through a handle
+  scoped inside it, and takes directory operations only for an `ArthurStore` holder whose cap reaches
+  that tree (`SYS_SPAWN_ARTHUR_STORE`), and a cap-less move of a folder holding one is `EPERM`. With
   `cap-rooted-open` (off in image A) the root form resolves only through a `RootDirCap` the caller
   holds (that build returns `EPERM` without one).
 - `SYS_MOUNT`/`SYS_UMOUNT` take a directory handle; the `MOUNT` file right is enforced by the VFS body
@@ -418,6 +421,21 @@ Notes:
 `SYS_INSTALL_LIST` writes as many `ROW_BYTES` (128) records as fit in `len` and returns the disk count;
 `len == 0` is a count-only probe. The `Installer` capability is minted once by the session root and is
 inherited only by the shell.
+
+---
+
+### Arthur's private tree (0x1C2)
+
+| # | Hex | Name | Args | Returns | Errors | Gate | A | libneo |
+|---|-----|------|------|---------|--------|------|---|--------|
+| 450 | 0x1C2 | `SYS_SPAWN_ARTHUR_STORE` | `name: ptr, len, handles: ptr, n` (exactly `SYS_SPAWN`'s; no tree argument) | as `SYS_SPAWN`: `pid \| process_handle << 32`; the child also holds an `ArthurStore` at index `n` | `SYS_SPAWN`'s (`EINVAL`, `EFAULT`, `EBADF`, `EPERM`, `EAGAIN`, `ENOENT`, `ENOMEM`), and `EPERM` with nothing spawned unless the caller holds the every-tree `ArthurStore` and the inherited private scopes name exactly one tree | `arthur-store` | **no** | `sys_spawn_arthur_store`, `sys_spawn_arthur_store_scoped` |
+
+`SYS_SPAWN` plus a mint (`docs/THINK-2026-12-04-arthur-private-tree-gate.md` §1.2, §1.7). The minted
+cap is bound to the one tree (a path's first `.arthur` component, case folded as FAT folds) that the
+inherited private directory caps lie in; its rights are `USE` and `STORE` only, and `SYS_HANDLE_INFO`
+reports kind 21 without saying which tree. The kind is refused by `SYS_SPAWN`, `SYS_GRANT`,
+`SYS_TRY_GRANT` and `SYS_DERIVE`. `ENOSYS` without `arthur-store`; the libneo wrappers never fall back to
+a plain spawn.
 
 ---
 
