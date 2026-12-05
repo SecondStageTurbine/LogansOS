@@ -92,8 +92,8 @@ never added to `DID_WIFI`.
   IOMMU and is drained by the existing bounded fault path.
 - **The cost to the AI side.** 8 MiB (64 MiB at parity) of contiguous memory leaves the general pool
   for as long as the driver runs. The residency daemon and the memory quota must see it as reserved
-  memory, not discover it. The arena should be counted the way the graphics arena is; the loader rung
-  checks that against `mem-quota` and states it.
+  memory, not discover it. The loader rung finds out how the graphics arena is accounted today and
+  does the same, or says why it can't; this note doesn't claim either way.
 - **No new invariant.** B is another instance of I-14(c1) and (c2). The per-device domain extends the
   existing pattern (identity, fence, graphics) by one id. The ledger page is unchanged.
 
@@ -106,7 +106,7 @@ never added to `DID_WIFI`.
   - *Discriminator:* a VT-d fault on the Wi-Fi source id, at an address outside the arena, right
     after the domain switch or at ALIVE.
   - *Capture before you need it:* the loader rung prints the RMRRs whose device scope names the Wi-Fi
-    BDF, and maps them into `DID_WIFI` read-only, as Linux does.
+    BDF, and identity-maps them into `DID_WIFI` (Linux identity-maps RMRR ranges into the device's domain).
 - **R12. The Wi-Fi function under a unit we don't drive.** If 00:14.3 falls under a DRHD that isn't
   the one translation was enabled on, the context-entry write does nothing.
   - *Discriminator:* `fence_wifi_source_id` reads back the context entry and refuses on a mismatch.
