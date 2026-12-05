@@ -127,7 +127,7 @@ Dispatch the next the moment the previous lands:
 | #157 | OT-126 R1A, HD Audio containment and command transport (Seat O) | `f1f85070` | Open; waiting for the seat's report. |
 | #158 | OT-58 shared full batches (Seat P) | `ea0f2376` | **Fixing** (Janus 472): the kernel test harness and `tools/xtask/` go back to `full-alone`. |
 | #162 | OT-129 rung 0b, ML-KEM-768 and ML-DSA-87 for userland (Seat Q) | `8a526fc9` | Open; waiting for the seat's plan and report. |
-| #171 | OT-123 machine-wide device-isolation state (Seat K) | `b9ccdad4` | Fixes in; full tier running. **Relays 500** (Atlas) and **501** (Chad). Lands before #157. |
+| #171 | OT-123 machine-wide device-isolation state (Seat K) | `b9ccdad4` | **Fixing, small** (Atlas 500, Chad 501): the FADT lookup must apply the width check before reading any child; the scenario must assert the notice itself was drawn, not only that the console was active. |
 | #163 | OT-123 EHCI E0 (Seat K) | `d4a7e839` | Fixes in, quick tier green. **Relay 502** (Atlas). E1-E3 (#168-#170) cascaded onto it and running. |
 | #168, #169, #170 | OT-123 EHCI E1 (controller), E2 (high-speed hubs), E3 (split transactions); stacked drafts (Seat K) | `014b2eee`, `dc1ab1e6`, `c4117414` | E1's full tier running. Reviews queued as each is green; each rebases as the one below lands. No QEMU coverage of the hub or split path; the first proof is the Lenovo. |
 | #166 | B-9 property-test pilot (Seat P) | `5173fe4d` | Open; waiting for the seat's report. |
@@ -135,7 +135,7 @@ Dispatch the next the moment the previous lands:
 | #140 | OT-123 `cpu:`/`fb:` lines | `c7932ceb` | **Cleared** (Depak 483). In the landing queue. |
 | #142 | OT-123 HPET 32-bit | `6901104d` | **Cleared** (Chad 482). Quick tier: can share a batch with #140 once Seat P's change lands, else alone. |
 | #143 | OT-123 PS/2 mouse | `3cff98d2` | **Cleared** (Janus 503). Lands once its full tier (run 47454413816) is green. |
-| #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | Fixes in (and a second health-test bug found by the new tests); full tier running. **Relays 498** (Jarvis) and **499** (Dexter). |
+| #139 | OT-122 seed path (OT-129 rung 0a) | `7a967c84` | Jarvis 498 PASS. Waiting on Dexter 499 and the full tier (run 47455350089). |
 | #155 | OT-88 F1b | `86d09cc9` | Chad 494 PASS. Janus 495: one last fix, Files' view logger must escape names (a crafted name could forge a log line, and our scenarios read the log). Then Janus re-checks that alone and a full tier on the new head. |
 | #136 | OT-128 THINK | `90800040` | Its test-weakening guard failed. Waiting on Seat N's report. |
 
