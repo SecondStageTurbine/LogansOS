@@ -11572,24 +11572,53 @@ mod audio_playback_tests {
         // Ending the stream's handle ends its authority at once.
         expect(60, sys_revoke(Handle(s)), 0)?;
         expect(61, sys_audio_query(s, abi::QUERY_STATE), EBADF)?;
-        // A new stream (the old one is gone), then revoke the cap above it:
-        // the stream dies with it.
+        // A new stream (the old one is gone), granted to a second process
+        // without CONTROL; then revoke the cap above it: the stream dies in
+        // both processes.
         let s2 = sys_audio_open(cap, &config());
         if s2 < 0 {
             return expect(62, s2, 0);
         }
         let s2 = s2 as u32;
         expect(63, sys_audio_write(s2, &[0u8; 1920]), 480)?;
+        let (mine, theirs) = libneo::sys_chan_create().map_err(|_| 70)?;
+        let (_, worker) = libneo::sys_spawn("worker", &[theirs]).map_err(|_| 71)?;
+        expect(
+            72,
+            libneo::sys_grant(
+                mine,
+                Handle(s2),
+                CapRights {
+                    meta: meta_rights::USE | meta_rights::DERIVE,
+                    semantic: abi::rights::SUBMIT | abi::rights::QUERY,
+                },
+            ),
+            0,
+        )?;
+        let mut buf = [0u8; 8];
+        if libneo::sys_recv(mine, &mut buf) < 1 || buf[0] != b'1' {
+            return Err(73);
+        }
         expect(64, sys_revoke(Handle(cap)), 0)?;
         expect(65, sys_audio_query(s2, abi::QUERY_STATE), EBADF)?;
         expect(66, sys_audio_write(s2, &[0u8; 1920]), EBADF)?;
+        if libneo::sys_send(mine, b"R") < 0 {
+            return Err(74);
+        }
+        match libneo::sys_wait(worker, 0) {
+            Ok(0) => {}
+            Ok(code) => return expect(75, code as i64, 0),
+            Err(e) => return expect(76, e, 0),
+        }
         Ok(())
     }
 
     pub fn run() -> i32 {
         match run_inner() {
             Ok(()) => {
-                say("audio-fixture: refusals=ok program=96000 frames stop=ok revoke=ok\n");
+                say(
+                    "audio-fixture: refusals=ok program=96000 frames stop=ok revoke=ok cross-process=ok\n",
+                );
                 0
             }
             Err(code) => code,
