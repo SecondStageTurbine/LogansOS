@@ -110,6 +110,15 @@ A path is **private** when one of its normalized components names `.arthur` (`is
   `.arthur` is already private by the path rule, and a name that differs after the fold matches in neither.
   - The look-alike KAT picks bytes that differ *after* the fold. A character whose full uppercase is a
     reserved letter (e.g. U+1D00, if the toolchain maps it to `A`) is private by the rule.
+  - **The second FAT reader, `fs::fat32` (the read-only mount), keeps its own match** (PM's AAG on #177). Its
+    `find_entry` compares an entry's one name (its long name, or its 8.3 name when it has none: it never
+    resolves an entry by its short name when a long name exists) with `eq_ignore_ascii_case`. That is narrower
+    than the fold: ASCII case-equality implies the fold's equality, so any entry it resolves under a looked-up
+    name is one the fold also matches, and a tree it reaches was already private by the path rule. KAT
+    `fat32s_ascii_match_never_reaches_a_name_the_fold_misses` pins that, including characters whose
+    uppercase is ASCII or changes length. "One fold" therefore means: the rule's fold is the widest match of
+    any reader, not that every reader calls `fold_eq`. Keeping `fat32` as it is leaves the default build's
+    matching unchanged.
 - **Trailing dots and spaces aren't aliases here.** `normalize_absolute_path` doesn't trim them, and FAT returns
   the long name verbatim, so `.arthur.` and `.arthur ` are different entries and different names. A driver that
   trimmed on lookup would be an alias, under the mount condition below.

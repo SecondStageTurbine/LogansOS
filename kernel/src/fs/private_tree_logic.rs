@@ -8,7 +8,9 @@
 //! (`char::to_uppercase`, character by character, both sides) and otherwise
 //! as bytes. FAT's own lookup (`fs::fat`'s `find`) matches through
 //! [`fat_matches`], which uses [`fold_eq`] too, so no name FAT would resolve
-//! to `.arthur` escapes the path rule. A bound cap's tree is then compared as
+//! to `.arthur` escapes the path rule. The read-only FAT32 mount
+//! (`fs::fat32`) matches one name per entry ASCII case-insensitively, which
+//! is narrower than the fold (host KAT), so it can't either. A bound cap's tree is then compared as
 //! exact bytes ([`permits`]): the fold decides what is private, not which tree
 //! a cap reaches. Nothing here normalizes Unicode, because no filesystem in
 //! the tree does; a filesystem that resolves a name by anything but its own

@@ -23993,6 +23993,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "[ arthur-store ] complete_grant refuses an ArthurStore that carries GRANT",
                 "[ arthur-store ] trees laid out by the session root",
                 "[ arthur-store ] mint refused: two trees, and no private scope",
+                "[ arthur-store ] mint refused for a module other than Arthur's",
                 "[ arthur-store ] D: Arthur's inherit set mints one cap, bound to his tree",
                 "[ arthur-store ] C: bound to home/a, refused home/b, kind refused everywhere",
                 "[ arthur-store ] the root's cap can't be closed or revoked; C still reaches its tree",

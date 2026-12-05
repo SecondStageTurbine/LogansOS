@@ -1346,6 +1346,33 @@ pub fn sys_spawn_arthur_store_scoped(
     spawned
 }
 
+/// The `.arthur` gate: spawn Arthur (`name`) with his `scopes`. When his
+/// tree exists (`tree` opens as a scope), the spawn goes through
+/// `SYS_SPAWN_ARTHUR_STORE`, so he gets the cap bound to it, and a refusal
+/// is returned as is: never a plain spawn in its place, which would start
+/// him unable to reach his own tree. When it doesn't exist there is nothing
+/// to reach and nothing to mint for (the mint would refuse a spawn with no
+/// private scope), so the spawn is plain. Without `arthur-store` this is
+/// [`sys_spawn_scoped`]. A tree made or removed between the probe and the
+/// spawn fails closed: a plain Arthur can't reach it, a mint with no tree
+/// is refused.
+pub fn sys_spawn_arthur_scoped(
+    name: &str,
+    inherited: &[Handle],
+    scopes: &[(&str, FileRights)],
+    #[cfg_attr(not(feature = "arthur-store"), allow(unused_variables))] tree: &str,
+) -> Result<(u32, ProcessHandle), i64> {
+    #[cfg(feature = "arthur-store")]
+    if let Ok(probe) = sys_open(tree, OPEN_SCOPE_DIR, FileRights::LOOKUP) {
+        let _ = sys_close(probe);
+        return sys_spawn_arthur_store_scoped(name, inherited, scopes);
+    }
+    sys_spawn_scoped(name, inherited, scopes)
+}
+
+/// Arthur's tree, as `sys_spawn_arthur_scoped` probes it.
+pub const ARTHUR_TREE: &str = "/neofs/.arthur";
+
 /// OT-61 C2.1: the kind and rights of handle `idx`; `Err` carries the
 /// negative errno (EBADF for an empty slot).
 pub fn sys_handle_info(idx: u32) -> Result<handle_info::HandleInfo, i64> {

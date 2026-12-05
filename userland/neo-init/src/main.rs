@@ -10560,6 +10560,19 @@ mod arthur_store_tests {
             _ => return Err(11),
         }
         say(b"[ arthur-store ] mint refused: two trees, and no private scope\n");
+        // The mint is for Arthur's module only (and this scenario's worker):
+        // one valid tree, the session root asking, and another module name
+        // is EPERM. The module is resolved after the mint, so without the
+        // check this name fails differently (it names no module).
+        match sys_spawn_arthur_store("notarthur", &[theirs, Handle(home_a.0)]) {
+            Err(EPERM) => {}
+            Err(e) => {
+                say(b"[ arthur-store ] mint for another module: not EPERM\n");
+                return Err(14 + 100 * (-e as i32).min(99));
+            }
+            Ok(_) => return Err(14),
+        }
+        say(b"[ arthur-store ] mint refused for a module other than Arthur's\n");
         // The raw call takes the implemented arm: a bad name pointer is
         // spawn's own EFAULT, not ENOSYS (THINK §1.7 item 1).
         // SAFETY: the kernel validates the pointer; nothing is dereferenced here.

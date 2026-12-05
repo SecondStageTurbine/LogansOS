@@ -414,6 +414,14 @@ impl Fat32State {
         Ok(entries)
     }
 
+    /// An entry's one name (its long name, or its 8.3 name when it has
+    /// none) matches `wanted` ASCII case-insensitively. The `.arthur` gate
+    /// relies on this being no wider than its fold
+    /// (`private_tree_logic::fold_eq`): ASCII case-equality implies it, so
+    /// a tree found here was already private by the path rule (KAT
+    /// `fat32s_ascii_match_never_reaches_a_name_the_fold_misses`). A
+    /// short-name match for an entry that has a long name would be a second
+    /// alias; there is none.
     fn find_entry(
         &self,
         directory_cluster: u32,

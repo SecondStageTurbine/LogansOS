@@ -325,3 +325,64 @@ fn the_binding_is_byte_exact() {
     // The control never widens a bound cap.
     assert!(!permits("neofs/.ARTHUR/memory/x", bound, true));
 }
+
+/// The read-only FAT32 mount (`fs::fat32`'s `find_entry`) matches an
+/// entry's one name (its long name, or its 8.3 name when it has none) with
+/// `eq_ignore_ascii_case`, not `fold_eq`. That is safe for the gate because
+/// ASCII case-equality implies the fold's equality: if it resolves an entry
+/// that is a tree, the looked-up name folds to `.arthur` too, so the path
+/// rule already made the path private. Pinned over ASCII case variants and
+/// the characters whose full uppercase is ASCII (`ſ`→`S`, `ı`→`I`, `ﬅ`→`ST`,
+/// the Kelvin sign) or changes length (`ß`→`SS`).
+#[test]
+fn fat32s_ascii_match_never_reaches_a_name_the_fold_misses() {
+    let base = [
+        ".arthur",
+        ".ARTHUR",
+        ".Arthur",
+        ".arthuR",
+        ".system",
+        "memory",
+        "notes.txt",
+        ".arthur ",
+        ".arthurx",
+        "ARTHUR~1",
+        ".ſarthur",
+        ".arthur\u{212A}",
+        ".ar\u{0131}hur",
+        ".arthur\u{00DF}",
+        ".arthurss",
+        ".arthurSS",
+        ".ar\u{FB05}hur",
+        ".arstthur",
+        "straße",
+        "STRASSE",
+        "\u{212A}elvin",
+        "kelvin",
+        "Kelvin",
+    ];
+    let mut names: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+    for s in base {
+        names.push(s.to_ascii_uppercase());
+        names.push(s.to_ascii_lowercase());
+    }
+    let mut pairs = 0;
+    for a in &names {
+        for b in &names {
+            if a.eq_ignore_ascii_case(b) {
+                pairs += 1;
+                assert!(fold_eq(a, b), "{a:?} ~ascii {b:?} but not under the fold");
+                assert_eq!(is_private_name(a), is_private_name(b), "{a:?} vs {b:?}");
+            }
+        }
+    }
+    assert!(
+        pairs > names.len(),
+        "the table has case variants to compare"
+    );
+    // The converse doesn't hold, which is the strict direction: the fold
+    // makes more names private than ASCII would match.
+    assert!(
+        fold_eq("stra\u{00DF}e", "STRASSE") && !"stra\u{00DF}e".eq_ignore_ascii_case("STRASSE")
+    );
+}

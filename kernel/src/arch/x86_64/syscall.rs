@@ -2219,6 +2219,12 @@ fn sys_spawn_impl(
     // tree. The cap goes in after the inherited handles, at index `n`.
     #[cfg(feature = "arthur-store")]
     if mint_arthur {
+        // Defence in depth (PM's AAG on #177): the cap goes only to the
+        // module Arthur is spawned from, as the installer cap goes only to
+        // the shell.
+        if !arthur_store_mintable_for(name) {
+            return EPERM;
+        }
         let every = crate::arch::x86_64::without_interrupts(|| {
             caller.handles.lock().holds_every_tree_arthur_store()
         });
@@ -10297,6 +10303,13 @@ fn sys_input_focus_recv_impl(h: u32, out: *mut u8, out_len: usize) -> i64 {
 #[cfg(feature = "installer")]
 fn installer_inheritable_by(name: &str) -> bool {
     name == "shell"
+}
+
+/// The `.arthur` gate: the only module `SYS_SPAWN_ARTHUR_STORE` mints for.
+/// The gate's scenario mints for its test worker too.
+#[cfg(feature = "arthur-store")]
+fn arthur_store_mintable_for(name: &str) -> bool {
+    name == "arthur" || (cfg!(feature = "neo-test-arthur-store-gate") && name == "worker")
 }
 
 /// The `.arthur` gate (THINK §1.3): a path in a private tree (a `.arthur`

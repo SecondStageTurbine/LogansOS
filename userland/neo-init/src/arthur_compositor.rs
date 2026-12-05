@@ -66,21 +66,30 @@ pub fn run() -> i32 {
                     }
                 };
                 let inherited = [session_client, slot1_child, slot2_child, Handle(memory.0)];
-                let spawned =
-                    match libneo::sys_spawn_scoped("arthur", &inherited, libneo::ARTHUR_SCOPES) {
-                        Ok(spawned) => spawned,
-                        Err(_) => {
-                            let _ = sys_close(memory);
-                            return 61;
-                        }
-                    };
+                let spawned = match libneo::sys_spawn_arthur_scoped(
+                    "arthur",
+                    &inherited,
+                    libneo::ARTHUR_SCOPES,
+                    libneo::ARTHUR_TREE,
+                ) {
+                    Ok(spawned) => spawned,
+                    Err(_) => {
+                        let _ = sys_close(memory);
+                        return 61;
+                    }
+                };
                 let _ = sys_close(memory);
                 spawned
             }
             Err(_) => {
                 log(b"SHOWCASE memory mode=ephemeral reason=missing-neofs-arthur-memory\n");
                 let inherited = [session_client];
-                match libneo::sys_spawn_scoped("arthur", &inherited, libneo::ARTHUR_SCOPES) {
+                match libneo::sys_spawn_arthur_scoped(
+                    "arthur",
+                    &inherited,
+                    libneo::ARTHUR_SCOPES,
+                    libneo::ARTHUR_TREE,
+                ) {
                     Ok(spawned) => spawned,
                     Err(_) => return 61,
                 }
@@ -90,7 +99,12 @@ pub fn run() -> i32 {
     #[cfg(not(feature = "arthur-memory"))]
     let (_pid, process) = {
         let inherited = [session_client];
-        match libneo::sys_spawn_scoped("arthur", &inherited, libneo::ARTHUR_SCOPES) {
+        match libneo::sys_spawn_arthur_scoped(
+            "arthur",
+            &inherited,
+            libneo::ARTHUR_SCOPES,
+            libneo::ARTHUR_TREE,
+        ) {
             Ok(spawned) => spawned,
             Err(_) => return 61,
         }
