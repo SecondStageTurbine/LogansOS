@@ -10,6 +10,8 @@ license = "MPL-2.0"
 publish = false
 
 [features]
+# Declared so the OT-128 C2 gate in path-`mod`'d `forward_logic.rs` is a known cfg.
+phase9-batched-prefill = []
 phase9-avx2-matmul = []
 phase9-quantized-matmul = []
 # Kill-switch of the path-`mod`'d kernel `soft_f32.rs`: integer add/sub/mul only.
