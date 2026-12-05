@@ -85,6 +85,9 @@ use protocol as atrium_protocol;
 #[cfg(test)]
 #[path = "../../../userland/libneo/src/atrium_launch.rs"]
 mod atrium_launch;
+// `atrium_launch` re-exports libneo's log escaper from its own module.
+#[path = "../../../userland/libneo/src/log_escape.rs"]
+mod log_escape;
 // The errnos `atrium_launch` names as `crate::…` (libneo's, `lib.rs`: the
 // kernel's negative Linux numbers).
 #[cfg(test)]

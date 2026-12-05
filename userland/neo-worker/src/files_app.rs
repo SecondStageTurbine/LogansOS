@@ -368,35 +368,9 @@ fn show(
     dumped: &mut Vec<Vec<u8>>,
 ) -> bool {
     let view = window.view();
-    let line = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    lines.push(line(&[b"FILES location=", view.location.as_bytes()]));
-    for (i, row) in paint::rows_text(&view, window.top()).iter().enumerate() {
-        let mut n = Vec::new();
-        push_dec(&mut n, i as u64);
-        lines.push(line(&[b"FILES row=", &n, b" ", row.as_bytes()]));
-    }
-    let mut n = Vec::new();
-    push_dec(&mut n, view.rows.len() as u64);
-    let footer = view.footer.as_deref().unwrap_or_default();
-    lines.push(line(&[
-        b"FILES rows=",
-        &n,
-        b" footer=|",
-        footer.as_bytes(),
-        b"|",
-    ]));
-    let message = view.message.as_deref().unwrap_or_default();
-    lines.push(line(&[b"FILES message=|", message.as_bytes(), b"|"]));
-    lines.push(match &view.dialog {
-        Some(files_core::Dialog::Rename { field, .. }) => {
-            line(&[b"FILES dialog=rename field=|", field.as_bytes(), b"|"])
-        }
-        Some(files_core::Dialog::ConfirmDelete { name, .. }) => {
-            line(&[b"FILES dialog=delete name=|", name.as_bytes(), b"|"])
-        }
-        None => Vec::from(&b"FILES dialog=none"[..]),
-    });
+    // Every name escaped to printable ASCII (relay 495), by the window
+    // crate's builder, which its host KATs check.
+    let lines = neo_files::log::view_lines(&view, window.top());
     if lines == *dumped {
         return false;
     }

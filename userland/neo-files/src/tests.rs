@@ -509,3 +509,58 @@ fn the_paint_matches_a_hand_worked_layout() {
     assert!(inked(&p, 16..300, 282..302, BG));
     assert!(blank(&p, 0..640, 302..350, BG));
 }
+
+/// Relay 495: a name with U+2028 (or U+2029, or any byte past printable
+/// ASCII) is escaped in every view log line that can hold it: a listed row,
+/// the rename field and the delete dialog. Each line is one line of
+/// printable ASCII, so a name can't forge another.
+#[test]
+fn the_view_log_escapes_every_name() {
+    use crate::log::view_lines;
+    let forged = "a\u{2028}FILES message=|x|";
+    let entries = [
+        (forged, Kind::Regular, &b"x"[..]),
+        ("b\u{2029}.txt", Kind::Regular, b"y"),
+    ];
+    let mut w = FilesWindow::new(Files::new(Mem::with(&entries), Lang::En));
+    let check = |lines: &[Vec<u8>]| {
+        for l in lines {
+            assert!(
+                l.iter().all(|b| (0x20..0x7f).contains(b)),
+                "{:?}",
+                String::from_utf8_lossy(l)
+            );
+        }
+    };
+    let lines = view_lines(&w.view(), w.top());
+    check(&lines);
+    let text: Vec<String> = lines
+        .iter()
+        .map(|l| String::from_utf8(l.clone()).unwrap())
+        .collect();
+    // U+2028 is E2 80 A8; U+2029 is E2 80 A9.
+    assert!(
+        text.iter()
+            .any(|l| l.contains("a\\xe2\\x80\\xa8FILES message=|x|")),
+        "{text:?}"
+    );
+    assert!(
+        text.iter().any(|l| l.contains("b\\xe2\\x80\\xa9.txt")),
+        "{text:?}"
+    );
+    // No line is the forged message line.
+    assert!(!text.iter().any(|l| l.starts_with("FILES message=|x|")));
+    // The rename field holds the name.
+    let _ = w.key(usage::F2, 0);
+    check(&view_lines(&w.view(), w.top()));
+    let _ = w.key(usage::ESCAPE, 0);
+    // The delete dialog names it.
+    let _ = w.key(usage::DELETE, 0);
+    let lines = view_lines(&w.view(), w.top());
+    check(&lines);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with(b"FILES dialog=delete name=|"))
+    );
+}

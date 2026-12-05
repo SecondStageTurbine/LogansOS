@@ -64,6 +64,7 @@ pub mod clock_answer;
 pub mod grant_store;
 /// OT-61 C2.1: the `SYS_HANDLE_INFO` record (pure).
 pub mod handle_info;
+pub mod log_escape;
 /// F0: the `SYS_STAT_AT` reply.
 pub mod stat_at;
 pub mod tz;

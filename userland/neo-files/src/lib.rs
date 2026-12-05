@@ -25,6 +25,7 @@
 extern crate alloc;
 
 pub mod keys;
+pub mod log;
 pub mod paint;
 pub mod window;
 
