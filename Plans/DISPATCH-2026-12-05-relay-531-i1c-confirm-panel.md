@@ -7,7 +7,7 @@ to approve or refuse an act of Arthur's, so read it as security-relevant.
 Read the code at the stated head, from the repo. Pass or fail per item with `file:line`; a concrete input for any
 fail. Push the RETURN to its branch (`git fetch origin && git checkout -B codex/i1c-confirm-panel-chad origin/main`).
 
-- **Branch / head:** `claude/ot127-i1c-confirm-panel` @ `bf2442b8` (a PR will follow; same head).
+- **Branch / head:** `claude/ot127-i1c-confirm-panel` @ `9ff43b8f` (a PR will follow; same head). It now draws from Seat L's `arthur_view_core::confirm::ConfirmView` (on main, #154); field names give the reason nouns; a field the owner didn't give is a mismatch; six fixed source lines. Also check those six lines and "Not in what you said" say what `arthur-view-core` means.
 - **What it adds:** `neo-atrium` feature `confirm-glass` (`src/confirm_panel.rs`), following the I1 design §3: the act
   as a field table; for mismatches, each mismatched field side by side, outlined, with one reason line per field; a
   fixed reason line when the source is a web page, file, message or Arthur's memory; Cancel on the right and focused;
