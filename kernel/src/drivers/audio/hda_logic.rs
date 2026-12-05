@@ -219,6 +219,7 @@ impl Stage {
             Stage::Verb(VerbError::Unexpected) => "verb-unexpected-response",
             Stage::Verb(VerbError::Invalid) => "verb-transport-invalid",
             Stage::Verb(VerbError::BadField) => "verb-bad-field",
+            Stage::Verb(VerbError::Unfenced) => "verb-recovery-unfenced",
             Stage::MalformedCodec => "malformed-codec",
         }
     }
@@ -408,6 +409,9 @@ pub enum VerbError {
     Invalid,
     /// The command's fields do not pack.
     BadField,
+    /// A ring restart with nothing to re-synchronise against (no answer of
+    /// this codec known yet): recovery is refused (Chad, relay 552).
+    Unfenced,
 }
 
 /// Responses consumed per poll pass, at most.
@@ -574,6 +578,25 @@ pub fn fence<H: Hw>(
         }
     }
     Ok(())
+}
+
+/// After a ring restart, before any verb is resent to codec `cad`: fence
+/// with what is known of it (see [`fence`]), or, when nothing is known yet,
+/// refuse. Before the first vendor answer there is no reply whose value
+/// tells this codec's answers apart: a retried vendor query's own late
+/// answer could complete the next, different verb (Chad, relay 552), so the
+/// transport is invalidated and the codec's identification fails.
+pub fn resync<H: Hw>(
+    hw: &mut H,
+    t: &mut Transport,
+    cad: u8,
+    known: &[(u8, u32)],
+) -> Result<(), VerbError> {
+    if known.is_empty() {
+        t.invalid = true;
+        return Err(VerbError::Unfenced);
+    }
+    fence(hw, t, cad, known)
 }
 
 /// What a fence can check for codec `cad`: its vendor id once read, and its
