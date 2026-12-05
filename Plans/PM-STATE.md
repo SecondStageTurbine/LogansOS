@@ -94,7 +94,7 @@ with API access was denied), so relay 446 does the first setup.
 or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in reviews so far, to list for J.c.: relay 459 (#138, Chad on Daybreak Blue); relay 463 (#155, Janus on Daybreak Blue).
 
 ## Relays (Codex/DeepSeek)
-**Next relay number: 492.**
+**Next relay number: 493.**
 
 | Relay | Coder | What | State |
 |---|---|---|---|
@@ -103,6 +103,8 @@ or to a Codex reviewer on Daybreak Blue (`CLAUDE.md` has the rule). Stand-in rev
 
 | 490 | Chad | #155 code and wording re-check at `68bf337c` | queued |
 | 491 | Janus (Daybreak Blue) | #155 security re-read | queued |
+
+| 492 | Jarvis | OT-131 fact-check of the Qwen-written Wi-Fi findings | queued |
 
 Relays 441-489 returned and are banked; the relay queue has each verdict.
 
