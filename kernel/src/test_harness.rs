@@ -51237,7 +51237,10 @@ fn audio_revoke_legs() -> Result<(), &'static str> {
     //    pass that sees the revoke.
     let (proc, idx, obj) = audio_revoke_open("audio-revoke-2")?;
     start(&obj)?;
+    // Arm the stall a pass ahead (Dexter N2): after two ticks the service
+    // has taken it and is inside its long nap when the revoke lands.
     hda::debug_stall_service(20);
+    sleep(2);
     process::revoke_handle(proc.pid, idx).map_err(|_| "revoke_2")?;
     let killed = stream::race::last_kill_tick();
     if !wait_stopped(200) {
@@ -51253,6 +51256,10 @@ fn audio_revoke_legs() -> Result<(), &'static str> {
     );
     if cleared < seen || cleared - seen > 10 {
         return Err("bound_seen_to_clear_stalled");
+    }
+    // It really was the stalled case: the residual is past the prompt bound.
+    if cleared.saturating_sub(killed) <= 10 {
+        return Err("stall_not_in_effect");
     }
     drop(obj);
 
@@ -51303,9 +51310,17 @@ fn audio_revoke_legs() -> Result<(), &'static str> {
         }
         sleep(1);
     }
-    // The revoke is under way and must be held by the open window.
-    sleep(5);
-    let held = REVOKE_DONE.load(Ordering::SeqCst) == 0 && stream::race::order().1 == 0;
+    // The revoke must be held by the open window: the kill reports it saw
+    // a publish in progress and is waiting (structural, not a timing guess).
+    for _ in 0..500 {
+        if stream::race::kill_is_waiting() {
+            break;
+        }
+        sleep(1);
+    }
+    let held = stream::race::kill_is_waiting()
+        && REVOKE_DONE.load(Ordering::SeqCst) == 0
+        && stream::race::order().1 == 0;
     stream::race::release();
     for _ in 0..500 {
         if WRITE_DONE.load(Ordering::SeqCst) == 1 && REVOKE_DONE.load(Ordering::SeqCst) == 1 {
