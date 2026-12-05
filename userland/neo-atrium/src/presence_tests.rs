@@ -8,8 +8,8 @@ use crate::backdrop::{THRESHOLD, VOID};
 use crate::layout::Rect;
 use crate::material::ELECTRIC_BLUE;
 use crate::presence::{
-    CYAN, DECAY, FULL, Presence, Sample, Shape, TOKENS_FULL, Thread, color, coverage, legible_at,
-    paint, target,
+    CYAN, DECAY, FULL, MAX_COORD, Presence, Sample, Shape, TOKENS_FULL, Thread, color, coverage,
+    legible_at, paint, target,
 };
 use crate::scene::LABEL_PRIMARY;
 
@@ -239,4 +239,79 @@ fn the_thread_reads_over_the_pool() {
     let on = out[200 * W + 420] & 0xFF;
     let beside = out[210 * W + 420] & 0xFF;
     assert!(on > beside + 20, "thread {on} vs pool {beside}");
+}
+
+/// Atlas's input (#187 review): a radius of 1_000_000_000 overflowed the
+/// pool's i64 maths. It is clamped to MAX_COORD now, so it reads as a pool
+/// of that radius.
+#[test]
+fn a_huge_radius_is_clamped_not_overflowed() {
+    let huge = Shape {
+        centre: (10, 10),
+        radius: 1_000_000_000,
+        thread: None,
+    };
+    let max = Shape {
+        radius: MAX_COORD,
+        ..huge
+    };
+    for (x, y) in [(10, 10), (500, 20), (MAX_COORD, MAX_COORD), (usize::MAX, 0)] {
+        assert_eq!(coverage(&huge, x, y), coverage(&max, x, y), "({x}, {y})");
+    }
+    assert_eq!(coverage(&huge, 10, 10), 255);
+}
+
+/// Every coordinate at the extremes: no overflow anywhere in the geometry.
+#[test]
+fn extreme_coordinates_do_not_overflow() {
+    let shape = Shape {
+        centre: (usize::MAX, usize::MAX),
+        radius: usize::MAX,
+        thread: Some(Thread {
+            from: (usize::MAX, 0),
+            to: (0, usize::MAX),
+            over_y: usize::MAX,
+        }),
+    };
+    for (x, y) in [
+        (0, 0),
+        (usize::MAX, usize::MAX),
+        (0, usize::MAX),
+        (MAX_COORD, 0),
+    ] {
+        let _ = coverage(&shape, x, y);
+        let _ = crate::presence::thread_coverage(&shape, x, y);
+    }
+}
+
+/// A thread across a 4K screen, sampled far from it: the cross terms of the
+/// segment distance pass i64 here (about 10²¹), which is why they are taken
+/// in i128.
+#[test]
+fn a_long_thread_far_from_the_pixel_does_not_overflow() {
+    let shape = Shape {
+        centre: (0, 0),
+        radius: 0,
+        thread: Some(Thread {
+            from: (0, 2100),
+            to: (3839, 2100),
+            over_y: 2100,
+        }),
+    };
+    assert_eq!(crate::presence::thread_coverage(&shape, 1920, 0), 0);
+    assert_eq!(crate::presence::thread_coverage(&shape, 1920, 2100), 200);
+}
+
+/// Levels past FULL are FULL, in the paint and in the legibility check; and
+/// a level set past FULL by hand steps without overflow.
+#[test]
+fn levels_past_full_are_full() {
+    let full = Rect::new(0, 0, W, H);
+    assert!(painted(u32::MAX, &[], &[full]) == painted(FULL, &[], &[full]));
+    assert_eq!(
+        legible_at(LABEL_PRIMARY, VOID, u32::MAX),
+        legible_at(LABEL_PRIMARY, VOID, FULL)
+    );
+    let mut p = Presence { level: u32::MAX };
+    assert_eq!(p.step(Some(Sample::Tokens { per_s: TOKENS_FULL })), FULL);
 }
