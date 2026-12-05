@@ -1309,7 +1309,13 @@ impl Controller {
     /// Stop the converter's stream and mute the route. False if the stream
     /// did not read back stopped.
     fn hw_stop(&mut self, play: &Playback) -> bool {
-        let stopped = logic::stream_stop(&mut RegsOnly(self.regs), play.sd);
+        #[allow(unused_mut)]
+        let mut stopped = logic::stream_stop(&mut RegsOnly(self.regs), play.sd);
+        // The recovery cell's last leg: a stream that won't stop.
+        #[cfg(feature = "neo-test-audio-hda-recovery")]
+        if DEBUG_STUCK_STREAM.load(Ordering::Acquire) {
+            stopped = false;
+        }
         self.intctl &= !(1 << play.sd_index);
         self.mute(play, true);
         STREAM_STOPS.fetch_add(1, Ordering::Relaxed);
@@ -1712,6 +1718,15 @@ pub fn debug_inject_fifo_error() {
 #[cfg(feature = "neo-test-audio-hda-recovery")]
 pub fn debug_stall_service(ticks: u64) {
     DEBUG_STALL_TICKS.store(ticks, Ordering::Release);
+}
+
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+static DEBUG_STUCK_STREAM: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+pub fn debug_stuck_stream(stuck: bool) {
+    DEBUG_STUCK_STREAM.store(stuck, Ordering::Release);
 }
 
 #[cfg(feature = "neo-test-audio-hda-storm")]
