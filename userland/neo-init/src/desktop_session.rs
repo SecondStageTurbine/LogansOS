@@ -1493,6 +1493,32 @@ enum Link {
         /// `CLOCK_MONOTONIC` ns.
         deadline: u64,
     },
+    /// OT-133 (`arthur-contained`): Arthur's in image A. Bounded, and between
+    /// tries the WM serves the lock and the pointer, so no wait on him can
+    /// hold off the lock.
+    #[cfg(feature = "arthur-contained")]
+    Served {
+        /// `CLOCK_MONOTONIC` ns.
+        deadline: u64,
+    },
+}
+
+/// What a link runs between its tries: nothing (`None`: a yield), or
+/// (OT-133, [`Link::Served`]) the scene, whose lock and pointer are served.
+type Serve<'a> = Option<&'a mut Scene>;
+
+/// OT-133: a WM failure while a served link served the lock (its code), taken
+/// by the link's caller so it is reported as the WM's, never as the client's.
+#[cfg(feature = "arthur-contained")]
+static WM_FAULT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// The WM failure a served link recorded, if any (and clear it).
+#[cfg(feature = "arthur-contained")]
+fn take_wm_fault() -> Option<i32> {
+    match WM_FAULT.swap(0, core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        code => Some(code),
+    }
 }
 
 impl Link {
@@ -1504,10 +1530,22 @@ impl Link {
         }
     }
 
+    /// OT-133: a served link that expires `ns` from now.
+    #[cfg(feature = "arthur-contained")]
+    fn served(ns: u64) -> Self {
+        Link::Served {
+            deadline: monotonic_ns().saturating_add(ns),
+        }
+    }
+
     /// Bounded: run the try `op` until it stops answering `EAGAIN`, or the
     /// deadline passes (then `EAGAIN` itself). Every caller has already taken
     /// `Blocking` to its own blocking call, so there it is never reached.
-    fn retry(self, mut op: impl FnMut() -> i64) -> i64 {
+    /// Served: the same, with `serve`'s lock and pointer served between tries;
+    /// a WM failure there ends the wait (`EIO`, its code in [`WM_FAULT`]).
+    fn retry(self, serve: Serve<'_>, mut op: impl FnMut() -> i64) -> i64 {
+        #[cfg(not(feature = "arthur-contained"))]
+        let _ = serve;
         match self {
             Link::Blocking => libneo::EAGAIN,
             Link::Bounded { deadline } => loop {
@@ -1517,53 +1555,82 @@ impl Link {
                 }
                 libneo::sys_sched_yield();
             },
+            #[cfg(feature = "arthur-contained")]
+            Link::Served { deadline } => {
+                let mut serve = serve;
+                loop {
+                    let r = op();
+                    if r != libneo::EAGAIN || monotonic_ns() >= deadline {
+                        return r;
+                    }
+                    match serve.as_deref_mut() {
+                        Some(scene) => {
+                            if let Err(code) = serve_wait(scene) {
+                                WM_FAULT.store(code, core::sync::atomic::Ordering::Relaxed);
+                                return libneo::EIO;
+                            }
+                        }
+                        None => libneo::sys_sched_yield(),
+                    }
+                }
+            }
         }
     }
 
-    fn recv_request(self, channel: Handle) -> Result<(Header, Request), i64> {
+    fn recv_request(self, serve: Serve<'_>, channel: Handle) -> Result<(Header, Request), i64> {
         if let Link::Blocking = self {
             return recv_request(channel);
         }
         let mut bytes = [0u8; libneo::atrium_protocol::MAX_MESSAGE_LEN];
-        let len = self.retry(|| libneo::sys_try_recv(channel, &mut bytes));
+        let len = self.retry(serve, || libneo::sys_try_recv(channel, &mut bytes));
         if len <= 0 {
             return Err(len);
         }
         decode_request(&bytes[..len as usize]).map_err(|_| libneo::EINVAL)
     }
 
-    fn send(self, channel: Handle, bytes: &[u8]) -> bool {
+    fn send(self, serve: Serve<'_>, channel: Handle, bytes: &[u8]) -> bool {
         if let Link::Blocking = self {
             return sys_send(channel, bytes) == bytes.len() as i64;
         }
-        self.retry(|| libneo::sys_try_send(channel, bytes)) == bytes.len() as i64
+        self.retry(serve, || libneo::sys_try_send(channel, bytes)) == bytes.len() as i64
     }
 
-    fn recv_control(self, channel: Handle, expected: u8) -> bool {
+    fn recv_control(self, serve: Serve<'_>, channel: Handle, expected: u8) -> bool {
         if let Link::Blocking = self {
             return recv_control(channel, expected);
         }
         let mut byte = [0u8; 1];
-        self.retry(|| libneo::sys_try_recv(channel, &mut byte)) == 1 && byte[0] == expected
+        self.retry(serve, || libneo::sys_try_recv(channel, &mut byte)) == 1 && byte[0] == expected
     }
 
-    fn recv_grant(self, channel: Handle, rights: CapRights) -> Result<Handle, i64> {
+    fn recv_grant(
+        self,
+        serve: Serve<'_>,
+        channel: Handle,
+        rights: CapRights,
+    ) -> Result<Handle, i64> {
         if let Link::Blocking = self {
             return sys_recv_grant(channel, rights);
         }
         let mut got = Err(libneo::EAGAIN);
-        self.retry(|| {
+        let r = self.retry(serve, || {
             got = libneo::sys_try_recv_grant(channel, rights);
             match got {
                 Ok(_) => 0,
                 Err(e) => e,
             }
         });
+        // A served wait the WM ended (`EIO`) is no grant.
+        if r == libneo::EIO && got.is_err() {
+            return Err(libneo::EIO);
+        }
         got
     }
 
     fn send_reply(
         self,
+        serve: Serve<'_>,
         channel: Handle,
         opcode: u16,
         request_id: u64,
@@ -1578,18 +1645,26 @@ impl Link {
             status: 0,
             identity,
         });
-        self.send(channel, &bytes)
+        self.send(serve, channel, &bytes)
     }
 
     /// [`grant_over`] on this link: `O`, the peer's `R`, the grant, `A`.
-    fn grant_over(self, channel: Handle, handle: Handle, rights: CapRights) -> bool {
+    fn grant_over(
+        self,
+        mut serve: Serve<'_>,
+        channel: Handle,
+        handle: Handle,
+        rights: CapRights,
+    ) -> bool {
         if let Link::Blocking = self {
             return grant_over(channel, handle, rights);
         }
-        self.send(channel, b"O")
-            && self.recv_control(channel, b'R')
-            && self.retry(|| libneo::sys_try_grant(channel, handle, rights)) == 0
-            && self.recv_control(channel, b'A')
+        self.send(serve.as_deref_mut(), channel, b"O")
+            && self.recv_control(serve.as_deref_mut(), channel, b'R')
+            && self.retry(serve.as_deref_mut(), || {
+                libneo::sys_try_grant(channel, handle, rights)
+            }) == 0
+            && self.recv_control(serve, channel, b'A')
     }
 }
 
@@ -1820,7 +1895,8 @@ fn connect(
         let _ = libneo::sys_kill(process);
         let _ = libneo::sys_channel_close(session);
         let _ = libneo::sys_channel_close(client_end);
-        if let Link::Blocking = link {
+        // (Arthur's in image A too, OT-133: he was killed, so it returns.)
+        if !matches!(link, Link::Bounded { .. }) {
             let _ = sys_wait(process, 0);
         }
     })
@@ -1866,7 +1942,7 @@ fn handshake(
 ) -> Result<Client, i32> {
     let mut registry = SurfaceRegistry::new(ids.namespace, width as u32, height as u32);
     let mut held = HandshakeHeld([None; 4]);
-    let (create_header, create) = match link.recv_request(session) {
+    let (create_header, create) = match link.recv_request(Some(&mut *scene), session) {
         // The surface must be exactly the buffer it will attach: the
         // registry bounds a damage rect by the size declared here.
         Ok((header, Request::Create(create)))
@@ -1902,10 +1978,11 @@ fn handshake(
         );
         match link {
             Link::Blocking => reply_send(session, &bytes),
-            _ => link.send(session, &bytes),
+            _ => link.send(Some(&mut *scene), session, &bytes),
         }
     } else {
         link.send_reply(
+            Some(&mut *scene),
             session,
             OP_CREATE_SURFACE,
             create_header.request_id,
@@ -1914,31 +1991,39 @@ fn handshake(
     };
     #[cfg(not(feature = "keyboard-layouts"))]
     let replied = link.send_reply(
+        Some(&mut *scene),
         session,
         OP_CREATE_SURFACE,
         create_header.request_id,
         identity,
     );
-    if !replied || !link.grant_over(session, surface_client, FULL_CHANNEL_RIGHTS) {
+    if !replied
+        || !link.grant_over(
+            Some(&mut *scene),
+            session,
+            surface_client,
+            FULL_CHANNEL_RIGHTS,
+        )
+    {
         return Err(8);
     }
     // Arthur proves its own scanout bypass is refused before attaching.
-    if !link.recv_control(session, b'B') {
+    if !link.recv_control(Some(&mut *scene), session, b'B') {
         return Err(9);
     }
 
-    let (import_header, import) = match link.recv_request(surface) {
+    let (import_header, import) = match link.recv_request(Some(&mut *scene), surface) {
         Ok((header, Request::ImportAttach(import))) => (header, import),
         _ => return Err(10),
     };
-    if !link.send(surface, b"R") {
+    if !link.send(Some(&mut *scene), surface, b"R") {
         return Err(11);
     }
     let read_only = CapRights::new(
         meta_rights::USE,
         ATRIUM_MAP_READ | ATRIUM_QUERY | ATRIUM_PRESENT,
     );
-    let buffer = match link.recv_grant(surface, read_only) {
+    let buffer = match link.recv_grant(Some(&mut *scene), surface, read_only) {
         Ok(buffer) => held.hold(buffer),
         Err(_) => return Err(12),
     };
@@ -1981,6 +2066,7 @@ fn handshake(
         )
         .is_err()
         || !link.send_reply(
+            Some(&mut *scene),
             surface,
             OP_IMPORT_ATTACH_BUFFER,
             import_header.request_id,
@@ -2003,7 +2089,7 @@ fn handshake(
         link,
     )?;
 
-    let (focus_header, focus) = match link.recv_request(surface) {
+    let (focus_header, focus) = match link.recv_request(Some(&mut *scene), surface) {
         Ok((header, Request::Focus(focus))) => (header, focus),
         _ => return Err(17),
     };
@@ -2012,11 +2098,18 @@ fn handshake(
         identity.surface_cap_provenance,
         |surface_id, role| surface_id == identity.surface_id && role == ROLE_TEXT,
     ) != Ok(true)
-        || !link.send_reply(surface, OP_FOCUS_REQUEST, focus_header.request_id, identity)
+        || !link.send_reply(
+            Some(&mut *scene),
+            surface,
+            OP_FOCUS_REQUEST,
+            focus_header.request_id,
+            identity,
+        )
     {
         return Err(18);
     }
     let activator = match link.recv_grant(
+        Some(&mut *scene),
         session,
         CapRights::new(meta_rights::USE, ATRIUM_FOCUS_ACTIVATE),
     ) {
@@ -2160,6 +2253,56 @@ fn settle_arthur_a(
     }
 }
 
+/// OT-133: Arthur's whole surface handshake, served and bounded (generous:
+/// the lock is served throughout, so this only decides when he is dead).
+#[cfg(feature = "arthur-contained")]
+const ARTHUR_HANDSHAKE_NS: u64 = 10_000_000_000;
+/// OT-133: each later exchange with him outside his session loop (his
+/// handoff, the mailbox grant, Home's resume), served and bounded.
+#[cfg(feature = "arthur-contained")]
+const ARTHUR_STEP_NS: u64 = 5_000_000_000;
+/// OT-133: the floor of the model-load bound; the boot tests' stall legs
+/// use a short one so a stalled `M` doesn't wait two minutes.
+#[cfg(all(feature = "arthur-contained", not(feature = "arthur-stall-test")))]
+const LOAD_FLOOR_NS: u64 = libneo::arthur_ready::FLOOR_NS;
+#[cfg(all(feature = "arthur-contained", feature = "arthur-stall-test"))]
+const LOAD_FLOOR_NS: u64 = 6_000_000_000;
+
+/// OT-133: Arthur's `G` (and the size of the model he loads), then his `M`
+/// once loaded, each bounded and with the lock served. `Err`: his code (21)
+/// or the WM's own.
+#[cfg(feature = "arthur-contained")]
+#[inline(never)]
+fn arthur_ready(scene: &mut Scene, session: Handle) -> Result<(), i32> {
+    let mut g = [0u8; libneo::arthur_ready::READY_SIZED_LEN];
+    let n = Link::served(ARTHUR_HANDSHAKE_NS)
+        .retry(Some(&mut *scene), || libneo::sys_try_recv(session, &mut g));
+    if let Some(code) = take_wm_fault() {
+        return Err(code);
+    }
+    let Some(size) = usize::try_from(n)
+        .ok()
+        .and_then(|n| g.get(..n))
+        .and_then(libneo::arthur_ready::decode_ready)
+    else {
+        return Err(21);
+    };
+    let bound = libneo::arthur_ready::load_bound_ns(size)
+        .saturating_sub(libneo::arthur_ready::FLOOR_NS)
+        .saturating_add(LOAD_FLOOR_NS);
+    Line::new()
+        .s(b"DESKTOP arthur ready model_bytes=")
+        .n(size)
+        .s(b" load_bound_ms=")
+        .n(bound / 1_000_000)
+        .s(b"\n")
+        .emit();
+    if Link::served(bound).recv_control(Some(&mut *scene), session, b'M') {
+        return Ok(());
+    }
+    Err(take_wm_fault().unwrap_or(21))
+}
+
 /// OT-133: end a failed Arthur in image A: killed, then reaped (the wait
 /// after a kill returns).
 #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
@@ -2229,16 +2372,24 @@ fn arthur_session_turns(
     }
     let output = (clients.width, clients.height);
     let (head, _others) = clients.slots.split_at_mut(ARTHUR + 1);
+    // OT-133: in image A his handshake is served and bounded.
+    #[cfg(feature = "arthur-contained")]
+    let link = Link::served(ARTHUR_HANDSHAKE_NS);
+    #[cfg(not(feature = "arthur-contained"))]
+    let link = Link::Blocking;
     let arthur = match connect(
         scene,
         output,
         ARTHUR_IDS,
         spawn_arthur,
         true,
-        Link::Blocking,
+        link,
         &mut None,
     ) {
         Ok(client) => head[ARTHUR].insert(client),
+        #[cfg(feature = "arthur-contained")]
+        Err(code) => return take_wm_fault().unwrap_or(code),
+        #[cfg(not(feature = "arthur-contained"))]
         Err(code) => return code,
     };
     // OT-88 A1a: the clients beside Arthur, and which one is in front.
@@ -2279,13 +2430,22 @@ fn arthur_session_turns(
     lock::note_arthur(process);
     // Zenbook ask-freeze: between 'G' and 'M' Arthur loads its vocab and
     // model, so the WM polls for 'M' and keeps the pointer live meanwhile.
-    if !recv_control(session, b'G') {
-        return 21;
+    #[cfg(not(feature = "arthur-contained"))]
+    {
+        if !recv_control(session, b'G') {
+            return 21;
+        }
+        match poll_control(session, b'M', scene) {
+            Ok(true) => {}
+            Ok(false) => return 21,
+            Err(code) => return code,
+        }
     }
-    match poll_control(session, b'M', scene) {
-        Ok(true) => {}
-        Ok(false) => return 21,
-        Err(code) => return code,
+    // OT-133: `G` (with his model's size) within the handshake's bound, then
+    // `M` within the load's bound for that size, the lock served throughout.
+    #[cfg(feature = "arthur-contained")]
+    if let Err(code) = arthur_ready(scene, session) {
+        return code;
     }
     // F8: Arthur's `K` carries the user's zone (`[K, lo, hi]`) so he can
     // answer the time in it; a bare `K` without `desktop-clock`.
@@ -3275,14 +3435,14 @@ fn handle_commit(
     shown: bool,
     link: Link,
 ) -> Result<(), i32> {
-    let (header, request) = link.recv_request(surface).map_err(|_| 50)?;
+    let (header, request) = link.recv_request(None, surface).map_err(|_| 50)?;
     let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown).map_err(
         |fault| match fault {
             Fault::Wm(code) => code,
             Fault::Client(_) => 51,
         },
     )?;
-    if !link.send_reply(surface, opcode, header.request_id, identity) {
+    if !link.send_reply(None, surface, opcode, header.request_id, identity) {
         return Err(52);
     }
     Ok(())
@@ -5390,8 +5550,8 @@ mod apps {
                     // The client's own step: bounded, and its failure is
                     // the client's (THINK §2.3 items 7, 8).
                     discard: || {
-                        if !link.send(client.session, b"K")
-                            || !link.recv_control(client.session, b'D')
+                        if !link.send(None, client.session, b"K")
+                            || !link.recv_control(None, client.session, b'D')
                         {
                             return Err(DISCARD_FAILED);
                         }
@@ -5478,7 +5638,7 @@ mod apps {
             return Ok(());
         };
         let link = Link::within(DISCARD_NS);
-        if link.send(client.session, b"K") && link.recv_control(client.session, b'D') {
+        if link.send(None, client.session, b"K") && link.recv_control(None, client.session, b'D') {
             log_client(b"resumed", index, 0);
             return Ok(());
         }
@@ -6444,6 +6604,25 @@ fn recv_control(session: Handle, expected: u8) -> bool {
     }
 }
 
+/// One pass of the WM's own service while it waits on a client with no
+/// focus of its own: the lock (OT-66 L2, AAG F3: a client slow to answer
+/// can't keep the lock from engaging) and the pointer.
+#[cfg(feature = "desktop-pointer")]
+fn serve_wait(scene: &mut Scene) -> Result<(), i32> {
+    #[cfg(feature = "login")]
+    lock::service(scene)?;
+    #[cfg(not(feature = "desktop-intro"))]
+    scene.pointer_idle();
+    #[cfg(feature = "desktop-intro")]
+    intro::pointer_tick(scene)?;
+    // OT-87 R4.4b: a press on the Install chip is not taken here (no focus).
+    #[cfg(all(feature = "installer", feature = "desktop-intro"))]
+    {
+        scene.intro.install_press = false;
+    }
+    Ok(())
+}
+
 /// `recv_control` that never parks: Home's pointer ticks while the peer is
 /// slow to answer (a child still starting up). Without the pointer it is
 /// `recv_control`.
@@ -6459,20 +6638,7 @@ fn poll_control(session: Handle, expected: u8, scene: &mut Scene) -> Result<bool
         match libneo::sys_try_recv(session, &mut byte) {
             1 => return Ok(byte[0] == expected),
             libneo::EAGAIN => {
-                // OT-66 L2 (AAG F3): a client slow to answer can't keep the
-                // lock from engaging.
-                #[cfg(feature = "login")]
-                lock::service(scene)?;
-                #[cfg(not(feature = "desktop-intro"))]
-                scene.pointer_idle();
-                #[cfg(feature = "desktop-intro")]
-                intro::pointer_tick(scene)?;
-                // OT-87 R4.4b: a press on the Install chip is not taken
-                // here (no focus).
-                #[cfg(all(feature = "installer", feature = "desktop-intro"))]
-                {
-                    scene.intro.install_press = false;
-                }
+                serve_wait(scene)?;
                 core::hint::spin_loop();
             }
             _ => return Ok(false),
@@ -7915,10 +8081,10 @@ mod home {
                     {
                         let link = super::Link::within(super::apps::DISCARD_NS);
                         let (message, len) = intent_message(intent);
-                        if !link.send(session, &message[..len]) {
+                        if !link.send(None, session, &message[..len]) {
                             return Err(33);
                         }
-                        if !link.recv_control(session, b'D') {
+                        if !link.recv_control(None, session, b'D') {
                             return Err(36);
                         }
                     }
