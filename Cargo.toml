@@ -26,6 +26,8 @@ members = [
     # OT-129 rung 0b: post-quantum primitives behind the off-by-default `pq`
     # feature. No image depends on it.
     "userland/pq-core",
+    # OT-129 rung 2a: the signed-manifest contract. No image depends on it.
+    "userland/signed-manifest-core",
     "userland/arthur-view-core",
     "userland/template-app",
     "userland/fault-probe",
@@ -65,6 +67,8 @@ members = [
     "tools/pipe-logic-tests",
     # OT-129 rung 0b: host KATs, oracle and inventory check for userland/pq-core.
     "tools/pq-logic-tests",
+    # OT-129 rung 2a: host tests and the byte oracle for signed-manifest-core.
+    "tools/signed-manifest-tests",
     "tools/lapic-timer-logic-tests",
     "tools/acpi-timer-logic-tests",
     "tools/acpi-power-logic-tests",

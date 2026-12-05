@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "signed-manifest-tests"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+
+# OT-129 rung 2a: host tests for userland/signed-manifest-core. The library
+# part is the hand-laid byte oracle, shared by the tests and by the example
+# that writes the messages the fixture script signs with OpenSSL.
+[dependencies]
+# The oracle's own hashing and its independent ML-DSA-87 (the fixture's
+# public keys and signatures do not come from the code under test).
+sha2 = { version = "=0.10.9", default-features = false }
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-87"] }
+
+[dev-dependencies]
+signed-manifest-core = { path = "../../userland/signed-manifest-core", features = ["sign"] }
+pq-core = { path = "../../userland/pq-core", features = ["pq"] }
+serde_json = "1"
