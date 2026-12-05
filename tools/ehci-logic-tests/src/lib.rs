@@ -14,6 +14,14 @@
 #[path = "../../../kernel/src/drivers/usb/ehci_logic.rs"]
 mod ehci_logic;
 
+/// `ehci_logic` reads the isolation state's type at its kernel path,
+/// `crate::drivers::dma_isolation_logic`; the same file is mounted there.
+#[path = "../../../kernel/src/drivers/dma_isolation_logic.rs"]
+mod dma_isolation_logic;
+mod drivers {
+    pub(crate) use super::dma_isolation_logic;
+}
+
 #[cfg(test)]
 mod tests {
     use super::ehci_logic::*;
@@ -616,6 +624,31 @@ mod bring_up {
         // The other interrupt bits (USBINT, ERRINT, PCD, FLR, IAA) are not
         // failures.
         assert!(!failed(0x0000_c02f));
+    }
+
+    #[test]
+    fn isolation_state_decides_whether_ehci_runs() {
+        use crate::drivers::dma_isolation_logic::Isolation;
+        // Review 508 item 4 on #168, with J.c.'s rule of 2026-12-05
+        // (CLAUDE.md I-14): no-iommu and iommu-not-driven run under the
+        // fenced arena and the notice; the rest refuse.
+        assert_eq!(isolation_verdict(Isolation::NoIommu), Ok(()));
+        assert_eq!(isolation_verdict(Isolation::NotDriven), Ok(()));
+        for refused in [
+            Isolation::Remapping,
+            Isolation::Unreadable,
+            Isolation::Unknown,
+        ] {
+            assert!(
+                isolation_verdict(refused).is_err(),
+                "{refused:?} must refuse"
+            );
+        }
+        assert!(
+            isolation_verdict(Isolation::Remapping)
+                .unwrap_err()
+                .contains("trap E11")
+        );
     }
 
     #[test]

@@ -338,6 +338,22 @@ pub fn init() {
     if found.is_empty() {
         return;
     }
+    // I-14: read the machine-wide isolation state before any controller
+    // gets bus mastering (review 508 on #168).
+    let state = crate::drivers::dma_isolation::state();
+    if let Err(why) = logic::isolation_verdict(state) {
+        crate::serial_println!(
+            "ehci: {} controller(s) found - not driven: {}",
+            found.len(),
+            why
+        );
+        REFUSED.store(found.len(), Ordering::SeqCst);
+        return;
+    }
+    crate::serial_println!(
+        "ehci: isolation={} - DMA in the fenced arena only",
+        state.name()
+    );
     let _ = dma_arena::init(ARENA_PAGES);
     let Some((base, len)) = dma_arena::bounds() else {
         crate::serial_println!("ehci: dma arena unavailable - refusing unfenced bring-up");
@@ -355,9 +371,17 @@ pub fn init() {
     }
 }
 
-/// The number of controllers brought up.
-#[allow(dead_code)] // usb_ehci_hs scenario
+/// Controllers found but refused by the isolation state.
+static REFUSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Controllers the isolation state refused (the `usb_ehci_iommu` scenario).
+#[cfg(feature = "neo-test")]
+pub fn refused() -> usize {
+    REFUSED.load(Ordering::SeqCst)
+}
+
 /// Controllers running now (one stopped after a failure no longer counts).
+#[allow(dead_code)] // usb_ehci_hs scenario
 pub fn controllers() -> usize {
     let n = CONTROLLERS.lock().len();
     (0..n).filter(|&i| !DEAD[i].load(Ordering::SeqCst)).count()
