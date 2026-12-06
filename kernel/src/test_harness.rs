@@ -51488,6 +51488,22 @@ fn audio_revoke_legs() -> Result<(), &'static str> {
     );
     VICTIM_PID.store(proc.pid.0 as u64, Ordering::SeqCst);
     VICTIM_IDX.store(idx, Ordering::SeqCst);
+    // The writer holds the driver lock inside the window until released;
+    // the service stays off that lock meanwhile (the lock is
+    // interrupt-safe, CP-37: a service waiting on it on the timer CPU would
+    // stop the ticks this leg's waits use).
+    hda::debug_pause_service(true);
+    let mut paused = false;
+    for _ in 0..100 {
+        if hda::debug_service_paused() {
+            paused = true;
+            break;
+        }
+        sleep(1);
+    }
+    if !paused {
+        return Err("service_not_paused");
+    }
     stream::race::arm();
     let writer = crate::sched::thread::Thread::new("audio-race-w", audio_race_writer);
     crate::sched::scheduler::place_thread_on_cpu(writer, 1).map_err(|_| "place_writer")?;
@@ -51528,6 +51544,7 @@ fn audio_revoke_legs() -> Result<(), &'static str> {
         }
         sleep(1);
     }
+    hda::debug_pause_service(false);
     let (published, killed) = stream::race::order();
     let wrote = WRITE_RESULT.load(Ordering::SeqCst);
     let after = hda::write(&obj, &silence);

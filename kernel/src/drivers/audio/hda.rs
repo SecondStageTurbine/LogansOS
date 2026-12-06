@@ -69,6 +69,7 @@ use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::drivers::pci::{self, Device, PciBar};
 use crate::serial_println;
 use crate::sync::SwitchMutex;
+use crate::sync::irqsafe_mutex::IrqSafeMutex;
 
 /// The MSI vector (the device vectors 0xf0..0xf6 are taken).
 pub const HDA_MSI_VECTOR: u8 = 0xf7;
@@ -546,8 +547,13 @@ struct Controller {
     eapd_on: [Option<(u8, u8)>; 2],
 }
 
-static CTRL: SwitchMutex<Option<Controller>> =
-    SwitchMutex::new_ordered(None, crate::sync::lock_order::AUDIO_DRIVER);
+/// The driver's lock. Held with interrupts off, by construction (CP-37):
+/// the audio syscalls take it at the syscall's IF=0 and the service thread
+/// takes it from a preemptible thread, so a plain spinlock could leave a
+/// syscall spinning forever behind a holder preempted on its own CPU (the
+/// rung-3 capture cell hit exactly that). Nothing under it sleeps.
+static CTRL: IrqSafeMutex<Option<Controller>> =
+    IrqSafeMutex::new_ordered(None, crate::sync::lock_order::AUDIO_DRIVER);
 
 impl Controller {
     /// Send one verb; on a transport failure, restart the rings once (with
@@ -1234,6 +1240,15 @@ extern "C" fn service_thread() -> ! {
             if stall != 0 {
                 nap(stall);
             }
+        }
+        // The revoke cell's race leg holds the driver lock inside a publish
+        // window for as long as the test chooses; the service stays off the
+        // lock meanwhile (it would wait with interrupts off, and on the
+        // timer CPU that would stop the ticks the leg's own waits use).
+        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        if DEBUG_PAUSE.load(Ordering::Acquire) {
+            DEBUG_PAUSED.store(true, Ordering::Release);
+            continue;
         }
         let mut guard = CTRL.lock();
         if let Some(ctrl) = guard.as_mut()
@@ -2278,6 +2293,25 @@ pub fn debug_read_vendor(cad: u8) -> Result<u32, Stage> {
     feature = "neo-test-audio-hda-revoke"
 ))]
 static DEBUG_STALL_TICKS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+static DEBUG_PAUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+static DEBUG_PAUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The revoke cell's race leg: keep the service off the driver lock
+/// (`true`), or let it run again. [`debug_service_paused`] says the service
+/// has seen the pause (it is between passes, not waiting on the lock).
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+pub fn debug_pause_service(on: bool) {
+    DEBUG_PAUSED.store(false, Ordering::Release);
+    DEBUG_PAUSE.store(on, Ordering::Release);
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+pub fn debug_service_paused() -> bool {
+    DEBUG_PAUSED.load(Ordering::Acquire)
+}
 
 #[cfg(feature = "neo-test-audio-hda-recovery")]
 pub fn debug_inject_fifo_error() {
