@@ -298,6 +298,13 @@ const DESKTOP_BROWSER_SCRIPT_BOOT_MID_REL: &str =
 /// F1 is on screen: the browser logs this on the WM's reply to F1's commit,
 /// and the WM presents a shown client's commit before it replies.
 const DESKTOP_BROWSER_SCRIPT_F1_PROMPT: &[u8] = b"[ browser-script ] ok(16) F1 on screen";
+/// OT-61 S4b: the capture once F2 (the frame after the click) is on screen.
+const DESKTOP_BROWSER_SCRIPT_BOOT_F2_REL: &str =
+    "target/neo-test/desktop_browser_script_boot_f2.ppm";
+const DESKTOP_BROWSER_SCRIPT_F2_PROMPT: &[u8] = b"[ browser-script ] ok(25) F2 on screen";
+/// S4b: the click point on screen, the browser's client rect origin plus
+/// the page's (50, 50) inside `#a` (`BROWSER_CLIENT` is 682,371).
+const BROWSER_SCRIPT_CLICK_SCREEN: (usize, usize) = (732, 421);
 const DESKTOP_APPS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_fault_boot.ppm";
 const DESKTOP_TERMINAL_SHELL_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_shell_boot.ppm";
 const DESKTOP_TERMINAL_ECHO_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_echo_boot.ppm";
@@ -744,7 +751,11 @@ const DESKTOP_BROWSER_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(DESKTOP_BROWSER_FRONT_PROMPT, &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
-/// OT-61 S4a: as L5's, with the capture once F1 is on screen.
+/// OT-61 S4a/S4b: as L5's. Once F1 is on screen (captured), the pointer goes
+/// to the screen's corner and then, in one exact move, onto the browser
+/// window's (50, 50), and clicks (QEMU merges back-to-back relative moves, so
+/// each move is followed by a pause). Once F2 is on screen (captured),
+/// Super+Tab gives the front back to Arthur.
 const DESKTOP_BROWSER_SCRIPT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -752,7 +763,18 @@ const DESKTOP_BROWSER_SCRIPT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         b"DESKTOP arthur answer composited round=1",
         b"open browser\n",
     ),
-    step(DESKTOP_BROWSER_SCRIPT_F1_PROMPT, &[HMP_SUPER_TAB]),
+    step(
+        DESKTOP_BROWSER_SCRIPT_F1_PROMPT,
+        &[
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_BROWSER_CLICK,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(DESKTOP_BROWSER_SCRIPT_F2_PROMPT, &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
 /// L1a.3: the terminal window, opened from Home by Arthur's `open terminal`.
@@ -1588,9 +1610,14 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 64] = [
     // OT-61 S4a: S3's page, with script, in the browser's window.
     DesktopScenario {
         mid: Some((
+            DESKTOP_BROWSER_SCRIPT_F2_PROMPT,
+            DESKTOP_BROWSER_SCRIPT_BOOT_F2_REL,
+        )),
+        captures: &[(
+            3,
             DESKTOP_BROWSER_SCRIPT_F1_PROMPT,
             DESKTOP_BROWSER_SCRIPT_BOOT_MID_REL,
-        )),
+        )],
         long_timeout: true,
         ..desktop(
             "desktop_browser_script_boot",
@@ -19264,6 +19291,9 @@ const HMP_HOME: u8 = 0xBE;
 const HMP_END: u8 = 0xBF;
 /// OT-61 S3b: from the stand-in WM's cursor origin to the click point, (50, 50).
 const HMP_TO_CLICK_POINT: u8 = 0xC0;
+/// OT-61 S4b: from the screen's corner (after [`HMP_TO_ORIGIN`]) onto the
+/// browser window's (50, 50) ([`BROWSER_SCRIPT_CLICK_SCREEN`]).
+const HMP_ORIGIN_TO_BROWSER_CLICK: u8 = 0xC1;
 
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
@@ -19400,6 +19430,7 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
         HMP_ORIGIN_TO_FILES_CHIP => Some("mouse_move 42 312\n"),
         HMP_ORIGIN_TO_PARK => Some("mouse_move 1200 900\n"),
         HMP_TO_CLICK_POINT => Some("mouse_move 50 50\n"),
+        HMP_ORIGIN_TO_BROWSER_CLICK => Some("mouse_move 732 421\n"),
         _ => None,
     }
 }
@@ -24097,6 +24128,14 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "[ browser-script ] ok(12) every pixel of F1 == the hand-derived frame, top row first",
             "[ browser-script ] ok(15) both frames' WebRender instances shut down",
             "[ browser-script ] ok(16) F1 on screen",
+            "DESKTOP pointer forward client=arthur phase=down local=50,50",
+            "[ browser-script ] ok(18) the click arrived from the WM as forwarded events: one press and one release, both at (50,50)",
+            "[ browser-script ] ok(19) every forwarded event was handed to the script thread (SendInputEvent)",
+            "[ browser-script ] ok(20) script fired click on #a, once",
+            "[ browser-script ] ok(21) F2 is drawn by WebRender on SWGL at 640x400",
+            "[ browser-script ] ok(22) every pixel of F2 == the hand-derived frame, top row first",
+            "[ browser-script ] ok(24) F2's WebRender instance shut down",
+            "[ browser-script ] ok(25) F2 on screen",
             "[ browser-script ] ok(17) ExitScriptThread: the script thread joined, then the font service exited",
             "[ browser-script ] done",
             "DESKTOP arthur browser opened",
@@ -27174,12 +27213,26 @@ fn check_browser_capture(scenario: TestScenario, serial: &str) -> Result<(), Str
     Ok(())
 }
 
-/// OT-61 S4a's hand-derived frames of S3's page at the browser's 640 x 400,
-/// as `0x00RRGGBB`: `#a` (0..100 x 0..100) red in F0, blue in F1, white
+/// The frames OT-61 S4 checks: S3's page at the browser's 640 x 400 before
+/// the timer (F0), after it (F1), and after the click (F2, S4b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserScriptFrame {
+    F0,
+    F1,
+    F2,
+}
+
+/// The hand-derived frame, as `0x00RRGGBB`: `#a` red over 0..100 x 0..100
+/// in F0, blue in F1, blue and 200 wide (0..200 x 0..100) in F2, white
 /// elsewhere. Written from the page's rectangle alone.
-fn browser_script_frame(f1: bool, x: usize, y: usize) -> u32 {
-    if x < 100 && y < 100 {
-        if f1 { 0x00_00FF } else { 0xFF_0000 }
+fn browser_script_frame(frame: BrowserScriptFrame, x: usize, y: usize) -> u32 {
+    let (colour, width) = match frame {
+        BrowserScriptFrame::F0 => (0xFF_0000, 100),
+        BrowserScriptFrame::F1 => (0x00_00FF, 100),
+        BrowserScriptFrame::F2 => (0x00_00FF, 200),
+    };
+    if x < width && y < 100 {
+        colour
     } else {
         0xFF_FFFF
     }
@@ -27187,12 +27240,12 @@ fn browser_script_frame(f1: bool, x: usize, y: usize) -> u32 {
 
 /// FNV-1a 64 over a 640 x 400 frame's RGB bytes, top row first: the hash the
 /// browser logs (L5's, `browser.rs` `frame_hash`).
-fn browser_script_frame_hash(f1: bool) -> u64 {
+fn browser_script_frame_hash(frame: BrowserScriptFrame) -> u64 {
     let (_, _, w, h) = BROWSER_CLIENT;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for y in 0..h {
         for x in 0..w {
-            let p = browser_script_frame(f1, x, y);
+            let p = browser_script_frame(frame, x, y);
             for b in [(p >> 16) as u8, (p >> 8) as u8, p as u8] {
                 hash ^= u64::from(b);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -27202,44 +27255,23 @@ fn browser_script_frame_hash(f1: bool) -> u64 {
     hash
 }
 
-/// OT-61 S4a: F0 and F1 are the hand-derived frames in the browser's buffer
-/// (each logged hash equals the hash computed here), and F1 is on screen: the
-/// capture taken once the browser logged `ok(16) F1 on screen` shows, in the
-/// client rect, every pixel of the hand-derived F1 but the pointer's arrow.
-/// F0 is checked in the buffer only: F1 follows it within the page's 50 ms
-/// timer plus a frame, too soon for a screendump to be keyed to F0 alone.
-fn check_browser_script_capture(scenario: TestScenario, serial: &str) -> Result<(), String> {
-    for (frame, f1) in [("F0", false), ("F1", true)] {
-        let needle = format!("[ browser-script ] {frame} fnv1a64=");
-        let logged = serial
-            .lines()
-            .find_map(|l| l.split(needle.as_str()).nth(1))
-            .map(|h| h.trim().to_string())
-            .ok_or_else(|| {
-                format!(
-                    "`{}` the browser never logged {frame}'s hash",
-                    scenario.name
-                )
-            })?;
-        let want = browser_script_frame_hash(f1);
-        if logged != format!("{want:016x}") {
-            return Err(format!(
-                "`{}` the hand-derived {frame} hashes {want:016x}, the browser's buffer {logged}",
-                scenario.name
-            ));
-        }
-    }
+/// The screen check: in `rel`'s capture, every pixel of the browser's client
+/// rect except the pointer's arrow (12 x 18, its top-left at `pointer`)
+/// equals the hand-derived `frame`.
+fn check_browser_script_screen(
+    scenario: TestScenario,
+    rel: &str,
+    frame: BrowserScriptFrame,
+    pointer: (usize, usize),
+) -> Result<(), String> {
     let (capture, raster) = load_capture(
         scenario,
-        DESKTOP_BROWSER_SCRIPT_BOOT_MID_REL,
-        (
-            "browser F1 capture",
-            "browser F1 capture",
-            ", not 1920x1080",
-        ),
+        rel,
+        ("browser capture", "browser capture", ", not 1920x1080"),
     )?;
     let (cx, cy, cw, ch) = BROWSER_CLIENT;
-    let (sx, sy, sw, sh) = BROWSER_SCENE_SPRITE;
+    let (sx, sy) = pointer;
+    let (sw, sh) = (BROWSER_SCENE_SPRITE.2, BROWSER_SCENE_SPRITE.3);
     let in_sprite = |x: usize, y: usize| x >= sx && x < sx + sw && y >= sy && y < sy + sh;
     let mut wrong = 0usize;
     let mut first = None;
@@ -27249,7 +27281,7 @@ fn check_browser_script_capture(scenario: TestScenario, serial: &str) -> Result<
                 continue;
             }
             let got = rgb(&raster, cx + x, cy + y);
-            if got != browser_script_frame(true, x, y) {
+            if got != browser_script_frame(frame, x, y) {
                 wrong += 1;
                 first.get_or_insert((x, y, got));
             }
@@ -27257,15 +27289,61 @@ fn check_browser_script_capture(scenario: TestScenario, serial: &str) -> Result<
     }
     if let Some((x, y, got)) = first {
         return Err(format!(
-            "`{}` browser client rect: {wrong} pixels differ from the hand-derived F1; first at client ({x},{y}) = screen ({},{}): 0x{got:06x}, want 0x{:06x}; capture={}",
+            "`{}` browser client rect: {wrong} pixels differ from the hand-derived {frame:?}; first at client ({x},{y}) = screen ({},{}): 0x{got:06x}, want 0x{:06x}; capture={}",
             scenario.name,
             cx + x,
             cy + y,
-            browser_script_frame(true, x, y),
+            browser_script_frame(frame, x, y),
             capture.display()
         ));
     }
     Ok(())
+}
+
+/// OT-61 S4a/S4b: F0, F1 and F2 are the hand-derived frames in the browser's
+/// buffer (each logged hash equals the hash computed here), and F1 and F2 are
+/// on screen: each capture, taken once the browser logged the frame on
+/// screen, shows it in the client rect, all but the pointer's arrow. The
+/// arrow is at the screen centre for F1 (the session's start) and at the
+/// click point for F2. F0 is checked in the buffer only: F1 follows it
+/// within the page's 50 ms timer plus a frame, too soon for a screendump.
+fn check_browser_script_capture(scenario: TestScenario, serial: &str) -> Result<(), String> {
+    for frame in [
+        BrowserScriptFrame::F0,
+        BrowserScriptFrame::F1,
+        BrowserScriptFrame::F2,
+    ] {
+        let needle = format!("[ browser-script ] {frame:?} fnv1a64=");
+        let logged = serial
+            .lines()
+            .find_map(|l| l.split(needle.as_str()).nth(1))
+            .map(|h| h.trim().to_string())
+            .ok_or_else(|| {
+                format!(
+                    "`{}` the browser never logged {frame:?}'s hash",
+                    scenario.name
+                )
+            })?;
+        let want = browser_script_frame_hash(frame);
+        if logged != format!("{want:016x}") {
+            return Err(format!(
+                "`{}` the hand-derived {frame:?} hashes {want:016x}, the browser's buffer {logged}",
+                scenario.name
+            ));
+        }
+    }
+    check_browser_script_screen(
+        scenario,
+        DESKTOP_BROWSER_SCRIPT_BOOT_MID_REL,
+        BrowserScriptFrame::F1,
+        (BROWSER_SCENE_SPRITE.0, BROWSER_SCENE_SPRITE.1),
+    )?;
+    check_browser_script_screen(
+        scenario,
+        DESKTOP_BROWSER_SCRIPT_BOOT_F2_REL,
+        BrowserScriptFrame::F2,
+        BROWSER_SCRIPT_CLICK_SCREEN,
+    )
 }
 
 fn load_capture(
@@ -32554,16 +32632,25 @@ mod tests {
 
     #[test]
     fn browser_script_frames_are_s3s_page_at_640x400() {
-        // OT-61 S4a: `#a` is 0..100 x 0..100, red in F0 and blue in F1, and
-        // white everywhere else, including the pixel just past each edge.
-        for (f1, a) in [(false, 0xFF_0000), (true, 0x00_00FF)] {
-            assert_eq!(browser_script_frame(f1, 0, 0), a);
-            assert_eq!(browser_script_frame(f1, 99, 99), a);
-            assert_eq!(browser_script_frame(f1, 100, 50), 0xFF_FFFF);
-            assert_eq!(browser_script_frame(f1, 50, 100), 0xFF_FFFF);
-            assert_eq!(browser_script_frame(f1, 639, 399), 0xFF_FFFF);
+        use BrowserScriptFrame::{F0, F1, F2};
+        // OT-61 S4: `#a` is 0..100 x 0..100, red in F0 and blue in F1; after
+        // the click (F2) it is blue and 0..200 wide. White everywhere else,
+        // including the pixel just past each edge.
+        for (frame, a, width) in [
+            (F0, 0xFF_0000, 100),
+            (F1, 0x00_00FF, 100),
+            (F2, 0x00_00FF, 200),
+        ] {
+            assert_eq!(browser_script_frame(frame, 0, 0), a);
+            assert_eq!(browser_script_frame(frame, width - 1, 99), a);
+            assert_eq!(browser_script_frame(frame, width, 50), 0xFF_FFFF);
+            assert_eq!(browser_script_frame(frame, 50, 100), 0xFF_FFFF);
+            assert_eq!(browser_script_frame(frame, 639, 399), 0xFF_FFFF);
         }
-        // The two frames hash apart, and neither is the all-white frame's
+        // F1 and F2 differ exactly where #a widened.
+        assert_eq!(browser_script_frame(F1, 150, 50), 0xFF_FFFF);
+        assert_eq!(browser_script_frame(F2, 150, 50), 0x00_00FF);
+        // The three frames hash apart, and none is the all-white frame's
         // hash (a browser that drew nothing would log that).
         let white = {
             let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -32573,15 +32660,20 @@ mod tests {
             }
             h
         };
-        let (f0, f1) = (
-            browser_script_frame_hash(false),
-            browser_script_frame_hash(true),
-        );
-        assert_ne!(f0, f1);
-        assert_ne!(f0, white);
-        assert_ne!(f1, white);
-        // The client rect is the browser's buffer's size.
+        let hashes = [F0, F1, F2].map(browser_script_frame_hash);
+        assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2] && hashes[0] != hashes[2]);
+        assert!(!hashes.contains(&white));
+        // The client rect is the browser's buffer's size, and the click
+        // point is its (50, 50), inside #a.
         assert_eq!((BROWSER_CLIENT.2, BROWSER_CLIENT.3), (640, 400));
+        assert_eq!(
+            BROWSER_SCRIPT_CLICK_SCREEN,
+            (BROWSER_CLIENT.0 + 50, BROWSER_CLIENT.1 + 50)
+        );
+        assert_eq!(
+            hmp_special_for_byte(HMP_ORIGIN_TO_BROWSER_CLICK),
+            Some("mouse_move 732 421\n")
+        );
     }
 
     #[test]

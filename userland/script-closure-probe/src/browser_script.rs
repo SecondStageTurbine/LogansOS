@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! OT-61 S4a: the browser app with script, in a LogansOS window
+//! OT-61 S4a/S4b: the browser app with script, in a LogansOS window
 //! (docs/THINK-2026-12-05-ot61-s4-into-the-window.md).
 //!
 //! With `browser-script` on, xtask stages this as `/modules/neo-browser` in
@@ -27,6 +27,13 @@
 //!    first) and committed. The WM presents a shown client's commit before it
 //!    replies, so after `ok(..) F1 on screen` the scenario's screendump holds
 //!    F1, which xtask checks against its own hand-derived frame.
+//! 4b. **The click** (S4b): the scenario moves the pointer onto the
+//!    window's (50, 50) and clicks. The real WM forwards the press and the
+//!    release to the app's focus as kind-3 events at surface-local points
+//!    (its grab), and the app hands each to the script thread as a
+//!    compositor would (`send_input`, S3b's). Script fires `click`, `#a`
+//!    widens to 200 px, and F2, the first list after the `click` log, is
+//!    drawn, checked and committed as F0 and F1 are (`ok(25) F2 on screen`).
 //! 5. **Teardown** when the session closes: `ExitScriptThread` (the script
 //!    thread joins, then the font service), then exit 0. Each frame's
 //!    WebRender instance was already shut down when it was drawn (CP-111).
@@ -37,6 +44,7 @@
 #![feature(neoplutarch_ext)]
 
 mod check7_logic;
+mod click_logic;
 mod host;
 mod render;
 mod teardown_logic;
@@ -48,11 +56,16 @@ use std::os::neoplutarch::{HandleKind, channel, handles, input};
 use std::time::{Duration, Instant};
 
 use check7_logic::displayed_after;
+use click_logic::{CLICK_AT, Pointer, decode, one_click_at};
+use embedder_traits::{
+    InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, WebViewPoint,
+};
 use host::Host;
 use nmc1_client::{
     FOCUS_REASON_USER_ACTIVATION, Identity, Message, OP_COMMIT_DAMAGE, OP_CREATE_SURFACE,
     OP_FOCUS_REQUEST, OP_IMPORT_ATTACH_BUFFER, REPLY_LEN, ROLE_TEXT,
 };
+use script_traits::MouseButtons;
 use teardown_logic::{Teardown, both_ended};
 
 const TAG: &str = "[ browser-script ]";
@@ -74,10 +87,13 @@ const CHANNEL_SEMANTIC: u8 = 0x07;
 /// How long the engine may take, from the page's spawn, to display the
 /// timer's change and complete the load (S3a's bound).
 const ENGINE_BOUND: Duration = Duration::from_secs(60);
+/// How long the click may take to arrive and be displayed once F1 is on
+/// screen (S3b's bound; the scenario moves and clicks right after F1).
+const CLICK_BOUND: Duration = Duration::from_secs(60);
 
-/// S3's page (THINK-2026-12-04-ot61-s3-render-loop.md §4), S3a's part: the
-/// timer. The click is S4b's.
-const SCRIPT: &str = r#"const a=document.getElementById("a");setTimeout(()=>{a.style.background="rgb(0,0,255)";console.log("timer")},50);console.log("ready")"#;
+/// S3's page (THINK-2026-12-04-ot61-s3-render-loop.md §4): the timer (S4a)
+/// and the click (S4b), as S3a's and S3b's probes have them.
+const SCRIPT: &str = r#"const a=document.getElementById("a");setTimeout(()=>{a.style.background="rgb(0,0,255)";console.log("timer")},50);a.onclick=()=>{a.style.width="200px";console.log("click")};console.log("ready")"#;
 
 fn page() -> String {
     format!(
@@ -99,11 +115,11 @@ fn must<T>(code: i32, what: &str, r: std::io::Result<T>) -> T {
     }
 }
 
-/// The hand-derived frame at CSS (`x`, `y`), as RGB: `#a` (0..100 x 0..100)
-/// in `a`'s colour, white elsewhere. Written from the page's rectangle alone,
-/// sharing no code with the renderer.
-fn expected(a: [u8; 3], x: usize, y: usize) -> [u8; 3] {
-    if x < 100 && y < 100 {
+/// The hand-derived frame at CSS (`x`, `y`), as RGB: `#a` (0..`width` x
+/// 0..100: 100 before the click, 200 after) in `a`'s colour, white elsewhere.
+/// Written from the page's rectangle alone, sharing no code with the renderer.
+fn expected(a: [u8; 3], width: usize, x: usize, y: usize) -> [u8; 3] {
+    if x < width && y < 100 {
         a
     } else {
         [0xFF, 0xFF, 0xFF]
@@ -336,6 +352,47 @@ fn logged(host: &Host, text: &str) -> Option<Instant> {
         .map(|(_, &at)| at)
 }
 
+/// Hand one forwarded event to the script thread, as the compositor would
+/// (as S3b's probe does, `script_click.rs`).
+fn forward(host: &mut Host, event: Pointer) -> bool {
+    let point = |x: i16, y: i16| WebViewPoint::Page(euclid::Point2D::new(x as f32, y as f32));
+    let (input, x, y, pressed) = match event {
+        Pointer::Move { x, y, primary } => (
+            InputEvent::MouseMove(MouseMoveEvent::new(point(x, y))),
+            x,
+            y,
+            if primary {
+                MouseButtons::Primary
+            } else {
+                MouseButtons::empty()
+            },
+        ),
+        Pointer::Down { x, y } => (
+            InputEvent::MouseButton(MouseButtonEvent::new(
+                MouseButtonAction::Down,
+                MouseButton::Primary,
+                point(x, y),
+            )),
+            x,
+            y,
+            MouseButtons::Primary,
+        ),
+        Pointer::Up { x, y } => (
+            InputEvent::MouseButton(MouseButtonEvent::new(
+                MouseButtonAction::Up,
+                MouseButton::Primary,
+                point(x, y),
+            )),
+            x,
+            y,
+            MouseButtons::empty(),
+        ),
+    };
+    let sent = host.send_input(input, x as f32, y as f32, pressed);
+    println!("{TAG} SendInputEvent {event:?} pressed={pressed:?}: sent={sent}");
+    sent
+}
+
 /// Draw the first kept list sent after `anchor` into the window, flipped to
 /// top row first, check every pixel against the hand-derived frame with `#a`
 /// in `colour`, log its hash, and commit it. Returns how its renderer's
@@ -346,6 +403,7 @@ fn show(
     frame: &str,
     anchor: Instant,
     colour: [u8; 3],
+    width: usize,
     code: i32,
 ) -> Option<Teardown> {
     let list = {
@@ -383,7 +441,7 @@ fn show(
         for x in 0..W {
             let p = &fb[y * STRIDE + x * 4..][..3];
             let got = [p[2], p[1], p[0]];
-            if got != expected(colour, x, y) {
+            if got != expected(colour, width, x, y) {
                 wrong += 1;
                 first.get_or_insert((x, y, got));
             }
@@ -478,9 +536,25 @@ fn run() -> i32 {
     );
 
     // 4. The frames, in order, into the window.
-    let f0 = show(&host, &mut window, "F0", ready.expect("checked"), RED, 6);
+    let f0 = show(
+        &host,
+        &mut window,
+        "F0",
+        ready.expect("checked"),
+        RED,
+        100,
+        6,
+    );
     println!("{TAG} ok(10) F0 on screen");
-    let f1 = show(&host, &mut window, "F1", timer.expect("checked"), BLUE, 11);
+    let f1 = show(
+        &host,
+        &mut window,
+        "F1",
+        timer.expect("checked"),
+        BLUE,
+        100,
+        11,
+    );
     check(
         15,
         "both frames' WebRender instances shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
@@ -489,6 +563,85 @@ fn run() -> i32 {
     // The WM presents a shown client's commit before it replies, so F1 is on
     // screen now (the scenario's capture waits for this line).
     println!("{TAG} ok(16) F1 on screen");
+
+    // S4b: the click, through the real WM. The scenario moves the pointer
+    // onto the window's (50, 50) and clicks; the WM forwards the press and
+    // the release to our focus as kind-3 events at surface-local points
+    // (its grab), and each goes to the script thread as the compositor
+    // would send it. The loop keeps polling the session (OT-88).
+    let f1_shown = Instant::now();
+    let mut events = Vec::new();
+    let mut all_sent = true;
+    let mut refused = 0u64;
+    loop {
+        host.pump(Duration::from_millis(10), |_, _| false);
+        if !turn_polled(&window) {
+            println!("{TAG} session closed before the click was drawn");
+            return if host.exit() { 0 } else { 42 };
+        }
+        loop {
+            match input::recv(window.focus) {
+                Ok(raw) => {
+                    let event = decode(raw);
+                    println!("{TAG} input event {raw:02x?}: {event:?}");
+                    if let Some(event) = event {
+                        events.push(event);
+                        all_sent &= forward(&mut host, event);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    refused += 1;
+                    break;
+                }
+                Err(e) => {
+                    println!("{TAG} input::recv: {e:?}");
+                    break;
+                }
+            }
+        }
+        let clicked = logged(&host, "click");
+        let drawn = displayed_after(
+            &host.paint.lock().expect("the paint log").display_lists,
+            clicked,
+        );
+        if drawn || f1_shown.elapsed() >= CLICK_BOUND {
+            break;
+        }
+    }
+    println!(
+        "{TAG} pointer events received: {events:?}; polls refused (focus not live): {refused}"
+    );
+    check(
+        18,
+        "the click arrived from the WM as forwarded events: one press and one release, both at (50,50)",
+        one_click_at(&events, CLICK_AT),
+    );
+    check(
+        19,
+        "every forwarded event was handed to the script thread (SendInputEvent)",
+        all_sent && !events.is_empty(),
+    );
+    let clicks = host
+        .seen
+        .console
+        .iter()
+        .filter(|t| t.as_str() == "click")
+        .count();
+    check(
+        20,
+        "script fired click on #a, once (console.log \"click\")",
+        clicks == 1,
+    );
+    let clicked = logged(&host, "click").expect("checked");
+    let f2 = show(&host, &mut window, "F2", clicked, BLUE, 200, 21);
+    check(
+        24,
+        "F2's WebRender instance shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
+        f2.is_some_and(|t| t.all_ended()),
+    );
+    // As F1's: F2 is on screen now (the scenario's capture waits for this).
+    println!("{TAG} ok(25) F2 on screen");
 
     // 5. The WM's later turns; a closed session ends the app.
     while turn_parked(&window) {}
