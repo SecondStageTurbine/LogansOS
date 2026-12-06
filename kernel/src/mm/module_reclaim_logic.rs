@@ -175,6 +175,27 @@ pub const fn zone_base(start: u64, max_order: usize) -> u64 {
     start & !(block - 1)
 }
 
+/// OT-128 M1a' (`model-stream-load`): the primary zone's owned pages, the
+/// whole pages of the memmap region `[base, base + length)` rounded **inward**.
+/// The zone's buddy arithmetic is relative to [`zone_base`] of the result's
+/// start, and the span is tiled with [`blocks`], as an admitted zone's is, so a
+/// large `max_order` neither asserts on a span smaller than one max block nor
+/// loses up to a max block of pages to an alignment trim. `None` if the region
+/// holds no whole page (or its end overflows).
+pub const fn primary_span(base: u64, length: u64) -> Option<Span> {
+    let Some(end) = base.checked_add(length) else {
+        return None;
+    };
+    let Some(start) = align_up(base) else {
+        return None;
+    };
+    let end = align_down(end);
+    if start >= end {
+        return None;
+    }
+    Some(Span::new(start, end))
+}
+
 /// Greedy decomposition of whole-page `span` into naturally aligned
 /// power-of-two blocks, largest order first, never exceeding `max_order`.
 /// Yields `(address, order)`; the blocks tile `span` exactly.

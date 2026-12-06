@@ -64,6 +64,11 @@ pub mod kv_cache;
 #[cfg(all(feature = "gguf", feature = "ai-generate"))]
 mod kv_layout;
 mod model_logic;
+// OT-128 M1: the streamed model load's pure rules (exact blocks, the admission
+// transaction's model, the working set). Host-tested by `tools/ai-ops-tests`.
+#[cfg(feature = "model-stream-load")]
+#[allow(dead_code)] // the host model (`Pool`, `working_bytes`) is not used in the kernel
+pub(crate) mod model_region_logic;
 pub mod ops;
 #[cfg(feature = "decode-repetition-guard")]
 pub(crate) mod repetition_logic;

@@ -49,6 +49,8 @@ use x86_64::PhysAddr;
 use x86_64::structures::paging::{FrameAllocator, PhysFrame, Size4KiB};
 
 use super::phys_to_virt;
+#[cfg(feature = "model-stream-load")]
+use crate::ai::model_region_logic::{BlockFloor, ExactBlock, LoadRefusal, exact_block};
 
 const FRAME_SIZE: u64 = 4096;
 const FRAME_SHIFT: u32 = 12;
@@ -61,9 +63,18 @@ const FRAME_SHIFT: u32 = 12;
 /// Per ADR-012 §Q1: chosen so Phase 5's tensor allocator can source
 /// bulk frames from buddy without forcing a Phase 5 retrofit.
 #[cfg(feature = "real-lm")]
-pub const MAX_ORDER: usize = 16;
+pub const LEGACY_MAX_ORDER: usize = 16;
 #[cfg(not(feature = "real-lm"))]
-pub const MAX_ORDER: usize = 14;
+pub const LEGACY_MAX_ORDER: usize = 14;
+/// The allocator's largest order. OT-128 M1a (`model-stream-load`) lifts it to
+/// 18 (1 GiB) so a 7B model's vocabulary matrices (579,059,712 bytes each) fit
+/// one block; off, it is [`LEGACY_MAX_ORDER`], as before. Only the model
+/// loader allocates above the legacy order: the tensor ABI's limit
+/// (`MAX_TENSOR_BYTES`) and the DMA paths stay pinned to it.
+#[cfg(feature = "model-stream-load")]
+pub const MAX_ORDER: usize = 18;
+#[cfg(not(feature = "model-stream-load"))]
+pub const MAX_ORDER: usize = LEGACY_MAX_ORDER;
 const NUM_ORDERS: usize = MAX_ORDER + 1;
 
 /// Live frame count. +1 per `allocate_frame`; -1 per `free`. Read by
@@ -117,6 +128,9 @@ struct Zone {
     /// End physical address (exclusive) of the buddy's managed range.
     /// Aligned DOWN to page boundary.
     end_phys: u64,
+    /// OT-128 M1b: blocks on each order's free list, kept by every push, pop
+    /// and unlink, so a supply check reads counters instead of walking lists.
+    free_counts: [u64; NUM_ORDERS],
 }
 
 // SAFETY: BuddyAllocator is accessed under `mm::with_frame_alloc`'s
@@ -138,7 +152,59 @@ impl Zone {
             .filter(|e| e.type_ == MEMMAP_USABLE)
             .max_by_key(|e| e.length)
             .expect("buddy: no USABLE memory regions in memmap");
+        #[cfg(feature = "model-stream-load")]
+        {
+            Self::from_region(largest.base, largest.length)
+        }
+        #[cfg(not(feature = "model-stream-load"))]
+        {
+            Self::from_region_trimmed(largest)
+        }
+    }
 
+    /// OT-128 M1a': the primary zone as an admitted zone is laid out. Its
+    /// arithmetic base is aligned **down** to a max block
+    /// (`module_reclaim_logic::zone_base`) and it owns exactly the region's
+    /// whole pages, tiled with `module_reclaim_logic::blocks`: at order 18 the
+    /// old trim-up would assert on a span under 1 GiB and lose up to 1 GiB on
+    /// a larger one. Only owned pages are pushed, and the coalescer merges only
+    /// what it finds on a free list, so a buddy below the owned start is never
+    /// merged.
+    #[cfg(feature = "model-stream-load")]
+    fn from_region(base: u64, length: u64) -> Self {
+        use super::module_reclaim_logic::{blocks, primary_span, zone_base};
+        #[cfg(feature = "neo-test-model-stream-blocks")]
+        let length = debug_split::cut(base, length);
+        let span =
+            primary_span(base, length).expect("buddy: largest USABLE region holds no whole page");
+        crate::serial_println!(
+            "[ kernel ] mm: primary zone region={:#x}..{:#x} owned={:#x}..{:#x} base={:#x} max_order={}",
+            base,
+            base.saturating_add(length),
+            span.start,
+            span.end,
+            zone_base(span.start, MAX_ORDER),
+            MAX_ORDER
+        );
+        let mut zone = Self {
+            free_heads: [null_mut(); NUM_ORDERS],
+            base_phys: zone_base(span.start, MAX_ORDER),
+            start_phys: span.start,
+            end_phys: span.end,
+            free_counts: [0; NUM_ORDERS],
+        };
+        for (addr, order) in blocks(span, MAX_ORDER) {
+            // SAFETY: `addr` is a whole USABLE page range nothing else owns
+            // yet (bootstrap), HHDM-mapped by Limine, naturally aligned for
+            // `order` (`blocks`), and inside the zone's owned span.
+            unsafe { zone.push_block_to_free_list(addr, order) };
+        }
+        zone
+    }
+
+    /// The legacy bootstrap (feature off): trim the base up to a max block.
+    #[cfg(not(feature = "model-stream-load"))]
+    fn from_region_trimmed(largest: &Entry) -> Self {
         let max_order_size: u64 = 1u64 << (MAX_ORDER as u32 + FRAME_SHIFT);
         let region_base = largest.base;
         let region_end = largest.base + largest.length;
@@ -171,6 +237,7 @@ impl Zone {
             base_phys: trimmed_base,
             start_phys: trimmed_base,
             end_phys: trimmed_end,
+            free_counts: [0; NUM_ORDERS],
         };
 
         // Decompose [trimmed_base, trimmed_end) into power-of-2 blocks.
@@ -224,6 +291,7 @@ impl Zone {
             }
         }
         self.free_heads[order] = block_ptr;
+        self.free_counts[order] += 1;
     }
 
     /// Pop a block from the free list at `order`, or None if empty.
@@ -251,6 +319,7 @@ impl Zone {
             }
             self.free_heads[order] = (*head).next;
         }
+        self.free_counts[order] -= 1;
         let virt = x86_64::VirtAddr::from_ptr(head);
         let phys = virt.as_u64() - super::hhdm_offset();
         Some(phys)
@@ -279,6 +348,7 @@ impl Zone {
                     {
                         (*target_ptr).debug_marker = 0;
                     }
+                    self.free_counts[order] -= 1;
                     return true;
                 }
                 prev_link = &mut (**prev_link).next;
@@ -351,6 +421,20 @@ impl Zone {
         } else {
             unsafe { self.push_block_to_free_list(addr, order) };
         }
+    }
+
+    /// OT-128 M1b: blocks of `order` this zone's free lists can supply,
+    /// splitting larger ones (`model_region_logic::Pool::supply`), from the
+    /// counters: O(`MAX_ORDER`), no list walk.
+    #[cfg(feature = "model-stream-load")]
+    fn supply(&self, order: usize) -> u64 {
+        let mut total = 0u64;
+        let mut o = order;
+        while o < NUM_ORDERS {
+            total = total.saturating_add(self.free_counts[o] << (o - order));
+            o += 1;
+        }
+        total
     }
 
     /// Whether this zone owns `addr`.
@@ -543,6 +627,115 @@ impl BuddyAllocator {
         Some(PhysFrame::containing_address(PhysAddr::new(addr)))
     }
 
+    /// OT-128 M1b: blocks of `order` every zone can supply, splitting larger
+    /// ones, from the per-order counters (O(zones x `MAX_ORDER`)).
+    #[cfg(feature = "model-stream-load")]
+    pub fn supply(&self, order: usize) -> u64 {
+        let mut total = self.primary.supply(order);
+        for zone in self.admitted.iter().flatten() {
+            total = total.saturating_add(zone.supply(order));
+        }
+        total
+    }
+
+    /// OT-128 M1a: one block holding exactly `frames` frames. Takes a block of
+    /// `order_for_frames(frames)` and, under this same hold, returns its unused
+    /// tail as aligned buddy blocks, so the caller owns (and `FRAMES_IN_USE`
+    /// counts) exactly `frames`. Free it with [`Self::free_exact`] and the
+    /// same plan, never at the block's order. `None` on OOM or an order above
+    /// `MAX_ORDER`.
+    #[cfg(feature = "model-stream-load")]
+    #[cfg_attr(not(feature = "neo-test-model-stream-blocks"), allow(dead_code))]
+    pub fn allocate_exact(&mut self, frames: u64) -> Option<(PhysFrame<Size4KiB>, ExactBlock)> {
+        let plan = exact_block(frames, MAX_ORDER as u32)?;
+        let addr = self.allocate_block(plan.order as usize)?;
+        FRAMES_IN_USE.fetch_add(1u64 << plan.order, Ordering::AcqRel);
+        self.free_exact_tail(addr, plan);
+        Some((PhysFrame::containing_address(PhysAddr::new(addr)), plan))
+    }
+
+    /// Return the tail of a claimed block `addr` with `plan` (the frames past
+    /// `plan.frames`), as aligned blocks through the ordinary coalescing free.
+    #[cfg(feature = "model-stream-load")]
+    pub fn free_exact_tail(&mut self, addr: u64, plan: ExactBlock) {
+        for (offset, order) in plan.tail() {
+            self.free_piece(addr + offset * FRAME_SIZE, order as usize);
+        }
+    }
+
+    /// Free an exact block's retained prefix (`plan.prefix()`): what an
+    /// [`Self::allocate_exact`] caller or a claimed tensor owns after its tail
+    /// went back. Freeing the whole order instead would free the tail twice.
+    #[cfg(feature = "model-stream-load")]
+    pub fn free_exact(&mut self, frame: PhysFrame<Size4KiB>, plan: ExactBlock) {
+        let addr = frame.start_address().as_u64();
+        for (offset, order) in plan.prefix() {
+            self.free_piece(addr + offset * FRAME_SIZE, order as usize);
+        }
+    }
+
+    #[cfg(feature = "model-stream-load")]
+    fn free_piece(&mut self, addr: u64, order: usize) {
+        // SAFETY: `addr` is a piece of a block this allocator handed out whole
+        // at a larger order; the piece is naturally aligned for `order`
+        // (`ExactBlock::tail`/`prefix` yield aligned offsets inside a naturally
+        // aligned block) and its owner gives it up here.
+        if unsafe { self.free_block(addr, order) } {
+            FRAMES_IN_USE.fetch_sub(1u64 << order, Ordering::AcqRel);
+        }
+    }
+
+    /// OT-128 M1b: the model load's admission transaction, run whole under one
+    /// hold of `FRAME_ALLOC` (the caller's `with_frame_alloc`). `plans` are the
+    /// tensors' exact blocks, sorted largest order first by the caller before
+    /// the lock; `out` is the caller's ownership array, `out[i]` receiving the
+    /// physical address of `plans[i]`'s block. Claims each block whole (a pop,
+    /// plus at most `MAX_ORDER` pushes of split halves) and after each checks
+    /// that the free lists can still supply `floor` (counters, no list walk),
+    /// so the hold is O(tensors x `MAX_ORDER`).
+    ///
+    /// Nothing here allocates, logs, waits, maps or frees through another
+    /// path, and no failure panics: a refusal returns the reason and how many
+    /// blocks (`out[..n]`) are claimed, the block that breached the floor
+    /// among them (relay 610 F1). The caller frees those whole after the lock,
+    /// where the coalescing free merges them with their split halves; on
+    /// success it returns every tail after the lock. The pure model is
+    /// `model_region_logic::Pool::claim`.
+    #[cfg(feature = "model-stream-load")]
+    pub fn claim_exact(
+        &mut self,
+        plans: &[ExactBlock],
+        floor: BlockFloor,
+        out: &mut [u64],
+    ) -> Result<(), (LoadRefusal, usize)> {
+        if out.len() < plans.len() {
+            return Err((LoadRefusal::PlanMismatch, 0));
+        }
+        for (index, (plan, slot)) in plans.iter().zip(out.iter_mut()).enumerate() {
+            if plan.order as usize > MAX_ORDER
+                || plan.frames == 0
+                || plan.frames > (1u64 << plan.order)
+            {
+                return Err((LoadRefusal::TensorTooLarge { index }, index));
+            }
+            let Some(addr) = self.allocate_block(plan.order as usize) else {
+                return Err((
+                    LoadRefusal::Fragmented {
+                        index,
+                        order: plan.order,
+                    },
+                    index,
+                ));
+            };
+            FRAMES_IN_USE.fetch_add(1u64 << plan.order, Ordering::AcqRel);
+            *slot = addr;
+            if self.supply(floor.order as usize) < floor.count {
+                return Err((LoadRefusal::BelowFloor, index + 1));
+            }
+        }
+        Ok(())
+    }
+
     /// B1a: admit the whole pages `[start, end)` of a consumed boot module as
     /// a new zone (Amendment 1 (b)). The caller has planned them with
     /// `module_reclaim_logic::plan_module_reclaim` and holds the module's
@@ -578,6 +771,7 @@ impl BuddyAllocator {
             base_phys: zone_base(start, MAX_ORDER),
             start_phys: start,
             end_phys: end,
+            free_counts: [0; NUM_ORDERS],
         };
         for (addr, order) in blocks(span, MAX_ORDER) {
             // SAFETY: the planned pages are whole, page-aligned, owned by no
@@ -634,6 +828,177 @@ unsafe impl FrameAllocator<Size4KiB> for BuddyAllocator {
         let addr = self.allocate_block(0)?;
         FRAMES_IN_USE.fetch_add(1, Ordering::AcqRel);
         Some(PhysFrame::containing_address(PhysAddr::new(addr)))
+    }
+}
+
+/// OT-128 M1b: claim every tensor's exact block for one model load, or none.
+/// The claim is one hold of `FRAME_ALLOC` ([`BuddyAllocator::claim_exact`]);
+/// everything else happens after it, one short hold per block: on success
+/// each block's tail goes back, on a refusal each claimed block is freed whole
+/// (coalescing with its split halves). `plans` and `out` are prepared by the
+/// caller before this call (fallibly, sorted largest order first), so nothing
+/// inside the claim allocates. On `Ok`, `out[i]` is `plans[i]`'s block and the
+/// caller owns exactly `plans[i].frames` frames there.
+#[cfg(feature = "model-stream-load")]
+#[cfg_attr(not(feature = "neo-test-model-stream-blocks"), allow(dead_code))] // M1c's loader
+pub fn claim_model_blocks(
+    plans: &[ExactBlock],
+    floor: BlockFloor,
+    out: &mut [u64],
+) -> Result<(), LoadRefusal> {
+    let result = crate::mm::with_frame_alloc(|fa| fa.claim_exact(plans, floor, out));
+    match result {
+        Ok(()) => {
+            for (plan, &addr) in plans.iter().zip(out.iter()) {
+                crate::mm::with_frame_alloc(|fa| fa.free_exact_tail(addr, *plan));
+            }
+            Ok(())
+        }
+        Err((refusal, claimed)) => {
+            for (plan, &addr) in plans.iter().zip(out.iter()).take(claimed) {
+                let frame = PhysFrame::containing_address(PhysAddr::new(addr));
+                crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(frame, plan.order as usize));
+            }
+            Err(refusal)
+        }
+    }
+}
+
+/// OT-128 M1c's rollback (and the scenario's): free blocks that
+/// [`claim_model_blocks`] claimed and whose tails it already returned, each as
+/// its exact retained prefix, one short hold per block. Plain storage only:
+/// no shootdown, no wait.
+#[cfg(feature = "model-stream-load")]
+#[cfg_attr(not(feature = "neo-test-model-stream-blocks"), allow(dead_code))] // M1c's loader
+pub fn release_model_blocks(plans: &[ExactBlock], addrs: &[u64]) {
+    for (plan, &addr) in plans.iter().zip(addrs.iter()) {
+        let frame = PhysFrame::containing_address(PhysAddr::new(addr));
+        crate::mm::with_frame_alloc(|fa| fa.free_exact(frame, *plan));
+    }
+}
+
+/// OT-128 M1a/M1b scenario hooks (`model_stream_blocks`).
+#[cfg(feature = "neo-test-model-stream-blocks")]
+pub mod debug_split {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{BuddyAllocator, FRAMES_IN_USE, NUM_ORDERS, PhysAddr, PhysFrame, Size4KiB};
+
+    /// The primary zone's length in this scenario: 3 GiB plus 3 pages, so
+    /// its owned end is not block aligned. The rest of the region is left
+    /// for [`admit_rest`].
+    pub const PRIMARY_LEN: u64 = (3 << 30) + 3 * 4096;
+    const GIB: u64 = 1 << 30;
+
+    static REST_START: AtomicU64 = AtomicU64::new(0);
+    static REST_END: AtomicU64 = AtomicU64::new(0);
+
+    /// Bootstrap: keep [`PRIMARY_LEN`] of the region for the primary zone and
+    /// record the rest.
+    pub(super) fn cut(base: u64, length: u64) -> u64 {
+        let kept = core::cmp::min(length, PRIMARY_LEN);
+        REST_START.store(base + kept, Ordering::Release);
+        REST_END.store(base + length, Ordering::Release);
+        kept
+    }
+
+    /// Admit the rest of the region, from its first whole page to its last
+    /// 1 GiB boundary, as an admitted zone: its top order-18 block then ends
+    /// exactly at the zone's end. Returns the zone's `[start, end)`.
+    pub fn admit_rest() -> Option<(u64, u64)> {
+        let start = REST_START.load(Ordering::Acquire).div_ceil(4096) * 4096;
+        let end = REST_END.load(Ordering::Acquire) & !(GIB - 1);
+        if start >= end {
+            return None;
+        }
+        crate::mm::with_frame_alloc(|fa| fa.admit_external_region(start, end))
+            .ok()
+            .map(|_| (start, end))
+    }
+
+    /// Zone `index` (0 the primary, then admitted slots): its owned
+    /// `[start, end)` and per-order free counters.
+    pub fn zone(index: usize) -> Option<(u64, u64, [u64; NUM_ORDERS])> {
+        crate::mm::with_frame_alloc(|fa: &mut BuddyAllocator| {
+            let z = if index == 0 {
+                Some(&fa.primary)
+            } else {
+                fa.admitted.get(index - 1).and_then(Option::as_ref)
+            }?;
+            Some((z.start_phys, z.end_phys, z.free_counts))
+        })
+    }
+
+    /// Recount zone `index`'s free lists by walking them (the counters'
+    /// cross-check).
+    pub fn walked_counts(index: usize) -> Option<[u64; NUM_ORDERS]> {
+        crate::mm::with_frame_alloc(|fa: &mut BuddyAllocator| {
+            let z = if index == 0 {
+                Some(&fa.primary)
+            } else {
+                fa.admitted.get(index - 1).and_then(Option::as_ref)
+            }?;
+            let mut counts = [0u64; NUM_ORDERS];
+            for (order, &head) in z.free_heads.iter().enumerate() {
+                let mut ptr = head;
+                while !ptr.is_null() {
+                    counts[order] += 1;
+                    // SAFETY: free-list nodes are owned free frames under
+                    // the FRAME_ALLOC lock.
+                    ptr = unsafe { (*ptr).next };
+                }
+            }
+            Some(counts)
+        })
+    }
+
+    /// One page from zone `index` (0 the primary, then admitted slots), as
+    /// the ordinary order-0 allocation does within a zone.
+    pub fn alloc_frame_in(index: usize) -> Option<u64> {
+        crate::mm::with_frame_alloc(|fa: &mut BuddyAllocator| {
+            let z = if index == 0 {
+                Some(&mut fa.primary)
+            } else {
+                fa.admitted.get_mut(index - 1).and_then(Option::as_mut)
+            }?;
+            let addr = z.allocate_block(0)?;
+            FRAMES_IN_USE.fetch_add(1, Ordering::AcqRel);
+            Some(addr)
+        })
+    }
+
+    /// Take every free block of `order` from zone `index` (0 the primary,
+    /// then admitted slots), so claims of that order come from elsewhere or
+    /// must split. Fills `out`, returns how many.
+    pub fn drain(index: usize, order: usize, out: &mut [u64]) -> usize {
+        crate::mm::with_frame_alloc(|fa: &mut BuddyAllocator| {
+            let Some(z) = (if index == 0 {
+                Some(&mut fa.primary)
+            } else {
+                fa.admitted.get_mut(index - 1).and_then(Option::as_mut)
+            }) else {
+                return 0;
+            };
+            let mut n = 0;
+            while n < out.len() {
+                // SAFETY: a popped block is ours.
+                let Some(addr) = (unsafe { z.pop_block_from_free_list(order) }) else {
+                    break;
+                };
+                FRAMES_IN_USE.fetch_add(1u64 << order, Ordering::AcqRel);
+                out[n] = addr;
+                n += 1;
+            }
+            n
+        })
+    }
+
+    /// Give back what [`drain`] took.
+    pub fn undrain(order: usize, addrs: &[u64]) {
+        for &addr in addrs {
+            let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(addr));
+            crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(frame, order));
+        }
     }
 }
 

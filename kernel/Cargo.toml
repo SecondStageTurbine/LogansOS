@@ -471,6 +471,12 @@ kernel-observability = []
 # admission of a consumed module's planned pages as a second allocator zone.
 # Off ≡ today: no admitted zone, every allocator path is the primary zone's.
 model-boot-module = []
+# OT-128 M1 (docs/NOTE-2026-12-06-ot128-m1-large-models.md): a model loads
+# each tensor straight into its own exact buddy block, claimed for the whole
+# model in one allocator transaction. MAX_ORDER becomes 18 (1 GiB) and the
+# primary zone is laid out with an aligned-down base. Off: today's MAX_ORDER
+# (16 with `real-lm`, 14 without), bootstrap, loader and caps, bit for bit.
+model-stream-load = []
 framebuffer-console = []
 usb-hid = ["usb-host"]
 # L3u-2 (THINK-2026-10-31-l3u-usb-mass-storage): a USB mass-storage device
@@ -1805,6 +1811,9 @@ neo-test-sys-generate-kv-persist-equivalence = ["neo-test", "phase9-real-quant",
 # Phase 2 BUILD-2 sub-commit 1: buddy frame allocator scenarios.
 neo-test-buddy-split-coalesce = ["neo-test"]
 neo-test-buddy-max-order = ["neo-test"]
+# OT-128 M1a/M1b: exact blocks, the claim transaction and their tail
+# sentinels at orders 17 and 18, in the primary zone and an admitted one.
+neo-test-model-stream-blocks = ["neo-test", "model-stream-load", "model-boot-module"]
 neo-test-expect-pass-but-alloc-fail = ["neo-test"]
 neo-test-buddy-alloc-free-alloc-returns-same = ["neo-test"]
 # Phase 2 BUILD-2 sub-commit 2: slab allocator scenarios.

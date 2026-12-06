@@ -73,6 +73,12 @@ impl DmaBuffer {
         }
         let pages = len.checked_add(PAGE_SIZE - 1).ok_or(DmaError::TooLarge)? / PAGE_SIZE;
         let order = order_for_pages(pages).ok_or(DmaError::TooLarge)?;
+        // OT-128 M1a: DMA buffers keep the legacy order cap, so no DMA path
+        // gains an order-18 allocation (or its free loop) under the lock. Off,
+        // `allocate_blocks` refused these orders the same way.
+        if order > mm::frame::LEGACY_MAX_ORDER {
+            return Err(DmaError::OutOfFrames);
+        }
         let allocated_pages = 1usize << order;
 
         let frame =

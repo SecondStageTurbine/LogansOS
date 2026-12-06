@@ -22,7 +22,7 @@ mod inference_stack_logic;
 mod tests {
     use super::module_reclaim_logic::{
         MEMMAP_EXECUTABLE_AND_MODULES as MODS, MapEntry, PAGE, PlanRefusal, Span, blocks,
-        plan_module_reclaim, zone_base,
+        plan_module_reclaim, primary_span, zone_base,
     };
 
     const USABLE: u64 = 0;
@@ -224,6 +224,51 @@ mod tests {
             assert_eq!(pages, span.pages());
         }
         assert_eq!(blocks(Span::new(0x1000, 0x1000), 14).count(), 0);
+    }
+
+    /// OT-128 M1a': the primary zone at order 18 is laid out as an admitted
+    /// zone (aligned-down base, owned pages tiled with `blocks`). Unaligned
+    /// spans, spans under 1 GiB and Jarvis's `[0x10000000, 0x30000000)` keep
+    /// every whole page, push only blocks inside the span, and every block is
+    /// aligned in the zone's buddy arithmetic. The legacy trim-up would have
+    /// asserted on the sub-1-GiB spans.
+    #[test]
+    fn the_primary_zone_at_order_18_keeps_every_page() {
+        const MAX: usize = 18;
+        let gib = PAGE << MAX;
+        for (base, length) in [
+            (0x1000_0000u64, 0x2000_0000u64), // Jarvis: 512 MiB, base not 1 GiB aligned
+            (0x10_0123, 0x3000_0000),         // unaligned to a page, under 1 GiB
+            (0x1_0000_3000, 0x1_8000_5000),   // ~6 GiB, unaligned both ends
+            (0x4000_0000, 0x4000_0000),       // exactly one 1 GiB block
+            (0x7_f000, 0x2000),               // two pages
+        ] {
+            let span = primary_span(base, length).expect("whole pages");
+            assert!(span.start >= base && span.end <= base + length, "inward");
+            assert_eq!(span.start % PAGE, 0);
+            assert_eq!(span.end % PAGE, 0);
+            assert_eq!(
+                span.pages(),
+                ((base + length) / PAGE) - base.div_ceil(PAGE),
+                "no whole page lost"
+            );
+            let zb = zone_base(span.start, MAX);
+            assert!(zb <= span.start && zb % gib == 0);
+            let mut pages = 0u64;
+            for (addr, order) in blocks(span, MAX) {
+                let size = PAGE << order;
+                assert!(addr >= span.start && addr + size <= span.end, "inside");
+                assert_eq!((addr - zb) % size, 0, "aligned in buddy offsets");
+                pages += 1u64 << order;
+            }
+            assert_eq!(pages, span.pages());
+            let legacy_trimmed = (span.start + gib - 1) & !(gib - 1);
+            if span.end - span.start < gib && span.start % gib != 0 {
+                assert!(legacy_trimmed >= span.end, "the old trim would assert");
+            }
+        }
+        assert_eq!(primary_span(0x1001, 0x1000), None, "no whole page");
+        assert_eq!(primary_span(u64::MAX - 0x1000, 0x2000), None, "overflow");
     }
 
     #[test]

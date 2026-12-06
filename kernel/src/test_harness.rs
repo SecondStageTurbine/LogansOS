@@ -815,6 +815,8 @@ const SCENARIO: &str = "arthur_real_brain_boot_qwen35";
 const SCENARIO: &str = "buddy_split_coalesce";
 #[cfg(feature = "neo-test-buddy-max-order")]
 const SCENARIO: &str = "buddy_max_order";
+#[cfg(feature = "neo-test-model-stream-blocks")]
+const SCENARIO: &str = "model_stream_blocks";
 #[cfg(feature = "neo-test-boot-module-reclaim")]
 const SCENARIO: &str = "boot_module_reclaim";
 #[cfg(feature = "neo-test-real-lm-generate")]
@@ -1684,6 +1686,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-arthur-real-brain-boot",
     feature = "neo-test-buddy-split-coalesce",
     feature = "neo-test-buddy-max-order",
+    feature = "neo-test-model-stream-blocks",
     feature = "neo-test-boot-module-reclaim",
     feature = "neo-test-real-lm-generate",
     feature = "neo-test-real-lm-generate-guard",
@@ -2085,6 +2088,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-arthur-real-brain-boot",
         feature = "neo-test-buddy-split-coalesce",
         feature = "neo-test-buddy-max-order",
+        feature = "neo-test-model-stream-blocks",
         feature = "neo-test-boot-module-reclaim",
         feature = "neo-test-real-lm-generate",
         feature = "neo-test-real-lm-generate-guard",
@@ -5603,6 +5607,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-buddy-max-order")]
     run_buddy_max_order();
+
+    #[cfg(feature = "neo-test-model-stream-blocks")]
+    run_model_stream_blocks();
 
     #[cfg(feature = "neo-test-boot-module-reclaim")]
     run_boot_module_reclaim();
@@ -14647,6 +14654,372 @@ fn run_buddy_max_order() -> ! {
             debug_exit(EXIT_SUCCESS);
         }
     }
+}
+
+/// OT-128 M1a/M1b (docs/NOTE-2026-12-06-ot128-m1-large-models.md, r4): exact
+/// blocks and the claim transaction on the real allocator.
+/// - Tail sentinels at orders 17 and 18, in the primary zone and in an
+///   admitted zone: a claimed exact block's tail goes back; a live sentinel is
+///   allocated from it; the head is freed (by drop, and by the load's
+///   rollback); the counters are conserved and the sentinel untouched; after
+///   the sentinel is freed the block coalesces fully back. The admitted
+///   order-18 block ends at the zone's end (a tail touching a zone boundary).
+/// - Refusals (over the floor, fragmentation, an order above MAX_ORDER, a
+///   short ownership array) leave the allocator as it was.
+/// - The per-order counters equal a walk of the free lists.
+/// - The worst hold of a 4096-tensor claim, in TSC cycles.
+#[cfg(feature = "neo-test-model-stream-blocks")]
+fn run_model_stream_blocks() -> ! {
+    use crate::ai::model_region_logic::{BlockFloor, ExactBlock, LoadRefusal, exact_block};
+    use crate::mm::frame::{self, MAX_ORDER, debug_split};
+    use x86_64::PhysAddr;
+    use x86_64::structures::paging::{FrameAllocator, PhysFrame, Size4KiB};
+
+    const NO_FLOOR: BlockFloor = BlockFloor { order: 0, count: 0 };
+
+    fn counters_match_walk(zone: usize) {
+        let (_, _, counts) = debug_split::zone(zone).unwrap_or_else(|| fail("reason=no_zone"));
+        let walked = debug_split::walked_counts(zone).unwrap_or_else(|| fail("reason=no_zone"));
+        if counts != walked {
+            serial_println!(
+                "model_stream_blocks zone={} counts={:?} walked={:?}",
+                zone,
+                counts,
+                walked
+            );
+            fail("reason=counters_differ_from_lists");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Head {
+        Drop,
+        Rollback,
+    }
+
+    /// One tail-sentinel cell. Returns whether the block touched the zone's end.
+    fn sentinel_cell(zone: usize, order: u32, head: Head) -> bool {
+        let (start, end, before) =
+            debug_split::zone(zone).unwrap_or_else(|| fail("reason=no_zone"));
+        let used0 = crate::mm::frames_in_use();
+        let frames = (1u64 << (order - 1)) + 1;
+        let plan = exact_block(frames, MAX_ORDER as u32).unwrap_or_else(|| fail("reason=plan"));
+        if plan.order != order {
+            fail("reason=plan_order");
+        }
+        let mut out = [0u64; 1];
+        if let Err(e) = frame::claim_model_blocks(&[plan], NO_FLOOR, &mut out) {
+            serial_println!(
+                "model_stream_blocks claim refused zone={} order={} {:?}",
+                zone,
+                order,
+                e
+            );
+            fail("reason=sentinel_claim_refused");
+        }
+        let addr = out[0];
+        let block_end = addr + (4096u64 << order);
+        if addr < start || block_end > end {
+            serial_println!(
+                "model_stream_blocks zone={} order={} block={:#x} outside {:#x}..{:#x}",
+                zone,
+                order,
+                addr,
+                start,
+                end
+            );
+            fail("reason=block_not_in_zone");
+        }
+        if crate::mm::frames_in_use() != used0 + frames {
+            fail("reason=exact_frames_not_counted");
+        }
+        // The tail's first piece (offset `frames`, order 0: `frames` is odd)
+        // is the newest order-0 free block, so the next frame is from it.
+        // The primary zone through the ordinary allocation; an admitted zone
+        // through the same allocation scoped to it (the ordinary one prefers
+        // the primary zone).
+        let sentinel = if zone == 0 {
+            crate::mm::with_frame_alloc(|fa| fa.allocate_frame())
+                .map(|f| f.start_address().as_u64())
+        } else {
+            debug_split::alloc_frame_in(zone)
+        }
+        .unwrap_or_else(|| fail("reason=sentinel_oom"));
+        if sentinel != addr + frames * 4096 {
+            serial_println!(
+                "model_stream_blocks sentinel={:#x} expected={:#x}",
+                sentinel,
+                addr + frames * 4096
+            );
+            fail("reason=sentinel_not_from_tail");
+        }
+        let pattern = |i: usize| (i as u8).wrapping_mul(7) ^ (order as u8) ^ 0xA5;
+        let page = crate::mm::phys_to_virt(PhysAddr::new(sentinel)).as_mut_ptr::<u8>();
+        for i in 0..4096 {
+            // SAFETY: the sentinel frame is ours, HHDM-mapped.
+            unsafe { page.add(i).write_volatile(pattern(i)) };
+        }
+        let head_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(addr));
+        match head {
+            Head::Drop => {
+                let storage = crate::ai::tensor::HostTensorStorage::from_exact(
+                    head_frame,
+                    plan,
+                    (frames * 4096) as usize,
+                )
+                .unwrap_or_else(|_| fail("reason=from_exact"));
+                drop(storage);
+            }
+            Head::Rollback => frame::release_model_blocks(&[plan], &out),
+        }
+        if crate::mm::frames_in_use() != used0 + 1 {
+            fail("reason=head_free_not_conserved");
+        }
+        for i in 0..4096 {
+            // SAFETY: as above; the sentinel is still ours.
+            if unsafe { page.add(i).read_volatile() } != pattern(i) {
+                fail("reason=sentinel_overwritten");
+            }
+        }
+        crate::mm::with_frame_alloc(|fa| {
+            fa.free(PhysFrame::containing_address(PhysAddr::new(sentinel)))
+        });
+        let (_, _, after) = debug_split::zone(zone).unwrap_or_else(|| fail("reason=no_zone"));
+        if crate::mm::frames_in_use() != used0
+            || after[order as usize..] != before[order as usize..]
+        {
+            serial_println!(
+                "model_stream_blocks zone={} order={} before={:?} after={:?}",
+                zone,
+                order,
+                before,
+                after
+            );
+            fail("reason=not_coalesced_back");
+        }
+        counters_match_walk(zone);
+        let touches_end = block_end == end;
+        serial_println!(
+            "model_stream_blocks cell zone={} order={} head={} block={:#x} frames={} sentinel={:#x} touches_zone_end={}",
+            zone,
+            order,
+            match head {
+                Head::Drop => "drop",
+                Head::Rollback => "rollback",
+            },
+            addr,
+            frames,
+            sentinel,
+            touches_end
+        );
+        touches_end
+    }
+
+    /// A refused claim leaves frames-in-use and every zone's counters as they
+    /// were (the refusal's claimed blocks are freed whole after the lock).
+    fn refusal_cell(
+        name: &str,
+        plans: &[ExactBlock],
+        floor: BlockFloor,
+        out: &mut [u64],
+        want: LoadRefusal,
+    ) {
+        let used0 = crate::mm::frames_in_use();
+        let zones0 = [debug_split::zone(0), debug_split::zone(1)];
+        match frame::claim_model_blocks(plans, floor, out) {
+            Err(got) if got == want => {}
+            other => {
+                serial_println!(
+                    "model_stream_blocks refusal {} got={:?} want={:?}",
+                    name,
+                    other,
+                    want
+                );
+                fail("reason=wrong_refusal");
+            }
+        }
+        let zones1 = [debug_split::zone(0), debug_split::zone(1)];
+        if crate::mm::frames_in_use() != used0 || zones0 != zones1 {
+            serial_println!(
+                "model_stream_blocks refusal {} before={:?} after={:?}",
+                name,
+                zones0,
+                zones1
+            );
+            fail("reason=refusal_changed_allocator");
+        }
+        serial_println!("model_stream_blocks refusal {} ok", name);
+    }
+
+    serial_println!("model_stream_blocks max_order={}", MAX_ORDER);
+    if MAX_ORDER != 18 {
+        fail("reason=max_order_not_18");
+    }
+    counters_match_walk(0);
+
+    // allocate_exact: Jarvis's 3 pages of order 2.
+    let used0 = crate::mm::frames_in_use();
+    let (three, plan3) = crate::mm::with_frame_alloc(|fa| fa.allocate_exact(3))
+        .unwrap_or_else(|| fail("reason=allocate_exact_oom"));
+    if plan3.order != 2 || crate::mm::frames_in_use() != used0 + 3 {
+        fail("reason=allocate_exact_count");
+    }
+    crate::mm::with_frame_alloc(|fa| fa.free_exact(three, plan3));
+    if crate::mm::frames_in_use() != used0 {
+        fail("reason=free_exact_count");
+    }
+
+    // The primary zone.
+    let mut touched = false;
+    for order in [17, 18] {
+        for head in [Head::Drop, Head::Rollback] {
+            touched |= sentinel_cell(0, order, head);
+        }
+    }
+    let _ = touched;
+
+    // An admitted zone: the rest of the high region, ending on a 1 GiB
+    // boundary. Drain the primary zone's order-17/18 blocks so those claims
+    // come from it.
+    let Some((zstart, zend)) = debug_split::admit_rest() else {
+        fail("reason=admit_rest");
+    };
+    serial_println!("model_stream_blocks admitted={:#x}..{:#x}", zstart, zend);
+    counters_match_walk(1);
+    let mut drained18 = [0u64; 16];
+    let mut drained17 = [0u64; 16];
+    let n18 = debug_split::drain(0, 18, &mut drained18);
+    let n17 = debug_split::drain(0, 17, &mut drained17);
+    let mut boundary = false;
+    for order in [18, 17] {
+        for head in [Head::Drop, Head::Rollback] {
+            boundary |= sentinel_cell(1, order, head);
+        }
+    }
+    if !boundary {
+        fail("reason=no_tail_touched_the_zone_end");
+    }
+
+    // Refusals, with the primary still drained so orders 17/18 come only from
+    // the admitted zone (two order-18 blocks there, nothing to split above).
+    let supply18 = crate::mm::with_frame_alloc(|fa| fa.supply(18));
+    let big = exact_block((1 << 17) + 1, 18).unwrap_or_else(|| fail("reason=plan"));
+    let mid = exact_block((1 << 16) + 1, 18).unwrap_or_else(|| fail("reason=plan"));
+    let mut out = [0u64; 8];
+    // Over the floor: the first claim leaves fewer than `supply18` order-18
+    // blocks; it is freed whole, coalescing with its split halves.
+    refusal_cell(
+        "below_floor",
+        &[big, mid],
+        BlockFloor {
+            order: 18,
+            count: supply18,
+        },
+        &mut out,
+        LoadRefusal::BelowFloor,
+    );
+    // The F1 case on the allocator: with the admitted zone's own order-17
+    // blocks set aside, an order-17 claim splits an order-18 block and
+    // breaches the floor; freed whole, it coalesces back to order 18.
+    let mut held17 = [0u64; 16];
+    let h17 = debug_split::drain(1, 17, &mut held17);
+    refusal_cell(
+        "below_floor_split",
+        &[mid],
+        BlockFloor {
+            order: 18,
+            count: supply18,
+        },
+        &mut out,
+        LoadRefusal::BelowFloor,
+    );
+    debug_split::undrain(17, &held17[..h17]);
+    // Fragmentation: one more order-18 block than there is.
+    let n = (supply18 as usize + 1).min(out.len());
+    let plans = [big; 8];
+    refusal_cell(
+        "fragmented",
+        &plans[..n],
+        NO_FLOOR,
+        &mut out,
+        LoadRefusal::Fragmented {
+            index: n - 1,
+            order: 18,
+        },
+    );
+    refusal_cell(
+        "too_large",
+        &[
+            mid,
+            ExactBlock {
+                order: 19,
+                frames: 1 << 19,
+            },
+        ],
+        NO_FLOOR,
+        &mut out,
+        LoadRefusal::TensorTooLarge { index: 1 },
+    );
+    refusal_cell(
+        "plan_mismatch",
+        &[mid, mid],
+        NO_FLOOR,
+        &mut out[..1],
+        LoadRefusal::PlanMismatch,
+    );
+    debug_split::undrain(17, &drained17[..n17]);
+    debug_split::undrain(18, &drained18[..n18]);
+    counters_match_walk(0);
+    counters_match_walk(1);
+
+    // The worst hold: 4096 tensors (NEOM_MAX_TENSORS) of orders 6 down to 0,
+    // largest first, claimed in one hold; TSC cycles around the claim only.
+    const TENSORS: usize = 4096;
+    let mut plans: alloc::vec::Vec<ExactBlock> = alloc::vec::Vec::new();
+    let mut addrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    if plans.try_reserve_exact(TENSORS).is_err() || addrs.try_reserve_exact(TENSORS).is_err() {
+        fail("reason=plan_oom");
+    }
+    for i in 0..TENSORS {
+        let order = 6 - (i * 7 / TENSORS) as u32;
+        let frames = if order == 0 {
+            1
+        } else {
+            (1u64 << (order - 1)) + 1
+        };
+        plans.push(exact_block(frames, 18).unwrap_or_else(|| fail("reason=plan")));
+        addrs.push(0);
+    }
+    let used0 = crate::mm::frames_in_use();
+    let (result, cycles) = crate::mm::with_frame_alloc(|fa| {
+        // SAFETY: RDTSC has no preconditions.
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let r = fa.claim_exact(&plans, NO_FLOOR, &mut addrs);
+        let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+        (r, t1.wrapping_sub(t0))
+    });
+    if result.is_err() {
+        fail("reason=hold_claim_refused");
+    }
+    for (plan, &addr) in plans.iter().zip(addrs.iter()) {
+        crate::mm::with_frame_alloc(|fa| fa.free_exact_tail(addr, *plan));
+    }
+    let exact: u64 = plans.iter().map(|p| p.frames).sum();
+    if crate::mm::frames_in_use() != used0 + exact {
+        fail("reason=hold_exact_count");
+    }
+    frame::release_model_blocks(&plans, &addrs);
+    if crate::mm::frames_in_use() != used0 {
+        fail("reason=hold_release_count");
+    }
+    counters_match_walk(0);
+    serial_println!(
+        "model_stream_blocks hold tensors={} cycles={} per_tensor={}",
+        TENSORS,
+        cycles,
+        cycles / TENSORS as u64
+    );
+    pass("cells=8 refusals=5 hold_measured=1");
 }
 
 /// Exhaust the buddy by allocating frames in a loop. Verifies
@@ -46267,8 +46640,15 @@ fn run_real_lm_generate_boot() -> ! {
     }
 
     // F4: the minimum order (16) is allocatable from the primary zone, and
-    // frees back to a coalesced block. OOM is a failure, not a skip.
+    // frees back to a coalesced block. OOM is a failure, not a skip. OT-128
+    // M1a: the order expected is the effective MAX_ORDER (18 with
+    // `model-stream-load`).
     let order = crate::mm::frame::MAX_ORDER;
+    let expected_order = if cfg!(feature = "model-stream-load") {
+        18
+    } else {
+        16
+    };
     let pages = 1u64 << order;
     let free_before = crate::mm::frame::debug_primary_free_blocks(order);
     let used_before = crate::mm::frames_in_use();
@@ -46290,7 +46670,7 @@ fn run_real_lm_generate_boot() -> ! {
         free_after,
         crate::mm::frame::refused_frees()
     );
-    if order != 16
+    if order != expected_order
         || !in_primary
         || used_held - used_before != pages
         || used_after != used_before
