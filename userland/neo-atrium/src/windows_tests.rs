@@ -13,6 +13,18 @@
 //! |---|---|---|---|
 //! | A | (674, 337, 656, 442) | (682, 371, 640, 400) | (660, 323, 684, 470) |
 //! | B | (706, 369, 656, 442) | (714, 403, 640, 400) | (692, 355, 684, 470) |
+//!
+//! **Mutations** (each made by hand in `windows.rs`, one at a time, with
+//! `cargo test -p neo-atrium windows`; each fails exactly the KATs named,
+//! as run at the commit that added this table):
+//!
+//! | # | Change in `windows.rs` | Fails |
+//! |---|---|---|
+//! | M1 | `get`: drop `.filter(\|w\| w.id.generation == id.generation)` | `removal_ends_every_reference_to_that_generation`, `a_dead_generations_commit_presents_nothing` |
+//! | M2 | `uncovered`: `region.subtract(&client_rect(&above.frame))` becomes `region.subtract(&above.frame)` | `uncovered_takes_away_the_client_rects_above`, `a_commit_repaints_only_what_shows`, `two_clients_above_fragment_what_shows` |
+//! | M3 | `live`: drop the `if self.frozen { return Err(Refused::Frozen); }` | `a_frozen_set_changes_nothing_but_an_ended_client` |
+//! | M4 | `minimise`: compute `had_focus` after `set_state(.., Minimised)` | `minimise_and_restore` |
+//! | M5 | `frame_size`: `client_w.wrapping_add(2 * PAD)` in place of `checked_add` | `a_size_that_cannot_be_framed_has_no_room` |
 
 extern crate std;
 
@@ -52,7 +64,7 @@ fn order(w: &Windows) -> Vec<usize> {
 
 #[test]
 fn the_frame_geometry_by_hand() {
-    assert_eq!(frame_size(640, 400), (656, 442));
+    assert_eq!(frame_size(640, 400), Some((656, 442)));
     assert_eq!(client_rect(&A_FRAME), Rect::new(682, 371, 640, 400));
     assert_eq!(title_band(&A_FRAME), Rect::new(674, 337, 656, 34));
     assert_eq!(glow_rect(&A_FRAME), A_LIGHT);
@@ -519,4 +531,35 @@ fn a_client_ending_under_a_trusted_view_reconciles_at_thaw() {
     w.remove(B).unwrap();
     w.thaw();
     assert_eq!(w.focused(), None);
+}
+
+/// Janus, relay 629: a client size whose frame can't be represented, or
+/// doesn't fit the area, is `NoRoom`, never a wrapped frame.
+#[test]
+fn a_size_that_cannot_be_framed_has_no_room() {
+    assert_eq!(frame_size(usize::MAX, 1), None);
+    assert_eq!(frame_size(1, usize::MAX), None);
+    assert_eq!(
+        frame_size(usize::MAX - 2 * PAD, 0),
+        Some((usize::MAX, TITLE_H + PAD))
+    );
+    let mut w = Windows::new(area());
+    for (cw, ch) in [
+        (usize::MAX, 1),
+        (1, usize::MAX),
+        (usize::MAX - 2 * PAD, 1),
+        (1, usize::MAX - TITLE_H - PAD),
+        (1837, 400),
+    ] {
+        assert_eq!(w.open(A, cw, ch), Err(Refused::NoRoom), "{cw} x {ch}");
+    }
+    assert!(w.focused().is_none());
+    assert_eq!(w.order().count(), 0);
+    // The largest client that fits: the area less the light both sides and
+    // the frame's own borders, 1836 - 28 - 16 by 1044 - 28 - 42.
+    w.open(A, 1792, 974).unwrap();
+    assert_eq!(w.get(A).unwrap().frame, Rect::new(98, 50, 1808, 1016));
+    let mut w = Windows::new(area());
+    assert_eq!(w.open(A, 1793, 974), Err(Refused::NoRoom));
+    assert_eq!(w.open(A, 1792, 975), Err(Refused::NoRoom));
 }
