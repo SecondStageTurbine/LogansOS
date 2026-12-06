@@ -308,3 +308,51 @@ fn the_setup_kind_is_the_oracle() {
     bad[6] = 11;
     assert_eq!(decode(&bad), None);
 }
+
+/// B-9 finding 1 (#166's reproducer, 128 bytes): a rotation marker at
+/// `u64::MAX`, then one record chaining from it. `verify` used to add one to
+/// the count past `u64::MAX` (a panic with overflow checks, a wrap to 0
+/// without). The log is exhausted: the record is refused, and the head is
+/// the marker's.
+#[test]
+fn verify_returns_on_a_log_whose_sequence_numbers_run_out() {
+    let marker = Record {
+        kind: Kind::Refused,
+        action: 0,
+        seq: u64::MAX,
+        time_s: 0,
+        detail: REFUSED_ROTATED,
+        path: "",
+        intent: "",
+        prev: [0u8; PREV_LEN],
+        flags: 0,
+    };
+    let body = Record {
+        kind: Kind::Asked,
+        detail: 0,
+        ..marker
+    };
+    let mut log = encode(&marker).unwrap();
+    let marker_len = log.len();
+    log.extend_from_slice(&encode(&body).unwrap());
+    assert_eq!(log.len(), 128);
+    let head = verify(&log);
+    assert_eq!(head.len, marker_len);
+    assert_eq!(head.records, u64::MAX);
+    assert_eq!(head.broken_at, Some(u64::MAX));
+    // One record short of the end still chains: the marker at MAX - 1.
+    let marker = Record {
+        seq: u64::MAX - 1,
+        ..marker
+    };
+    let body = Record {
+        seq: u64::MAX - 1,
+        ..body
+    };
+    let mut log = encode(&marker).unwrap();
+    log.extend_from_slice(&encode(&body).unwrap());
+    let head = verify(&log);
+    assert_eq!(head.len, log.len());
+    assert_eq!(head.records, u64::MAX);
+    assert_eq!(head.broken_at, None);
+}

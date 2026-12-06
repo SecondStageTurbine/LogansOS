@@ -253,7 +253,9 @@ pub struct Head {
 /// first). A bad or truncated record stops the walk. A rotated log opens
 /// with a rotation marker ([`is_rotation`]), outside the chain, whose `seq`
 /// and `prev` are where the walk starts; `records` is then the next sequence
-/// number, not a count of what the file holds.
+/// number, not a count of what the file holds. A record at sequence
+/// `u64::MAX` is refused (`broken_at`): no sequence number would be left
+/// after it.
 pub fn verify(log: &[u8]) -> Head {
     let mut head = Head {
         records: 0,
@@ -278,12 +280,15 @@ pub fn verify(log: &[u8]) -> Head {
             }
             _ => None,
         };
-        let Some(len) = ok else {
+        // B-9 finding 1: a record at sequence `u64::MAX` leaves no number
+        // for the one after it. The log is exhausted: that record is refused
+        // like a bad one (the walk stops at it), never counted past the end.
+        let (Some(len), Some(next)) = (ok, head.records.checked_add(1)) else {
             head.broken_at = Some(head.records);
             break;
         };
         head.link = link(&rest[..len]);
-        head.records += 1;
+        head.records = next;
         head.len += len;
     }
     head
