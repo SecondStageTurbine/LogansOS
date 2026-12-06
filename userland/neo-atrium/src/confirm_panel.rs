@@ -28,7 +28,7 @@ use neo_text::{Canvas, Font};
 
 use crate::blur::blur_region;
 use crate::layout::Rect;
-use crate::material::{ELECTRIC_BLUE, MAGENTA, RT_PANEL, glass};
+use crate::material::{ELECTRIC_BLUE, MAGENTA, Mode, RT_PANEL, glass};
 use crate::scene::{LABEL_PRIMARY, LABEL_SECONDARY};
 use crate::shape::RoundRect;
 use crate::wide::{Wide, dither, mix, widen};
@@ -321,6 +321,9 @@ pub fn done_line(done: &str, said: &str) -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Geometry {
     pub panel: Rect,
+    /// The session's material: frosted glass, or Reduce Transparency's
+    /// opaque panel (no blur, nothing of the room under the panel).
+    pub mode: Mode,
 }
 
 impl Geometry {
@@ -336,7 +339,14 @@ impl Geometry {
         y.checked_add(PANEL_H + HALO_OUT + 1)?;
         Some(Self {
             panel: Rect::new(x, y, PANEL_W, PANEL_H),
+            mode: Mode::Glass,
         })
+    }
+
+    /// The same panel in `mode` (the session's Reduce Transparency setting).
+    pub const fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// What a focus change repaints: both buttons.
@@ -459,7 +469,9 @@ pub fn paint(
         })
         .collect();
     let glassed = p.intersect(&clip);
-    let blurred = (!glassed.is_empty()).then(|| {
+    // Reduce Transparency: the panel is opaque, so no blur is made.
+    let opaque = g.mode == Mode::ReduceTransparency;
+    let blurred = (!glassed.is_empty() && !opaque).then(|| {
         blur_region(
             dimmed,
             screen.w,
@@ -475,15 +487,15 @@ pub fn paint(
             let below = dimmed(x, y);
             let mut out = below;
             let cov = panel.coverage(x, y);
-            if cov > 0
-                && let Some(b) = &blurred
-                && glassed.contains(x, y)
-            {
-                let mut px = mix(
-                    widen(RT_PANEL),
-                    glass(b.at(x, y), FROST, VIBRANCY, ELECTRIC_BLUE),
-                    DEEPEN_C,
-                );
+            if cov > 0 && glassed.contains(x, y) && (opaque || blurred.is_some()) {
+                let mut px = match &blurred {
+                    Some(b) => mix(
+                        widen(RT_PANEL),
+                        glass(b.at(x, y), FROST, VIBRANCY, ELECTRIC_BLUE),
+                        DEEPEN_C,
+                    ),
+                    None => widen(RT_PANEL),
+                };
                 for (fill, ring, c) in &buttons {
                     px = mix(blue, px, fill.coverage(x, y) * c / 255);
                     px = mix(line, px, ring.coverage(x, y) * HAIRLINE_C / 255);

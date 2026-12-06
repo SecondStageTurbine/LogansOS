@@ -17,7 +17,10 @@ use crate::confirm_panel::{
     Button, CANCEL, CONFIRM, Geometry, HINTS, MAX_SAID, NOT_SHOWN, Outcome, PanelKey, View,
     done_line, fit, key, paint, source_words,
 };
+use crate::contrast::ratio;
 use crate::layout::Rect;
+use crate::material::Mode as Material;
+use crate::scene::{LABEL_PRIMARY, LABEL_SECONDARY};
 
 const W: usize = 1920;
 const H: usize = 1080;
@@ -454,4 +457,102 @@ fn a_focus_change_repaint_matches_a_full_paint() {
     );
     let full = painted(&view(&c, Button::Confirm), &[SCREEN]);
     assert!(dst == full);
+}
+
+fn painted_in(v: &View<'_>, g: &Geometry, room: &[u32], clips: &[Rect]) -> Vec<u32> {
+    let mut dst = room.to_vec();
+    for &c in clips {
+        paint(&mut dst, W, SCREEN, room, W, v, g, c);
+    }
+    dst
+}
+
+fn rt_geometry() -> Geometry {
+    geometry().with_mode(Material::ReduceTransparency)
+}
+
+/// Reduce Transparency: wholly inside the panel, the pixels are the same
+/// over a white room and the busy gradient; in Glass they are not (the
+/// discriminator: the room does show through glass).
+#[test]
+fn reduce_transparency_panel_ignores_the_room() {
+    let c = pay_mismatch();
+    let v = view(&c, Button::Cancel);
+    let white = vec![0x00FF_FFFF; W * H];
+    let busy = room();
+    let g = rt_geometry();
+    let (a, b) = (
+        painted_in(&v, &g, &white, &[SCREEN]),
+        painted_in(&v, &g, &busy, &[SCREEN]),
+    );
+    let p = g.panel;
+    let inner = Rect::new(p.x + 20, p.y + 20, p.w - 40, p.h - 40);
+    for y in inner.y..inner.bottom() {
+        for x in inner.x..inner.right() {
+            let k = y * W + x;
+            assert_eq!(a[k], b[k], "({x},{y}) shows the room");
+        }
+    }
+    let gg = geometry();
+    let (a, b) = (
+        painted_in(&v, &gg, &white, &[SCREEN]),
+        painted_in(&v, &gg, &busy, &[SCREEN]),
+    );
+    let k = (p.y + 30) * W + p.x + 400;
+    assert_ne!(a[k], b[k], "glass should carry the room");
+    // Off the panel the room is dimmed exactly as in Glass.
+    let rt = painted_in(&v, &g, &busy, &[SCREEN]);
+    for (x, y) in [(10, 10), (1900, 1070), (300, 700)] {
+        assert_eq!(rt[y * W + x], b[y * W + x], "({x},{y})");
+    }
+}
+
+/// In Reduce Transparency every word sits on one of three fixed grounds:
+/// the panel, the unfocused button and the focused one. Each is sampled
+/// where no word falls, and each text colour drawn on it clears 4.5:1.
+/// Secondary text is drawn on the panel only (the reason, the hints, and
+/// Confirm when it is off, which has no fill).
+#[test]
+fn reduce_transparency_text_contrast() {
+    let c = pay_mismatch();
+    let g = rt_geometry();
+    let cancel = g.button(Button::Cancel);
+    let clear = (cancel.x + 7, cancel.y + 6);
+    let at = |f: Button, (x, y): (usize, usize)| {
+        painted_in(&view(&c, f), &g, &room(), &[SCREEN])[y * W + x]
+    };
+    let panel = at(Button::Cancel, (g.panel.x + 400, g.panel.y + 70));
+    let focused = at(Button::Cancel, clear);
+    let unfocused = at(Button::Confirm, clear);
+    assert!(
+        panel != unfocused && unfocused != focused,
+        "grounds not sampled"
+    );
+    for (name, ground, colours) in [
+        ("panel", panel, &[LABEL_PRIMARY, LABEL_SECONDARY][..]),
+        ("focused button", focused, &[LABEL_PRIMARY][..]),
+        ("other button", unfocused, &[LABEL_PRIMARY][..]),
+    ] {
+        for &ink in colours {
+            let r = ratio(ink, ground);
+            assert!(r >= 4.5, "{ink:06x} on {name} {ground:06x}: {r:.2}:1");
+        }
+    }
+}
+
+#[test]
+fn reduce_transparency_damage_repaint_equals_a_full_paint() {
+    let c = pay_mismatch();
+    let g = rt_geometry();
+    let busy = room();
+    let v = view(&c, Button::Confirm);
+    let full = painted_in(&v, &g, &busy, &[SCREEN]);
+    let tiles: Vec<Rect> = (0..4)
+        .flat_map(|j| (0..4).map(move |i| Rect::new(i * 480, j * 270, 480, 270)))
+        .collect();
+    assert!(full == painted_in(&v, &g, &busy, &tiles), "tiled differs");
+    // A focus change repaints only the buttons.
+    let mut dst = painted_in(&view(&c, Button::Cancel), &g, &busy, &[SCREEN]);
+    paint(&mut dst, W, SCREEN, &busy, W, &v, &g, g.focus_damage());
+    assert!(dst == full, "focus repaint differs");
 }
