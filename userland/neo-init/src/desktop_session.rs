@@ -6087,7 +6087,7 @@ mod apps {
             let link = Link::within(DISCARD_NS);
             let mut name = [0u8; OPEN_WITH_NAME_MAX];
             let mut buf = [0u8; OPEN_WITH_NAME_MAX + 1];
-            let got = link.retry(|| libneo::sys_try_recv(surface, &mut buf));
+            let got = link.retry(None, || libneo::sys_try_recv(surface, &mut buf));
             let name_len = usize::from(ask.name_len);
             if got != ask.name_len as i64 {
                 return Err(refused(STATUS_OPEN_WITH_HANDLE));
@@ -6113,7 +6113,7 @@ mod apps {
             if editor_busy {
                 return Err(refused(STATUS_OPEN_WITH_RUNNING));
             }
-            if !link.send(surface, &[OPEN_WITH_READY]) {
+            if !link.send(None, surface, &[OPEN_WITH_READY]) {
                 return Err(refused(STATUS_OPEN_WITH_HANDLE));
             }
             // The ceiling: GRANT (to lend it on) and the judged rights only.
@@ -6121,7 +6121,7 @@ mod apps {
                 libneo::meta_rights::USE | libneo::meta_rights::GRANT,
                 rights,
             );
-            let file = link.recv_grant(surface, ceiling).map_err(|errno| {
+            let file = link.recv_grant(None, surface, ceiling).map_err(|errno| {
                 Line::new()
                     .s(b"DESKTOP apps open-with grant errno=")
                     .i(errno)
