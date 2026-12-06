@@ -168,6 +168,12 @@ impl Pending {
         intent: &str,
         (time_s, flags): (u64, u8),
     ) -> bool {
+        // B-9 finding 1: a record at sequence `u64::MAX` would leave no number
+        // after it, and `verify` refuses one; the log is exhausted, so nothing
+        // more is written (the action is refused as unlogged).
+        let Some(after) = self.next.checked_add(1) else {
+            return false;
+        };
         // The control (`arthur-action-log-chain-control`) breaks every link.
         let prev = if cfg!(feature = "arthur-action-log-chain-control") {
             [0u8; alc::PREV_LEN]
@@ -188,7 +194,7 @@ impl Pending {
             return false;
         };
         self.link = alc::link(&bytes);
-        self.next += 1;
+        self.next = after;
         self.bytes.extend_from_slice(&bytes);
         true
     }
