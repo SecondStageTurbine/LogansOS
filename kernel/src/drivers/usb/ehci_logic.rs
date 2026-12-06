@@ -918,6 +918,10 @@ pub const fn isolation_verdict(state: Isolation) -> Result<(), &'static str> {
             Err("isolation=tables-unreadable: cannot tell whether an IOMMU is present")
         }
         Isolation::Unknown => Err("isolation=unknown: the firmware tables have not been read"),
+        #[cfg(feature = "vtd")]
+        Isolation::RemapFailed => Err(
+            "isolation=remap-failed: an IOMMU unit may still translate with tables we don't vouch for",
+        ),
     }
 }
 

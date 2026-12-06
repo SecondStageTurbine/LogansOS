@@ -385,6 +385,9 @@ fn admit(dev: Device) -> Result<Admitted, Refusal> {
         Isolation::Remapping => None,
         Isolation::NoIommu => Some(DmaMode::ArenaOnlyNoIommu),
         Isolation::NotDriven => Some(DmaMode::ArenaOnlyNotDriven),
+        // OT-132: VT-d init failed with a unit not proven off.
+        #[cfg(feature = "vtd")]
+        Isolation::RemapFailed => return Err(Refusal::NotInitialised),
     };
     // The arena, if no earlier driver reserved it (a second init refuses,
     // which is fine). Not reserved for a machine we refuse outright.

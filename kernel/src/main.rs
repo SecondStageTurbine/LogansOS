@@ -923,6 +923,10 @@ extern "C" fn _kernel_start() -> ! {
     // Phase 2 BUILD-3: start APs after memory is online but before the BSP
     // scheduler exists. APs construct their own per-CPU schedulers and idle in
     // local reaper loops; no work is routed to them yet.
+    // OT-132 §10: every VT-d context-entry writer runs on the BSP before
+    // this point; a re-point after it is refused.
+    #[cfg(feature = "vtd")]
+    drivers::iommu::note_aps_starting();
     arch::x86_64::smp::bring_up_aps();
 
     // Phase 1.2: bring up the cooperative scheduler and run the ping/pong

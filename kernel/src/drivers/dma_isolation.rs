@@ -115,3 +115,40 @@ pub fn notice_on_progress_console() -> bool {
 pub fn notice_raised() -> bool {
     NOTICE_RAISED.load(Ordering::Acquire)
 }
+
+/// OT-132 §3: refine a `Remapping` table classification with what VT-d init
+/// actually did. Written once, before any DMA driver starts; only a
+/// `Remapping` row is refined, so a damaged or AMD table is never
+/// relabelled. A refinement to `NotDriven` raises the notice, as #171's own
+/// `NotDriven` does (J.c., 2026-12-05).
+#[cfg(feature = "vtd")]
+pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State) {
+    use crate::drivers::iommu::vtd_state_logic::State;
+    if state() != Isolation::Remapping {
+        return;
+    }
+    let refined = match outcome {
+        State::Remapping => Isolation::Remapping,
+        State::NoIommu => Isolation::NoIommu,
+        State::NotDriven => Isolation::NotDriven,
+        State::Unreadable => Isolation::Unreadable,
+        State::RemapFailed => Isolation::RemapFailed,
+    };
+    STATE.store(refined.code(), Ordering::Release);
+    crate::serial_println!(
+        "[ kernel ] dma: isolation={} (after vtd init) notice={}",
+        refined.name(),
+        refined.needs_notice()
+    );
+    if refined.needs_notice() && !NOTICE_RAISED.swap(true, Ordering::AcqRel) {
+        #[cfg(feature = "fb-progress-console")]
+        {
+            let line = format_args!("[ kernel ] NOTICE: {}\n", logic::NOTICE);
+            crate::drivers::console::serial::print_except_progress(line);
+            let drawn = crate::drivers::fb::progress::write_fmt_drawn(line, CONSOLE_ATTEMPTS);
+            NOTICE_ON_CONSOLE.store(drawn, Ordering::Release);
+        }
+        #[cfg(not(feature = "fb-progress-console"))]
+        crate::serial_println!("[ kernel ] NOTICE: {}", logic::NOTICE);
+    }
+}

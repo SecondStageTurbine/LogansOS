@@ -57,6 +57,11 @@ pub enum Isolation {
     /// The ACPI root could not be read: "no table" would not mean "no
     /// IOMMU", so treat it as ambiguous and refuse.
     Unreadable,
+    /// OT-132: VT-d init failed and some unit is not proven off: it may still
+    /// translate with tables we don't vouch for. Every DMA driver, storage
+    /// included, refuses.
+    #[cfg(feature = "vtd")]
+    RemapFailed,
 }
 
 /// One child table of the ACPI root, as the walk found it.
@@ -165,6 +170,8 @@ impl Isolation {
             Isolation::NoIommu => "no-iommu",
             Isolation::NotDriven => "iommu-not-driven",
             Isolation::Unreadable => "tables-unreadable",
+            #[cfg(feature = "vtd")]
+            Isolation::RemapFailed => "remap-failed",
         }
     }
 
@@ -176,6 +183,8 @@ impl Isolation {
             Isolation::NoIommu => 2,
             Isolation::NotDriven => 3,
             Isolation::Unreadable => 4,
+            #[cfg(feature = "vtd")]
+            Isolation::RemapFailed => 5,
         }
     }
 
@@ -186,6 +195,8 @@ impl Isolation {
             2 => Isolation::NoIommu,
             3 => Isolation::NotDriven,
             4 => Isolation::Unreadable,
+            #[cfg(feature = "vtd")]
+            5 => Isolation::RemapFailed,
             _ => Isolation::Unknown,
         }
     }
