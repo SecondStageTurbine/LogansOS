@@ -115,6 +115,13 @@ pub const MAX_PERIOD_COUNT: u32 = 256;
 /// checked before support is, so a request is never "not supported" and
 /// malformed at once.
 pub fn parse_config(bytes: &[u8]) -> Result<Config, AbiError> {
+    parse_config_dir(bytes, false).map(|(_, cfg)| cfg)
+}
+
+/// [`parse_config`], with capture allowed when `capture` (rung 3, the
+/// `audio-capture` build): returns the direction too. Capture supports the
+/// same geometry as playback (48 kHz, stereo, S16LE, 480 x 4).
+pub fn parse_config_dir(bytes: &[u8], capture: bool) -> Result<(u8, Config), AbiError> {
     if bytes.len() != CONFIG_V1_SIZE {
         return Err(AbiError::Invalid);
     }
@@ -160,7 +167,7 @@ pub fn parse_config(bytes: &[u8]) -> Result<Config, AbiError> {
         return Err(AbiError::Invalid);
     }
 
-    if direction == DIRECTION_CAPTURE {
+    if direction == DIRECTION_CAPTURE && !capture {
         return Err(AbiError::NotSupported);
     }
     if rate_hz != SUPPORTED_RATE_HZ
@@ -170,12 +177,15 @@ pub fn parse_config(bytes: &[u8]) -> Result<Config, AbiError> {
     {
         return Err(AbiError::NotSupported);
     }
-    Ok(Config {
-        rate_hz,
-        channels,
-        period_frames,
-        period_count,
-    })
+    Ok((
+        direction,
+        Config {
+            rate_hz,
+            channels,
+            period_frames,
+            period_count,
+        },
+    ))
 }
 
 /// Encode a config (for the fixture process and the tests' reverse check;
@@ -568,3 +578,187 @@ impl<const N: usize> ByteRing<N> {
 pub const STAGING_BYTES: usize =
     (SUPPORTED_PERIOD_FRAMES * SUPPORTED_PERIOD_COUNT * SUPPORTED_CHANNELS as u32 * SAMPLE_BYTES)
         as usize;
+
+// --- capture (rung 3) ----------------------------------------------------------------------
+
+/// The capture queue: which DMA periods the device has finished writing,
+/// and how many frames wait in staging for `audio_read`.
+///
+/// While running, the controller writes the ring's periods in order. The
+/// service moves each finished period into staging (a private kernel copy)
+/// and counts it completed. A reader takes whole frames from staging only:
+/// it never sees a period the device may still be writing.
+///
+/// **Overrun.** When staging can't take the next finished period (the
+/// reader fell a whole ring behind), or progress was lost (more than a lap
+/// could have elapsed, so a period may have been overwritten unread), the
+/// stream stops as XRUN; only an explicit START restarts it. What staging
+/// held stays readable; nothing is guessed.
+#[derive(Clone, Debug)]
+pub struct CaptureQueue {
+    cfg: Config,
+    state: State,
+    /// Frames staged and not yet read.
+    staged: u32,
+    /// The ring period the controller finishes next.
+    next: usize,
+    completed: u64,
+    overruns: u64,
+    discontinuity: u64,
+}
+
+/// What the service does after a capture period finishes.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CaptureStep {
+    /// Copy this ring period into staging and keep running.
+    Stage(usize),
+    /// Staging is full: stop the hardware now (XRUN, an overrun).
+    StopOverrun,
+}
+
+impl CaptureQueue {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            state: State::Stopped,
+            staged: 0,
+            next: 0,
+            completed: 0,
+            overruns: 0,
+            discontinuity: 0,
+        }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn hardware_running(&self) -> bool {
+        self.state == State::Running
+    }
+
+    pub fn next_period(&self) -> usize {
+        self.next
+    }
+
+    pub fn staged(&self) -> u32 {
+        self.staged
+    }
+
+    /// Staging holds at most one ring's worth.
+    pub fn capacity(&self) -> u32 {
+        self.cfg.period_frames * self.cfg.period_count
+    }
+
+    /// START, from STOPPED or XRUN: the ring restarts at period 0.
+    pub fn start(&mut self) -> Result<bool, AbiError> {
+        match self.state {
+            State::Failed => Err(AbiError::Invalid),
+            State::Running => Ok(false),
+            State::Stopped | State::Xrun => {
+                self.next = 0;
+                self.state = State::Running;
+                Ok(true)
+            }
+        }
+    }
+
+    /// The controller finished ring period `self.next`.
+    pub fn period_done(&mut self) -> Option<CaptureStep> {
+        if self.state != State::Running {
+            return None;
+        }
+        if self.staged + self.cfg.period_frames > self.capacity() {
+            self.overrun();
+            return Some(CaptureStep::StopOverrun);
+        }
+        let p = self.next;
+        self.staged += self.cfg.period_frames;
+        self.completed = sat_add(self.completed, self.cfg.period_frames as u64);
+        self.next = (p + 1) % self.cfg.period_count as usize;
+        Some(CaptureStep::Stage(p))
+    }
+
+    /// Progress was lost: a period may have been overwritten before it was
+    /// staged. Stop as an overrun.
+    pub fn lap_lost(&mut self) {
+        if self.state == State::Running {
+            self.overrun();
+        }
+    }
+
+    fn overrun(&mut self) {
+        self.overruns = sat_add(self.overruns, 1);
+        self.discontinuity = sat_add(self.discontinuity, 1);
+        self.next = 0;
+        self.state = State::Xrun;
+    }
+
+    /// How many frames one `audio_read(frames)` copies: at most one period,
+    /// at most what's staged. `Ok((0, 0))` for a zero request; `Again` with
+    /// nothing staged; `Invalid` when the byte count overflows.
+    pub fn read_span(&self, frames: u64) -> Result<(u32, u64), AbiError> {
+        let frame_bytes = self.cfg.frame_bytes() as u64;
+        if frames
+            .checked_mul(frame_bytes)
+            .is_none_or(|b| b > isize::MAX as u64)
+        {
+            return Err(AbiError::Invalid);
+        }
+        if frames == 0 {
+            return Ok((0, 0));
+        }
+        if self.staged == 0 {
+            return Err(AbiError::Again);
+        }
+        let n = frames
+            .min(self.cfg.period_frames as u64)
+            .min(self.staged as u64) as u32;
+        Ok((n, n as u64 * frame_bytes))
+    }
+
+    pub fn commit_read(&mut self, frames: u32) {
+        self.staged -= frames.min(self.staged);
+    }
+
+    /// STOP: what's staged is discarded (the driver zeroes it).
+    pub fn stop(&mut self) {
+        if self.state == State::Failed {
+            return;
+        }
+        if self.staged != 0 {
+            self.discontinuity = sat_add(self.discontinuity, 1);
+        }
+        self.staged = 0;
+        self.next = 0;
+        self.state = State::Stopped;
+    }
+
+    pub fn fail(&mut self) {
+        self.staged = 0;
+        self.state = State::Failed;
+    }
+
+    /// `audio_query(selector)` (underruns are always 0 for capture).
+    pub fn query(&self, selector: u64) -> Result<u64, AbiError> {
+        match selector {
+            QUERY_STATE => Ok(self.state as u64),
+            QUERY_COMPLETED_FRAMES => Ok(self.completed),
+            QUERY_UNDERRUNS => Ok(0),
+            QUERY_OVERRUNS => Ok(self.overruns),
+            QUERY_DISCONTINUITY => Ok(self.discontinuity),
+            _ => Err(AbiError::Invalid),
+        }
+    }
+}
+
+/// Capture rights (design §3.1): READ shares SUBMIT's bit; the direction is
+/// the stream's, checked separately.
+pub mod capture_rights {
+    pub const READ: u8 = 0x01;
+    pub const CONTROL: u8 = 0x02;
+    pub const QUERY: u8 = 0x04;
+}
+
+/// `audio_read` (reserved in rung 1; dispatched with `audio-capture`).
+pub const SYS_AUDIO_READ: u64 = 0x1D4;

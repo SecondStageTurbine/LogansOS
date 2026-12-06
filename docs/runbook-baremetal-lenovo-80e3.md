@@ -192,6 +192,36 @@ no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.
 **Silent with no readback line:** the stream ran and every setting took, so suspect EAPD polarity (A6) or the
 physical amplifier, not the driver's route. Say so in the run's notes.
 
+## The microphone run (OT-126 R3 acceptance; later, needs J.c.)
+
+The same bring-up image, built with the kernel feature `audio-bringup-capture` (it adds the capture root to
+`audio-bringup`) and neo-init's feature `audio-bringup-capture`. After the three plays above, the step:
+1. turns the microphone indicator on (a red `MIC` strip, top right) before any capture starts;
+2. plays 1 kHz through the speaker for 2 s while recording 2 s from the internal microphone;
+3. records 2 s more with the speaker quiet;
+4. stops, turns the indicator off, closes the capture root, then the playback root.
+
+It prints measures only, never a sample: the RMS level and the 1 kHz and 1.5 kHz amplitudes of the left channel,
+over the last 1.75 s of each leg. QEMU's microphone input is silence, so the emulator proves the path and the
+privacy rules but not the content (PM decision D1); **the content is proven here**.
+
+**Procedure:** nothing in the headphone jack; the room quiet; the lid open. Boot, wait for the `audio-bringup: done`
+line. Photograph the indicator while the capture legs run (it is on for about 4 s), and the lines below.
+
+| Line | Normal | If it goes wrong |
+|---|---|---|
+| `audio-hda: capture route adc=0x13 path=[13] pin=0x1a device=10 pin_control=0x20 amps=2 sd=0` | ADC 0x13 from the internal mic 0x1a (the exact codec facts note) | `capture none (...)` names why; another pin or ADC: photograph the `w` lines |
+| `audio-hda: mic indicator on gen=N shown=true` | Before each `capture gen=.. running` line | `shown=false` then `capture refused: indicator not shown`: no capture ran |
+| `audio-hda: capture gen=.. running` | Twice (tone, quiet) | Absent: the START failed; the line before it names why |
+| `audio-hda: mic indicator off` | After each leg's STOP | Missing, or the strip stays on: photograph it. `mic indicator stays on (capture stop not proven)` means the stream wouldn't stop and the controller quarantined |
+| `audio-bringup: capture tone rms=.. a1000=.. a1500=..` | `a1000` well above the quiet leg's | All zero: the ADC delivered silence; check the readback lines and the route |
+| `audio-bringup: capture quiet rms=.. a1000=..` | Near the noise floor | High: a noisy room or a feedback path |
+| `audio-bringup: capture content=PASS` | 1 kHz heard (at least 8x quiet, 4x the 1.5 kHz figure) | `FAIL`: record both legs' figures in the notes |
+
+**Privacy check on the first period (bank C1, snoop):** the first period read after a fresh START must not repeat
+the previous session's audio; with snoop read back as set (R2A) and the ring zeroed at each STOP, a repeat would show
+as a tone figure in the quiet leg. Record the quiet leg's figures every run.
+
 ## Recording a run
 
 Add a row below in the PR that reads the run's photos.

@@ -489,6 +489,14 @@ audio-recovery-test = []
 # scenario there.
 audio-bringup = []
 audio-bringup-test = ["audio-bringup"]
+# OT-126 rung 3: the bring-up step also captures (tone, then quiet) when the
+# kernel gives it the capture root (`audio-bringup-capture`).
+audio-bringup-capture = ["audio-bringup"]
+audio-bringup-capture-test = ["audio-bringup-capture", "audio-bringup-test"]
+# OT-126 rung 3: the capture fixture (the kernel's `neo-test-audio-hda-capture`)
+# and its privacy variant (`neo-test-audio-hda-capture-privacy`).
+audio-capture-test = []
+audio-capture-privacy-test = []
 # Dexter #187 item 3a: the mount_authority scenario.
 mount-authority-test = []
 # The `.arthur` gate's scenario (arthur_store_gate).
