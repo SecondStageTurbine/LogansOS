@@ -33,3 +33,20 @@ BRANCH: `codex/ot61-s4a-review-chad`. RETURN: `Plans/RETURN-2026-12-06-ot61-s4a-
 4. The one named weakening (the desktop memory test listing this scenario at 4096M) is justified, stated in the PR
    body, and limited to this scenario.
 5. The traps T1-T6 and the CP rows in the draft PR body are real and each has a discriminator.
+
+## Relay 582: S4b review (Atlas, GPT-6-Luna, high)
+
+`claude/ot61-s4b-click` @ `f8195e20`, stacked on S4a `143af981`; review `143af981..f8195e20` only (1 commit, 3 files).
+S4b makes the browser app wait for a click once F1 is on screen; the window manager forwards the press and release to
+its focus as kind-3 events, the app hands each to script via S3b's `send_input`, and the page's `onclick` draws F2.
+The scenario moves the pointer with a new HMP byte `0xC1` (`mouse_move 732 421`), clicks, and xtask checks the F1 and
+F2 frame hashes and the forward line at `local=50,50`.
+BRANCH: `codex/ot61-s4b-review-atlas`. RETURN: `Plans/RETURN-2026-12-06-ot61-s4b-review-atlas.md`.
+
+1. Only the focused window gets the forwarded press and release, and the browser only acts on its own surface's
+   events.
+2. The click point maps to page coordinates correctly at the window's (50, 50), including the window's offset.
+3. HMP byte `0xC1` is unique, and every sender and receiver uses it.
+4. The F1 and F2 pixel checks and hashes are computed independently of the drawing code, and the masked arrow region
+   can't hide a wrong pixel elsewhere.
+5. The wait for the click is bounded: no click means the scenario fails by name, not a hang.
