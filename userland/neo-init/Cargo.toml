@@ -98,6 +98,10 @@ desktop-pointer = ["desktop-home"]
 # A2: the Spine's app chips (Terminal, Files, Settings) with their looks, a
 # click on a chip launching or switching to its app (neo-atrium's `app-chips`).
 atrium-apps = ["desktop-pointer", "neo-atrium/app-chips"]
+# OT-88 A1b (`docs/THINK-2026-12-06-a1b-n-windows.md`): every shown client's
+# window on screen at once, stacked, the focused one lit; commits presented by
+# each window's state. Off: A1a's one window at a time, bit for bit.
+atrium-windows = ["atrium-apps", "neo-atrium/windows"]
 # OT-61 L5: the browser takes slot 2 of the client table (MODULE_BROWSER,
 # /modules/neo-browser), connected like the probe app.
 atrium-apps-browser = ["atrium-apps"]

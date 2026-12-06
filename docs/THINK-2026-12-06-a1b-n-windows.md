@@ -286,6 +286,20 @@ So the full-screen frost equals today's per-frame frost at every pixel of every 
 rects: interior, each edge, the corners, 1 × 1, exactly one margin in and one past it, and the whole screen. Making the
 margin one pixel short fails it. **The frost changes no capture.**
 
+**As built (the wiring's first commit, PM-approved 2026-12-06): frost per window, no full-screen plane.** The
+full-screen frost would hold three 32-bit wide planes (`Blurred`), about 24 MiB at 1920×1080, not 8. The wiring
+instead blurs each window's frost over its own frame, when its frame plane is painted
+(`BaseScene::paint_window`). The frost KAT shows the two are pixel-identical, so nothing on screen differs. What
+this costs:
+- a move or a resize costs one frame-sized blur, as it does today;
+- a commit or a raise costs no blur;
+- the memory is each window's frame plane, its frame's size at 4 bytes a pixel.
+
+**Known gaps in the first wiring** (each named here so a review reads them with the code):
+- **The Lens isn't composited under `atrium-windows`.** It is Arthur-attached chrome in today's base; as a window it
+  needs its own place in the stack. It will be its own step, or A1c. With the switch off, it is as before.
+- `desktop_windows_picker_boot` waits for I1b's picker wiring on `main` (§5).
+
 ### 3.4 The kill-switch
 
 A new feature, `atrium-windows`, implies `atrium-apps`.

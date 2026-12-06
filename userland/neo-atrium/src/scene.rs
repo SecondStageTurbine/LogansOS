@@ -206,6 +206,11 @@ pub struct BaseScene {
     /// §2.2). Off: the window view as before.
     #[cfg(any(test, feature = "windows"))]
     bare: bool,
+    /// A1b: the title face, parsed once when the base goes bare (a call near
+    /// the top of the WM's stack), not again for each window painted (a
+    /// parse's frame is large, and a window is painted deep in a commit).
+    #[cfg(any(test, feature = "windows"))]
+    title_font: Option<alloc::boxed::Box<Font<'static>>>,
 }
 
 /// The title band's name and trust cue when Arthur is in front.
@@ -424,6 +429,8 @@ impl BaseScene {
             workfield_damage: Vec::new(),
             #[cfg(any(test, feature = "windows"))]
             bare: false,
+            #[cfg(any(test, feature = "windows"))]
+            title_font: None,
         })
     }
 
@@ -1815,6 +1822,9 @@ impl BaseScene {
     /// [`Self::paint_window`] and stacked by the WM.
     pub fn set_bare(&mut self, on: bool) {
         self.bare = on;
+        if on && self.title_font.is_none() {
+            self.title_font = Font::from_bytes(INTER_REGULAR).map(alloc::boxed::Box::new);
+        }
     }
 
     /// One window's frame as a straight-alpha plane, `frame.w` × `frame.h`
@@ -1825,7 +1835,7 @@ impl BaseScene {
     /// are. Pixels outside the rounded frame are transparent, and its edge
     /// carries the shape's coverage as alpha. `layout` is the window's own
     /// (`Layout::placed` at its frame).
-    pub fn paint_window(&self, dst: &mut [u32], layout: &Layout, title: (&str, &str)) {
+    pub fn paint_window(&mut self, dst: &mut [u32], layout: &Layout, title: (&str, &str)) {
         let f = layout.frame;
         let (sw, sh) = (self.layout.screen.w, self.layout.screen.h);
         if dst.len() < f.w * f.h {
@@ -1870,7 +1880,10 @@ impl BaseScene {
         }
         // The title, drawn in the plane's own coordinates; its box lies in
         // the opaque body, so it is made opaque again after the text.
-        let Some(mut font) = Font::from_bytes(INTER_REGULAR) else {
+        if self.title_font.is_none() {
+            self.title_font = Font::from_bytes(INTER_REGULAR).map(alloc::boxed::Box::new);
+        }
+        let Some(font) = self.title_font.as_mut() else {
             return;
         };
         let Some(mut canvas) = Canvas::new(dst, f.w, f.h, f.w) else {
@@ -1884,7 +1897,7 @@ impl BaseScene {
             local.w as i32,
             local.h as i32,
         );
-        title_text(&mut canvas, &mut font, local, title.0, title.1, clip);
+        title_text(&mut canvas, font, local, title.0, title.1, clip);
         for y in local.y..local.bottom().min(f.h) {
             for x in local.x..local.right().min(f.w) {
                 dst[y * f.w + x] |= 0xFF00_0000;

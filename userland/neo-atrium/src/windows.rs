@@ -351,8 +351,9 @@ impl Windows {
 
     /// Opens `id`'s window at `frame`, as given (a window whose place the WM
     /// already keeps: Arthur's, from his layout), on top and focused. The
-    /// frame must lie inside the work area with its light; the cascade's
-    /// next place is unchanged. Damage as [`open`](Self::open).
+    /// frame must lie inside the work area with its light. The cascade goes
+    /// on from it, so the next window opens 32 px right and down of it, not
+    /// on top of it. Damage as [`open`](Self::open).
     pub fn open_at(&mut self, id: Id, frame: Rect) -> Result<Damage, Refused> {
         if self.frozen {
             return Err(Refused::Frozen);
@@ -371,6 +372,7 @@ impl Windows {
         });
         self.order[self.len] = id.client;
         self.len += 1;
+        self.last_open = Some((frame.x, frame.y));
         let mut d = Damage::default();
         d.add(glow_rect(&frame));
         self.add_light(&mut d, old);

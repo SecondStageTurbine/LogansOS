@@ -906,9 +906,10 @@ fn a_window_at_a_given_frame_and_a_replaced_frame() {
     let arthur = Rect::new(100, 100, 656, 442);
     assert_eq!(w.open_at(A, arthur).unwrap().rects(), [glow_rect(&arthur)]);
     assert_eq!(w.get(A).unwrap().frame, arthur);
-    // The cascade still starts centred: B goes where it would have.
+    // The cascade goes on from Arthur's: B opens 32 px right and down of
+    // him, not on top of him.
     w.open(B, 640, 400).unwrap();
-    assert_eq!(w.get(B).unwrap().frame, A_FRAME);
+    assert_eq!(w.get(B).unwrap().frame, Rect::new(132, 132, 656, 442));
     // Outside the area with its light, or empty: refused.
     for bad in [
         Rect::new(97, 100, 656, 442),

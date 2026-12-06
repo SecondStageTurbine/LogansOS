@@ -280,6 +280,8 @@ const INSTALL_ATRIUM_BAD_PIN_MID_REL: &str = "target/neo-test/install_atrium_bad
 const INSTALL_ATRIUM_BAD_PIN_CAPTURE_REL: &str = "target/neo-test/install_atrium_bad_pin.ppm";
 const DESKTOP_CLOCK_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_clock_boot.ppm";
 const DESKTOP_APPS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_boot.ppm";
+/// OT-88 A1b: Arthur's window and the probe app's, both on screen.
+const DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_two_boot.ppm";
 /// OT-61 L5: the end view (Home, after Arthur's second line) and the capture
 /// with the browser in front, which the pixel check reads.
 const DESKTOP_BROWSER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_browser_boot.ppm";
@@ -1412,7 +1414,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 64] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1577,6 +1579,14 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
         DESKTOP_APPS_BOOT_HID_STEPS,
         DESKTOP_APPS_BOOT_CAPTURE_REL,
         b"again\n",
+    ),
+    // OT-88 A1b: the same, every shown window on screen; captured with the
+    // probe app on top of Arthur's.
+    desktop(
+        "desktop_windows_two_boot",
+        DESKTOP_APPS_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL,
+        b"ab",
     ),
     desktop(
         "desktop_apps_fault_boot",
@@ -4973,6 +4983,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: desktop_apps_boot with every shown window on screen.
+        name: "desktop_windows_two_boot",
+        feature: "neo-test-desktop-windows-two-boot",
+        user_feature: Some("desktop-windows-two-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10146,6 +10164,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // the client table's wait set.
             vec!["atrium-apps", "desktop-home-boot-test", "desktop-park"]
         }
+        // OT-88 A1b: the same WM with every shown window on screen.
+        Some("desktop-windows-two-boot-test") => {
+            vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
+        }
         // A3p CP-61: parked, with the park witness (its oracle reads the
         // park's client set and the wakes the clients' items caused).
         Some("desktop-apps-reuse-boot-test") => vec![
@@ -10328,6 +10350,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-88 A1a: the worker is the probe app (with no handles, DS-1b's
         // probe, as the Lens is).
         Some("desktop-apps-boot-test")
+        | Some("desktop-windows-two-boot-test")
         | Some("desktop-drag-cross-boot-test")
         | Some("desktop-drag-cross-control-boot-test") => vec!["probe-app"],
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
@@ -10524,6 +10547,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         }
         // OT-88 A1a: Home's Arthur, who opens the probe app on its line.
         Some("desktop-apps-boot-test")
+        | Some("desktop-windows-two-boot-test")
         | Some("desktop-apps-fault-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
@@ -24657,6 +24681,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         check_browser_capture(scenario, &serial)?;
         require_framebuffer_capture(scenario, DESKTOP_BROWSER_BOOT_CAPTURE_REL)?;
     }
+    if scenario.name == "desktop_windows_two_boot" {
+        windows_two_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
         let ended = if fault {
@@ -31371,6 +31398,29 @@ fn check_arthur_boot_module_serial(
         )?;
     }
     Ok(())
+}
+
+/// OT-88 A1b `desktop_windows_two_boot`: desktop_apps_boot's legs (the probe
+/// app takes the front and its keys, Super+Tab gives Arthur his), with each
+/// client's window opened in the window set, Arthur's raised back over the
+/// probe app's, and the capture taken with both on screen.
+fn windows_two_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=0 frame=",
+            "DESKTOP arthur line=open probe app",
+            "DESKTOP windows open client=1 frame=",
+            "DESKTOP apps front client=1 via=launch",
+            "PROBEAPP key code=4 count=1",
+            "DESKTOP windows raised client=0",
+            "DESKTOP apps front client=0",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b: both windows open (a new one on top); Arthur's is raised before he takes the keyboard back",
+    )?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL)
 }
 
 #[cfg(test)]

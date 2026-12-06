@@ -352,11 +352,16 @@ struct Scene {
     /// OT-127 I0: the turn the WM last handed Arthur, and what it saw of it.
     #[cfg(feature = "desktop-workfield")]
     turn: workfield::Turn,
+    /// OT-88 A1b: every shown window, its frame and its copy.
+    #[cfg(feature = "atrium-windows")]
+    wins: alloc::boxed::Box<wins::Wins>,
 }
 
 impl Scene {
     fn new(chrome: Chrome) -> Result<Self, i32> {
         let geo = geometry(&chrome);
+        #[cfg(feature = "atrium-windows")]
+        let geo_workfield = chrome.layout.workfield;
         let (output, out) = Plane::create(geo.screen.w, geo.screen.h).map_err(|c| 10 + c)?;
         let (_base_handle, base) = Plane::create(geo.screen.w, geo.screen.h).map_err(|c| 20 + c)?;
         let (_copy_handle, client_copy) = Plane::create(BUFFER_W, BUFFER_H).map_err(|c| 50 + c)?;
@@ -422,10 +427,15 @@ impl Scene {
             chip_click: None,
             #[cfg(feature = "desktop-workfield")]
             turn: workfield::Turn::default(),
+            #[cfg(feature = "atrium-windows")]
+            wins: alloc::boxed::Box::new(wins::Wins::new(geo_workfield)),
         };
         // A2: the app chips are on the Spine wherever the client table is.
         #[cfg(feature = "atrium-apps")]
         scene.chrome.set_app_chips(true);
+        // A1b: the base holds no window; each window is its own layer.
+        #[cfg(feature = "atrium-windows")]
+        scene.chrome.set_bare(true);
         scene.repaint_chrome(geo.screen);
         Ok(scene)
     }
@@ -1107,6 +1117,12 @@ impl Scene {
         } else {
             damage.union(&core::mem::take(&mut self.extra_damage))
         };
+        // A1b: the window view is every shown window, stacked (§2.2).
+        #[cfg(feature = "atrium-windows")]
+        if client && self.home.is_none() {
+            let written = self.compose_windows(damage)?;
+            return Ok(self.overlay(written));
+        }
         let mut layers = [Layer {
             pixels: self.base.slice(),
             width: l.screen.w,
@@ -1183,9 +1199,15 @@ impl Scene {
             damage,
         )
         .map_err(|_| 40)?;
+        Ok(self.overlay(written))
+    }
+
+    /// The drag outline and the sprite over what a compose just wrote.
+    fn overlay(&mut self, written: Rect) -> Rect {
         if written.is_empty() {
-            return Ok(written);
+            return written;
         }
+        let l = self.geo;
         // DI-1b: the drag outline, then (DI-1a) the sprite, ride on top,
         // only where this present recomposed.
         #[cfg(feature = "desktop-pointer")]
@@ -1202,7 +1224,9 @@ impl Scene {
                 written,
             );
         }
-        Ok(written)
+        #[cfg(not(feature = "desktop-pointer"))]
+        let _ = l;
+        written
     }
 
     /// Commit exactly `written` of the output plane and present it; wait
@@ -2915,18 +2939,24 @@ fn arthur_session_turns(
             Request::Commit(_) | Request::CommitDamage(_) => {
                 #[cfg(feature = "desktop-glass")]
                 let frame_start = perf::now();
-                let (serial, opcode, damage) =
-                    match commit(&request, registry, identity, scene, client, arthur_shown) {
-                        Ok(v) => v,
-                        Err(Fault::Wm(code)) => return code,
-                        Err(Fault::Client(status)) => {
-                            if !refuse(surface, header.opcode, header.request_id, identity, status)
-                            {
-                                break 'serve Some(26);
-                            }
-                            continue;
+                let (serial, opcode, damage) = match commit(
+                    &request,
+                    registry,
+                    identity,
+                    scene,
+                    client,
+                    arthur_shown,
+                    ARTHUR,
+                ) {
+                    Ok(v) => v,
+                    Err(Fault::Wm(code)) => return code,
+                    Err(Fault::Client(status)) => {
+                        if !refuse(surface, header.opcode, header.request_id, identity, status) {
+                            break 'serve Some(26);
                         }
-                    };
+                        continue;
+                    }
+                };
                 #[cfg(feature = "desktop-glass")]
                 frames.record(perf::now().wrapping_sub(frame_start));
                 // Logged before the reply: Arthur logs (in several writes)
@@ -3596,12 +3626,11 @@ fn handle_commit(
     let (header, request) = link
         .recv_request(Some(&mut *scene), surface)
         .map_err(|_| 50)?;
-    let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown).map_err(
-        |fault| match fault {
+    let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown, ARTHUR)
+        .map_err(|fault| match fault {
             Fault::Wm(code) => code,
             Fault::Client(_) => 51,
-        },
-    )?;
+        })?;
     if !link.send_reply(Some(scene), surface, opcode, header.request_id, identity) {
         return Err(52);
     }
@@ -3666,6 +3695,7 @@ fn log_footer_damage(damage: Rect, client: Rect) {
 /// commit (`Wm(50)`).
 /// `shown` is false for a client not in front (OT-88 A1a): its commit is
 /// accepted and its surface's state kept, and nothing is presented.
+#[allow(clippy::too_many_arguments)]
 fn commit(
     request: &Request,
     registry: &mut SurfaceRegistry,
@@ -3673,6 +3703,7 @@ fn commit(
     scene: &mut Scene,
     client: &SharedPixels,
     shown: bool,
+    #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))] index: usize,
 ) -> Result<(u64, u16, Rect), Fault> {
     let provenance = identity.surface_cap_provenance;
     let refused = |e: libneo::atrium_protocol::ProtocolError| Fault::Client(e.status());
@@ -3681,7 +3712,13 @@ fn commit(
             let serial = registry
                 .commit_on_channel(commit, provenance)
                 .map_err(refused)?;
+            #[cfg(not(feature = "atrium-windows"))]
             let c = scene.geo.client;
+            #[cfg(feature = "atrium-windows")]
+            let c = {
+                let (w, h) = scene.win_client_size(index);
+                Rect::new(0, 0, w, h)
+            };
             (serial, OP_COMMIT, Rect::new(0, 0, c.w, c.h))
         }
         Request::CommitDamage(commit) => {
@@ -3698,6 +3735,41 @@ fn commit(
         }
         _ => return Err(Fault::Wm(50)),
     };
+    // A1b (§2.3): every window's commit is taken into its own copy, and
+    // presented where its window shows, focused or not. Arthur's window opens
+    // with his first commit.
+    #[cfg(feature = "atrium-windows")]
+    {
+        let _ = shown;
+        if index == ARTHUR && scene.wins.id(ARTHUR).is_none() {
+            scene.win_open(ARTHUR, 0).map_err(Fault::Wm)?;
+        }
+        let region = scene.win_take(index, client, rect);
+        #[cfg(feature = "desktop-busy")]
+        let busy = if index == ARTHUR {
+            scene.end_busy()
+        } else {
+            Rect::default()
+        };
+        if scene.home.is_some() {
+            return Ok((serial, opcode, Rect::default()));
+        }
+        let mut written = Rect::default();
+        for r in region.rects() {
+            let w = scene
+                .present(true, wm_rect(*r))
+                .map_err(|code| Fault::Wm(100 + code))?;
+            written = written.union(&w);
+        }
+        #[cfg(feature = "desktop-busy")]
+        if !busy.is_empty() {
+            scene
+                .present(true, busy)
+                .map_err(|code| Fault::Wm(100 + code))?;
+        }
+        return Ok((serial, opcode, written));
+    }
+    #[cfg_attr(feature = "atrium-windows", allow(unreachable_code))]
     if !shown {
         return Ok((serial, opcode, Rect::default()));
     }
@@ -5226,6 +5298,9 @@ mod apps {
                 apps.others[index - 1] = Some(client);
                 apps.pending[index - 1] = None;
                 apps.generation[index - 1] = apps.generation[index - 1].wrapping_add(1);
+                // A1b: the new client's window, at the cascade's next place.
+                #[cfg(feature = "atrium-windows")]
+                scene.win_open(index, apps.generation[index - 1])?;
                 CYCLE.store(true, Ordering::Relaxed);
                 log_client(b"connected", index, u64::from(apps.generation[index - 1]));
                 switch(
@@ -5334,6 +5409,7 @@ mod apps {
                                     scene,
                                     &client.pixels,
                                     shown,
+                                    index,
                                 ) {
                                     Ok((_, opcode, _)) => {
                                         reply(
@@ -5737,7 +5813,7 @@ mod apps {
         }
         if index == ARTHUR {
             home::swap_to(arthur_activator, 141)?;
-            show(scene, arthur_pixels)?;
+            show(scene, ARTHUR, arthur_pixels)?;
         } else {
             let client = apps.others[index - 1].as_ref().ok_or(142)?;
             let link = Link::within(DISCARD_NS);
@@ -5754,7 +5830,7 @@ mod apps {
                         }
                         Ok(())
                     },
-                    present: || show(scene, &client.pixels),
+                    present: || show(scene, index, &client.pixels),
                 },
                 &HANDOFF,
             );
@@ -5853,8 +5929,16 @@ mod apps {
     /// [`switch`]'s discard step failed: the client's fault, not the WM's.
     const DISCARD_FAILED: i32 = 144;
 
-    /// Present a client's whole surface in the window.
-    fn show(scene: &mut Scene, pixels: &SharedPixels) -> Result<(), i32> {
+    /// Present a client's whole surface in the window (A1b: in its own
+    /// window, raised to the top first).
+    #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))]
+    fn show(scene: &mut Scene, index: usize, pixels: &SharedPixels) -> Result<(), i32> {
+        #[cfg(feature = "atrium-windows")]
+        {
+            scene.win_raise(index)?;
+            return scene.win_show(index, pixels);
+        }
+        #[cfg_attr(feature = "atrium-windows", allow(unreachable_code))]
         let c = scene.geo.client;
         let damage = scene.take_client(pixels, Rect::new(0, 0, c.w, c.h));
         scene
@@ -5898,6 +5982,9 @@ mod apps {
             killed: false,
         });
         CYCLE.store(apps.live(), Ordering::Relaxed);
+        // A1b: its window goes, and what it covered is repainted.
+        #[cfg(feature = "atrium-windows")]
+        scene.win_remove(index)?;
         if apps.front == index {
             fall_back(
                 scene,
@@ -11603,5 +11690,392 @@ mod clock {
     #[cfg(feature = "desktop-session-boot-test")]
     pub fn text_box(scene: &Scene) -> neo_atrium::Rect {
         scene.chrome.clock_text_box()
+    }
+}
+
+/// OT-88 A1b (`docs/THINK-2026-12-06-a1b-n-windows.md`): every shown window on
+/// screen at once. The window set (`neo_atrium::windows`) decides the order,
+/// the focus (the top shown window), what a change repaints and what a
+/// rect's compose needs; this module keeps each window's planes and turns
+/// those decisions into presents.
+///
+/// - Each window has a frame plane (its glass, title and client floor,
+///   painted by `BaseScene::paint_window` from the backdrop alone, so it is
+///   the same wherever other windows are) and a copy of its client's pixels
+///   (Arthur's is the scene's `client_copy`).
+/// - The focus light is one plane, the focused window's.
+/// - Every reference to a window is its `Id` (client index and
+///   generation): a commit, a raise, a removal. A commit from a client whose
+///   window is gone, or from an older generation in the slot, presents
+///   nothing and copies nothing (§2.3, Janus relay 624 item 2).
+/// - `plan` is given the real screen (Janus relay 643): the base reaches past
+///   the work area, and nothing reaches past the screen.
+#[cfg(feature = "atrium-windows")]
+mod wins {
+    use super::{
+        BUFFER_H, BUFFER_W, Blend, Layer, Line, MAX_CLIENTS, Plane, Rect, Scene, SharedPixels,
+        atrium_rect, compose_layers_xrgb8888, wm_rect,
+    };
+    use neo_atrium::Layout;
+    use neo_atrium::windows::{Damage, Id, PLAN_MAX, Plane as Part, State, Windows};
+
+    pub(super) struct Wins {
+        pub(super) set: Windows,
+        /// Each client's window id, while it has one.
+        ids: [Option<Id>; MAX_CLIENTS],
+        /// Each window's frame plane and the frame it was painted for.
+        frames: [Option<(Plane, neo_atrium::Rect)>; MAX_CLIENTS],
+        /// Each client's copy of its pixels (Arthur's is `client_copy`).
+        copies: [Option<Plane>; MAX_CLIENTS],
+        /// Whose light the glow plane holds, and where.
+        light: Option<(Id, neo_atrium::Rect)>,
+    }
+
+    impl Wins {
+        pub(super) fn new(area: neo_atrium::Rect) -> Self {
+            Wins {
+                set: Windows::new(area),
+                ids: [None; MAX_CLIENTS],
+                frames: [const { None }; MAX_CLIENTS],
+                copies: [const { None }; MAX_CLIENTS],
+                light: None,
+            }
+        }
+
+        pub(super) fn id(&self, index: usize) -> Option<Id> {
+            self.ids.get(index).copied().flatten()
+        }
+    }
+
+    impl Scene {
+        /// Open client `index`'s window (generation `generation`): Arthur's
+        /// at his layout's frame, any other at the cascade's next place. Its
+        /// frame is painted and its copy made, and the open's damage is
+        /// presented: the new window, and the light leaving the window that
+        /// had the focus (its client area shows the copy's last pixels, or
+        /// none yet, until `win_show` takes them).
+        pub(super) fn win_open(&mut self, index: usize, generation: u32) -> Result<(), i32> {
+            let id = Id {
+                client: index,
+                generation,
+            };
+            if let Some(old) = self.wins.id(index) {
+                let _ = self.wins.set.remove(old);
+            }
+            let opened = if index == super::ARTHUR {
+                self.wins.set.open_at(id, self.chrome.layout.frame)
+            } else {
+                self.wins.set.open(id, super::CLIENT_W, super::CLIENT_H)
+            };
+            let Ok(damage) = opened else {
+                log(index, b"refused", 0);
+                return Err(150);
+            };
+            self.wins.ids[index] = Some(id);
+            if index != super::ARTHUR && self.wins.copies[index].is_none() {
+                self.wins.copies[index] =
+                    Some(Plane::create(BUFFER_W, BUFFER_H).map_err(|c| 151 + c)?.1);
+            }
+            self.win_paint_frame(index)?;
+            self.win_light()?;
+            if self.home.is_none() {
+                self.win_present(damage)?;
+            }
+            let f = self.wins.set.get(id).map(|w| w.frame).unwrap_or_default();
+            Line::new()
+                .s(b"DESKTOP windows open client=")
+                .n(index as u64)
+                .s(b" frame=")
+                .n(f.x as u64)
+                .s(b",")
+                .n(f.y as u64)
+                .s(b",")
+                .n(f.w as u64)
+                .s(b",")
+                .n(f.h as u64)
+                .s(b"\n")
+                .emit();
+            Ok(())
+        }
+
+        /// The client's window ended: its planes go, and what it covered
+        /// is repainted.
+        pub(super) fn win_remove(&mut self, index: usize) -> Result<(), i32> {
+            let Some(id) = self.wins.id(index) else {
+                return Ok(());
+            };
+            self.wins.ids[index] = None;
+            let damage = self.wins.set.remove(id).unwrap_or_default();
+            self.wins.frames[index] = None;
+            log(index, b"removed", 0);
+            self.win_light()?;
+            self.win_present(damage)
+        }
+
+        /// Raise client `index`'s window to the top (which focuses it) and
+        /// present what changed: before its keyboard handoff, so the window
+        /// the keys go to is the one on top.
+        pub(super) fn win_raise(&mut self, index: usize) -> Result<(), i32> {
+            let Some(id) = self.wins.id(index) else {
+                return Ok(());
+            };
+            let Ok(damage) = self.wins.set.raise(id) else {
+                return Ok(());
+            };
+            self.win_light()?;
+            if !damage.rects().is_empty() {
+                log(index, b"raised", 0);
+            }
+            self.win_present(damage)
+        }
+
+        /// Take `rect` (surface coordinates) of client `index`'s pixels into
+        /// its copy, and return the screen rects that show (§2.3): none for a
+        /// window covered there, minimised, or gone. A client with no live
+        /// window (ended, or an older generation) copies nothing.
+        pub(super) fn win_take(
+            &mut self,
+            index: usize,
+            pixels: &SharedPixels,
+            rect: Rect,
+        ) -> neo_atrium::windows::Region {
+            let Some(id) = self.wins.id(index).filter(|&id| self.wins.set.is_live(id)) else {
+                return self.wins.set.commit_damage(
+                    Id {
+                        client: index,
+                        generation: u32::MAX,
+                    },
+                    atrium_rect(rect),
+                );
+            };
+            let copy = if index == super::ARTHUR {
+                Some(&mut self.client_copy)
+            } else {
+                self.wins.copies[index].as_mut()
+            };
+            let taken = match copy {
+                Some(copy) => pixels.snapshot(rect, copy.slice_mut()),
+                None => Rect::default(),
+            };
+            self.wins.set.commit_damage(id, atrium_rect(taken))
+        }
+
+        /// A client's whole surface, taken and presented where it shows.
+        pub(super) fn win_show(&mut self, index: usize, pixels: &SharedPixels) -> Result<(), i32> {
+            let size = self.win_client_size(index);
+            let region = self.win_take(index, pixels, Rect::new(0, 0, size.0, size.1));
+            for r in region.rects() {
+                self.present(true, wm_rect(*r))?;
+            }
+            // The light and the frame, whose state may have changed with it.
+            if let Some(w) = self.wins.id(index).and_then(|id| self.wins.set.get(id)) {
+                let light = neo_atrium::windows::glow_rect(&w.frame);
+                self.present(true, wm_rect(light))?;
+            }
+            Ok(())
+        }
+
+        /// The size of client `index`'s surface: Arthur's from his layout,
+        /// any other the fixed 640 x 400.
+        pub(super) fn win_client_size(&self, index: usize) -> (usize, usize) {
+            if index == super::ARTHUR {
+                let c = self.chrome.layout.client;
+                (c.w, c.h)
+            } else {
+                (super::CLIENT_W, super::CLIENT_H)
+            }
+        }
+
+        /// Present each rect of a window-set change, apart.
+        pub(super) fn win_present(&mut self, damage: Damage) -> Result<(), i32> {
+            for r in damage.rects() {
+                self.present(true, wm_rect(*r))?;
+            }
+            Ok(())
+        }
+
+        /// Paint client `index`'s frame plane for its window's frame (a new
+        /// plane when the frame's size changed).
+        fn win_paint_frame(&mut self, index: usize) -> Result<(), i32> {
+            let Some(w) = self
+                .wins
+                .id(index)
+                .and_then(|id| self.wins.set.get(id))
+                .copied()
+            else {
+                return Ok(());
+            };
+            let f = w.frame;
+            let fresh =
+                !matches!(&self.wins.frames[index], Some((_, at)) if at.w == f.w && at.h == f.h);
+            if fresh {
+                let plane = Plane::create(f.w, f.h).map_err(|c| 155 + c)?.1;
+                self.wins.frames[index] = Some((plane, f));
+            }
+            let (cw, ch) = self.win_client_size(index);
+            let screen = self.chrome.layout.screen;
+            let Some(layout) = Layout::placed(screen.w, screen.h, cw, ch, f.x, f.y) else {
+                return Err(159);
+            };
+            let title = super::apps::title_for(index);
+            if let Some((plane, at)) = self.wins.frames[index].as_mut() {
+                self.chrome.paint_window(plane.slice_mut(), &layout, title);
+                *at = f;
+            }
+            Ok(())
+        }
+
+        /// Fill the glow plane with the focused window's light (nothing when
+        /// no window has the focus, or its light outgrows the plane).
+        fn win_light(&mut self) -> Result<(), i32> {
+            let focused = self.wins.set.focused();
+            let Some(id) = focused else {
+                self.wins.light = None;
+                return Ok(());
+            };
+            let Some(w) = self.wins.set.get(id).copied() else {
+                return Ok(());
+            };
+            let (cw, ch) = self.win_client_size(id.client);
+            let screen = self.chrome.layout.screen;
+            let Some(layout) = Layout::placed(screen.w, screen.h, cw, ch, w.frame.x, w.frame.y)
+            else {
+                return Err(159);
+            };
+            let g = layout.glow;
+            let stride = self.glow_stride;
+            let Some(glow) = self.glow.as_mut() else {
+                self.wins.light = None;
+                return Ok(());
+            };
+            if g.w > stride || g.w * g.h > glow.slice().len() {
+                self.wins.light = None;
+                return Ok(());
+            }
+            let px = glow.slice_mut();
+            for y in 0..g.h {
+                for x in 0..g.w {
+                    px[y * stride + x] = neo_atrium::glow_pixel(&layout, true, g.x + x, g.y + y);
+                }
+            }
+            self.wins.light = Some((id, g));
+            Ok(())
+        }
+
+        /// The window view's compose (§2.2): the plan's layers over
+        /// `damage`, bottom to top. The base is bare (no window in it); the
+        /// light is the focused window's while the window view has the
+        /// keyboard.
+        pub(super) fn compose_windows(&mut self, damage: Rect) -> Result<Rect, i32> {
+            let l = self.geo;
+            let plan = self
+                .wins
+                .set
+                .plan(atrium_rect(damage), atrium_rect(l.screen));
+            let base = Layer {
+                pixels: self.base.slice(),
+                width: l.screen.w,
+                height: l.screen.h,
+                stride: l.screen.w,
+                x: 0,
+                y: 0,
+                blend: Blend::Opaque,
+            };
+            // The compositor takes the opaque full-screen base first, always;
+            // where the plan starts at a covering client, that client's
+            // opaque pixels hide the base again, so the skip still saves
+            // every other layer under it.
+            let mut layers = [base; PLAN_MAX + 1];
+            let mut count = 1;
+            for &(part, _) in plan.items() {
+                let layer = match part {
+                    Part::Base => continue,
+                    Part::Light(id) => match (&self.wins.light, self.glow.as_ref()) {
+                        (Some((lit, g)), Some(glow)) if *lit == id && self.focused => Layer {
+                            pixels: glow.slice(),
+                            width: g.w,
+                            height: g.h,
+                            stride: self.glow_stride,
+                            x: g.x,
+                            y: g.y,
+                            blend: Blend::Alpha,
+                        },
+                        _ => continue,
+                    },
+                    Part::Frost(id) => match &self.wins.frames[id.client] {
+                        Some((plane, f)) => Layer {
+                            pixels: plane.slice(),
+                            width: f.w,
+                            height: f.h,
+                            stride: f.w,
+                            x: f.x,
+                            y: f.y,
+                            blend: Blend::Alpha,
+                        },
+                        None => continue,
+                    },
+                    // The title is drawn in the frame plane.
+                    Part::Title(_) => continue,
+                    Part::Client(id) => {
+                        let Some(w) = self.wins.set.get(id) else {
+                            continue;
+                        };
+                        let c = neo_atrium::windows::client_rect(&w.frame);
+                        let pixels = if id.client == super::ARTHUR {
+                            self.client_copy.slice()
+                        } else {
+                            match self.wins.copies[id.client].as_ref() {
+                                Some(copy) => copy.slice(),
+                                None => continue,
+                            }
+                        };
+                        Layer {
+                            pixels,
+                            width: c.w,
+                            height: c.h,
+                            stride: BUFFER_W,
+                            x: c.x,
+                            y: c.y,
+                            blend: Blend::Opaque,
+                        }
+                    }
+                };
+                layers[count] = layer;
+                count += 1;
+            }
+            if plan.items().is_empty() {
+                return Ok(Rect::default());
+            }
+            compose_layers_xrgb8888(
+                self.out.slice_mut(),
+                l.screen.w,
+                l.screen.h,
+                l.screen.w,
+                &layers[..count],
+                damage,
+            )
+            .map_err(|_| 40)
+        }
+
+        /// Whether client `index`'s window is on screen (not minimised, not
+        /// gone).
+        pub(super) fn win_shown(&self, index: usize) -> bool {
+            self.wins
+                .id(index)
+                .and_then(|id| self.wins.set.get(id))
+                .is_some_and(|w| w.state == State::Shown)
+        }
+    }
+
+    fn log(index: usize, what: &[u8], n: u64) {
+        Line::new()
+            .s(b"DESKTOP windows ")
+            .s(what)
+            .s(b" client=")
+            .n(index as u64)
+            .s(b" n=")
+            .n(n)
+            .s(b"\n")
+            .emit();
     }
 }
