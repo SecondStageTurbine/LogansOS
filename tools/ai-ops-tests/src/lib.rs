@@ -9102,6 +9102,37 @@ mod tests {
             same_caches(&ref_fwd, &new_fwd, &what);
         }
 
+        // Relay 585 item 1, the edges at chunk 64: a one-token prompt in a
+        // one-position context, and a prompt that fills its context exactly.
+        // Logits, every layer's K/V and the position must match, through the
+        // batched path (one chunk each).
+        let ten: [u32; 10] = [3, 8, 198 % VOCAB as u32, 40, 77, 5, 301, 9, 0, 511];
+        for (what, prompt, max_ctx) in [
+            ("one token", &[1u32][..], 1usize),
+            ("full context", &ten[..], 10),
+        ] {
+            let mut ref_fwd = fwd(max_ctx, true);
+            let mut ref_cursor = DecodeCursor::new(max_ctx);
+            let ref_logits = prefill_last_logits(prompt, |token, want| {
+                ref_cursor.step(&mut ref_fwd, token, want, "full")
+            })
+            .unwrap();
+            let mut new_fwd = fwd(max_ctx, true);
+            let mut cursor = DecodeCursor::new(max_ctx);
+            let logits = cursor.prefill(&mut new_fwd, prompt, 64, "full").unwrap();
+            assert_eq!(bits(&logits), bits(&ref_logits), "{what}: logits");
+            assert!(!logits.is_empty(), "{what}: logits");
+            assert_eq!(cursor.position(), max_ctx, "{what}: position");
+            assert_eq!(ref_cursor.position(), max_ctx, "{what}: reference position");
+            assert_eq!(new_fwd.batch_calls, 1, "{what}: one batched chunk");
+            same_caches(&ref_fwd, &new_fwd, what);
+            // The context is now full: the next step fails the same way.
+            assert_eq!(
+                cursor.step(&mut new_fwd, 9, true, "full"),
+                ref_cursor.step(&mut ref_fwd, 9, true, "full")
+            );
+        }
+
         // Past the context bound: the same error after the same partial state.
         let mut ref_fwd = fwd(5, true);
         let mut ref_cursor = DecodeCursor::new(5);

@@ -10485,6 +10485,52 @@ fn run_batched_prefill_equivalence() -> ! {
         }
     }
 
+    // Relay 585 item 1, the edges at chunk 64: a one-token prompt in a
+    // one-position context, and the prompt filling its context exactly. Logits
+    // and every layer's K/V must match the token path, through one batched chunk.
+    for (edge, edge_prompt) in [("one_token", &prompt[..1]), ("full_context", &prompt[..])] {
+        let edge_ctx = edge_prompt.len();
+        let mut token_state = match InventoryDecodeState::new(&model, edge_ctx) {
+            Ok(state) => state,
+            Err(_) => fail("reason=edge_state_failed"),
+        };
+        let token_logits =
+            match crate::ai::decode_logic::prefill_last_logits(edge_prompt, |token, want| {
+                token_state.step(&model, token, want)
+            }) {
+                Ok(logits) => logits,
+                Err(_) => fail("reason=edge_reference_failed"),
+            };
+        let mut batched_state = match InventoryDecodeState::new(&model, edge_ctx) {
+            Ok(state) => state,
+            Err(_) => fail("reason=edge_state_failed"),
+        };
+        let before = qwen_inventory::batched_chunks();
+        let batched_logits = match batched_state.prefill_chunked(&model, edge_prompt, 64) {
+            Ok(logits) => logits,
+            Err(_) => fail("reason=edge_batched_failed"),
+        };
+        let chunks = qwen_inventory::batched_chunks().wrapping_sub(before);
+        serial_println!(
+            "NEO_TEST/1 event=INFO name={} edge={} context={} chunks={}",
+            SCENARIO,
+            edge,
+            edge_ctx,
+            chunks
+        );
+        if chunks != 1 {
+            fail("reason=edge_batched_path_not_taken");
+        }
+        if token_logits.is_empty() || bits(&batched_logits) != bits(&token_logits) {
+            fail("reason=edge_logits_differ");
+        }
+        match batched_state.kv_bytes_equal(&token_state, edge_ctx) {
+            Ok(true) => {}
+            Ok(false) => fail("reason=edge_kv_differ"),
+            Err(_) => fail("reason=edge_kv_compare_failed"),
+        }
+    }
+
     // Negative control: one prompt token changed must change the logits.
     let mut changed = prompt.clone();
     changed[len / 2] = (changed[len / 2] + 1) % vocab;
@@ -10499,7 +10545,9 @@ fn run_batched_prefill_equivalence() -> ! {
     if bits(&control) == bits(&ref_logits) {
         fail("reason=negative_control_did_not_differ");
     }
-    pass("batched_prefill_eq_token_at_a_time=ok chunks=3,64,1 negative_control=differs");
+    pass(
+        "batched_prefill_eq_token_at_a_time=ok chunks=3,64,1 edges=one_token,full_context negative_control=differs",
+    );
 }
 
 #[cfg(feature = "neo-test-q7c-shootdown-synthetic-round-trip")]

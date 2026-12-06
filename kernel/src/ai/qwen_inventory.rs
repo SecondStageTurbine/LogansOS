@@ -382,7 +382,13 @@ impl TokenForward for InventoryForward<'_> {
             return Err(InferenceError::InvalidInput);
         }
         let hidden_size = self.config.hidden_size;
-        let mut hidden = Vec::with_capacity(tokens.len() * hidden_size);
+        // Checked before allocating (relay 585 item 4): a chunk times the
+        // hidden size must not wrap.
+        let rows_len = tokens
+            .len()
+            .checked_mul(hidden_size)
+            .ok_or(InferenceError::InvalidInput)?;
+        let mut hidden = Vec::with_capacity(rows_len);
         for &token in tokens {
             hidden.extend_from_slice(&token_embedding(
                 self.model,
