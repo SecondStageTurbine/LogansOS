@@ -1112,10 +1112,6 @@ pub fn neom_total_size_hint(header: &[u8]) -> Result<usize, ModelFormatError> {
     Ok(total_size)
 }
 
-fn parse_header(bytes: &[u8]) -> Result<Header, ModelFormatError> {
-    parse_header_for(bytes, bytes.len() as u64, NEOM_MAX_FILE_SIZE)
-}
-
 /// [`parse_header`] for `bytes` that may be only a prefix of the file:
 /// `file_len` is the file's length and `cap` the format cap.
 fn parse_header_for(bytes: &[u8], file_len: u64, cap: usize) -> Result<Header, ModelFormatError> {

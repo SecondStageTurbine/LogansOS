@@ -385,6 +385,12 @@ impl OpenFile {
         })
     }
 
+    /// OT-128 M1c scenario: a handle on a synthetic inode.
+    #[cfg(feature = "neo-test-model-stream-load")]
+    pub fn debug_open_inode(inode: Arc<dyn Inode>, rights: FileRights) -> Result<Self, VfsError> {
+        Self::new(inode, rights)
+    }
+
     /// OT-66 K1a: whether this is the VFS root directory, opened at "/".
     #[cfg(feature = "cap-rooted-open")]
     pub fn is_vfs_root(&self) -> bool {
@@ -528,6 +534,33 @@ impl OpenFile {
         }
         *offset = offset.saturating_add(n);
         Ok(Ok(n))
+    }
+
+    /// OT-128 M1c: the file's length and the generation it holds for, read
+    /// once before a streamed model load (docs/NOTE-2026-12-06-ot128-m1-large-
+    /// models.md, point 3). A stale handle is refused as every read refuses
+    /// it; an inode that doesn't know its length is an error (`Unsupported`),
+    /// never zero. The load sizes everything from this length and, at its
+    /// commit point, checks the generation is unchanged and a one-byte read at
+    /// the length returns EOF.
+    #[cfg(feature = "model-stream-load")]
+    pub fn len_snapshot(&self) -> Result<(u64, Option<u32>), VfsError> {
+        let generation = self.validate_snapshot()?;
+        if !matches!(self.inode.kind(), InodeKind::Regular | InodeKind::Model) {
+            return Err(VfsError::TypeForbidden);
+        }
+        if !self.rights.contains(FileRights::READ) {
+            return Err(VfsError::InsufficientRights);
+        }
+        let len = self.inode.byte_len().ok_or(VfsError::Unsupported)?;
+        Ok((len, generation))
+    }
+
+    /// OT-128 M1c: the generation this handle holds for, if it is still
+    /// current (the commit point's recheck).
+    #[cfg(feature = "model-stream-load")]
+    pub fn current_generation(&self) -> Result<Option<u32>, VfsError> {
+        self.validate_snapshot()
     }
 
     pub fn read_at_offset(&self, offset: usize, out: &mut [u8]) -> Result<usize, VfsError> {

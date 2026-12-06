@@ -201,6 +201,33 @@ impl Tensor {
         })
     }
 
+    /// OT-128 M1c: an immutable tensor over storage the streamed model load
+    /// already filled (an exact block, `HostTensorStorage::from_exact`). The
+    /// storage's length must be the descriptor's. On a refusal the storage is
+    /// dropped, freeing its exact block.
+    #[cfg(feature = "model-stream-load")]
+    pub(crate) fn from_desc_and_storage(
+        desc: TensorCreateDesc,
+        storage: HostTensorStorage,
+    ) -> Result<Self, TensorError> {
+        let dtype = Dtype::from_abi(desc.dtype)?;
+        let shape = Shape::new(desc.rank, desc.dims)?;
+        let expected_len = validate_data_len(shape, dtype, desc.data_len)?;
+        if storage.len() != expected_len || desc.mutable != 0 {
+            return Err(TensorError::InvalidLength);
+        }
+        Ok(Self {
+            tensor_id: next_tensor_id(),
+            storage_generation: AtomicU64::new(0),
+            shared: AtomicBool::new(false),
+            shape,
+            dtype,
+            device: Device::Cpu,
+            mutable: false,
+            storage: TensorStorage::Host(storage),
+        })
+    }
+
     #[allow(dead_code)]
     pub fn allocate_writable(shape: Shape, dtype: Dtype) -> Result<Self, TensorError> {
         Self::allocate_writable_on(Device::Cpu, shape, dtype)
@@ -539,7 +566,6 @@ impl HostTensorStorage {
     /// caller's to fill (the streamed read). Drop frees exactly the retained
     /// prefix.
     #[cfg(feature = "model-stream-load")]
-    #[cfg_attr(not(feature = "neo-test-model-stream-blocks"), allow(dead_code))] // M1c's loader
     pub(crate) fn from_exact(
         frame: PhysFrame<Size4KiB>,
         plan: crate::ai::model_region_logic::ExactBlock,

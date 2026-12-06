@@ -822,6 +822,8 @@ const SCENARIO: &str = "buddy_split_coalesce";
 const SCENARIO: &str = "buddy_max_order";
 #[cfg(feature = "neo-test-model-stream-blocks")]
 const SCENARIO: &str = "model_stream_blocks";
+#[cfg(feature = "neo-test-model-stream-load")]
+const SCENARIO: &str = "model_stream_load";
 #[cfg(feature = "neo-test-boot-module-reclaim")]
 const SCENARIO: &str = "boot_module_reclaim";
 #[cfg(feature = "neo-test-real-lm-generate")]
@@ -1718,6 +1720,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-buddy-split-coalesce",
     feature = "neo-test-buddy-max-order",
     feature = "neo-test-model-stream-blocks",
+    feature = "neo-test-model-stream-load",
     feature = "neo-test-boot-module-reclaim",
     feature = "neo-test-real-lm-generate",
     feature = "neo-test-real-lm-generate-guard",
@@ -2133,6 +2136,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-buddy-split-coalesce",
         feature = "neo-test-buddy-max-order",
         feature = "neo-test-model-stream-blocks",
+        feature = "neo-test-model-stream-load",
         feature = "neo-test-boot-module-reclaim",
         feature = "neo-test-real-lm-generate",
         feature = "neo-test-real-lm-generate-guard",
@@ -5681,6 +5685,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-model-stream-blocks")]
     run_model_stream_blocks();
+
+    #[cfg(feature = "neo-test-model-stream-load")]
+    run_model_stream_load();
 
     #[cfg(feature = "neo-test-boot-module-reclaim")]
     run_boot_module_reclaim();
@@ -15182,6 +15189,518 @@ fn run_model_stream_blocks() -> ! {
         cycles / TENSORS as u64
     );
     pass("cells=8 faults=ok refusals=5 hold_measured=1");
+}
+
+/// OT-128 M1c (docs/NOTE-2026-12-06-ot128-m1-large-models.md, r4): the
+/// streamed model load over a synthetic inode whose every byte is a function of
+/// (tensor, offset), computed independently of the loader.
+/// - A load with one tensor over 256 MiB (an order-17 exact block), one just
+///   over a power of two and four tiny ones: every byte of every tensor equals
+///   the generator, the load costs exactly its tensors' frames, and dropping
+///   the model returns `frames_in_use` to its baseline.
+/// - Refusals leave the baseline unchanged: over the floor, forced
+///   fragmentation, a read failure halfway, a truncation through a second
+///   handle before the commit point (the generation recheck) and an append
+///   that keeps the generation (the EOF probe).
+/// - The concurrency discriminator: phase 1, two loads each needing one of the
+///   pool's two order-16 blocks with a floor of one; phase 2, the same with an
+///   ordinary page allocation beside them. Exactly one load is admitted and
+///   the floor holds. The split control build admits both and fails here.
+/// - The off-by-one-page control build fails the byte comparison.
+#[cfg(feature = "neo-test-model-stream-load")]
+mod model_stream_load_scenario {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    use super::{fail, pass};
+    use crate::ai::model::Model;
+    use crate::ai::model_region_logic::{BlockFloor, ExactBlock, exact_block, frames_for};
+    use crate::ai::model_stream::{self, Streamed, debug};
+    use crate::fs::{FileRights, Inode, InodeKind, OpenFile, VfsError};
+    use crate::mm::frame::{self, debug_split};
+    use crate::serial_println;
+
+    /// The generator: tensor `t`'s byte at offset `i`. A page shift changes
+    /// `i >> 12`, so a misplaced page shows on most of its bytes.
+    fn gen_byte(t: u32, i: u64) -> u8 {
+        (((i >> 12) as u32).wrapping_mul(167)
+            ^ ((i & 0xfff) as u32).wrapping_mul(13)
+            ^ t.wrapping_mul(59)
+            ^ (i >> 20) as u32) as u8
+    }
+
+    fn put_u32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put_u64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A `.neom` v1 file of U8 tensors named `t0..`: tables, then the blob.
+    pub struct GenInode {
+        tables: Vec<u8>,
+        tensors: Vec<(u64, u64)>,
+        len: AtomicU64,
+        generation: AtomicU32,
+    }
+
+    impl GenInode {
+        pub fn new(lens: &[u64]) -> Arc<Self> {
+            let t = lens.len();
+            let tensor_off = 96usize;
+            let node_off = tensor_off + t * 96;
+            let io_off = node_off;
+            let string_off = io_off + 80;
+            let strings_len = 2 * t;
+            let blob = (string_off + strings_len).div_ceil(4096) * 4096;
+            let mut tensors = Vec::new();
+            let mut cursor = blob as u64;
+            for &len in lens {
+                let off = cursor.div_ceil(64) * 64;
+                tensors.push((off, len));
+                cursor = off + len;
+            }
+            let total = cursor;
+            let mut b = alloc::vec![0u8; blob];
+            b[0..4].copy_from_slice(b"NEOM");
+            put_u32(&mut b, 4, 1);
+            put_u32(&mut b, 8, 96);
+            put_u32(&mut b, 16, t as u32);
+            put_u32(&mut b, 28, 1);
+            put_u64(&mut b, 32, tensor_off as u64);
+            put_u64(&mut b, 40, node_off as u64);
+            put_u64(&mut b, 48, io_off as u64);
+            put_u64(&mut b, 56, string_off as u64);
+            put_u64(&mut b, 64, strings_len as u64);
+            put_u64(&mut b, 72, blob as u64);
+            put_u64(&mut b, 80, total - blob as u64);
+            put_u64(&mut b, 88, total);
+            for (i, &(off, len)) in tensors.iter().enumerate() {
+                let e = tensor_off + i * 96;
+                put_u32(&mut b, e, 5); // U8
+                put_u32(&mut b, e + 4, 1);
+                put_u64(&mut b, e + 8, len);
+                put_u64(&mut b, e + 72, off);
+                put_u64(&mut b, e + 80, len);
+                put_u32(&mut b, e + 88, (2 * i) as u32);
+                put_u32(&mut b, e + 92, 2);
+                b[string_off + 2 * i] = b't';
+                b[string_off + 2 * i + 1] = b'0' + i as u8;
+            }
+            put_u32(&mut b, io_off, 0);
+            put_u32(&mut b, io_off + 4, 5);
+            put_u32(&mut b, io_off + 8, 1);
+            put_u32(&mut b, io_off + 12, 1);
+            put_u64(&mut b, io_off + 16, lens[0]);
+            Arc::new(Self {
+                tables: b,
+                tensors,
+                len: AtomicU64::new(total),
+                generation: AtomicU32::new(1),
+            })
+        }
+
+        pub fn tensor(&self, i: usize) -> (u64, u64) {
+            self.tensors[i]
+        }
+
+        /// Grow the file without a new generation (the EOF probe's case).
+        pub fn append_keep_generation(&self) {
+            self.len.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl Inode for GenInode {
+        fn kind(&self) -> InodeKind {
+            InodeKind::Regular
+        }
+        fn available_rights(&self) -> FileRights {
+            FileRights::READ
+        }
+        fn current_generation(&self) -> Result<Option<u32>, VfsError> {
+            Ok(Some(self.generation.load(Ordering::Acquire)))
+        }
+        fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<usize, VfsError> {
+            let len = self.len.load(Ordering::Acquire);
+            let offset = offset as u64;
+            if offset >= len {
+                return Ok(0);
+            }
+            let n = core::cmp::min(out.len() as u64, len - offset) as usize;
+            let mut j = 0usize;
+            while j < n {
+                let o = offset + j as u64;
+                if (o as usize) < self.tables.len() {
+                    out[j] = self.tables[o as usize];
+                    j += 1;
+                    continue;
+                }
+                match self
+                    .tensors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (off, l))| o >= *off && o < *off + *l)
+                {
+                    Some((t, &(off, l))) => {
+                        let run = core::cmp::min((off + l - o) as usize, n - j);
+                        for k in 0..run {
+                            out[j + k] = gen_byte(t as u32, o - off + k as u64);
+                        }
+                        j += run;
+                    }
+                    None => {
+                        out[j] = 0;
+                        j += 1;
+                    }
+                }
+            }
+            Ok(n)
+        }
+        fn write_at(&self, _offset: usize, _input: &[u8]) -> Result<usize, VfsError> {
+            Err(VfsError::Unsupported)
+        }
+        /// A truncation through another handle: a new length and generation.
+        fn truncate(&self, new_len: u64) -> Result<(), VfsError> {
+            self.len.store(new_len, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.len.load(Ordering::Acquire))
+        }
+    }
+
+    fn open(inode: &Arc<GenInode>) -> OpenFile {
+        let inode: Arc<dyn Inode> = inode.clone();
+        OpenFile::debug_open_inode(inode, FileRights::READ)
+            .unwrap_or_else(|_| fail("reason=open_synthetic"))
+    }
+
+    fn load(inode: &Arc<GenInode>) -> Streamed {
+        let file = open(inode);
+        let provenance = file.provenance_snapshot();
+        crate::arch::x86_64::with_interrupts_enabled(|| model_stream::load(&file, provenance, None))
+    }
+
+    fn exact_frames(lens: &[u64]) -> u64 {
+        lens.iter().map(|&l| frames_for(l)).sum()
+    }
+
+    fn expect_refused(name: &str, inode: &Arc<GenInode>, used0: u64, want: i64) {
+        match load(inode) {
+            Streamed::Refused(e) if e == want => {}
+            Streamed::Refused(e) => {
+                serial_println!(
+                    "model_stream_load refusal {} errno={} want={}",
+                    name,
+                    e,
+                    want
+                );
+                fail("reason=wrong_errno");
+            }
+            Streamed::Loaded(_) => {
+                serial_println!("model_stream_load refusal {} loaded", name);
+                fail("reason=refusal_loaded");
+            }
+            Streamed::NotStreamable => fail("reason=refusal_not_streamable"),
+        }
+        let used = crate::mm::frames_in_use();
+        if used != used0 {
+            serial_println!(
+                "model_stream_load refusal {} used={} baseline={}",
+                name,
+                used,
+                used0
+            );
+            fail("reason=refusal_leaked_frames");
+        }
+        serial_println!("model_stream_load refusal {} ok", name);
+    }
+
+    // The concurrency phases' shared state.
+    static RACE_INODE: spin::Mutex<Option<Arc<GenInode>>> = spin::Mutex::new(None);
+    static ADMITTED: AtomicU32 = AtomicU32::new(0);
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    static MODELS: spin::Mutex<Vec<Model>> = spin::Mutex::new(Vec::new());
+    static ORDINARY: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" fn race_loader() -> ! {
+        let inode = RACE_INODE
+            .lock()
+            .clone()
+            .unwrap_or_else(|| fail("reason=race_inode"));
+        match load(&inode) {
+            Streamed::Loaded(model) => {
+                ADMITTED.fetch_add(1, Ordering::AcqRel);
+                MODELS.lock().push(*model);
+            }
+            Streamed::Refused(_) => {
+                REFUSED.fetch_add(1, Ordering::AcqRel);
+            }
+            Streamed::NotStreamable => fail("reason=race_not_streamable"),
+        }
+        DONE.fetch_add(1, Ordering::AcqRel);
+        crate::sched::exit();
+    }
+
+    extern "C" fn race_ordinary() -> ! {
+        debug::arrive_and_wait();
+        let frame = crate::mm::with_frame_alloc(|fa| {
+            use x86_64::structures::paging::FrameAllocator;
+            fa.allocate_frame()
+        });
+        ORDINARY.store(
+            frame.map_or(0, |f| f.start_address().as_u64()),
+            Ordering::Release,
+        );
+        DONE.fetch_add(1, Ordering::AcqRel);
+        crate::sched::exit();
+    }
+
+    /// Hold every free block of order 16 and above, then fund exactly two
+    /// order-16 blocks (no two buddies). Returns what to give back.
+    struct Funded {
+        drained: Vec<(u64, usize)>,
+        held: Vec<(u64, usize)>,
+        blocks: [u64; 2],
+    }
+
+    fn fund_two_order16() -> Funded {
+        let mut drained = Vec::new();
+        for zone in 0..3 {
+            for order in (16..=frame::MAX_ORDER).rev() {
+                let mut buf = [0u64; 64];
+                let n = debug_split::drain(zone, order, &mut buf);
+                for &a in &buf[..n] {
+                    drained.push((a, order));
+                }
+            }
+        }
+        if drained.len() < 2 {
+            fail("reason=race_pool_too_small");
+        }
+        let mut held = Vec::new();
+        let mut blocks = [0u64; 2];
+        for (slot, block) in blocks.iter_mut().enumerate() {
+            let (addr, order) = drained.remove(0);
+            let _ = slot;
+            *block = addr;
+            let frame16 = x86_64::structures::paging::PhysFrame::containing_address(
+                x86_64::PhysAddr::new(addr),
+            );
+            crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(frame16, 16));
+            let rest = ExactBlock {
+                order: order as u32,
+                frames: 1 << 16,
+            };
+            for (off, o) in rest.tail() {
+                held.push((addr + off * 4096, o as usize));
+            }
+        }
+        Funded {
+            drained,
+            held,
+            blocks,
+        }
+    }
+
+    fn unfund(f: Funded) {
+        for (addr, order) in f.held.into_iter().chain(f.drained) {
+            let frame = x86_64::structures::paging::PhysFrame::containing_address(
+                x86_64::PhysAddr::new(addr),
+            );
+            crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(frame, order));
+        }
+    }
+
+    fn race_phase(phase: u32, with_ordinary: bool) {
+        let used0 = crate::mm::frames_in_use();
+        let funded = fund_two_order16();
+        *debug::FLOOR.lock() = Some(BlockFloor {
+            order: 16,
+            count: 1,
+        });
+        ADMITTED.store(0, Ordering::Release);
+        REFUSED.store(0, Ordering::Release);
+        DONE.store(0, Ordering::Release);
+        ORDINARY.store(0, Ordering::Release);
+        let participants = if with_ordinary { 3 } else { 2 };
+        debug::reset_barrier(participants);
+        crate::sched::spawn("stream-load-a", race_loader);
+        crate::sched::spawn("stream-load-b", race_loader);
+        if with_ordinary {
+            crate::sched::spawn("stream-ordinary", race_ordinary);
+        }
+        while DONE.load(Ordering::Acquire) < participants {
+            crate::sched::yield_now();
+        }
+        debug::reset_barrier(0);
+        let left = crate::mm::with_frame_alloc(|fa| fa.supply(16));
+        let admitted = ADMITTED.load(Ordering::Acquire);
+        let ordinary = ORDINARY.load(Ordering::Acquire);
+        serial_println!(
+            "model_stream_load race phase={} admitted={} refused={} order16_left={} ordinary={:#x}",
+            phase,
+            admitted,
+            REFUSED.load(Ordering::Acquire),
+            left,
+            ordinary
+        );
+        if admitted == 2 || left < 1 {
+            fail("reason=floor_breached");
+        }
+        if admitted != 1 {
+            fail("reason=race_not_one_admitted");
+        }
+        if with_ordinary {
+            let inside = funded
+                .blocks
+                .iter()
+                .any(|&b| ordinary >= b && ordinary < b + (4096 << 16));
+            if ordinary == 0 || inside {
+                fail("reason=ordinary_allocation");
+            }
+            crate::mm::with_frame_alloc(|fa| {
+                fa.free(x86_64::structures::paging::PhysFrame::containing_address(
+                    x86_64::PhysAddr::new(ordinary),
+                ))
+            });
+        }
+        MODELS.lock().clear();
+        *debug::FLOOR.lock() = None;
+        unfund(funded);
+        if crate::mm::frames_in_use() != used0 {
+            fail("reason=race_leaked_frames");
+        }
+    }
+
+    pub fn run() -> ! {
+        // 1. The byte-equality load.
+        let lens = [(256u64 << 20) + 12_345, (1 << 20) + 1, 1, 100, 4096, 4097];
+        let inode = GenInode::new(&lens);
+        let used0 = crate::mm::frames_in_use();
+        let model = match load(&inode) {
+            Streamed::Loaded(model) => model,
+            Streamed::Refused(e) => {
+                serial_println!("model_stream_load errno={}", e);
+                fail("reason=load_refused");
+            }
+            Streamed::NotStreamable => fail("reason=not_streamable"),
+        };
+        let used = crate::mm::frames_in_use();
+        if used - used0 != exact_frames(&lens) {
+            serial_println!(
+                "model_stream_load frames={} exact={}",
+                used - used0,
+                exact_frames(&lens)
+            );
+            fail("reason=frames_not_exact");
+        }
+        let plan0 = exact_block(frames_for(lens[0]), frame::MAX_ORDER as u32)
+            .unwrap_or_else(|| fail("reason=plan"));
+        if plan0.order != 17 {
+            fail("reason=largest_not_order_17");
+        }
+        for (t, key) in model.weight_slots().iter().enumerate() {
+            let tensor = crate::ai::arena::mint(*key).unwrap_or_else(|| fail("reason=mint"));
+            let bytes = tensor.bytes();
+            if bytes.len() as u64 != lens[t] {
+                fail("reason=tensor_len");
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                if b != gen_byte(t as u32, i as u64) {
+                    serial_println!(
+                        "model_stream_load mismatch tensor={} offset={} got={} want={}",
+                        t,
+                        i,
+                        b,
+                        gen_byte(t as u32, i as u64)
+                    );
+                    fail("reason=byte_mismatch");
+                }
+            }
+        }
+        drop(model);
+        if crate::mm::frames_in_use() != used0 {
+            fail("reason=drop_not_baseline");
+        }
+        serial_println!(
+            "model_stream_load bytes ok tensors={} frames={}",
+            lens.len(),
+            exact_frames(&lens)
+        );
+
+        // 2. Refusals.
+        *debug::FLOOR.lock() = Some(BlockFloor {
+            order: 0,
+            count: u64::MAX,
+        });
+        expect_refused("below_floor", &inode, used0, crate::errno::ENOMEM);
+        *debug::FLOOR.lock() = None;
+
+        let mut held = Vec::new();
+        for zone in 0..3 {
+            for order in 17..=frame::MAX_ORDER {
+                let mut buf = [0u64; 64];
+                let n = debug_split::drain(zone, order, &mut buf);
+                held.extend(buf[..n].iter().map(|&a| (a, order)));
+            }
+        }
+        let used_drained = crate::mm::frames_in_use();
+        expect_refused("fragmented", &inode, used_drained, crate::errno::ENOMEM);
+        for (addr, order) in held {
+            let f = x86_64::structures::paging::PhysFrame::containing_address(
+                x86_64::PhysAddr::new(addr),
+            );
+            crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(f, order));
+        }
+
+        let (off0, len0) = inode.tensor(0);
+        debug::FAIL_READ_AT.store(off0 + len0 / 2, Ordering::Release);
+        expect_refused("read_failure_halfway", &inode, used0, crate::errno::EIO);
+
+        static TRUNC: spin::Mutex<Option<Arc<GenInode>>> = spin::Mutex::new(None);
+        *TRUNC.lock() = Some(inode.clone());
+        fn truncate_hook() {
+            if let Some(i) = TRUNC.lock().as_ref() {
+                let len = i.byte_len().unwrap_or(0);
+                let _ = i.truncate(len - 1);
+            }
+        }
+        *debug::BEFORE_COMMIT.lock() = Some(truncate_hook);
+        expect_refused(
+            "truncated_mid_load",
+            &inode,
+            used0,
+            crate::arch::x86_64::syscall::vfs_errno(VfsError::Stale),
+        );
+
+        let grow = GenInode::new(&lens[1..]);
+        *TRUNC.lock() = Some(grow.clone());
+        fn append_hook() {
+            if let Some(i) = TRUNC.lock().as_ref() {
+                i.append_keep_generation();
+            }
+        }
+        *debug::BEFORE_COMMIT.lock() = Some(append_hook);
+        expect_refused("appended_mid_load", &grow, used0, crate::errno::EIO);
+        *TRUNC.lock() = None;
+
+        // 3. The concurrency discriminator.
+        *RACE_INODE.lock() = Some(GenInode::new(&[256 << 20]));
+        race_phase(1, false);
+        race_phase(2, true);
+        *RACE_INODE.lock() = None;
+
+        pass("bytes=ok refusals=5 race_phases=2");
+    }
+}
+
+#[cfg(feature = "neo-test-model-stream-load")]
+fn run_model_stream_load() -> ! {
+    model_stream_load_scenario::run()
 }
 
 /// Exhaust the buddy by allocating frames in a loop. Verifies

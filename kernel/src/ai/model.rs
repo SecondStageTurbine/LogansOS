@@ -198,6 +198,97 @@ impl Model {
         })
     }
 
+    /// OT-128 M1c: build a model from the streamed load: `tables` are the
+    /// file's bytes before the weight blob (names, strings, schedule),
+    /// `validated` their validation, and `storages[i]` tensor `i`'s weight,
+    /// already read into its own exact block. Mirrors [`Self::from_neom_bytes`]
+    /// (kept separate so the feature-off loader is untouched); a failure on
+    /// weight N releases the slots of weights 0..N, and the storages not yet
+    /// adopted drop (freeing their blocks).
+    #[cfg(feature = "model-stream-load")]
+    pub(crate) fn from_neom_streamed(
+        tables: &[u8],
+        validated: model_logic::ValidatedNeom,
+        storages: Vec<tensor::HostTensorStorage>,
+        provenance: FileProvenance,
+        dedup_owner: Option<ProcessId>,
+    ) -> Result<Self, ModelError> {
+        if storages.len() != validated.tensors.len() {
+            return Err(ModelError::Format(
+                model_logic::ModelFormatError::InvalidBounds,
+            ));
+        }
+        let model_config = optional_model_config(tables, &validated)?;
+        #[cfg(feature = "ot16-graph-walker")]
+        let schedule = match &model_config {
+            Some(cfg) => Some(
+                model_logic::resolve_schedule(tables, &validated.header, cfg.layer_count)
+                    .map_err(ModelError::Format)?,
+            ),
+            None => None,
+        };
+        #[cfg(feature = "phase9-real-quant")]
+        let mut weight_names = Vec::with_capacity(validated.tensors.len());
+        #[cfg(feature = "phase9-real-quant")]
+        for meta in &validated.tensors {
+            weight_names.push(
+                model_logic::tensor_name(tables, &validated.header, meta)
+                    .map_err(ModelError::Format)?
+                    .into(),
+            );
+        }
+        let mut weights: Vec<crate::ai::arena::SlotKey> = Vec::with_capacity(storages.len());
+        let mut weight_ids = Vec::with_capacity(storages.len());
+        for (meta, storage) in validated.tensors.iter().zip(storages) {
+            let desc = tensor_desc_from_meta(meta);
+            let found = match dedup_owner {
+                Some(owner) => share_or_adopt_weight(desc, storage, owner),
+                None => match Tensor::from_desc_and_storage(desc, storage) {
+                    Ok(tensor) => {
+                        let arc = Arc::new(tensor);
+                        let id = arc.id();
+                        Ok((
+                            crate::ai::arena::alloc(arc, crate::ai::arena::default_home()),
+                            id,
+                        ))
+                    }
+                    Err(e) => Err(ModelError::Tensor(e)),
+                },
+            };
+            match found {
+                Ok((key, id)) => {
+                    weights.push(key);
+                    weight_ids.push(id);
+                }
+                Err(e) => {
+                    for key in &weights {
+                        crate::ai::arena::release(*key);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Self {
+            weights,
+            weight_ids,
+            weight_metas: validated.tensors,
+            #[cfg(feature = "phase9-real-quant")]
+            weight_names,
+            nodes: validated.nodes,
+            ios: validated.ios,
+            node_count: validated.header.node_count,
+            input_count: validated.header.input_count,
+            output_count: validated.header.output_count,
+            value_count: validated.value_count,
+            model_config,
+            #[cfg(feature = "ot16-graph-walker")]
+            schedule,
+            provenance,
+            #[cfg(feature = "gguf")]
+            gguf_tensors: Vec::new(),
+        })
+    }
+
     /// OT-16: the resolved layer-kind schedule the walker executes (walker
     /// feature only). `None` when the model has no derivable config.
     #[cfg(feature = "ot16-graph-walker")]
@@ -478,6 +569,33 @@ fn share_or_allocate_weight(
     let id = arc.id();
     // Count-once accounting + registry entry first (needs the &Arc), then
     // the arena takes ownership, then the candidacy publishes the slot.
+    crate::ai::sharing::register_dedup_weight(&arc, owner, hash);
+    let key = crate::ai::arena::alloc(arc, crate::ai::arena::default_home());
+    crate::ai::sharing::publish_dedup_candidate(hash, key);
+    Ok((key, id))
+}
+
+/// OT-128 M1c: [`share_or_allocate_weight`] for a weight the streamed load
+/// already read into its own storage: a dedup hit shares the resident copy and
+/// drops (frees) the new storage; a miss adopts it.
+#[cfg(feature = "model-stream-load")]
+fn share_or_adopt_weight(
+    desc: TensorCreateDesc,
+    storage: tensor::HostTensorStorage,
+    owner: ProcessId,
+) -> Result<(crate::ai::arena::SlotKey, u64), ModelError> {
+    let hash = crate::ai::sharing::content_hash(storage.as_bytes());
+    if let Some((key, existing)) = crate::ai::sharing::dedup_probe(hash) {
+        let dtype = tensor::Dtype::from_abi(desc.dtype).map_err(ModelError::Tensor)?;
+        let shape = tensor::Shape::new(desc.rank, desc.dims).map_err(ModelError::Tensor)?;
+        if existing.dtype() == dtype && existing.shape() == shape && crate::ai::arena::retain(key) {
+            crate::ai::sharing::on_dedup_hit(existing.id(), owner);
+            return Ok((key, existing.id()));
+        }
+    }
+    let tensor = Tensor::from_desc_and_storage(desc, storage).map_err(ModelError::Tensor)?;
+    let arc = Arc::new(tensor);
+    let id = arc.id();
     crate::ai::sharing::register_dedup_weight(&arc, owner, hash);
     let key = crate::ai::arena::alloc(arc, crate::ai::arena::default_home());
     crate::ai::sharing::publish_dedup_candidate(hash, key);
