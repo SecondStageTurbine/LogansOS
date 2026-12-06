@@ -556,8 +556,26 @@ const GRANTS_OWED: &[SerialScriptStep] = &[
     step(b"GRANTS served view=pending waited=0", b"\x80donestall\n"),
     step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_G]),
     step(b"DESKTOP arthur done stall status=", &[PAUSE, HMP_SUPER_L]),
-    step(b"LOCK prompt=password", &[HMP_SUPER_G, PAUSE]),
-    step(b"LOCK prompt=password", P1),
+    // Super+G at the lock screen, then the password (P1) in the same step:
+    // the lock screen prompts once.
+    step(
+        b"LOCK prompt=password",
+        &[
+            HMP_SUPER_G,
+            PAUSE,
+            b'f',
+            b'i',
+            b'r',
+            b's',
+            b't',
+            b'-',
+            b'p',
+            b'a',
+            b's',
+            b's',
+            b'\n',
+        ],
+    ),
 ];
 
 /// `login_lock_park` (L2b): Arthur, launched from Home, takes `p`, then

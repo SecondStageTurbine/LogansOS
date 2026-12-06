@@ -620,6 +620,8 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
                 super::action_log::report();
                 super::permission::end_client();
             }
+            #[cfg(feature = "grants-owed-test")]
+            super::permission::end_client();
             #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
             end_arthur();
             libneo::sys_exit(0);
