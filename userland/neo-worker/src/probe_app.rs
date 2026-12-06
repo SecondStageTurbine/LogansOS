@@ -16,6 +16,13 @@
 //!   `PROBEAPP key code=C count=N`, redraws its count and commits.
 //! - **The session channel closing** (`EPIPE`): it exits 0.
 //!
+//! `probe-app-tick` (test only, OT-88 A1b step 6): a **`T`** on the session
+//! channel (the WM's pacing, sent while the probe app isn't in front and so
+//! parked in that receive) draws a new frame, commits it and logs
+//! `PROBEAPP frame n=N fnv1a64=H`, H the FNV-1a of every pixel's `0x00RRGGBB`
+//! as four little-endian bytes, row-major (the harness's capture digest). The
+//! sixth logs `PROBEAPP frames done n=6 fnv1a64=H`; later `T`s are ignored.
+//!
 //! `probe-app-exit-after-key` (test only): it exits 7 after its first key,
 //! for the per-client fault scenario. The WM-liveness modes (app-model THINK
 //! §2.3 items 7 and 8), test only:
@@ -195,6 +202,7 @@ pub fn run() -> i32 {
 
     let mut keys = 0u64;
     let mut turns = 0u64;
+    let mut ticks = 0u64;
     // Out of front (its focus answers EPERM) a client has nothing to receive
     // but the WM's `K`, so it parks in its session receive: the WM's `K` is a
     // try (A0k), which only lands on a parked receiver (app-model THINK §2.3
@@ -228,6 +236,24 @@ pub fn run() -> i32 {
                 turns += 1;
                 in_front = true;
                 log_count(b"PROBEAPP turn n=", turns, b" discarded=", discarded as u64);
+            }
+            1 if byte[0] == b'T' && cfg!(feature = "probe-app-tick") => {
+                if ticks < TICK_FRAMES {
+                    ticks += 1;
+                    if draw(pixels, keys, 1000 + ticks as u16).is_err() {
+                        return 39;
+                    }
+                    serial += 1;
+                    if commit(surface, buffer, identity, next_id(), serial).is_err() {
+                        return 40;
+                    }
+                    let what: &[u8] = if ticks == TICK_FRAMES {
+                        b"PROBEAPP frames done n="
+                    } else {
+                        b"PROBEAPP frame n="
+                    };
+                    log_fnv(what, ticks, fnv(pixels));
+                }
             }
             1 => return 33,
             EAGAIN => {}
@@ -295,6 +321,36 @@ pub fn run() -> i32 {
         }
         libneo::sys_sched_yield();
     }
+}
+
+/// `probe-app-tick`: how many frames the WM's `T`s draw.
+const TICK_FRAMES: u64 = 6;
+
+/// FNV-1a over each pixel's `0x00RRGGBB` as four little-endian bytes.
+fn fnv(pixels: &[u32]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &px in pixels {
+        for b in (px & 0x00FF_FFFF).to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn log_fnv(prefix: &[u8], n: u64, hash: u64) {
+    let mut line = [0u8; 80];
+    let mut len = prefix.len();
+    line[..len].copy_from_slice(prefix);
+    len += write_dec(&mut line[len..], n);
+    line[len..len + 9].copy_from_slice(b" fnv1a64=");
+    len += 9;
+    for i in 0..16 {
+        line[len + i] = b"0123456789abcdef"[((hash >> (60 - 4 * i)) & 0xF) as usize];
+    }
+    len += 16;
+    line[len] = b'\n';
+    log_line(&line[..len + 1]);
 }
 
 /// Sleep `ns` without spinning: a futex wait on a word nobody wakes, to its

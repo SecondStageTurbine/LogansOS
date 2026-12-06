@@ -625,6 +625,10 @@ const SCENARIO: &str = "desktop_windows_raise_boot";
 const SCENARIO: &str = "desktop_windows_move_boot";
 #[cfg(feature = "neo-test-desktop-windows-minimise-boot")]
 const SCENARIO: &str = "desktop_windows_minimise_boot";
+#[cfg(feature = "neo-test-desktop-windows-perf-boot")]
+const SCENARIO: &str = "desktop_windows_perf_boot";
+#[cfg(feature = "neo-test-desktop-windows-oracle-boot")]
+const SCENARIO: &str = "desktop_windows_oracle_boot";
 /// OT-61 L5: the first page in a LogansOS window.
 #[cfg(feature = "neo-test-desktop-browser-boot")]
 const SCENARIO: &str = "desktop_browser_boot";
@@ -748,6 +752,11 @@ const DESKTOP_PASS: &str = "desktop_apps_boot=ok view=home clients=arthur,probe_
 #[cfg(feature = "neo-test-desktop-windows-move-boot")]
 const DESKTOP_PASS: &str =
     "desktop_windows_move_boot=ok view=home clients=arthur,probe_app move=title_band_each apart=1";
+#[cfg(feature = "neo-test-desktop-windows-oracle-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_oracle_boot=ok view=home clients=arthur,probe_app minimised_commits=unpresented restored=fnv";
+#[cfg(feature = "neo-test-desktop-windows-perf-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_windows_perf_boot=ok view=home clients=arthur,probe_app drag=one_then_two_windows";
 #[cfg(feature = "neo-test-desktop-windows-minimise-boot")]
 const DESKTOP_PASS: &str = "desktop_windows_minimise_boot=ok view=home clients=arthur,terminal chip=minimise_restore focus=next_down";
 #[cfg(feature = "neo-test-desktop-windows-raise-boot")]

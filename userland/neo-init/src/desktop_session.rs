@@ -486,6 +486,10 @@ impl Scene {
         // never sleeps past it (and, locked, the lock screen gets its tick).
         #[cfg(feature = "login")]
         let deadline_ns = deadline_ns.min(lock::park_deadline_ns());
+        // A1b step 6 (test only): the tick pacing is a time too, every
+        // 500 ms (`apps::tick_others`).
+        #[cfg(feature = "windows-tick-test")]
+        let deadline_ns = deadline_ns.min(monotonic_ns().saturating_add(500_000_000));
         // A3p: Super+Tab latched this turn queues the next client for the
         // next turn's `apps::turns`; don't sleep on it.
         #[cfg(feature = "atrium-apps")]
@@ -3798,6 +3802,18 @@ fn commit(
             scene.win_open(ARTHUR, 0).map_err(Fault::Wm)?;
         }
         let region = scene.win_take(index, client, rect);
+        // A1b step 6 (test only): the presented-rect log the minimise leg
+        // reads (none while its window is minimised).
+        #[cfg(feature = "windows-tick-test")]
+        if index != ARTHUR {
+            Line::new()
+                .s(b"DESKTOP windows commit client=")
+                .n(index as u64)
+                .s(b" rects=")
+                .n(region.rects().len() as u64)
+                .s(b"\n")
+                .emit();
+        }
         #[cfg(feature = "desktop-busy")]
         let busy = if index == ARTHUR {
             scene.end_busy()
@@ -5409,6 +5425,8 @@ mod apps {
         // set) once it is unlocked, before the unlock's route goes back.
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
         scene.win_hold(super::lock::locking())?;
+        #[cfg(feature = "windows-tick-test")]
+        tick_others(apps);
         #[cfg(all(feature = "atrium-terminal", feature = "login"))]
         if super::lock::take_resumed() && apps.front != ARTHUR {
             resume_front(scene, apps, arthur_activator, arthur_pixels)?;
@@ -5669,6 +5687,10 @@ mod apps {
             // OT-88 F1b: Files' chip launches Files.
             #[cfg(feature = "atrium-files")]
             1 => Some(libneo::atrium_launch::MODULE_FILES),
+            // A1b step 6 (test only): Files' chip is the probe app's, so a
+            // chip can minimise it.
+            #[cfg(all(feature = "windows-tick-test", not(feature = "atrium-files")))]
+            1 => Some(MODULE_PROBE_APP),
             _ => None,
         }
     }
@@ -5822,6 +5844,27 @@ mod apps {
                 since: monotonic_ns(),
                 generation,
             });
+        }
+    }
+
+    /// A1b step 6 (test only): every 500 ms, a `T` to each client not in
+    /// front, a try that lands only on one parked in its session receive (a
+    /// busy client misses that tick). `probe-app-tick` commits on it.
+    #[cfg(feature = "windows-tick-test")]
+    fn tick_others(apps: &Apps) {
+        use core::sync::atomic::AtomicU64;
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = monotonic_ns();
+        if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 500_000_000 {
+            return;
+        }
+        LAST.store(now, Ordering::Relaxed);
+        for (slot, client) in apps.others.iter().enumerate() {
+            if let Some(client) = client
+                && slot + 1 != apps.front
+            {
+                let _ = libneo::sys_try_send(client.session, b"T");
+            }
         }
     }
 

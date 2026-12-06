@@ -102,6 +102,10 @@ atrium-apps = ["desktop-pointer", "neo-atrium/app-chips"]
 # window on screen at once, stacked, the focused one lit; commits presented by
 # each window's state. Off: A1a's one window at a time, bit for bit.
 atrium-windows = ["atrium-apps", "neo-atrium/windows"]
+# OT-88 A1b step 6 (test only): the WM paces a `T` to each client not in
+# front (every 500 ms; `probe-app-tick` commits on it), logs each app
+# commit's presented rects, and Files' chip is the probe app's.
+windows-tick-test = ["atrium-windows"]
 # OT-61 L5: the browser takes slot 2 of the client table (MODULE_BROWSER,
 # /modules/neo-browser), connected like the probe app.
 atrium-apps-browser = ["atrium-apps"]

@@ -287,6 +287,15 @@ const DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_win
 const DESKTOP_WINDOWS_MOVE_BOOT_END_REL: &str = "target/neo-test/desktop_windows_move_boot_end.ppm";
 const DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_windows_raise_boot.ppm";
+/// OT-88 A1b step 6: the probe app restored (its client rect is checked
+/// against its own last frame), and the end view.
+const DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_oracle_boot.ppm";
+const DESKTOP_WINDOWS_ORACLE_BOOT_END_REL: &str =
+    "target/neo-test/desktop_windows_oracle_boot_end.ppm";
+/// OT-88 A1b step 6: the perf witness's end view, not checked beyond its
+/// presence.
+const DESKTOP_WINDOWS_PERF_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_perf_boot.ppm";
 /// OT-88 A1b step 4: the terminal minimised (Arthur's window alone), then
 /// restored; the end view is Home, not checked beyond its presence.
 const DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL: &str =
@@ -1273,6 +1282,133 @@ const DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"PROBEAPP key code=4 count=1", &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
+/// OT-88 A1b step 6, `desktop_windows_perf_boot` (THINK §3.2): the same
+/// title-band drag of Arthur's window twice, with his window alone and then
+/// with the probe app's shown behind it. Each drag is 40 steps of 6 px right
+/// (measured: 216 px over 36 frames, then 240 px over 40; the clock's 10 ms
+/// tick makes a mean over a few frames meaningless). From the screen's
+/// centre (960, 540):
+/// - up 108, up 50, then left 50 and up 10 twice, to (860, 362) in Arthur's
+///   title band (674, 337, 656, 442: y 337..371); the drag moves him 216 px,
+///   to x 890;
+/// - `open probe app`: its window opens at (706, 369) over his, and the
+///   pointer at (1100, 362) is in his title band, above the probe's frame; a
+///   click raises him (consumed);
+/// - the same drag moves him to x 1130, the probe's window behind him.
+const DESKTOP_WINDOWS_PERF_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            0x14, 0x1c, 0x0b, 0x0b, 0x03, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, 0x04,
+        ],
+    ),
+    step(
+        b"DESKTOP windows moved client=0 frame=890,337",
+        b"open probe app\n",
+    ),
+    step(b"DESKTOP apps front client=1 via=launch", &[0x03, 0x04]),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[
+            HMP_PAUSE_1S,
+            0x03,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP windows moved client=0 frame=1130,337", b"again\n"),
+];
+/// One perf drag step: 6 px right.
+const PERF_STEP: u8 = 0x12;
+/// OT-88 A1b step 6, `desktop_windows_oracle_boot` (THINK §7: "a minimised
+/// app's commits are not presented"; the per-client FNV oracle). Test only,
+/// Files' chip is the probe app's, and the WM paces a `T` to it while it
+/// isn't in front (`probe-app-tick` commits a new frame on each):
+/// - `open probe app`: in front, its window over Arthur's;
+/// - a click on Files' chip minimises it; the WM's `T`s draw its six frames,
+///   each committed while minimised;
+/// - once the sixth is logged, a click on the chip restores it (captured:
+///   its client rect is its last frame);
+/// - Arthur's chip, and his `again` ends the session.
+const DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_FILES_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"PROBEAPP frames done n=6", &[HMP_PAUSE_1S, 0x03, 0x04]),
+    step(
+        b"DESKTOP windows restored client=1",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_ARTHUR_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP apps front client=0 via=chip", b"again\n"),
+];
 /// OT-88 A1b step 4, `desktop_windows_minimise_boot` (THINK §2.4, PM
 /// decision 2: the focused app's chip toggles minimise). Arthur's second line
 /// ends the session, so every switch is by a chip:
@@ -1542,7 +1678,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 67] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 69] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1737,6 +1873,26 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 67] = [
             b"again\n",
         )
     },
+    // Captured when the restore is logged (step 5).
+    DesktopScenario {
+        captures: &[(
+            5,
+            b"DESKTOP windows restored client=1",
+            DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_oracle_boot",
+            DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_ORACLE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    desktop(
+        "desktop_windows_perf_boot",
+        DESKTOP_WINDOWS_PERF_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_PERF_BOOT_CAPTURE_REL,
+        b"again\n",
+    ),
     // Captured with the terminal minimised (step 4), and when the restore
     // is logged (step 5).
     DesktopScenario {
@@ -5164,6 +5320,23 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 6: a minimised app's commits are not presented, and
+        // the restored window is the app's own last frame (FNV).
+        name: "desktop_windows_oracle_boot",
+        feature: "neo-test-desktop-windows-oracle-boot",
+        user_feature: Some("desktop-windows-oracle-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 6: the frame-time witness, two windows against one.
+        name: "desktop_windows_perf_boot",
+        feature: "neo-test-desktop-windows-perf-boot",
+        user_feature: Some("desktop-windows-perf-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10373,9 +10546,17 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-88 A1b: the same WM with every shown window on screen.
         Some("desktop-windows-two-boot-test")
         | Some("desktop-windows-raise-boot-test")
-        | Some("desktop-windows-move-boot-test") => {
+        | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test") => {
             vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
         }
+        // OT-88 A1b step 6: and the WM's tick pacing, the commit log and the
+        // probe app's chip.
+        Some("desktop-windows-oracle-boot-test") => vec![
+            "windows-tick-test",
+            "desktop-home-boot-test",
+            "desktop-park",
+        ],
         // OT-88 A1b step 4: and the terminal, whose chip toggles minimise.
         Some("desktop-windows-minimise-boot-test") => vec![
             "atrium-windows",
@@ -10568,9 +10749,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-windows-two-boot-test")
         | Some("desktop-windows-raise-boot-test")
         | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
         | Some("desktop-drag-cross-boot-test")
         | Some("desktop-drag-cross-control-boot-test") => vec!["probe-app"],
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
+        // OT-88 A1b step 6: the probe app draws a frame on each WM `T`.
+        Some("desktop-windows-oracle-boot-test") => vec!["probe-app-tick"],
         // L1a.3: the worker is the terminal (and, spawned by it with a stdio,
         // its test child).
         Some("desktop-terminal-shell-boot-test")
@@ -10767,6 +10951,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-windows-two-boot-test")
         | Some("desktop-windows-raise-boot-test")
         | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
+        | Some("desktop-windows-oracle-boot-test")
         | Some("desktop-apps-fault-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
@@ -24909,6 +25095,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_windows_move_boot" {
         windows_move_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_windows_oracle_boot" {
+        windows_oracle_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_perf_boot" {
+        windows_perf_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_windows_minimise_boot" {
         windows_minimise_checks(scenario, observed)?;
     }
@@ -31633,6 +31825,146 @@ fn check_arthur_boot_module_serial(
 /// moves by his, and they end apart. Every frame is the geometry's (the
 /// scenario's comment). The capture holds both windows whole: Arthur's frame
 /// at x 174..830 and the probe's at 1202..1858.
+/// OT-88 A1b step 6 (THINK §7): every commit the probe app made while its
+/// window was minimised presented no rect, and the restored window's client
+/// rect (714, 403, 640, 400: the cascade's second frame, by hand) is the
+/// probe app's own last frame, by its FNV.
+fn windows_oracle_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows minimised client=1",
+            "DESKTOP apps front client=0 via=minimise",
+            "PROBEAPP frame n=1 fnv1a64=",
+            "PROBEAPP frames done n=6 fnv1a64=",
+            "DESKTOP windows restored client=1",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP apps front client=0 via=chip",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 6: the probe app minimised, committing, then restored",
+    )?;
+    let serial = read_serial(observed)?;
+    let fail = |what: String| {
+        Err(format!(
+            "`{}`: {what}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let (Some(from), Some(to)) = (
+        serial.find("DESKTOP windows minimised client=1"),
+        serial.find("DESKTOP windows restored client=1"),
+    ) else {
+        return fail("no minimise, or no restore".into());
+    };
+    let commits: Vec<&str> = serial[from..to]
+        .lines()
+        .filter_map(|l| l.strip_prefix("DESKTOP windows commit client=1 rects="))
+        .collect();
+    if commits.len() != 6 || commits.iter().any(|n| *n != "0") {
+        return fail(format!(
+            "while minimised, the probe app's six commits must present no rect: {commits:?}"
+        ));
+    }
+    let Some(last) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBEAPP frames done n=6 fnv1a64="))
+        .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+    else {
+        return fail("no last-frame FNV".into());
+    };
+    let path = workspace_root().join(DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let Some((CAPTURE_W, CAPTURE_H, raster)) = ppm_raster(&bytes) else {
+        return fail(format!("{} is not a 1920x1080 capture", path.display()));
+    };
+    let shown = rect_fnv(raster, 714, 403, 640, 400);
+    if shown != last {
+        return fail(format!(
+            "the restored window shows FNV {shown:016x}, the probe app's last frame is {last:016x}"
+        ));
+    }
+    Ok(())
+}
+
+/// FNV-1a over a rect of a 1920x1080 capture, each pixel's `0x00RRGGBB` as
+/// four little-endian bytes, row-major (the clients' own frame digest).
+fn rect_fnv(raster: &[u8], x: usize, y: usize, w: usize, h: usize) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for row in y..y + h {
+        for col in x..x + w {
+            for b in rgb(raster, col, row).to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+/// OT-88 A1b step 6 (THINK §3.2): the frame-time ceiling of the same drag
+/// with two windows shown against one. A budget, not a tolerance: the mean
+/// drag frame with the probe app's window behind Arthur's is at most 1.5x
+/// the mean with his alone. Both means go to the job log.
+const WINDOWS_PERF_CEILING: (u64, u64) = (3, 2);
+
+fn windows_perf_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows moved client=0 frame=890,337,656,442",
+            "DESKTOP drag perf frames=",
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP windows raised client=0",
+            "DESKTOP windows moved client=0 frame=1130,337,656,442",
+            "DESKTOP drag perf frames=",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 6: the same drag with one window, then two",
+    )?;
+    let serial = read_serial(observed)?;
+    let means: Vec<(u64, u64)> = serial
+        .lines()
+        .filter_map(|l| l.strip_prefix("DESKTOP drag perf frames="))
+        .filter_map(|rest| {
+            let (frames, rest) = rest.split_once(' ')?;
+            let mean = rest.strip_prefix("frame_us_mean=")?.split(' ').next()?;
+            Some((frames.parse().ok()?, mean.parse().ok()?))
+        })
+        .collect();
+    let [(one_frames, one), (two_frames, two)] = means[..] else {
+        return Err(format!(
+            "`{}`: expected two drag perf lines, got {means:?}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    };
+    eprintln!(
+        "[xtask] {} drag frame_us_mean: one window {one} ({one_frames} frames), two windows {two} ({two_frames} frames), ceiling {}/{}x",
+        scenario.name, WINDOWS_PERF_CEILING.0, WINDOWS_PERF_CEILING.1
+    );
+    if one_frames == 0 || two_frames == 0 {
+        return Err(format!(
+            "`{}`: a drag with no frames measured ({one_frames}, {two_frames}); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    if two * WINDOWS_PERF_CEILING.1 > one * WINDOWS_PERF_CEILING.0 {
+        return Err(format!(
+            "`{}`: two windows' mean drag frame {two} us exceeds 1.5x one window's {one} us; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    Ok(())
+}
+
 /// OT-88 A1b step 4 `desktop_windows_minimise_boot` (THINK §2.4, §2.6): the
 /// focused terminal's chip minimises it and the focus falls to Arthur; the
 /// chip restores it on top, in front; Arthur's chip, and his line is `again`; one terminal is

@@ -1377,6 +1377,8 @@ neo-test-desktop-apps-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", 
 neo-test-desktop-windows-two-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 neo-test-desktop-windows-raise-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 neo-test-desktop-windows-move-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-perf-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-oracle-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 neo-test-desktop-windows-minimise-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 # OT-61 L5: the same session, with the browser (a real-std client,
 # /modules/neo-browser) as the client Arthur opens. browser-runtime: its
