@@ -13,11 +13,14 @@ use alloc::vec::Vec;
 
 use arthur_view_core::{Entry, Kind, Scope as ViewScope, VaultState, outcome};
 
+use crate::contrast::ratio;
 use crate::grants_panel::{
     Geometry, Row, RowKey, RowRef, Scope, Section, Slot, Vault, View, paint, revoke_target,
     rights_words, step,
 };
 use crate::layout::Rect;
+use crate::material::Mode as Material;
+use crate::scene::{LABEL_PRIMARY, LABEL_SECONDARY};
 
 const W: usize = 1920;
 const H: usize = 1080;
@@ -556,4 +559,108 @@ fn a_list_change_repaint_matches_a_full_paint() {
 fn geometry_refuses_what_would_overflow() {
     assert!(Geometry::new(Rect::new(usize::MAX - 100, 0, 1920, 1080)).is_none());
     assert!(Geometry::new(Rect::new(0, usize::MAX - 500, 1920, 1080)).is_none());
+}
+
+fn painted_in(v: &View<'_>, g: &Geometry, room: &[u32], clips: &[Rect]) -> Vec<u32> {
+    let mut dst = room.to_vec();
+    for &c in clips {
+        paint(&mut dst, W, SCREEN, room, W, v, g, c);
+    }
+    dst
+}
+
+fn rt_geometry() -> Geometry {
+    geometry().with_mode(Material::ReduceTransparency)
+}
+
+/// Reduce Transparency: wholly inside the panel, the pixels are the same
+/// over a white room and the busy one; in Glass they are not (the
+/// discriminator). Outside the frame the room is still untouched.
+#[test]
+fn reduce_transparency_panel_ignores_the_room() {
+    let lent = [NOTES];
+    let whenever = [BOOK, Row { cut: true, ..BOOK }];
+    let v = view(&lent, &whenever, Some(1));
+    let white = vec![0x00FF_FFFF; W * H];
+    let busy = room();
+    let g = rt_geometry();
+    let (a, b) = (
+        painted_in(&v, &g, &white, &[SCREEN]),
+        painted_in(&v, &g, &busy, &[SCREEN]),
+    );
+    let p = g.panel;
+    let inner = Rect::new(p.x + 20, p.y + 20, p.w - 40, p.h - 40);
+    for y in inner.y..inner.bottom() {
+        for x in inner.x..inner.right() {
+            let k = y * W + x;
+            assert_eq!(a[k], b[k], "({x},{y}) shows the room");
+        }
+    }
+    let frame = g.frame();
+    for y in (0..H).step_by(7) {
+        for x in (0..W).step_by(7) {
+            if !frame.contains(x, y) {
+                assert_eq!(b[y * W + x], busy[y * W + x], "({x},{y})");
+            }
+        }
+    }
+    let gg = geometry();
+    let (a, b) = (
+        painted_in(&v, &gg, &white, &[SCREEN]),
+        painted_in(&v, &gg, &busy, &[SCREEN]),
+    );
+    let k = 700 * W + 300;
+    assert_ne!(a[k], b[k], "glass should carry the room");
+}
+
+/// In Reduce Transparency every word sits on the panel or on the selected
+/// row's light. Each ground is sampled where no word or mark falls, and
+/// both text colours (a selected row carries both) clear 4.5:1 on each.
+#[test]
+fn reduce_transparency_text_contrast() {
+    let lent = [NOTES];
+    let whenever = [BOOK];
+    let g = rt_geometry();
+    // (520, 300) is on row 1's light, clear of its text and mark.
+    let (x, y) = (520, 300);
+    let lit = painted_in(&view(&lent, &whenever, Some(1)), &g, &room(), &[SCREEN])[y * W + x];
+    let plain = painted_in(&view(&lent, &whenever, None), &g, &room(), &[SCREEN])[y * W + x];
+    assert_ne!(lit, plain, "grounds not sampled");
+    for (name, ground) in [("panel", plain), ("lit row", lit)] {
+        for ink in [LABEL_PRIMARY, LABEL_SECONDARY] {
+            let r = ratio(ink, ground);
+            assert!(r >= 4.5, "{ink:06x} on {name} {ground:06x}: {r:.2}:1");
+        }
+    }
+}
+
+fn rt_transition(old: &View<'_>, new: &View<'_>) {
+    let busy = room();
+    let g = rt_geometry();
+    let mut dst = painted_in(old, &g, &busy, &[SCREEN]);
+    for r in g.damage(old, new) {
+        paint(&mut dst, W, SCREEN, &busy, W, new, &g, r);
+    }
+    assert!(
+        dst == painted_in(new, &g, &busy, &[SCREEN]),
+        "the damage repaint differs from a full paint"
+    );
+}
+
+#[test]
+fn reduce_transparency_damage_repaint_equals_a_full_paint() {
+    let lent = [NOTES];
+    let whenever = [BOOK, Row { cut: true, ..BOOK }];
+    let v = view(&lent, &whenever, Some(1));
+    let g = rt_geometry();
+    let busy = room();
+    let full = painted_in(&v, &g, &busy, &[SCREEN]);
+    let tiles: Vec<Rect> = (0..4)
+        .flat_map(|j| (0..4).map(move |i| Rect::new(i * 480, j * 270, 480, 270)))
+        .collect();
+    assert!(full == painted_in(&v, &g, &busy, &tiles), "tiled differs");
+    rt_transition(&view(&lent, &whenever, Some(0)), &v);
+    let one = [NOTES];
+    let cut = [Row { cut: true, ..NOTES }];
+    rt_transition(&view(&one, &[], None), &view(&cut, &[], None));
 }
