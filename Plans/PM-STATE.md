@@ -247,4 +247,4 @@ runs), #134, #150, #173, #115 (state to be checked).
 
 **C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (Chad's 572) and S4b, the #177
 follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (Atlas's 569), R14 (cleared),
-files-core handle model (Janus's 602), C2 (cleared), Seat J's session language (cleared).
+files-core handle model (Janus's 602), C2 (cleared), Seat J's session language (cleared), Seat N's AVX2 census (cleared).
