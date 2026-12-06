@@ -824,6 +824,23 @@ pub const fn strike(prev: u8, timed_out: bool) -> (u8, bool) {
     (next, next >= TIMEOUT_STRIKES)
 }
 
+/// Apply one transfer outcome to a controller's shared timeout count as a
+/// single atomic read-modify-write (review 646 on the timeout halt): two pipes
+/// timing out at once each add a strike, never both reading the same count.
+/// Returns whether this outcome made the controller reach the limit.
+pub fn strike_atomic(count: &core::sync::atomic::AtomicU8, timed_out: bool) -> bool {
+    use core::sync::atomic::Ordering;
+    let mut stop = false;
+    // The closure always returns Some, so this never fails; `stop` is from
+    // the attempt that was stored.
+    let _ = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+        let (next, s) = strike(prev, timed_out);
+        stop = s;
+        Some(next)
+    });
+    stop
+}
+
 /// Whether a running controller has failed: USBSTS.HSE (host system error,
 /// after which the controller halts itself) or HCHalted set while it should
 /// be running. The driver then stops it and drives nothing more on it.

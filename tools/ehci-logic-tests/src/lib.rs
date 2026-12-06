@@ -715,6 +715,59 @@ mod bring_up {
     }
 
     #[test]
+    fn concurrent_timeouts_each_count() {
+        // Review 646: two pipes on one controller timing out at once. With a
+        // separate load and store both could read 0 and store 1. With
+        // strike_atomic every timeout counts: from 0, two concurrent strikes
+        // always leave 2, and exactly one of three concurrent strikes reports
+        // reaching the limit. Repeated so a lost update would show.
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        for _ in 0..2000 {
+            let count = Arc::new(AtomicU8::new(0));
+            let barrier = Arc::new(Barrier::new(2));
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let (c, b) = (count.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        strike_atomic(&c, true)
+                    })
+                })
+                .collect();
+            for t in threads {
+                assert!(!t.join().unwrap());
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 2);
+        }
+        for _ in 0..2000 {
+            let count = Arc::new(AtomicU8::new(0));
+            let stops = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(3));
+            let threads: Vec<_> = (0..3)
+                .map(|_| {
+                    let (c, s, b) = (count.clone(), stops.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        if strike_atomic(&c, true) {
+                            s.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 3);
+            assert_eq!(stops.load(Ordering::SeqCst), 1);
+        }
+        // A retired transfer still resets the count.
+        let count = AtomicU8::new(2);
+        assert!(!strike_atomic(&count, false));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_retired_transfer_clears_the_timeout_run() {
         // Anything the controller retired (success, a stall, an error) shows
         // it is still processing: the run starts over.

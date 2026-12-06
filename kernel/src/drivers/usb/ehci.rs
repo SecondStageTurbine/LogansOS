@@ -243,10 +243,7 @@ static STRIKES: [AtomicU8; MAX_CONTROLLERS] = [const { AtomicU8::new(0) }; MAX_C
 /// `logic::TIMEOUT_STRIKES` timeouts stops the controller, the same way a
 /// host system error does. Returns whether the controller may still be driven.
 fn note_outcome(ctrl: usize, op: VirtAddr, timed_out: bool) -> bool {
-    let prev = STRIKES[ctrl].load(Ordering::SeqCst);
-    let (next, stop) = logic::strike(prev, timed_out);
-    STRIKES[ctrl].store(next, Ordering::SeqCst);
-    if stop {
+    if logic::strike_atomic(&STRIKES[ctrl], timed_out) {
         kill(ctrl, op, "transfers keep timing out");
         return false;
     }
@@ -257,20 +254,47 @@ fn note_outcome(ctrl: usize, op: VirtAddr, timed_out: bool) -> bool {
 /// across class drivers.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
 
-/// Stop controller `ctrl` for good: clear RS, ASE and PSE, confirm HCHalted
-/// (bounded), mark it dead. Its pages stay kept, so even an unconfirmed halt
-/// never frees memory it can reach.
+/// Each controller's PCI function, for clearing its bus mastering when it
+/// won't confirm a halt. A leaf lock: never held while taking another.
+static PCI_DEVS: Mutex<[Option<PciDeviceId>; MAX_CONTROLLERS]> =
+    Mutex::new([None; MAX_CONTROLLERS]);
+
+/// Controllers that were stopped but never confirmed HCHalted (review 646).
+static UNHALTED: [AtomicBool; MAX_CONTROLLERS] =
+    [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
+
+/// Stop controller `ctrl` for good. What "dead" guarantees:
+/// - nothing more is driven on it: every entry point refuses;
+/// - it masters no more DMA: either HCHalted is confirmed after RS, ASE and
+///   PSE are cleared, or, if it isn't, its PCI Bus Master Enable is cleared
+///   (and read back), so a controller that ignores RS can't fetch or write
+///   anything;
+/// - every page it was ever given stays allocated (`keep`), so even a
+///   controller that kept running until BME was cleared never reaches freed
+///   memory. Its requester's place in any IOMMU domain is not changed here.
 fn kill(ctrl: usize, op: VirtAddr, why: &str) {
     let _cmd = CMD_LOCK.lock();
     if DEAD[ctrl].swap(true, Ordering::SeqCst) {
         return;
     }
     let halted = logic::stop(&mut Mmio(op));
+    let bme = if halted {
+        "kept"
+    } else {
+        UNHALTED[ctrl].store(true, Ordering::SeqCst);
+        let dev = PCI_DEVS.lock()[ctrl];
+        match dev.map(pci::disable_bus_mastering) {
+            Some(true) => "cleared",
+            Some(false) => "stuck",
+            None => "unknown",
+        }
+    };
     crate::serial_println!(
-        "ehci: controller {} stopped ({}): halted={} sts={:#x} - not driven",
+        "ehci: controller {} stopped ({}): halted={} bme={} sts={:#x} - not driven",
         ctrl,
         why,
         halted,
+        bme,
         mmio_read32(op, logic::OP_USBSTS)
     );
 }
@@ -450,6 +474,13 @@ pub fn note_timeout(ctrl: usize) -> bool {
     note_outcome(ctrl, op, true)
 }
 
+/// Whether controller `ctrl` was stopped without a confirmed halt (the
+/// `usb_ehci_hs` scenario: its strike leg expects a confirmed halt).
+#[cfg(feature = "neo-test")]
+pub fn unhalted(ctrl: usize) -> bool {
+    UNHALTED[ctrl].load(Ordering::SeqCst)
+}
+
 /// Controllers the isolation state refused (the `usb_ehci_iommu` scenario).
 #[cfg(feature = "neo-test")]
 pub fn refused() -> usize {
@@ -611,6 +642,7 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
     });
     let index = list.len() - 1;
     drop(list);
+    PCI_DEVS.lock()[index] = Some(dev);
     crate::serial_println!(
         "ehci: controller {} running ports={} frame_list=dummy-qh(all 1024)",
         index,

@@ -737,6 +737,24 @@ pub fn enable_memory_and_bus_mastering(dev: Device) {
     );
 }
 
+/// Clear Bus Master Enable (memory and I/O decode untouched) and read it back.
+/// Returns whether bus mastering now reads 0. For a controller that failed
+/// and wouldn't confirm its halt (EHCI, review 646): with BME clear it can no
+/// longer master any cycle, whatever its schedule still holds.
+#[cfg(feature = "usb-ehci")]
+pub fn disable_bus_mastering(dev: Device) -> bool {
+    const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+    let command = config_read_u16(dev.bus, dev.device, dev.function, 0x04);
+    config_write_u16(
+        dev.bus,
+        dev.device,
+        dev.function,
+        0x04,
+        command & !PCI_COMMAND_BUS_MASTER,
+    );
+    config_read_u16(dev.bus, dev.device, dev.function, 0x04) & PCI_COMMAND_BUS_MASTER == 0
+}
+
 /// Enable I/O + memory decode **without** granting bus-master (DMA) rights.
 ///
 /// The split half of [`enable_memory_and_bus_mastering`], for a driver that
