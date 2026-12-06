@@ -690,7 +690,7 @@ pub mod editor {
         EditorNotFound = "Not found", "No se encontró";
         EditorMixedEndings = "Mixed line endings: saving will use LF",
             "Finales de línea mixtos: al guardar se usará LF";
-        EditorHistoryTrimmed = "Undo history trimmed", "Historial de deshacer recortado";
+        EditorHistoryTrimmed = "Undo history trimmed", "Se redujo el historial de deshacer";
         EditorClipboardLater = "Cut, copy and paste aren't available yet",
             "Cortar, copiar y pegar aún no están disponibles";
         /// The status line's right end: the line, then the column.
