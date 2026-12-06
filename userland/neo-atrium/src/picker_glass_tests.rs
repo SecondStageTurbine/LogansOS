@@ -8,6 +8,7 @@ use picker_core::{Input, Kind, Mode, Outcome, Picker};
 
 use crate::contrast::ratio;
 use crate::layout::Rect;
+use crate::material::Mode as Material;
 use crate::picker_glass::*;
 use crate::scene::{LABEL_PRIMARY, LABEL_SECONDARY};
 
@@ -440,25 +441,111 @@ fn every_text_pixel_background_meets_4_5_to_1() {
     ];
     for (room_name, room) in &rooms {
         for (view_name, v) in &views {
-            let g = Geometry::new(SCREEN, v.standing.is_some()).unwrap();
-            let mut ground = alloc::vec![0u32; SCREEN.w * SCREEN.h];
-            paint_ground(&mut ground, SCREEN.w, SCREEN, room, SCREEN.w, v, &g, SCREEN);
-            for l in lines(v, &g) {
-                let b = l.ink_box().intersect(&g.panel);
-                assert!(!b.is_empty(), "{view_name}: `{}` has no box", l.text);
-                let mut worst = f64::INFINITY;
-                for y in b.y..b.bottom() {
-                    for x in b.x..b.right() {
-                        worst = worst.min(ratio(l.color, ground[y * SCREEN.w + x]));
+            for mode in [Material::Glass, Material::ReduceTransparency] {
+                let g = Geometry::new(SCREEN, v.standing.is_some())
+                    .unwrap()
+                    .with_mode(mode);
+                let mut ground = alloc::vec![0u32; SCREEN.w * SCREEN.h];
+                paint_ground(&mut ground, SCREEN.w, SCREEN, room, SCREEN.w, v, &g, SCREEN);
+                for l in lines(v, &g) {
+                    let b = l.ink_box().intersect(&g.panel);
+                    assert!(!b.is_empty(), "{view_name}: `{}` has no box", l.text);
+                    let mut worst = f64::INFINITY;
+                    for y in b.y..b.bottom() {
+                        for x in b.x..b.right() {
+                            worst = worst.min(ratio(l.color, ground[y * SCREEN.w + x]));
+                        }
                     }
+                    assert!(
+                        worst >= 4.5,
+                        "{room_name} room, {view_name}, {mode:?}: `{}` at {worst:.2}:1",
+                        l.text
+                    );
                 }
-                assert!(
-                    worst >= 4.5,
-                    "{room_name} room, {view_name}: `{}` at {worst:.2}:1",
-                    l.text
-                );
             }
         }
+    }
+}
+
+/// I4: in Reduce Transparency the panel is opaque: wholly inside it, the
+/// pixels are the same over any room (nothing of the room shows through),
+/// while off the panel the room is still dimmed as in Glass.
+#[test]
+fn reduce_transparency_panel_ignores_the_room() {
+    let mut p = picker(&["a.txt", "b.txt", "c.txt"], "b.txt");
+    p.input(Input::ToggleStanding);
+    let v = View::new(&p, "b.txt");
+    let g = Geometry::new(SCREEN, true)
+        .unwrap()
+        .with_mode(Material::ReduceTransparency);
+    let paint_over = |room: &[u32]| {
+        let mut out = alloc::vec![0u32; SCREEN.w * SCREEN.h];
+        paint(&mut out, SCREEN.w, SCREEN, room, SCREEN.w, &v, &g, SCREEN);
+        out
+    };
+    let white = paint_over(&alloc::vec![0x00FF_FFFF; SCREEN.w * SCREEN.h]);
+    let busy = paint_over(&busy_room());
+    let inner = Rect::new(
+        g.panel.x + 20,
+        g.panel.y + 20,
+        g.panel.w - 40,
+        g.panel.h - 40,
+    );
+    for y in inner.y..inner.bottom() {
+        for x in inner.x..inner.right() {
+            let k = y * SCREEN.w + x;
+            assert_eq!(white[k], busy[k], "({x},{y}) shows the room");
+        }
+    }
+    // Glass, by contrast, carries the room into the panel.
+    let gg = g.with_mode(Material::Glass);
+    let mut a = alloc::vec![0u32; SCREEN.w * SCREEN.h];
+    let mut b = a.clone();
+    let white_room = alloc::vec![0x00FF_FFFF; SCREEN.w * SCREEN.h];
+    paint(
+        &mut a,
+        SCREEN.w,
+        SCREEN,
+        &white_room,
+        SCREEN.w,
+        &v,
+        &gg,
+        SCREEN,
+    );
+    paint(
+        &mut b,
+        SCREEN.w,
+        SCREEN,
+        &busy_room(),
+        SCREEN.w,
+        &v,
+        &gg,
+        SCREEN,
+    );
+    let k = (inner.y + 5) * SCREEN.w + inner.x + 5;
+    assert_ne!(a[k], b[k], "the discriminator: Glass shows the room");
+    // Off the frame, both modes dim the room the same way.
+    for (x, y) in [(5, 5), (SCREEN.w - 5, SCREEN.h - 5)] {
+        let k = y * SCREEN.w + x;
+        assert_eq!(white[k], a[k]);
+    }
+}
+
+/// A damage repaint equals a full paint in Reduce Transparency too.
+#[test]
+fn reduce_transparency_damage_repaint_equals_a_full_paint() {
+    let room = busy_room();
+    let p = picker(&["a.txt", "b.txt", "c.txt", "d.txt"], "b.txt");
+    let v = View::new(&p, "b.txt");
+    let g = Geometry::new(SCREEN, true)
+        .unwrap()
+        .with_mode(Material::ReduceTransparency);
+    let mut full = alloc::vec![0u32; SCREEN.w * SCREEN.h];
+    paint(&mut full, SCREEN.w, SCREEN, &room, SCREEN.w, &v, &g, SCREEN);
+    for clip in [g.row(1).unwrap(), g.standing(), g.frame()] {
+        let mut part = full.clone();
+        paint(&mut part, SCREEN.w, SCREEN, &room, SCREEN.w, &v, &g, clip);
+        assert_eq!(part, full, "clip {clip:?}");
     }
 }
 

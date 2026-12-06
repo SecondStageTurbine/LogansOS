@@ -40,7 +40,7 @@ use picker_core::{Input, Picker};
 
 use crate::blur::blur_region;
 use crate::layout::Rect;
-use crate::material::{ELECTRIC_BLUE, RT_PANEL, glass};
+use crate::material::{ELECTRIC_BLUE, Mode, RT_PANEL, glass};
 use crate::scene::{LABEL_PRIMARY, LABEL_SECONDARY};
 use crate::shape::RoundRect;
 use crate::wide::{Wide, dither, mix, widen};
@@ -244,6 +244,9 @@ pub fn click(view: &View, hit: Hit) -> Vec<Input> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Geometry {
     pub panel: Rect,
+    /// The session's material: frosted glass, or Reduce Transparency's
+    /// opaque panel (no blur, nothing of the room under the panel).
+    pub mode: Mode,
 }
 
 /// The panel's height for a view with `standing` offered.
@@ -272,7 +275,14 @@ impl Geometry {
         y.checked_add(h + HALO_OUT + 1)?;
         Some(Self {
             panel: Rect::new(x, y, PANEL_W, h),
+            mode: Mode::Glass,
         })
+    }
+
+    /// The same panel in `mode` (the session's Reduce Transparency setting).
+    pub const fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// The panel with its halo.
@@ -411,7 +421,9 @@ pub fn paint_ground(
     let box_ring = Ring::new(boxed.clone());
     let checked = view.standing == Some(true);
     let glassed = p.intersect(&clip);
-    let blurred = (!glassed.is_empty()).then(|| {
+    // Reduce Transparency: the panel is opaque, so no blur is made.
+    let opaque = g.mode == Mode::ReduceTransparency;
+    let blurred = (!glassed.is_empty() && !opaque).then(|| {
         blur_region(
             dimmed,
             screen.w,
@@ -427,15 +439,15 @@ pub fn paint_ground(
             let below = dimmed(x, y);
             let mut out = below;
             let cov = panel.coverage(x, y);
-            if cov > 0
-                && let Some(b) = &blurred
-                && glassed.contains(x, y)
-            {
-                let mut px = mix(
-                    widen(RT_PANEL),
-                    glass(b.at(x, y), FROST, VIBRANCY, ELECTRIC_BLUE),
-                    DEEPEN_C,
-                );
+            if cov > 0 && glassed.contains(x, y) && (opaque || blurred.is_some()) {
+                let mut px = match &blurred {
+                    Some(b) => mix(
+                        widen(RT_PANEL),
+                        glass(b.at(x, y), FROST, VIBRANCY, ELECTRIC_BLUE),
+                        DEEPEN_C,
+                    ),
+                    None => widen(RT_PANEL),
+                };
                 if let Some(l) = &lit {
                     px = mix(blue, px, l.coverage(x, y) * LIT_C / 255);
                 }
