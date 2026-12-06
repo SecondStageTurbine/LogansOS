@@ -460,6 +460,8 @@ upstream, so the AI-contribution policies don't apply.
 3. Rebase onto I1a and I1b once they land (§5, item 5). Then the WM: frames per client, the cascade, `shown` by state, raise and focus, the pointer `Ctx` per press, grabs by
    `(client, gen)`, the chip toggle (§2.3-2.6).
 4. The scenarios, then the kill-switch check over every desktop scenario.
+   **The wiring review checks one carried item** (Janus, relay 643): every caller of `Windows::plan` passes the real
+   screen rect (`geo.screen`), not the work area, so the base is composed past the work area and nothing past the screen.
 5. The A3p long-message comment fix (`4e672f894`) rides on this branch, since it edits the same file.
 
 **Size:** a moderate-to-high scene change, with an expected two to three scenario cycles for the compose and drag
