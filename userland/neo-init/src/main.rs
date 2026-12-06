@@ -130,6 +130,8 @@ mod desktop_session;
     feature = "product-integration"
 ))]
 mod dw1_desktop_wm;
+#[cfg(feature = "wm-stack-watermark")]
+mod stack_watermark;
 
 use alloc::vec::Vec;
 
@@ -168,6 +170,8 @@ const KILL_STALE_WRONG: &[u8] = b"[ neo-init ] BUG: sys_kill on stale did NOT re
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    #[cfg(feature = "wm-stack-watermark")]
+    stack_watermark::paint();
     let code = run_selected_scenario();
     sys_exit(code);
 }

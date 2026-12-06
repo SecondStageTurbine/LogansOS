@@ -2234,7 +2234,44 @@ fn terminal_lock_checks(scenario: TestScenario, observed: &ObservedTest) -> Resu
             "LOCK boot test done",
         ],
         "L1a.3: what is typed while the session is locked never reaches the terminal or its child; the unlock gives the terminal its turn back",
-    )
+    )?;
+    if scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO {
+        wm_stack_checks(scenario, observed)?;
+    }
+    Ok(())
+}
+
+/// The WM's stack is 64 KiB (`kernel/src/sched/process.rs`). Its debug
+/// build's session loop once took ~49 KiB of it, and a client ending in a
+/// login session overflowed it (the dev profile now builds neo-init at
+/// opt-level 1). This boot's high-water must leave at least 16 KiB.
+const WM_STACK_MARGIN_BYTES: u64 = 48 * 1024;
+
+fn wm_stack_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let serial = read_serial(observed)?;
+    let Some(used) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("WM stack high-water bytes="))
+        .and_then(|n| n.trim().parse::<u64>().ok())
+    else {
+        return Err(format!(
+            "`{}`: no `WM stack high-water bytes=` line; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    };
+    eprintln!(
+        "[xtask] {}: WM stack high-water {used} bytes (margin {WM_STACK_MARGIN_BYTES})",
+        scenario.name
+    );
+    if used > WM_STACK_MARGIN_BYTES {
+        return Err(format!(
+            "`{}`: the WM's stack reached {used} bytes of its 64 KiB, above the {WM_STACK_MARGIN_BYTES}-byte margin; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    Ok(())
 }
 
 /// A2 (Muse, #98): no client is signalled as the session locks or while it
