@@ -32662,6 +32662,52 @@ mod tests {
         assert!(!session.contains("arthur-clock"), "{session}");
     }
 
+    /// OT-127 I1a (Chad, relay 612): the WM reads the kernel's SAK latch only
+    /// in `desktop_session.rs`'s `sak_latch` module, whose take notes the bits
+    /// to every reader (the lock, the grants request). A direct read anywhere
+    /// else in `neo-init` could swallow a chord the others need.
+    #[test]
+    fn neo_init_sak_latch_reads_only_in_sak_latch() {
+        fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).expect("read neo-init src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../userland/neo-init/src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        let session_path = root.join("desktop_session.rs");
+        let mut inside = 0;
+        for path in &files {
+            let src = fs::read_to_string(path).expect("read source");
+            let module = if *path == session_path {
+                let start = src.find("\nmod sak_latch {").expect("the sak_latch module");
+                let end = start + src[start..].find("\n}\n").expect("sak_latch's end");
+                Some(start..end)
+            } else {
+                None
+            };
+            for (at, _) in src.match_indices("sys_input_sak_take") {
+                let line_start = src[..at].rfind('\n').map_or(0, |n| n + 1);
+                if src[line_start..at].trim_start().starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    module.as_ref().is_some_and(|m| m.contains(&at)),
+                    "{}: a direct SAK latch read outside `sak_latch` (byte {at})",
+                    path.display()
+                );
+                inside += 1;
+            }
+        }
+        assert!(inside >= 1, "no latch read found in `sak_latch`");
+    }
+
     /// App icons (J.c., 2026-10-29): the product image's WM, which image A
     /// builds too (through `build_product_image_user`), draws the Spine
     /// chips' icons.
