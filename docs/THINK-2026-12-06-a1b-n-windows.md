@@ -317,19 +317,20 @@ the feature off is a failure, not a rebaseline.
 
 **As built: the rebaselined-hash list is empty.**
 
-*Feature off.* All 50 `desktop_*` scenarios were swept without `atrium-windows`, at the step-6 head `663bde923`
-and at the base `85f9810fe`, with both runs local under QEMU:
-- all 50 pass on both runs, and the sweep writes 56 captures;
-- 55 of the 56 sha256 values are identical;
-- the odd one was `desktop_apps_grab_boot.ppm`, which differed once at the head (`44492435…` against `ba11d79e…`).
-  Four reruns (two at the base, two at the head) all gave `ba11d79e…`, so the head commit doesn't change it. The one
-  differing frame was a capture-timing variance. Its file was overwritten before it could be diffed, so the
-  differing pixels are unknown.
+*Feature off.* All 50 `desktop_*` scenarios were swept without `atrium-windows` at `6cbb98875`, the head the
+relay 678 review cleared. That head includes the relay 668 fixes and neo-init's dev `opt-level = 1`. The sweep ran
+locally under QEMU:
+- all 50 pass;
+- the sweep writes 56 captures, and all 56 sha256 values are identical to the base `85f9810fe`'s.
+
+An earlier sweep, at the step-6 head `663bde923`, also passed 50 of 50. One of its captures,
+`desktop_apps_grab_boot.ppm`, differed once there. Four reruns, two at each commit, all matched the base, so it was
+capture-timing variance; the sweep at `6cbb98875` doesn't show it.
 
 *Feature on.* No existing capture changes. The existing scenarios don't build `atrium-windows`, and no scenario
 pins a whole-frame hash. The captures under the feature are all new, so none has an earlier hash to replace. Each
 is checked by its logs and, where the leg asks for it, an FNV over a client rect:
-- `desktop_windows_two_boot`;
+- `desktop_windows_two_boot` and `_end`;
 - `desktop_windows_raise_boot`;
 - `desktop_windows_move_boot` and `_end`;
 - `desktop_windows_minimise_boot`, `_restored` and `_end`;
@@ -338,7 +339,7 @@ is checked by its logs and, where the leg asks for it, an FNV over a client rect
 - `desktop_windows_drag_death_boot`;
 - `desktop_windows_arthur_hang_boot`.
 
-`login_windows_lock` checks its serial log only. Image A doesn't turn the feature on in this branch, so no product
+`login_windows_lock` and `login_windows_open_with_lock` check their serial logs only. Image A doesn't turn the feature on in this branch, so no product
 capture changes either.
 
 ### 3.5 Moving windows by the title band, in A1b
