@@ -1335,6 +1335,11 @@ impl ScheduleEntries<'_> {
 /// OT-128: [`resolve_schedule`] without allocating: the same validation of
 /// the table (or of the synthesized schedule's length), with each entry read
 /// on demand by [`ScheduleEntries::get`].
+///
+/// Validation is lazy: an unknown layer kind is found only when its entry is
+/// read. A caller that must refuse a malformed schedule before acting on it
+/// reads every entry first. The decode reserve does: `gdn_expected` visits
+/// every entry to count the GDN layers before it allocates anything.
 #[allow(dead_code)] // the reserve (feature-gated) and the host KATs
 pub fn schedule_entries<'a>(
     bytes: &'a [u8],
