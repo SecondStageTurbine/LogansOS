@@ -171,6 +171,10 @@ pub struct BaseScene {
     /// flip it, so one build compares the two.
     #[cfg(all(feature = "app-chips", any(test, feature = "app-hues")))]
     app_hued: bool,
+    /// Test only: the app chips without their icons and names, so the
+    /// rendered-contrast KATs can read the ground under them.
+    #[cfg(all(test, feature = "app-chips", feature = "app-icons"))]
+    bare_chips: bool,
     #[cfg(feature = "app-chips")]
     arthur_background: bool,
     /// A2: the app chips are on the Spine (off by default, which is today's
@@ -405,6 +409,8 @@ impl BaseScene {
             app_note: [false; crate::layout::APP_CHIPS],
             #[cfg(all(feature = "app-chips", any(test, feature = "app-hues")))]
             app_hued: cfg!(feature = "app-hues"),
+            #[cfg(all(test, feature = "app-chips", feature = "app-icons"))]
+            bare_chips: false,
             #[cfg(feature = "app-chips")]
             arthur_background: false,
             #[cfg(feature = "app-chips")]
@@ -697,6 +703,19 @@ impl BaseScene {
     #[cfg(feature = "app-chips")]
     pub fn app_look(&self, app: usize) -> ChipLook {
         self.app_look.get(app).copied().unwrap_or_default()
+    }
+
+    /// Test only: paint the app chips without icons and names.
+    #[cfg(all(test, feature = "app-chips", feature = "app-icons"))]
+    pub(crate) fn set_bare_chips(&mut self, on: bool) {
+        self.bare_chips = on;
+    }
+
+    /// Test only: app chip `i`'s inner shape's coverage at `(x, y)` (255:
+    /// wholly inside the chip, clear of its hairline).
+    #[cfg(all(test, feature = "app-chips", feature = "app-icons"))]
+    pub(crate) fn app_inner_coverage(&self, i: usize, x: usize, y: usize) -> u32 {
+        self.app_inner[i].coverage(x, y)
     }
 
     /// OT-127 I4: whether the app chips' icons carry each app's hue.
@@ -1343,6 +1362,10 @@ impl BaseScene {
                 #[cfg(not(any(test, feature = "app-hues")))]
                 let app_icons = &crate::icons::APPS;
                 for (i, blob) in app_icons.iter().enumerate() {
+                    #[cfg(test)]
+                    if self.bare_chips {
+                        break;
+                    }
                     crate::icons::paint(
                         dst,
                         stride,
@@ -1411,6 +1434,10 @@ impl BaseScene {
             .enumerate()
         {
             let clip_i = to(app_labels[i]);
+            #[cfg(all(test, feature = "app-icons"))]
+            if self.bare_chips {
+                continue;
+            }
             if !clip_i.is_empty() {
                 let name = if self.app_note[i] { "Not yet" } else { name };
                 chip_text(&mut canvas, &mut font, l.app_chip[i], letter, name, clip_i);

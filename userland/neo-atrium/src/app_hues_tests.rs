@@ -86,44 +86,79 @@ mod rendered {
         }
     }
 
-    /// Where an icon's accent is solid, the painted pixel is the app's hue
-    /// exactly; it reaches 3:1 against every ground pixel of its chip
-    /// (sampled in the icon's box, clear of ink; WCAG 1.4.11); and the chip's
-    /// name colour, `LABEL_SECONDARY`, reaches 4.5:1 on that same ground
-    /// (WCAG 1.4.3). The name is unchanged by the hue
-    /// (`hues_change_only_the_icon_ink`).
+    /// The name's ink box on app chip `i`: Inter at 10 px, centred, on the
+    /// chip's name baseline (as `scene::chip_text` draws it), from a full em
+    /// above the baseline to the descenders, cut to the chip's label box.
+    fn name_box(s: &BaseScene, i: usize, name: &str) -> crate::layout::Rect {
+        let font = neo_text::Font::from_bytes(neo_text::fonts::INTER_REGULAR).unwrap();
+        let w = neo_text::layout::measure(&font, 10.0, name);
+        let chip = s.layout.app_chip[i];
+        let cx = chip.x as f32 + chip.w as f32 / 2.0;
+        let x0 = (cx - w / 2.0).floor() as usize - 1;
+        let base = chip.y + NAME_BASELINE;
+        crate::layout::Rect::new(x0, base - 10, w.ceil() as usize + 3, 14)
+            .intersect(&s.layout.app_label[i])
+    }
+
+    /// Atlas's relay 569 item 4, and 620's coverage: where an icon's accent
+    /// is solid, the painted pixel is the app's hue exactly; it reaches 3:1
+    /// against every ground pixel of its chip (wholly inside the chip's
+    /// hairline, not the running dot; WCAG 1.4.11); and the chip's name
+    /// colour, `LABEL_SECONDARY`, reaches 4.5:1 against every ground pixel
+    /// under the name's ink box (WCAG 1.4.3). The ground is the same scene
+    /// painted with bare chips (no icons, no names). The name is unchanged
+    /// by the hue (`hues_change_only_the_icon_ink`).
     #[test]
     fn painted_accents_are_the_hue_and_show_on_the_chip() {
         for mode in [Mode::Glass, Mode::ReduceTransparency] {
             for look in LOOKS {
                 let s = scene(mode, look, true);
                 let out = paint(&s);
+                let mut bare = scene(mode, look, true);
+                bare.set_bare_chips(true);
+                let ground = paint(&bare);
                 for (i, app) in APP_CHIP_APPS.into_iter().enumerate() {
                     let h = hue(app);
                     let rgb = [(h >> 16) as u8, (h >> 8) as u8, h as u8];
-                    let (mut solid, mut worst_accent, mut worst_name) =
-                        (0, f64::INFINITY, f64::INFINITY);
+                    let mut solid = 0;
                     let at = rect(s.layout.app_chip[i]);
-                    // The ground is sampled above the name's ink (10 px
-                    // Inter: its tallest glyphs rise about 8 px above the
-                    // baseline), which the icon box's last rows overlap.
-                    let name_top = s.layout.app_chip[i].y + NAME_BASELINE - 12;
                     for y in at.y..at.bottom() {
                         for x in at.x..at.right() {
-                            let Some(p) = blob_px(&s, i, x, y) else {
-                                continue;
-                            };
-                            let px = out[y * 1280 + x];
-                            if p[3] == 255 && p[..3] == rgb {
-                                assert_eq!(px, h, "{mode:?} {look:?} {app:?} ({x},{y})");
+                            if let Some(p) = blob_px(&s, i, x, y)
+                                && p[3] == 255
+                                && p[..3] == rgb
+                            {
+                                assert_eq!(out[y * 1280 + x], h, "{mode:?} {look:?} {app:?}");
                                 solid += 1;
-                            } else if p[3] == 0 && y < name_top {
-                                worst_accent = worst_accent.min(ratio(h, px));
-                                worst_name = worst_name.min(ratio(LABEL_SECONDARY, px));
                             }
                         }
                     }
                     assert!(solid > 0, "{mode:?} {look:?} {app:?}: no solid accent");
+                    let chip = s.layout.app_chip[i];
+                    let dot = s.layout.app_dot[i];
+                    let mut worst_accent = f64::INFINITY;
+                    let mut grounds = 0;
+                    for y in chip.y..chip.bottom() {
+                        for x in chip.x..chip.right() {
+                            if s.app_inner_coverage(i, x, y) < 255 || dot.contains(x, y) {
+                                continue;
+                            }
+                            worst_accent = worst_accent.min(ratio(h, ground[y * 1280 + x]));
+                            grounds += 1;
+                        }
+                    }
+                    let n = name_box(&s, i, crate::app_hues::name(app));
+                    assert!(grounds > 1000 && !n.is_empty(), "{app:?}: {grounds} {n:?}");
+                    let (mut worst_name, mut inked) = (f64::INFINITY, 0);
+                    for y in n.y..n.bottom() {
+                        for x in n.x..n.right() {
+                            let k = y * 1280 + x;
+                            worst_name = worst_name.min(ratio(LABEL_SECONDARY, ground[k]));
+                            inked += usize::from(out[k] != ground[k]);
+                        }
+                    }
+                    // The box is on the name: the name's ink is in it.
+                    assert!(inked > 20, "{app:?}: name box off the name ({inked})");
                     assert!(
                         worst_accent >= 3.0,
                         "{mode:?} {look:?} {app:?}: accent {worst_accent:.2}:1"
