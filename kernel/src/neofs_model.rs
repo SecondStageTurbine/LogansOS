@@ -107,6 +107,25 @@ pub fn load(
         crate::fs::open_root_temporary(path, crate::fs::OPEN_ROOT_TEMPORARY, FileRights::READ)
             .map_err(crate::arch::x86_64::syscall::vfs_errno)?;
     let checked = check(&file, path, pin)?;
+    // OT-128 M1c: stream each tensor into its own block (the caller runs this
+    // with interrupts on); a source that can't be streamed is read whole.
+    #[cfg(feature = "model-stream-load")]
+    match crate::ai::model_stream::load(&file, file.provenance_snapshot(), Some(owner)) {
+        crate::ai::model_stream::Streamed::Loaded(model) => {
+            recheck(&file, path, checked)?;
+            serial_println!("NEOFSMODEL loaded path={} streamed=1", path);
+            return Ok(*model);
+        }
+        crate::ai::model_stream::Streamed::Refused(e) => {
+            serial_println!(
+                "NEOFSMODEL load_failed path={} streamed=1 errno={}",
+                path,
+                e
+            );
+            return Err(e);
+        }
+        crate::ai::model_stream::Streamed::NotStreamable => {}
+    }
     let bytes = crate::arch::x86_64::syscall::read_model_file(&file)?;
     recheck(&file, path, checked)?;
     let provenance = file.provenance_snapshot();

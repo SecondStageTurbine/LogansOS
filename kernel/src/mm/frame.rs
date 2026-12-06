@@ -913,7 +913,6 @@ unsafe impl FrameAllocator<Size4KiB> for BuddyAllocator {
 /// inside the claim allocates. On `Ok`, `out[i]` is `plans[i]`'s block and the
 /// caller owns exactly `plans[i].frames` frames there.
 #[cfg(feature = "model-stream-load")]
-#[cfg_attr(not(feature = "neo-test-model-stream-blocks"), allow(dead_code))] // M1c's loader
 pub fn claim_model_blocks(
     plans: &[ExactBlock],
     floor: BlockFloor,
@@ -950,7 +949,6 @@ pub fn claim_model_blocks(
 /// its exact retained prefix, one short hold per block. Plain storage only:
 /// no shootdown, no wait.
 #[cfg(feature = "model-stream-load")]
-#[cfg_attr(not(feature = "neo-test-model-stream-blocks"), allow(dead_code))] // M1c's loader
 pub fn release_model_blocks(plans: &[ExactBlock], addrs: &[u64]) {
     for (plan, &addr) in plans.iter().zip(addrs.iter()) {
         let frame = PhysFrame::containing_address(PhysAddr::new(addr));
@@ -958,8 +956,12 @@ pub fn release_model_blocks(plans: &[ExactBlock], addrs: &[u64]) {
     }
 }
 
-/// OT-128 M1a/M1b scenario hooks (`model_stream_blocks`).
-#[cfg(feature = "neo-test-model-stream-blocks")]
+/// OT-128 M1 scenario hooks (`model_stream_blocks`, `model_stream_load`).
+#[cfg(any(
+    feature = "neo-test-model-stream-blocks",
+    feature = "neo-test-model-stream-load"
+))]
+#[allow(dead_code)] // each scenario uses part of it
 pub mod debug_split {
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -974,6 +976,7 @@ pub mod debug_split {
     static REST_START: AtomicU64 = AtomicU64::new(0);
     static REST_END: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(feature = "neo-test-model-stream-blocks")]
     /// Bootstrap: keep [`PRIMARY_LEN`] of the region for the primary zone and
     /// record the rest.
     pub(super) fn cut(base: u64, length: u64) -> u64 {
@@ -988,6 +991,7 @@ pub mod debug_split {
     /// below that end, slot 2 that one aligned 1 GiB block, which then ends
     /// exactly at its zone's end (and frees route to the second slot). Returns
     /// both zones' `[start, end)`.
+    #[cfg(feature = "neo-test-model-stream-blocks")]
     pub fn admit_rest() -> Option<[(u64, u64); 2]> {
         let start = REST_START.load(Ordering::Acquire).div_ceil(4096) * 4096;
         let end = REST_END.load(Ordering::Acquire) & !(GIB - 1);

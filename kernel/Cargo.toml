@@ -1814,6 +1814,15 @@ neo-test-buddy-max-order = ["neo-test"]
 # OT-128 M1a/M1b: exact blocks, the claim transaction and their tail
 # sentinels at orders 17 and 18, in the primary zone and an admitted one.
 neo-test-model-stream-blocks = ["neo-test", "model-stream-load", "model-boot-module"]
+# OT-128 M1c: the streamed load over a synthetic inode (every byte a function
+# of its offset): byte equality, exact frames, refusals and the commit point,
+# and the two-load concurrency phases.
+neo-test-model-stream-load = ["neo-test", "model-stream-load"]
+# Controls (each makes model_stream_load FAIL): observe the budget in one
+# allocator hold and claim in another (both loads admitted, floor breached);
+# read every weight one page late (the byte comparison fails).
+neo-test-model-stream-load-split-control = ["neo-test-model-stream-load"]
+neo-test-model-stream-load-offset-control = ["neo-test-model-stream-load"]
 neo-test-expect-pass-but-alloc-fail = ["neo-test"]
 neo-test-buddy-alloc-free-alloc-returns-same = ["neo-test"]
 # Phase 2 BUILD-2 sub-commit 2: slab allocator scenarios.

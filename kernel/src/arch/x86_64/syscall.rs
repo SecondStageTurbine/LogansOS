@@ -3748,6 +3748,26 @@ fn model_load_path(proc: &alloc::sync::Arc<process::Process>, path: &str, flags:
     }
     #[cfg(feature = "neo-test-arthur-real-brain-boot")]
     let stage_b_load_start = super::timer::TICKS.load(Ordering::Acquire);
+    // OT-128 M1c: stream each tensor into its own block, interrupts on. A
+    // source that can't be streamed falls through to the whole-file read.
+    #[cfg(feature = "model-stream-load")]
+    match vfs_body_if_on(|| {
+        crate::ai::model_stream::load(&file, provenance.clone(), Some(crate::sched::current_pid()))
+    }) {
+        crate::ai::model_stream::Streamed::Loaded(model) => {
+            // The bytes read are the generation that passed the pin.
+            #[cfg(feature = "model-from-neofs")]
+            if let Some(checked) = neofs_checked
+                && let Err(e) = vfs_body_if_on(|| crate::neofs_model::recheck(&file, path, checked))
+            {
+                return e;
+            }
+            drop(file);
+            return install_model_handle(proc, *model);
+        }
+        crate::ai::model_stream::Streamed::Refused(e) => return e,
+        crate::ai::model_stream::Streamed::NotStreamable => {}
+    }
     let bytes = match vfs_body_if_on(|| read_model_file(&file)) {
         Ok(bytes) => bytes,
         Err(e) => return e,

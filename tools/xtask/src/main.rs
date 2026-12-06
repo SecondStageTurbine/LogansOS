@@ -6064,6 +6064,13 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        name: "model_stream_load",
+        feature: "neo-test-model-stream-load",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "expect_pass_but_alloc_fail",
         feature: "neo-test-expect-pass-but-alloc-fail",
         user_feature: None,
@@ -18485,6 +18492,9 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // high region can be admitted as a zone holding two aligned 1 GiB
         // blocks, the top one ending at the zone's end.
         "model_stream_blocks" => "8192M",
+        // OT-128 M1c: a 256 MiB + 12 KiB tensor (an order-17 block) and the
+        // race's two funded order-16 blocks beside the default heap.
+        "model_stream_load" => "4096M",
         // OT-16 B3: the 725 MiB file is staged exactly in the 1 GiB heap, while
         // its 321 immutable tensors reserve 987 MiB after buddy power-of-two
         // rounding. QEMU's PCI hole splits a 4 GiB guest before both copies and
