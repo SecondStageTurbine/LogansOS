@@ -424,3 +424,102 @@ fn bad_command_lines_are_refused() {
     args[4] = "root_a.pub";
     fails(&d, &args, "breaks a rule");
 }
+
+/// A seed file that is not exactly 64 bytes is refused, short or long.
+#[test]
+fn a_seed_file_of_the_wrong_length_is_refused() {
+    let d = dir("seed-length");
+    for length in [0usize, 63, 65, 4096] {
+        std::fs::write(d.join("bad.seed"), vec![7u8; length]).unwrap();
+        fails(
+            &d,
+            &["public", "--seed", "bad.seed", "--out", "bad.pub"],
+            "a seed file is exactly 64 bytes",
+        );
+        assert!(!d.join("bad.pub").exists());
+    }
+}
+
+/// The text of one function in a source file: from `fn name(` to the next
+/// line that closes a top-level or method body at the function's own indent.
+fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source
+        .find(&format!("fn {name}("))
+        .unwrap_or_else(|| panic!("`fn {name}` is gone; update this guard"));
+    let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+    let indent = source[line_start..start]
+        .chars()
+        .take_while(|c| *c == ' ')
+        .count();
+    let close = format!("\n{}}}\n", " ".repeat(indent));
+    let end = source[start..]
+        .find(&close)
+        .unwrap_or_else(|| panic!("`fn {name}` has no end"));
+    &source[start..start + end]
+}
+
+/// Source guard for the security read of rung 2a (relay 578, item 3): every
+/// buffer that holds a plaintext seed outside a `Secret` is a `Zeroizing`
+/// one, so it is wiped on every path out, and a seed is never read into a
+/// plain `Vec`.
+#[test]
+fn every_plaintext_seed_buffer_is_wiped() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tool = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
+    let signer =
+        std::fs::read_to_string(root.join("../../userland/signed-manifest-core/src/sign.rs"))
+            .unwrap();
+
+    // Every byte-array buffer in the functions that touch a seed is wrapped.
+    for (source, name) in [
+        (&tool, "seed_file"),
+        (&tool, "keygen"),
+        (&tool, "signing_pair"),
+        (&tool, "split_seeds"),
+        (&signer, "generate"),
+    ] {
+        let body = function_body(source, name);
+        for (at, _) in body.match_indices("[0u8;") {
+            let before = &body[..at];
+            let wrapped =
+                before.ends_with("Zeroizing::new(") || before.ends_with("Secret::from_bytes(");
+            assert!(
+                wrapped,
+                "`{name}` holds a seed in a plain array: ...{}",
+                &body[at.saturating_sub(40)..at + 8]
+            );
+        }
+        for plain in [
+            "Vec<u8>",
+            "vec![",
+            "read(path)",
+            "fs::read(",
+            ".to_vec()",
+            ".to_owned()",
+        ] {
+            assert!(
+                !body.contains(plain),
+                "`{name}` may copy a seed into an unwiped buffer: `{plain}`"
+            );
+        }
+    }
+
+    // The seed file is read through `seed_file` and nowhere else, and both
+    // places that make a seed buffer use a wiping one.
+    assert!(function_body(&tool, "signing_pair").contains("seed_file(path)"));
+    assert!(function_body(&tool, "seed_file").contains("Zeroizing::new([0u8; 64])"));
+    assert!(function_body(&tool, "keygen").contains("Zeroizing::new([0u8; 64])"));
+    assert!(function_body(&signer, "generate").contains("Zeroizing::new([0u8; 32])"));
+    // `--seed` and `--previous-seed` values reach only `signing_pair`.
+    for line in tool
+        .lines()
+        .filter(|l| l.contains("\"--seed\")") || l.contains("\"--previous-seed\")"))
+    {
+        assert!(
+            line.contains("signing_pair(")
+                || line.contains("Some(previous)")
+                || line.contains("match "),
+            "a seed path is used outside `signing_pair`: {line}"
+        );
+    }
+}

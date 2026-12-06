@@ -175,5 +175,12 @@ fn nothing_else_depends_on_the_contract() {
         std::fs::read_to_string(repo_root().join("userland/signed-manifest-core/Cargo.toml"))
             .unwrap();
     assert!(manifest.contains("\ndefault = []\n"));
-    assert!(manifest.contains("\nsign = []\n"));
+    // `sign` turns on nothing but the wiping of the signer's seed buffer, and
+    // that dependency is optional, so a device build links neither.
+    assert!(manifest.contains("\nsign = [\"dep:zeroize\"]\n"));
+    let zeroize = manifest
+        .lines()
+        .find(|l| l.starts_with("zeroize = "))
+        .expect("the zeroize dependency line");
+    assert!(zeroize.contains("optional = true"));
 }

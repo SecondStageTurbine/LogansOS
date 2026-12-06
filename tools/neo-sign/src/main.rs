@@ -21,8 +21,9 @@
 //! ```
 //!
 //! A seed file is 64 bytes: the Ed25519 seed, then the ML-DSA-87 seed. It is
-//! the private key; this tool writes it readable by its owner only and never
-//! prints it. A public file is 2624 bytes: the Ed25519 key, then the
+//! the private key; this tool writes it readable by its owner only (on Unix;
+//! elsewhere the file takes its directory's permissions), never prints it,
+//! and wipes every buffer it reads or makes one in before the command ends. A public file is 2624 bytes: the Ed25519 key, then the
 //! ML-DSA-87 key. Artifact kinds: `boot-image`, `kernel`, `system-volume`,
 //! `app-bundle`, `model`.
 //!
@@ -43,6 +44,7 @@ use signed_manifest_core::release::{Artifact, ArtifactKind, ReleaseManifest, Ver
 use signed_manifest_core::root::RootMetadata;
 use signed_manifest_core::sign::{SigningPair, sign, sign_rotation};
 use signed_manifest_core::verify::{Device, TrustedRoot, verify_release};
+use zeroize::Zeroizing;
 
 const THREAD_STACK: usize = 4 * STACK_BYTES;
 
@@ -198,18 +200,37 @@ impl Entropy for FileEntropy {
     }
 }
 
-fn signing_pair(path: &str, stack: StackBounds) -> Outcome<SigningPair> {
-    let bytes = read(path)?;
-    let seeds: [u8; 64] = bytes
-        .try_into()
-        .map_err(|_| format!("{path}: a seed file is exactly 64 bytes"))?;
+/// Read a seed file: exactly 64 bytes, into a buffer that is wiped when it
+/// is dropped, on every path out. The file is never read into a `Vec`.
+fn seed_file(path: &str) -> Outcome<Zeroizing<[u8; 64]>> {
+    let wrong_length = || format!("{path}: a seed file is exactly 64 bytes");
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut seeds = Zeroizing::new([0u8; 64]);
+    file.read_exact(seeds.as_mut_slice())
+        .map_err(|_| wrong_length())?;
+    // One more byte means a longer file; it is refused, and wiped too.
+    let mut extra = Zeroizing::new([0u8; 1]);
+    match file.read(extra.as_mut_slice()) {
+        Ok(0) => Ok(seeds),
+        Ok(_) => Err(wrong_length()),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
+/// The two secrets a 64-byte seed buffer holds: the Ed25519 seed, then the
+/// ML-DSA-87 seed. The caller's buffer stays the caller's to wipe.
+fn split_seeds(seeds: &[u8; 64]) -> (Secret<32>, Secret<32>) {
     let (ed25519, mldsa87) = seeds.split_at(32);
-    SigningPair::from_seeds(
+    (
         Secret::from_bytes(ed25519.try_into().expect("32 bytes")),
         Secret::from_bytes(mldsa87.try_into().expect("32 bytes")),
-        stack,
     )
-    .map_err(|e| format!("{path}: {e:?}"))
+}
+
+fn signing_pair(path: &str, stack: StackBounds) -> Outcome<SigningPair> {
+    let seeds = seed_file(path)?;
+    let (ed25519, mldsa87) = split_seeds(&seeds);
+    SigningPair::from_seeds(ed25519, mldsa87, stack).map_err(|e| format!("{path}: {e:?}"))
 }
 
 fn encode_public(pair: &PublicPair) -> Vec<u8> {
@@ -233,17 +254,14 @@ fn public_pair(path: &str) -> Outcome<PublicPair> {
 fn keygen(options: &Options<'_>, stack: StackBounds) -> Outcome<()> {
     options.only(&["--out-seed", "--out-public", "--entropy"])?;
     let mut entropy = FileEntropy::open(options)?;
-    let mut seeds = [0u8; 64];
+    let mut seeds = Zeroizing::new([0u8; 64]);
     entropy
-        .fill(&mut seeds)
+        .fill(seeds.as_mut_slice())
         .map_err(|_| "the entropy source gave too few bytes")?;
-    let pair = SigningPair::from_seeds(
-        Secret::from_bytes(seeds[..32].try_into().expect("32 bytes")),
-        Secret::from_bytes(seeds[32..].try_into().expect("32 bytes")),
-        stack,
-    )
-    .map_err(|e| format!("key generation failed: {e:?}"))?;
-    write_private(options.required("--out-seed")?, &seeds)?;
+    let (ed25519, mldsa87) = split_seeds(&seeds);
+    let pair = SigningPair::from_seeds(ed25519, mldsa87, stack)
+        .map_err(|e| format!("key generation failed: {e:?}"))?;
+    write_private(options.required("--out-seed")?, seeds.as_slice())?;
     write(
         options.required("--out-public")?,
         &encode_public(&pair.public()),
