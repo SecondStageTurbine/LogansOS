@@ -9,10 +9,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use super::dmar_logic::{
-    DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DeviceScope, DmarStructs, device_scopes, dmar_flags,
-    dmar_host_addr_width, drhd_include_pci_all, drhd_register_base, rmrr_base_limit,
-    scope_source_id,
+    DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DmarStructs, device_scopes, dmar_flags, dmar_host_addr_width,
+    drhd_include_pci_all, drhd_register_base, rmrr_base_limit,
 };
+#[cfg(all(feature = "usb-ehci", feature = "vtd"))]
+use super::dmar_logic::{DeviceScope, scope_source_id};
 
 /// One device scope, owned: its entry type, start bus and raw path bytes.
 #[derive(Clone, Debug)]
@@ -121,7 +122,7 @@ impl DmarInfo {
     /// The RMRR regions whose device scope names requester `sid` (trap E12).
     /// `secondary_bus(bus, device, function)` reads the bus behind a bridge on
     /// a scope's path.
-    #[allow(dead_code)] // EHCI's deferred path (usb-ehci with vtd)
+    #[cfg(all(feature = "usb-ehci", feature = "vtd"))]
     pub fn rmrrs_for_source_id(
         &self,
         sid: u16,
