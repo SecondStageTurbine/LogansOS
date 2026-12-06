@@ -495,9 +495,18 @@ impl Scene {
         #[cfg(feature = "windows-tick-test")]
         let deadline_ns = deadline_ns.min(monotonic_ns().saturating_add(500_000_000));
         // A3p: Super+Tab latched this turn queues the next client for the
-        // next turn's `apps::turns`; don't sleep on it.
+        // next turn's `apps::turns`; don't sleep on it. #197 batch red: nor
+        // on a Spine chip click (A2) or a window click (A1b), latched the
+        // same way by the pointer tick just before this park: with the press
+        // and release both read, nothing else would wake the loop to run it.
         #[cfg(feature = "atrium-apps")]
-        let deadline_ns = if self.next_client.is_some() {
+        let deadline_ns = if self.next_client.is_some() || self.chip_click.is_some() {
+            0
+        } else {
+            deadline_ns
+        };
+        #[cfg(feature = "atrium-windows")]
+        let deadline_ns = if self.window_click.is_some() {
             0
         } else {
             deadline_ns
