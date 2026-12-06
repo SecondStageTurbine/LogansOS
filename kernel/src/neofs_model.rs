@@ -113,7 +113,8 @@ pub fn load(
     match crate::ai::model_stream::load(&file, file.provenance_snapshot(), Some(owner)) {
         crate::ai::model_stream::Streamed::Loaded(model) => {
             recheck(&file, path, checked)?;
-            serial_println!("NEOFSMODEL loaded path={} streamed=1", path);
+            let bytes = file.len_snapshot().map(|(len, _)| len).unwrap_or(0);
+            serial_println!("NEOFSMODEL loaded path={} bytes={} streamed=1", path, bytes);
             return Ok(*model);
         }
         crate::ai::model_stream::Streamed::Refused(e) => {
