@@ -240,6 +240,8 @@ missed five returns (569, 572, 590, 602, 606), pushed 00:14-01:23 UTC while no w
 is: every `codex/*` and `deepseek/*` branch carrying a `Plans/RETURN-*.md` that isn't on `origin/main` is an
 unbanked return. Run it at session start, after every restart, and in the background loop every few minutes.
 
+**Holding a queued relay (2026-12-06):** a `HOLD` word in a RELAY line does not stop the runner (relay 630 ran anyway). To hold one, move the line out of the queue into a `Held relays` note, and put it back when ready.
+
 ## Finish line for landing mode (2026-12-06, J.c. asked for a clear "done")
 
 **Done means:** every item below has landed on main (or is parked here with a reason J.c. has seen), landing mode is
