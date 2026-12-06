@@ -16,6 +16,11 @@ and #182 reports, Seat N's #136/#183 note and Seat P's #166 report sat unanswere
 PR comments before a comment watcher existed; four reviews were never queued. One command lists them:
 `for n in $(gh api "repos/SecondStageTurbine/LogansOS/pulls?state=open&per_page=100" --jq '.[].number'); do gh api "repos/SecondStageTurbine/LogansOS/issues/$n/comments?per_page=100" --jq 'if length>0 then .[-1].created_at+" "+(.[-1].body[0:160]) else empty end'; done`.
 
+**HMP test-key bytes are claimed here before use (2026-12-06).** Seats add new HMP bytes to `tools/xtask` on
+unlanded branches, so two can pick the same byte (Seat M chose 0xC0, already Seat D's). Claimed beyond main's
+0xBC-0xBF: 0xC0 HMP_TO_CLICK_POINT and 0xC1 HMP_ORIGIN_TO_BROWSER_CLICK (Seat D, browser S3b/S4b), 0xC2
+HMP_SUPER_G (Seat M, WM grants). A seat asks the PM for the next free byte.
+
 **Stacked landing batches approved (PM, under J.c.'s delegation, 2026-12-06).** Batches of one may run at the same
 time, each on the assembled commit of the PRs ahead of it; a red run voids and re-fires everything stacked on it. The
 evidence per PR is the same as a serial landing. Seat P builds it after #182 (8 shards).
