@@ -101,3 +101,20 @@ only for user space each made it fail.
 workspace clippy `-D warnings` and `cargo fmt --check` clean; the broker builds for the user target. The test crate
 adds `x25519-dalek` 2.0.1 as a direct dependency (already in the lockfile). What was not run is unchanged from
 above: no QEMU scenario, no full close-gate, no target build of the other images.
+
+## Addendum, 2026-12-06: relay 604 (Chad), one fail closed
+
+Chad passed five of six items on `3eaaa67ce..7a5794bc9`. The fail: this RETURN said the comparison fails when the
+ALPN value is changed, but only the group-order case was a committed test. That was right, and the rewrite for
+relay 601 had since dropped the group-order case from the committed tests too.
+
+`a_changed_choice_does_not_send_the_baseline` now commits the cases: unchanged equals the baseline; then a changed
+ALPN value, a reversed group order, a dropped group, an added suite, another server name and (with `tls12`) a
+dropped version each give bytes that differ from it. The earlier "mutation checks" in this RETURN were edits to
+`tls_policy.rs` run by hand; they are still true, and this test is the standing form of them.
+
+`tls-policy-tests`: 9 passed with `tls12`, 9 without.
+
+**For the PR body, when there is one:** rung 1.1's evidence is "each configuration sends the committed baseline
+bytes under a fixed random source". With the real random source two hellos are never the same bytes, and the
+field-by-field test covers that case.
