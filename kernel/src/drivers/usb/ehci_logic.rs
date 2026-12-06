@@ -805,6 +805,49 @@ pub fn resume<R: OpRegs>(r: &mut R, schedule: Schedule) -> bool {
     r.wait(HALT_TIMEOUT_MS, OP_USBSTS, sts_bit, sts_bit)
 }
 
+/// How a paused rewrite of one schedule's descriptors ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewrite {
+    /// Paused, rewritten, resumed.
+    Done,
+    /// The controller is dead: nothing written, or (if it died during the
+    /// rewrite) left paused. Never resumed.
+    Dead,
+    /// The schedule wouldn't confirm off: nothing rewritten.
+    PauseFailed,
+    /// Rewritten, but the schedule wouldn't confirm back on.
+    ResumeFailed,
+}
+
+/// Rewrite a queue's descriptors under its schedule's pause (review 508),
+/// never resuming a dead controller (review 657). The caller holds the lock
+/// that `kill` takes (CMD_LOCK), so `dead()` can't change underneath; it is
+/// still read twice, before the pause and again before the resume, so a
+/// controller that died by any path is never turned back on. This is the
+/// only place the driver resumes a schedule (a source guard in the host
+/// KATs checks that).
+pub fn rewrite_paused<R: OpRegs>(
+    r: &mut R,
+    schedule: Schedule,
+    dead: impl Fn() -> bool,
+    rewrite: impl FnOnce(),
+) -> Rewrite {
+    if dead() {
+        return Rewrite::Dead;
+    }
+    if !pause(r, schedule) {
+        return Rewrite::PauseFailed;
+    }
+    rewrite();
+    if dead() {
+        return Rewrite::Dead;
+    }
+    if !resume(r, schedule) {
+        return Rewrite::ResumeFailed;
+    }
+    Rewrite::Done
+}
+
 /// Consecutive transfer timeouts after which a controller is treated as failed
 /// and stopped (review 508 on #168). A timeout is a transfer the controller
 /// never retired, neither completing it nor halting the queue. One can be a

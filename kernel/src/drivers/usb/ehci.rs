@@ -854,34 +854,50 @@ impl Queue {
     /// on #168). If the pause isn't confirmed, the controller is stopped and
     /// nothing is rewritten.
     fn reset(&mut self) -> Result<(), &'static str> {
+        // A host system error or a self-halt is noticed (and killed) here,
+        // before the lock: kill() takes CMD_LOCK itself.
         if !healthy(self.ctrl, self.op) {
             return Err("controller stopped");
         }
         let cmd = CMD_LOCK.lock();
         let mut regs = Mmio(self.op);
-        if !logic::pause(&mut regs, self.schedule) {
-            drop(cmd);
-            kill(self.ctrl, self.op, "schedule would not pause");
-            return Err("controller stopped");
-        }
-        for i in 0..RING_QTDS {
-            dma_write32(&self.page, self.qtd_offset(i) + logic::QTD_TOKEN, 0);
-        }
-        self.tail = self.head;
-        compiler_fence(Ordering::SeqCst);
-        dma_write32(&self.page, logic::QH_OVERLAY + logic::QTD_TOKEN, 0);
-        dma_write32(
-            &self.page,
-            logic::QH_OVERLAY + logic::QTD_NEXT,
-            self.qtd_lo(self.head),
+        let (ctrl, page, head) = (self.ctrl, self.page.clone(), self.head);
+        let qtd0 = self.qtd_offset(0);
+        let next = self.qtd_lo(head);
+        // Under CMD_LOCK, so kill() (which takes it) can't mark the
+        // controller dead between the check and the resume (review 657).
+        let outcome = logic::rewrite_paused(
+            &mut regs,
+            self.schedule,
+            || DEAD[ctrl].load(Ordering::SeqCst),
+            || {
+                for i in 0..RING_QTDS {
+                    dma_write32(&page, qtd0 + i * QTD_STRIDE + logic::QTD_TOKEN, 0);
+                }
+                compiler_fence(Ordering::SeqCst);
+                dma_write32(&page, logic::QH_OVERLAY + logic::QTD_TOKEN, 0);
+                dma_write32(&page, logic::QH_OVERLAY + logic::QTD_NEXT, next);
+                compiler_fence(Ordering::SeqCst);
+            },
         );
-        compiler_fence(Ordering::SeqCst);
-        if !logic::resume(&mut regs, self.schedule) {
-            drop(cmd);
-            kill(self.ctrl, self.op, "schedule would not resume");
-            return Err("controller stopped");
+        match outcome {
+            logic::Rewrite::Done => {
+                self.tail = self.head;
+                Ok(())
+            }
+            logic::Rewrite::Dead => Err("controller stopped"),
+            logic::Rewrite::PauseFailed => {
+                drop(cmd);
+                kill(self.ctrl, self.op, "schedule would not pause");
+                Err("controller stopped")
+            }
+            logic::Rewrite::ResumeFailed => {
+                self.tail = self.head;
+                drop(cmd);
+                kill(self.ctrl, self.op, "schedule would not resume");
+                Err("controller stopped")
+            }
         }
-        Ok(())
     }
 
     /// Set EP0's max packet size once the device descriptor gives it.

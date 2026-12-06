@@ -654,6 +654,62 @@ mod bring_up {
     }
 
     #[test]
+    fn a_dead_controller_is_never_resumed() {
+        use std::cell::Cell;
+        // Review 657. Dead before the pause: nothing is written at all.
+        let mut f = Fake::running();
+        start(&mut f).unwrap();
+        f.writes.clear();
+        let rewrote = Cell::new(false);
+        let r = rewrite_paused(&mut f, Schedule::Async, || true, || rewrote.set(true));
+        assert_eq!(r, Rewrite::Dead);
+        assert!(f.writes.is_empty() && !rewrote.get());
+
+        // Dies during the rewrite (kill() ran on another path): the schedule
+        // is left paused; ASE is never set again.
+        let mut f = Fake::running();
+        start(&mut f).unwrap();
+        f.writes.clear();
+        let dead = Cell::new(false);
+        let r = rewrite_paused(&mut f, Schedule::Async, || dead.get(), || dead.set(true));
+        assert_eq!(r, Rewrite::Dead);
+        assert_eq!(f.writes.len(), 1, "only the pause");
+        assert_eq!(f.usbcmd & CMD_ASE, 0);
+
+        // Alive throughout: paused, rewritten, resumed.
+        let mut f = Fake::running();
+        start(&mut f).unwrap();
+        let r = rewrite_paused(&mut f, Schedule::Async, || false, || {});
+        assert_eq!(r, Rewrite::Done);
+        assert_ne!(f.usbcmd & CMD_ASE, 0);
+
+        // A pause that won't confirm: nothing rewritten.
+        let mut f = Fake::running();
+        start(&mut f).unwrap();
+        f.sticky_status = STS_ASS;
+        let rewrote = Cell::new(false);
+        let r = rewrite_paused(&mut f, Schedule::Async, || false, || rewrote.set(true));
+        assert_eq!(r, Rewrite::PauseFailed);
+        assert!(!rewrote.get());
+    }
+
+    #[test]
+    fn the_driver_resumes_a_schedule_only_through_rewrite_paused() {
+        // Source guard (review 657): ehci.rs never calls logic::resume or
+        // logic::pause directly; the dead check lives in rewrite_paused.
+        let src = include_str!("../../../kernel/src/drivers/usb/ehci.rs");
+        assert!(
+            !src.contains("logic::resume("),
+            "ehci.rs resumes a schedule directly"
+        );
+        assert!(
+            !src.contains("logic::pause("),
+            "ehci.rs pauses a schedule directly"
+        );
+        assert!(src.contains("logic::rewrite_paused("));
+    }
+
+    #[test]
     fn pause_and_resume_each_schedule() {
         let mut f = Fake::running();
         halt_and_reset(&mut f).unwrap();
