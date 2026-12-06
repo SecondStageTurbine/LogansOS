@@ -11,6 +11,15 @@ something changes:** a seat starts or stops, a relay is queued or returns, a PR 
 straight from `Plans/RELAY-QUEUE.md`. The PM queues a relay there and that is all: never ask J.c. to paste one, and
 never tell him reviews are waiting on him. Watch every PR's comments for seat reports, not only the seat messages.
 
+**Sweep every open PR's last comment at the start of each session and after any restart (2026-12-06).** Seat P's #158
+and #182 reports, Seat N's #136/#183 note and Seat P's #166 report sat unanswered for 15 hours because they arrived as
+PR comments before a comment watcher existed; four reviews were never queued. One command lists them:
+`for n in $(gh api "repos/SecondStageTurbine/LogansOS/pulls?state=open&per_page=100" --jq '.[].number'); do gh api "repos/SecondStageTurbine/LogansOS/issues/$n/comments?per_page=100" --jq 'if length>0 then .[-1].created_at+" "+(.[-1].body[0:160]) else empty end'; done`.
+
+**Stacked landing batches approved (PM, under J.c.'s delegation, 2026-12-06).** Batches of one may run at the same
+time, each on the assembled commit of the PRs ahead of it; a red run voids and re-fires everything stacked on it. The
+evidence per PR is the same as a serial landing. Seat P builds it after #182 (8 shards).
+
 The durable layers this file sits on:
 - `CLAUDE.md` holds the standing rules;
 - `docs/OPEN-THREADS.md` holds each thread's state and history;
