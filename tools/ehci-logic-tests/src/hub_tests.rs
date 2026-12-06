@@ -524,6 +524,60 @@ mod tt_clear {
     }
 
     #[test]
+    fn a_control_transfer_clears_both_directions() {
+        // Relay 656 input: FS device 7 behind single-TT hub 1,
+        // SET_CONFIGURATION(1) (no data stage; setup OUT, status IN). The
+        // old code sent only 0x0070 (OUT). Both: 0x0070 and 0x8070 (IN).
+        let (v, n) = tt_clear_values(7, 0, true, false);
+        assert_eq!(&v[..n], &[0x0070, 0x8070]);
+        // The setup direction doesn't matter for control: same pair.
+        let (v2, n2) = tt_clear_values(7, 0, true, true);
+        assert_eq!(&v2[..n2], &v[..n]);
+        // Bulk: its one direction (IN EP1 of device 7: 0x9071).
+        let (v, n) = tt_clear_values(7, 1, false, true);
+        assert_eq!(&v[..n], &[0x9071]);
+    }
+
+    /// A hub that accepts only the clears listed.
+    struct Picky {
+        accepts: Vec<u16>,
+        sent: Vec<u16>,
+    }
+
+    impl HubTransport for Picky {
+        fn request(&mut self, req: Request, _: &mut [u8]) -> Result<(), &'static str> {
+            self.sent.push(req.w_value);
+            if self.accepts.contains(&req.w_value) {
+                Ok(())
+            } else {
+                Err("stall")
+            }
+        }
+        fn delay_ms(&mut self, _: u64) {}
+        fn now_ms(&mut self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn both_control_clears_must_succeed() {
+        let (v, n) = tt_clear_values(7, 0, true, false);
+        let mut both = Picky {
+            accepts: vec![0x0070, 0x8070],
+            sent: Vec::new(),
+        };
+        assert!(clear_tt_all(&mut both, &v[..n]));
+        // Only the OUT one accepted: not cleared, so the TT gets blocked.
+        // Both are still sent.
+        let mut out_only = Picky {
+            accepts: vec![0x0070],
+            sent: Vec::new(),
+        };
+        assert!(!clear_tt_all(&mut out_only, &v[..n]));
+        assert_eq!(out_only.sent, vec![0x0070, 0x8070]);
+    }
+
+    #[test]
     fn clear_tt_reports_whether_the_hub_accepted() {
         let mut ok = Fake {
             accept: true,

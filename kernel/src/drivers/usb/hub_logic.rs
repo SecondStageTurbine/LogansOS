@@ -446,3 +446,40 @@ pub fn clear_tt_buffer(value: u16) -> Request {
 pub fn clear_tt<T: HubTransport>(t: &mut T, value: u16) -> bool {
     t.request(clear_tt_buffer(value), &mut []).is_ok()
 }
+
+/// The CLEAR_TT_BUFFER values an interrupted split transfer needs (relay
+/// 656). A control transfer runs both ways (its status stage runs opposite
+/// to its data, or IN when there is none), so both of its buffers are
+/// cleared, OUT then IN, as Linux does for a control pipe. A bulk endpoint
+/// has one direction. Returns the values and how many are used.
+pub const fn tt_clear_values(
+    address: u8,
+    endpoint: u8,
+    control: bool,
+    dir_in: bool,
+) -> ([u16; 2], usize) {
+    if control {
+        (
+            [
+                tt_buffer_value(address, endpoint, TT_EP_CONTROL, false),
+                tt_buffer_value(address, endpoint, TT_EP_CONTROL, true),
+            ],
+            2,
+        )
+    } else {
+        (
+            [tt_buffer_value(address, endpoint, TT_EP_BULK, dir_in), 0],
+            1,
+        )
+    }
+}
+
+/// Send every clear in `values`; true only if the hub accepted all of them.
+/// All are sent even after a refusal, so each buffer gets its chance.
+pub fn clear_tt_all<T: HubTransport>(t: &mut T, values: &[u16]) -> bool {
+    let mut all = true;
+    for &v in values {
+        all &= clear_tt(t, v);
+    }
+    all
+}

@@ -945,9 +945,19 @@ impl Device {
                 transferred = len.saturating_sub(c.residue as usize);
             }
         }
-        if !finished || self.ep0.in_flight() != 0 {
+        let end = logic::control_end(
+            self.ep0.tt_hub.is_some(),
+            finished,
+            self.ep0.in_flight(),
+            result.is_err(),
+        );
+        if end.reset_queue {
             self.ep0.reset()?;
+        }
+        if end.recover_tt {
             recover_tt(&self.ep0, true, dir_in);
+        }
+        if end.reset_queue {
             return Err(if finished {
                 "control transfer halted"
             } else {
@@ -1393,18 +1403,15 @@ fn recover_tt(q: &Queue, control: bool, dir_in: bool) {
     }
     let chars = dma_read32(&q.page, logic::QH_CHARS);
     let (address, endpoint) = ((chars & 0x7f) as u8, ((chars >> 8) & 0xf) as u8);
-    let ep_type = if control {
-        hub_logic::TT_EP_CONTROL
-    } else {
-        hub_logic::TT_EP_BULK
-    };
-    let value = hub_logic::tt_buffer_value(address, endpoint, ep_type, dir_in);
-    let cleared = hub_logic::clear_tt(
+    // A control transfer clears both of its buffers and needs both
+    // accepted; bulk clears its one direction (relay 656).
+    let (values, n) = hub_logic::tt_clear_values(address, endpoint, control, dir_in);
+    let cleared = hub_logic::clear_tt_all(
         &mut HubRef {
             ctrl: q.ctrl,
             address: hub,
         },
-        value,
+        &values[..n],
     );
     if !cleared {
         TT_BLOCKED.lock().block(q.ctrl as u8, hub);

@@ -406,6 +406,29 @@ pub const fn queue_params(target: Target, address: u8, ep: QueueEndpoint) -> Que
     }
 }
 
+/// What a control transfer's end needs (relay 656): reset the queue when work
+/// is still in flight or the wait timed out; recover the TT on a split queue
+/// whenever the transfer didn't simply succeed. That includes an error on the
+/// last (status) qTD, which retires cleanly with nothing left in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlEnd {
+    pub reset_queue: bool,
+    pub recover_tt: bool,
+}
+
+pub const fn control_end(
+    split: bool,
+    finished: bool,
+    in_flight: usize,
+    any_error: bool,
+) -> ControlEnd {
+    let reset_queue = !finished || in_flight != 0;
+    ControlEnd {
+        reset_queue,
+        recover_tt: split && (reset_queue || any_error),
+    }
+}
+
 /// Translators that may not be used: CLEAR_TT_BUFFER failed after an
 /// interrupted split transaction through them (relay 649 B1). Keyed by
 /// controller and hub address (every hub runs with a single TT). Fail

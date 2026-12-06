@@ -919,6 +919,46 @@ mod tt_block_tests {
     }
 
     #[test]
+    fn an_error_on_the_status_stage_still_recovers_the_tt() {
+        // Relay 656 input: the status qTD retired with HALTED|XACTERR, so
+        // the wait finished and nothing is in flight, but the transfer
+        // failed. The queue needs no reset; the TT still needs clearing.
+        assert_eq!(
+            control_end(true, true, 0, true),
+            ControlEnd {
+                reset_queue: false,
+                recover_tt: true
+            }
+        );
+        // A timeout, or work left in flight: reset and recover.
+        assert_eq!(
+            control_end(true, false, 1, false),
+            ControlEnd {
+                reset_queue: true,
+                recover_tt: true
+            }
+        );
+        assert_eq!(
+            control_end(true, true, 2, false),
+            ControlEnd {
+                reset_queue: true,
+                recover_tt: true
+            }
+        );
+        // Success on a split queue: nothing to do.
+        assert_eq!(
+            control_end(true, true, 0, false),
+            ControlEnd {
+                reset_queue: false,
+                recover_tt: false
+            }
+        );
+        // High speed: never a TT to recover, even on an error.
+        assert!(!control_end(false, true, 0, true).recover_tt);
+        assert!(control_end(false, false, 1, false).reset_queue);
+    }
+
+    #[test]
     fn a_blocked_translator_stays_blocked_and_only_it() {
         let mut b = TtBlocks::new();
         assert!(!b.is_blocked(0, 3));
