@@ -179,7 +179,8 @@ is an acceptance check for the RETURN, never a gate scenario (the hermeticity ru
   feature; a runtime "classical only" toggle is not built, because it would be the downgrade lever decision 2
   forbids.
 
-**Weakening check, said in advance.** The ClientHello grows by about 1.2 KiB and no longer fits one segment. Any
+**Weakening check, said in advance.** The ClientHello grows by about 1.2 KiB, to about 1.4 KiB for a short server
+name (section 11), which is at the edge of one TCP segment; a longer name goes over. Any
 test or budget this trips (a size budget on an image, a packet-count assertion, a timeout in a TLS scenario) is
 listed in the PR body with its reason, not adjusted quietly.
 
@@ -240,3 +241,46 @@ This rung does **not** change the fixed 2026-05-30 date, the roots, or revocatio
 - The size each image grows by.
 - How servers and middleboxes on the real web treat a two-segment ClientHello from our stack. The research has no
   measured figure either.
+
+## 11. First results of rung 1.0 (2026-12-06, same day)
+
+Three of 1.0's four items were tried before the design read, because none depends on a decision.
+
+**1. `rustls-rustcrypto` 0.1.0-pre.0 has no hybrid group.** The crate archive was fetched from the registry and
+searched: no ML-KEM dependency and no `X25519MLKEM768` in `Cargo.toml` or `src/`. Its dependencies are a full step
+on from ours (`x25519-dalek` 3, `ed25519-dalek` 3, `sha2` 0.11, `getrandom` 0.4). So decision 1 has only one
+answer today: **compose the group ourselves**, and moving the provider is a separate, larger change.
+
+**2. The handshake's stack, on the host.** A throwaway spike (not in the repo) ran a rustls 0.23.47 client
+handshake with the pinned provider and `pq-core` against an in-process server, on a painted thread stack, in a
+release build on this x86-64 host, using `libneo`'s test certificate and fixed date:
+
+| Client configuration | Stack high-water | Group negotiated | First flight |
+|---|---|---|---|
+| Classical, one suite (the `libneo` shape) | 13,978 bytes (13.7 KiB) | X25519 | 214 bytes |
+| Hybrid, one suite | 45,370 bytes (44.3 KiB) | X25519MLKEM768 | 1,400 bytes |
+| Classical, all suites (the broker's shape, 1.3 only) | 13,978 bytes | X25519 | 230 bytes |
+| Hybrid, all suites | 45,370 bytes | X25519MLKEM768 | 1,416 bytes |
+
+What this does and doesn't show:
+- **The hybrid handshake costs about 31 KiB more stack than the classical one**, and the whole client handshake,
+  certificate check included, peaked at 44.3 KiB.
+- On a 64 KiB main stack that leaves about 19 KiB for everything the caller already has on its stack when it
+  starts the handshake. **That is a thin margin, and it is a host number:** the user target has its own flags and
+  the images' own optimisation levels, and `libneo`'s unbuffered connection is a different call path from the
+  buffered one the spike used. The target measurement in 1.4 is still required; the host number says the stack fix
+  (a handshake thread, or a larger stack for processes that do TLS) should be planned for, not hoped away.
+- The hybrid handshake completed against a server built from the same code. That is self-agreement and proves
+  nothing about the bytes; rung 1.3 is the independent peer.
+- The spike's group was about 40 lines, which supports the size estimate in section 3.
+
+**3. The specification's text could not be fetched from here.** `www.ietf.org`, `datatracker.ietf.org` and
+`www.rfc-editor.org` are refused by this environment's network policy (the proxy answers 403 to the connection).
+So the layout in section 3 is still "as rustls implements it". Two ways forward, for the PM:
+- the hosts are added to this seat's environment (one approval by J.c.); or
+- another seat or the PM fetches `draft-ietf-tls-ecdhe-mlkem` and RFC 7748 raw and commits them under
+  `third_party/`, the way the ACVP vectors were.
+For X25519's test vectors there is a raw source already on disk: `x25519-dalek` 2.0.1's own test file in the cargo
+registry carries RFC 7748's vectors. I'd still rather read the RFC itself for an oracle.
+
+**4. Not done:** the stack on the user target.
