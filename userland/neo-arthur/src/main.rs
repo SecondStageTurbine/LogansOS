@@ -24,6 +24,8 @@ mod desktop_actions;
 mod intent_logic;
 #[cfg(feature = "atrium-launcher")]
 mod launcher_logic;
+#[cfg(feature = "arthur-real-brain-boot")]
+mod log_line_logic;
 #[cfg(any(feature = "arthur-memory-encryption", feature = "arthur-reversibility"))]
 #[cfg_attr(feature = "arthur-reversibility", allow(dead_code))]
 mod memory_crypto;
@@ -2126,9 +2128,39 @@ fn stage_b_log_line(bytes: &[u8]) {
     stage_b_log_newline();
 }
 
+/// Arthur's log line in progress ([`log_line_logic`]): each line reaches the
+/// console in one `sys_write`, so another process's line can't split it.
+#[cfg(feature = "arthur-real-brain-boot")]
+struct LogLine {
+    busy: core::sync::atomic::AtomicBool,
+    line: core::cell::UnsafeCell<log_line_logic::LineAssembler>,
+}
+
+// SAFETY: `line` is touched only while `busy` is held.
+#[cfg(feature = "arthur-real-brain-boot")]
+unsafe impl Sync for LogLine {}
+
+#[cfg(feature = "arthur-real-brain-boot")]
+static LOG_LINE: LogLine = LogLine {
+    busy: core::sync::atomic::AtomicBool::new(false),
+    line: core::cell::UnsafeCell::new(log_line_logic::LineAssembler::new()),
+};
+
 #[cfg(feature = "arthur-real-brain-boot")]
 fn stage_b_log_bytes(bytes: &[u8]) {
-    let _ = libneo::sys_write(1, bytes.as_ptr(), bytes.len());
+    use core::sync::atomic::Ordering;
+    if LOG_LINE.busy.swap(true, Ordering::Acquire) {
+        // Re-entered (Arthur logs from one thread, so never expected):
+        // write through rather than lose the bytes.
+        let _ = libneo::sys_write(1, bytes.as_ptr(), bytes.len());
+        return;
+    }
+    // SAFETY: `busy` is held (above): nothing else touches the line.
+    let line = unsafe { &mut *LOG_LINE.line.get() };
+    line.push(bytes, |out| {
+        let _ = libneo::sys_write(1, out.as_ptr(), out.len());
+    });
+    LOG_LINE.busy.store(false, Ordering::Release);
 }
 
 #[cfg(feature = "arthur-real-brain-boot")]
