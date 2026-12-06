@@ -341,7 +341,7 @@ jobs:
     # suite order changes. The dev container is reused from the buildx layer
     # cache (keyed on the Dockerfile only, so a kernel/doc commit does NOT
     # recompile QEMU). The shard-coverage gate in the host-checks job proves the
-    # 4-way partition is complete + disjoint — KEEP that gate's N in sync with
+    # 8-way partition is complete + disjoint — KEEP that gate's N in sync with
     # this matrix. Cargo caches are restored below, but not saved from these QEMU
     # jobs: self-hosted target uploads can run for 30+ min after a shard has
     # already passed.
