@@ -238,10 +238,10 @@ this list was written is not part of it; it goes into the normal flow.
 
 **J.c. asked to be told when #182 and when #191 land (2026-12-06):** message him each time.
 
-**A. Open PRs that are reviewed and green, in landing order:** #179 (landing now), #182, #189, #140, #143, #157,
-#162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step).
+**A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landing now), #189, #140, #143, #157,
+#162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449).
 
-**B. Open PRs still needing something:** #172 (fresh run on main), #166 (drop the pilot folder), #191 (Janus
+**B. Open PRs still needing something:** #166 (drop the pilot folder), #191 (Janus
 re-check), #178 OT-133 (Jarvis's F3 re-check), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
 runs), #134, #150, #173, #115 (state to be checked).
 
