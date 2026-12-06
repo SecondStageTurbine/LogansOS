@@ -48293,6 +48293,80 @@ fn run_real_lm_generate_boot() -> ! {
     if tokens != oracle.tokens {
         fail("reason=tokens_differ_from_python_oracle");
     }
+
+    // OT-128 M1: the KV reserve (docs/NOTE-2026-12-06-ot128-m1-working-set.md).
+    #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+    {
+        use crate::ai::exec::InferenceError;
+        use crate::ai::qwen_inventory::InventoryDecodeState;
+        let Some(slot) = model.kv_reserve() else {
+            fail("reason=kv_reserve_missing");
+        };
+        let free = |slot: &crate::ai::model::KvReserveSlot| slot.lock().is_some();
+        if !free(slot) {
+            fail("reason=kv_reserve_not_returned_after_generate");
+        }
+        // Lease, busy, larger context, return.
+        let heap0 = crate::mm::heap::used_bytes();
+        let first =
+            InventoryDecodeState::new(&model, 40).unwrap_or_else(|_| fail("reason=kv_lease"));
+        let lease_heap = crate::mm::heap::used_bytes().saturating_sub(heap0);
+        if free(slot) {
+            fail("reason=kv_reserve_not_leased");
+        }
+        let second = InventoryDecodeState::new(&model, 40).err();
+        drop(first);
+        if !free(slot) {
+            fail("reason=kv_reserve_not_returned_on_drop");
+        }
+        let reserve_ctx = core::cmp::min(
+            crate::ai::model::KV_RESERVE_CONTEXT,
+            model.model_config().map_or(0, |c| c.context),
+        );
+        let larger = InventoryDecodeState::new(&model, reserve_ctx + 1).err();
+        if !free(slot) {
+            fail("reason=kv_reserve_lost_on_larger_context");
+        }
+        // An error mid-decode (an out-of-vocabulary token) still returns it.
+        let mut erring =
+            InventoryDecodeState::new(&model, 40).unwrap_or_else(|_| fail("reason=kv_lease"));
+        let errored = erring.advance(&model, u32::MAX).is_err();
+        drop(erring);
+        if !free(slot) {
+            fail("reason=kv_reserve_not_returned_after_error");
+        }
+        // A reserve the heap can't fund refuses with ENOMEM, and nothing leaks.
+        let heap1 = crate::mm::heap::used_bytes();
+        let huge = model.model_config().map(|mut c| {
+            // More layers than any heap: the first reservation refuses.
+            c.layer_count = 1 << 40;
+            c
+        });
+        let unfunded = crate::ai::model::prepare_kv_reserve(huge).err();
+        let heap_after = crate::mm::heap::used_bytes();
+        serial_println!(
+            "real_lm kv_reserve ctx={} lease_heap_bytes={} second={:?} larger={:?} errored={} unfunded={:?} heap_delta={}",
+            reserve_ctx,
+            lease_heap,
+            second,
+            larger,
+            errored,
+            unfunded,
+            heap_after as i64 - heap1 as i64
+        );
+        if second != Some(InferenceError::Busy)
+            || larger != Some(InferenceError::Busy)
+            || !errored
+            || lease_heap > 64 * 1024
+            || unfunded
+                != Some(crate::ai::model::ModelError::Tensor(
+                    crate::ai::tensor::TensorError::OutOfMemory,
+                ))
+            || heap_after != heap1
+        {
+            fail("reason=kv_reserve_contract");
+        }
+    }
     // Negative control 1: a one-token change to the prompt changes the
     // tokens (so the comparison above can fail), and matches the oracle's
     // own control run.

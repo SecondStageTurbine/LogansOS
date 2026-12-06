@@ -83,6 +83,63 @@ pub struct Model {
     #[cfg(feature = "gguf")]
     #[allow(dead_code)] // retained for GGUF tensor enumeration before syscall exposure
     gguf_tensors: Vec<GgufTensorInfo>,
+    /// OT-128 M1: the KV reserve (docs/NOTE-2026-12-06-ot128-m1-working-set.md):
+    /// prepared fallibly before the weights, leased to one decode at a time.
+    /// `None` for a model with no inventory config.
+    #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+    kv_reserve: Option<KvReserveSlot>,
+}
+
+/// OT-128 M1: the model's KV reserve: `Some` when it's free, `None` while a
+/// decode holds it.
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+pub(crate) type KvReserveSlot =
+    Arc<crate::sync::SwitchMutex<Option<super::forward_logic::Qwen2KvCacheSet>>>;
+
+/// OT-128 M1: the context the reserve is sized for: `sys_generate`'s largest
+/// (the longest prompt plus the most new tokens), or the model's own if
+/// smaller.
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+pub(crate) const KV_RESERVE_CONTEXT: usize = super::generate_logic::MAX_GENERATE_PROMPT_TOKENS
+    + super::generate_logic::MAX_GENERATE_NEW_TOKENS;
+
+/// OT-128 M1: build the KV reserve for a model with `config`, fallibly, before
+/// any weight is allocated or claimed. A heap that can't hold it refuses the
+/// load (`ENOMEM`); a model with no inventory config gets none.
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+pub(crate) fn prepare_kv_reserve(
+    config: Option<ModelConfig>,
+) -> Result<Option<super::forward_logic::Qwen2KvCacheSet>, ModelError> {
+    use super::forward_logic::{ForwardLayerError, Qwen2KvCacheSet, Qwen2LayerConfig};
+    let Some(cfg) = config else {
+        return Ok(None);
+    };
+    let Ok(layer) = Qwen2LayerConfig::for_model_config(Some(cfg)) else {
+        return Ok(None);
+    };
+    let context = core::cmp::min(KV_RESERVE_CONTEXT, cfg.context);
+    match Qwen2KvCacheSet::try_new(cfg.layer_count, layer, context) {
+        Ok(set) => Ok(Some(set)),
+        Err(ForwardLayerError::OutOfMemory) => {
+            Err(ModelError::Tensor(tensor::TensorError::OutOfMemory))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// OT-128 M1: [`prepare_kv_reserve`] for the streamed load, from the tables
+/// alone (names and shapes give the config).
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+pub(crate) fn prepare_kv_reserve_from_tables(
+    tables: &[u8],
+    validated: &model_logic::ValidatedNeom,
+) -> Result<Option<super::forward_logic::Qwen2KvCacheSet>, ModelError> {
+    prepare_kv_reserve(optional_model_config(tables, validated)?)
+}
+
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+fn reserve_slot(set: Option<super::forward_logic::Qwen2KvCacheSet>) -> Option<KvReserveSlot> {
+    set.map(|s| Arc::new(crate::sync::SwitchMutex::new(Some(s))))
 }
 
 impl Model {
@@ -102,6 +159,9 @@ impl Model {
         let validated = model_logic::validate_neom_capped(bytes, effective_neom_cap())
             .map_err(ModelError::Format)?;
         let model_config = optional_model_config(bytes, &validated)?;
+        // OT-128 M1: the KV reserve, fallibly, before any weight is allocated.
+        #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+        let kv_reserve = reserve_slot(prepare_kv_reserve(model_config)?);
         // OT-16: resolve the walker's layer-kind schedule at load. validate_neom
         // already rejected a malformed v3 schedule; this re-resolves it (or
         // synthesizes the homogeneous Qwen2 schedule for v1/v2).
@@ -198,6 +258,8 @@ impl Model {
             provenance,
             #[cfg(feature = "gguf")]
             gguf_tensors: Vec::new(),
+            #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+            kv_reserve,
         })
     }
 
@@ -215,7 +277,12 @@ impl Model {
         storages: Vec<tensor::HostTensorStorage>,
         provenance: FileProvenance,
         dedup_owner: Option<ProcessId>,
+        kv_reserve: KvPrepared,
     ) -> Result<Self, ModelError> {
+        #[cfg(not(all(feature = "model-stream-load", feature = "real-lm")))]
+        let () = kv_reserve;
+        #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+        let kv_reserve = reserve_slot(kv_reserve);
         if storages.len() != validated.tensors.len() {
             return Err(ModelError::Format(
                 model_logic::ModelFormatError::InvalidBounds,
@@ -289,6 +356,8 @@ impl Model {
             provenance,
             #[cfg(feature = "gguf")]
             gguf_tensors: Vec::new(),
+            #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+            kv_reserve,
         })
     }
 
@@ -381,6 +450,8 @@ impl Model {
             schedule: None,
             provenance,
             gguf_tensors: imported.tensors,
+            #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+            kv_reserve: None,
         })
     }
 
@@ -464,6 +535,12 @@ impl Model {
     }
 
     #[allow(dead_code)] // F2 accessor for feature-gated Qwen2 config selection.
+    /// OT-128 M1: the model's KV reserve slot (`None` without one).
+    #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+    pub(crate) fn kv_reserve(&self) -> Option<&KvReserveSlot> {
+        self.kv_reserve.as_ref()
+    }
+
     pub const fn model_config(&self) -> Option<ModelConfig> {
         self.model_config
     }
@@ -626,6 +703,13 @@ fn tensor_desc_from_meta(meta: &TensorMeta) -> TensorCreateDesc {
         data_len: meta.weight_len,
     }
 }
+
+/// OT-128 M1: what the streamed load prepares before its claim (the KV
+/// reserve with `real-lm`; nothing without it).
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+pub(crate) type KvPrepared = Option<super::forward_logic::Qwen2KvCacheSet>;
+#[cfg(all(feature = "model-stream-load", not(feature = "real-lm")))]
+pub(crate) type KvPrepared = ();
 
 #[cfg(feature = "gguf")]
 #[allow(dead_code)] // consumed by the default-off GGUF importer constructor

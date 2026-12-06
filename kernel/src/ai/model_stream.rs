@@ -124,6 +124,16 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
         Err(_) => return Streamed::NotStreamable,
     };
 
+    // The KV reserve (NOTE working-set r2), fallibly, before any block is
+    // claimed: a heap that can't fund it refuses the load here.
+    #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+    let kv_reserve = match crate::ai::model::prepare_kv_reserve_from_tables(&tables, &validated) {
+        Ok(set) => set,
+        Err(e) => return Streamed::Refused(model_errno(e)),
+    };
+    #[cfg(not(all(feature = "model-stream-load", feature = "real-lm")))]
+    let kv_reserve = ();
+
     // The plan, prepared before the lock with fallible allocation: each
     // tensor's exact block, in claim order (largest first).
     let count = validated.tensors.len();
@@ -252,7 +262,7 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
         }
     }
     let storages: Vec<HostTensorStorage> = storages.into_iter().flatten().collect();
-    match Model::from_neom_streamed(&tables, validated, storages, provenance, owner) {
+    match Model::from_neom_streamed(&tables, validated, storages, provenance, owner, kv_reserve) {
         Ok(model) => Streamed::Loaded(alloc::boxed::Box::new(model)),
         Err(e) => Streamed::Refused(model_errno(e)),
     }

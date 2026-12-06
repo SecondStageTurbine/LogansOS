@@ -604,6 +604,12 @@ impl Qwen2KvCacheSet {
                 .all(|l| l.config == config && l.max_context >= max_context)
     }
 
+    /// OT-128 M1: a set with no layers and no allocation (what a decode state
+    /// holds after handing its leased reserve back).
+    pub const fn empty() -> Self {
+        Self { layers: Vec::new() }
+    }
+
     /// OT-128 M1: reset every layer for a new decode.
     pub fn reset(&mut self) {
         for layer in &mut self.layers {

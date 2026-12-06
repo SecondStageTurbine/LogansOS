@@ -108,6 +108,22 @@ pub struct InventoryDecodeState {
     caches: Qwen2KvCacheSet,
     #[cfg(feature = "ot16-graph-walker")]
     gdn_states: GdnStateSet,
+    /// OT-128 M1: where `caches` goes back when this decode ends, when it is
+    /// the model's leased KV reserve.
+    #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+    lease: Option<crate::ai::model::KvReserveSlot>,
+}
+
+/// OT-128 M1: hand the leased KV reserve back on completion, on an error and
+/// on cancellation alike (every way a decode state ends is a drop).
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+impl Drop for InventoryDecodeState {
+    fn drop(&mut self) {
+        if let Some(slot) = self.lease.take() {
+            let set = core::mem::replace(&mut self.caches, Qwen2KvCacheSet::empty());
+            *slot.lock() = Some(set);
+        }
+    }
 }
 
 impl InventoryDecodeState {
@@ -129,6 +145,31 @@ impl InventoryDecodeState {
             .model_config()
             .map(|model_config| model_config.vocab)
             .unwrap_or(REAL_QWEN_VOCAB_SIZE);
+        // OT-128 M1: lease the model's KV reserve. A reserve already leased,
+        // or too small for this context, is `Busy`, never a silent unreserved
+        // allocation; a model with no reserve allocates as before.
+        #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+        let (caches, lease) = match model.kv_reserve() {
+            Some(slot) => {
+                let mut free = slot.lock();
+                match free.take() {
+                    Some(mut set) if set.fits(layer_count, config, max_context) => {
+                        set.reset();
+                        (set, Some(slot.clone()))
+                    }
+                    Some(set) => {
+                        *free = Some(set);
+                        return Err(InferenceError::Busy);
+                    }
+                    None => return Err(InferenceError::Busy),
+                }
+            }
+            None => (
+                Qwen2KvCacheSet::new(layer_count, config, max_context).map_err(map_forward)?,
+                None,
+            ),
+        };
+        #[cfg(not(all(feature = "model-stream-load", feature = "real-lm")))]
         let caches = Qwen2KvCacheSet::new(layer_count, config, max_context).map_err(map_forward)?;
         #[cfg(feature = "ot16-graph-walker")]
         let (attention_layers, gdn_layers, gdn_states) = {
@@ -164,6 +205,8 @@ impl InventoryDecodeState {
             caches,
             #[cfg(feature = "ot16-graph-walker")]
             gdn_states,
+            #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+            lease,
         })
     }
 

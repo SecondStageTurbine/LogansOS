@@ -3971,6 +3971,8 @@ fn infer_errno(err: exec::InferenceError) -> i64 {
         exec::InferenceError::UnsupportedOp => ENOSYS,
         exec::InferenceError::Tensor(err) => tensor_errno(err),
         exec::InferenceError::Cancelled => crate::errno::ECANCELED,
+        #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+        exec::InferenceError::Busy => EBUSY,
     }
 }
 
