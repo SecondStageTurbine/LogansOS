@@ -359,3 +359,55 @@ fn workfield_preview() {
     let (buf, _) = crate::tests::render_scene(&scene, true);
     crate::tests::write_ppm(&path, &buf, 1920, 1080);
 }
+
+/// I4: the Workfield's words stand on the bare desktop (no backing of their
+/// own), so the desktop under its heading and trail must hold 4.5:1 for both
+/// text colours at every pixel, in both materials. The ground is the scene
+/// without the Workfield; the regions are where every word is drawn.
+/// Discriminator: the words are drawn inside the regions (the check is on
+/// the pixels they can land on).
+#[test]
+fn every_word_ground_meets_4_5_to_1_on_the_desktop() {
+    use crate::contrast::ratio;
+    use crate::scene::{LABEL_PRIMARY, LABEL_SECONDARY};
+    let members = [
+        Rect::new(674, 337, 656, 442),
+        Rect::new(1362, 337, 376, 442),
+    ];
+    let g = Geometry::new(&members, Rect::new(0, 0, 1920, 1080)).unwrap();
+    for mode in [Mode::Glass, Mode::ReduceTransparency] {
+        let base = paint(&lens_scene(mode));
+        let mut scene = lens_scene(mode);
+        open(&mut scene, list_root(3, &["read /", "list /", "sort"]));
+        let shown = paint(&scene);
+        for (name, r) in [("heading", g.heading), ("trail", g.trail)] {
+            let mut inked = 0;
+            for y in r.y..r.bottom() {
+                for x in r.x..r.right() {
+                    let k = y * 1920 + x;
+                    if shown[k] != base[k] {
+                        inked += 1;
+                    }
+                    for ink in [LABEL_PRIMARY, LABEL_SECONDARY] {
+                        let q = ratio(ink, base[k]);
+                        assert!(q >= 4.5, "{mode:?} {name} ({x},{y}) {ink:06x}: {q:.2}:1");
+                    }
+                }
+            }
+            assert!(inked > 500, "{mode:?} {name}: only {inked} pixels drawn");
+        }
+        // Nothing of the Workfield is drawn outside its regions (the
+        // members' own frames change too: the Lens names its holding).
+        for y in 0..1080 {
+            for x in 0..1920 {
+                let k = y * 1920 + x;
+                if shown[k] != base[k] && !members.iter().any(|m| m.contains(x, y)) {
+                    assert!(
+                        g.regions().iter().any(|r| r.contains(x, y)),
+                        "{mode:?} ({x},{y}) drawn outside the regions"
+                    );
+                }
+            }
+        }
+    }
+}
