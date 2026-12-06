@@ -11,8 +11,9 @@ mod model_logic;
 mod tests {
     use super::model_logic::{
         LayerKind, ModelFormatError, NEOM_CONFIG_LAYER_COUNT_OFF, NEOM_CONFIG_RMS_NORM_EPS_OFF,
-        NEOM_CONFIG_ROPE_DIMENSION_COUNT_OFF, NEOM_CONFIG_ROPE_THETA_OFF, NeomDtype,
-        neom_total_size_hint, resolve_schedule, validate_neom,
+        NEOM_CONFIG_ROPE_DIMENSION_COUNT_OFF, NEOM_CONFIG_ROPE_THETA_OFF, NEOM_MAX_FILE_SIZE,
+        NeomDtype, neom_total_size_hint, neom_weight_blob_off, resolve_schedule, validate_neom,
+        validate_neom_tables,
     };
 
     const HEADER_OFF: usize = 0;
@@ -35,6 +36,67 @@ mod tests {
         assert_eq!(parsed.header.input_count, 1);
         assert_eq!(parsed.header.output_count, 1);
         assert_eq!(parsed.value_count, 3);
+    }
+
+    /// OT-128 M1c: the streamed load validates from the bytes before the
+    /// weight blob plus the file's length, and gets exactly what the
+    /// whole-file validation gets.
+    #[test]
+    fn tables_only_validation_matches_the_whole_file() {
+        let bytes = valid_neom();
+        let whole = validate_neom(&bytes).expect("whole file");
+        let off = neom_weight_blob_off(&bytes[..96], TOTAL as u64, NEOM_MAX_FILE_SIZE)
+            .expect("header alone");
+        assert_eq!(off, WEIGHT_OFF as u64);
+        let tables = validate_neom_tables(&bytes[..WEIGHT_OFF], TOTAL as u64, NEOM_MAX_FILE_SIZE)
+            .expect("tables alone");
+        assert_eq!(tables, whole);
+    }
+
+    /// The file length is the snapshot's, never the bytes in hand: a header
+    /// whose `total_size` differs, a length over the cap, or tables that are
+    /// not exactly `[0, weight_blob_off)` are refused.
+    #[test]
+    fn tables_only_validation_refuses_a_wrong_length_or_prefix() {
+        let bytes = valid_neom();
+        let t = &bytes[..WEIGHT_OFF];
+        assert_eq!(
+            validate_neom_tables(t, TOTAL as u64 + 1, NEOM_MAX_FILE_SIZE),
+            Err(ModelFormatError::InvalidHeader)
+        );
+        assert_eq!(
+            validate_neom_tables(t, TOTAL as u64, TOTAL - 1),
+            Err(ModelFormatError::InvalidHeader)
+        );
+        assert_eq!(
+            validate_neom_tables(&bytes[..WEIGHT_OFF - 8], TOTAL as u64, NEOM_MAX_FILE_SIZE),
+            Err(ModelFormatError::InvalidBounds)
+        );
+        assert_eq!(
+            validate_neom_tables(&bytes, TOTAL as u64, NEOM_MAX_FILE_SIZE),
+            Err(ModelFormatError::InvalidBounds)
+        );
+    }
+
+    /// A table after the weight blob is valid `.neom`, but the streamed load
+    /// can't hold it without the weights: tables-only refuses it (the whole-file
+    /// path still loads it).
+    #[test]
+    fn a_table_after_the_weights_is_refused_tables_only() {
+        let mut bytes = valid_neom();
+        let strings = b"weightinputnodeoutput";
+        let new_off = 4104usize;
+        let total = new_off + strings.len();
+        bytes.resize(total, 0);
+        bytes[STRING_OFF..STRING_OFF + strings.len()].fill(0);
+        bytes[new_off..total].copy_from_slice(strings);
+        put_u64(&mut bytes, HEADER_OFF + 56, new_off as u64);
+        put_u64(&mut bytes, HEADER_OFF + 88, total as u64);
+        validate_neom(&bytes).expect("the whole file is valid");
+        assert_eq!(
+            validate_neom_tables(&bytes[..WEIGHT_OFF], total as u64, NEOM_MAX_FILE_SIZE),
+            Err(ModelFormatError::InvalidBounds)
+        );
     }
 
     #[test]

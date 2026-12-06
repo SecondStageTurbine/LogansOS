@@ -359,7 +359,46 @@ impl Range {
 }
 
 pub fn validate_neom(bytes: &[u8]) -> Result<ValidatedNeom, ModelFormatError> {
-    let header = parse_header(bytes)?;
+    validate_neom_with(bytes, bytes.len() as u64, NEOM_MAX_FILE_SIZE, false)
+}
+
+/// OT-128 M1c: validate a `.neom` from its header and tables alone, for the
+/// streamed load. `tables` is the file's first `weight_blob_off` bytes (read
+/// into the heap); `file_len` is the file's length from its snapshot, which the
+/// header's `total_size` must equal; `cap` is the format cap in force. Every
+/// region other than the weight blob must lie inside `tables`, so nothing here
+/// (nor `derive_model_config`, which reads only names and shapes) reaches a
+/// weight byte. A file laid out otherwise is refused here and loads through
+/// the whole-file path. `tables.len()` must equal the header's
+/// `weight_blob_off` ([`neom_weight_blob_off`] reads it first).
+#[allow(dead_code)] // the streamed loader (`model-stream-load`) and host tests
+pub fn validate_neom_tables(
+    tables: &[u8],
+    file_len: u64,
+    cap: usize,
+) -> Result<ValidatedNeom, ModelFormatError> {
+    validate_neom_with(tables, file_len, cap, true)
+}
+
+/// OT-128 M1c: the header's `weight_blob_off` and `header_size`, from the
+/// header alone (the bytes the streamed load must read before the weights).
+#[allow(dead_code)] // the streamed loader (`model-stream-load`) and host tests
+pub fn neom_weight_blob_off(
+    header: &[u8],
+    file_len: u64,
+    cap: usize,
+) -> Result<u64, ModelFormatError> {
+    let header = parse_header_for(header, file_len, cap)?;
+    Ok(header.weight_blob_off)
+}
+
+fn validate_neom_with(
+    bytes: &[u8],
+    file_len: u64,
+    cap: usize,
+    tables_only: bool,
+) -> Result<ValidatedNeom, ModelFormatError> {
+    let header = parse_header_for(bytes, file_len, cap)?;
     // v3 (OT-16): reject a malformed/hostile layer-kind schedule at load, before
     // any forward executes. The synthesized v1/v2 path needs no load check.
     if header.schedule.is_some() {
@@ -380,7 +419,7 @@ pub fn validate_neom(bytes: &[u8]) -> Result<ValidatedNeom, ModelFormatError> {
     if tensor_count > NEOM_MAX_TENSORS
         || node_count > NEOM_MAX_NODES
         || io_count > NEOM_MAX_IO
-        || total > NEOM_MAX_FILE_SIZE
+        || total > cap
     {
         return Err(ModelFormatError::InvalidHeader);
     }
@@ -419,6 +458,8 @@ pub fn validate_neom(bytes: &[u8]) -> Result<ValidatedNeom, ModelFormatError> {
     {
         return Err(ModelFormatError::InvalidBounds);
     }
+    // The weight blob is `ranges[WEIGHT_RANGE_INDEX]`.
+    const WEIGHT_RANGE_INDEX: usize = 4;
     let mut ranges = vec![
         tensor_range,
         node_range,
@@ -438,6 +479,18 @@ pub fn validate_neom(bytes: &[u8]) -> Result<ValidatedNeom, ModelFormatError> {
         ranges.push(Range::new(sched.off, table_len as u64, total)?);
     }
     validate_disjoint(&ranges)?;
+    if tables_only {
+        // The streamed load holds only `[0, weight_blob_off)`: every other
+        // region must sit there, and the blob must be what the tables span.
+        if bytes.len() != weight_range.start
+            || ranges
+                .iter()
+                .enumerate()
+                .any(|(i, r)| i != WEIGHT_RANGE_INDEX && r.end > weight_range.start)
+        {
+            return Err(ModelFormatError::InvalidBounds);
+        }
+    }
 
     let tensors = parse_tensors(bytes, header, tensor_range, string_range, weight_range)?;
     let nodes = parse_nodes(bytes, node_count, node_range, string_range)?;
@@ -1060,6 +1113,12 @@ pub fn neom_total_size_hint(header: &[u8]) -> Result<usize, ModelFormatError> {
 }
 
 fn parse_header(bytes: &[u8]) -> Result<Header, ModelFormatError> {
+    parse_header_for(bytes, bytes.len() as u64, NEOM_MAX_FILE_SIZE)
+}
+
+/// [`parse_header`] for `bytes` that may be only a prefix of the file:
+/// `file_len` is the file's length and `cap` the format cap.
+fn parse_header_for(bytes: &[u8], file_len: u64, cap: usize) -> Result<Header, ModelFormatError> {
     if bytes.len() < NEOM_HEADER_SIZE_V1 {
         return Err(ModelFormatError::InvalidHeader);
     }
@@ -1086,7 +1145,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, ModelFormatError> {
         return Err(ModelFormatError::InvalidHeader);
     }
     let total_size = read_u64(bytes, 88)?;
-    if total_size != bytes.len() as u64 || bytes.len() > NEOM_MAX_FILE_SIZE {
+    if total_size != file_len || file_len > cap as u64 {
         return Err(ModelFormatError::InvalidHeader);
     }
     let config = if matches!(version, NEOM_VERSION | NEOM_VERSION_V3 | NEOM_VERSION_V4) {
