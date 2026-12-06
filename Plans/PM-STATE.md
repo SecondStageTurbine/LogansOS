@@ -249,9 +249,9 @@ this list was written is not part of it; it goes into the normal flow.
 **J.c. asked to be told when #182 and when #191 land (2026-12-06):** message him each time.
 
 **A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landed 04:29 UTC as `4bf73833c`), #191 (landing now, run 47608448088; then stacked batches are available), #140, #143, #157,
-#162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449).
+#162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449), #178 OT-133 (cleared; head `2e297a35d`, out of draft, after its PR run is green).
 
-**B. Open PRs still needing something:** #166 (drop the pilot folder), #178 OT-133 (cleared: Jarvis's F3 re-check PASS, relay 606; needs its green run, then joins the landing order), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
+**B. Open PRs still needing something:** #166 (drop the pilot folder), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
 runs), #134, #150, #173, #115 (state to be checked).
 
 **C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (Chad's 572) and S4b, the #177
