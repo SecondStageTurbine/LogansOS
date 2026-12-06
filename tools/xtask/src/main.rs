@@ -337,6 +337,8 @@ const DESKTOP_APPS_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_APPS_GRAB_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_grab_boot.ppm";
 const DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_hang_boot.ppm";
+const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_drag_death_boot.ppm";
 const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_windows_arthur_hang_boot.ppm";
 const DESKTOP_APPS_ARTHUR_YIELD_HANG_BOOT_CAPTURE_REL: &str =
@@ -1493,6 +1495,34 @@ const DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     ),
     step(b"DESKTOP windows moved client=0 frame=174,337", b"again\n"),
 ];
+/// OT-88 A1b `desktop_windows_drag_death_boot` (THINK §7, §2.5): the probe
+/// app dies (its key, `probe-app-exit-after-key`) with a press held on its
+/// window and Arthur's shown under it: the grab resets, its window leaves
+/// the set, the focus goes to Arthur, and a fresh press reaches Arthur.
+const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP arthur answer composited round=1", &[0x03]),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down",
+        b"open probe app\n",
+    ),
+    step(b"DESKTOP apps front client=1 via=launch", &[0x05]),
+    step(
+        b"DESKTOP pointer grab consumed reason=front-changed",
+        &[0x04, 0x03],
+    ),
+    step(b"DESKTOP pointer forward client=arthur phase=down", b"a"),
+    step(b"DESKTOP apps front client=0 via=client-ended", &[0x05]),
+    step(
+        b"DESKTOP pointer grab consumed reason=front-changed",
+        &[0x04, HMP_PAUSE_1S, 0x03],
+    ),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down",
+        b"\x04again\n",
+    ),
+];
 const DESKTOP_APPS_GRAB_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1687,7 +1717,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 70] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -2068,6 +2098,13 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 70] = [
         DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
         DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL,
         b"a",
+    ),
+    // A1b: a held press when the window under it dies.
+    desktop(
+        "desktop_windows_drag_death_boot",
+        DESKTOP_WINDOWS_DRAG_DEATH_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL,
+        b"\x04again\n",
     ),
     // A1b review item 5: the same, every shown window on screen.
     desktop(
@@ -5336,6 +5373,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: the probe app dies with a press held on its window.
+        name: "desktop_windows_drag_death_boot",
+        feature: "neo-test-desktop-windows-drag-death-boot",
+        user_feature: Some("desktop-windows-drag-death-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10572,7 +10617,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-windows-raise-boot-test")
         | Some("desktop-windows-move-boot-test")
         | Some("desktop-windows-perf-boot-test")
-        | Some("desktop-windows-arthur-hang-boot-test") => {
+        | Some("desktop-windows-arthur-hang-boot-test")
+        | Some("desktop-windows-drag-death-boot-test") => {
             vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
         }
         // OT-88 A1b step 6: and the WM's tick pacing, the commit log and the
@@ -10812,6 +10858,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-apps-grab-boot-test")
         | Some("desktop-apps-arthur-hang-boot-test")
         | Some("desktop-windows-arthur-hang-boot-test")
+        | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-arthur-yield-hang-boot-test") => vec!["probe-app-exit-after-key"],
         Some("desktop-apps-flood-boot-test") => vec!["probe-app"],
         // DS-1c: the worker is the Lens (and, with no handles, DS-1b's probe).
@@ -10979,6 +11026,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-windows-move-boot-test")
         | Some("desktop-windows-perf-boot-test")
         | Some("desktop-windows-oracle-boot-test")
+        | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-fault-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
@@ -25077,6 +25125,27 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         )?;
     }
     // PR #15 review item 4: a grab follows the front, not its press.
+    if scenario.name == "desktop_windows_drag_death_boot" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP windows open client=1 frame=706,369,656,442",
+                "DESKTOP apps front client=1 via=launch",
+                "DESKTOP pointer grab consumed reason=front-changed",
+                "PROBEAPP key code=4 count=1",
+                // Its window leaves the set before the focus moves; the set
+                // focused Arthur's, the next shown window down.
+                "DESKTOP windows removed client=1 n=0",
+                "DESKTOP apps front client=0 via=client-ended",
+                "DESKTOP pointer grab consumed reason=front-changed",
+                // The next press reaches Arthur.
+                "DESKTOP pointer forward client=arthur phase=down",
+                "DESKTOP arthur line=again\n",
+            ],
+            "A1b: the window under a held press dies; the grab resets and the next press reaches Arthur",
+        )?;
+    }
     if scenario.name == "desktop_apps_grab_boot" {
         require_serial_sequence(
             scenario,

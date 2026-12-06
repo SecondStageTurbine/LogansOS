@@ -672,6 +672,8 @@ const SCENARIO: &str = "desktop_apps_flood_boot";
 const SCENARIO: &str = "desktop_apps_arthur_hang_boot";
 #[cfg(feature = "neo-test-desktop-windows-arthur-hang-boot")]
 const SCENARIO: &str = "desktop_windows_arthur_hang_boot";
+#[cfg(feature = "neo-test-desktop-windows-drag-death-boot")]
+const SCENARIO: &str = "desktop_windows_drag_death_boot";
 #[cfg(feature = "neo-test-desktop-apps-arthur-yield-hang-boot")]
 const SCENARIO: &str = "desktop_apps_arthur_yield_hang_boot";
 #[cfg(feature = "neo-test-desktop-apps-grab-boot")]
@@ -798,6 +800,8 @@ const DESKTOP_PASS: &str = "desktop_apps_handoff_death_boot=ok view=home probe_a
 const DESKTOP_PASS: &str = "desktop_apps_reuse_boot=ok view=home slot=reused generation=new handles=released stale_activator=refused";
 #[cfg(feature = "neo-test-desktop-apps-arthur-yield-hang-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_arthur_yield_hang_boot=ok view=home arthur=yield_unreceived sak_tab=served_during_settle ended=arthur_only";
+#[cfg(feature = "neo-test-desktop-windows-drag-death-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_drag_death_boot=ok view=home clients=arthur,probe_app grab=reset_on_death focus=arthur";
 #[cfg(feature = "neo-test-desktop-windows-arthur-hang-boot")]
 const DESKTOP_PASS: &str =
     "desktop_windows_arthur_hang_boot=ok view=home arthur=hung ended=arthur_only window=removed";
