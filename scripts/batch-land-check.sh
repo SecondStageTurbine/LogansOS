@@ -2,96 +2,168 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 # batch-land-check.sh — the check before a batch lands (OT-58, CLAUDE.md "The
-# tiered gate", Landing). A batch run is merge evidence for one tree: the
-# commit it was planned to land on, plus its members. This script confirms
-# that `main` is that commit now and that the members still assemble to the
-# tree the run tested, and prints the commit to push.
+# tiered gate", Landing). Give it the batch's run. It reads what that run
+# gated from the run's own record (scripts/batch-run-record.sh) and lands the
+# batch only if all of this holds:
 #
-# It is what makes a stacked batch safe. A stacked batch was gated on the
-# commit `main` WILL be once the batches ahead of it land. If one of those was
-# bounced, changed or reordered, `main` is some other commit and the run
-# tested a tree that will never exist: the run is VOID and is re-fired on the
-# new stack. A void run is never landed.
+#   1. the run is green;
+#   2. every run it is stacked on is green, on the attempt this run recorded.
+#      A stacked batch was gated on the commit `main` WOULD be if the batches
+#      ahead of it passed and landed. If one of their runs is red, cancelled,
+#      missing or was run again, that never happened as recorded: this run is
+#      VOID and is re-fired on the new stack, even if a retry of the batch
+#      ahead later lands the very same commit;
+#   3. the members still assemble, on the commit the run was to land on, to
+#      the tree the run tested;
+#   4. `main` is that commit. For a stacked run: exactly that commit. For a
+#      run that was not stacked: that commit, or past it by `Plans/`, `docs/`
+#      and `*.md` only (the serial rule; it is not offered to a stacked run).
 #
 # Usage:
-#   scripts/batch-land-check.sh LANDS_ON TREE HEAD_SHA [HEAD_SHA ...]
-#
-#   LANDS_ON   the batch report's "lands on" commit (for a batch that was not
-#              stacked, its base)
-#   TREE       the batch report's tree
-#   HEAD_SHA   the members' heads, in landing order
+#   REPO=owner/name scripts/batch-land-check.sh RUN_ID
 #
 # Reads `origin/main` (fetch first; set MAIN_REF to compare another ref).
+# Fetches the members' heads from `origin` if they are not here. Needs `gh`.
 # Checks out a detached HEAD at the commit to land.
 #
 # Output (stdout): commit=<the commit to push to main>, tree=<its tree>
 #
 # Exit codes:
-#   0  land it: main is LANDS_ON (or is past it by Plans/, docs/ and *.md
-#      only), and the members assemble to TREE
-#   1  the members do not assemble to TREE on LANDS_ON: not the run's batch
-#   2  usage error, or an unknown SHA
-#   3  VOID: main is not LANDS_ON and never will be; re-fire the batch
+#   0  land it
+#   1  the members do not assemble to the run's tree on its "lands on" commit
+#   2  usage error
+#   3  VOID: re-fire the batch on the current stack; never land this run
 #   4  not yet: the batches ahead of this one have not all landed
+#   5  this run is not green (red, cancelled, still running)
+#   6  no such run, or it has no batch record
 
 set -euo pipefail
 
-if [[ $# -lt 3 ]]; then
-  echo "usage: scripts/batch-land-check.sh LANDS_ON TREE HEAD_SHA [HEAD_SHA ...]" >&2
+if [[ $# -ne 1 ]]; then
+  echo "usage: REPO=owner/name scripts/batch-land-check.sh RUN_ID" >&2
   exit 2
 fi
-
+: "${REPO:?REPO is required}"
 here="$(dirname "${BASH_SOURCE[0]}")"
-lands_on="$1"
-want_tree="$2"
-shift 2
+run="$1"
 main_ref="${MAIN_REF:-origin/main}"
 
-if ! git cat-file -e "${lands_on}^{commit}" 2>/dev/null; then
-  echo "batch-land-check: ${lands_on} is not in this repository. If the batches ahead have landed, fetch main; if not, it is not time to land this one (scripts/batch-stack.sh builds the commit)." >&2
+field() { sed -n "s/^$1=//p" <<<"$2"; }
+
+status=0
+rec="$("$here/batch-run-record.sh" "$run")" || status=$?
+if [[ $status -ne 0 ]]; then
+  exit "$status"
+fi
+base="$(field base "$rec")"
+stack="$(field stack "$rec")"
+stack_runs="$(field stack_runs "$rec")"
+lands_on="$(field lands_on "$rec")"
+landing="$(field landing "$rec")"
+want_tree="$(field tree "$rec")"
+
+# 1. This run.
+if [[ "$(field status "$rec")" != completed || "$(field conclusion "$rec")" != success ]]; then
+  echo "batch-land-check: run ${run} is not green ($(field status "$rec"), $(field conclusion "$rec")): no merge evidence" >&2
+  exit 5
+fi
+
+# 2. Every run it is stacked on, as recorded: green, on the recorded attempt,
+# and itself stacked on the runs before it in this chain.
+read -r -a chain <<<"$stack_runs"
+read -r -a groups <<<"$stack"
+if [[ ${#chain[@]} -ne ${#groups[@]} ]]; then
+  echo "batch-land-check: VOID. Run ${run} records ${#groups[@]} batch(es) ahead but ${#chain[@]} run(s) for them." >&2
+  exit 3
+fi
+before=""
+for i in "${!chain[@]}"; do
+  ahead="${chain[$i]%%.*}"
+  want_attempt="${chain[$i]##*.}"
+  status=0
+  arec="$("$here/batch-run-record.sh" "$ahead" 2>/dev/null)" || status=$?
+  if [[ $status -ne 0 ]]; then
+    echo "batch-land-check: VOID. Run ${ahead}, which gates the batch ahead (${groups[$i]}), is missing or has no record. Re-fire run ${run}'s batch on the current stack." >&2
+    exit 3
+  fi
+  a_state="$(field status "$arec"), $(field conclusion "$arec"), attempt $(field attempt "$arec")"
+  if [[ "$(field status "$arec")" != completed || "$(field conclusion "$arec")" != success \
+        || "$(field attempt "$arec")" != "$want_attempt" ]]; then
+    echo "batch-land-check: VOID. Run ${ahead}, which gates the batch ahead (${groups[$i]}), is not green on attempt ${want_attempt} (${a_state}). A red, cancelled or re-run batch voids every run stacked on it. Re-fire run ${run}'s batch on the current stack." >&2
+    exit 3
+  fi
+  if [[ "$(field landing "$arec")" != "${groups[$i]//+/ }" || "$(field stack_runs "$arec")" != "$before" ]]; then
+    echo "batch-land-check: VOID. Run ${ahead} did not gate the batch ${groups[$i]} on the runs before it in this stack." >&2
+    exit 3
+  fi
+  before="${before:+$before }${chain[$i]}"
+done
+
+# The commits: the base and main, the stack's heads and this batch's.
+have() { git cat-file -e "$1^{commit}" 2>/dev/null; }
+need() { have "$1" || git fetch --quiet --no-tags origin "$1" 2>/dev/null || true; }
+if ! have "$main_ref"; then
+  echo "batch-land-check: no ${main_ref} here (fetch main first)" >&2
   exit 2
 fi
-for sha in "$main_ref" "$@"; do
-  if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
-    echo "batch-land-check: unknown commit ${sha} (fetch it first)" >&2
-    exit 2
-  fi
-done
-lands_on="$(git rev-parse "${lands_on}^{commit}")"
 main="$(git rev-parse "${main_ref}^{commit}")"
+entries=()
+for group in "${groups[@]}"; do
+  entry=""
+  for pair in ${group//+/ }; do
+    need "${pair##*:}"
+    entry="${entry:+$entry+}${pair##*:}"
+  done
+  entries+=("$entry")
+done
+heads=()
+for pair in $landing; do
+  need "${pair##*:}"
+  heads+=("${pair##*:}")
+done
+need "$base"
+if [[ ${#heads[@]} -eq 0 ]]; then
+  echo "batch-land-check: run ${run} records no members" >&2
+  exit 6
+fi
 
-# Everything outside Plans/, docs/ and *.md: the part of a tree a gate tests.
-code_differs() {
-  ! git diff --quiet "$1" "$2" -- . ':!Plans' ':!docs' ':!*.md'
-}
-
-# 1. The run's own tree, rebuilt.
+# 3. The run's own tree, rebuilt from its record.
 status=0
-out="$("$here/batch-assemble.sh" "$lands_on" "$@")" || status=$?
+built="$("$here/batch-stack.sh" "$base" "${entries[@]}" | sed -n 's/^commit=//p')" || status=$?
+if [[ $status -ne 0 || "$built" != "$lands_on" ]]; then
+  echo "batch-land-check: run ${run}'s stack does not assemble to its recorded ${lands_on}" >&2
+  exit 1
+fi
+status=0
+out="$("$here/batch-assemble.sh" "$lands_on" "${heads[@]}")" || status=$?
 if [[ $status -ne 0 ]]; then
   exit 1
 fi
 tree="$(sed -n 's/^tree=//p' <<<"$out")"
 commit="$(sed -n 's/^commit=//p' <<<"$out")"
 if [[ "$tree" != "$want_tree" ]]; then
-  echo "batch-land-check: these members on ${lands_on} give tree ${tree}, not the run's ${want_tree}" >&2
+  echo "batch-land-check: run ${run}'s members on ${lands_on} give tree ${tree}, not its recorded ${want_tree}" >&2
   exit 1
 fi
 
-# 2. Is main the commit the run was planned to land on?
+# 4. Is main the commit the run was to land on?
 if [[ "$main" != "$lands_on" ]]; then
   if git merge-base --is-ancestor "$main" "$lands_on"; then
-    echo "batch-land-check: NOT YET. main is ${main}; this batch lands on ${lands_on}, which is main after the batches ahead of it. Land those first." >&2
+    echo "batch-land-check: NOT YET. main is ${main}; run ${run}'s batch lands on ${lands_on}, which is main after the batches ahead of it. Land those first." >&2
     exit 4
   fi
-  if ! git merge-base --is-ancestor "$lands_on" "$main" || code_differs "$lands_on" "$main"; then
-    echo "batch-land-check: VOID. main is ${main}, not ${lands_on}: a batch ahead of this one was bounced, changed or reordered, or other code landed. This run tested a tree that main will never be. Re-fire the batch on the current stack; do not land it." >&2
+  if [[ ${#groups[@]} -gt 0 ]]; then
+    echo "batch-land-check: VOID. main is ${main}, not ${lands_on}. A stacked batch lands on exactly the commit it was gated on; main has something else (a batch ahead changed, or a commit landed in between, docs included). Re-fire run ${run}'s batch on the current stack." >&2
     exit 3
   fi
-  # main moved past LANDS_ON by docs only: assemble on main and check that the
-  # result still equals the run's tree outside docs.
+  # Not stacked: the serial rule. main may be past the base by docs only.
+  code_differs() { ! git diff --quiet "$1" "$2" -- . ':!Plans' ':!docs' ':!*.md'; }
+  if ! git merge-base --is-ancestor "$lands_on" "$main" || code_differs "$lands_on" "$main"; then
+    echo "batch-land-check: VOID. main is ${main}, which is not run ${run}'s base ${lands_on} plus docs only. Re-fire the batch on main." >&2
+    exit 3
+  fi
   status=0
-  out="$("$here/batch-assemble.sh" "$main" "$@")" || status=$?
+  out="$("$here/batch-assemble.sh" "$main" "${heads[@]}")" || status=$?
   if [[ $status -ne 0 ]]; then
     exit 1
   fi
@@ -101,9 +173,9 @@ if [[ "$main" != "$lands_on" ]]; then
     echo "batch-land-check: VOID. On main ${main} the members give a tree that differs from the run's outside docs." >&2
     exit 3
   fi
-  echo "batch-land-check: main is past ${lands_on} by docs only; assembled on main ${main}" >&2
+  echo "batch-land-check: not stacked, and main is past ${lands_on} by docs only; assembled on main ${main}" >&2
 fi
 
-echo "batch-land-check: land ${commit}" >&2
+echo "batch-land-check: land ${commit} (run ${run})" >&2
 echo "commit=${commit}"
 echo "tree=${tree}"

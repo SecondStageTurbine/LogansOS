@@ -327,90 +327,373 @@ fn a_stack_is_the_commit_main_will_be() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// OT-58 stacked batches, the void-and-refire rule. B's run was stacked on A:
-/// it tested `main + A + B`. It may land only when `main` is `main + A`.
-///   - A not landed yet: not yet (4).
-///   - A landed as planned: land (0), and the commit to push has the run's tree.
-///   - docs landed on top of A: land (0), on the new main, same code.
-///   - A was bounced and came back changed, or was dropped, or other code
-///     landed: VOID (3). The run tested a tree main will never be.
-///   - the run re-fired on the new stack: land (0).
+/// A stand-in for GitHub's record of batch runs, for the landing check: a
+/// `gh` on PATH that answers the three calls `batch-run-record.sh` makes from
+/// files in a directory. A run with no file is a missing run.
+struct Runs {
+    dir: PathBuf,
+    repo: PathBuf,
+    base: String,
+}
+
+impl Runs {
+    fn new(repo: &Path, base: &str) -> Runs {
+        let dir = repo.join(".fake-gh");
+        fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("gh");
+        fs::write(
+            &gh,
+            r#"#!/usr/bin/env bash
+a="$*"
+case "$a" in
+  *"/jobs"*) id="${a#*actions/runs/}"; echo "${id%%/*}" ;;
+  *"check-runs/"*) id="${a#*check-runs/}"; cat "$FAKE_GH/record-${id%%/*}" 2>/dev/null ;;
+  *"actions/runs/"*) id="${a#*actions/runs/}"; cat "$FAKE_GH/run-${id%% *}" 2>/dev/null || exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        git(repo, &["update-index", "--refresh"]);
+        Command::new("chmod")
+            .arg("+x")
+            .arg(&gh)
+            .status()
+            .expect("chmod");
+        Runs {
+            dir,
+            repo: repo.to_path_buf(),
+            base: base.to_string(),
+        }
+    }
+
+    /// A batch run: what it gated, and how it ended.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        id: u32,
+        conclusion: &str,
+        attempt: u32,
+        stack: &str,
+        stack_runs: &str,
+        lands_on: &str,
+        landing: &str,
+        tree: &str,
+    ) {
+        self.state(id, "workflow_dispatch", "main", conclusion, attempt);
+        fs::write(
+            self.dir.join(format!("record-{id}")),
+            format!(
+                "v1|base={}|stack={stack}|stack_runs={stack_runs}|lands_on={lands_on}|landing={landing}|tree={tree}\n",
+                self.base
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Only how a run ended; its record stays.
+    fn state(&self, id: u32, event: &str, branch: &str, conclusion: &str, attempt: u32) {
+        fs::write(
+            self.dir.join(format!("run-{id}")),
+            format!(
+                "completed\t{conclusion}\t{event}\t{branch}\t{}\t{attempt}\t.github/workflows/ci.yml\n",
+                self.base
+            ),
+        )
+        .unwrap();
+    }
+
+    fn forget(&self, id: u32) {
+        let _ = fs::remove_file(self.dir.join(format!("run-{id}")));
+    }
+
+    /// `batch-land-check.sh RUN` with `main` at the given commit.
+    fn land(&self, id: u32, main: &str) -> (i32, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("bash")
+            .arg(workspace_root().join("scripts/batch-land-check.sh"))
+            .arg(id.to_string())
+            .current_dir(&self.repo)
+            .env("PATH", path)
+            .env("FAKE_GH", &self.dir)
+            .env("REPO", "owner/name")
+            .env("MAIN_REF", main)
+            .env("GIT_COMMITTER_NAME", "seat")
+            .env("GIT_COMMITTER_EMAIL", "seat@invalid")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &self.repo)
+            .output()
+            .expect("run batch-land-check");
+        (
+            out.status.code().expect("exit code"),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    }
+}
+
+/// A commit on top of `on` that adds one file; returns its SHA.
+fn commit_on(dir: &Path, on: &str, branch: &str, file: &str) -> String {
+    git(dir, &["checkout", "-q", "-B", branch, on]);
+    if let Some(parent) = Path::new(file).parent() {
+        fs::create_dir_all(dir.join(parent)).unwrap();
+    }
+    fs::write(dir.join(file), file).unwrap();
+    git(dir, &["add", file]);
+    git(dir, &["commit", "-q", "-m", file]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+const LAND: i32 = 0;
+const VOID: i32 = 3;
+const NOT_YET: i32 = 4;
+const NOT_GREEN: i32 = 5;
+const NO_RECORD: i32 = 6;
+
+/// OT-58 stacked batches, the void-and-refire rule in the middle of a stack
+/// (Janus, relay 576, items 4 and 5). A, B and C are stacked: B's run is on
+/// A, C's run on A and B. B's run goes red.
+///   - A is untouched: it lands.
+///   - C is void, whatever `main` is, and it stays void when B is retried on
+///     the same inputs, passes and lands the very commit C was gated on. Only
+///     the runs tell the retried B from the red one; the commits are equal.
+///   - C re-fired on the new stack (A's run, B's retry) lands.
+///   - A run behind C is void with it.
 #[test]
-fn a_stacked_run_is_void_when_its_stack_changes() {
-    let (dir, base) = repo_with_base("void");
+fn a_red_run_in_the_middle_voids_the_runs_stacked_on_it() {
+    let (dir, base) = repo_with_base("middle");
     let a = side_commit(&dir, &base, "a", "a");
     let b = side_commit(&dir, &base, "b", "b");
-    let (_, lands_on) = assemble(&dir, &base, &[&a]);
-    let (tree, landed_b) = assemble(&dir, &lands_on, &[&b]);
-    let check = |main: &str, lands_on: &str, tree: &str| {
-        script_code(&dir, "batch-land-check.sh", &[lands_on, tree, &b], main)
-    };
-
-    // A has not landed: main is still the base.
-    assert_eq!(check(&base, &lands_on, &tree).0, 4);
-
-    // A landed as planned.
-    let (code, out) = check(&lands_on, &lands_on, &tree);
-    assert_eq!(code, 0, "{out}");
-    assert_eq!(value(&out, "commit="), landed_b);
-    assert_eq!(value(&out, "tree="), tree);
-
-    // Docs landed after A: still good, assembled on the new main.
-    git(&dir, &["checkout", "-q", "-B", "docs-after-a", &lands_on]);
-    fs::create_dir_all(dir.join("Plans")).unwrap();
-    fs::write(dir.join("Plans/note.md"), "note").unwrap();
-    git(&dir, &["add", "Plans/note.md"]);
-    git(&dir, &["commit", "-q", "-m", "docs"]);
-    let with_docs = git(&dir, &["rev-parse", "HEAD"]);
-    let (code, out) = check(&with_docs, &lands_on, &tree);
-    assert_eq!(code, 0, "{out}");
-    let on_docs = value(&out, "commit=");
-    assert_eq!(
-        git(&dir, &["rev-parse", &format!("{on_docs}^1")]),
-        with_docs
-    );
-    assert_eq!(
-        git(&dir, &["show", &format!("{on_docs}:Plans/note.md")]),
-        "note"
-    );
-
-    // Code landed after A that the run never saw: void.
-    git(&dir, &["checkout", "-q", "-B", "code-after-a", &lands_on]);
-    fs::write(dir.join("other"), "other").unwrap();
-    git(&dir, &["add", "other"]);
-    git(&dir, &["commit", "-q", "-m", "other code"]);
-    let with_code = git(&dir, &["rev-parse", "HEAD"]);
-    assert_eq!(check(&with_code, &lands_on, &tree).0, 3);
-
-    // A was bounced and came back with a fix: main is base + A', not base + A.
-    git(&dir, &["checkout", "-q", "-B", "a", &a]);
-    fs::write(dir.join("a"), "a, fixed").unwrap();
-    git(&dir, &["add", "a"]);
-    git(&dir, &["commit", "-q", "-m", "fix a"]);
-    let a_fixed = git(&dir, &["rev-parse", "HEAD"]);
-    let (_, after_a_fixed) = assemble(&dir, &base, &[&a_fixed]);
-    assert_eq!(check(&after_a_fixed, &lands_on, &tree).0, 3);
-
-    // A was dropped from the queue and something else landed instead.
     let c = side_commit(&dir, &base, "c", "c");
-    let (_, after_c) = assemble(&dir, &base, &[&c]);
-    assert_eq!(check(&after_c, &lands_on, &tree).0, 3);
-
-    // Re-fired on the new stack (base + A'), B lands.
-    let (new_tree, new_landed) = assemble(&dir, &after_a_fixed, &[&b]);
-    assert_ne!(new_tree, tree);
-    let (code, out) = check(&after_a_fixed, &after_a_fixed, &new_tree);
-    assert_eq!(code, 0, "{out}");
-    assert_eq!(value(&out, "commit="), new_landed);
-
-    // The wrong members for the run's tree are refused, whatever main is.
-    let (code, _) = script_code(
-        &dir,
-        "batch-land-check.sh",
-        &[&lands_on, &tree, &c],
-        &lands_on,
+    let d = side_commit(&dir, &base, "d", "d");
+    let (tree_a, after_a) = assemble(&dir, &base, &[&a]);
+    let (tree_b, after_b) = assemble(&dir, &after_a, &[&b]);
+    let (tree_c, after_c) = assemble(&dir, &after_b, &[&c]);
+    let (tree_d, _) = assemble(&dir, &after_c, &[&d]);
+    let (pa, pb, pc, pd) = (
+        format!("1:{a}"),
+        format!("2:{b}"),
+        format!("3:{c}"),
+        format!("4:{d}"),
     );
-    assert_eq!(code, 1);
+    let runs = Runs::new(&dir, &base);
+    let stack_ab = format!("{pa} {pb}");
+    let stack_abc = format!("{pa} {pb} {pc}");
+    runs.run(100, "success", 1, "", "", &base, &pa, &tree_a);
+    runs.run(200, "failure", 1, &pa, "100.1", &after_a, &pb, &tree_b);
+    runs.run(
+        300,
+        "success",
+        1,
+        &stack_ab,
+        "100.1 200.1",
+        &after_b,
+        &pc,
+        &tree_c,
+    );
+    runs.run(
+        400,
+        "success",
+        1,
+        &stack_abc,
+        "100.1 200.1 300.1",
+        &after_c,
+        &pd,
+        &tree_d,
+    );
+
+    // B is red. A still lands; B does not; C and D are void already.
+    let (code, out) = runs.land(100, &base);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), after_a);
+    assert_eq!(runs.land(200, &after_a).0, NOT_GREEN);
+    let (code, out) = runs.land(300, &after_a);
+    assert_eq!(code, VOID, "{out}");
+    assert!(out.contains("Run 200"), "{out}");
+    assert_eq!(runs.land(400, &after_a).0, VOID);
+
+    // B is retried on the same inputs as a new run, passes and lands. main is
+    // now exactly the commit the first C was gated on.
+    runs.run(201, "success", 1, &pa, "100.1", &after_a, &pb, &tree_b);
+    let (code, out) = runs.land(201, &after_a);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), after_b);
+    // The first C is still void: it was stacked on the red run.
+    assert_eq!(runs.land(300, &after_b).0, VOID);
+    assert_eq!(runs.land(400, &after_b).0, VOID);
+
+    // C re-fired on the new stack lands; D re-fired behind it waits its turn.
+    runs.run(
+        301,
+        "success",
+        1,
+        &stack_ab,
+        "100.1 201.1",
+        &after_b,
+        &pc,
+        &tree_c,
+    );
+    runs.run(
+        401,
+        "success",
+        1,
+        &stack_abc,
+        "100.1 201.1 301.1",
+        &after_c,
+        &pd,
+        &tree_d,
+    );
+    let (code, out) = runs.land(301, &after_b);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), after_c);
+    assert_eq!(runs.land(401, &after_b).0, NOT_YET);
+    assert_eq!(runs.land(401, &after_c).0, LAND);
+
+    // The same holds for a run ahead that was cancelled, run again in place
+    // (same run, a later attempt), or is gone.
+    runs.state(201, "workflow_dispatch", "main", "cancelled", 1);
+    assert_eq!(runs.land(301, &after_b).0, VOID);
+    runs.state(201, "workflow_dispatch", "main", "success", 2);
+    assert_eq!(runs.land(301, &after_b).0, VOID);
+    runs.forget(201);
+    assert_eq!(runs.land(301, &after_b).0, VOID);
+    runs.state(201, "workflow_dispatch", "main", "success", 1);
+    assert_eq!(runs.land(301, &after_b).0, LAND);
+
+    // A run ahead that gated some other batch, or sits on other runs, does
+    // not count for this stack.
+    runs.run(201, "success", 1, &pa, "100.1", &after_a, &pc, &tree_b);
+    assert_eq!(runs.land(301, &after_b).0, VOID);
+    runs.run(201, "success", 1, &pa, "999.1", &after_a, &pb, &tree_b);
+    assert_eq!(runs.land(301, &after_b).0, VOID);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// OT-58 stacked batches: when a batch in the middle comes back with a new
+/// head, every run behind it is void, because `main` will never be the
+/// commit they were gated on. And a stacked batch lands on exactly that
+/// commit (Janus, relay 576, item 2): a docs commit in between voids it. Only
+/// a batch that was not stacked may land on `main` plus docs.
+#[test]
+fn a_stacked_batch_lands_on_exactly_its_commit() {
+    let (dir, base) = repo_with_base("exact");
+    let a = side_commit(&dir, &base, "a", "a");
+    let b = side_commit(&dir, &base, "b", "b");
+    let c = side_commit(&dir, &base, "c", "c");
+    let (tree_a, after_a) = assemble(&dir, &base, &[&a]);
+    let (tree_b, after_b) = assemble(&dir, &after_a, &[&b]);
+    let (tree_c, after_c) = assemble(&dir, &after_b, &[&c]);
+    let (pa, pb, pc) = (format!("1:{a}"), format!("2:{b}"), format!("3:{c}"));
+    let stack_ab = format!("{pa} {pb}");
+    let runs = Runs::new(&dir, &base);
+    runs.run(100, "success", 1, "", "", &base, &pa, &tree_a);
+    runs.run(200, "success", 1, &pa, "100.1", &after_a, &pb, &tree_b);
+    runs.run(
+        300,
+        "success",
+        1,
+        &stack_ab,
+        "100.1 200.1",
+        &after_b,
+        &pc,
+        &tree_c,
+    );
+
+    // In order, each on exactly its commit.
+    assert_eq!(runs.land(300, &base).0, NOT_YET);
+    assert_eq!(runs.land(300, &after_a).0, NOT_YET);
+    let (code, out) = runs.land(300, &after_b);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), after_c);
+    assert_eq!(value(&out, "tree="), tree_c);
+
+    // A docs commit on top of the stack's commit: a stacked run is void.
+    let docs_after_b = commit_on(&dir, &after_b, "docs-b", "Plans/note.md");
+    let (code, out) = runs.land(300, &docs_after_b);
+    assert_eq!(code, VOID, "{out}");
+    assert!(out.contains("exactly the commit"), "{out}");
+    // Code on top: void.
+    let code_after_b = commit_on(&dir, &after_b, "code-b", "other");
+    assert_eq!(runs.land(300, &code_after_b).0, VOID);
+
+    // A run that was not stacked keeps the serial rule: main plus docs is
+    // fine, and it is assembled on that main; main plus code is void.
+    let docs_on_base = commit_on(&dir, &base, "docs-base", "docs/note.md");
+    let (code, out) = runs.land(100, &docs_on_base);
+    assert_eq!(code, LAND, "{out}");
+    let landed = value(&out, "commit=");
+    assert_eq!(
+        git(&dir, &["rev-parse", &format!("{landed}^1")]),
+        docs_on_base
+    );
+    let code_on_base = commit_on(&dir, &base, "code-base", "other");
+    assert_eq!(runs.land(100, &code_on_base).0, VOID);
+
+    // B comes back with a new head: main after A and the new B is another
+    // commit, so the first C is void, and C re-fired on the new stack lands.
+    git(&dir, &["checkout", "-q", "-B", "b", &b]);
+    fs::write(dir.join("b"), "b, fixed").unwrap();
+    git(&dir, &["add", "b"]);
+    git(&dir, &["commit", "-q", "-m", "fix b"]);
+    let b2 = git(&dir, &["rev-parse", "HEAD"]);
+    let (tree_b2, after_b2) = assemble(&dir, &after_a, &[&b2]);
+    let (tree_c2, after_c2) = assemble(&dir, &after_b2, &[&c]);
+    let pb2 = format!("2:{b2}");
+    runs.run(210, "success", 1, &pa, "100.1", &after_a, &pb2, &tree_b2);
+    assert_eq!(runs.land(210, &after_a).0, LAND);
+    assert_eq!(runs.land(300, &after_b2).0, VOID);
+    let stack_ab2 = format!("{pa} {pb2}");
+    runs.run(
+        310,
+        "success",
+        1,
+        &stack_ab2,
+        "100.1 210.1",
+        &after_b2,
+        &pc,
+        &tree_c2,
+    );
+    let (code, out) = runs.land(310, &after_b2);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), after_c2);
+
+    // What is not evidence at all: a run that is not green, a record whose
+    // tree its members do not give, a dispatch on a branch other than main,
+    // and a run with no record (a bisect leg).
+    runs.run(
+        320,
+        "failure",
+        1,
+        &stack_ab2,
+        "100.1 210.1",
+        &after_b2,
+        &pc,
+        &tree_c2,
+    );
+    assert_eq!(runs.land(320, &after_b2).0, NOT_GREEN);
+    runs.run(
+        330,
+        "success",
+        1,
+        &stack_ab2,
+        "100.1 210.1",
+        &after_b2,
+        &pc,
+        &tree_c,
+    );
+    assert_eq!(runs.land(330, &after_b2).0, 1);
+    runs.state(310, "workflow_dispatch", "some-branch", "success", 1);
+    assert_eq!(runs.land(310, &after_b2).0, NO_RECORD);
+    runs.state(310, "pull_request", "main", "success", 1);
+    assert_eq!(runs.land(310, &after_b2).0, NO_RECORD);
+    runs.state(340, "workflow_dispatch", "main", "success", 1);
+    assert_eq!(runs.land(340, &after_b2).0, NO_RECORD);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -430,6 +713,9 @@ fn a_stacked_batch_is_planned_and_reported() {
     let report = &ci[ci.find("\n  batch-report:\n").expect("batch-report")..];
     assert!(report.contains("LANDS_ON: ${{ needs.nightly-skip.outputs.batch_lands_on }}"));
     assert!(report.contains("this run is void: re-fire it on the new stack"));
+    assert!(report.contains("scripts/batch-land-check.sh $RUN_ID"));
+    assert!(step.contains("STACK_RUNS: ${{ inputs.stack_runs }}"));
+    assert!(step.contains("echo \"::notice title=batch-record::${record}\""));
 
     let plan = fs::read_to_string(workspace_root().join("scripts/batch-plan.sh")).unwrap();
     assert!(plan.contains("\"$here/batch-stack.sh\" \"$base\" \"${entries[@]}\""));
@@ -437,10 +723,15 @@ fn a_stacked_batch_is_planned_and_reported() {
     // A run is started by main's workflow and plan, so nothing is stacked on
     // a PR that changes them, and the stack may not change a member's tier.
     assert!(plan.contains(
-        "controller=(.github scripts/batch-plan.sh scripts/batch-assemble.sh scripts/batch-stack.sh scripts/batch-land-check.sh)"
+        "controller=(.github scripts/batch-plan.sh scripts/batch-assemble.sh scripts/batch-stack.sh scripts/batch-land-check.sh scripts/batch-run-record.sh)"
     ));
     assert!(plan.contains("nothing can be stacked on it. Land it first."));
     assert!(plan.contains("if [[ \"$staged_tier\" != \"${tiers[$i]}\" ]]; then"));
+    // Each batch ahead is named with its run, and the plan refuses a run
+    // that is already not green or that gated something else.
+    assert!(plan.contains("give the run that gates each, in order"));
+    assert!(plan.contains("nothing is stacked on a run that is not green"));
+    assert!(plan.contains("\"$(field lands_on \"$arec\")\" != \"$under\""));
     // A full-alone PR is alone in its own batch, in the stack as anywhere.
     assert!(plan.contains("if [[ \"$tier\" != quick && ${batch_size[$i]} -gt 1 ]]; then"));
 }

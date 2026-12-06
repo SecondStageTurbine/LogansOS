@@ -27,6 +27,15 @@
 # (`batch-land-check.sh`); if a batch ahead is bounced or changes, it is void
 # and is re-fired.
 #
+# A stacked batch also names the run that gates each batch ahead (STACK_RUNS).
+# The plan reads each of those runs' own records (`batch-run-record.sh`) and
+# requires that it gated exactly that batch, on exactly the commit this plan
+# puts under it, on the runs before it in this stack, and that it has not
+# already failed. It then writes this batch's record, with that chain of runs
+# and their attempts. At landing, `batch-land-check.sh` reads the chain back
+# and refuses this run if any run in it is red, cancelled, missing or was run
+# again: a red run voids every run stacked on it.
+#
 # A stacked run is started by the workflow and plan that are on `main` now,
 # not the ones `main` will have after the stack. So two things are refused:
 #   - a stack member that changes the workflow or the batch scripts
@@ -40,6 +49,8 @@
 #   BASE_SHA   the batch base; default: origin/main
 #   STACK      the batches ahead of this one, in landing order: PR numbers,
 #              space-separated; a shared batch's PRs joined with `+` (`7+9`)
+#   STACK_RUNS the run ID that gates each STACK entry, in the same order
+#              (required with STACK, except for a bisect leg)
 #   PREFIX     run only the first N members, the stack's first (a bisect leg;
 #              0 = the base alone)
 #   GH_TOKEN   for the GitHub API (`gh api`)
@@ -54,6 +65,9 @@
 #   lands_on=  the commit main must be when this batch lands: the base, or
 #              the stack's commit
 #   landing=   this batch's own PR:SHA pairs
+#   stack_runs= the chain: each STACK_RUNS entry as `run.attempt`
+#   record=    all of the above on one line, for the run's `batch-record`
+#              notice (empty for a bisect leg)
 # Human-readable detail goes to stderr, and so does every
 # `::error::` line: CI writes stdout to a file and stops on the failed exit
 # before printing it, so an error on stdout would vanish from the log.
@@ -110,7 +124,7 @@ fi
 echo "batch-plan: base ${base}; stack: ${STACK:-(none)}; members: ${prs[*]:-(none: the base alone)}" >&2
 
 # What a stack member may not change (see the header).
-controller=(.github scripts/batch-plan.sh scripts/batch-assemble.sh scripts/batch-stack.sh scripts/batch-land-check.sh)
+controller=(.github scripts/batch-plan.sh scripts/batch-assemble.sh scripts/batch-stack.sh scripts/batch-land-check.sh scripts/batch-run-record.sh)
 tier_of() { # tier_of HEAD_SHA: quick, or full-alone (a failed plan is full-alone)
   local plan tier=""
   if plan="$(cargo run -q -p xtask -- gate-plan --base "$base" --head "$1" 2>/dev/null)"; then
@@ -185,6 +199,7 @@ echo "batch-plan: tree ${tree}" >&2
 # The stack's commit: each batch ahead assembled as its own landing. Not for a
 # bisect leg, which cuts the list anywhere and is never merge evidence.
 stack=""
+stack_runs=""
 lands_on="$base"
 landing=()
 if [[ -z "${PREFIX:-}" ]]; then
@@ -225,7 +240,43 @@ if [[ -z "${PREFIX:-}" ]]; then
         exit 1
       fi
     done
-    echo "batch-plan: stacked on ${lands_on} (${stack})" >&2
+    # The runs that gate the batches ahead, each checked against its own
+    # record: the batch it gated, the commit under it, the runs before it.
+    read -r -a ahead_runs <<<"${STACK_RUNS:-}"
+    if [[ ${#ahead_runs[@]} -ne ${#entries[@]} ]]; then
+      echo "::error::the stack has ${#entries[@]} batch(es) but stack_runs names ${#ahead_runs[@]} run(s): give the run that gates each, in order" >&2
+      exit 1
+    fi
+    field() { sed -n "s/^$1=//p" <<<"$2"; }
+    under="$base"
+    k=0
+    for n in "${!entries[@]}"; do
+      ahead="${ahead_runs[$k]}"
+      k=$((k + 1))
+      # That run's plan job may still be writing its record.
+      arec=""
+      for _ in $(seq 1 "${BATCH_RECORD_TRIES:-10}"); do
+        if arec="$("$here/batch-run-record.sh" "$ahead" 2>/dev/null)"; then break; fi
+        arec=""
+        sleep "${BATCH_RECORD_WAIT:-30}"
+      done
+      if [[ -z "$arec" ]]; then
+        echo "::error::run ${ahead} is not a batch run on main with a record (for the batch ahead: ${stack_pairs[$n]})" >&2
+        exit 1
+      fi
+      if [[ "$(field landing "$arec")" != "${stack_pairs[$n]//+/ }" || "$(field lands_on "$arec")" != "$under" \
+            || "$(field stack_runs "$arec")" != "$stack_runs" ]]; then
+        echo "::error::run ${ahead} did not gate the batch ${stack_pairs[$n]} on ${under} and on the runs before it in this stack" >&2
+        exit 1
+      fi
+      if [[ "$(field status "$arec")" == completed && "$(field conclusion "$arec")" != success ]]; then
+        echo "::error::run ${ahead} (the batch ahead: ${stack_pairs[$n]}) is $(field conclusion "$arec"): nothing is stacked on a run that is not green" >&2
+        exit 1
+      fi
+      stack_runs="${stack_runs:+$stack_runs }${ahead}.$(field attempt "$arec")"
+      under="$("$here/batch-stack.sh" "$under" "${entries[$n]}" | sed -n 's/^commit=//p')"
+    done
+    echo "batch-plan: stacked on ${lands_on} (${stack}); runs ${stack_runs}" >&2
   fi
 fi
 
@@ -235,3 +286,9 @@ echo "tree=${tree}"
 echo "stack=${stack}"
 echo "lands_on=${lands_on}"
 echo "landing=${landing[*]:-}"
+echo "stack_runs=${stack_runs}"
+if [[ -z "${PREFIX:-}" ]]; then
+  echo "record=v1|base=${base}|stack=${stack}|stack_runs=${stack_runs}|lands_on=${lands_on}|landing=${landing[*]:-}|tree=${tree}"
+else
+  echo "record="
+fi

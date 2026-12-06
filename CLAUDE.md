@@ -698,8 +698,8 @@ evidence: yes" for the batch tree. The merge report names:
 The PM's own `git show --stat` stays **per PR**.
 
 **Landing.**
-- **Before pushing**, the PM runs `scripts/batch-land-check.sh <lands on> <tree> <heads…>` (see stacked batches
-  below), which re-runs `scripts/batch-assemble.sh` locally and checks it gives the report's tree. The assembly is deterministic (fixed author, committer and date), so it gives the same commit too.
+- **Before pushing**, the PM runs `scripts/batch-land-check.sh <run>` (see stacked batches below), which re-runs
+  `scripts/batch-assemble.sh` locally and checks it gives the run's recorded tree. The assembly is deterministic (fixed author, committer and date), so it gives the same commit too.
 - The PM then lands that commit, or the same merges in the same order, in **one push**.
 - If `main` moved past the base:
   - by docs only, the landing is fine when `git diff --quiet <batch tree> <landed main> -- . ':!Plans' ':!docs' ':!*.md'`
@@ -710,28 +710,47 @@ The PM's own `git show --stat` stays **per PR**.
 serial only because each landing moves `main`. But a landing is `scripts/batch-assemble.sh`, which gives the same
 commit on every machine, so the commit `main` will be after the batches ahead have landed is known before they land.
 A batch can be gated on that commit while the batches ahead of it are still running.
-- **Dispatch:** `CI` on `main` with `tier: full`, `batch: "<this batch's PRs>"` and `stack: "<the batches ahead, in
-  landing order>"`. A shared batch in the stack is written with `+` (`7+9`). The plan builds the stack's commit
-  with `scripts/batch-stack.sh`, each batch ahead as its own landing.
+- **Dispatch:** `CI` on `main` with `tier: full`, `batch: "<this batch's PRs>"`, `stack: "<the batches ahead, in
+  landing order>"` and `stack_runs: "<the run that gates each of them, in the same order>"`. A shared batch in the
+  stack is written with `+` (`7+9`). The plan builds the stack's commit with `scripts/batch-stack.sh`, each batch
+  ahead as its own landing.
+- **Each run carries its own record.** The plan job writes what the run gated as a `batch-record` notice: the base,
+  the stack, the runs it is stacked on with their attempts (`run.attempt`), the commit it lands on, its own members
+  and the tree. `scripts/batch-run-record.sh <run>` reads it back. A record counts only from a `CI` run dispatched
+  on `main` at a commit on `main`. A bisect leg writes none.
+- **What the plan refuses.** For each run in `stack_runs`, read from that run's record: it gated exactly that
+  batch, on exactly the commit this plan puts under it, on the runs before it in this stack; and it has not already
+  ended anything other than green. A run still in progress is accepted.
 - **No rule is relaxed.** Each batch is still tested on exactly the tree `main` will have after it lands. Its
   members still need their own green PR runs, a `full-alone` PR is still alone in its own batch, and an SMP-core PR
   still gets its own AAG and cross-family lens. The stack's members are in the run's tree but are not its evidence:
   each batch ahead has its own run.
-- **The report names the commit the batch lands on** ("lands on"). The run is merge evidence only if `main` is that
-  commit when the batch lands.
-- **Void and re-fire.** If a batch ahead is bounced, comes back with a new head, is dropped or is reordered, or other
-  code lands, `main` will never be that commit. Every run stacked on it is void: it tested a tree that will not
-  exist. Re-fire those runs on the new stack. A red run voids every run stacked on it the same way.
-- **Before every push, run `scripts/batch-land-check.sh <lands on> <tree> <heads…>`.** It lands (exit 0, and prints
-  the commit to push) only when `main` is the "lands on" commit, or is past it by `Plans/`, `docs/` and `*.md` only,
-  and the members still assemble to the run's tree. It says "not yet" (4) while batches ahead have not landed, and
-  "VOID" (3) when the stack changed. Use it for a batch that was not stacked too; its "lands on" is its base.
+- **Before every push, run `scripts/batch-land-check.sh <run>`** (it needs `REPO` and `gh`). It prints the commit
+  to push and exits 0 only if all four hold:
+  1. the run is completed and green;
+  2. every run in its recorded chain is completed and green, on the recorded attempt, and that run's own record
+     shows it gated that batch on the runs before it;
+  3. the members, on the recorded "lands on" commit, assemble to the recorded tree;
+  4. `main` is the "lands on" commit. **For a stacked run, exactly that commit**: a docs commit in between voids
+     it. Only a run that was not stacked may land on its base plus `Plans/`, `docs/` and `*.md` changes (the serial
+     rule above), and it is then assembled on that `main`.
+- **Void and re-fire.** The check exits 3 (VOID) when a run in the chain is red, cancelled, missing or was run
+  again, even if a retry of that batch later lands the very same commit; and when `main` is not, and will not
+  become, the "lands on" commit (a batch ahead came back with a new head, was dropped or reordered, or anything else
+  landed). A void run is never landed. Re-fire the batch on the new stack, naming the new runs. It exits 4 (not
+  yet) while the batches ahead have not all landed, 5 when the run itself is not green, 6 when the run has no
+  record, and 1 when the members do not give the recorded tree.
+- **Nothing voids a run by itself.** A red run does not cancel or mark the runs stacked on it. They are refused at
+  the landing check, and the plan refuses to stack anything new on a run that has already ended red. Re-fire them
+  when the stack is known again.
+- **Hold docs pushes to `main` while a stack is landing,** or every stacked run behind the push is void. Land the
+  stack, then push the docs.
 - **What can't be stacked on.** A run is started by the workflow and plan that are on `main` at dispatch, not the
   ones the stack will land. So the plan refuses a stack member that changes `.github/` or `scripts/batch-*.sh`: it
   lands first, and the batches behind it are planned afterwards. The plan also refuses a batch whose members get a
   different tier from the stack's `gate-plan` than from `main`'s.
 - **Cost.** Each run still takes its own job slots (12 for a full tier on 4 shards), so the account's limit on
-  running jobs sets how many stacked runs make progress at once. A bounce near the front voids the most runs: put
+  running jobs sets how many stacked runs make progress at once. A red run near the front voids the most runs: put
   the PRs most likely to pass first.
 
 **Red batch.**
