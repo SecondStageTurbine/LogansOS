@@ -252,7 +252,7 @@ this list was written is not part of it; it goes into the normal flow.
 
 **J.c. asked to be told when #182 and when #191 land (2026-12-06):** message him each time.
 
-**A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landed 04:29 UTC as `4bf73833c`), #191 (landed 05:41 UTC as `0ff2e6f01`), #157 (landing now alone, run 47616346322), #140 and #143 (Seat K: #140 crosses the kernel .text size budget by 5,184 B; raise in #140, then re-fire both stacked),
+**A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landed 04:29 UTC as `4bf73833c`), #191 (landed 05:41 UTC as `0ff2e6f01`), #157 (landed 07:22 UTC as `e82a907c2`), #162 (landing now alone, run 47622559923), #140 and #143 (Seat K: #140 crosses the kernel .text size budget by 5,184 B; raise in #140, then re-fire both stacked),
 #162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449), #178 OT-133 (cleared; head `0e8dd2a61` on #189; held until Seat L finds why login_arthur_permission timed out once at boot 1 step 12 after an action-log rotation, run three times on plain main).
 
 **B. Open PRs still needing something:** #166 (drop the pilot folder), #169 and #170 (restacked; relay 649 found A1 failed-reset isolation, B1 TT-buffer clear, B2 caps coverage), the quick batch #184-#188 (smoke
