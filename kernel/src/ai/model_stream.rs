@@ -201,6 +201,8 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
         debug::note_refusal(refusal);
         return Streamed::Refused(match refusal {
             LoadRefusal::TensorTooLarge { .. } | LoadRefusal::PlanMismatch => EINVAL,
+            // `claim_model_blocks` stops the kernel on this; never returned.
+            LoadRefusal::AllocatorFault { .. } => EIO,
             LoadRefusal::BelowFloor | LoadRefusal::Fragmented { .. } => ENOMEM,
         });
     }
