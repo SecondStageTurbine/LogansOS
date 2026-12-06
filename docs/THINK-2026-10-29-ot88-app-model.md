@@ -212,9 +212,10 @@ it. These four apps are that need.
    exactly the listed caps. Then it runs the handshake Arthur's code does. Each spawn gets a LaunchCap only if its
    manifest says so: Files does ("open with"), the terminal doesn't. Module ids stay an enumeration:
    - `MODULE_TERMINAL = 4`
-   - `MODULE_FILES = 5`
    - `MODULE_SETTINGS = 6`
    - `MODULE_EDITOR = 7`
+   - `MODULE_FILES = 9` (5 went to the browser, `MODULE_BROWSER`, and 8 to the probe app, so F1b took 9:
+     `libneo/src/atrium_launch.rs`)
 6. **One instance per app** in the MVP. Launching a running app focuses and raises its window, un-minimising it.
 7. **The WM never blocks on a client (Chad #144 item 2).** A kernel chord only latches: the WM has to *run* to act
    on Super+Space, Super+Escape or the Spine's End (DS:4579). Today three things can park it on one app:

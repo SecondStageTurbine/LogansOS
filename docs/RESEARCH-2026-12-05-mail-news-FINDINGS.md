@@ -1139,7 +1139,7 @@ vault's record count small and its audit simple.
 The app model is settled as Design B: one binary per app, a static manifest in
 `neo-init` mapping a module id to the binary, the caps handed at spawn, the surface
 role and size, and whether the app takes focus. The existing ids are
-`MODULE_TERMINAL = 4`, `MODULE_FILES = 5`, and `MODULE_SETTINGS = 6`, and the WM's
+`MODULE_TERMINAL = 4`, `MODULE_FILES = 9` (the THINK first said 5, which went to the browser), and `MODULE_SETTINGS = 6`, and the WM's
 client table is sized for six clients. [S:
 `docs/THINK-2026-10-29-ot88-app-model.md:126-142`, `:214-216`]
 

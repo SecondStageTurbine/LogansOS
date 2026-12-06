@@ -27,7 +27,7 @@ asked for File Viewer (`github.com/flyfish-dev/file-viewer`) to be in it, **with
 
 | Piece | State | Where |
 |---|---|---|
-| Files (the file manager) | F0/F1 rungs designed, Files is `MODULE_FILES = 5` | `docs/THINK-2026-10-29-ot88-app-model.md` §4 |
+| Files (the file manager) | F0/F1 rungs designed, Files is `MODULE_FILES = 9` | `docs/THINK-2026-10-29-ot88-app-model.md` §4 |
 | Text | the editor (OT-67) is designed; E2 "open a file from Files" | `docs/THINK-2026-10-29-ot67-editor.md` §7 |
 | Images | `neo-image-decode` (PNG, JPEG) is host-only std; `neo-view`, a one-image viewer client, is designed | `docs/THINK-2026-11-01-l2d-images-in-the-desktop.md` §1.1, §3.4 |
 | Text engine | neo-text T0: TrueType, layout, wrap; no BiDi or complex shaping (T2) | `userland/neo-text/src/lib.rs` |

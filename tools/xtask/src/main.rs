@@ -953,7 +953,10 @@ const DESKTOP_FILES_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// Files' root folder granted in its place (refused after the grant: not a
 /// regular file, 42), then as Files asks: the editor opens on it, captured. Ctrl+End, `abc`, Ctrl+S
 /// saves; Ctrl+W closes the editor. Super+Tab to Files: its turn lists
-/// `notes.txt` at its new size (captured); Ctrl+W closes Files.
+/// `notes.txt` at its new size (captured). E2's reopen (the OT-67 row: "open,
+/// type, save, reopen, and read back"): Enter opens `notes.txt` in the
+/// editor again, which reads the saved bytes; Ctrl+W closes it, Super+Tab
+/// back to Files, and Ctrl+W closes Files.
 const DESKTOP_FILES_OPEN_WITH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"DESKTOP home ready", b"files"),
     step(b"DESKTOP home keystroke ascii=115\n", b"\n"),
@@ -975,7 +978,13 @@ const DESKTOP_FILES_OPEN_WITH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"EDIT saved ret=0 bytes=17", &[HMP_CTRL_W]),
     step(DESKTOP_EDITOR_ENDED_PROMPT, &[HMP_SUPER_TAB]),
     step(b"FILES turn n=2", &[]),
-    step(DESKTOP_FILES_SHOWN_PROMPT, &[HMP_CTRL_W]),
+    step(DESKTOP_FILES_SHOWN_PROMPT, b"\n"),
+    // E2's reopen: the editor reads back what it saved.
+    step(DESKTOP_EDITOR_SHOWN_PROMPT, &[HMP_CTRL_W]),
+    step(DESKTOP_EDITOR_ENDED_PROMPT, &[HMP_SUPER_TAB]),
+    // Nothing changed since the last frame, so this turn draws none: close
+    // Files on the turn itself.
+    step(b"FILES turn n=3", &[HMP_CTRL_W]),
     step(DESKTOP_FILES_ENDED_PROMPT, b"again\n"),
 ];
 /// Files' line once a frame it drew is with the WM (the commit's reply came
@@ -28345,6 +28354,12 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             s("DESKTOP apps front client=4 via=launch"),
             s("DESKTOP apps open-with status=0"),
             s("DESKTOP apps client ended client=4 value=0"),
+            // E2's reopen: the saved file, granted and launched again.
+            s("DESKTOP apps open-with ask module=7 rights=3 name=notes.txt"),
+            s("DESKTOP apps open-with granted rights=3"),
+            s("DESKTOP apps editor file lent rights=3"),
+            s("DESKTOP apps open-with status=0"),
+            s("DESKTOP apps client ended client=4 value=0"),
             s("DESKTOP apps client ended client=5 value=0"),
         ])?;
         // Files' chain.
@@ -28376,12 +28391,18 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             ),
             // The editor's save changed the folder: reopened, and said.
             s("FILES message=|This folder changed in the background. Files shows it as it is now.|"),
+            // E2's reopen of the saved file.
+            s("FILES open-with name=notes.txt module=7 rights=3"),
+            s("FILES open-with ready"),
+            s("FILES open-with status=0"),
+            s("FILES turn n=3"),
             s("FILES exit"),
         ]);
         in_order(&files)?;
-        // Only the folder's ask and the file's reached the grant: the
-        // judged refusals (41, 40) and the bad name never did.
-        if serial.matches("FILES open-with ready").count() != 2 {
+        // Only the folder's ask and the file's two opens (the first, and
+        // E2's reopen) reached the grant: the judged refusals (41, 40) and
+        // the bad name never did.
+        if serial.matches("FILES open-with ready").count() != 3 {
             return Err(fail(s("a refused open-with reached the grant")));
         }
         // The folder was refused by the broker, not by Files' own grant.
@@ -28394,10 +28415,14 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
         if serial.contains("FILES message=|The Files app can't read its folders right now.|") {
             return Err(fail(s("Files lost its root folder")));
         }
+        // One accepted handle per successful open: the first, and E2's
+        // reopen. The folder's ask was refused after its grant.
         if serial.contains("DESKTOP apps open-with granted rights=3")
-            && serial.matches("DESKTOP apps open-with granted").count() != 1
+            && serial.matches("DESKTOP apps open-with granted").count() != 2
         {
-            return Err(fail(s("the broker accepted more than one handle")));
+            return Err(fail(s(
+                "the broker accepted a handle other than the two opens'",
+            )));
         }
         // The editor's chain: it got that one file, read-write, and nothing
         // else (its own root-form open is refused).
@@ -28410,6 +28435,11 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
                 EDITOR_SAVED_1.len(),
                 editor_fnv1a64(EDITOR_SAVED_1.iter().copied())
             ),
+            s("EDIT exit"),
+            // E2's reopen: a new editor, the same file, and it reads back
+            // exactly the saved bytes.
+            s("EDIT file lent"),
+            editor_ready_line("notes.txt", "read-write", EDITOR_SAVED_1, 3, "crlf"),
             s("EDIT exit"),
         ])?;
         check_editor_window(
