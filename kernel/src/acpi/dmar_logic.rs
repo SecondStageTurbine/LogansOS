@@ -235,11 +235,21 @@ impl DeviceScope<'_> {
 
 /// Iterator over a DRHD's or RMRR's device scopes. Total, like the structure
 /// walk: a scope shorter than its header plus one hop, an odd path, or one
-/// that overruns the structure ends the walk. Any other structure type yields
-/// nothing.
+/// that overruns the structure ends the walk, and [`DeviceScopes::malformed`]
+/// then says so, so a caller that must fail closed can tell a list cut short
+/// from one that ended. Any other structure type yields nothing.
 pub struct DeviceScopes<'a> {
     bytes: &'a [u8],
     cursor: usize,
+    malformed: bool,
+}
+
+impl DeviceScopes<'_> {
+    /// Whether the walk stopped at an entry it could not read, before the end
+    /// of the structure. Only meaningful once the iterator returned `None`.
+    pub fn malformed(&self) -> bool {
+        self.malformed
+    }
 }
 
 /// The device scopes of `s` (a DRHD or an RMRR).
@@ -252,6 +262,7 @@ pub fn device_scopes<'a>(s: &RemapStruct<'a>) -> DeviceScopes<'a> {
     DeviceScopes {
         bytes: s.bytes,
         cursor,
+        malformed: false,
     }
 }
 
@@ -260,16 +271,25 @@ impl<'a> Iterator for DeviceScopes<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let at = self.cursor;
-        let entry_type = rd_u8(self.bytes, at)?;
-        let length = rd_u8(self.bytes, at + 1)? as usize;
+        if at >= self.bytes.len() {
+            return None;
+        }
+        let (Some(entry_type), Some(length)) = (rd_u8(self.bytes, at), rd_u8(self.bytes, at + 1))
+        else {
+            self.cursor = self.bytes.len();
+            self.malformed = true;
+            return None;
+        };
+        let length = length as usize;
         if length < DEVICE_SCOPE_HEADER_LEN + 2
             || !(length - DEVICE_SCOPE_HEADER_LEN).is_multiple_of(2)
             || at + length > self.bytes.len()
         {
             self.cursor = self.bytes.len();
+            self.malformed = true;
             return None;
         }
-        let start_bus = rd_u8(self.bytes, at + 5)?;
+        let start_bus = self.bytes[at + 5];
         self.cursor = at + length;
         Some(DeviceScope {
             entry_type,

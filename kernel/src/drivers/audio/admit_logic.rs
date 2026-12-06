@@ -189,17 +189,17 @@ pub const fn postcheck(
     Ok(())
 }
 
-/// DMAR device-scope entry types.
-const SCOPE_ENDPOINT: u8 = 1;
-const SCOPE_BRIDGE: u8 = 2;
+use crate::acpi::dmar_logic::{
+    self as dmar, DMAR_SCOPE_BRIDGE, DMAR_SCOPE_ENDPOINT, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR,
+    RemapStruct,
+};
 
 /// Device scopes start here in an RMRR structure (after the 4-byte header,
 /// reserved, segment, base and end address).
-pub const RMRR_SCOPES_OFFSET: usize = 24;
+pub const RMRR_SCOPES_OFFSET: usize = dmar::RMRR_SCOPES_OFFSET;
 /// Device scopes start here in a DRHD structure (after the 4-byte header,
 /// flags, reserved, segment and register base).
-pub const DRHD_SCOPES_OFFSET: usize = 16;
-const DRHD_INCLUDE_PCI_ALL: u8 = 1 << 0;
+pub const DRHD_SCOPES_OFFSET: usize = dmar::DRHD_SCOPES_OFFSET;
 
 /// What a device-scope list says about one function.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -213,37 +213,30 @@ enum ScopeScan {
     Unresolved,
 }
 
-/// Walk the device scopes in `scopes` (a structure's bytes from its first
-/// scope on).
+/// Walk the device scopes of `s` (a DRHD or an RMRR) with the shared parser,
+/// [`dmar::device_scopes`].
 ///
-/// A scope entry is: type, length, two reserved bytes, enumeration id, start
-/// bus, then `(device, function)` path pairs. An endpoint with one pair is
-/// the function `(start bus, device, function)`. An endpoint with a longer
-/// path, or a bridge, needs the bus numbers behind bridges to resolve, which
-/// is not done here. I/O APIC, HPET and namespace scopes are not PCI
-/// requesters.
-fn scan_scopes(scopes: &[u8], bus: u8, device: u8, function: u8) -> ScopeScan {
+/// An endpoint with one `(device, function)` hop is the function
+/// `(start bus, device, function)`. An endpoint with a longer path, or a
+/// bridge, needs the bus numbers behind bridges to resolve, which is not done
+/// here. I/O APIC, HPET and namespace scopes are not PCI requesters. A list
+/// the parser stopped early on (a malformed entry) is unresolved unless an
+/// entry before the break named the function.
+fn scan_scopes(s: &RemapStruct<'_>, bus: u8, device: u8, function: u8) -> ScopeScan {
     let mut out = ScopeScan::Absent;
-    let mut at = 0;
-    while at < scopes.len() {
-        if at + 6 > scopes.len() {
-            return ScopeScan::Unresolved;
-        }
-        let kind = scopes[at];
-        let len = scopes[at + 1] as usize;
-        if len < 6 || at + len > scopes.len() || !(len - 6).is_multiple_of(2) {
-            return ScopeScan::Unresolved;
-        }
-        let start_bus = scopes[at + 5];
-        let hops = (len - 6) / 2;
-        if kind == SCOPE_ENDPOINT && hops == 1 {
-            if start_bus == bus && scopes[at + 6] == device && scopes[at + 7] == function {
+    let mut scopes = dmar::device_scopes(s);
+    for scope in scopes.by_ref() {
+        let one_hop = scope.path.len() == 2;
+        if scope.entry_type == DMAR_SCOPE_ENDPOINT && one_hop {
+            if scope.start_bus == bus && scope.path[0] == device && scope.path[1] == function {
                 return ScopeScan::Names;
             }
-        } else if kind == SCOPE_ENDPOINT || kind == SCOPE_BRIDGE {
+        } else if scope.entry_type == DMAR_SCOPE_ENDPOINT || scope.entry_type == DMAR_SCOPE_BRIDGE {
             out = ScopeScan::Unresolved;
         }
-        at += len;
+    }
+    if scopes.malformed() {
+        return ScopeScan::Unresolved;
     }
     out
 }
@@ -262,11 +255,15 @@ pub fn drhd_coverage(drhd: &[u8], bus: u8, device: u8, function: u8) -> (u16, bo
     if drhd.len() < DRHD_SCOPES_OFFSET {
         return (u16::MAX, false);
     }
-    let segment = u16::from_le_bytes([drhd[6], drhd[7]]);
-    if drhd[4] & DRHD_INCLUDE_PCI_ALL != 0 {
+    let s = RemapStruct {
+        kind: DMAR_TYPE_DRHD,
+        bytes: drhd,
+    };
+    let segment = dmar::drhd_segment(&s).unwrap_or(u16::MAX);
+    if dmar::drhd_include_pci_all(&s) == Some(true) {
         return (segment, true);
     }
-    let named = scan_scopes(&drhd[DRHD_SCOPES_OFFSET..], bus, device, function);
+    let named = scan_scopes(&s, bus, device, function);
     (segment, named == ScopeScan::Names)
 }
 
@@ -278,11 +275,14 @@ pub fn rmrr_verdict(rmrr: &[u8], bus: u8, device: u8, function: u8) -> RmrrVerdi
     if rmrr.len() < RMRR_SCOPES_OFFSET {
         return RmrrVerdict::Unparsed;
     }
-    let segment = u16::from_le_bytes([rmrr[6], rmrr[7]]);
-    if segment != 0 {
+    let s = RemapStruct {
+        kind: DMAR_TYPE_RMRR,
+        bytes: rmrr,
+    };
+    if dmar::rmrr_segment(&s) != Some(0) {
         return RmrrVerdict::Clear;
     }
-    match scan_scopes(&rmrr[RMRR_SCOPES_OFFSET..], bus, device, function) {
+    match scan_scopes(&s, bus, device, function) {
         ScopeScan::Names => RmrrVerdict::NamesDevice,
         ScopeScan::Absent => RmrrVerdict::Clear,
         ScopeScan::Unresolved => RmrrVerdict::Unparsed,

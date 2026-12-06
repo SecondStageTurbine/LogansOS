@@ -10846,6 +10846,45 @@ mod tests {
         };
         let scopes: Vec<_> = dmar::device_scopes(&s).collect();
         assert_eq!(dmar::scope_source_id(&scopes[0], |_, _, _| None), None);
+
+        // `malformed` tells a list cut short from one that ended: a good scope
+        // then a bad one yields the good one and reports the break; a list
+        // that ends cleanly (or is empty, or has no scopes at all) does not.
+        let mut b = rmrr_with(&[0x01, 0x08, 0, 0, 0, 0, 0x1d, 0]);
+        b.extend_from_slice(&[0x01, 0x07, 0, 0, 0, 0, 0x1a]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 1);
+        assert!(it.malformed());
+        // One stray byte after a good scope: too short for a scope header.
+        let mut b = rmrr_with(&[0x01, 0x08, 0, 0, 0, 0, 0x1d, 0]);
+        b.push(0x01);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 1);
+        assert!(it.malformed());
+        let b = rmrr_with(&[0x01, 0x08, 0, 0, 0, 0, 0x1d, 0]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 1);
+        assert!(!it.malformed());
+        let b = rmrr_with(&[]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 0);
+        assert!(!it.malformed());
     }
 
     /// DMAR parse totality (I-14(b) at the parse layer): a truncated buffer and a
