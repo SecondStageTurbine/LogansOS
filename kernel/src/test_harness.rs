@@ -48413,9 +48413,12 @@ fn run_real_lm_generate_boot() -> ! {
 
     // F4: the minimum order (16) is allocatable from the primary zone, and
     // frees back to a coalesced block. OOM is a failure, not a skip. OT-128
-    // M1a: the order expected is the effective MAX_ORDER (18 with
-    // `model-stream-load`).
-    let order = crate::mm::frame::MAX_ORDER;
+    // M1a: the allocator's MAX_ORDER is the effective one (18 with
+    // `model-stream-load`), while the block this gate allocates stays the
+    // order the model's tensors need (LEGACY_MAX_ORDER, 16): a 4 GiB guest's
+    // primary zone holds no aligned 1 GiB block, and order 18 has its own
+    // non-skipping, RAM-provisioned case (`model_stream_blocks`).
+    let order = crate::mm::frame::LEGACY_MAX_ORDER;
     let expected_order = if cfg!(feature = "model-stream-load") {
         18
     } else {
@@ -48442,7 +48445,8 @@ fn run_real_lm_generate_boot() -> ! {
         free_after,
         crate::mm::frame::refused_frees()
     );
-    if order != expected_order
+    if crate::mm::frame::MAX_ORDER != expected_order
+        || order != 16
         || !in_primary
         || used_held - used_before != pages
         || used_after != used_before
