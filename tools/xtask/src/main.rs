@@ -10050,6 +10050,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-busy",
             "desktop-pointer",
             "cap-rooted-open",
+            // OT-133 (Jarvis 594, F3): as the scenario it controls, whose
+            // Arthur sends a sized G.
+            "arthur-contained",
         ],
         Some("arthur-action-log-chain-control") => vec![
             "arthur-actions-test",
@@ -10057,6 +10060,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-action-log-chain-control",
             "desktop-busy",
             "cap-rooted-open",
+            // OT-133 (Jarvis 594, F3): as the scenario it controls, whose
+            // Arthur sends a sized G.
+            "arthur-contained",
         ],
         // A9-C: the WM is Home's; the scroll is Arthur's alone.
         Some("desktop-scroll-boot-test") => vec!["desktop-home-boot-test"],
@@ -32701,6 +32707,153 @@ mod tests {
         assert!(init.contains("\"arthur-contained\""), "{init}");
         // Jarvis F3: Arthur sends a sized G only to a WM that reads one.
         assert!(arthur.contains("\"arthur-ready-size\""), "{arthur}");
+    }
+
+    /// A match block's arms: each arm's `Some("..")` names and the quoted
+    /// strings of its `vec![..]` (comments skipped).
+    pub(super) fn arms_of(block: &str) -> Vec<(Vec<String>, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut rest = block;
+        while let Some(arrow) = rest.find("=>") {
+            let names: Vec<String> = rest[..arrow]
+                .split("Some(\"")
+                .skip(1)
+                .filter_map(|t| t.split('"').next().map(String::from))
+                .collect();
+            let after = &rest[arrow + 2..];
+            let Some(open) = after.find("vec![") else {
+                break;
+            };
+            // Only this arm's vec: no other `=>` before it.
+            if after[..open].contains("=>") {
+                rest = after;
+                continue;
+            }
+            let mut features = Vec::new();
+            let mut i = open + 5;
+            let b = after.as_bytes();
+            while i < b.len() && b[i] != b']' {
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'"' => {
+                        let end = i + 1 + after[i + 1..].find('"').unwrap();
+                        features.push(after[i + 1..end].to_string());
+                        i = end;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            out.push((names, features));
+            rest = &after[i.min(after.len())..];
+        }
+        out
+    }
+
+    fn arms(block: &str) -> Vec<(Vec<String>, Vec<String>)> {
+        arms_of(block)
+    }
+
+    /// A crate's `[features]` table, feature -> what it enables.
+    fn neo_init_feature_graph(cargo: &str) -> std::collections::HashMap<String, Vec<String>> {
+        let table = &cargo[cargo.find("[features]").unwrap()..];
+        let table = &table[..table[1..].find("\n[").map_or(table.len(), |e| e + 1)];
+        let mut graph = std::collections::HashMap::new();
+        let mut current: Option<String> = None;
+        for line in table.lines().skip(1) {
+            let line = line.split('#').next().unwrap_or("");
+            if let Some((name, rest)) = line.split_once('=') {
+                let name = name.trim().to_string();
+                graph.insert(name.clone(), Vec::new());
+                current = Some(name);
+                quoted(rest, graph.get_mut(current.as_ref().unwrap()).unwrap());
+            } else if let Some(name) = &current {
+                quoted(line, graph.get_mut(name).unwrap());
+            }
+        }
+        graph
+    }
+
+    fn quoted(text: &str, into: &mut Vec<String>) {
+        for (i, part) in text.split('"').enumerate() {
+            if i % 2 == 1 {
+                into.push(part.to_string());
+            }
+        }
+    }
+
+    fn reaches(
+        graph: &std::collections::HashMap<String, Vec<String>>,
+        start: &[String],
+        want: &str,
+    ) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<String> = start.to_vec();
+        while let Some(f) = stack.pop() {
+            if f == want {
+                return true;
+            }
+            if seen.insert(f.clone())
+                && let Some(next) = graph.get(&f)
+            {
+                stack.extend(next.iter().cloned());
+            }
+        }
+        false
+    }
+
+    /// OT-133 (Jarvis 594, F3): every build whose Arthur sends a sized `G`
+    /// (`arthur-ready-size`) pairs it with a WM that reads one
+    /// (`arthur-contained`, directly or through the features it enables). An
+    /// older WM takes `G` in one byte, and a rendezvous send then returns 1
+    /// to Arthur, who exits 35. Read from `build_user_with_feature`'s two
+    /// match blocks, so a new arm is covered without listing it here.
+    #[test]
+    fn every_sized_g_arthur_pairs_with_a_contained_wm() {
+        let src = include_str!("main.rs");
+        let body = &src[src.find("fn build_user_with_feature(").unwrap()..];
+        let block = |open: &str, close: &str| -> &str {
+            let a = body.find(open).unwrap() + open.len();
+            &body[a..a + body[a..].find(close).unwrap()]
+        };
+        let init = block(
+            "let init_features: Vec<&str> = match feature {",
+            "let worker_features",
+        );
+        let arthur = block(
+            "let arthur_features: Vec<&str> = match feature {",
+            "\n    };\n",
+        );
+        let arms = arms(init);
+        let graph = neo_init_feature_graph(include_str!("../../../userland/neo-init/Cargo.toml"));
+        // Arthur's side too: a probe feature can enable `arthur-ready-size`.
+        let arthur_graph =
+            neo_init_feature_graph(include_str!("../../../userland/neo-arthur/Cargo.toml"));
+        let mut checked = 0;
+        for (names, features) in super::tests::arms_of(arthur) {
+            if !reaches(&arthur_graph, &features, "arthur-ready-size") {
+                continue;
+            }
+            for name in &names {
+                let wm = arms
+                    .iter()
+                    .find(|(n, _)| n.contains(name))
+                    .map(|(_, f)| f.clone())
+                    .unwrap_or_else(|| panic!("no WM arm for {name}"));
+                assert!(
+                    reaches(&graph, &wm, "arthur-contained"),
+                    "{name}: Arthur sends a sized G to a WM without arthur-contained: {wm:?}"
+                );
+                checked += 1;
+            }
+        }
+        // The product image, the permission scenario and its two controls,
+        // the contained scenario and its control.
+        assert!(checked >= 6, "only {checked} arms checked");
     }
 
     /// OT-90 (L1.4): the product image's WM offers Shut down and Restart, so
