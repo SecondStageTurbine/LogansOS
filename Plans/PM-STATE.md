@@ -229,3 +229,20 @@ Landed 2026-12-04: #165 (the no-IOMMU rule in the Lenovo THINK and runbook, docs
 **Decided 2026-12-05 by J.c.:** `iommu-not-driven` runs like no IOMMU (fenced arena plus the notice), until OT-132 and the AMD-Vi work close; revisit when either lands. `CLAUDE.md` has the rule.
 None waiting (2026-12-04 16:20 UTC). J.c. started OT-129 (post-quantum cryptography) at 16:50 UTC. **He said at 18:20 UTC not to ask him its decisions: take the recommendations, decide by the vision, tell him afterwards** (`CLAUDE.md`, "Decisions the PM takes on the recommendation"). Answered today: audio with no IOMMU (approved, with a notice), a voice build seat (yes, Seat O), shared landing runs (yes, Seat P), Muse as the last option. For his list, the security reads done by stand-ins: relays 459 and 465 (#138, Chad; both found real defects), 463 (#155, Janus).
  Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
+
+## Finish line for landing mode (2026-12-06, J.c. asked for a clear "done")
+
+**Done means:** every item below has landed on main (or is parked here with a reason J.c. has seen), landing mode is
+lifted, and the PM tells J.c. in one message: "Everything you asked for is landed." New work the seats start after
+this list was written is not part of it; it goes into the normal flow.
+
+**A. Open PRs that are reviewed and green, in landing order:** #179 (landing now), #182, #189, #140, #143, #157,
+#162, #136, #158, #192 then #168 back to back, #183 (once moved to the reviewed C1).
+
+**B. Open PRs still needing something:** #172 (fresh run on main), #166 (drop the pilot folder), #191 (Janus
+re-check), #178 OT-133 (Jarvis's F3 re-check), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
+runs), #134, #150, #173, #115 (state to be checked).
+
+**C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (Chad's 572) and S4b, the #177
+follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (Atlas's 569), R14 (last re-check),
+files-core handle model (Seat J's fix), C2 (Atlas's 598).
