@@ -299,10 +299,38 @@ impl<'a> Iterator for DeviceScopes<'a> {
     }
 }
 
+/// The secondary bus behind a function, read through `read32(offset)` (its
+/// PCI configuration dwords), or `None` unless the function is present and
+/// is a PCI-to-PCI bridge: header type 1 (offset 0x0E, low 7 bits) and class
+/// 0x06, subclass 0x04 (offsets 0x0B, 0x0A). Only then is offset 0x19 the
+/// secondary bus; on a type-0 endpoint offset 0x18 is BAR4. A bridge whose
+/// secondary bus is still 0 is not configured, so it resolves nothing.
+/// Layout from the PCI-to-PCI Bridge Architecture spec as Linux v6.12
+/// names it, fetched raw (`pci_regs.h`: `PCI_HEADER_TYPE` 0x0e,
+/// `PCI_HEADER_TYPE_MASK` 0x7f, `PCI_HEADER_TYPE_BRIDGE` 1,
+/// `PCI_SECONDARY_BUS` 0x19; `pci_ids.h`: `PCI_CLASS_BRIDGE_PCI` 0x0604),
+/// read for the values only.
+pub fn pci_bridge_secondary_bus(mut read32: impl FnMut(u8) -> u32) -> Option<u8> {
+    if read32(0x00) & 0xffff == 0xffff {
+        return None;
+    }
+    let header_type = (read32(0x0c) >> 16) & 0x7f;
+    let class = read32(0x08) >> 16;
+    if header_type != 1 || class != 0x0604 {
+        return None;
+    }
+    match ((read32(0x18) >> 8) & 0xff) as u8 {
+        0 => None,
+        bus => Some(bus),
+    }
+}
+
 /// The source-id (`bus << 8 | device << 3 | function`) a PCI scope names,
 /// walking its path: every hop but the last is a bridge, and
-/// `secondary_bus(bus, device, function)` gives the bus behind it (PCI config
-/// 0x19). `None` for a non-PCI scope, an out-of-range device or function, or a
+/// `secondary_bus(bus, device, function)` gives the bus behind it. The
+/// resolver must return `None` for a function that is not a PCI-to-PCI
+/// bridge ([`pci_bridge_secondary_bus`] does that check), or the walk reads
+/// an endpoint's BAR as a bus number. `None` for a non-PCI scope, an out-of-range device or function, or a
 /// bridge `secondary_bus` can't read.
 pub fn scope_source_id(
     scope: &DeviceScope<'_>,

@@ -544,10 +544,9 @@ pub fn init_after_iommu() {
         let sid = source_id(dev);
         let rmrrs = crate::acpi::with_dmar(|info| {
             info.rmrrs_for_source_id(sid, |bus, device, function| {
-                if pci::config_read16_bdf(bus, device, function, logic::PCI_VENDOR) == 0xffff {
-                    return None;
-                }
-                Some((pci::config_read32_bdf(bus, device, function, 0x18) >> 8) as u8)
+                crate::acpi::dmar_logic::pci_bridge_secondary_bus(|offset| {
+                    pci::config_read32_bdf(bus, device, function, offset)
+                })
             })
         })
         .flatten();

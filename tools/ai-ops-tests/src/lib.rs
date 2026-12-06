@@ -10957,6 +10957,77 @@ mod tests {
         assert_eq!(check(&rmrr_with(&[wide]), &none), ScopeMatch::Unresolved);
     }
 
+    /// The bus resolver reads the bus registers only on a PCI-to-PCI bridge
+    /// (relay 665). Config dwords are laid out by hand from Linux v6.12's
+    /// `pci_regs.h` (vendor 0x00, class 0x08 bits 31:16, header type 0x0C bits
+    /// 22:16, primary/secondary/subordinate 0x18 bytes 0..2; on a type-0
+    /// header 0x18 is BAR4) and `pci_ids.h` (`PCI_CLASS_BRIDGE_PCI` 0x0604).
+    #[test]
+    fn dmar_scope_resolver_requires_a_pci_bridge() {
+        use super::dmar_logic as dmar;
+        use dmar::ScopeMatch;
+        // (bus, device, function) -> config dwords at 0x00, 0x08, 0x0C, 0x18.
+        let config = |bus: u8, device: u8, function: u8, offset: u8| -> u32 {
+            let f = match (bus, device, function) {
+                // EHCI 00:1d.0, type 0: BAR4 at 0x18 = 0x0000_0500 (byte 1 = 5).
+                (0, 0x1d, 0) => [0x1234_8086, 0x0c03_2000, 0x0000_0000, 0x0000_0500],
+                // Root port 00:1c.0: type 1 (with the multi-function bit),
+                // class 0x0604, primary 0, secondary 2, subordinate 2.
+                (0, 0x1c, 0) => [0x5678_8086, 0x0604_0000, 0x0081_0000, 0x0002_0200],
+                // Root port 00:1c.1: a bridge firmware left unconfigured.
+                (0, 0x1c, 1) => [0x5679_8086, 0x0604_0000, 0x0001_0000, 0x0000_0000],
+                // 00:1e.0: header type 1 but class 0x0c03, not a bridge.
+                (0, 0x1e, 0) => [0x9abc_8086, 0x0c03_2000, 0x0001_0000, 0x0003_0300],
+                _ => return 0xffff_ffff,
+            };
+            match offset {
+                0x00 => f[0],
+                0x08 => f[1],
+                0x0c => f[2],
+                0x18 => f[3],
+                _ => 0,
+            }
+        };
+        let resolve =
+            |b: u8, d: u8, fu: u8| dmar::pci_bridge_secondary_bus(|o| config(b, d, fu, o));
+        assert_eq!(resolve(0, 0x1c, 0), Some(2));
+        assert_eq!(resolve(0, 0x1d, 0), None, "a type-0 endpoint: 0x18 is BAR4");
+        assert_eq!(resolve(0, 0x1c, 1), None, "secondary bus 0: unconfigured");
+        assert_eq!(
+            resolve(0, 0x1e, 0),
+            None,
+            "header type 1 but not class 0x0604"
+        );
+        assert_eq!(resolve(0, 0x03, 0), None, "absent");
+
+        let rmrr_with = |scope: &[u8]| -> Vec<u8> {
+            let mut b = vec![0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+            b.extend_from_slice(&[0u8; 16]);
+            b.extend_from_slice(scope);
+            let len = b.len() as u16;
+            b[2..4].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        let check = |b: &[u8], sid: u16| {
+            let s = dmar::RemapStruct {
+                kind: dmar::DMAR_TYPE_RMRR,
+                bytes: b,
+            };
+            let mut it = dmar::device_scopes(&s);
+            dmar::scope_match(it.by_ref(), sid, resolve).cut_short(it.malformed())
+        };
+        // Two hops through the EHCI endpoint 00:1d.0, then device 2.0. Reading
+        // 0x18 there would give "bus 5" and the scope would name 05:02.0;
+        // it isn't a bridge, so the scope can't be resolved.
+        let through_endpoint = rmrr_with(&[0x01, 0x0a, 0, 0, 0, 0x00, 0x1d, 0x00, 0x02, 0x00]);
+        assert_eq!(check(&through_endpoint, 0x00e8), ScopeMatch::Unresolved);
+        assert_eq!(check(&through_endpoint, 0x0510), ScopeMatch::Unresolved);
+        // Through the real root port to 02:00.0: resolves.
+        let through_port = rmrr_with(&[0x01, 0x0a, 0, 0, 0, 0x00, 0x1c, 0x00, 0x00, 0x00]);
+        assert_eq!(check(&through_port, 0x0200), ScopeMatch::Names);
+        assert_eq!(check(&through_port, 0x00e8), ScopeMatch::Absent);
+    }
+
     /// DMAR parse totality (I-14(b) at the parse layer): a truncated buffer and a
     /// malformed zero-length structure must terminate safely, never panic/loop.
     #[test]
