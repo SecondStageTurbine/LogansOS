@@ -239,6 +239,40 @@ pub fn dimensions() -> (usize, usize) {
     }
 }
 
+/// OT-126 rung 3: draw or clear the microphone indicator strip, as `want`
+/// says when asked under the framebuffer lock. Doesn't take the screen from
+/// the progress console. `Some(drawn_on)`, or `None` if there is no
+/// framebuffer or it is too small for the strip (then the indicator can't
+/// be shown and capture can't start). Takes the framebuffer lock: never
+/// call it under a lock held with interrupts off (CP-37).
+#[cfg(feature = "audio-capture")]
+pub fn mic_sync(want: impl FnOnce() -> bool) -> Option<bool> {
+    let guard = FB.lock();
+    let s = guard.as_ref()?;
+    let on = want();
+    draw_mic(s, on).then_some(on)
+}
+
+#[cfg(feature = "audio-capture")]
+fn draw_mic(s: &FbState, on: bool) -> bool {
+    use crate::drivers::audio::indicator_logic as lamp;
+    let Some((x, y, w, h)) = lamp::strip(s.width, s.height) else {
+        return false;
+    };
+    for dy in 0..h {
+        // SAFETY: `strip` keeps the rectangle inside the framebuffer; the
+        // row pointer derives from Limine's valid base and pitch.
+        unsafe {
+            let row = (s.base.as_ptr() as *mut u8).add((y + dy) * s.pitch_bytes) as *mut u32;
+            for dx in 0..w {
+                let px = if on { lamp::pixel(dx, dy) } else { lamp::OFF };
+                core::ptr::write_volatile(row.add(x + dx), px);
+            }
+        }
+    }
+    true
+}
+
 /// Fill the entire framebuffer with a single color.
 pub fn clear(color: Color) {
     take_screen();
@@ -399,7 +433,18 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
 pub fn with_present<R>(f: impl FnOnce(Option<PresentTarget<'_>>) -> R) -> R {
     take_screen();
     let guard = FB.lock();
-    f(guard.as_ref().map(|s| PresentTarget { s }))
+    #[allow(clippy::let_and_return)]
+    let r = f(guard.as_ref().map(|s| PresentTarget { s }));
+    // OT-126 rung 3: the microphone indicator is drawn last, over the frame
+    // just copied, under the same lock, so no process's frame can leave it
+    // covered.
+    #[cfg(feature = "audio-capture")]
+    if crate::drivers::audio::indicator::is_on()
+        && let Some(s) = guard.as_ref()
+    {
+        draw_mic(s, true);
+    }
+    r
 }
 
 /// Access token proving the framebuffer lock is held (constructed only by

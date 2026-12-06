@@ -86,7 +86,11 @@ const RING_PAGE: usize = 4096;
 const PCM_BYTES: usize = 7680;
 const PERIOD_BYTES: u32 = 1920;
 const PERIODS: usize = 4;
+#[cfg(not(feature = "audio-capture"))]
 pub const DMA_PAGES: u64 = 5;
+/// Rung 3: plus the capture ring (two pages) and its descriptor list.
+#[cfg(feature = "audio-capture")]
+pub const DMA_PAGES: u64 = 8;
 
 /// The playback stream's tag on the link (1..=15; not a descriptor index).
 const STREAM_TAG: u8 = 1;
@@ -135,6 +139,31 @@ static PENDING: AtomicU32 = AtomicU32::new(0);
 /// Leaf status the handler acknowledged: RIRB bits, and stream bits OR-ed.
 static IRQ_RIRBSTS: AtomicU8 = AtomicU8::new(0);
 static IRQ_SDSTS: AtomicU8 = AtomicU8::new(0);
+
+/// Rung 3: capture (the microphone) and its indicator ordering.
+#[cfg(feature = "audio-capture")]
+mod capture;
+#[cfg(all(feature = "audio-capture", feature = "neo-test"))]
+#[allow(unused_imports)]
+pub use capture::{CANARY, debug_canary, debug_canary_left, debug_hide_indicator};
+#[cfg(feature = "audio-capture")]
+#[allow(unused_imports)] // gate-consumed
+pub use capture::{CaptureReport, report as capture_report};
+
+/// Open a capture stream (rung 3).
+#[cfg(feature = "audio-capture")]
+pub fn open_capture(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
+    capture::open(cfg)
+}
+
+/// `audio_read` (rung 3): frames copied into `out`.
+#[cfg(feature = "audio-capture")]
+pub fn read(obj: &AudioStream, frames: u64, out: &mut [u8]) -> Result<u32, CallError> {
+    if !obj.is_capture() {
+        return Err(CallError::Abi(abi::AbiError::WrongDirection));
+    }
+    capture::read(obj, frames, out)
+}
 
 // --- discriminators ----------------------------------------------------------------------
 
@@ -527,6 +556,18 @@ struct Controller {
     pcm_addr: FencedDmaAddr,
     /// The playback route and the stream on it; `None` when no route.
     play: Option<Playback>,
+    /// Rung 3: the capture ring, its descriptor list, and the capture route
+    /// and stream; `cap` is `None` when no ADC reaches a usable input pin.
+    #[cfg(feature = "audio-capture")]
+    cap_bdl: Option<Arc<DmaBuffer>>,
+    #[cfg(feature = "audio-capture")]
+    cap_bdl_addr: FencedDmaAddr,
+    #[cfg(feature = "audio-capture")]
+    cap_pcm: Option<Arc<DmaBuffer>>,
+    #[cfg(feature = "audio-capture")]
+    cap_pcm_addr: FencedDmaAddr,
+    #[cfg(feature = "audio-capture")]
+    cap: Option<capture::Capture>,
     transport: logic::Transport,
     codecs: Vec<logic::CodecId>,
     irq_mode: IrqMode,
@@ -551,7 +592,8 @@ struct Controller {
 /// the audio syscalls take it at the syscall's IF=0 and the service thread
 /// takes it from a preemptible thread, so a plain spinlock could leave a
 /// syscall spinning forever behind a holder preempted on its own CPU (the
-/// rung-3 capture cell hit exactly that). Nothing under it sleeps.
+/// rung-3 capture cell hit exactly that). Nothing under it sleeps, and it
+/// never takes the framebuffer lock (`indicator::sync` runs outside it).
 static CTRL: IrqSafeMutex<Option<Controller>> =
     IrqSafeMutex::new_ordered(None, crate::sync::lock_order::AUDIO_DRIVER);
 
@@ -695,6 +737,11 @@ impl Controller {
         }
         let stopped = self.stop_engines();
         self.fail_stream();
+        // Rung 3: the capture stream fails too; the indicator goes off only
+        // if every engine read back stopped (then the private buffers are
+        // zeroed first), and stays on otherwise.
+        #[cfg(feature = "audio-capture")]
+        capture::controller_stopped(self, stopped);
         let held = self.held_pages();
         QUARANTINED_PAGES.store(held, Ordering::Release);
         set_state(State::Quarantined);
@@ -709,7 +756,17 @@ impl Controller {
     }
 
     fn held_pages(&self) -> u64 {
-        [&self.corb, &self.rirb, &self.bdl, &self.pcm]
+        let spans = [&self.corb, &self.rirb, &self.bdl, &self.pcm];
+        #[cfg(feature = "audio-capture")]
+        let spans = [
+            spans[0],
+            spans[1],
+            spans[2],
+            spans[3],
+            &self.cap_bdl,
+            &self.cap_pcm,
+        ];
+        spans
             .iter()
             .filter_map(|b| b.as_ref())
             .map(|b| b.len().div_ceil(RING_PAGE) as u64)
@@ -986,6 +1043,23 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
     if !write_playback_bdl(&bdl, pcm_addr, gcap.ok64) {
         return Err(Refused::Dma(Refusal::ArenaUnset));
     }
+    // Rung 3: the capture ring and its list, the same geometry, fenced whole.
+    #[cfg(feature = "audio-capture")]
+    let (cap_bdl, cap_bdl_addr, cap_pcm, cap_pcm_addr) = {
+        let (Some(cap_bdl), Some(cap_pcm)) = (alloc(RING_PAGE), alloc(PCM_BYTES)) else {
+            return Err(Refused::Dma(Refusal::ArenaUnset));
+        };
+        let (Some(cap_bdl_addr), Some(cap_pcm_addr)) = (
+            fence_span(&cap_bdl, RING_PAGE),
+            fence_span(&cap_pcm, PCM_BYTES),
+        ) else {
+            return Err(Refused::Dma(Refusal::ArenaUnset));
+        };
+        if !write_playback_bdl(&cap_bdl, cap_pcm_addr, gcap.ok64) {
+            return Err(Refused::Dma(Refusal::ArenaUnset));
+        }
+        (cap_bdl, cap_bdl_addr, cap_pcm, cap_pcm_addr)
+    };
 
     // 6. Reset, then the rings, then (and only then) bus mastering.
     let present = logic::controller_reset(&mut hw)?;
@@ -1024,6 +1098,16 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
         pcm: Some(pcm),
         pcm_addr,
         play: None,
+        #[cfg(feature = "audio-capture")]
+        cap_bdl: Some(cap_bdl),
+        #[cfg(feature = "audio-capture")]
+        cap_bdl_addr,
+        #[cfg(feature = "audio-capture")]
+        cap_pcm: Some(cap_pcm),
+        #[cfg(feature = "audio-capture")]
+        cap_pcm_addr,
+        #[cfg(feature = "audio-capture")]
+        cap: None,
         transport,
         codecs: Vec::new(),
         irq_mode,
@@ -1107,6 +1191,12 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
             }
             serial_println!("audio-hda: route none ({})", why);
         }
+    }
+    // Rung 3: the capture route, configured muted (from the graph discovery
+    // read). No route is not a failure: opening a capture stream says ENODEV.
+    #[cfg(feature = "audio-capture")]
+    if state() != State::Quarantined {
+        capture::discover(&mut ctrl);
     }
     // A readback during discovery may have quarantined it (Janus F1):
     // never publish Running over that.
@@ -1196,7 +1286,12 @@ fn service_pass(ctrl: &mut Controller) {
         drained = logic::drain_idle(&mut bus, &mut ctrl.transport);
     }
     let answered = ctrl.transport.answered;
-    let played = playback_pass(ctrl);
+    #[allow(unused_mut)]
+    let mut played = playback_pass(ctrl);
+    #[cfg(feature = "audio-capture")]
+    {
+        played |= capture::pass(ctrl);
+    }
     let progress = drained > 0 || answered != ctrl.seen_answered || played;
     ctrl.seen_answered = answered;
     if state() != State::Running {
@@ -1257,6 +1352,9 @@ extern "C" fn service_thread() -> ! {
             service_pass(ctrl);
         }
         drop(guard);
+        // The microphone strip follows the state, outside the driver lock.
+        #[cfg(feature = "audio-capture")]
+        let _ = super::indicator::sync();
         if matches!(state(), State::Quarantined | State::Stopped) {
             crate::sched::exit();
         }
@@ -1279,8 +1377,15 @@ pub fn stop() -> State {
     }
     let stopped = ctrl.stop_engines();
     ctrl.fail_stream();
+    #[cfg(feature = "audio-capture")]
+    capture::controller_stopped(ctrl, stopped);
     if stopped {
         MMIO.store(0, Ordering::Release);
+        #[cfg(feature = "audio-capture")]
+        {
+            ctrl.cap_bdl = None;
+            ctrl.cap_pcm = None;
+        }
         ctrl.corb = None;
         ctrl.rirb = None;
         ctrl.bdl = None;
@@ -1433,7 +1538,10 @@ impl Controller {
                     .ok_or("bad-field")?;
                 w.config = self.verb(word).map_err(|_| "verb-failed")?;
             }
-            if kind == codec::WidgetType::AudioOut && caps & codec::wcap::FORMAT_OVERRIDE != 0 {
+            // Rung 3: an ADC's own PCM word too (capture formats).
+            let converter = kind == codec::WidgetType::AudioOut
+                || (cfg!(feature = "audio-capture") && kind == codec::WidgetType::AudioIn);
+            if converter && caps & codec::wcap::FORMAT_OVERRIDE != 0 {
                 w.pcm = self.get_param(cad, nid, codec::param::PCM)?;
             }
             if caps & codec::wcap::AMP_OVERRIDE != 0 {
@@ -2071,6 +2179,10 @@ pub fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
 
 /// The handle never made it into a table: end the stream now.
 pub fn abandon(obj: &AudioStream) {
+    #[cfg(feature = "audio-capture")]
+    if obj.is_capture() {
+        return capture::abandon(obj);
+    }
     obj.kill();
     let mut guard = CTRL.lock();
     if let Some(ctrl) = guard.as_mut()
@@ -2090,6 +2202,9 @@ pub fn abandon(obj: &AudioStream) {
 /// Publish `pcm` (whole frames, at most one period, already copied out of
 /// the caller's memory) into the stream's staging. Returns frames taken.
 pub fn write(obj: &AudioStream, pcm: &[u8]) -> Result<u32, CallError> {
+    if obj.is_capture() {
+        return Err(CallError::Abi(abi::AbiError::WrongDirection));
+    }
     with_slot(obj, |_ctrl, play| {
         let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
         let frames = (pcm.len() / 4) as u32;
@@ -2118,6 +2233,10 @@ pub fn write(obj: &AudioStream, pcm: &[u8]) -> Result<u32, CallError> {
 
 /// START or STOP.
 pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
+    #[cfg(feature = "audio-capture")]
+    if obj.is_capture() {
+        return capture::control(obj, action);
+    }
     abi::control_action(action).map_err(CallError::Abi)?;
     with_slot(obj, |ctrl, play| {
         let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
@@ -2162,6 +2281,10 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
 
 /// `audio_query`.
 pub fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
+    #[cfg(feature = "audio-capture")]
+    if obj.is_capture() {
+        return capture::query(obj, selector);
+    }
     let mut guard = CTRL.lock();
     let ctrl = guard.as_mut().ok_or(CallError::NoDevice)?;
     let slot = ctrl

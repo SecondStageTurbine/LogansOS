@@ -42,6 +42,9 @@ pub fn kills() -> u64 {
 #[derive(Debug)]
 pub struct AudioStream {
     generation: u64,
+    /// A capture (microphone) stream (rung 3); playback otherwise. Fixed at
+    /// open: `audio_write` needs playback, `audio_read` capture (EPERM).
+    capture: bool,
     /// Table entries naming this stream.
     refs: AtomicU32,
     /// ALIVE, and the count of publishes in their window.
@@ -50,11 +53,26 @@ pub struct AudioStream {
 
 impl AudioStream {
     pub fn new() -> Self {
+        Self::with_direction(false)
+    }
+
+    /// A capture stream (rung 3).
+    #[cfg(feature = "audio-capture")]
+    pub fn new_capture() -> Self {
+        Self::with_direction(true)
+    }
+
+    fn with_direction(capture: bool) -> Self {
         Self {
             generation: NEXT_GEN.fetch_add(1, Ordering::Relaxed),
+            capture,
             refs: AtomicU32::new(0),
             state: AtomicU32::new(ALIVE),
         }
+    }
+
+    pub fn is_capture(&self) -> bool {
+        self.capture
     }
 
     pub fn generation(&self) -> u64 {

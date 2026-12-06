@@ -80,7 +80,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-34 | Feature-exclusive root-cap assembly: every single-feature test green, the composed product broken | Capability assembly / cfg | **Was EXPOSED → repaired (C1.1 fix-forward; re-gate pending)** | **Yes (`threads_cap_compose`)** |
 | CP-35 | A wake that RELOCATES a thread breaks per-CPU accounting unless it transfers the reservation | Scheduler / cross-CPU migration | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`smp_c11_migration_reservation`)** |
 | CP-36 | Ready→Running window is invisible to BOTH kill scans; generation checks ownership, not lifetime ⇒ UAF | Teardown / cross-CPU force-kill | **Was EXPOSED → repaired (re-gate pending)** | **Partial — see the 2(b) gap** |
-| CP-37 | Non-IRQ-safe spin lock taken from BOTH a preemptible and an IF=0 context ⇒ unbreakable same-CPU deadlock | Lock discipline / mm page tables | **Was EXPOSED → repaired (re-gate pending); EXPOSED again by the `net-tick`/`net-rx` threads (IF-on vs syscalls, then IF-off vs the IF-on registry takers, 2026-10-29) → net steps IF-off, registries `IrqSafeMutex`; by construction in OT-97** | **Yes (bounded-spin owner-naming panic on `Pmap::inner`; `socket_teardown` with `wire-rx`)** |
+| CP-37 | Non-IRQ-safe spin lock taken from BOTH a preemptible and an IF=0 context ⇒ unbreakable same-CPU deadlock | Lock discipline / mm page tables | **Was EXPOSED → repaired (re-gate pending); EXPOSED again by the `net-tick`/`net-rx` threads (IF-on vs syscalls, then IF-off vs the IF-on registry takers, 2026-10-29) → net steps IF-off, registries `IrqSafeMutex`; by construction in OT-97** | **Yes (bounded-spin owner-naming panic on `Pmap::inner`; `socket_teardown` with `wire-rx`)** |; **EXPOSED again by the HD Audio driver lock `CTRL` (service thread IF-on vs the audio syscalls at IF=0; found by the rung-3 capture cell, OT-126 R3, 2026-12-06) → `IrqSafeMutex`, and the framebuffer lock kept out from under it**
 | CP-38 | Hand-written IRQ entry stub saves GP regs only; the SSE-compiled Rust body clobbers the interrupted kernel context's xmm | Interrupt entry / FPU state | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`irq_xmm_preserve`)** |
 | CP-39 | Interrupt stub enters a SysV Rust body with RFLAGS.DF still set from ring 3 ⇒ `rep movs`/`stos` run backwards | Interrupt entry / ABI state | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`irq_xmm_preserve`, DF leg + timer leg)** |
 | CP-40 | Interrupt stub or exception handler entered with RFLAGS.AC still set from ring 3 ⇒ SMAP suspended for the whole handler | Interrupt + exception entry / SMAP | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`irq_xmm_preserve` AC leg + timer leg; `exception_entry_flags`; `threads_guard_fault` ring-3 #PF leg)** |
@@ -1460,6 +1460,22 @@ its guard was *re-implemented* by blocker F below, so it too is re-proven on the
   `cpu=0 tid=6 unmap_user_range`, waiter `cpu=0 tid=11 allocate_user_region_guarded`, same `Pmap`.
   **Lesson: "parked and never woken" is the symptom of a lost wakeup AND of a wait-free deadlock upstream of
   the wakeup. Do not let the symptom pick the subsystem.**
+- **EXPOSED again: the HD Audio driver lock (OT-126 R3, 2026-12-06).** `hda::CTRL` was a plain `SwitchMutex`,
+  taken by the audio service thread (a preemptible kernel thread, `IF=1`) and by the audio syscalls at the
+  syscall's `IF=0`. Latent since rung 1B; rung 3's capture pass made the holder's section long enough to be hit
+  (each pass copies a period and redraws the microphone indicator through slow framebuffer writes):
+  `audio_hda_capture` hung about one run in ten at `NEO_SMP=4`, the guest silent with all four vCPUs busy. The
+  QEMU monitor dump (`NEO_QEMU_MONITOR_PORT` + `NEO_QEMU_TIMEOUT_DUMP=1`) showed the BSP at `RFL=0x02` spinning
+  in `SwitchMutex::lock` under `capture::with_slot`. **Fix:** `CTRL` is an `IrqSafeMutex` (nothing under it
+  sleeps or waits cross-CPU), and the framebuffer lock, which the compositor's present holds `IF=1` and
+  preemptible, is never taken under `CTRL` (CP-56 one level out): the indicator draws only in
+  `indicator::sync`, with interrupts on and no driver lock held. **Discriminators:** 30/30 clean
+  `audio_hda_capture` runs after the fix (was ~1 in 10 hung); source guards
+  `the_driver_lock_is_held_with_interrupts_off` and
+  `the_framebuffer_lock_is_never_taken_under_the_driver_lock` (`tools/audio-hda-logic-tests`). A test seam
+  had to follow: the revoke cell's race leg holds `CTRL` inside a publish window for as long as the test
+  chooses, so the service now pauses off the lock for that leg (`hda::debug_pause_service`); a service waiting
+  on an `IrqSafeMutex` on the timer CPU stops the ticks the leg's own waits use.
 - **The grep-able rule this leaves behind.** For any lock that does **not** mask interrupts, no critical section
   may contain a call that can enable interrupts, block, park, or wait cross-CPU. Candidates to audit are
   `spin::Mutex` (not `IrqSafeMutex`) critical sections that call into TLB shootdown, the frame allocator's

@@ -916,6 +916,12 @@ const SCENARIO: &str = "audio_hda_playback_arena";
 const SCENARIO: &str = "audio_hda_revoke";
 #[cfg(feature = "neo-test-audio-hda-bringup")]
 const SCENARIO: &str = "audio_hda_bringup";
+#[cfg(feature = "neo-test-audio-hda-capture")]
+const SCENARIO: &str = "audio_hda_capture";
+#[cfg(feature = "neo-test-audio-hda-capture-privacy")]
+const SCENARIO: &str = "audio_hda_capture_privacy";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture")]
+const SCENARIO: &str = "audio_hda_bringup_capture";
 #[cfg(feature = "neo-test-audio-hda-recovery")]
 const SCENARIO: &str = "audio_hda_recovery";
 #[cfg(feature = "neo-test-audio-hda-no-iommu")]
@@ -1760,6 +1766,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-recovery",
     feature = "neo-test-audio-hda-revoke",
     feature = "neo-test-audio-hda-bringup",
+    feature = "neo-test-audio-hda-capture",
+    feature = "neo-test-audio-hda-capture-privacy",
+    feature = "neo-test-audio-hda-bringup-capture",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
@@ -4832,6 +4841,177 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }
         serial_println!(
             "NEO_TEST/1 event=FAIL name={} reason=audio_bringup code={}",
+            SCENARIO,
+            exit_code
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
+    // OT-126 rung 3: the capture cells. neo-init reads the microphone
+    // through the public calls. QEMU's input is digital silence, so the
+    // ring is filled with a canary at each START: a staged period still
+    // holding it was never written by the device (PM decision D1: the
+    // path and the privacy rules here, the content on the Lenovo).
+    // Afterwards: no stream, RUN clear, the ring zeroed, the indicator off,
+    // and the recorded order of indicator and DMA steps obeys the rule.
+    #[cfg(any(
+        feature = "neo-test-audio-hda-capture",
+        feature = "neo-test-audio-hda-capture-privacy"
+    ))]
+    {
+        use crate::drivers::audio::{hda, indicator, indicator_logic};
+        hda::debug_canary(true);
+        // The privacy cell's first START finds the indicator not shown.
+        #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
+        hda::debug_hide_indicator();
+        let exit_code = _ipc_smoke();
+        let mut report = hda::capture_report();
+        for _ in 0..50 {
+            if !report.open {
+                break;
+            }
+            crate::sched::tick_sleep::sleep_ticks(1);
+            report = hda::capture_report();
+        }
+        let events = indicator::events();
+        let ordering = indicator_logic::ordering(&events);
+        serial_println!(
+            "[ kernel ] audio-capture: last_lpib={} running_passes={} sd_ctl={:#x} sd_sts={:#x} state={} playback={:?}",
+            report.last_lpib,
+            report.running_passes,
+            report.sd_ctl,
+            report.sd_sts,
+            report.state,
+            hda::playback_report()
+        );
+        serial_println!(
+            "[ kernel ] audio-capture: code={} route={:?} open={} running={} starts={} periods={} teardowns={} indicator_on={} shown={} refusals={} ring_zero={} canary_left={} quarantined_pages={}",
+            exit_code,
+            report.route,
+            report.open,
+            report.running,
+            report.starts,
+            report.periods,
+            report.teardowns,
+            report.indicator_on,
+            indicator::shown_count(),
+            report.indicator_refusals,
+            report.ring_zero,
+            hda::debug_canary_left(),
+            hda::quarantined_pages()
+        );
+        serial_println!(
+            "[ kernel ] audio-capture: events={} ordering={:?}",
+            core::str::from_utf8(&events).unwrap_or("?"),
+            ordering
+        );
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        if exit_code != 0 {
+            fail("audio_capture_fixture");
+        }
+        // QEMU's hda-duplex: ADC 0x04 from its input pin 0x05.
+        if report.route != Some((0x04, 0x05)) {
+            fail("audio_capture_route");
+        }
+        if report.open || report.running {
+            fail("audio_capture_stream_left_open");
+        }
+        if report.indicator_on {
+            fail("audio_capture_indicator_left_on");
+        }
+        if !report.ring_zero {
+            fail("audio_capture_ring_not_zeroed");
+        }
+        if ordering.is_err() {
+            fail("audio_capture_ordering");
+        }
+        if hda::debug_canary_left() != 0 {
+            fail("audio_capture_canary_staged");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_capture_quarantined");
+        }
+        // Every START that ran was preceded by a shown indicator.
+        if indicator::shown_count() < report.starts || report.teardowns == 0 {
+            fail("audio_capture_counts");
+        }
+        #[cfg(feature = "neo-test-audio-hda-capture")]
+        {
+            // Three runs (main + duplex, overrun, revoke); one second read.
+            if report.starts != 3 || report.periods < 100 || report.indicator_refusals != 0 {
+                fail("audio_capture_runs");
+            }
+            pass(
+                "audio_capture=ran read=48000 zeros=ok duplex=ok overrun=ok revoke=ok ordering=ok",
+            );
+        }
+        #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
+        {
+            if report.indicator_refusals != 1 || report.starts != 2 {
+                fail("audio_capture_privacy_runs");
+            }
+            pass(
+                "audio_capture_privacy=ran refused_unshown=ok stop_zeroed=ok cap_revoke=ok ordering=ok",
+            );
+        }
+    }
+
+    // OT-126 rung 3 (plan §7): the bring-up step with its capture legs.
+    // On QEMU the path only (D1): three plays, then a tone leg and a quiet
+    // leg of 2 s each, every read completed, both roots closed; the
+    // indicator and DMA ordering obeyed, nothing left running or on.
+    #[cfg(feature = "neo-test-audio-hda-bringup-capture")]
+    {
+        use crate::drivers::audio::{hda, indicator, indicator_logic, stream};
+        hda::debug_canary(true);
+        let exit_code = _ipc_smoke();
+        let play = hda::playback_report();
+        let cap = hda::capture_report();
+        let events = indicator::events();
+        let ordering = indicator_logic::ordering(&events);
+        serial_println!(
+            "[ kernel ] audio-bringup-capture: code={} play_starts={} kills={} capture_starts={} periods={} open={} running={} indicator_on={} ring_zero={} canary_left={} ordering={:?}",
+            exit_code,
+            play.starts,
+            stream::kills(),
+            cap.starts,
+            cap.periods,
+            cap.open,
+            cap.running,
+            cap.indicator_on,
+            cap.ring_zero,
+            hda::debug_canary_left(),
+            ordering
+        );
+        // Three plays plus the tone leg's playback; two capture legs of
+        // 4 s in all (400 periods).
+        let ok = exit_code == 0
+            && play.starts == 4
+            && cap.starts == 2
+            && cap.periods >= 400
+            && !play.open
+            && !cap.open
+            && !cap.running
+            && !cap.indicator_on
+            && cap.ring_zero
+            && hda::debug_canary_left() == 0
+            && ordering.is_ok()
+            && hda::quarantined_pages() == 0;
+        if ok {
+            pass(
+                "audio_bringup_capture=played3 tone_leg=ran quiet_leg=ran roots=closed ordering=ok",
+            );
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=audio_bringup_capture code={}",
             SCENARIO,
             exit_code
         );
@@ -51489,7 +51669,7 @@ fn audio_revoke_legs() -> Result<(), &'static str> {
     VICTIM_PID.store(proc.pid.0 as u64, Ordering::SeqCst);
     VICTIM_IDX.store(idx, Ordering::SeqCst);
     // The writer holds the driver lock inside the window until released;
-    // the service stays off that lock meanwhile (the lock is
+    // the service stays off that lock meanwhile (rung 3 made the lock
     // interrupt-safe, CP-37: a service waiting on it on the timer CPU would
     // stop the ticks this leg's waits use).
     hda::debug_pause_service(true);

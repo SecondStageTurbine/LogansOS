@@ -59,6 +59,9 @@ pub mod atrium_wm;
 pub mod audio_abi;
 /// OT-126 rung 1B: the playback fixture's integer tone program.
 pub mod audio_fixture;
+/// OT-126 rung 3: the bring-up step's capture measures (RMS and tone
+/// amplitudes; no samples printed).
+pub mod audio_measure;
 /// L7.1: the `SYS_BOOT_TIMES` record and the boot-time lines, one source
 /// with the kernel's encoder.
 #[path = "../../../kernel/src/boot_time_logic.rs"]
@@ -1722,6 +1725,25 @@ pub fn sys_audio_query(stream: u32, selector: u64) -> i64 {
             stream as u64,
             selector,
             0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// OT-126 rung 3: read up to `buf.len() / 4` captured frames (at most one
+/// period) from a capture stream. Frames copied, `EAGAIN` when no completed
+/// period is staged, `EPERM` on a playback stream; `ENOSYS` without
+/// `audio-capture`.
+pub fn sys_audio_read(stream: u32, buf: &mut [u8]) -> i64 {
+    // SAFETY: the kernel writes at most `buf.len()` bytes (whole frames).
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_READ,
+            stream as u64,
+            buf.as_mut_ptr() as u64,
+            (buf.len() / 4) as u64,
             0,
             0,
             0,
