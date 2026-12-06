@@ -188,9 +188,17 @@ fn contains(outer: &Rect, inner: &Rect) -> bool {
 }
 
 /// The frame around a `client_w` x `client_h` client (layout's
-/// `frame_size`).
-pub const fn frame_size(client_w: usize, client_h: usize) -> (usize, usize) {
-    (client_w + 2 * PAD, TITLE_H + client_h + PAD)
+/// `frame_size`). `None` when the frame's size can't be represented
+/// (Janus, relay 629: an unchecked add wrapped `usize::MAX` to a 15 px
+/// frame).
+pub const fn frame_size(client_w: usize, client_h: usize) -> Option<(usize, usize)> {
+    match (
+        client_w.checked_add(2 * PAD),
+        client_h.checked_add(TITLE_H + PAD),
+    ) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    }
 }
 
 /// The client's rect inside `frame`.
@@ -295,8 +303,8 @@ impl Windows {
     /// light can't fit at all.
     pub fn cascade(&self, frame_w: usize, frame_h: usize) -> Option<(usize, usize)> {
         let (lo_x, lo_y) = (self.area.x + GLOW, self.area.y + GLOW);
-        let hi_x = (self.area.right().checked_sub(GLOW + frame_w))?;
-        let hi_y = (self.area.bottom().checked_sub(GLOW + frame_h))?;
+        let hi_x = self.area.right().checked_sub(frame_w.checked_add(GLOW)?)?;
+        let hi_y = self.area.bottom().checked_sub(frame_h.checked_add(GLOW)?)?;
         if hi_x < lo_x || hi_y < lo_y {
             return None;
         }
@@ -323,7 +331,7 @@ impl Windows {
         if id.client >= MAX || self.slots[id.client].is_some() {
             return Err(Refused::Taken);
         }
-        let (fw, fh) = frame_size(client_w, client_h);
+        let (fw, fh) = frame_size(client_w, client_h).ok_or(Refused::NoRoom)?;
         let (x, y) = self.cascade(fw, fh).ok_or(Refused::NoRoom)?;
         let old = self.focused();
         let frame = Rect::new(x, y, fw, fh);
