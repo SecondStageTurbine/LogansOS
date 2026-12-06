@@ -212,6 +212,10 @@ pub mod wide;
 // its KATs (a feature-only test step would put the PR on the full tier).
 #[cfg(any(test, feature = "workfield"))]
 pub mod workfield;
+// OT-88 A1b: the window set. Also in the test build, as the Workfield, so the
+// default workspace run carries its KATs.
+#[cfg(any(test, feature = "windows"))]
+pub mod windows;
 
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
