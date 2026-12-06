@@ -1753,7 +1753,12 @@ neo-test-arthur-boot-module-preload-vocab-damaged = ["neo-test-arthur-boot-modul
 # matches it; the pin does not); `-module-wins` also stages the boot modules,
 # which win over the disk's damaged model; `-off` is the kill-switch-off
 # control on the `-from-neofs` disk (absent).
-neo-test-arthur-neofs-model = ["neo-test-arthur-boot-module", "boot-model-preload", "boot-neofs"]
+# `neofs-cache-evict` as `product` ships it (OT-128 M1h): without it the NeoFS
+# block cache never evicts, so verifying the real 669,799,936-byte 0.5B's
+# content hash cached the whole file in the 305 MiB heap and panicked. The
+# battery only ever ran the 4 KiB fixture, so it tested a cache configuration
+# the product doesn't ship.
+neo-test-arthur-neofs-model = ["neo-test-arthur-boot-module", "boot-model-preload", "boot-neofs", "neofs-cache-evict"]
 neo-test-arthur-model-from-neofs = ["neo-test-arthur-neofs-model", "model-from-neofs"]
 neo-test-arthur-model-from-neofs-damaged = ["neo-test-arthur-model-from-neofs"]
 neo-test-arthur-model-from-neofs-module-wins = ["neo-test-arthur-model-from-neofs"]
