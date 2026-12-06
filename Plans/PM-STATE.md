@@ -242,6 +242,8 @@ unbanked return. Run it at session start, after every restart, and in the backgr
 
 **Stacked landings hold main (2026-12-06):** while a stacked run is pending, no docs push to main (relays queue through main, so reviews stall too). Stack only when the batches are likely green, keep stacks short, and keep pending docs commits in a local worktree to push when the stack lands or is voided. The first stack (#140/#143/#157) was voided by #140's size-budget failure.
 
+**Landing commits must be unsigned (2026-12-06):** the PM's environment signs commits by default, which changes a landing commit's SHA; batch-assemble's commit must match the runners' unsigned one or every run stacked on it is void (#143 was voided this way after #140 landed signed as `97b022ab8`). The land worktree has `commit.gpgsign=false`; Seat P is making batch-assemble force it.
+
 **Holding a queued relay (2026-12-06):** a `HOLD` word in a RELAY line does not stop the runner (relay 630 ran anyway). To hold one, move the line out of the queue into a `Held relays` note, and put it back when ready.
 
 ## Finish line for landing mode (2026-12-06, J.c. asked for a clear "done")
@@ -252,7 +254,7 @@ this list was written is not part of it; it goes into the normal flow.
 
 **J.c. asked to be told when #182 and when #191 land (2026-12-06):** message him each time.
 
-**A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landed 04:29 UTC as `4bf73833c`), #191 (landed 05:41 UTC as `0ff2e6f01`), #157 (landed 07:22 UTC as `e82a907c2`), #162 (landing now alone, run 47622559923), #140 and #143 (Seat K: #140 crosses the kernel .text size budget by 5,184 B; raise in #140, then re-fire both stacked),
+**A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landed 04:29 UTC as `4bf73833c`), #191 (landed 05:41 UTC as `0ff2e6f01`), #157 (landed 07:22 UTC as `e82a907c2`), #140 (landed 08:3x UTC as `97b022ab8`), #143 (re-fired alone, run 47629180380), #162 (conflicts with main; Seat Q rebasing), #140 and #143 (Seat K: #140 crosses the kernel .text size budget by 5,184 B; raise in #140, then re-fire both stacked),
 #162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449), #178 OT-133 (cleared; head `0e8dd2a61` on #189; held until Seat L finds why login_arthur_permission timed out once at boot 1 step 12 after an action-log rotation, run three times on plain main).
 
 **B. Open PRs still needing something:** #166 (drop the pilot folder), #169 and #170 (restacked; relay 649 found A1 failed-reset isolation, B1 TT-buffer clear, B2 caps coverage), the quick batch #184-#188 (smoke
