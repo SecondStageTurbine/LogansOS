@@ -1436,6 +1436,17 @@ pub fn run() -> i32 {
         if let Err(code) = home::return_home(&mut scene, &home_focus) {
             return code;
         }
+        // OT-133 (Depak 4): Arthur was ended; Home says so on screen.
+        #[cfg(all(
+            not(feature = "atrium-apps"),
+            feature = "arthur-contained",
+            feature = "desktop-intro"
+        ))]
+        if ARTHUR_FAILED.swap(false, core::sync::atomic::Ordering::Relaxed)
+            && let Err(code) = intro::show_notice(&mut scene)
+        {
+            return code;
+        }
         // #138 re-check 4: the permission boots go on to a new Arthur after
         // his exit; they end at their last unlock (`lock::test::UNLOCKS`).
         #[cfg(all(
@@ -2347,10 +2358,15 @@ fn end_arthur(scene: &mut Scene, process: libneo::ProcessHandle) -> Result<i32, 
     reap_served(scene, process, ARTHUR_STEP_NS)
 }
 
+/// OT-133 (Depak 4): Arthur was ended since Home last showed; Home says so.
+#[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
+static ARTHUR_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// OT-133: Arthur failed and was ended; the WM goes on (back to Home).
 #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
 #[inline(never)]
 fn log_arthur_failed(code: i32) {
+    ARTHUR_FAILED.store(true, core::sync::atomic::Ordering::Relaxed);
     Line::new()
         .s(b"DESKTOP arthur failed code=")
         .n(code as u64)
@@ -3745,13 +3761,16 @@ fn log_dropped(len: usize) {
 /// OT-66 K1b: with `cap-rooted-open`, his caps are `ARTHUR_SCOPES` (his own
 /// state and the boot modules), not a RootDirCap for all of `/`.
 /// OT-133's boot test: the point each launch's Arthur stalls at, in order:
-/// his handshake, `G`, the load (`M`), the handoff, the mailbox, Home's
-/// resume, his exit; then a healthy Arthur (`.`).
+/// his handshake, his first commit, `G`, the load (`M`), the handoff, the
+/// LaunchCap, the mailbox (five times), Home's resume, his exit; then a
+/// healthy Arthur (`.`).
 #[cfg(feature = "arthur-stall-test")]
 mod stall_plan {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    const PLAN: &[u8] = b"hgmdryx";
+    // Five mailbox failures in a row (Jarvis F4: the broker has four
+    // LaunchCap slots, so a leak would fail the fifth launch).
+    const PLAN: &[u8] = b"hcgmdlrrrrryx";
     static ROUND: AtomicUsize = AtomicUsize::new(0);
 
     pub fn next() {
@@ -8679,6 +8698,9 @@ mod intro {
         Help,
         /// The `timezone` / `rtc` verbs' card.
         Zone,
+        /// OT-133 (Depak 4): Arthur failed and was ended.
+        #[cfg(feature = "arthur-contained")]
+        Notice,
     }
 
     #[derive(Default)]
@@ -8864,6 +8886,8 @@ mod intro {
         let name: &[u8] = match was {
             Card::Intro => b"intro",
             Card::Zone => b"zone",
+            #[cfg(feature = "arthur-contained")]
+            Card::Notice => b"notice",
             _ => b"help",
         };
         Line::new()
@@ -8891,6 +8915,28 @@ mod intro {
             .s(b"DESKTOP help shown via=")
             .s(via)
             .s(b" rows=")
+            .n(scene.chrome.card_rows() as u64)
+            .s(b"\n")
+            .emit();
+        Ok(())
+    }
+
+    /// OT-133 (Depak 4): say on Home that Arthur failed and was ended, so
+    /// the owner sees it, not only the serial log. A key or a click closes
+    /// it, as every card.
+    #[cfg(feature = "arthur-contained")]
+    pub fn show_notice(scene: &mut Scene) -> Result<(), i32> {
+        if scene.intro.card == Card::Intro {
+            close(scene, b"notice")?;
+        }
+        scene.intro.card = Card::Notice;
+        scene.chrome.set_card(alloc::vec![
+            alloc::string::String::from("Arthur stopped responding, so I closed him."),
+            alloc::string::String::from("Type to start him again."),
+        ]);
+        present_slot(scene)?;
+        Line::new()
+            .s(b"DESKTOP notice shown arthur=failed rows=")
             .n(scene.chrome.card_rows() as u64)
             .s(b"\n")
             .emit();

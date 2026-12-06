@@ -1165,6 +1165,9 @@ fn run_desktop_session(
     #[cfg(feature = "desktop-home-cycle-test")]
     let cycle_round = &input[..input_len] == b"cycle";
     // DS-1b: the broker grants this session a LaunchCap (ADVISORY).
+    // OT-133's boot test (Jarvis F1): stall before taking the LaunchCap.
+    #[cfg(feature = "arthur-stall-probe")]
+    stall::at(b'l');
     #[cfg(feature = "desktop-home")]
     let launch_cap = match recv_launch_cap() {
         Ok(cap) => cap,

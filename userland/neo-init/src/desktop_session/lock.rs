@@ -739,10 +739,11 @@ mod test {
     /// destroy's (boot 2) reply is owed.
     #[cfg(feature = "arthur-actions-test")]
     pub const UNLOCKS: u32 = 8;
-    /// `login_arthur_contained` (OT-133): one unlock per stall leg (seven),
-    /// and the healthy Arthur's at the end.
+    /// `login_arthur_contained` (OT-133): one unlock per locked stall leg
+    /// (nine: the four repeated mailbox legs don't lock), and the healthy
+    /// Arthur's at the end.
     #[cfg(feature = "arthur-stall-test")]
-    pub const UNLOCKS: u32 = 8;
+    pub const UNLOCKS: u32 = 10;
     #[cfg(any(
         feature = "lock-idle-test",
         feature = "lock-stall-test",
