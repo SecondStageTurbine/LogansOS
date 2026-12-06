@@ -497,10 +497,15 @@ mod tests {
         for (name, src) in kernel_sources() {
             problems.extend(scan(&name, &src));
         }
+        let report: Vec<String> = problems
+            .iter()
+            .map(|h| format!("{}: `{}` {} ({:?})", h.file, h.function, h.what, h.problem))
+            .collect();
         assert!(
-            problems.is_empty(),
+            report.is_empty(),
             "config writes outside the R14 rules (use pci::write_command / \
-             pci::write_link_control, or add a reviewed ALLOWED_WRITES entry):\n{problems:#?}"
+             pci::write_link_control, or add a reviewed ALLOWED_WRITES entry):\n{}",
+            report.join("\n")
         );
     }
 
