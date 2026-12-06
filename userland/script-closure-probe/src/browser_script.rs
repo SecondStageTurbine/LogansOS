@@ -36,17 +36,20 @@
 #![feature(random)]
 #![feature(neoplutarch_ext)]
 
+mod app_end;
 mod check7_logic;
 mod host;
 mod render;
 mod teardown_logic;
 
+use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::os::neoplutarch::atrium::{self, BufferDesc, META_USE, Role, rights};
 use std::os::neoplutarch::io::RawHandle;
 use std::os::neoplutarch::{HandleKind, channel, handles, input};
 use std::time::{Duration, Instant};
 
+use app_end::End;
 use check7_logic::displayed_after;
 use host::Host;
 use nmc1_client::{
@@ -132,6 +135,52 @@ fn send(chan: RawHandle, m: &Message) -> bool {
     matches!(channel::send(chan, m.as_bytes()), Ok(n) if n == m.len)
 }
 
+/// Once the engine runs, a check prints as `check` does but never exits:
+/// it returns the [`End`] that the app's one teardown handles.
+fn verify(code: i32, what: &str, ok: bool) -> Result<(), End> {
+    if ok {
+        println!("{TAG} ok({code}) {what}");
+    } else {
+        println!("{TAG} FAIL({code}) {what}");
+    }
+    app_end::verify(code, ok)
+}
+
+/// [`send`] once the engine runs: a closed peer ends the app normally, any
+/// other error or a short send fails `code`.
+fn try_send(code: i32, what: &str, chan: RawHandle, m: &Message) -> Result<(), End> {
+    match channel::send(chan, m.as_bytes()) {
+        Ok(n) if n == m.len => Ok(()),
+        Ok(n) => {
+            println!("{TAG} FAIL({code}) {what}: sent {n} of {} bytes", m.len);
+            Err(End::Failed(code))
+        }
+        Err(e) => {
+            println!("{TAG} {what}: {e:?}");
+            Err(app_end::on_error(e.kind(), code))
+        }
+    }
+}
+
+/// [`reply`] once the engine runs.
+fn try_reply(code: i32, chan: RawHandle, opcode: u16, id: u64) -> Result<Identity, End> {
+    let mut b = [0u8; REPLY_LEN];
+    let n = match channel::recv(chan, &mut b) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("{TAG} the WM's reply to opcode {opcode}: {e:?}");
+            return Err(app_end::on_error(e.kind(), code));
+        }
+    };
+    match nmc1_client::decode_reply(&b[..n]) {
+        Ok(r) if r.opcode == opcode && r.request_id == id && r.status == 0 => Ok(r.identity),
+        other => {
+            println!("{TAG} FAIL({code}) the WM's reply to opcode {opcode}: {other:?}");
+            Err(End::Failed(code))
+        }
+    }
+}
+
 /// The WM's reply to request `id` (`opcode`), which must be a success.
 fn reply(code: i32, chan: RawHandle, opcode: u16, id: u64) -> Identity {
     let mut b = [0u8; REPLY_LEN];
@@ -186,23 +235,25 @@ impl Window {
     }
 
     /// Commit the whole surface: on the buffer, then `COMMIT_DAMAGE` with the
-    /// next serial, and the WM's reply. Checks `code` and `code + 1`.
-    fn commit(&mut self, code: i32) {
+    /// next serial, and the WM's reply (checks `code` and `code + 1`). A
+    /// closed session or surface is [`End::Closed`], never an exit here
+    /// (Chad's T6): the caller's teardown runs either way.
+    fn commit(&mut self, code: i32) -> Result<(), End> {
         self.serial += 1;
-        must(
-            code,
-            "commit the whole surface's damage on the buffer",
-            atrium::commit_damage(self.buffer, 0, 0, W as u16, H as u16),
-        );
+        if let Err(e) = atrium::commit_damage(self.buffer, 0, 0, W as u16, H as u16) {
+            println!("{TAG} commit the whole surface's damage on the buffer: {e:?}");
+            return Err(app_end::on_error(e.kind(), code));
+        }
         let id = self.next();
         let m =
             nmc1_client::commit_damage(id, self.identity, self.serial, (0, 0, W as u16, H as u16));
-        check(code, "send COMMIT_DAMAGE", send(self.surface, &m));
-        reply(code + 1, self.surface, OP_COMMIT_DAMAGE, id);
+        try_send(code, "send COMMIT_DAMAGE", self.surface, &m)?;
+        try_reply(code + 1, self.surface, OP_COMMIT_DAMAGE, id).map(|_| ())
     }
 }
 
-/// 1. Join the session (L5's handshake, in its order).
+/// 1. Join the session (L5's handshake, in its order). Nothing of the engine
+/// runs yet, so a failure here exits at once.
 fn handshake() -> Window {
     let session = handles()
         .find(|(_, info)| info.kind == HandleKind::Channel)
@@ -254,7 +305,11 @@ fn handshake() -> Window {
         ),
     );
     reply(30, surface, OP_IMPORT_ATTACH_BUFFER, import);
-    window.commit(31);
+    if let Err(end) = window.commit(31) {
+        // No engine yet: nothing to tear down.
+        println!("{TAG} the first frame's commit ended the app: {end:?}");
+        std::process::exit(app_end::exit_code(end, true));
+    }
     println!("{TAG} ok(33) the WM took the first (white) frame");
 
     let focus = must(34, "create an input focus", input::create());
@@ -273,55 +328,37 @@ fn handshake() -> Window {
     window
 }
 
-/// The WM handed us the keyboard (`K`): drop what queued before it and
-/// answer `D` (L5's turn).
-fn answer_turn(window: &Window) {
-    let mut drained = 0;
-    while drained < 256 && input::recv(window.focus).is_ok() {
-        drained += 1;
-    }
-    must(39, "answer D", channel::send(window.session, b"D"));
-    println!("{TAG} turn: discarded {drained}");
-}
-
-/// Wait for the WM's next `K` (parked). A closed session ends the app.
-fn turn_parked(window: &Window) -> bool {
+/// One look at the session: wait for the WM's next `K` (`park`), or poll
+/// without parking (OT-88: a client in front polls). A `K` is answered with
+/// `D` after dropping what queued before it (L5's turn). A closed session is
+/// [`End::Closed`].
+fn turn(window: &Window, park: bool) -> Result<(), End> {
     let mut byte = [0u8; 1];
-    match channel::recv(window.session, &mut byte) {
+    let got = if park {
+        channel::recv(window.session, &mut byte)
+    } else {
+        channel::try_recv(window.session, &mut byte)
+    };
+    match got {
         Ok(1) if byte[0] == b'K' => {
-            answer_turn(window);
-            true
+            let mut drained = 0;
+            while drained < 256 && input::recv(window.focus).is_ok() {
+                drained += 1;
+            }
+            if let Err(e) = channel::send(window.session, b"D") {
+                println!("{TAG} answer D: {e:?}");
+                return Err(app_end::on_error(e.kind(), 39));
+            }
+            println!("{TAG} turn: discarded {drained}");
+            Ok(())
         }
-        Ok(_) => {
-            check(40, "the WM sent only K", false);
-            unreachable!()
-        }
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => false,
+        Ok(_) => verify(40, "the WM sent only K", false),
+        Err(e) if !park && e.kind() == ErrorKind::WouldBlock => Ok(()),
         Err(e) => {
-            println!("{TAG} FAIL(41) session receive: {e:?}");
-            std::process::exit(41);
-        }
-    }
-}
-
-/// Poll the session without parking (OT-88: a client in front polls).
-/// `false` once the session has closed.
-fn turn_polled(window: &Window) -> bool {
-    let mut byte = [0u8; 1];
-    match channel::try_recv(window.session, &mut byte) {
-        Ok(1) if byte[0] == b'K' => {
-            answer_turn(window);
-            true
-        }
-        Ok(_) => {
-            check(40, "the WM sent only K", false);
-            unreachable!()
-        }
-        Err(e) if e.kind() == ErrorKind::WouldBlock => true,
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => false,
-        Err(e) => {
-            println!("{TAG} FAIL(41) session poll: {e:?}");
-            std::process::exit(41);
+            if e.kind() != ErrorKind::BrokenPipe {
+                println!("{TAG} FAIL(41) session receive: {e:?}");
+            }
+            Err(app_end::on_error(e.kind(), 41))
         }
     }
 }
@@ -339,7 +376,7 @@ fn logged(host: &Host, text: &str) -> Option<Instant> {
 /// Draw the first kept list sent after `anchor` into the window, flipped to
 /// top row first, check every pixel against the hand-derived frame with `#a`
 /// in `colour`, log its hash, and commit it. Returns how its renderer's
-/// threads ended (`None` if nothing was drawn).
+/// threads ended. A failed check or a closed session is an [`End`].
 fn show(
     host: &Host,
     window: &mut Window,
@@ -347,7 +384,7 @@ fn show(
     anchor: Instant,
     colour: [u8; 3],
     code: i32,
-) -> Option<Teardown> {
+) -> Result<Teardown, End> {
     let list = {
         let mut paint = host.paint.lock().expect("the paint log");
         let i = paint.kept.iter().position(|(sent, ..)| *sent > anchor);
@@ -355,23 +392,23 @@ fn show(
     };
     let Some(list) = list else {
         println!("{TAG} {frame}: no display list after its anchor");
-        check(code, &format!("{frame} is drawn"), false);
+        verify(code, &format!("{frame} is drawn"), false)?;
         unreachable!()
     };
     let (gl, teardown) = match render::draw_sized(list, W, H) {
         Ok(drawn) => drawn,
         Err(e) => {
             println!("{TAG} {frame}: {e}");
-            check(code, &format!("{frame} is drawn"), false);
+            verify(code, &format!("{frame} is drawn"), false)?;
             unreachable!()
         }
     };
     println!("{TAG} {frame} renderer teardown: {teardown:?}");
-    check(
+    verify(
         code,
         &format!("{frame} is drawn by WebRender on SWGL at 640x400"),
         gl.len() == STRIDE * H,
-    );
+    )?;
     let fb = window.fb();
     for y in 0..H {
         let from = (H - 1 - y) * STRIDE;
@@ -392,14 +429,14 @@ fn show(
     if let Some((x, y, got)) = first {
         println!("{TAG} {frame}: {wrong} wrong pixels; first at ({x},{y}): rgb {got:02x?}");
     }
-    check(
+    verify(
         code + 1,
         &format!("every pixel of {frame} == the hand-derived frame, top row first"),
         wrong == 0,
-    );
+    )?;
     println!("{TAG} {frame} fnv1a64={:016x}", frame_hash(fb));
-    window.commit(code + 2);
-    Some(teardown)
+    window.commit(code + 2)?;
+    Ok(teardown)
 }
 
 #[unsafe(no_mangle)]
@@ -412,22 +449,35 @@ pub extern "C" fn _start() -> ! {
 fn run() -> i32 {
     // 1. The handshake, before anything slow.
     let mut window = handshake();
-    if !turn_parked(&window) {
-        println!("{TAG} session closed before the first turn");
-        return 0;
+    if let Err(end) = turn(&window, true) {
+        // Still no engine: nothing to tear down.
+        println!("{TAG} the first turn ended the app: {end:?}");
+        return app_end::exit_code(end, true);
     }
 
-    // 2. The engine.
+    // 2. The engine. From here on, every way out returns an `End` from
+    // `serve`, and `finish` tears the engine down before the process exits.
     let _js = script::init();
     let mut host = Host::create(TAG);
     host.paint.lock().expect("the paint log").keep_lists = true;
-    check(1, "ScriptThread::create returned", true);
+    let end = match serve(&mut host, &mut window) {
+        Err(end) => end,
+        Ok(never) => match never {},
+    };
+    finish(host, end)
+}
+
+/// 2-4 and the WM's later turns: the engine runs the page, the frames go into
+/// the window, and then the app answers the WM until the session closes.
+/// Returns only how it ended.
+fn serve(host: &mut Host, window: &mut Window) -> Result<Infallible, End> {
+    verify(1, "ScriptThread::create returned", true)?;
     let sent = host.spawn_sized(page(), W as f32, H as f32);
-    check(
+    verify(
         2,
         "SpawnPipeline with S3's page was sent (640x400 viewport)",
         sent,
-    );
+    )?;
 
     // 3. The OT-88 loop: pump, then poll the session, until the timer's
     // change has been displayed and the load has completed.
@@ -445,10 +495,7 @@ fn run() -> i32 {
     loop {
         host.pump(Duration::from_millis(10), engine_done);
         polls += 1;
-        if !turn_polled(&window) {
-            println!("{TAG} session closed while the page loaded");
-            return if host.exit() { 0 } else { 42 };
-        }
+        turn(window, false)?;
         let done = engine_done(&host.seen, &host.paint.lock().expect("the paint log"));
         if done || started.elapsed() >= ENGINE_BOUND {
             break;
@@ -458,47 +505,64 @@ fn run() -> i32 {
         "{TAG} engine loop: {polls} passes in {:?}, the session polled after each",
         started.elapsed()
     );
-    let ready = logged(&host, "ready");
-    check(
+    let ready = logged(host, "ready");
+    verify(
         3,
         "the page's script ran (console.log \"ready\")",
         ready.is_some(),
-    );
+    )?;
     host.print_load_log();
-    check(
+    verify(
         4,
         "the load completed (LoadStatus::Complete)",
         host.seen.complete_at.is_some(),
-    );
-    let timer = logged(&host, "timer");
-    check(
+    )?;
+    let timer = logged(host, "timer");
+    verify(
         5,
         "the setTimeout fired (console.log \"timer\")",
         timer.is_some(),
-    );
+    )?;
 
     // 4. The frames, in order, into the window.
-    let f0 = show(&host, &mut window, "F0", ready.expect("checked"), RED, 6);
+    let f0 = show(host, window, "F0", ready.expect("checked"), RED, 6)?;
     println!("{TAG} ok(10) F0 on screen");
-    let f1 = show(&host, &mut window, "F1", timer.expect("checked"), BLUE, 11);
-    check(
+    let f1 = show(host, window, "F1", timer.expect("checked"), BLUE, 11)?;
+    verify(
         15,
         "both frames' WebRender instances shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
-        both_ended(&[f0, f1]),
-    );
+        both_ended(&[Some(f0), Some(f1)]),
+    )?;
     // The WM presents a shown client's commit before it replies, so F1 is on
     // screen now (the scenario's capture waits for this line).
     println!("{TAG} ok(16) F1 on screen");
 
-    // 5. The WM's later turns; a closed session ends the app.
-    while turn_parked(&window) {}
-    println!("{TAG} session closed");
+    // 5. The WM's later turns, until the session closes.
+    loop {
+        turn(window, true)?;
+    }
+}
+
+/// The one teardown (Chad's T6): whatever ended the app, `ExitScriptThread`
+/// joins the script thread and then the font service before the process
+/// exits ([`app_end::exit_code`] says with what).
+fn finish(host: Host, end: End) -> i32 {
+    match end {
+        End::Closed => println!("{TAG} session closed: ExitScriptThread, then exit"),
+        End::Failed(code) => {
+            println!("{TAG} ending after FAIL({code}): ExitScriptThread first, then exit {code}")
+        }
+    }
     let joined = host.exit();
-    check(
-        17,
-        "ExitScriptThread: the script thread joined, then the font service exited",
-        joined,
-    );
-    println!("{TAG} done");
-    0
+    let what = "ExitScriptThread: the script thread joined, then the font service exited";
+    if joined {
+        println!("{TAG} ok({}) {what}", app_end::TEARDOWN_CODE);
+    } else {
+        println!("{TAG} FAIL({}) {what}", app_end::TEARDOWN_CODE);
+    }
+    let code = app_end::exit_code(end, joined);
+    if code == 0 {
+        println!("{TAG} done");
+    }
+    code
 }
