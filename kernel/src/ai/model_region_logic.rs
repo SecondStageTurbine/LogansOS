@@ -160,9 +160,12 @@ pub struct BlockFloor {
 
 /// OT-128 M1 (docs/NOTE-2026-12-06-ot128-m1-floor.md): the floor a model
 /// load must leave for one eviction round, from the largest capacity a
-/// registered accelerator reports. A round's victims total at most that
-/// capacity and each host copy is under twice its victim, so one free block of
-/// `ceil_log2(capacity pages) + 1` holds them all, in any order (inside one
+/// registered accelerator reports. In page units: device allocations are
+/// page-aligned, so a round's victims' page-rounded lengths total at most the
+/// capacity in pages, and each host copy is under twice its page-rounded
+/// length (a sub-page tensor still takes a whole page, so the bound is not in
+/// bytes). One free block of `ceil_log2(capacity pages) + 1` then holds them
+/// all, in any order (inside one
 /// free power-of-two region, buddy allocation keeps at most one free block per
 /// order). No capacity: nothing evicts, so `{0, 0}`. `None` when that order
 /// exceeds `max_order`: no load can guarantee the round, and it is refused.

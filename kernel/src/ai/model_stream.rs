@@ -127,6 +127,18 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
         Err(_) => return Streamed::NotStreamable,
     };
 
+    // The floor (floor NOTE), right after the tables validate and before
+    // anything is prepared for this load (relay 652 F2): a load no floor can
+    // guarantee is refused before the KV reserve or the plans are built.
+    // Computed outside every lock.
+    #[cfg(feature = "neo-test-model-stream-load")]
+    let floor = debug::floor();
+    #[cfg(not(feature = "neo-test-model-stream-load"))]
+    let floor = model_load_floor();
+    let Some(floor) = floor else {
+        return Streamed::Refused(ENOMEM);
+    };
+
     // The KV reserve (NOTE working-set r2), fallibly, before any block is
     // claimed: a heap that can't fund it refuses the load here.
     #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
@@ -176,13 +188,6 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
     }
 
     // Observation and claim are one hold; the test pause sits just before it.
-    #[cfg(feature = "neo-test-model-stream-load")]
-    let floor = debug::floor();
-    #[cfg(not(feature = "neo-test-model-stream-load"))]
-    let floor = model_load_floor();
-    let Some(floor) = floor else {
-        return Streamed::Refused(ENOMEM);
-    };
     #[cfg(not(feature = "neo-test-model-stream-load-split-control"))]
     let claimed = {
         #[cfg(feature = "neo-test-model-stream-load")]
@@ -311,7 +316,10 @@ pub mod debug {
     pub static FLOOR: spin::Mutex<Option<BlockFloor>> = spin::Mutex::new(None);
 
     pub(super) fn floor() -> Option<BlockFloor> {
-        match *FLOOR.lock() {
+        // Copy the override out first, so the guard is dropped before the
+        // fallback reads the driver registry (relay 652 F1).
+        let override_floor = *FLOOR.lock();
+        match override_floor {
             Some(f) => Some(f),
             None => super::model_load_floor(),
         }
