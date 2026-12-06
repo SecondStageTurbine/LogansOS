@@ -10319,6 +10319,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // OT-125 A0a: `read`/`list` lines go through the WM's picker
             // (with the WM's `arthur-actions`).
             "desktop-actions",
+            // OT-133: G carries the model's size, for the WM's
+            // `arthur-contained`.
+            "arthur-ready-size",
         ],
         Some("desktop-session-boot-test")
         | Some("desktop-glass-boot-test")
@@ -10484,6 +10487,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-scrollback",
             "desktop-actions",
             "desktop-actions-probe",
+            // OT-133: the WM's `arthur-contained` reads a sized G.
+            "arthur-ready-size",
         ],
         // OT-133: the same Arthur, stalling where the WM's plan says.
         Some("arthur-stall-test") | Some("arthur-contained-control") => vec![
@@ -32092,6 +32097,8 @@ mod tests {
         // OT-133: no Arthur can hold off the lock in image A; its waits on
         // him are tries (the kernel's `ipc-try-send`, above).
         assert!(init.contains("\"arthur-contained\""), "{init}");
+        // Jarvis F3: Arthur sends a sized G only to a WM that reads one.
+        assert!(arthur.contains("\"arthur-ready-size\""), "{arthur}");
     }
 
     /// OT-90 (L1.4): the product image's WM offers Shut down and Restart, so
