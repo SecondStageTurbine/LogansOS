@@ -2575,6 +2575,7 @@ version = "0.0.1"
 dependencies = [
  "rustls",
  "rustls-rustcrypto",
+ "x25519-dalek",
 ]
 
 [[package]]

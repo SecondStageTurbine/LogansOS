@@ -104,9 +104,19 @@ pub enum PolicyError {
 /// The cryptography provider for `policy`: its suites and its key-exchange
 /// groups, in the order they are offered.
 pub fn provider(policy: &Policy) -> Result<Arc<CryptoProvider>, PolicyError> {
-    let mut provider = rustls_rustcrypto::provider();
+    shape(policy, rustls_rustcrypto::provider()).map(Arc::new)
+}
+
+/// Apply `policy` to a provider. Every build passes the real provider (see
+/// [`provider`]); the argument exists so a host test can pass one whose
+/// random source is fixed. It is not exported from libneo.
+pub(crate) fn shape(
+    policy: &Policy,
+    mut base: CryptoProvider,
+) -> Result<CryptoProvider, PolicyError> {
     if policy.record_layer == RecordLayer::Kernel {
-        provider.cipher_suites = vec![rustls_rustcrypto::TLS13_CHACHA20_POLY1305_SHA256];
+        base.cipher_suites
+            .retain(|suite| suite.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
     }
     match policy.profile {
         // The provider's own groups, in its own order: X25519, P-256, P-384.
@@ -114,7 +124,11 @@ pub fn provider(policy: &Policy) -> Result<Arc<CryptoProvider>, PolicyError> {
         // Strict accepts only the hybrid group, which this build lacks.
         Profile::Strict => return Err(PolicyError::StrictUnavailable),
     }
-    Ok(Arc::new(provider))
+    // A record layer and a profile with no suite in common offer nothing.
+    if base.cipher_suites.is_empty() || base.kx_groups.is_empty() {
+        return Err(PolicyError::Refused);
+    }
+    Ok(base)
 }
 
 static TLS13_ONLY: [&SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
@@ -165,13 +179,23 @@ impl TimeProvider for FixedTime {
 /// The caller sets what belongs to its record layer on the result (ALPN is
 /// set here; secret extraction is the kernel record layer's).
 pub fn client_config(policy: &Policy, roots: &[&[u8]]) -> Result<ClientConfig, PolicyError> {
+    client_config_from(provider(policy)?, policy, roots)
+}
+
+/// [`client_config`] over a provider already shaped for `policy`. Not
+/// exported from libneo; see [`shape`].
+pub(crate) fn client_config_from(
+    provider: Arc<CryptoProvider>,
+    policy: &Policy,
+    roots: &[&[u8]],
+) -> Result<ClientConfig, PolicyError> {
     let mut store = RootCertStore::empty();
     for root in roots {
         store
             .add(CertificateDer::from(*root))
             .map_err(|_| PolicyError::BadRoot)?;
     }
-    let mut config = ClientConfig::builder_with_details(provider(policy)?, clock())
+    let mut config = ClientConfig::builder_with_details(provider, clock())
         .with_protocol_versions(versions(policy))
         .map_err(|_| PolicyError::Refused)?
         .with_root_certificates(store)

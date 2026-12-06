@@ -134,3 +134,22 @@ pub fn parse(flight: &[u8]) -> Hello {
 pub fn of(config: ClientConfig, host: &str) -> Hello {
     parse(&first_flight(config, host))
 }
+
+/// Lower-case hex, 32 bytes to a line.
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes
+        .chunks(32)
+        .map(|line| line.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Read back what [`to_hex`] wrote.
+pub fn from_hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    assert!(digits.len().is_multiple_of(2), "an odd number of hex digits");
+    digits
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}

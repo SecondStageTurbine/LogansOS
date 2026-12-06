@@ -67,3 +67,37 @@ group order, each made it fail. A second test asserts the fields it relies on ag
   host test crate can't link `libneo` (it owns the allocator and the panic handler). So the module must stay free of
   `crate::` paths. It is today.
 - **Prior art:** none needed for this rung; it moves existing code. The plan carries the survey for the hybrid group.
+
+## Addendum, 2026-12-06: after the design read (relay 601)
+
+Jarvis's read of the plan asked for a byte comparison of the ClientHello, not a field comparison, and for seeded
+negative controls on the source guard. Both are built. The plan's section 13 is the specification.
+
+- **The comparison is now byte for byte, against committed bytes.** `tools/tls-policy-tests/src/fixed.rs` is a
+  provider whose two sources of randomness are fixed: rustls's `secure_random` (the hello's random, the session id
+  and the extension-order seed) and the X25519 private key (a test-only group that injects the key and uses
+  `x25519-dalek`'s real arithmetic). `fixtures/hello-kernel.hex` and `hello-user.hex` are the bytes the frozen old
+  code sends under it, made by `examples/capture-baseline.rs`. The test asserts: the old code repeats itself; the
+  old code equals the committed bytes; **the new code equals the committed bytes**. Nothing is masked.
+- **How the test reaches the provider.** `tls_policy` has two internal functions, `shape` and
+  `client_config_from`, that take the base provider as an argument; the public `provider` and `client_config` call
+  them with the real one. They are `pub(crate)`, so `libneo` does not export them, and the test crate reaches them
+  because it compiles the module by path. No fixed random source exists in a product build. A test checks both are
+  still `pub(crate)`.
+- **A second test** ties the fixed provider back to the real one: with the real provider, the hello parses to the
+  same fields as the baseline.
+- **The guard has a seeded negative control for each thing it forbids** (fourteen: a provider built in place, group
+  and suite assignments, version lists, root store and verifier calls, clock types, a configuration built directly).
+  Each is planted in a copy of each consumer's source and must be caught.
+- **An empty offer is an error:** a record layer and a provider with no suite in common, or no groups, gives
+  `PolicyError::Refused`.
+- One line of `tls_policy` changed shape for this: the kernel record layer's suite is now selected by keeping the
+  provider's ChaCha20-Poly1305 entry, not by assigning a one-element list. The byte comparison covers it.
+
+**Mutation checks on the byte comparison:** changing the ALPN value, reversing the group order, and forcing TLS 1.3
+only for user space each made it fail.
+
+**Run on this head:** `tls-policy-tests` 8 passed with `tls12` and 8 without; the rung 0b tripwire 7 passed;
+workspace clippy `-D warnings` and `cargo fmt --check` clean; the broker builds for the user target. The test crate
+adds `x25519-dalek` 2.0.1 as a direct dependency (already in the lockfile). What was not run is unchanged from
+above: no QEMU scenario, no full close-gate, no target build of the other images.

@@ -1,148 +1,137 @@
 // SPDX-License-Identifier: MPL-2.0
 use std::sync::Arc;
-use std::time::Duration;
 
-use crate::tls_policy::{self, Policy, PolicyError, Profile, RecordLayer};
-use rustls::pki_types::{CertificateDer, UnixTime};
-use rustls::time_provider::TimeProvider;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 
 use crate::hello::{self, Hello};
-
-// `libneo::tls`'s fixture, read from the same files.
-const PHASE4_TEST_HOST: &str = "phase4.test";
-const PHASE4_TEST_ROOTS: &[&[u8]] = &[include_bytes!(
-    "../../../userland/libneo/fixtures/phase4.test.root.der"
-)];
-
-// ---- The configurations as they were before `tls_policy` existed ----------
-//
-// These two functions are frozen copies of `libneo::tls::client_config` and
-// the fetch broker's `config` at 922612e97, the commit before rung 1.1. They
-// are the kill-switch reference: rung 1.1 moves the choices and must change
-// nothing a server can see. Do not "tidy" them to call `tls_policy`.
-
-const FIXED_TIME_2026_05_30: u64 = 1_780_185_600;
-
-#[derive(Debug)]
-struct FixedTime;
-
-impl TimeProvider for FixedTime {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(
-            FIXED_TIME_2026_05_30,
-        )))
-    }
-}
-
-fn roots() -> RootCertStore {
-    let mut store = RootCertStore::empty();
-    for root in PHASE4_TEST_ROOTS {
-        store.add(CertificateDer::from(*root)).unwrap();
-    }
-    store
-}
-
-fn libneo_config_before() -> ClientConfig {
-    let mut provider = rustls_rustcrypto::provider();
-    provider.cipher_suites = vec![rustls_rustcrypto::TLS13_CHACHA20_POLY1305_SHA256];
-    let mut config = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(FixedTime))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots())
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config.enable_secret_extraction = true;
-    config
-}
-
-#[cfg(feature = "tls12")]
-fn broker_config_before() -> ClientConfig {
-    let provider = Arc::new(rustls_rustcrypto::provider());
-    let mut config = ClientConfig::builder_with_details(provider, Arc::new(FixedTime))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .unwrap()
-        .with_root_certificates(roots())
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config
-}
-
-fn hello_of(config: ClientConfig) -> Hello {
-    hello::of(config, PHASE4_TEST_HOST)
-}
+use crate::tls_policy::{self, Policy, PolicyError, Profile, RecordLayer};
+use crate::{PHASE4_TEST_HOST, PHASE4_TEST_ROOTS, before, fixed};
 
 const KERNEL: Policy = Policy::browsing(RecordLayer::Kernel);
 const USER: Policy = Policy::browsing(RecordLayer::UserSpace);
 
-/// The kill-switch for rung 1.1: what each configuration puts on the wire is
-/// what it put there before, apart from the bytes that are random.
+/// The baseline bytes: what each configuration sent before `tls_policy`
+/// existed, under the fixed random source. Made by
+/// `examples/capture-baseline.rs` from the frozen old code.
+const KERNEL_BASELINE: &str = include_str!("../fixtures/hello-kernel.hex");
+#[cfg(feature = "tls12")]
+const USER_BASELINE: &str = include_str!("../fixtures/hello-user.hex");
+
+/// The first flight of `make()`'s configuration under the fixed random
+/// source, from a rewound stream.
+fn capture(make: impl FnOnce() -> ClientConfig) -> Vec<u8> {
+    let _capture = fixed::Capture::begin();
+    hello::first_flight(make(), PHASE4_TEST_HOST)
+}
+
+/// A client configuration from `tls_policy`, over the fixed-random provider.
+fn from_policy(policy: &Policy) -> ClientConfig {
+    let provider = tls_policy::shape(policy, fixed::provider()).unwrap();
+    tls_policy::client_config_from(Arc::new(provider), policy, PHASE4_TEST_ROOTS).unwrap()
+}
+
+/// The kill-switch for rung 1.1, byte for byte: with the random source
+/// fixed, each configuration built by `tls_policy` sends exactly the bytes
+/// the old code sent. Nothing is masked: random, session id, key share and
+/// extension order are all compared.
 #[test]
-fn both_configurations_send_the_hello_they_sent_before() {
-    let kernel = tls_policy::client_config(&KERNEL, PHASE4_TEST_ROOTS).unwrap();
-    assert_eq!(hello_of(kernel), hello_of(libneo_config_before()));
+fn both_configurations_send_the_bytes_they_sent_before() {
+    // The old code repeats itself, so a difference below is a real one.
+    let old_kernel = capture(|| before::libneo_config(fixed::provider(), PHASE4_TEST_ROOTS));
+    assert_eq!(
+        old_kernel,
+        capture(|| before::libneo_config(fixed::provider(), PHASE4_TEST_ROOTS))
+    );
+    // The old code is the committed baseline, so the new code cannot have
+    // written both sides of the comparison.
+    assert_eq!(old_kernel, hello::from_hex(KERNEL_BASELINE));
+    // The new code sends the baseline.
+    assert_eq!(
+        hello::to_hex(&capture(|| from_policy(&KERNEL))),
+        KERNEL_BASELINE.trim_end()
+    );
 
     #[cfg(feature = "tls12")]
     {
-        let user = tls_policy::client_config(&USER, PHASE4_TEST_ROOTS).unwrap();
-        assert_eq!(hello_of(user), hello_of(broker_config_before()));
+        let old_user = capture(|| before::broker_config(fixed::provider(), PHASE4_TEST_ROOTS));
+        assert_eq!(
+            old_user,
+            capture(|| before::broker_config(fixed::provider(), PHASE4_TEST_ROOTS))
+        );
+        assert_eq!(old_user, hello::from_hex(USER_BASELINE));
+        assert_eq!(
+            hello::to_hex(&capture(|| from_policy(&USER))),
+            USER_BASELINE.trim_end()
+        );
     }
 }
 
-/// The comparison above has teeth: the two shapes differ from each other,
-/// and the parser sees the fields a policy sets.
-#[cfg(feature = "tls12")]
+/// The fixed provider differs from the real one only in its random bytes:
+/// with the real provider the hellos say the same thing, field by field.
+/// (They cannot be the same bytes: the real random source is random.)
 #[test]
-fn the_hello_comparison_can_tell_configurations_apart() {
-    let kernel = hello_of(libneo_config_before());
-    let user = hello_of(broker_config_before());
-    assert_ne!(kernel, user);
+fn the_real_provider_says_what_the_fixed_one_says() {
+    let real = hello::of(
+        tls_policy::client_config(&KERNEL, PHASE4_TEST_ROOTS).unwrap(),
+        PHASE4_TEST_HOST,
+    );
+    let fixed = hello::parse(&hello::from_hex(KERNEL_BASELINE));
+    assert_eq!(real, fixed);
 
-    // ChaCha20-Poly1305 only, against every suite the provider has.
+    #[cfg(feature = "tls12")]
+    {
+        let real = hello::of(
+            tls_policy::client_config(&USER, PHASE4_TEST_ROOTS).unwrap(),
+            PHASE4_TEST_HOST,
+        );
+        assert_eq!(real, hello::parse(&hello::from_hex(USER_BASELINE)));
+    }
+}
+
+fn extension(hello: &Hello, kind: u16) -> Vec<u8> {
+    hello
+        .extensions
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, body)| body.clone())
+        .unwrap_or_else(|| panic!("extension {kind} is absent"))
+}
+
+/// What is sent with the hybrid feature off, in the Browsing profile (the
+/// first row of the plan's table, section 13.3), against literal values.
+#[test]
+fn what_browsing_sends_today() {
+    let kernel = hello::parse(&hello::from_hex(KERNEL_BASELINE));
     assert_eq!(
         kernel.cipher_suites,
         [0x1303],
         "TLS_CHACHA20_POLY1305_SHA256"
     );
-    assert!(user.cipher_suites.len() > kernel.cipher_suites.len());
-    // One X25519 share (group 0x001d, 32 bytes) in both, today.
-    assert_eq!(kernel.key_shares, [(0x001d, 32)]);
-    assert_eq!(user.key_shares, [(0x001d, 32)]);
-    // supported_versions (43) lists 1.3 alone, or 1.3 then 1.2.
-    let versions = |h: &Hello| {
-        h.extensions
-            .iter()
-            .find(|(kind, _)| *kind == 43)
-            .map(|(_, body)| body.clone())
-            .unwrap()
-    };
-    assert_eq!(versions(&kernel), [2, 0x03, 0x04]);
-    assert_eq!(versions(&user), [4, 0x03, 0x04, 0x03, 0x03]);
     // supported_groups (10): X25519, P-256, P-384, in that order.
-    let groups = |h: &Hello| {
-        h.extensions
-            .iter()
-            .find(|(kind, _)| *kind == 10)
-            .map(|(_, body)| body.clone())
-            .unwrap()
-    };
-    assert_eq!(groups(&kernel), [0, 6, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18]);
-    assert_eq!(groups(&user), groups(&kernel));
+    assert_eq!(
+        extension(&kernel, 10),
+        [0, 6, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18]
+    );
+    // One key share: X25519, 32 bytes.
+    assert_eq!(kernel.key_shares, [(0x001d, 32)]);
+    // supported_versions (43): TLS 1.3 alone.
+    assert_eq!(extension(&kernel, 43), [2, 0x03, 0x04]);
 
-    // A changed group order is seen.
-    let mut reordered = rustls_rustcrypto::provider();
-    reordered.kx_groups.reverse();
-    let config = ClientConfig::builder_with_details(Arc::new(reordered), Arc::new(FixedTime))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .unwrap()
-        .with_root_certificates(roots())
-        .with_no_client_auth();
-    assert_ne!(groups(&hello_of(config)), groups(&user));
+    #[cfg(feature = "tls12")]
+    {
+        let user = hello::parse(&hello::from_hex(USER_BASELINE));
+        assert!(user.cipher_suites.len() > 1);
+        assert!(user.cipher_suites.contains(&0x1303));
+        assert_eq!(extension(&user, 10), extension(&kernel, 10));
+        assert_eq!(user.key_shares, [(0x001d, 32)]);
+        // TLS 1.3, then TLS 1.2.
+        assert_eq!(extension(&user, 43), [4, 0x03, 0x04, 0x03, 0x03]);
+        assert_ne!(user, kernel);
+    }
 }
 
 #[test]
 fn the_parts_a_configuration_does_not_put_on_the_wire() {
-    // Versions.
     let names = |policy: &Policy| -> Vec<rustls::ProtocolVersion> {
         tls_policy::versions(policy)
             .iter()
@@ -169,7 +158,7 @@ fn the_parts_a_configuration_does_not_put_on_the_wire() {
 
     // The clock is the fixed date both configurations used.
     let now = tls_policy::clock().current_time().unwrap();
-    assert_eq!(now.as_secs(), FIXED_TIME_2026_05_30);
+    assert_eq!(now.as_secs(), before::FIXED_TIME_2026_05_30);
 
     // ALPN is set by the policy function; secret extraction is not.
     let config = tls_policy::client_config(&KERNEL, PHASE4_TEST_ROOTS).unwrap();
@@ -186,7 +175,8 @@ fn the_parts_a_configuration_does_not_put_on_the_wire() {
 }
 
 /// Until the hybrid group exists (rung 1.2) the strict profile has nothing
-/// it accepts, and it says so. It does not fall back to a classical group.
+/// it accepts, and it says so before any connection object exists. It does
+/// not fall back to a classical group.
 #[test]
 fn strict_refuses_to_build_without_a_hybrid_group() {
     for record_layer in [RecordLayer::Kernel, RecordLayer::UserSpace] {
@@ -204,6 +194,27 @@ fn strict_refuses_to_build_without_a_hybrid_group() {
     }
 }
 
+/// A record layer and a provider with no suite in common is an error, not an
+/// empty offer.
+#[test]
+fn an_empty_offer_is_refused() {
+    // A provider without ChaCha20-Poly1305 has nothing the kernel can carry.
+    let mut no_chacha = rustls_rustcrypto::provider();
+    no_chacha
+        .cipher_suites
+        .retain(|s| s.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+    assert_eq!(
+        tls_policy::shape(&KERNEL, no_chacha).err(),
+        Some(PolicyError::Refused)
+    );
+    let mut no_groups = rustls_rustcrypto::provider();
+    no_groups.kx_groups.clear();
+    assert_eq!(
+        tls_policy::shape(&USER, no_groups).err(),
+        Some(PolicyError::Refused)
+    );
+}
+
 #[test]
 fn a_bad_root_is_refused() {
     assert_eq!(
@@ -217,40 +228,75 @@ fn repo(path: &str) -> String {
     std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
+/// What a TLS consumer may not write itself. Each entry is the text the
+/// guard looks for and a line that, planted in a consumer, the guard must
+/// catch (the seeded negative control).
+const FORBIDDEN: &[(&str, &str)] = &[
+    // A provider built or changed in place.
+    (
+        "rustls_rustcrypto::",
+        "let p = rustls_rustcrypto::provider();",
+    ),
+    ("CryptoProvider", "fn f(p: CryptoProvider) {}"),
+    // A group or suite assignment.
+    ("kx_groups", "provider.kx_groups.truncate(1);"),
+    ("cipher_suites", "provider.cipher_suites = vec![suite];"),
+    // A version list.
+    ("rustls::version::", "let v = &rustls::version::TLS12;"),
+    ("with_protocol_versions(&[", ".with_protocol_versions(&[v])"),
+    // A verifier or a root store.
+    ("RootCertStore", "let s = RootCertStore::empty();"),
+    ("with_root_certificates", ".with_root_certificates(store)"),
+    ("with_webpki_verifier", ".with_webpki_verifier(verifier)"),
+    (
+        "dangerous()",
+        "config.dangerous().set_certificate_verifier(v);",
+    ),
+    ("ServerCertVerifier", "impl ServerCertVerifier for V {}"),
+    // A clock.
+    ("TimeProvider", "impl TimeProvider for T {}"),
+    ("UnixTime", "let t = UnixTime::now();"),
+    // A configuration built without the policy function.
+    (
+        "ClientConfig::builder",
+        "let c = ClientConfig::builder_with_details(p, t);",
+    ),
+];
+
+fn choices_named(source: &str) -> Vec<&'static str> {
+    FORBIDDEN
+        .iter()
+        .map(|(text, _)| *text)
+        .filter(|text| source.contains(text))
+        .collect()
+}
+
 /// Source guard: the two files that hold a TLS configuration make no choice
 /// of their own. Groups, suites, versions, the verifier, the root store and
 /// the clock are named only in `tls_policy`.
 #[test]
 fn the_two_configurations_name_no_choice_of_their_own() {
-    const CHOICES: &[&str] = &[
-        "kx_groups",
-        "cipher_suites",
-        "rustls::version::",
-        "with_protocol_versions(&[",
-        "rustls_rustcrypto::",
-        "CryptoProvider",
-        "RootCertStore",
-        "with_root_certificates",
-        "with_webpki_verifier",
-        "dangerous()",
-        "ServerCertVerifier",
-        "TimeProvider",
-        "UnixTime",
-        "builder_with_details(Arc::new",
-        "ClientConfig::builder",
-    ];
     for path in [
         "userland/libneo/src/tls.rs",
         "userland/fetch-broker/src/tls.rs",
     ] {
         let source = repo(path);
-        for choice in CHOICES {
+        assert_eq!(
+            choices_named(&source),
+            Vec::<&str>::new(),
+            "{path} names a TLS choice itself. It belongs in tls_policy."
+        );
+        assert!(source.contains("tls_policy::client_config("), "{path}");
+
+        // Seeded negative controls: each forbidden thing, planted in this
+        // very file, is caught, and caught as itself.
+        for (text, planted) in FORBIDDEN {
+            let seeded = format!("{source}\n{planted}\n");
             assert!(
-                !source.contains(choice),
-                "{path} names a TLS choice itself: `{choice}`. It belongs in tls_policy."
+                choices_named(&seeded).contains(text),
+                "the guard missed `{planted}` planted in {path}"
             );
         }
-        assert!(source.contains("tls_policy::client_config("), "{path}");
     }
     // The server half of `libneo::tls` builds from the policy too.
     let libneo = repo("userland/libneo/src/tls.rs");
@@ -262,4 +308,7 @@ fn the_two_configurations_name_no_choice_of_their_own() {
     let policy = repo("userland/libneo/src/tls_policy.rs");
     assert!(!policy.contains("&mut self"));
     assert!(!policy.contains("pub profile") && !policy.contains("pub record_layer"));
+    // The provider-taking functions are not exported from libneo.
+    assert!(policy.contains("pub(crate) fn shape("));
+    assert!(policy.contains("pub(crate) fn client_config_from("));
 }
