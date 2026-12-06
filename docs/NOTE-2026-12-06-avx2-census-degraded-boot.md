@@ -1,0 +1,53 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# NOTE: the AVX2 census on a degraded boot (OT-128 follow-up to relay 567)
+
+**Asked by:** the PM, 2026-12-06: close the window where a matmul runs AVX2 code on a CPU that may not have AVX2, and
+keep AVX2 on the CPUs that did report when an AP never comes up, so the boot doesn't fall back to scalar everywhere.
+
+## What happens today
+
+- Each CPU reports its own AVX2 check from `enable_sse`, after its XCR0 setup (`kernel/src/arch/x86_64/mod.rs:258`).
+- After `bring_up_aps`, `main.rs` publishes the census against `smp::online_cpu_count()` (`kernel/src/main.rs:957`).
+- **That count is the bootloader's CPU list** (`MP_REQUEST.cpus().len()`, `kernel/src/arch/x86_64/smp.rs:96`), not the
+  CPUs that came up. An AP that the FPU save policy rejected halts without reporting (`smp.rs:319`), and one that
+  missed the ready deadline may not have reported yet ("proceeding (AP degraded)", `smp.rs:269`). On either boot,
+  reported < expected, so the census stays **Undecided forever**.
+- Undecided falls back to **this CPU's own CPUID check on every call** (`qk_matmul.rs`, `avx2::runtime_available`).
+  The bytes are safe: the AVX2 per-column path equals scalar. The window is a thread that passes the check on one
+  CPU and is migrated, before or during the AVX2 code, to a CPU without AVX2. The CPU the window can land on is
+  exactly the degraded AP above, if it finishes its init late and enters the scheduler.
+
+## The plan
+
+1. **Publish against the CPUs that came up, not the bootloader's list.** The count is the BSP plus `APS_READY` at
+   the barrier. A rejected AP never signals ready, so it no longer holds the census open; a degraded AP that hasn't
+   signalled ready isn't counted. On a healthy boot nothing changes: every AP signalled ready.
+2. **A CPU that joins after publication must agree with the decision before it runs threads.** In `ap_entry`, after
+   its report and before it enters the scheduler: if the census is already published "yes" and this CPU's own check
+   is "no", it stays offline (halts like a rejected AP) and logs why. A "yes" CPU joins as usual. If the census
+   is "no", any CPU may join: the matmul is scalar everywhere. So no thread can ever be migrated onto a CPU without
+   AVX2 while "yes" is published.
+3. **Remove the per-call fallback.** `avx2::runtime_available` returns the published decision only; Undecided means
+   scalar. With step 1 the census is always decided by the time any forward runs (it is published right after
+   bring-up, before userland starts). Host tools keep `init_avx2_decision` as they do now.
+4. **The VNNI census follows the same three rules** (C1 already requires a published "yes" for VNNI).
+
+Result on a degraded boot: AVX2 (and VNNI) stay on, decided by the CPUs that came up; a late AP joins only if it can
+run the published kernels. On a healthy boot: identical to today.
+
+## Tests
+
+- Host: census tests for publish-against-ready-count (rejected and missing APs no longer hold it open), and for the
+  late-join rule (a "no" CPU after a published "yes" is refused; a "yes" CPU, or any CPU after "no", is admitted).
+  These are pure functions over `Avx2Census`, so the rule lives in one testable place that `ap_entry` calls.
+- QEMU: the existing boot breadcrumb `ai: matmul avx2=…` must read `Yes` on the multi-CPU gate scenarios (today it
+  does; after the change it must still). A negative control isn't reachable under TCG: every emulated CPU has AVX2.
+- Kill-switch: the feature that gates the census (`phase9-quantized-matmul` / `phase9-real-quant`) is unchanged; with
+  the AVX2 kernel feature off nothing here is compiled.
+
+## Gate and review
+
+It touches SMP bring-up (`smp.rs`, `ap_entry`) and the AVX2 dispatch, so it is **full-alone**, with the cross-family
+SMP-core reviewer (GPT-6.1-Sol, high). `docs/concurrency-pitfalls.md` classes it touches: AP bring-up ordering
+(CP-29, serialized bringup; the join check runs on the AP before it touches shared scheduler state) and
+publish-then-read ordering (the census word is one atomic with AcqRel updates, as relay 567 item 7 checked).
