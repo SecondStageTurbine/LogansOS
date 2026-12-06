@@ -76,6 +76,9 @@ atrium-keymap = []
 # request pipelined with the client's Finished, and receives wait through more
 # empty polls (a peer in another process). Off, libneo's TLS is unchanged.
 tls-pipelined-peer = []
+# OT-129 rung 1: TLS 1.2 in `tls_policy` for a caller whose record layer has
+# it (the fetch broker). Off, `tls_policy` offers TLS 1.3 only.
+tls12 = ["rustls/tls12", "rustls-rustcrypto/tls12"]
 # C1.1 test-only: enables SYS_FUTEX_QUEUE_LEN and sys_futex_queue_len.
 # Must NOT ship in production — test-only discriminator for the threads_futex barrier.
 neo-test = []

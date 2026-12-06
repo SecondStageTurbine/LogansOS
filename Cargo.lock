@@ -2570,6 +2570,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tls-policy-tests"
+version = "0.0.1"
+dependencies = [
+ "rustls",
+ "rustls-rustcrypto",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
