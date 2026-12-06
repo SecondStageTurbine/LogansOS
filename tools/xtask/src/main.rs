@@ -10122,6 +10122,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-busy",
             "desktop-pointer",
             "cap-rooted-open",
+            // OT-133: its Arthur sends a sized G, so the WM is contained.
+            "arthur-contained",
         ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
