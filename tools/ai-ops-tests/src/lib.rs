@@ -8914,6 +8914,93 @@ mod tests {
         assert_eq!(c.publish(3), Avx2Decision::No);
     }
 
+    /// The degraded-boot rules (docs/NOTE-2026-12-06-avx2-census-degraded-boot.md).
+    /// Publication counts the CPUs that came up, and a CPU that reported but
+    /// never came up doesn't hold it open. A CPU joining after a published
+    /// "yes" is refused if its own check is "no", and the decision stays "yes".
+    #[test]
+    fn avx2_census_degraded_boot_rules() {
+        use super::ops::qk_matmul::{Avx2Census, Avx2Decision};
+        // Four CPUs listed, one rejected before reporting: three came up and
+        // reported, so publishing against three says yes (against the
+        // bootloader's four it stayed undecided forever).
+        let c = Avx2Census::new();
+        for _ in 0..3 {
+            assert!(c.report_or_refuse(true));
+        }
+        assert_eq!(c.publish(3), Avx2Decision::Yes);
+        let c = Avx2Census::new();
+        for _ in 0..3 {
+            c.report(true);
+        }
+        assert_eq!(c.publish(4), Avx2Decision::Undecided, "the old count");
+
+        // An AP reported yes, then missed the ready deadline: reported (3)
+        // exceeds the CPUs that came up (2); publication still decides.
+        let c = Avx2Census::new();
+        for _ in 0..3 {
+            assert!(c.report_or_refuse(true));
+        }
+        assert_eq!(c.publish(2), Avx2Decision::Yes);
+
+        // A late CPU after a published yes: refused when its own check is no,
+        // and nothing changes; admitted when it is yes.
+        let reported_before = c.reported();
+        assert!(!c.report_or_refuse(false), "a no CPU must stay offline");
+        assert_eq!(c.decision(), Avx2Decision::Yes);
+        assert_eq!(c.reported(), reported_before, "a refused CPU isn't counted");
+        assert!(c.report_or_refuse(true));
+        assert_eq!(c.decision(), Avx2Decision::Yes);
+
+        // Before any decision, and after "no", every CPU is admitted; a "no"
+        // before publication vetoes as before.
+        let c = Avx2Census::new();
+        assert!(c.report_or_refuse(true));
+        assert!(c.report_or_refuse(false));
+        assert_eq!(c.decision(), Avx2Decision::No);
+        assert!(c.report_or_refuse(false));
+        assert!(c.report_or_refuse(true));
+        assert_eq!(c.publish(4), Avx2Decision::No);
+
+        // Still never yes before the CPUs that came up have all reported.
+        let c = Avx2Census::new();
+        assert!(c.report_or_refuse(true));
+        assert_eq!(c.publish(2), Avx2Decision::Undecided);
+    }
+
+    /// Late joiners racing a publisher: whatever the interleaving, a CPU
+    /// without AVX2 is either counted before "yes" (and the decision ends "no")
+    /// or refused after it (and the decision stays "yes"). Never both "yes"
+    /// and an admitted "no" CPU.
+    #[test]
+    fn avx2_census_late_join_races_publish() {
+        use super::ops::qk_matmul::{Avx2Census, Avx2Decision};
+        use std::sync::Arc;
+        for _ in 0..300 {
+            let c = Arc::new(Avx2Census::new());
+            c.report_or_refuse(true);
+            c.report_or_refuse(true);
+            let joiner = {
+                let c = c.clone();
+                std::thread::spawn(move || c.report_or_refuse(false))
+            };
+            let publisher = {
+                let c = c.clone();
+                std::thread::spawn(move || c.publish(2))
+            };
+            let admitted = joiner.join().unwrap();
+            publisher.join().unwrap();
+            let decision = c.decision();
+            assert!(
+                !(admitted && decision == Avx2Decision::Yes),
+                "a no CPU was admitted under yes"
+            );
+            if !admitted {
+                assert_eq!(decision, Avx2Decision::Yes);
+            }
+        }
+    }
+
     /// The census under concurrent reporters and publishers: with one "no"
     /// among them, no interleaving ends at (or passes through a final) "yes".
     #[test]

@@ -223,7 +223,8 @@ pub static AVX2_CENSUS: Avx2Census = Avx2Census::new();
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum Avx2Decision {
-    /// Not decided yet: the caller runs its own local check.
+    /// Not decided yet: the kernel runs scalar; host tools run their own
+    /// local check.
     Undecided,
     No,
     Yes,
@@ -270,13 +271,43 @@ impl Avx2Census {
         });
     }
 
-    /// Decide "yes" only if `online` CPUs have reported and none vetoed;
-    /// otherwise leave the decision as it is (undecided, or "no" after a veto).
+    /// One CPU's own check, as a condition of joining. Before a decision, or
+    /// after "no", the CPU is counted (a "no" vetoes) and admitted. After a
+    /// published "yes", a CPU whose own check is "no" is refused and changes
+    /// nothing: the CPUs already running the AVX2 kernels keep their "yes",
+    /// and the refused CPU must stay offline so no thread can be moved onto it
+    /// mid-kernel. Returns whether the CPU may join.
+    pub fn report_or_refuse(&self, local_yes: bool) -> bool {
+        use core::sync::atomic::Ordering;
+        let mut admitted = true;
+        let _ = self
+            .word
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+                if !local_yes && w & CENSUS_DECISION_MASK == CENSUS_YES {
+                    admitted = false;
+                    return None;
+                }
+                admitted = true;
+                let reported = (w >> CENSUS_REPORTED_SHIFT).saturating_add(1);
+                let mut low = w & ((1 << CENSUS_REPORTED_SHIFT) - 1);
+                if !local_yes {
+                    low = (low & !CENSUS_DECISION_MASK) | CENSUS_VETO | CENSUS_NO;
+                }
+                Some((reported << CENSUS_REPORTED_SHIFT) | low)
+            });
+        admitted
+    }
+
+    /// Decide "yes" only if at least `online` CPUs have reported and none
+    /// vetoed; otherwise leave the decision as it is (undecided, or "no" after
+    /// a veto). `online` is the CPUs that came up; a CPU reports before it
+    /// signals ready, so a CPU that reported but never came up can push the
+    /// count above `online` without holding the decision open.
     pub fn publish(&self, online: u32) -> Avx2Decision {
         let w = self.update(|w| {
             let reported = w >> CENSUS_REPORTED_SHIFT;
             let undecided = w & CENSUS_DECISION_MASK == 0;
-            if undecided && w & CENSUS_VETO == 0 && reported == u64::from(online) && online > 0 {
+            if undecided && w & CENSUS_VETO == 0 && reported >= u64::from(online) && online > 0 {
                 w | CENSUS_YES
             } else {
                 w
@@ -326,6 +357,13 @@ pub fn report_cpu_avx2() -> bool {
     let yes = local_avx2_check();
     AVX2_CENSUS.report(yes);
     yes
+}
+
+/// The kernel's per-CPU report in `enable_sse`: report, and say whether this
+/// CPU may join ([`Avx2Census::report_or_refuse`]). A CPU without AVX2 that
+/// comes up after a published "yes" must stay offline.
+pub fn report_cpu_avx2_or_refuse() -> bool {
+    AVX2_CENSUS.report_or_refuse(local_avx2_check())
 }
 
 /// Publish the census once every online CPU has had the chance to report.
@@ -1144,11 +1182,17 @@ mod avx2 {
     const CPUID_EBX_AVX2: u32 = 1 << 5;
     const XCR0_XMM_YMM: u64 = 0b110;
 
-    /// The census decision once one exists, else this CPU's own check.
+    /// The published census decision. In the kernel, undecided means scalar:
+    /// no call decides for itself, so no thread can pass a local check on one
+    /// CPU and run AVX2 code after being moved to another. Host tools (a normal
+    /// OS process on uniform cores) keep this CPU's own check while undecided.
     pub(super) fn runtime_available() -> bool {
         match super::AVX2_CENSUS.decision() {
             super::Avx2Decision::No => false,
             super::Avx2Decision::Yes => true,
+            #[cfg(target_os = "none")]
+            super::Avx2Decision::Undecided => false,
+            #[cfg(not(target_os = "none"))]
             super::Avx2Decision::Undecided => runtime_available_uncached(),
         }
     }

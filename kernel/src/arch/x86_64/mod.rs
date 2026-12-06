@@ -254,8 +254,15 @@ pub unsafe fn enable_sse() -> bool {
     // XCR0 is final and before it can poll for or run any matmul. A "no" from
     // any CPU decides "no" for all; "yes" needs every online CPU (the census in
     // `ops::qk_matmul`, published after `bring_up_aps`).
+    // A CPU without AVX2 that comes up after a published "yes" stays offline,
+    // so no thread running the AVX2 kernels can be moved onto it.
     #[cfg(any(feature = "phase9-quantized-matmul", feature = "phase9-real-quant"))]
-    crate::ai::ops::qk_matmul::report_cpu_avx2();
+    if !crate::ai::ops::qk_matmul::report_cpu_avx2_or_refuse() {
+        crate::serial_println!(
+            "[ kernel ] cpu: no AVX2 here, but the matmul census already published yes - this CPU stays offline"
+        );
+        return false;
+    }
     // Arthur latency round 2: HWP with the performance preference, on every
     // CPU as it starts (IA32_PM_ENABLE and IA32_HWP_REQUEST are per logical
     // CPU). Off ⇒ not compiled, and the kernel never writes a power MSR.

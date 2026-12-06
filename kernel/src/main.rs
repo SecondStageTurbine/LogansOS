@@ -962,12 +962,14 @@ extern "C" fn _kernel_start() -> ! {
     crate::ai::par_matmul::set_thread_count(arch::x86_64::smp::online_cpu_count());
 
     // Arthur latency (NOTE fix 2): publish the AVX2 census now that every
-    // online CPU has reported its own check from its `enable_sse` (after its
-    // XCR0 setup). "Yes" only if all reported and none said no; otherwise "no"
-    // (a veto) or undecided (each call keeps its own local check).
+    // CPU that came up has reported its own check from its `enable_sse` (after
+    // its XCR0 setup). "Yes" only if all reported and none said no; otherwise
+    // "no" (a veto) or undecided (scalar). It counts the CPUs that came up, not
+    // the bootloader's list, so a degraded boot keeps AVX2 on the CPUs it has
+    // (docs/NOTE-2026-12-06-avx2-census-degraded-boot.md).
     #[cfg(any(feature = "phase9-quantized-matmul", feature = "phase9-real-quant"))]
     {
-        let online = arch::x86_64::smp::online_cpu_count() as u32;
+        let online = arch::x86_64::smp::cpus_up();
         let decision = crate::ai::ops::qk_matmul::publish_avx2_decision(online);
         serial_println!(
             "[ kernel ] ai: matmul avx2={:?} (census: {}/{} cpus reported)",

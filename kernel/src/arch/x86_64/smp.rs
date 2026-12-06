@@ -82,6 +82,16 @@ pub fn signal_ap_ready() {
     APS_READY.fetch_add(1, Ordering::Release);
 }
 
+/// CPUs that came up: the BSP plus every AP that signalled ready. The matmul
+/// census publishes against this, not [`online_cpu_count`]: an AP that was
+/// rejected or missed the ready deadline never holds the decision open (each
+/// CPU reports before it signals ready, and a late AP must agree with a
+/// published "yes" to join; see `report_cpu_avx2_or_refuse`).
+#[cfg(any(feature = "phase9-quantized-matmul", feature = "phase9-real-quant"))]
+pub fn cpus_up() -> u32 {
+    APS_READY.load(Ordering::Acquire).saturating_add(1)
+}
+
 /// Total CPUs Limine reports (BSP + APs), clamped to `MAX_CPUS`; 1 if the MP
 /// response is unavailable. Ungated (unlike `reported_cpu_count`, which is
 /// scoped to specific test features) so the OT-34 fork-join can size its
