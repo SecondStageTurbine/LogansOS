@@ -17,3 +17,5 @@ tls12 = ["rustls/tls12", "rustls-rustcrypto/tls12"]
 [dependencies]
 rustls = { version = "0.23.34", default-features = false, features = ["custom-provider"] }
 rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc", "zeroize"] }
+# The real X25519 arithmetic for the fixed-key test group (`src/fixed.rs`).
+x25519-dalek = { version = "=2.0.1", default-features = false }
