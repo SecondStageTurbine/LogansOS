@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use ed25519_dalek::Signer;
 use pq_core::mldsa87::{self, Hedge, StackBounds};
 use pq_core::{Entropy, Secret};
+use zeroize::Zeroizing;
 
 use crate::envelope::{Envelope, MAX_BODY_LEN, Role};
 use crate::keys::PublicPair;
@@ -55,11 +56,12 @@ impl SigningPair {
         let mut ed25519 = Secret::from_bytes([0u8; 32]);
         let mut mldsa87 = Secret::from_bytes([0u8; 32]);
         for seed in [&mut ed25519, &mut mldsa87] {
-            let mut bytes = [0u8; 32];
+            // Wiped when it goes out of scope, also when the fill fails.
+            let mut bytes = Zeroizing::new([0u8; 32]);
             entropy
-                .fill(&mut bytes)
+                .fill(bytes.as_mut_slice())
                 .map_err(|e| SignError::Primitive(e.into()))?;
-            *seed = Secret::from_bytes(bytes);
+            *seed = Secret::from_bytes(*bytes);
         }
         Self::from_seeds(ed25519, mldsa87, stack)
     }
