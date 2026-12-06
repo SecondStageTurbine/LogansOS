@@ -66,6 +66,74 @@ fn both_configurations_send_the_bytes_they_sent_before() {
     }
 }
 
+/// The byte comparison has teeth, as committed tests: a configuration that
+/// differs from the baseline in one chosen thing does not send the baseline.
+/// Each case changes exactly one of the things `tls_policy` decides.
+#[test]
+fn a_changed_choice_does_not_send_the_baseline() {
+    let baseline = hello::from_hex(KERNEL_BASELINE);
+    let shaped = || tls_policy::shape(&KERNEL, fixed::provider()).unwrap();
+    let config = |provider| {
+        tls_policy::client_config_from(Arc::new(provider), &KERNEL, PHASE4_TEST_ROOTS).unwrap()
+    };
+
+    // Unchanged, it is the baseline (so the cases below fail for their
+    // change and not for the way this test builds a configuration).
+    assert_eq!(capture(|| config(shaped())), baseline);
+
+    // A different ALPN value.
+    let alpn = capture(|| {
+        let mut changed = config(shaped());
+        changed.alpn_protocols = vec![b"h2".to_vec()];
+        changed
+    });
+    assert_ne!(alpn, baseline, "a changed ALPN value went unnoticed");
+
+    // The key-exchange groups in another order.
+    let groups = capture(|| {
+        let mut provider = shaped();
+        provider.kx_groups.reverse();
+        config(provider)
+    });
+    assert_ne!(groups, baseline, "a changed group order went unnoticed");
+
+    // One group fewer.
+    let fewer = capture(|| {
+        let mut provider = shaped();
+        provider.kx_groups.pop();
+        config(provider)
+    });
+    assert_ne!(fewer, baseline, "a dropped group went unnoticed");
+
+    // Another suite offered to the kernel record layer.
+    let suites = capture(|| {
+        let mut provider = shaped();
+        provider.cipher_suites = fixed::provider().cipher_suites;
+        config(provider)
+    });
+    assert_ne!(suites, baseline, "an added suite went unnoticed");
+
+    // Another server name (not a policy choice; it shows the capture reads
+    // the whole flight).
+    let name = {
+        let _capture = fixed::Capture::begin();
+        hello::first_flight(config(shaped()), "other.test")
+    };
+    assert_ne!(name, baseline);
+
+    #[cfg(feature = "tls12")]
+    {
+        // User space offered TLS 1.3 alone.
+        let user_baseline = hello::from_hex(USER_BASELINE);
+        let versions = capture(|| {
+            let provider = tls_policy::shape(&USER, fixed::provider()).unwrap();
+            // The kernel policy's version list (1.3 only) over user space's provider.
+            tls_policy::client_config_from(Arc::new(provider), &KERNEL, PHASE4_TEST_ROOTS).unwrap()
+        });
+        assert_ne!(versions, user_baseline, "a dropped version went unnoticed");
+    }
+}
+
 /// The fixed provider differs from the real one only in its random bytes:
 /// with the real provider the hellos say the same thing, field by field.
 /// (They cannot be the same bytes: the real random source is random.)
