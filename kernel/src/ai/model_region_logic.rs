@@ -427,7 +427,7 @@ mod tests {
                             // Broken: observe, let go of the lock, claim later.
                             let ok = {
                                 let p = pool.lock().unwrap();
-                                p.supply(16) >= 1 + floor.count
+                                p.supply(16) > floor.count
                             };
                             barrier.wait();
                             if ok {
@@ -496,7 +496,7 @@ mod tests {
                         if split {
                             let ok = {
                                 let p = pool.lock().unwrap();
-                                p.supply(16) >= 1 + floor.count
+                                p.supply(16) > floor.count
                             };
                             barrier.wait();
                             if ok {
