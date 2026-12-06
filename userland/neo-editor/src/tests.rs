@@ -955,6 +955,15 @@ fn a_language_change_redraws_an_open_prompt() {
 // - E4: `paste` skips the read-only check:
 //   `a_read_only_view_copies_but_neither_cuts_nor_pastes`.
 // - E5: `copy` skips the C1 cap check: `the_caps_hold_on_copy_and_on_paste`.
+// - E6 (Janus, relay 648): offsets only, the pending cut neither cancelled
+//   by input (`self.pending_cut = None;` dropped from `key` and `pointer`)
+//   nor checked against its text (`&& self.doc.selected_text() == text`
+//   dropped): `a_cut_never_removes_text_it_did_not_copy`.
+// - E7: only the input's cancel dropped: the same KAT (the same text typed
+//   back and selected again, which the text check can't tell apart).
+// - The text check alone dropped fails nothing: once input cancels, no
+//   public call changes the selection between Ctrl+X and its answer. It is
+//   kept as a backstop for a future caller that does.
 
 /// The clipboard on, "one two" with "two" selected (Shift+Ctrl+Right from
 /// after the space).
@@ -1025,6 +1034,46 @@ fn a_cut_removes_its_text_only_once_the_wm_has_it() {
     e.key(HOME, CTRL);
     e.key(RIGHT, CTRL | SHIFT);
     assert_eq!(e.document().selected_text(), "one");
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one two\n");
+}
+
+/// Janus, relay 648: the copied text is re-typed over and the same span is
+/// selected again before the WM answers. The cut must not remove text that
+/// was never copied.
+#[test]
+fn a_cut_never_removes_text_it_did_not_copy() {
+    let mut e = with_two_selected();
+    assert_eq!(e.key(X, CTRL), Effect::ClipSet(String::from("two")));
+    typed(&mut e, "xyz");
+    e.key(LEFT, CTRL);
+    e.key(RIGHT, CTRL | SHIFT);
+    assert_eq!(e.document().selected_text(), "xyz");
+    assert_eq!(e.document().selection().start(), 4);
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one xyz\n");
+    // The same text typed back over it and selected again: the text and
+    // the place match, so only the input's cancel stops this one.
+    let mut e = with_two_selected();
+    e.key(X, CTRL);
+    typed(&mut e, "TWO");
+    e.key(LEFT, CTRL);
+    e.key(RIGHT, CTRL | SHIFT);
+    assert_eq!(e.document().selected_text(), "TWO");
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one TWO\n");
+    let mut e = with_two_selected();
+    e.key(X, CTRL);
+    typed(&mut e, "two");
+    e.key(LEFT, CTRL);
+    e.key(RIGHT, CTRL | SHIFT);
+    assert_eq!(e.document().selected_text(), "two");
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one two\n");
+    // A click between the cut and its answer cancels it too.
+    let mut e = with_two_selected();
+    e.key(X, CTRL);
+    e.pointer(1, view::PHASE_DOWN, 30, 40, 1);
     e.clip_set_done(0);
     assert_eq!(e.document().text(), "one two\n");
 }

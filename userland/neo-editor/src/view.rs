@@ -107,10 +107,12 @@ pub struct Editor<L: TextLayer = T0Layer> {
     lang: Lang,
     /// E3: the WM has a clipboard (C1's switch). Off: Ctrl+X/C/V say so.
     clipboard: bool,
-    /// E3: a cut waiting for its copy to be stored: the selection it copied.
-    /// It is deleted only once the WM has the text, and only if it is still
-    /// the selection.
-    pending_cut: Option<core::ops::Range<usize>>,
+    /// E3: a cut waiting for its copy to be stored: the selection it copied
+    /// and the text. It is deleted only once the WM has the text, only if
+    /// no key or pointer input came in between (any input cancels it), and
+    /// only if the selection is still that text at that place (Janus, relay
+    /// 648: offsets alone let a re-typed, re-selected span be cut).
+    pending_cut: Option<(core::ops::Range<usize>, String)>,
     closer: Closer,
     clicks: Clicks,
     /// THINK §4.2: the caret's blink, and the clock it reads.
@@ -288,6 +290,8 @@ impl<L: TextLayer> Editor<L> {
 
     /// A key press.
     pub fn key(&mut self, usage: u8, mods: u8) -> Effect {
+        // E3: input before a cut's answer cancels the cut (the copy stands).
+        self.pending_cut = None;
         self.message = None;
         self.blink.reset(self.now_ms);
         if self.refusal.is_some() {
@@ -420,7 +424,7 @@ impl<L: TextLayer> Editor<L> {
                 .push(format!("clip refused reason=size len={}", text.len()));
             return Effect::None;
         }
-        self.pending_cut = cut.then(|| sel.start()..sel.end());
+        self.pending_cut = cut.then(|| (sel.start()..sel.end(), text.clone()));
         Effect::ClipSet(text)
     }
 
@@ -436,13 +440,15 @@ impl<L: TextLayer> Editor<L> {
         }
         let sel = self.doc.selection();
         match cut {
-            Some(range) if range == (sel.start()..sel.end()) => {
+            Some((range, text))
+                if range == (sel.start()..sel.end()) && self.doc.selected_text() == text =>
+            {
                 let (_, change) = self.doc.cut();
                 self.changed(Some(change));
                 self.ensure_visible();
                 self.log.push(format!("clip set cut={}", range.len()));
             }
-            Some(range) => self
+            Some((range, _)) => self
                 .log
                 .push(format!("clip set cut-skipped moved={}", range.len())),
             None => self.log.push(String::from("clip set")),
@@ -638,6 +644,7 @@ impl<L: TextLayer> Editor<L> {
     /// A forwarded pointer event (kind 3): `buttons` bit 0 is the primary
     /// button, `(x, y)` client-local.
     pub fn pointer(&mut self, buttons: u8, phase: u16, x: i32, y: i32, now_ms: u64) -> Effect {
+        self.pending_cut = None;
         self.now_ms = self.now_ms.max(now_ms);
         self.blink.reset(self.now_ms);
         if self.refusal.is_some() {
