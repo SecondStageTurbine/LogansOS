@@ -524,6 +524,10 @@ usb-persistence = ["usb-storage-write", "neofs-partition"]
 # mirroring the keyboard on the same xHCI arena-fenced stack. Independent
 # kill-switch: off ⇒ hid_mouse + its init are absent ⇒ keyboard-only, bit-for-bit.
 usb-hid-mouse = ["usb-hid"]
+# Kill-switch for the present blit's row copy (lost keys, 2026-12-06): the
+# per-pixel loop, which at opt-level 0 kept a full-frame present at IF=0 for
+# seconds under TCG.
+fb-present-legacy = []
 
 # Phase 1.5c BUILD-1 QEMU integration-test harness. `neo-test` enables
 # the common harness; exactly one scenario feature is selected by xtask.

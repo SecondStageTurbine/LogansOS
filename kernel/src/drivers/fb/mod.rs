@@ -25,6 +25,9 @@ pub mod console;
 #[cfg(feature = "framebuffer-console")]
 pub mod console_logic;
 pub(crate) mod font;
+// The present blit's row copy (lost keys, 2026-12-06): its arithmetic.
+#[cfg(feature = "atrium-compositor-g1")]
+pub mod present_logic;
 // OT-123: the `cpu:` / `fb:` boot-identity lines (pure formatting).
 #[cfg(feature = "fb-progress-console")]
 pub mod identity_logic;
@@ -507,23 +510,38 @@ impl PresentTarget<'_> {
         if dst_y >= self.s.height || dst_x >= self.s.width {
             return;
         }
-        let px = (src.len() / 4).min(self.s.width - dst_x);
-        // SAFETY: dst_y/dst_x bounds-checked above, `px` clipped to the row
-        // remainder; the row pointer derives from Limine's valid base+pitch.
-        // Source pixels are read as unaligned little-endian u32s (frame
-        // chunks are 4-byte multiples but carry no alignment guarantee).
-        unsafe {
-            let row_ptr =
-                (self.s.base.as_ptr() as *mut u8).add(dst_y * self.s.pitch_bytes) as *mut u32;
-            for i in 0..px {
-                let v = u32::from_le_bytes([
-                    src[i * 4],
-                    src[i * 4 + 1],
-                    src[i * 4 + 2],
-                    src[i * 4 + 3],
-                ]);
-                *row_ptr.add(dst_x + i) = v;
+        let px = present_logic::row_copy_px(self.s.width, dst_x, src.len());
+        // Kill-switch: the per-pixel loop, as before.
+        if cfg!(feature = "fb-present-legacy") {
+            // SAFETY: dst_y/dst_x bounds-checked above, `px` clipped to the
+            // row remainder; the row pointer derives from Limine's valid
+            // base+pitch. Source pixels are read as unaligned little-endian
+            // u32s (frame chunks are 4-byte multiples but carry no alignment
+            // guarantee).
+            unsafe {
+                let row_ptr =
+                    (self.s.base.as_ptr() as *mut u8).add(dst_y * self.s.pitch_bytes) as *mut u32;
+                for i in 0..px {
+                    let v = u32::from_le_bytes([
+                        src[i * 4],
+                        src[i * 4 + 1],
+                        src[i * 4 + 2],
+                        src[i * 4 + 3],
+                    ]);
+                    *row_ptr.add(dst_x + i) = v;
+                }
             }
+            return;
+        }
+        // One byte copy per row ([`present_logic`]: on little-endian x86-64
+        // it writes the bytes the per-pixel loop wrote).
+        // SAFETY: as above: `dst_x + px <= width`, so the `px * 4` bytes from
+        // pixel `dst_x` stay inside row `dst_y` (pitch >= width * 4), and
+        // `px * 4 <= src.len()`. The source is a client buffer's frame and the
+        // destination the framebuffer: they never overlap.
+        unsafe {
+            let row = (self.s.base.as_ptr() as *mut u8).add(dst_y * self.s.pitch_bytes);
+            core::ptr::copy_nonoverlapping(src.as_ptr(), row.add(dst_x * 4), px * 4);
         }
     }
 }

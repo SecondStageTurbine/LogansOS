@@ -445,6 +445,9 @@ impl SharedPixelBuffer {
                 None
             }
         };
+        let blit_rows = damage.map_or(0, |d| u32::from(d.height));
+        // SAFETY: RDTSC reads a counter; no memory effect.
+        let blit_start = unsafe { core::arch::x86_64::_rdtsc() };
         let outcome = if let Some(damage) = damage {
             // Blit: one framebuffer lock for the whole batch; the source
             // walk is kernel arithmetic over the immutable descriptor —
@@ -490,6 +493,11 @@ impl SharedPixelBuffer {
         } else {
             logic::OUTCOME_NO_DAMAGE
         };
+        // SAFETY: as above.
+        note_blit(
+            unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(blit_start),
+            blit_rows,
+        );
 
         // Result record — stamped in `present` context for BOTH backends,
         // strictly after the framebuffer lock is released. It is stamped HERE,
@@ -788,4 +796,40 @@ fn free_frames(frames: &[PhysFrame<Size4KiB>]) {
             fa.free(*f);
         }
     });
+}
+
+/// The longest present blit so far, in TSC cycles.
+static BLIT_MAX_CYCLES: AtomicU64 = AtomicU64::new(0);
+
+/// A blit longer than this is logged as long: 100 M TSC cycles, about 43 ms
+/// at 2.3 GHz. The blit runs at IF=0 under the framebuffer lock, so no tick,
+/// no pump and no shootdown ACK happens while it lasts (CP-64; lost keys,
+/// 2026-12-06).
+pub const BLIT_LONG_CYCLES: u64 = 100_000_000;
+
+/// Record a blit's length (`rows` damaged rows), after the framebuffer lock
+/// is released. Two lines, both staged (the caller is a syscall at IF=0,
+/// CP-71): each new longest blit, and every blit past [`BLIT_LONG_CYCLES`].
+fn note_blit(cycles: u64, rows: u32) {
+    let longest = BLIT_MAX_CYCLES.fetch_max(cycles, Ordering::Relaxed) < cycles;
+    let long = cycles > BLIT_LONG_CYCLES;
+    if !longest && !long {
+        return;
+    }
+    let stage_only = crate::log::enter_stage_only();
+    if longest {
+        crate::serial_println!(
+            "atrium present max kcycles={} rows={}",
+            cycles / 1_000,
+            rows
+        );
+    }
+    if long {
+        crate::serial_println!(
+            "atrium present long mcycles={} rows={}",
+            cycles / 1_000_000,
+            rows
+        );
+    }
+    crate::log::leave_stage_only(stage_only);
 }

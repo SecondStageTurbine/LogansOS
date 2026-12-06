@@ -18,6 +18,79 @@
 
 #[path = "../../../kernel/src/drivers/fb/identity_logic.rs"]
 mod boot_identity_logic;
+#[path = "../../../kernel/src/drivers/fb/present_logic.rs"]
+mod present_logic;
+
+/// The present blit's row copy (lost keys, 2026-12-06): one byte copy per
+/// row writes exactly what the old per-pixel loop wrote, clipping included.
+#[cfg(test)]
+mod present_row_tests {
+    use super::present_logic::{copy_row, row_copy_px};
+
+    /// The old loop, as `PresentTarget::copy_row_px` had it, over a byte row:
+    /// each pixel rebuilt from its little-endian bytes and stored as a
+    /// little-endian `u32`.
+    fn old_copy(row: &mut [u8], width: usize, dst_x: usize, src: &[u8]) {
+        if dst_x >= width {
+            return;
+        }
+        let px = (src.len() / 4).min(width - dst_x);
+        for i in 0..px {
+            let v =
+                u32::from_le_bytes([src[i * 4], src[i * 4 + 1], src[i * 4 + 2], src[i * 4 + 3]]);
+            row[(dst_x + i) * 4..(dst_x + i) * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// A row of `width` pixels whose bytes count up from `seed`.
+    fn row_of(width: usize, seed: u8) -> Vec<u8> {
+        (0..width * 4).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    #[test]
+    fn a_hand_laid_row() {
+        // Width 3, two source pixels at pixel 1: bytes 4..12 take them,
+        // pixel 0 is untouched.
+        let mut row = [0xEE; 12];
+        let src = [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD];
+        assert_eq!(copy_row(&mut row, 3, 1, &src), 2);
+        assert_eq!(
+            row,
+            [
+                0xEE, 0xEE, 0xEE, 0xEE, 0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD
+            ]
+        );
+    }
+
+    #[test]
+    fn clipping_is_the_old_loop_s() {
+        // Off the row, at its last pixel, past its end, and partial pixels.
+        assert_eq!(row_copy_px(4, 4, 16), 0);
+        assert_eq!(row_copy_px(4, 9, 16), 0);
+        assert_eq!(row_copy_px(4, 3, 16), 1);
+        assert_eq!(row_copy_px(4, 0, 16), 4);
+        assert_eq!(row_copy_px(4, 0, 15), 3);
+        assert_eq!(row_copy_px(4, 1, 3), 0);
+        assert_eq!(row_copy_px(1920, 0, 1920 * 4), 1920);
+    }
+
+    #[test]
+    fn every_offset_and_length_matches_the_old_loop() {
+        for width in [1usize, 2, 3, 7, 16, 33] {
+            for dst_x in 0..width + 2 {
+                for src_len in 0..(width * 4 + 9) {
+                    let src = row_of(src_len.div_ceil(4).max(1), 0x40);
+                    let src = &src[..src_len];
+                    let mut old = row_of(width, 0x90);
+                    let mut new = old.clone();
+                    old_copy(&mut old, width, dst_x, src);
+                    copy_row(&mut new, width, dst_x, src);
+                    assert_eq!(old, new, "width {width} dst_x {dst_x} src_len {src_len}");
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
