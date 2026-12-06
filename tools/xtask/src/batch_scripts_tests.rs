@@ -163,8 +163,10 @@ fn revert_batch_reverts_only_the_batch() {
 enum Evidence {
     /// The quick tier's smoke job.
     Smoke,
-    /// This many of the four QEMU shards.
+    /// This many of the eight QEMU shards.
     Shards(usize),
+    /// This many of the four shards the suite had before 2026-12-05.
+    OldShards(usize),
 }
 
 /// A fixture batch for `batch-plan.sh`: an `origin` with `main` and one
@@ -223,6 +225,11 @@ impl PlanFixture {
             match evidence {
                 Evidence::Smoke => jobs.push_str("QEMU smoke (quick tier)\n"),
                 Evidence::Shards(n) => {
+                    for shard in 1..=*n {
+                        jobs.push_str(&format!("QEMU Integration Tests (shard {shard}/8)\n"));
+                    }
+                }
+                Evidence::OldShards(n) => {
                     for shard in 1..=*n {
                         jobs.push_str(&format!("QEMU Integration Tests (shard {shard}/4)\n"));
                     }
@@ -327,7 +334,7 @@ fn has_line(out: &str, line: &str) -> bool {
 #[cfg(unix)]
 #[test]
 fn two_full_shared_members_share_a_batch() {
-    let shards = Evidence::Shards(4);
+    let shards = Evidence::Shards(8);
     let f = PlanFixture::new(
         "shared2",
         &[(Some("full-shared"), shards), (Some("full-shared"), shards)],
@@ -350,7 +357,7 @@ fn two_full_shared_members_share_a_batch() {
 fn a_full_shared_member_fits_any_position_and_every_bisect_prefix() {
     for at in 0..4 {
         let mut members = [(Some("quick"), Evidence::Smoke); 4];
-        members[at] = (Some("full-shared"), Evidence::Shards(4));
+        members[at] = (Some("full-shared"), Evidence::Shards(8));
         let f = PlanFixture::new(&format!("mixed{at}"), &members);
         let (ok, out) = f.plan("1 2 3 4", None);
         assert!(ok, "shared at {at}: {out}");
@@ -380,7 +387,7 @@ fn a_full_shared_member_fits_any_position_and_every_bisect_prefix() {
 #[cfg(unix)]
 #[test]
 fn a_full_alone_member_is_a_batch_of_one() {
-    let shards = Evidence::Shards(4);
+    let shards = Evidence::Shards(8);
     let f = PlanFixture::new(
         "alone",
         &[
@@ -423,7 +430,7 @@ fn a_full_alone_member_is_a_batch_of_one() {
 #[test]
 fn a_batch_of_five_fails_the_plan() {
     let mut members = [(Some("quick"), Evidence::Smoke); 5];
-    members[2] = (Some("full-shared"), Evidence::Shards(4));
+    members[2] = (Some("full-shared"), Evidence::Shards(8));
     let f = PlanFixture::new("five", &members);
     let (ok, out) = f.plan("1 2 3 4 5", None);
     assert!(!ok, "{out}");
@@ -440,25 +447,29 @@ fn a_batch_of_five_fails_the_plan() {
 }
 
 /// Each member's evidence follows its tier: a `full-shared` member needs all
-/// four shards green on its head (a smoke job, or three shards, is not
-/// enough), and a `quick` member needs the smoke job.
+/// eight shards green on its head (a smoke job, or seven shards, is not
+/// enough), and a `quick` member needs the smoke job. A run from before the
+/// suite went to eight shards counts with all four of its shards, not three.
 #[cfg(unix)]
 #[test]
 fn a_shared_batch_keeps_each_members_evidence_rule() {
     let f = PlanFixture::new(
         "evidence",
         &[
-            (Some("full-shared"), Evidence::Shards(4)),
+            (Some("full-shared"), Evidence::Shards(8)),
             (Some("full-shared"), Evidence::Smoke),
-            (Some("full-shared"), Evidence::Shards(3)),
-            (Some("quick"), Evidence::Shards(4)),
+            (Some("full-shared"), Evidence::Shards(7)),
+            (Some("quick"), Evidence::Shards(8)),
             (Some("quick"), Evidence::Smoke),
+            (Some("full-shared"), Evidence::OldShards(4)),
+            (Some("full-shared"), Evidence::OldShards(3)),
         ],
     );
     for (batch, pr, tier) in [
         ("1 2", 2, "full-shared"),
         ("3 1", 3, "full-shared"),
         ("1 4", 4, "quick"),
+        ("1 7", 7, "full-shared"),
     ] {
         let (ok, out) = f.plan(batch, None);
         assert!(!ok, "batch `{batch}` must fail: {out}");
@@ -468,6 +479,8 @@ fn a_shared_batch_keeps_each_members_evidence_rule() {
         );
     }
     let (ok, out) = f.plan("5 1", None);
+    assert!(ok, "{out}");
+    let (ok, out) = f.plan("6 1", None);
     assert!(ok, "{out}");
 }
 
@@ -559,7 +572,7 @@ fn every_place_that_names_the_shard_count_agrees() {
 
     let plan = fs::read_to_string(workspace_root().join("scripts/batch-plan.sh")).unwrap();
     assert!(plan.contains(&format!(
-        "(shard [1-{n}]/{n}\\\\)$\"))) | unique | length) == {n})"
+        "want='QEMU Integration Tests [(]shard [1-{n}]/{n}[)]'\n    need={n}\n"
     )));
 }
 
@@ -1046,5 +1059,7 @@ fn a_stacked_batch_is_planned_and_reported() {
     assert!(plan.contains("nothing is stacked on a run that is not green"));
     assert!(plan.contains("\"$(field lands_on \"$arec\")\" != \"$under\""));
     // A full-alone PR is alone in its own batch, in the stack as anywhere.
-    assert!(plan.contains("if [[ \"$tier\" != quick && ${batch_size[$i]} -gt 1 ]]; then"));
+    assert!(plan.contains("if [[ \"$tier\" == full-alone && ${batch_size[$i]} -gt 1 ]]; then"));
+    // Each batch ahead is held to the member limit as its own landing.
+    assert!(plan.contains("stack entry '${group}' has ${#group_prs[@]}"));
 }
