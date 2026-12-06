@@ -1,4 +1,7 @@
 /target
+# A crate outside the workspace (the root Cargo.toml excludes it) builds into
+# its own target/. #158 once committed one by accident.
+/tools/*/target/
 /.ci-artifacts/
 /.cargo-home
 **/*.rs.bk
