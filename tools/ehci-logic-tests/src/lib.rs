@@ -748,3 +748,148 @@ mod bring_up {
         assert_eq!(reset_port(&mut f, 1), PortReset::Stuck);
     }
 }
+
+/// Relay 649 B2: `queue_params` is the only way the driver's `Queue::new` gets
+/// a queue head's words and schedule (its fields are private to
+/// `ehci_logic`). Every expected word is laid out by hand from the EHCI 1.0
+/// QH layout (§3.6.2): characteristics = address 6:0 | endpoint 11:8 |
+/// EPS 13:12 (full 0, low 1, high 2) | DTC 14 | H 15 | max packet 26:16 |
+/// C 27 (non-high-speed control) | RL 31:28; capabilities = S-mask 7:0 |
+/// C-mask 15:8 | hub address 22:16 | hub port 29:23 | Mult 31:30 (1).
+#[cfg(test)]
+mod queue_params_tests {
+    use super::ehci_logic::*;
+
+    fn fs(hub_addr: u8, hub_port: u8) -> Target {
+        Target {
+            speed: Eps::Full,
+            hub_addr,
+            hub_port,
+        }
+    }
+    fn ls(hub_addr: u8, hub_port: u8) -> Target {
+        Target {
+            speed: Eps::Low,
+            hub_addr,
+            hub_port,
+        }
+    }
+    fn words(t: Target, address: u8, ep: QueueEndpoint) -> (u32, u32, Schedule) {
+        let p = queue_params(t, address, ep);
+        (p.chars(), p.caps(), p.schedule())
+    }
+
+    #[test]
+    fn high_speed_queue_heads() {
+        // EP0 at address 0: EPS 2 (0x2000) | DTC (0x4000) | max packet 64
+        // (0x40 << 16) | RL 4 (0x4 << 28) = 0x4040_6000. Caps: Mult 1 only.
+        assert_eq!(
+            words(Target::HIGH, 0, QueueEndpoint::Control),
+            (0x4040_6000, 0x4000_0000, Schedule::Async)
+        );
+        // Bulk EP2, 512 bytes, address 5: 0x05 | 0x200 | 0x2000 |
+        // 0x0200_0000 | RL 4 = 0x4200_2205.
+        assert_eq!(
+            words(
+                Target::HIGH,
+                5,
+                QueueEndpoint::Bulk {
+                    endpoint: 2,
+                    max_packet: 512
+                }
+            ),
+            (0x4200_2205, 0x4000_0000, Schedule::Async)
+        );
+        // Interrupt EP1, 8 bytes: 0x05 | 0x100 | 0x2000 | 0x8 << 16, RL 0 =
+        // 0x0008_2105. Caps: S-mask 0x01 (microframe 0) | Mult = 0x4000_0001.
+        assert_eq!(
+            words(
+                Target::HIGH,
+                5,
+                QueueEndpoint::Interrupt {
+                    endpoint: 1,
+                    max_packet: 8
+                }
+            ),
+            (0x0008_2105, 0x4000_0001, Schedule::Periodic)
+        );
+    }
+
+    #[test]
+    fn full_speed_queue_heads_split_through_the_tt() {
+        // Behind hub 3, port 2: caps hub 3 << 16 = 0x3_0000, port 2 << 23 =
+        // 0x100_0000, Mult 0x4000_0000 = 0x4103_0000 (async: no masks).
+        // EP0: EPS 0 | DTC 0x4000 | max packet 8 (0x8 << 16) | C 0x0800_0000,
+        // RL 0 (split) = 0x0808_4000.
+        assert_eq!(
+            words(fs(3, 2), 0, QueueEndpoint::Control),
+            (0x0808_4000, 0x4103_0000, Schedule::Async)
+        );
+        // Bulk EP1, 64 bytes, address 7: 0x07 | 0x100 | 0x40 << 16 =
+        // 0x0040_0107 (no C bit: not a control endpoint).
+        assert_eq!(
+            words(
+                fs(3, 2),
+                7,
+                QueueEndpoint::Bulk {
+                    endpoint: 1,
+                    max_packet: 64
+                }
+            ),
+            (0x0040_0107, 0x4103_0000, Schedule::Async)
+        );
+        // Interrupt EP1, 4 bytes: 0x07 | 0x100 | 0x4 << 16 = 0x0004_0107.
+        // Caps: S-mask 0x01 | C-mask 0x1c << 8 = 0x1c00 | 0x4103_0000 =
+        // 0x4103_1c01.
+        assert_eq!(
+            words(
+                fs(3, 2),
+                7,
+                QueueEndpoint::Interrupt {
+                    endpoint: 1,
+                    max_packet: 4
+                }
+            ),
+            (0x0004_0107, 0x4103_1c01, Schedule::Periodic)
+        );
+    }
+
+    #[test]
+    fn low_speed_queue_heads_split_through_the_tt() {
+        // Behind hub 3, port 4: port 4 << 23 = 0x200_0000, so caps
+        // 0x4203_0000. EP0: EPS 1 (0x1000) | DTC 0x4000 | 8 << 16 | C bit =
+        // 0x0808_5000.
+        assert_eq!(
+            words(ls(3, 4), 0, QueueEndpoint::Control),
+            (0x0808_5000, 0x4203_0000, Schedule::Async)
+        );
+        // Interrupt EP1, 8 bytes, address 9: 0x09 | 0x100 | 0x1000 |
+        // 0x8 << 16 = 0x0008_1109; caps 0x1c01 | 0x4203_0000 = 0x4203_1c01.
+        assert_eq!(
+            words(
+                ls(3, 4),
+                9,
+                QueueEndpoint::Interrupt {
+                    endpoint: 1,
+                    max_packet: 8
+                }
+            ),
+            (0x0008_1109, 0x4203_1c01, Schedule::Periodic)
+        );
+    }
+
+    #[test]
+    fn max_packet_is_masked_to_eleven_bits() {
+        // A wMaxPacketSize with high-bandwidth bits set (12:11) keeps only
+        // the size: 0x1400 & 0x7ff = 0x400 (1024).
+        let p = queue_params(
+            Target::HIGH,
+            1,
+            QueueEndpoint::Bulk {
+                endpoint: 1,
+                max_packet: 0x1400,
+            },
+        );
+        assert_eq!((p.chars() >> 16) & 0x7ff, 0x400);
+    }
+}
