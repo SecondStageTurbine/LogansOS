@@ -18763,15 +18763,23 @@ fn run_usb_storage_read() -> ! {
         let after_three = ehci::note_timeout(0);
         let running_three = ehci::controllers();
         let unhalted = ehci::unhalted(0);
+        let uncontained = ehci::uncontained(0) || ehci::uncontained_count() != 0;
         serial_println!(
-            "USB_EHCI strikes two={} running={} three={} running={} unhalted={}",
+            "USB_EHCI strikes two={} running={} three={} running={} unhalted={} uncontained={}",
             after_two,
             running_two,
             after_three,
             running_three,
-            unhalted
+            unhalted,
+            uncontained
         );
-        if !after_two || running_two != 1 || after_three || running_three != 0 || unhalted {
+        if !after_two
+            || running_two != 1
+            || after_three
+            || running_three != 0
+            || unhalted
+            || uncontained
+        {
             fail("reason=ehci_timeout_strikes_did_not_stop_the_controller");
         }
     }

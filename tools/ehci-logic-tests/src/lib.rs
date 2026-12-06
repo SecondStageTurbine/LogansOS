@@ -768,6 +768,41 @@ mod bring_up {
     }
 
     #[test]
+    fn a_stopped_controller_is_contained_only_when_shown() {
+        // Review 653: "no DMA" only with a confirmed halt or a BME read back 0.
+        assert_eq!(stop_outcome(true, None), StopOutcome::Halted);
+        // A confirmed halt wins whatever the BME step would have said.
+        assert_eq!(stop_outcome(true, Some(false)), StopOutcome::Halted);
+        assert_eq!(
+            stop_outcome(false, Some(true)),
+            StopOutcome::BusMasterCleared
+        );
+        // The stuck and unknown cases: uncontained, never "no DMA".
+        assert_eq!(
+            stop_outcome(false, Some(false)),
+            StopOutcome::UncontainedBmeStuck
+        );
+        assert_eq!(
+            stop_outcome(false, None),
+            StopOutcome::UncontainedNoFunction
+        );
+        for (halted, bme, stopped) in [
+            (true, None, true),
+            (false, Some(true), true),
+            (false, Some(false), false),
+            (false, None, false),
+        ] {
+            assert_eq!(stop_outcome(halted, bme).dma_stopped(), stopped);
+        }
+        assert!(
+            stop_outcome(false, Some(false))
+                .name()
+                .starts_with("UNCONTAINED")
+        );
+        assert!(stop_outcome(false, None).name().starts_with("UNCONTAINED"));
+    }
+
+    #[test]
     fn a_retired_transfer_clears_the_timeout_run() {
         // Anything the controller retired (success, a stall, an error) shows
         // it is still processing: the run starts over.

@@ -841,6 +841,51 @@ pub fn strike_atomic(count: &core::sync::atomic::AtomicU8, timed_out: bool) -> b
     stop
 }
 
+/// What stopping a failed controller achieved (review 653). "Dead" (never
+/// driven again) is a separate fact; this says whether its DMA is known to
+/// have stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// HCHalted confirmed after RS, ASE and PSE were cleared: no DMA.
+    Halted,
+    /// Not halted, but PCI Bus Master Enable cleared and read back 0: the
+    /// function can't master a cycle, so no DMA.
+    BusMasterCleared,
+    /// Not halted, and BME still reads 1 after the clear: it may still DMA.
+    UncontainedBmeStuck,
+    /// Not halted, and its PCI function isn't known, so BME couldn't be
+    /// cleared: it may still DMA.
+    UncontainedNoFunction,
+}
+
+impl StopOutcome {
+    /// Whether the controller is known to do no more DMA.
+    pub const fn dma_stopped(self) -> bool {
+        matches!(self, StopOutcome::Halted | StopOutcome::BusMasterCleared)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            StopOutcome::Halted => "halted",
+            StopOutcome::BusMasterCleared => "bme-cleared",
+            StopOutcome::UncontainedBmeStuck => "UNCONTAINED: bme stuck",
+            StopOutcome::UncontainedNoFunction => "UNCONTAINED: pci function unknown",
+        }
+    }
+}
+
+/// The outcome from the halt result and, when the halt wasn't confirmed, the
+/// BME clear's read-back (`None` when there was no PCI function to clear).
+/// A confirmed halt never needs the BME step.
+pub const fn stop_outcome(halted: bool, bme_cleared: Option<bool>) -> StopOutcome {
+    match (halted, bme_cleared) {
+        (true, _) => StopOutcome::Halted,
+        (false, Some(true)) => StopOutcome::BusMasterCleared,
+        (false, Some(false)) => StopOutcome::UncontainedBmeStuck,
+        (false, None) => StopOutcome::UncontainedNoFunction,
+    }
+}
+
 /// Whether a running controller has failed: USBSTS.HSE (host system error,
 /// after which the controller halts itself) or HCHalted set while it should
 /// be running. The driver then stops it and drives nothing more on it.

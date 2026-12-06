@@ -263,40 +263,69 @@ static PCI_DEVS: Mutex<[Option<PciDeviceId>; MAX_CONTROLLERS]> =
 static UNHALTED: [AtomicBool; MAX_CONTROLLERS] =
     [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
 
-/// Stop controller `ctrl` for good. What "dead" guarantees:
-/// - nothing more is driven on it: every entry point refuses;
-/// - it masters no more DMA: either HCHalted is confirmed after RS, ASE and
-///   PSE are cleared, or, if it isn't, its PCI Bus Master Enable is cleared
-///   (and read back), so a controller that ignores RS can't fetch or write
-///   anything;
-/// - every page it was ever given stays allocated (`keep`), so even a
-///   controller that kept running until BME was cleared never reaches freed
-///   memory. Its requester's place in any IOMMU domain is not changed here.
+/// Controllers whose DMA is not known to have stopped (review 653):
+/// unhalted, with bus mastering stuck on or not clearable.
+static UNCONTAINED: [AtomicBool; MAX_CONTROLLERS] =
+    [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
+
+/// How many controllers are uncontained, for the boot log and Settings.
+static UNCONTAINED_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Stop controller `ctrl` for good. Two separate facts follow.
+///
+/// **Dead** (`DEAD`, set first, so no other path drives it meanwhile):
+/// nothing more is driven on it; every entry point refuses. The driver has
+/// no path that re-probes, re-enables or reuses a dead controller, and it
+/// never returns a page it was given (`keep`), so even a controller that
+/// keeps running never reaches freed memory.
+///
+/// **Contained** (`logic::stop_outcome`): its DMA has stopped, either
+/// because HCHalted was confirmed after RS, ASE and PSE were cleared, or
+/// because its PCI Bus Master Enable was cleared and read back 0. If
+/// neither can be shown (BME stuck, or no known PCI function), it is
+/// **uncontained**: logged loudly, counted (`uncontained_count`), and still
+/// never reused. Its requester's IOMMU domain is not changed here, so where
+/// VT-d fenced it (E11) the fence remains its containment.
 fn kill(ctrl: usize, op: VirtAddr, why: &str) {
     let _cmd = CMD_LOCK.lock();
     if DEAD[ctrl].swap(true, Ordering::SeqCst) {
         return;
     }
     let halted = logic::stop(&mut Mmio(op));
-    let bme = if halted {
-        "kept"
+    let bme_cleared = if halted {
+        None
     } else {
         UNHALTED[ctrl].store(true, Ordering::SeqCst);
         let dev = PCI_DEVS.lock()[ctrl];
-        match dev.map(pci::disable_bus_mastering) {
-            Some(true) => "cleared",
-            Some(false) => "stuck",
-            None => "unknown",
-        }
+        dev.map(pci::disable_bus_mastering)
     };
-    crate::serial_println!(
-        "ehci: controller {} stopped ({}): halted={} bme={} sts={:#x} - not driven",
-        ctrl,
-        why,
-        halted,
-        bme,
-        mmio_read32(op, logic::OP_USBSTS)
-    );
+    let outcome = logic::stop_outcome(halted, bme_cleared);
+    let sts = mmio_read32(op, logic::OP_USBSTS);
+    if outcome.dma_stopped() {
+        crate::serial_println!(
+            "ehci: controller {} stopped ({}): {} sts={:#x} - dead, no DMA",
+            ctrl,
+            why,
+            outcome.name(),
+            sts
+        );
+    } else {
+        UNCONTAINED[ctrl].store(true, Ordering::SeqCst);
+        UNCONTAINED_COUNT.fetch_add(1, Ordering::SeqCst);
+        crate::serial_println!(
+            "ehci: !!! controller {} stopped ({}) but {} sts={:#x} - it may still DMA; never reused; its pages stay allocated (uncontained controllers: {})",
+            ctrl,
+            why,
+            outcome.name(),
+            sts,
+            uncontained_count()
+        );
+    }
+}
+
+/// How many controllers were stopped without their DMA being known to stop.
+pub fn uncontained_count() -> usize {
+    UNCONTAINED_COUNT.load(Ordering::SeqCst)
 }
 
 /// Whether controller `ctrl` may still be driven. A host system error or a
@@ -472,6 +501,12 @@ static REFUSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsiz
 pub fn note_timeout(ctrl: usize) -> bool {
     let op = CONTROLLERS.lock()[ctrl].op;
     note_outcome(ctrl, op, true)
+}
+
+/// Whether controller `ctrl` is uncontained (review 653).
+#[cfg(feature = "neo-test")]
+pub fn uncontained(ctrl: usize) -> bool {
+    UNCONTAINED[ctrl].load(Ordering::SeqCst)
 }
 
 /// Whether controller `ctrl` was stopped without a confirmed halt (the
