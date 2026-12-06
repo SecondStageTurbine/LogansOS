@@ -34,6 +34,7 @@ devices.)*
   space, the firmware-reserved **RMRR** regions are honored inherently (they
   fall inside the identity map) — no special RMRR carve-out needed, and the
   integrated-GPU aperture / USB legacy region (the V2 canary) never breaks.
+  (This is true of identity domains only; fence domains drop RMRRs; see the V2 amendment below.)
 - **Fence domains for connectivity devices (USB controller, NICs).** A
   translating domain mapping **only the arena's physical range** (4 KiB
   leaves; everything else not-present). A connectivity device — even one with
@@ -94,6 +95,11 @@ Before the first run, the documented field gotchas for VT-d + QEMU
 - **V1** DMAR absent → "enable in BIOS" (verify the 7080 exposes VT-d).
 - **V2** RMRR not honored → a proven device breaks on enable (identity covers
   RMRRs, so this is closed by construction; the GPU is the canary).
+  **Amended 2026-12-06 (Seat K, OT-123 E11/E12):** "closed by construction" holds only for identity domains.
+  A fence domain maps only the arena, so an RMRR scoped to a fenced device (EHCI, xHCI, the RTL8125) is
+  dropped when that device is fenced. Each fenced-driver design must state its RMRR policy: the RMRR is never
+  mapped (keeping I-14(c2) exact) and the device runs only once it provably no longer needs it (for EHCI, a
+  confirmed BIOS handoff), or the device is refused. `acpi::dmar` reports RMRR device scopes for this.
 - **V3** translation not engaging → read GSTS.TES.
 - **V4** identity domain incomplete → a substrate device faults on legit DMA
   (the fault-record address + source-id localizes it).
