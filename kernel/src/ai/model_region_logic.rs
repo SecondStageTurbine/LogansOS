@@ -158,6 +158,26 @@ pub struct BlockFloor {
     pub count: u64,
 }
 
+/// OT-128 M1 (docs/NOTE-2026-12-06-ot128-m1-floor.md): the floor a model
+/// load must leave for one eviction round, from the largest capacity a
+/// registered accelerator reports. A round's victims total at most that
+/// capacity and each host copy is under twice its victim, so one free block of
+/// `ceil_log2(capacity pages) + 1` holds them all, in any order (inside one
+/// free power-of-two region, buddy allocation keeps at most one free block per
+/// order). No capacity: nothing evicts, so `{0, 0}`. `None` when that order
+/// exceeds `max_order`: no load can guarantee the round, and it is refused.
+pub const fn eviction_floor(capacity_bytes: Option<u64>, max_order: u32) -> Option<BlockFloor> {
+    let bytes = match capacity_bytes {
+        Some(b) if b > 0 => b,
+        _ => return Some(BlockFloor { order: 0, count: 0 }),
+    };
+    let order = order_for_frames(frames_for(bytes)) + 1;
+    if order > max_order {
+        return None;
+    }
+    Some(BlockFloor { order, count: 1 })
+}
+
 /// A model of the buddy free lists: `free[o]` blocks of order `o`. The
 /// kernel's transaction does the same steps on the real allocator, under its
 /// lock, using per-order counters (O(1) checks, no list walk) and pops (O(1);
@@ -547,6 +567,49 @@ mod tests {
                 assert_eq!(admitted, 1, "one hold admits one");
                 assert!(p.supply(16) >= floor.count, "and keeps the floor");
             }
+        }
+    }
+
+    /// The model-load floor (docs/NOTE-2026-12-06-ot128-m1-floor.md): accel-sim's
+    /// 256 KiB arena (64 pages) needs one order-7 block (512 KiB); one page
+    /// needs order 1; no reported capacity needs nothing; a capacity whose
+    /// block would exceed MAX_ORDER is refused.
+    #[test]
+    fn the_eviction_floor_is_one_block_of_twice_the_capacity() {
+        assert_eq!(
+            eviction_floor(Some(256 * 1024), 18),
+            Some(BlockFloor { order: 7, count: 1 })
+        );
+        assert_eq!(
+            eviction_floor(Some(4096), 18),
+            Some(BlockFloor { order: 1, count: 1 })
+        );
+        assert_eq!(
+            eviction_floor(Some(1), 18),
+            Some(BlockFloor { order: 1, count: 1 })
+        );
+        assert_eq!(
+            eviction_floor(None, 18),
+            Some(BlockFloor { order: 0, count: 0 })
+        );
+        assert_eq!(
+            eviction_floor(Some(0), 18),
+            Some(BlockFloor { order: 0, count: 0 })
+        );
+        // 2 GiB of VRAM: 524,288 pages, order 19 + 1 = 20 > 18.
+        assert_eq!(eviction_floor(Some(2 << 30), 18), None);
+        // 512 MiB: order 17 + 1 = 18, the largest that fits.
+        assert_eq!(
+            eviction_floor(Some(512 << 20), 18),
+            Some(BlockFloor {
+                order: 18,
+                count: 1
+            })
+        );
+        // The block always holds twice the capacity.
+        for cap in [1u64, 4095, 4096, 4097, 256 * 1024, 300 * 1024, 64 << 20] {
+            let f = eviction_floor(Some(cap), 40).unwrap();
+            assert!((FRAME_BYTES << f.order) >= 2 * cap, "cap={cap}");
         }
     }
 

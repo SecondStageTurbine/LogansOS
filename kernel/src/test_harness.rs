@@ -15484,6 +15484,18 @@ mod model_stream_load_scenario {
     }
 
     pub fn run() -> ! {
+        // 0. The floor from the registered drivers (NOTE m1-floor): accel-sim's
+        // 256 KiB arena is the only reported capacity, so one order-7 block.
+        let floor = model_stream::model_load_floor();
+        serial_println!(
+            "model_stream_load floor={:?} largest_capacity={:?}",
+            floor,
+            crate::drivers::accel::largest_capacity_bytes()
+        );
+        if floor != Some(BlockFloor { order: 7, count: 1 }) {
+            fail("reason=floor_not_derived");
+        }
+
         // 1. The byte-equality load.
         let lens = [(256u64 << 20) + 12_345, (1 << 20) + 1, 1, 100, 4096, 4097];
         let inode = GenInode::new(&lens);
