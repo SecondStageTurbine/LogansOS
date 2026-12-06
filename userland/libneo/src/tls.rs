@@ -6,16 +6,14 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::time::Duration;
 
 use rustls::client::UnbufferedClientConnection;
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::UnbufferedServerConnection;
-use rustls::time_provider::TimeProvider;
 use rustls::unbuffered::ConnectionState;
-use rustls::{ClientConfig, ConnectionTrafficSecrets, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, ConnectionTrafficSecrets, ServerConfig};
 
+use crate::tls_policy;
 use crate::{
     EAGAIN, TLS_KEY_MATERIAL_LEN, TcpSocketHandle, sys_net_tcp_enable_tls, sys_tcp_recv,
     sys_tcp_send,
@@ -43,7 +41,6 @@ const HTTP_STEPS: usize = 128;
 const RECV_POLLS: usize = 1 << 16;
 #[cfg(not(feature = "tls-pipelined-peer"))]
 const RECV_POLLS: usize = TLS_STEPS;
-const FIXED_TIME_2026_05_30: u64 = 1_780_185_600;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TlsError {
@@ -107,17 +104,6 @@ impl TlsError {
             TlsError::BadHttp => b'H',
             TlsError::Limit => b'L',
         }
-    }
-}
-
-#[derive(Debug)]
-struct FixedTime;
-
-impl TimeProvider for FixedTime {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(
-            FIXED_TIME_2026_05_30,
-        )))
     }
 }
 
@@ -208,25 +194,13 @@ pub fn serve_https_once(
     server_write_response(socket, &mut conn, body)
 }
 
-fn provider() -> Arc<CryptoProvider> {
-    let mut provider = rustls_rustcrypto::provider();
-    provider.cipher_suites = vec![rustls_rustcrypto::TLS13_CHACHA20_POLY1305_SHA256];
-    Arc::new(provider)
-}
+/// Every choice comes from `tls_policy`; this record layer is the kernel's.
+const POLICY: tls_policy::Policy = tls_policy::Policy::browsing(tls_policy::RecordLayer::Kernel);
 
 fn client_config(roots: &[&[u8]]) -> Result<ClientConfig, TlsError> {
-    let mut root_store = RootCertStore::empty();
-    for root in roots {
-        root_store
-            .add(CertificateDer::from(*root))
-            .map_err(|_| TlsError::RustlsConfig)?;
-    }
-    let mut config = ClientConfig::builder_with_details(provider(), Arc::new(FixedTime))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| TlsError::RustlsConfig)?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut config =
+        tls_policy::client_config(&POLICY, roots).map_err(|_| TlsError::RustlsConfig)?;
+    // The kernel carries the records, so it needs the traffic secrets.
     config.enable_secret_extraction = true;
     Ok(config)
 }
@@ -237,8 +211,9 @@ fn server_config(cert_chain: &[&[u8]], key_pkcs8: &[u8]) -> Result<ServerConfig,
         .map(|cert| CertificateDer::from(*cert).into_owned())
         .collect();
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_pkcs8).clone_key());
-    let mut config = ServerConfig::builder_with_details(provider(), Arc::new(FixedTime))
-        .with_protocol_versions(&[&rustls::version::TLS13])
+    let provider = tls_policy::provider(&POLICY).map_err(|_| TlsError::RustlsConfig)?;
+    let mut config = ServerConfig::builder_with_details(provider, tls_policy::clock())
+        .with_protocol_versions(tls_policy::versions(&POLICY))
         .map_err(|_| TlsError::RustlsConfig)?
         .with_no_client_auth()
         .with_single_cert(certs, key)

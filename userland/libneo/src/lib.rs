@@ -92,6 +92,7 @@ pub mod pipe_abi;
 #[allow(dead_code)]
 pub mod power_abi;
 pub mod tls;
+pub mod tls_policy;
 pub mod wait_abi;
 
 getrandom::register_custom_getrandom!(neo_getrandom);

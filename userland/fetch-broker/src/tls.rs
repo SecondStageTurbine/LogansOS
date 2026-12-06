@@ -10,16 +10,15 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::time::Duration;
 
+use libneo::tls_policy;
 use libneo::{
     CLOCK_MONOTONIC, EAGAIN, TcpSocketHandle, sys_clock_gettime, sys_tcp_recv, sys_tcp_send,
 };
 use rustls::client::UnbufferedClientConnection;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::time_provider::TimeProvider;
+use rustls::pki_types::ServerName;
 use rustls::unbuffered::ConnectionState;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 
 const IO_BUF: usize = 16 * 1024 + 256;
 /// The kernel's per-call limit on a socket send or receive
@@ -60,22 +59,6 @@ impl Wait {
 /// The record-processing steps one call may take.
 const STEPS: usize = 4096;
 
-/// The clock certificate validity is checked against. This first build uses
-/// the same fixed date as `libneo::tls` (the hermetic fixture's window); real
-/// time from `CLOCK_REALTIME` on an `rtc-epoch` kernel is THINK §4's next item.
-const FIXED_TIME_2026_05_30: u64 = 1_780_185_600;
-
-#[derive(Debug)]
-struct FixedTime;
-
-impl TimeProvider for FixedTime {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(
-            FIXED_TIME_2026_05_30,
-        )))
-    }
-}
-
 // The payloads are read through `Debug` (the broker logs them).
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -103,21 +86,11 @@ pub struct TlsStream {
     closed: bool,
 }
 
+/// Every choice (groups, suites, versions, verifier, clock) comes from
+/// `libneo::tls_policy`. This stream keeps the record layer in user space.
 fn config(roots: &[&[u8]]) -> Result<ClientConfig, TlsError> {
-    let mut store = RootCertStore::empty();
-    for root in roots {
-        store
-            .add(CertificateDer::from(*root))
-            .map_err(|_| TlsError::Config)?;
-    }
-    let provider = Arc::new(rustls_rustcrypto::provider());
-    let mut config = ClientConfig::builder_with_details(provider, Arc::new(FixedTime))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|_| TlsError::Config)?
-        .with_root_certificates(store)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
+    let policy = tls_policy::Policy::browsing(tls_policy::RecordLayer::UserSpace);
+    tls_policy::client_config(&policy, roots).map_err(|_| TlsError::Config)
 }
 
 impl TlsStream {
