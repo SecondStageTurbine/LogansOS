@@ -1235,20 +1235,83 @@ fn hub_request(
     }
 }
 
-fn hub_port_status(dev: &mut Device, port: u8) -> Result<hub_logic::PortStatus, &'static str> {
-    let mut raw = [0u8; 4];
-    hub_request(dev, hub_logic::get_port_status(port), &mut raw)?;
-    Ok(hub_logic::PortStatus::from_bytes(raw))
+/// A hub's control pipe as the port walk's transport (`hub_logic::walk_ports`).
+struct HubLink<'a>(&'a mut Device);
+
+impl hub_logic::HubTransport for HubLink<'_> {
+    fn request(&mut self, req: hub_logic::Request, data: &mut [u8]) -> Result<(), &'static str> {
+        hub_request(self.0, req, data)
+    }
+    fn delay_ms(&mut self, ms: u64) {
+        spin_ms(ms);
+    }
+    fn now_ms(&mut self) -> u64 {
+        rdtsc() / cycles(1).max(1)
+    }
 }
 
-/// Disable a hub port whose device we leave alone, so it cannot answer at the
-/// default address while the next port's device is addressed.
-fn hub_port_disable(dev: &mut Device, port: u8) {
-    let _ = hub_request(
-        dev,
-        hub_logic::clear_port_feature(port, hub_logic::FEAT_PORT_ENABLE),
-        &mut [],
-    );
+/// Log one port's outcome from the walk.
+fn log_port(ctrl: usize, hub: u8, port: u8, outcome: hub_logic::PortOutcome) {
+    use hub_logic::PortOutcome as O;
+    match outcome {
+        O::Empty | O::Enumerated(_) => {}
+        O::StatusFailed => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} status failed",
+                ctrl,
+                hub,
+                port
+            );
+        }
+        O::OverCurrent(status) => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} over-current (status={:#06x}) - not driven",
+                ctrl,
+                hub,
+                port,
+                status
+            );
+        }
+        O::ResetFailed { isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset request failed - isolated={}",
+                ctrl,
+                hub,
+                port,
+                isolated
+            );
+        }
+        O::NotEnabled { status, isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset did not enable the device (status={:#06x}) - isolated={}",
+                ctrl,
+                hub,
+                port,
+                status,
+                isolated
+            );
+        }
+        O::NotDriven { speed, isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} {} device: needs split transactions (E3) - not driven, isolated={}",
+                ctrl,
+                hub,
+                port,
+                speed.name(),
+                isolated
+            );
+        }
+        O::EnumerationFailed { isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} enumeration failed - isolated={}",
+                ctrl,
+                hub,
+                port,
+                isolated
+            );
+        }
+    }
+    crate::log::flush();
 }
 
 /// Drive a high-speed hub (USB 2.0 §11): configure it, power every port, wait
@@ -1309,111 +1372,23 @@ fn drive_hub(
     }
     spin_ms(desc.power_good_ms());
 
-    for p in 1..=desc.ports {
-        let status = match hub_port_status(&mut hub, p) {
-            Ok(s) => s,
-            Err(reason) => {
-                crate::serial_println!(
-                    "ehci: controller {} hub {} port {} status failed: {}",
-                    ctrl,
-                    address,
-                    p,
-                    reason
-                );
-                continue;
-            }
-        };
-        if status.over_current() {
-            crate::serial_println!(
-                "ehci: controller {} hub {} port {} over-current (status={:#06x}) - not driven",
-                ctrl,
-                address,
-                p,
-                status.status
-            );
-            continue;
-        }
-        if !status.connected() {
-            continue;
-        }
-        let _ = hub_request(
-            &mut hub,
-            hub_logic::clear_port_feature(p, hub_logic::FEAT_C_PORT_CONNECTION),
-            &mut [],
+    // Relay 649 (A1): every port given up on is isolated, and the walk stops
+    // at the first one whose isolation can't be confirmed, before any later
+    // port's device is reset to the default address.
+    let walk = hub_logic::walk_ports(
+        &mut HubLink(&mut hub),
+        desc.ports,
+        hub_logic::ehci_child_plan,
+        |_, p, _| enumerate_device(ctrl, root_port, depth + 1, Some((address, p))).map(|_| ()),
+        |p, outcome| log_port(ctrl, address, p, outcome),
+    );
+    if let Err(p) = walk {
+        crate::serial_println!(
+            "ehci: controller {} hub {} port {}: isolation not confirmed - later ports not reset",
+            ctrl,
+            address,
+            p
         );
-        if let Err(reason) = hub_request(
-            &mut hub,
-            hub_logic::set_port_feature(p, hub_logic::FEAT_PORT_RESET),
-            &mut [],
-        ) {
-            crate::serial_println!(
-                "ehci: controller {} hub {} port {} reset failed: {}",
-                ctrl,
-                address,
-                p,
-                reason
-            );
-            continue;
-        }
-        let start = rdtsc();
-        let bound = cycles(hub_logic::PORT_RESET_TIMEOUT_MS);
-        let mut last = status;
-        let speed = loop {
-            spin_ms(10);
-            if let Ok(s) = hub_port_status(&mut hub, p) {
-                last = s;
-                if let Some(speed) = s.reset_done() {
-                    break Some(speed);
-                }
-            }
-            if rdtsc().wrapping_sub(start) > bound {
-                break None;
-            }
-        };
-        let _ = hub_request(
-            &mut hub,
-            hub_logic::clear_port_feature(p, hub_logic::FEAT_C_PORT_RESET),
-            &mut [],
-        );
-        let Some(speed) = speed else {
-            crate::serial_println!(
-                "ehci: controller {} hub {} port {} reset did not enable the device (status={:#06x})",
-                ctrl,
-                address,
-                p,
-                last.status
-            );
-            hub_port_disable(&mut hub, p);
-            continue;
-        };
-        spin_ms(hub_logic::RESET_RECOVERY_MS);
-        match hub_logic::ehci_child_plan(speed) {
-            hub_logic::ChildPlan::NeedsSplit(speed) => {
-                crate::serial_println!(
-                    "ehci: controller {} hub {} port {} {} device: needs split transactions (E3) - not driven",
-                    ctrl,
-                    address,
-                    p,
-                    speed.name()
-                );
-                hub_port_disable(&mut hub, p);
-            }
-            hub_logic::ChildPlan::Enumerate(_) => {
-                if let Err(reason) =
-                    enumerate_device(ctrl, root_port, depth + 1, Some((address, p)))
-                {
-                    crate::serial_println!(
-                        "ehci: controller {} hub {} port {} enumeration failed: {}",
-                        ctrl,
-                        address,
-                        p,
-                        reason
-                    );
-                    hub_port_disable(&mut hub, p);
-                }
-            }
-        }
-        crate::log::flush();
     }
     HUBS.lock().push(hub);
     Ok(())
