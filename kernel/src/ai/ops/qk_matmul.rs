@@ -226,17 +226,85 @@ pub static AVX2_CENSUS: Avx2Census = Avx2Census::new();
 /// reported). Hybrid parts must agree on every core before the tiled kernel runs.
 pub static VNNI_CENSUS: Avx2Census = Avx2Census::new();
 
-/// OT-128 C1 runtime kill-switch. `false` forces the pre-C1 path (the per-column
-/// AVX2 or scalar dot), bit for bit. The compile-time kill-switch is the
-/// `phase9-vnni-matmul` feature: off, none of the C1 code is compiled.
-pub static Q8_0_VNNI_ENABLE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(true);
+/// OT-128 C1 runtime state: an operator switch plus the latched boot
+/// self-check. The tiled kernel runs only when the switch is on AND the
+/// self-check has passed; it starts unchecked (so unavailable), and a failed
+/// check is permanent: turning the switch back on cannot revive it (relay 567,
+/// item 5). The compile-time kill-switch is the `phase9-vnni-matmul` feature:
+/// off, none of the C1 code is compiled.
+pub struct VnniSwitch {
+    enable: core::sync::atomic::AtomicBool,
+    state: core::sync::atomic::AtomicU8,
+}
 
-/// Turn the C1 tiled kernel on or off at runtime (the boot self-check turns it
-/// off on a mismatch).
+const VNNI_UNCHECKED: u8 = 0;
+const VNNI_PASSED: u8 = 1;
+const VNNI_FAILED: u8 = 2;
+
+impl VnniSwitch {
+    pub const fn new() -> Self {
+        Self {
+            enable: core::sync::atomic::AtomicBool::new(true),
+            state: core::sync::atomic::AtomicU8::new(VNNI_UNCHECKED),
+        }
+    }
+
+    /// The operator switch. `false` forces the pre-C1 path, bit for bit.
+    /// `true` re-enables only a kernel whose self-check passed.
+    pub fn set_enabled(&self, on: bool) {
+        self.enable.store(on, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Switch on and self-check passed.
+    pub fn usable(&self) -> bool {
+        self.enable.load(core::sync::atomic::Ordering::Acquire)
+            && self.state.load(core::sync::atomic::Ordering::Acquire) == VNNI_PASSED
+    }
+
+    pub fn failed(&self) -> bool {
+        self.state.load(core::sync::atomic::Ordering::Acquire) == VNNI_FAILED
+    }
+
+    /// Record a self-check result. A failure latches over anything; a pass
+    /// only moves "unchecked" to "passed", never "failed" to "passed".
+    /// Returns whether the kernel is now checked and passed.
+    pub fn record_check(&self, passed: bool) -> bool {
+        use core::sync::atomic::Ordering;
+        if passed {
+            let _ = self.state.compare_exchange(
+                VNNI_UNCHECKED,
+                VNNI_PASSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        } else {
+            self.state.store(VNNI_FAILED, Ordering::Release);
+        }
+        self.state.load(Ordering::Acquire) == VNNI_PASSED
+    }
+}
+
+impl Default for VnniSwitch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The C1 switch the dispatch reads.
+pub static Q8_0_VNNI_SWITCH: VnniSwitch = VnniSwitch::new();
+
+/// Turn the C1 tiled kernel on or off at runtime. Turning it on has no effect
+/// unless the boot self-check passed; a failed check stays failed.
 #[allow(dead_code)]
 pub fn set_q8_0_vnni_enabled(on: bool) {
-    Q8_0_VNNI_ENABLE.store(on, core::sync::atomic::Ordering::Release);
+    Q8_0_VNNI_SWITCH.set_enabled(on);
+}
+
+/// Whether both censuses have PUBLISHED "yes": every online CPU reported AVX2
+/// and AVX-VNNI. An undecided census is "no" here, never this CPU's own check,
+/// so the kernel cannot run before every CPU has reported (relay 567, item 1).
+pub fn vnni_censuses_agree(avx2: &Avx2Census, vnni: &Avx2Census) -> bool {
+    avx2.decision() == Avx2Decision::Yes && vnni.decision() == Avx2Decision::Yes
 }
 
 /// This CPU's own AVX-VNNI check (CPUID.(7,1):EAX[4], plus the AVX2/XCR0 check).
@@ -271,15 +339,13 @@ pub fn init_vnni_decision() -> bool {
     VNNI_CENSUS.publish(VNNI_CENSUS.reported()) == Avx2Decision::Yes
 }
 
-/// Whether the C1 tiled kernel would run now: compiled, switched on, and both
-/// censuses say yes (or, before a decision, this CPU's own checks do).
+/// Whether the C1 tiled kernel would run now: compiled, both censuses
+/// published "yes", the boot self-check passed, and the switch on.
 #[allow(dead_code)]
 pub fn q8_0_vnni_active() -> bool {
     #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
     {
-        Q8_0_VNNI_ENABLE.load(core::sync::atomic::Ordering::Acquire)
-            && avx2::runtime_available()
-            && vnni::runtime_available()
+        vnni_censuses_agree(&AVX2_CENSUS, &VNNI_CENSUS) && Q8_0_VNNI_SWITCH.usable()
     }
     #[cfg(not(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul"))))]
     {
@@ -289,14 +355,35 @@ pub fn q8_0_vnni_active() -> bool {
 
 /// OT-128 C1 boot self-check: on a fixed set of hand-built blocks (weights
 /// spanning -128..=127, scales including f16 subnormals, zero, the largest
-/// normal), the tiled kernel must equal the per-column path bit for bit. On a
-/// mismatch the kernel is switched off and `false` returned. Returns `true`
-/// when the kernel is not active (nothing to check).
+/// normal), the tiled kernel must equal the per-column path bit for bit. It
+/// calls the tiled kernel directly (dispatch never runs an unchecked kernel),
+/// and records the result in [`Q8_0_VNNI_SWITCH`]: a pass makes the kernel
+/// usable, a mismatch disables it for good. Returns `true` when the censuses
+/// have not both published "yes" (nothing to check; the kernel stays off), or
+/// when the check passed (now or earlier); `false` after a failure.
 #[allow(dead_code)]
 pub fn q8_0_vnni_self_check() -> bool {
-    if !q8_0_vnni_active() {
-        return true;
+    #[cfg(not(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul"))))]
+    {
+        true
     }
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+    {
+        if !vnni_censuses_agree(&AVX2_CENSUS, &VNNI_CENSUS) {
+            return true;
+        }
+        if Q8_0_VNNI_SWITCH.failed() {
+            return false;
+        }
+        Q8_0_VNNI_SWITCH.record_check(q8_0_vnni_tiled_matches_per_column())
+    }
+}
+
+/// The self-check's comparison: the tiled kernel (called directly) against
+/// the per-column path on the fixed blocks. Only called once both censuses
+/// published "yes".
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+fn q8_0_vnni_tiled_matches_per_column() -> bool {
     const BLOCKS: usize = 3;
     const COLS: usize = 7; // one 4-column tile plus a 3-column remainder
     const ROWS: usize = 2;
@@ -341,19 +428,12 @@ pub fn q8_0_vnni_self_check() -> bool {
         }
         b += 1;
     }
-    let shared = BLOCKS * Q8_0_VALUES;
     let mut tiled = [0f32; ROWS * COLS];
     let mut reference = [0f32; ROWS * COLS];
-    let ok_tiled = matmul_q8_0_q8_0_with_kernel(
-        &lhs,
-        &rhs,
-        ROWS,
-        COLS,
-        shared,
-        &mut tiled,
-        QKMatmulKernel::AutoAvx2,
-    )
-    .is_ok();
+    // SAFETY: only called after both censuses published "yes": every online
+    // CPU has AVX2, AVX-VNNI and XCR0 YMM state. Lengths: lhs = ROWS * BLOCKS
+    // blocks, rhs = COLS * BLOCKS blocks of 34 bytes, out = ROWS * COLS.
+    unsafe { vnni::matmul_q8_0_q8_0(&lhs, &rhs, ROWS, COLS, BLOCKS, &mut tiled) };
     let ok_ref = matmul_q8_0_q8_0_per_column(
         &lhs,
         &rhs,
@@ -364,16 +444,11 @@ pub fn q8_0_vnni_self_check() -> bool {
         QKMatmulKernel::AutoAvx2,
     )
     .is_ok();
-    let same = ok_tiled
-        && ok_ref
+    ok_ref
         && tiled
             .iter()
             .zip(reference.iter())
-            .all(|(a, b)| a.to_bits() == b.to_bits());
-    if !same {
-        set_q8_0_vnni_enabled(false);
-    }
-    same
+            .all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -990,9 +1065,15 @@ pub fn matmul_q8_0_q8_0_with_kernel(
         return Err(QKMatmulError::Shape);
     }
     let blocks_per_dot = shared / Q8_0_VALUES;
-    if lhs_q8.len() != rows * blocks_per_dot
-        || rhs_q8.len() != cols * blocks_per_dot * Q8_0_BLOCK_BYTES
-        || out.len() != rows * cols
+    // Checked products: a wrapped length would let a bad shape pass these
+    // checks and send the unchecked SIMD kernel out of bounds (relay 567,
+    // item 3).
+    let lhs_len = rows.checked_mul(blocks_per_dot);
+    let rhs_len = cols
+        .checked_mul(blocks_per_dot)
+        .and_then(|blocks| blocks.checked_mul(Q8_0_BLOCK_BYTES));
+    let out_len = rows.checked_mul(cols);
+    if lhs_len != Some(lhs_q8.len()) || rhs_len != Some(rhs_q8.len()) || out_len != Some(out.len())
     {
         return Err(QKMatmulError::Length);
     }
@@ -1003,10 +1084,11 @@ pub fn matmul_q8_0_q8_0_with_kernel(
     #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
     {
         if kernel == QKMatmulKernel::AutoAvx2 && q8_0_vnni_active() {
-            // SAFETY: `q8_0_vnni_active` proved AVX2, AVX-VNNI and XCR0 YMM
-            // state (census or this CPU's own CPUID/XGETBV). The lengths were
-            // validated above: lhs = rows * bpd blocks, rhs = cols * bpd blocks
-            // of 34 bytes, out = rows * cols, bpd >= 1.
+            // SAFETY: `q8_0_vnni_active` requires both censuses published
+            // "yes" (every online CPU has AVX2, AVX-VNNI and XCR0 YMM state)
+            // and a passed self-check. The lengths were validated above with
+            // checked products: lhs = rows * bpd blocks, rhs = cols * bpd
+            // blocks of 34 bytes, out = rows * cols, bpd >= 1.
             unsafe {
                 vnni::matmul_q8_0_q8_0(lhs_q8, rhs_q8, rows, cols, blocks_per_dot, out);
             }
@@ -1357,15 +1439,6 @@ mod vnni {
 
     /// CPUID.(EAX=7,ECX=1):EAX bit 4, AVX-VNNI (the VEX-encoded `vpdpbusd`).
     const CPUID_7_1_EAX_AVX_VNNI: u32 = 1 << 4;
-
-    /// The census decision once one exists, else this CPU's own check.
-    pub(super) fn runtime_available() -> bool {
-        match super::VNNI_CENSUS.decision() {
-            super::Avx2Decision::No => false,
-            super::Avx2Decision::Yes => true,
-            super::Avx2Decision::Undecided => runtime_available_uncached(),
-        }
-    }
 
     /// This CPU: the AVX2 check (CPUID AVX/AVX2, OSXSAVE, XCR0 XMM|YMM; it
     /// already confirmed leaf 7 exists), then leaf 7 subleaf 1 present and its
@@ -1723,9 +1796,167 @@ mod vnni_tests {
                 .zip(&scalar)
                 .all(|(x, y)| x.to_bits() == y.to_bits())
         );
+        // With both censuses published, the self-check runs (on a VNNI host)
+        // and must pass; the kernel is then active and still byte-identical.
+        init_avx2_decision();
+        init_vnni_decision();
         assert!(
             q8_0_vnni_self_check(),
             "boot self-check must pass on this host"
+        );
+        assert_eq!(q8_0_vnni_active(), local_vnni_check());
+        let mut checked = vec![0f32; rows * cols];
+        matmul_q8_0_q8_0_with_kernel(
+            &a,
+            &w,
+            rows,
+            cols,
+            shared,
+            &mut checked,
+            QKMatmulKernel::AutoAvx2,
+        )
+        .unwrap();
+        assert!(
+            checked
+                .iter()
+                .zip(&scalar)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+        );
+    }
+
+    /// Relay 567 item 5: the switch starts unchecked (unusable); a pass makes it
+    /// usable; the operator switch turns it off and on; a failed check latches,
+    /// and neither the switch nor a later pass revives it.
+    #[test]
+    fn ot128_c1_switch_latches_a_failed_check() {
+        let switch = VnniSwitch::new();
+        assert!(!switch.usable(), "unchecked must not be usable");
+        switch.set_enabled(true);
+        assert!(!switch.usable(), "the switch alone must not enable it");
+        assert!(switch.record_check(true));
+        assert!(switch.usable());
+        switch.set_enabled(false);
+        assert!(!switch.usable());
+        switch.set_enabled(true);
+        assert!(switch.usable());
+        assert!(!switch.record_check(false));
+        assert!(switch.failed());
+        assert!(!switch.usable());
+        switch.set_enabled(true);
+        assert!(!switch.usable(), "a failed check must stay off");
+        assert!(
+            !switch.record_check(true),
+            "a later pass must not revive it"
+        );
+        assert!(!switch.usable());
+        // A failure before any pass latches too.
+        let fresh = VnniSwitch::new();
+        assert!(!fresh.record_check(false));
+        assert!(!fresh.record_check(true));
+        assert!(!fresh.usable());
+    }
+
+    /// Relay 567 item 1: an incomplete census is "no", even when every CPU that
+    /// did report said yes; a published yes on both is required, and any "no"
+    /// vetoes.
+    #[test]
+    fn ot128_c1_needs_both_censuses_published() {
+        let (avx2, vnni) = (Avx2Census::new(), Avx2Census::new());
+        assert!(!vnni_censuses_agree(&avx2, &vnni), "nothing reported");
+        avx2.report(true);
+        vnni.report(true);
+        // Two CPUs expected, one reported: still undecided, so not usable.
+        assert_eq!(avx2.publish(2), Avx2Decision::Undecided);
+        assert_eq!(vnni.publish(2), Avx2Decision::Undecided);
+        assert!(!vnni_censuses_agree(&avx2, &vnni));
+        avx2.report(true);
+        assert_eq!(avx2.publish(2), Avx2Decision::Yes);
+        assert!(!vnni_censuses_agree(&avx2, &vnni), "VNNI census undecided");
+        vnni.report(true);
+        assert_eq!(vnni.publish(2), Avx2Decision::Yes);
+        assert!(vnni_censuses_agree(&avx2, &vnni));
+        // One CPU without VNNI vetoes the VNNI census.
+        let (a2, v2) = (Avx2Census::new(), Avx2Census::new());
+        a2.report(true);
+        a2.report(true);
+        v2.report(true);
+        v2.report(false);
+        assert_eq!(a2.publish(2), Avx2Decision::Yes);
+        assert_eq!(v2.publish(2), Avx2Decision::No);
+        assert!(!vnni_censuses_agree(&a2, &v2));
+    }
+
+    /// Relay 567 item 3: shapes whose length products overflow are rejected
+    /// before any kernel runs (the reviewer's input, and the other products).
+    #[test]
+    fn ot128_c1_overflowing_shapes_are_rejected() {
+        let lhs = [BlockQ8Zero::ZERO; 2];
+        let mut empty: [f32; 0] = [];
+        for kernel in [QKMatmulKernel::AutoAvx2, QKMatmulKernel::Scalar] {
+            // cols * 34 and rows * cols both wrap to zero.
+            assert_eq!(
+                matmul_q8_0_q8_0_with_kernel(&lhs, &[], 2, 1usize << 63, 32, &mut empty, kernel),
+                Err(QKMatmulError::Length)
+            );
+            // rows * blocks wraps.
+            assert_eq!(
+                matmul_q8_0_q8_0_with_kernel(&[], &[], 1usize << 63, 1, 64, &mut empty, kernel),
+                Err(QKMatmulError::Length)
+            );
+            // cols * blocks fits, times 34 wraps.
+            let cols = usize::MAX / 34 + 1;
+            assert_eq!(
+                matmul_q8_0_q8_0_with_kernel(&lhs, &[], 1, cols, 32, &mut empty, kernel),
+                Err(QKMatmulError::Length)
+            );
+        }
+    }
+
+    /// Relay 567 item 2's gaps: more than four activation rows, and raw
+    /// activation bytes of -128 (never produced by quantization, but a valid
+    /// block), through the tiled kernel against the scalar path.
+    #[test]
+    fn ot128_c1_more_rows_and_minus_128_activations() {
+        if !local_vnni_check() {
+            eprintln!(
+                "SKIPPED ot128_c1_more_rows_and_minus_128_activations: no AVX-VNNI on this host"
+            );
+            return;
+        }
+        let mut seed = 0x77u64;
+        for rows in 5..=9 {
+            check_equal(rows, 13, 96, &mut seed, true);
+        }
+        let (rows, cols, bpd) = (3usize, 6usize, 4usize);
+        let w = random_weights(cols, bpd, &mut seed, true);
+        let mut a = random_activations(rows, bpd, &mut seed);
+        for (i, block) in a.iter_mut().enumerate() {
+            for lane in 0..Q8_0_VALUES {
+                if (i + lane) % 3 == 0 {
+                    block.qs[lane] = -128;
+                }
+            }
+        }
+        let mut scalar = vec![0f32; rows * cols];
+        matmul_q8_0_q8_0_with_kernel(
+            &a,
+            &w,
+            rows,
+            cols,
+            bpd * Q8_0_VALUES,
+            &mut scalar,
+            QKMatmulKernel::Scalar,
+        )
+        .unwrap();
+        let mut tiled = vec![0f32; rows * cols];
+        // SAFETY: `local_vnni_check` proved AVX2, AVX-VNNI and XCR0 YMM on
+        // this host thread; lengths are rows * bpd, cols * bpd * 34, rows * cols.
+        unsafe { vnni::matmul_q8_0_q8_0(&a, &w, rows, cols, bpd, &mut tiled) };
+        assert!(
+            tiled
+                .iter()
+                .zip(&scalar)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
         );
     }
 }
