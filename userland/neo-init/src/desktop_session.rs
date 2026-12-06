@@ -1860,9 +1860,16 @@ fn connect(
         let _ = libneo::sys_kill(process);
         let _ = libneo::sys_channel_close(session);
         let _ = libneo::sys_channel_close(client_end);
-        // (Arthur's in image A too, OT-133: he was killed, so it returns.)
-        if !matches!(link, Link::Bounded { .. }) {
+        if let Link::Blocking = link {
             let _ = sys_wait(process, 0);
+        }
+    })
+    // OT-133: image A's Arthur is reaped without blocking on him (a killed
+    // process isn't reaped at once), the lock served meanwhile.
+    .inspect_err(|_| {
+        #[cfg(feature = "arthur-contained")]
+        if let Link::Served { .. } = link {
+            let _ = reap_served(scene, process, ARTHUR_STEP_NS);
         }
     })
 }
@@ -2142,7 +2149,7 @@ fn arthur_session(
         #[cfg(feature = "atrium-apps")]
         let _ = apps::reap_bounded(arthur.process);
         #[cfg(not(feature = "atrium-apps"))]
-        let _ = sys_wait(arthur.process, 0);
+        let _ = reap_served(scene, arthur.process, ARTHUR_STEP_NS);
         for handle in [
             arthur.surface,
             arthur.surface_peer,
@@ -2268,13 +2275,41 @@ fn arthur_ready(scene: &mut Scene, session: Handle) -> Result<(), i32> {
     Err(take_wm_fault().unwrap_or(21))
 }
 
+/// OT-133 (Jarvis §1, the exit row): reap `process` without blocking on
+/// it. Polled for `grace`, the lock and the pointer served between polls;
+/// past it the WM gives up waiting (`EAGAIN`, logged), leaving the reap to
+/// the kernel. A kill doesn't mean the reap has completed: a killed process
+/// stays DYING until its last kernel thread is reaped. A WM failure in the
+/// service is recorded ([`WM_FAULT`]) and ends the wait (`EIO`).
+#[cfg(feature = "arthur-contained")]
+#[inline(never)]
+fn reap_served(scene: &mut Scene, process: libneo::ProcessHandle, grace: u64) -> Result<i32, i64> {
+    let deadline = monotonic_ns().saturating_add(grace);
+    loop {
+        match sys_wait(process, libneo::WAIT_FLAG_WNOHANG) {
+            Err(libneo::EAGAIN) if monotonic_ns() < deadline => {
+                if let Err(code) = serve_wait(scene) {
+                    WM_FAULT.store(code, core::sync::atomic::Ordering::Relaxed);
+                    return Err(libneo::EIO);
+                }
+                libneo::sys_sched_yield();
+            }
+            Err(libneo::EAGAIN) => {
+                log(b"DESKTOP arthur reap pending reason=grace\n");
+                return Err(libneo::EAGAIN);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// OT-133: end a failed Arthur in image A: killed, then reaped (the wait
 /// after a kill returns).
 #[cfg(all(not(feature = "atrium-apps"), feature = "arthur-contained"))]
 #[inline(never)]
-fn end_arthur(process: libneo::ProcessHandle) -> Result<i32, i64> {
+fn end_arthur(scene: &mut Scene, process: libneo::ProcessHandle) -> Result<i32, i64> {
     let _ = libneo::sys_kill(process);
-    sys_wait(process, 0)
+    reap_served(scene, process, ARTHUR_STEP_NS)
 }
 
 /// OT-133: Arthur failed and was ended; the WM goes on (back to Home).
@@ -2313,14 +2348,14 @@ fn wait_arthur(
                     if let Err(code) = serve_wait(scene) {
                         WM_FAULT.store(code, core::sync::atomic::Ordering::Relaxed);
                         let _ = libneo::sys_kill(process);
-                        break sys_wait(process, 0);
+                        break Err(libneo::EIO);
                     }
                     libneo::sys_sched_yield();
                 }
                 Err(libneo::EAGAIN) => {
                     let _ = libneo::sys_kill(process);
                     log(b"DESKTOP arthur killed reason=exit-grace\n");
-                    break sys_wait(process, 0);
+                    break reap_served(scene, process, ARTHUR_STEP_NS);
                 }
                 other => break other,
             }
@@ -2345,8 +2380,9 @@ fn wait_arthur(
 #[cfg(any(feature = "atrium-apps", feature = "arthur-contained"))]
 fn arthur_failed_starting(code: i32) -> bool {
     matches!(code, 5 | 7..=13 | 16..=21 | 23 | 31 | 35 | 50..=52)
-        // OT-133: image A's mailbox grant is served, so his failing it is his.
-        || (cfg!(feature = "arthur-contained") && code == 94)
+        // OT-133: image A's LaunchCap and mailbox grants are served, so his
+        // failing them is his.
+        || (cfg!(feature = "arthur-contained") && matches!(code, 82 | 94))
 }
 
 /// [`arthur_session`]'s body, which may return with Arthur's entry still set.
@@ -2546,11 +2582,16 @@ fn arthur_session_turns(
     // DS-1b: Arthur's LaunchCap — allowlisted to the probe module (DS-1c: and
     // the Lens).
     #[cfg(feature = "desktop-home")]
-    let (mut launch_cap, launch_cap_client) =
-        match launch::mint(broker, session, identity.surface_cap_provenance) {
-            Ok((cap, client)) => (Some(cap), client),
-            Err(code) => return code,
-        };
+    let (mut launch_cap, launch_cap_client) = match launch::mint(
+        broker,
+        session,
+        identity.surface_cap_provenance,
+        #[cfg(feature = "arthur-contained")]
+        scene,
+    ) {
+        Ok((cap, client)) => (Some(cap), client),
+        Err(code) => return code,
+    };
     #[cfg(feature = "desktop-lens")]
     let mut lens = lens::Slot::default();
     #[cfg(not(feature = "desktop-home"))]
@@ -2566,7 +2607,20 @@ fn arthur_session_turns(
             scene.configure = Some(configure);
             handle
         }
-        Err(code) => return code,
+        Err(code) => {
+            // OT-133 (Jarvis F4): an early end gives back what was acquired
+            // after his connect (the LaunchCap, its broker slot), so a run of
+            // contained failures can't use up the broker's slots.
+            #[cfg(all(feature = "arthur-contained", feature = "desktop-home"))]
+            {
+                broker.revoke(identity.surface_cap_provenance);
+                if let Some(cap) = launch_cap.take() {
+                    let _ = libneo::sys_channel_close(cap);
+                }
+                let _ = libneo::sys_channel_close(launch_cap_client);
+            }
+            return code;
+        }
     };
     #[cfg(feature = "atrium-apps")]
     apps::arm_arthur(surface);
@@ -3321,7 +3375,7 @@ fn arthur_session_turns(
             None,
         ),
         #[cfg(feature = "arthur-contained")]
-        Err(code) => (end_arthur(process), Some(code)),
+        Err(code) => (end_arthur(scene, process), Some(code)),
         // (Only built with `arthur-contained`: a failure returned above.)
         #[cfg(not(feature = "arthur-contained"))]
         Err(code) => return code,
@@ -3437,14 +3491,17 @@ fn handle_commit(
     shown: bool,
     link: Link,
 ) -> Result<(), i32> {
-    let (header, request) = link.recv_request(None, surface).map_err(|_| 50)?;
+    // OT-133 (Jarvis F2): the served link serves the lock here too.
+    let (header, request) = link
+        .recv_request(Some(&mut *scene), surface)
+        .map_err(|_| 50)?;
     let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown).map_err(
         |fault| match fault {
             Fault::Wm(code) => code,
             Fault::Client(_) => 51,
         },
     )?;
-    if !link.send_reply(None, surface, opcode, header.request_id, identity) {
+    if !link.send_reply(Some(scene), surface, opcode, header.request_id, identity) {
         return Err(52);
     }
     Ok(())
@@ -6008,9 +6065,11 @@ mod apps {
 /// the kernel (OT-66), which the boot test pins.
 #[cfg(feature = "desktop-home")]
 mod launch {
+    #[cfg(not(feature = "arthur-contained"))]
+    use super::grant_surface;
     #[cfg(feature = "desktop-lens")]
     use super::lens;
-    use super::{Scene, grant_surface, log};
+    use super::{Scene, log};
     #[cfg(feature = "desktop-lens")]
     use libneo::atrium_launch::MODULE_LENS;
     use libneo::atrium_launch::{LaunchBroker, MODULE_PROBE, STATUS_SPAWN_FAILED, allow};
@@ -6031,6 +6090,7 @@ mod launch {
         broker: &mut LaunchBroker,
         session: Handle,
         surface_cap: u64,
+        #[cfg(feature = "arthur-contained")] scene: &mut Scene,
     ) -> Result<(Handle, Handle), i32> {
         let (broker_end, client_end) = sys_chan_create().map_err(|_| 80)?;
         // DS-1c widens the allowlist to the Lens.
@@ -6056,7 +6116,28 @@ mod launch {
         if !broker.mint(surface_cap, allowed) {
             return Err(81);
         }
-        if !grant_surface(session, client_end) {
+        // OT-133 (Jarvis F1, Depak 1): served and bounded in image A; his
+        // failing it is his (82, contained), and the slot just minted is
+        // given back with both ends.
+        #[cfg(not(feature = "arthur-contained"))]
+        let granted = grant_surface(session, client_end);
+        #[cfg(feature = "arthur-contained")]
+        let granted = super::Link::served(super::ARTHUR_STEP_NS).grant_over(
+            Some(scene),
+            session,
+            client_end,
+            libneo::FULL_CHANNEL_RIGHTS,
+        );
+        if !granted {
+            #[cfg(feature = "arthur-contained")]
+            {
+                broker.revoke(surface_cap);
+                let _ = libneo::sys_channel_close(broker_end);
+                let _ = libneo::sys_channel_close(client_end);
+                if let Some(code) = super::take_wm_fault() {
+                    return Err(code);
+                }
+            }
             return Err(82);
         }
         // The WM keeps its copy of the client end until the session ends:
@@ -6799,9 +6880,13 @@ mod resize {
             read_only,
         );
         if !granted {
+            // OT-133 (Jarvis F4): the buffer isn't kept; its handle goes.
             #[cfg(feature = "arthur-contained")]
-            if let Some(code) = super::take_wm_fault() {
-                return Err(code);
+            {
+                let _ = libneo::sys_channel_close(handle);
+                if let Some(code) = super::take_wm_fault() {
+                    return Err(code);
+                }
             }
             return Err(94);
         }

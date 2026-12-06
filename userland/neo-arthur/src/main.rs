@@ -572,6 +572,7 @@ pub mod stall {
 /// directory can be looked into (his scope may not reach it: then `None`).
 #[cfg(all(
     feature = "arthur-compositor",
+    feature = "arthur-ready-size",
     any(not(feature = "agentic-actions"), feature = "arthur-real-vocab")
 ))]
 fn model_bytes(backend: &SyscallBackend) -> Option<u64> {
@@ -604,6 +605,7 @@ fn model_bytes(backend: &SyscallBackend) -> Option<u64> {
 /// Without a model registry, no size to report.
 #[cfg(all(
     feature = "arthur-compositor",
+    feature = "arthur-ready-size",
     not(any(not(feature = "agentic-actions"), feature = "arthur-real-vocab"))
 ))]
 fn model_bytes(_backend: &SyscallBackend) -> Option<u64> {
@@ -635,7 +637,13 @@ fn run() -> i32 {
         // otherwise (the WM then allows for a large model).
         #[cfg(feature = "arthur-stall-probe")]
         stall::at(b'g');
+        // Only to a WM that reads it (`arthur-ready-size`, paired with the
+        // WM's `arthur-contained`): an older WM takes `G` in one byte, and a
+        // rendezvous send then returns 1 to both (Jarvis F3).
+        #[cfg(feature = "arthur-ready-size")]
         let ready = model_bytes(&backend).map(libneo::arthur_ready::encode_ready);
+        #[cfg(not(feature = "arthur-ready-size"))]
+        let ready: Option<[u8; libneo::arthur_ready::READY_SIZED_LEN]> = None;
         let ready: &[u8] = match &ready {
             Some(sized) => sized,
             None => &[libneo::arthur_ready::READY],
