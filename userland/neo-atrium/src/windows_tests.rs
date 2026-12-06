@@ -25,6 +25,7 @@
 //! | M3 | `live`: drop the `if self.frozen { return Err(Refused::Frozen); }` | `a_frozen_set_changes_nothing_but_an_ended_client` |
 //! | M4 | `minimise`: compute `had_focus` after `set_state(.., Minimised)` | `minimise_and_restore` |
 //! | M5 | `frame_size`: `client_w.wrapping_add(2 * PAD)` in place of `checked_add` | `a_size_that_cannot_be_framed_has_no_room` |
+//! | M6 | `blur.rs`: `BLUR_MARGIN` = `3 * BLUR_RADIUS - 1` | `the_screen_frost_equals_the_per_frame_blur_everywhere` |
 
 extern crate std;
 
@@ -562,4 +563,51 @@ fn a_size_that_cannot_be_framed_has_no_room() {
     let mut w = Windows::new(area());
     assert_eq!(w.open(A, 1793, 974), Err(Refused::NoRoom));
     assert_eq!(w.open(A, 1792, 975), Err(Refused::NoRoom));
+}
+
+/// §3.3's frost: the backdrop blurred once over the screen equals today's
+/// per-frame blur (`blur_region` over the frame) at every pixel of the
+/// frame, wherever the frame is: inside, touching each edge, in a corner,
+/// one pixel wide, and the whole screen. A wide-valued backdrop with no
+/// pattern a box blur would flatten (a hash of x and y).
+#[test]
+fn the_screen_frost_equals_the_per_frame_blur_everywhere() {
+    use crate::blur::blur_region;
+    let (sw, sh) = (160, 100);
+    let source = |x: usize, y: usize| -> [u32; 3] {
+        let h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        let h = h ^ (h >> 29);
+        [
+            (h & 0xFFFF) as u32,
+            ((h >> 16) & 0xFFFF) as u32,
+            ((h >> 32) & 0xFFFF) as u32,
+        ]
+    };
+    let screen = screen_frost(source, sw, sh);
+    let rects = [
+        (50, 30, 40, 30),
+        (0, 0, 30, 20),
+        (130, 0, 30, 20),
+        (0, 80, 30, 20),
+        (130, 80, 30, 20),
+        (0, 40, 160, 10),
+        (70, 0, 10, 100),
+        (20, 21, 1, 1),
+        (24, 24, 112, 52),
+        (25, 25, 110, 50),
+        (0, 0, 160, 100),
+    ];
+    for (x, y, w, h) in rects {
+        let frame = blur_region(source, sw, sh, (x, y, w, h));
+        for yy in y..y + h {
+            for xx in x..x + w {
+                assert_eq!(
+                    frame.at(xx, yy),
+                    screen.at(xx, yy),
+                    "rect ({x}, {y}, {w}, {h}) at ({xx}, {yy})"
+                );
+            }
+        }
+    }
 }
