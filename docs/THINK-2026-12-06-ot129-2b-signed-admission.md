@@ -119,8 +119,7 @@ mistake.
 - **The root moves at admission**, when a verified rotation is presented, because a rotation is authentic on its
   own and delaying it helps nobody.
 - **Every write is: new record to the other copy, sync, then act.** A power cut leaves either the old state or the
-  new one. The floors only rise, so a lost write can make the device stricter never; it can only leave it where it
-  was. The host model tests cut the power at every write.
+  new one. The floors only rise, so a lost write never loosens the device: it leaves it where it was. The host model tests cut the power at every write.
 - **The anchor is compiled into the kernel:** the root metadata object the image was built against. At boot the
   stored root must be the anchor or a later version reached from it; a stored root below the anchor's version is
   refused. **If the record is missing or both copies are damaged, the device falls back to the anchor with zero
