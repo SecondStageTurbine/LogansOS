@@ -537,8 +537,14 @@ impl Windows {
     /// ([`first_visible`](Self::first_visible)); the window's own light,
     /// frost and title lie under its client, so they go too. Empty pieces
     /// are left out. At most [`PLAN_MAX`] entries.
-    pub fn plan(&self, r: Rect) -> Plan {
+    ///
+    /// `r` is first cut to `screen` (Janus, relay 640: an uncut rect at the
+    /// screen's edge sent the compositor past it), so every entry lies on
+    /// the screen. An empty `r`, or one wholly off the screen, gives an empty
+    /// plan: nothing to compose.
+    pub fn plan(&self, r: Rect, screen: Rect) -> Plan {
         let mut plan = Plan::default();
+        let r = r.intersect(&screen);
         if r.is_empty() {
             return plan;
         }
