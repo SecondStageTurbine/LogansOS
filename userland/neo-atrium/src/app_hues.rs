@@ -19,19 +19,16 @@
 //! Electric Blue). Arthur, the Lens and Install keep the system colour: they
 //! are not apps.
 //!
-//! **Scope: this is the palette only.** Nothing drawn uses it yet: the
-//! icons are pre-rendered with Electric Blue baked in (`icons.rs`), and the
-//! scene's accents (`scene.rs`: the focus accent, the held dot, the
-//! running dot, the tick, the status mark) stay Electric Blue, which is the
-//! system's colour and correct there. So `app_hues_tests`'
-//! `every_accent_shows_on_the_chip` (3:1 against the chip's fill, #222A3C)
-//! is a floor on the palette, not a check of anything rendered.
-//! Wiring is a later step (recolouring each app icon's accent at paint, behind
-//! this feature), and that step carries the rendered checks: a KAT over the
-//! painted chip pixels that each app's accent is at least 3:1 against the
-//! chip's actual background (WCAG 1.4.11, non-text), and that the chip's
-//! name stays `LABEL_PRIMARY` at 4.5:1 or more (WCAG 1.4.3), unchanged by
-//! the hue.
+//! **Wired** (`app-hues` with `app-icons` and `app-chips`): each app chip's
+//! icon is a variant of its master with this hue in place of the one
+//! Electric Blue accent (`icons::APPS_HUED`, rasterised and pinned by
+//! `tools/icon-raster`). The scene's own accents (the focus accent, the held
+//! dot, the running dot, the tick, the status mark) stay Electric Blue, the
+//! system's colour. `app_hues_tests::rendered` checks the painted Spine: the
+//! hue changes only the icons' ink; each solid accent pixel is the hue,
+//! at 3:1 or more against every ground pixel of its chip (WCAG 1.4.11);
+//! and the chip's name, drawn in `LABEL_SECONDARY` and unchanged by the
+//! hue, is at 4.5:1 or more on that ground (WCAG 1.4.3).
 
 use crate::material::{ELECTRIC_BLUE, MAGENTA};
 
@@ -56,13 +53,17 @@ pub const APPS: [App; 5] = [
 /// Each app's accent, in the hue families of the first proposal (lime,
 /// green, teal, violet, rose) with lightness and saturation moved until the
 /// colour-vision check passes: HSV (70, 0.4, 1.0), (135, 0.4, 0.75),
-/// (155, 0.8, 0.75), (290, 0.4, 0.75), (350, 0.9, 0.92).
+/// (155, 0.8, 0.75), (294, 0.36, 0.76), (350, 0.9, 0.92). Settings was
+/// (290, 0.4, 0.75), `#B373BF`, until the rendered check
+/// (`app_hues_tests::rendered`) found it at 2.85:1 on the Spine's real glass
+/// chip; `#BB7CC2` is the nearest violet (3.0 CIEDE2000 away) that keeps
+/// 3:1 there (3.15:1) and every colour-vision floor.
 pub const fn hue(app: App) -> u32 {
     match app {
         App::Editor => 0x00EE_FF99,
         App::Files => 0x0073_BF86,
         App::Terminal => 0x0026_BF80,
-        App::Settings => 0x00B3_73BF,
+        App::Settings => 0x00BB_7CC2,
         App::Browser => 0x00EB_173B,
     }
 }

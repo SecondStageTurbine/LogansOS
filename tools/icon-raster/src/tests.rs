@@ -185,3 +185,106 @@ fn every_master_keeps_its_two_pixel_margin_clear() {
         }
     }
 }
+
+/// OT-127 I4: the hued variants' pins (`icon-raster check` prints them).
+const HUED_PINS: [(&str, &str); 4] = [
+    (
+        "terminal",
+        "4e1d2d91bca93077d0a7bb65f27fdc35a449ec1a19d9605bf1d4ffe8e42daec8",
+    ),
+    (
+        "files",
+        "5efc30a0cf840ba16515af8d0c2405808bdd6f1bb406e9bdf9227364aa5ea475",
+    ),
+    (
+        "settings",
+        "5e85214f2bf61e5cad4a09b91c0d4a67e973087bf23cea9466670f870effa949",
+    ),
+    (
+        "browser",
+        "3e3d7168269d97a1865d4fb04c667c9600c4cbb305b04c33ce5da40435491370",
+    ),
+];
+
+#[test]
+fn hued_blobs_match_their_pins_and_are_current() {
+    for ((name, hue), (pin_name, pin)) in HUED.iter().zip(HUED_PINS) {
+        assert_eq!(*name, pin_name);
+        let blob = std::fs::read(hued_blob_path(name)).expect("committed hued blob");
+        assert_eq!(blake3_hex(&blob), pin, "{name}-hue-40");
+        let svg = hued_svg(&std::fs::read(svg_path(name, 40)).unwrap(), *hue).unwrap();
+        assert!(
+            rasterize(&svg, 40).unwrap() == blob,
+            "{name}-hue-40 is stale"
+        );
+    }
+}
+
+/// A hued variant is its master with one colour changed: the same shape
+/// (every alpha byte equal), every pixel the accent doesn't reach unchanged,
+/// and the hue present where the accent was solid.
+#[test]
+fn a_hued_variant_changes_only_the_accent() {
+    let blue = [0x3c, 0x8e, 0xf4];
+    for (name, hue) in HUED {
+        let plain = std::fs::read(blob_path(name, 40)).unwrap();
+        let hued = std::fs::read(hued_blob_path(name)).unwrap();
+        let rgb = [(hue >> 16) as u8, (hue >> 8) as u8, hue as u8];
+        let (mut solid, mut kept) = (0, 0);
+        for (p, h) in plain.chunks(4).zip(hued.chunks(4)) {
+            assert_eq!(p[3], h[3], "{name}: the shape changed");
+            if p[..3] == blue && p[3] == 255 {
+                assert_eq!(h[..3], rgb, "{name}: a solid accent pixel isn't the hue");
+                solid += 1;
+            } else if p != h {
+                // A pixel the accent reaches only in part (an edge it shares
+                // with another colour): never one that had no blue in it.
+                assert!(
+                    p[2] > p[0],
+                    "{name}: a non-accent pixel changed: {p:?} -> {h:?}"
+                );
+            } else if p[3] > 0 {
+                kept += 1;
+            }
+        }
+        assert!(solid > 0 && kept > 0, "{name}: {solid} accent, {kept} kept");
+    }
+}
+
+#[test]
+fn hued_svg_replaces_exactly_one_accent() {
+    let svg = br##"<svg><path fill="#3C8EF4"/><path fill="#a8adb2"/></svg>"##;
+    assert_eq!(
+        hued_svg(svg, 0x0026_BF80).unwrap(),
+        br##"<svg><path fill="#26bf80"/><path fill="#a8adb2"/></svg>"##
+    );
+    assert!(hued_svg(br##"<svg><path fill="#a8adb2"/></svg>"##, 1).is_err());
+    assert!(hued_svg(br##"<svg fill="#3c8ef4"><path fill="#3c8ef4"/></svg>"##, 1).is_err());
+}
+
+/// The table here is `neo-atrium`'s `app_hues::hue`, read from its source.
+#[test]
+fn the_hues_are_neo_atriums() {
+    let src = include_str!("../../../userland/neo-atrium/src/app_hues.rs");
+    for (name, hue) in HUED {
+        let variant = match name {
+            "terminal" => "Terminal",
+            "files" => "Files",
+            "settings" => "Settings",
+            "browser" => "Browser",
+            _ => unreachable!(),
+        };
+        let line = src
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("App::{variant} => 0x")))
+            .unwrap_or_else(|| panic!("no hue for {variant}"));
+        let hex: String = line
+            .split("0x")
+            .nth(1)
+            .unwrap()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        assert_eq!(u32::from_str_radix(&hex, 16).unwrap(), hue, "{variant}");
+    }
+}

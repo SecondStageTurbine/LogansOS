@@ -166,6 +166,11 @@ pub struct BaseScene {
     app_look: [ChipLook; crate::layout::APP_CHIPS],
     #[cfg(feature = "app-chips")]
     app_note: [bool; crate::layout::APP_CHIPS],
+    /// OT-127 I4: the app chips' icons carry each app's hue
+    /// (`icons::APPS_HUED`). On by default with `app-hues`; test builds can
+    /// flip it, so one build compares the two.
+    #[cfg(all(feature = "app-chips", any(test, feature = "app-hues")))]
+    app_hued: bool,
     #[cfg(feature = "app-chips")]
     arthur_background: bool,
     /// A2: the app chips are on the Spine (off by default, which is today's
@@ -398,6 +403,8 @@ impl BaseScene {
             app_look: [ChipLook::NotRunning; crate::layout::APP_CHIPS],
             #[cfg(feature = "app-chips")]
             app_note: [false; crate::layout::APP_CHIPS],
+            #[cfg(all(feature = "app-chips", any(test, feature = "app-hues")))]
+            app_hued: cfg!(feature = "app-hues"),
             #[cfg(feature = "app-chips")]
             arthur_background: false,
             #[cfg(feature = "app-chips")]
@@ -690,6 +697,12 @@ impl BaseScene {
     #[cfg(feature = "app-chips")]
     pub fn app_look(&self, app: usize) -> ChipLook {
         self.app_look.get(app).copied().unwrap_or_default()
+    }
+
+    /// OT-127 I4: whether the app chips' icons carry each app's hue.
+    #[cfg(all(feature = "app-chips", any(test, feature = "app-hues")))]
+    pub fn set_app_hues(&mut self, on: bool) {
+        self.app_hued = on;
     }
 
     /// A2: app chip `app`'s name reads "Not yet" (`true`: its app has no
@@ -1319,14 +1332,25 @@ impl BaseScene {
                 );
             }
             #[cfg(feature = "app-chips")]
-            for (i, blob) in crate::icons::APPS.iter().enumerate() {
-                crate::icons::paint(
-                    dst,
-                    stride,
-                    l.app_chip[i],
-                    app_labels[i].intersect(&clip),
-                    blob,
-                );
+            {
+                // OT-127 I4: hued with `app-hues`.
+                #[cfg(any(test, feature = "app-hues"))]
+                let app_icons = if self.app_hued {
+                    &crate::icons::APPS_HUED
+                } else {
+                    &crate::icons::APPS
+                };
+                #[cfg(not(any(test, feature = "app-hues")))]
+                let app_icons = &crate::icons::APPS;
+                for (i, blob) in app_icons.iter().enumerate() {
+                    crate::icons::paint(
+                        dst,
+                        stride,
+                        l.app_chip[i],
+                        app_labels[i].intersect(&clip),
+                        blob,
+                    );
+                }
             }
         }
         let Some(mut font) = Font::from_bytes(INTER_REGULAR) else {

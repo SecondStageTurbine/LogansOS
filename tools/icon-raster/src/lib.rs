@@ -20,6 +20,46 @@ pub const NAMES: [&str; 7] = [
 /// The rasterised sizes: the 40 px master and the hand-hinted 24 and 16.
 pub const SIZES: [u32; 3] = [40, 24, 16];
 
+/// OT-127 I4: the apps whose 40 px icon also gets a hued variant, with
+/// their accent from `neo-atrium`'s `app_hues::hue` (the tests check these
+/// against that source). Each master uses Electric Blue exactly once, as its
+/// accent; the variant swaps that one colour for the app's hue and changes
+/// nothing else.
+pub const HUED: [(&str, u32); 4] = [
+    ("terminal", 0x0026_BF80),
+    ("files", 0x0073_BF86),
+    ("settings", 0x00BB_7CC2),
+    ("browser", 0x00EB_173B),
+];
+/// The accent every master uses once (Electric Blue).
+pub const ACCENT: &str = "#3c8ef4";
+
+/// `svg` with its one accent colour replaced by `hue` (`0x00RRGGBB`).
+/// Refuses a master whose accent isn't there exactly once (ignoring case).
+pub fn hued_svg(svg: &[u8], hue: u32) -> Result<Vec<u8>, String> {
+    let text = core::str::from_utf8(svg).map_err(|e| format!("svg: {e}"))?;
+    let lower = text.to_ascii_lowercase();
+    let at: Vec<usize> = lower.match_indices(ACCENT).map(|(i, _)| i).collect();
+    if at.len() != 1 {
+        return Err(format!(
+            "the accent {ACCENT} appears {} times, not once",
+            at.len()
+        ));
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..at[0]]);
+    out.push_str(&format!("#{:06x}", hue & 0x00FF_FFFF));
+    out.push_str(&text[at[0] + ACCENT.len()..]);
+    Ok(out.into_bytes())
+}
+
+/// `userland/neo-atrium/assets/icons/<name>-hue-40.rgba`.
+pub fn hued_blob_path(name: &str) -> PathBuf {
+    repo_root()
+        .join("userland/neo-atrium/assets/icons")
+        .join(format!("{name}-hue-40.rgba"))
+}
+
 /// The repository root (this crate is `tools/icon-raster`).
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

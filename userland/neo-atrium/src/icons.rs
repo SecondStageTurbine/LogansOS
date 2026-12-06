@@ -41,6 +41,25 @@ pub static APPS: [&[u8; SIZE * SIZE * 4]; crate::layout::APP_CHIPS] = [
     include_bytes!("../assets/icons/settings-40.rgba"),
 ];
 
+/// OT-127 I4 (`app-hues`): the app chips' icons with each app's own accent
+/// (`app_hues::hue`) in place of Electric Blue, in the same order. Rasterised
+/// by `tools/icon-raster` from the same masters (one colour swapped) and
+/// pinned there. Also in the test build, for the rendered-contrast KAT.
+#[cfg(all(feature = "app-chips", any(test, feature = "app-hues")))]
+pub static APPS_HUED: [&[u8; SIZE * SIZE * 4]; crate::layout::APP_CHIPS] = [
+    include_bytes!("../assets/icons/terminal-hue-40.rgba"),
+    include_bytes!("../assets/icons/files-hue-40.rgba"),
+    include_bytes!("../assets/icons/settings-hue-40.rgba"),
+];
+
+/// The app on each app chip, in `layout::APP_CHIPS` order.
+#[cfg(all(feature = "app-chips", any(test, feature = "app-hues")))]
+pub const APP_CHIP_APPS: [crate::app_hues::App; crate::layout::APP_CHIPS] = [
+    crate::app_hues::App::Terminal,
+    crate::app_hues::App::Files,
+    crate::app_hues::App::Settings,
+];
+
 /// The icon's 40×40 box on `chip`.
 pub const fn rect(chip: Rect) -> Rect {
     Rect::new(chip.x + 8, chip.y + 6, SIZE, SIZE)

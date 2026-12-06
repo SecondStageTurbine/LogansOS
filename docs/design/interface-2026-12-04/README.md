@@ -30,6 +30,9 @@ Both are host previews of the palette only: no shipped scene draws these hues ye
       NEO_ATRIUM_HUES_PREVIEW=<dir>/i4-app-hues-colour-vision-host.ppm \
         cargo test -p neo-atrium --lib --features app-hues -- --ignored hues_preview
 
+  Re-rendered on `claude/ot127-i4-hues-wiring` with Settings at `#BB7CC2` (was `#B373BF`; the rendered chip check
+  found the old violet at 2.85:1 on the real chip). Same command.
+
 Each PPM was converted to PNG with Python's Pillow (no resampling, no colour management), not ImageMagick:
 
     python3 -c "from PIL import Image; import sys; Image.open(sys.argv[1]).save(sys.argv[2])" <in>.ppm <out>.png
