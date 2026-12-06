@@ -141,8 +141,9 @@ and two of them are not small:
 | **The random source** (rung 0a, OT-122) | Seat K's lane | A dependency, not work here. |
 
 A fifth, from rung 2a's review: curve25519-dalek picks its backend at build and run time. X25519 in TLS has always
-gone through it. Pinning the serial backend was planned for 2b and is not built now (the PM's order of 2026-12-06);
-it is noted in 2b's plan and again here, because it touches this rung's code path when it lands.
+gone through it. **The PM decided on 2026-12-06 that the serial pin is global, TLS's X25519 included.** It is built
+in 2b.0, not here (the same day's order of work), so this rung's stack and timing figures are taken again when it
+lands.
 
 **So the rung is in two halves.** The first is host-side and target-build work that needs none of the above
 decided. The second puts it in an image and waits on the stack number and on decision 3.
