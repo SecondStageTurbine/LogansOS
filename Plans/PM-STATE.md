@@ -235,6 +235,11 @@ Landed 2026-12-04: #165 (the no-IOMMU rule in the Lenovo THINK and runbook, docs
 None waiting (2026-12-04 16:20 UTC). J.c. started OT-129 (post-quantum cryptography) at 16:50 UTC. **He said at 18:20 UTC not to ask him its decisions: take the recommendations, decide by the vision, tell him afterwards** (`CLAUDE.md`, "Decisions the PM takes on the recommendation"). Answered today: audio with no IOMMU (approved, with a notice), a voice build seat (yes, Seat O), shared landing runs (yes, Seat P), Muse as the last option. For his list, the security reads done by stand-ins: relays 459 and 465 (#138, Chad; both found real defects), 463 (#155, Janus).
  Expected later: from relay 443, which voice; from Seat N, which route to a faster Arthur.
 
+**Finding returns: sweep for unbanked RETURN files, never diff branch snapshots (2026-12-06).** The snapshot watcher
+missed five returns (569, 572, 590, 602, 606), pushed 00:14-01:23 UTC while no watcher held a baseline. The check now
+is: every `codex/*` and `deepseek/*` branch carrying a `Plans/RETURN-*.md` that isn't on `origin/main` is an
+unbanked return. Run it at session start, after every restart, and in the background loop every few minutes.
+
 ## Finish line for landing mode (2026-12-06, J.c. asked for a clear "done")
 
 **Done means:** every item below has landed on main (or is parked here with a reason J.c. has seen), landing mode is
@@ -246,7 +251,7 @@ this list was written is not part of it; it goes into the normal flow.
 **A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landing now), #191 (Janus's re-check PASS at relay 590; lands next, then stacked batches are available), #140, #143, #157,
 #162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449).
 
-**B. Open PRs still needing something:** #166 (drop the pilot folder), #178 OT-133 (Jarvis's F3 re-check), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
+**B. Open PRs still needing something:** #166 (drop the pilot folder), #178 OT-133 (cleared: Jarvis's F3 re-check PASS, relay 606; needs its green run, then joins the landing order), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
 runs), #134, #150, #173, #115 (state to be checked).
 
 **C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (Chad's 572) and S4b, the #177
