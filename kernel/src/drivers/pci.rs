@@ -934,7 +934,11 @@ pub fn write_power_management_csr(dev: Device, value: u16) {
 /// Read a 16-bit config register of `dev` (the RTL8125 bind: COMMAND, PMCSR,
 /// PCIe Link Control; the HD Audio controller; the BE211 identity probe:
 /// COMMAND, subsystem). Feature-gated so builds without any are unchanged.
-#[cfg(any(feature = "rtl8125", feature = "audio-hda", feature = "iwl-be211-probe"))]
+#[cfg(any(
+    feature = "rtl8125",
+    feature = "audio-hda",
+    feature = "iwl-be211-probe"
+))]
 pub fn config_read16(dev: Device, offset: u8) -> u16 {
     config_read_u16(dev.bus, dev.device, dev.function, offset)
 }
