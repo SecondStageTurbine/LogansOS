@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use arthur_view_core::{Entry, Kind, VaultState, outcome};
-use neo_text::layout::draw_line;
+use neo_text::layout::{draw_line, measure};
 use neo_text::{Canvas, Font};
 
 use crate::blur::blur_region;
@@ -62,8 +62,8 @@ const RADIUS: usize = 14;
 const HALO_OUT: usize = 4;
 const FROST: u32 = 40;
 const VIBRANCY: u32 = 26;
-const DEEPEN_C: u32 = 120;
-const ROW_LIT_C: u32 = 92;
+const DEEPEN_C: u32 = 220;
+const ROW_LIT_C: u32 = 70;
 const HAIRLINE_C: u32 = 200;
 /// The mark before each row: a filled dot for a lend, a ring for a standing
 /// grant ("kept"), both this wide, this far in from the row's left.
@@ -539,11 +539,11 @@ fn mark_box(r: Rect) -> Rect {
     Rect::new(r.x + MARK_INSET, r.y + 13, MARK, MARK)
 }
 
-/// Paint the panel for `view` at `g` into `dst`, over `room` (the room's
-/// pixels, `room_stride` wide), clipped to `clip`. Pixels outside
-/// [`Geometry::frame`] are the room's, unchanged.
+/// The panel's pixels without its words: the room outside the frame, the
+/// panel, the selected row's light, the marks and hairlines. [`paint`]
+/// draws [`lines`] over it; the contrast KAT checks each line against it.
 #[allow(clippy::too_many_arguments)]
-pub fn paint(
+pub fn paint_ground(
     dst: &mut [u32],
     stride: usize,
     screen: Rect,
@@ -649,25 +649,96 @@ pub fn paint(
             dst[y * stride + x] = dither(out, x, y);
         }
     }
+}
+
+/// Paint the panel for `view` at `g` into `dst`, over `room` (the room's
+/// pixels, `room_stride` wide), clipped to `clip`. Pixels outside
+/// [`Geometry::frame`] are the room's, unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn paint(
+    dst: &mut [u32],
+    stride: usize,
+    screen: Rect,
+    room: &[u32],
+    room_stride: usize,
+    view: &View<'_>,
+    g: &Geometry,
+    clip: Rect,
+) {
+    paint_ground(dst, stride, screen, room, room_stride, view, g, clip);
+    let clip = clip.intersect(&screen);
+    let inside = g.panel.intersect(&clip);
+    if inside.is_empty() {
+        return;
+    }
     let Some(mut font) = Font::from_bytes(neo_text::fonts::INTER_REGULAR) else {
         return;
     };
     let Some(mut canvas) = Canvas::new(dst, screen.w, screen.h, stride) else {
         return;
     };
-    let inside = p.intersect(&clip);
-    if inside.is_empty() {
-        return;
-    }
     let clip_t = neo_text::Rect::new(
         inside.x as i32,
         inside.y as i32,
         inside.w as i32,
         inside.h as i32,
     );
+    for l in lines(view, g) {
+        draw_line(
+            &mut canvas,
+            &mut font,
+            l.px,
+            &l.text,
+            l.x,
+            l.base as i32,
+            l.color,
+            clip_t,
+        );
+    }
+}
+
+/// One line of words on the panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub px: f32,
+    pub text: String,
+    pub x: f32,
+    /// The baseline's row.
+    pub base: usize,
+    pub color: u32,
+}
+
+impl Line {
+    /// The box the line's ink can fall in: its measured width, from a full
+    /// em above the baseline to the descenders below it.
+    pub fn ink_box(&self) -> Rect {
+        let w = Font::from_bytes(neo_text::fonts::INTER_REGULAR)
+            .map_or(0.0, |f| measure(&f, self.px, &self.text));
+        let up = self.px as usize;
+        Rect::new(
+            self.x as usize,
+            self.base.saturating_sub(up),
+            w as usize + 2,
+            up + (self.px * 0.35) as usize + 1,
+        )
+    }
+}
+
+/// Every line of words on the panel for `view` at `g`, in drawing order:
+/// the one list [`paint`] draws and the contrast KAT checks.
+pub fn lines(view: &View<'_>, g: &Geometry) -> Vec<Line> {
+    let p = g.panel;
+    let slots = g.slots(view);
     let x0 = (p.x + PAD) as f32;
+    let mut out = Vec::new();
     let mut text = |px: f32, s: &str, x: f32, base: usize, color: u32| {
-        draw_line(&mut canvas, &mut font, px, s, x, base as i32, color, clip_t);
+        out.push(Line {
+            px,
+            text: String::from(s),
+            x,
+            base,
+            color,
+        });
     };
     text(TITLE_PX, TITLE, x0, p.y + TITLE_BASE, LABEL_PRIMARY);
     text(
@@ -730,4 +801,5 @@ pub fn paint(
         p.bottom() - HINT_FROM_FOOT,
         LABEL_SECONDARY,
     );
+    out
 }
