@@ -102,6 +102,66 @@ fn batch_assemble_is_deterministic() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The first stacked landing was void because the landing worktree signed its
+/// commits and the runner did not: same tree, different commit. The assembly
+/// gives the same commit under a configuration that signs every commit,
+/// appends a merge log, sets an encoding header and has a hook that edits the
+/// message.
+#[test]
+fn batch_assemble_ignores_the_local_git_configuration() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_repo("assemble-config");
+    fs::write(dir.join("base"), "base").unwrap();
+    git(&dir, &["add", "base"]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    let a = side_commit(&dir, &base, "a", "a");
+    let b = side_commit(&dir, &base, "b", "b");
+    let plain = assemble(&dir, &base, &[&a, &b]);
+
+    // A signer that always "succeeds" with a fixed signature block.
+    let tools = dir.join(".git").join("fake-tools");
+    fs::create_dir_all(tools.join("hooks")).unwrap();
+    let exe = |path: &Path, body: &str| {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let signer = tools.join("signer");
+    exe(
+        &signer,
+        "#!/bin/sh\ncat >/dev/null\nprintf '\\n[GNUPG:] SIG_CREATED D\\n' >&2\n\
+         printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+    );
+    exe(
+        &tools.join("hooks").join("prepare-commit-msg"),
+        "#!/bin/sh\necho 'added by a hook' >> \"$1\"\n",
+    );
+    for (key, value) in [
+        ("commit.gpgsign", "true"),
+        ("gpg.format", "openpgp"),
+        ("gpg.program", signer.to_str().unwrap()),
+        ("user.signingkey", "seat"),
+        ("merge.log", "true"),
+        ("i18n.commitEncoding", "ISO-8859-1"),
+        ("core.hooksPath", tools.join("hooks").to_str().unwrap()),
+    ] {
+        git(&dir, &["config", key, value]);
+    }
+
+    // The configuration does change an ordinary merge here: it is signed.
+    git(&dir, &["checkout", "-q", "--detach", &base]);
+    git(&dir, &["merge", "-q", "--no-ff", "-m", "ordinary", &a]);
+    let ordinary = git(&dir, &["cat-file", "commit", "HEAD"]);
+    assert!(ordinary.contains("gpgsig "), "{ordinary}");
+    assert!(ordinary.contains("added by a hook"), "{ordinary}");
+
+    let configured = assemble(&dir, &base, &[&a, &b]);
+    assert_eq!(plain, configured);
+    let tip = git(&dir, &["cat-file", "commit", &configured.1]);
+    assert!(!tip.contains("gpgsig "), "{tip}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Dexter #47 item 2.6: the revert takes the batch's own merges and nothing
 /// else. `main` here is: base, an unrelated PR's merge, the batch (members 1
 /// and 2), a second batch (member 1), a docs commit. Reverting the first

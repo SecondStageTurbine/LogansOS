@@ -3,8 +3,9 @@
 #
 # batch-assemble.sh — build an OT-58 batch tree (docs/THINK-2026-11-01-ot58-tiered-gate.md,
 # section 2.4): `main` at a fixed base, then each member's head merged in order
-# with `git merge --no-ff`, under a fixed committer, author and date. The same
-# inputs give the same tree, so every CI job of a batch tests one tree, and the
+# with `git merge --no-ff`, under a fixed committer, author and date, unsigned
+# and whatever the local git configuration says. The same inputs give the same
+# tree and the same commits, so every CI job of a batch tests one tree, and the
 # PM re-assembles it locally before landing and compares the hash.
 #
 # Usage:
@@ -48,12 +49,21 @@ export GIT_COMMITTER_EMAIL="batch@invalid"
 export GIT_AUTHOR_DATE="2000-01-01T00:00:00Z"
 export GIT_COMMITTER_DATE="2000-01-01T00:00:00Z"
 
+# Nothing in the local git configuration may reach the merge commits either: a
+# signature, an appended merge log, an encoding header or a hook's edit of the
+# message would each give a different commit for the same members. (The first
+# stacked landing was void for this: the landing worktree signed its commits,
+# the runner did not.)
+fixed=(-c commit.gpgsign=false -c merge.log=false -c i18n.commitEncoding=UTF-8
+  -c commit.cleanup=default -c core.hooksPath=/dev/null)
+
 git -c advice.detachedHead=false checkout --quiet --detach "$base"
 
 n=0
 for head in "$@"; do
   n=$((n + 1))
-  if ! git merge --quiet --no-ff --no-edit -m "batch: member ${n} ${head}" "$head" >/dev/null 2>&1; then
+  if ! git "${fixed[@]}" merge --quiet --no-ff --no-edit --no-gpg-sign --no-signoff --no-log --no-verify \
+    -m "batch: member ${n} ${head}" "$head" >/dev/null 2>&1; then
     echo "batch-assemble: member ${n} (${head}) does not merge cleanly onto the batch so far" >&2
     git merge --abort 2>/dev/null || git reset --quiet --hard
     exit 1
