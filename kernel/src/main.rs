@@ -35,6 +35,8 @@ compile_error!("integrated Arthur must render through its G1 surface, not frameb
 // test fixture or the Lenovo bring-up step. No image a user runs holds it.
 #[cfg(all(feature = "audio-playback-root", feature = "product"))]
 compile_error!("audio-playback-root (and audio-bringup) can't be built into the product image");
+#[cfg(all(feature = "audio-capture-root", feature = "product"))]
+compile_error!("audio-capture-root can't be built into the product image");
 
 extern crate alloc;
 
@@ -455,6 +457,7 @@ fn spawn_neo_init() -> i32 {
         feature = "mount-authority",
         feature = "power-cap",
         feature = "audio-playback-root",
+        feature = "audio-capture-root",
         feature = "neo-test-gpu-glass-slice6"
     )))]
     // Written as `&[][..]` (not `&[]`) to match the pre-C1.1 expression
@@ -478,7 +481,8 @@ fn spawn_neo_init() -> i32 {
             feature = "system-store",
             feature = "mount-authority",
             feature = "power-cap",
-            feature = "audio-playback-root"
+            feature = "audio-playback-root",
+            feature = "audio-capture-root"
         )
     ))]
     let inherited_vec: alloc::vec::Vec<process::InheritedHandle> = root_inherited_caps();
@@ -508,6 +512,7 @@ fn spawn_neo_init() -> i32 {
         feature = "mount-authority",
         feature = "power-cap",
         feature = "audio-playback-root",
+        feature = "audio-capture-root",
         feature = "neo-test-gpu-glass-slice6"
     ))]
     let inherited = &inherited_vec[..];
@@ -1188,7 +1193,8 @@ extern "C" fn _kernel_start() -> ! {
         feature = "system-store",
         feature = "mount-authority",
         feature = "power-cap",
-        feature = "audio-playback-root"
+        feature = "audio-playback-root",
+        feature = "audio-capture-root"
     )
 ))]
 #[allow(clippy::vec_init_then_push)]
@@ -1281,6 +1287,12 @@ pub(crate) fn root_inherited_caps() -> alloc::vec::Vec<sched::process::Inherited
     #[cfg(feature = "audio-playback-root")]
     caps.push(process::InheritedHandle {
         handle: process::root_audio_playback_cap(),
+        parent: None,
+    });
+    // OT-126 rung 3: the capture root, for neo-test capture fixtures only.
+    #[cfg(feature = "audio-capture-root")]
+    caps.push(process::InheritedHandle {
+        handle: process::root_audio_capture_cap(),
         parent: None,
     });
     caps

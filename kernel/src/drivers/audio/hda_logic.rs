@@ -76,6 +76,9 @@ pub mod reg {
     pub const SD_LPIB: usize = 0x04;
     /// Cyclic buffer length (32-bit).
     pub const SD_CBL: usize = 0x08;
+    /// FIFO size in bytes (16-bit, read-only): how far the link position
+    /// can run ahead of what has reached memory (rung 3 capture).
+    pub const SD_FIFOS: usize = 0x10;
     /// Last valid index (16-bit).
     pub const SD_LVI: usize = 0x0c;
     /// Stream format (16-bit).
@@ -272,6 +275,12 @@ impl Gcap {
         } else {
             None
         }
+    }
+
+    /// Descriptor index of input stream `n` (rung 3): input descriptors come
+    /// first.
+    pub const fn input_index(self, n: u8) -> Option<u8> {
+        if n < self.iss { Some(n) } else { None }
     }
 
     /// Descriptor index of output stream `n`. The first output descriptor
@@ -1298,4 +1307,40 @@ pub const fn snoop_byte(current: u8) -> u8 {
 /// Whether a readback shows snoop on.
 pub const fn snoop_is_on(readback: u8) -> bool {
     readback & !SNOOP_KEEP == SNOOP_ON
+}
+
+// --- capture positions (rung 3) --------------------------------------------------------------
+
+/// How many capture periods are finished and safe to copy, counted from
+/// period `next` (the first not yet taken) around a ring of `periods`
+/// periods of `period_bytes`.
+///
+/// The device's link position `lpib` is measured forward from the start of
+/// `next`; a period counts only once the position is past its end by the
+/// FIFO size (`fifos`), so every byte of it has reached memory. Measuring
+/// from `next` (not "lpib - fifos" around the ring) keeps a position just
+/// past a period's start, held back by the FIFO, from reading as nearly a
+/// whole lap done (QEMU, rung 3: at START, LPIB 0 counted three periods
+/// the device had not written; the canary caught it). The device can't be
+/// a lap ahead unseen: the service stops a stream whose pass came a lap
+/// late.
+pub const fn capture_done(
+    lpib: u32,
+    fifos: u32,
+    period_bytes: u32,
+    periods: u32,
+    next: u32,
+) -> u32 {
+    if period_bytes == 0 || periods == 0 || next >= periods {
+        return 0;
+    }
+    let Some(cbl) = period_bytes.checked_mul(periods) else {
+        return 0;
+    };
+    let start = next * period_bytes;
+    let ahead = (lpib % cbl + cbl - start) % cbl;
+    if ahead < fifos {
+        return 0;
+    }
+    (ahead - fifos) / period_bytes
 }

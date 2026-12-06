@@ -448,12 +448,25 @@ iwl-be211-probe = []
 # neo-test playback fixture pulls it (PM decision, 2026-12-05): no product
 # process gets audio authority in this rung.
 audio-playback-root = ["audio-hda"]
+# OT-126 rung 3: capture (the microphone) and its kernel-drawn indicator.
+# Default off; with it off the kernel is byte-identical to rung 2's.
+audio-capture = ["audio-hda"]
+# OT-126 rung 3: install the capture root into neo-init. Only neo-test
+# capture fixtures and `audio-bringup-capture` pull it; forbidden alongside
+# `product` (main.rs).
+audio-capture-root = ["audio-capture"]
 # OT-126 R2A, PM decision A (2026-12-05): the Lenovo bring-up image. The
 # playback root goes only to neo-init's fixed bring-up step (its
 # `audio-bringup` feature), which plays the R2 acceptance program and
 # closes the root before anything else starts. Forbidden alongside
 # `product` (main.rs compile_error!): no image a user runs holds the root.
 audio-bringup = ["audio-hda", "audio-playback-root", "fb-progress-console"]
+# OT-126 rung 3 (plan §7): the bring-up image for the Lenovo capture
+# acceptance. neo-init's bring-up step (`audio-bringup-capture`) also holds
+# the capture root: after the three plays it captures 2 s with the speaker
+# playing 1 kHz and 2 s quiet, prints measures only (no samples), then closes
+# both roots before anything else starts. Forbidden alongside `product`.
+audio-bringup-capture = ["audio-bringup", "audio-capture-root"]
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
 verbose-boot = []
@@ -1096,6 +1109,17 @@ neo-test-audio-hda-revoke = ["neo-test", "audio-hda", "vtd", "audio-playback-roo
 # OT-126 R2A: the bring-up step on QEMU (three repeats, then the root
 # closed); the kernel checks the counts and that the root is gone.
 neo-test-audio-hda-bringup = ["neo-test", "audio-bringup", "vtd"]
+# OT-126 rung 3: the bring-up step with its capture legs on QEMU (the path
+# only: QEMU's input is silence, D1); then both roots closed.
+neo-test-audio-hda-bringup-capture = ["neo-test", "audio-bringup-capture", "vtd"]
+# OT-126 rung 3: the capture cells. The fixture (`audio-capture-test`) reads
+# the microphone through the public calls; QEMU's input is digital silence
+# (its `none` backend), so the cells prove the path, the indicator and the
+# privacy rules, not the content (PM decision D1).
+neo-test-audio-hda-capture = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
+# The capture cap alone: START refused while the indicator isn't shown,
+# STOP's discard, and a revoke of the cap above a running stream.
+neo-test-audio-hda-capture-privacy = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail

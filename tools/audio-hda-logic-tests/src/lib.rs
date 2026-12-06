@@ -38,8 +38,27 @@ mod abi_logic;
 #[path = "../../../kernel/src/drivers/audio/codec_logic.rs"]
 mod codec_logic;
 
+#[allow(dead_code)]
+#[path = "../../../kernel/src/drivers/audio/indicator_logic.rs"]
+mod indicator_logic;
+
+/// The playback fixture's tables, which the capture measures correlate
+/// against (`crate::audio_fixture` in the file below).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_fixture.rs"]
+mod audio_fixture;
+
+/// Rung 3: the bring-up step's capture measures (its tests run here; libneo
+/// itself can't build host tests).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_measure.rs"]
+mod audio_measure;
+
 #[cfg(test)]
 mod abi_tests;
+
+#[cfg(test)]
+mod capture_tests;
 
 #[cfg(test)]
 mod codec_tests;

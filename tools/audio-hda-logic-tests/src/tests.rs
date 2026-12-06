@@ -1456,8 +1456,11 @@ fn no_image_a_user_runs_holds_the_playback_root() {
         };
         if deps.contains("\"audio-playback-root\"") || deps.contains("\"audio-bringup\"") {
             let name = name.trim();
+            // Rung 3 adds the capture variant of the same bring-up image.
             assert!(
-                name.starts_with("neo-test-audio-hda-") || name == "audio-bringup",
+                name.starts_with("neo-test-audio-hda-")
+                    || name == "audio-bringup"
+                    || name == "audio-bringup-capture",
                 "`{name}` pulls the playback root"
             );
         }

@@ -8,4 +8,8 @@ pub mod admit_logic;
 pub mod codec_logic;
 pub mod hda;
 pub mod hda_logic;
+#[cfg(feature = "audio-capture")]
+pub mod indicator;
+#[cfg(feature = "audio-capture")]
+pub mod indicator_logic;
 pub mod stream;
