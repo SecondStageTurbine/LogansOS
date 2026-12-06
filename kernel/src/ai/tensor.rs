@@ -165,6 +165,10 @@ pub(crate) struct HostTensorStorage {
     frame: PhysFrame<Size4KiB>,
     order: usize,
     len: usize,
+    /// OT-128 M1a: an exact block (its tail already returned): drop frees
+    /// exactly its retained prefix, never the whole `order`.
+    #[cfg(feature = "model-stream-load")]
+    exact: Option<crate::ai::model_region_logic::ExactBlock>,
 }
 
 enum TensorStorage {
@@ -454,6 +458,8 @@ impl HostTensorStorage {
             frame,
             order,
             len: data.len(),
+            #[cfg(feature = "model-stream-load")]
+            exact: None,
         };
         storage.copy_from(data);
         #[cfg(any(
@@ -489,7 +495,13 @@ impl HostTensorStorage {
         let Some(frame) = crate::mm::with_frame_alloc(|alloc| alloc.allocate_blocks(order)) else {
             return Err(TensorError::OutOfMemory);
         };
-        let storage = Self { frame, order, len };
+        let storage = Self {
+            frame,
+            order,
+            len,
+            #[cfg(feature = "model-stream-load")]
+            exact: None,
+        };
         storage.zero();
         #[cfg(any(
             feature = "neo-test-tensor-create-query-drop",
@@ -519,6 +531,29 @@ impl HostTensorStorage {
 
     pub(crate) const fn len(&self) -> usize {
         self.len
+    }
+
+    /// OT-128 M1a: take ownership of an exact block the model load claimed
+    /// (`mm::frame::claim_model_blocks`), whose tail is already back on the
+    /// free lists. `len` must fit the retained frames. The bytes are the
+    /// caller's to fill (the streamed read). Drop frees exactly the retained
+    /// prefix.
+    #[cfg(feature = "model-stream-load")]
+    #[cfg_attr(not(feature = "neo-test-model-stream-blocks"), allow(dead_code))] // M1c's loader
+    pub(crate) fn from_exact(
+        frame: PhysFrame<Size4KiB>,
+        plan: crate::ai::model_region_logic::ExactBlock,
+        len: usize,
+    ) -> Result<Self, TensorError> {
+        if len == 0 || len as u64 > plan.frames.saturating_mul(4096) {
+            return Err(TensorError::InvalidLength);
+        }
+        Ok(Self {
+            frame,
+            order: plan.order as usize,
+            len,
+            exact: Some(plan),
+        })
     }
 
     fn copy_from(&self, data: &[u8]) {
@@ -578,6 +613,11 @@ impl Drop for HostTensorStorage {
             feature = "neo-test-accel-tensor-sharing"
         ))]
         STORAGE_FREES.fetch_add(1, Ordering::AcqRel);
+        #[cfg(feature = "model-stream-load")]
+        if let Some(plan) = self.exact {
+            crate::mm::with_frame_alloc(|alloc| alloc.free_exact(self.frame, plan));
+            return;
+        }
         crate::mm::with_frame_alloc(|alloc| alloc.deallocate_blocks(self.frame, self.order));
     }
 }

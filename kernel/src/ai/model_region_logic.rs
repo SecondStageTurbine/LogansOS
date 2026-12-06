@@ -138,6 +138,9 @@ pub enum LoadRefusal {
     BelowFloor,
     /// No free block of a needed order (and none larger to split).
     Fragmented { index: usize, order: u32 },
+    /// The caller's ownership array is shorter than its plans: nothing is
+    /// claimed.
+    PlanMismatch,
 }
 
 /// The blocks that must stay available after a load: `count` blocks of at
@@ -465,6 +468,92 @@ mod tests {
                 assert!(left >= floor.count, "and keeps the floor");
             }
         }
+    }
+
+    /// Phase 2 of the concurrency discriminator (relay 610 F2): an ordinary
+    /// one-page allocation runs beside the two loads, funded by its own free
+    /// page so it never splits a load's block. In both builds it succeeds;
+    /// the split build still admits both loads and breaches the floor, and the
+    /// one-hold build admits exactly one and keeps it.
+    #[test]
+    fn an_ordinary_allocation_beside_the_loads() {
+        use std::sync::{Arc, Barrier, Mutex};
+        let floor = BlockFloor {
+            order: 16,
+            count: 1,
+        };
+        let plan = exact_block(65_536, 18).unwrap();
+        for split in [true, false] {
+            let mut start = Pool::<19> { free: [0; 19] };
+            start.free[16] = 2;
+            start.free[0] = 1;
+            let pool = Arc::new(Mutex::new(start));
+            let barrier = Arc::new(Barrier::new(3));
+            let loads: Vec<_> = (0..2)
+                .map(|_| {
+                    let (pool, barrier) = (pool.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        if split {
+                            let ok = {
+                                let p = pool.lock().unwrap();
+                                p.supply(16) >= 1 + floor.count
+                            };
+                            barrier.wait();
+                            if ok {
+                                pool.lock().unwrap().free[16] -= 1;
+                            }
+                            ok
+                        } else {
+                            barrier.wait();
+                            let mut p = pool.lock().unwrap();
+                            match p.claim(&[plan], floor) {
+                                Ok(()) => true,
+                                Err((_, claimed)) => {
+                                    p.release(&[plan][..claimed]);
+                                    false
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let ordinary = {
+                let (pool, barrier) = (pool.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut p = pool.lock().unwrap();
+                    // An order-0 allocation pops the smallest block that holds
+                    // it, as buddy does: the funded page.
+                    p.take_order(0)
+                })
+            };
+            let admitted = loads
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&a| a)
+                .count();
+            assert!(ordinary.join().unwrap(), "the ordinary allocation succeeds");
+            let p = pool.lock().unwrap();
+            assert_eq!(p.free[0], 0, "from its own page");
+            if split {
+                assert_eq!(admitted, 2, "the broken split admits both");
+                assert!(p.supply(16) < floor.count, "and breaches the floor");
+            } else {
+                assert_eq!(admitted, 1, "one hold admits one");
+                assert!(p.supply(16) >= floor.count, "and keeps the floor");
+            }
+        }
+    }
+
+    /// Jarvis's exact-free input: 3 frames take an order-2 block; the tail is
+    /// frame 3 (order 0) and the retained prefix frees as frames 0-1 (order 1)
+    /// and frame 2 (order 0). Freeing order 2 instead would free frame 3 twice.
+    #[test]
+    fn three_pages_of_order_two() {
+        let plan = exact_block(3, 18).unwrap();
+        assert_eq!(plan.order, 2);
+        assert_eq!(plan.tail().collect::<Vec<_>>(), vec![(3, 0)]);
+        assert_eq!(plan.prefix().collect::<Vec<_>>(), vec![(0, 1), (2, 0)]);
     }
 
     /// Qwen2.5-7B at Q8_0: the two vocabulary matrices are 579,059,712 bytes

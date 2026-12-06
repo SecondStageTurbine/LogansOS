@@ -1829,9 +1829,11 @@ fn copy_user_bytes(src: *const u8, len: usize) -> Result<alloc::vec::Vec<u8>, i6
     Ok(out)
 }
 
-/// The largest tensor's storage: one buddy block of `2^MAX_ORDER` pages. A
-/// tensor create or write longer than this is `EINVAL` before any copy.
-const MAX_TENSOR_BYTES: usize = (1usize << crate::mm::frame::MAX_ORDER) * 4096;
+/// The largest tensor's storage: one buddy block of `2^LEGACY_MAX_ORDER` pages.
+/// A tensor create or write longer than this is `EINVAL` before any copy.
+/// Pinned to the legacy order (OT-128 M1a): the model loader may allocate up
+/// to `MAX_ORDER`, but the public tensor ABI and its heap staging don't move.
+const MAX_TENSOR_BYTES: usize = (1usize << crate::mm::frame::LEGACY_MAX_ORDER) * 4096;
 
 #[cfg(any(
     feature = "real-lm",

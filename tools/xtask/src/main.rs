@@ -6101,6 +6101,13 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        name: "model_stream_blocks",
+        feature: "neo-test-model-stream-blocks",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "expect_pass_but_alloc_fail",
         feature: "neo-test-expect-pass-but-alloc-fail",
         user_feature: None,
@@ -19091,6 +19098,10 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // framebuffer — exceeding the 1.5B's proven ~4.35 GiB overhead margin.
         // Fits the runner-capacity floor (pre-flight RAM guard ≥32 GiB per shard).
         "arthur_real_brain_boot_3b" => "8192M",
+        // OT-128 M1a: the primary zone is cut at 3 GiB so the rest of the
+        // high region can be admitted as a zone holding two aligned 1 GiB
+        // blocks, the top one ending at the zone's end.
+        "model_stream_blocks" => "8192M",
         // OT-16 B3: the 725 MiB file is staged exactly in the 1 GiB heap, while
         // its 321 immutable tensors reserve 987 MiB after buddy power-of-two
         // rounding. QEMU's PCI hole splits a 4 GiB guest before both copies and

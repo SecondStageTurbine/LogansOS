@@ -121,6 +121,11 @@ pub fn init(pages: u64) -> Result<(), DmaFault> {
         covered = covered.checked_mul(2).ok_or(DmaFault::Overflow)?;
         order += 1;
     }
+    // OT-128 M1a: the arenas keep the legacy order cap (as before M1, when
+    // `allocate_blocks` refused anything larger).
+    if order > mm::frame::LEGACY_MAX_ORDER {
+        return Err(DmaFault::Overflow);
+    }
     let frame = mm::with_frame_alloc(|fa| fa.allocate_blocks(order)).ok_or(DmaFault::Overflow)?;
     let base = frame.start_address().as_u64();
     let len = covered.checked_mul(PAGE_SIZE).ok_or(DmaFault::Overflow)?;

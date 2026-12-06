@@ -47,7 +47,7 @@ pub(crate) mod inference_stack_logic;
 /// OT-61 C2.2 (A2, I-18): memory accounts, the per-content-process quota.
 #[cfg(feature = "mem-quota")]
 pub mod mem_account_logic;
-#[cfg(feature = "model-boot-module")]
+#[cfg(any(feature = "model-boot-module", feature = "model-stream-load"))]
 pub(crate) mod module_reclaim_logic;
 pub mod paging;
 pub mod pmap;
