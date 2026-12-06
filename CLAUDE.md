@@ -698,13 +698,41 @@ evidence: yes" for the batch tree. The merge report names:
 The PM's own `git show --stat` stays **per PR**.
 
 **Landing.**
-- **Before pushing**, the PM re-runs `scripts/batch-assemble.sh <base> <heads…>` locally and checks it prints the
-  report's tree. The assembly is deterministic (fixed author, committer and date), so it gives the same commit too.
+- **Before pushing**, the PM runs `scripts/batch-land-check.sh <lands on> <tree> <heads…>` (see stacked batches
+  below), which re-runs `scripts/batch-assemble.sh` locally and checks it gives the report's tree. The assembly is deterministic (fixed author, committer and date), so it gives the same commit too.
 - The PM then lands that commit, or the same merges in the same order, in **one push**.
 - If `main` moved past the base:
   - by docs only, the landing is fine when `git diff --quiet <batch tree> <landed main> -- . ':!Plans' ':!docs' ':!*.md'`
     holds;
   - by any code, re-batch.
+
+**Stacked batches: gate the queue in parallel, land it in order (PM-approved 2026-12-06).** The landing queue is
+serial only because each landing moves `main`. But a landing is `scripts/batch-assemble.sh`, which gives the same
+commit on every machine, so the commit `main` will be after the batches ahead have landed is known before they land.
+A batch can be gated on that commit while the batches ahead of it are still running.
+- **Dispatch:** `CI` on `main` with `tier: full`, `batch: "<this batch's PRs>"` and `stack: "<the batches ahead, in
+  landing order>"`. A shared batch in the stack is written with `+` (`7+9`). The plan builds the stack's commit
+  with `scripts/batch-stack.sh`, each batch ahead as its own landing.
+- **No rule is relaxed.** Each batch is still tested on exactly the tree `main` will have after it lands. Its
+  members still need their own green PR runs, a `full-alone` PR is still alone in its own batch, and an SMP-core PR
+  still gets its own AAG and cross-family lens. The stack's members are in the run's tree but are not its evidence:
+  each batch ahead has its own run.
+- **The report names the commit the batch lands on** ("lands on"). The run is merge evidence only if `main` is that
+  commit when the batch lands.
+- **Void and re-fire.** If a batch ahead is bounced, comes back with a new head, is dropped or is reordered, or other
+  code lands, `main` will never be that commit. Every run stacked on it is void: it tested a tree that will not
+  exist. Re-fire those runs on the new stack. A red run voids every run stacked on it the same way.
+- **Before every push, run `scripts/batch-land-check.sh <lands on> <tree> <heads…>`.** It lands (exit 0, and prints
+  the commit to push) only when `main` is the "lands on" commit, or is past it by `Plans/`, `docs/` and `*.md` only,
+  and the members still assemble to the run's tree. It says "not yet" (4) while batches ahead have not landed, and
+  "VOID" (3) when the stack changed. Use it for a batch that was not stacked too; its "lands on" is its base.
+- **What can't be stacked on.** A run is started by the workflow and plan that are on `main` at dispatch, not the
+  ones the stack will land. So the plan refuses a stack member that changes `.github/` or `scripts/batch-*.sh`: it
+  lands first, and the batches behind it are planned afterwards. The plan also refuses a batch whose members get a
+  different tier from the stack's `gate-plan` than from `main`'s.
+- **Cost.** Each run still takes its own job slots (12 for a full tier on 4 shards), so the account's limit on
+  running jobs sets how many stacked runs make progress at once. A bounce near the front voids the most runs: put
+  the PRs most likely to pass first.
 
 **Red batch.**
 - **A timeout is re-run once** before anyone bisects: each batch shard runs `--keep-going --rerun-timeouts`, so a

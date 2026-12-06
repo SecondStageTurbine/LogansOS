@@ -468,3 +468,30 @@ Commits and licenses were read from shallow clones (`git log -1`, the license fi
 | 2.7 a failed plan hides behind `tee` | The step runs under `bash -o pipefail` and writes the plan to a file first. |
 | 2.8 token scope | A top-level `permissions: contents: read`; only the plan job adds reads. |
 | Section 6 rows in CLAUDE.md | "At most 4 quick tiers" now matches section 3; the invariant is stated; a full-alone PR's merge evidence is its batch-of-one run. |
+
+## 11. Stacked batches (PM-approved 2026-12-06)
+
+Section 2.4 lands batches one after another, so a queue of `full-alone` PRs is serial: each waits for the one
+before it to land before its own batch of one can be planned. On 2026-12-05 about 20 open PRs were `full-alone`
+while a batch of one used 12 of the account's 40 job slots.
+
+**The change.** A landing is `scripts/batch-assemble.sh`, which is deterministic down to the commit. So the commit
+`main` will be after the batches ahead have landed can be built before they land (`scripts/batch-stack.sh`), and a
+batch can be gated on it at once (`stack` input). Every batch is still tested on exactly the tree `main` will have
+after it; what changes is when the run starts.
+
+**What keeps it honest.**
+- The report names the commit the batch lands on. `scripts/batch-land-check.sh` lands a batch only if `main` is that
+  commit (or past it by docs only) and the members still give the run's tree.
+- If the stack changes (a bounce, a new head, a drop, a reorder, other code), `main` will never be that commit and
+  every run stacked on it is void and re-fired. The host test `a_stacked_run_is_void_when_its_stack_changes` holds
+  each case.
+- A run is started by the workflow and plan on `main` at dispatch. The plan therefore refuses to stack on a PR that
+  changes `.github/` or `scripts/batch-*.sh`, and refuses a batch whose tier differs under the stack's `gate-plan`.
+- The plan checks that merging every head in one pass (what the jobs do) gives the same tree as landing batch by
+  batch.
+
+**Prior art.** This is the speculative merge queue: Zuul's dependent pipeline, bors, and GitHub's merge queue all
+test a change on top of the changes queued ahead of it and throw the result away when one of those fails. Named
+from memory for the design only. No code was taken, and their licences and commit dates were not checked, because
+this build's session could read only this repository.
