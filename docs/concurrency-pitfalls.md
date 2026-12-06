@@ -4920,3 +4920,24 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `persist-logic-tests` `the_classifier`.
 - **Source.** `docs/THINK-2026-11-10-ot100-usb-persistence.md` §4.2 and §5.1 ("new seam, no CP entry yet"), Dexter's
   relay 385 F2, and Chad's relay 411 on #110 (`Plans/RETURN-2026-11-12-pr110-review-chad.md`, F1 to F3).
+
+### CP-114 — A capability census counted against the bootloader's CPU list, with a per-call fallback while undecided
+
+- **Trap.** A census that decides a per-CPU capability (CP-79's guard) is published against the number of CPUs the
+  bootloader *listed*, not the number that came up. On a degraded boot (an AP rejected by the FPU save policy, or one
+  past its ready deadline) the listed count is never reached, so the census stays undecided for the whole boot. If
+  undecided means "each call checks the CPU it is on", the CP-79 hazard is back: a thread passes the check on one CPU
+  and is moved, mid-kernel, to a CPU without the feature, where a late-starting AP can still enter the scheduler.
+  The opposite fix, "undecided means scalar", is safe but drops a degraded machine's healthy CPUs to scalar for good.
+- **Where it applies.** The AVX2 census (`ops::qk_matmul::AVX2_CENSUS`, published in `main.rs`) and, once C1 lands,
+  the AVX-VNNI census; any future per-CPU capability census.
+- **Guard (OT-128, `docs/NOTE-2026-12-06-avx2-census-degraded-boot.md`).**
+  - Publish against the CPUs that came up (`smp::cpus_up()`: the BSP plus `APS_READY`); each CPU reports before it
+    signals ready, so `reported >= cpus_up` decides.
+  - A CPU that comes up after a published "yes" must agree before it runs threads: `report_or_refuse` refuses a "no"
+    CPU without changing the decision, and `enable_sse` keeps it offline.
+  - In the kernel, undecided means scalar: no call decides for itself.
+- **Discriminator.** `ai-ops-tests` `avx2_census_degraded_boot_rules` (a rejected AP, an AP that reported but missed
+  the deadline, late yes and no joiners) and `avx2_census_late_join_races_publish` (a "no" joiner racing the publisher
+  is never admitted under "yes"). The boot breadcrumb `ai: matmul avx2=… (census: n/m cpus reported)` shows the count
+  used.

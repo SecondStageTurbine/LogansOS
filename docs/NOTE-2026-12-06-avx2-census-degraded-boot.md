@@ -45,6 +45,20 @@ run the published kernels. On a healthy boot: identical to today.
 - Kill-switch: the feature that gates the census (`phase9-quantized-matmul` / `phase9-real-quant`) is unchanged; with
   the AVX2 kernel feature off nothing here is compiled.
 
+## Pitfall bank (`docs/concurrency-pitfalls.md`)
+
+This branch has no PR yet (landing mode), so the table lives here and moves into the PR body when one is opened.
+
+| Class | This change | Discriminator |
+|---|---|---|
+| CP-79 (a per-CPU capability decided once) | **Guards** it further: the census now always decides, and no call decides for itself in the kernel | `avx2_census_degraded_boot_rules`; boot line `avx2=Yes (4/4)` at `-smp 4` |
+| CP-114 (new: census counted against the bootloader's list, per-call fallback) | **Guards** it (this change; entry added to the bank) | the two new census tests |
+| CP-17 / CP-8 (publication before ready) | **Guards**: a CPU reports before it signals ready, and a CPU joining after publication is checked against it before it runs threads | `avx2_census_late_join_races_publish` |
+| CP-11 (wrong atomic ordering) | **Guards**: `report_or_refuse` and `publish` are `fetch_update` on one word with AcqRel/Acquire, as before | relay 567 item 7 checked the same word |
+| CP-13 (torn multi-word read) | **N-A**: the decision, veto and count are one `AtomicU64` | — |
+| CP-29 / CP-27 (AP bring-up and per-CPU init) | **Leaves** the serialized bring-up unchanged; the refusal runs in `enable_sse` before the AP touches shared scheduler state, on the same path as an FPU-policy rejection | `threaded_matmul_parity` boots 4 CPUs (local QEMU) |
+| CP-80 (a deadline counted in spins) | **Leaves**: the ready deadline is unchanged; this change only stops a missed deadline from holding the census open | the degraded-boot test |
+
 ## Gate and review
 
 It touches SMP bring-up (`smp.rs`, `ap_entry`) and the AVX2 dispatch, so it is **full-alone**, with the cross-family
