@@ -1697,10 +1697,12 @@ fn a_paste_while_another_app_adds_a_file_says_the_folder_changed() {
     files.fs_mut().ext_file("/docs/b.txt", b"b");
     files.handle(Input::Paste);
     // The reopened listing isn't the last one plus the paste: the folder
-    // changed beyond Files' own create. "Pasted." is kept (the paste did
-    // land), and the new file is listed.
-    assert_eq!(note(&files), Some(Msg::FilesPasted));
+    // changed beyond Files' own create, and that is what the note says
+    // (Janus, relay 591). The paste did land: its copy is listed and holds
+    // the source's bytes, next to the other app's file.
+    assert_eq!(note(&files), Some(Msg::FilesFolderChanged));
     assert_eq!(names(&files), ["a.txt", "b.txt", "src.txt"]);
+    assert_eq!(files.fs().bytes("/docs/src.txt"), Some(&b"copy me"[..]));
     // The next refresh is current and silent.
     files.handle(Input::Refresh);
     assert_eq!(note(&files), None);
@@ -1766,4 +1768,20 @@ fn a_different_folder_at_the_same_path_says_the_folder_changed() {
     assert_eq!(note(&files), Some(Msg::FilesFolderChanged));
     assert_eq!(files.path(), p("docs"));
     assert_eq!(names(&files), ["other.txt"]);
+}
+
+#[test]
+fn a_failed_paste_keeps_its_error_over_a_folder_change() {
+    let mut files = in_docs();
+    // The paste's replace fails (no room), and another app adds a file.
+    files.fs_mut().ext_file("/docs/b.txt", b"b");
+    files.fs_mut().fail_next(Op::Replace, FsError::Invalid);
+    files.handle(Input::Paste);
+    // The error says what the user's own paste did not do; it stays. The
+    // listing is still the folder as it is now, the empty copy removed.
+    assert_eq!(note(&files), Some(Msg::FilesErrNoSpace));
+    assert_eq!(names(&files), ["a.txt", "b.txt"]);
+    // The next refresh is current and silent.
+    files.handle(Input::Refresh);
+    assert_eq!(note(&files), None);
 }

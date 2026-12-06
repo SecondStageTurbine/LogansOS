@@ -334,9 +334,19 @@ impl<F: Fs> Files<F> {
                 let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
                 // Silent only when Files' own creates explain the stale
                 // listing and the folder holds exactly what they predict.
+                // Otherwise the change is said, over a success note (a paste
+                // that landed while another app changed the folder is
+                // listed, and the change is what the user can't otherwise
+                // see: Janus, relay 591). An error note stays: it says what
+                // the user's own operation did not do.
                 let own = !self.created.is_empty()
                     && crate::fs::same_after_own_creates(&self.listed, &self.created, &names);
-                if !own && self.note.is_none() {
+                if !own
+                    && matches!(
+                        self.note.as_ref().map(|n| n.msg),
+                        None | Some(Msg::FilesPasted)
+                    )
+                {
                     self.note = Some(Note::of(Msg::FilesFolderChanged));
                 }
                 entries
