@@ -1776,6 +1776,11 @@ fn a_failed_paste_keeps_its_error_over_a_folder_change() {
     // The paste's replace fails (no room), and another app adds a file.
     files.fs_mut().ext_file("/docs/b.txt", b"b");
     files.fs_mut().fail_next(Op::Replace, FsError::Invalid);
+    // The cleanup's unlink, through the handle, makes it current again (the
+    // fake absorbs the outside change then, as F0's reload does), so a
+    // stale first readdir is injected: the listing takes the reopen path
+    // and its note rule (Janus, relay 602).
+    files.fs_mut().fail_next(Op::Readdir, FsError::Stale);
     files.handle(Input::Paste);
     // The error says what the user's own paste did not do; it stays. The
     // listing is still the folder as it is now, the empty copy removed.
