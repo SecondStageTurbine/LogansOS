@@ -15,7 +15,7 @@ use arthur_view_core::confirm::{Act, ConfirmView, Field, Reason, Source};
 
 use crate::confirm_panel::{
     Button, CANCEL, CONFIRM, Geometry, HINTS, MAX_SAID, NOT_SHOWN, Outcome, PanelKey, View,
-    done_line, fit, key, paint, source_words,
+    done_line, fit, key, lines, paint, paint_ground, source_words,
 };
 use crate::contrast::ratio;
 use crate::layout::Rect;
@@ -555,4 +555,89 @@ fn reduce_transparency_damage_repaint_equals_a_full_paint() {
     let mut dst = painted_in(&view(&c, Button::Cancel), &g, &busy, &[SCREEN]);
     paint(&mut dst, W, SCREEN, &busy, W, &v, &g, g.focus_damage());
     assert!(dst == full, "focus repaint differs");
+}
+
+/// Every line of words, in both materials, over a white, a black and the
+/// busy room, for each focus, each reason and the "can't show it all" form:
+/// the ground under the line's whole ink box (the panel with its buttons,
+/// outlines and hairlines, without the words) is at least 4.5:1 from the
+/// line's colour at every pixel.
+#[test]
+fn every_text_pixel_background_meets_4_5_to_1() {
+    let rooms: [(&str, Vec<u32>); 3] = [
+        ("white", vec![0x00FF_FFFF; W * H]),
+        ("black", vec![0; W * H]),
+        ("busy", room()),
+    ];
+    let hidden = ConfirmView::for_fields(
+        Act::Pay,
+        vec![
+            field("amount", Some("40.00 USD"), "45.00 USD"),
+            field("payee", Some("Ada"), "Bob"),
+            field("item", Some("invoice 1"), "invoice 2"),
+            field("date", Some("today"), "tomorrow"),
+        ],
+    )
+    .unwrap();
+    let confirms = [
+        ("mismatch", pay_mismatch()),
+        ("not named", pay_with(Reason::NotNamed)),
+        ("from a page", pay_with(Reason::NotFromOwner(Source::Page))),
+        ("too much to show", hidden),
+    ];
+    for (room_name, room) in &rooms {
+        for (name, c) in &confirms {
+            for focus in [Button::Cancel, Button::Confirm] {
+                let v = view(c, focus);
+                for mode in [Material::Glass, Material::ReduceTransparency] {
+                    let g = geometry().with_mode(mode);
+                    let mut ground = vec![0u32; W * H];
+                    paint_ground(&mut ground, W, SCREEN, room, W, &v, &g, SCREEN);
+                    for l in lines(&v, &g) {
+                        let b = l.ink_box().intersect(&g.panel);
+                        assert!(!b.is_empty(), "{name}: `{}` has no box", l.text);
+                        let mut worst = f64::INFINITY;
+                        for y in b.y..b.bottom() {
+                            for x in b.x..b.right() {
+                                worst = worst.min(ratio(l.color, ground[y * W + x]));
+                            }
+                        }
+                        assert!(
+                            worst >= 4.5,
+                            "{room_name} room, {name}, {focus:?}, {mode:?}: `{}` at {worst:.2}:1",
+                            l.text
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `paint` is `paint_ground` with `lines` drawn over it: the lines are the
+/// words the panel shows (the KAT above checks the right list).
+#[test]
+fn the_lines_are_what_paint_draws() {
+    let c = pay_mismatch();
+    let v = view(&c, Button::Cancel);
+    let g = geometry();
+    let busy = room();
+    let mut ground = busy.clone();
+    paint_ground(&mut ground, W, SCREEN, &busy, W, &v, &g, SCREEN);
+    let full = painted(&v, &[SCREEN]);
+    let ls = lines(&v, &g);
+    assert!(ls.iter().any(|l| l.text == CANCEL));
+    assert!(ls.iter().any(|l| l.text == CONFIRM));
+    assert!(ls.iter().any(|l| l.text == HINTS));
+    for y in 0..H {
+        for x in 0..W {
+            let k = y * W + x;
+            if full[k] != ground[k] {
+                assert!(
+                    ls.iter().any(|l| l.ink_box().contains(x, y)),
+                    "({x},{y}) is ink outside every line's box"
+                );
+            }
+        }
+    }
 }
