@@ -12,7 +12,8 @@ mod tests {
     use super::model_logic::{
         LayerKind, ModelFormatError, NEOM_CONFIG_LAYER_COUNT_OFF, NEOM_CONFIG_RMS_NORM_EPS_OFF,
         NEOM_CONFIG_ROPE_DIMENSION_COUNT_OFF, NEOM_CONFIG_ROPE_THETA_OFF, NEOM_MAX_FILE_SIZE,
-        NeomDtype, neom_total_size_hint, neom_weight_blob_off, resolve_schedule, validate_neom,
+        NEOM_STREAMED_MAX_FILE_SIZE, NeomDtype, neom_cap, neom_total_size_hint,
+        neom_total_size_hint_capped, neom_weight_blob_off, resolve_schedule, validate_neom,
         validate_neom_tables,
     };
 
@@ -36,6 +37,41 @@ mod tests {
         assert_eq!(parsed.header.input_count, 1);
         assert_eq!(parsed.header.output_count, 1);
         assert_eq!(parsed.value_count, 3);
+    }
+
+    /// OT-128 M1d: with the streamed load off the cap is exactly 2 GiB, so
+    /// Jarvis's header (`total_size = 2 GiB + 4096`) is still refused; with it
+    /// on, the same header passes the size check.
+    #[test]
+    fn the_cap_boundary_with_the_feature_off_and_on() {
+        assert_eq!(neom_cap(false), NEOM_MAX_FILE_SIZE);
+        assert_eq!(neom_cap(false), 2 * 1024 * 1024 * 1024);
+        assert_eq!(neom_cap(true), NEOM_STREAMED_MAX_FILE_SIZE);
+        let mut header = valid_neom()[..96].to_vec();
+        let over = (2u64 << 30) + 4096;
+        put_u64(&mut header, HEADER_OFF + 88, over);
+        assert_eq!(
+            neom_total_size_hint(&header),
+            Err(ModelFormatError::InvalidHeader)
+        );
+        assert_eq!(
+            neom_total_size_hint_capped(&header, neom_cap(false)),
+            Err(ModelFormatError::InvalidHeader)
+        );
+        assert_eq!(
+            neom_total_size_hint_capped(&header, neom_cap(true)),
+            Ok(over as usize)
+        );
+        put_u64(&mut header, HEADER_OFF + 88, 2u64 << 30);
+        assert_eq!(
+            neom_total_size_hint_capped(&header, neom_cap(false)),
+            Ok(2usize << 30),
+            "exactly 2 GiB is still allowed"
+        );
+        assert_eq!(
+            neom_weight_blob_off(&header, over, neom_cap(false)),
+            Err(ModelFormatError::InvalidHeader)
+        );
     }
 
     /// OT-128 M1c: the streamed load validates from the bytes before the
