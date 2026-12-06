@@ -315,6 +315,32 @@ layer if it differs from today's base. **The PR lists every capture hash it reba
 old and new hash, and the reason (a second window on screen, a title strip). Any capture that changes with
 the feature off is a failure, not a rebaseline.
 
+**As built: the rebaselined-hash list is empty.**
+
+*Feature off.* All 50 `desktop_*` scenarios were swept without `atrium-windows`, at the step-6 head `663bde923`
+and at the base `85f9810fe`, with both runs local under QEMU:
+- all 50 pass on both runs, and the sweep writes 56 captures;
+- 55 of the 56 sha256 values are identical;
+- the odd one was `desktop_apps_grab_boot.ppm`, which differed once at the head (`44492435…` against `ba11d79e…`).
+  Four reruns (two at the base, two at the head) all gave `ba11d79e…`, so the head commit doesn't change it. The one
+  differing frame was a capture-timing variance. Its file was overwritten before it could be diffed, so the
+  differing pixels are unknown.
+
+*Feature on.* No existing capture changes. The existing scenarios don't build `atrium-windows`, and no scenario
+pins a whole-frame hash. The captures under the feature are all new, so none has an earlier hash to replace. Each
+is checked by its logs and, where the leg asks for it, an FNV over a client rect:
+- `desktop_windows_two_boot`;
+- `desktop_windows_raise_boot`;
+- `desktop_windows_move_boot` and `_end`;
+- `desktop_windows_minimise_boot`, `_restored` and `_end`;
+- `desktop_windows_perf_boot`;
+- `desktop_windows_oracle_boot` and `_end`;
+- `desktop_windows_drag_death_boot`;
+- `desktop_windows_arthur_hang_boot`.
+
+`login_windows_lock` checks its serial log only. Image A doesn't turn the feature on in this branch, so no product
+capture changes either.
+
 ### 3.5 Moving windows by the title band, in A1b
 
 The rung table puts move and resize "per window" in A1c. A1b needs **move** anyway: two windows of the same size, one
