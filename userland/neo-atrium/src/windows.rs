@@ -558,6 +558,27 @@ impl Windows {
     }
 }
 
+/// The frost for every window (§3.3): the backdrop blurred once, over the
+/// whole screen. A window's frost at `(x, y)` is this plane's `at(x, y)`.
+///
+/// It equals the per-frame blur the scene makes today (`blur_region` over
+/// the frame), pixel for pixel: that blur sources [`BLUR_MARGIN`] = 3 ×
+/// [`BLUR_RADIUS`] pixels around its box, which is exactly the reach of
+/// three box passes of [`BLUR_RADIUS`] per axis, and both clamp at the
+/// screen's edge. So a window's frost is the same wherever it is cut from,
+/// and a move needs no blur. The KAT
+/// `the_screen_frost_equals_the_per_frame_blur_everywhere` holds this.
+///
+/// [`BLUR_MARGIN`]: crate::blur::BLUR_MARGIN
+/// [`BLUR_RADIUS`]: crate::blur::BLUR_RADIUS
+pub fn screen_frost(
+    source: impl Fn(usize, usize) -> [u32; 3],
+    screen_w: usize,
+    screen_h: usize,
+) -> crate::blur::Blurred {
+    crate::blur::blur_region(source, screen_w, screen_h, (0, 0, screen_w, screen_h))
+}
+
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;
