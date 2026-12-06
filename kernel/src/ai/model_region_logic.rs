@@ -116,6 +116,50 @@ impl Iterator for BlockOrders {
     }
 }
 
+/// The shape facts the reserve depends on (from the model's config).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ReserveShape {
+    pub layers: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub hidden: u64,
+    pub ffn: u64,
+    pub vocab: u64,
+    /// The context the KV cache is sized for.
+    pub context: u64,
+    /// Prompt tokens per prefill chunk (`decode_logic::PREFILL_CHUNK`).
+    pub chunk: u64,
+}
+
+/// Bytes the model needs besides its weights, all f32: the KV cache (K and V,
+/// every layer, the whole context), one token's logits, and a prefill chunk's
+/// activations (its rows of hidden plus the FFN's gate, up and SwiGLU).
+/// `None` if any product overflows (a shape no real model has).
+pub fn working_bytes(shape: ReserveShape) -> Option<u64> {
+    let f32_bytes = 4u64;
+    let kv = shape
+        .layers
+        .checked_mul(shape.context)?
+        .checked_mul(shape.kv_heads)?
+        .checked_mul(shape.head_dim)?
+        .checked_mul(2)?
+        .checked_mul(f32_bytes)?;
+    let logits = shape.vocab.checked_mul(f32_bytes)?;
+    let per_row = shape
+        .hidden
+        .checked_mul(2)?
+        .checked_add(shape.ffn.checked_mul(3)?)?;
+    let activations = shape.chunk.checked_mul(per_row)?.checked_mul(f32_bytes)?;
+    kv.checked_add(logits)?.checked_add(activations)
+}
+
+/// The frames a load must leave free: the model's working memory plus the
+/// governance floor (`floor_frames`, the I-2 reclaim backstop and whatever the
+/// rest of the kernel keeps). `None` on overflow; the caller refuses the load.
+pub fn reserve_frames(shape: ReserveShape, floor_frames: u64) -> Option<u64> {
+    frames_for(working_bytes(shape)?).checked_add(floor_frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +243,61 @@ mod tests {
                 available_frames: 0
             })
         ));
+    }
+
+    /// Qwen2.5-7B's shape (28 layers, 4 KV heads of 128, hidden 3584, FFN
+    /// 18944, vocab 152064) at a 4096-token context: the KV cache is
+    /// 28 * 4096 * 4 * 128 * 2 * 4 = 469,762,048 bytes (448 MiB).
+    #[test]
+    fn the_7b_working_set_by_hand() {
+        let shape = ReserveShape {
+            layers: 28,
+            kv_heads: 4,
+            head_dim: 128,
+            hidden: 3584,
+            ffn: 18944,
+            vocab: 152_064,
+            context: 4096,
+            chunk: 64,
+        };
+        let kv = 469_762_048u64;
+        let logits = 152_064 * 4;
+        let activations = 64 * (2 * 3584 + 3 * 18944) * 4;
+        assert_eq!(working_bytes(shape), Some(kv + logits + activations));
+        assert_eq!(
+            reserve_frames(shape, 1000),
+            Some(frames_for(kv + logits + activations) + 1000)
+        );
+        // With the weights, it still fits 30 GB free with a 2 GiB floor.
+        let reserve = reserve_frames(shape, frames_for(2 * GIB)).unwrap();
+        assert!(
+            admit(
+                7_620_000_000,
+                7_620_000_000,
+                frames_for(30 * GIB),
+                reserve,
+                64 * GIB
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_absurd_shape_overflows_to_none() {
+        let shape = ReserveShape {
+            layers: u64::MAX,
+            kv_heads: 2,
+            head_dim: 2,
+            hidden: 1,
+            ffn: 1,
+            vocab: 1,
+            context: 2,
+            chunk: 1,
+        };
+        assert_eq!(working_bytes(shape), None);
+        assert_eq!(reserve_frames(shape, 0), None);
+        let fine = ReserveShape { layers: 1, ..shape };
+        assert_eq!(reserve_frames(fine, u64::MAX), None, "floor overflow");
     }
 
     #[test]
