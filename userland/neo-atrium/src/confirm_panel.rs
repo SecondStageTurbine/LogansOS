@@ -53,7 +53,11 @@ const DIM: u32 = 0x0006_0910;
 const DIM_C: u32 = 150;
 const FROST: u32 = 40;
 const VIBRANCY: u32 = 26;
-const DEEPEN_C: u32 = 132;
+/// A scrim under the panel's footprint only, over the dimmed room: the
+/// blur samples the room dimmed further toward DIM, so the glass keeps the
+/// room's colour while every word clears 4.5:1.
+const SCRIM_C: u32 = 20;
+const DEEPEN_C: u32 = 120;
 const HAIRLINE_C: u32 = 200;
 /// The focused button's fill, and the other's.
 const FOCUS_C: u32 = 150;
@@ -473,7 +477,7 @@ pub fn paint_ground(
     let opaque = g.mode == Mode::ReduceTransparency;
     let blurred = (!glassed.is_empty() && !opaque).then(|| {
         blur_region(
-            dimmed,
+            |x, y| mix(widen(DIM), dimmed(x, y), SCRIM_C),
             screen.w,
             screen.h,
             (glassed.x, glassed.y, glassed.w, glassed.h),
