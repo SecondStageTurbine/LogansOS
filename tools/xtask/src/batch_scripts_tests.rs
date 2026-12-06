@@ -406,7 +406,8 @@ impl Runs {
             r#"#!/usr/bin/env bash
 a="$*"
 case "$a" in
-  *"/jobs"*) id="${a#*actions/runs/}"; echo "${id%%/*}" ;;
+  *"/jobs"*) id="${a#*actions/runs/}"; id="${id%%/*}"; n="${a#*/attempts/}"; n="${n%%/*}"
+    cat "$FAKE_GH/job-${id}-${n}" 2>/dev/null || echo "$id" ;;
   *"check-runs/"*) id="${a#*check-runs/}"; cat "$FAKE_GH/record-${id%%/*}" 2>/dev/null ;;
   *"actions/runs/"*) id="${a#*actions/runs/}"; cat "$FAKE_GH/run-${id%% *}" 2>/dev/null || exit 1 ;;
 esac
@@ -462,6 +463,17 @@ esac
         .unwrap();
     }
 
+    /// The plan job of one attempt of a run gets its own id, as on GitHub,
+    /// where a job copied into a later attempt has a new id and no notices.
+    fn plan_job(&self, id: u32, attempt: u32, job: u32, record: Option<&str>) {
+        fs::write(
+            self.dir.join(format!("job-{id}-{attempt}")),
+            format!("{job}\n"),
+        )
+        .unwrap();
+        fs::write(self.dir.join(format!("record-{job}")), record.unwrap_or("")).unwrap();
+    }
+
     fn forget(&self, id: u32) {
         let _ = fs::remove_file(self.dir.join(format!("run-{id}")));
     }
@@ -515,6 +527,58 @@ const VOID: i32 = 3;
 const NOT_YET: i32 = 4;
 const NOT_GREEN: i32 = 5;
 const NO_RECORD: i32 = 6;
+
+/// Re-running a batch's failed jobs gives the run a second attempt. Its plan
+/// job did not run again: GitHub lists a copy with a new id and no notices
+/// (run 47635460766). The record is still read, from the first attempt's plan
+/// job, so the batch can land; and the run now reports attempt 2, so a run
+/// stacked on its first attempt is still void.
+#[test]
+fn a_run_with_only_its_failed_jobs_re_run_keeps_its_record() {
+    let (dir, base) = repo_with_base("rerun");
+    let a = commit_on(&dir, &base, "a", "a.rs");
+    let b = commit_on(&dir, &base, "b", "b.rs");
+    let (a_tree, a_commit) = assemble(&dir, &base, &[&a]);
+    let (b_tree, _) = assemble(&dir, &a_commit, &[&b]);
+    let runs = Runs::new(&dir, &base);
+
+    runs.run(7, "success", 2, "", "", &base, &format!("1:{a}"), &a_tree);
+    let record = fs::read_to_string(runs.dir.join("record-7")).unwrap();
+    fs::remove_file(runs.dir.join("record-7")).unwrap();
+    runs.plan_job(7, 1, 71, Some(&record));
+    runs.plan_job(7, 2, 72, None);
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), a_commit);
+
+    // Without a record on any attempt there is still nothing to land.
+    runs.plan_job(7, 1, 71, None);
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, NO_RECORD, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+
+    // A batch stacked on attempt 1 of that run is void; re-fired on attempt 2
+    // it lands.
+    let stacked = |id: u32, on: &str| {
+        runs.run(
+            id,
+            "success",
+            1,
+            &format!("1:{a}"),
+            on,
+            &a_commit,
+            &format!("2:{b}"),
+            &b_tree,
+        );
+    };
+    stacked(8, "7.1");
+    let (code, out) = runs.land(8, &a_commit);
+    assert_eq!(code, VOID, "{out}");
+    stacked(9, "7.2");
+    let (code, out) = runs.land(9, &a_commit);
+    assert_eq!(code, LAND, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
 
 /// OT-58 stacked batches, the void-and-refire rule in the middle of a stack
 /// (Janus, relay 576, items 4 and 5). A, B and C are stacked: B's run is on

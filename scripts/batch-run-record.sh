@@ -48,6 +48,10 @@ if ! meta="$(gh api "repos/${REPO}/actions/runs/${run}" \
   exit 6
 fi
 IFS=$'\t' read -r status conclusion event branch sha attempt path <<<"$meta"
+if ! grep -qx '[1-9][0-9]*' <<<"$attempt"; then
+  echo "batch-run-record: run ${run}: bad attempt number" >&2
+  exit 6
+fi
 if [[ "$event" != workflow_dispatch || "$branch" != main || "$path" != .github/workflows/ci.yml ]]; then
   echo "batch-run-record: run ${run} is not a CI dispatch on main (${event} on ${branch}, ${path})" >&2
   exit 6
@@ -57,13 +61,22 @@ if ! git merge-base --is-ancestor "$sha" "$main_ref" 2>/dev/null; then
   exit 6
 fi
 
-job="$(gh api "repos/${REPO}/actions/runs/${run}/jobs?per_page=100" \
-  --jq '.jobs[] | select(.name == "Nightly Skip Check") | .id' 2>/dev/null | head -n 1 || true)"
+# The record is on the plan job of the newest attempt in which that job ran.
+# Re-running only the failed jobs gives the run a new attempt whose plan job
+# is a copy of the old one, with a new id and no notices, so look back through
+# the attempts. (`attempt=` below stays the run's current attempt: a run that
+# was run again in any way still voids the runs stacked on its earlier one.)
 record=""
-if [[ -n "$job" ]]; then
-  record="$(gh api "repos/${REPO}/check-runs/${job}/annotations?per_page=100" \
-    --jq '.[] | select(.title == "batch-record") | .message' 2>/dev/null | head -n 1 || true)"
-fi
+n="$attempt"
+while [[ -z "$record" && "$n" -ge 1 ]]; do
+  job="$(gh api "repos/${REPO}/actions/runs/${run}/attempts/${n}/jobs?per_page=100" \
+    --jq '.jobs[] | select(.name == "Nightly Skip Check") | .id' 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$job" ]]; then
+    record="$(gh api "repos/${REPO}/check-runs/${job}/annotations?per_page=100" \
+      --jq '.[] | select(.title == "batch-record") | .message' 2>/dev/null | grep '^v1|' | head -n 1 || true)"
+  fi
+  n=$((n - 1))
+done
 if [[ "$record" != "v1|"* ]]; then
   echo "batch-run-record: run ${run} has no batch record (not a batch, a bisect leg, or its plan job has not finished)" >&2
   exit 6
