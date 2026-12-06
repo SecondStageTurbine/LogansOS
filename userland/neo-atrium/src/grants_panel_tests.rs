@@ -15,8 +15,8 @@ use arthur_view_core::{Entry, Kind, Scope as ViewScope, VaultState, outcome};
 
 use crate::contrast::ratio;
 use crate::grants_panel::{
-    Geometry, Row, RowKey, RowRef, Scope, Section, Slot, Vault, View, paint, revoke_target,
-    rights_words, step,
+    Geometry, Row, RowKey, RowRef, Scope, Section, Slot, Vault, View, lines, paint, paint_ground,
+    revoke_target, rights_words, step,
 };
 use crate::layout::Rect;
 use crate::material::Mode as Material;
@@ -663,4 +663,87 @@ fn reduce_transparency_damage_repaint_equals_a_full_paint() {
     let one = [NOTES];
     let cut = [Row { cut: true, ..NOTES }];
     rt_transition(&view(&one, &[], None), &view(&cut, &[], None));
+}
+
+/// Every line of words, in both materials, over a white, a black and the
+/// busy room: with and without a selection, a cut row, empty sections, rows
+/// past the fold, and a locked vault. The ground under the line's whole ink
+/// box (the panel with its light, marks and hairlines, without the words)
+/// is at least 4.5:1 from the line's colour at every pixel.
+#[test]
+fn every_text_pixel_background_meets_4_5_to_1() {
+    let rooms: [(&str, Vec<u32>); 3] = [
+        ("white", vec![0x00FF_FFFF; W * H]),
+        ("black", vec![0; W * H]),
+        ("busy", room()),
+    ];
+    let lent = [NOTES];
+    let whenever = [BOOK, Row { cut: true, ..BOOK }];
+    let rows = many(20);
+    let views = [
+        ("unselected", view(&lent, &whenever, None)),
+        ("lend selected", view(&lent, &whenever, Some(0))),
+        ("grant selected", view(&lent, &whenever, Some(1))),
+        ("cut selected", view(&lent, &whenever, Some(2))),
+        ("empty", view(&[], &[], None)),
+        ("past the fold", view(&rows, &[], Some(19))),
+        (
+            "locked",
+            View {
+                vault: Vault::Locked,
+                ..view(&lent, &[], Some(0))
+            },
+        ),
+    ];
+    for (room_name, room) in &rooms {
+        for (name, v) in &views {
+            for mode in [Material::Glass, Material::ReduceTransparency] {
+                let g = geometry().with_mode(mode);
+                let mut ground = vec![0u32; W * H];
+                paint_ground(&mut ground, W, SCREEN, room, W, v, &g, SCREEN);
+                for l in lines(v, &g) {
+                    let b = l.ink_box().intersect(&g.panel);
+                    assert!(!b.is_empty(), "{name}: `{}` has no box", l.text);
+                    let mut worst = f64::INFINITY;
+                    for y in b.y..b.bottom() {
+                        for x in b.x..b.right() {
+                            worst = worst.min(ratio(l.color, ground[y * W + x]));
+                        }
+                    }
+                    assert!(
+                        worst >= 4.5,
+                        "{room_name} room, {name}, {mode:?}: `{}` at {worst:.2}:1",
+                        l.text
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `paint` is `paint_ground` with `lines` drawn over it: every ink pixel
+/// falls in some line's box (the KAT above checks the right list).
+#[test]
+fn the_lines_are_what_paint_draws() {
+    let lent = [NOTES];
+    let whenever = [BOOK, Row { cut: true, ..BOOK }];
+    let v = view(&lent, &whenever, Some(1));
+    let g = geometry();
+    let busy = room();
+    let mut ground = busy.clone();
+    paint_ground(&mut ground, W, SCREEN, &busy, W, &v, &g, SCREEN);
+    let full = painted(&v, &[SCREEN]);
+    let ls = lines(&v, &g);
+    assert!(ls.len() >= 8, "{} lines", ls.len());
+    for y in 0..H {
+        for x in 0..W {
+            let k = y * W + x;
+            if full[k] != ground[k] {
+                assert!(
+                    ls.iter().any(|l| l.ink_box().contains(x, y)),
+                    "({x},{y}) is ink outside every line's box"
+                );
+            }
+        }
+    }
 }
