@@ -25847,6 +25847,18 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "model_kind=inventory(real-lm)",
                 "real-brain mode must route through the inventory LM path",
             )?;
+            // Relay 663: the common needle is only the footer's prefix, so a
+            // footer missing its fields would pass. Require the whole footer
+            // (test_harness.rs, the default `pass` of `arthur_real_brain_boot`):
+            // both real-brain sources (a GGUF or a `.neom`) are staged into the
+            // same NeoFS model, so they print the same line.
+            require_serial_contains(
+                scenario,
+                observed,
+                "arthur_real_brain_boot=ok real_neom=loaded_from_neofs \
+                 real_vocab=loaded qwen_template=ok sys_infer_run=finite",
+                "real-brain mode must report the model loaded from NeoFS and the Qwen template applied",
+            )?;
             // Zenbook acceptance: the real 0.5B ends on `<|im_end|>`, and the
             // reply rendered it. The reply line must carry no control token.
             let serial = fs::read_to_string(&observed.serial_log)
