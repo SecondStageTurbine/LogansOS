@@ -285,3 +285,21 @@ For X25519's test vectors there is a raw source already on disk: `x25519-dalek` 
 registry carries RFC 7748's vectors. I'd still rather read the RFC itself for an oracle.
 
 **4. Not done:** the stack on the user target.
+
+## 12. Decided (the PM, 2026-12-06)
+
+The PM answered section 9; Jarvis reads this design as relay 601.
+
+1. **Compose the group ourselves.** The condition was "unless `rustls-rustcrypto` 0.1.0-pre.0 already has it on our
+   qualified backend"; section 11 found it has no hybrid group and no ML-KEM dependency.
+2. **The independent peer is OpenSSL 3.5+ on the host plus a committed transcript.** The gate stays hermetic: the
+   transcript is what the gate checks.
+3. **J.c. decided** (recorded in `Plans/DECISION-2026-12-04-ot129-post-quantum.md`): the backend's unwiped
+   temporaries are accepted as a **named residual for per-connection key-exchange secrets only**. Timing evidence is
+   still required before 1.4. Long-lived secrets keep the full rule. The residual is named in the PR body and in the
+   inventory.
+4. This rung makes "classical" available; its consumers show it.
+5. TLS 1.2 stays for browsing and is refused under Strict.
+
+Rung 1.1 was built the same day (`Plans/RETURN-2026-12-06-seat-q-pq-1-1-tls-policy.md`). Rung 1.2 waits for relay
+601 and for the group's specification text (section 11, item 3).
