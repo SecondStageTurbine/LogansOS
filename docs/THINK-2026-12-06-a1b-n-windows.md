@@ -1,0 +1,311 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# THINK: A1b, several windows on screen
+
+**Seat J, 2026-12-06.** OT-88's rung A1b (`docs/THINK-2026-10-29-ot88-app-model.md`, rung table, and §2.3 items 1-3).
+It was blocked on A3p (#189, landed 2026-12-06). It comes after J.c.'s one-window-first decision
+(`Plans/DECISION-2026-11-11-one-window-first.md`), which moved A1b and A1c off the critical path to "Files opens a file
+in the editor". Files, the editor and Arthur now all run as clients, one in front at a time. This note maps what A1b
+must change in today's WM, and how the gate proves it.
+
+**The one-line finding.** The policy is already decided (§2.3 of the app-model THINK). What it needs from the code:
+- the client table has no frame: no position, no size, no stacking order, no shown or minimised state;
+- the scene has one client plane, one glow and one frame panel;
+- the WM bakes the chrome into the base layer, under every window;
+- `commit` presents only `apps.front`.
+
+So A1b is mainly a **scene change**: per-window frames composited in stacking order. The client table, the turns, the
+parked loop and `hand_over` stay nearly as they are. One choice makes the cost much lower than the app-model THINK
+assumed: blur the backdrop **once**, at full screen, and cut every window's frost out of that (§3.3).
+
+**Scope.** A1b only, as the rung table splits it:
+- N windows, stacking, focus and raise, hit-testing and grabs, minimise and restore;
+- moving each window by its title band is in A1b, since a stacked window that can't move can't uncover another (§3.5);
+- per-window resize and snap stay in A1c.
+
+The frame model below keeps geometry per window so A1c only adds the gestures.
+
+## 1. Today's WM, as A1b finds it
+
+All `ds:` references are to `userland/neo-init/src/desktop_session.rs` at `origin/main` 6eb46ad08; `na:` is
+`userland/neo-atrium/src/`.
+
+| Part | Today | Where |
+|---|---|---|
+| Client table | `Clients { slots: [Option<Client>; 6] }`, Arthur at 0. A `Client` holds its channels, process, buffer, activator, registry, identity and read-only pixel mapping: no geometry, no shown state | ds:106-158 |
+| Which one shows | `Apps.front`, one index. `switch` runs `hand_over` (swap the route, `K`, wait for `D`), then `show` copies that client into the one `client_copy` | ds:4106-4126, 5310-5387, 5444-5451 |
+| The others | Keep their turns; commits are accepted and their registries updated, nothing presented (`shown = apps.front == index`) | ds:4890, 3286-3327 |
+| Compose | Up to 5 layers: the base (backdrop with frost, title and frame chrome baked in), the glow, the one client copy, the busy emblem, the Lens. `compose_layers_xrgb8888` back to front over one damage rect | ds:1097-1206; `libneo/src/atrium_wm.rs:375` |
+| Present | One `sys_buffer_commit_damage` + `sys_fb_present` per rect, one fence wait. The WM composes into its own persistent output plane, so there is no buffer-age problem (pitfall 10 of the survey) | ds:1220-1253 |
+| Frost | `blurs: Option<[Blurred; 4]>`; the frame panel is re-blurred from the backdrop on each move (`place_frame`) | na:scene.rs:123, 571-617 |
+| Geometry | One `Layout { frame, client, glow }`, centred; Arthur's DI-1b move and resize, the configure mailbox minted for Arthur only | na:layout.rs:152-335; ds:714-851, 6655-6725 |
+| Pointer | One `Ctx` (client, frame, title, activator of the front). Press order: resize edges, title, client (if focused), chips, frame (if unfocused: `FocusWindow`, consumed), Spine. `Grab::Client{target}`; a grab ends when the front changes | ds:8721-9111 |
+| Keyboard | The route, moved by `home::swap_to(activator)` inside `hand_over` | ds:5331-5347, 7894 |
+| Loop | Per pass: Arthur's flush, `apps::turns` (one request per client, rotating start), `pointer_tick`, one Arthur request, park on `sys_wait_any` (every client's surface and session, cap 14 of 16) | ds:2369-2555, 3679-3755, 4860-5073 |
+| Switch | `atrium-apps` (off: the Arthur-only WM) | `userland/neo-init/Cargo.toml:94-100` |
+
+## 2. What changes, part by part
+
+### 2.1 The window set (a new pure module, host-tested)
+
+A new `neo_atrium::windows` module:
+- it holds a `Window { client: usize, gen: u32, frame: Rect, state: Shown | Minimised }` for each live client;
+- `order` is the stacking order, bottom to top, so the top is focused;
+- it is pure, with no syscalls, and every decision is a function of it:
+  - `raise(i)`, `minimise(i)`, `restore(i)`, `remove(i)`;
+  - `focused()` and `next_in_order()` (for Super+Tab);
+  - `hit(x, y)`: the top window whose frame holds the point, as `(index, part)`, where the part is title, client or
+    border;
+  - `visible_rects(i)`: the window's frame minus the opaque client rects above it;
+  - `damage_for(change)`: the rects a raise, move, minimise, restore or removal must repaint.
+
+Every gate leg below has a host KAT here first (§5). `Apps.front` remains for one rung, as `windows.focused()`, so
+the keyboard path keeps one source of truth.
+
+**`gen`** is the client's generation (`apps.generation[]` already exists). Anything that names a window across turns
+names `(client, gen)`: a grab, a pending raise, a configure. Then a reused slot can't receive the old window's input
+(CP-12, §4).
+
+### 2.2 Compose: per window, back to front
+
+The base layer keeps only the backdrop and the desktop chrome: the Spine, Home and the chips. Each shown window adds
+its own layers, bottom to top:
+1. its glow, only for the focused window (the focus light, §2.3 item 2);
+2. its frost panel, the frame's rect cut out of the full-screen blur (§3.3). Under Reduce Transparency it is the
+   opaque frame colour, as today;
+3. its title strip: a cached `frame.w × TITLE_H` plane, redrawn only when the title, the focus or the width changes;
+4. its client copy.
+
+Arthur's Lens stays attached to Arthur's window and stacks with it.
+
+With six windows this is at most 1 + 6 × 4 + 2 layers. `compose_layers_xrgb8888` already takes a slice; the fixed
+array of 5 becomes a bounded array of 27.
+
+**Occlusion, cheaply.** A client copy is opaque, so before composing a damage rect the compositor walks the stack from
+the top. Once a rect is wholly inside some window's client rect, every layer below that window is skipped for it.
+That is one rect test per window per damage rect, never a region algebra. Partly covered rects compose every layer
+that touches them, which is correct by construction: upper layers paint over lower ones. This is the cut-down form of
+the opaque-region subtraction in wlroots and Serenity (survey pitfalls 3 and 4). The frost is *not* opaque in that
+sense: it shows the backdrop, so it never hides a layer.
+
+**Per-window client copies.** Today's single `client_copy` becomes one plane per client: 640×400×4 B = 1 MiB each, or
+4 MiB under `desktop-resize`. Six clients is 6 MiB, or 24 MiB, as §2.3 of the app-model THINK budgeted. A copy is made
+on commit (`snapshot`, as now), so a window behind another still has its last frame when it is raised.
+
+### 2.3 Which commits present
+
+`commit`'s `shown` becomes "the window is `Shown`", not "it is `apps.front`":
+- every shown window's commit damages `damage ∩ visible_rects(i)`, after translating the client damage to the screen;
+- an empty intersection (fully covered) copies the pixels and presents nothing;
+- a minimised window's commit is accepted, its registry is updated and it is copied, but nothing is presented. That is
+  today's not-in-front path, kept for one state only.
+
+A terminal behind the editor keeps scrolling where it shows.
+
+**Pacing (survey pitfall 7).** A covered or minimised window is not throttled in A1b. Its commits cost one copy each,
+and the turn rule (one request per client per turn) already bounds that. If the frame-time leg shows it matters,
+skipping the copy for a covered window, and copying in full on reveal, is the follow-up.
+
+### 2.4 Focus, raise and the keyboard
+
+- **Focus is the top of the stack.** A click on any part of an unfocused window raises it and focuses it, and the
+  click is consumed (`Grab::Consumed` until all buttons are up). That is today's `FocusWindow`, extended from "the
+  frame" to "anywhere in the window", and it matches Haiku's default (survey (c)). Serenity and Orbital deliver the
+  first click; the app-model THINK chose consumption so a focusing click never presses a button. A per-window
+  accept-first-click flag is a later rung if an app needs one.
+- **Raise and focus are one step, ordered so focus moves only after the raise.**
+  1. `windows.raise(i)`, then the raise's damage is presented;
+  2. then `hand_over` to the window's activator, the same `swap → K → D` as today.
+
+  A failed `hand_over` (the client died mid-switch) lowers nothing and focuses the next window in the stack, the same
+  as `fall_back`.
+- **Super+Tab** focuses and raises the next shown window in stacking order. That replaces `next_live`'s slot order.
+- **A Spine chip:**
+  - not running: launch;
+  - minimised: restore, raise and focus;
+  - shown, not focused: raise and focus;
+  - focused: minimise, and focus goes to the next window down. This is the usual taskbar toggle; the app-model THINK's
+    "Spine chip shows a running, minimised app" needs a way to minimise, and the chip is the one A1b has.
+
+### 2.5 Pointer: hit-testing, hover and grabs
+
+**`Ctx` per press.** On a fresh press with no grab held, `windows.hit(x, y)` picks the window. Then, in order:
+1. the press lands on an unfocused window: raise, focus, consume (§2.4);
+2. the focused window's title band: start a move grab (§3.5);
+3. the focused window's client rect: `Grab::Client { target: (client, gen) }`, with coordinates relative to that
+   window's client rect.
+
+Chips and the Spine keep their place in the order, ahead of every window.
+
+**Hover and motion** with no button held go to the focused window's surface only, as the rung table says. The wheel
+keeps going to the window under the pointer, if that is the focused one.
+
+**One grab at a time, held until every button is up** (Serenity's and Smithay's implicit grab, survey pitfall 8).
+Today's `Grab` is already this. A1b adds two resets to the "front changed" cancel:
+- **the grabbed client dies:** `remove(i)` cancels a grab whose target is `(i, gen)`;
+- **the grabbed window is minimised:** the same.
+
+After a reset the WM consumes until all buttons are up (CP-52's rule), so the rest of the drag can't land on another
+window. The rung table's leg ("the probe app dies mid-drag with Arthur shown: the grab resets, Arthur's window is
+repainted whole, focus goes to Arthur") is this reset plus `remove`'s damage.
+
+### 2.6 Minimise and restore
+
+- **Minimise** removes the window from the composited set but keeps its client running, its copy current, its frame
+  and its place in the order.
+- **Restore** puts it back on top.
+
+Both damage the window's whole frame and glow rect, **taken before the state changes** (survey pitfall 2: damage
+taken after the window has left the list leaves a ghost). The lock screen (OT-66 L2) hides every window the same way
+it hides today's one, since it composes only the lock's frame.
+
+## 3. Costs and choices
+
+### 3.1 Damage, per change
+
+`damage_for` returns at most two rects, presented as separate rects, never their union: two far-apart frames would
+union to most of the screen. `commit_present_rects` already takes several rects.
+
+| Change | Damage |
+|---|---|
+| Commit by window i | The client damage translated to the screen, ∩ `visible_rects(i)` |
+| Raise i | The parts of i's frame that were covered (bounded by i's frame and glow rect) |
+| Focus moves from j to i | j's glow rect and i's glow rect (the light moves), plus both title strips |
+| Move i (title drag) | The old frame and glow rect, and the new one (survey pitfall 1) |
+| Minimise or remove i | i's frame and glow rect, taken before the change (pitfall 2) |
+| Restore i | i's frame and glow rect |
+
+### 3.2 Frame time under TCG
+
+Today a commit composes the base plus one client over its damage. With N windows, a commit still composes only its
+damage. The extra cost is the layers *under* it inside that rect: the backdrop, and the frost and title strips of any
+window below. Occlusion skips everything under an opaque client rect. So:
+- a commit to the top window costs about what it costs now;
+- a raise or a move repaints at most one or two frames' worth of pixels, once.
+
+**The witness the rung table asks for** reuses `desktop_drag_perf_boot`'s measurement (`DESKTOP drag perf frames=
+frame_us_mean=`, ds:7015-7041):
+- the same drag with one window shown, then with the probe app shown behind it;
+- the scenario logs both means;
+- the check is a ceiling: two windows cost at most 1.5× one window's mean. That is a budget, set by the first
+  measurement and stated in the PR. It is not hidden in a tolerance.
+
+### 3.3 The frost: one full-screen blur
+
+Today each frame panel is blurred from the backdrop **for its own rect** (`blur_rect`, na:scene.rs:1731), on every
+move. With N windows that is one blur per window per move. Instead, A1b blurs the whole backdrop **once**, when the
+backdrop is set, and cuts each window's frost out of that plane:
+- a move costs a blit, not a blur;
+- N windows cost no more blurs than one;
+- it is the cheap form niri ships ("xray" blur: blur sampled from the wallpaper only, computed once, survey
+  pitfall 6), and it is exactly the app-model THINK's rule that frost samples the backdrop, not the windows beneath.
+
+**The cost:**
+- one more full-screen plane: 1920×1080×4 B ≈ 8 MiB at the larger reference screen;
+- one full-screen blur at startup and on each wallpaper change, instead of a frame-sized blur per move.
+
+**The visible difference:** at a frame's edge, today's per-rect blur clamps its samples to the rect, and the
+full-screen blur samples the backdrop beyond it. So the frost's edge pixels change, and **every capture that shows a
+frame changes once**. That is why A1b has its own switch (§3.4), so the old captures still hold with it off.
+
+### 3.4 The kill-switch
+
+A new feature, `atrium-windows`, implies `atrium-apps`.
+- **Off:** today's one-front WM, bit for bit. The ISC is that every existing desktop scenario's captures are unchanged
+  with the feature off, the same rule A1a used for `atrium-apps`.
+- **On:** the window set, per-window compose and the full-screen frost.
+
+Image A turns it on only when A1b's gate passes; the image plan is the PM's.
+
+### 3.5 Moving windows by the title band, in A1b
+
+The rung table puts move and resize "per window" in A1c. A1b needs **move** anyway: two windows of the same size, one
+on top of the other, are a stack nobody can uncover. The app windows are all 640×400 and start in the same place.
+- **What A1b takes from A1c:**
+  - DI-1b's move (the title-band drag, the outline, the move on release) made per window;
+  - a cascade for new windows: each opens 32 px right and down from the last, wrapping inside the workfield.
+- **What A1c keeps:** resize by edges and corners per window, and the snap. Those need the configure mailbox per
+  client; A1b leaves the mailbox Arthur's only.
+
+The rung-table leg "Arthur and the probe app shown side by side" uses the cascade plus one move, with no resize.
+
+## 4. Concurrency pitfall bank (`docs/concurrency-pitfalls.md`)
+
+The WM is one thread; A1b adds no thread, lock or atomic. The classes it touches are those of cross-turn state that
+names another client:
+
+| CP | Touches | How A1b stands | Discriminator |
+|---|---|---|---|
+| CP-12 (ABA, slot reuse) | Introduces a risk. A grab, a pending raise or a focus target that names a slot outlives that client, and the slot is reused by the next launch | **Guard:** every such reference is `(client, gen)`; `remove` cancels any reference whose gen matches | Host KAT: a grab on `(5, g)`, the client ends, a new files client takes slot 5 at `g+1`, the release reaches nobody. QEMU: the probe-dies-mid-drag leg |
+| CP-14 (lost wakeup) | Leave as is. The parked loop's wait set already holds every client's surface (`wait_items`, ds:3720-3755); A1b adds no wait item. Making more windows present does not change what wakes the WM | N/A | `desktop_idle_parks` with two windows shown stays parked (no spin) |
+| CP-52 (a lost button-up leaves a stale grab) | Touches it. More windows means more targets for a stale grab | **Guard:** the grab resets on death and on minimise (§2.5) and then consumes until all buttons are up; RESYNC handling (`pointer_grab::decide`) is unchanged | Host KATs on `decide` with a window removed mid-grab; the QEMU drag-death leg |
+| CP-54 (a bounded step with an uncapped lookup) | Touches it. Hit-testing walks the stack | **Guard:** the stack has at most `MAX_CLIENTS` = 6 entries; `hit` is ≤ 6 rect tests and `visible_rects` is ≤ 6 subtractions | A host KAT asserts the counts |
+| CP-61 (a wait registered on what a slot held) | Leave as is. A1b changes no wait registration; a window's state change doesn't move its surface handle | N/A | `desktop_apps_reuse_boot` unchanged |
+
+No new invariant enters the ledger. I-14 is unaffected: no driver path, no DMA.
+
+## 5. The gate
+
+Host KATs come first, in `neo_atrium::windows` and the compose path:
+1. the stacking ops (raise, minimise, restore, remove), `focused`, `next_in_order`;
+2. `hit` over overlapping frames, including the title, client and border of each;
+3. `visible_rects` with 0, 1 and 2 windows above;
+4. `damage_for` on every change in §3.1, checked against hand-computed rects (the byte-oracle rule: the expected rects
+   are written out, not derived from the code under test);
+5. compose: two overlapping windows on a fixed-advance fixture, the result compared pixel for pixel with a
+   hand-composed expectation, including the occlusion skip;
+6. the CP-12 grab-on-reused-slot case.
+
+**Then the QEMU legs, one scenario each, every one under `atrium-windows`:**
+
+| Leg (the rung table's words) | Scenario | Check |
+|---|---|---|
+| Arthur and the probe app shown side by side, both committing; the capture shows both, the focused one lit | `desktop_windows_two_boot` | The probe app opens cascaded and is moved clear of Arthur. Both commit on a timer. The capture's FNV over each window's client rect matches each client's own FNV of its last frame; the glow is present around the focused one only |
+| A click on the unfocused window focuses and raises it, and the app does not receive that click | `desktop_windows_raise_boot` | After the click, `DESKTOP focus client=<probe>` and the raise logged. The probe app's pointer count is unchanged across the click and +1 after a second click |
+| Keys reach only the focused window | the same scenario | Each client's receive count (as A1a's leg) |
+| The probe app dies mid-drag with Arthur shown: the grab resets, Arthur's window is repainted whole, focus goes to Arthur | `desktop_windows_drag_death_boot` | `DESKTOP grab reset reason=client-ended`; the damage logged covers Arthur's frame; `DESKTOP focus client=arthur`; the next press reaches Arthur |
+| A minimised app's commits are not presented | `desktop_windows_minimise_boot` | The probe app keeps committing while minimised; the presented-rect log shows none of its rects; restore presents its latest frame (FNV) |
+| Frame-time witness for two windows against one | `desktop_windows_perf_boot` | §3.2's two means and the ceiling |
+| The switch off: every desktop scenario unchanged | every existing `desktop_*` scenario, built without `atrium-windows` | Captures and logs unchanged (the kill-switch ISC) |
+
+The PR is `full-alone` under OT-58 (it changes the WM's present path), so its PR run is the 4-shard gate.
+
+## 6. Prior art (survey, read 2026-12-06)
+
+The licenses, dates and SHAs were read from each repo's LICENSE file and commits page, not from summaries. Where a
+canonical host was unreachable, the row says so.
+
+| Project | License | Last commit | Status | What we take |
+|---|---|---|---|---|
+| Redox **orbital** (Rust, CPU blit) | MIT | 2026-11-30, `5dd55e2` (GitHub mirror; `gitlab.redox-os.org` unreachable from here) | Active | Design: the window order kept in focus order, damage before and after a change. No occlusion culling, no blur |
+| **Smithay** (`OutputDamageTracker`, `Space`) | MIT | 2026-12-01, `57e6972` | Active | Design: damage the last-known geometry of moved, removed and hidden elements; an effect under blur is redrawn when anything beneath it changes |
+| **wlroots** scene graph | MIT | 2026-12-03, `efb9f03` (GitLab feed; the GitHub repo is archived) | Active | Design: visible region = own region minus opaque regions above; opacity < 1 is never opaque; frame callbacks paced by visibility |
+| **SerenityOS** WindowServer | BSD-2-Clause | 2026-12-05, `358eb93` | Active | Design: the implicit grab until all buttons are up; opaque and transparent rects kept apart; the reason transparent areas spread damage |
+| **Haiku** app_server | MIT | 2026-12-05, `c899898` (GitHub mirror) | Active | Design: the focusing click is consumed by default (`B_WILL_ACCEPT_FIRST_CLICK` opts in); moves blit the still-valid pixels |
+| **niri** | GPL-3.0 | 2026-12-05, `cdd93aa` | Active | Principle only: "xray" blur sampled from the wallpaper, computed once |
+| **cosmic-comp** | GPL-3.0 | 2026-12-04, `c911861` | Active | Nothing |
+
+**No code is vendored.** Each design is small enough to write in our shape: a fixed six-entry stack, rect tests,
+the existing `compose_layers_xrgb8888`. The two GPL projects were read for principle only. Nothing here goes
+upstream, so the AI-contribution policies don't apply.
+
+## 7. Order of work
+
+1. `neo_atrium::windows` and its KATs (§2.1, §5 items 1-4, 6).
+2. The full-screen frost and the per-window layers behind `atrium-windows`, with the compose KAT (§2.2, §3.3, item 5).
+3. The WM: frames per client, the cascade, `shown` by state, raise and focus, the pointer `Ctx` per press, grabs by
+   `(client, gen)`, the chip toggle (§2.3-2.6).
+4. The scenarios, then the kill-switch check over every desktop scenario.
+5. The A3p long-message comment fix (`4e672f894`) rides on this branch, since it edits the same file.
+
+**Size:** a moderate-to-high scene change, with an expected two to three scenario cycles for the compose and drag
+legs (the rung table's estimate). One `full-alone` gate per bounce. It is off the critical path (the
+one-window-first decision), so it can go when the landing order allows.
+
+## 8. Open questions for the PM
+
+1. **Move in A1b (§3.5).** It's needed for two same-size windows to be usable. Is pulling DI-1b's move forward from
+   A1c acceptable, with resize and snap left there?
+2. **The chip minimises the focused window (§2.4).** Is that the toggle J.c. wants, or should minimise be a title-band
+   button?
+3. **The frost's edge pixels change (§3.3).** This is behind `atrium-windows`, so it moves no capture until image A
+   turns the switch on, and then it changes every frame capture once. Acceptable?
