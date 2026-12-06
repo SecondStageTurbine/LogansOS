@@ -956,6 +956,26 @@ pub fn config_write16(dev: Device, offset: u8, value: u16) {
     config_write_u16(dev.bus, dev.device, dev.function, offset, value)
 }
 
+/// Raw config access by bus, device and function, for EHCI's deferred path
+/// (trap E11): it clears bus mastering on companion functions it never claims
+/// (E13) and walks a DMAR scope's bridges (E12).
+#[cfg(feature = "usb-ehci")]
+pub fn config_read16_bdf(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
+    config_read_u16(bus, device, function, offset)
+}
+
+/// See [`config_read16_bdf`].
+#[cfg(feature = "usb-ehci")]
+pub fn config_write16_bdf(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
+    config_write_u16(bus, device, function, offset, value)
+}
+
+/// See [`config_read16_bdf`].
+#[cfg(feature = "usb-ehci")]
+pub fn config_read32_bdf(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    config_read_u32(bus, device, function, offset)
+}
+
 /// The config-space offset of `dev`'s capability `cap_id`, if listed.
 #[cfg(any(feature = "rtl8125", feature = "neo-test-audio-hda-off"))]
 pub fn capability(dev: Device, cap_id: u8) -> Option<u8> {

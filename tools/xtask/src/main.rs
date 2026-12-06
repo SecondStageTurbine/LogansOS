@@ -8459,6 +8459,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-123 E11: EHCI behind an IOMMU this kernel drives (vtd): deferred
+    // with bus mastering cleared, companions quiesced, fenced after VT-d,
+    // then driven; out-of-arena DMA from it faults. The _nofence twin skips
+    // the fence call and must see no fault (the negative control).
+    TestScenario {
+        name: "usb_ehci_vtd",
+        feature: "neo-test-usb-ehci-vtd",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "usb_ehci_vtd_nofence",
+        feature: "neo-test-usb-ehci-vtd-nofence",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -18648,6 +18666,8 @@ fn run_qemu_test_invocation(
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "rtl8125_vtd"
         || audio_hda_scenario_uses_iommu(scenario.name)
+        || scenario.name == "usb_ehci_vtd"
+        || scenario.name == "usb_ehci_vtd_nofence"
     {
         qemu.arg("-device")
             .arg("intel-iommu,intremap=off,caching-mode=on");
@@ -18970,6 +18990,28 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
+    if scenario.name == "usb_ehci_vtd" || scenario.name == "usb_ehci_vtd_nofence" {
+        // OT-123 E11: the ich9 shape, an EHCI at 00:1d.7 with three UHCI
+        // companions at 00:1d.0-2 (trap E13), the stick on the EHCI.
+        let stick = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}-usbstick.raw", scenario.name));
+        let stick = prepare_fat32_storage_disk(&stick)?;
+        qemu.arg("-device")
+            .arg("ich9-usb-ehci1,id=ehci0,addr=1d.7,multifunction=on");
+        for (f, port) in [(0, 0), (1, 2), (2, 4)] {
+            qemu.arg("-device").arg(format!(
+                "ich9-usb-uhci{},masterbus=ehci0.0,firstport={port},addr=1d.{f},multifunction=on",
+                f + 1
+            ));
+        }
+        qemu.arg("-drive").arg(format!(
+            "if=none,id=usbstick,format=raw,file={}",
+            stick.display()
+        ));
+        qemu.arg("-device")
+            .arg("usb-storage,drive=usbstick,bus=ehci0.0");
+    }
     if scenario.name == "usb_ehci_hs" {
         // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
         // offers high speed to usb-storage; there is no xHCI and no

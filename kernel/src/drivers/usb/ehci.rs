@@ -391,14 +391,21 @@ pub fn init() {
     // I-14: read the machine-wide isolation state before any controller
     // gets bus mastering (review 508 on #168).
     let state = crate::drivers::dma_isolation::state();
-    if let Err(why) = logic::isolation_verdict(state) {
-        crate::serial_println!(
-            "ehci: {} controller(s) found - not driven: {}",
-            found.len(),
-            why
-        );
-        REFUSED.store(found.len(), Ordering::SeqCst);
-        return;
+    match logic::isolation_plan(state, cfg!(feature = "vtd")) {
+        logic::IsolationPlan::Run => {}
+        logic::IsolationPlan::Refuse(why) => {
+            crate::serial_println!(
+                "ehci: {} controller(s) found - not driven: {}",
+                found.len(),
+                why
+            );
+            REFUSED.store(found.len(), Ordering::SeqCst);
+            return;
+        }
+        logic::IsolationPlan::Defer => {
+            defer(found);
+            return;
+        }
     }
     crate::serial_println!(
         "ehci: isolation={} - DMA in the fenced arena only",
@@ -411,7 +418,7 @@ pub fn init() {
     };
     for dev in found {
         let (b, d, f) = dev.bdf();
-        match bring_up(dev, base, len) {
+        match bring_up(dev, base, len, None) {
             Ok(index) => port_scan(index),
             Err(reason) => {
                 crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
@@ -421,8 +428,182 @@ pub fn init() {
     }
 }
 
+/// PCI configuration space through the kernel's config mechanism: the
+/// deferred path's only access before the fence (trap E11).
+struct PciConfig;
+
+impl logic::ConfigSpace for PciConfig {
+    fn read16(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u16 {
+        pci::config_read16_bdf(bus, device, function, offset)
+    }
+    fn write16(&mut self, bus: u8, device: u8, function: u8, offset: u8, value: u16) {
+        pci::config_write16_bdf(bus, device, function, offset, value)
+    }
+    fn read32(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+        pci::config_read32_bdf(bus, device, function, offset)
+    }
+}
+
+/// Controllers waiting for VT-d (trap E11), bus mastering already cleared.
+static DEFERRED: Mutex<Vec<PciDeviceId>> = Mutex::new(Vec::new());
+
+/// A requester's source-id: `bus << 8 | device << 3 | function`.
+fn source_id(dev: PciDeviceId) -> u16 {
+    let (b, d, f) = dev.bdf();
+    ((b as u16) << 8) | ((d as u16) << 3) | f as u16
+}
+
+/// Trap E11, before VT-d: per controller, clear bus mastering and read it
+/// back first, then quiesce its companions (E13). Config space only: no
+/// register write, no handoff, no reset, no DMA structure.
+fn defer(found: Vec<PciDeviceId>) {
+    for dev in found {
+        let (b, d, f) = dev.bdf();
+        match logic::quiesce_for_defer(&mut PciConfig, (b, d, f)) {
+            Ok((companions, n)) => {
+                for (cf, kind) in &companions[..n] {
+                    crate::serial_println!(
+                        "ehci: companion {:02x}:{:02x}.{} {} bme=0 (unclaimed)",
+                        b,
+                        d,
+                        cf,
+                        kind.name()
+                    );
+                }
+                crate::serial_println!(
+                    "ehci: {:02x}:{:02x}.{} deferred until VT-d: isolation=remapping bme=0 sid={:#06x}",
+                    b,
+                    d,
+                    f,
+                    source_id(dev)
+                );
+                DEFERRED.lock().push(dev);
+            }
+            Err(refusal) => {
+                let what = match refusal {
+                    logic::QuiesceRefusal::EhciBmeStuck => "bme=stuck",
+                    logic::QuiesceRefusal::CompanionBmeStuck(_) => "companion bme=stuck",
+                };
+                crate::serial_println!(
+                    "ehci: {:02x}:{:02x}.{} not driven: isolation=remapping {} ({:?}) sid={:#06x}",
+                    b,
+                    d,
+                    f,
+                    what,
+                    refusal,
+                    source_id(dev)
+                );
+                REFUSED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Trap E11, after `iommu::init`: each deferred controller runs only once
+/// translation is on and its own requester is in the fence domain; with an
+/// RMRR scoped to it (E12, never mapped), only after a confirmed handoff.
+/// Bus mastering is granted after the reset, inside `bring_up`.
+#[cfg(feature = "vtd")]
+pub fn init_after_iommu() {
+    use crate::drivers::iommu;
+    let deferred: Vec<PciDeviceId> = core::mem::take(&mut *DEFERRED.lock());
+    if deferred.is_empty() {
+        return;
+    }
+    let _ = dma_arena::init(ARENA_PAGES);
+    let Some((base, len)) = dma_arena::bounds() else {
+        crate::serial_println!("ehci: dma arena unavailable - deferred controllers refused");
+        REFUSED.fetch_add(deferred.len(), Ordering::SeqCst);
+        return;
+    };
+    for dev in deferred {
+        let (b, d, f) = dev.bdf();
+        let sid = source_id(dev);
+        let rmrrs = crate::acpi::with_dmar(|info| {
+            info.rmrrs_for_source_id(sid, |bus, device, function| {
+                if pci::config_read16_bdf(bus, device, function, logic::PCI_VENDOR) == 0xffff {
+                    return None;
+                }
+                Some((pci::config_read32_bdf(bus, device, function, 0x18) >> 8) as u8)
+            })
+        })
+        .unwrap_or_default();
+        for (rb, rl) in &rmrrs {
+            crate::serial_println!(
+                "ehci: rmrr [{:#x},{:#x}] scoped to sid={:#06x} - not mapped (trap E12)",
+                rb,
+                rl,
+                sid
+            );
+        }
+        let enabled = iommu::enabled();
+        // The `usb_ehci_vtd_nofence` negative control skips the fence call, so
+        // its (c2) leg must see no fault; nothing else ever builds this.
+        #[cfg(feature = "neo-test-usb-ehci-vtd-nofence")]
+        let fenced = enabled;
+        #[cfg(not(feature = "neo-test-usb-ehci-vtd-nofence"))]
+        let fenced = enabled && iommu::fence_source_id(sid);
+        if let Err(why) = logic::fence_verdict(enabled, fenced) {
+            crate::serial_println!(
+                "ehci: {:02x}:{:02x}.{} not driven: isolation=remapping {} sid={:#06x}",
+                b,
+                d,
+                f,
+                why,
+                sid
+            );
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        crate::serial_println!(
+            "ehci: {:02x}:{:02x}.{} fenced sid={:#06x} rmrr={}",
+            b,
+            d,
+            f,
+            sid,
+            rmrrs.len()
+        );
+        #[cfg(feature = "neo-test")]
+        FENCED.fetch_add(1, Ordering::SeqCst);
+        match bring_up(dev, base, len, Some(!rmrrs.is_empty())) {
+            Ok(index) => port_scan(index),
+            Err(reason) => {
+                crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
+                REFUSED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        crate::log::flush();
+    }
+}
+
+/// Controllers that reached the fence and passed it (the `usb_ehci_vtd`
+/// scenario).
+#[cfg(feature = "neo-test")]
+static FENCED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// See [`FENCED`].
+#[cfg(feature = "neo-test")]
+pub fn fenced() -> usize {
+    FENCED.load(Ordering::SeqCst)
+}
+
 /// Controllers found but refused by the isolation state.
 static REFUSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The (c2) poke (`usb_ehci_vtd`): point controller `ctrl`'s async schedule at
+/// `phys`, a page outside the arena, so its next fetch is DMA the fence must
+/// fault. The async schedule is paused (and confirmed off) around the write.
+#[cfg(feature = "neo-test")]
+pub fn point_async_at(ctrl: usize, phys: u64) -> bool {
+    let op = CONTROLLERS.lock()[ctrl].op;
+    let _cmd = CMD_LOCK.lock();
+    let mut regs = Mmio(op);
+    if !logic::pause(&mut regs, logic::Schedule::Async) {
+        return false;
+    }
+    mmio_write32(op, logic::OP_ASYNCLISTADDR, phys as u32);
+    logic::resume(&mut regs, logic::Schedule::Async)
+}
 
 /// Controllers the isolation state refused (the `usb_ehci_iommu` scenario).
 #[cfg(feature = "neo-test")]
@@ -437,10 +618,24 @@ pub fn controllers() -> usize {
     (0..n).filter(|&i| !DEAD[i].load(Ordering::SeqCst)).count()
 }
 
-fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, &'static str> {
+/// Bring one controller up. `deferred` is `None` on E1's path (no IOMMU, or one
+/// we don't drive), which is unchanged: bus mastering first. On the deferred
+/// path (trap E11) it is `Some(rmrr_scoped)`: the requester is already in the
+/// fence domain, bus mastering is still 0, the handoff must pass
+/// `handoff_verdict`, and bus mastering is granted only after the reset.
+fn bring_up(
+    dev: PciDeviceId,
+    arena_base: u64,
+    arena_len: u64,
+    deferred: Option<bool>,
+) -> Result<usize, &'static str> {
     let (bus, device, function) = dev.bdf();
     let base = pci::map_bar_region(dev, 0, 0, BAR_WINDOW).ok_or("bar0 map failed")?;
-    pci::enable_memory_and_bus_mastering(dev);
+    if deferred.is_none() {
+        pci::enable_memory_and_bus_mastering(dev);
+    } else {
+        pci::enable_memory_decode(dev);
+    }
     let caplength = (mmio_read32(base, logic::CAP_CAPLENGTH) & 0xff) as usize;
     let hcs = logic::hcs_params(mmio_read32(base, logic::CAP_HCSPARAMS));
     let hcc = logic::hcc_params(mmio_read32(base, logic::CAP_HCCPARAMS));
@@ -472,13 +667,27 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
         arena_base,
         hi(seg),
     );
-    legacy_handoff(dev, hcc.eecp);
+    let handoff = legacy_handoff(dev, hcc.eecp);
+    if let Some(rmrr_scoped) = deferred {
+        logic::handoff_verdict(rmrr_scoped, handoff.released, handoff.smi_off)?;
+    }
 
     let op = base + caplength as u64;
     let mut regs = Mmio(op);
     // Halt, then reset; a reset leaves the controller halted, so the `?`
     // refusals below (arena pages) never leave it running.
     logic::halt_and_reset(&mut regs).map_err(|f| refusal(&mut regs, f))?;
+    if deferred.is_some() {
+        // Trap E11: bus mastering only now, on a halted, reset controller
+        // whose requester is in the fence domain.
+        pci::enable_memory_and_bus_mastering(dev);
+        crate::serial_println!(
+            "ehci: {:02x}:{:02x}.{} bus mastering granted after the fence and the reset",
+            bus,
+            device,
+            function
+        );
+    }
 
     // The periodic schedule: 1024 entries, every one at the dummy QH (E1).
     let (dummy, dummy_addr) = arena_page()?;
@@ -598,7 +807,14 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
 static PORTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Trap E2: take the controller from the BIOS, then turn its SMIs off.
-fn legacy_handoff(dev: PciDeviceId, eecp: u8) {
+/// The BIOS handoff's outcome: BIOS_OWNED cleared in time, and the SMI
+/// enables read back 0 (trap E12 needs both, read back, not assumed).
+struct Handoff {
+    released: bool,
+    smi_off: bool,
+}
+
+fn legacy_handoff(dev: PciDeviceId, eecp: u8) -> Handoff {
     let mut offset = eecp;
     let mut hops = 0;
     while offset >= 0x40 && hops < 16 {
@@ -621,15 +837,22 @@ fn legacy_handoff(dev: PciDeviceId, eecp: u8) {
             // SMI enables (15:0) off; the change bits (31:29) are
             // write-1-to-clear.
             pci::config_write32(dev, offset + logic::LEGCTLSTS_OFFSET, 0xe000_0000);
+            let smi_off = pci::config_read32(dev, offset + logic::LEGCTLSTS_OFFSET) & 0xffff == 0;
             crate::serial_println!(
-                "ehci: handoff bios_owned_before={} released={} smi=off",
+                "ehci: handoff bios_owned_before={} released={} smi_off={}",
                 bios_before,
-                released
+                released,
+                smi_off
             );
-            return;
+            return Handoff { released, smi_off };
         }
         offset = ((cap >> 8) & 0xff) as u8;
         hops += 1;
+    }
+    // No legacy-support capability: firmware has nothing to hand over.
+    Handoff {
+        released: true,
+        smi_off: true,
     }
 }
 

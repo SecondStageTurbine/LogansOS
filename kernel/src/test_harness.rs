@@ -1336,6 +1336,10 @@ const SCENARIO: &str = "dma_isolation_dmar";
 const SCENARIO: &str = "dma_isolation_ivrs";
 #[cfg(feature = "neo-test-usb-ehci-iommu")]
 const SCENARIO: &str = "usb_ehci_iommu";
+#[cfg(feature = "neo-test-usb-ehci-vtd")]
+const SCENARIO: &str = "usb_ehci_vtd";
+#[cfg(feature = "neo-test-usb-ehci-vtd-nofence")]
+const SCENARIO: &str = "usb_ehci_vtd_nofence";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
 const SCENARIO: &str = "ot90_s5_exits_qemu";
 #[cfg(feature = "neo-test-ot90-restart-second-boot")]
@@ -2020,7 +2024,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
-    feature = "neo-test-usb-ehci-iommu"
+    feature = "neo-test-usb-ehci-iommu",
+    feature = "neo-test-usb-ehci-vtd",
+    feature = "neo-test-usb-ehci-vtd-nofence"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6261,6 +6267,12 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ehci-iommu")]
     run_usb_ehci_iommu();
+
+    #[cfg(any(
+        feature = "neo-test-usb-ehci-vtd",
+        feature = "neo-test-usb-ehci-vtd-nofence"
+    ))]
+    run_usb_ehci_vtd();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -51320,6 +51332,139 @@ fn run_usb_ehci_iommu() -> ! {
             refused
         );
         debug_exit(EXIT_FAILURE);
+    }
+    serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
+    debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-123 E11 (`docs/THINK-2026-12-06-ehci-e11-remapping.md`): EHCI behind an
+/// IOMMU this kernel drives. QEMU: `intel-iommu` and an ich9 EHCI at 00:1d.7
+/// with UHCI companions at 00:1d.0-2, the FAT32 stick on the EHCI.
+/// - the controller was deferred, fenced and brought up, and reads the stick;
+/// - each companion's bus mastering reads 0 (E13);
+/// - (c2): its async schedule pointed outside the arena faults, from its own
+///   sid, at an out-of-arena address. The `_nofence` twin skips the fence
+///   call and must see no fault: the negative control.
+#[cfg(any(
+    feature = "neo-test-usb-ehci-vtd",
+    feature = "neo-test-usb-ehci-vtd-nofence"
+))]
+fn run_usb_ehci_vtd() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::drivers::{dma_arena, iommu, pci, usb::ehci};
+
+    let nofence = cfg!(feature = "neo-test-usb-ehci-vtd-nofence");
+    let Some(dev) = pci::enumerate_all()
+        .into_iter()
+        .find(|d| d.class_code == 0x0c && d.subclass == 0x03 && d.prog_if == 0x20)
+    else {
+        fail("reason=ehci_vtd_no_controller");
+    };
+    let (b, d, f) = dev.bdf();
+    let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
+
+    // Bus mastering: the EHCI's granted, every companion's 0.
+    let ehci_bme = pci::config_read16_bdf(b, d, f, 0x04) & 0x4 != 0;
+    let (mut companions, mut companion_bme) = (0, 0);
+    for cf in 0..8u8 {
+        if cf == f || pci::config_read16_bdf(b, d, cf, 0x00) == 0xffff {
+            continue;
+        }
+        let class = pci::config_read32_bdf(b, d, cf, 0x08) >> 8;
+        if class == 0x0c_03_00 || class == 0x0c_03_10 {
+            companions += 1;
+            if pci::config_read16_bdf(b, d, cf, 0x04) & 0x4 != 0 {
+                companion_bme += 1;
+            }
+        }
+    }
+    let (running, refused, fenced) = (ehci::controllers(), ehci::refused(), ehci::fenced());
+
+    // The stick, through EHCI (slot ids 0x81 and up), and one block read.
+    let stick = crate::drivers::usb::devices()
+        .into_iter()
+        .any(|u| u.vendor_id == 0x46f4 && u.product_id == 0x0001 && u.slot_id >= 0x81);
+    let read_ok = match crate::drivers::block::find_device_by_driver("usb-storage") {
+        Some((_, device)) => {
+            let one = DmaBuffer::alloc_in_arena(512).unwrap_or_else(|_| fail("reason=alloc"));
+            // SAFETY: freshly allocated, exclusively ours.
+            device.read_block(0, core::slice::from_ref(&one)).is_ok()
+                && unsafe { one.as_slice()[510] == 0x55 && one.as_slice()[511] == 0xaa }
+        }
+        None => false,
+    };
+    serial_println!(
+        "USB_EHCI_VTD sid={:#06x} running={} refused={} fenced={} ehci_bme={} companions={} companion_bme={} stick={} read={}",
+        sid,
+        running,
+        refused,
+        fenced,
+        ehci_bme,
+        companions,
+        companion_bme,
+        stick,
+        read_ok
+    );
+    if running != 1
+        || refused != 0
+        || fenced != 1
+        || !ehci_bme
+        || companions != 3
+        || companion_bme != 0
+        || !stick
+        || !read_ok
+    {
+        fail("reason=ehci_vtd_bring_up");
+    }
+
+    // (c2): out-of-arena DMA from the controller. Last: it ends the controller.
+    let Some((arena_base, arena_len)) = dma_arena::bounds() else {
+        fail("reason=ehci_vtd_no_arena");
+    };
+    let poke = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=alloc"));
+    let phys = poke.physical_addr().as_u64();
+    if phys >= 1 << 32 || (phys >= arena_base && phys < arena_base + arena_len) {
+        fail_with_hex("reason=ehci_vtd_poke_page_unusable phys", phys);
+    }
+    iommu::reset_fault_counters();
+    if !ehci::point_async_at(0, phys) {
+        fail("reason=ehci_vtd_poke_not_applied");
+    }
+    let mut seen = false;
+    for _ in 0..2_000_000u64 {
+        iommu::poll_faults();
+        if iommu::faults_recorded() > 0 {
+            seen = true;
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    let fault_sid = iommu::last_fault_source_id();
+    let fault_addr = iommu::last_fault_addr();
+    serial_println!(
+        "USB_EHCI_VTD c2 nofence={} fault={} fault_sid={:#06x} fault_addr={:#x} poke={:#x} arena=[{:#x},{:#x})",
+        nofence,
+        seen,
+        fault_sid,
+        fault_addr,
+        phys,
+        arena_base,
+        arena_base + arena_len
+    );
+    if nofence {
+        if seen {
+            fail("reason=ehci_vtd_nofence_faulted");
+        }
+    } else {
+        if !seen {
+            fail("reason=ehci_vtd_no_fault_on_out_of_arena_dma");
+        }
+        if fault_sid != sid {
+            fail_with_hex("reason=ehci_vtd_fault_wrong_sid got", fault_sid as u64);
+        }
+        if fault_addr >= arena_base && fault_addr < arena_base + arena_len {
+            fail_with_hex("reason=ehci_vtd_fault_addr_in_arena addr", fault_addr);
+        }
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);

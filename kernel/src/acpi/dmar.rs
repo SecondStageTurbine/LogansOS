@@ -9,9 +9,18 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use super::dmar_logic::{
-    DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DmarStructs, dmar_flags, dmar_host_addr_width,
-    drhd_include_pci_all, drhd_register_base, rmrr_base_limit,
+    DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DeviceScope, DmarStructs, device_scopes, dmar_flags,
+    dmar_host_addr_width, drhd_include_pci_all, drhd_register_base, rmrr_base_limit,
+    scope_source_id,
 };
+
+/// One device scope, owned: its entry type, start bus and raw path bytes.
+#[derive(Clone, Debug)]
+pub struct OwnedScope {
+    pub entry_type: u8,
+    pub start_bus: u8,
+    pub path: Vec<u8>,
+}
 
 /// The parsed DMAR table: everything BUILD-V needs from firmware.
 #[derive(Clone, Debug)]
@@ -40,6 +49,9 @@ pub struct DmarInfo {
     /// check can read its device scopes.
     #[cfg(feature = "audio-hda")]
     pub rmrr_structs: Vec<Vec<u8>>,
+    /// Each RMRR's device scopes, index-parallel with `rmrrs`: the requesters
+    /// the region is reserved for (trap E12: a fence domain never maps it).
+    pub rmrr_scopes: Vec<Vec<OwnedScope>>,
 }
 
 impl DmarInfo {
@@ -56,6 +68,7 @@ impl DmarInfo {
         let mut drhd_structs = Vec::new();
         #[cfg(feature = "audio-hda")]
         let mut rmrr_structs = Vec::new();
+        let mut rmrr_scopes = Vec::new();
 
         for s in DmarStructs::new(table) {
             match s.kind {
@@ -72,6 +85,15 @@ impl DmarInfo {
                     rmrr_structs.push(s.bytes.to_vec());
                     if let Some(region) = rmrr_base_limit(&s) {
                         rmrrs.push(region);
+                        rmrr_scopes.push(
+                            device_scopes(&s)
+                                .map(|d| OwnedScope {
+                                    entry_type: d.entry_type,
+                                    start_bus: d.start_bus,
+                                    path: d.path.to_vec(),
+                                })
+                                .collect(),
+                        );
                     }
                 }
                 _ => {}
@@ -92,6 +114,33 @@ impl DmarInfo {
             drhd_structs,
             #[cfg(feature = "audio-hda")]
             rmrr_structs,
+            rmrr_scopes,
         })
+    }
+
+    /// The RMRR regions whose device scope names requester `sid` (trap E12).
+    /// `secondary_bus(bus, device, function)` reads the bus behind a bridge on
+    /// a scope's path.
+    #[allow(dead_code)] // EHCI's deferred path (usb-ehci with vtd)
+    pub fn rmrrs_for_source_id(
+        &self,
+        sid: u16,
+        mut secondary_bus: impl FnMut(u8, u8, u8) -> Option<u8>,
+    ) -> Vec<(u64, u64)> {
+        self.rmrrs
+            .iter()
+            .zip(self.rmrr_scopes.iter())
+            .filter(|(_, scopes)| {
+                scopes.iter().any(|o| {
+                    let scope = DeviceScope {
+                        entry_type: o.entry_type,
+                        start_bus: o.start_bus,
+                        path: &o.path,
+                    };
+                    scope_source_id(&scope, &mut secondary_bus) == Some(sid)
+                })
+            })
+            .map(|(region, _)| *region)
+            .collect()
     }
 }

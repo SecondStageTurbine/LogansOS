@@ -865,6 +865,10 @@ extern "C" fn _kernel_start() -> ! {
     // (DMA stays physical) if the platform doesn't expose VT-d.
     #[cfg(feature = "vtd")]
     drivers::iommu::init();
+    // Trap E11: EHCI controllers deferred by `usb::init` on a remapping
+    // machine are fenced and brought up here, once VT-d is up.
+    #[cfg(all(feature = "vtd", feature = "usb-ehci"))]
+    drivers::usb::ehci::init_after_iommu();
 
     // The RTL8125 (rung 1): after VT-d, so its DMA-containment decision sees
     // whether the device can be fenced; with no supported IOMMU it binds,
