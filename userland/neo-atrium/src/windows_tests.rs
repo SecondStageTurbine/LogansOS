@@ -405,3 +405,118 @@ fn a_region_that_would_overflow_keeps_its_bounding_rect() {
     region.subtract(&Rect::new(60, 90, 2, 2));
     assert_eq!(region.rects(), [big]);
 }
+
+/// Janus, relay 624: the boundaries. Rects are half-open (`x..x + w`), and
+/// inside a frame the title band wins over the client, the client over the
+/// border.
+#[test]
+fn hit_boundaries_are_half_open_and_title_first() {
+    let mut w = Windows::new(area());
+    w.open(A, 640, 400).unwrap();
+    // A's frame: x 674..1330, y 337..779; title y 337..371; client x
+    // 682..1322, y 371..771.
+    assert_eq!(w.hit(674, 337), Some((A, Part::Title)));
+    assert_eq!(w.hit(1329, 337), Some((A, Part::Title)));
+    assert_eq!(w.hit(1330, 337), None);
+    assert_eq!(w.hit(673, 337), None);
+    assert_eq!(w.hit(682, 370), Some((A, Part::Title)));
+    assert_eq!(w.hit(682, 371), Some((A, Part::Client)));
+    assert_eq!(w.hit(681, 371), Some((A, Part::Border)));
+    assert_eq!(w.hit(1321, 770), Some((A, Part::Client)));
+    assert_eq!(w.hit(1322, 770), Some((A, Part::Border)));
+    assert_eq!(w.hit(1321, 771), Some((A, Part::Border)));
+    assert_eq!(w.hit(700, 778), Some((A, Part::Border)));
+    assert_eq!(w.hit(700, 779), None);
+}
+
+/// Janus, relay 624: a bottom window under two other clients, which overlap
+/// it apart from each other, leaves six fragments. A's client (682, 371,
+/// 640, 400) minus C's client (708, 434, 320, 200), then minus D's
+/// (1038, 534, 320, 200), cut by `minus` in its order (above, below, left,
+/// right of each cut, piece by piece).
+#[test]
+fn two_clients_above_fragment_what_shows() {
+    let mut w = Windows::new(area());
+    w.open(A, 640, 400).unwrap();
+    let c = Id {
+        client: 1,
+        generation: 0,
+    };
+    let d = Id {
+        client: 2,
+        generation: 0,
+    };
+    w.open(c, 320, 200).unwrap();
+    w.open(d, 320, 200).unwrap();
+    assert_eq!(
+        w.move_to(c, 700, 400).unwrap().1,
+        Rect::new(700, 400, 336, 242)
+    );
+    assert_eq!(
+        w.move_to(d, 1030, 500).unwrap().1,
+        Rect::new(1030, 500, 336, 242)
+    );
+    let r = w.commit_damage(A, Rect::new(0, 0, 640, 400));
+    assert_eq!(
+        r.rects(),
+        [
+            Rect::new(682, 371, 640, 63),
+            Rect::new(682, 734, 640, 37),
+            Rect::new(682, 634, 356, 100),
+            Rect::new(682, 434, 26, 200),
+            Rect::new(1028, 434, 294, 100),
+            Rect::new(1028, 534, 10, 100),
+        ]
+    );
+    // The fragments are A's client less both: 256000 - 64000 - 284 x 200.
+    let area: usize = r.rects().iter().map(|r| r.w * r.h).sum();
+    assert_eq!(area, 135_200);
+}
+
+/// Janus, relay 624 item 2: a queued commit from a client that has ended,
+/// whose slot the next client took, presents nothing and names nothing.
+#[test]
+fn a_dead_generations_commit_presents_nothing() {
+    let mut w = two();
+    let old = B;
+    w.remove(old).unwrap();
+    let new = Id {
+        client: 4,
+        generation: 1,
+    };
+    w.open(new, 640, 400).unwrap();
+    assert!(w.commit_damage(old, Rect::new(0, 0, 640, 400)).is_empty());
+    assert!(!w.commit_damage(new, Rect::new(0, 0, 640, 400)).is_empty());
+    assert!(w.uncovered(old, B_LIGHT).is_empty());
+    // A duplicate of the live id is refused; so is any stale one.
+    assert_eq!(w.open(new, 640, 400), Err(Refused::Taken));
+    assert_eq!(w.minimise(old), Err(Refused::Unknown));
+    assert_eq!(w.move_to(old, 0, 0), Err(Refused::Unknown));
+}
+
+/// Janus, relay 624 item 4: a client ends while a trusted view is up. The
+/// removal is applied, nothing else moves, and on thaw the focus is the top
+/// shown window that is left.
+#[test]
+fn a_client_ending_under_a_trusted_view_reconciles_at_thaw() {
+    let mut w = two();
+    let c = Id {
+        client: 3,
+        generation: 0,
+    };
+    w.open(c, 640, 400).unwrap();
+    w.minimise(A).unwrap();
+    // Order A (minimised), B, C; C focused.
+    w.freeze();
+    w.remove(c).unwrap();
+    assert_eq!(w.focused(), Some(B));
+    assert_eq!(order(&w), [0, 4]);
+    assert_eq!(w.get(A).unwrap().state, State::Minimised);
+    w.thaw();
+    assert_eq!(w.focused(), Some(B));
+    // The last shown window ending under the view leaves no focus.
+    w.freeze();
+    w.remove(B).unwrap();
+    w.thaw();
+    assert_eq!(w.focused(), None);
+}
