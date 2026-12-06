@@ -6,10 +6,10 @@
 //!   laid out by hand from the PCI Local Bus and PCIe register layouts
 //!   (COMMAND 0x04 / STATUS 0x06; Link Control cap+0x10 / Link Status
 //!   cap+0x12), and against a model of a write-one-to-clear register.
-//! - The source scan is the R14 guard over `kernel/src`: every raw config
-//!   write of any width, every non-literal offset, and every use of the CF8/CFC
-//!   ports must be one the scan knows (see the rules and their limits at the
-//!   scan, below). A new driver that writes COMMAND some other way fails here.
+//! - The source scan is a regression guard over `kernel/src` for the R14
+//!   patterns: raw config writes of any width, non-literal offsets, and the
+//!   CF8/CFC ports. It reads normalised source text, not types, so it is not
+//!   exhaustive; the limits it can't close are listed at the scan, below.
 
 #[path = "../../../kernel/src/drivers/pci_write_logic.rs"]
 pub mod pci_write_logic;
@@ -136,44 +136,55 @@ mod tests {
 
     // --- the source scan -----------------------------------------------------
     //
-    // The guard (relay 583, Janus item 3: widen it). Four rules over every
-    // `.rs` file in `kernel/src`:
+    // A regression guard for R14, over every `.rs` file in `kernel/src`
+    // (relays 583 and 592, Janus item 3).
     //
-    // 1. **Every raw config writer counts**, whatever its width or spelling:
-    //    any call to a function whose name starts with `config_write`
-    //    (`config_write_u8/u16/u32`, `pci::config_write16/32`, and any future
-    //    one). Its offset argument is the 4th of five (`bus, device, function,
-    //    offset, value`) or the 2nd of three (`dev, offset, value`); a call of
-    //    any other shape fails, so a new writer has to be taught to the scan.
-    // 2. **A literal offset** may not land in the COMMAND/STATUS dword
-    //    (0x04 to 0x07, any width) anywhere. Link Control is never at a fixed
-    //    offset, so rule 3 covers it.
-    // 3. **A non-literal offset** (a name, a constant, an expression) is
-    //    allowed only at a call listed in `ALLOWED_WRITES`, by enclosing
-    //    function and exact offset spelling. A wrapper that forwards a
-    //    variable offset (`fn write_config(dev, offset, ..) { config_write_u32(..,
-    //    offset, ..) }`) fails at its own body, whatever its callers pass.
-    // 4. **The CF8/CFC ports** are touched only by the functions listed in
-    //    `PORT_USERS`, so a write that skips the `config_write*` functions
-    //    entirely is caught too.
+    // **Normalisation first.** Every file is rewritten before any rule looks at
+    // it ([`normalise`]):
+    // - comments (`//`, nested `/* */`) and string, raw-string and char
+    //   literals are removed, so a commented-out call is not a call and a
+    //   comment can't split a name from its `(`;
+    // - whitespace between tokens is dropped (one space is kept between two
+    //   identifier characters), so a call or a port spread over lines reads as
+    //   one run of text;
+    // - every integer literal is rewritten as its decimal value, so `0x04`,
+    //   `4u8`, `0x0004` and `0x0CF8` all compare as numbers.
     //
-    // **What a source scan still can't see.** It reads text, not types:
-    // - a writer reached through a function pointer, a closure, a trait
-    //   object or a macro that builds the name (`concat_idents!`, a
-    //   `paste`-style macro) is not a `config_write` call in the text;
-    // - an allowlisted call whose runtime offset happens to equal COMMAND or
-    //   Link Control (for example `bar_size`'s `offset` if a caller passed a
-    //   bad BAR index) passes, because the scan can't evaluate it; the
-    //   allowlist is reviewed, the values are not;
-    // - port I/O through a name that isn't `0xCF8`/`0xCFC`/`CONFIG_ADDRESS`/
-    //   `CONFIG_DATA` (a constant defined elsewhere with the same value), inline
-    //   assembly, and an ECAM (MMIO) config path, which the kernel doesn't
-    //   have today;
-    // - code outside `kernel/src` (userland, vendored crates, build scripts).
-    // Those are review items; this test pins the patterns that are checkable.
+    // **The rules**, on the normalised text:
+    // 1. Every call to a function whose name starts with `config_write` (any
+    //    width, any path prefix) is a raw config write. Its offset is the 4th of
+    //    five arguments (`bus, device, function, offset, value`) or the 2nd of
+    //    three (`dev, offset, value`); a call of any other shape fails.
+    // 2. A literal offset in the COMMAND/STATUS dword (4 to 7) fails anywhere.
+    // 3. A non-literal offset passes only at an `ALLOWED_WRITES` entry (file,
+    //    enclosing function, exact normalised offset), so a wrapper that
+    //    forwards a variable offset fails at its own body.
+    // 4. The CF8/CFC port numbers (0xCF8, and 0xCFC to 0xCFF, as literals; 0xCF9
+    //    is the reset control register) and the names
+    //    `CONFIG_ADDRESS`/`CONFIG_DATA` appear only in the items listed in
+    //    `PORT_USERS`.
+    // 5. Every `ALLOWED_WRITES` and `PORT_USERS` entry must match a real use in
+    //    the normalised code, so a stale entry can't let a later call through.
+    //
+    // **What it still can't see.** It is a text scan, so these pass:
+    // - a writer reached indirectly: a function pointer, a closure, a trait
+    //   object, or a macro that builds the name or the call;
+    // - an allowed call whose runtime offset is COMMAND or Link Control (the
+    //   allowlist is reviewed, the values aren't evaluated);
+    // - a port number that is computed rather than written as a literal
+    //   (`0xCF0 + 8`), or held in a constant under another name or from
+    //   another crate;
+    // - a new raw writer whose name doesn't start with `config_write` and that
+    //   doesn't use the CF8/CFC literals or names (rule 4 covers the ports, not
+    //   every way to reach a device);
+    // - inline assembly, an ECAM (MMIO) config path, which the kernel doesn't
+    //   have today, and code outside `kernel/src` (userland, vendored crates,
+    //   build scripts, `include!`d files).
+    // Code behind a `cfg` is scanned whether or not it is built, which only
+    // makes the scan stricter.
 
     /// Non-literal config-write offsets that are allowed: (file, enclosing
-    /// function, offset as written, without spaces, why).
+    /// function, offset as normalised, why).
     const ALLOWED_WRITES: &[(&str, &str, &str, &str)] = &[
         (
             "drivers/pci.rs",
@@ -273,9 +284,15 @@ mod tests {
         ),
     ];
 
-    /// Functions allowed to touch the CF8/CFC ports directly: (file, function,
+    /// Items allowed to name the CF8/CFC ports: (file, enclosing fn or const,
     /// why).
     const PORT_USERS: &[(&str, &str, &str)] = &[
+        (
+            "drivers/pci.rs",
+            "CONFIG_ADDRESS",
+            "the address-port constant",
+        ),
+        ("drivers/pci.rs", "CONFIG_DATA", "the data-port constant"),
         ("drivers/pci.rs", "config_read_u32", "the raw reader"),
         ("drivers/pci.rs", "config_write_u32", "the raw writer"),
         (
@@ -294,20 +311,209 @@ mod tests {
         CommandLiteral,
         /// Rule 3: a non-literal offset not on the allowlist.
         UnlistedOffset,
-        /// Rule 4: CF8/CFC touched outside `PORT_USERS`.
+        /// Rule 4: the CF8/CFC ports named outside `PORT_USERS`.
         RawPort,
     }
 
     #[derive(Debug)]
     struct Hit {
         file: String,
-        function: String,
+        item: String,
         what: String,
         problem: Problem,
     }
 
-    /// The top-level arguments of the call whose `(` is at `src[open]`, with
-    /// whitespace removed.
+    /// What one file's scan found: problems, and which allowlist entries
+    /// (by index) it actually used (rule 5).
+    #[derive(Default)]
+    struct Scan {
+        hits: Vec<Hit>,
+        writes_used: Vec<usize>,
+        ports_used: Vec<usize>,
+    }
+
+    fn is_ident_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// Remove comments and string/char literals (each literal becomes `""`
+    /// or `' '`), keeping everything else.
+    fn strip_comments_and_literals(src: &str) -> String {
+        let c: Vec<char> = src.chars().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < c.len() {
+            let next = c.get(i + 1).copied();
+            // Line comment.
+            if c[i] == '/' && next == Some('/') {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Block comment, nested.
+            if c[i] == '/' && next == Some('*') {
+                let mut depth = 0;
+                while i < c.len() {
+                    if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+                continue;
+            }
+            // Raw string: r"..", r#".."#, br#".."#.
+            let prev_ident = i > 0 && is_ident_char(c[i - 1]) && c[i - 1] != 'b';
+            if c[i] == 'r' && !prev_ident {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while c.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if c.get(j) == Some(&'"') {
+                    j += 1;
+                    'raw: while j < c.len() {
+                        if c[j] == '"' && (0..hashes).all(|k| c.get(j + 1 + k) == Some(&'#')) {
+                            j += 1 + hashes;
+                            break 'raw;
+                        }
+                        j += 1;
+                    }
+                    out.push_str("\"\"");
+                    i = j;
+                    continue;
+                }
+            }
+            // String.
+            if c[i] == '"' {
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                out.push_str("\"\"");
+                continue;
+            }
+            // Char literal (a lifetime is a `'` not closed two or more chars on).
+            if c[i] == '\'' {
+                if next == Some('\\') {
+                    let mut j = i + 2;
+                    while j < c.len() && c[j] != '\'' {
+                        j += 1;
+                    }
+                    out.push_str("'_'");
+                    i = j + 1;
+                    continue;
+                }
+                if c.get(i + 2) == Some(&'\'') {
+                    out.push_str("'_'");
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(c[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// An integer literal token's value (`0x04`, `4`, `4u8`, `0x0CF8`,
+    /// `0b100`, `0o4`, `1_000`), or `None` if the token isn't one.
+    fn integer_value(token: &str) -> Option<u64> {
+        let t = token.replace('_', "");
+        let (digits, radix) = if let Some(h) = t.strip_prefix("0x") {
+            (h, 16)
+        } else if let Some(b) = t.strip_prefix("0b") {
+            (b, 2)
+        } else if let Some(o) = t.strip_prefix("0o") {
+            (o, 8)
+        } else {
+            (t.as_str(), 10)
+        };
+        let end = digits
+            .find(|ch: char| !ch.is_digit(radix))
+            .unwrap_or(digits.len());
+        let (num, suffix) = digits.split_at(end);
+        let suffix_ok = matches!(
+            suffix,
+            "" | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+        );
+        if num.is_empty() || !suffix_ok {
+            return None;
+        }
+        u64::from_str_radix(num, radix).ok()
+    }
+
+    /// The scan's view of a source file: comments and literals removed,
+    /// whitespace between tokens dropped (one space between identifier
+    /// characters), and integer literals rewritten in decimal.
+    fn normalise(src: &str) -> String {
+        let stripped = strip_comments_and_literals(src);
+        let mut out = String::with_capacity(stripped.len());
+        let mut pending_space = false;
+        let c: Vec<char> = stripped.chars().collect();
+        let mut i = 0;
+        while i < c.len() {
+            if c[i].is_whitespace() {
+                pending_space = true;
+                i += 1;
+                continue;
+            }
+            let starts_token = !out.chars().next_back().is_some_and(is_ident_char);
+            if c[i].is_ascii_digit() && starts_token {
+                let start = i;
+                while i < c.len() && is_ident_char(c[i]) {
+                    i += 1;
+                }
+                let token: String = c[start..i].iter().collect();
+                if pending_space && out.chars().next_back().is_some_and(is_ident_char) {
+                    out.push(' ');
+                }
+                pending_space = false;
+                match integer_value(&token) {
+                    Some(v) => out.push_str(&v.to_string()),
+                    None => out.push_str(&token),
+                }
+                continue;
+            }
+            if pending_space
+                && out.chars().next_back().is_some_and(is_ident_char)
+                && is_ident_char(c[i])
+            {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// The top-level arguments of the call whose `(` is at `src[open]`.
     fn call_args(src: &str, open: usize) -> Vec<String> {
         let mut depth = 0usize;
         let mut args = Vec::new();
@@ -333,138 +539,128 @@ mod tests {
                 }
                 _ => {}
             }
-            if !c.is_whitespace() {
-                cur.push(c);
-            }
+            cur.push(c);
         }
         args.retain(|a| !a.is_empty());
         args
     }
 
-    /// The name of the innermost `fn` declared before `at`.
-    fn enclosing_fn(src: &str, at: usize) -> String {
+    /// The item a position in normalised text belongs to: the constant, if
+    /// the statement is a `const` declaration (`const CONFIG_DATA: u16 =
+    /// 0x0cfc;`), otherwise the innermost `fn` declared before it. A local
+    /// `const` inside a function doesn't change the function it belongs to.
+    fn enclosing_item(src: &str, at: usize) -> String {
         let head = &src[..at];
-        let Some(i) = head.rfind("fn ") else {
-            return String::new();
+        let stmt_start = head.rfind([';', '{', '}']).map_or(0, |i| i + 1);
+        let stmt = &src[stmt_start..];
+        let stmt = stmt
+            .strip_prefix("pub(crate) ")
+            .or_else(|| stmt.strip_prefix("pub "))
+            .unwrap_or(stmt);
+        let ident = |rest: &str| {
+            let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+            rest[..end].to_string()
         };
-        let rest = &head[i + 3..];
-        let end = rest
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        rest[..end].to_string()
-    }
-
-    /// An integer literal's value (`0x04`, `4`, `4u8`, `0x0004_u16`).
-    fn literal(text: &str) -> Option<u64> {
-        let t = text.replace('_', "");
-        let t = t
-            .trim_end_matches("u8")
-            .trim_end_matches("u16")
-            .trim_end_matches("u32")
-            .trim_end_matches("usize");
-        if let Some(hex) = t.strip_prefix("0x") {
-            u64::from_str_radix(hex, 16).ok()
-        } else {
-            t.parse().ok()
+        if let Some(rest) = stmt.strip_prefix("const ") {
+            return ident(rest);
+        }
+        match head.rfind("fn ") {
+            Some(i) => ident(&head[i + 3..]),
+            None => String::new(),
         }
     }
 
-    fn is_ident_char(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
-    }
-
-    fn scan(file: &str, src: &str) -> Vec<Hit> {
-        let mut hits = Vec::new();
+    fn scan(file: &str, src: &str) -> Scan {
+        let code = normalise(src);
+        let mut out = Scan::default();
         // Rules 1-3: calls to `config_write*`.
-        for (at, _) in src.match_indices("config_write") {
-            if src[..at].chars().next_back().is_some_and(is_ident_char) {
+        for (at, _) in code.match_indices("config_write") {
+            if code[..at].chars().next_back().is_some_and(is_ident_char) {
                 continue;
             }
-            let rest = &src[at..];
+            let rest = &code[at..];
             let name_len = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
             let name = &rest[..name_len];
-            let after = &rest[name_len..];
-            let Some(open_rel) = after.find(|c: char| !c.is_whitespace()) else {
-                continue;
-            };
-            if !after[open_rel..].starts_with('(') {
-                continue; // a mention, not a call
+            if !rest[name_len..].starts_with('(') {
+                continue; // a mention (a `use`, a path in a doc), not a call
             }
-            if src[..at].trim_end().ends_with("fn") {
+            if code[..at].ends_with("fn ") {
                 continue; // the definition
             }
-            let function = enclosing_fn(src, at);
-            let args = call_args(src, at + name_len + open_rel);
+            let item = enclosing_item(&code, at);
+            let args = call_args(&code, at + name_len);
             let offset = match args.len() {
                 5 => &args[3],
                 3 => &args[1],
                 _ => {
-                    hits.push(Hit {
+                    out.hits.push(Hit {
                         file: file.into(),
-                        function,
+                        item,
                         what: format!("{name}(.. {} args ..)", args.len()),
                         problem: Problem::UnknownShape,
                     });
                     continue;
                 }
             };
-            match literal(offset) {
-                Some(v) if (0x04..=0x07).contains(&v) => hits.push(Hit {
+            match offset.parse::<u64>() {
+                Ok(v) if (4..=7).contains(&v) => out.hits.push(Hit {
                     file: file.into(),
-                    function,
+                    item,
                     what: format!("{name} at {offset}"),
                     problem: Problem::CommandLiteral,
                 }),
-                Some(_) => {}
-                None => {
-                    let listed = ALLOWED_WRITES
+                Ok(_) => {}
+                Err(_) => {
+                    match ALLOWED_WRITES
                         .iter()
-                        .any(|(f, func, off, _)| *f == file && *func == function && *off == offset);
-                    if !listed {
-                        hits.push(Hit {
+                        .position(|(f, func, off, _)| *f == file && *func == item && *off == offset)
+                    {
+                        Some(n) => out.writes_used.push(n),
+                        None => out.hits.push(Hit {
                             file: file.into(),
-                            function,
+                            item,
                             what: format!("{name} at {offset}"),
                             problem: Problem::UnlistedOffset,
-                        });
+                        }),
                     }
                 }
             }
         }
-        // Rule 4: the CF8/CFC ports.
-        let lower = src.to_ascii_lowercase();
-        for needle in ["0xcf8", "0xcfc", "config_address", "config_data"] {
-            for (at, _) in lower.match_indices(needle) {
-                if lower[..at].chars().next_back().is_some_and(is_ident_char)
-                    || lower[at + needle.len()..]
-                        .chars()
-                        .next()
-                        .is_some_and(is_ident_char)
-                {
-                    continue;
-                }
-                // Only code that builds a port: `Port::...::new(<needle>`.
-                let line_start = lower[..at].rfind('\n').map_or(0, |i| i + 1);
-                let line = &lower[line_start..];
-                let line = &line[..line.find('\n').unwrap_or(line.len())];
-                if !line.contains("port") || line.trim_start().starts_with("//") {
-                    continue;
-                }
-                let function = enclosing_fn(src, at);
-                if !PORT_USERS
+        // Rule 4: the CF8/CFC ports, as numbers or by name.
+        let mut i = 0;
+        while i < code.len() {
+            let rest = &code[i..];
+            let first = rest.chars().next().unwrap();
+            if !is_ident_char(first) || code[..i].chars().next_back().is_some_and(is_ident_char) {
+                i += first.len_utf8();
+                continue;
+            }
+            let len = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+            let token = &rest[..len];
+            let is_port = match token.parse::<u64>() {
+                // The address dword at 0xCF8 and the data bytes 0xCFC-0xCFF.
+                // 0xCF9 is the reset control register, not config space.
+                Ok(v) => v == 0xcf8 || (0xcfc..=0xcff).contains(&v),
+                Err(_) => token == "CONFIG_ADDRESS" || token == "CONFIG_DATA",
+            };
+            if is_port {
+                let item = enclosing_item(&code, i);
+                match PORT_USERS
                     .iter()
-                    .any(|(f, func, _)| *f == file && *func == function)
+                    .position(|(f, it, _)| *f == file && *it == item)
                 {
-                    hits.push(Hit {
+                    Some(n) => out.ports_used.push(n),
+                    None => out.hits.push(Hit {
                         file: file.into(),
-                        function,
-                        what: needle.into(),
+                        item,
+                        what: token.into(),
                         problem: Problem::RawPort,
-                    });
+                    }),
                 }
             }
+            i += len;
         }
-        hits
+        out
     }
 
     fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -478,28 +674,27 @@ mod tests {
         }
     }
 
-    fn kernel_sources() -> Vec<(String, String)> {
+    fn scan_kernel() -> Scan {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src");
         let mut files = Vec::new();
         rust_files(&root, &mut files);
-        files
-            .into_iter()
-            .map(|f| {
-                let name = f.strip_prefix(&root).unwrap().display().to_string();
-                (name, std::fs::read_to_string(&f).unwrap())
-            })
-            .collect()
+        let mut all = Scan::default();
+        for f in files {
+            let name = f.strip_prefix(&root).unwrap().display().to_string();
+            let one = scan(&name, &std::fs::read_to_string(&f).unwrap());
+            all.hits.extend(one.hits);
+            all.writes_used.extend(one.writes_used);
+            all.ports_used.extend(one.ports_used);
+        }
+        all
     }
 
     #[test]
     fn no_command_or_link_control_write_outside_the_helpers() {
-        let mut problems = Vec::new();
-        for (name, src) in kernel_sources() {
-            problems.extend(scan(&name, &src));
-        }
-        let report: Vec<String> = problems
+        let report: Vec<String> = scan_kernel()
+            .hits
             .iter()
-            .map(|h| format!("{}: `{}` {} ({:?})", h.file, h.function, h.what, h.problem))
+            .map(|h| format!("{}: `{}` {} ({:?})", h.file, h.item, h.what, h.problem))
             .collect();
         assert!(
             report.is_empty(),
@@ -511,49 +706,39 @@ mod tests {
 
     #[test]
     fn every_allowlist_entry_is_still_used() {
-        // A stale entry would let a later call with the same spelling through
-        // unreviewed, so the list must match the code exactly.
-        let sources = kernel_sources();
-        for (file, function, offset, _) in ALLOWED_WRITES {
-            let src = &sources
-                .iter()
-                .find(|(n, _)| n == file)
-                .expect("file exists")
-                .1;
-            let used = src.match_indices("config_write").any(|(at, _)| {
-                let rest = &src[at..];
-                let Some(open) = rest.find('(') else {
-                    return false;
-                };
-                let args = call_args(src, at + open);
-                let off = match args.len() {
-                    5 => &args[3],
-                    3 => &args[1],
-                    _ => return false,
-                };
-                off == offset && enclosing_fn(src, at) == *function
-            });
+        // Rule 5, counted from the normalised code: a commented-out call or an
+        // emptied body no longer counts as a use.
+        let all = scan_kernel();
+        for (n, (file, function, offset, _)) in ALLOWED_WRITES.iter().enumerate() {
             assert!(
-                used,
-                "ALLOWED_WRITES entry `{function}` / `{offset}` in {file} is unused"
+                all.writes_used.contains(&n),
+                "ALLOWED_WRITES entry `{function}` / `{offset}` in {file} matches no call"
             );
         }
-        for (file, function, _) in PORT_USERS {
-            let src = &sources
-                .iter()
-                .find(|(n, _)| n == file)
-                .expect("file exists")
-                .1;
+        for (n, (file, item, _)) in PORT_USERS.iter().enumerate() {
             assert!(
-                src.contains(&format!("fn {function}(")),
-                "PORT_USERS `{function}` is gone"
+                all.ports_used.contains(&n),
+                "PORT_USERS entry `{item}` in {file} names no CF8/CFC port"
             );
         }
     }
 
     #[test]
+    fn normalise_strips_comments_literals_and_spacing_and_writes_numbers_in_decimal() {
+        let src = "fn a() { pci::config_write32 /* note */ (dev,\n 0x04, // x\n 7u8); \
+                   let s = \"config_write16(d, 4, 0)\"; let r = r#\"0xCF8\"#; \
+                   let c = '('; let l: &'static str; Port::<u32>::new(\n 0x0CF8\n); }";
+        assert_eq!(
+            normalise(src),
+            "fn a(){pci::config_write32(dev,4,7);let s=\"\";let r=\"\";\
+             let c='_';let l:&'static str;Port::<u32>::new(3320);}"
+        );
+    }
+
+    #[test]
     fn the_scan_catches_the_old_and_the_evasive_patterns() {
-        // The controls: R14's original shapes, and relay 583's evasions.
+        // The controls: R14's original shapes, relay 583's evasions and relay
+        // 592's three.
         let src = r#"
             fn bar_size(dev: Device) {
                 config_write_u16(dev.bus, dev.device, dev.function, COMMAND, command);
@@ -595,15 +780,29 @@ mod tests {
             fn raw_port() {
                 unsafe { Port::<u32>::new(0xCF8).write(0x8000_0004) };
             }
+            fn commented_name(dev: Device) {
+                pci::config_write32 /* note */ (dev, 0x04, 7);
+            }
+            fn multiline() {
+                unsafe { Port::<u32>::new(
+                    0xCF8
+                ).write(0x8000_0004); }
+            }
+            fn padded() {
+                unsafe { Port::<u32>::new(0x0CF8).write(0x8000_0004); }
+            }
             fn fine(dev: Device) {
                 pci::config_write32(dev, 0x10, bar0);
                 config_write_u16(dev.bus, dev.device, dev.function, 0x3c, 0);
+                // config_write_u16(dev.bus, dev.device, dev.function, 0x04, 0);
+                let note = "config_write16(dev, 4, 0) at 0xCFC";
             }
         "#;
-        let hits = scan("drivers/sample.rs", src);
-        let got: Vec<(&str, &Problem)> = hits
+        let found = scan("drivers/sample.rs", src);
+        let got: Vec<(&str, &Problem)> = found
+            .hits
             .iter()
-            .map(|h| (h.function.as_str(), &h.problem))
+            .map(|h| (h.item.as_str(), &h.problem))
             .collect();
         assert_eq!(
             got,
@@ -617,11 +816,31 @@ mod tests {
                 ("byte_write", &Problem::CommandLiteral),
                 ("status_byte", &Problem::CommandLiteral),
                 ("computed", &Problem::UnlistedOffset),
+                ("commented_name", &Problem::CommandLiteral),
                 ("raw_port", &Problem::RawPort),
+                ("multiline", &Problem::RawPort),
+                ("padded", &Problem::RawPort),
             ]
         );
-        // The wrapper's call site is not itself a writer call; the wrapper's
-        // body is what fails (rule 3), which covers every caller it has.
-        assert!(hits.iter().all(|h| h.function != "bypass"));
+    }
+
+    #[test]
+    fn a_commented_out_or_emptied_use_does_not_count() {
+        // Relay 592: the allowlist entry for `config_write16`, and the port
+        // entry for `config_read_u32`, with their only use commented out or
+        // the body emptied. Neither may count as used.
+        let src = r#"
+            pub fn config_write16(dev: Device, offset: u8, value: u16) {
+                // config_write_u16(dev.bus, dev.device, dev.function, offset, value)
+                ()
+            }
+            fn config_read_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+                0
+            }
+        "#;
+        let found = scan("drivers/pci.rs", src);
+        assert!(found.hits.is_empty());
+        assert!(found.writes_used.is_empty());
+        assert!(found.ports_used.is_empty());
     }
 }
