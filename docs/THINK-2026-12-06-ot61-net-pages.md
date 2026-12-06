@@ -127,8 +127,8 @@ hermeticity rule), and QEMU forwards nothing to the host.
 
 | Candidate | What it does | Licence, last release | Fit | Take |
 |---|---|---|---|---|
-| Servo `net` (`servo-net`) | The real resource thread: fetch algorithm, HTTP loader, cookies, cache, ImageCache | MPL-2.0; 0.8.0, 2026-11-07 (crates.io, checked 2026-12-06), the release our closure uses | Opens sockets itself (C2), large closure | The design only: what a `FetchResponseMsg` sequence must look like |
-| Our fetch broker (R5) | Policy, TLS, redirects, size limits, over a small wire | Ours (MPL-2.0) | Built for exactly this | Used as is |
+| Servo `net` (`servo-net`) | The real resource thread: fetch algorithm, HTTP loader, cookies, cache, ImageCache | MPL-2.0; 0.8.0, published 2026-11-07 from upstream `servo/servo` commit `4e136d8ef31b7c4748fbfac606ca463f3efd7537` (`components/net`; read from the `.crate`'s `.cargo_vcs_info.json`, fetched raw 2026-12-06; `.crate` SHA-256 `e274e256…e034d`). The release the rest of our closure uses; Servo is active | Opens sockets itself (C2), large closure | The design only: what a `FetchResponseMsg` sequence must look like. No code |
+| Our fetch broker (R5) | Policy, TLS, redirects, size limits, over a small wire | Ours (MPL-2.0); last change on `main` `c5545782` (2026-11-10) | Built for exactly this | Used as is |
 
 | Trap | Discriminator |
 |---|---|
