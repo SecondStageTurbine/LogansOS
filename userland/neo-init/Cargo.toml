@@ -255,6 +255,10 @@ login = ["desktop-intro", "dep:login-core"]
 # bits, drops it under the lock, and serves it at the session loop's next turn
 # with nothing owed to Arthur. Off = today's WM exactly.
 sak-grants = ["desktop-home"]
+# Boot test (`login_grants_owed`): Arthur's actions and the lock's boot test
+# (one unlock), with Super+G: served at once with nothing owed, held while a
+# reply to Arthur is owed, and dropped when typed at the lock screen.
+grants-owed-test = ["arthur-actions", "lock-boot-test", "sak-grants"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]

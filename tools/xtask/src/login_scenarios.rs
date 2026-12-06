@@ -65,6 +65,7 @@ pub const ARTHUR_PERMISSION_SCENARIO: &str = "login_arthur_permission";
 pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
 /// OT-133's second half: the mailbox leg five times, Home's resume, his exit.
 pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
+pub const LOGIN_GRANTS_OWED_SCENARIO: &str = "login_grants_owed";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
@@ -109,6 +110,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | ARTHUR_PERMISSION_SCENARIO
             | ARTHUR_CONTAINED_SCENARIO
             | ARTHUR_CONTAINED_MAILBOX_SCENARIO
+            | LOGIN_GRANTS_OWED_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -534,6 +536,25 @@ const LOCK_STALL: &[SerialScriptStep] = &[
         &[PAUSE, b'h', b'i', b'\n'],
     ),
     step(b"DESKTOP arthur lock stall before=M", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// `login_grants_owed` (OT-127 I1a): Arthur, launched from Home. Super+G
+/// with nothing owed is served at once. Then a done whose reply Arthur takes
+/// 10 s late: Super+G during it is held, and served after he takes it. Then
+/// Super+L, and Super+G at the lock screen: dropped at the unlock, never
+/// served after it.
+const GRANTS_OWED: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_G]),
+    step(b"GRANTS served view=pending waited=0", b"\x80donestall\n"),
+    step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_G]),
+    step(b"DESKTOP arthur done stall status=", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[HMP_SUPER_G, PAUSE]),
     step(b"LOCK prompt=password", P1),
 ];
 
@@ -966,7 +987,8 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_TERMINAL_LOCK_SCENARIO
         | LOGIN_WINDOWS_LOCK_SCENARIO
         | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
-        | LOGIN_SWITCH_LOCK_SCENARIO => {
+        | LOGIN_SWITCH_LOCK_SCENARIO
+        | LOGIN_GRANTS_OWED_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
         SETTINGS_STORE_SCENARIO => {
@@ -1462,6 +1484,7 @@ fn lock(
     let open_with = scenario.name == LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO;
     let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
+    let grants = scenario.name == LOGIN_GRANTS_OWED_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1483,6 +1506,8 @@ fn lock(
             SWITCH_LOCK
         } else if open_with {
             OPEN_WITH_LOCK
+        } else if grants {
+            GRANTS_OWED
         } else {
             LOCK_IDLE
         }),
@@ -1504,6 +1529,8 @@ fn lock(
         switch_lock_checks(scenario, &observed)
     } else if open_with {
         open_with_lock_checks(scenario, &observed)
+    } else if grants {
+        grants_owed_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2382,6 +2409,54 @@ fn lock_stall_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<
     {
         return Err(format!(
             "`{}`: the lock engaged only after Arthur's stall ended: a stalled client held it off",
+            scenario.name
+        ));
+    }
+    Ok(())
+}
+
+fn grants_owed_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "DESKTOP arthur line=hi",
+            "GRANTS requested",
+            "GRANTS served view=pending waited=0",
+            "DESKTOP arthur done stall armed",
+            "GRANTS requested",
+            "GRANTS served view=pending waited=1",
+            "LOCK locked reason=sak",
+            "GRANTS request dropped reason=lock",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "Super+G must be served with nothing owed, held while a reply to Arthur is owed, \
+         and dropped when typed at the lock screen",
+    )?;
+    let serial = read_serial(observed)?;
+    // Exactly two serves: the one at the lock screen never comes after the
+    // unlock.
+    let served = serial.matches("GRANTS served").count();
+    if served != 2 {
+        return Err(format!(
+            "`{}`: expected 2 grants serves, got {served}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    // The held request is served only once Arthur has his reply: never while
+    // his done is still waiting (he logs its status once he takes it, after
+    // the WM delivered it, so the serve may come either side of that line,
+    // but never before the stall was armed).
+    let armed = serial.find("DESKTOP arthur done stall armed");
+    let waited = serial.find("GRANTS served view=pending waited=1");
+    if let (Some(armed), Some(waited)) = (armed, waited)
+        && waited < armed
+    {
+        return Err(format!(
+            "`{}`: the held Super+G was served before the owed reply began",
             scenario.name
         ));
     }

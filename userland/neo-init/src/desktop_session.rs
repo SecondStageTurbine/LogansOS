@@ -2882,8 +2882,10 @@ fn arthur_session_turns(
             // The view itself is the next rung (#185's panel); until then the
             // request is taken and reported.
             #[cfg(feature = "sak-grants")]
-            if arthur_turn && grants_request::take() {
-                log(b"GRANTS served view=pending\n");
+            if !arthur_turn {
+                grants_request::hold_for_owed();
+            } else if grants_request::take() {
+                grants_request::report_served();
             }
             if arthur_turn {
                 match try_recv_request(surface) {
@@ -8450,9 +8452,15 @@ mod lock;
 #[cfg(feature = "sak-grants")]
 mod grants_request {
     use super::log;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
+    /// The request was held at least one turn for a reply owed to Arthur
+    /// (reported with the serve, so a boot test can tell it waited).
+    static WAITED: AtomicBool = AtomicBool::new(false);
+    /// SAK bits taken at an unlock, other than Super+G, handed to the next
+    /// take unchanged.
+    static CARRY: AtomicU8 = AtomicU8::new(0);
 
     /// The lock is asked for or up.
     fn locking() -> bool {
@@ -8481,6 +8489,33 @@ mod grants_request {
         }
     }
 
+    /// From the unlock, before the lock comes down. The lock screen reads
+    /// no SAK bits, so a Super+G typed at it is still latched in the kernel:
+    /// taken here, it is dropped, never served after the unlock. The other
+    /// bits are carried to the next take as they were.
+    #[cfg(feature = "login")]
+    pub fn drain_at_unlock() {
+        let bits = libneo::sys_input_sak_take();
+        if bits <= 0 {
+            return;
+        }
+        let bits = bits as u8;
+        if bits & libneo::SAK_GRANTS != 0 {
+            log(b"GRANTS request dropped reason=lock\n");
+        }
+        CARRY.fetch_or(bits & !libneo::SAK_GRANTS, Ordering::AcqRel);
+    }
+
+    /// `pointer::take_sak`'s take with the bits carried from an unlock.
+    pub fn with_carry(taken: i64) -> i64 {
+        let carry = CARRY.swap(0, Ordering::AcqRel);
+        match (taken, carry) {
+            (_, 0) => taken,
+            (t, c) if t <= 0 => i64::from(c),
+            (t, c) => t | i64::from(c),
+        }
+    }
+
     /// The session loop's turn, called only with nothing owed to Arthur
     /// (the view holds the client, so a request made while a reply is owed
     /// waits for it): whether to open the view now. A request is dropped if
@@ -8495,6 +8530,24 @@ mod grants_request {
             return false;
         }
         REQUESTED.swap(false, Ordering::AcqRel)
+    }
+
+    /// The session loop's turn with a reply owed to Arthur: a pending
+    /// request waits, and is marked as having waited.
+    pub fn hold_for_owed() {
+        if REQUESTED.load(Ordering::Acquire) {
+            WAITED.store(true, Ordering::Release);
+        }
+    }
+
+    /// Report a served request: `waited=1` if it was held for an owed
+    /// reply.
+    pub fn report_served() {
+        log(if WAITED.swap(false, Ordering::AcqRel) {
+            b"GRANTS served view=pending waited=1\n"
+        } else {
+            b"GRANTS served view=pending waited=0\n"
+        });
     }
 }
 
@@ -10445,6 +10498,8 @@ mod pointer {
             return None;
         }
         let pending = sys_input_sak_take();
+        #[cfg(feature = "sak-grants")]
+        let pending = super::grants_request::with_carry(pending);
         if pending <= 0 {
             return None;
         }

@@ -3764,6 +3764,7 @@ fn scenario_timeout(name: &str) -> Duration {
         "login_lock_session"
         | "login_lock_idle"
         | "login_lock_stall"
+        | "login_grants_owed"
         | "login_lock_park"
         | "login_terminal_lock"
         | "login_windows_lock"
@@ -5370,6 +5371,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::ARTHUR_CONTAINED_MAILBOX_SCENARIO,
         feature: "neo-test-arthur-contained-mailbox",
         user_feature: Some("arthur-stall-test-mailbox"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I1a: Super+G with nothing owed is served at once; Super+G
+        // while a reply to Arthur is owed (a done he takes 10 s late) waits
+        // for it; Super+G at the lock screen is dropped at the unlock.
+        name: login_scenarios::LOGIN_GRANTS_OWED_SCENARIO,
+        feature: "neo-test-grants-owed",
+        user_feature: Some("grants-owed-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10684,6 +10695,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-pointer",
             "cap-rooted-open",
         ],
+        Some("grants-owed-test") => vec![
+            "grants-owed-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+        ],
         Some("arthur-actions-revoke-control") => vec![
             "arthur-actions-test",
             "arthur-actions-write",
@@ -10920,6 +10937,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("arthur-stall-test")
         | Some("arthur-stall-test-mailbox")
         | Some("arthur-contained-control")
+        | Some("grants-owed-test")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
         | Some("desktop-scroll-boot-test")
@@ -11309,6 +11327,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-setting-refused-test",
         ],
         Some("arthur-actions-test")
+        | Some("grants-owed-test")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control") => vec![
             "desktop-session",
@@ -20527,6 +20546,8 @@ const HMP_F2: u8 = 0xBC;
 const HMP_DELETE: u8 = 0xBD;
 const HMP_HOME: u8 = 0xBE;
 const HMP_END: u8 = 0xBF;
+/// OT-127 I1a: Super+G, the grants chord (the kernel's `sak-grants`).
+const HMP_SUPER_G: u8 = 0xC0;
 
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
@@ -20663,6 +20684,7 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
         HMP_TO_INSTALL_CHIP => Some("mouse_move -794 -383\n"),
         HMP_FROM_INSTALL_CHIP => Some("mouse_move 794 383\n"),
         HMP_SUPER_L => Some("sendkey meta_l-l\n"),
+        HMP_SUPER_G => Some("sendkey meta_l-g\n"),
         HMP_SUPER_ESCAPE => Some("sendkey meta_l-esc\n"),
         HMP_TO_ORIGIN => Some("mouse_move -2000 -1200\n"),
         HMP_ORIGIN_TO_ARTHUR_CHIP => Some("mouse_move 42 78\n"),

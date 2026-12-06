@@ -1329,6 +1329,9 @@ neo-test-arthur-permission = ["neo-test-login", "sak-lock-route", "file-caps", "
 neo-test-arthur-contained = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward", "ipc-try-send"]
 # OT-133's second half: `login_arthur_contained_mailbox`, on the same kernel.
 neo-test-arthur-contained-mailbox = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward", "ipc-try-send"]
+# OT-127 I1a (`login_grants_owed`): the same kernel with Super+G in the SAK
+# table (`sak-grants`).
+neo-test-grants-owed = ["neo-test-arthur-permission", "sak-grants"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial
