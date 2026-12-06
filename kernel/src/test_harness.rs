@@ -15216,7 +15216,7 @@ mod model_stream_load_scenario {
             InodeKind::Regular
         }
         fn available_rights(&self) -> FileRights {
-            FileRights::READ
+            FileRights::from_bits(FileRights::READ.bits() | FileRights::WRITE.bits())
         }
         fn current_generation(&self) -> Result<Option<u32>, VfsError> {
             Ok(Some(self.generation.load(Ordering::Acquire)))
@@ -15227,7 +15227,11 @@ mod model_stream_load_scenario {
             if offset >= len {
                 return Ok(0);
             }
-            let n = core::cmp::min(out.len() as u64, len - offset) as usize;
+            // Bounded chunks (relay 622 F2), as a filesystem returns short
+            // reads: a tensor takes many reads, so the loader's offset advance
+            // and a failure inside a tensor are both exercised.
+            let n =
+                core::cmp::min(core::cmp::min(out.len() as u64, len - offset), READ_CHUNK) as usize;
             let mut j = 0usize;
             while j < n {
                 let o = offset + j as u64;
@@ -15270,6 +15274,9 @@ mod model_stream_load_scenario {
             Some(self.len.load(Ordering::Acquire))
         }
     }
+
+    /// The most one synthetic read returns.
+    const READ_CHUNK: u64 = 1 << 20;
 
     fn open(inode: &Arc<GenInode>) -> OpenFile {
         let inode: Arc<dyn Inode> = inode.clone();
@@ -15481,6 +15488,7 @@ mod model_stream_load_scenario {
         let lens = [(256u64 << 20) + 12_345, (1 << 20) + 1, 1, 100, 4096, 4097];
         let inode = GenInode::new(&lens);
         let used0 = crate::mm::frames_in_use();
+        let reads0 = debug::READS.load(Ordering::Acquire);
         let model = match load(&inode) {
             Streamed::Loaded(model) => model,
             Streamed::Refused(e) => {
@@ -15489,6 +15497,13 @@ mod model_stream_load_scenario {
             }
             Streamed::NotStreamable => fail("reason=not_streamable"),
         };
+        // Every tensor over READ_CHUNK took several (short) reads.
+        let reads = debug::READS.load(Ordering::Acquire) - reads0;
+        let min_reads: u64 = lens.iter().map(|&l| l.div_ceil(READ_CHUNK)).sum();
+        if reads < min_reads || reads <= lens.len() as u64 {
+            serial_println!("model_stream_load reads={} min={}", reads, min_reads);
+            fail("reason=no_short_reads");
+        }
         let used = crate::mm::frames_in_use();
         if used - used0 != exact_frames(&lens) {
             serial_println!(
@@ -15560,13 +15575,41 @@ mod model_stream_load_scenario {
         let (off0, len0) = inode.tensor(0);
         debug::FAIL_READ_AT.store(off0 + len0 / 2, Ordering::Release);
         expect_refused("read_failure_halfway", &inode, used0, crate::errno::EIO);
+        let (done, failed_len) = (
+            debug::FAILED_DONE.load(Ordering::Acquire),
+            debug::FAILED_LEN.load(Ordering::Acquire),
+        );
+        serial_println!(
+            "model_stream_load read_failure tensor_len={} filled={}",
+            failed_len,
+            done
+        );
+        if failed_len != len0 || done == 0 || done >= failed_len {
+            fail("reason=failure_not_inside_a_tensor");
+        }
 
         static TRUNC: spin::Mutex<Option<Arc<GenInode>>> = spin::Mutex::new(None);
+        // The truncation goes through a second handle with write rights.
+        static WRITER: spin::Mutex<Option<OpenFile>> = spin::Mutex::new(None);
         *TRUNC.lock() = Some(inode.clone());
+        let writer_inode: Arc<dyn Inode> = inode.clone();
+        *WRITER.lock() = Some(
+            OpenFile::debug_open_inode(
+                writer_inode,
+                FileRights::from_bits(FileRights::READ.bits() | FileRights::WRITE.bits()),
+            )
+            .unwrap_or_else(|_| fail("reason=open_writer")),
+        );
         fn truncate_hook() {
-            if let Some(i) = TRUNC.lock().as_ref() {
-                let len = i.byte_len().unwrap_or(0);
-                let _ = i.truncate(len - 1);
+            if let Some(w) = WRITER.lock().take() {
+                let len = TRUNC
+                    .lock()
+                    .as_ref()
+                    .and_then(|i| i.byte_len())
+                    .unwrap_or(1);
+                if w.truncate(len - 1).is_err() {
+                    fail("reason=second_handle_truncate");
+                }
             }
         }
         *debug::BEFORE_COMMIT.lock() = Some(truncate_hook);

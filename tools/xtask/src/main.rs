@@ -3204,6 +3204,10 @@ fn scenario_timeout(name: &str) -> Duration {
         // OT-90 P2: two boots in one QEMU process, then S5.
         "ot90_restart_second_boot" | "ot90_restart_fallback_i8042" => Duration::from_secs(300),
         "accel_residency_daemon" => Duration::from_secs(540),
+        // OT-128 M1c: every byte of a 256 MiB + 12 KiB tensor generated, read
+        // in 1 MiB chunks and compared under TCG, then two races each reading
+        // a 256 MiB tensor.
+        "model_stream_load" => Duration::from_secs(420),
         // NFS-W1: a 9 MiB write, then four more full mounts that each
         // re-validate the volume (the 9 MiB file's content hash included).
         // GitHub-hosted 4-vCPU TCG runners: 158.2 s at a0ae0f7 (run

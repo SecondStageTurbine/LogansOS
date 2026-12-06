@@ -73,7 +73,10 @@ fn read_exact(file: &OpenFile, mut offset: u64, out: &mut [u8]) -> Result<(), i6
     let mut done = 0usize;
     while done < out.len() {
         #[cfg(feature = "neo-test-model-stream-load")]
-        debug::before_read(offset)?;
+        if let Err(e) = debug::before_read(offset) {
+            debug::note_failed_read(done, out.len());
+            return Err(e);
+        }
         let off = usize::try_from(offset).map_err(|_| EINVAL)?;
         let n = file
             .read_at_offset(off, &mut out[done..])
@@ -305,7 +308,20 @@ pub mod debug {
     /// Run once at the commit point (truncation through another handle).
     pub static BEFORE_COMMIT: spin::Mutex<Option<fn()>> = spin::Mutex::new(None);
 
+    /// Reads the loader has issued (each `read_at_offset` call).
+    pub static READS: AtomicU64 = AtomicU64::new(0);
+    /// The injected failure's read: bytes of the destination already filled,
+    /// and its length (relay 622 F2: the failure lands inside a tensor).
+    pub static FAILED_DONE: AtomicU64 = AtomicU64::new(0);
+    pub static FAILED_LEN: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn note_failed_read(done: usize, len: usize) {
+        FAILED_DONE.store(done as u64, Ordering::Release);
+        FAILED_LEN.store(len as u64, Ordering::Release);
+    }
+
     pub(super) fn before_read(offset: u64) -> Result<(), i64> {
+        READS.fetch_add(1, Ordering::AcqRel);
         if offset >= FAIL_READ_AT.load(Ordering::Acquire) {
             FAIL_READ_AT.store(u64::MAX, Ordering::Release);
             return Err(EIO);
