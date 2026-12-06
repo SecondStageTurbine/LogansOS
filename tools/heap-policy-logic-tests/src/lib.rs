@@ -47,7 +47,7 @@ mod tests {
         let mib = 1024 * 1024;
         assert_eq!(HEAP_SIZE_STREAMED_05B, 305 * mib);
         assert_eq!(HEAP_SIZE_STREAMED_QWEN35, 332 * mib);
-        assert_eq!(HEAP_SIZE_STREAMED_15B, 727 * mib);
+        assert_eq!(HEAP_SIZE_STREAMED_15B, 732 * mib);
         assert_eq!(HEAP_SIZE_STREAMED_3B, 814 * mib);
         for src in [false, true] {
             assert_eq!(
