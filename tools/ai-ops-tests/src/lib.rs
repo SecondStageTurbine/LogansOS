@@ -10887,6 +10887,76 @@ mod tests {
         assert!(!it.malformed());
     }
 
+    /// The shared scope rule (trap E12 and the audio admission): whether an
+    /// RMRR's scopes name a requester, failing closed on what can't be
+    /// resolved. The requester is the EHCI at 00:1d.0, source-id 0x00e8.
+    /// Scope bytes are laid out by hand as in the test above (ACPICA
+    /// `ACPI_DMAR_DEVICE_SCOPE`: type, length, flags, reserved, enumeration
+    /// id, start bus, then (device, function) pairs).
+    #[test]
+    fn dmar_scope_match_fails_closed() {
+        use super::dmar_logic as dmar;
+        use dmar::ScopeMatch;
+        const EHCI: u16 = 0x00e8;
+        let rmrr_with = |scopes: &[&[u8]]| -> Vec<u8> {
+            let mut b = vec![0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+            b.extend_from_slice(&[0u8; 16]); // base, limit
+            for sc in scopes {
+                b.extend_from_slice(sc);
+            }
+            let len = b.len() as u16;
+            b[2..4].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        let ehci: &[u8] = &[0x01, 0x08, 0, 0, 0, 0x00, 0x1d, 0x00];
+        let igd: &[u8] = &[0x01, 0x08, 0, 0, 0, 0x00, 0x02, 0x00];
+        let ioapic: &[u8] = &[0x03, 0x08, 0, 0, 2, 0xf0, 0x1f, 0x07];
+        let bad: &[u8] = &[0x01, 0x07, 0, 0, 0, 0x00, 0x1d];
+        let check = |b: &[u8], secondary: &dyn Fn(u8, u8, u8) -> Option<u8>| {
+            let s = dmar::RemapStruct {
+                kind: dmar::DMAR_TYPE_RMRR,
+                bytes: b,
+            };
+            let mut it = dmar::device_scopes(&s);
+            dmar::scope_match(it.by_ref(), EHCI, secondary).cut_short(it.malformed())
+        };
+        let none = |_: u8, _: u8, _: u8| None;
+
+        assert_eq!(check(&rmrr_with(&[ehci]), &none), ScopeMatch::Names);
+        assert_eq!(check(&rmrr_with(&[ioapic, igd]), &none), ScopeMatch::Absent);
+        assert_eq!(check(&rmrr_with(&[]), &none), ScopeMatch::Absent);
+        // Cut short before the EHCI's entry: the parser never sees it, so the
+        // RMRR might be reserved for the EHCI.
+        assert_eq!(
+            check(&rmrr_with(&[igd, bad, ehci]), &none),
+            ScopeMatch::Unresolved
+        );
+        let mut cut = rmrr_with(&[igd, ehci]);
+        cut.truncate(cut.len() - 1);
+        assert_eq!(check(&cut, &none), ScopeMatch::Unresolved);
+        // Named before the break: it names the EHCI either way.
+        assert_eq!(check(&rmrr_with(&[ehci, bad]), &none), ScopeMatch::Names);
+        // A two-hop path through the root port at 00:1c.0 to bus 2's 00.0.
+        let deep: &[u8] = &[0x01, 0x0a, 0, 0, 0, 0x00, 0x1c, 0x00, 0x00, 0x00];
+        assert_eq!(check(&rmrr_with(&[deep]), &none), ScopeMatch::Unresolved);
+        assert_eq!(
+            check(&rmrr_with(&[deep]), &|_, _, _| Some(2)),
+            ScopeMatch::Absent
+        );
+        // The same path resolved onto bus 0, device 0x1d: the EHCI.
+        let deep_ehci: &[u8] = &[0x01, 0x0a, 0, 0, 0, 0x00, 0x1c, 0x00, 0x1d, 0x00];
+        assert_eq!(
+            check(&rmrr_with(&[deep_ehci]), &|_, _, _| Some(0)),
+            ScopeMatch::Names
+        );
+        // A bridge scope covers its sub-hierarchy, which isn't walked here.
+        let bridge: &[u8] = &[0x02, 0x08, 0, 0, 0, 0x00, 0x1c, 0x00];
+        assert_eq!(check(&rmrr_with(&[bridge]), &none), ScopeMatch::Unresolved);
+        // An endpoint with a device past 31 can't be resolved.
+        let wide: &[u8] = &[0x01, 0x08, 0, 0, 0, 0x00, 0x20, 0x00];
+        assert_eq!(check(&rmrr_with(&[wide]), &none), ScopeMatch::Unresolved);
+    }
+
     /// DMAR parse totality (I-14(b) at the parse layer): a truncated buffer and a
     /// malformed zero-length structure must terminate safely, never panic/loop.
     #[test]

@@ -324,3 +324,54 @@ pub fn scope_source_id(
     }
     None
 }
+
+/// What a list of device scopes says about one requester.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeMatch {
+    /// A PCI endpoint scope resolves to the requester.
+    Names,
+    /// Every scope resolved, and none is the requester.
+    Absent,
+    /// None names the requester, but one could not be resolved: a bridge
+    /// scope (its sub-hierarchy is not walked here), a path through a bridge
+    /// `secondary_bus` could not read, an out-of-range device or function, or
+    /// (through [`ScopeMatch::cut_short`]) a list the parser stopped early.
+    /// Callers fail closed on it.
+    Unresolved,
+}
+
+impl ScopeMatch {
+    /// Fold in [`DeviceScopes::malformed`]: a list cut short is `Unresolved`
+    /// unless a scope before the break already named the requester.
+    pub fn cut_short(self, malformed: bool) -> Self {
+        match self {
+            ScopeMatch::Names => ScopeMatch::Names,
+            _ if malformed => ScopeMatch::Unresolved,
+            other => other,
+        }
+    }
+}
+
+/// Whether `scopes` name requester `sid` (`bus << 8 | device << 3 |
+/// function`). Non-PCI scopes (I/O APIC, HPET, namespace) are skipped.
+/// `secondary_bus` is as for [`scope_source_id`]; pass `|_, _, _| None` to
+/// resolve one-hop endpoints only.
+pub fn scope_match<'a>(
+    scopes: impl IntoIterator<Item = DeviceScope<'a>>,
+    sid: u16,
+    mut secondary_bus: impl FnMut(u8, u8, u8) -> Option<u8>,
+) -> ScopeMatch {
+    let mut out = ScopeMatch::Absent;
+    for scope in scopes {
+        match scope.entry_type {
+            DMAR_SCOPE_ENDPOINT => match scope_source_id(&scope, &mut secondary_bus) {
+                Some(named) if named == sid => return ScopeMatch::Names,
+                Some(_) => {}
+                None => out = ScopeMatch::Unresolved,
+            },
+            DMAR_SCOPE_BRIDGE => out = ScopeMatch::Unresolved,
+            _ => {}
+        }
+    }
+    out
+}

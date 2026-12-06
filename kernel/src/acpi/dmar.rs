@@ -13,7 +13,7 @@ use super::dmar_logic::{
     drhd_include_pci_all, drhd_register_base, rmrr_base_limit,
 };
 #[cfg(all(feature = "usb-ehci", feature = "vtd"))]
-use super::dmar_logic::{DeviceScope, scope_source_id};
+use super::dmar_logic::{DeviceScope, ScopeMatch, scope_match};
 
 /// One device scope, owned: its entry type, start bus and raw path bytes.
 #[derive(Clone, Debug)]
@@ -53,6 +53,10 @@ pub struct DmarInfo {
     /// Each RMRR's device scopes, index-parallel with `rmrrs`: the requesters
     /// the region is reserved for (trap E12: a fence domain never maps it).
     pub rmrr_scopes: Vec<Vec<OwnedScope>>,
+    /// Per RMRR, index-parallel with `rmrrs`: whether its scope list was cut
+    /// short by an entry the parser could not read
+    /// ([`super::dmar_logic::DeviceScopes::malformed`]).
+    pub rmrr_scopes_malformed: Vec<bool>,
 }
 
 impl DmarInfo {
@@ -70,6 +74,7 @@ impl DmarInfo {
         #[cfg(feature = "audio-hda")]
         let mut rmrr_structs = Vec::new();
         let mut rmrr_scopes = Vec::new();
+        let mut rmrr_scopes_malformed = Vec::new();
 
         for s in DmarStructs::new(table) {
             match s.kind {
@@ -86,8 +91,10 @@ impl DmarInfo {
                     rmrr_structs.push(s.bytes.to_vec());
                     if let Some(region) = rmrr_base_limit(&s) {
                         rmrrs.push(region);
+                        let mut scopes = device_scopes(&s);
                         rmrr_scopes.push(
-                            device_scopes(&s)
+                            scopes
+                                .by_ref()
                                 .map(|d| OwnedScope {
                                     entry_type: d.entry_type,
                                     start_bus: d.start_bus,
@@ -95,6 +102,7 @@ impl DmarInfo {
                                 })
                                 .collect(),
                         );
+                        rmrr_scopes_malformed.push(scopes.malformed());
                     }
                 }
                 _ => {}
@@ -116,32 +124,42 @@ impl DmarInfo {
             #[cfg(feature = "audio-hda")]
             rmrr_structs,
             rmrr_scopes,
+            rmrr_scopes_malformed,
         })
     }
 
     /// The RMRR regions whose device scope names requester `sid` (trap E12).
     /// `secondary_bus(bus, device, function)` reads the bus behind a bridge on
     /// a scope's path.
+    ///
+    /// `None` when any RMRR's scopes could not be resolved without naming
+    /// `sid` ([`ScopeMatch::Unresolved`]: a list cut short, a bridge that
+    /// can't be read, a bridge scope): such an RMRR might be reserved for
+    /// `sid`, so the caller refuses the requester rather than guess.
     #[cfg(all(feature = "usb-ehci", feature = "vtd"))]
     pub fn rmrrs_for_source_id(
         &self,
         sid: u16,
         mut secondary_bus: impl FnMut(u8, u8, u8) -> Option<u8>,
-    ) -> Vec<(u64, u64)> {
-        self.rmrrs
+    ) -> Option<Vec<(u64, u64)>> {
+        let mut named = Vec::new();
+        for ((region, scopes), &malformed) in self
+            .rmrrs
             .iter()
             .zip(self.rmrr_scopes.iter())
-            .filter(|(_, scopes)| {
-                scopes.iter().any(|o| {
-                    let scope = DeviceScope {
-                        entry_type: o.entry_type,
-                        start_bus: o.start_bus,
-                        path: &o.path,
-                    };
-                    scope_source_id(&scope, &mut secondary_bus) == Some(sid)
-                })
-            })
-            .map(|(region, _)| *region)
-            .collect()
+            .zip(self.rmrr_scopes_malformed.iter())
+        {
+            let borrowed = scopes.iter().map(|o| DeviceScope {
+                entry_type: o.entry_type,
+                start_bus: o.start_bus,
+                path: &o.path,
+            });
+            match scope_match(borrowed, sid, &mut secondary_bus).cut_short(malformed) {
+                ScopeMatch::Names => named.push(*region),
+                ScopeMatch::Absent => {}
+                ScopeMatch::Unresolved => return None,
+            }
+        }
+        Some(named)
     }
 }

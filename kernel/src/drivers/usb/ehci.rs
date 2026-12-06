@@ -550,7 +550,21 @@ pub fn init_after_iommu() {
                 Some((pci::config_read32_bdf(bus, device, function, 0x18) >> 8) as u8)
             })
         })
-        .unwrap_or_default();
+        .flatten();
+        // An RMRR whose scopes can't be resolved might be reserved for this
+        // controller (trap E12), so it is refused: bus mastering stays 0, as
+        // the deferred quiesce left it.
+        let Some(rmrrs) = rmrrs else {
+            crate::serial_println!(
+                "ehci: {:02x}:{:02x}.{} not driven: rmrr=unresolved (a scope list cut short or a bridge unread) sid={:#06x}",
+                b,
+                d,
+                f,
+                sid
+            );
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+            continue;
+        };
         for (rb, rl) in &rmrrs {
             crate::serial_println!(
                 "ehci: rmrr [{:#x},{:#x}] scoped to sid={:#06x} - not mapped (trap E12)",
