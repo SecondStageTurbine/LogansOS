@@ -298,6 +298,12 @@ struct Scene {
     sprite_at: Option<(i32, i32)>,
     #[cfg(feature = "desktop-pointer")]
     sprite_shape: pointer::Shape,
+    /// The client in front, as the client table numbers it (0: Arthur; the
+    /// table's `front`), which the pointer pins at a press so its forward
+    /// line names the client the press went to. Set by the table's loop
+    /// before each pointer tick; without a table it stays Arthur's.
+    #[cfg(feature = "desktop-pointer")]
+    pointer_front: u8,
     /// DI-1b: the drag outline (where a title-band drag would drop the
     /// frame), drawn over the composite like the sprite.
     #[cfg(feature = "desktop-pointer")]
@@ -388,6 +394,8 @@ impl Scene {
             sprite_at: None,
             #[cfg(feature = "desktop-pointer")]
             sprite_shape: pointer::Shape::Arrow,
+            #[cfg(feature = "desktop-pointer")]
+            pointer_front: 0,
             #[cfg(feature = "desktop-pointer")]
             outline: None,
             #[cfg(feature = "desktop-pointer")]
@@ -521,6 +529,7 @@ impl Scene {
             },
             arthur_focused: !*escaped,
             activator: (!*escaped).then_some(arthur),
+            front: self.pointer_front,
             #[cfg(feature = "desktop-resize")]
             resize: (!window_fixed && self.configure.as_ref().is_none_or(|c| c.pending.is_none()))
                 .then_some(layout),
@@ -2387,6 +2396,7 @@ fn arthur_session_turns(
                     return code;
                 }
                 let front_activator = apps.front_activator(activator);
+                scene.pointer_front = apps.front as u8;
                 #[cfg(not(all(feature = "atrium-terminal", feature = "login")))]
                 if let Err(code) = scene.pointer_tick(front_activator, home_focus, &mut escaped) {
                     return code;
@@ -3691,6 +3701,7 @@ mod apps {
     ) -> Result<(), i32> {
         #[cfg(feature = "login")]
         super::lock::service(scene)?;
+        scene.pointer_front = apps.front as u8;
         scene.pointer_tick(apps.front_activator(arthur_activator), home_focus, escaped)
     }
 
@@ -8468,6 +8479,8 @@ mod pointer {
             cw: i32,
             ch: i32,
             target: Handle,
+            /// The client `target` belongs to ([`Ctx::front`]).
+            front: u8,
         },
         /// The press was the WM's (focus change, chrome): drop until up.
         Consumed,
@@ -8540,6 +8553,9 @@ mod pointer {
         pub title: Rect,
         pub arthur_focused: bool,
         pub activator: Option<Handle>,
+        /// The client `activator` belongs to, as the client table numbers
+        /// it (0: Arthur). Only the boot test's forward line reads it.
+        pub front: u8,
         /// DI-1b resize: the window's layout (its resize handles), `None`
         /// while a configure is outstanding (one resize at a time) or when no
         /// window is shown. Moves wait for it too: a move would invalidate
@@ -8780,6 +8796,7 @@ mod pointer {
                             cw: ctx.client.w as i32,
                             ch: ctx.client.h as i32,
                             target,
+                            front: ctx.front,
                         };
                     } else if let Some(chip) = chip_action(ctx, x, y) {
                         action = Some(chip);
@@ -8815,6 +8832,7 @@ mod pointer {
                         cw,
                         ch,
                         target,
+                        front,
                     } => {
                         // Clamped to the client surface: a grab dragged off
                         // the window must not hand the client its screen
@@ -8825,9 +8843,9 @@ mod pointer {
                         let r = sys_input_pointer_forward(self.route, tag, Some(target), lx, ly);
                         #[cfg(feature = "desktop-session-boot-test")]
                         if r == 0 && pressed {
-                            log_forward(lx, ly);
+                            log_forward(front, lx, ly);
                         }
-                        let _ = r;
+                        let _ = (r, front);
                     }
                     _ => {
                         let _ = sys_input_pointer_forward(self.route, tag, None, 0, 0);
@@ -9182,9 +9200,16 @@ mod pointer {
 
     /// Boot-test only: production never logs where the user clicks.
     #[cfg(feature = "desktop-session-boot-test")]
-    fn log_forward(x: i32, y: i32) {
-        super::Line::new()
-            .s(b"DESKTOP pointer forward client=arthur phase=down local=")
+    /// `front` is the client the press went to: `arthur`, or another client
+    /// by its table number, as `DESKTOP apps front client=` names it.
+    fn log_forward(front: u8, x: i32, y: i32) {
+        let line = super::Line::new().s(b"DESKTOP pointer forward client=");
+        let line = if front == 0 {
+            line.s(b"arthur")
+        } else {
+            line.n(u64::from(front))
+        };
+        line.s(b" phase=down local=")
             .n(x.max(0) as u64)
             .s(b",")
             .n(y.max(0) as u64)
