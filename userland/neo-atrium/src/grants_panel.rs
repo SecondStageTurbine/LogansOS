@@ -62,8 +62,13 @@ const RADIUS: usize = 14;
 const HALO_OUT: usize = 4;
 const FROST: u32 = 40;
 const VIBRANCY: u32 = 26;
-const DEEPEN_C: u32 = 220;
-const ROW_LIT_C: u32 = 70;
+/// A scrim under the panel's footprint only: the room is dimmed toward
+/// SCRIM before the blur, so the glass keeps the room's colour while every
+/// word clears 4.5:1, and the room beside the panel stays live.
+const SCRIM: u32 = 0x0006_0910;
+const SCRIM_C: u32 = 190;
+const DEEPEN_C: u32 = 120;
+const ROW_LIT_C: u32 = 56;
 const HAIRLINE_C: u32 = 200;
 /// The mark before each row: a filled dot for a lend, a ring for a standing
 /// grant ("kept"), both this wide, this far in from the row's left.
@@ -607,7 +612,7 @@ pub fn paint_ground(
     let opaque = g.mode == Mode::ReduceTransparency;
     let blurred = (!glassed.is_empty() && !opaque).then(|| {
         blur_region(
-            |x, y| widen(at_room(x, y)),
+            |x, y| mix(widen(SCRIM), widen(at_room(x, y)), SCRIM_C),
             screen.w,
             screen.h,
             (glassed.x, glassed.y, glassed.w, glassed.h),
