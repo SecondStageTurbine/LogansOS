@@ -211,20 +211,30 @@ impl<const N: usize> Pool<N> {
                 ));
             }
             if self.supply(floor.order) < floor.count {
-                // This block breached the floor: give it back now (it is the
-                // only one claimed in this step) and report the earlier ones.
-                self.free[plan.order as usize] += 1;
-                return Err((LoadRefusal::BelowFloor, index));
+                // This block breached the floor. It stays claimed and is
+                // counted in the cleanup (relay 610 F1): a raw push of its
+                // order here would leave the larger block it was split from in
+                // pieces. The caller's release coalesces it after the lock.
+                return Err((LoadRefusal::BelowFloor, index + 1));
             }
         }
         Ok(())
     }
 
-    /// Give back claimed blocks (whole, before their tails were split off).
-    /// In the kernel this is an ordinary free, with coalescing, after the lock.
+    /// Give back claimed blocks (whole, before their tails were split off),
+    /// coalescing as buddy does. In the kernel this is an ordinary free, after
+    /// the lock, which coalesces by address. This count model merges two free
+    /// blocks of the released block's order and upward, which is exact for a
+    /// block just split by [`Self::claim`] (its buddy is the split's other half).
     pub fn release(&mut self, plans: &[ExactBlock]) {
         for plan in plans {
-            self.free[plan.order as usize] += 1;
+            let mut o = plan.order as usize;
+            self.free[o] += 1;
+            while o + 1 < N && self.free[o] >= 2 {
+                self.free[o] -= 2;
+                self.free[o + 1] += 1;
+                o += 1;
+            }
         }
     }
 }
@@ -326,6 +336,31 @@ mod tests {
 
     /// Relay 609's floor input: a page floor met by 262,144 scattered single
     /// pages holds no 1 MiB block. A block floor refuses that load.
+    /// Relay 610 F1: an order-16 block split for an order-15 claim that
+    /// breaches the floor must come back whole. Claim reports the breaching
+    /// block in its cleanup count, and release coalesces it: supply(16) is
+    /// restored. With the old raw push it stayed two order-15 blocks.
+    #[test]
+    fn a_floor_breach_returns_the_split_block_whole() {
+        let mut pool = Pool::<17> { free: [0; 17] };
+        pool.free[16] = 1;
+        let original = pool.clone();
+        let plans = [exact_block(1 << 15, 16).unwrap()];
+        let floor = BlockFloor {
+            order: 16,
+            count: 1,
+        };
+        match pool.claim(&plans, floor) {
+            Err((LoadRefusal::BelowFloor, claimed)) => {
+                assert_eq!(claimed, 1, "the breaching block is in the cleanup");
+                pool.release(&plans[..claimed]);
+            }
+            other => panic!("expected a floor refusal: {other:?}"),
+        }
+        assert_eq!(pool, original);
+        assert_eq!(pool.supply(16), 1);
+    }
+
     #[test]
     fn the_floor_is_in_blocks_not_pages() {
         let mut pool = Pool::<19> { free: [0; 19] };
@@ -334,10 +369,10 @@ mod tests {
         let before = pool.clone();
         let plan = exact_block(262_144, 18).unwrap();
         let floor = BlockFloor { order: 8, count: 1 }; // one 1 MiB migration
-        assert_eq!(
-            pool.claim(&[plan], floor),
-            Err((LoadRefusal::BelowFloor, 0))
-        );
+        match pool.claim(&[plan], floor) {
+            Err((LoadRefusal::BelowFloor, claimed)) => pool.release(&[plan][..claimed]),
+            other => panic!("expected a floor refusal: {other:?}"),
+        }
         assert_eq!(pool, before, "the refused block went back");
         // With an order-8 block spare, the same load fits.
         pool.free[8] = 1;
@@ -399,7 +434,19 @@ mod tests {
                             ok
                         } else {
                             barrier.wait();
-                            pool.lock().unwrap().claim(&[plan], floor).is_ok()
+                            {
+                                let mut p = pool.lock().unwrap();
+                                match p.claim(&[plan], floor) {
+                                    Ok(()) => true,
+                                    Err((_, claimed)) => {
+                                        // The caller's cleanup (after the
+                                        // lock in the kernel; here, the same
+                                        // hold for brevity).
+                                        p.release(&[plan][..claimed]);
+                                        false
+                                    }
+                                }
+                            }
                         }
                     })
                 })
