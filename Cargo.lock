@@ -3148,6 +3148,7 @@ dependencies = [
  "action-log-core",
  "blake3",
  "fatfs",
+ "nmc1-client",
  "settings-core",
  "sha2",
 ]
