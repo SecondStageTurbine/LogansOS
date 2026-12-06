@@ -171,6 +171,16 @@ impl InventoryDecodeState {
         };
         #[cfg(not(feature = "ot16-graph-walker"))]
         let (attention_layers, gdn_layers) = (layer_count, 0);
+        // Relay 641 F1's cell: a constructor error at the last fallible step.
+        #[cfg(all(
+            feature = "model-stream-load",
+            feature = "real-lm",
+            feature = "neo-test-real-lm-generate"
+        ))]
+        if crate::ai::model::debug_kv::FAIL_SETUP.swap(false, core::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(InferenceError::InvalidGraph);
+        }
         // OT-128 M1: lease the model's KV reserve, last: nothing after the
         // take can fail, so a taken reserve always reaches `Self` and its
         // Drop (relay 639). A reserve already leased,

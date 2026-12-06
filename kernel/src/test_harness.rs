@@ -47099,7 +47099,9 @@ fn run_real_lm_generate_boot() -> ! {
         let heap0 = crate::mm::heap::used_bytes();
         let first =
             InventoryDecodeState::new(&model, 40).unwrap_or_else(|_| fail("reason=kv_lease"));
-        let lease_heap = crate::mm::heap::used_bytes().saturating_sub(heap0);
+        // Relay 641 F3: a lease allocates nothing for the KV; the heap's used
+        // bytes are exactly equal (a signed delta, so a shrink shows too).
+        let lease_heap = crate::mm::heap::used_bytes() as i64 - heap0 as i64;
         if free(slot) {
             fail("reason=kv_reserve_not_leased");
         }
@@ -47124,6 +47126,42 @@ fn run_real_lm_generate_boot() -> ! {
         if !free(slot) {
             fail("reason=kv_reserve_not_returned_after_error");
         }
+        // Relay 641 F1: a constructor error before the lease leaves the reserve
+        // free; the next decode is not Busy.
+        crate::ai::model::debug_kv::FAIL_SETUP.store(true, core::sync::atomic::Ordering::Release);
+        let setup_failed = InventoryDecodeState::new(&model, 40).err();
+        let after_setup_failure = InventoryDecodeState::new(&model, 40).map(drop).err();
+        if setup_failed != Some(InferenceError::InvalidGraph)
+            || after_setup_failure.is_some()
+            || !free(slot)
+        {
+            serial_println!(
+                "real_lm kv_reserve setup_failed={:?} next={:?}",
+                setup_failed,
+                after_setup_failure
+            );
+            fail("reason=kv_reserve_lost_on_constructor_error");
+        }
+        // Relay 641 F2: the slot's own allocation fails cleanly too, and the
+        // cache already built for it is freed.
+        let heap_slot = crate::mm::heap::used_bytes();
+        crate::ai::model::debug_kv::FAIL_SLOT.store(true, core::sync::atomic::Ordering::Release);
+        let slot_failed = crate::ai::model::prepare_kv_reserve(model.model_config()).err();
+        let slot_delta = crate::mm::heap::used_bytes() as i64 - heap_slot as i64;
+        if slot_failed
+            != Some(crate::ai::model::ModelError::Tensor(
+                crate::ai::tensor::TensorError::OutOfMemory,
+            ))
+            || slot_delta != 0
+        {
+            serial_println!(
+                "real_lm kv_reserve slot_failed={:?} heap_delta={}",
+                slot_failed,
+                slot_delta
+            );
+            fail("reason=kv_reserve_slot_failure");
+        }
+        serial_println!("real_lm kv_reserve setup_error=returned slot_oom=clean");
         // A reserve the heap can't fund refuses with ENOMEM, and nothing leaks.
         let heap1 = crate::mm::heap::used_bytes();
         let huge = model.model_config().map(|mut c| {
@@ -47146,7 +47184,7 @@ fn run_real_lm_generate_boot() -> ! {
         if second != Some(InferenceError::Busy)
             || larger != Some(InferenceError::Busy)
             || !errored
-            || lease_heap > 64 * 1024
+            || lease_heap != 0
             || unfunded
                 != Some(crate::ai::model::ModelError::Tensor(
                     crate::ai::tensor::TensorError::OutOfMemory,
