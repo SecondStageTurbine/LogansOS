@@ -246,5 +246,5 @@ re-check), #178 OT-133 (Jarvis's F3 re-check), #169 and #170 (restack after #168
 runs), #134, #150, #173, #115 (state to be checked).
 
 **C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (Chad's 572) and S4b, the #177
-follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (Atlas's 569), R14 (last re-check),
+follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (Atlas's 569), R14 (cleared),
 files-core handle model (Seat J's fix), C2 (cleared).
