@@ -59,7 +59,8 @@ const HEAP_FLOOR: usize = if cfg!(feature = "installer") {
 } else {
     0
 };
-const POLICY_HEAP_SIZE: usize = crate::mm::heap_policy::heap_size_bytes_for_source(
+const POLICY_HEAP_SIZE: usize = crate::mm::heap_policy::heap_size_bytes_for_load(
+    cfg!(feature = "model-stream-load"),
     cfg!(feature = "model-boot-module"),
     cfg!(feature = "real-lm"),
     cfg!(feature = "neo-test-arthur-real-brain-boot-15b"),
