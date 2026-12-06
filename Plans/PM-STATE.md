@@ -257,7 +257,7 @@ this list was written is not part of it; it goes into the normal flow.
 **A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landed 04:29 UTC as `4bf73833c`), #191 (landed 05:41 UTC as `0ff2e6f01`), #157 (landed 07:22 UTC as `e82a907c2`), #140 (landed 08:3x UTC as `97b022ab8`), #143 (re-fired alone, run 47629180380), #162 (conflicts with main; Seat Q rebasing), #140 and #143 (Seat K: #140 crosses the kernel .text size budget by 5,184 B; raise in #140, then re-fire both stacked),
 #162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449), #178 OT-133 (cleared; head `0e8dd2a61` on #189; held until Seat L finds why login_arthur_permission timed out once at boot 1 step 12 after an action-log rotation, run three times on plain main).
 
-**B. Open PRs still needing something:** #166 (drop the pilot folder), #169 and #170 (restacked; relay 649 found A1 failed-reset isolation, B1 TT-buffer clear, B2 caps coverage), the quick batch #184-#188 (smoke
+**B. Open PRs still needing something:** #166 (drop the pilot folder), #169 and #170 (cleared at `2bb931061` and `0675e70a3`, relays 649/656/661), plus the cleared timeout halt `eaa73d61b` and E11 `bb7bc64e9` stacked on E1, the quick batch #184-#188 (smoke
 runs), #134, #150, #173, #115 (state to be checked).
 
 **C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (cleared at `2366d9f7`, relays 572/619/627), S4b (cleared at `9e33b44c` on S4a, relay 631), the #177
