@@ -20560,7 +20560,7 @@ const HMP_DELETE: u8 = 0xBD;
 const HMP_HOME: u8 = 0xBE;
 const HMP_END: u8 = 0xBF;
 /// OT-127 I1a: Super+G, the grants chord (the kernel's `sak-grants`).
-const HMP_SUPER_G: u8 = 0xC0;
+const HMP_SUPER_G: u8 = 0xC2;
 
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
