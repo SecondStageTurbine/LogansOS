@@ -201,3 +201,26 @@ Each is my recommendation; none is J.c.'s to decide under the standing rule, and
 A verified manifest says the bytes are the ones the release key signed, in an order the device has not seen
 reversed. It says nothing about a device whose trusted root was replaced on disk, about firmware below our
 loader, or about a counter restored from a disk snapshot (the research's hardware-monotonicity caveat).
+
+## Carried into rung 2b: requirements the reviews of this rung set (2026-12-06)
+
+Rung 2b (admission at install and boot) is the first rung that links this crate into an image. Its plan starts
+with these; each is a condition of that rung, not an option.
+
+1. **Pin curve25519-dalek's serial backend in every image build** (relay 577, item 4; accepted as deferred from
+   2a, required in 2b). Version pins don't pin the arithmetic: `curve25519-dalek` 4.1.3 picks SIMD on x86-64 at
+   build time and AVX2 or AVX-512 at run time. The image build sets `--cfg curve25519_dalek_backend="serial"`,
+   and a build check fails an image whose build emitted any other backend. Size, stack and timing are measured on
+   that backend only. The signed bytes don't depend on the backend.
+2. **A fill-in-place constructor on `pq_core::Secret`** (relay 578, item 3, residual). `Secret::from_bytes` takes
+   its array by value, so a moved copy of a seed can stay in a dead stack slot. Device code that ever holds a
+   secret fills it in place.
+3. **The anti-rollback state** (relay 578, item 2): where `installed_sequence`, `policy_epoch` and the trusted
+   root are stored, and what protects them. The verifier's rules are only as good as those inputs.
+4. **Target size and stack figures for `signed-manifest-core`**, measured the way rung 0b measured `pq-core`, and
+   the caller's stack bounds taken from the real thread.
+5. **The rung 0b list** in `Plans/DECISION-2026-12-04-ot129-post-quantum.md` ("Requirements before `pq` goes
+   into any image") applies as well.
+6. **The signer checks a rotation only as far as a seed allows** (relay 577, item 3). `neo-sign` refuses a
+   rotation to version 1 and checks a root body's standalone rules. The rules that depend on the trusted root are
+   the verifier's; a release process runs `neo-sign verify --root OLD --rotation NEW` before it publishes one.
