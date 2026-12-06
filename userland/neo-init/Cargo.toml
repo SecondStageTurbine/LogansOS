@@ -431,6 +431,10 @@ wm-stack-watermark = ["lock-boot-test"]
 # for 2 s, so the scenario's Super+Tab and Super+L come out of one take: the
 # switch is due in the turn the lock engages, and is dropped (Muse, #98).
 lock-switch-test = ["lock-terminal-test"]
+# A1b relay 668 item 3 (`login_windows_open_with_lock`): the terminal lock's
+# boot with Files and the editor; Files' root gets `notes.txt`, and Files'
+# "open with" arrives as the session locks.
+lock-open-with-test = ["lock-terminal-test", "atrium-open-with"]
 # `login_settings_store` (OT-88 S1): the store's boot test. A setting's minute is
 # four seconds (the idle lock fires at the chosen time, scaled); the session
 # ends at the first unlock.

@@ -2572,6 +2572,12 @@ fn arthur_session_turns(
         start: 0,
         generation: [0; MAX_CLIENTS - 1],
         arthur_gone: false,
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        held_open_with: None,
     });
     let Client {
         session,
@@ -4722,6 +4728,29 @@ mod apps {
         /// PR #15 re-check item 3: Arthur failed and was ended alone
         /// ([`contain_arthur`]); the front never goes back to him.
         pub arthur_gone: bool,
+        /// A1b (relay 668 item 3): an "open with" Files asked for as the
+        /// session locked, held until unlock: Files' slot, its client's
+        /// generation, the request id and what was taken. Files waits in its
+        /// receive for the reply, so holding it costs Files nothing.
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        pub held_open_with: Option<HeldOpenWith>,
+    }
+
+    /// A1b (relay 668 item 3): see [`Apps::held_open_with`].
+    #[cfg(all(
+        feature = "atrium-open-with",
+        feature = "atrium-windows",
+        feature = "login"
+    ))]
+    pub struct HeldOpenWith {
+        slot: usize,
+        generation: u32,
+        request_id: u64,
+        taken: open_with::Taken,
     }
 
     impl Apps<'_> {
@@ -5108,6 +5137,8 @@ mod apps {
         make_files_root();
         #[cfg(any(feature = "files-boot-test", feature = "files-open-with-boot-test"))]
         seed_files_root();
+        #[cfg(feature = "lock-open-with-test")]
+        seed_lock_notes();
         let root = libneo::sys_open(
             FILES_ROOT,
             libneo::OPEN_SCOPE_DIR,
@@ -5135,6 +5166,30 @@ mod apps {
             Err(errno) => line.s(b"none errno=").i(errno).s(b"\n").emit(),
         }
         spawned.map(|(_pid, process)| process).map_err(|_| 61)
+    }
+
+    /// `login_windows_open_with_lock` (A1b relay 668 item 3): the login VM's
+    /// volume has no files of its own, so `notes.txt` is written into Files'
+    /// root (once; a later boot keeps it) for Files to open with the editor.
+    #[cfg(feature = "lock-open-with-test")]
+    fn seed_lock_notes() {
+        let ret = match libneo::sys_open(
+            "/neofs/Documents/notes.txt",
+            libneo::OPEN_CREATE_REGULAR,
+            libneo::FileRights::READ.union(libneo::FileRights::WRITE),
+        ) {
+            Ok(file) => {
+                let ret = libneo::sys_file_replace(file, b"Hello\nworld\n");
+                let _ = libneo::sys_close(file);
+                ret
+            }
+            Err(errno) => errno,
+        };
+        Line::new()
+            .s(b"DESKTOP files lock seed ret=")
+            .i(ret)
+            .s(b"\n")
+            .emit();
     }
 
     /// Files' root (`FILES_ROOT`, interim: `/neofs/Documents`) is made in the
@@ -5353,6 +5408,44 @@ mod apps {
         }
     }
 
+    /// A1b (relay 668 item 3): the "open with" to launch this turn, if any.
+    /// One taken while `locking` is held (Files waits for its reply); a held
+    /// one is let go once the session is unlocked, or dropped (its file
+    /// closed, no reply) if Files ended meanwhile.
+    #[cfg(all(
+        feature = "atrium-open-with",
+        feature = "atrium-windows",
+        feature = "login"
+    ))]
+    fn hold_open_with(
+        apps: &mut Apps,
+        taken: Option<(usize, u64, open_with::Taken)>,
+        locking: bool,
+    ) -> Option<(usize, u64, open_with::Taken)> {
+        if let Some((slot, request_id, taken)) = taken {
+            Line::new().s(b"DESKTOP apps open-with held lock\n").emit();
+            apps.held_open_with = Some(HeldOpenWith {
+                slot,
+                generation: apps.generation[slot],
+                request_id,
+                taken,
+            });
+        }
+        if locking {
+            return None;
+        }
+        let held = apps.held_open_with.take()?;
+        if apps.others[held.slot].is_none() || apps.generation[held.slot] != held.generation {
+            held.taken.drop_file();
+            Line::new()
+                .s(b"DESKTOP apps open-with dropped reason=files-ended\n")
+                .emit();
+            return None;
+        }
+        Line::new().s(b"DESKTOP apps open-with released\n").emit();
+        Some((held.slot, held.request_id, held.taken))
+    }
+
     /// Launch (or, if it is running, bring forward) `module`'s app (the
     /// probe app, under `atrium-apps-browser` the browser, or under
     /// `atrium-terminal` (L1a.3) the terminal). Returns the
@@ -5367,6 +5460,20 @@ mod apps {
     ) -> Result<u32, i32> {
         let index = index_of(module).ok_or(140)?;
         let (ids, spawn) = client_of(module).ok_or(140)?;
+        // A1b (relay 668 item 3): no launch while the session is locked or
+        // locking, as no switch is (A2): the window set is frozen, and a new
+        // window would change its stacking and focus under the lock screen.
+        // Arthur's launch is refused; Files' "open with" is held before it
+        // gets here ([`hold_open_with`]).
+        #[cfg(all(feature = "atrium-windows", feature = "login"))]
+        if super::lock::locking() {
+            Line::new()
+                .s(b"DESKTOP apps launch dropped lock module=")
+                .n(u64::from(module))
+                .s(b"\n")
+                .emit();
+            return Ok(STATUS_SPAWN_FAILED);
+        }
         if apps.others[index - 1].is_some() || apps.dying[index - 1].is_some() {
             if apps.others[index - 1].is_none() {
                 // Still being reaped: one instance per app.
@@ -5473,12 +5580,32 @@ mod apps {
         // is locked or locking, and thawed (the screen repainted from the
         // set) once it is unlocked, before the unlock's route goes back.
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
-        scene.win_hold(super::lock::locking())?;
+        let locking = super::lock::locking();
+        #[cfg(all(feature = "atrium-windows", feature = "login"))]
+        scene.win_hold(locking)?;
         #[cfg(feature = "windows-tick-test")]
         tick_others(apps);
         #[cfg(all(feature = "atrium-terminal", feature = "login"))]
         if super::lock::take_resumed() && apps.front != ARTHUR {
-            resume_front(scene, apps, arthur_activator, arthur_pixels)?;
+            // A1b (relay 668 item 3): Files with an "open with" held over
+            // the lock waits in its receive for that reply, not for a `K`;
+            // the release below answers it (and the launch moves the front).
+            #[cfg(all(feature = "atrium-open-with", feature = "atrium-windows"))]
+            let held = apps
+                .held_open_with
+                .as_ref()
+                .is_some_and(|held| held.slot + 1 == apps.front);
+            #[cfg(not(all(feature = "atrium-open-with", feature = "atrium-windows")))]
+            let held = false;
+            if held {
+                Line::new()
+                    .s(b"DESKTOP apps client resume skipped reason=open-with client=")
+                    .n(apps.front as u64)
+                    .s(b"\n")
+                    .emit();
+            } else {
+                resume_front(scene, apps, arthur_activator, arthur_pixels)?;
+            }
         }
         // #121 item 2: a Reduce Motion change reaches the running editor.
         #[cfg(feature = "atrium-editor")]
@@ -5634,6 +5761,15 @@ mod apps {
         reap_dying(apps);
         // OT-88 F1b: launch the editor with the file Files handed over, then
         // answer Files (which waits in its receive for exactly this reply).
+        // A1b (relay 668 item 3): not while the set is frozen. Taken as the
+        // session locks, it is held, and launched on the first turn after
+        // unlock (once the thaw has repainted the set).
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        let open_with_taken = hold_open_with(apps, open_with_taken, locking);
         #[cfg(feature = "atrium-open-with")]
         if let Some((slot, request_id, taken)) = open_with_taken {
             let status = open_with::launch(scene, apps, taken, arthur_activator, arthur_pixels)?;
@@ -6390,7 +6526,7 @@ mod apps {
         #[cfg(feature = "atrium-open-with")]
         use libneo::atrium_protocol::{
             OPEN_WITH_NAME_MAX, OPEN_WITH_READY, OpenWith, STATUS_OPEN_WITH_HANDLE,
-            STATUS_OPEN_WITH_LAUNCH, STATUS_OPEN_WITH_RUNNING,
+            STATUS_OPEN_WITH_RUNNING,
         };
 
         /// What the broker took from Files: the one file, its rights, and
@@ -6401,6 +6537,19 @@ mod apps {
             rights: u8,
             name: [u8; OPEN_WITH_NAME_MAX],
             name_len: usize,
+        }
+
+        /// A1b (relay 668 item 3): a held "open with" let go without a
+        /// launch: the file Files granted is closed.
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        impl Taken {
+            pub fn drop_file(self) {
+                let _ = libneo::sys_close(libneo::FileHandle(self.file.0));
+            }
         }
 
         /// Steps 1-3. `Err` is the reply's status; nothing is kept.
@@ -9592,6 +9741,12 @@ mod pointer {
         Move {
             px: i32,
             py: i32,
+            /// A1b (relay 668 item 5): the front at the press. The release
+            /// moves the focused window, so a drag whose window lost the
+            /// front (its client ended, say) is dropped, not applied to the
+            /// window that has it now.
+            #[cfg(feature = "atrium-windows")]
+            of: Option<Handle>,
         },
         /// DI-1b resize: a press on the frame's `edges`, at `(px, py)`: the
         /// outline follows until the release asks the client for the size.
@@ -9756,7 +9911,7 @@ mod pointer {
         /// which, and how far the pointer is from the press.
         pub fn drag(&self) -> Option<Drag> {
             match self.grab {
-                Grab::Move { px, py } => Some(Drag::Move(self.x - px, self.y - py)),
+                Grab::Move { px, py, .. } => Some(Drag::Move(self.x - px, self.y - py)),
                 #[cfg(feature = "desktop-resize")]
                 Grab::Resize { edges, px, py } => {
                     Some(Drag::Resize(edges, self.x - px, self.y - py))
@@ -9890,6 +10045,8 @@ mod pointer {
                             self.grab = Grab::Move {
                                 px: self.x,
                                 py: self.y,
+                                #[cfg(feature = "atrium-windows")]
+                                of: ctx.activator,
                             };
                         }
                     } else if let (true, true, true, Some(target)) = (
@@ -9938,6 +10095,15 @@ mod pointer {
                     self.grab = Grab::Consumed;
                     #[cfg(feature = "desktop-session-boot-test")]
                     log(b"DESKTOP pointer grab consumed reason=front-changed\n");
+                }
+                // A1b (relay 668 item 5): the same for a title-band drag.
+                #[cfg(feature = "atrium-windows")]
+                if let Grab::Move { of, .. } = self.grab
+                    && ctx.activator != of
+                {
+                    self.grab = Grab::Consumed;
+                    #[cfg(feature = "desktop-session-boot-test")]
+                    log(b"DESKTOP pointer grab reset kind=move reason=front-changed\n");
                 }
                 match self.grab {
                     Grab::Client {
@@ -12063,21 +12229,15 @@ mod wins {
             if let Some(old) = self.wins.id(index) {
                 let _ = self.wins.set.remove(old);
             }
-            // A client launched while frozen (a spawn under the lock) still
-            // gets its window, on top: nothing is presented until the thaw,
-            // which repaints the whole screen from the set.
-            let frozen = self.wins.set.frozen();
-            if frozen {
-                self.wins.set.thaw();
-            }
+            // No launch reaches here while the set is frozen (relay 668 item
+            // 3: `apps::open` refuses one under the lock, and Files' "open
+            // with" is held until unlock); the set refuses an open while
+            // frozen, so one that did would fail loudly, not slip in on top.
             let opened = if index == super::ARTHUR {
                 self.wins.set.open_at(id, self.chrome.layout.frame)
             } else {
                 self.wins.set.open(id, super::CLIENT_W, super::CLIENT_H)
             };
-            if frozen {
-                self.wins.set.freeze();
-            }
             let Ok(damage) = opened else {
                 log(index, b"refused", 0);
                 return Err(150);
@@ -12101,7 +12261,7 @@ mod wins {
             }
             self.win_paint_frame(index)?;
             self.win_light()?;
-            if self.home.is_none() && !frozen {
+            if self.home.is_none() && !self.wins.set.frozen() {
                 self.win_present(damage)?;
             }
             let f = self.wins.set.get(id).map(|w| w.frame).unwrap_or_default();

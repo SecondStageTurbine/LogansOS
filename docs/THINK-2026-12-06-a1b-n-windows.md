@@ -417,6 +417,18 @@ A1b holds to these rules:
    - a grab is cancelled at lock time.
    The unlock repaints every shown window and restores the focus held before the lock. Super+G typed at the lock is
    dropped, as I1a does; nothing in A1b carries a window action past an unlock.
+
+   *As built (relay 668 item 3):* nothing opens a window while the set is frozen, which covers two paths.
+   - **Files' "open with".** One that arrives as the session locks is held. Files waits for its reply, which
+     costs it nothing. The held request is launched on the first turn after the unlock's thaw. If Files ended in
+     the meantime, the request is dropped and its file closed.
+   - **Every other launch.** `apps::open` refuses any other launch while the session is locked or locking
+     (Arthur's, say), as A2 drops a switch. It logs `DESKTOP apps launch dropped lock` and returns the spawn
+     failure.
+
+   `win_open` no longer thaws the set to open a window under the lock. `login_windows_open_with_lock` drives
+   the first path: the request reaches the WM 1.5 s after Super+L, then it is held, released after the thaw,
+   and the editor opens. The refused-launch path has no scenario.
 5. **The order of the two branches against A1b.** Both are cleared and queued to land first. A1b rebases onto them.
    The seams they share are `pointer::take_sak` (I1a) and the base passed to the picker's paint (I1b, wired by
    `desktop-picker-glass`). A1b's compose change keeps the base's name and contents, so the wiring doesn't move.
@@ -463,16 +475,28 @@ Host KATs come first, in `neo_atrium::windows` and the compose path:
 
 | Leg (the rung table's words) | Scenario | Check |
 |---|---|---|
-| Arthur and the probe app shown side by side, both committing; the capture shows both, the focused one lit | `desktop_windows_two_boot` | The probe app opens cascaded and is moved clear of Arthur. Both commit on a timer. The capture's FNV over each window's client rect matches each client's own FNV of its last frame; the glow is present around the focused one only |
+| Arthur and the probe app shown side by side, both committing; the capture shows both, the focused one lit | `desktop_windows_two_boot` | *As built (relay 668 item 5):* the probe app opens cascaded on top of Arthur's window. The pointer leaves the windows, then two keys go to the probe app. After the WM answers the second key's commit, the probe app logs that frame's FNV (`probe-app-key-fnv`). The capture taken then has the same FNV over the probe app's client rect (714, 403, 640, 400). **Gaps:** Arthur's window has no FNV check, because Arthur logs none of his frame. The windows aren't moved apart, and the glow isn't checked by pixel. Super+Tab then raises Arthur's window |
 | A click on the unfocused window focuses and raises it, and the app does not receive that click | `desktop_windows_raise_boot` | After the click, `DESKTOP focus client=<probe>` and the raise logged. The probe app's pointer count is unchanged across the click and +1 after a second click |
 | Keys reach only the focused window | the same scenario | Each client's receive count (as A1a's leg) |
-| The probe app dies mid-drag with Arthur shown: the grab resets, Arthur's window is repainted whole, focus goes to Arthur | `desktop_windows_drag_death_boot` | `DESKTOP grab reset reason=client-ended`; the damage logged covers Arthur's frame; `DESKTOP focus client=arthur`; the next press reaches Arthur |
+| The probe app dies mid-drag with Arthur shown: the grab resets, Arthur's window is repainted whole, focus goes to Arthur | `desktop_windows_drag_death_boot` | *As built (relay 668 item 5):* a press on the probe app's title band starts a move, and held moves carry it. Then the probe app's key ends it while the button is still down. Its window leaves the set (`DESKTOP windows removed client=1`), and the front goes to Arthur (`via=client-ended`). The next held move resets the drag (`DESKTOP pointer grab reset kind=move reason=front-changed`), so the release moves no window: no `DESKTOP windows moved` line appears. Before the fix, the release would have moved Arthur's window. The next press reaches Arthur. **Gap:** the damage of Arthur's repaint isn't checked |
 | A minimised app's commits are not presented | `desktop_windows_minimise_boot` | The probe app keeps committing while minimised; the presented-rect log shows none of its rects; restore presents its latest frame (FNV) |
 | Frame-time witness for two windows against one | `desktop_windows_perf_boot` | §3.2's two means and the ceiling |
 | Two windows and the trusted picker (§5) | `desktop_windows_picker_boot` | The picker frame equals the no-client frame; after the pick, both windows are repainted and focus is restored |
 | The switch off: every desktop scenario unchanged | every existing `desktop_*` scenario, built without `atrium-windows` | Captures and logs unchanged (the kill-switch ISC) |
 
 The PR is `full-alone` under OT-58 (it changes the WM's present path), so its PR run is the 4-shard gate.
+
+**As built: the WM's debug stack (relay 668 fixes).** In the debug QEMU build, a client that ended in a login session
+made the WM fault at its 64 KiB stack's guard page. The page fault's address was 67,080 bytes below the stack's top.
+- **Where the stack goes.** The session loop holds about 49 KiB before any client work starts (`run` 28.5 KiB,
+  `arthur_session_turns` 12.7 KiB, `apps::turns` 7.2 KiB). The client-ended path then adds about 16 KiB (`end`,
+  `fall_back`, `switch`, `retitle`, `repaint_chrome`, `paint_labels`, `Font::from_bytes`, then the ttf parser).
+- **How it was confirmed.** `login_windows_open_with_lock` failed at 64 KiB and passed with a 256 KiB stack (a local
+  experiment, not committed).
+- **The fix.** The fix follows the `Cargo.toml` precedent (argon2, ttf-parser, neo-text): neo-init builds at
+  `opt-level = 1` in dev, which cuts the loop to about 19 KiB (`apps::turns` drops to 1.1 KiB). The kernel's stack size
+  is unchanged. The release (product) build is not affected.
+- **Its own commit.** The change is in a commit of its own, because it changes how every neo-init scenario is built.
 
 ## 8. Prior art (survey, read 2026-12-06)
 

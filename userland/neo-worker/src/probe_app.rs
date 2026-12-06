@@ -301,6 +301,11 @@ pub fn run() -> i32 {
                 if commit(surface, buffer, identity, next_id(), serial).is_err() {
                     return 36;
                 }
+                // A1b relay 668 item 5 (test only): the frame's FNV, once the
+                // WM has answered its commit (and so presented it).
+                if cfg!(feature = "probe-app-key-fnv") {
+                    log_fnv(b"PROBEAPP key frame n=", keys, fnv(pixels));
+                }
                 if cfg!(feature = "probe-app-exit-after-key") {
                     // A3p CP-61 (test only): idle first, so the WM, with
                     // nothing to serve, parks over this client's channels

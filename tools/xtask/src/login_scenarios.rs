@@ -55,6 +55,7 @@ pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
 /// OT-88 A1b step 5: the same boot with every shown window on screen; the
 /// window set is frozen while locked and thawed at each unlock.
 pub const LOGIN_WINDOWS_LOCK_SCENARIO: &str = "login_windows_lock";
+pub const LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO: &str = "login_windows_open_with_lock";
 pub const LOGIN_SWITCH_LOCK_SCENARIO: &str = "login_switch_lock";
 pub const SETTINGS_STORE_SCENARIO: &str = "login_settings_store";
 pub const SETTINGS_CUT_SCENARIO: &str = "login_settings_cut";
@@ -100,6 +101,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_LOCK_PARK_SCENARIO
             | LOGIN_TERMINAL_LOCK_SCENARIO
             | LOGIN_WINDOWS_LOCK_SCENARIO
+            | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
             | LOGIN_SWITCH_LOCK_SCENARIO
             | SETTINGS_STORE_SCENARIO
             | SETTINGS_CUT_SCENARIO
@@ -578,6 +580,25 @@ const TERMINAL_LOCK: &[SerialScriptStep] = &[
     step(b"LOCK prompt=password", P1),
 ];
 
+/// `login_windows_open_with_lock` (A1b relay 668 item 3): the account; `files`
+/// from Home opens Files on its root, which holds `notes.txt` only; Enter
+/// asks to open it with the editor and Super+L goes with it. Files sends the
+/// request 1.5 s later (`files-open-with-lock-test`), with the session
+/// locked, so the WM takes it while the window set is frozen. The password;
+/// the editor opens after the unlock. Super+L and the password again end the
+/// boot (`UNLOCKS` = 2).
+const OPEN_WITH_LOCK: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", b"files\n"),
+    step(b"FILES shown fnv1a64=", &[PAUSE, b'\n', HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+    step(b"EDIT shown fnv1a64=", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
 /// `login_switch_lock` (A2, Muse's #98 observation): the account; `open
 /// terminal` from Home; while the WM holds the SAK latch (2 s from the
 /// terminal's launch), Super+Tab and Super+L, so both come out of one take and
@@ -944,6 +965,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_LOCK_PARK_SCENARIO
         | LOGIN_TERMINAL_LOCK_SCENARIO
         | LOGIN_WINDOWS_LOCK_SCENARIO
+        | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
         | LOGIN_SWITCH_LOCK_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
@@ -1437,6 +1459,7 @@ fn lock(
     let stall = scenario.name == LOGIN_LOCK_STALL_SCENARIO;
     let park = scenario.name == LOGIN_LOCK_PARK_SCENARIO;
     let windows = scenario.name == LOGIN_WINDOWS_LOCK_SCENARIO;
+    let open_with = scenario.name == LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO;
     let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
@@ -1458,6 +1481,8 @@ fn lock(
             TERMINAL_LOCK
         } else if switch {
             SWITCH_LOCK
+        } else if open_with {
+            OPEN_WITH_LOCK
         } else {
             LOCK_IDLE
         }),
@@ -1477,6 +1502,8 @@ fn lock(
         terminal_lock_checks(scenario, &observed)
     } else if switch {
         switch_lock_checks(scenario, &observed)
+    } else if open_with {
+        open_with_lock_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2494,6 +2521,12 @@ fn windows_lock_checks(scenario: TestScenario, observed: &ObservedTest) -> Resul
         ],
         "OT-88 A1b step 5: the window set is frozen while locked and thawed at each unlock",
     )?;
+    unchanged_while_frozen(scenario, observed)
+}
+
+/// A1b: between each `frozen` and the next `thawed`, no window is raised,
+/// minimised, restored, moved or opened.
+fn unchanged_while_frozen(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
     let serial = read_serial(observed)?;
     let mut rest = serial.as_str();
     while let Some(at) = rest.find("DESKTOP windows frozen") {
@@ -2513,6 +2546,54 @@ fn windows_lock_checks(scenario: TestScenario, observed: &ObservedTest) -> Resul
         rest = &held[end..];
     }
     Ok(())
+}
+
+/// A1b relay 668 item 3 (Janus): an "open with" Files sends with the session
+/// locked is held while the window set is frozen, and launched after the
+/// unlock's thaw: the editor's window opens, and takes the front, only then.
+fn open_with_lock_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP files lock seed ret=0",
+            "DESKTOP apps front client=5 via=launch",
+            "FILES open-with name=notes.txt module=",
+            // Frozen at the turn that sees Super+L, before or after the
+            // lock's own line; "held lock" is only logged for a request taken
+            // in a frozen turn.
+            "DESKTOP windows frozen client=0 n=",
+            "FILES open-with sending",
+            "DESKTOP apps open-with held lock",
+            "LOCK unlocked failures=0",
+            "DESKTOP windows thawed client=0 n=",
+            // Files waits for its reply, not a `K`: no resume step for it.
+            "DESKTOP apps client resume skipped reason=open-with client=5",
+            "DESKTOP apps open-with released",
+            "DESKTOP windows open client=4 frame=",
+            "DESKTOP apps front client=4 via=launch",
+            "DESKTOP apps open-with status=0",
+            "FILES open-with status=0",
+            "EDIT shown fnv1a64=",
+            "LOCK locked reason=sak",
+            "LOCK boot test done",
+        ],
+        "A1b relay 668 item 3: an \"open with\" taken as the session locks is held, and the editor opens only after the unlock's thaw",
+    )?;
+    let serial = read_serial(observed)?;
+    for refused in [
+        "DESKTOP apps launch dropped lock",
+        "DESKTOP apps open-with dropped",
+    ] {
+        if let Some(line) = serial.lines().find(|l| l.contains(refused)) {
+            return Err(format!(
+                "`{}`: the held \"open with\" must be launched after the unlock, not dropped: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
+    unchanged_while_frozen(scenario, observed)
 }
 
 /// A2 (Muse, #98): no client is signalled as the session locks or while it

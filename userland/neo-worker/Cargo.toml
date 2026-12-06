@@ -99,6 +99,10 @@ files-desktop-resize = ["files-app"]
 # manifest, the second names the terminal (an app that takes no file); the
 # broker must refuse both.
 files-open-with-refusal-test = ["files-app"]
+# Test only (A1b relay 668 item 3, `login_windows_open_with_lock`): Files
+# waits 1.5 s after the Enter before it sends "open with", so the scenario's
+# Super+L, sent with the Enter, has locked the session when it arrives.
+files-open-with-lock-test = ["files-app"]
 # The terminal parks in SYS_WAIT_ANY between wakes (for an image whose WM and
 # Arthur park too, `desktop-park`); off, it scans and yields each pass.
 terminal-park = ["terminal-app"]
@@ -120,6 +124,9 @@ probe-app-hang-reply = ["probe-app"]
 # OT-88 A1b step 6 (test only): on each `T` the WM sends it while it isn't in
 # front, the probe app draws, commits and logs its frame's FNV, six times.
 probe-app-tick = ["probe-app"]
+# A1b relay 668 item 5 (test only): after each key's frame is committed, the
+# probe app logs its FNV (`desktop_windows_two_boot`'s per-window check).
+probe-app-key-fnv = ["probe-app"]
 probe-app-stall-handshake = ["probe-app"]
 probe-app-drop-reply = ["probe-app"]
 # PR #15 review item 2: the probe app exits on the handoff's `K`, before its

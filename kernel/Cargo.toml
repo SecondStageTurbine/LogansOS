@@ -1306,6 +1306,7 @@ neo-test-lock-park = ["neo-test-login", "sak-lock-route"]
 # pipe with the stdio chosen at spawn.
 neo-test-terminal-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-windows-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
+neo-test-windows-open-with-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
 # A2 (Muse, #98): the terminal-lock image, with Super+Tab and Super+L taken
 # together; the switch due as the lock engages is dropped.
 neo-test-switch-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
