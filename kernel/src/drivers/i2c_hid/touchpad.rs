@@ -408,7 +408,7 @@ fn bring_up(quirk: &'static Quirk, pci: crate::drivers::pci::Device, rsdp_phys: 
         BarDecision::Restore => {
             // Decode off while the BAR is written (a soft reset leaves it
             // off; make sure), then low dword before high.
-            pci::config_write16(pci, 0x04, command_before & !0x3);
+            pci::write_command(pci, command_before & !0x3);
             pci::config_write32(pci, 0x10, bars_before.bar0);
             if bars_before.is_64bit() {
                 pci::config_write32(pci, 0x14, bars_before.bar1);
@@ -722,7 +722,7 @@ fn assign_bar0(dev: crate::drivers::pci::Device, before: Bars, command: u16) -> 
     use crate::drivers::pci;
 
     // 1. Size, with decode and bus mastering off.
-    pci::config_write16(dev, 0x04, command & !0x7);
+    pci::write_command(dev, command & !0x7);
     let is_64bit = before.is_64bit();
     pci::config_write32(dev, 0x10, u32::MAX);
     if is_64bit {

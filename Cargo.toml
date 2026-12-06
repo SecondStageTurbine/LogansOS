@@ -76,6 +76,7 @@ members = [
     "tools/interface-identity-logic-tests",
     "tools/boot-eth0-logic-tests",
     "tools/rtl8125-logic-tests",
+    "tools/pci-write-logic-tests",
     "tools/rtc-logic-tests",
     "tools/boot-time-logic-tests",
     "tools/tz-logic-tests",

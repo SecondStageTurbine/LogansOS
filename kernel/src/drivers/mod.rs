@@ -43,6 +43,7 @@ pub mod key_locks;
 pub mod keymap_us_logic;
 pub mod net;
 pub mod pci;
+pub mod pci_write_logic;
 /// The i8042 (PS/2) keyboard. Compiled out by default (the kill-switch);
 /// `ps2-keyboard` turns it on.
 #[cfg(feature = "ps2-keyboard")]

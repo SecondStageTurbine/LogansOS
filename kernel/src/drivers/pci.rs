@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use x86_64::instructions::port::Port;
 use x86_64::{PhysAddr, VirtAddr};
 
+use crate::drivers::pci_write_logic as write_logic;
 use crate::serial_println;
 
 const CONFIG_ADDRESS: u16 = 0x0cf8;
@@ -628,13 +629,7 @@ fn bar_size(dev: Device, bar_index: u8) -> Option<u64> {
     const COMMAND: u8 = 0x04;
     const DECODE_BITS: u16 = (1 << 0) | (1 << 1); // I/O | MEMORY
     let command = config_read_u16(dev.bus, dev.device, dev.function, COMMAND);
-    config_write_u16(
-        dev.bus,
-        dev.device,
-        dev.function,
-        COMMAND,
-        command & !DECODE_BITS,
-    );
+    write_command_bdf(dev.bus, dev.device, dev.function, command & !DECODE_BITS);
 
     config_write_u32(dev.bus, dev.device, dev.function, offset, u32::MAX);
     let probed_low = config_read_u32(dev.bus, dev.device, dev.function, offset);
@@ -657,7 +652,7 @@ fn bar_size(dev: Device, bar_index: u8) -> Option<u64> {
             original_high,
         );
     }
-    config_write_u16(dev.bus, dev.device, dev.function, COMMAND, command);
+    write_command_bdf(dev.bus, dev.device, dev.function, command);
 
     let mask = ((probed_high as u64) << 32) | ((probed_low & 0xffff_fff0) as u64);
     if mask == 0 {
@@ -728,11 +723,10 @@ pub fn enable_memory_and_bus_mastering(dev: Device) {
     const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 
     let command = config_read_u16(dev.bus, dev.device, dev.function, 0x04);
-    config_write_u16(
+    write_command_bdf(
         dev.bus,
         dev.device,
         dev.function,
-        0x04,
         command | PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER,
     );
 }
@@ -750,11 +744,10 @@ pub fn enable_memory_decode(dev: Device) {
     const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 
     let command = config_read_u16(dev.bus, dev.device, dev.function, 0x04);
-    config_write_u16(
+    write_command_bdf(
         dev.bus,
         dev.device,
         dev.function,
-        0x04,
         command | PCI_COMMAND_IO | PCI_COMMAND_MEMORY,
     );
 }
@@ -781,11 +774,10 @@ pub fn enable_bus_mastering(dev: Device) {
     const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 
     let command = config_read_u16(dev.bus, dev.device, dev.function, 0x04);
-    config_write_u16(
+    write_command_bdf(
         dev.bus,
         dev.device,
         dev.function,
-        0x04,
         command | PCI_COMMAND_BUS_MASTER,
     );
 }
@@ -908,9 +900,10 @@ pub fn config_read16(dev: Device, offset: u8) -> u16 {
     config_read_u16(dev.bus, dev.device, dev.function, offset)
 }
 
-/// Write a 16-bit config register of `dev`. See [`config_read16`]. Also the
-/// I2C-HID touchpad's command register around its BAR restore.
-#[cfg(any(feature = "rtl8125", feature = "i2c-hid-touchpad"))]
+/// Write a 16-bit config register of `dev`. See [`config_read16`]. Not for
+/// COMMAND or PCIe Link Control: those go through [`write_command`] and
+/// [`write_link_control`] (R14).
+#[cfg(feature = "rtl8125")]
 pub fn config_write16(dev: Device, offset: u8, value: u16) {
     config_write_u16(dev.bus, dev.device, dev.function, offset, value)
 }
@@ -965,11 +958,10 @@ pub fn bus_masters() -> Vec<Device> {
 pub fn clear_bus_master(dev: Device) -> bool {
     const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
     let command = config_read_u16(dev.bus, dev.device, dev.function, 0x04);
-    config_write_u16(
+    write_command_bdf(
         dev.bus,
         dev.device,
         dev.function,
-        0x04,
         command & !PCI_COMMAND_BUS_MASTER,
     );
     #[cfg(feature = "neo-test-ot90-quiesce-heap-held")]
@@ -985,11 +977,10 @@ pub fn disable_bus_mastering(dev: Device) {
     const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 
     let command = config_read_u16(dev.bus, dev.device, dev.function, 0x04);
-    config_write_u16(
+    write_command_bdf(
         dev.bus,
         dev.device,
         dev.function,
-        0x04,
         command & !PCI_COMMAND_BUS_MASTER,
     );
 }
@@ -1191,7 +1182,7 @@ pub fn mask_interrupts_for_stop() -> StopMask {
                 };
                 out.functions += 1;
                 let command = config_read_u16(bus, device, function, 0x04);
-                config_write_u16(bus, device, function, 0x04, command | COMMAND_INTX_DISABLE);
+                write_command_bdf(bus, device, function, command | COMMAND_INTX_DISABLE);
                 let msi = find_capability(dev, PCI_CAP_ID_MSI);
                 if let Some(cap) = msi {
                     let control = config_read_u16(bus, device, function, cap + 2);
@@ -1228,6 +1219,48 @@ pub fn mask_interrupts_for_stop() -> StopMask {
         }
     }
     out
+}
+
+/// R14: set COMMAND without replaying STATUS. A 16-bit write here would go
+/// through the dword read-modify-write in [`config_write_u16`] and write
+/// STATUS back, clearing its write-one-to-clear error bits; this writes the
+/// whole dword with a zero STATUS half instead (`pci_write_logic`). Every
+/// COMMAND write in the kernel goes through here (the host test
+/// `pci-write-logic-tests` checks that no other one exists).
+fn write_command_bdf(bus: u8, device: u8, function: u8, command: u16) {
+    config_write_u32(
+        bus,
+        device,
+        function,
+        write_logic::COMMAND,
+        write_logic::command_dword(command),
+    );
+}
+
+/// Set `dev`'s COMMAND register without replaying STATUS. See
+/// [`write_command_bdf`].
+#[cfg(any(feature = "rtl8125", feature = "i2c-hid-touchpad"))]
+pub fn write_command(dev: Device, command: u16) {
+    write_command_bdf(dev.bus, dev.device, dev.function, command);
+}
+
+/// R14: set the PCIe Link Control register of the capability at `pcie_cap`
+/// without replaying Link Status (whose bits 14 and 15 are
+/// write-one-to-clear). Returns false, writing nothing, if the capability
+/// offset is malformed.
+#[cfg(feature = "rtl8125")]
+pub fn write_link_control(dev: Device, pcie_cap: u8, control: u16) -> bool {
+    let Some(link_control) = write_logic::link_control_offset(pcie_cap) else {
+        return false;
+    };
+    config_write_u32(
+        dev.bus,
+        dev.device,
+        dev.function,
+        link_control,
+        write_logic::link_control_dword(control),
+    );
+    true
 }
 
 fn config_read_u8(bus: u8, device: u8, function: u8, offset: u8) -> u8 {

@@ -416,7 +416,7 @@ fn vtd_fence(_dev: Device) -> bool {
 /// never sets Bus Master Enable; [`grant_bus_master`] does, later.
 pub fn bind_containment(dev: Device, opt_in: bool) -> DmaMode {
     let command = pci::config_read16(dev, PCI_COMMAND);
-    pci::config_write16(dev, PCI_COMMAND, logic::bind_command(command));
+    pci::write_command(dev, logic::bind_command(command));
     let arena = ensure_arena();
     // Fence the requester only when the arena exists to fence it to.
     let fenced = arena && vtd_fence(dev);
@@ -888,11 +888,7 @@ fn pci_prepare(dev: Device) {
     }
     if let Some(exp) = pci::capability(dev, PCI_CAP_EXP) {
         let lc = pci::config_read16(dev, exp + PCIE_LINK_CONTROL);
-        pci::config_write16(
-            dev,
-            exp + PCIE_LINK_CONTROL,
-            logic::link_control_aspm_off(lc),
-        );
+        pci::write_link_control(dev, exp, logic::link_control_aspm_off(lc));
     }
 }
 
