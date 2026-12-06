@@ -552,15 +552,13 @@ impl NeoFsBlockCache {
         let _worker_pause = self.pause_worker();
         let mut total = DrainReport::default();
         while self.dirty_over_throttle() {
+            // `pass_locked`, not `drain_pass`: with `usb-persistence` every
+            // pass checks the loss after taking `drain` and latches a failure
+            // under the same hold (CP-113). After a flip this returns
+            // `ReadOnly`, so the loop ends although blocks stay dirty.
             let report = {
                 let _drain = self.drain.lock();
-                drain_pass(
-                    &self.device,
-                    &self.inner,
-                    &self.durable_generation,
-                    Some(THROTTLE_PASS_STEPS),
-                    false,
-                )?
+                self.pass_locked(Some(THROTTLE_PASS_STEPS), false)?
             };
             total.drained_blocks = total.drained_blocks.saturating_add(report.drained_blocks);
             if report.drained_blocks == 0 {
