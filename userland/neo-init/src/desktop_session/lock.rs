@@ -121,7 +121,8 @@ pub fn arm(focus: &HomeFocus) {
     // Without the kernel's latch take (no `atrium-pointer-forward`, or no
     // input-system authority) the WM can see neither Super+L nor input: no
     // lock, rather than an idle lock while someone types.
-    let probe = libneo::sys_input_sak_take();
+    // The take notes its bits (Super+L, the activity bit, Super+G).
+    let probe = super::sak_latch::take();
     if probe < 0 {
         Line::new()
             .s(b"LOCK unavailable reason=no-sak-latch errno=")
@@ -130,7 +131,6 @@ pub fn arm(focus: &HomeFocus) {
             .emit();
         return;
     }
-    note_sak(probe as u8);
     // Nor without the kernel's `sak-lock`: no Super+L, and no activity bit,
     // so the idle timer would fire while someone types. Signing in took keys,
     // so with `sak-lock` the bit has been seen by now (in this take, or in a
@@ -149,7 +149,7 @@ pub fn arm(focus: &HomeFocus) {
     let r = libneo::sys_input_sak_op(OP_REGISTER, focus.activator);
     let kernel = r == libneo::SAK_LOCK_OK;
     if !kernel && r >= 0 {
-        note_sak(r as u8);
+        super::sak_latch::note(r as u8);
     }
     KERNEL_ROUTE.store(kernel, Ordering::Release);
     Line::new()
@@ -483,7 +483,7 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
     let failures = scene.lock.failures;
     // OT-127 I1a: a Super+G typed at the lock screen is dropped here.
     #[cfg(feature = "sak-grants")]
-    super::grants_request::drain_at_unlock();
+    super::sak_latch::drain_at_unlock();
     LOCKED.store(false, Ordering::Release);
     REQUESTED.store(false, Ordering::Release);
     LAST_INPUT_NS.store(now_ns(), Ordering::Release);

@@ -7133,6 +7133,48 @@ fn setup_menu_due() -> bool {
 #[cfg(feature = "login")]
 mod lock;
 
+/// The WM's only reads of the kernel's SAK latch (OT-127 I1a; Chad, relay
+/// 612): every take notes its bits to every reader of them, the lock (Super+L
+/// and the activity bit) and, with `sak-grants`, the grants request, so no
+/// take path can swallow a chord the others need. xtask's
+/// `neo_init_sak_latch_reads_only_in_sak_latch` fails on a direct read
+/// anywhere else in `neo-init`.
+mod sak_latch {
+    /// Take the latch's bits (and any carried from an unlock) and note them.
+    /// Negative: the take's errno, nothing noted.
+    pub fn take() -> i64 {
+        let taken = libneo::sys_input_sak_take();
+        #[cfg(feature = "sak-grants")]
+        let taken = super::grants_request::with_carry(taken);
+        if taken > 0 {
+            note(taken as u8);
+        }
+        taken
+    }
+
+    /// Bits the latch handed over another way (the lock route's register op
+    /// on a kernel without the route takes the latch instead).
+    pub fn note(bits: u8) {
+        #[cfg(feature = "login")]
+        super::lock::note_sak(bits);
+        // After the lock, so a lock in the same take wins.
+        #[cfg(feature = "sak-grants")]
+        super::grants_request::note_sak(bits);
+        #[cfg(not(any(feature = "login", feature = "sak-grants")))]
+        let _ = bits;
+    }
+
+    /// The unlock's take, while the lock is still up: Super+G is dropped,
+    /// the other bits carried to the next [`take`].
+    #[cfg(all(feature = "login", feature = "sak-grants"))]
+    pub fn drain_at_unlock() {
+        let bits = libneo::sys_input_sak_take();
+        if bits > 0 {
+            super::grants_request::defer_at_unlock(bits as u8);
+        }
+    }
+}
+
 /// OT-127 I1a: Super+G asks for *What Arthur holds*
 /// (`docs/THINK-2026-12-04-interface-i1-capabilities.md` §1), the kernel's
 /// `sak-grants` chord. The latch is read by every take of the SAK bits,
@@ -7182,24 +7224,21 @@ mod grants_request {
         }
     }
 
-    /// From the unlock, before the lock comes down. The lock screen reads
-    /// no SAK bits, so a Super+G typed at it is still latched in the kernel:
-    /// taken here, it is dropped, never served after the unlock. The other
-    /// bits are carried to the next take as they were.
+    /// [`super::sak_latch::drain_at_unlock`]'s bits, taken before the lock
+    /// comes down. The lock screen reads no SAK bits, so a Super+G typed at
+    /// it is still latched: dropped here, never served after the unlock. The
+    /// other bits are carried, unnoted, to the next take, which notes them
+    /// as they were.
     #[cfg(feature = "login")]
-    pub fn drain_at_unlock() {
-        let bits = libneo::sys_input_sak_take();
-        if bits <= 0 {
-            return;
-        }
-        let bits = bits as u8;
+    pub fn defer_at_unlock(bits: u8) {
         if bits & libneo::SAK_GRANTS != 0 {
             log(b"GRANTS request dropped reason=lock\n");
         }
         CARRY.fetch_or(bits & !libneo::SAK_GRANTS, Ordering::AcqRel);
     }
 
-    /// `pointer::take_sak`'s take with the bits carried from an unlock.
+    /// [`super::sak_latch::take`]'s take with the bits carried from an
+    /// unlock.
     pub fn with_carry(taken: i64) -> i64 {
         let carry = CARRY.swap(0, Ordering::AcqRel);
         match (taken, carry) {
@@ -8412,7 +8451,7 @@ mod pointer {
     use libneo::{
         EAGAIN, Handle, INPUT_EVENT_POINTER_REC, INPUT_EVENT_V1_LEN, POINTER_RESYNC,
         POINTER_ROUTE_EXPIRED, SAK_ESCAPE, SAK_SPACE, SAK_TAB, sys_input_focus_recv,
-        sys_input_pointer_claim, sys_input_pointer_forward, sys_input_sak_take, sys_revoke,
+        sys_input_pointer_claim, sys_input_pointer_forward, sys_revoke,
     };
 
     // The WM's record decision and the kernel's record format agree.
@@ -9061,19 +9100,13 @@ mod pointer {
         if sak_held() {
             return None;
         }
-        let pending = sys_input_sak_take();
-        #[cfg(feature = "sak-grants")]
-        let pending = super::grants_request::with_carry(pending);
+        // OT-66 L2 and OT-127 I1a: the take notes Super+L, the activity bit
+        // (the idle time) and Super+G.
+        let pending = super::sak_latch::take();
         if pending <= 0 {
             return None;
         }
         let pending = pending as u8;
-        // OT-66 L2: Super+L, and the activity bit (the idle time).
-        #[cfg(feature = "login")]
-        super::lock::note_sak(pending);
-        // OT-127 I1a: after the lock, so a lock in the same take wins.
-        #[cfg(feature = "sak-grants")]
-        super::grants_request::note_sak(pending);
         if arthur_focused && pending & (SAK_ESCAPE | SAK_SPACE) != 0 {
             return Some(Action::Escape(b"sak"));
         }
