@@ -48436,7 +48436,8 @@ fn run_real_lm_generate_boot() -> ! {
     let free_after = crate::mm::frame::debug_primary_free_blocks(order);
     let used_after = crate::mm::frames_in_use();
     serial_println!(
-        "real_lm max_order={} block={:#x} in_primary={} used_delta={} free_blocks_before={} after={} refused_frees={}",
+        "real_lm max_order={} alloc_order={} block={:#x} in_primary={} used_delta={} free_blocks_before={} after={} refused_frees={}",
+        crate::mm::frame::MAX_ORDER,
         order,
         block.start_address().as_u64(),
         in_primary,

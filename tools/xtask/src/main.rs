@@ -26340,7 +26340,13 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "real_lm abi case=infer_inventory_marked ret=1 allocs=0 ok=true",
             "real_lm abi case=infer_graph_marked ret=0 allocs=0 ok=true",
             "real_lm abi cases=16 refusals=14 zero_alloc=yes admitted_alloc=yes marker=inventory_only",
-            "real_lm max_order=16",
+            // OT-128 M1a: the allocator's ceiling, then the order this cell
+            // allocates (the tensors' order, 16, whatever the ceiling).
+            if extra_features_include("model-stream-load") {
+                "real_lm max_order=18 alloc_order=16 "
+            } else {
+                "real_lm max_order=16 alloc_order=16 "
+            },
             "in_primary=true used_delta=65536",
             "CENSUS label=real_lm_end",
             "CENSUS label=real_lm_end inference_stack_size=262144 inference_stack_high_water=",
