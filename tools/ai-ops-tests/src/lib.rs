@@ -7387,6 +7387,75 @@ mod tests {
         assert_eq!(cache.active_value().unwrap(), vec![10.0, 20.0, 30.0, 40.0]);
     }
 
+    /// OT-128 M1, the KV reserve: a set allocated fallibly at a larger
+    /// context, used by one decode and reset, serves the next shorter decode
+    /// with bit-identical attention to a fresh set sized for it (each layer
+    /// indexes by its own `max_context`; positions past `used_len` are never
+    /// read, so the first decode's leftovers don't leak). `fits` refuses a
+    /// longer context or another shape.
+    #[test]
+    fn kv_reserve_reset_and_larger_serves_a_shorter_decode_bit_identically() {
+        let config = Qwen2LayerConfig {
+            hidden_size: 4,
+            intermediate_size: 3,
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 2,
+            rope_dimension_count: 2,
+            attn_q_projection_size: 4,
+            rope_theta_scale_bits: f32_to_bits(0.5),
+            rms_norm_eps_bits: f32_to_bits(RMS_NORM_EPS),
+        };
+        let mut reserve = Qwen2KvCacheSet::try_new(2, config, 16).unwrap();
+        assert!(reserve.fits(2, config, 3));
+        assert!(reserve.fits(2, config, 16));
+        assert!(
+            !reserve.fits(2, config, 17),
+            "a longer context is not covered"
+        );
+        assert!(
+            !reserve.fits(3, config, 3),
+            "another layer count is not covered"
+        );
+        // A first decode leaves junk behind.
+        for pos in 0..5u64 {
+            let k = [pos as f32 * 7.0, -3.0];
+            reserve
+                .layer_mut(1)
+                .unwrap()
+                .append_rope_kv(pos, &k, &[9.0, 9.5])
+                .unwrap();
+        }
+        reserve.reset();
+        assert!(reserve.layers().iter().all(|l| l.used_len() == 0));
+        let mut fresh = Qwen2KvCacheSet::new(2, config, 3).unwrap();
+        let steps: [([f32; 2], [f32; 2]); 3] = [
+            ([1.25, -2.5], [10.0, 20.0]),
+            ([3.5, -4.75], [30.0, 40.0]),
+            ([-0.5, 0.75], [-1.0, 2.0]),
+        ];
+        let q = [0.3, -0.7, 1.1, 0.2];
+        for (pos, (k, v)) in steps.iter().enumerate() {
+            for set in [&mut reserve, &mut fresh] {
+                set.layer_mut(1)
+                    .unwrap()
+                    .append_rope_kv(pos as u64, k, v)
+                    .unwrap();
+            }
+            let a = reserve.layers()[1].attention_last(&q).unwrap();
+            let b = fresh.layers()[1].attention_last(&q).unwrap();
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "step {pos}"
+            );
+        }
+        assert_eq!(
+            reserve.layers()[1].active_key().unwrap(),
+            fresh.layers()[1].active_key().unwrap()
+        );
+    }
+
     /// Phase 8 BUILD-8.5 ISC-4/5: cached decode equals uncached recompute-all
     /// at each generation step, and the `kv_cache_enabled=false` path produces
     /// the same logits without reading or writing the cache.

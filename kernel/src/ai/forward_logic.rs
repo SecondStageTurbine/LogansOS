@@ -47,6 +47,8 @@ pub enum ForwardLayerError {
     AttentionUnsupported,
     CacheFull,
     CachePosition,
+    /// OT-128 M1: a fallible cache allocation (`try_new`) found no heap.
+    OutOfMemory,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -350,6 +352,40 @@ impl Qwen2KvCacheLayer {
         })
     }
 
+    /// OT-128 M1: [`Self::new`] with fallible allocation, for the KV reserve
+    /// a model load prepares before it claims any block: a heap that can't
+    /// hold it is [`ForwardLayerError::OutOfMemory`], never an abort.
+    pub fn try_new(
+        config: Qwen2LayerConfig,
+        max_context: usize,
+    ) -> Result<Self, ForwardLayerError> {
+        if max_context == 0 || config.kv_len() == 0 {
+            return Err(ForwardLayerError::Shape);
+        }
+        let elements = checked_mul(config.kv_len(), max_context)?;
+        let zeroed = |n: usize| -> Result<Vec<f32>, ForwardLayerError> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n)
+                .map_err(|_| ForwardLayerError::OutOfMemory)?;
+            v.resize(n, 0.0);
+            Ok(v)
+        };
+        Ok(Self {
+            config,
+            max_context,
+            used_len: 0,
+            key: zeroed(elements)?,
+            value: zeroed(elements)?,
+        })
+    }
+
+    /// OT-128 M1: start over for a new decode. Positions at and past
+    /// `used_len` are never read (attention reads `0..used_len`), so the old
+    /// bytes need no clearing.
+    pub fn reset(&mut self) {
+        self.used_len = 0;
+    }
+
     pub const fn used_len(&self) -> usize {
         self.used_len
     }
@@ -535,6 +571,44 @@ impl Qwen2KvCacheSet {
             idx += 1;
         }
         Ok(Self { layers })
+    }
+
+    /// OT-128 M1: [`Self::new`] with fallible allocation (the model's KV
+    /// reserve).
+    pub fn try_new(
+        layer_count: usize,
+        config: Qwen2LayerConfig,
+        max_context: usize,
+    ) -> Result<Self, ForwardLayerError> {
+        if layer_count == 0 {
+            return Err(ForwardLayerError::Shape);
+        }
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(layer_count)
+            .map_err(|_| ForwardLayerError::OutOfMemory)?;
+        for _ in 0..layer_count {
+            layers.push(Qwen2KvCacheLayer::try_new(config, max_context)?);
+        }
+        Ok(Self { layers })
+    }
+
+    /// OT-128 M1: whether this set can serve a decode of `layer_count` layers
+    /// of `config` up to `max_context` tokens (a larger set serves a shorter
+    /// decode: each layer indexes by its own `max_context`).
+    pub fn fits(&self, layer_count: usize, config: Qwen2LayerConfig, max_context: usize) -> bool {
+        self.layers.len() == layer_count
+            && self
+                .layers
+                .iter()
+                .all(|l| l.config == config && l.max_context >= max_context)
+    }
+
+    /// OT-128 M1: reset every layer for a new decode.
+    pub fn reset(&mut self) {
+        for layer in &mut self.layers {
+            layer.reset();
+        }
     }
 
     pub fn layer_mut(&mut self, idx: usize) -> Result<&mut Qwen2KvCacheLayer, ForwardLayerError> {
