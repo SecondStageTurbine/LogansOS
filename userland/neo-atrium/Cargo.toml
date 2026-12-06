@@ -30,6 +30,9 @@ keyboard-layouts = []
 # OT-127 I0: the Workfield (`src/workfield.rs`, `BaseScene::set_workfield`).
 # Off: no code for it, the scene bit for bit. neo-init's `desktop-workfield`.
 workfield = []
+# OT-127 I1b: Seat L's picker drawn as a glass trusted panel
+# (`src/picker_glass.rs`). Off: no code for it. neo-init's `desktop-picker-glass`.
+picker-glass = ["dep:picker-core"]
 
 [dependencies]
 # Exact-area corner coverage (sqrt/asin) and the focus-light distance field.
@@ -39,6 +42,8 @@ libm = "0.2"
 i18n-core = { path = "../i18n-core" }
 # Plex labels on the chrome (Desktop S2 engine).
 neo-text = { path = "../neo-text", features = ["inter"] }
+# OT-127 I1b: the picker's state and words (Seat L), drawn by `picker-glass`.
+picker-core = { path = "../picker-core", optional = true }
 
 [build-dependencies]
 # A9-D: the busy emblem's frames are rotated in build.rs; libm keeps the
@@ -48,3 +53,4 @@ libm = "0.2"
 [dev-dependencies]
 # examples/interface_mock.rs (OT-127): the Plex face for the `neo>` lines.
 neo-text = { path = "../neo-text", features = ["inter", "plex-mono"] }
+picker-core = { path = "../picker-core" }

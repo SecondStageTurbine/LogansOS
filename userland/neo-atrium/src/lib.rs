@@ -210,11 +210,15 @@ pub mod shape;
 pub mod wide;
 // OT-127 I0: also in the test build, so the default workspace run carries
 // its KATs (a feature-only test step would put the PR on the full tier).
+#[cfg(any(test, feature = "picker-glass"))]
+pub mod picker_glass;
 #[cfg(any(test, feature = "workfield"))]
 pub mod workfield;
 
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
+#[cfg(test)]
+mod picker_glass_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -1207,6 +1207,7 @@ dependencies = [
  "i18n-core",
  "libm",
  "neo-text",
+ "picker-core",
 ]
 
 [[package]]
