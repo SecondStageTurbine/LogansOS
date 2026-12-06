@@ -255,5 +255,5 @@ this list was written is not part of it; it goes into the normal flow.
 runs), #134, #150, #173, #115 (state to be checked).
 
 **C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (Chad's 572) and S4b, the #177
-follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (Atlas's 569), R14 (cleared),
+follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (cleared at `13a00f97a`, relay 616), R14 (cleared),
 files-core handle model (Janus's 602), C2 (cleared), Seat J's session language (cleared), Seat N's AVX2 census (cleared), Seat M's WM grants (cleared at `e532508a7`, relay 613).
