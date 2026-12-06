@@ -3308,7 +3308,8 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_settings_store"
         | "login_settings_refused"
         // OT-133: one boot, about 186 s locally.
-        | "login_arthur_contained" => Duration::from_secs(600),
+        | "login_arthur_contained"
+        | "login_arthur_contained_mailbox" => Duration::from_secs(600),
         // #138's two boots: about 449 s each on a main runner (75% of 600 s),
         // and a slower runner sent the last step at 590 s and timed out (#179's
         // run 47531051175, against 439 s on main). Most of a boot is fixed waits
@@ -4875,6 +4876,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::ARTHUR_CONTAINED_SCENARIO,
         feature: "neo-test-arthur-contained",
         user_feature: Some("arthur-stall-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-133's second half, split from `login_arthur_contained` to keep
+        // each inside its QEMU budget on CI: the mailbox leg five times in a
+        // row (the broker's four LaunchCap slots: a leak fails the fifth),
+        // Home's resume and his exit, then a healthy Arthur.
+        name: login_scenarios::ARTHUR_CONTAINED_MAILBOX_SCENARIO,
+        feature: "neo-test-arthur-contained-mailbox",
+        user_feature: Some("arthur-stall-test-mailbox"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10034,6 +10046,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-pointer",
             "cap-rooted-open",
         ],
+        // OT-133's second half: the mailbox plan.
+        Some("arthur-stall-test-mailbox") => vec![
+            "arthur-stall-test",
+            "arthur-stall-test-mailbox",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+        ],
         // OT-133's control (`login_arthur_contained` must FAIL): the handoff
         // waits on Arthur blocking, as before.
         Some("arthur-contained-control") => vec![
@@ -10246,6 +10266,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("settings-cut-test")
         | Some("arthur-actions-test")
         | Some("arthur-stall-test")
+        | Some("arthur-stall-test-mailbox")
         | Some("arthur-contained-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
@@ -10612,7 +10633,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-ready-size",
         ],
         // OT-133: the same Arthur, stalling where the WM's plan says.
-        Some("arthur-stall-test") | Some("arthur-contained-control") => vec![
+        Some("arthur-stall-test")
+        | Some("arthur-stall-test-mailbox")
+        | Some("arthur-contained-control") => vec![
             "desktop-session",
             "desktop-home",
             "desktop-lens",

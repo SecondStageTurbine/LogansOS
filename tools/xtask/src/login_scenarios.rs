@@ -59,6 +59,8 @@ pub const SETTINGS_REFUSED_SCENARIO: &str = "login_settings_refused";
 pub const ARTHUR_PERMISSION_SCENARIO: &str = "login_arthur_permission";
 /// OT-133: no Arthur can hold off the lock in image A.
 pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
+/// OT-133's second half: the mailbox leg five times, Home's resume, his exit.
+pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
@@ -100,6 +102,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | SETTINGS_REFUSED_SCENARIO
             | ARTHUR_PERMISSION_SCENARIO
             | ARTHUR_CONTAINED_SCENARIO
+            | ARTHUR_CONTAINED_MAILBOX_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -949,7 +952,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         ARTHUR_PERMISSION_SCENARIO => {
             arthur_permission(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
-        ARTHUR_CONTAINED_SCENARIO => {
+        ARTHUR_CONTAINED_SCENARIO | ARTHUR_CONTAINED_MAILBOX_SCENARIO => {
             arthur_contained(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
         LOGIN_SETUP_STORE_SCENARIO => {
@@ -1556,8 +1559,22 @@ const CONTAINED: &[SerialScriptStep] = &[
     step(b"DESKTOP arthur stalled at=l", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", &[PAUSE]),
     step(b"DESKTOP arthur failed code=", P1),
-    // r: the mailbox grant (he never takes the offer).
+    // A healthy Arthur: the session still works after six failures.
     step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// `login_arthur_contained_mailbox`: OT-133's second half, split from
+/// [`CONTAINED`] to keep each inside its QEMU budget on CI (#178's full run:
+/// the one scenario reached 600 s).
+const CONTAINED_MAILBOX: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    // r: the mailbox grant (he never takes the offer).
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
     step(b"DESKTOP arthur stalled at=r", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", &[PAUSE]),
     step(b"DESKTOP arthur failed code=", P1),
@@ -1584,7 +1601,7 @@ const CONTAINED: &[SerialScriptStep] = &[
     step(b"DESKTOP arthur stalled at=x", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", &[PAUSE]),
     step(b"DESKTOP arthur failed code=", P1),
-    // A healthy Arthur: the session still works after thirteen failures.
+    // A healthy Arthur: the session still works after seven failures.
     step(b"LOCK unlocked", typed!(b'h', b'i')),
     step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
@@ -1607,17 +1624,23 @@ fn arthur_contained(
         vars,
         boot_disk,
         data,
-        Some(CONTAINED),
+        Some(if scenario.name == ARTHUR_CONTAINED_MAILBOX_SCENARIO {
+            CONTAINED_MAILBOX
+        } else {
+            CONTAINED
+        }),
     )?;
     let mut lines: Vec<String> = Vec::new();
     // (point, his failure code, whether the leg locks the screen)
-    for (round, (point, code, locks)) in [
+    const LEGS: [(u8, i32, bool); 6] = [
         (b'h', 5, true),
         (b'c', 50, true),
         (b'g', 21, true),
         (b'm', 21, true),
         (b'd', 23, true),
         (b'l', 82, true),
+    ];
+    const MAILBOX_LEGS: [(u8, i32, bool); 7] = [
         (b'r', 94, true),
         (b'r', 94, false),
         (b'r', 94, false),
@@ -1625,10 +1648,13 @@ fn arthur_contained(
         (b'r', 94, false),
         (b'y', 33, true),
         (b'x', 30, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    let legs: &[(u8, i32, bool)] = if scenario.name == ARTHUR_CONTAINED_MAILBOX_SCENARIO {
+        &MAILBOX_LEGS
+    } else {
+        &LEGS
+    };
+    for (round, &(point, code, locks)) in legs.iter().enumerate() {
         let point = point as char;
         lines.push(format!(
             "DESKTOP arthur stall plan round={round} point={point} written=1"
@@ -1649,7 +1675,10 @@ fn arthur_contained(
         }
     }
     lines.extend([
-        "DESKTOP arthur stall plan round=13 point=. written=1".into(),
+        format!(
+            "DESKTOP arthur stall plan round={} point=. written=1",
+            legs.len()
+        ),
         "DESKTOP arthur stall point=.".into(),
         "DESKTOP arthur line=hi".into(),
         "LOCK locked reason=sak".into(),

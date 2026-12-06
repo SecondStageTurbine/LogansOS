@@ -578,6 +578,8 @@ const SCENARIO: &str = "login_arthur_permission";
 /// OT-133: no Arthur can hold off the lock in image A.
 #[cfg(feature = "neo-test-arthur-contained")]
 const SCENARIO: &str = "login_arthur_contained";
+#[cfg(feature = "neo-test-arthur-contained-mailbox")]
+const SCENARIO: &str = "login_arthur_contained_mailbox";
 /// A9-D: DS-1's session answered by a real generation, the WM turning the
 /// busy emblem meanwhile (the same Home end view).
 #[cfg(feature = "neo-test-desktop-busy-boot")]

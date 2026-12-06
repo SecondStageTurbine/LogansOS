@@ -740,10 +740,17 @@ mod test {
     #[cfg(feature = "arthur-actions-test")]
     pub const UNLOCKS: u32 = 8;
     /// `login_arthur_contained` (OT-133): one unlock per locked stall leg
-    /// (nine: the four repeated mailbox legs don't lock), and the healthy
-    /// Arthur's at the end.
-    #[cfg(feature = "arthur-stall-test")]
-    pub const UNLOCKS: u32 = 10;
+    /// (six), and the healthy Arthur's at the end.
+    #[cfg(all(
+        feature = "arthur-stall-test",
+        not(feature = "arthur-stall-test-mailbox")
+    ))]
+    pub const UNLOCKS: u32 = 7;
+    /// `login_arthur_contained_mailbox`: the locked mailbox leg, Home's
+    /// resume and his exit (the four repeated mailbox legs don't lock), and
+    /// the healthy Arthur's at the end.
+    #[cfg(feature = "arthur-stall-test-mailbox")]
+    pub const UNLOCKS: u32 = 4;
     #[cfg(any(
         feature = "lock-idle-test",
         feature = "lock-stall-test",

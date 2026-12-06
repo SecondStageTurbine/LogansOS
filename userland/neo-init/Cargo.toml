@@ -389,6 +389,10 @@ arthur-stall-test = ["arthur-contained", "lock-boot-test", "desktop-resize"]
 # (as before OT-133). `login_arthur_contained` must FAIL at its handoff leg:
 # Super+L can't lock while the WM waits there.
 arthur-contained-control = ["arthur-stall-test"]
+# OT-133's second boot test (`login_arthur_contained_mailbox`): the mailbox
+# leg five times, then Home's resume and his exit. Split from
+# `login_arthur_contained` to keep each inside its QEMU budget on CI.
+arthur-stall-test-mailbox = ["arthur-stall-test"]
 lock-boot-test = ["login-boot-test"]
 # `login_record_guard` (Dexter #186 item 4): after the account exists, the WM
 # opens the record itself, then spawns a no-caps probe (neo-worker

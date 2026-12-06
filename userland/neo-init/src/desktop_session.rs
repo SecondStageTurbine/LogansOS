@@ -3768,9 +3768,15 @@ fn log_dropped(len: usize) {
 mod stall_plan {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    // Five mailbox failures in a row (Jarvis F4: the broker has four
-    // LaunchCap slots, so a leak would fail the fifth launch).
-    const PLAN: &[u8] = b"hcgmdlrrrrryx";
+    // `login_arthur_contained`: the handshake, his first commit, `G`, the
+    // load, the handoff, the LaunchCap grant.
+    #[cfg(not(feature = "arthur-stall-test-mailbox"))]
+    const PLAN: &[u8] = b"hcgmdl";
+    // `login_arthur_contained_mailbox`: five mailbox failures in a row
+    // (Jarvis F4: the broker has four LaunchCap slots, so a leak would fail
+    // the fifth launch), then Home's resume and his exit.
+    #[cfg(feature = "arthur-stall-test-mailbox")]
+    const PLAN: &[u8] = b"rrrrryx";
     static ROUND: AtomicUsize = AtomicUsize::new(0);
 
     pub fn next() {
