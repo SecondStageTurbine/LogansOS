@@ -48,23 +48,57 @@ All `ds:` references are to `userland/neo-init/src/desktop_session.rs` at `origi
 
 ### 2.1 The window set (a new pure module, host-tested)
 
-A new `neo_atrium::windows` module:
-- it holds a `Window { client: usize, gen: u32, frame: Rect, state: Shown | Minimised }` for each live client;
-- `order` is the stacking order, bottom to top, so the top is focused;
-- it is pure, with no syscalls, and every decision is a function of it:
-  - `raise(i)`, `minimise(i)`, `restore(i)`, `remove(i)`;
-  - `focused()` and `next_in_order()` (for Super+Tab);
-  - `hit(x, y)`: the top window whose frame holds the point, as `(index, part)`, where the part is title, client or
-    border;
-  - `visible_rects(i)`: the window's frame minus the opaque client rects above it;
-  - `damage_for(change)`: the rects a raise, move, minimise, restore or removal must repaint.
+`neo_atrium::windows` (built host-only on `claude/a1b-windows`). It is pure, with no syscalls; every decision is a
+function of it. Its full contract (Janus, relay 624, item 1):
 
-Every gate leg below has a host KAT here first (§7). `Apps.front` remains for one rung, as `windows.focused()`, so
-the keyboard path keeps one source of truth.
+**Representation.**
+- `Rect { x, y, w, h }`, `usize`, **half-open**: it holds `x..x + w` by `y..y + h`. An empty rect (`w` or `h` 0)
+  holds nothing.
+- `Id { client, generation }`: the client's table index (`< MAX` = 6) and its generation (`apps.generation[]`).
+  Every reference to a window across turns is an `Id`: a grab, a pending raise, a configure, a commit (CP-12).
+- `Window { id, frame, state: Shown | Minimised }`. From the frame:
+  - the client rect is `(x + PAD, y + TITLE_H, w - 2·PAD, h - TITLE_H - PAD)`;
+  - the title band is `(x, y, w, TITLE_H)`;
+  - the light is the frame grown by `GLOW` on every side.
 
-**`gen`** is the client's generation (`apps.generation[]` already exists). Anything that names a window across turns
-names `(client, gen)`: a grab, a pending raise, a configure. Then a reused slot can't receive the old window's input
-(CP-12, §4).
+  So the light holds the frame, which holds the title band and the client.
+- At most one window per slot. `order` is the client indices, bottom to top. The **focused window is the top
+  `Shown` one**, and there is no other focus state.
+
+**Operations.** Each returns its damage (§3.1) or `Refused`, and changes nothing when refused.
+
+| Op | Order and focus | Refused |
+|---|---|---|
+| `open(id, w, h)` | The frame at the cascade's next place: the first centred in the work area, each later one 32 px right and down from the last, wrapping to the area's top-left when the frame and its light would leave it. Pushed on top, so focused | `Frozen`; `Taken` (slot ≥ `MAX` or already holds a window, any generation); `NoRoom` (the frame and light can't fit) |
+| `raise(id)` | To the top, focused. Already on top: no change, no damage | `Frozen`; `Unknown` (no window, or another generation); `State` (minimised) |
+| `minimise(id)` | State only; its place in the order is kept. If it was focused, the focus goes to the next shown window down | `Frozen`; `Unknown`; `State` (already minimised) |
+| `restore(id)` | Shown, to the top, focused | `Frozen`; `Unknown`; `State` (already shown) |
+| `remove(id)` | Out of the order. If it was focused, the focus goes to the next shown window down. **Allowed while frozen** (§5) | `Unknown` |
+| `move_to(id, x, y)` | The frame's origin, clamped so the frame and its light stay inside the work area (edge clipping is a clamp, never a partial frame). Order and focus unchanged | `Frozen`; `Unknown`; `NoRoom` |
+| `next_in_order()` | Super+Tab: the bottom shown window, which the WM then raises (raising the bottom each time walks the whole stack). `None` with fewer than two shown, or frozen | none |
+| `hit(x, y)` | The top shown window whose frame holds the point. Within it, the title band wins over the client, and the client over the border (the side and bottom strips). A light is not part of a window | none |
+| `uncovered(id, r)` / `commit_damage(id, d)` | §2.3 and below | none: an unknown or stale `id`, or a minimised window, gives an empty region |
+| `first_visible(r)` | The position in the shown order of the highest window whose client rect holds all of `r` (compose starts there, §2.2) | none |
+| `is_live(id)` | Whether `id` still names a window: false once removed, and false for any other generation in the slot | none |
+
+**Visible regions.**
+- `uncovered(id, r)` is `r` ∩ the window's light, minus the client rect of every shown window above it, in stacking
+  order.
+- Each subtraction (`minus`) cuts each piece into at most four disjoint rects, in a fixed order: above the cut, below
+  it, left of it, right of it.
+- The result is a `Region` of at most `REGION_MAX` = 16 disjoint rects.
+
+**Its bound:**
+- five cuts each landing inside one piece give 1 + 3·5 = 16;
+- a cut that crosses several pieces can give more. On overflow, the region becomes the bounding rect of its pieces
+  before that cut.
+
+That over-covers, but the bounding rect is still inside `r`. Compose paints every layer above a rect over it (§2.2), so
+a larger damage region repaints the same pixels and only costs time. The overflow is therefore a cost, never a wrong
+pixel. A KAT drives the overflow, and another a six-fragment case.
+
+`Apps.front` remains for one rung, as `windows.focused()`, so the keyboard path keeps one source of truth. Every gate
+leg below has a host KAT here first (§7).
 
 ### 2.2 Compose: per window, back to front
 
@@ -94,8 +128,22 @@ on commit (`snapshot`, as now), so a window behind another still has its last fr
 
 ### 2.3 Which commits present
 
-`commit`'s `shown` becomes "the window is `Shown`", not "it is `apps.front`":
-- every shown window's commit damages `damage ∩ visible_rects(i)`, after translating the client damage to the screen;
+`commit`'s `shown` becomes "the window is `Shown`", not "it is `apps.front`".
+
+**A commit is checked against the live window first** (Janus, relay 624, item 2). The commit carries the `Id` the
+WM stored with that client at its handshake. Before the snapshot or any present, `windows.is_live(id)` must hold.
+
+The sequence this guards: client (5, g) queues a commit, exits and is removed, and (5, g+1) takes the slot before the
+commit is handled. Today's structure already stops it twice:
+- requests are read from each client's own channel;
+- `end` closes that channel and releases its pixel mapping in the same step as `windows.remove`.
+
+The `Id` check is the third guard, and the one a host KAT can hold. `commit_damage` of a stale `Id` is empty, so
+nothing is presented. The WM also skips the snapshot, so nothing is copied into the new client's plane. The registry's
+identity check (`commit` refuses another channel's identity, ds:3286-3327) stays.
+
+Then:
+- every shown window's commit damages `damage ∩ uncovered(i)`, after translating the client damage to the screen (`commit_damage`, §2.1);
 - an empty intersection (fully covered) copies the pixels and presents nothing;
 - a minimised window's commit is accepted, its registry is updated and it is copied, but nothing is presented. That is
   today's not-in-front path, kept for one state only.
@@ -163,17 +211,40 @@ it hides today's one, since it composes only the lock's frame.
 
 ### 3.1 Damage, per change
 
-`damage_for` returns at most two rects, presented as separate rects, never their union: two far-apart frames would
-union to most of the screen. `commit_present_rects` already takes several rects.
+Two kinds of damage, with separate bounds (Janus, relay 624, item 3).
 
-| Change | Damage |
-|---|---|
-| Commit by window i | The client damage translated to the screen, ∩ `visible_rects(i)` |
-| Raise i | The parts of i's frame that were covered (bounded by i's frame and glow rect) |
-| Focus moves from j to i | j's glow rect and i's glow rect (the light moves), plus both title strips |
-| Move i (title drag) | The old frame and glow rect, and the new one (survey pitfall 1) |
-| Minimise or remove i | i's frame and glow rect, taken before the change (pitfall 2) |
-| Restore i | i's frame and glow rect |
+**A window-set change** (open, raise, minimise, restore, remove, move) returns a `Damage` of **at most two rects**,
+presented as separate rects, never their union: two far-apart frames would union to most of the screen.
+`commit_present_rects` already takes several rects.
+
+**The coalescing rule:**
+- a rect that lies inside one already held is dropped;
+- a held rect that lies inside the new one is replaced by it.
+
+**Why the pixels are the same.** Compose repaints every pixel in a damage rect from the layers, top to bottom, so a
+damage set and any superset of it present identical pixels: a superset only costs time. A window's light rect holds
+its frame, which holds its title strip, its frost and its client (§2.1). So any change to those is inside the light
+rect, and listing the light rect covers it.
+
+That gives every change at most two light rects:
+
+| Change | Rects (light = the frame grown by `GLOW`) | Count |
+|---|---|---|
+| Open i | i's light; the old focused window's light (the focus moved off it) | ≤ 2 |
+| Raise i (focus j → i) | i's light (it covers the parts that were hidden, its own title strip and its light); j's light (its light and title strip change) | ≤ 2 |
+| Minimise i | i's light, taken before the change; if i had the focus, the new focused window's light | ≤ 2 |
+| Restore i | i's light; the old focused window's light | ≤ 2 |
+| Remove i | i's light if it was shown, taken before the change; if i had the focus, the new focused window's light | ≤ 2 |
+| Move i | the old light and the new light (survey pitfall 1); none if the frame didn't change or i is minimised | ≤ 2 |
+
+The earlier table's "two lights plus both title strips" for a focus move is exactly this. Each title strip lies inside
+its own window's light, so the coalescing rule drops it and the pixels are the same. The code holds the bound with a
+debug assertion. In a release build, a third rect would be unioned into the second: still a superset, so still the
+same pixels.
+
+**A commit** returns a `Region`: the client damage moved onto the screen, cut to the client rect, minus the client
+rects above (§2.1). It holds **at most 16 rects**, with the overflow rule there. Its rects are presented separately,
+like a change's.
 
 ### 3.2 Frame time under TCG
 
@@ -217,6 +288,11 @@ A new feature, `atrium-windows`, implies `atrium-apps`.
 
 Image A turns it on only when A1b's gate passes; the image plan is the PM's.
 
+**The rebaseline (the PM's decision 3, §10).** Turning the feature on changes every capture that shows a window frame
+once, because of the frost's edge pixels (§3.3). **The PR lists every capture hash it rebaselines:** the scenario, the
+old and new hash, and the reason (the frost's edge, or a second window now on screen). Any capture that changes with
+the feature off is a failure, not a rebaseline.
+
 ### 3.5 Moving windows by the title band, in A1b
 
 The rung table puts move and resize "per window" in A1c. A1b needs **move** anyway: two windows of the same size, one
@@ -239,7 +315,7 @@ names another client:
 | CP-12 (ABA, slot reuse) | Introduces a risk. A grab, a pending raise or a focus target that names a slot outlives that client, and the slot is reused by the next launch | **Guard:** every such reference is `(client, gen)`; `remove` cancels any reference whose gen matches | Host KAT: a grab on `(5, g)`, the client ends, a new files client takes slot 5 at `g+1`, the release reaches nobody. QEMU: the probe-dies-mid-drag leg |
 | CP-14 (lost wakeup) | Leave as is. The parked loop's wait set already holds every client's surface (`wait_items`, ds:3720-3755); A1b adds no wait item. Making more windows present does not change what wakes the WM | N/A | `desktop_idle_parks` with two windows shown stays parked (no spin) |
 | CP-52 (a lost button-up leaves a stale grab) | Touches it. More windows means more targets for a stale grab | **Guard:** the grab resets on death and on minimise (§2.5) and then consumes until all buttons are up; RESYNC handling (`pointer_grab::decide`) is unchanged | Host KATs on `decide` with a window removed mid-grab; the QEMU drag-death leg |
-| CP-54 (a bounded step with an uncapped lookup) | Touches it. Hit-testing walks the stack | **Guard:** the stack has at most `MAX_CLIENTS` = 6 entries; `hit` is ≤ 6 rect tests and `visible_rects` is ≤ 6 subtractions | A host KAT asserts the counts |
+| CP-54 (a bounded step with an uncapped lookup) | Touches it. Hit-testing walks the stack | **Guard:** the stack has at most `MAX` = 6 entries, so `hit` is ≤ 6 rect tests and `uncovered` ≤ 5 cuts. The cuts' *output* is bounded separately: a `Region` holds ≤ 16 rects, and on overflow it falls back to a bounding rect (§2.1). Six cuts don't bound the fragment count by six (Janus, relay 624) | Host KATs: the stack refuses a seventh slot; a six-fragment case; the overflow case |
 | CP-61 (a wait registered on what a slot held) | Leave as is. A1b changes no wait registration; a window's state change doesn't move its surface handle | N/A | `desktop_apps_reuse_boot` unchanged |
 
 No new invariant enters the ledger. I-14 is unaffected: no driver path, no DMA.
@@ -270,8 +346,20 @@ A1b holds to these rules:
    - Super+Tab and chip clicks are not served;
    - a held grab is cancelled when the view opens, and the pointer consumes until all buttons are up (CP-52);
    - every window's commits are accepted and copied, and none is presented (the minimised path, for all of them).
+
    When the view closes, the whole screen is repainted from the window set, and focus goes back to the window that
-   held it (`hand_over` to its activator). If that client ended meanwhile, focus goes to the next one down.
+   held it (`hand_over` to its activator).
+
+   **A client that ends while frozen** (Janus, relay 624, item 4):
+   - Its removal is applied at once: an ended client can't stay in the set, and `remove` is the one operation the
+     freeze allows. Its damage is discarded, since nothing is presented while frozen and the close repaints the
+     whole screen.
+   - There is no saved-focus copy to reconcile. The focus is always the top shown window, so after the removal it is
+     already the next shown window down, and the close hands the keyboard to `windows.focused()` as it stands then.
+     If none is left, the keyboard goes to the Spine, as `fall_back` does today.
+   - The order of the others is untouched.
+   - A commit that client queued before it ended fails the live-`Id` check (§2.3), frozen or not.
+   - Host KAT: a client ends under a frozen set, and the focus and order after thaw are checked.
 3. **Super+Tab is a SAK bit,** so A1b reads it only through `sak_latch::take`, never directly. The xtask check
    enforces that. A1b adds no new chord.
 4. **The lock (OT-66 L2).** `compose` already composes only the lock's frame while locked (ds:1097-1102), so one
@@ -298,7 +386,7 @@ A1c adds floating and snap. A1b's model must not rule any of these out:
 | Position and size per window | `Window.frame` is a per-window `Rect`; the client rect and glow are derived from it per window (`Layout::placed`, made per window) | No |
 | A z-order that isn't the client table's order | `order` is its own list of client indices, bottom to top, apart from the table's slot order | No |
 | A snap target as a rect | A snap is a frame `Rect` (the left or right half of the workfield) given to the same per-window frame field, plus the size before the snap to restore. That needs one more field (`restore: Option<Rect>`), which A1b doesn't add and doesn't preclude | No |
-| The damage of a moved window | `damage_for(Move)` returns the old and the new frame-and-glow rects, presented separately (§3.1). Resize and snap are the same change with a different size | No |
+| The damage of a moved window | `move_to` returns the old and the new frame-and-glow rects, presented separately (§3.1). Resize and snap are the same change with a different size | No |
 | A resize through the client's configure mailbox | The mailbox is per session and minted only for Arthur today (ds:6705-6725). Each `Window` names its client, so a per-client mailbox hangs off the client table, not the window set. A1b doesn't touch the mailbox | No, but it is A1c's main piece of work |
 | Size-dependent client copies | A1b sizes each copy plane at the buffer maximum (`BUFFER_W` × `BUFFER_H`), so a resize never reallocates | No |
 
@@ -307,13 +395,21 @@ A1c adds floating and snap. A1b's model must not rule any of these out:
 Host KATs come first, in `neo_atrium::windows` and the compose path:
 1. the stacking ops (raise, minimise, restore, remove), `focused`, `next_in_order`;
 2. `hit` over overlapping frames, including the title, client and border of each;
-3. `visible_rects` with 0, 1 and 2 windows above;
-4. `damage_for` on every change in §3.1, checked against hand-computed rects (the byte-oracle rule: the expected rects
+3. `uncovered` with 0, 1 and 2 windows above;
+4. the damage of every change in §3.1, checked against hand-computed rects (the byte-oracle rule: the expected rects
    are written out, not derived from the code under test);
 5. compose: two overlapping windows on a fixed-advance fixture, the result compared pixel for pixel with a
    hand-composed expectation, including the occlusion skip;
 6. the CP-12 grab-on-reused-slot case;
-7. the frozen set: with a trusted view up, raise, minimise, restore, focus and Super+Tab change nothing (§5).
+7. the frozen set: with a trusted view up, raise, minimise, restore, focus and Super+Tab change nothing; a client
+   that ends under it is removed, and the focus after thaw is the top shown window left (§5);
+8. Janus's oracle cases (relay 624):
+   - a stale generation and slot reuse: every operation on the old `Id` is refused, and its commit is empty;
+   - a duplicate open is refused;
+   - the hit boundaries: half-open rects, title over client over border;
+   - fragmented visibility: two clients over a third leave six fragments, checked against hand-computed rects
+     and the area;
+   - the region overflow.
 
 **Then the QEMU legs, one scenario each, every one under `atrium-windows`:**
 
@@ -351,7 +447,7 @@ upstream, so the AI-contribution policies don't apply.
 
 ## 9. Order of work
 
-1. `neo_atrium::windows` and its KATs (§2.1, §7 items 1-4, 6, 7).
+1. `neo_atrium::windows` and its KATs (§2.1, §7 items 1-4, 6-8). Built host-only on `claude/a1b-windows`.
 2. The full-screen frost and the per-window layers behind `atrium-windows`, with the compose KAT (§2.2, §3.3, §7 item 5).
 3. Rebase onto I1a and I1b once they land (§5, item 5). Then the WM: frames per client, the cascade, `shown` by state, raise and focus, the pointer `Ctx` per press, grabs by
    `(client, gen)`, the chip toggle (§2.3-2.6).
