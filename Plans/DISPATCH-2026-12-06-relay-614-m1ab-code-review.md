@@ -32,6 +32,11 @@ Answer pass/fail with `file:line`; a concrete input for any fail.
    `frames_in_use` as before, and its returned count includes the block that breached the floor (relay 610 F1), which
    is then freed whole by `claim_model_blocks`. Check the five refusal cases (below floor, the F1 split, fragmented,
    too large, plan mismatch).
+   Seat N's addendum: "no panic inside the hold" means no new panic path. Two debug-build invariant checks are still
+   reachable through `allocate_block`: the existing free-list marker assert in `pop_block_from_free_list`, and the new
+   `free_counts[order] -= 1`, which traps on underflow in debug and wraps in release. Both fire only on already-corrupt
+   free lists. Say whether that's acceptable inside an IRQ-masked hold, and whether a silent release-build wrap of a
+   counter that later admission decisions read is safe, or should saturate or be checked.
 7. **Locks and IRQs.** No new lock order, no wait under an IRQ-safe lock, no lock taken in an ISR path, and tails and
    rollback are freed after the hold (CP-1/2/3, CP-60, CP-64/74, CP-91/111). Check Seat N's pitfall table below
    against the code; a missing row or a wrong N-A is a fail.
