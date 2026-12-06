@@ -102,6 +102,8 @@ mod s3_teardown_tests;
 #[cfg(test)]
 mod s3b_click_tests;
 #[cfg(test)]
+mod s4a_end_tests;
+#[cfg(test)]
 mod vendored_table_tests;
 
 mod qwen35_llama_cpp_golden {
@@ -24871,6 +24873,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "[ browser-script ] ok(12) every pixel of F1 == the hand-derived frame, top row first",
             "[ browser-script ] ok(15) both frames' WebRender instances shut down",
             "[ browser-script ] ok(16) F1 on screen",
+            // Chad's T6 (relay 572): the session's close goes through the
+            // app's one teardown, the same path a failure takes.
+            "[ browser-script ] session closed: ExitScriptThread, then exit",
             "[ browser-script ] ok(17) ExitScriptThread: the script thread joined, then the font service exited",
             "[ browser-script ] done",
             "DESKTOP arthur browser opened",
