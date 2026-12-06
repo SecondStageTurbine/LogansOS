@@ -3,9 +3,11 @@
 //! opcodes against the THINK's hand-laid bytes (§3), independent of the
 //! encoder and the decoder, and the store's rule table (§2.1, §4, §5).
 //!
-//! **Mutations** (each made by hand, one at a time, then `cargo test -p
-//! atrium-logic-tests clipboard`; each fails exactly the KATs named, as run at
-//! the commit that added this table):
+//! **Mutations** (each made by hand, one at a time, then, from the
+//! repository root, `cargo test -p atrium-logic-tests clipboard_kats::`,
+//! which runs these 9 KATs and no others: if it reports 0 run, the filter
+//! missed; each mutation fails exactly the KATs named, as run at the commit
+//! that added this table):
 //!
 //! | # | Change | Fails |
 //! |---|---|---|
