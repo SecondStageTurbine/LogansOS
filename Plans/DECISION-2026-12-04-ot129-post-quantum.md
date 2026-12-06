@@ -72,3 +72,13 @@ What changes for us:
    same policy seam as the key exchange, so a new certificate type is an addition, not a rewrite. A research relay
    on the certificate format follows when its specification is stable.
 3. **Nothing here changes the hybrid choice** for key exchange.
+
+## J.c.'s decision, 2026-12-06: unwiped backend scratch values in per-connection key exchange
+The qualified ML-KEM backend leaves some of its own temporaries unwiped. **Accepted as a named residual for
+per-connection key-exchange secrets only** (rung 1's hybrid group), which are discarded when the connection closes.
+Conditions:
+- constant-time evidence for the key exchange is still required before rung 1.4 puts it in images;
+- long-lived secrets (signing keys, the vault, recovery) keep the full wipe rule, with no exception;
+- the residual is named in rung 1's PR body and in the cryptography inventory;
+- revisited when the backend wipes its temporaries, or when we patch it.
+
