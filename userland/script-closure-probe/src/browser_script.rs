@@ -53,8 +53,8 @@ use app_end::End;
 use check7_logic::displayed_after;
 use host::Host;
 use nmc1_client::{
-    FOCUS_REASON_USER_ACTIVATION, Identity, Message, OP_COMMIT_DAMAGE, OP_CREATE_SURFACE,
-    OP_FOCUS_REQUEST, OP_IMPORT_ATTACH_BUFFER, REPLY_LEN, ROLE_TEXT,
+    FOCUS_REASON_USER_ACTIVATION, Identity, Message, OP_CREATE_SURFACE, OP_FOCUS_REQUEST,
+    OP_IMPORT_ATTACH_BUFFER, REPLY_LEN, ROLE_TEXT,
 };
 use teardown_logic::{Teardown, both_ended};
 
@@ -146,39 +146,31 @@ fn verify(code: i32, what: &str, ok: bool) -> Result<(), End> {
     app_end::verify(code, ok)
 }
 
-/// [`send`] once the engine runs: a closed peer ends the app normally, any
-/// other error or a short send fails `code`.
-fn try_send(code: i32, what: &str, chan: RawHandle, m: &Message) -> Result<(), End> {
-    match channel::send(chan, m.as_bytes()) {
-        Ok(n) if n == m.len => Ok(()),
-        Ok(n) => {
-            println!("{TAG} FAIL({code}) {what}: sent {n} of {} bytes", m.len);
-            Err(End::Failed(code))
-        }
-        Err(e) => {
-            println!("{TAG} {what}: {e:?}");
-            Err(app_end::on_error(e.kind(), code))
-        }
+/// The app's channel as [`app_end::Peer`]: the surface channel a commit's
+/// send and reply go over.
+struct Chan(RawHandle);
+
+impl app_end::Peer for Chan {
+    fn send(&mut self, msg: &[u8]) -> std::io::Result<usize> {
+        channel::send(self.0, msg)
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        channel::recv(self.0, buf)
     }
 }
 
-/// [`reply`] once the engine runs.
-fn try_reply(code: i32, chan: RawHandle, opcode: u16, id: u64) -> Result<Identity, End> {
-    let mut b = [0u8; REPLY_LEN];
-    let n = match channel::recv(chan, &mut b) {
-        Ok(n) => n,
-        Err(e) => {
-            println!("{TAG} the WM's reply to opcode {opcode}: {e:?}");
-            return Err(app_end::on_error(e.kind(), code));
-        }
-    };
-    match nmc1_client::decode_reply(&b[..n]) {
-        Ok(r) if r.opcode == opcode && r.request_id == id && r.status == 0 => Ok(r.identity),
-        other => {
-            println!("{TAG} FAIL({code}) the WM's reply to opcode {opcode}: {other:?}");
-            Err(End::Failed(code))
-        }
+/// The app's host as [`app_end::Engine`].
+struct Engine(Host);
+
+impl app_end::Engine for Engine {
+    fn exit(self) -> bool {
+        self.0.exit()
     }
+}
+
+/// The app's log, for `app_end`'s lines.
+fn log(line: &str) {
+    println!("{TAG} {line}");
 }
 
 /// The WM's reply to request `id` (`opcode`), which must be a success.
@@ -235,20 +227,24 @@ impl Window {
     }
 
     /// Commit the whole surface: on the buffer, then `COMMIT_DAMAGE` with the
-    /// next serial, and the WM's reply (checks `code` and `code + 1`). A
-    /// closed session or surface is [`End::Closed`], never an exit here
-    /// (Chad's T6): the caller's teardown runs either way.
+    /// next serial, and the WM's reply (checks `code` and `code + 1`;
+    /// [`app_end::commit`], which a host test drives). A closed session or
+    /// surface is [`End::Closed`], never an exit here (Chad's T6): the
+    /// caller's teardown runs either way.
     fn commit(&mut self, code: i32) -> Result<(), End> {
         self.serial += 1;
-        if let Err(e) = atrium::commit_damage(self.buffer, 0, 0, W as u16, H as u16) {
-            println!("{TAG} commit the whole surface's damage on the buffer: {e:?}");
-            return Err(app_end::on_error(e.kind(), code));
-        }
         let id = self.next();
-        let m =
-            nmc1_client::commit_damage(id, self.identity, self.serial, (0, 0, W as u16, H as u16));
-        try_send(code, "send COMMIT_DAMAGE", self.surface, &m)?;
-        try_reply(code + 1, self.surface, OP_COMMIT_DAMAGE, id).map(|_| ())
+        let buffer = self.buffer;
+        app_end::commit(
+            &mut Chan(self.surface),
+            || atrium::commit_damage(buffer, 0, 0, W as u16, H as u16).map(|_| ()),
+            self.identity,
+            self.serial,
+            id,
+            (0, 0, W as u16, H as u16),
+            code,
+            &mut log,
+        )
     }
 }
 
@@ -545,24 +541,7 @@ fn serve(host: &mut Host, window: &mut Window) -> Result<Infallible, End> {
 
 /// The one teardown (Chad's T6): whatever ended the app, `ExitScriptThread`
 /// joins the script thread and then the font service before the process
-/// exits ([`app_end::exit_code`] says with what).
+/// exits ([`app_end::finish`], which a host test drives).
 fn finish(host: Host, end: End) -> i32 {
-    match end {
-        End::Closed => println!("{TAG} session closed: ExitScriptThread, then exit"),
-        End::Failed(code) => {
-            println!("{TAG} ending after FAIL({code}): ExitScriptThread first, then exit {code}")
-        }
-    }
-    let joined = host.exit();
-    let what = "ExitScriptThread: the script thread joined, then the font service exited";
-    if joined {
-        println!("{TAG} ok({}) {what}", app_end::TEARDOWN_CODE);
-    } else {
-        println!("{TAG} FAIL({}) {what}", app_end::TEARDOWN_CODE);
-    }
-    let code = app_end::exit_code(end, joined);
-    if code == 0 {
-        println!("{TAG} done");
-    }
-    code
+    app_end::finish(Engine(host), end, &mut log)
 }
