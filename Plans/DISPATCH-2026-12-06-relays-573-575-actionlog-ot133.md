@@ -8,15 +8,18 @@ branch named in your section. RAG: `http://127.0.0.1:8404/health`; if it's down,
 
 ## Relay 573: the action-log sequence fix (Atlas, GPT-6-Luna, high)
 
-`claude/action-log-seq-exhausted` @ `aff19ae4a265291a9486b3f6b92e3eb3591469c5`, one commit off main `208f22d0`.
+`claude/action-log-seq-exhausted` @ `ce9944550774f95f6b93fe12eeb38e87be782967`, range `208f22d0..ce994455` (two commits:
+the verify fix, then the same fix in the writer, `Pending::push_at`). Correction from Seat L: the window manager
+doesn't refuse a broken log, it repairs it by appending a CHAIN_BROKEN marker at `head.records`, so the writer had the
+same overflow; it now refuses to write at `u64::MAX` and the action is refused as unlogged.
 BRANCH: `codex/action-log-seq-atlas`. RETURN: `Plans/RETURN-2026-12-06-action-log-seq-atlas.md`.
 The bug (found by #166's property tests): `action_log_core::verify` overflowed its sequence count after a record at
 `u64::MAX`, panicking in a dev build and wrapping to 0 otherwise.
 
 1. Every add on the sequence path is checked; a record at `u64::MAX` is refused as broken (`broken_at = Some(u64::MAX)`)
    and the walk stops, in every build profile.
-2. The head reported is the last good record's, and the window manager really refuses to append to a broken log (cite
-   the check).
+2. The head reported is the last good record's; the writer (`Pending::push_at`) refuses a record at `u64::MAX`, and the
+   action is then refused as unlogged (fail closed). The writer and reader agree.
 3. The 128-byte reproducer test fails without the fix and passes with it; the `u64::MAX - 1` leg still chains.
 4. No other caller of the log's sequence arithmetic has the same overflow.
 
