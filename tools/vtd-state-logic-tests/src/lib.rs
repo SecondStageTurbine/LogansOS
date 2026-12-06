@@ -11,6 +11,18 @@
 mod vtd_state_logic;
 
 #[cfg(test)]
+#[path = "../../../kernel/src/acpi/dmar_logic.rs"]
+#[allow(dead_code)]
+mod dmar_logic;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/acpi/dmar_scope_logic.rs"]
+mod dmar_scope_logic;
+
+#[cfg(test)]
+mod scopes;
+
+#[cfg(test)]
 mod tests {
     use super::vtd_state_logic::*;
 
