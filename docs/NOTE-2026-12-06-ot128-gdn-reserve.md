@@ -1,8 +1,9 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # NOTE: OT-128, reserving a Qwen3.5 decode's GDN state (design for a later rung)
 
-**Status:** a short design for the rung that brings a Qwen3.5 model to the streamed load. Nothing here is built in
-M1. The M1 KV-reserve NOTE (`docs/NOTE-2026-12-06-ot128-m1-working-set.md`, r2) explains why M1 leaves this out.
+**Status:** accepted (relay 658) and built on `claude/ot128-gdn-reserve`, with relay 658's build checks; the
+`gdn_reserve` scenario carries the tests below. The sparse KV is not built yet: it's a separate, later commit. The M1
+KV-reserve NOTE (`docs/NOTE-2026-12-06-ot128-m1-working-set.md`, r2) explains why M1 left this out.
 
 ## What is allocated today
 

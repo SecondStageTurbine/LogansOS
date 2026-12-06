@@ -87,14 +87,15 @@ pub struct Model {
     /// prepared fallibly before the weights, leased to one decode at a time.
     /// `None` for a model with no inventory config.
     #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-    kv_reserve: Option<KvReserveSlot>,
+    kv_reserve: Option<DecodeReserveSlot>,
 }
 
-/// OT-128 M1: the model's KV reserve: `Some` when it's free, `None` while a
-/// decode holds it.
+/// OT-128: the model's decode reserve (its KV cache set and, with the OT-16
+/// walker, its GDN state): `Some` when it's free, `None` while a decode holds
+/// it.
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-pub(crate) type KvReserveSlot =
-    Arc<crate::sync::SwitchMutex<Option<super::forward_logic::Qwen2KvCacheSet>>>;
+pub(crate) type DecodeReserveSlot =
+    Arc<crate::sync::SwitchMutex<Option<super::qwen_inventory::DecodeReserve>>>;
 
 /// OT-128 M1: the context the reserve is sized for: `sys_generate`'s largest
 /// (the longest prompt plus the most new tokens), or the model's own if
@@ -105,12 +106,28 @@ pub(crate) const KV_RESERVE_CONTEXT: usize = super::generate_logic::MAX_GENERATE
 
 /// OT-128 M1: build the KV reserve for a model with `config`, fallibly, before
 /// any weight is allocated or claimed. A heap that can't hold it refuses the
-/// load (`ENOMEM`); a model with no inventory config gets none.
+/// load (`ENOMEM`); a model with no inventory config gets none. No GDN state:
+/// [`prepare_decode_reserve`] adds it from a file's tables.
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
 pub(crate) fn prepare_kv_reserve(
     config: Option<ModelConfig>,
-) -> Result<Option<KvReserveSlot>, ModelError> {
+) -> Result<Option<DecodeReserveSlot>, ModelError> {
+    prepare_decode_reserve(config, None)
+}
+
+/// OT-128: build a model's decode reserve, fallibly, before any weight is
+/// allocated or claimed: the KV cache set, then (with the OT-16 walker, and
+/// the file's `tables` given) the GDN state of each `GatedDeltaNetLinear`
+/// layer, then the slot. A heap that can't hold any of it refuses the load
+/// (`ENOMEM`) and frees what was built. A model with no inventory config, or
+/// a GDN geometry the decode would reject, gets no reserve.
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+pub(crate) fn prepare_decode_reserve(
+    config: Option<ModelConfig>,
+    tables: Option<(&[u8], &model_logic::ValidatedNeom)>,
+) -> Result<Option<DecodeReserveSlot>, ModelError> {
     use super::forward_logic::{ForwardLayerError, Qwen2KvCacheSet, Qwen2LayerConfig};
+    use super::qwen_inventory::DecodeReserve;
     let oom = || ModelError::Tensor(tensor::TensorError::OutOfMemory);
     let Some(cfg) = config else {
         return Ok(None);
@@ -118,11 +135,32 @@ pub(crate) fn prepare_kv_reserve(
     let Ok(layer) = Qwen2LayerConfig::for_model_config(Some(cfg)) else {
         return Ok(None);
     };
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    if super::qwen_inventory::debug_gdn::take(&super::qwen_inventory::debug_gdn::SKIP_RESERVE) {
+        return Ok(None);
+    }
     let context = core::cmp::min(KV_RESERVE_CONTEXT, cfg.context);
     let set = match Qwen2KvCacheSet::try_new(cfg.layer_count, layer, context) {
         Ok(set) => set,
         Err(ForwardLayerError::OutOfMemory) => return Err(oom()),
         Err(_) => return Ok(None),
+    };
+    #[cfg(feature = "ot16-graph-walker")]
+    let reserve = match tables {
+        Some((tables, validated)) => {
+            use super::qwen_inventory::{GdnReserveError, prepare_gdn_reserve};
+            match prepare_gdn_reserve(tables, validated, cfg) {
+                Ok(gdn) => DecodeReserve::with_gdn(set, gdn),
+                Err(GdnReserveError::OutOfMemory) => return Err(oom()),
+                Err(GdnReserveError::Invalid) => return Ok(None),
+            }
+        }
+        None => DecodeReserve::kv_only(set),
+    };
+    #[cfg(not(feature = "ot16-graph-walker"))]
+    let reserve = {
+        let _ = tables;
+        DecodeReserve::kv_only(set)
     };
     // The slot that owns it (the Arc, its lock and the Option) is allocated
     // fallibly too (relay 641 F2): the whole reserve exists, or the load is
@@ -131,7 +169,7 @@ pub(crate) fn prepare_kv_reserve(
     if debug_kv::FAIL_SLOT.swap(false, core::sync::atomic::Ordering::AcqRel) {
         return Err(oom());
     }
-    Arc::try_new(crate::sync::SwitchMutex::new(Some(set)))
+    Arc::try_new(crate::sync::SwitchMutex::new(Some(reserve)))
         .map(Some)
         .map_err(|_| oom())
 }
@@ -151,14 +189,18 @@ pub(crate) mod debug_kv {
         core::sync::atomic::AtomicBool::new(false);
 }
 
-/// OT-128 M1: [`prepare_kv_reserve`] for the streamed load, from the tables
-/// alone (names and shapes give the config).
+/// OT-128: [`prepare_decode_reserve`] for the streamed load, from the tables
+/// alone (names and shapes give the config, the schedule and the GDN
+/// geometry).
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-pub(crate) fn prepare_kv_reserve_from_tables(
+pub(crate) fn prepare_reserve_from_tables(
     tables: &[u8],
     validated: &model_logic::ValidatedNeom,
-) -> Result<Option<KvReserveSlot>, ModelError> {
-    prepare_kv_reserve(optional_model_config(tables, validated)?)
+) -> Result<Option<DecodeReserveSlot>, ModelError> {
+    prepare_decode_reserve(
+        optional_model_config(tables, validated)?,
+        Some((tables, validated)),
+    )
 }
 
 impl Model {
@@ -180,7 +222,7 @@ impl Model {
         let model_config = optional_model_config(bytes, &validated)?;
         // OT-128 M1: the KV reserve, fallibly, before any weight is allocated.
         #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-        let kv_reserve = prepare_kv_reserve(model_config)?;
+        let kv_reserve = prepare_decode_reserve(model_config, Some((bytes, &validated)))?;
         // OT-16: resolve the walker's layer-kind schedule at load. validate_neom
         // already rejected a malformed v3 schedule; this re-resolves it (or
         // synthesizes the homogeneous Qwen2 schedule for v1/v2).
@@ -551,9 +593,9 @@ impl Model {
         self.output_count
     }
 
-    /// OT-128 M1: the model's KV reserve slot (`None` without one).
+    /// OT-128: the model's decode reserve slot (`None` without one).
     #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-    pub(crate) fn kv_reserve(&self) -> Option<&KvReserveSlot> {
+    pub(crate) fn decode_reserve(&self) -> Option<&DecodeReserveSlot> {
         self.kv_reserve.as_ref()
     }
 
@@ -724,7 +766,7 @@ fn tensor_desc_from_meta(meta: &TensorMeta) -> TensorCreateDesc {
 /// OT-128 M1: what the streamed load prepares before its claim (the KV
 /// reserve with `real-lm`; nothing without it).
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-pub(crate) type KvPrepared = Option<KvReserveSlot>;
+pub(crate) type KvPrepared = Option<DecodeReserveSlot>;
 #[cfg(all(feature = "model-stream-load", not(feature = "real-lm")))]
 pub(crate) type KvPrepared = ();
 

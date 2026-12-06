@@ -1910,6 +1910,11 @@ neo-test-model-stream-blocks = ["neo-test", "model-stream-load", "model-boot-mod
 # of its offset): byte equality, exact frames, refusals and the commit point,
 # and the two-load concurrency phases.
 neo-test-model-stream-load = ["neo-test", "model-stream-load"]
+# OT-128: the decode reserve's GDN state (docs/NOTE-2026-12-06-ot128-gdn-reserve.md).
+# A tiny Qwen3.5-shaped inventory model (one attention layer, two GDN layers,
+# kernel/src/ai/fixtures/gdn_reserve_kat.neom) through the lease, the reset,
+# Busy, fit mismatch, the error returns and the fallible preparation.
+neo-test-gdn-reserve = ["neo-test", "real-lm", "model-stream-load", "ot16-graph-walker", "model-boot-module", "phase9-data-driven-config"]
 # Controls (each makes model_stream_load FAIL): observe the budget in one
 # allocator hold and claim in another (both loads admitted, floor breached);
 # read every weight one page late (the byte comparison fails).

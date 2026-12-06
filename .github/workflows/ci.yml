@@ -1601,6 +1601,7 @@ jobs:
     #                 primary zone's aligned-down layout) beside admitted zones
     #   model-stream-blocks: M1a/M1b's allocator scenario (its debug hooks)
     #   model-stream-load-scenario: M1c's streamed-load scenario (its hooks)
+    #   gdn-reserve: OT-128's decode reserve with GDN state (walker + reserve hooks)
     #
     # -A dead_code is deliberate: cross-feature scaffolding gated at the umbrella
     # level is "never used" when only a subset of features is enabled in one build.
@@ -1637,6 +1638,7 @@ jobs:
             "model-stream-load|model-stream-load,model-boot-module"
             "model-stream-blocks|neo-test-model-stream-blocks"
             "model-stream-load-scenario|neo-test-model-stream-load"
+            "gdn-reserve|neo-test-gdn-reserve"
           )
           failed=()
           for entry in "${configs[@]}"; do

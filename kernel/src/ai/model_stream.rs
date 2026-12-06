@@ -139,10 +139,11 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
         return Streamed::Refused(ENOMEM);
     };
 
-    // The KV reserve (NOTE working-set r2), fallibly, before any block is
-    // claimed: a heap that can't fund it refuses the load here.
+    // The decode reserve (NOTE working-set r2; with the OT-16 walker, the GDN
+    // state too), fallibly, before any block is claimed: a heap that can't
+    // fund it refuses the load here.
     #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-    let kv_reserve = match crate::ai::model::prepare_kv_reserve_from_tables(&tables, &validated) {
+    let kv_reserve = match crate::ai::model::prepare_reserve_from_tables(&tables, &validated) {
         Ok(set) => set,
         Err(e) => return Streamed::Refused(model_errno(e)),
     };

@@ -824,6 +824,8 @@ const SCENARIO: &str = "buddy_max_order";
 const SCENARIO: &str = "model_stream_blocks";
 #[cfg(feature = "neo-test-model-stream-load")]
 const SCENARIO: &str = "model_stream_load";
+#[cfg(feature = "neo-test-gdn-reserve")]
+const SCENARIO: &str = "gdn_reserve";
 #[cfg(feature = "neo-test-boot-module-reclaim")]
 const SCENARIO: &str = "boot_module_reclaim";
 #[cfg(feature = "neo-test-real-lm-generate")]
@@ -1721,6 +1723,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-buddy-max-order",
     feature = "neo-test-model-stream-blocks",
     feature = "neo-test-model-stream-load",
+    feature = "neo-test-gdn-reserve",
     feature = "neo-test-boot-module-reclaim",
     feature = "neo-test-real-lm-generate",
     feature = "neo-test-real-lm-generate-guard",
@@ -2137,6 +2140,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-buddy-max-order",
         feature = "neo-test-model-stream-blocks",
         feature = "neo-test-model-stream-load",
+        feature = "neo-test-gdn-reserve",
         feature = "neo-test-boot-module-reclaim",
         feature = "neo-test-real-lm-generate",
         feature = "neo-test-real-lm-generate-guard",
@@ -5688,6 +5692,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-model-stream-load")]
     run_model_stream_load();
+
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    run_gdn_reserve();
 
     #[cfg(feature = "neo-test-boot-module-reclaim")]
     run_boot_module_reclaim();
@@ -15751,6 +15758,231 @@ mod model_stream_load_scenario {
 
         pass("bytes=ok refusals=5 race_phases=2");
     }
+}
+
+/// OT-128: the decode reserve's GDN state
+/// (docs/NOTE-2026-12-06-ot128-gdn-reserve.md; relay 658's build checks).
+/// A tiny Qwen3.5-shaped model (attention, GDN, GDN;
+/// `ai/fixtures/gdn_reserve_kat.neom`, byte-oracle'd by
+/// `tools/neomc/tests/gdn_reserve_kat_fixture.rs`):
+/// - preparation fails cleanly at each of its four GDN buffers (`ENOMEM`, no
+///   heap or frame left behind, so a partial build is freed);
+/// - the reserve holds both GDN layers; a decode leases them (no heap
+///   allocated by the lease; the decode's buffers are the reserve's);
+/// - tokens and every step's logits equal the per-call path's (a second
+///   model built with no reserve), and the GDN state was carried;
+/// - the returned state is dirty, and the next lease sees it zeroed (both
+///   buffers, both counters); a repeat decode gives the same logits;
+/// - a second decode, a larger context and a GDN fit mismatch are `Busy`, and
+///   the reserve stays in the slot unchanged;
+/// - an error mid-decode and a failure before the lease leave it free.
+#[cfg(feature = "neo-test-gdn-reserve")]
+fn run_gdn_reserve() -> ! {
+    use crate::ai::exec::InferenceError;
+    use crate::ai::model::{DecodeReserveSlot, Model, ModelError};
+    use crate::ai::qwen_inventory::{InventoryDecodeState, debug_gdn};
+    use alloc::vec::Vec;
+    use core::sync::atomic::Ordering;
+
+    static FIXTURE: &[u8] = include_bytes!("ai/fixtures/gdn_reserve_kat.neom");
+    const CTX: usize = 32;
+    const PROMPT: [u32; 4] = [3, 7, 1, 12];
+    const NEW: usize = 6;
+    let oom = ModelError::Tensor(crate::ai::tensor::TensorError::OutOfMemory);
+    let load = || {
+        Model::from_neom_bytes(
+            FIXTURE,
+            crate::fs::FileProvenance::synthetic_always_valid(),
+            None,
+        )
+    };
+
+    // 1. Admission: fail each GDN buffer in turn (layer 1's recurrent and
+    // conv state, then layer 2's). Each refuses with ENOMEM and frees what
+    // was built before it.
+    for at in 1..=4usize {
+        let heap0 = crate::mm::heap::used_bytes();
+        let frames0 = crate::mm::frames_in_use();
+        debug_gdn::FAIL_ALLOC_AT.store(at, Ordering::Release);
+        let refused = load().err();
+        let unconsumed = debug_gdn::FAIL_ALLOC_AT.swap(0, Ordering::AcqRel);
+        let heap_delta = crate::mm::heap::used_bytes() as i64 - heap0 as i64;
+        let frame_delta = crate::mm::frames_in_use() as i64 - frames0 as i64;
+        serial_println!(
+            "gdn_reserve admission fail_at={} refused={:?} heap_delta={} frame_delta={}",
+            at,
+            refused,
+            heap_delta,
+            frame_delta
+        );
+        if refused != Some(oom) || unconsumed != 0 || heap_delta != 0 || frame_delta != 0 {
+            fail("reason=gdn_reserve_admission");
+        }
+    }
+
+    // 2. The reserve and the per-call twin.
+    let model = load().unwrap_or_else(|_| fail("reason=gdn_reserve_load"));
+    debug_gdn::SKIP_RESERVE.store(true, Ordering::Release);
+    let per_call = load().unwrap_or_else(|_| fail("reason=gdn_reserve_load_per_call"));
+    if per_call.decode_reserve().is_some() {
+        fail("reason=gdn_reserve_skip_ignored");
+    }
+    let Some(slot) = model.decode_reserve() else {
+        fail("reason=gdn_reserve_missing");
+    };
+    let probe = |slot: &DecodeReserveSlot| slot.lock().as_ref().map(|r| r.gdn_probe());
+    let Some((layers, dirty0, addr)) = probe(slot) else {
+        fail("reason=gdn_reserve_not_free");
+    };
+    if layers != 2 || dirty0 || addr == 0 {
+        fail("reason=gdn_reserve_shape");
+    }
+
+    // One greedy decode: every step's logits (as bits), the tokens, and the
+    // lease's heap delta and GDN probe at construction.
+    struct Run {
+        tokens: Vec<u32>,
+        logits: Vec<u32>,
+        lease_heap: i64,
+        probe: (usize, bool, usize),
+        carried: bool,
+        min_steps: usize,
+    }
+    let decode = |model: &Model| -> Run {
+        let heap0 = crate::mm::heap::used_bytes();
+        let mut state =
+            InventoryDecodeState::new(model, CTX).unwrap_or_else(|_| fail("reason=gdn_lease"));
+        let lease_heap = crate::mm::heap::used_bytes() as i64 - heap0 as i64;
+        let probe = state.gdn_probe();
+        let mut logits_bits = Vec::new();
+        let mut tokens = Vec::new();
+        let mut logits = Vec::new();
+        for &token in &PROMPT {
+            logits = state
+                .advance(model, token)
+                .unwrap_or_else(|_| fail("reason=gdn_prefill"));
+        }
+        for _ in 0..NEW {
+            logits_bits.extend(logits.iter().map(|v| v.to_bits()));
+            let next = logits
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |best, (i, &v)| {
+                    if v > best.1 { (i, v) } else { best }
+                })
+                .0 as u32;
+            tokens.push(next);
+            logits = state
+                .advance(model, next)
+                .unwrap_or_else(|_| fail("reason=gdn_decode"));
+        }
+        logits_bits.extend(logits.iter().map(|v| v.to_bits()));
+        let stats = state.execution_stats();
+        Run {
+            tokens,
+            logits: logits_bits,
+            lease_heap,
+            probe,
+            carried: stats.cross_token_state_carried,
+            min_steps: stats.gdn_min_steps,
+        }
+    };
+
+    // 3. Equivalence with the per-call path, and the lease.
+    let leased = decode(&model);
+    let baseline = decode(&per_call);
+    serial_println!(
+        "gdn_reserve leased tokens={:?} lease_heap={} probe={:?} carried={} min_steps={}",
+        leased.tokens,
+        leased.lease_heap,
+        leased.probe,
+        leased.carried,
+        leased.min_steps
+    );
+    serial_println!(
+        "gdn_reserve per_call tokens={:?} lease_heap={} logits_equal={}",
+        baseline.tokens,
+        baseline.lease_heap,
+        leased.logits == baseline.logits
+    );
+    let steps = PROMPT.len() + NEW;
+    if leased.tokens != baseline.tokens || leased.logits != baseline.logits {
+        fail("reason=gdn_reserve_not_equivalent");
+    }
+    if !leased.carried || leased.min_steps != steps {
+        fail("reason=gdn_state_not_carried");
+    }
+    // The lease allocates nothing; the decode runs in the reserve's buffers.
+    // The per-call path allocates its GDN state (2 x (512 + 288) floats) and KV.
+    if leased.lease_heap != 0 || leased.probe != (2, true, addr) || baseline.lease_heap < 6400 {
+        fail("reason=gdn_reserve_lease");
+    }
+
+    // 4. The reset: the returned state is dirty; the next lease sees it zeroed,
+    // and the same decode gives the same logits.
+    match probe(slot) {
+        Some((2, true, a)) if a == addr => {}
+        other => {
+            serial_println!("gdn_reserve returned={:?}", other);
+            fail("reason=gdn_reserve_not_returned_dirty");
+        }
+    }
+    let again = decode(&model);
+    if again.probe != (2, true, addr) || again.logits != leased.logits {
+        fail("reason=gdn_reserve_reset");
+    }
+
+    // 5. Busy: a second decode, a larger context, a GDN fit mismatch. The
+    // reserve stays in the slot, unchanged.
+    let first = InventoryDecodeState::new(&model, CTX).unwrap_or_else(|_| fail("reason=gdn_lease"));
+    let second = InventoryDecodeState::new(&model, CTX).err();
+    drop(first);
+    let reserve_ctx = core::cmp::min(
+        crate::ai::model::KV_RESERVE_CONTEXT,
+        model.model_config().map_or(0, |c| c.context),
+    );
+    let larger = InventoryDecodeState::new(&model, reserve_ctx + 1).err();
+    let after_larger = probe(slot);
+    debug_gdn::PERTURB_FIT.store(true, Ordering::Release);
+    let mismatch = InventoryDecodeState::new(&model, CTX).err();
+    let after_mismatch = probe(slot);
+    serial_println!(
+        "gdn_reserve second={:?} larger={:?} mismatch={:?} after={:?}",
+        second,
+        larger,
+        mismatch,
+        after_mismatch
+    );
+    if second != Some(InferenceError::Busy)
+        || larger != Some(InferenceError::Busy)
+        || mismatch != Some(InferenceError::Busy)
+        || after_larger.map(|p| (p.0, p.2)) != Some((2, addr))
+        || after_mismatch.map(|p| (p.0, p.2)) != Some((2, addr))
+    {
+        fail("reason=gdn_reserve_busy");
+    }
+
+    // 6. Errors: one mid-decode (an out-of-vocabulary token) and one before
+    // the lease both leave the reserve free, and the next decode leases it.
+    let mut erring =
+        InventoryDecodeState::new(&model, CTX).unwrap_or_else(|_| fail("reason=gdn_lease"));
+    let errored = erring.advance(&model, u32::MAX).is_err();
+    drop(erring);
+    debug_gdn::FAIL_EXPECT.store(true, Ordering::Release);
+    let setup_failed = InventoryDecodeState::new(&model, CTX).err();
+    let next = InventoryDecodeState::new(&model, CTX).map(|s| s.gdn_probe());
+    if !errored
+        || setup_failed != Some(InferenceError::InvalidGraph)
+        || next.ok() != Some((2, true, addr))
+        || probe(slot).map(|p| (p.0, p.2)) != Some((2, addr))
+    {
+        fail("reason=gdn_reserve_error_return");
+    }
+
+    pass(
+        "gdn_reserve=ok admission=enomem_clean_x4 lease_heap=0 equivalent=tokens_and_logits \
+         state_carried=true reset=zeroed busy=second,larger,mismatch errors=returned",
+    );
 }
 
 #[cfg(feature = "neo-test-model-stream-load")]
@@ -48312,10 +48544,10 @@ fn run_real_lm_generate_boot() -> ! {
     {
         use crate::ai::exec::InferenceError;
         use crate::ai::qwen_inventory::InventoryDecodeState;
-        let Some(slot) = model.kv_reserve() else {
+        let Some(slot) = model.decode_reserve() else {
             fail("reason=kv_reserve_missing");
         };
-        let free = |slot: &crate::ai::model::KvReserveSlot| slot.lock().is_some();
+        let free = |slot: &crate::ai::model::DecodeReserveSlot| slot.lock().is_some();
         if !free(slot) {
             fail("reason=kv_reserve_not_returned_after_generate");
         }

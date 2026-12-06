@@ -108,21 +108,59 @@ pub struct InventoryDecodeState {
     caches: Qwen2KvCacheSet,
     #[cfg(feature = "ot16-graph-walker")]
     gdn_states: GdnStateSet,
-    /// OT-128 M1: where `caches` goes back when this decode ends, when it is
-    /// the model's leased KV reserve.
+    /// OT-128: where `caches` (and, with the walker, `gdn_states`) go back
+    /// when this decode ends, when they are the model's leased reserve.
     #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-    lease: Option<crate::ai::model::KvReserveSlot>,
+    lease: Option<crate::ai::model::DecodeReserveSlot>,
 }
 
-/// OT-128 M1: hand the leased KV reserve back on completion, on an error and
-/// on cancellation alike (every way a decode state ends is a drop).
+/// OT-128: hand the leased reserve back, KV and GDN state together, on
+/// completion, on an error and on cancellation alike (every way a decode
+/// state ends is a drop).
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
 impl Drop for InventoryDecodeState {
     fn drop(&mut self) {
         if let Some(slot) = self.lease.take() {
-            let set = core::mem::replace(&mut self.caches, Qwen2KvCacheSet::empty());
-            *slot.lock() = Some(set);
+            let kv = core::mem::replace(&mut self.caches, Qwen2KvCacheSet::empty());
+            #[cfg(feature = "ot16-graph-walker")]
+            let reserve = DecodeReserve {
+                kv,
+                gdn: core::mem::replace(&mut self.gdn_states, GdnStateSet::empty()),
+            };
+            #[cfg(not(feature = "ot16-graph-walker"))]
+            let reserve = DecodeReserve::kv_only(kv);
+            *slot.lock() = Some(reserve);
         }
+    }
+}
+
+/// OT-128: what a decode does for its GDN state. With a reserve, it checks
+/// the leased state against the layers it computes here; without one, it
+/// builds the state per call, as before.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+enum GdnPlan {
+    PerCall(GdnStateSet),
+    Reserved(Vec<GdnLayerExpect>),
+}
+
+/// OT-128: the leased reserve's GDN state matches this decode's layers
+/// exactly (a model without the walker has none to match).
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+fn gdn_reserve_fits(
+    reserve: &DecodeReserve,
+    #[cfg(feature = "ot16-graph-walker")] plan: &GdnPlan,
+    #[cfg(not(feature = "ot16-graph-walker"))] _plan: &(),
+) -> bool {
+    #[cfg(feature = "ot16-graph-walker")]
+    return matches!(plan, GdnPlan::Reserved(expect) if reserve.gdn.fits(expect));
+    #[cfg(not(feature = "ot16-graph-walker"))]
+    {
+        let _ = reserve;
+        true
     }
 }
 
@@ -163,14 +201,44 @@ impl InventoryDecodeState {
                 .iter()
                 .filter(|entry| entry.kind == super::model_logic::LayerKind::GatedDeltaNetLinear)
                 .count();
-            (
-                attention_layers,
-                gdn_layers,
-                GdnStateSet::new(model, schedule, config)?,
-            )
+            #[cfg(not(all(feature = "model-stream-load", feature = "real-lm")))]
+            let gdn_states = GdnStateSet::new(model, schedule, config)?;
+            // OT-128: with a reserve, only the expected geometry is computed
+            // here (no state allocated); the state comes with the lease.
+            #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+            let gdn_states = if model.decode_reserve().is_some() {
+                #[cfg(feature = "neo-test-gdn-reserve")]
+                if debug_gdn::take(&debug_gdn::FAIL_EXPECT) {
+                    return Err(InferenceError::InvalidGraph);
+                }
+                #[cfg_attr(not(feature = "neo-test-gdn-reserve"), allow(unused_mut))]
+                let mut expect =
+                    gdn_expected(&model_shapes(model), schedule, config).map_err(|e| match e {
+                        GdnReserveError::OutOfMemory => {
+                            InferenceError::Tensor(super::tensor::TensorError::OutOfMemory)
+                        }
+                        GdnReserveError::Invalid => InferenceError::InvalidGraph,
+                    })?;
+                #[cfg(feature = "neo-test-gdn-reserve")]
+                if debug_gdn::take(&debug_gdn::PERTURB_FIT)
+                    && let Some(first) = expect.first_mut()
+                {
+                    first.config.conv_kernel_size += 1;
+                }
+                GdnPlan::Reserved(expect)
+            } else {
+                GdnPlan::PerCall(GdnStateSet::new(model, schedule, config)?)
+            };
+            (attention_layers, gdn_layers, gdn_states)
         };
         #[cfg(not(feature = "ot16-graph-walker"))]
         let (attention_layers, gdn_layers) = (layer_count, 0);
+        #[cfg(all(
+            feature = "model-stream-load",
+            feature = "real-lm",
+            not(feature = "ot16-graph-walker")
+        ))]
+        let gdn_states = ();
         // Relay 641 F1's cell: a constructor error at the last fallible step.
         #[cfg(all(
             feature = "model-stream-load",
@@ -181,32 +249,56 @@ impl InventoryDecodeState {
         {
             return Err(InferenceError::InvalidGraph);
         }
-        // OT-128 M1: lease the model's KV reserve, last: nothing after the
-        // take can fail, so a taken reserve always reaches `Self` and its
-        // Drop (relay 639). A reserve already leased,
-        // or too small for this context, is `Busy`, never a silent unreserved
-        // allocation; a model with no reserve allocates as before.
+        // OT-128: lease the model's reserve, KV and GDN state together, last:
+        // nothing after the take can fail, so a taken reserve always reaches
+        // `Self` and its Drop (relay 639). A reserve already leased, too small
+        // for this context, or not matching this decode's GDN layers is
+        // `Busy` and stays in the slot unchanged, never a silent unreserved
+        // allocation; a model with no reserve allocates as before. The reset
+        // (up to tens of MiB of GDN state) runs after the slot lock is
+        // released (relay 658).
         #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-        let (caches, lease) = match model.kv_reserve() {
+        let (reserve, lease) = match model.decode_reserve() {
             Some(slot) => {
                 let mut free = slot.lock();
                 match free.take() {
-                    Some(mut set) if set.fits(layer_count, config, max_context) => {
-                        set.reset();
-                        (set, Some(slot.clone()))
+                    Some(reserve)
+                        if reserve.kv.fits(layer_count, config, max_context)
+                            && gdn_reserve_fits(&reserve, &gdn_states) =>
+                    {
+                        drop(free);
+                        let mut reserve = reserve;
+                        reserve.reset();
+                        (reserve, Some(slot.clone()))
                     }
-                    Some(set) => {
-                        *free = Some(set);
+                    Some(reserve) => {
+                        *free = Some(reserve);
                         return Err(InferenceError::Busy);
                     }
                     None => return Err(InferenceError::Busy),
                 }
             }
-            None => (
-                Qwen2KvCacheSet::new(layer_count, config, max_context).map_err(map_forward)?,
-                None,
-            ),
+            None => {
+                let kv =
+                    Qwen2KvCacheSet::new(layer_count, config, max_context).map_err(map_forward)?;
+                #[cfg(feature = "ot16-graph-walker")]
+                let reserve = match gdn_states {
+                    GdnPlan::PerCall(gdn) => DecodeReserve { kv, gdn },
+                    GdnPlan::Reserved(_) => return Err(InferenceError::InvalidGraph),
+                };
+                #[cfg(not(feature = "ot16-graph-walker"))]
+                let reserve = DecodeReserve::kv_only(kv);
+                (reserve, None)
+            }
         };
+        #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+        let caches = reserve.kv;
+        #[cfg(all(
+            feature = "model-stream-load",
+            feature = "real-lm",
+            feature = "ot16-graph-walker"
+        ))]
+        let gdn_states = reserve.gdn;
         Ok(Self {
             config,
             layer_count,
@@ -220,6 +312,25 @@ impl InventoryDecodeState {
             #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
             lease,
         })
+    }
+
+    /// OT-128 scenario probe: the GDN layers this decode holds, whether
+    /// every buffer and counter is zero, and the first layer's recurrent
+    /// buffer address (the reserve's, when leased).
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    pub(crate) fn gdn_probe(&self) -> (usize, bool, usize) {
+        let clear = self.gdn_states.layers.iter().all(|l| {
+            l.steps == 0
+                && !l.cross_token_state_carried
+                && l.recurrent_state.iter().all(|v| v.to_bits() == 0)
+                && l.conv_state.iter().all(|v| v.to_bits() == 0)
+        });
+        let addr = self
+            .gdn_states
+            .layers
+            .first()
+            .map_or(0, |l| l.recurrent_state.as_ptr() as usize);
+        (self.gdn_states.layers.len(), clear, addr)
     }
 
     pub fn advance(&mut self, model: &Model, token: u32) -> Result<Vec<f32>, InferenceError> {
@@ -536,6 +647,316 @@ impl GdnStateSet {
     }
 }
 
+// ── OT-128: the decode reserve (docs/NOTE-2026-12-06-ot128-gdn-reserve.md) ──
+//
+// A model built under `model-stream-load` + `real-lm` owns one
+// `DecodeReserve`: its KV cache set and, with the OT-16 walker, the GDN state
+// of every `GatedDeltaNetLinear` layer in its schedule. It's prepared fallibly
+// at load (a heap that can't fund it refuses the load), leased whole to one
+// decode as the last step of `InventoryDecodeState::new`, reset outside the
+// slot lock, and returned by the decode state's `Drop`.
+
+/// OT-128: the persistent per-decode state a model reserves at load.
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+pub(crate) struct DecodeReserve {
+    kv: Qwen2KvCacheSet,
+    #[cfg(feature = "ot16-graph-walker")]
+    gdn: GdnStateSet,
+}
+
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+impl DecodeReserve {
+    /// A reserve with no GDN state (a Qwen2 model, or a build without the
+    /// walker).
+    pub(crate) fn kv_only(kv: Qwen2KvCacheSet) -> Self {
+        Self {
+            kv,
+            #[cfg(feature = "ot16-graph-walker")]
+            gdn: GdnStateSet::empty(),
+        }
+    }
+
+    /// A reserve with its prepared GDN state.
+    #[cfg(feature = "ot16-graph-walker")]
+    pub(crate) fn with_gdn(kv: Qwen2KvCacheSet, gdn: GdnReservePart) -> Self {
+        Self { kv, gdn: gdn.0 }
+    }
+
+    /// Ready for a new decode: the KV's used length and every GDN buffer and
+    /// counter back to zero. Allocation-free and infallible; the lease calls
+    /// it after the slot lock is released (relay 658).
+    fn reset(&mut self) {
+        self.kv.reset();
+        #[cfg(feature = "ot16-graph-walker")]
+        self.gdn.reset();
+    }
+
+    /// Scenario probes: GDN layers held, whether any carries state from a
+    /// decode, and the first layer's recurrent buffer address (identity
+    /// across a refused lease).
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    pub(crate) fn gdn_probe(&self) -> (usize, bool, usize) {
+        let dirty = self.gdn.layers.iter().any(|l| {
+            l.steps != 0
+                || l.cross_token_state_carried
+                || l.recurrent_state.iter().any(|v| v.to_bits() != 0)
+                || l.conv_state.iter().any(|v| v.to_bits() != 0)
+        });
+        let addr = self
+            .gdn
+            .layers
+            .first()
+            .map_or(0, |l| l.recurrent_state.as_ptr() as usize);
+        (self.gdn.layers.len(), dirty, addr)
+    }
+}
+
+/// OT-128: why a reserve's GDN part couldn't be prepared. `OutOfMemory`
+/// refuses the load; `Invalid` (a geometry the decode would reject too)
+/// leaves the model without a reserve, so its decodes fail as they did before.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+pub(crate) enum GdnReserveError {
+    OutOfMemory,
+    Invalid,
+}
+
+/// OT-128: a prepared GDN state set, opaque outside this module.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+pub(crate) struct GdnReservePart(GdnStateSet);
+
+/// OT-128: one GDN layer's geometry from [`gdn_config_in`]; a leased reserve
+/// must match the decode's list exactly.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+#[derive(Copy, Clone)]
+struct GdnLayerExpect {
+    layer_idx: usize,
+    config_ref: u32,
+    config: GdnLayerConfig,
+}
+
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+fn gdn_config_same(a: &GdnLayerConfig, b: &GdnLayerConfig) -> bool {
+    a.hidden_size == b.hidden_size
+        && a.num_k_heads == b.num_k_heads
+        && a.num_v_heads == b.num_v_heads
+        && a.head_k_dim == b.head_k_dim
+        && a.head_v_dim == b.head_v_dim
+        && a.conv_kernel_size == b.conv_kernel_size
+        && a.rms_norm_eps.to_bits() == b.rms_norm_eps.to_bits()
+}
+
+/// A zeroed buffer of `len` floats, or `OutOfMemory`.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+fn zeroed_reserve(len: usize) -> Result<Vec<f32>, GdnReserveError> {
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    if debug_gdn::alloc_fails() {
+        return Err(GdnReserveError::OutOfMemory);
+    }
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| GdnReserveError::OutOfMemory)?;
+    buffer.resize(len, 0.0);
+    Ok(buffer)
+}
+
+/// The schedule's GDN layers and their geometry, in schedule order.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+fn gdn_expected(
+    shapes: &ShapeLookup<'_>,
+    schedule: &super::model_logic::LayerSchedule,
+    config: Qwen2LayerConfig,
+) -> Result<Vec<GdnLayerExpect>, GdnReserveError> {
+    let is_gdn = |kind| kind == super::model_logic::LayerKind::GatedDeltaNetLinear;
+    let count = schedule.layers.iter().filter(|e| is_gdn(e.kind)).count();
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| GdnReserveError::OutOfMemory)?;
+    for (layer_idx, entry) in schedule.layers.iter().enumerate() {
+        if is_gdn(entry.kind) {
+            let gdn_config = gdn_config_in(shapes, config, layer_idx, entry.config_ref)
+                .map_err(|_| GdnReserveError::Invalid)?;
+            out.push(GdnLayerExpect {
+                layer_idx,
+                config_ref: entry.config_ref,
+                config: gdn_config,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+impl GdnLayerCache {
+    /// A reserve layer: checked sizes, fallible zeroed buffers. A failure on
+    /// the second buffer drops the first.
+    fn try_reserved(expect: GdnLayerExpect) -> Result<Self, GdnReserveError> {
+        let (state, conv) = expect
+            .config
+            .checked_state_sizes()
+            .map_err(|_| GdnReserveError::Invalid)?;
+        let recurrent_state = zeroed_reserve(state)?;
+        let conv_state = zeroed_reserve(conv)?;
+        Ok(Self {
+            layer_idx: expect.layer_idx,
+            config_ref: expect.config_ref,
+            config: expect.config,
+            recurrent_state,
+            conv_state,
+            steps: 0,
+            cross_token_state_carried: false,
+        })
+    }
+
+    /// The same layer, config and buffer lengths as `expect`.
+    fn fits(&self, expect: &GdnLayerExpect) -> bool {
+        self.layer_idx == expect.layer_idx
+            && self.config_ref == expect.config_ref
+            && gdn_config_same(&self.config, &expect.config)
+            && matches!(
+                expect.config.checked_state_sizes(),
+                Ok((state, conv))
+                    if self.recurrent_state.len() == state && self.conv_state.len() == conv
+            )
+    }
+
+    /// Both buffers and both counters back to zero, allocation-free.
+    fn reset(&mut self) {
+        self.recurrent_state.fill(0.0);
+        self.conv_state.fill(0.0);
+        self.steps = 0;
+        self.cross_token_state_carried = false;
+    }
+}
+
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+impl GdnStateSet {
+    /// A set holding no layers and no allocation.
+    const fn empty() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    /// One reserve layer per expected layer, every allocation fallible. A
+    /// failure drops the layers already built.
+    fn try_reserved(expect: &[GdnLayerExpect]) -> Result<Self, GdnReserveError> {
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(expect.len())
+            .map_err(|_| GdnReserveError::OutOfMemory)?;
+        for layer in expect {
+            layers.push(GdnLayerCache::try_reserved(*layer)?);
+        }
+        Ok(Self { layers })
+    }
+
+    fn fits(&self, expect: &[GdnLayerExpect]) -> bool {
+        self.layers.len() == expect.len() && self.layers.iter().zip(expect).all(|(l, e)| l.fits(e))
+    }
+
+    fn reset(&mut self) {
+        for layer in &mut self.layers {
+            layer.reset();
+        }
+    }
+}
+
+/// OT-128: prepare a reserve's GDN state from a `.neom`'s tables, before any
+/// weight exists: the schedule, then each GDN layer's geometry through the
+/// decode's own checks ([`gdn_config_in`]) over the tables' shapes.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+pub(crate) fn prepare_gdn_reserve(
+    tables: &[u8],
+    validated: &super::model_logic::ValidatedNeom,
+    config: super::model_logic::ModelConfig,
+) -> Result<GdnReservePart, GdnReserveError> {
+    let qwen =
+        Qwen2LayerConfig::for_model_config(Some(config)).map_err(|_| GdnReserveError::Invalid)?;
+    let schedule =
+        super::model_logic::resolve_schedule(tables, &validated.header, config.layer_count)
+            .map_err(|_| GdnReserveError::Invalid)?;
+    if schedule.layers.len() != config.layer_count {
+        return Err(GdnReserveError::Invalid);
+    }
+    let shapes = |name: &str| -> Option<(TensorMeta, usize)> {
+        let meta = validated.tensors.iter().find(|meta| {
+            super::model_logic::tensor_name(tables, &validated.header, meta)
+                .is_ok_and(|found| found == name)
+        })?;
+        Some((*meta, usize::try_from(meta.weight_len).ok()?))
+    };
+    let expect = gdn_expected(&shapes, &schedule, qwen)?;
+    GdnStateSet::try_reserved(&expect).map(GdnReservePart)
+}
+
+/// OT-128 scenario hooks for the GDN reserve.
+#[cfg(feature = "neo-test-gdn-reserve")]
+pub(crate) mod debug_gdn {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Fail the Nth reserve buffer allocation from now (1-based; 0: off).
+    pub static FAIL_ALLOC_AT: AtomicUsize = AtomicUsize::new(0);
+    /// Perturb the next decode's expected GDN geometry (a fit mismatch).
+    pub static PERTURB_FIT: AtomicBool = AtomicBool::new(false);
+    /// Build the next model without a reserve (its decodes take the per-call
+    /// path, the same code as a build without `model-stream-load`).
+    pub static SKIP_RESERVE: AtomicBool = AtomicBool::new(false);
+    /// Fail the next decode's GDN expectation, before the lease.
+    pub static FAIL_EXPECT: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn take(flag: &AtomicBool) -> bool {
+        flag.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn alloc_fails() -> bool {
+        let at = FAIL_ALLOC_AT.load(Ordering::Acquire);
+        if at == 0 {
+            return false;
+        }
+        if at == 1 {
+            FAIL_ALLOC_AT.store(0, Ordering::Release);
+            return true;
+        }
+        FAIL_ALLOC_AT.store(at - 1, Ordering::Release);
+        false
+    }
+}
+
 #[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
 fn gdn_config_for_entry(
     model: &Model,
@@ -543,31 +964,45 @@ fn gdn_config_for_entry(
     layer: usize,
     config_ref: u32,
 ) -> Result<GdnLayerConfig, InferenceError> {
+    gdn_config_in(&model_shapes(model), config, layer, config_ref)
+}
+
+/// [`gdn_config_for_entry`]'s checks over any [`ShapeLookup`]: the built
+/// model at decode time, and a file's tables when OT-128's reserve is
+/// prepared. One function, so the reserve and the decode it serves can't
+/// disagree on a layer's geometry (relay 658).
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
+fn gdn_config_in(
+    shapes: &ShapeLookup<'_>,
+    config: Qwen2LayerConfig,
+    layer: usize,
+    config_ref: u32,
+) -> Result<GdnLayerConfig, InferenceError> {
     let _ = config_ref;
-    let conv_dim = rhs_cols_any(
-        model,
+    let conv_dim = rhs_cols_in(
+        shapes,
         &gdn_layer_tensor_candidates(layer, "in_proj_qkv.weight"),
         config.hidden_size,
     )?;
-    let value_dim = rhs_cols_any(
-        model,
+    let value_dim = rhs_cols_in(
+        shapes,
         &gdn_layer_tensor_candidates(layer, "in_proj_z.weight"),
         config.hidden_size,
     )?;
-    let num_v_heads = rhs_cols_any(
-        model,
+    let num_v_heads = rhs_cols_in(
+        shapes,
         &gdn_layer_tensor_candidates(layer, "in_proj_b.weight"),
         config.hidden_size,
     )?;
-    let alpha_heads = rhs_cols_any(
-        model,
+    let alpha_heads = rhs_cols_in(
+        shapes,
         &gdn_layer_tensor_candidates(layer, "in_proj_a.weight"),
         config.hidden_size,
     )?;
-    let dt_heads = flat_tensor_len_any(model, &gdn_layer_tensor_candidates(layer, "dt_bias"))?;
-    let a_heads = flat_tensor_len_any(model, &gdn_layer_tensor_candidates(layer, "A_log"))?;
+    let dt_heads = flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "dt_bias"))?;
+    let a_heads = flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "A_log"))?;
     let head_v_dim =
-        flat_tensor_len_any(model, &gdn_layer_tensor_candidates(layer, "norm.weight"))?;
+        flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "norm.weight"))?;
     if num_v_heads == 0
         || alpha_heads != num_v_heads
         || dt_heads != num_v_heads
@@ -591,13 +1026,13 @@ fn gdn_config_for_entry(
     }
     let num_k_heads = key_dim / head_v_dim;
     let conv_elems =
-        flat_tensor_len_any(model, &gdn_layer_tensor_candidates(layer, "conv1d.weight"))?;
+        flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "conv1d.weight"))?;
     if conv_elems == 0 || !conv_elems.is_multiple_of(conv_dim) {
         return Err(InferenceError::InvalidGraph);
     }
     let conv_kernel_size = conv_elems / conv_dim;
-    let out_cols = rhs_cols_any(
-        model,
+    let out_cols = rhs_cols_in(
+        shapes,
         &gdn_layer_tensor_candidates(layer, "out_proj.weight"),
         value_dim,
     )?;
@@ -1214,9 +1649,31 @@ fn tensor_to_ops_rhs_placeholder_if_quantized(
 
 #[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
 fn rhs_cols_any(model: &Model, names: &[String], rows: usize) -> Result<usize, InferenceError> {
+    rhs_cols_in(&model_shapes(model), names, rows)
+}
+
+/// A tensor's metadata and byte length by name: the built model's weights
+/// ([`model_shapes`]) or, for OT-128's decode reserve, a file's tables before
+/// any weight exists. The first name that resolves wins, as before.
+type ShapeLookup<'a> = dyn Fn(&str) -> Option<(TensorMeta, usize)> + 'a;
+
+fn model_shapes(model: &Model) -> impl Fn(&str) -> Option<(TensorMeta, usize)> + '_ {
+    move |name| {
+        model
+            .mint_weight_named(name)
+            .map(|(meta, tensor)| (meta, tensor.bytes().len()))
+    }
+}
+
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
+fn rhs_cols_in(
+    lookup: &ShapeLookup<'_>,
+    names: &[String],
+    rows: usize,
+) -> Result<usize, InferenceError> {
     for name in names {
-        if let Some((meta, tensor)) = model.mint_weight_named(name) {
-            return rhs_cols_for_tensor(name, meta, tensor.bytes().len(), rows);
+        if let Some((meta, byte_len)) = lookup(name) {
+            return rhs_cols_for_tensor(name, meta, byte_len, rows);
         }
     }
     Err(InferenceError::InvalidGraph)
@@ -1340,9 +1797,14 @@ fn tensor_to_flat_f32_any(
 
 #[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
 fn flat_tensor_len_any(model: &Model, names: &[String]) -> Result<usize, InferenceError> {
+    flat_tensor_len_in(&model_shapes(model), names)
+}
+
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
+fn flat_tensor_len_in(lookup: &ShapeLookup<'_>, names: &[String]) -> Result<usize, InferenceError> {
     for name in names {
-        if let Some((meta, tensor)) = model.mint_weight_named(name) {
-            return scalar_tensor_elements(meta, tensor.bytes().len());
+        if let Some((meta, byte_len)) = lookup(name) {
+            return scalar_tensor_elements(meta, byte_len);
         }
     }
     Err(InferenceError::InvalidGraph)

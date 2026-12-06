@@ -6119,6 +6119,13 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        name: "gdn_reserve",
+        feature: "neo-test-gdn-reserve",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "expect_pass_but_alloc_fail",
         feature: "neo-test-expect-pass-but-alloc-fail",
         user_feature: None,
