@@ -94,3 +94,34 @@ the new stack rule through:
 - Rung 0b's feature-unification test lists this rung's two crates among the post-quantum crates. With them
   included, the allow-list is unchanged: `ed25519-dalek` and `sha2` change no other crate's features.
 - Tests: 21 here, 45 in `pq-logic-tests`, 3 in `pq-core`; workspace clippy clean.
+
+## Addendum, 2026-12-06: the security read's item 3 (relay 578)
+
+Dexter's read (`Plans/RETURN-2026-12-06-pq2a-security-dexter.md`) passed items 1, 2 and 4 and failed item 3
+narrowly: the host signer left three plaintext copies of a seed unwiped. Fixed on `claude/ot129-pq-2a-signer`:
+
+- **`neo-sign` reading a seed file.** `seed_file` reads exactly 64 bytes with `read_exact` into a
+  `Zeroizing<[u8; 64]>`. There is no `Vec` any more. A longer file is detected by one more one-byte read, into a
+  wiped buffer too.
+- **`neo-sign keygen`.** The 64 entropy bytes are drawn into a `Zeroizing<[u8; 64]>`, which is wiped on every way
+  out of the function, including the error returns.
+- **`SigningPair::generate`.** Each 32-byte seed is drawn into a `Zeroizing<[u8; 32]>`. This adds `zeroize` to
+  `signed-manifest-core` as an optional dependency that only the `sign` feature turns on; a device build links
+  neither.
+
+**Guards.** `tools/neo-sign/tests/cli.rs`: `every_plaintext_seed_buffer_is_wiped` reads the source of the five
+functions that touch a seed and fails on a plain byte array, a `Vec`, or a whole-file read; I checked it fails when
+`generate` goes back to a plain array. `a_seed_file_of_the_wrong_length_is_refused` covers 0, 63, 65 and 4096
+bytes.
+
+**Changed guard, not weakened:** `nothing_else_depends_on_the_contract` pinned the text `sign = []`. It now pins
+`sign = ["dep:zeroize"]` and also asserts that the `zeroize` line is `optional = true`. The property it protects,
+that signing is behind a feature that is off by default, is unchanged.
+
+**What this does not cover.**
+- `Secret::from_bytes` takes its array by value, so the compiler may leave a moved copy of a 32-byte seed in a
+  dead stack slot. Closing that needs a fill-in-place constructor on `pq_core::Secret`, which is in #162; it is a
+  rung 2b item, with the other "before `pq` goes into any image" requirements.
+- The seed file is created mode 0600 on Unix only. On other systems it takes its directory's permissions; the
+  tool's help text now says so. A real key ceremony runs it on Unix or sets the permissions itself.
+- A source guard checks how the code is written, not what memory holds after the process exits.

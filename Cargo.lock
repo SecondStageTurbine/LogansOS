@@ -1479,6 +1479,7 @@ dependencies = [
  "sha2",
  "signed-manifest-core",
  "signed-manifest-tests",
+ "zeroize",
 ]
 
 [[package]]
@@ -2355,6 +2356,7 @@ dependencies = [
  "ed25519-dalek",
  "pq-core",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
