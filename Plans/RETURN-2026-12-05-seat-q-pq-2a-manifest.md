@@ -125,3 +125,16 @@ that signing is behind a feature that is off by default, is unchanged.
 - The seed file is created mode 0600 on Unix only. On other systems it takes its directory's permissions; the
   tool's help text now says so. A real key ceremony runs it on Unix or sets the permissions itself.
 - A source guard checks how the code is written, not what memory holds after the process exits.
+
+## Addendum, 2026-12-06: the code review's items 3 and 4 (relay 577)
+
+- **Item 3, fixed.** `neo-sign root --previous-seed … --root-version 1` used to exit 0 and write a rotation no
+  device could apply. `root` now refuses `--previous-seed` with a root version below 2, before it reads a seed,
+  signs or writes. Test: `a_rotation_to_version_one_is_refused_before_anything_is_written` (versions 1 and 0, a
+  missing previous seed, and two controls: version 2 signs, a first root at version 1 signs). The tool's help now
+  says which rotation rules it cannot check from a seed alone, and to run `verify --root OLD --rotation NEW`.
+- **Item 4, deferred to 2b as accepted.** The serial-backend pin for `curve25519-dalek` is requirement 1 of the
+  new section "Carried into rung 2b" in `docs/THINK-2026-12-05-ot129-2a-signed-manifest.md`, with the other
+  conditions the two reviews set.
+- The source guard's last check was rewritten in the same commit: it now asserts a seed file is opened only in
+  `seed_file`. The earlier form matched option-parsing lines by text and broke on this fix's refactor.
