@@ -283,7 +283,7 @@ pub fn verify(log: &[u8]) -> Head {
         // B-9 finding 1: a record at sequence `u64::MAX` leaves no number
         // for the one after it. The log is exhausted: that record is refused
         // like a bad one (the walk stops at it), never counted past the end.
-        let (Some(len), Some(next)) = (ok, head.records.checked_add(1)) else {
+        let (Some(len), Some(next)) = (ok, next_seq(head.records)) else {
             head.broken_at = Some(head.records);
             break;
         };
@@ -292,6 +292,70 @@ pub fn verify(log: &[u8]) -> Head {
         head.len += len;
     }
     head
+}
+
+/// The sequence number after `seq`: `None` when `seq` is `u64::MAX` (B-9
+/// finding 1). [`verify`] refuses a record there, and a writer stops before
+/// one: the log is exhausted.
+pub const fn next_seq(seq: u64) -> Option<u64> {
+    seq.checked_add(1)
+}
+
+/// The head a writer last left (its next sequence number and its link), kept
+/// across appends so the next one can tell whether the file was cut short.
+/// Built from atomics only, so it can be a `static`; it does no arithmetic on
+/// the sequence (B-9 finding 1: an earlier `next + 1` encoding overflowed at
+/// `u64::MAX`).
+pub struct HeadTracker {
+    set: core::sync::atomic::AtomicBool,
+    next: core::sync::atomic::AtomicU64,
+    link_lo: core::sync::atomic::AtomicU64,
+    link_hi: core::sync::atomic::AtomicU64,
+}
+
+impl HeadTracker {
+    pub const fn new() -> Self {
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+        Self {
+            set: AtomicBool::new(false),
+            next: AtomicU64::new(0),
+            link_lo: AtomicU64::new(0),
+            link_hi: AtomicU64::new(0),
+        }
+    }
+
+    /// Record the head an append left.
+    pub fn set(&self, next: u64, link: [u8; PREV_LEN]) {
+        use core::sync::atomic::Ordering;
+        let mut lo = [0u8; 8];
+        let mut hi = [0u8; 8];
+        lo.copy_from_slice(&link[..8]);
+        hi.copy_from_slice(&link[8..]);
+        self.next.store(next, Ordering::Release);
+        self.link_lo
+            .store(u64::from_le_bytes(lo), Ordering::Release);
+        self.link_hi
+            .store(u64::from_le_bytes(hi), Ordering::Release);
+        self.set.store(true, Ordering::Release);
+    }
+
+    /// The head last recorded, if any.
+    pub fn get(&self) -> Option<(u64, [u8; PREV_LEN])> {
+        use core::sync::atomic::Ordering;
+        if !self.set.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut link = [0u8; PREV_LEN];
+        link[..8].copy_from_slice(&self.link_lo.load(Ordering::Acquire).to_le_bytes());
+        link[8..].copy_from_slice(&self.link_hi.load(Ordering::Acquire).to_le_bytes());
+        Some((self.next.load(Ordering::Acquire), link))
+    }
+}
+
+impl Default for HeadTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]

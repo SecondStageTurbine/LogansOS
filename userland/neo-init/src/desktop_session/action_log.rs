@@ -26,7 +26,6 @@
 use super::{Line, login};
 use action_log_core::{self as alc, Kind, Record};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use libneo::{
     FileRights, OPEN_CREATE_REGULAR, OPEN_ROOT_TEMPORARY, sys_close, sys_open, sys_read, sys_write,
 };
@@ -43,33 +42,16 @@ const BROKEN_CAP: usize = 64 * 1024;
 /// One kernel file I/O.
 const IO: usize = 4096;
 
-/// The head the WM last left this boot: the next sequence number plus one (0:
-/// none yet), and the link, in two halves.
-static LAST_NEXT: AtomicU64 = AtomicU64::new(0);
-static LAST_LINK_LO: AtomicU64 = AtomicU64::new(0);
-static LAST_LINK_HI: AtomicU64 = AtomicU64::new(0);
+/// The head the WM last left this boot (B-9 finding 1: no sequence
+/// arithmetic, so none to overflow).
+static LAST: alc::HeadTracker = alc::HeadTracker::new();
 
 fn last() -> Option<(u64, [u8; alc::PREV_LEN])> {
-    let next = LAST_NEXT.load(Ordering::Acquire);
-    if next == 0 {
-        return None;
-    }
-    let mut link = [0u8; alc::PREV_LEN];
-    link[..8].copy_from_slice(&LAST_LINK_LO.load(Ordering::Acquire).to_le_bytes());
-    link[8..].copy_from_slice(&LAST_LINK_HI.load(Ordering::Acquire).to_le_bytes());
-    Some((next - 1, link))
+    LAST.get()
 }
 
 fn set_last(next: u64, link: [u8; alc::PREV_LEN]) {
-    LAST_LINK_LO.store(
-        u64::from_le_bytes(link[..8].try_into().unwrap_or_default()),
-        Ordering::Release,
-    );
-    LAST_LINK_HI.store(
-        u64::from_le_bytes(link[8..].try_into().unwrap_or_default()),
-        Ordering::Release,
-    );
-    LAST_NEXT.store(next + 1, Ordering::Release);
+    LAST.set(next, link);
 }
 
 /// The wall clock in seconds (0 when unknown) and the record's flags: with
@@ -171,7 +153,7 @@ impl Pending {
         // B-9 finding 1: a record at sequence `u64::MAX` would leave no number
         // after it, and `verify` refuses one; the log is exhausted, so nothing
         // more is written (the action is refused as unlogged).
-        let Some(after) = self.next.checked_add(1) else {
+        let Some(after) = alc::next_seq(self.next) else {
             return false;
         };
         // The control (`arthur-action-log-chain-control`) breaks every link.

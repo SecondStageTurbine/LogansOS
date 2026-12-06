@@ -356,3 +356,52 @@ fn verify_returns_on_a_log_whose_sequence_numbers_run_out() {
     assert_eq!(head.records, u64::MAX);
     assert_eq!(head.broken_at, None);
 }
+
+/// B-9 finding 1, the writer's side (relay 573, Atlas): a log that is only a
+/// rotation marker at `u64::MAX - 1`. The WM's append path, step by step:
+/// verify the log, write one record at the head's sequence, step the sequence
+/// (`next_seq`), record the new head (`HeadTracker`), read it back on the
+/// next append. The earlier tracker stored `next + 1` and overflowed here.
+/// The append after that one is refused: no sequence number is left.
+#[test]
+fn the_writer_tracks_a_head_at_the_last_sequence_number() {
+    let marker = Record {
+        kind: Kind::Refused,
+        action: 0,
+        seq: u64::MAX - 1,
+        time_s: 0,
+        detail: REFUSED_ROTATED,
+        path: "",
+        intent: "",
+        prev: [0u8; PREV_LEN],
+        flags: 0,
+    };
+    let mut log = encode(&marker).unwrap();
+    let head = verify(&log);
+    assert_eq!((head.records, head.broken_at), (u64::MAX - 1, None));
+
+    // The append: one record at the head's sequence, chained to its link.
+    let record = Record {
+        kind: Kind::Asked,
+        detail: 0,
+        seq: head.records,
+        prev: head.link,
+        ..marker
+    };
+    let bytes = encode(&record).unwrap();
+    let next = next_seq(head.records).expect("u64::MAX - 1 has a next number");
+    assert_eq!(next, u64::MAX);
+    let tracker = HeadTracker::new();
+    assert_eq!(tracker.get(), None);
+    tracker.set(next, link(&bytes));
+    log.extend_from_slice(&bytes);
+
+    // The next append reads the tracker and the file, and they agree.
+    let head = verify(&log);
+    assert_eq!((head.records, head.broken_at), (u64::MAX, None));
+    assert_eq!(head.len, log.len());
+    assert_eq!(tracker.get(), Some((head.records, head.link)));
+
+    // Nothing more can be written: no number after u64::MAX.
+    assert_eq!(next_seq(head.records), None);
+}
