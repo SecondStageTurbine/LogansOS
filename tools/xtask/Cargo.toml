@@ -35,3 +35,9 @@ fatfs = { path = "../../third_party/fatfs", default-features = false, features =
 # OT-88 S1: the settings store scenario checks the WM's store writes against
 # the record's own encoder (no_std, no dependencies beyond blake3).
 settings-core = { path = "../../userland/settings-core" }
+
+[dev-dependencies]
+# OT-61 S4a (Chad's re-check, relay 619): `s4a_end_tests` drives the browser
+# with script's real commit and teardown (`script-closure-probe`'s
+# `app_end.rs`), which builds its NMC1 messages with this crate.
+nmc1-client = { path = "../../userland/nmc1-client" }
