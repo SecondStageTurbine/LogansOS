@@ -1,0 +1,27 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN: Relay 590 — #191 narrow re-check (Janus)
+
+**Dispatch:** `Plans/DISPATCH-2026-12-06-relays-576-578-pr191-pq2a.md`, relay 576; relay 590 narrows this return to prior FAILs 2, 4, 5 and 6 and names branch `codex/pr191-recheck-janus` and this RETURN path.
+**Reviewed head:** `ee4d2fe8c87cf974fb8aa3c416292e0c973c3b83` (`origin/claude/ot58-stacked-batches`). All source references below are at that head.
+**Verdict:** **PASS — items 2, 4, 5 and 6 CLOSED.** No open finding in this narrow re-check. Items 1 and 3 were not re-reviewed.
+**RAG:** `http://127.0.0.1:8404/health` refused the connection; read the known source files directly.
+
+2. **CLOSED / PASS — a stacked landing requires `main == lands_on` exactly.** `scripts/batch-land-check.sh:150` checks equality; an earlier main returns NOT YET (4) at `:151`, and any other unequal main for a stacked run returns VOID (3) at `:155`. The docs-only fallback at `:159` is reachable only for an unstacked run. The original counterexample is now pinned: C on A,B with main at a child of `after_b` adding `Plans/note.md` returns VOID (`tools/xtask/src/batch_scripts_tests.rs:581`); exact `after_b` returns LAND with C's recorded commit/tree (`:576`). Code drift also returns VOID (`:587`). Thus no unequal main authorizes a stacked push. The checker uses the fetched main ref (`scripts/batch-land-check.sh:49`, `:109`); fetch main before invoking it, as its header requires (`:24`).
+
+4. **CLOSED / PASS — ancestor state is read at landing, including run attempt identity.** The workflow writes the plan's `batch-record` notice (`.github/workflows/ci.yml:325`). The plan binds each ancestor's own members, landing base and preceding run chain (`scripts/batch-plan.sh:261`), refuses an already completed non-success (`:266`), and records each `run.attempt` (`:270`). `scripts/batch-run-record.sh:44` reads current status, conclusion and attempt from GitHub; `:51` and `:55` restrict records to CI workflow dispatches on main at a commit on main, and `:60` reads the recorded plan notice. At land time, `scripts/batch-land-check.sh:54` reads the candidate run and `:66` requires it green. It re-reads **every** recorded ancestor at `:84`; missing/unreadable records return VOID (`:85`), and non-completed/non-success or changed attempts return VOID (`:90`). Its member/preceding-chain check is at `:95`. This happens before the main comparison, so reaching the old landing commit does not resurrect evidence tied to a failed ancestor run.
+
+   Executed concrete sequence: A=run 100, B=red run 200, C=green run 300 on `100.1 200.1`, D=green run 400 behind C. A lands; B returns NOT GREEN; C and D return VOID (`tools/xtask/src/batch_scripts_tests.rs:476`). Same-input B retry 201 lands the identical `after_b`, but original C and D remain VOID (`:488`, `:493`). Re-fired C=301 on `100.1 201.1` lands, and re-fired D waits then lands (`:497`, `:517`). Changing ancestor 201 to cancelled, success on attempt 2, or missing makes C=301 VOID (`:525`, `:527`, `:529`). These are live reads through a fake GitHub API fixture, not live Actions runs. Invalidation is enforced by the pre-push check; it does not cancel or mark downstream Actions runs automatically.
+
+5. **CLOSED / PASS — the host test now covers the middle of A/B/C, plus D.** `tools/xtask/src/batch_scripts_tests.rs:434` creates four distinct singleton batches and their serial assembled commits. Middle B is red (`:454`); assertions cover unaffected A, rejected B, void C/D, same-input B retry, and successful downstream refires (`:476`, `:488`, `:497`). It also covers cancelled/missing/re-attempted ancestry (`:523`). A separate fixture changes middle B's head, rejects original C, and accepts re-fired C (`:603`, `:615`, `:627`). Both tests passed at the reviewed head.
+
+6. **CLOSED / PASS — `CLAUDE.md` matches this implementation; no gate weakening in the fix.** `CLAUDE.md:706` describes the record, `:710` describes planning while ancestors may still be running, `:717` requires the check before every push, and `:719` lists its four conditions. Exact stacked equality and the unstacked docs exception are explicit at `:723`. VOID/refire and exit codes are documented at `:726`; `:732` explicitly says there is no automatic cancellation/marking, and `:735` holds docs pushes during stack landing. Those statements match the code cited above.
+
+   Compared the corrective commit `ee4d2fe8c^..ee4d2fe8c`; its parent has no differences from the original reviewed `375e36b93` in the workflow, planner, landing checker, batch tests or `CLAUDE.md`. The fix adds ancestor evidence checks and extends the protected controller list; it leaves the prior full-tier selection, exact-head PR-green requirements (`scripts/batch-plan.sh:151`, `:156`), four-shard/all-required-jobs/scenario/timing-table predicate (`.github/workflows/ci.yml:1750`), bisect non-evidence (`:1801`) and failed-report exit (`:1823`) intact. No classifier, scenario, harness or composite-action implementation changes occur in the corrective commit.
+
+**Validation:** separate detached worktree at the exact reviewed head:
+
+- `cargo test -p xtask batch_scripts_tests --locked`: **8 passed, 0 failed**.
+- `cargo test -p xtask gate_plan --locked`: **4 passed, 0 failed**.
+- `bash -n scripts/batch-plan.sh scripts/batch-assemble.sh scripts/batch-stack.sh scripts/batch-land-check.sh scripts/batch-run-record.sh`: passed.
+
+Docs-only RETURN. No production changes, close-gate/QEMU run, disk reclaim or main landing.
