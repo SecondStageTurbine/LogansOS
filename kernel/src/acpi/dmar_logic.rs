@@ -196,3 +196,111 @@ pub fn rmrr_base_limit(s: &RemapStruct<'_>) -> Option<(u64, u64)> {
     let limit = rd_u64(s.bytes, 16)?;
     Some((base, limit))
 }
+
+// ── Device scopes (DMAR §8.3.1) ──────────────────────────────────────────────────
+// Each scope: type(0) length(1) flags(2) reserved(3) enumeration_id(4)
+// start_bus(5), then `(device, function)` pairs, one per hop from the start bus
+// down to the device. Layout per ACPICA `source/include/actbl1.h`
+// (`ACPI_DMAR_DEVICE_SCOPE`, `ACPI_DMAR_PCI_PATH`), read at acpica commit
+// ebd83588a2a3 (2026-12-06). Trap E12 (`docs/THINK-2026-12-06-ehci-e11-remapping.md`)
+// needs the RMRR scopes: which requesters an RMRR names.
+
+/// Scope entry type 1: a PCI endpoint device.
+pub const DMAR_SCOPE_ENDPOINT: u8 = 1;
+/// Scope entry type 2: a PCI sub-hierarchy (a bridge and everything below it).
+pub const DMAR_SCOPE_BRIDGE: u8 = 2;
+/// The fixed bytes of one device scope before its path.
+pub const DEVICE_SCOPE_HEADER_LEN: usize = 6;
+/// Where a DRHD's scopes start (after register_base).
+pub const DRHD_SCOPES_OFFSET: usize = 16;
+/// Where an RMRR's scopes start (after limit).
+pub const RMRR_SCOPES_OFFSET: usize = 24;
+
+/// One device scope entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceScope<'a> {
+    pub entry_type: u8,
+    pub start_bus: u8,
+    /// The raw `(device, function)` pairs, two bytes per hop; never empty and
+    /// always even (an entry that isn't ends the walk).
+    pub path: &'a [u8],
+}
+
+impl DeviceScope<'_> {
+    /// The hops, start bus first: `(device, function)`.
+    pub fn hops(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+        self.path.chunks_exact(2).map(|p| (p[0], p[1]))
+    }
+}
+
+/// Iterator over a DRHD's or RMRR's device scopes. Total, like the structure
+/// walk: a scope shorter than its header plus one hop, an odd path, or one
+/// that overruns the structure ends the walk. Any other structure type yields
+/// nothing.
+pub struct DeviceScopes<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+/// The device scopes of `s` (a DRHD or an RMRR).
+pub fn device_scopes<'a>(s: &RemapStruct<'a>) -> DeviceScopes<'a> {
+    let cursor = match s.kind {
+        DMAR_TYPE_DRHD => DRHD_SCOPES_OFFSET,
+        DMAR_TYPE_RMRR => RMRR_SCOPES_OFFSET,
+        _ => s.bytes.len(),
+    };
+    DeviceScopes {
+        bytes: s.bytes,
+        cursor,
+    }
+}
+
+impl<'a> Iterator for DeviceScopes<'a> {
+    type Item = DeviceScope<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let at = self.cursor;
+        let entry_type = rd_u8(self.bytes, at)?;
+        let length = rd_u8(self.bytes, at + 1)? as usize;
+        if length < DEVICE_SCOPE_HEADER_LEN + 2
+            || !(length - DEVICE_SCOPE_HEADER_LEN).is_multiple_of(2)
+            || at + length > self.bytes.len()
+        {
+            self.cursor = self.bytes.len();
+            return None;
+        }
+        let start_bus = rd_u8(self.bytes, at + 5)?;
+        self.cursor = at + length;
+        Some(DeviceScope {
+            entry_type,
+            start_bus,
+            path: &self.bytes[at + DEVICE_SCOPE_HEADER_LEN..at + length],
+        })
+    }
+}
+
+/// The source-id (`bus << 8 | device << 3 | function`) a PCI scope names,
+/// walking its path: every hop but the last is a bridge, and
+/// `secondary_bus(bus, device, function)` gives the bus behind it (PCI config
+/// 0x19). `None` for a non-PCI scope, an out-of-range device or function, or a
+/// bridge `secondary_bus` can't read.
+pub fn scope_source_id(
+    scope: &DeviceScope<'_>,
+    mut secondary_bus: impl FnMut(u8, u8, u8) -> Option<u8>,
+) -> Option<u16> {
+    if scope.entry_type != DMAR_SCOPE_ENDPOINT && scope.entry_type != DMAR_SCOPE_BRIDGE {
+        return None;
+    }
+    let hops = scope.path.len() / 2;
+    let mut bus = scope.start_bus;
+    for (i, (device, function)) in scope.hops().enumerate() {
+        if device > 31 || function > 7 {
+            return None;
+        }
+        if i + 1 == hops {
+            return Some(((bus as u16) << 8) | ((device as u16) << 3) | function as u16);
+        }
+        bus = secondary_bus(bus, device, function)?;
+    }
+    None
+}

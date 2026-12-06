@@ -920,3 +920,175 @@ pub const fn isolation_verdict(state: Isolation) -> Result<(), &'static str> {
         Isolation::Unknown => Err("isolation=unknown: the firmware tables have not been read"),
     }
 }
+
+// --- Trap E11: EHCI on a machine with a driven IOMMU ------------------------------
+// The design is `docs/THINK-2026-12-06-ehci-e11-remapping.md` (rev 2, relay 647):
+// on `remapping` the controller is deferred until VT-d is up, with bus mastering
+// cleared first; companions are quiesced; it runs only once its requester is in
+// the fence domain and the BIOS handoff is confirmed.
+
+/// What `usb::init` does with the controllers, from the isolation state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsolationPlan {
+    /// Bring them up now (no IOMMU, or one we don't drive: the fenced arena
+    /// alone, under the notice).
+    Run,
+    /// Clear bus mastering now, and bring them up after VT-d has fenced them.
+    Defer,
+    /// Never drive them.
+    Refuse(&'static str),
+}
+
+/// The plan for the isolation state. `Remapping` defers only when the kernel
+/// can fence a requester (`vtd` built); otherwise it refuses as E1 does.
+pub const fn isolation_plan(state: Isolation, vtd_built: bool) -> IsolationPlan {
+    match (state, vtd_built) {
+        (Isolation::Remapping, true) => IsolationPlan::Defer,
+        _ => match isolation_verdict(state) {
+            Ok(()) => IsolationPlan::Run,
+            Err(why) => IsolationPlan::Refuse(why),
+        },
+    }
+}
+
+/// After VT-d init: a deferred controller may continue only if translation is
+/// on and its own requester was moved into the fence domain.
+pub const fn fence_verdict(vtd_enabled: bool, fenced: bool) -> Result<(), &'static str> {
+    match (vtd_enabled, fenced) {
+        (false, _) => Err("fence=vtd-off: translation did not enable"),
+        (true, false) => Err("fence=failed: the requester is not in the fence domain"),
+        (true, true) => Ok(()),
+    }
+}
+
+/// After the fence, the BIOS handoff (trap E12). An RMRR scoped to the
+/// controller is never mapped, so a controller with one runs only when the
+/// BIOS has demonstrably let go: BIOS_OWNED clear and the SMI enables read
+/// back 0. Without an RMRR an unconfirmed handoff keeps E1's behaviour (take
+/// it anyway): nothing in the fence domain is owed to firmware.
+pub const fn handoff_verdict(
+    rmrr_scoped: bool,
+    released: bool,
+    smi_off: bool,
+) -> Result<(), &'static str> {
+    if rmrr_scoped && !(released && smi_off) {
+        Err("rmrr=scoped handoff=unconfirmed: firmware may still use its reserved memory")
+    } else {
+        Ok(())
+    }
+}
+
+/// PCI configuration space, as the deferred path sees it: the only access it
+/// has before the fence (trap E11). The fake in the host KATs records every
+/// call, so the order is checked there.
+pub trait ConfigSpace {
+    fn read16(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u16;
+    fn write16(&mut self, bus: u8, device: u8, function: u8, offset: u8, value: u16);
+    fn read32(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u32;
+}
+
+pub const PCI_VENDOR: u8 = 0x00;
+pub const PCI_COMMAND: u8 = 0x04;
+pub const PCI_CLASS_REV: u8 = 0x08;
+pub const COMMAND_BUS_MASTER: u16 = 1 << 2;
+/// Serial bus controller (0x0C), USB (0x03).
+pub const CLASS_USB: u16 = 0x0c03;
+pub const PROG_IF_UHCI: u8 = 0x00;
+pub const PROG_IF_OHCI: u8 = 0x10;
+pub const PROG_IF_EHCI: u8 = 0x20;
+
+/// A companion controller of an EHCI (trap E13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Companion {
+    Uhci,
+    Ohci,
+}
+
+impl Companion {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Companion::Uhci => "uhci",
+            Companion::Ohci => "ohci",
+        }
+    }
+}
+
+/// Whether the function at `(bus, device, function)` with class/revision word
+/// `class_rev` (config 0x08) is a companion of the EHCI at
+/// `(ehci_bus, ehci_device, ehci_function)`: another function of the same PCI
+/// device, a USB controller with UHCI or OHCI's programming interface. The
+/// EHCI itself, and an EHCI or xHCI function, never is.
+pub const fn companion(
+    ehci: (u8, u8, u8),
+    candidate: (u8, u8, u8),
+    class_rev: u32,
+) -> Option<Companion> {
+    if candidate.0 != ehci.0 || candidate.1 != ehci.1 || candidate.2 == ehci.2 {
+        return None;
+    }
+    if (class_rev >> 16) as u16 != CLASS_USB {
+        return None;
+    }
+    match (class_rev >> 8) as u8 {
+        PROG_IF_UHCI => Some(Companion::Uhci),
+        PROG_IF_OHCI => Some(Companion::Ohci),
+        _ => None,
+    }
+}
+
+/// Why the deferred path refused a controller before the fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuiesceRefusal {
+    /// The EHCI's bus mastering still read 1 after being cleared.
+    EhciBmeStuck,
+    /// A companion's bus mastering still read 1 (function number given).
+    CompanionBmeStuck(u8),
+}
+
+/// Clear one function's Bus Master Enable and read it back. Returns whether it
+/// now reads 0. Only COMMAND is touched (memory and I/O decode keep their
+/// values).
+pub fn clear_bus_master<C: ConfigSpace>(c: &mut C, f: (u8, u8, u8)) -> bool {
+    let command = c.read16(f.0, f.1, f.2, PCI_COMMAND);
+    c.write16(f.0, f.1, f.2, PCI_COMMAND, command & !COMMAND_BUS_MASTER);
+    c.read16(f.0, f.1, f.2, PCI_COMMAND) & COMMAND_BUS_MASTER == 0
+}
+
+/// The deferred path's work before the fence (trap E11 rev 2), in this
+/// order and through config space only:
+/// 1. the EHCI's bus mastering cleared and read back (first, before
+///    anything else);
+/// 2. every other function of the same device read for a companion (E13),
+///    and each companion's bus mastering cleared and read back.
+///
+/// Returns the companions quiesced, `(function, kind)`, up to 7.
+pub fn quiesce_for_defer<C: ConfigSpace>(
+    c: &mut C,
+    ehci: (u8, u8, u8),
+) -> Result<([(u8, Companion); 7], usize), QuiesceRefusal> {
+    if !clear_bus_master(c, ehci) {
+        return Err(QuiesceRefusal::EhciBmeStuck);
+    }
+    let mut found = [(0u8, Companion::Uhci); 7];
+    let mut n = 0;
+    let mut function = 0u8;
+    while function < 8 {
+        if function != ehci.2 {
+            let f = (ehci.0, ehci.1, function);
+            if c.read16(f.0, f.1, f.2, PCI_VENDOR) != 0xffff {
+                let class_rev = c.read32(f.0, f.1, f.2, PCI_CLASS_REV);
+                if let Some(kind) = companion(ehci, f, class_rev) {
+                    if !clear_bus_master(c, f) {
+                        return Err(QuiesceRefusal::CompanionBmeStuck(function));
+                    }
+                    if n < found.len() {
+                        found[n] = (function, kind);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        function += 1;
+    }
+    Ok((found, n))
+}

@@ -703,6 +703,61 @@ mod bring_up {
     }
 
     #[test]
+    fn remapping_defers_only_when_vtd_is_built() {
+        use crate::dma_isolation_logic::Isolation;
+        assert_eq!(
+            isolation_plan(Isolation::Remapping, true),
+            IsolationPlan::Defer
+        );
+        assert!(matches!(
+            isolation_plan(Isolation::Remapping, false),
+            IsolationPlan::Refuse(_)
+        ));
+        for vtd in [false, true] {
+            assert_eq!(isolation_plan(Isolation::NoIommu, vtd), IsolationPlan::Run);
+            assert_eq!(
+                isolation_plan(Isolation::NotDriven, vtd),
+                IsolationPlan::Run
+            );
+            assert!(matches!(
+                isolation_plan(Isolation::Unreadable, vtd),
+                IsolationPlan::Refuse(_)
+            ));
+            assert!(matches!(
+                isolation_plan(Isolation::Unknown, vtd),
+                IsolationPlan::Refuse(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_deferred_controller_runs_only_once_fenced() {
+        assert!(fence_verdict(true, true).is_ok());
+        assert!(
+            fence_verdict(true, false)
+                .unwrap_err()
+                .contains("fence=failed")
+        );
+        assert!(fence_verdict(false, true).unwrap_err().contains("vtd-off"));
+        assert!(fence_verdict(false, false).is_err());
+    }
+
+    #[test]
+    fn an_rmrr_requires_a_confirmed_handoff() {
+        // With an RMRR scoped to the controller: both halves of the handoff.
+        assert!(handoff_verdict(true, true, true).is_ok());
+        assert!(handoff_verdict(true, false, true).is_err());
+        assert!(handoff_verdict(true, true, false).is_err());
+        assert!(handoff_verdict(true, false, false).is_err());
+        // Without one, E1's behaviour: an unconfirmed handoff still runs.
+        for released in [false, true] {
+            for smi_off in [false, true] {
+                assert!(handoff_verdict(false, released, smi_off).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn isolation_state_decides_whether_ehci_runs() {
         use crate::drivers::dma_isolation_logic::Isolation;
         // Review 508 item 4 on #168, with J.c.'s rule of 2026-12-05
@@ -984,5 +1039,198 @@ mod tt_block_tests {
         // The 17th didn't fit: every translator now reads as blocked.
         assert!(b.is_blocked(0, 16));
         assert!(b.is_blocked(1, 99));
+    }
+}
+
+/// Trap E11/E13: the deferred path's config-space work, against a fake bus that
+/// records every access in order.
+#[cfg(test)]
+mod defer_tests {
+    use super::ehci_logic::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Op {
+        R16(u8, u8),
+        W16(u8, u8, u16),
+        R32(u8, u8),
+    }
+
+    /// One PCI device (bus 0, device 0x1d) with up to 8 functions.
+    struct Bus {
+        present: [bool; 8],
+        class_rev: [u32; 8],
+        command: [u16; 8],
+        /// Functions whose BME bit ignores writes (stuck at 1).
+        stuck: [bool; 8],
+        ops: Vec<Op>,
+    }
+
+    impl Bus {
+        fn new() -> Self {
+            Bus {
+                present: [false; 8],
+                class_rev: [0; 8],
+                command: [0; 8],
+                stuck: [false; 8],
+                ops: Vec::new(),
+            }
+        }
+        fn add(&mut self, f: u8, class_rev: u32, command: u16) {
+            self.present[f as usize] = true;
+            self.class_rev[f as usize] = class_rev;
+            self.command[f as usize] = command;
+        }
+    }
+
+    impl ConfigSpace for Bus {
+        fn read16(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u16 {
+            assert_eq!((bus, device), (0, 0x1d), "only the EHCI's own device");
+            self.ops.push(Op::R16(function, offset));
+            let f = function as usize;
+            match offset {
+                PCI_VENDOR if self.present[f] => 0x8086,
+                PCI_VENDOR => 0xffff,
+                PCI_COMMAND => self.command[f],
+                _ => panic!("unexpected 16-bit read at {offset:#x}"),
+            }
+        }
+        fn write16(&mut self, bus: u8, device: u8, function: u8, offset: u8, value: u16) {
+            assert_eq!((bus, device), (0, 0x1d));
+            assert_eq!(offset, PCI_COMMAND, "COMMAND is the only register written");
+            self.ops.push(Op::W16(function, offset, value));
+            let f = function as usize;
+            self.command[f] = if self.stuck[f] {
+                value | COMMAND_BUS_MASTER
+            } else {
+                value
+            };
+        }
+        fn read32(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+            assert_eq!((bus, device), (0, 0x1d));
+            assert_eq!(offset, PCI_CLASS_REV);
+            self.ops.push(Op::R32(function, offset));
+            self.class_rev[function as usize]
+        }
+    }
+
+    const EHCI: (u8, u8, u8) = (0, 0x1d, 7);
+    const EHCI_CLASS: u32 = 0x0c03_2000;
+    const UHCI_CLASS: u32 = 0x0c03_0000;
+    const OHCI_CLASS: u32 = 0x0c03_1000;
+    // Memory decode + bus master, as firmware leaves a controller it uses.
+    const FIRMWARE_COMMAND: u16 = 0x0006;
+
+    #[test]
+    fn bus_mastering_is_cleared_first_and_read_back() {
+        // Jarvis's input (relay 642): BME=1 from firmware. (USBCMD.RS and
+        // USBLEGSUP live in MMIO and the capability; the deferred path never
+        // reaches them before the fence, which this fake would reject.)
+        let mut bus = Bus::new();
+        bus.add(7, EHCI_CLASS, FIRMWARE_COMMAND);
+        let (_, n) = quiesce_for_defer(&mut bus, EHCI).unwrap();
+        assert_eq!(n, 0);
+        // The very first three accesses: read COMMAND, write it with BME
+        // clear and memory decode kept, read it back.
+        assert_eq!(
+            &bus.ops[..3],
+            &[
+                Op::R16(7, PCI_COMMAND),
+                Op::W16(7, PCI_COMMAND, 0x0002),
+                Op::R16(7, PCI_COMMAND),
+            ]
+        );
+        assert_eq!(bus.command[7] & COMMAND_BUS_MASTER, 0);
+        // Nothing else is ever written.
+        assert_eq!(
+            bus.ops.iter().filter(|o| matches!(o, Op::W16(..))).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_stuck_bus_master_refuses_before_anything_else() {
+        let mut bus = Bus::new();
+        bus.add(7, EHCI_CLASS, FIRMWARE_COMMAND);
+        bus.add(0, UHCI_CLASS, FIRMWARE_COMMAND);
+        bus.stuck[7] = true;
+        assert_eq!(
+            quiesce_for_defer(&mut bus, EHCI),
+            Err(QuiesceRefusal::EhciBmeStuck)
+        );
+        // It stopped at the EHCI: no companion was even looked at.
+        assert_eq!(bus.ops.len(), 3);
+    }
+
+    #[test]
+    fn companions_are_quiesced_and_unclaimed() {
+        // The ich9 shape: UHCI at functions 0, 1 and 2, EHCI at 7.
+        let mut bus = Bus::new();
+        bus.add(7, EHCI_CLASS, FIRMWARE_COMMAND);
+        for f in 0..3 {
+            bus.add(f, UHCI_CLASS, FIRMWARE_COMMAND);
+        }
+        let (found, n) = quiesce_for_defer(&mut bus, EHCI).unwrap();
+        assert_eq!(
+            &found[..n],
+            &[
+                (0, Companion::Uhci),
+                (1, Companion::Uhci),
+                (2, Companion::Uhci)
+            ]
+        );
+        for f in 0..3 {
+            assert_eq!(bus.command[f] & COMMAND_BUS_MASTER, 0, "function {f}");
+            // Memory decode kept: only BME changed.
+            assert_eq!(bus.command[f], FIRMWARE_COMMAND & !COMMAND_BUS_MASTER);
+        }
+        // The EHCI was first.
+        assert_eq!(bus.ops[0], Op::R16(7, PCI_COMMAND));
+    }
+
+    #[test]
+    fn a_stuck_companion_refuses_the_ehci() {
+        let mut bus = Bus::new();
+        bus.add(7, EHCI_CLASS, FIRMWARE_COMMAND);
+        bus.add(0, OHCI_CLASS, FIRMWARE_COMMAND);
+        bus.add(1, OHCI_CLASS, FIRMWARE_COMMAND);
+        bus.stuck[1] = true;
+        assert_eq!(
+            quiesce_for_defer(&mut bus, EHCI),
+            Err(QuiesceRefusal::CompanionBmeStuck(1))
+        );
+    }
+
+    #[test]
+    fn companion_matching() {
+        // Same device, another function, UHCI or OHCI.
+        assert_eq!(
+            companion(EHCI, (0, 0x1d, 0), UHCI_CLASS),
+            Some(Companion::Uhci)
+        );
+        assert_eq!(
+            companion(EHCI, (0, 0x1d, 3), OHCI_CLASS | 0x05),
+            Some(Companion::Ohci)
+        );
+        // The EHCI itself, another EHCI, an xHCI (prog-if 0x30): never.
+        assert_eq!(companion(EHCI, EHCI, UHCI_CLASS), None);
+        assert_eq!(companion(EHCI, (0, 0x1d, 0), EHCI_CLASS), None);
+        assert_eq!(companion(EHCI, (0, 0x1d, 0), 0x0c03_3000), None);
+        // Another device or bus, or not USB at all (an SMBus, 0x0c05): never.
+        assert_eq!(companion(EHCI, (0, 0x1a, 0), UHCI_CLASS), None);
+        assert_eq!(companion(EHCI, (1, 0x1d, 0), UHCI_CLASS), None);
+        assert_eq!(companion(EHCI, (0, 0x1d, 3), 0x0c05_0000), None);
+    }
+
+    #[test]
+    fn absent_and_unrelated_functions_are_left_alone() {
+        // An SMBus at function 3 and nothing else: only the EHCI's COMMAND
+        // is written; the SMBus's class is read and nothing more.
+        let mut bus = Bus::new();
+        bus.add(7, EHCI_CLASS, FIRMWARE_COMMAND);
+        bus.add(3, 0x0c05_0000, FIRMWARE_COMMAND);
+        let (_, n) = quiesce_for_defer(&mut bus, EHCI).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(bus.command[3], FIRMWARE_COMMAND);
+        assert!(!bus.ops.contains(&Op::R16(3, PCI_COMMAND)));
     }
 }
