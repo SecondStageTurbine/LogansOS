@@ -703,6 +703,34 @@ mod bring_up {
     }
 
     #[test]
+    fn three_timeouts_in_a_row_stop_the_controller() {
+        assert_eq!(TIMEOUT_STRIKES, 3);
+        // One and two timeouts: keep going.
+        assert_eq!(strike(0, true), (1, false));
+        assert_eq!(strike(1, true), (2, false));
+        // The third in a row stops it.
+        assert_eq!(strike(2, true), (3, true));
+        // Past the limit it stays stopped, and the count can't wrap.
+        assert_eq!(strike(u8::MAX, true), (u8::MAX, true));
+    }
+
+    #[test]
+    fn a_retired_transfer_clears_the_timeout_run() {
+        // Anything the controller retired (success, a stall, an error) shows
+        // it is still processing: the run starts over.
+        assert_eq!(strike(2, false), (0, false));
+        assert_eq!(strike(0, false), (0, false));
+        // Timeouts that aren't consecutive never stop the controller.
+        let mut n = 0;
+        for timed_out in [true, true, false, true, true, false, true, true] {
+            let (next, stop) = strike(n, timed_out);
+            assert!(!stop);
+            n = next;
+        }
+        assert_eq!(n, 2);
+    }
+
+    #[test]
     fn isolation_state_decides_whether_ehci_runs() {
         use crate::drivers::dma_isolation_logic::Isolation;
         // Review 508 item 4 on #168, with J.c.'s rule of 2026-12-05

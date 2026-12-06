@@ -42,7 +42,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering, compiler_fence};
 
 use spin::Mutex;
 use x86_64::VirtAddr;
@@ -236,6 +236,23 @@ static CONTROLLERS: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
 /// schedule that wouldn't pause): nothing more is driven on them.
 static DEAD: [AtomicBool; MAX_CONTROLLERS] = [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
 
+/// Each controller's run of consecutive transfer timeouts (`logic::strike`).
+static STRIKES: [AtomicU8; MAX_CONTROLLERS] = [const { AtomicU8::new(0) }; MAX_CONTROLLERS];
+
+/// Record one transfer outcome on controller `ctrl`. A run of
+/// `logic::TIMEOUT_STRIKES` timeouts stops the controller, the same way a
+/// host system error does. Returns whether the controller may still be driven.
+fn note_outcome(ctrl: usize, op: VirtAddr, timed_out: bool) -> bool {
+    let prev = STRIKES[ctrl].load(Ordering::SeqCst);
+    let (next, stop) = logic::strike(prev, timed_out);
+    STRIKES[ctrl].store(next, Ordering::SeqCst);
+    if stop {
+        kill(ctrl, op, "transfers keep timing out");
+        return false;
+    }
+    healthy(ctrl, op)
+}
+
 /// Serializes USBCMD read-modify-writes (schedule pause and resume, stop)
 /// across class drivers.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
@@ -423,6 +440,15 @@ pub fn init() {
 
 /// Controllers found but refused by the isolation state.
 static REFUSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Record one transfer timeout on controller `ctrl`, as a transfer the
+/// controller never retired would (the `usb_ehci_hs` scenario). Returns
+/// whether the controller may still be driven.
+#[cfg(feature = "neo-test")]
+pub fn note_timeout(ctrl: usize) -> bool {
+    let op = CONTROLLERS.lock()[ctrl].op;
+    note_outcome(ctrl, op, true)
+}
 
 /// Controllers the isolation state refused (the `usb_ehci_iommu` scenario).
 #[cfg(feature = "neo-test")]
@@ -945,6 +971,9 @@ impl Device {
                 transferred = len.saturating_sub(c.residue as usize);
             }
         }
+        if !note_outcome(ctrl, op, !finished) {
+            return Err("controller stopped");
+        }
         let end = logic::control_end(
             self.ep0.tt_hub.is_some(),
             finished,
@@ -1139,12 +1168,25 @@ impl Pipe {
         while let Some(c) = self.queue.pop() {
             out.push(c);
         }
+        if !out.is_empty() {
+            // The controller retired work: it is still processing.
+            let _ = note_outcome(self.queue.ctrl, self.queue.op, false);
+        }
         out
     }
 
     /// Restart a halted queue empty (bulk recovery, `msc`). On a stopped
     /// controller nothing is rewritten; the next transfer fails the same way.
+    ///
+    /// A requeue with transfers still active and the queue not halted is a
+    /// timeout: the controller never retired them. It counts toward
+    /// `logic::TIMEOUT_STRIKES`, and the last strike stops the controller
+    /// instead of rewriting the queue (review 508 on #168).
     pub fn requeue(&mut self) {
+        let timed_out = self.queue.in_flight() != 0 && !self_halted(&self.queue.page);
+        if !note_outcome(self.queue.ctrl, self.queue.op, timed_out) {
+            return;
+        }
         if self.queue.reset().is_ok() {
             recover_tt(&self.queue, false, matches!(self.pid, Pid::In));
         }

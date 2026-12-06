@@ -805,6 +805,25 @@ pub fn resume<R: OpRegs>(r: &mut R, schedule: Schedule) -> bool {
     r.wait(HALT_TIMEOUT_MS, OP_USBSTS, sts_bit, sts_bit)
 }
 
+/// Consecutive transfer timeouts after which a controller is treated as failed
+/// and stopped (review 508 on #168). A timeout is a transfer the controller
+/// never retired, neither completing it nor halting the queue. One can be a
+/// slow device; three in a row on one controller mean it has stopped
+/// processing its schedules while still reporting itself as running.
+pub const TIMEOUT_STRIKES: u8 = 3;
+
+/// The controller's timeout count after one transfer outcome, and whether
+/// the controller must now be stopped. A timeout adds one. Anything the
+/// controller retired (success, a short packet, a stall or another error)
+/// shows it is still processing, so the count goes back to 0.
+pub const fn strike(prev: u8, timed_out: bool) -> (u8, bool) {
+    if !timed_out {
+        return (0, false);
+    }
+    let next = prev.saturating_add(1);
+    (next, next >= TIMEOUT_STRIKES)
+}
+
 /// Whether a running controller has failed: USBSTS.HSE (host system error,
 /// after which the controller halts itself) or HCHalted set while it should
 /// be running. The driver then stops it and drives nothing more on it.

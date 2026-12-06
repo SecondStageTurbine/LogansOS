@@ -18752,6 +18752,27 @@ fn run_usb_storage_read() -> ! {
         Err(err) => neofs_2c_fail_vfs("usb_storage_write_open_wrong_error", err),
         Ok(_) => fail("reason=usb_storage_write_open_allowed"),
     }
+    // Review 508 on #168: a run of transfer timeouts stops the controller.
+    // Last, since it ends the controller: two timeouts leave it running, the
+    // third stops it and it no longer counts.
+    #[cfg(feature = "neo-test-usb-ehci-hs")]
+    {
+        use crate::drivers::usb::ehci;
+        let after_two = ehci::note_timeout(0) && ehci::note_timeout(0);
+        let running_two = ehci::controllers();
+        let after_three = ehci::note_timeout(0);
+        let running_three = ehci::controllers();
+        serial_println!(
+            "USB_EHCI strikes two={} running={} three={} running={}",
+            after_two,
+            running_two,
+            after_three,
+            running_three
+        );
+        if !after_two || running_two != 1 || after_three || running_three != 0 {
+            fail("reason=ehci_timeout_strikes_did_not_stop_the_controller");
+        }
+    }
     serial_println!(
         "NEO_TEST/1 event=PASS name={} device_index={} blocks={} block_len=512 last_lba=read past_last=refused source={} entries={} hello=match nested=match lfn=match write=refused",
         SCENARIO,
