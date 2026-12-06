@@ -833,3 +833,67 @@ fn the_plan_stays_on_the_screen() {
         assert!(w.plan(off, screen()).items().is_empty(), "{off:?}");
     }
 }
+
+// --- The window plane (`BaseScene::paint_window`) ----------------------------
+
+/// Where the window plane is opaque, it is the window view's own pixels,
+/// byte for byte (title included); where it is transparent, the window view
+/// shows the base there too. A bare base paints the same desktop chrome as
+/// the window view everywhere outside the frame and its light.
+#[test]
+fn the_window_plane_is_the_window_views_frame() {
+    use crate::material::Mode;
+    use crate::scene::{ARTHUR_TITLE, BaseScene};
+    for mode in [Mode::Glass, Mode::ReduceTransparency] {
+        let mut scene = BaseScene::new(1280, 800, 640, 400, mode).unwrap();
+        let (sw, sh) = (1280, 800);
+        let mut window_view = alloc::vec![0u32; sw * sh];
+        scene.paint(&mut window_view, sw, true);
+        let l = scene.layout;
+        let f = l.frame;
+        let mut plane = alloc::vec![0u32; f.w * f.h];
+        scene.paint_window(&mut plane, &l, ARTHUR_TITLE);
+        let (mut opaque, mut clear) = (0, 0);
+        for y in f.y..f.bottom() {
+            for x in f.x..f.right() {
+                let p = plane[(y - f.y) * f.w + (x - f.x)];
+                match p >> 24 {
+                    0xFF => {
+                        opaque += 1;
+                        assert_eq!(
+                            p & 0x00FF_FFFF,
+                            window_view[y * sw + x] & 0x00FF_FFFF,
+                            "{mode:?} at ({x}, {y})"
+                        );
+                    }
+                    0 => clear += 1,
+                    _ => {}
+                }
+            }
+        }
+        // Nearly all of the frame is opaque; only the four rounded corners
+        // are not.
+        assert!(opaque > f.w * f.h - 4 * 12 * 12, "{mode:?}: {opaque}");
+        assert!(clear > 0, "{mode:?}: the corners are cut");
+        // The bare base: the same pixels outside the frame's light; inside
+        // the frame, no window (the client floor is gone).
+        scene.set_bare(true);
+        let mut bare = alloc::vec![0u32; sw * sh];
+        scene.paint(&mut bare, sw, true);
+        let light = l.glow;
+        for y in 0..sh {
+            for x in 0..sw {
+                if !light.contains(x, y) {
+                    assert_eq!(
+                        bare[y * sw + x],
+                        window_view[y * sw + x],
+                        "{mode:?} ({x}, {y})"
+                    );
+                }
+            }
+        }
+        let c = l.client;
+        let mid = (c.y + c.h / 2) * sw + c.x + c.w / 2;
+        assert_ne!(bare[mid], window_view[mid], "{mode:?}: no client floor");
+    }
+}
