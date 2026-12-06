@@ -749,7 +749,7 @@ A batch can be gated on that commit while the batches ahead of it are still runn
   ones the stack will land. So the plan refuses a stack member that changes `.github/` or `scripts/batch-*.sh`: it
   lands first, and the batches behind it are planned afterwards. The plan also refuses a batch whose members get a
   different tier from the stack's `gate-plan` than from `main`'s.
-- **Cost.** Each run still takes its own job slots (12 for a full tier on 4 shards), so the account's limit on
+- **Cost.** Each run still takes its own job slots (12 for a full tier on 8 shards), so the account's limit on
   running jobs sets how many stacked runs make progress at once. A red run near the front voids the most runs: put
   the PRs most likely to pass first.
 
