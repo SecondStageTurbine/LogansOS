@@ -2694,8 +2694,20 @@ mod tick_preempt {
     };
 
     /// Three runnable processes share the BSP; a fair rotation gives each
-    /// one tick (10 ms) in three, so the compute process waits at most two
-    /// other ticks. 30 ms allows one tick of slack.
+    /// one tick (10 ms) in three, so the compute process waits through two
+    /// other slices, about 20 ms, between runs. 30 ms leaves one 10 ms tick of
+    /// slack.
+    ///
+    /// The worker measures the gap with the time-stamp counter, calibrated
+    /// against the monotonic clock over the whole run. It used to read the
+    /// monotonic clock itself, which counts 100 Hz ticks: the same 20 ms wait
+    /// then read as three ticks (last read in tick T, next in tick T+3), so
+    /// the steady state was exactly 30 ms and the budget had no slack. One
+    /// late tick on a slow runner read 40 ms and failed.
+    ///
+    /// Under TCG the TSC follows host time, so a host that stalls the guest
+    /// for more than a tick can still push a gap past 30 ms. That is the
+    /// residual of an emulated clock, not a starved rotation.
     pub const MAX_GAP_NS: u64 = 30_000_000;
 
     fn say(m: &[u8]) {
@@ -2728,23 +2740,36 @@ mod tick_preempt {
         let Ok((_, a)) = worker(1) else { return 10 };
         let Ok((_, b)) = worker(1) else { return 11 };
         let Ok((chan, c)) = worker(2) else { return 12 };
-        let mut result = [0u8; 16];
+        let mut result = [0u8; 24];
         let got = sys_recv(chan, &mut result);
         let _ = sys_kill(a);
         let _ = sys_kill(b);
         let _ = sys_wait(c, 0);
-        if got != 16 {
+        if got != 24 {
             say(b"TICKPRE compute sent no result\n");
             return 13;
         }
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&result[..8]);
-        let worst = u64::from_le_bytes(w);
-        w.copy_from_slice(&result[8..]);
-        let reads = u64::from_le_bytes(w);
+        let field = |i: usize| {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&result[i * 8..i * 8 + 8]);
+            u64::from_le_bytes(w)
+        };
+        let (worst, reads, tsc_khz) = (field(0), field(1), field(2));
         let mut buf = [0u8; 20];
+        if tsc_khz == 0 {
+            // The worker could not calibrate the TSC: no gap it measured
+            // means anything, so this is its own failure, never a pass.
+            say(b"TICKPRE compute tsc calibration degenerate reads=");
+            say(dec(&mut buf, reads));
+            say(b"\n");
+            return 14;
+        }
         say(b"TICKPRE compute worst_gap_us=");
         say(dec(&mut buf, worst / 1000));
+        say(b" limit_us=");
+        say(dec(&mut buf, MAX_GAP_NS / 1000));
+        say(b" tsc_khz=");
+        say(dec(&mut buf, tsc_khz));
         say(b" reads=");
         say(dec(&mut buf, reads));
         say(b"\n");
