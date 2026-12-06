@@ -28,6 +28,7 @@
 //! | M6 | `blur.rs`: `BLUR_MARGIN` = `3 * BLUR_RADIUS - 1` | `the_screen_frost_equals_the_per_frame_blur_everywhere` |
 //! | M7 | `plan`: `if focused == Some(w.id)` becomes `if true` (every window lit) | `composing_the_plan_equals_composing_everything`, `the_plan_starts_at_the_covering_client` |
 //! | M8 | `plan`: the occlusion skip keeps the windows below (`Some(s) if pos < s => continue` dropped) | `the_plan_starts_at_the_covering_client` (only: the extra layers are covered, so the pixels stay right; the skip saves work, it doesn't make the pixels) |
+//! | M9 | `plan`: `let r = r.intersect(&screen);` dropped | `the_plan_stays_on_the_screen` |
 
 extern crate std;
 
@@ -629,6 +630,10 @@ fn the_screen_frost_equals_the_per_frame_blur_everywhere() {
 // (floor). The test's own compositor; the WM's is `compose_layers_xrgb8888`.
 
 const SCREEN: (usize, usize) = (800, 600);
+
+fn screen() -> Rect {
+    Rect::new(0, 0, SCREEN.0, SCREEN.1)
+}
 const BASE: u32 = 0x10_10_10;
 const LIGHT_A: u32 = 128;
 
@@ -739,7 +744,7 @@ fn composing_the_plan_equals_composing_everything() {
         ];
         for r in rects {
             got.iter_mut().for_each(|p| *p = 0xDEAD_BEEF);
-            compose_items(&mut got, w.plan(r).items());
+            compose_items(&mut got, w.plan(r, screen()).items());
             for y in r.y..r.bottom() {
                 for x in r.x..r.right() {
                     let i = y * SCREEN.0 + x;
@@ -765,18 +770,18 @@ fn the_plan_starts_at_the_covering_client() {
     let w = compose_windows();
     // Inside B's client: B's client alone.
     assert_eq!(
-        w.plan(Rect::new(300, 300, 20, 20)).items(),
+        w.plan(Rect::new(300, 300, 20, 20), screen()).items(),
         [(Plane::Client(B), Rect::new(300, 300, 20, 20))]
     );
     // Inside A's client, clear of B's light: A's client alone.
     assert_eq!(
-        w.plan(Rect::new(241, 214, 5, 5)).items(),
+        w.plan(Rect::new(241, 214, 5, 5), screen()).items(),
         [(Plane::Client(A), Rect::new(241, 214, 5, 5))]
     );
     // Inside A's client under B's light: A's client, then the light. B's
     // frost, title and client miss the rect, so they're left out.
     assert_eq!(
-        w.plan(Rect::new(255, 300, 2, 2)).items(),
+        w.plan(Rect::new(255, 300, 2, 2), screen()).items(),
         [
             (Plane::Client(A), Rect::new(255, 300, 2, 2)),
             (Plane::Light(B), Rect::new(255, 300, 2, 2)),
@@ -784,12 +789,47 @@ fn the_plan_starts_at_the_covering_client() {
     );
     // On the desktop: the base alone.
     assert_eq!(
-        w.plan(Rect::new(10, 10, 5, 5)).items(),
+        w.plan(Rect::new(10, 10, 5, 5), screen()).items(),
         [(Plane::Base, Rect::new(10, 10, 5, 5))]
     );
     // The whole screen: every layer, A unlit, bounded by PLAN_MAX.
-    let all = w.plan(Rect::new(0, 0, SCREEN.0, SCREEN.1));
+    let all = w.plan(Rect::new(0, 0, SCREEN.0, SCREEN.1), screen());
     assert_eq!(all.items().len(), 1 + 3 + 4);
     assert!(all.items().len() <= PLAN_MAX);
-    assert!(w.plan(Rect::default()).items().is_empty());
+    assert!(w.plan(Rect::default(), screen()).items().is_empty());
+}
+
+/// Janus, relay 640: the plan is cut to the screen. A rect over the screen's
+/// edge gives entries on the screen only; one wholly off it, or empty, gives
+/// none.
+#[test]
+fn the_plan_stays_on_the_screen() {
+    let w = compose_windows();
+    let edge = w.plan(Rect::new(799, 599, 2, 2), screen());
+    assert_eq!(edge.items(), [(Plane::Base, Rect::new(799, 599, 1, 1))]);
+    // From inside B's client to past the right edge (cut at x 800): the
+    // base to 800; B's light to 614, its frost to 600, its client to 592.
+    // A lies wholly left of x 590, so it gives nothing.
+    let wide = w.plan(Rect::new(590, 300, 400, 1), screen());
+    for &(_, r) in wide.items() {
+        assert!(r.right() <= SCREEN.0 && r.bottom() <= SCREEN.1, "{r:?}");
+    }
+    assert_eq!(
+        wide.items(),
+        [
+            (Plane::Base, Rect::new(590, 300, 210, 1)),
+            (Plane::Light(B), Rect::new(590, 300, 24, 1)),
+            (Plane::Frost(B), Rect::new(590, 300, 10, 1)),
+            (Plane::Client(B), Rect::new(590, 300, 2, 1)),
+        ]
+    );
+    for off in [
+        Rect::new(800, 0, 10, 10),
+        Rect::new(0, 600, 10, 10),
+        Rect::new(900, 900, 5, 5),
+        Rect::new(10, 10, 0, 5),
+        Rect::default(),
+    ] {
+        assert!(w.plan(off, screen()).items().is_empty(), "{off:?}");
+    }
 }
