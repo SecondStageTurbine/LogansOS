@@ -39,6 +39,10 @@ pub enum InferenceError {
     /// CP-66: the admission scheduler withdrew the request (its process is
     /// being torn down); nothing ran.
     Cancelled,
+    /// OT-128 M1: the model's KV reserve is leased to another decode, or the
+    /// request's context is larger than the reserve; nothing ran (`EBUSY`).
+    #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+    Busy,
 }
 
 /// The default inference path: residency-aware placement with LRU eviction
