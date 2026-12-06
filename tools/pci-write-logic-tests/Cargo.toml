@@ -6,3 +6,8 @@ edition = "2024"
 license = "MPL-2.0"
 
 [dependencies]
+
+[features]
+# Declared so the kernel file's `cfg_attr(not(feature = "rtl8125"), ...)` is
+# a known cfg here (the tests mount it by `#[path]`).
+rtl8125 = []
