@@ -16,8 +16,8 @@ use super::model_logic::{self, IoMeta, NodeMeta, TensorMeta};
 #[cfg(feature = "neo-test-ot16-gdn-walker-execution")]
 pub(crate) use super::model_logic::{LayerEntry, LayerKind, LayerSchedule, walk_qwen2_schedule};
 pub use super::model_logic::{
-    ModelConfig, ModelFormatError, NEOM_HEADER_SIZE_V4, NEOM_MAX_FILE_SIZE, NeomDtype, ShapeMeta,
-    neom_total_size_hint, validate_neom,
+    ModelConfig, ModelFormatError, NEOM_HEADER_SIZE_V4, NeomDtype, ShapeMeta,
+    neom_total_size_hint_capped,
 };
 use super::tensor::{self, Tensor, TensorCreateDesc};
 use crate::fs::FileProvenance;
@@ -97,7 +97,10 @@ impl Model {
         provenance: FileProvenance,
         dedup_owner: Option<ProcessId>,
     ) -> Result<Self, ModelError> {
-        let validated = validate_neom(bytes).map_err(ModelError::Format)?;
+        // OT-128 M1d: under the cap every check uses; with
+        // `model-stream-load` off that is 2 GiB, exactly `validate_neom`.
+        let validated = model_logic::validate_neom_capped(bytes, effective_neom_cap())
+            .map_err(ModelError::Format)?;
         let model_config = optional_model_config(bytes, &validated)?;
         // OT-16: resolve the walker's layer-kind schedule at load. validate_neom
         // already rejected a malformed v3 schedule; this re-resolves it (or
@@ -600,6 +603,13 @@ fn share_or_adopt_weight(
     let key = crate::ai::arena::alloc(arc, crate::ai::arena::default_home());
     crate::ai::sharing::publish_dedup_candidate(hash, key);
     Ok((key, id))
+}
+
+/// OT-128 M1d: the `.neom` size cap every check uses: 2 GiB with
+/// `model-stream-load` off (unchanged), the streamed bound with it on
+/// (`model_logic::neom_cap`).
+pub const fn effective_neom_cap() -> usize {
+    model_logic::neom_cap(cfg!(feature = "model-stream-load"))
 }
 
 fn tensor_desc_from_meta(meta: &TensorMeta) -> TensorCreateDesc {

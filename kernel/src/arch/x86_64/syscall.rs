@@ -3607,11 +3607,22 @@ pub(crate) fn model_handle_errnos_for_test(
 fn neom_total_size_hint(file: &OpenFile) -> Result<usize, i64> {
     let mut header = [0u8; model::NEOM_HEADER_SIZE_V4];
     let n = file.read_at_offset(0, &mut header).map_err(vfs_errno)?;
-    model::neom_total_size_hint(&header[..n]).map_err(|_| EINVAL)
+    model::neom_total_size_hint_capped(&header[..n], model::effective_neom_cap())
+        .map_err(|_| EINVAL)
 }
 
 pub(crate) fn read_model_file(file: &OpenFile) -> Result<alloc::vec::Vec<u8>, i64> {
     if let Ok(total_size) = neom_total_size_hint(file) {
+        // OT-128 M1d: with the larger cap, the whole-file staging must fit
+        // the heap or refuse fallibly (an infallible Vec would abort).
+        #[cfg(feature = "model-stream-load")]
+        let mut bytes = {
+            let mut bytes = alloc::vec::Vec::new();
+            bytes.try_reserve_exact(total_size).map_err(|_| ENOMEM)?;
+            bytes.resize(total_size, 0u8);
+            bytes
+        };
+        #[cfg(not(feature = "model-stream-load"))]
         let mut bytes = alloc::vec![0u8; total_size];
         let mut offset = 0usize;
         while offset < total_size {
@@ -3634,9 +3645,11 @@ pub(crate) fn read_model_file(file: &OpenFile) -> Result<alloc::vec::Vec<u8>, i6
             break;
         }
         let next_len = bytes.len().checked_add(n).ok_or(EINVAL)?;
-        if next_len > model::NEOM_MAX_FILE_SIZE {
+        if next_len > model::effective_neom_cap() {
             return Err(EINVAL);
         }
+        #[cfg(feature = "model-stream-load")]
+        bytes.try_reserve(n).map_err(|_| ENOMEM)?;
         bytes.extend_from_slice(&chunk[..n]);
     }
     Ok(bytes)

@@ -358,8 +358,30 @@ impl Range {
     }
 }
 
+#[allow(dead_code)] // host tests; the kernel validates under `neom_cap` (M1d)
 pub fn validate_neom(bytes: &[u8]) -> Result<ValidatedNeom, ModelFormatError> {
     validate_neom_with(bytes, bytes.len() as u64, NEOM_MAX_FILE_SIZE, false)
+}
+
+/// OT-128 M1d: the bound a streamed model load (`model-stream-load`) admits
+/// in place of the 2 GiB cap; no real model reaches it.
+pub const NEOM_STREAMED_MAX_FILE_SIZE: usize = 64 * 1024 * 1024 * 1024;
+
+/// OT-128 M1d: the `.neom` size cap in force. With the streamed load off it is
+/// exactly [`NEOM_MAX_FILE_SIZE`] (2 GiB), as before; on, a model's size is
+/// bounded by the memory its blocks need, and this only rejects nonsense. The
+/// kernel passes `cfg!(feature = "model-stream-load")`; the host tests pin both.
+pub const fn neom_cap(streamed_load: bool) -> usize {
+    if streamed_load {
+        NEOM_STREAMED_MAX_FILE_SIZE
+    } else {
+        NEOM_MAX_FILE_SIZE
+    }
+}
+
+/// [`validate_neom`] under `cap` ([`neom_cap`]).
+pub fn validate_neom_capped(bytes: &[u8], cap: usize) -> Result<ValidatedNeom, ModelFormatError> {
+    validate_neom_with(bytes, bytes.len() as u64, cap, false)
 }
 
 /// OT-128 M1c: validate a `.neom` from its header and tables alone, for the
@@ -1078,7 +1100,13 @@ fn checked_config_usize(value: u64) -> Result<usize, ModelFormatError> {
 /// Reads the declared file size from a complete `.neom` header without
 /// requiring the full model bytes. The syscall loader uses this to allocate
 /// once before reading large models.
+#[allow(dead_code)] // host tests; the kernel checks under `neom_cap` (M1d)
 pub fn neom_total_size_hint(header: &[u8]) -> Result<usize, ModelFormatError> {
+    neom_total_size_hint_capped(header, NEOM_MAX_FILE_SIZE)
+}
+
+/// [`neom_total_size_hint`] under `cap` ([`neom_cap`]).
+pub fn neom_total_size_hint_capped(header: &[u8], cap: usize) -> Result<usize, ModelFormatError> {
     if header.len() < NEOM_HEADER_SIZE_V1 {
         return Err(ModelFormatError::InvalidHeader);
     }
@@ -1106,7 +1134,7 @@ pub fn neom_total_size_hint(header: &[u8]) -> Result<usize, ModelFormatError> {
     }
     let total_size =
         usize::try_from(read_u64(header, 88)?).map_err(|_| ModelFormatError::InvalidHeader)?;
-    if total_size < header_size || total_size > NEOM_MAX_FILE_SIZE {
+    if total_size < header_size || total_size > cap {
         return Err(ModelFormatError::InvalidHeader);
     }
     Ok(total_size)

@@ -15646,6 +15646,32 @@ fn run_model_stream_load() -> ! {
     model_stream_load_scenario::run()
 }
 
+/// Why [`harness_read_model`] stopped.
+#[allow(dead_code)] // the model-loading scenarios
+enum HarnessReadError {
+    Read,
+    TooLarge,
+}
+
+/// OT-128 M1d: the harness's whole-file `.neom` read, shared by every
+/// model-loading scenario, bounded by the cap every load uses
+/// (`effective_neom_cap`: 2 GiB with `model-stream-load` off, as before).
+#[allow(dead_code)] // the model-loading scenarios
+fn harness_read_model(file: &crate::fs::OpenFile) -> Result<alloc::vec::Vec<u8>, HarnessReadError> {
+    let mut bytes = alloc::vec::Vec::new();
+    let mut chunk = alloc::vec![0u8; 4096];
+    loop {
+        let n = file.read(&mut chunk).map_err(|_| HarnessReadError::Read)?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len().saturating_add(n) > crate::ai::model::effective_neom_cap() {
+            return Err(HarnessReadError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+}
+
 /// Exhaust the buddy by allocating frames in a loop. Verifies
 /// `allocate_frame()` returns `None` on OOM rather than panicking
 /// (Bible Article 15.3 anti-regression). Then frees the exhaustion
@@ -16242,7 +16268,7 @@ fn run_accel_sim_forward_equiv() -> ! {
     use alloc::vec::Vec;
 
     use crate::ai::exec;
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::tensor::{Dtype, Tensor, TensorCreateDesc};
     use crate::drivers::accel::{self, AccelDispatchKind, AccelMemoryKind};
     use crate::fs::{FileRights, OPEN_ROOT_TEMPORARY};
@@ -16280,21 +16306,11 @@ fn run_accel_sim_forward_equiv() -> ! {
         Err(_) => fail("reason=accel_sim_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=accel_sim_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=accel_sim_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=accel_sim_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=accel_sim_model_too_large"),
+    };
     drop(file);
     let model = match Model::from_neom_bytes(&bytes, provenance, None) {
         Ok(model) => model,
@@ -16377,7 +16393,7 @@ fn run_accel_placement_residency() -> ! {
     use alloc::vec::Vec;
 
     use crate::ai::exec;
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::tensor::{Device, Dtype, Tensor, TensorCreateDesc, tensor_migrate};
     use crate::drivers::accel;
     use crate::fs::{FileRights, OPEN_ROOT_TEMPORARY};
@@ -16406,21 +16422,11 @@ fn run_accel_placement_residency() -> ! {
         Err(_) => fail("reason=placement_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=placement_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=placement_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=placement_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=placement_model_too_large"),
+    };
     drop(file);
     let model = match Model::from_neom_bytes(&bytes, provenance, None) {
         Ok(model) => model,
@@ -16555,7 +16561,7 @@ fn run_accel_evict_pressure() -> ! {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::tensor::{Device, Dtype, Tensor, TensorCreateDesc, tensor_migrate};
     use crate::ai::{evict, exec};
     use crate::drivers::accel::{self, accounting};
@@ -16595,21 +16601,11 @@ fn run_accel_evict_pressure() -> ! {
         Err(_) => fail("reason=evict_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=evict_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=evict_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=evict_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=evict_model_too_large"),
+    };
     drop(file);
     let model = match Model::from_neom_bytes(&bytes, provenance, None) {
         Ok(model) => model,
@@ -16748,7 +16744,7 @@ fn run_accel_residency_retain() -> ! {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::tensor::{Device, Dtype, Tensor, TensorCreateDesc, tensor_migrate};
     use crate::ai::{evict, exec};
     use crate::drivers::accel::{self, accounting};
@@ -16786,21 +16782,11 @@ fn run_accel_residency_retain() -> ! {
         Err(_) => fail("reason=retain_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=retain_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=retain_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=retain_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=retain_model_too_large"),
+    };
     drop(file);
     let model = match Model::from_neom_bytes(&bytes, provenance, None) {
         Ok(model) => model,
@@ -16965,7 +16951,7 @@ fn run_accel_residency_demote() -> ! {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::tensor::{Device, Dtype, Tensor, TensorCreateDesc, tensor_migrate};
     use crate::ai::{evict, exec};
     use crate::drivers::accel::{self, accounting};
@@ -16999,21 +16985,11 @@ fn run_accel_residency_demote() -> ! {
         Err(_) => fail("reason=demote_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=demote_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=demote_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=demote_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=demote_model_too_large"),
+    };
     drop(file);
     let model = match Model::from_neom_bytes(&bytes, provenance, None) {
         Ok(model) => model,
@@ -17806,7 +17782,7 @@ fn run_accel_model_residency() -> ! {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::residency_daemon as daemon;
     use crate::ai::tensor::{Device, Dtype, Tensor, TensorCreateDesc, tensor_migrate};
     use crate::ai::{arena, exec, reservation};
@@ -17851,21 +17827,11 @@ fn run_accel_model_residency() -> ! {
         Err(_) => fail("reason=mres_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = alloc::vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=mres_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=mres_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=mres_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=mres_model_too_large"),
+    };
     // BUILD-O2: the DEFAULT dedup-enabled load — the path production
     // actually uses (sys_model_load passes Some(pid)). Since the dedup
     // candidacy is slot-keyed (ADR-044), registration pins nothing and the
@@ -18228,7 +18194,7 @@ fn run_accel_dedup_movement() -> ! {
     use alloc::vec::Vec;
     use core::sync::atomic::Ordering;
 
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::reservation::{self, MigrateOutcome};
     use crate::ai::tensor::{Device, Dtype, Tensor, TensorCreateDesc};
     use crate::ai::{arena, exec, sharing};
@@ -18270,21 +18236,11 @@ fn run_accel_dedup_movement() -> ! {
         Err(_) => fail("reason=dmov_model_open_failed"),
     };
     let prov_a = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = alloc::vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=dmov_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=dmov_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=dmov_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=dmov_model_too_large"),
+    };
 
     let device = Device::Accel(1);
 
@@ -21811,7 +21767,7 @@ fn run_accel_residency_daemon() -> ! {
     use alloc::vec::Vec;
     use core::sync::atomic::Ordering;
 
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::ai::reservation::{self, MigrateOutcome};
     use crate::ai::residency_daemon as daemon;
     use crate::ai::tensor::{Device, Dtype, Tensor, TensorCreateDesc, tensor_migrate};
@@ -21852,21 +21808,11 @@ fn run_accel_residency_daemon() -> ! {
         Err(_) => fail("reason=daemon_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = alloc::vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=daemon_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=daemon_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=daemon_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=daemon_model_too_large"),
+    };
     drop(file);
     let model = match Model::from_neom_bytes(&bytes, provenance, None) {
         Ok(model) => model,
@@ -27730,7 +27676,7 @@ fn virtio_accel_load_valid_mlp_model() -> crate::ai::model::Model {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::ai::model::{Model, NEOM_MAX_FILE_SIZE};
+    use crate::ai::model::Model;
     use crate::fs::{FileRights, OPEN_ROOT_TEMPORARY};
 
     if crate::fs::mount_neofs_from_device0_readonly().is_err() {
@@ -27745,21 +27691,11 @@ fn virtio_accel_load_valid_mlp_model() -> crate::ai::model::Model {
         Err(_) => fail("reason=virtio_accel_model_open_failed"),
     };
     let provenance = file.provenance_snapshot();
-    let mut bytes = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(n) => n,
-            Err(_) => fail("reason=virtio_accel_model_read_failed"),
-        };
-        if n == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(n) > NEOM_MAX_FILE_SIZE {
-            fail("reason=virtio_accel_model_too_large");
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    let bytes = match harness_read_model(&file) {
+        Ok(bytes) => bytes,
+        Err(HarnessReadError::Read) => fail("reason=virtio_accel_model_read_failed"),
+        Err(HarnessReadError::TooLarge) => fail("reason=virtio_accel_model_too_large"),
+    };
     drop(file);
     match Model::from_neom_bytes(&bytes, provenance, None) {
         Ok(model) => model,

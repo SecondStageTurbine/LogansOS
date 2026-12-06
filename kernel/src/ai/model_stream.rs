@@ -47,13 +47,6 @@ pub const MODEL_LOAD_FLOOR: BlockFloor = BlockFloor {
     count: 8,
 };
 
-/// The format cap the streamed load checks against: a bound no real model
-/// reaches (64 GiB). M1d routes every other `.neom` size check through the same
-/// switch; with `model-stream-load` off the whole-file path keeps its 2 GiB.
-pub const fn effective_neom_cap() -> usize {
-    64 * 1024 * 1024 * 1024
-}
-
 /// The outcome of a streamed load.
 pub enum Streamed {
     Loaded(alloc::boxed::Box<Model>),
@@ -103,7 +96,7 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
         Err(VfsError::Unsupported) => return Streamed::NotStreamable,
         Err(e) => return Streamed::Refused(vfs_errno(e)),
     };
-    let cap = effective_neom_cap();
+    let cap = crate::ai::model::effective_neom_cap();
 
     // The header, then the tables before the weight blob.
     let header_len = core::cmp::min(len, NEOM_HEADER_SIZE_V4 as u64) as usize;
