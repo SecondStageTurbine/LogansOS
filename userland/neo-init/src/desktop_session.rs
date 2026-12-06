@@ -568,10 +568,18 @@ impl Scene {
             client: front_client,
             frame: front_frame,
             spine: r(layout.spine),
-            title: if window_fixed || !front_is_arthur {
+            title: if window_fixed {
                 Rect::default()
-            } else {
+            } else if front_is_arthur {
                 r(layout.title_band())
+            } else {
+                // A1b step 3: any focused window moves by its title band.
+                Rect::new(
+                    front_frame.x,
+                    front_frame.y,
+                    front_frame.w,
+                    neo_atrium::layout::TITLE_H,
+                )
             },
             arthur_focused: !*escaped,
             activator: (!*escaped).then_some(arthur),
@@ -624,10 +632,16 @@ impl Scene {
         let keep = matches!(press, Some(pointer::Action::Move(..)));
         let outline = match pointer_state.drag() {
             _ if keep => self.outline,
-            Some(pointer::Drag::Move(dx, dy)) if (dx, dy) != (0, 0) => {
+            Some(pointer::Drag::Move(dx, dy)) if (dx, dy) != (0, 0) && front_is_arthur => {
                 let f = layout.frame;
                 let (x, y) = layout.clamp_frame(f.x as i64 + dx as i64, f.y as i64 + dy as i64);
                 Some(Rect::new(x, y, f.w, f.h))
+            }
+            // A1b step 3: another client's window, clamped as the window set
+            // clamps its move (the frame and its light in the work area).
+            #[cfg(feature = "atrium-windows")]
+            Some(pointer::Drag::Move(dx, dy)) if (dx, dy) != (0, 0) => {
+                Some(self.wins.moved_frame(front_frame, dx, dy))
             }
             #[cfg(feature = "desktop-resize")]
             Some(pointer::Drag::Resize(edges, dx, dy)) if (dx, dy) != (0, 0) => {
@@ -742,6 +756,12 @@ impl Scene {
     /// both with the drag outline erased.
     #[cfg(feature = "desktop-pointer")]
     fn move_window(&mut self, dx: i32, dy: i32) -> Result<(), i32> {
+        // A1b step 3: the focused window moves, whichever it is.
+        #[cfg(feature = "atrium-windows")]
+        if !self.win_focused_is_arthur() {
+            let outline = self.outline.take().unwrap_or_default();
+            return self.win_move_focused(dx, dy, outline);
+        }
         #[cfg(feature = "desktop-session-boot-test")]
         let started = drag_perf::now();
         let l = self.chrome.layout;
@@ -752,6 +772,16 @@ impl Scene {
         if moved {
             self.geo = geometry(&self.chrome);
             damage = damage.union(&self.repaint_reframed(old));
+        }
+        // A1b: Arthur's window in the set follows his layout's frame; the old
+        // and the new place are presented apart.
+        #[cfg(feature = "atrium-windows")]
+        if moved {
+            if !damage.is_empty() {
+                self.present(true, damage).map_err(|c| 100 + c)?;
+            }
+            damage = Rect::default();
+            self.win_arthur_reframed().map_err(|c| 100 + c)?;
         }
         if !damage.is_empty() {
             self.present(true, damage).map_err(|c| 100 + c)?;
@@ -874,6 +904,9 @@ impl Scene {
         let c = self.geo.client;
         damage = damage.union(&self.take_client(client, Rect::new(0, 0, c.w, c.h)));
         self.present(true, damage).map_err(|c| Fault::Wm(100 + c))?;
+        // A1b: Arthur's window in the set takes the resized frame.
+        #[cfg(feature = "atrium-windows")]
+        self.win_arthur_reframed().map_err(Fault::Wm)?;
         #[cfg(feature = "desktop-workfield")]
         workfield::sync(self).map_err(Fault::Wm)?;
         resize::log_applied(self, from, pending.serial, old, client);
@@ -8640,8 +8673,17 @@ mod home {
                     // with them (repainted with the view).
                     #[cfg(feature = "atrium-apps")]
                     scene.chrome.reset_app_chips();
+                    // A1b: the session's windows are gone; each one's place
+                    // (wherever it was moved) is repainted with Home, not
+                    // only the regions Home itself repaints.
+                    #[cfg(feature = "atrium-windows")]
+                    let gone = scene.win_clear_all();
                     scene.show_home(true, false);
                     scene.view_transition(Kind::Close, false)?;
+                    #[cfg(feature = "atrium-windows")]
+                    for r in gone.iter().filter(|r| !r.is_empty()) {
+                        scene.present(false, *r).map_err(|c| 100 + c)?;
+                    }
                     #[cfg(feature = "desktop-session-boot-test")]
                     log_stale(scene, b"home");
                     #[cfg(feature = "desktop-session-boot-test")]
@@ -11818,6 +11860,8 @@ mod wins {
 
     pub(super) struct Wins {
         pub(super) set: Windows,
+        /// The work area the set keeps every frame in.
+        area: neo_atrium::Rect,
         /// Each client's window id, while it has one.
         ids: [Option<Id>; MAX_CLIENTS],
         /// Each window's frame plane and the frame it was painted for.
@@ -11832,6 +11876,7 @@ mod wins {
         pub(super) fn new(area: neo_atrium::Rect) -> Self {
             Wins {
                 set: Windows::new(area),
+                area,
                 ids: [None; MAX_CLIENTS],
                 frames: [const { None }; MAX_CLIENTS],
                 copies: [const { None }; MAX_CLIENTS],
@@ -12156,6 +12201,24 @@ mod wins {
     }
 
     impl Wins {
+        /// Where a drag of `(dx, dy)` puts `frame`: kept, with its light, in
+        /// the work area, as `Windows::move_to` keeps it.
+        pub(super) fn moved_frame(&self, frame: Rect, dx: i32, dy: i32) -> Rect {
+            let area = self.set_area();
+            let g = neo_atrium::layout::GLOW as i64;
+            let lo_x = area.x as i64 + g;
+            let lo_y = area.y as i64 + g;
+            let hi_x = (area.right() as i64 - g - frame.w as i64).max(lo_x);
+            let hi_y = (area.bottom() as i64 - g - frame.h as i64).max(lo_y);
+            let x = (frame.x as i64 + dx as i64).clamp(lo_x, hi_x) as usize;
+            let y = (frame.y as i64 + dy as i64).clamp(lo_y, hi_y) as usize;
+            Rect::new(x, y, frame.w, frame.h)
+        }
+
+        fn set_area(&self) -> neo_atrium::Rect {
+            self.area
+        }
+
         /// The pointer's view of the windows (§2.5): the focused window's
         /// client rect and frame, whether it is Arthur's, and the other shown
         /// windows' frames, top first, with their client index. `fallback`
@@ -12183,6 +12246,86 @@ mod wins {
     }
 
     impl Scene {
+        /// The session ended: every window leaves the set (frozen or not),
+        /// its planes go, and the places they held (with their lights) are
+        /// returned for the caller to repaint.
+        pub(super) fn win_clear_all(&mut self) -> [Rect; MAX_CLIENTS] {
+            let mut gone = [Rect::default(); MAX_CLIENTS];
+            for (index, slot) in gone.iter_mut().enumerate() {
+                let Some(id) = self.wins.ids[index].take() else {
+                    continue;
+                };
+                if let Some(w) = self.wins.set.get(id) {
+                    *slot = wm_rect(neo_atrium::windows::glow_rect(&w.frame));
+                }
+                let _ = self.wins.set.remove(id);
+                self.wins.frames[index] = None;
+            }
+            self.wins.light = None;
+            gone
+        }
+
+        /// Whether the focused window is Arthur's (or none is focused).
+        pub(super) fn win_focused_is_arthur(&self) -> bool {
+            self.wins
+                .set
+                .focused()
+                .is_none_or(|id| id.client == super::ARTHUR)
+        }
+
+        /// Step 3: the focused (non-Arthur) window's title-band drag released
+        /// `(dx, dy)` from its press: moved in the set (clamped there), its
+        /// frame repainted at the new place, and the old and the new place
+        /// presented apart, with the outline erased.
+        pub(super) fn win_move_focused(
+            &mut self,
+            dx: i32,
+            dy: i32,
+            outline: Rect,
+        ) -> Result<(), i32> {
+            let Some(id) = self.wins.set.focused() else {
+                return Ok(());
+            };
+            let Some(w) = self.wins.set.get(id).copied() else {
+                return Ok(());
+            };
+            let x = (w.frame.x as i64 + dx as i64).max(0) as usize;
+            let y = (w.frame.y as i64 + dy as i64).max(0) as usize;
+            let Ok((damage, frame)) = self.wins.set.move_to(id, x, y) else {
+                return Ok(());
+            };
+            if frame != w.frame {
+                self.win_paint_frame(id.client).map_err(|c| 100 + c)?;
+                self.win_light().map_err(|c| 100 + c)?;
+            }
+            if !outline.is_empty() {
+                self.present(true, outline).map_err(|c| 100 + c)?;
+            }
+            self.win_present(damage).map_err(|c| 100 + c)?;
+            // After the present: a capture keyed on the line sees the move.
+            if frame != w.frame {
+                log_moved(id.client, frame);
+            }
+            Ok(())
+        }
+
+        /// Arthur's own move or resize: his window in the set takes his
+        /// layout's frame, its plane is repainted, and the change presented.
+        pub(super) fn win_arthur_reframed(&mut self) -> Result<(), i32> {
+            let Some(id) = self.wins.id(super::ARTHUR) else {
+                return Ok(());
+            };
+            let frame = self.chrome.layout.frame;
+            let Ok(damage) = self.wins.set.set_frame(id, frame) else {
+                return Ok(());
+            };
+            self.win_paint_frame(super::ARTHUR)?;
+            self.win_light()?;
+            self.win_present(damage)?;
+            log_moved(super::ARTHUR, frame);
+            Ok(())
+        }
+
         /// Whether client `index`'s window is on screen (not minimised, not
         /// gone).
         pub(super) fn win_shown(&self, index: usize) -> bool {
@@ -12191,6 +12334,22 @@ mod wins {
                 .and_then(|id| self.wins.set.get(id))
                 .is_some_and(|w| w.state == State::Shown)
         }
+    }
+
+    fn log_moved(index: usize, f: neo_atrium::Rect) {
+        Line::new()
+            .s(b"DESKTOP windows moved client=")
+            .n(index as u64)
+            .s(b" frame=")
+            .n(f.x as u64)
+            .s(b",")
+            .n(f.y as u64)
+            .s(b",")
+            .n(f.w as u64)
+            .s(b",")
+            .n(f.h as u64)
+            .s(b"\n")
+            .emit();
     }
 
     fn log(index: usize, what: &[u8], n: u64) {

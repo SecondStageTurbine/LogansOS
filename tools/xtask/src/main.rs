@@ -282,6 +282,9 @@ const DESKTOP_CLOCK_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_clock_boot
 const DESKTOP_APPS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_boot.ppm";
 /// OT-88 A1b: Arthur's window and the probe app's, both on screen.
 const DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_two_boot.ppm";
+const DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_move_boot.ppm";
+/// The same scenario's end (Home back), not checked beyond its presence.
+const DESKTOP_WINDOWS_MOVE_BOOT_END_REL: &str = "target/neo-test/desktop_windows_move_boot_end.ppm";
 const DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_windows_raise_boot.ppm";
 /// OT-61 L5: the end view (Home, after Arthur's second line) and the capture
@@ -1262,6 +1265,37 @@ const DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"PROBEAPP key code=4 count=1", &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
+/// OT-88 A1b step 3 (THINK §3.5): each window moves by its title band, and
+/// two windows end side by side. From the screen's centre (960, 540), with
+/// the probe app's frame at (706, 369, 656, 442) on top of Arthur's
+/// (674, 337, 656, 442):
+/// 1. Up 158 to (960, 382), the probe's title band; a drag right 496 moves
+///    it to x 1202.
+/// 2. Left 100, up 20, left 250 to (1106, 362): Arthur's title band (y 337..
+///    371), clear of the probe's frame (now x 1202..); a click raises Arthur.
+/// 3. A drag left 500 from there moves Arthur to x 174: Arthur 174..830 and
+///    the probe 1202..1858, apart. Captured there.
+const DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[0x14, 0x1c, 0x03, 0x10, 0x10, 0x10, 0x10, 0x04],
+    ),
+    step(
+        b"DESKTOP windows moved client=1 frame=1202,369",
+        &[0x0b, 0x0b, 0x17, 0x17, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[0x03, 0x17, 0x17, 0x17, 0x17, 0x04],
+    ),
+    step(b"DESKTOP windows moved client=0 frame=174,337", b"again\n"),
+];
 const DESKTOP_APPS_GRAB_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1456,7 +1490,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 65] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 66] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1636,6 +1670,21 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 65] = [
         DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL,
         b"a",
     ),
+    // Captured when Arthur's move is presented (step 6), before the line
+    // that ends the session.
+    DesktopScenario {
+        captures: &[(
+            6,
+            b"DESKTOP windows moved client=0 frame=174,337",
+            DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_move_boot",
+            DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_MOVE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
     desktop(
         "desktop_apps_fault_boot",
         DESKTOP_APPS_FAULT_BOOT_HID_STEPS,
@@ -5031,6 +5080,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 3: each window moves by its title band.
+        name: "desktop_windows_move_boot",
+        feature: "neo-test-desktop-windows-move-boot",
+        user_feature: Some("desktop-windows-move-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10221,7 +10278,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             vec!["atrium-apps", "desktop-home-boot-test", "desktop-park"]
         }
         // OT-88 A1b: the same WM with every shown window on screen.
-        Some("desktop-windows-two-boot-test") | Some("desktop-windows-raise-boot-test") => {
+        Some("desktop-windows-two-boot-test")
+        | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test") => {
             vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
         }
         // A3p CP-61: parked, with the park witness (its oracle reads the
@@ -10408,6 +10467,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-apps-boot-test")
         | Some("desktop-windows-two-boot-test")
         | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
         | Some("desktop-drag-cross-boot-test")
         | Some("desktop-drag-cross-control-boot-test") => vec!["probe-app"],
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
@@ -10606,6 +10666,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-apps-boot-test")
         | Some("desktop-windows-two-boot-test")
         | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
         | Some("desktop-apps-fault-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
@@ -24745,6 +24806,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_windows_raise_boot" {
         windows_raise_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_windows_move_boot" {
+        windows_move_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
         let ended = if fault {
@@ -31459,6 +31523,29 @@ fn check_arthur_boot_module_serial(
         )?;
     }
     Ok(())
+}
+
+/// OT-88 A1b step 3 `desktop_windows_move_boot` (THINK §3.5): the probe
+/// app's window moves by its title band, Arthur's is raised by a click and
+/// moves by his, and they end apart. Every frame is the geometry's (the
+/// scenario's comment). The capture holds both windows whole: Arthur's frame
+/// at x 174..830 and the probe's at 1202..1858.
+fn windows_move_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows moved client=1 frame=1202,369,656,442",
+            "DESKTOP windows click client=0",
+            "DESKTOP apps front client=0 via=click",
+            "DESKTOP windows moved client=0 frame=174,337,656,442",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 3: each window moves by its title band; the two end apart",
+    )?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL)
 }
 
 /// OT-88 A1b `desktop_windows_raise_boot` (THINK §7: "a click on the
