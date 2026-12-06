@@ -104,3 +104,53 @@ pub const fn heap_size_bytes_for_source(
         tier
     }
 }
+
+/// OT-128 M1e: with the streamed model load (`model-stream-load`) a model's
+/// weights never pass through the heap: each tensor is read straight into its
+/// own buddy block. A tier then needs only what it has always kept beside the
+/// staged model (the KV cache, forward scratch and the rest of the kernel
+/// heap):
+/// - 0.5B: 944 - 639 = 305 MiB (the boot-module tier);
+/// - Qwen3.5-0.8B: 1024 - 692 = 332 MiB (the 725,171,456-byte model);
+/// - 1.5B: 1792 - 1065 = 727 MiB (the ~1.04 GiB model the tier was sized for);
+/// - 3B: 2816 - 2002 = 814 MiB (the measured 2,099,030,016-byte model).
+pub const HEAP_SIZE_STREAMED_05B: usize = HEAP_SIZE_REAL_BRAIN_05B_BOOT_MODULE;
+pub const HEAP_SIZE_STREAMED_QWEN35: usize = (1024 - 692) * 1024 * 1024;
+pub const HEAP_SIZE_STREAMED_15B: usize = (1792 - 1065) * 1024 * 1024;
+pub const HEAP_SIZE_STREAMED_3B: usize = (2816 - 2002) * 1024 * 1024;
+
+/// OT-128 M1e: the heap budget with the streamed load on or off. Off
+/// (`streamed_load == false`) it is exactly [`heap_size_bytes_for_source`]
+/// for every source and tier (the kill-switch). On, each model tier is its
+/// working set; the default heap is unchanged. A whole-file load that still
+/// stages a model must fit this heap or refuse fallibly (M1d).
+pub const fn heap_size_bytes_for_load(
+    streamed_load: bool,
+    model_from_boot_module: bool,
+    real_brain_boot: bool,
+    real_brain_boot_15b: bool,
+    real_brain_boot_3b: bool,
+    real_brain_boot_qwen35: bool,
+) -> usize {
+    let tier = heap_size_bytes_for_source(
+        model_from_boot_module,
+        real_brain_boot,
+        real_brain_boot_15b,
+        real_brain_boot_3b,
+        real_brain_boot_qwen35,
+    );
+    if !streamed_load {
+        return tier;
+    }
+    if real_brain_boot_3b {
+        HEAP_SIZE_STREAMED_3B
+    } else if real_brain_boot_15b {
+        HEAP_SIZE_STREAMED_15B
+    } else if real_brain_boot_qwen35 {
+        HEAP_SIZE_STREAMED_QWEN35
+    } else if real_brain_boot {
+        HEAP_SIZE_STREAMED_05B
+    } else {
+        tier
+    }
+}

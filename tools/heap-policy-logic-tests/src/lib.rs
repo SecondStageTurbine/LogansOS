@@ -19,8 +19,74 @@ mod tests {
     use super::heap_policy::{
         HEAP_SIZE_DEFAULT, HEAP_SIZE_REAL_BRAIN_3B, HEAP_SIZE_REAL_BRAIN_05B,
         HEAP_SIZE_REAL_BRAIN_05B_BOOT_MODULE, HEAP_SIZE_REAL_BRAIN_15B,
-        HEAP_SIZE_REAL_BRAIN_QWEN35, heap_size_bytes, heap_size_bytes_for_source,
+        HEAP_SIZE_REAL_BRAIN_QWEN35, HEAP_SIZE_STREAMED_3B, HEAP_SIZE_STREAMED_05B,
+        HEAP_SIZE_STREAMED_15B, HEAP_SIZE_STREAMED_QWEN35, heap_size_bytes,
+        heap_size_bytes_for_load, heap_size_bytes_for_source,
     };
+
+    /// OT-128 M1e kill-switch: with the streamed load off, the budget is
+    /// exactly `heap_size_bytes_for_source` for every source and tier (all 32
+    /// combinations).
+    #[test]
+    fn streamed_load_off_is_the_previous_budget_for_every_combination() {
+        for bits in 0u32..32 {
+            let b = |i: u32| bits & (1 << i) != 0;
+            assert_eq!(
+                heap_size_bytes_for_load(false, b(0), b(1), b(2), b(3), b(4)),
+                heap_size_bytes_for_source(b(0), b(1), b(2), b(3), b(4)),
+                "bits={bits:05b}"
+            );
+        }
+    }
+
+    /// With it on, each model tier is its working set (the tier minus the
+    /// model it was sized to stage), whatever the source; the default heap
+    /// and the tier order are unchanged, and no tier grows.
+    #[test]
+    fn streamed_load_on_keeps_only_the_working_set() {
+        let mib = 1024 * 1024;
+        assert_eq!(HEAP_SIZE_STREAMED_05B, 305 * mib);
+        assert_eq!(HEAP_SIZE_STREAMED_QWEN35, 332 * mib);
+        assert_eq!(HEAP_SIZE_STREAMED_15B, 727 * mib);
+        assert_eq!(HEAP_SIZE_STREAMED_3B, 814 * mib);
+        for src in [false, true] {
+            assert_eq!(
+                heap_size_bytes_for_load(true, src, false, false, false, false),
+                HEAP_SIZE_DEFAULT
+            );
+            assert_eq!(
+                heap_size_bytes_for_load(true, src, true, false, false, false),
+                HEAP_SIZE_STREAMED_05B
+            );
+            assert_eq!(
+                heap_size_bytes_for_load(true, src, true, false, false, true),
+                HEAP_SIZE_STREAMED_QWEN35
+            );
+            assert_eq!(
+                heap_size_bytes_for_load(true, src, true, true, false, true),
+                HEAP_SIZE_STREAMED_15B
+            );
+            assert_eq!(
+                heap_size_bytes_for_load(true, src, true, true, true, true),
+                HEAP_SIZE_STREAMED_3B
+            );
+        }
+        for bits in 0u32..32 {
+            let b = |i: u32| bits & (1 << i) != 0;
+            assert!(
+                heap_size_bytes_for_load(true, b(0), b(1), b(2), b(3), b(4))
+                    <= heap_size_bytes_for_source(b(0), b(1), b(2), b(3), b(4)),
+                "bits={bits:05b}"
+            );
+        }
+        // The tier order is unchanged (a compile-time fact, checked here so a
+        // retuned constant can't silently reorder the tiers).
+        const _: () = assert!(
+            HEAP_SIZE_STREAMED_05B < HEAP_SIZE_STREAMED_QWEN35
+                && HEAP_SIZE_STREAMED_QWEN35 < HEAP_SIZE_STREAMED_15B
+                && HEAP_SIZE_STREAMED_15B < HEAP_SIZE_STREAMED_3B
+        );
+    }
 
     /// Kill-switch (Rule 1): with the 1.5B budget OFF (and 3B OFF), the heap size
     /// equals the previous layer's value bit-for-bit — 944 MiB under the 0.5B
