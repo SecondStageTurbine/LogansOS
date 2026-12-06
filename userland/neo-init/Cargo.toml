@@ -250,6 +250,11 @@ atrium-app-icons-boot-test = ["atrium-app-icons", "desktop-home-boot-test"]
 # NEOCRED1 (login-core). Without `.system/`, or read-only (Try): straight to
 # Home. Off = today's boot to Home exactly (the kill-switch).
 login = ["desktop-intro", "dep:login-core"]
+# OT-127 I1a: Super+G (the kernel's `sak-grants` chord, latch bit 0x20) asks
+# for What Arthur holds. The WM latches the request at every take of the SAK
+# bits, drops it under the lock, and serves it at the session loop's next turn
+# with nothing owed to Arthur. Off = today's WM exactly.
+sak-grants = ["desktop-home"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]
