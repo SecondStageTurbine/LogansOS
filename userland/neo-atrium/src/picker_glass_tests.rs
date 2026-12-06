@@ -369,6 +369,99 @@ fn moving_or_toggling_changes_only_the_panel() {
     }
 }
 
+/// Jarvis 615 item 5: a client whose window covers the whole screen paints
+/// a hostile picture (stripes, and white blocks like a fake panel's rows).
+/// The WM paints the picker from its own base, so the frame, panel and halo
+/// included, equals the frame of a session with no client at all. The
+/// discriminator: had the composed frame been passed instead, the panel
+/// would differ.
+#[test]
+fn a_full_screen_client_never_reaches_the_frame() {
+    let base: Vec<u32> = (0..SCREEN.w * SCREEN.h)
+        .map(|i| 0x0010_1828 + ((i % SCREEN.w) as u32 & 0x0F))
+        .collect();
+    let client = Rect::new(0, 0, SCREEN.w, SCREEN.h);
+    let composed: Vec<u32> = (0..SCREEN.w * SCREEN.h)
+        .map(|i| {
+            let (x, y) = (i % SCREEN.w, i / SCREEN.w);
+            if !client.contains(x, y) {
+                base[i]
+            } else if (y / 40) % 2 == 0 && x % 300 < 240 {
+                0x00FF_FFFF
+            } else if x % 3 == 0 {
+                0x00FF_00FF
+            } else {
+                0x0000_0000
+            }
+        })
+        .collect();
+    let mut p = picker(&["a.txt", "b.txt", "c.txt"], "b.txt");
+    p.input(Input::ToggleStanding);
+    let v = View::new(&p, "b.txt");
+    let g = Geometry::new(SCREEN, true).unwrap();
+    // The session with the hostile client: the WM passes its base.
+    let with_client = render(&v, SCREEN, &composed, &base);
+    // The session with no client.
+    let no_client = render(&v, SCREEN, &base, &base);
+    assert_eq!(with_client, no_client);
+    // Discriminator: from the composed frame the panel would not match.
+    let wrong = render(&v, SCREEN, &base, &composed);
+    let f = g.frame();
+    let differs = (f.y..f.bottom())
+        .flat_map(|y| (f.x..f.right()).map(move |x| y * SCREEN.w + x))
+        .any(|i| wrong[i] != no_client[i]);
+    assert!(differs, "the hostile picture would have shown through");
+}
+
+/// Jarvis 615 item 6: the lowest WCAG ratio between each line's colour and
+/// every ground pixel under its ink box (glass, lit row, dither included),
+/// over a white room, a black room and a busy one, for every view shape,
+/// is at least 4.5:1.
+#[test]
+fn every_text_pixel_background_meets_4_5_to_1() {
+    let rooms: [(&str, Vec<u32>); 3] = [
+        ("white", alloc::vec![0x00FF_FFFF; SCREEN.w * SCREEN.h]),
+        ("black", alloc::vec![0; SCREEN.w * SCREEN.h]),
+        ("busy", busy_room()),
+    ];
+    let mut on = picker(&["a.txt", "b.txt", "c.txt"], "b.txt");
+    on.input(Input::ToggleStanding);
+    let views = [
+        (
+            "suggested",
+            View::new(&picker(&["a.txt", "b.txt"], "a.txt"), "a.txt"),
+        ),
+        ("whenever on", View::new(&on, "b.txt")),
+        (
+            "no whenever",
+            View::new(&picker(&["a.txt"], "a.txt").without_standing(), "a.txt"),
+        ),
+        ("empty", View::new(&picker(&[], ""), "")),
+    ];
+    for (room_name, room) in &rooms {
+        for (view_name, v) in &views {
+            let g = Geometry::new(SCREEN, v.standing.is_some()).unwrap();
+            let mut ground = alloc::vec![0u32; SCREEN.w * SCREEN.h];
+            paint_ground(&mut ground, SCREEN.w, SCREEN, room, SCREEN.w, v, &g, SCREEN);
+            for l in lines(v, &g) {
+                let b = l.ink_box().intersect(&g.panel);
+                assert!(!b.is_empty(), "{view_name}: `{}` has no box", l.text);
+                let mut worst = f64::INFINITY;
+                for y in b.y..b.bottom() {
+                    for x in b.x..b.right() {
+                        worst = worst.min(ratio(l.color, ground[y * SCREEN.w + x]));
+                    }
+                }
+                assert!(
+                    worst >= 4.5,
+                    "{room_name} room, {view_name}: `{}` at {worst:.2}:1",
+                    l.text
+                );
+            }
+        }
+    }
+}
+
 /// `NEO_ATRIUM_PICKER_PREVIEW=/dir cargo test -p neo-atrium -- --ignored
 /// picker_preview`: the 1080p glass desktop with the picker over it, as two
 /// PPMs (Arthur's suggestion selected; the owner moved down one, with

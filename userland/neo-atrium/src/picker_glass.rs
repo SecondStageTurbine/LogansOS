@@ -14,8 +14,22 @@
 //! dimmed everywhere behind it, with the system halo (a solid double
 //! hairline no client material uses). A pointer click on a row is turned into
 //! the keys' own inputs ([`click`]: Up or Down to the row, then Pick), so the
-//! pointer and the keyboard can't pick different files. [`paint`] is a pure
-//! function of the room's pixels.
+//! pointer and the keyboard can't pick different files.
+//!
+//! **"Outside every client rectangle" is a layer, not a place** (the THINK's
+//! §2, Seat L's trusted-view rule). While the picker is up the WM holds the
+//! client and composites only its own frames, so [`paint`] takes `base`: the
+//! WM's own scene (backdrop and chrome) with **no client surface in it**,
+//! never the composed frame. No client pixel reaches the panel, the halo or
+//! anywhere else on the screen, even when a client's window covers the whole
+//! screen (where no geometry could keep the panel outside it). The KAT
+//! `a_full_screen_client_never_reaches_the_frame` holds the WM to that: the
+//! picker frame of a session whose client paints a hostile picture over the
+//! whole screen equals the frame of a session with no client at all. The WM
+//! wiring (`desktop-picker-glass`) must pass the base, and
+//! `desktop_picker_glass_boot` checks it on the screendump.
+//!
+//! [`paint`] is a pure function of `base`'s pixels.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -51,7 +65,7 @@ const DIM: u32 = 0x0006_0910;
 const DIM_C: u32 = 150;
 const FROST: u32 = 40;
 const VIBRANCY: u32 = 26;
-const DEEPEN_C: u32 = 120;
+const DEEPEN_C: u32 = 132;
 const HAIRLINE_C: u32 = 200;
 /// The selected row's fill.
 const LIT_C: u32 = 150;
@@ -351,16 +365,16 @@ pub fn dimmed_room(px: u32, x: usize, y: usize) -> u32 {
     dither(dim(px), x, y)
 }
 
-/// Paint the picker `view` at `g` into `dst`, over `room` (dimmed everywhere:
-/// while the picker is up the WM composites only its own frames), clipped to
-/// `clip`.
+/// [`paint`] without the words: the dimmed room, the glass, the lit row,
+/// the glyphs, the standing box and the hairlines. The contrast KAT reads
+/// the ground under every line [`lines`] draws.
 #[allow(clippy::too_many_arguments)]
-pub fn paint(
+pub fn paint_ground(
     dst: &mut [u32],
     stride: usize,
     screen: Rect,
-    room: &[u32],
-    room_stride: usize,
+    base: &[u32],
+    base_stride: usize,
     view: &View,
     g: &Geometry,
     clip: Rect,
@@ -369,7 +383,7 @@ pub fn paint(
     if clip.is_empty() {
         return;
     }
-    let dimmed = |x: usize, y: usize| -> Wide { dim(room[y * room_stride + x]) };
+    let dimmed = |x: usize, y: usize| -> Wide { dim(base[y * base_stride + x]) };
     let p = g.panel;
     let panel = RoundRect::new(p.x, p.y, p.w, p.h, RADIUS);
     let halo = Ring::new(RoundRect::new(
@@ -441,6 +455,25 @@ pub fn paint(
             dst[y * stride + x] = dither(out, x, y);
         }
     }
+}
+
+/// Paint the picker `view` at `g` into `dst`, over `base` (the WM's own
+/// scene, no client surface in it: see the module docs), dimmed everywhere,
+/// clipped to `clip`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint(
+    dst: &mut [u32],
+    stride: usize,
+    screen: Rect,
+    base: &[u32],
+    base_stride: usize,
+    view: &View,
+    g: &Geometry,
+    clip: Rect,
+) {
+    paint_ground(dst, stride, screen, base, base_stride, view, g, clip);
+    let clip = clip.intersect(&screen);
+    let p = g.panel;
     let Some(mut font) = Font::from_bytes(neo_text::fonts::INTER_REGULAR) else {
         return;
     };
@@ -457,29 +490,73 @@ pub fn paint(
         inside.w as i32,
         inside.h as i32,
     );
-    let mut text = |px: f32, s: &str, x: usize, base: usize, color: u32| {
+    for l in lines(view, g) {
         draw_line(
             &mut canvas,
             &mut font,
-            px,
-            s,
-            x as f32,
-            base as i32,
-            color,
+            l.px,
+            &l.text,
+            l.x as f32,
+            l.base as i32,
+            l.color,
             clip_t,
         );
-    };
+    }
+}
+
+/// One line of the panel's words, where [`paint`] draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub px: f32,
+    pub text: String,
+    pub x: usize,
+    /// The baseline's row.
+    pub base: usize,
+    pub color: u32,
+}
+
+impl Line {
+    /// The box the line's ink can fall in: its measured width, from a full
+    /// em above the baseline to the descenders below it.
+    pub fn ink_box(&self) -> Rect {
+        let w = Font::from_bytes(neo_text::fonts::INTER_REGULAR)
+            .map_or(0.0, |f| measure(&f, self.px, &self.text));
+        let up = self.px as usize;
+        Rect::new(
+            self.x,
+            self.base.saturating_sub(up),
+            w as usize + 1,
+            up + (self.px * 0.35) as usize + 1,
+        )
+    }
+}
+
+/// Every line of words on the panel for `view` at `g`, in drawing order:
+/// the one list [`paint`] draws and the contrast KAT checks.
+pub fn lines(view: &View, g: &Geometry) -> Vec<Line> {
+    let p = g.panel;
+    let s = g.standing();
     let x0 = p.x + PAD;
-    text(
+    let mut out = Vec::new();
+    let mut push = |px: f32, text: String, x: usize, base: usize, color: u32| {
+        out.push(Line {
+            px,
+            text,
+            x,
+            base,
+            color,
+        });
+    };
+    push(
         TITLE_PX,
-        &fit(&view.title, TITLE_PX, TEXT_W),
+        fit(&view.title, TITLE_PX, TEXT_W),
         x0,
         p.y + TITLE_BASE,
         LABEL_PRIMARY,
     );
-    text(
+    push(
         SMALL_PX,
-        &fit(&view.dir, SMALL_PX, TEXT_W),
+        fit(&view.dir, SMALL_PX, TEXT_W),
         x0,
         p.y + DIR_BASE,
         LABEL_SECONDARY,
@@ -487,37 +564,33 @@ pub fn paint(
     if view.rows.is_empty()
         && let Some(r) = g.row(0)
     {
-        text(ROW_PX, NOTHING, x0, r.y + 25, LABEL_SECONDARY);
+        push(ROW_PX, String::from(NOTHING), x0, r.y + 25, LABEL_SECONDARY);
     }
     for i in 0..view.rows.len().min(VISIBLE) {
         if let (Some(r), Some(words)) = (g.row(i), view.row_text(i)) {
             let words = fit(&words, ROW_PX, PANEL_W - NAME_X - PAD);
-            text(ROW_PX, &words, p.x + NAME_X, r.y + 25, LABEL_PRIMARY);
+            push(ROW_PX, words, p.x + NAME_X, r.y + 25, LABEL_PRIMARY);
         }
     }
     if view.standing.is_some() {
-        text(
-            ROW_PX,
-            STANDING,
-            s.x + 12 + BOX + 14,
-            s.y + 24,
-            LABEL_PRIMARY,
-        );
+        let x = s.x + 12 + BOX + 14;
+        push(ROW_PX, String::from(STANDING), x, s.y + 24, LABEL_PRIMARY);
         if let Some(foot) = view.foot() {
-            text(
+            push(
                 SMALL_PX,
-                foot,
-                s.x + 12 + BOX + 14,
+                String::from(foot),
+                x,
                 s.bottom() + 16,
                 LABEL_SECONDARY,
             );
         }
     }
-    text(
+    push(
         SMALL_PX,
-        &fit(view.keys_line(), SMALL_PX, TEXT_W),
+        fit(view.keys_line(), SMALL_PX, TEXT_W),
         x0,
         p.bottom() - 16,
         LABEL_SECONDARY,
     );
+    out
 }
