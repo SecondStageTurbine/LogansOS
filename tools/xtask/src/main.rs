@@ -28322,6 +28322,8 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
         // The WM's chain: each "open with" judged, the fifth launched.
         in_order(&[
             s("DESKTOP arthur line=files"),
+            // The session language's note to Files at its launch.
+            s("DESKTOP apps files lang=en"),
             s("DESKTOP apps open-with ask module=7 rights=7 name=notes.txt"),
             s("DESKTOP apps open-with refused status=41"),
             s("DESKTOP apps open-with ask module=4 rights=3 name=notes.txt"),
@@ -28341,14 +28343,19 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             s("DESKTOP apps editor spawn n=0 file=yes"),
             // The lend runs inside the connect, before its log line.
             s("DESKTOP apps editor file lent rights=3"),
+            s("DESKTOP apps editor lang=en"),
             s("DESKTOP apps client connected client=4"),
             s("DESKTOP apps front client=4 via=launch"),
             s("DESKTOP apps open-with status=0"),
             s("DESKTOP apps client ended client=4 value=0"),
+            // The test's stand-in for a Settings write: Spanish, while Files
+            // runs; the WM's next turns tell Files.
+            s("DESKTOP session lang set=es-419"),
+            s("DESKTOP apps files lang=es-419"),
             s("DESKTOP apps client ended client=5 value=0"),
         ])?;
-        // Files' chain.
-        let mut files = vec![s("FILES turn n=1")];
+        // Files' chain: English at launch, the first turn.
+        let mut files = vec![s("FILES lang=en"), s("FILES turn n=1")];
         files.extend(root_rows.iter().cloned());
         files.extend([
             s("FILES message=|No app can open this.|"),
@@ -28369,13 +28376,17 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
             s("FILES open-with name=notes.txt module=7 rights=3"),
             s("FILES open-with ready"),
             s("FILES open-with status=0"),
+            // The language note reached Files out of front; its next turn
+            // speaks Spanish.
+            s("FILES lang=es-419"),
             s("FILES turn n=2"),
             format!(
-                "FILES row=2 >|notes.txt|File|{}|",
+                "FILES row=2 >|notes.txt|Archivo|{}|",
                 size(EDITOR_SAVED_1.len())
             ),
             // The editor's save changed the folder: reopened, and said.
-            s("FILES message=|This folder changed in the background. Files shows it as it is now.|"),
+            // (The log escapes bytes past ASCII.)
+            s("FILES message=|Esta carpeta cambi\\xc3\\xb3 en segundo plano. Archivos la muestra como est\\xc3\\xa1 ahora.|"),
             s("FILES exit"),
         ]);
         in_order(&files)?;
@@ -28403,6 +28414,8 @@ fn require_files_pass(scenario: TestScenario, observed: &ObservedTest) -> Result
         // else (its own root-form open is refused).
         in_order(&[
             s("EDIT file lent"),
+            // The language note (English): logged; no catalog yet.
+            s("EDIT lang=0"),
             editor_ready_line("notes.txt", "read-write", EDITOR_NOTES, 3, "crlf"),
             s("EDIT ambient open errno=-1"),
             format!(

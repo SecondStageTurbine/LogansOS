@@ -339,6 +339,49 @@ pub const fn motion_note_due(sent: Option<bool>, now: bool) -> Option<u8> {
     }
 }
 
+/// The session language, as the WM tells an app on its session channel (the
+/// OT-88 note owed after F1b; the seam #121 opened for Reduce Motion). One
+/// byte: [`LANG_NOTE_BASE`] plus `i18n_core::Lang`'s index, at most 15. The
+/// high nibble `0xA` keeps it apart from every other byte the channel
+/// carries (the ASCII handshake and handoff bytes, the motion note's `M`
+/// and `m`). The WM sends it, try-only, at launch and whenever the setting
+/// changes while the app runs ([`lang_note_due`]): Files and the editor get
+/// it.
+#[cfg(any(feature = "atrium-editor", feature = "atrium-files"))]
+pub const LANG_NOTE_BASE: u8 = 0xA0;
+
+/// The note's byte for language `index` (`i18n_core::Lang::index`), or
+/// `None` past the 16 a nibble holds.
+#[cfg(any(feature = "atrium-editor", feature = "atrium-files"))]
+pub const fn lang_note(index: u8) -> Option<u8> {
+    if index < 16 {
+        Some(LANG_NOTE_BASE | index)
+    } else {
+        None
+    }
+}
+
+/// The language index a note byte carries, or `None` for a byte that is no
+/// language note.
+#[cfg(any(feature = "atrium-editor", feature = "atrium-files"))]
+pub const fn read_lang_note(byte: u8) -> Option<u8> {
+    if byte & 0xF0 == LANG_NOTE_BASE {
+        Some(byte & 0x0F)
+    } else {
+        None
+    }
+}
+
+/// The language note the WM owes an app, if any: `sent` is the index it last
+/// got (`None` before the first), `now` the session's.
+#[cfg(any(feature = "atrium-editor", feature = "atrium-files"))]
+pub const fn lang_note_due(sent: Option<u8>, now: u8) -> Option<u8> {
+    match sent {
+        Some(s) if s == now => None,
+        _ => lang_note(now),
+    }
+}
+
 // OT-88 F1b: Files and "open with". Off (`atrium-files`, `atrium-open-with`),
 // none of it exists, and it sits last in the file so nothing before it moves.
 

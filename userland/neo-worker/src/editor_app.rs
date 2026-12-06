@@ -275,6 +275,12 @@ pub fn run() -> i32 {
                     log_motion(reduce_motion);
                     continue;
                 }
+                // The session language: logged. The editor's strings have
+                // no catalog yet (English only), so nothing else changes.
+                1 if libneo::atrium_launch::read_lang_note(byte[0]).is_some() => {
+                    log_lang(byte[0]);
+                    continue;
+                }
                 1 => return 33,
                 EPIPE => return 0,
                 _ => return 34,
@@ -418,6 +424,8 @@ pub fn run() -> i32 {
                     reduce_motion = on;
                     ed.set_reduce_motion(on);
                     log_motion(on);
+                } else if libneo::atrium_launch::read_lang_note(note[0]).is_some() {
+                    log_lang(note[0]);
                 }
             }
             _ => {}
@@ -680,6 +688,18 @@ fn log_hex(prefix: &[u8], value: u64) {
     let mut line: Vec<u8> = Vec::new();
     line.extend_from_slice(prefix);
     push_hex(&mut line, value);
+    line.push(b'\n');
+    log_line(&line);
+}
+
+/// `EDIT lang=<index>`: the language note the WM sent (the scenarios'
+/// witness that the editor got it).
+fn log_lang(note: u8) {
+    let mut line: Vec<u8> = Vec::from(&b"EDIT lang="[..]);
+    push_dec(
+        &mut line,
+        u64::from(libneo::atrium_launch::read_lang_note(note).unwrap_or(0)),
+    );
     line.push(b'\n');
     log_line(&line);
 }

@@ -127,7 +127,11 @@ atrium-files = ["atrium-apps", "libneo/atrium-files", "cap-rooted-open"]
 atrium-open-with = ["atrium-files", "atrium-editor", "libneo/atrium-open-with"]
 # The Files scenarios: Home's WM with Files (and, for open with, the editor).
 files-boot-test = ["atrium-files", "desktop-home-boot-test"]
-files-open-with-boot-test = ["atrium-open-with", "desktop-home-boot-test"]
+files-open-with-boot-test = ["atrium-open-with", "desktop-home-boot-test", "files-lang-switch-test"]
+# Test only: the WM sets the session language to Spanish when the editor
+# ends, standing in for the user's Settings write (no settings app yet), so
+# the open-with scenario sees the language note reach a running Files.
+files-lang-switch-test = []
 # Test only: when Files leaves the front, the WM (another process) renames
 # `/neofs/stale` to `/neofs/moved`, so Files' next turn finds its folder gone
 # (F1a's item 6 on the real filesystem).

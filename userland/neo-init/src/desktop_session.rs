@@ -4674,6 +4674,57 @@ mod apps {
     #[cfg(feature = "atrium-editor")]
     const MOTION_UNSENT: u8 = 2;
 
+    /// The session language each app last got (`i18n_core::Lang::index`), or
+    /// [`LANG_UNSENT`] before its first note (the OT-88 note owed after F1b).
+    #[cfg(feature = "atrium-editor")]
+    static EDITOR_LANG_SENT: core::sync::atomic::AtomicU8 =
+        core::sync::atomic::AtomicU8::new(LANG_UNSENT);
+    #[cfg(feature = "atrium-files")]
+    static FILES_LANG_SENT: core::sync::atomic::AtomicU8 =
+        core::sync::atomic::AtomicU8::new(LANG_UNSENT);
+    #[cfg(any(feature = "atrium-editor", feature = "atrium-files"))]
+    const LANG_UNSENT: u8 = 0xFF;
+
+    /// Tell a running app the session language when it hasn't had it yet, or
+    /// it changed since (`lang_note_due`), as Reduce Motion's note is told
+    /// the editor ([`sync_editor_motion`]): try-only, owed until an app
+    /// parked in its `recv` takes it. Returns whether nothing is owed.
+    #[cfg(any(feature = "atrium-editor", feature = "atrium-files"))]
+    fn sync_lang(sent: &core::sync::atomic::AtomicU8, session: Handle, app: &[u8]) -> bool {
+        let last = match sent.load(Ordering::Relaxed) {
+            LANG_UNSENT => None,
+            index => Some(index),
+        };
+        let now = neo_atrium::lang::get().index() as u8;
+        let Some(note) = libneo::atrium_launch::lang_note_due(last, now) else {
+            return true;
+        };
+        if libneo::sys_try_send(session, &[note]) != 1 {
+            return false;
+        }
+        sent.store(now, Ordering::Relaxed);
+        Line::new()
+            .s(b"DESKTOP apps ")
+            .s(app)
+            .s(b" lang=")
+            .s(neo_atrium::lang::get().tag().as_bytes())
+            .s(b"\n")
+            .emit();
+        true
+    }
+
+    /// A new app's first language note, before the handoff's `K`, tried
+    /// until it is back in its `recv` (bounded by [`DISCARD_NS`]); missed,
+    /// it stays owed for [`turns`].
+    #[cfg(any(feature = "atrium-editor", feature = "atrium-files"))]
+    fn first_lang(sent: &core::sync::atomic::AtomicU8, session: Handle, app: &[u8]) {
+        sent.store(LANG_UNSENT, Ordering::Relaxed);
+        let deadline = monotonic_ns().saturating_add(DISCARD_NS);
+        while !sync_lang(sent, session, app) && monotonic_ns() < deadline {
+            libneo::sys_sched_yield();
+        }
+    }
+
     /// #121 item 2: whether Reduce Motion is on now, as the WM itself applies
     /// it: the motion engine's profile (the build feature, the boot
     /// preference, or the settings store, which `settings::apply` keeps it
@@ -5224,6 +5275,12 @@ mod apps {
                     // #121 item 2: Reduce Motion's state, before the
                     // handoff's `K` (a new editor has had none).
                     first_editor_motion(scene, client.session);
+                    first_lang(&EDITOR_LANG_SENT, client.session, b"editor");
+                }
+                // The session language, before the handoff's `K`.
+                #[cfg(feature = "atrium-files")]
+                if module == libneo::atrium_launch::MODULE_FILES {
+                    first_lang(&FILES_LANG_SENT, client.session, b"files");
                 }
                 apps.others[index - 1] = Some(client);
                 apps.pending[index - 1] = None;
@@ -5288,6 +5345,14 @@ mod apps {
             .and_then(|index| apps.others.get(index - 1))
         {
             let _ = sync_editor_motion(scene, editor.session);
+            let _ = sync_lang(&EDITOR_LANG_SENT, editor.session, b"editor");
+        }
+        // A language change reaches the running Files.
+        #[cfg(feature = "atrium-files")]
+        if let Some(Some(files)) = index_of(libneo::atrium_launch::MODULE_FILES)
+            .and_then(|index| apps.others.get(index - 1))
+        {
+            let _ = sync_lang(&FILES_LANG_SENT, files.session, b"files");
         }
         // OT-88 F1b: an "open with" taken this turn (Files' slot, its
         // request id, the handle), launched after every client's turn; and
@@ -5925,6 +5990,18 @@ mod apps {
                     let dying = apps.dying[slot].take().expect("checked above");
                     release(slot, &dying);
                     log_client(b"ended", slot + 1, exit as u32 as u64);
+                    // Test only: the session's language changes while
+                    // Files runs, as a Settings write would change it (the
+                    // same `lang::set`); `turns` then tells Files.
+                    #[cfg(feature = "files-lang-switch-test")]
+                    if Some(slot + 1) == index_of(libneo::atrium_launch::MODULE_EDITOR) {
+                        neo_atrium::lang::set(i18n_core::Lang::Es);
+                        Line::new()
+                            .s(b"DESKTOP session lang set=")
+                            .s(i18n_core::Lang::Es.tag().as_bytes())
+                            .s(b"\n")
+                            .emit();
+                    }
                 }
                 Err(EAGAIN) => {
                     if !dying.killed && monotonic_ns().saturating_sub(dying.since) >= EXIT_NS {

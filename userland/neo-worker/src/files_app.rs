@@ -226,6 +226,8 @@ pub fn run() -> i32 {
     let mut turns = 0u64;
     let mut dumped: Vec<Vec<u8>> = Vec::new();
     let mut opens = 0u32;
+    // The session language, from the WM's note (English until one comes).
+    let mut lang = i18n_core::Lang::En;
     loop {
         if !in_front {
             let mut byte = [0u8; 1];
@@ -246,7 +248,7 @@ pub fn run() -> i32 {
                         let Some(layer) = neo_editor::layer::T0Layer::new() else {
                             return 40;
                         };
-                        let files = Files::new(Volume::new(), i18n_core::Lang::En);
+                        let files = Files::new(Volume::new(), lang);
                         ui = Some((layer, FilesWindow::new(files)));
                     }
                     let Some((layer, window)) = ui.as_mut() else {
@@ -269,6 +271,12 @@ pub fn run() -> i32 {
                 }
                 // The WM's Reduce Motion note: Files has no motion to reduce.
                 1 if byte[0] == b'M' || byte[0] == b'm' => continue,
+                // The session language: the catalog Files speaks from now on
+                // (drawn at its next frame, in front).
+                1 if libneo::atrium_launch::read_lang_note(byte[0]).is_some() => {
+                    lang = set_lang(byte[0], &mut ui);
+                    continue;
+                }
                 1 => return 33,
                 EPIPE => return 0,
                 _ => return 34,
@@ -352,10 +360,39 @@ pub fn run() -> i32 {
             log_hex(b"FILES shown fnv1a64=", frame_fnv1a64(pixels));
         }
         let mut note = [0u8; 1];
-        if sys_try_recv(MAIN, &mut note) == EPIPE {
-            return 0;
+        match sys_try_recv(MAIN, &mut note) {
+            EPIPE => return 0,
+            // The language changed while Files is in front: redraw in it.
+            1 if libneo::atrium_launch::read_lang_note(note[0]).is_some() => {
+                lang = set_lang(note[0], &mut ui);
+                if let Some((layer, window)) = ui.as_mut()
+                    && show(layer, window, pixels, &mut dumped)
+                {
+                    serial += 1;
+                    if commit(surface, buffer, identity, next_id(), serial).is_err() {
+                        return 36;
+                    }
+                    log_hex(b"FILES shown fnv1a64=", frame_fnv1a64(pixels));
+                }
+            }
+            _ => {}
         }
     }
+}
+
+/// The WM's language note (`atrium_launch::read_lang_note`): the language it
+/// names (English for an index the catalog lacks), applied to the window if
+/// Files has one yet, and logged.
+fn set_lang<L>(note: u8, ui: &mut Option<(L, FilesWindow<Volume>)>) -> i18n_core::Lang {
+    let index = libneo::atrium_launch::read_lang_note(note).unwrap_or(0);
+    let lang = i18n_core::Lang::from_index(usize::from(index)).unwrap_or_default();
+    if let Some((_, window)) = ui.as_mut() {
+        window.files_mut().set_lang(lang);
+    }
+    let mut line: Vec<u8> = Vec::from(&b"FILES lang="[..]);
+    line.extend_from_slice(lang.tag().as_bytes());
+    log(&line);
+    lang
 }
 
 /// Paint the window and log what changed in it: its location, rows,

@@ -2053,6 +2053,37 @@ mod tests {
         assert_eq!(motion_note_due(Some(true), false), Some(0x6D));
     }
 
+    /// The session language's note to an app, byte for byte (0xA0 English,
+    /// 0xA1 Spanish: `0xA0 | Lang::index`), never a byte the channel already
+    /// carries, and owed at launch and on every change, never twice.
+    #[test]
+    fn session_lang_note_bytes() {
+        use super::atrium_launch::*;
+        assert_eq!(LANG_NOTE_BASE, 0xA0);
+        assert_eq!(lang_note(0), Some(0xA0));
+        assert_eq!(lang_note(1), Some(0xA1));
+        assert_eq!(lang_note(15), Some(0xAF));
+        assert_eq!(lang_note(16), None);
+        assert_eq!(read_lang_note(0xA0), Some(0));
+        assert_eq!(read_lang_note(0xA1), Some(1));
+        // The bytes the session channel already carries are no language
+        // note, and a language note is no motion note.
+        for other in [
+            b'K', b'O', b'R', b'A', b'D', b'M', b'm', 0, 0x9F, 0xB0, 0xFF,
+        ] {
+            assert_eq!(read_lang_note(other), None, "{other:#x}");
+        }
+        for index in 0..16 {
+            assert_eq!(read_motion_note(LANG_NOTE_BASE | index), None);
+        }
+        // Launch: due. Unchanged: nothing. Changed: the new one.
+        assert_eq!(lang_note_due(None, 0), Some(0xA0));
+        assert_eq!(lang_note_due(None, 1), Some(0xA1));
+        assert_eq!(lang_note_due(Some(1), 1), None);
+        assert_eq!(lang_note_due(Some(0), 1), Some(0xA1));
+        assert_eq!(lang_note_due(Some(1), 0), Some(0xA0));
+    }
+
     /// The broker's LaunchCap rules: bound to one surface, possession proven
     /// by the token sent on the cap, allowlisted, revoked with its client.
     #[test]
