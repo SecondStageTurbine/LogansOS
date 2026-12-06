@@ -45,6 +45,10 @@ Answer pass/fail (or closed/open) with `file:line`; a concrete input for any fai
 12. Locks and IRQs for M1c against the pitfall bank: reads unmasked on the loader thread (CP-64/74), rollback frees
     plain storage only (CP-91/111), nothing waits under FRAME_ALLOC.
 
+One M1c follow-up sits just past this range, on `claude/ot128-m1d` (stacked on `887568881`): `dd875b695` makes the
+streamed load's log line carry `bytes=`, which the `arthur_model_from_neofs` harness check needs (it failed with the
+feature on while the kernel passed). Read that one-line commit with Part B; M1d itself (`463bf7aa8`) is a later review.
+
 Not in this range: M1d (the cap under the switch, the harness loaders, the 2 GiB + 4096 boundary), M1e, the measured
 floor (MODEL_LOAD_FLOOR is provisional), and the 0.5B logits kill-switch run.
 
