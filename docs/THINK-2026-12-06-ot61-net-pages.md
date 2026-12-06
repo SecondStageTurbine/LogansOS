@@ -73,6 +73,11 @@ hermeticity rule), and QEMU forwards nothing to the host.
 
 ## 3. Decisions for the PL
 
+> **Decided (the PM, 2026-12-06, under the PL's delegation), all as recommended:** **D1 (a)**, the resource shim
+> over the broker (C2 kept); **D2 (a)**, `fixture-pages` on the in-guest server, the existing network scenarios
+> unchanged; **D3 (a)**, N1 as a probe, then N2 in the app; **D4**, images out of N1, as their own rung with their
+> own survey. N1 cuts from `main` after S3b lands.
+
 - **D1: what answers script's fetches.**
   - (a) **A resource shim in the host**: it takes `CoreResourceMsg::Fetch`, sends the broker a FETCH, and turns
     HEAD/BODY/END/ERROR into `ProcessResponse`/`ProcessResponseChunk`/`ProcessResponseEOF`. It answers the blocking
@@ -163,7 +168,7 @@ Servo's FetchThread and its callbacks are its own, as in S1-S3. The shim adds no
 
 ## 8. Steps
 
-1. PL: D1-D4.
+1. D1-D4: decided (§3).
 2. N1 on `claude/ot61-n1-fetch`, cut from `main` once S3b has landed (the host is S3's): the shim, the fixture
    feature, the probe and scenario, legs N-1 to N-3.
 3. N2: the app (the WM spawns a broker per browser). N3: images, after their survey.
