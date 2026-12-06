@@ -1231,7 +1231,9 @@ const DESKTOP_APPS_GRAB_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         b"DESKTOP pointer grab consumed reason=front-changed",
         &[0x04, 0x03],
     ),
-    step(b"DESKTOP pointer forward client=arthur phase=down", b"a"),
+    // The second press is the probe app's (client 1, in front since its
+    // launch): the forward line names the client it went to.
+    step(b"DESKTOP pointer forward client=1 phase=down", b"a"),
     step(b"DESKTOP apps front client=0 via=client-ended", &[0x05]),
     step(
         b"DESKTOP pointer grab consumed reason=front-changed",
@@ -24624,7 +24626,8 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "DESKTOP pointer forward client=arthur phase=down",
                 "DESKTOP apps front client=1 via=launch",
                 "DESKTOP pointer grab consumed reason=front-changed",
-                "DESKTOP pointer forward client=arthur phase=down",
+                // The probe app's press, named as the client table numbers it.
+                "DESKTOP pointer forward client=1 phase=down",
                 "PROBEAPP key code=4 count=1",
                 "DESKTOP apps front client=0 via=client-ended",
                 "DESKTOP pointer grab consumed reason=front-changed",
