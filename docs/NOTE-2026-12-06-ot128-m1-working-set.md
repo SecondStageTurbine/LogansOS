@@ -1,65 +1,72 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# NOTE: OT-128 M1, reserving a model's working set (design question)
+# NOTE: OT-128 M1, reserving a model's KV cache (revision 2)
 
-**Status:** for the PM's decision. The open M1 item is NOTE r3's "the heap working set is allocated, not just
-checked." While designing it I found that its premise doesn't match the code, so this note states what the code
-does, then gives two ways to meet r3's intent and recommends one.
+**Status:** the design decided by the PM, taking Chad's recommendation from relay 636. This revision corrects
+revision 1, which described the wrong KV cache, and says what will be built. The code gets its own review.
 
-## What r3 assumed, and what the code does
+## What the code does
 
-r3 said: at admission, the load allocates the KV cache and its fixed buffers fallibly from the heap and holds them in
-the decode state, so two loads can't both count on the same heap space. `working_bytes` sizes them (448 MiB of KV for
-Qwen2.5-7B at 4096 tokens).
+The NOTE's r3 rule was "the heap working set is allocated, not just checked." Revision 1 said the KV cache was arena
+memory (`GovernedKvCache`, buddy blocks). That cache has no consumer on the generation path. Chad's correction:
 
-The code does something else:
+- **Inventory generation keeps its KV cache in the heap.** `InventoryDecodeState` holds a `Qwen2KvCacheSet`. Each
+  layer's key and value are `Vec<f32>` buffers allocated with `vec![0.0; n]`
+  (`kernel/src/ai/forward_logic.rs:337-349`).
+- **The allocation is per generate call, and infallible.** `InventoryDecodeState::new(model, max_context)` runs
+  inside `sys_generate`'s prefill (`kernel/src/arch/x86_64/syscall.rs:4623`). A heap too small for it aborts the
+  kernel instead of returning an error.
+- **The size:** `2 × layers × kv_heads × head_dim × context × 4` bytes. At 4096 tokens that's 96 MiB for the 0.5B and
+  448 MiB for the 7B shape. `sys_generate`'s largest context is `MAX_GENERATE_PROMPT_TOKENS` +
+  `MAX_GENERATE_NEW_TOKENS` = 2048 + 256 = 2304 tokens: 54 MiB for the 0.5B and 252 MiB for the 7B.
 
-- **The KV cache is not heap memory.** `GovernedKvCache::new` (`kernel/src/ai/kv_cache.rs:60`) allocates two arena
-  tensors per layer through `Tensor::allocate_writable_on`. That is `HostTensorStorage::allocate_zeroed`, a
-  power-of-two buddy block, the same allocator that holds the weights.
-- **It isn't created at load.** `InventoryDecodeState::new(model, max_context)` runs per generate call
-  (`syscall.rs:4623`), with `max_context = prompt.len() + max_new` (`syscall.rs:4713`). It's dropped when the call
-  ends, and every allocation in it is already fallible (`ENOMEM`).
-- **Very little of the decode working set is heap.** The logits Vec, the layer scratch and the vocabulary are heap.
-  The 0.5B loaded from NeoFS with the streamed load ends at `heap_used=2,891,048` on a 305 MiB heap. The heap high
-  water during generation is measured by the census and goes in the PR with the floor values.
+So r3's concern holds, in the heap: two loads, or a load and a decode, can each count on the same heap space, and
+the loser aborts the kernel.
 
-So the r3 goal moves from the heap to the frame allocator. The question is whether a model that's admitted is
-guaranteed the frames to run, or only told it fits when it's admitted.
+## The design: a KV reserve owned by the model, leased to one decode
 
-## Option A: reserve the KV with the weights (recommended)
+The ownership is revision 1's Option A. It's built the smaller way: the cache stays in the heap as it is today, and
+nothing is added to the frame allocator's claim transaction.
 
-The load adds the KV tensors' blocks to the same claim transaction as the weights: `2 × layers` plans of the KV
-shape at the product's context (`working_bytes`'s shape). The weights and their KV are admitted, or refused,
-together.
+- **Prepared before the weight claim, fallibly.** Once the tables are validated, the load knows the model's config.
+  It builds a `Qwen2KvCacheSet` for the reserve context (2304 tokens) with fallible allocation (`try_reserve_exact`,
+  then a zero fill). A heap that can't hold it refuses the load with `ENOMEM` before any block is claimed. The claim
+  hold is unchanged: no allocation in it, and the same bound.
+- **Dropped with a failed load.** If the weight claim, a read, the commit check or the model build fails, the reserve
+  is dropped with the rest of the load's state.
+- **Owned by the `Model`**, in a per-model lock (`SwitchMutex<Option<Qwen2KvCacheSet>>`), taken outside every global
+  lock.
+- **Leased to one decode.** `InventoryDecodeState` takes the reserve when its `max_context` fits it, and resets each
+  layer's `used_len` to 0. The bytes are overwritten before they're read: attention reads only positions below
+  `used_len`.
+  - The state returns the reserve when it's dropped: on completion, on an error, and on cancellation (a decode state
+    dropped mid-run, as a killed caller's unwind drops it).
+  - **A second concurrent decode is refused** with `EBUSY` while the reserve is leased.
+  - **So is a context larger than the reserve.** Neither is silently given an unreserved allocation.
+- **Kill-switch:** without `model-stream-load` there is no reserve, and the decode state allocates per call as today.
+  The off path is unchanged.
+- **Where it applies:** every model built under the feature that has a config, whatever its source. That covers the
+  streamed load, the whole-file load and the boot module, so generation behaves the same wherever the model came
+  from. A model with no config (the graph route) runs no inventory decode and has no reserve.
 
-- The claimed KV blocks are held in the `Model` as a `KvReserve` (a `SwitchMutex<Option<…>>`).
-- `InventoryDecodeState::new` takes the reserve when `max_context` fits it, and gives it back on drop. That makes the
-  generate call allocation-free for KV.
-- A request larger than the reserve, or a second concurrent decode, allocates per call as today (fallible).
-- **What it guarantees:** an admitted model can always run one decode at the product's context. Two loads can't both
-  count on the same frames, which is the claim transaction's existing property.
-- **Cost:** the KV stays resident while the model is loaded, about 448 MiB for the 7B at 4096 tokens. Arthur keeps
-  one model loaded to talk, so this is the working set anyway.
-- **Pitfalls:** the same as M1b (one hold, allocation-free, released after the lock). The reserve's hand-off is a
-  per-model `SwitchMutex` taken outside `FRAME_ALLOC`. No new mappings.
-- **Kill-switch:** without `model-stream-load` there is no reserve and decode allocates as today.
+## What the reserve does not cover
 
-## Option B: check at admission, allocate per call
+These are still allocated per call from the heap, and stay infallible unless a later rung changes them:
 
-Admission adds the KV demand to the floor check: the claim must leave room for the KV blocks at the product's
-context as well as the eviction floor. Generate keeps allocating per call.
+- the **logits** vector: `vocab × 4` bytes, about 0.6 MiB for a 152K vocabulary, per step that wants logits;
+- the **activation scratch** of each layer's forward (hidden, q/k/v, FFN intermediate), sized by the model's widths,
+  per token;
+- the **prompt and context copies** in the syscall path, bounded by `MAX_GENERATE_PROMPT_TOKENS`;
+- the **batched-prefill buffers** under `phase9-batched-prefill`, `PREFILL_CHUNK` rows of the same.
 
-- Simpler. It changes nothing in the decode path.
-- **What it doesn't guarantee:** anything allocated between the load and the first generate can take the KV's room.
-  The generate call then fails cleanly with `ENOMEM`, but the model can't talk. That is the "two loads count on the
-  same space" gap r3 wanted closed, moved to the frame allocator.
+The heap tiers keep their headroom for these. The measured heap high water of the 0.5B streamed from NeoFS is
+6.4 MB at the end of its load. The high water during generation is measured with the reserve and goes in its PR.
 
-## Recommendation
+## Tests the code will carry
 
-Option A. It turns "the model was admitted" into "the model can run". That's what M1's acceptance means on the
-Zenbook, where Arthur loads one large model and talks. Option B is a valid smaller step if the PM wants the M1 PR
-smaller, with A as a follow-up rung.
-
-Either way, `working_bytes` stays the sizing rule and is rechecked against the code's KV shape:
-`2 × layers × kv_heads × head_dim × context × 4` bytes, rounded per tensor to its exact block. With the exact block,
-the 7B's 448 MiB costs 448 MiB, not the next power of two.
+- **Admission:** a heap too small for the reserve refuses the load with `ENOMEM` and claims no block.
+- **Lease and return:** the reserve is leased and returned on success, on an error, and on cancellation (a dropped
+  decode).
+- **Busy:** a second concurrent decode, and a context over the reserve, are both refused with `EBUSY`.
+- **Equivalence:** generation with the reserve gives the same tokens as without it. This is the real 0.5B's oracle
+  run, with the feature off and on.
+- **Accounting:** the heap use after the load includes the reserve, and doesn't grow by its size during a decode.

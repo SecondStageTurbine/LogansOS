@@ -16364,8 +16364,6 @@ fn run_accel_cpu_forward_migrate() -> ! {
 #[cfg(feature = "neo-test-accel-sim-forward-equiv")]
 fn run_accel_sim_forward_equiv() -> ! {
     use alloc::sync::Arc;
-    use alloc::vec;
-    use alloc::vec::Vec;
 
     use crate::ai::exec;
     use crate::ai::model::Model;
@@ -16489,7 +16487,6 @@ fn run_accel_sim_forward_equiv() -> ! {
 #[cfg(feature = "neo-test-accel-placement-residency")]
 fn run_accel_placement_residency() -> ! {
     use alloc::sync::Arc;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use crate::ai::exec;
@@ -16658,7 +16655,6 @@ fn run_accel_placement_residency() -> ! {
 #[cfg(feature = "neo-test-accel-evict-pressure")]
 fn run_accel_evict_pressure() -> ! {
     use alloc::sync::Arc;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use crate::ai::model::Model;
@@ -16841,7 +16837,6 @@ fn run_accel_evict_pressure() -> ! {
 #[cfg(feature = "neo-test-accel-residency-retain")]
 fn run_accel_residency_retain() -> ! {
     use alloc::sync::Arc;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use crate::ai::model::Model;
@@ -17048,7 +17043,6 @@ fn run_accel_residency_retain() -> ! {
 #[cfg(feature = "neo-test-accel-residency-demote")]
 fn run_accel_residency_demote() -> ! {
     use alloc::sync::Arc;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use crate::ai::model::Model;
@@ -27917,9 +27911,6 @@ fn virtio_accel_add_oracle(driver: &dyn crate::drivers::accel::AccelDriver) {
     feature = "neo-test-virtio-accel-migrate-roundtrip"
 ))]
 fn virtio_accel_load_valid_mlp_model() -> crate::ai::model::Model {
-    use alloc::vec;
-    use alloc::vec::Vec;
-
     use crate::ai::model::Model;
     use crate::fs::{FileRights, OPEN_ROOT_TEMPORARY};
 
