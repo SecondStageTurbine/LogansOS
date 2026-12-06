@@ -571,8 +571,10 @@ impl Windows {
     /// client's own coordinates, moved onto the screen, kept inside the
     /// client rect and [`uncovered`](Self::uncovered). Empty for a covered
     /// or minimised window: its pixels are kept, nothing is presented.
+    /// Empty for every window while the set is frozen (§5 item 2): each
+    /// commit is still copied, and the thaw repaints the whole screen.
     pub fn commit_damage(&self, id: Id, damage: Rect) -> Region {
-        let Some(w) = self.get(id) else {
+        let Some(w) = self.get(id).filter(|_| !self.frozen) else {
             return Region::of(Rect::default());
         };
         let client = client_rect(&w.frame);

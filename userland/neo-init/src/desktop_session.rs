@@ -5404,6 +5404,11 @@ mod apps {
         arthur_activator: Handle,
         arthur_pixels: &SharedPixels,
     ) -> Result<(), i32> {
+        // A1b step 5 (§5 item 4): the window set is frozen while the session
+        // is locked or locking, and thawed (the screen repainted from the
+        // set) once it is unlocked, before the unlock's route goes back.
+        #[cfg(all(feature = "atrium-windows", feature = "login"))]
+        scene.win_hold(super::lock::locking())?;
         #[cfg(all(feature = "atrium-terminal", feature = "login"))]
         if super::lock::take_resumed() && apps.front != ARTHUR {
             resume_front(scene, apps, arthur_activator, arthur_pixels)?;
@@ -11933,11 +11938,21 @@ mod wins {
             if let Some(old) = self.wins.id(index) {
                 let _ = self.wins.set.remove(old);
             }
+            // A client launched while frozen (a spawn under the lock) still
+            // gets its window, on top: nothing is presented until the thaw,
+            // which repaints the whole screen from the set.
+            let frozen = self.wins.set.frozen();
+            if frozen {
+                self.wins.set.thaw();
+            }
             let opened = if index == super::ARTHUR {
                 self.wins.set.open_at(id, self.chrome.layout.frame)
             } else {
                 self.wins.set.open(id, super::CLIENT_W, super::CLIENT_H)
             };
+            if frozen {
+                self.wins.set.freeze();
+            }
             let Ok(damage) = opened else {
                 log(index, b"refused", 0);
                 return Err(150);
@@ -11949,7 +11964,7 @@ mod wins {
             }
             self.win_paint_frame(index)?;
             self.win_light()?;
-            if self.home.is_none() {
+            if self.home.is_none() && !frozen {
                 self.win_present(damage)?;
             }
             let f = self.wins.set.get(id).map(|w| w.frame).unwrap_or_default();
@@ -11980,7 +11995,41 @@ mod wins {
             self.wins.frames[index] = None;
             log(index, b"removed", 0);
             self.win_light()?;
+            // Frozen (§5 item 2): the removal stands, its damage is dropped;
+            // the thaw repaints the whole screen.
+            if self.wins.set.frozen() {
+                return Ok(());
+            }
             self.win_present(damage)
+        }
+
+        /// Step 5 (§5): hold the window set while a trusted view or the lock
+        /// is up (`on`), and release it when it comes down. Frozen, nothing
+        /// moves and no commit is presented, though each is copied. The
+        /// release repaints the whole screen from the set; the keyboard's
+        /// owner never changed while frozen, so the caller's own return of
+        /// the route (the unlock's) is the focus restore.
+        pub(super) fn win_hold(&mut self, on: bool) -> Result<(), i32> {
+            if on == self.wins.set.frozen() {
+                return Ok(());
+            }
+            if on {
+                self.wins.set.freeze();
+                log(0, b"frozen", self.wins.set.shown().count() as u64);
+                return Ok(());
+            }
+            self.wins.set.thaw();
+            self.win_light()?;
+            if self.home.is_none() {
+                self.present(true, self.geo.screen).map_err(|c| 100 + c)?;
+            }
+            let focused = self
+                .wins
+                .set
+                .focused()
+                .map_or(u64::MAX, |id| id.client as u64);
+            log(0, b"thawed", focused);
+            Ok(())
         }
 
         /// Raise client `index`'s window to the top (which focuses it) and
@@ -12080,8 +12129,14 @@ mod wins {
             for r in region.rects() {
                 self.present(true, wm_rect(*r))?;
             }
-            // The light and the frame, whose state may have changed with it.
-            if let Some(w) = self.wins.id(index).and_then(|id| self.wins.set.get(id)) {
+            // The light and the frame, whose state may have changed with it
+            // (nothing while frozen: the thaw repaints the screen).
+            if let Some(w) = self
+                .wins
+                .id(index)
+                .and_then(|id| self.wins.set.get(id))
+                .filter(|_| !self.wins.set.frozen())
+            {
                 let light = neo_atrium::windows::glow_rect(&w.frame);
                 self.present(true, wm_rect(light))?;
             }

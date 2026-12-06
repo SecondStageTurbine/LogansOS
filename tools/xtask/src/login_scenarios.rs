@@ -52,6 +52,9 @@ pub const LOGIN_LOCK_IDLE_SCENARIO: &str = "login_lock_idle";
 pub const LOGIN_LOCK_STALL_SCENARIO: &str = "login_lock_stall";
 pub const LOGIN_LOCK_PARK_SCENARIO: &str = "login_lock_park";
 pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
+/// OT-88 A1b step 5: the same boot with every shown window on screen; the
+/// window set is frozen while locked and thawed at each unlock.
+pub const LOGIN_WINDOWS_LOCK_SCENARIO: &str = "login_windows_lock";
 pub const LOGIN_SWITCH_LOCK_SCENARIO: &str = "login_switch_lock";
 pub const SETTINGS_STORE_SCENARIO: &str = "login_settings_store";
 pub const SETTINGS_CUT_SCENARIO: &str = "login_settings_cut";
@@ -96,6 +99,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_LOCK_STALL_SCENARIO
             | LOGIN_LOCK_PARK_SCENARIO
             | LOGIN_TERMINAL_LOCK_SCENARIO
+            | LOGIN_WINDOWS_LOCK_SCENARIO
             | LOGIN_SWITCH_LOCK_SCENARIO
             | SETTINGS_STORE_SCENARIO
             | SETTINGS_CUT_SCENARIO
@@ -939,6 +943,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_LOCK_STALL_SCENARIO
         | LOGIN_LOCK_PARK_SCENARIO
         | LOGIN_TERMINAL_LOCK_SCENARIO
+        | LOGIN_WINDOWS_LOCK_SCENARIO
         | LOGIN_SWITCH_LOCK_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
@@ -1431,7 +1436,8 @@ fn lock(
     let session = scenario.name == LOGIN_LOCK_SESSION_SCENARIO;
     let stall = scenario.name == LOGIN_LOCK_STALL_SCENARIO;
     let park = scenario.name == LOGIN_LOCK_PARK_SCENARIO;
-    let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO;
+    let windows = scenario.name == LOGIN_WINDOWS_LOCK_SCENARIO;
+    let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
@@ -1464,6 +1470,9 @@ fn lock(
         lock_stall_checks(scenario, &observed)
     } else if park {
         lock_park_checks(scenario, &observed)
+    } else if windows {
+        terminal_lock_checks(scenario, &observed)?;
+        windows_lock_checks(scenario, &observed)
     } else if terminal {
         terminal_lock_checks(scenario, &observed)
     } else if switch {
@@ -2457,6 +2466,51 @@ fn wm_stack_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<()
             scenario.name,
             observed.serial_log.display()
         ));
+    }
+    Ok(())
+}
+
+/// OT-88 A1b step 5 (THINK §5 item 4): with every shown window on screen,
+/// the window set is frozen at each lock and thawed at the first unlock (the
+/// second ends the boot test before another turn), Arthur's
+/// and the terminal's windows both still there, the terminal still focused
+/// (the unlock's route goes back to it); nothing moves the set while frozen.
+fn windows_lock_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=3 frame=",
+            "DESKTOP apps front client=3 via=launch",
+            "TERM row=1 |ab|",
+            "DESKTOP windows frozen client=0 n=2",
+            "LOCK prompt=password",
+            "DESKTOP windows thawed client=0 n=3",
+            "DESKTOP apps client resumed client=3",
+            "TERM row=2 |got=6162630a|",
+            // The second unlock ends the boot test, before another turn.
+            "DESKTOP windows frozen client=0 n=2",
+            "LOCK boot test done",
+        ],
+        "OT-88 A1b step 5: the window set is frozen while locked and thawed at each unlock",
+    )?;
+    let serial = read_serial(observed)?;
+    let mut rest = serial.as_str();
+    while let Some(at) = rest.find("DESKTOP windows frozen") {
+        let held = &rest[at..];
+        let end = held.find("DESKTOP windows thawed").unwrap_or(held.len());
+        if let Some(line) = held[..end].lines().find(|l| {
+            ["raised", "minimised", "restored", "moved", "open client"]
+                .iter()
+                .any(|w| l.contains(&format!("DESKTOP windows {w}")))
+        }) {
+            return Err(format!(
+                "`{}`: the window set changed while frozen: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+        rest = &held[end..];
     }
     Ok(())
 }

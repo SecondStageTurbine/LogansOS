@@ -29,6 +29,7 @@
 //! | M7 | `plan`: `if focused == Some(w.id)` becomes `if true` (every window lit) | `composing_the_plan_equals_composing_everything`, `the_plan_starts_at_the_covering_client` |
 //! | M8 | `plan`: the occlusion skip keeps the windows below (`Some(s) if pos < s => continue` dropped) | `the_plan_starts_at_the_covering_client` (only: the extra layers are covered, so the pixels stay right; the skip saves work, it doesn't make the pixels) |
 //! | M9 | `plan`: `let r = r.intersect(&screen);` dropped | `the_plan_stays_on_the_screen` |
+//! | M10 | `commit_damage`: `.filter(\|_\| !self.frozen)` dropped | `a_frozen_set_presents_no_commit` |
 
 extern crate std;
 
@@ -349,6 +350,28 @@ fn a_frozen_set_changes_nothing_but_an_ended_client() {
     assert_eq!(w.focused(), Some(A));
     w.thaw();
     assert!(w.raise(A).is_ok());
+}
+
+/// §5 item 2: while a trusted view or the lock is up, every window's commit
+/// is copied and none is presented; after the thaw the same commit presents
+/// again.
+#[test]
+fn a_frozen_set_presents_no_commit() {
+    let mut w = two();
+    let whole = Rect::new(0, 0, 640, 400);
+    // B on top: its whole client shows. (714, 403, 640, 400) by hand.
+    assert_eq!(
+        w.commit_damage(B, whole).rects(),
+        [Rect::new(714, 403, 640, 400)]
+    );
+    w.freeze();
+    assert!(w.commit_damage(B, whole).rects().is_empty());
+    assert!(w.commit_damage(A, whole).rects().is_empty());
+    w.thaw();
+    assert_eq!(
+        w.commit_damage(B, whole).rects(),
+        [Rect::new(714, 403, 640, 400)]
+    );
 }
 
 #[test]

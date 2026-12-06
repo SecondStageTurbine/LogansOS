@@ -3485,6 +3485,7 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_lock_stall"
         | "login_lock_park"
         | "login_terminal_lock"
+        | "login_windows_lock"
         | "login_switch_lock"
         | "login_settings_store"
         | "login_settings_refused"
@@ -4983,6 +4984,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_TERMINAL_LOCK_SCENARIO,
         feature: "neo-test-terminal-lock",
         user_feature: Some("lock-terminal-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 5: the same boot with every shown window on screen;
+        // the window set is frozen while locked, thawed at each unlock.
+        name: login_scenarios::LOGIN_WINDOWS_LOCK_SCENARIO,
+        feature: "neo-test-windows-lock",
+        user_feature: Some("lock-windows-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10278,6 +10288,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("lock-terminal-test") => {
             vec!["lock-terminal-test", "desktop-busy", "wm-stack-watermark"]
         }
+        Some("lock-windows-test") => vec!["lock-terminal-test", "desktop-busy", "atrium-windows"],
         Some("lock-switch-test") => vec!["lock-switch-test", "desktop-busy"],
         Some("settings-boot-test") => vec!["settings-boot-test", "desktop-busy"],
         Some("settings-refused-test") => vec!["settings-refused-test", "desktop-busy"],
@@ -10568,7 +10579,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
         // terminal's buffer is the size it imports.
-        Some("lock-terminal-test") | Some("lock-switch-test") => {
+        Some("lock-terminal-test") | Some("lock-switch-test") | Some("lock-windows-test") => {
             vec!["terminal-test-echo", "desktop-resize"]
         }
         Some("desktop-terminal-flood-boot-test") => vec!["terminal-test-flood"],
@@ -10866,7 +10877,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // L1a.3: the lock's Arthur (the same build as the other lock tests',
         // which the login image's WM expects: its buffer import is refused
         // without `desktop-resize`), who opens the terminal on `open terminal`.
-        Some("lock-terminal-test") | Some("lock-switch-test") => vec![
+        Some("lock-terminal-test") | Some("lock-switch-test") | Some("lock-windows-test") => vec![
             "desktop-session",
             "desktop-home",
             "desktop-lens",
