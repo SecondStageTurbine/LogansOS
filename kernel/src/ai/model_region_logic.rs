@@ -141,6 +141,11 @@ pub enum LoadRefusal {
     /// The caller's ownership array is shorter than its plans: nothing is
     /// claimed.
     PlanMismatch,
+    /// The kernel allocator found a free list at `order` corrupt (a bad
+    /// marker, or a count that disagrees with the list) while claiming. The
+    /// claim stops with the list untouched and reports it after the lock
+    /// (relay 614 F1). The host model never produces it.
+    AllocatorFault { order: u32 },
 }
 
 /// The blocks that must stay available after a load: `count` blocks of at
