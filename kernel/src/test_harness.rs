@@ -15761,26 +15761,29 @@ mod model_stream_load_scenario {
 }
 
 /// OT-128: the decode reserve's GDN state
-/// (docs/NOTE-2026-12-06-ot128-gdn-reserve.md; relay 658's build checks).
-/// A tiny Qwen3.5-shaped model (attention, GDN, GDN;
+/// (docs/NOTE-2026-12-06-ot128-gdn-reserve.md; relay 658's build checks, relay
+/// 667's fixes). A tiny Qwen3.5-shaped model (attention, GDN, GDN;
 /// `ai/fixtures/gdn_reserve_kat.neom`, byte-oracle'd by
 /// `tools/neomc/tests/gdn_reserve_kat_fixture.rs`):
-/// - preparation fails cleanly at each of its four GDN buffers (`ENOMEM`, no
-///   heap or frame left behind, so a partial build is freed);
-/// - the reserve holds both GDN layers; a decode leases them (no heap
-///   allocated by the lease; the decode's buffers are the reserve's);
-/// - tokens and every step's logits equal the per-call path's (a second
-///   model built with no reserve), and the GDN state was carried;
-/// - the returned state is dirty, and the next lease sees it zeroed (both
-///   buffers, both counters); a repeat decode gives the same logits;
-/// - a second decode, a larger context and a GDN fit mismatch are `Busy`, and
-///   the reserve stays in the slot unchanged;
-/// - an error mid-decode and a failure before the lease leave it free.
+/// - the preparation makes exactly six allocations after the KV set exists
+///   (the expected-layer list, the layer list, four buffers); failing each
+///   in turn refuses the load with `ENOMEM` and leaves no heap or frame
+///   behind. The schedule is read in place and names are formatted on the
+///   stack, so nothing else in it allocates;
+/// - a lease retains no heap and the decode runs in the reserve's buffers;
+/// - tokens and all ten logit vectors (four prompt, six decode) equal a
+///   no-reserve twin's (the per-call path), with the GDN state carried;
+/// - a returned state is dirty, the next lease sees it zeroed, and a repeat
+///   decode gives the same logits;
+/// - a second decode, a larger context, a GDN fit mismatch and an OOM in the
+///   decode's own expectation are refused, and a dirty reserve in the slot is
+///   unchanged in every buffer address, value and counter;
+/// - an error mid-decode, after a valid token, returns the dirty state.
 #[cfg(feature = "neo-test-gdn-reserve")]
 fn run_gdn_reserve() -> ! {
     use crate::ai::exec::InferenceError;
     use crate::ai::model::{DecodeReserveSlot, Model, ModelError};
-    use crate::ai::qwen_inventory::{InventoryDecodeState, debug_gdn};
+    use crate::ai::qwen_inventory::{GdnProbe, InventoryDecodeState, debug_gdn};
     use alloc::vec::Vec;
     use core::sync::atomic::Ordering;
 
@@ -15788,6 +15791,9 @@ fn run_gdn_reserve() -> ! {
     const CTX: usize = 32;
     const PROMPT: [u32; 4] = [3, 7, 1, 12];
     const NEW: usize = 6;
+    /// The preparation's allocations after the KV set: the expected-layer
+    /// list, the layer list, then each GDN layer's recurrent and conv state.
+    const PREP_ALLOCS: usize = 6;
     let oom = ModelError::Tensor(crate::ai::tensor::TensorError::OutOfMemory);
     let load = || {
         Model::from_neom_bytes(
@@ -15797,10 +15803,9 @@ fn run_gdn_reserve() -> ! {
         )
     };
 
-    // 1. Admission: fail each GDN buffer in turn (layer 1's recurrent and
-    // conv state, then layer 2's). Each refuses with ENOMEM and frees what
-    // was built before it.
-    for at in 1..=4usize {
+    // 1. Admission (relay 667 F1): fail each preparation allocation in turn.
+    // Each refuses with ENOMEM and frees what was built before it.
+    for at in 1..=PREP_ALLOCS {
         let heap0 = crate::mm::heap::used_bytes();
         let frames0 = crate::mm::frames_in_use();
         debug_gdn::FAIL_ALLOC_AT.store(at, Ordering::Release);
@@ -15819,6 +15824,16 @@ fn run_gdn_reserve() -> ! {
             fail("reason=gdn_reserve_admission");
         }
     }
+    // One past the last: the load succeeds with the counter one short, so
+    // the six cells above are every allocation the preparation makes.
+    debug_gdn::FAIL_ALLOC_AT.store(PREP_ALLOCS + 1, Ordering::Release);
+    let counted = load();
+    let left = debug_gdn::FAIL_ALLOC_AT.swap(0, Ordering::AcqRel);
+    if counted.is_err() || left != 1 {
+        serial_println!("gdn_reserve admission count left={}", left);
+        fail("reason=gdn_reserve_admission_count");
+    }
+    drop(counted);
 
     // 2. The reserve and the per-call twin.
     let model = load().unwrap_or_else(|_| fail("reason=gdn_reserve_load"));
@@ -15831,57 +15846,62 @@ fn run_gdn_reserve() -> ! {
         fail("reason=gdn_reserve_missing");
     };
     let probe = |slot: &DecodeReserveSlot| slot.lock().as_ref().map(|r| r.gdn_probe());
-    let Some((layers, dirty0, addr)) = probe(slot) else {
+    let Some(fresh) = probe(slot) else {
         fail("reason=gdn_reserve_not_free");
     };
-    if layers != 2 || dirty0 || addr == 0 {
+    if fresh.layers != 2 || !fresh.clear {
         fail("reason=gdn_reserve_shape");
     }
 
-    // One greedy decode: every step's logits (as bits), the tokens, and the
-    // lease's heap delta and GDN probe at construction.
+    // One greedy decode: all ten logit vectors (after each prompt token and
+    // each new token; relay 667 F2a), the tokens, the retained heap of the
+    // lease and the GDN probe at construction.
     struct Run {
         tokens: Vec<u32>,
-        logits: Vec<u32>,
-        lease_heap: i64,
-        probe: (usize, bool, usize),
+        logits: Vec<Vec<u32>>,
+        retained_heap: i64,
+        probe: GdnProbe,
         carried: bool,
         min_steps: usize,
     }
+    let bits = |logits: &[f32]| logits.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+    let argmax = |logits: &[f32]| {
+        logits
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |best, (i, &v)| {
+                if v > best.1 { (i, v) } else { best }
+            })
+            .0 as u32
+    };
     let decode = |model: &Model| -> Run {
         let heap0 = crate::mm::heap::used_bytes();
         let mut state =
             InventoryDecodeState::new(model, CTX).unwrap_or_else(|_| fail("reason=gdn_lease"));
-        let lease_heap = crate::mm::heap::used_bytes() as i64 - heap0 as i64;
+        let retained_heap = crate::mm::heap::used_bytes() as i64 - heap0 as i64;
         let probe = state.gdn_probe();
-        let mut logits_bits = Vec::new();
-        let mut tokens = Vec::new();
+        let mut all = Vec::new();
         let mut logits = Vec::new();
         for &token in &PROMPT {
             logits = state
                 .advance(model, token)
                 .unwrap_or_else(|_| fail("reason=gdn_prefill"));
+            all.push(bits(&logits));
         }
+        let mut tokens = Vec::new();
         for _ in 0..NEW {
-            logits_bits.extend(logits.iter().map(|v| v.to_bits()));
-            let next = logits
-                .iter()
-                .enumerate()
-                .fold((0usize, f32::NEG_INFINITY), |best, (i, &v)| {
-                    if v > best.1 { (i, v) } else { best }
-                })
-                .0 as u32;
+            let next = argmax(&logits);
             tokens.push(next);
             logits = state
                 .advance(model, next)
                 .unwrap_or_else(|_| fail("reason=gdn_decode"));
+            all.push(bits(&logits));
         }
-        logits_bits.extend(logits.iter().map(|v| v.to_bits()));
         let stats = state.execution_stats();
         Run {
             tokens,
-            logits: logits_bits,
-            lease_heap,
+            logits: all,
+            retained_heap,
             probe,
             carried: stats.cross_token_state_carried,
             min_steps: stats.gdn_min_steps,
@@ -15892,51 +15912,67 @@ fn run_gdn_reserve() -> ! {
     let leased = decode(&model);
     let baseline = decode(&per_call);
     serial_println!(
-        "gdn_reserve leased tokens={:?} lease_heap={} probe={:?} carried={} min_steps={}",
+        "gdn_reserve leased tokens={:?} vectors={} retained_heap={} probe={:?} carried={} min_steps={}",
         leased.tokens,
-        leased.lease_heap,
+        leased.logits.len(),
+        leased.retained_heap,
         leased.probe,
         leased.carried,
         leased.min_steps
     );
     serial_println!(
-        "gdn_reserve per_call tokens={:?} lease_heap={} logits_equal={}",
+        "gdn_reserve per_call tokens={:?} retained_heap={} logits_equal={}",
         baseline.tokens,
-        baseline.lease_heap,
+        baseline.retained_heap,
         leased.logits == baseline.logits
     );
     let steps = PROMPT.len() + NEW;
-    if leased.tokens != baseline.tokens || leased.logits != baseline.logits {
+    if leased.logits.len() != steps
+        || leased.tokens != baseline.tokens
+        || leased.logits != baseline.logits
+    {
         fail("reason=gdn_reserve_not_equivalent");
     }
     if !leased.carried || leased.min_steps != steps {
         fail("reason=gdn_state_not_carried");
     }
-    // The lease allocates nothing; the decode runs in the reserve's buffers.
-    // The per-call path allocates its GDN state (2 x (512 + 288) floats) and KV.
-    if leased.lease_heap != 0 || leased.probe != (2, true, addr) || baseline.lease_heap < 6400 {
+    // The lease retains no heap (relay 667 F2d: the decode's expected-layer
+    // list is allocated and freed inside the constructor) and the decode runs
+    // in the reserve's buffers. The per-call path retains its GDN state
+    // (2 x (512 + 288) floats) and KV.
+    if leased.retained_heap != 0
+        || !leased.probe.clear
+        || leased.probe.addresses != fresh.addresses
+        || baseline.retained_heap < 6400
+    {
         fail("reason=gdn_reserve_lease");
     }
 
-    // 4. The reset: the returned state is dirty; the next lease sees it zeroed,
-    // and the same decode gives the same logits.
-    match probe(slot) {
-        Some((2, true, a)) if a == addr => {}
-        other => {
-            serial_println!("gdn_reserve returned={:?}", other);
-            fail("reason=gdn_reserve_not_returned_dirty");
-        }
+    // 4. The reset: the returned state is dirty; the next lease sees it
+    // zeroed, and the same decode gives the same logits.
+    let Some(returned) = probe(slot) else {
+        fail("reason=gdn_reserve_not_returned");
+    };
+    if returned.clear || returned.addresses != fresh.addresses {
+        fail("reason=gdn_reserve_not_returned_dirty");
     }
     let again = decode(&model);
-    if again.probe != (2, true, addr) || again.logits != leased.logits {
+    if !again.probe.clear
+        || again.probe.addresses != fresh.addresses
+        || again.logits != leased.logits
+    {
         fail("reason=gdn_reserve_reset");
     }
 
-    // 5. Busy: a second decode, a larger context, a GDN fit mismatch. The
-    // reserve stays in the slot, unchanged.
-    let first = InventoryDecodeState::new(&model, CTX).unwrap_or_else(|_| fail("reason=gdn_lease"));
-    let second = InventoryDecodeState::new(&model, CTX).err();
-    drop(first);
+    // 5. Refusals leave a dirty reserve untouched (relay 667 F2b): the slot
+    // now holds `again`'s dirty state; every refusal below must keep every
+    // buffer address, value and counter.
+    let Some(dirty) = probe(slot) else {
+        fail("reason=gdn_reserve_not_returned");
+    };
+    if dirty.clear {
+        fail("reason=gdn_reserve_not_dirty");
+    }
     let reserve_ctx = core::cmp::min(
         crate::ai::model::KV_RESERVE_CONTEXT,
         model.model_config().map_or(0, |c| c.context),
@@ -15946,42 +15982,68 @@ fn run_gdn_reserve() -> ! {
     debug_gdn::PERTURB_FIT.store(true, Ordering::Release);
     let mismatch = InventoryDecodeState::new(&model, CTX).err();
     let after_mismatch = probe(slot);
+    // The decode's own expectation fails to allocate (before the lease).
+    debug_gdn::FAIL_ALLOC_AT.store(1, Ordering::Release);
+    let expect_oom = InventoryDecodeState::new(&model, CTX).err();
+    let after_expect_oom = probe(slot);
     serial_println!(
-        "gdn_reserve second={:?} larger={:?} mismatch={:?} after={:?}",
-        second,
+        "gdn_reserve refusals larger={:?} mismatch={:?} expect_oom={:?} dirty={:?}",
         larger,
         mismatch,
-        after_mismatch
+        expect_oom,
+        dirty
     );
-    if second != Some(InferenceError::Busy)
-        || larger != Some(InferenceError::Busy)
+    if larger != Some(InferenceError::Busy)
         || mismatch != Some(InferenceError::Busy)
-        || after_larger.map(|p| (p.0, p.2)) != Some((2, addr))
-        || after_mismatch.map(|p| (p.0, p.2)) != Some((2, addr))
+        || expect_oom
+            != Some(InferenceError::Tensor(
+                crate::ai::tensor::TensorError::OutOfMemory,
+            ))
+        || after_larger != Some(dirty)
+        || after_mismatch != Some(dirty)
+        || after_expect_oom != Some(dirty)
     {
+        fail("reason=gdn_reserve_refusal_changed_reserve");
+    }
+    // A second decode while one holds the lease.
+    let mut first =
+        InventoryDecodeState::new(&model, CTX).unwrap_or_else(|_| fail("reason=gdn_lease"));
+    if first.advance(&model, PROMPT[0]).is_err() {
+        fail("reason=gdn_prefill");
+    }
+    let second = InventoryDecodeState::new(&model, CTX).err();
+    drop(first);
+    if second != Some(InferenceError::Busy) {
         fail("reason=gdn_reserve_busy");
     }
 
-    // 6. Errors: one mid-decode (an out-of-vocabulary token) and one before
-    // the lease both leave the reserve free, and the next decode leases it.
+    // 6. An error mid-decode, after a valid token (relay 667 F2c): the dirty
+    // state is returned, and the next lease zeroes it.
     let mut erring =
         InventoryDecodeState::new(&model, CTX).unwrap_or_else(|_| fail("reason=gdn_lease"));
+    let stepped = erring.advance(&model, PROMPT[0]).is_ok();
     let errored = erring.advance(&model, u32::MAX).is_err();
     drop(erring);
-    debug_gdn::FAIL_EXPECT.store(true, Ordering::Release);
-    let setup_failed = InventoryDecodeState::new(&model, CTX).err();
+    let after_error = probe(slot);
     let next = InventoryDecodeState::new(&model, CTX).map(|s| s.gdn_probe());
-    if !errored
-        || setup_failed != Some(InferenceError::InvalidGraph)
-        || next.ok() != Some((2, true, addr))
-        || probe(slot).map(|p| (p.0, p.2)) != Some((2, addr))
+    serial_println!(
+        "gdn_reserve error stepped={} errored={} returned={:?}",
+        stepped,
+        errored,
+        after_error
+    );
+    if !stepped
+        || !errored
+        || !after_error.is_some_and(|p| !p.clear && p.addresses == fresh.addresses)
+        || !next.is_ok_and(|p| p.clear && p.addresses == fresh.addresses)
     {
         fail("reason=gdn_reserve_error_return");
     }
 
     pass(
-        "gdn_reserve=ok admission=enomem_clean_x4 lease_heap=0 equivalent=tokens_and_logits \
-         state_carried=true reset=zeroed busy=second,larger,mismatch errors=returned",
+        "gdn_reserve=ok admission=enomem_clean_x6_after_kv lease_retained_heap=0 \
+         equivalent=tokens_and_10_logit_vectors state_carried=true reset=zeroed \
+         refusals=larger,mismatch,expect_oom_unchanged busy=second errors=returned_dirty",
     );
 }
 

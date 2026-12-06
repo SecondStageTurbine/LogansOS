@@ -1227,6 +1227,29 @@ pub fn parse_schedule(
     header: &Header,
     model_layer_count: usize,
 ) -> Result<LayerSchedule, ModelFormatError> {
+    let (version, entries) = v3_schedule_entries(bytes, header, model_layer_count)?;
+    let mut layers = Vec::with_capacity(entries.len());
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        layers.push(entries.get(idx)?);
+        idx += 1;
+    }
+    // Invariant 6 — state budget: B2 computes the total GDN recurrent-state size
+    // from the config-refs and rejects at load if it overflows the model's declared
+    // memory budget. (The budget check is in the caller; parse_schedule returns the
+    // raw schedule + config-refs for the caller to validate.)
+
+    Ok(LayerSchedule { version, layers })
+}
+
+/// Invariants 1, 2, 4/5 and 7 of a v3 schedule (see [`parse_schedule`]), and
+/// a view of its descriptor table. Invariant 3 (known kinds) is checked per
+/// entry by [`ScheduleEntries::get`].
+fn v3_schedule_entries<'a>(
+    bytes: &'a [u8],
+    header: &Header,
+    model_layer_count: usize,
+) -> Result<(u32, ScheduleEntries<'a>), ModelFormatError> {
     let sched = header.schedule.ok_or(ModelFormatError::InvalidSchedule)?;
 
     // Invariant 1 — version gate.
@@ -1254,28 +1277,82 @@ pub fn parse_schedule(
     if sched.off < header.header_size as u64 || sched.off % NEOM_TABLE_ALIGNMENT != 0 {
         return Err(ModelFormatError::InvalidSchedule);
     }
+    Ok((
+        sched.version,
+        ScheduleEntries {
+            bytes,
+            table_start: Some(table.start),
+            len: layer_count,
+        },
+    ))
+}
 
-    let mut layers = Vec::with_capacity(layer_count);
-    let mut idx = 0usize;
-    while idx < layer_count {
-        let base = table.start + idx * NEOM_LAYER_DESCRIPTOR_SIZE;
-        // Invariant 3 — known kinds only (from_abi rejects unknown values).
-        let kind = LayerKind::from_abi(read_u32(bytes, base + NEOM_LAYER_DESCRIPTOR_KIND_OFF)?)?;
-        // B2: the reserved field is the per-layer GDN config-ref (ADR-072 Decision 2).
-        let config_ref = read_u32(bytes, base + NEOM_LAYER_DESCRIPTOR_RESERVED_OFF)?;
-        // B2: GatedDeltaNetLinear is now implemented — accept at load.
-        layers.push(LayerEntry { kind, config_ref });
-        idx += 1;
+/// OT-128: a schedule's entries, read from the file on demand, without
+/// allocating. The decode reserve is prepared at load before any weight
+/// exists, and a scratch allocation there must not abort on OOM (relay 667
+/// F1). Same validation as [`resolve_schedule`]: [`schedule_entries`] checks
+/// the table, [`Self::get`] each entry's kind.
+#[derive(Copy, Clone, Debug)]
+pub struct ScheduleEntries<'a> {
+    bytes: &'a [u8],
+    /// The descriptor table's start, or `None` for the synthesized
+    /// homogeneous Qwen2 schedule of a v1/v2 file.
+    table_start: Option<usize>,
+    len: usize,
+}
+
+#[allow(dead_code)] // the reserve (feature-gated) and the host KATs
+impl ScheduleEntries<'_> {
+    pub const fn len(&self) -> usize {
+        self.len
     }
-    // Invariant 6 — state budget: B2 computes the total GDN recurrent-state size
-    // from the config-refs and rejects at load if it overflows the model's declared
-    // memory budget. (The budget check is in the caller; parse_schedule returns the
-    // raw schedule + config-refs for the caller to validate.)
 
-    Ok(LayerSchedule {
-        version: sched.version,
-        layers,
-    })
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Entry `idx`. Invariant 3 — known kinds only (from_abi rejects unknown
+    /// values); B2's reserved field is the per-layer GDN config-ref (ADR-072
+    /// Decision 2).
+    pub fn get(&self, idx: usize) -> Result<LayerEntry, ModelFormatError> {
+        if idx >= self.len {
+            return Err(ModelFormatError::InvalidSchedule);
+        }
+        let Some(start) = self.table_start else {
+            return Ok(LayerEntry {
+                kind: LayerKind::Qwen2AttentionFFN,
+                config_ref: 0,
+            });
+        };
+        let base = start + idx * NEOM_LAYER_DESCRIPTOR_SIZE;
+        let kind =
+            LayerKind::from_abi(read_u32(self.bytes, base + NEOM_LAYER_DESCRIPTOR_KIND_OFF)?)?;
+        let config_ref = read_u32(self.bytes, base + NEOM_LAYER_DESCRIPTOR_RESERVED_OFF)?;
+        Ok(LayerEntry { kind, config_ref })
+    }
+}
+
+/// OT-128: [`resolve_schedule`] without allocating: the same validation of
+/// the table (or of the synthesized schedule's length), with each entry read
+/// on demand by [`ScheduleEntries::get`].
+#[allow(dead_code)] // the reserve (feature-gated) and the host KATs
+pub fn schedule_entries<'a>(
+    bytes: &'a [u8],
+    header: &Header,
+    model_layer_count: usize,
+) -> Result<ScheduleEntries<'a>, ModelFormatError> {
+    if header.schedule.is_some() {
+        v3_schedule_entries(bytes, header, model_layer_count).map(|(_, entries)| entries)
+    } else {
+        if model_layer_count == 0 || model_layer_count > NEOM_SCHEDULE_MAX_LAYERS as usize {
+            return Err(ModelFormatError::InvalidSchedule);
+        }
+        Ok(ScheduleEntries {
+            bytes,
+            table_start: None,
+            len: model_layer_count,
+        })
+    }
 }
 
 /// Resolve the layer-kind schedule the walker will execute: parse + validate the

@@ -207,18 +207,19 @@ impl InventoryDecodeState {
             // here (no state allocated); the state comes with the lease.
             #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
             let gdn_states = if model.decode_reserve().is_some() {
-                #[cfg(feature = "neo-test-gdn-reserve")]
-                if debug_gdn::take(&debug_gdn::FAIL_EXPECT) {
-                    return Err(InferenceError::InvalidGraph);
-                }
                 #[cfg_attr(not(feature = "neo-test-gdn-reserve"), allow(unused_mut))]
-                let mut expect =
-                    gdn_expected(&model_shapes(model), schedule, config).map_err(|e| match e {
-                        GdnReserveError::OutOfMemory => {
-                            InferenceError::Tensor(super::tensor::TensorError::OutOfMemory)
-                        }
-                        GdnReserveError::Invalid => InferenceError::InvalidGraph,
-                    })?;
+                let mut expect = gdn_expected(
+                    &model_shapes(model),
+                    schedule.layers.len(),
+                    |i| schedule.layers.get(i).copied(),
+                    config,
+                )
+                .map_err(|e| match e {
+                    GdnReserveError::OutOfMemory => {
+                        InferenceError::Tensor(super::tensor::TensorError::OutOfMemory)
+                    }
+                    GdnReserveError::Invalid => InferenceError::InvalidGraph,
+                })?;
                 #[cfg(feature = "neo-test-gdn-reserve")]
                 if debug_gdn::take(&debug_gdn::PERTURB_FIT)
                     && let Some(first) = expect.first_mut()
@@ -314,23 +315,11 @@ impl InventoryDecodeState {
         })
     }
 
-    /// OT-128 scenario probe: the GDN layers this decode holds, whether
-    /// every buffer and counter is zero, and the first layer's recurrent
-    /// buffer address (the reserve's, when leased).
+    /// OT-128 scenario probe: the GDN state this decode holds (the
+    /// reserve's, when leased).
     #[cfg(feature = "neo-test-gdn-reserve")]
-    pub(crate) fn gdn_probe(&self) -> (usize, bool, usize) {
-        let clear = self.gdn_states.layers.iter().all(|l| {
-            l.steps == 0
-                && !l.cross_token_state_carried
-                && l.recurrent_state.iter().all(|v| v.to_bits() == 0)
-                && l.conv_state.iter().all(|v| v.to_bits() == 0)
-        });
-        let addr = self
-            .gdn_states
-            .layers
-            .first()
-            .map_or(0, |l| l.recurrent_state.as_ptr() as usize);
-        (self.gdn_states.layers.len(), clear, addr)
+    pub(crate) fn gdn_probe(&self) -> GdnProbe {
+        GdnProbe::of(&self.gdn_states)
     }
 
     pub fn advance(&mut self, model: &Model, token: u32) -> Result<Vec<f32>, InferenceError> {
@@ -691,23 +680,10 @@ impl DecodeReserve {
         self.gdn.reset();
     }
 
-    /// Scenario probes: GDN layers held, whether any carries state from a
-    /// decode, and the first layer's recurrent buffer address (identity
-    /// across a refused lease).
+    /// Scenario probe: the GDN state's [`GdnProbe`].
     #[cfg(feature = "neo-test-gdn-reserve")]
-    pub(crate) fn gdn_probe(&self) -> (usize, bool, usize) {
-        let dirty = self.gdn.layers.iter().any(|l| {
-            l.steps != 0
-                || l.cross_token_state_carried
-                || l.recurrent_state.iter().any(|v| v.to_bits() != 0)
-                || l.conv_state.iter().any(|v| v.to_bits() != 0)
-        });
-        let addr = self
-            .gdn
-            .layers
-            .first()
-            .map_or(0, |l| l.recurrent_state.as_ptr() as usize);
-        (self.gdn.layers.len(), dirty, addr)
+    pub(crate) fn gdn_probe(&self) -> GdnProbe {
+        GdnProbe::of(&self.gdn)
     }
 }
 
@@ -761,6 +737,25 @@ fn gdn_config_same(a: &GdnLayerConfig, b: &GdnLayerConfig) -> bool {
         && a.rms_norm_eps.to_bits() == b.rms_norm_eps.to_bits()
 }
 
+/// An empty `Vec` with room for `capacity`, or `OutOfMemory`. Every scratch
+/// and state allocation of the reserve's preparation goes through here, so a
+/// scenario can fail any one of them (relay 667 F1).
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "ot16-graph-walker"
+))]
+fn try_vec<T>(capacity: usize) -> Result<Vec<T>, GdnReserveError> {
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    if debug_gdn::alloc_fails() {
+        return Err(GdnReserveError::OutOfMemory);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| GdnReserveError::OutOfMemory)?;
+    Ok(out)
+}
+
 /// A zeroed buffer of `len` floats, or `OutOfMemory`.
 #[cfg(all(
     feature = "model-stream-load",
@@ -768,19 +763,15 @@ fn gdn_config_same(a: &GdnLayerConfig, b: &GdnLayerConfig) -> bool {
     feature = "ot16-graph-walker"
 ))]
 fn zeroed_reserve(len: usize) -> Result<Vec<f32>, GdnReserveError> {
-    #[cfg(feature = "neo-test-gdn-reserve")]
-    if debug_gdn::alloc_fails() {
-        return Err(GdnReserveError::OutOfMemory);
-    }
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(len)
-        .map_err(|_| GdnReserveError::OutOfMemory)?;
+    let mut buffer = try_vec(len)?;
     buffer.resize(len, 0.0);
     Ok(buffer)
 }
 
-/// The schedule's GDN layers and their geometry, in schedule order.
+/// The schedule's GDN layers and their geometry, in schedule order. `entry`
+/// reads entry `i` of a schedule of `len`: the model's resolved schedule at
+/// decode, or the file's tables, read in place, at load. No scratch beyond
+/// the returned list, which comes from [`try_vec`].
 #[cfg(all(
     feature = "model-stream-load",
     feature = "real-lm",
@@ -788,21 +779,28 @@ fn zeroed_reserve(len: usize) -> Result<Vec<f32>, GdnReserveError> {
 ))]
 fn gdn_expected(
     shapes: &ShapeLookup<'_>,
-    schedule: &super::model_logic::LayerSchedule,
+    len: usize,
+    entry: impl Fn(usize) -> Option<super::model_logic::LayerEntry>,
     config: Qwen2LayerConfig,
 ) -> Result<Vec<GdnLayerExpect>, GdnReserveError> {
-    let is_gdn = |kind| kind == super::model_logic::LayerKind::GatedDeltaNetLinear;
-    let count = schedule.layers.iter().filter(|e| is_gdn(e.kind)).count();
-    let mut out = Vec::new();
-    out.try_reserve_exact(count)
-        .map_err(|_| GdnReserveError::OutOfMemory)?;
-    for (layer_idx, entry) in schedule.layers.iter().enumerate() {
-        if is_gdn(entry.kind) {
-            let gdn_config = gdn_config_in(shapes, config, layer_idx, entry.config_ref)
+    let gdn = |i| -> Result<Option<super::model_logic::LayerEntry>, GdnReserveError> {
+        let found = entry(i).ok_or(GdnReserveError::Invalid)?;
+        Ok((found.kind == super::model_logic::LayerKind::GatedDeltaNetLinear).then_some(found))
+    };
+    let mut count = 0usize;
+    for i in 0..len {
+        if gdn(i)?.is_some() {
+            count += 1;
+        }
+    }
+    let mut out = try_vec(count)?;
+    for layer_idx in 0..len {
+        if let Some(found) = gdn(layer_idx)? {
+            let gdn_config = gdn_config_in(shapes, config, layer_idx, found.config_ref)
                 .map_err(|_| GdnReserveError::Invalid)?;
             out.push(GdnLayerExpect {
                 layer_idx,
-                config_ref: entry.config_ref,
+                config_ref: found.config_ref,
                 config: gdn_config,
             });
         }
@@ -871,10 +869,7 @@ impl GdnStateSet {
     /// One reserve layer per expected layer, every allocation fallible. A
     /// failure drops the layers already built.
     fn try_reserved(expect: &[GdnLayerExpect]) -> Result<Self, GdnReserveError> {
-        let mut layers = Vec::new();
-        layers
-            .try_reserve_exact(expect.len())
-            .map_err(|_| GdnReserveError::OutOfMemory)?;
+        let mut layers = try_vec(expect.len())?;
         for layer in expect {
             layers.push(GdnLayerCache::try_reserved(*layer)?);
         }
@@ -907,10 +902,11 @@ pub(crate) fn prepare_gdn_reserve(
 ) -> Result<GdnReservePart, GdnReserveError> {
     let qwen =
         Qwen2LayerConfig::for_model_config(Some(config)).map_err(|_| GdnReserveError::Invalid)?;
+    // Read in place: no schedule Vec (relay 667 F1).
     let schedule =
-        super::model_logic::resolve_schedule(tables, &validated.header, config.layer_count)
+        super::model_logic::schedule_entries(tables, &validated.header, config.layer_count)
             .map_err(|_| GdnReserveError::Invalid)?;
-    if schedule.layers.len() != config.layer_count {
+    if schedule.len() != config.layer_count {
         return Err(GdnReserveError::Invalid);
     }
     let shapes = |name: &str| -> Option<(TensorMeta, usize)> {
@@ -920,8 +916,60 @@ pub(crate) fn prepare_gdn_reserve(
         })?;
         Some((*meta, usize::try_from(meta.weight_len).ok()?))
     };
-    let expect = gdn_expected(&shapes, &schedule, qwen)?;
+    let expect = gdn_expected(&shapes, schedule.len(), |i| schedule.get(i).ok(), qwen)?;
     GdnStateSet::try_reserved(&expect).map(GdnReservePart)
+}
+
+/// OT-128 scenario probe of a GDN state set (relay 667 F2b): its layers,
+/// whether every buffer and counter is zero, a hash of every buffer's address
+/// (identity), and a hash of every address, every value's bits and both
+/// counters of every layer (the whole state).
+#[cfg(feature = "neo-test-gdn-reserve")]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GdnProbe {
+    pub layers: usize,
+    pub clear: bool,
+    pub addresses: u64,
+    pub whole: u64,
+}
+
+#[cfg(feature = "neo-test-gdn-reserve")]
+impl GdnProbe {
+    fn of(set: &GdnStateSet) -> Self {
+        // FNV-1a over u64 words.
+        fn mix(hash: &mut u64, word: u64) {
+            for byte in word.to_le_bytes() {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        let mut addresses = 0xCBF2_9CE4_8422_2325u64;
+        let mut whole = addresses;
+        let mut clear = true;
+        for layer in &set.layers {
+            for buffer in [&layer.recurrent_state, &layer.conv_state] {
+                let addr = buffer.as_ptr() as u64;
+                mix(&mut addresses, addr);
+                mix(&mut whole, addr);
+                mix(&mut whole, buffer.len() as u64);
+                for value in buffer.iter() {
+                    clear &= value.to_bits() == 0;
+                    mix(&mut whole, u64::from(value.to_bits()));
+                }
+            }
+            clear &= layer.steps == 0 && !layer.cross_token_state_carried;
+            mix(&mut whole, layer.layer_idx as u64);
+            mix(&mut whole, u64::from(layer.config_ref));
+            mix(&mut whole, layer.steps as u64);
+            mix(&mut whole, u64::from(layer.cross_token_state_carried));
+        }
+        Self {
+            layers: set.layers.len(),
+            clear,
+            addresses,
+            whole,
+        }
+    }
 }
 
 /// OT-128 scenario hooks for the GDN reserve.
@@ -929,15 +977,14 @@ pub(crate) fn prepare_gdn_reserve(
 pub(crate) mod debug_gdn {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    /// Fail the Nth reserve buffer allocation from now (1-based; 0: off).
+    /// Fail the Nth reserve allocation from now (1-based; 0: off): every
+    /// `try_vec` of the preparation and of a decode's expectation counts.
     pub static FAIL_ALLOC_AT: AtomicUsize = AtomicUsize::new(0);
     /// Perturb the next decode's expected GDN geometry (a fit mismatch).
     pub static PERTURB_FIT: AtomicBool = AtomicBool::new(false);
     /// Build the next model without a reserve (its decodes take the per-call
     /// path, the same code as a build without `model-stream-load`).
     pub static SKIP_RESERVE: AtomicBool = AtomicBool::new(false);
-    /// Fail the next decode's GDN expectation, before the lease.
-    pub static FAIL_EXPECT: AtomicBool = AtomicBool::new(false);
 
     pub(crate) fn take(flag: &AtomicBool) -> bool {
         flag.swap(false, Ordering::AcqRel)
@@ -979,30 +1026,27 @@ fn gdn_config_in(
     config_ref: u32,
 ) -> Result<GdnLayerConfig, InferenceError> {
     let _ = config_ref;
-    let conv_dim = rhs_cols_in(
-        shapes,
-        &gdn_layer_tensor_candidates(layer, "in_proj_qkv.weight"),
-        config.hidden_size,
-    )?;
-    let value_dim = rhs_cols_in(
-        shapes,
-        &gdn_layer_tensor_candidates(layer, "in_proj_z.weight"),
-        config.hidden_size,
-    )?;
-    let num_v_heads = rhs_cols_in(
-        shapes,
-        &gdn_layer_tensor_candidates(layer, "in_proj_b.weight"),
-        config.hidden_size,
-    )?;
-    let alpha_heads = rhs_cols_in(
-        shapes,
-        &gdn_layer_tensor_candidates(layer, "in_proj_a.weight"),
-        config.hidden_size,
-    )?;
-    let dt_heads = flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "dt_bias"))?;
-    let a_heads = flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "A_log"))?;
-    let head_v_dim =
-        flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "norm.weight"))?;
+    let conv_dim = gdn_tensor_in(shapes, layer, "in_proj_qkv.weight", |name, meta, len| {
+        rhs_cols_for_tensor(name, meta, len, config.hidden_size)
+    })?;
+    let value_dim = gdn_tensor_in(shapes, layer, "in_proj_z.weight", |name, meta, len| {
+        rhs_cols_for_tensor(name, meta, len, config.hidden_size)
+    })?;
+    let num_v_heads = gdn_tensor_in(shapes, layer, "in_proj_b.weight", |name, meta, len| {
+        rhs_cols_for_tensor(name, meta, len, config.hidden_size)
+    })?;
+    let alpha_heads = gdn_tensor_in(shapes, layer, "in_proj_a.weight", |name, meta, len| {
+        rhs_cols_for_tensor(name, meta, len, config.hidden_size)
+    })?;
+    let dt_heads = gdn_tensor_in(shapes, layer, "dt_bias", |_, meta, len| {
+        scalar_tensor_elements(meta, len)
+    })?;
+    let a_heads = gdn_tensor_in(shapes, layer, "A_log", |_, meta, len| {
+        scalar_tensor_elements(meta, len)
+    })?;
+    let head_v_dim = gdn_tensor_in(shapes, layer, "norm.weight", |_, meta, len| {
+        scalar_tensor_elements(meta, len)
+    })?;
     if num_v_heads == 0
         || alpha_heads != num_v_heads
         || dt_heads != num_v_heads
@@ -1025,17 +1069,16 @@ fn gdn_config_in(
         return Err(InferenceError::InvalidGraph);
     }
     let num_k_heads = key_dim / head_v_dim;
-    let conv_elems =
-        flat_tensor_len_in(shapes, &gdn_layer_tensor_candidates(layer, "conv1d.weight"))?;
+    let conv_elems = gdn_tensor_in(shapes, layer, "conv1d.weight", |_, meta, len| {
+        scalar_tensor_elements(meta, len)
+    })?;
     if conv_elems == 0 || !conv_elems.is_multiple_of(conv_dim) {
         return Err(InferenceError::InvalidGraph);
     }
     let conv_kernel_size = conv_elems / conv_dim;
-    let out_cols = rhs_cols_in(
-        shapes,
-        &gdn_layer_tensor_candidates(layer, "out_proj.weight"),
-        value_dim,
-    )?;
+    let out_cols = gdn_tensor_in(shapes, layer, "out_proj.weight", |name, meta, len| {
+        rhs_cols_for_tensor(name, meta, len, value_dim)
+    })?;
     if num_k_heads == 0 || out_cols != config.hidden_size {
         return Err(InferenceError::InvalidGraph);
     }
@@ -1649,34 +1692,26 @@ fn tensor_to_ops_rhs_placeholder_if_quantized(
 
 #[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
 fn rhs_cols_any(model: &Model, names: &[String], rows: usize) -> Result<usize, InferenceError> {
-    rhs_cols_in(&model_shapes(model), names, rows)
+    for name in names {
+        if let Some((meta, tensor)) = model.mint_weight_named(name) {
+            return rhs_cols_for_tensor(name, meta, tensor.bytes().len(), rows);
+        }
+    }
+    Err(InferenceError::InvalidGraph)
 }
 
 /// A tensor's metadata and byte length by name: the built model's weights
 /// ([`model_shapes`]) or, for OT-128's decode reserve, a file's tables before
-/// any weight exists. The first name that resolves wins, as before.
+/// any weight exists.
 type ShapeLookup<'a> = dyn Fn(&str) -> Option<(TensorMeta, usize)> + 'a;
 
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
 fn model_shapes(model: &Model) -> impl Fn(&str) -> Option<(TensorMeta, usize)> + '_ {
     move |name| {
         model
             .mint_weight_named(name)
             .map(|(meta, tensor)| (meta, tensor.bytes().len()))
     }
-}
-
-#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
-fn rhs_cols_in(
-    lookup: &ShapeLookup<'_>,
-    names: &[String],
-    rows: usize,
-) -> Result<usize, InferenceError> {
-    for name in names {
-        if let Some((meta, byte_len)) = lookup(name) {
-            return rhs_cols_for_tensor(name, meta, byte_len, rows);
-        }
-    }
-    Err(InferenceError::InvalidGraph)
 }
 
 #[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
@@ -1797,14 +1832,9 @@ fn tensor_to_flat_f32_any(
 
 #[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
 fn flat_tensor_len_any(model: &Model, names: &[String]) -> Result<usize, InferenceError> {
-    flat_tensor_len_in(&model_shapes(model), names)
-}
-
-#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
-fn flat_tensor_len_in(lookup: &ShapeLookup<'_>, names: &[String]) -> Result<usize, InferenceError> {
     for name in names {
-        if let Some((meta, byte_len)) = lookup(name) {
-            return scalar_tensor_elements(meta, byte_len);
+        if let Some((meta, tensor)) = model.mint_weight_named(name) {
+            return scalar_tensor_elements(meta, tensor.bytes().len());
         }
     }
     Err(InferenceError::InvalidGraph)
@@ -2164,29 +2194,107 @@ fn ffn_norm_tensor_candidates(layer: usize) -> [String; 2] {
 }
 
 #[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
-fn gdn_layer_tensor_candidates(layer: usize, suffix: &str) -> [String; 5] {
-    use alloc::format;
+fn gdn_layer_tensor_candidates(layer: usize, suffix: &str) -> [String; GDN_CANDIDATES] {
+    core::array::from_fn(|which| {
+        let mut name = String::new();
+        // Writing into a String can't fail.
+        let _ = write_gdn_candidate(&mut name, layer, suffix, which);
+        name
+    })
+}
 
-    let qwen35_name = match suffix {
-        "in_proj_qkv.weight" => format!("blk.{layer}.attn_qkv.weight"),
-        "in_proj_z.weight" => format!("blk.{layer}.attn_gate.weight"),
-        "in_proj_b.weight" => format!("blk.{layer}.ssm_beta.weight"),
-        "in_proj_a.weight" => format!("blk.{layer}.ssm_alpha.weight"),
-        "conv1d.weight" => format!("blk.{layer}.ssm_conv1d.weight"),
-        "A_log" => format!("blk.{layer}.ssm_a"),
-        "dt_bias" => format!("blk.{layer}.ssm_dt.bias"),
-        "norm.weight" => format!("blk.{layer}.ssm_norm.weight"),
-        "out_proj.weight" => format!("blk.{layer}.ssm_out.weight"),
-        _ => format!("blk.{layer}.{suffix}"),
-    };
+/// How many names a GDN tensor is looked up under.
+const GDN_CANDIDATES: usize = 5;
 
-    [
-        qwen35_name,
-        format!("blk.{layer}.gdn.{suffix}"),
-        format!("blk.{layer}.linear_attn.{suffix}"),
-        format!("blk.{layer}.ssm.{suffix}"),
-        format!("blk.{layer}.{suffix}"),
-    ]
+/// A GDN tensor's `which`-th candidate name, in lookup order: the Qwen3.5
+/// GGUF name, then the `gdn.`, `linear_attn.` and `ssm.` prefixes, then the
+/// bare suffix. The one source of these names, for the `String` list above
+/// and the stack buffer below.
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
+fn write_gdn_candidate(
+    out: &mut impl core::fmt::Write,
+    layer: usize,
+    suffix: &str,
+    which: usize,
+) -> core::fmt::Result {
+    #[allow(unused_imports)]
+    use core::fmt::Write as _;
+    match which {
+        0 => match suffix {
+            "in_proj_qkv.weight" => write!(out, "blk.{layer}.attn_qkv.weight"),
+            "in_proj_z.weight" => write!(out, "blk.{layer}.attn_gate.weight"),
+            "in_proj_b.weight" => write!(out, "blk.{layer}.ssm_beta.weight"),
+            "in_proj_a.weight" => write!(out, "blk.{layer}.ssm_alpha.weight"),
+            "conv1d.weight" => write!(out, "blk.{layer}.ssm_conv1d.weight"),
+            "A_log" => write!(out, "blk.{layer}.ssm_a"),
+            "dt_bias" => write!(out, "blk.{layer}.ssm_dt.bias"),
+            "norm.weight" => write!(out, "blk.{layer}.ssm_norm.weight"),
+            "out_proj.weight" => write!(out, "blk.{layer}.ssm_out.weight"),
+            _ => write!(out, "blk.{layer}.{suffix}"),
+        },
+        1 => write!(out, "blk.{layer}.gdn.{suffix}"),
+        2 => write!(out, "blk.{layer}.linear_attn.{suffix}"),
+        3 => write!(out, "blk.{layer}.ssm.{suffix}"),
+        _ => write!(out, "blk.{layer}.{suffix}"),
+    }
+}
+
+/// A tensor name formatted on the stack. OT-128 (relay 667 F1): the reserve's
+/// preparation must not allocate scratch it can't refuse. The longest GDN
+/// name (`blk.<usize>.linear_attn.in_proj_qkv.weight`) is under 64 bytes; a
+/// name that doesn't fit is a write error, never a truncation.
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
+struct NameBuf {
+    bytes: [u8; 96],
+    len: usize,
+}
+
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
+impl NameBuf {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 96],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // Only `write_str` fills it, with whole `&str`s.
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for NameBuf {
+    fn write_str(&mut self, part: &str) -> core::fmt::Result {
+        let end = self
+            .len
+            .checked_add(part.len())
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or(core::fmt::Error)?;
+        self.bytes[self.len..end].copy_from_slice(part.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// The first of a GDN tensor's candidate names that `shapes` resolves,
+/// formatted on the stack, handed to `read` with its metadata and length.
+#[cfg_attr(not(feature = "ot16-graph-walker"), allow(dead_code))]
+fn gdn_tensor_in(
+    shapes: &ShapeLookup<'_>,
+    layer: usize,
+    suffix: &str,
+    read: impl FnOnce(&str, TensorMeta, usize) -> Result<usize, InferenceError>,
+) -> Result<usize, InferenceError> {
+    for which in 0..GDN_CANDIDATES {
+        let mut name = NameBuf::new();
+        write_gdn_candidate(&mut name, layer, suffix, which)
+            .map_err(|_| InferenceError::InvalidGraph)?;
+        if let Some((meta, byte_len)) = shapes(name.as_str()) {
+            return read(name.as_str(), meta, byte_len);
+        }
+    }
+    Err(InferenceError::InvalidGraph)
 }
 
 fn map_forward(_error: ForwardLayerError) -> InferenceError {
