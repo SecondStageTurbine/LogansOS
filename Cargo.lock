@@ -2794,6 +2794,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vtd-state-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "vte"
 version = "0.15.0"
 dependencies = [

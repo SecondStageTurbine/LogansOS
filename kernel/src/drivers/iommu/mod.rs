@@ -37,6 +37,11 @@ use crate::sync::SwitchMutex;
 
 pub mod vtd_logic;
 mod vtd_regs;
+/// OT-132: the isolation state from what `init` did (pure, host-tested).
+/// Consumers arrive with the rest of the OT-132 kernel side.
+#[cfg(feature = "vtd")]
+#[allow(dead_code)]
+pub mod vtd_state_logic;
 /// OT-90 P3b-2: K6's plan holds a unit's register handle.
 #[cfg(feature = "power-quiesce")]
 pub use vtd_regs::RemapRegs;

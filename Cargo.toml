@@ -74,6 +74,7 @@ members = [
     "tools/lapic-timer-logic-tests",
     "tools/acpi-timer-logic-tests",
     "tools/dma-isolation-logic-tests",
+    "tools/vtd-state-logic-tests",
     "tools/acpi-power-logic-tests",
     "tools/acpi-aml-grade",
     "tools/file-cap-logic-tests",
