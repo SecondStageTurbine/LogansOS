@@ -232,17 +232,26 @@ pub static VNNI_CENSUS: Avx2Census = Avx2Census::new();
 /// check is permanent: turning the switch back on cannot revive it (relay 567,
 /// item 5). The compile-time kill-switch is the `phase9-vnni-matmul` feature:
 /// off, none of the C1 code is compiled.
-pub struct VnniSwitch {
+///
+/// Private to this module (relay 584): only [`q8_0_vnni_self_check`] records a
+/// result, so no other code can mark the kernel checked. The public operator
+/// API is [`set_q8_0_vnni_enabled`]; `c1_switch_stays_private` guards this.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+struct VnniSwitch {
     enable: core::sync::atomic::AtomicBool,
     state: core::sync::atomic::AtomicU8,
 }
 
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
 const VNNI_UNCHECKED: u8 = 0;
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
 const VNNI_PASSED: u8 = 1;
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
 const VNNI_FAILED: u8 = 2;
 
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
 impl VnniSwitch {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             enable: core::sync::atomic::AtomicBool::new(true),
             state: core::sync::atomic::AtomicU8::new(VNNI_UNCHECKED),
@@ -251,24 +260,24 @@ impl VnniSwitch {
 
     /// The operator switch. `false` forces the pre-C1 path, bit for bit.
     /// `true` re-enables only a kernel whose self-check passed.
-    pub fn set_enabled(&self, on: bool) {
+    fn set_enabled(&self, on: bool) {
         self.enable.store(on, core::sync::atomic::Ordering::Release);
     }
 
     /// Switch on and self-check passed.
-    pub fn usable(&self) -> bool {
+    fn usable(&self) -> bool {
         self.enable.load(core::sync::atomic::Ordering::Acquire)
             && self.state.load(core::sync::atomic::Ordering::Acquire) == VNNI_PASSED
     }
 
-    pub fn failed(&self) -> bool {
+    fn failed(&self) -> bool {
         self.state.load(core::sync::atomic::Ordering::Acquire) == VNNI_FAILED
     }
 
     /// Record a self-check result. A failure latches over anything; a pass
     /// only moves "unchecked" to "passed", never "failed" to "passed".
     /// Returns whether the kernel is now checked and passed.
-    pub fn record_check(&self, passed: bool) -> bool {
+    fn record_check(&self, passed: bool) -> bool {
         use core::sync::atomic::Ordering;
         if passed {
             let _ = self.state.compare_exchange(
@@ -284,20 +293,18 @@ impl VnniSwitch {
     }
 }
 
-impl Default for VnniSwitch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The C1 switch the dispatch reads.
-pub static Q8_0_VNNI_SWITCH: VnniSwitch = VnniSwitch::new();
+/// The C1 switch the dispatch reads (private; see [`VnniSwitch`]).
+#[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
+static Q8_0_VNNI_SWITCH: VnniSwitch = VnniSwitch::new();
 
 /// Turn the C1 tiled kernel on or off at runtime. Turning it on has no effect
 /// unless the boot self-check passed; a failed check stays failed.
 #[allow(dead_code)]
 pub fn set_q8_0_vnni_enabled(on: bool) {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul")))]
     Q8_0_VNNI_SWITCH.set_enabled(on);
+    #[cfg(not(all(target_arch = "x86_64", any(test, feature = "phase9-vnni-matmul"))))]
+    let _ = on;
 }
 
 /// Whether both censuses have PUBLISHED "yes": every online CPU reported AVX2
@@ -1856,6 +1863,29 @@ mod vnni_tests {
         assert!(!fresh.usable());
     }
 
+    /// Relay 584 item 3: the C1 switch and its result recording stay private to
+    /// this module, so only the self-check can mark the kernel checked. Fails
+    /// if any of them is made public again.
+    #[test]
+    fn c1_switch_stays_private() {
+        let src = include_str!("qk_matmul.rs");
+        for banned in [
+            ["pub", " struct VnniSwitch"].concat(),
+            ["pub", " static Q8_0_VNNI_SWITCH"].concat(),
+            ["pub", " fn record_check"].concat(),
+            ["pub(crate)", " struct VnniSwitch"].concat(),
+            ["pub(crate)", " static Q8_0_VNNI_SWITCH"].concat(),
+            ["pub(crate)", " fn record_check"].concat(),
+            ["pub(super)", " fn record_check"].concat(),
+        ] {
+            assert!(!src.contains(&banned), "must stay private: {banned:?}");
+        }
+        // The guard reads the real source: the private forms are present.
+        assert!(src.contains(&["\n", "struct VnniSwitch {"].concat()));
+        assert!(src.contains(&["\nstatic", " Q8_0_VNNI_SWITCH"].concat()));
+        assert!(src.contains(&["    fn", " record_check(&self"].concat()));
+    }
+
     /// Relay 567 item 1: an incomplete census is "no", even when every CPU that
     /// did report said yes; a published yes on both is required, and any "no"
     /// vetoes.
@@ -1912,9 +1942,11 @@ mod vnni_tests {
         }
     }
 
-    /// Relay 567 item 2's gaps: more than four activation rows, and raw
-    /// activation bytes of -128 (never produced by quantization, but a valid
-    /// block), through the tiled kernel against the scalar path.
+    /// Coverage, not a regression test (relay 584 item 4): relay 567 item 2's
+    /// gaps, more than four activation rows and raw activation bytes of -128
+    /// (never produced by quantization, but a valid block), through the tiled
+    /// kernel against the scalar path. It needs an AVX-VNNI host and skips
+    /// elsewhere.
     #[test]
     fn ot128_c1_more_rows_and_minus_128_activations() {
         if !local_vnni_check() {
