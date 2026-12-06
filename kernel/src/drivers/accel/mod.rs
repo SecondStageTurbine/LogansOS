@@ -415,6 +415,15 @@ pub fn find_device_by_driver(driver: &str) -> Option<(usize, Arc<dyn AccelDriver
         .map(|(index, device)| (index, device.clone()))
 }
 
+/// OT-128 M1: the largest capacity any registered device reports (the
+/// eviction bound the model-load floor is sized from). The drivers are
+/// snapshotted under the registry lock and queried after it is released.
+#[cfg(feature = "model-stream-load")]
+pub fn largest_capacity_bytes() -> Option<u64> {
+    let devices: Vec<Arc<dyn AccelDriver>> = REGISTRY.lock().devices.clone();
+    devices.iter().filter_map(|d| d.capacity_bytes()).max()
+}
+
 pub fn default_driver() -> Option<Arc<dyn AccelDriver>> {
     find_device_by_driver("accel_cpu").map(|(_, driver)| driver)
 }

@@ -39,13 +39,16 @@ use crate::sched::process::ProcessId;
 pub const TABLE_CAP: u64 = 64 * 1024 * 1024;
 
 /// The blocks a model load must leave free (an admission invariant, NOTE r4):
-/// eviction's migration round. Provisional values until they are measured on
-/// a booted product image (the M1 PR records the derivation): eight blocks of
-/// 4 MiB.
-pub const MODEL_LOAD_FLOOR: BlockFloor = BlockFloor {
-    order: 10,
-    count: 8,
-};
+/// one eviction round's host copies, sized from the largest capacity a
+/// registered accelerator reports (docs/NOTE-2026-12-06-ot128-m1-floor.md).
+/// Computed at each load, outside every lock. `None` when no block of
+/// `MAX_ORDER` could cover such a round: the load is refused (`ENOMEM`).
+pub fn model_load_floor() -> Option<BlockFloor> {
+    crate::ai::model_region_logic::eviction_floor(
+        crate::drivers::accel::largest_capacity_bytes(),
+        MAX_ORDER as u32,
+    )
+}
 
 /// The outcome of a streamed load.
 pub enum Streamed {
@@ -176,7 +179,10 @@ pub fn load(file: &OpenFile, provenance: FileProvenance, owner: Option<ProcessId
     #[cfg(feature = "neo-test-model-stream-load")]
     let floor = debug::floor();
     #[cfg(not(feature = "neo-test-model-stream-load"))]
-    let floor = MODEL_LOAD_FLOOR;
+    let floor = model_load_floor();
+    let Some(floor) = floor else {
+        return Streamed::Refused(ENOMEM);
+    };
     #[cfg(not(feature = "neo-test-model-stream-load-split-control"))]
     let claimed = {
         #[cfg(feature = "neo-test-model-stream-load")]
@@ -301,11 +307,14 @@ pub mod debug {
     static ARRIVED: AtomicU32 = AtomicU32::new(0);
     /// Refusals at the claim, by kind: `[below floor, fragmented, other]`.
     pub static REFUSALS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-    /// The floor the scenario sets (`None`: [`super::MODEL_LOAD_FLOOR`]).
+    /// The floor the scenario sets (`None`: [`super::model_load_floor`]).
     pub static FLOOR: spin::Mutex<Option<BlockFloor>> = spin::Mutex::new(None);
 
-    pub(super) fn floor() -> BlockFloor {
-        FLOOR.lock().unwrap_or(super::MODEL_LOAD_FLOOR)
+    pub(super) fn floor() -> Option<BlockFloor> {
+        match *FLOOR.lock() {
+            Some(f) => Some(f),
+            None => super::model_load_floor(),
+        }
     }
 
     /// Run once at the commit point (truncation through another handle).
