@@ -897,3 +897,56 @@ fn the_window_plane_is_the_window_views_frame() {
         assert_ne!(bare[mid], window_view[mid], "{mode:?}: no client floor");
     }
 }
+
+/// A1b wiring: Arthur's window opens where his layout has it, and follows
+/// his move and resize.
+#[test]
+fn a_window_at_a_given_frame_and_a_replaced_frame() {
+    let mut w = Windows::new(area());
+    let arthur = Rect::new(100, 100, 656, 442);
+    assert_eq!(w.open_at(A, arthur).unwrap().rects(), [glow_rect(&arthur)]);
+    assert_eq!(w.get(A).unwrap().frame, arthur);
+    // The cascade still starts centred: B goes where it would have.
+    w.open(B, 640, 400).unwrap();
+    assert_eq!(w.get(B).unwrap().frame, A_FRAME);
+    // Outside the area with its light, or empty: refused.
+    for bad in [
+        Rect::new(97, 100, 656, 442),
+        Rect::new(100, 49, 656, 442),
+        Rect::new(1300, 100, 656, 442),
+        Rect::new(100, 100, 0, 0),
+    ] {
+        let mut v = Windows::new(area());
+        assert_eq!(v.open_at(A, bad), Err(Refused::NoRoom), "{bad:?}");
+    }
+    assert_eq!(w.open_at(A, arthur), Err(Refused::Taken));
+    // A resize from the same corner: the new place holds the old, so the
+    // coalescing rule keeps it alone. Order and focus kept.
+    let bigger = Rect::new(100, 100, 976, 642);
+    let d = w.set_frame(A, bigger).unwrap();
+    assert_eq!(d.rects(), [glow_rect(&bigger)]);
+    // A move and shrink: the two places, apart.
+    let moved = Rect::new(1100, 300, 656, 442);
+    let d = w.set_frame(A, moved).unwrap();
+    assert_eq!(d.rects(), [glow_rect(&bigger), glow_rect(&moved)]);
+    w.set_frame(A, bigger).unwrap();
+    assert_eq!(w.get(A).unwrap().frame, bigger);
+    assert_eq!(w.focused(), Some(B));
+    assert!(w.set_frame(A, bigger).unwrap().rects().is_empty());
+    assert_eq!(
+        w.set_frame(A, Rect::new(0, 0, 10, 10)),
+        Err(Refused::NoRoom)
+    );
+    w.freeze();
+    assert_eq!(w.set_frame(A, arthur), Err(Refused::Frozen));
+    assert_eq!(
+        w.open_at(
+            Id {
+                client: 3,
+                generation: 0
+            },
+            arthur
+        ),
+        Err(Refused::Frozen)
+    );
+}

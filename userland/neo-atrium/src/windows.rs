@@ -349,6 +349,69 @@ impl Windows {
         Ok(d)
     }
 
+    /// Opens `id`'s window at `frame`, as given (a window whose place the WM
+    /// already keeps: Arthur's, from his layout), on top and focused. The
+    /// frame must lie inside the work area with its light; the cascade's
+    /// next place is unchanged. Damage as [`open`](Self::open).
+    pub fn open_at(&mut self, id: Id, frame: Rect) -> Result<Damage, Refused> {
+        if self.frozen {
+            return Err(Refused::Frozen);
+        }
+        if id.client >= MAX || self.slots[id.client].is_some() {
+            return Err(Refused::Taken);
+        }
+        if !self.fits(&frame) {
+            return Err(Refused::NoRoom);
+        }
+        let old = self.focused();
+        self.slots[id.client] = Some(Window {
+            id,
+            frame,
+            state: State::Shown,
+        });
+        self.order[self.len] = id.client;
+        self.len += 1;
+        let mut d = Damage::default();
+        d.add(glow_rect(&frame));
+        self.add_light(&mut d, old);
+        Ok(d)
+    }
+
+    /// Replaces a window's frame, size and all (Arthur's own move or resize,
+    /// which his layout already clamped). Order and focus are unchanged.
+    /// Damage: the old and the new frame and light, apart. Refused while
+    /// frozen, and for a frame outside the area.
+    pub fn set_frame(&mut self, id: Id, frame: Rect) -> Result<Damage, Refused> {
+        let w = self.live(id)?;
+        if !self.fits(&frame) {
+            return Err(Refused::NoRoom);
+        }
+        let mut d = Damage::default();
+        if frame != w.frame && w.state == State::Shown {
+            d.add(glow_rect(&w.frame));
+            d.add(glow_rect(&frame));
+        }
+        if let Some(s) = self.slots[id.client].as_mut() {
+            s.frame = frame;
+        }
+        Ok(d)
+    }
+
+    /// Whether `frame` and its light lie inside the work area.
+    fn fits(&self, frame: &Rect) -> bool {
+        frame.x >= self.area.x + GLOW
+            && frame.y >= self.area.y + GLOW
+            && frame
+                .right()
+                .checked_add(GLOW)
+                .is_some_and(|r| r <= self.area.right())
+            && frame
+                .bottom()
+                .checked_add(GLOW)
+                .is_some_and(|b| b <= self.area.bottom())
+            && !frame.is_empty()
+    }
+
     /// Raises a shown window to the top, which focuses it. Damage: its
     /// frame and light (the parts that were covered are inside it) and the
     /// old focused window's light. Already on top: nothing.
