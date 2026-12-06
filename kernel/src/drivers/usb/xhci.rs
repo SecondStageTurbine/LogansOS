@@ -77,6 +77,13 @@ const SUBCLASS_USB: u8 = 0x03;
 const PROGIF_XHCI: u8 = 0x30;
 
 const RING_TRBS: usize = 64; // 16 bytes each → 1 KiB per ring
+/// The event ring: the whole 4 KiB page it is allocated in (256 TRBs of 16
+/// bytes). Every posted transfer can complete into it while no pump runs (a
+/// long IF=0 present: lost keys, 2026-12-06), and the controller treats it as
+/// full one TRB short of its size: the keyboard's 48 report slots, the
+/// mouse's 16 and CDC-ECM's 4 interrupt slots are 68 posted transfers, more
+/// than a 64-TRB ring takes (63), and far under 255.
+const EVENT_RING_TRBS: usize = 4096 / 16;
 /// Ring size for driver-side ring-index → buffer tables (BUILD-B).
 pub const RING_TABLE: usize = RING_TRBS;
 /// Blind-run 1 sizing (the OptiPlex reported 34 scratchpads + 26 ports —
@@ -722,7 +729,7 @@ fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
     // SAFETY: the ERST buffer is an exclusively owned arena allocation;
     // entry 0's size dword lives at byte offset 8.
     unsafe {
-        core::ptr::write_volatile(erst.as_mut_ptr().add(8) as *mut u32, RING_TRBS as u32);
+        core::ptr::write_volatile(erst.as_mut_ptr().add(8) as *mut u32, EVENT_RING_TRBS as u32);
         core::ptr::write_volatile(erst.as_mut_ptr().add(12) as *mut u32, 0);
     }
     mmio_write32(rt, RT_ERSTSZ0, 1);
@@ -732,7 +739,7 @@ fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
     mmio_write32(rt, RT_IMAN0, IMAN_IE);
 
     *EVENT.lock() = Some(EventRingState {
-        consumer: ConsumerRing::new(RING_TRBS),
+        consumer: ConsumerRing::new(EVENT_RING_TRBS),
         ring: ev_ring,
         ring_addr: ev_addr,
     });
@@ -1005,6 +1012,17 @@ pub fn debug_simulate_isr_pass() -> usize {
 /// cheap no-op.
 pub fn poll_events() {
     drain_events(ISR_EVENT_CAP);
+}
+
+/// [`poll_events`] until a pass drains fewer than [`ISR_EVENT_CAP`] events,
+/// at most `passes` passes (each still bounded, I-14(b)). A pump that comes
+/// after a long gap finds more than one pass's worth of completions waiting.
+pub fn poll_events_passes(passes: usize) {
+    for _ in 0..passes {
+        if drain_events(ISR_EVENT_CAP) < ISR_EVENT_CAP {
+            break;
+        }
+    }
 }
 
 /// The I-14(b) RX-flood seam (BUILD-B): drive `count` synthetic Transfer

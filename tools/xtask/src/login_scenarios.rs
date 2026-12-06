@@ -1953,6 +1953,22 @@ fn arthur_permission(
         "PERMISSION picker",
         "a recorded grant must not prompt again",
     )?;
+    // Lost keys (2026-12-06): no pump found every report slot used (the
+    // device had nowhere to put a key; past QEMU's own queue, keys were lost).
+    for observed in [&first, &second] {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &["hid-keyboard: ready boot_protocol=true report_len=8 report_slots=48"],
+            "the keyboard keeps 48 report slots posted",
+        )?;
+        absent(
+            scenario,
+            observed,
+            "hid-keyboard: report slots exhausted",
+            "every typed key finds a posted report slot",
+        )?;
+    }
     Ok(())
 }
 

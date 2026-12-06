@@ -23,10 +23,36 @@ use super::host::{Claimed, Pipe};
 use super::usb_parse;
 use super::{UsbClassDriver, UsbDevice};
 
-const REPORT_SLOTS: usize = 16;
+/// Report transfers kept posted (lost keys, 2026-12-06: was 16). A key is two
+/// reports (press, release), so 48 slots hold 24 keys typed while nothing
+/// pumps, on top of the device's own queue (QEMU usb-kbd: 16 events, 8 keys).
+/// The interrupt ring is 64 TRBs, one of them the link: 48 posted leave 15
+/// free, and a slot is re-posted only after its completion is taken, so the
+/// producer never reaches a TRB the controller still owns. The event ring
+/// takes them all ([`super::xhci`]'s `EVENT_RING_TRBS`).
+pub const REPORT_SLOTS: usize = 48;
+/// Event-ring passes per pump: enough to route every posted slot's
+/// completion (16 events a pass) and one pass for the mouse and the rest.
+const EVENT_PASSES: usize = REPORT_SLOTS / 16 + 1;
 const PENDING_MAX: usize = 64;
 
 static REPORTS: AtomicU64 = AtomicU64::new(0);
+/// Lost-keys discriminator (2026-12-06): the most completions one pump took,
+/// the pumps that took every posted slot (the device had nowhere to put the
+/// next report until this pump), and the longest gap between pumps (ticks).
+static PUMP_TAKEN_MAX: AtomicU64 = AtomicU64::new(0);
+static SLOTS_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
+static PUMP_GAP_MAX: AtomicU64 = AtomicU64::new(0);
+static LAST_PUMP: AtomicU64 = AtomicU64::new(0);
+/// The same gap in TSC cycles: a long IF=0 stretch takes no timer tick, so
+/// the tick gap can read small while the real one was long.
+static PUMP_GAP_MAX_TSC: AtomicU64 = AtomicU64::new(0);
+static LAST_PUMP_TSC: AtomicU64 = AtomicU64::new(0);
+/// The gap before the most recent pump (ticks, TSC cycles).
+static GAP_TICKS: AtomicU64 = AtomicU64::new(0);
+static GAP_TSC: AtomicU64 = AtomicU64::new(0);
+/// Completions the most recent pump took.
+static LAST_TAKEN: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static EP_ERRORS: AtomicU64 = AtomicU64::new(0);
 
@@ -252,10 +278,12 @@ impl Inner {
     }
 
     fn drain(&mut self) {
-        super::host::poll_events();
+        super::host::poll_events_passes(EVENT_PASSES);
         #[cfg(feature = "key-autorepeat")]
         let now_ns = crate::atrium::key_repeat::now_ns();
+        let mut taken = 0;
         for event in self.int_in.completions() {
+            taken += 1;
             let Some(index) = event.index else {
                 continue;
             };
@@ -326,6 +354,7 @@ impl Inner {
             }
             let _ = self.post_report(slot);
         }
+        note_pump(taken);
         // Key auto-repeat: the repeat due now (see the i8042 pump).
         #[cfg(feature = "key-autorepeat")]
         if crate::atrium::input_routing_enabled()
@@ -354,6 +383,39 @@ pub fn try_read_byte() -> Option<u8> {
     })
 }
 
+/// Record one pump: its gap since the last, and how many completions it took.
+/// Under the device lock, so pumps are serialized and the maxima exact.
+fn note_pump(taken: usize) {
+    let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    let last = LAST_PUMP.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        PUMP_GAP_MAX.fetch_max(now.saturating_sub(last), Ordering::Relaxed);
+        GAP_TICKS.store(now.saturating_sub(last), Ordering::Relaxed);
+    }
+    // SAFETY: RDTSC reads a counter; no memory effect.
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let last_tsc = LAST_PUMP_TSC.swap(tsc, Ordering::Relaxed);
+    if last_tsc != 0 {
+        PUMP_GAP_MAX_TSC.fetch_max(tsc.saturating_sub(last_tsc), Ordering::Relaxed);
+        GAP_TSC.store(tsc.saturating_sub(last_tsc), Ordering::Relaxed);
+    }
+    PUMP_TAKEN_MAX.fetch_max(taken as u64, Ordering::Relaxed);
+    LAST_TAKEN.store(taken as u64, Ordering::Relaxed);
+    if taken >= REPORT_SLOTS {
+        SLOTS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The discriminator's counters: (pumps that found every slot used, most
+/// completions in one pump, longest gap between pumps in ticks).
+pub fn pump_stats() -> (u64, u64, u64) {
+    (
+        SLOTS_EXHAUSTED.load(Ordering::Relaxed),
+        PUMP_TAKEN_MAX.load(Ordering::Relaxed),
+        PUMP_GAP_MAX.load(Ordering::Relaxed),
+    )
+}
+
 /// Production Slice-4 pull-pump, independent of the legacy fd-0 consumer.
 #[cfg(feature = "atrium-input-routing")]
 pub fn pump_routed_events() {
@@ -361,11 +423,47 @@ pub fn pump_routed_events() {
         return;
     };
     // CP-37: the device lock is only ever held IF=0, whoever pumps.
+    let exhausted = SLOTS_EXHAUSTED.load(Ordering::Relaxed);
+    let gap_max = PUMP_GAP_MAX_TSC.load(Ordering::Relaxed);
     crate::arch::x86_64::without_interrupts(|| {
         let mut inner = keyboard.device();
         inner.drain();
     });
+    // The discriminator's line, once per pump that found every slot used. A
+    // syscall may be at IF=0 here, so the line is staged (CP-71).
+    let now_exhausted = SLOTS_EXHAUSTED.load(Ordering::Relaxed);
+    if now_exhausted != exhausted {
+        let (_, taken, gap) = pump_stats();
+        let stage_only = crate::log::enter_stage_only();
+        crate::serial_println!(
+            "hid-keyboard: report slots exhausted count={} gap_ticks={} gap_mcycles={} taken_max={} gap_max_ticks={} gap_max_mcycles={}",
+            now_exhausted,
+            GAP_TICKS.load(Ordering::Relaxed),
+            GAP_TSC.load(Ordering::Relaxed) / 1_000_000,
+            taken,
+            gap,
+            PUMP_GAP_MAX_TSC.load(Ordering::Relaxed) / 1_000_000
+        );
+        crate::log::leave_stage_only(stage_only);
+    }
+    // The other line: a new longest gap between pumps, once it passes
+    // `GAP_LOGGED_CYCLES`. The witness that a run met a long stall at all
+    // (a long IF=0 present), so a run without exhaustion proves something.
+    let now_gap_max = PUMP_GAP_MAX_TSC.load(Ordering::Relaxed);
+    if now_gap_max > gap_max && now_gap_max >= GAP_LOGGED_CYCLES {
+        let stage_only = crate::log::enter_stage_only();
+        crate::serial_println!(
+            "hid-keyboard: pump gap max mcycles={} ticks={} taken={}",
+            now_gap_max / 1_000_000,
+            GAP_TICKS.load(Ordering::Relaxed),
+            LAST_TAKEN.load(Ordering::Relaxed)
+        );
+        crate::log::leave_stage_only(stage_only);
+    }
 }
+
+/// A pump gap worth a line: 500 M TSC cycles (about 0.2 s at 2.3 GHz).
+const GAP_LOGGED_CYCLES: u64 = 500_000_000;
 
 /// True once a keyboard has bound.
 #[cfg(any(feature = "neo-test-hid-contention", feature = "xhci-silicon"))]

@@ -115,6 +115,12 @@ pub fn poll_events() {
     xhci::poll_events();
 }
 
+/// [`poll_events`] in up to `passes` bounded passes, stopping at the first
+/// that leaves the event ring empty.
+pub fn poll_events_passes(passes: usize) {
+    xhci::poll_events_passes(passes);
+}
+
 impl Claimed {
     /// The xHCI device behind this claim, if it is one (xHCI-only callers:
     /// `mt7601u`, the flood-gate route).
