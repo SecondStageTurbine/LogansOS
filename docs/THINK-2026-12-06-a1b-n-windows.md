@@ -17,7 +17,8 @@ So A1b is mainly a **scene change**: per-window frames composited in stacking or
 parked loop and `hand_over` stay nearly as they are. One choice makes the cost much lower than the app-model THINK
 assumed: blur the backdrop **once**, at full screen, and cut every window's frost out of that (§3.3).
 
-**Scope.** A1b only, as the rung table splits it:
+**Scope.** A1b only, as the rung table splits it, and as the PM confirmed (2026-12-06): designed for the apps as they
+exist, with frame geometry kept per window. §6 lists what A1c will need from that model:
 - N windows, stacking, focus and raise, hit-testing and grabs, minimise and restore;
 - moving each window by its title band is in A1b, since a stacked window that can't move can't uncover another (§3.5);
 - per-window resize and snap stay in A1c.
@@ -58,7 +59,7 @@ A new `neo_atrium::windows` module:
   - `visible_rects(i)`: the window's frame minus the opaque client rects above it;
   - `damage_for(change)`: the rects a raise, move, minimise, restore or removal must repaint.
 
-Every gate leg below has a host KAT here first (§5). `Apps.front` remains for one rung, as `windows.focused()`, so
+Every gate leg below has a host KAT here first (§7). `Apps.front` remains for one rung, as `windows.focused()`, so
 the keyboard path keeps one source of truth.
 
 **`gen`** is the client's generation (`apps.generation[]` already exists). Anything that names a window across turns
@@ -243,7 +244,65 @@ names another client:
 
 No new invariant enters the ledger. I-14 is unaffected: no driver path, no DMA.
 
-## 5. The gate
+## 5. Trusted views and the lock, with N windows
+
+Seat M's two cleared branches touch the same loop:
+- `claude/ot127-i1a-wm-grants` @ `e532508a7`: the `sak_latch` module, through which every read of the kernel's SAK
+  latch now goes, with an xtask check that fails a direct read anywhere else in `neo-init`; and Super+G's
+  `grants_request`, served by the session loop only with nothing owed to Arthur.
+- `claude/ot127-i1b-picker-glass` @ `c30e009c3`: `neo_atrium::picker_glass`, whose `paint` draws the trusted picker
+  from `base`, the WM's own scene with **no client surface in it**. Its KAT
+  `a_full_screen_client_never_reaches_the_frame` holds the frame to be equal with and without a client.
+
+The trusted-view rule (`docs/THINK-2026-12-04-interface-i1-capabilities.md` §2) is that while a trusted view is up,
+the WM holds the client and composites only its own frames. Today "the client" is one front window. With N windows,
+A1b holds to these rules:
+
+1. **`base` stays client-free.** A1b moves the frame panel and title out of the base and into per-window layers
+   (§2.2). The base is then the backdrop and the desktop chrome only, which is what `picker_glass::paint` asks for.
+   The full-screen frost plane is made from the backdrop alone, so it carries no client pixel either. No window
+   layer, frost cut or title strip, is ever passed to a trusted view's paint. The trusted view draws over the dimmed
+   base, and no window shows at all while it is up. That is stronger than "outside every client rectangle", and it
+   holds with six windows as with one.
+2. **The window set is frozen while a trusted view is up** (the picker, the grants view when #185 lands, the
+   permission prompt):
+   - no raise, minimise, restore or focus change;
+   - Super+Tab and chip clicks are not served;
+   - a held grab is cancelled when the view opens, and the pointer consumes until all buttons are up (CP-52);
+   - every window's commits are accepted and copied, and none is presented (the minimised path, for all of them).
+   When the view closes, the whole screen is repainted from the window set, and focus goes back to the window that
+   held it (`hand_over` to its activator). If that client ended meanwhile, focus goes to the next one down.
+3. **Super+Tab is a SAK bit,** so A1b reads it only through `sak_latch::take`, never directly. The xtask check
+   enforces that. A1b adds no new chord.
+4. **The lock (OT-66 L2).** `compose` already composes only the lock's frame while locked (ds:1097-1102), so one
+   early return hides every window. While locked:
+   - the window set is frozen, as for a trusted view;
+   - minimised windows stay minimised;
+   - a grab is cancelled at lock time.
+   The unlock repaints every shown window and restores the focus held before the lock. Super+G typed at the lock is
+   dropped, as I1a does; nothing in A1b carries a window action past an unlock.
+5. **The order of the two branches against A1b.** Both are cleared and queued to land first. A1b rebases onto them.
+   The seams they share are `pointer::take_sak` (I1a) and the base passed to the picker's paint (I1b, wired by
+   `desktop-picker-glass`). A1b's compose change keeps the base's name and contents, so the wiring doesn't move.
+
+**Gate addition.** One more leg, `desktop_windows_picker_boot`, with two windows shown and the picker opened:
+- the screendump equals the same picker over a session with no clients (I1b's own check, now with two windows);
+- after the pick, both windows are repainted and the focus is back where it was.
+
+## 6. What A1c will need from the frame model (requirements only)
+
+A1c adds floating and snap. A1b's model must not rule any of these out:
+
+| A1c needs | A1b's model | Ruled out? |
+|---|---|---|
+| Position and size per window | `Window.frame` is a per-window `Rect`; the client rect and glow are derived from it per window (`Layout::placed`, made per window) | No |
+| A z-order that isn't the client table's order | `order` is its own list of client indices, bottom to top, apart from the table's slot order | No |
+| A snap target as a rect | A snap is a frame `Rect` (the left or right half of the workfield) given to the same per-window frame field, plus the size before the snap to restore. That needs one more field (`restore: Option<Rect>`), which A1b doesn't add and doesn't preclude | No |
+| The damage of a moved window | `damage_for(Move)` returns the old and the new frame-and-glow rects, presented separately (§3.1). Resize and snap are the same change with a different size | No |
+| A resize through the client's configure mailbox | The mailbox is per session and minted only for Arthur today (ds:6705-6725). Each `Window` names its client, so a per-client mailbox hangs off the client table, not the window set. A1b doesn't touch the mailbox | No, but it is A1c's main piece of work |
+| Size-dependent client copies | A1b sizes each copy plane at the buffer maximum (`BUFFER_W` × `BUFFER_H`), so a resize never reallocates | No |
+
+## 7. The gate
 
 Host KATs come first, in `neo_atrium::windows` and the compose path:
 1. the stacking ops (raise, minimise, restore, remove), `focused`, `next_in_order`;
@@ -253,7 +312,8 @@ Host KATs come first, in `neo_atrium::windows` and the compose path:
    are written out, not derived from the code under test);
 5. compose: two overlapping windows on a fixed-advance fixture, the result compared pixel for pixel with a
    hand-composed expectation, including the occlusion skip;
-6. the CP-12 grab-on-reused-slot case.
+6. the CP-12 grab-on-reused-slot case;
+7. the frozen set: with a trusted view up, raise, minimise, restore, focus and Super+Tab change nothing (§5).
 
 **Then the QEMU legs, one scenario each, every one under `atrium-windows`:**
 
@@ -265,11 +325,12 @@ Host KATs come first, in `neo_atrium::windows` and the compose path:
 | The probe app dies mid-drag with Arthur shown: the grab resets, Arthur's window is repainted whole, focus goes to Arthur | `desktop_windows_drag_death_boot` | `DESKTOP grab reset reason=client-ended`; the damage logged covers Arthur's frame; `DESKTOP focus client=arthur`; the next press reaches Arthur |
 | A minimised app's commits are not presented | `desktop_windows_minimise_boot` | The probe app keeps committing while minimised; the presented-rect log shows none of its rects; restore presents its latest frame (FNV) |
 | Frame-time witness for two windows against one | `desktop_windows_perf_boot` | §3.2's two means and the ceiling |
+| Two windows and the trusted picker (§5) | `desktop_windows_picker_boot` | The picker frame equals the no-client frame; after the pick, both windows are repainted and focus is restored |
 | The switch off: every desktop scenario unchanged | every existing `desktop_*` scenario, built without `atrium-windows` | Captures and logs unchanged (the kill-switch ISC) |
 
 The PR is `full-alone` under OT-58 (it changes the WM's present path), so its PR run is the 4-shard gate.
 
-## 6. Prior art (survey, read 2026-12-06)
+## 8. Prior art (survey, read 2026-12-06)
 
 The licenses, dates and SHAs were read from each repo's LICENSE file and commits page, not from summaries. Where a
 canonical host was unreachable, the row says so.
@@ -288,11 +349,11 @@ canonical host was unreachable, the row says so.
 the existing `compose_layers_xrgb8888`. The two GPL projects were read for principle only. Nothing here goes
 upstream, so the AI-contribution policies don't apply.
 
-## 7. Order of work
+## 9. Order of work
 
-1. `neo_atrium::windows` and its KATs (§2.1, §5 items 1-4, 6).
-2. The full-screen frost and the per-window layers behind `atrium-windows`, with the compose KAT (§2.2, §3.3, item 5).
-3. The WM: frames per client, the cascade, `shown` by state, raise and focus, the pointer `Ctx` per press, grabs by
+1. `neo_atrium::windows` and its KATs (§2.1, §7 items 1-4, 6, 7).
+2. The full-screen frost and the per-window layers behind `atrium-windows`, with the compose KAT (§2.2, §3.3, §7 item 5).
+3. Rebase onto I1a and I1b once they land (§5, item 5). Then the WM: frames per client, the cascade, `shown` by state, raise and focus, the pointer `Ctx` per press, grabs by
    `(client, gen)`, the chip toggle (§2.3-2.6).
 4. The scenarios, then the kill-switch check over every desktop scenario.
 5. The A3p long-message comment fix (`4e672f894`) rides on this branch, since it edits the same file.
@@ -301,7 +362,7 @@ upstream, so the AI-contribution policies don't apply.
 legs (the rung table's estimate). One `full-alone` gate per bounce. It is off the critical path (the
 one-window-first decision), so it can go when the landing order allows.
 
-## 8. Open questions for the PM
+## 10. Open questions for the PM
 
 1. **Move in A1b (§3.5).** It's needed for two same-size windows to be usable. Is pulling DI-1b's move forward from
    A1c acceptable, with resize and snap left there?
