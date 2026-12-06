@@ -362,11 +362,13 @@ upstream, so the AI-contribution policies don't apply.
 legs (the rung table's estimate). One `full-alone` gate per bounce. It is off the critical path (the
 one-window-first decision), so it can go when the landing order allows.
 
-## 10. Open questions for the PM
+## 10. Decisions (PM, 2026-12-06)
 
-1. **Move in A1b (§3.5).** It's needed for two same-size windows to be usable. Is pulling DI-1b's move forward from
-   A1c acceptable, with resize and snap left there?
-2. **The chip minimises the focused window (§2.4).** Is that the toggle J.c. wants, or should minimise be a title-band
-   button?
-3. **The frost's edge pixels change (§3.3).** This is behind `atrium-windows`, so it moves no capture until image A
-   turns the switch on, and then it changes every frame capture once. Acceptable?
+1. **The title-band move is in A1b (§3.5).** It is pulled forward from A1c. Resize by edges and corners, and the snap,
+   stay in A1c.
+2. **The focused app's Spine chip toggles minimise (§2.4),** the taskbar convention. A1b has no minimise button in the
+   title band.
+3. **The frost's edge pixels may change (§3.3).** Every frame capture changes once when image A turns on
+   `atrium-windows`. Two conditions:
+   - with the feature off, every capture stays byte-identical;
+   - the PR lists each rebaselined hash, with the reason for it.
