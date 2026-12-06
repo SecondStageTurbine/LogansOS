@@ -252,6 +252,8 @@ case "$url" in
   repos/*/actions/runs\?head_sha=*) s="${url#*head_sha=}"; f="runs-${s%%&*}" ;;
   repos/*/actions/runs/*/jobs*) s="${url#*/actions/runs/}"; f="jobs-${s%%/*}" ;;
   repos/*/pulls/*) f="pull-${url##*/}" ;;
+  repos/*/check-runs/*/annotations*) s="${url#*/check-runs/}"; f="record-${s%%/*}" ;;
+  repos/*/actions/runs/*) f="run-${url##*/}" ;;
   *) echo "fake gh: $url" >&2; exit 1 ;;
 esac
 cat "$FIXTURES/$f"
@@ -274,8 +276,43 @@ cat "$FIXTURES/$f"
         PlanFixture { dir, base, heads }
     }
 
+    /// A batch run on `main` (at the base) that gated `landing` on `lands_on`,
+    /// stacked on nothing, and ended with `conclusion`.
+    fn batch_run(&self, run: u32, conclusion: &str, lands_on: &str, landing: &str) {
+        let fixtures = self.dir.join("fixtures");
+        fs::write(
+            fixtures.join(format!("run-{run}")),
+            format!(
+                "completed\t{conclusion}\tworkflow_dispatch\tmain\t{}\t1\t.github/workflows/ci.yml\n",
+                self.base
+            ),
+        )
+        .unwrap();
+        // The plan job's ID, then its `batch-record` notice.
+        fs::write(fixtures.join(format!("jobs-{run}")), format!("{run}\n")).unwrap();
+        fs::write(
+            fixtures.join(format!("record-{run}")),
+            format!(
+                "v1|base={}|stack=|stack_runs=|lands_on={lands_on}|landing={landing}|tree=abc123\n",
+                self.base
+            ),
+        )
+        .unwrap();
+    }
+
     /// Run the plan over `batch` (PR numbers), optionally as a bisect leg.
     fn plan(&self, batch: &str, prefix: Option<usize>) -> (bool, String) {
+        self.plan_on(batch, prefix, "", "")
+    }
+
+    /// Run the plan over `batch`, stacked on `stack` (gated by `stack_runs`).
+    fn plan_on(
+        &self,
+        batch: &str,
+        prefix: Option<usize>,
+        stack: &str,
+        stack_runs: &str,
+    ) -> (bool, String) {
         let path = format!(
             "{}:{}",
             self.dir.join("bin").display(),
@@ -291,6 +328,10 @@ cat "$FIXTURES/$f"
             .env("GH_TOKEN", "none")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", &self.dir)
+            .env("STACK", stack)
+            .env("STACK_RUNS", stack_runs)
+            .env("BATCH_RECORD_TRIES", "1")
+            .env("BATCH_RECORD_WAIT", "0")
             .env_remove("BASE_SHA")
             .env_remove("PREFIX");
         if let Some(n) = prefix {
@@ -482,6 +523,61 @@ fn a_shared_batch_keeps_each_members_evidence_rule() {
     assert!(ok, "{out}");
     let (ok, out) = f.plan("6 1", None);
     assert!(ok, "{out}");
+}
+
+/// Shared batches inside a stack: a batch ahead may hold `full-shared`
+/// members together (`1+2`), and the batch behind is planned on the commit
+/// that landing gives. A `full-alone` member is alone in the stack as anywhere,
+/// and nothing is stacked on a batch whose run ended red.
+#[cfg(unix)]
+#[test]
+fn a_shared_batch_can_be_the_batch_ahead_in_a_stack() {
+    let shards = Evidence::Shards(8);
+    let f = PlanFixture::new(
+        "stack-shared",
+        &[
+            (Some("full-shared"), shards),
+            (Some("full-shared"), shards),
+            (Some("quick"), Evidence::Smoke),
+            (Some("full-alone"), shards),
+        ],
+    );
+    let h = &f.heads;
+    let ahead = format!("1:{} 2:{}", h[0], h[1]);
+    f.batch_run(900, "success", &f.base, &ahead);
+    f.batch_run(901, "failure", &f.base, &ahead);
+    let (_, after) = assemble(&f.dir.join("origin"), &f.base, &[&h[0], &h[1]]);
+
+    let (ok, out) = f.plan_on("3", None, "1+2", "900");
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(&format!("stack=1:{}+2:{}\n", h[0], h[1])),
+        "{out}"
+    );
+    assert!(out.contains(&format!("lands_on={after}\n")), "{out}");
+    assert!(out.contains(&format!("landing=3:{}\n", h[2])), "{out}");
+    assert!(out.contains("stack_runs=900.1\n"), "{out}");
+
+    // A full-alone member can't share the batch ahead either.
+    let (ok, out) = f.plan_on("3", None, "1+4", "900");
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("PR #4 is full-alone by gate-plan: it can only be gated alone"),
+        "{out}"
+    );
+
+    // The run named for the batch ahead ended red.
+    let (ok, out) = f.plan_on("3", None, "1+2", "901");
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("nothing is stacked on a run that is not green"),
+        "{out}"
+    );
+
+    // No run named for the batch ahead.
+    let (ok, out) = f.plan_on("3", None, "1+2", "");
+    assert!(!ok, "{out}");
+    assert!(out.contains("stack_runs names 0 run(s)"), "{out}");
 }
 
 fn workflow() -> String {
