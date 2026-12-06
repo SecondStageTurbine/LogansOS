@@ -254,6 +254,6 @@ this list was written is not part of it; it goes into the normal flow.
 **B. Open PRs still needing something:** #166 (drop the pilot folder), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
 runs), #134, #150, #173, #115 (state to be checked).
 
-**C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (cleared at `2366d9f7`, relays 572/619/627) and S4b, the #177
+**C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (cleared at `2366d9f7`, relays 572/619/627), S4b (cleared at `9e33b44c` on S4a, relay 631), the #177
 follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (cleared at `13a00f97a`, relay 616) and its wiring stacked on it (cleared at `36da9d45a`, relay 623), R14 (cleared),
 files-core handle model (cleared at `682fe6ce4`, relay 617), C2 (cleared), Seat J's session language (cleared), Seat N's AVX2 census (cleared), Seat J's editor catalog (cleared, relay 621; head `71aeed8c9` with the wording change), Seat M's WM grants (cleared at `e532508a7`, relay 613), Seat M's I1b picker glass host side (cleared at `c30e009c3`, relay 618; README section merges with the app hues one) and its RT form stacked on it (cleared at `95d640f7d`, relay 625).
