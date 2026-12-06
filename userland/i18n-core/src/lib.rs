@@ -471,14 +471,15 @@ pub fn format(lang: Lang, msg: Msg, args: &[&str]) -> String {
     fill(text(lang, msg), args)
 }
 
-/// F1a: the macro for [`files`], a catalog with its own tables and lookups.
-/// It sits here, after the main catalog, behind the `files` feature: only
-/// `files-core` turns it on, so the image's binaries (which link this crate
-/// through `libneo`) don't compile it, nor carry its debug info.
-#[cfg(feature = "files")]
+/// F1a: the macro for [`files`] (and [`editor`]), a catalog with its own
+/// tables and lookups. It sits here, after the main catalog, behind the
+/// `files` and `editor` features: only `files-core` and `neo-editor` turn them
+/// on, so the image's other binaries (which link this crate through `libneo`)
+/// don't compile it, nor carry its debug info.
+#[cfg(any(feature = "files", feature = "editor"))]
 macro_rules! files_catalog {
     ($($(#[$doc:meta])* $id:ident = $en:literal, $es:literal;)*) => {
-        /// One string Files shows. The variant's position is its index into
+        /// One string the app shows. The variant's position is its index into
         /// each table.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum Msg {
@@ -646,3 +647,68 @@ pub mod files {
 
 #[cfg(all(test, feature = "files"))]
 mod files_tests;
+
+/// The editor's rows (`neo-editor`), in English and Spanish only: its
+/// refusals, status messages, status line, find bar, title band and close
+/// prompt. A catalog of its own for the same reason as [`files`]; only
+/// `neo-editor` turns on the `editor` feature. The rules and KATs are the
+/// `files` catalog's (`editor_tests.rs`): both tables complete, English pinned
+/// in `fixtures/en-editor.txt`, every character in the face. How wide a row
+/// may be depends on where the editor draws it, so `neo-editor`'s own KATs
+/// measure each row in its place.
+///
+/// The keys a row names (S, D, Esc, Enter, Ctrl+W) are the keys the editor
+/// takes in every language; the Spanish names the same keys.
+#[cfg(feature = "editor")]
+pub mod editor {
+    files_catalog! {
+        /// The name of a document that came with none.
+        EditorUntitled = "Untitled", "Sin título";
+        /// The title band's mark after the name when the handle has no WRITE
+        /// (D6); the editor puts " \u{2014} " between them.
+        EditorReadOnlyMark = "read-only", "solo lectura";
+        /// The refusals, centred over the text (§3.3, §3.4).
+        EditorRefuseNotText = "This isn't a text file.", "Este no es un archivo de texto.";
+        EditorRefuseTooLarge = "This file is too large to edit.",
+            "Este archivo es demasiado grande para editarlo.";
+        EditorRefuseUnreadable = "This file can't be read.", "No se puede leer este archivo.";
+        EditorRefuseNoFile = "No file is open. Open a text file from Files.",
+            "No hay ningún archivo abierto. Abre un archivo de texto desde Archivos.";
+        /// The status line's messages.
+        EditorSaved = "Saved", "Guardado";
+        EditorSaveUnavailable = "Save is unavailable: this file is read-only",
+            "No se puede guardar: es de solo lectura";
+        EditorReadOnly = "This file is read-only", "Este archivo es de solo lectura";
+        EditorTooLarge = "This file can't get any larger", "Este archivo no puede crecer más";
+        EditorNotSavedChanged = "Not saved: the file changed elsewhere",
+            "No se guardó: el archivo cambió en otro lugar";
+        EditorNotSavedPermission = "Not saved: no permission to write",
+            "No se guardó: no hay permiso para escribir";
+        EditorNotSavedSpace = "Not saved: there is no space", "No se guardó: no hay espacio";
+        EditorNotSavedDevice = "Not saved: the disk failed", "No se guardó: el disco falló";
+        EditorNotSaved = "Not saved", "No se guardó";
+        EditorNotFound = "Not found", "No se encontró";
+        EditorMixedEndings = "Mixed line endings: saving will use LF",
+            "Finales de línea mixtos: al guardar se usará LF";
+        EditorHistoryTrimmed = "Undo history trimmed", "Historial de deshacer recortado";
+        EditorClipboardLater = "Cut, copy and paste aren't available yet",
+            "Cortar, copiar y pegar aún no están disponibles";
+        /// The status line's right end: the line, then the column.
+        EditorLineCol = "Ln {}, Col {}", "Lín {}, Col {}";
+        /// The status line's right end before the document opens, or with a
+        /// refusal.
+        EditorCloseHint = "Ctrl+W closes", "Ctrl+W cierra";
+        /// The find bar: the argument is the query.
+        EditorFind = "Find: {}", "Buscar: {}";
+        EditorFindHint = "Enter: next  Shift+Enter: previous",
+            "Enter: siguiente  Mayús+Enter: anterior";
+        /// The close prompt (§5.4): the argument is the document's name.
+        EditorPromptQuestion = "Save changes to {}?", "¿Guardar los cambios en {}?";
+        EditorPromptSave = "Save (S)", "Guardar (S)";
+        EditorPromptDontSave = "Don't save (D)", "No guardar (D)";
+        EditorPromptCancel = "Cancel (Esc)", "Cancelar (Esc)";
+    }
+}
+
+#[cfg(all(test, feature = "editor"))]
+mod editor_tests;

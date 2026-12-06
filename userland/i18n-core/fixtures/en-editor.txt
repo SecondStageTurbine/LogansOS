@@ -1,0 +1,27 @@
+EditorUntitled	Untitled
+EditorReadOnlyMark	read-only
+EditorRefuseNotText	This isn't a text file.
+EditorRefuseTooLarge	This file is too large to edit.
+EditorRefuseUnreadable	This file can't be read.
+EditorRefuseNoFile	No file is open. Open a text file from Files.
+EditorSaved	Saved
+EditorSaveUnavailable	Save is unavailable: this file is read-only
+EditorReadOnly	This file is read-only
+EditorTooLarge	This file can't get any larger
+EditorNotSavedChanged	Not saved: the file changed elsewhere
+EditorNotSavedPermission	Not saved: no permission to write
+EditorNotSavedSpace	Not saved: there is no space
+EditorNotSavedDevice	Not saved: the disk failed
+EditorNotSaved	Not saved
+EditorNotFound	Not found
+EditorMixedEndings	Mixed line endings: saving will use LF
+EditorHistoryTrimmed	Undo history trimmed
+EditorClipboardLater	Cut, copy and paste aren't available yet
+EditorLineCol	Ln {}, Col {}
+EditorCloseHint	Ctrl+W closes
+EditorFind	Find: {}
+EditorFindHint	Enter: next  Shift+Enter: previous
+EditorPromptQuestion	Save changes to {}?
+EditorPromptSave	Save (S)
+EditorPromptDontSave	Don't save (D)
+EditorPromptCancel	Cancel (Esc)

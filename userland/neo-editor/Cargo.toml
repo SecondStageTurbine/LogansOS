@@ -17,3 +17,6 @@ doctest = false
 neo-edit-core = { path = "../neo-edit-core" }
 # T0: Inter (D2), drawn behind the TextLayer trait (THINK §4.1).
 neo-text = { path = "../neo-text", features = ["inter"] }
+# Every string the window shows, in English and Spanish (the `editor` catalog,
+# a feature so the image's other binaries don't build it).
+i18n-core = { path = "../i18n-core", features = ["editor"] }

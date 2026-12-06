@@ -14,12 +14,19 @@
 //! - [`status_line`]: the status line's text (§2: the name, the unsaved mark,
 //!   the line and column, and one message).
 //!
+//! Every string the window shows comes from the `editor` catalog
+//! (`i18n_core::editor`), in the window's [`Lang`].
+//!
 //! D7 (an edit past the cap is refused whole) is `neo-edit-core`'s
 //! `Document::check_cap`, the one check the core and the app share; the app
 //! only says so ([`Message::TooLarge`]).
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+
+pub use i18n_core::Lang;
+pub use i18n_core::editor::Msg;
+use i18n_core::editor::{format, text};
 
 /// HID modifier byte bits (the boot-protocol byte the kernel passes on).
 pub const MOD_LCTRL: u8 = 0x01;
@@ -278,13 +285,18 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub fn text(self) -> &'static str {
+    /// The catalog row the refusal shows.
+    pub fn msg(self) -> Msg {
         match self {
-            Refusal::NotText => "This isn't a text file.",
-            Refusal::TooLarge => "This file is too large to edit.",
-            Refusal::Unreadable => "This file can't be read.",
-            Refusal::NoFile => "No file is open. Open a text file from Files.",
+            Refusal::NotText => Msg::EditorRefuseNotText,
+            Refusal::TooLarge => Msg::EditorRefuseTooLarge,
+            Refusal::Unreadable => Msg::EditorRefuseUnreadable,
+            Refusal::NoFile => Msg::EditorRefuseNoFile,
         }
+    }
+
+    pub fn text(self, lang: Lang) -> &'static str {
+        text(lang, self.msg())
     }
 
     /// The word the scenario log uses.
@@ -342,22 +354,44 @@ pub enum SaveFailure {
 }
 
 impl Message {
-    pub fn text(self) -> &'static str {
+    /// Every message, for the KATs that measure them.
+    pub const ALL: [Message; 13] = [
+        Message::Saved,
+        Message::SaveUnavailable,
+        Message::ReadOnly,
+        Message::TooLarge,
+        Message::NotSaved(SaveFailure::Changed),
+        Message::NotSaved(SaveFailure::NoPermission),
+        Message::NotSaved(SaveFailure::NoSpace),
+        Message::NotSaved(SaveFailure::Device),
+        Message::NotSaved(SaveFailure::Other),
+        Message::NotFound,
+        Message::MixedEndings,
+        Message::HistoryTrimmed,
+        Message::ClipboardLater,
+    ];
+
+    /// The catalog row the message shows.
+    pub fn msg(self) -> Msg {
         match self {
-            Message::Saved => "Saved",
-            Message::SaveUnavailable => "Save is unavailable: this file is read-only",
-            Message::ReadOnly => "This file is read-only",
-            Message::TooLarge => "This file can't get any larger",
-            Message::NotSaved(SaveFailure::Changed) => "Not saved: the file changed elsewhere",
-            Message::NotSaved(SaveFailure::NoPermission) => "Not saved: no permission to write",
-            Message::NotSaved(SaveFailure::NoSpace) => "Not saved: there is no space",
-            Message::NotSaved(SaveFailure::Device) => "Not saved: the disk failed",
-            Message::NotSaved(SaveFailure::Other) => "Not saved",
-            Message::NotFound => "Not found",
-            Message::MixedEndings => "Mixed line endings: saving will use LF",
-            Message::HistoryTrimmed => "Undo history trimmed",
-            Message::ClipboardLater => "Cut, copy and paste aren't available yet",
+            Message::Saved => Msg::EditorSaved,
+            Message::SaveUnavailable => Msg::EditorSaveUnavailable,
+            Message::ReadOnly => Msg::EditorReadOnly,
+            Message::TooLarge => Msg::EditorTooLarge,
+            Message::NotSaved(SaveFailure::Changed) => Msg::EditorNotSavedChanged,
+            Message::NotSaved(SaveFailure::NoPermission) => Msg::EditorNotSavedPermission,
+            Message::NotSaved(SaveFailure::NoSpace) => Msg::EditorNotSavedSpace,
+            Message::NotSaved(SaveFailure::Device) => Msg::EditorNotSavedDevice,
+            Message::NotSaved(SaveFailure::Other) => Msg::EditorNotSaved,
+            Message::NotFound => Msg::EditorNotFound,
+            Message::MixedEndings => Msg::EditorMixedEndings,
+            Message::HistoryTrimmed => Msg::EditorHistoryTrimmed,
+            Message::ClipboardLater => Msg::EditorClipboardLater,
         }
+    }
+
+    pub fn text(self, lang: Lang) -> &'static str {
+        text(lang, self.msg())
     }
 }
 
@@ -462,6 +496,7 @@ pub struct StatusLine {
 }
 
 pub fn status_line(
+    lang: Lang,
     name: &str,
     dirty: bool,
     line: usize,
@@ -474,38 +509,43 @@ pub fn status_line(
         } else {
             String::from(name)
         },
-        message: message.map(Message::text),
-        right: format!("Ln {line}, Col {col}"),
+        message: message.map(|m| m.text(lang)),
+        right: format(
+            lang,
+            Msg::EditorLineCol,
+            &[&line.to_string(), &col.to_string()],
+        ),
     }
 }
 
 /// The status line while the find field is open.
-pub fn find_status(query: &str, message: Option<Message>) -> StatusLine {
+pub fn find_status(lang: Lang, query: &str, message: Option<Message>) -> StatusLine {
     StatusLine {
-        left: format!("Find: {query}"),
-        message: message.map(Message::text),
-        right: String::from("Enter: next  Shift+Enter: previous"),
+        left: format(lang, Msg::EditorFind, &[query]),
+        message: message.map(|m| m.text(lang)),
+        right: String::from(text(lang, Msg::EditorFindHint)),
     }
 }
 
 /// The title band (D6: "read-only" when the handle has no WRITE).
-pub fn title(name: &str, access: Access) -> String {
+pub fn title(lang: Lang, name: &str, access: Access) -> String {
     match access {
         Access::ReadWrite => String::from(name),
-        Access::ReadOnly => format!("{name} \u{2014} read-only"),
+        Access::ReadOnly => format!("{name} \u{2014} {}", text(lang, Msg::EditorReadOnlyMark)),
     }
 }
 
 /// The prompt's question.
-pub fn prompt_question(name: &str) -> String {
-    format!("Save changes to {name}?")
+pub fn prompt_question(lang: Lang, name: &str) -> String {
+    format(lang, Msg::EditorPromptQuestion, &[name])
 }
 
-/// The prompt's buttons, in order, with the key each one names.
-pub const PROMPT_BUTTONS: [(&str, Answer); 3] = [
-    ("Save (S)", Answer::Save),
-    ("Don't save (D)", Answer::DontSave),
-    ("Cancel (Esc)", Answer::Cancel),
+/// The prompt's buttons, in order, with the key each one names (the same
+/// keys in every language).
+pub const PROMPT_BUTTONS: [(Msg, Answer); 3] = [
+    (Msg::EditorPromptSave, Answer::Save),
+    (Msg::EditorPromptDontSave, Answer::DontSave),
+    (Msg::EditorPromptCancel, Answer::Cancel),
 ];
 
 /// A press counter for double and triple clicks (THINK §4.3): a press within

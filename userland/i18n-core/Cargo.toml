@@ -10,6 +10,8 @@ description = "F11 S6a: the message catalog (ids, the English and Spanish tables
 # F1a: the Files app's catalog (`i18n_core::files`). Only `files-core` turns
 # it on; off, the crate is the main catalog alone, as the image builds it.
 files = []
+# The editor's catalog (`i18n_core::editor`). Only `neo-editor` turns it on.
+editor = []
 
 [dependencies]
 

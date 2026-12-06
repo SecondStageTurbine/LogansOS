@@ -26,7 +26,7 @@ use neo_edit_core::{Document, LineChange, Motion, WrapCache};
 use neo_text::{Canvas, Rect};
 
 use crate::editor_logic::{
-    self, Access, Answer, Blink, Clicks, Close, Closer, Command, FindKey, Message, Move,
+    self, Access, Answer, Blink, Clicks, Close, Closer, Command, FindKey, Lang, Message, Move, Msg,
     PROMPT_BUTTONS, Refusal, StatusLine,
 };
 use crate::layer::{ROW_H, T0Layer, TextLayer};
@@ -96,6 +96,9 @@ pub struct Editor<L: TextLayer = T0Layer> {
     goal_x: Option<f32>,
     find: Option<String>,
     message: Option<Message>,
+    /// The language every string the window shows is in (English until the
+    /// app sets the session's).
+    lang: Lang,
     closer: Closer,
     clicks: Clicks,
     /// THINK §4.2: the caret's blink, and the clock it reads.
@@ -149,6 +152,7 @@ impl<L: TextLayer> Editor<L> {
             goal_x: None,
             find: None,
             message,
+            lang: Lang::En,
             closer: Closer::default(),
             clicks: Clicks::default(),
             blink: Blink::new(0, false),
@@ -214,17 +218,32 @@ impl<L: TextLayer> Editor<L> {
 
     pub fn status(&self) -> StatusLine {
         if let Some(query) = &self.find {
-            return editor_logic::find_status(query, self.message);
+            return editor_logic::find_status(self.lang, query, self.message);
         }
         if self.refusal.is_some() {
             return StatusLine {
                 left: self.name.clone(),
                 message: None,
-                right: String::from("Ctrl+W closes"),
+                right: String::from(i18n_core::editor::text(self.lang, Msg::EditorCloseHint)),
             };
         }
         let (line, col) = self.line_col();
-        editor_logic::status_line(&self.name, self.doc.is_dirty(), line, col, self.message)
+        let dirty = self.doc.is_dirty();
+        editor_logic::status_line(self.lang, &self.name, dirty, line, col, self.message)
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    /// The session's language: every band whose text changes redraws on the
+    /// next [`Editor::render`] (their signatures hold the text), and so does
+    /// an open close prompt.
+    pub fn set_lang(&mut self, lang: Lang) {
+        if lang != self.lang {
+            self.lang = lang;
+            self.drawn_prompt = false;
+        }
     }
 
     // --- Input ----------------------------------------------------------
@@ -710,7 +729,7 @@ impl<L: TextLayer> Editor<L> {
         }
 
         // The title band.
-        let title = editor_logic::title(&self.name, self.access);
+        let title = editor_logic::title(self.lang, &self.name, self.access);
         let sig = Sig::new().str(&title).0;
         if self.drawn_title != Some(sig) {
             self.drawn_title = Some(sig);
@@ -743,7 +762,7 @@ impl<L: TextLayer> Editor<L> {
                 }
                 None => {
                     let notice = match (r, self.refusal) {
-                        (5, Some(refusal)) => refusal.text(),
+                        (5, Some(refusal)) => refusal.text(self.lang),
                         _ => "",
                     };
                     (Sig::new().str(notice).n(u64::from(prompt)).0, None)
@@ -769,7 +788,7 @@ impl<L: TextLayer> Editor<L> {
             } else if r == 5
                 && let Some(refusal) = self.refusal
             {
-                let text = refusal.text();
+                let text = refusal.text(self.lang);
                 let w = self.label_width(text);
                 let x = (WIDTH as f32 - w) / 2.0;
                 self.draw_label(&mut canvas, text, x, y, TEXT, rect);
@@ -888,10 +907,11 @@ impl<L: TextLayer> Editor<L> {
             PROMPT.height - 2,
         );
         canvas.fill(inner, PROMPT_BG);
-        let question = editor_logic::prompt_question(&self.name);
+        let question = editor_logic::prompt_question(self.lang, &self.name);
         let x = PROMPT.x as f32 + 20.0;
         self.draw_label(canvas, &question, x, PROMPT.y + 16, TITLE_TEXT, inner);
-        for (i, (label, _)) in PROMPT_BUTTONS.iter().enumerate() {
+        for (i, &(label, _)) in PROMPT_BUTTONS.iter().enumerate() {
+            let label = i18n_core::editor::text(self.lang, label);
             let r = button_rect(i);
             canvas.fill(r, BUTTON_BG);
             let w = self.label_width(label);

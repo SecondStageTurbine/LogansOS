@@ -13,8 +13,8 @@ use neo_edit_core::wrap::{FixedAdvance, wrap_line};
 use neo_text::{Canvas, Rect};
 
 use crate::editor_logic::{
-    self, Access, Answer, Clicks, Close, Closer, Command, FindKey, Message, Move, Refusal,
-    SaveFailure, map_find_key, map_key, map_prompt_key, usage::*,
+    self, Access, Answer, Clicks, Close, Closer, Command, FindKey, Lang, Message, Move, Msg,
+    PROMPT_BUTTONS, Refusal, SaveFailure, map_find_key, map_key, map_prompt_key, usage::*,
 };
 use crate::layer::{ROW_H, T0Layer, TextLayer};
 use crate::view::{self, Editor, Effect};
@@ -110,11 +110,11 @@ fn d6_rights_decide_the_access() {
     assert!(editor_logic::save_allowed(Access::ReadWrite));
     assert!(!editor_logic::save_allowed(Access::ReadOnly));
     assert_eq!(
-        editor_logic::title("notes.txt", Access::ReadOnly),
+        editor_logic::title(Lang::En, "notes.txt", Access::ReadOnly),
         "notes.txt \u{2014} read-only"
     );
     assert_eq!(
-        editor_logic::title("notes.txt", Access::ReadWrite),
+        editor_logic::title(Lang::En, "notes.txt", Access::ReadWrite),
         "notes.txt"
     );
 }
@@ -131,8 +131,11 @@ fn the_open_refusals_say_what_section_3_says() {
         editor_logic::open_refusal(NotText::TooLarge),
         Refusal::TooLarge
     );
-    assert_eq!(Refusal::NotText.text(), "This isn't a text file.");
-    assert_eq!(Refusal::TooLarge.text(), "This file is too large to edit.");
+    assert_eq!(Refusal::NotText.text(Lang::En), "This isn't a text file.");
+    assert_eq!(
+        Refusal::TooLarge.text(Lang::En),
+        "This file is too large to edit."
+    );
 }
 
 #[test]
@@ -153,9 +156,12 @@ fn a_save_result_is_a_status_message() {
     );
     assert_eq!(save_message(EIO), Message::NotSaved(SaveFailure::Device));
     assert_eq!(save_message(-38), Message::NotSaved(SaveFailure::Other));
-    assert_eq!(Message::TooLarge.text(), "This file can't get any larger");
     assert_eq!(
-        Message::SaveUnavailable.text(),
+        Message::TooLarge.text(Lang::En),
+        "This file can't get any larger"
+    );
+    assert_eq!(
+        Message::SaveUnavailable.text(Lang::En),
         "Save is unavailable: this file is read-only"
     );
 }
@@ -193,15 +199,15 @@ fn the_close_prompt_state_machine() {
 
 #[test]
 fn the_status_line_text() {
-    let s = editor_logic::status_line("notes.txt", false, 1, 1, None);
+    let s = editor_logic::status_line(Lang::En, "notes.txt", false, 1, 1, None);
     assert_eq!(s.left, "notes.txt");
     assert_eq!(s.message, None);
     assert_eq!(s.right, "Ln 1, Col 1");
-    let s = editor_logic::status_line("notes.txt", true, 12, 40, Some(Message::TooLarge));
+    let s = editor_logic::status_line(Lang::En, "notes.txt", true, 12, 40, Some(Message::TooLarge));
     assert_eq!(s.left, "notes.txt \u{2022}");
     assert_eq!(s.message, Some("This file can't get any larger"));
     assert_eq!(s.right, "Ln 12, Col 40");
-    let s = editor_logic::find_status("wor", Some(Message::NotFound));
+    let s = editor_logic::find_status(Lang::En, "wor", Some(Message::NotFound));
     assert_eq!(s.left, "Find: wor");
     assert_eq!(s.message, Some("Not found"));
 }
@@ -769,4 +775,169 @@ fn the_window_blinks_and_input_shows_the_caret() {
         assert!(e.caret_visible());
     }
     assert_eq!(e.next_blink_ms(), None);
+}
+
+// --- The catalog: Spanish, and every row fits where it is drawn -------------
+
+/// `text`'s width in T0, as the window measures its labels.
+fn t0_width(t0: &T0Layer, text: &str) -> f32 {
+    let mut stops = Vec::new();
+    t0.boundaries(text, &mut stops);
+    stops.last().map_or(0.0, |s| s.1)
+}
+
+#[test]
+fn the_spanish_rows_in_place() {
+    let es = Lang::Es;
+    assert_eq!(
+        editor_logic::title(es, "notas.txt", Access::ReadOnly),
+        "notas.txt \u{2014} solo lectura"
+    );
+    let s = editor_logic::status_line(es, "notas.txt", true, 12, 40, Some(Message::Saved));
+    assert_eq!(s.left, "notas.txt \u{2022}");
+    assert_eq!(s.message, Some("Guardado"));
+    assert_eq!(s.right, "Lín 12, Col 40");
+    let s = editor_logic::find_status(es, "pal", Some(Message::NotFound));
+    assert_eq!(s.left, "Buscar: pal");
+    assert_eq!(s.message, Some("No se encontró"));
+    assert_eq!(s.right, "Enter: siguiente  Mayús+Enter: anterior");
+    assert_eq!(
+        editor_logic::prompt_question(es, "notas.txt"),
+        "¿Guardar los cambios en notas.txt?"
+    );
+    assert_eq!(
+        Refusal::NoFile.text(es),
+        "No hay ningún archivo abierto. Abre un archivo de texto desde Archivos."
+    );
+    // Every message and refusal has its own row (no two share one).
+    let mut rows: Vec<Msg> = Message::ALL.iter().map(|m| m.msg()).collect();
+    rows.extend(
+        [
+            Refusal::NotText,
+            Refusal::TooLarge,
+            Refusal::Unreadable,
+            Refusal::NoFile,
+        ]
+        .map(Refusal::msg),
+    );
+    let n = rows.len();
+    rows.sort_by_key(|m| *m as usize);
+    rows.dedup();
+    assert_eq!(rows.len(), n);
+}
+
+/// Every row, in both languages, fits where the window draws it: a refusal
+/// and the title across the text width; the status line's message between a
+/// short name and the widest line and column; the find bar's query field and
+/// its hint; the prompt's question (for a short name) inside the box; each
+/// button's label inside its button.
+#[test]
+fn every_row_fits_where_it_is_drawn_in_both_languages() {
+    let t0 = T0Layer::new().unwrap();
+    let room = view::TEXT_W as f32;
+    let mut over = Vec::new();
+    let mut check = |what: &str, lang: Lang, w: f32, limit: f32| {
+        if w > limit {
+            over.push(alloc::format!("{lang:?} {what}: {w:.1} > {limit}"));
+        }
+    };
+    for lang in [Lang::En, Lang::Es] {
+        let name = i18n_core::editor::text(lang, Msg::EditorUntitled);
+        for r in [
+            Refusal::NotText,
+            Refusal::TooLarge,
+            Refusal::Unreadable,
+            Refusal::NoFile,
+        ] {
+            check(r.reason(), lang, t0_width(&t0, r.text(lang)), room);
+        }
+        let title = editor_logic::title(lang, name, Access::ReadOnly);
+        check("title", lang, t0_width(&t0, &title), room);
+        // The status line: the name and its mark, 24 px, the message, a
+        // 16 px gap, then the line and column.
+        for m in Message::ALL {
+            let s = editor_logic::status_line(lang, name, true, 99_999, 9_999, Some(m));
+            let w = t0_width(&t0, &s.left)
+                + 24.0
+                + t0_width(&t0, s.message.unwrap())
+                + 16.0
+                + t0_width(&t0, &s.right);
+            check(&alloc::format!("{m:?}"), lang, w, room);
+        }
+        // The find bar: a 16-character query and the hint, 16 px apart.
+        let s = editor_logic::find_status(lang, "mmmmmmmmmmmmmmmm", None);
+        let w = t0_width(&t0, &s.left) + 16.0 + t0_width(&t0, &s.right);
+        check("find", lang, w, room);
+        let q = editor_logic::prompt_question(lang, name);
+        check(
+            "question",
+            lang,
+            t0_width(&t0, &q),
+            (view::PROMPT.width - 40) as f32,
+        );
+        for (label, _) in PROMPT_BUTTONS {
+            let text = i18n_core::editor::text(lang, label);
+            let limit = (view::button_rect(0).width - 16) as f32;
+            check(text, lang, t0_width(&t0, text), limit);
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "rows wider than their place:\n{}",
+        over.join("\n")
+    );
+}
+
+/// The session's language changes every band whose text it changes, on the
+/// next render, and an open prompt redraws.
+#[test]
+fn a_language_change_redraws_the_text_it_changes() {
+    let mut e = Editor::open("notes.txt", Some(Access::ReadOnly), Ok(b"Hello\n")).unwrap();
+    let mut px = vec![0u32; view::WIDTH * view::HEIGHT];
+    e.render(&mut px, view::WIDTH).unwrap();
+    let english = view::frame_fnv1a64(&px, view::WIDTH);
+    assert_eq!(e.render(&mut px, view::WIDTH), None, "nothing changed");
+    e.set_lang(Lang::Es);
+    assert_eq!(e.lang(), Lang::Es);
+    assert_eq!(e.status().right, "Lín 1, Col 1");
+    let (y, h) = e
+        .render(&mut px, view::WIDTH)
+        .expect("the title and status redraw");
+    assert_eq!(y, 0, "the title band redraws");
+    assert_eq!(y + h, view::HEIGHT as u16, "the status line redraws");
+    assert_ne!(view::frame_fnv1a64(&px, view::WIDTH), english);
+    // The same language again changes nothing.
+    e.set_lang(Lang::Es);
+    assert_eq!(e.render(&mut px, view::WIDTH), None);
+    // Back to English: the same pixels as before.
+    e.set_lang(Lang::En);
+    e.render(&mut px, view::WIDTH).unwrap();
+    assert_eq!(view::frame_fnv1a64(&px, view::WIDTH), english);
+}
+
+/// A language change while the close prompt is open redraws the prompt (its
+/// rows' signatures don't hold its text).
+#[test]
+fn a_language_change_redraws_an_open_prompt() {
+    let mut e = editor(b"one\n", Access::ReadWrite);
+    typed(&mut e, "x");
+    assert_eq!(e.key(W, CTRL), Effect::None);
+    assert!(e.prompt_shown());
+    let mut px = vec![0u32; view::WIDTH * view::HEIGHT];
+    e.render(&mut px, view::WIDTH).unwrap();
+    let p = view::PROMPT;
+    let prompt_px = |px: &[u32]| -> Vec<u32> {
+        (p.y..p.bottom())
+            .flat_map(|y| (p.x..p.right()).map(move |x| (y, x)))
+            .map(|(y, x)| px[y as usize * view::WIDTH + x as usize])
+            .collect()
+    };
+    let english = prompt_px(&px);
+    e.set_lang(Lang::Es);
+    let (y, h) = e.render(&mut px, view::WIDTH).unwrap();
+    assert!(
+        y as i32 <= p.y && (y + h) as i32 >= p.bottom(),
+        "the prompt is in the damage"
+    );
+    assert_ne!(prompt_px(&px), english, "the prompt is redrawn in Spanish");
 }
