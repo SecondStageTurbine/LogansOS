@@ -53,10 +53,10 @@ const DIM: u32 = 0x0006_0910;
 const DIM_C: u32 = 150;
 const FROST: u32 = 40;
 const VIBRANCY: u32 = 26;
-const DEEPEN_C: u32 = 120;
+const DEEPEN_C: u32 = 132;
 const HAIRLINE_C: u32 = 200;
 /// The focused button's fill, and the other's.
-const FOCUS_C: u32 = 170;
+const FOCUS_C: u32 = 150;
 const BUTTON_C: u32 = 60;
 const ACT_PX: f32 = 20.0;
 const ROW_PX: f32 = 16.0;
@@ -411,11 +411,11 @@ impl Ring {
     }
 }
 
-/// Paint the confirm for `view` at `g` into `dst`, over `room` (dimmed
-/// everywhere, as the picker does: nothing else is live while it is open),
-/// clipped to `clip`.
+/// The confirm's pixels without its words: the dimmed room, the panel,
+/// its buttons, outlines and hairlines. [`paint`] draws [`lines`] over it;
+/// the contrast KAT checks each line against this ground.
 #[allow(clippy::too_many_arguments)]
-pub fn paint(
+pub fn paint_ground(
     dst: &mut [u32],
     stride: usize,
     screen: Rect,
@@ -510,29 +510,103 @@ pub fn paint(
             dst[y * stride + x] = dither(out, x, y);
         }
     }
-    let Some(mut font) = Font::from_bytes(neo_text::fonts::INTER_REGULAR) else {
-        return;
-    };
-    let widths: Vec<f32> = [CANCEL, CONFIRM]
-        .iter()
-        .map(|s| measure(&font, ROW_PX, s))
-        .collect();
-    let Some(mut canvas) = Canvas::new(dst, screen.w, screen.h, stride) else {
-        return;
-    };
-    let inside = p.intersect(&clip);
+}
+
+/// Paint the confirm for `view` at `g` into `dst`, over `room` (dimmed
+/// everywhere, as the picker does: nothing else is live while it is open),
+/// clipped to `clip`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint(
+    dst: &mut [u32],
+    stride: usize,
+    screen: Rect,
+    room: &[u32],
+    room_stride: usize,
+    view: &View<'_>,
+    g: &Geometry,
+    clip: Rect,
+) {
+    paint_ground(dst, stride, screen, room, room_stride, view, g, clip);
+    let clip = clip.intersect(&screen);
+    let inside = g.panel.intersect(&clip);
     if inside.is_empty() {
         return;
     }
+    let Some(mut font) = Font::from_bytes(neo_text::fonts::INTER_REGULAR) else {
+        return;
+    };
+    let Some(mut canvas) = Canvas::new(dst, screen.w, screen.h, stride) else {
+        return;
+    };
     let clip_t = neo_text::Rect::new(
         inside.x as i32,
         inside.y as i32,
         inside.w as i32,
         inside.h as i32,
     );
+    for l in lines(view, g) {
+        draw_line(
+            &mut canvas,
+            &mut font,
+            l.px,
+            &l.text,
+            l.x,
+            l.base as i32,
+            l.color,
+            clip_t,
+        );
+    }
+}
+
+/// One line of words on the panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub px: f32,
+    pub text: String,
+    pub x: f32,
+    /// The baseline's row.
+    pub base: usize,
+    pub color: u32,
+}
+
+impl Line {
+    /// The box the line's ink can fall in: its measured width, from a full
+    /// em above the baseline to the descenders below it.
+    pub fn ink_box(&self) -> Rect {
+        let w = Font::from_bytes(neo_text::fonts::INTER_REGULAR)
+            .map_or(0.0, |f| measure(&f, self.px, &self.text));
+        let up = self.px as usize;
+        Rect::new(
+            self.x as usize,
+            self.base.saturating_sub(up),
+            w as usize + 2,
+            up + (self.px * 0.35) as usize + 1,
+        )
+    }
+}
+
+/// Every line of words on the panel for `view` at `g`, in drawing order:
+/// the one list [`paint`] draws and the contrast KAT checks.
+pub fn lines(view: &View<'_>, g: &Geometry) -> Vec<Line> {
+    let p = g.panel;
+    let confirmable = view.confirmable();
     let x0 = (p.x + PAD) as f32;
+    let mut out = Vec::new();
     let mut text = |px: f32, s: &str, x: f32, base: usize, color: u32| {
-        draw_line(&mut canvas, &mut font, px, s, x, base as i32, color, clip_t);
+        out.push(Line {
+            px,
+            text: String::from(s),
+            x,
+            base,
+            color,
+        });
+    };
+    let widths: Vec<f32> = match Font::from_bytes(neo_text::fonts::INTER_REGULAR) {
+        Some(font) => [CANCEL, CONFIRM]
+            .iter()
+            .map(|s| measure(&font, ROW_PX, s))
+            .collect(),
+        None => alloc::vec![0.0, 0.0],
     };
     text(
         ACT_PX,
@@ -578,4 +652,5 @@ pub fn paint(
     } else {
         text(SMALL_PX, NOT_SHOWN, x0, p.y + BUTTON_TOP - 8, LABEL_PRIMARY);
     }
+    out
 }
