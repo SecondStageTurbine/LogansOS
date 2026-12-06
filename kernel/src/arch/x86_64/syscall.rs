@@ -3768,6 +3768,22 @@ fn model_load_path(proc: &alloc::sync::Arc<process::Process>, path: &str, flags:
         crate::ai::model_stream::load(&file, provenance.clone(), Some(crate::sched::current_pid()))
     }) {
         crate::ai::model_stream::Streamed::Loaded(model) => {
+            // The Stage-B breadcrumbs the whole-file path prints, for the
+            // streamed load (the harness's chain needs both lines).
+            #[cfg(feature = "neo-test-arthur-real-brain-boot")]
+            {
+                let size = file.len_snapshot().map(|(len, _)| len).unwrap_or(0);
+                let elapsed_ms = super::timer::TICKS
+                    .load(Ordering::Acquire)
+                    .saturating_sub(stage_b_load_start)
+                    .saturating_mul(10);
+                serial_println!("model_open path={} size={} streamed=1", path, size);
+                serial_println!(
+                    "model_load_resident bytes={} ms={} streamed=1",
+                    size,
+                    elapsed_ms
+                );
+            }
             // The bytes read are the generation that passed the pin.
             #[cfg(feature = "model-from-neofs")]
             if let Some(checked) = neofs_checked
