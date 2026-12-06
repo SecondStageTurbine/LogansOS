@@ -181,3 +181,308 @@ fn ehci_drives_only_high_speed_children_directly() {
     );
     assert_eq!(ChildSpeed::Full.name(), "full-speed");
 }
+
+/// Relay 649 (A1): the port walk over a scripted hub. The fake models what the
+/// requests do to each port, including a hub that acts on PORT_RESET and then
+/// loses the status stage. The invariant checked at every enumeration: no
+/// port other than the one being addressed is enabled and still unaddressed
+/// (two devices would answer at address 0).
+mod walk {
+    use super::*;
+
+    #[derive(Clone, Copy, Default)]
+    struct Port {
+        connected: bool,
+        full_speed: bool,
+        enabled: bool,
+        addressed: bool,
+        /// PORT_RESET is carried out, but the request reports an error (its
+        /// status stage was lost).
+        reset_lost_status: bool,
+        /// PORT_RESET is refused without effect.
+        reset_rejected: bool,
+        /// The reset never leaves the port enabled.
+        never_enables: bool,
+        /// CLEAR_FEATURE(PORT_ENABLE) fails.
+        disable_fails: bool,
+        /// CLEAR_FEATURE(PORT_ENABLE) is accepted but the port stays enabled.
+        disable_ignored: bool,
+        /// Enumeration of the child fails (after the reset worked).
+        enumeration_fails: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Op {
+        Status(u8),
+        Reset(u8),
+        Disable(u8),
+        Enumerate(u8),
+    }
+
+    struct Hub {
+        ports: Vec<Port>,
+        now: u64,
+        ops: Vec<Op>,
+    }
+
+    impl Hub {
+        fn new(ports: Vec<Port>) -> Self {
+            Hub {
+                ports,
+                now: 0,
+                ops: Vec::new(),
+            }
+        }
+        fn port(&mut self, p: u16) -> &mut Port {
+            &mut self.ports[p as usize - 1]
+        }
+    }
+
+    impl HubTransport for Hub {
+        fn request(&mut self, req: Request, data: &mut [u8]) -> Result<(), &'static str> {
+            let p = req.w_index;
+            match (req.bm_request_type, req.b_request, req.w_value) {
+                (RT_READ_CLASS_OTHER, REQ_GET_STATUS, 0) => {
+                    self.ops.push(Op::Status(p as u8));
+                    let port = *self.port(p);
+                    let mut status = 0u16;
+                    if port.connected {
+                        status |= PS_CONNECTION | PS_POWER;
+                        if !port.full_speed {
+                            status |= PS_HIGH_SPEED;
+                        }
+                    }
+                    if port.enabled {
+                        status |= PS_ENABLE;
+                    }
+                    data[..2].copy_from_slice(&status.to_le_bytes());
+                    data[2..4].copy_from_slice(&0u16.to_le_bytes());
+                    Ok(())
+                }
+                (RT_WRITE_CLASS_OTHER, REQ_SET_FEATURE, FEAT_PORT_RESET) => {
+                    self.ops.push(Op::Reset(p as u8));
+                    let port = self.port(p);
+                    if port.reset_rejected {
+                        return Err("stall");
+                    }
+                    if port.connected && !port.never_enables {
+                        port.enabled = true;
+                        port.addressed = false;
+                    }
+                    if port.reset_lost_status {
+                        Err("control transfer timed out")
+                    } else {
+                        Ok(())
+                    }
+                }
+                (RT_WRITE_CLASS_OTHER, REQ_CLEAR_FEATURE, FEAT_PORT_ENABLE) => {
+                    self.ops.push(Op::Disable(p as u8));
+                    let port = self.port(p);
+                    if port.disable_fails {
+                        return Err("control transfer timed out");
+                    }
+                    if !port.disable_ignored {
+                        port.enabled = false;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        fn delay_ms(&mut self, ms: u64) {
+            self.now += ms;
+        }
+        fn now_ms(&mut self) -> u64 {
+            self.now
+        }
+    }
+
+    fn connected_hs() -> Port {
+        Port {
+            connected: true,
+            ..Port::default()
+        }
+    }
+
+    /// Run the walk; returns its result and every outcome.
+    fn run(hub: &mut Hub) -> (Result<(), u8>, Vec<(u8, PortOutcome)>) {
+        let mut outcomes = Vec::new();
+        let n = hub.ports.len() as u8;
+        let r = walk_ports(
+            hub,
+            n,
+            ehci_child_plan,
+            |h, p, _| {
+                h.ops.push(Op::Enumerate(p));
+                // The invariant: nobody else waits at the default address.
+                for (i, other) in h.ports.iter().enumerate() {
+                    if i + 1 != p as usize {
+                        assert!(
+                            !other.enabled || other.addressed,
+                            "port {} still at address 0 while port {p} is addressed",
+                            i + 1
+                        );
+                    }
+                }
+                let port = &mut h.ports[p as usize - 1];
+                if port.enumeration_fails {
+                    return Err("descriptor read failed");
+                }
+                port.addressed = true;
+                Ok(())
+            },
+            |p, o| outcomes.push((p, o)),
+        );
+        (r, outcomes)
+    }
+
+    #[test]
+    fn a_reset_whose_status_was_lost_is_isolated_before_the_next_port() {
+        // Jarvis's input: two high-speed children; port 1's hub does the
+        // reset and enables the child, but the request's status stage is lost.
+        let mut hub = Hub::new(vec![
+            Port {
+                reset_lost_status: true,
+                ..connected_hs()
+            },
+            connected_hs(),
+        ]);
+        let (r, outcomes) = run(&mut hub);
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            outcomes[0],
+            (1, PortOutcome::ResetFailed { isolated: true })
+        );
+        assert_eq!(outcomes[1], (2, PortOutcome::Enumerated(ChildSpeed::High)));
+        // Port 1 was disabled (and that confirmed) before port 2 was reset.
+        let disable = hub.ops.iter().position(|o| *o == Op::Disable(1)).unwrap();
+        let reset2 = hub.ops.iter().position(|o| *o == Op::Reset(2)).unwrap();
+        assert!(disable < reset2);
+        assert_eq!(hub.ops[disable + 1], Op::Status(1));
+        assert!(!hub.ports[0].enabled);
+    }
+
+    #[test]
+    fn an_unconfirmed_isolation_stops_the_walk() {
+        // The same lost reset, and the disable can't be sent: port 2 is
+        // never reset and nothing is enumerated.
+        let mut hub = Hub::new(vec![
+            Port {
+                reset_lost_status: true,
+                disable_fails: true,
+                ..connected_hs()
+            },
+            connected_hs(),
+        ]);
+        let (r, outcomes) = run(&mut hub);
+        assert_eq!(r, Err(1));
+        assert_eq!(
+            outcomes,
+            vec![(1, PortOutcome::ResetFailed { isolated: false })]
+        );
+        assert!(!hub.ops.contains(&Op::Reset(2)));
+        assert!(!hub.ops.iter().any(|o| matches!(o, Op::Enumerate(_))));
+    }
+
+    #[test]
+    fn a_disable_the_hub_ignores_is_not_isolation() {
+        // CLEAR_FEATURE(PORT_ENABLE) accepted, but GET_STATUS still shows the
+        // port enabled: not isolated, so the walk stops.
+        let mut hub = Hub::new(vec![
+            Port {
+                reset_lost_status: true,
+                disable_ignored: true,
+                ..connected_hs()
+            },
+            connected_hs(),
+        ]);
+        let (r, _) = run(&mut hub);
+        assert_eq!(r, Err(1));
+        assert!(!hub.ops.contains(&Op::Reset(2)));
+    }
+
+    #[test]
+    fn a_failed_enumeration_is_isolated_or_stops_the_walk() {
+        let mut hub = Hub::new(vec![
+            Port {
+                enumeration_fails: true,
+                ..connected_hs()
+            },
+            connected_hs(),
+        ]);
+        let (r, outcomes) = run(&mut hub);
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            outcomes[0],
+            (1, PortOutcome::EnumerationFailed { isolated: true })
+        );
+        assert_eq!(outcomes[1], (2, PortOutcome::Enumerated(ChildSpeed::High)));
+
+        let mut hub = Hub::new(vec![
+            Port {
+                enumeration_fails: true,
+                disable_fails: true,
+                ..connected_hs()
+            },
+            connected_hs(),
+        ]);
+        assert_eq!(run(&mut hub).0, Err(1));
+        assert!(!hub.ops.contains(&Op::Reset(2)));
+    }
+
+    #[test]
+    fn slower_children_and_dead_resets_are_isolated() {
+        // A full-speed child (E2 doesn't drive it) and a reset that never
+        // enables: both isolated, and the high-speed child on port 3 is
+        // enumerated.
+        let mut hub = Hub::new(vec![
+            Port {
+                full_speed: true,
+                ..connected_hs()
+            },
+            Port {
+                never_enables: true,
+                ..connected_hs()
+            },
+            connected_hs(),
+        ]);
+        let (r, outcomes) = run(&mut hub);
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            outcomes[0],
+            (
+                1,
+                PortOutcome::NotDriven {
+                    speed: ChildSpeed::Full,
+                    isolated: true
+                }
+            )
+        );
+        assert!(matches!(
+            outcomes[1],
+            (2, PortOutcome::NotEnabled { isolated: true, .. })
+        ));
+        assert_eq!(outcomes[2], (3, PortOutcome::Enumerated(ChildSpeed::High)));
+        // The dead reset waited out the bound, no longer.
+        assert!(hub.now >= PORT_RESET_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn a_rejected_reset_with_no_effect_still_confirms_isolation() {
+        // A stalled PORT_RESET left the port as it was (disabled): the
+        // disable and the status read confirm that, and the walk goes on.
+        let mut hub = Hub::new(vec![
+            Port {
+                reset_rejected: true,
+                ..connected_hs()
+            },
+            connected_hs(),
+        ]);
+        let (r, outcomes) = run(&mut hub);
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            outcomes[0],
+            (1, PortOutcome::ResetFailed { isolated: true })
+        );
+    }
+}

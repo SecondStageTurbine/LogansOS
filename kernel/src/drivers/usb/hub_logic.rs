@@ -252,3 +252,165 @@ pub fn ehci_child_plan(speed: ChildSpeed) -> ChildPlan {
         other => ChildPlan::NeedsSplit(other),
     }
 }
+
+// --- The port walk (EHCI's hub driver), over a transport the KATs can script ---
+//
+// Relay 649 (A1): a failed request does not prove the hub didn't act on it. A
+// PORT_RESET whose status stage was lost can leave the child enabled at the
+// default address. So every port the walk gives up on is *isolated*: PORT_ENABLE
+// cleared and a fresh GET_STATUS showing it off. If that can't be confirmed, the
+// walk stops before touching a sibling: two devices must never answer at
+// address 0 together.
+
+/// What the port walk needs from a hub: its class requests, and time.
+pub trait HubTransport {
+    /// One class request to the hub (`data` is the IN buffer, or empty).
+    fn request(&mut self, req: Request, data: &mut [u8]) -> Result<(), &'static str>;
+    /// Wait `ms` milliseconds.
+    fn delay_ms(&mut self, ms: u64);
+    /// Milliseconds on a monotonic clock (any origin).
+    fn now_ms(&mut self) -> u64;
+}
+
+/// GET_STATUS for one port.
+pub fn port_status<T: HubTransport>(t: &mut T, port: u8) -> Result<PortStatus, &'static str> {
+    let mut raw = [0u8; 4];
+    t.request(get_port_status(port), &mut raw)?;
+    Ok(PortStatus::from_bytes(raw))
+}
+
+/// Disable `port` and confirm it: CLEAR_FEATURE(PORT_ENABLE) accepted, then a
+/// GET_STATUS showing the port not enabled. False if either step fails or
+/// the port still reads enabled.
+pub fn isolate_port<T: HubTransport>(t: &mut T, port: u8) -> bool {
+    if t.request(clear_port_feature(port, FEAT_PORT_ENABLE), &mut [])
+        .is_err()
+    {
+        return false;
+    }
+    matches!(port_status(t, port), Ok(s) if !s.enabled())
+}
+
+/// One port's outcome in the walk, for the driver's log.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PortOutcome {
+    StatusFailed,
+    OverCurrent(u16),
+    Empty,
+    /// SET_FEATURE(PORT_RESET) returned an error.
+    ResetFailed {
+        isolated: bool,
+    },
+    /// The reset never left the port enabled within the bound.
+    NotEnabled {
+        status: u16,
+        isolated: bool,
+    },
+    /// A child this controller can't drive here (E2: slower than high speed).
+    NotDriven {
+        speed: ChildSpeed,
+        isolated: bool,
+    },
+    /// The child's enumeration failed.
+    EnumerationFailed {
+        isolated: bool,
+    },
+    Enumerated(ChildSpeed),
+}
+
+impl PortOutcome {
+    /// Whether the walk may go on to the next port: a port left enabled but
+    /// unaddressed, or one whose isolation wasn't confirmed, stops it.
+    pub fn may_continue(self) -> bool {
+        match self {
+            PortOutcome::ResetFailed { isolated }
+            | PortOutcome::NotEnabled { isolated, .. }
+            | PortOutcome::NotDriven { isolated, .. }
+            | PortOutcome::EnumerationFailed { isolated } => isolated,
+            _ => true,
+        }
+    }
+}
+
+/// Walk ports `1..=ports` (already powered): reset each connected one in
+/// turn and hand its device to `enumerate`, which addresses it (so it no
+/// longer answers at the default address). `plan` says which speeds are
+/// driven here. Every port given up on is isolated (`isolate_port`); if that
+/// can't be confirmed the walk stops and returns `Err(port)`, before any
+/// later port is reset. `report` gets every port's outcome.
+pub fn walk_ports<T: HubTransport>(
+    t: &mut T,
+    ports: u8,
+    plan: impl Fn(ChildSpeed) -> ChildPlan,
+    mut enumerate: impl FnMut(&mut T, u8, ChildSpeed) -> Result<(), &'static str>,
+    mut report: impl FnMut(u8, PortOutcome),
+) -> Result<(), u8> {
+    for p in 1..=ports.min(MAX_PORTS) {
+        let outcome = walk_one(t, p, &plan, &mut enumerate);
+        report(p, outcome);
+        if !outcome.may_continue() {
+            return Err(p);
+        }
+    }
+    Ok(())
+}
+
+fn walk_one<T: HubTransport>(
+    t: &mut T,
+    p: u8,
+    plan: &impl Fn(ChildSpeed) -> ChildPlan,
+    enumerate: &mut impl FnMut(&mut T, u8, ChildSpeed) -> Result<(), &'static str>,
+) -> PortOutcome {
+    let status = match port_status(t, p) {
+        Ok(s) => s,
+        Err(_) => return PortOutcome::StatusFailed,
+    };
+    if status.over_current() {
+        return PortOutcome::OverCurrent(status.status);
+    }
+    if !status.connected() {
+        return PortOutcome::Empty;
+    }
+    let _ = t.request(clear_port_feature(p, FEAT_C_PORT_CONNECTION), &mut []);
+    if t.request(set_port_feature(p, FEAT_PORT_RESET), &mut [])
+        .is_err()
+    {
+        return PortOutcome::ResetFailed {
+            isolated: isolate_port(t, p),
+        };
+    }
+    let start = t.now_ms();
+    let mut last = status;
+    let speed = loop {
+        t.delay_ms(10);
+        if let Ok(s) = port_status(t, p) {
+            last = s;
+            if let Some(speed) = s.reset_done() {
+                break Some(speed);
+            }
+        }
+        if t.now_ms().wrapping_sub(start) > PORT_RESET_TIMEOUT_MS {
+            break None;
+        }
+    };
+    let _ = t.request(clear_port_feature(p, FEAT_C_PORT_RESET), &mut []);
+    let Some(speed) = speed else {
+        return PortOutcome::NotEnabled {
+            status: last.status,
+            isolated: isolate_port(t, p),
+        };
+    };
+    t.delay_ms(RESET_RECOVERY_MS);
+    match plan(speed) {
+        ChildPlan::NeedsSplit(speed) => PortOutcome::NotDriven {
+            speed,
+            isolated: isolate_port(t, p),
+        },
+        ChildPlan::Enumerate(speed) => match enumerate(t, p, speed) {
+            Ok(()) => PortOutcome::Enumerated(speed),
+            Err(_) => PortOutcome::EnumerationFailed {
+                isolated: isolate_port(t, p),
+            },
+        },
+    }
+}
