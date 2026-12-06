@@ -2785,6 +2785,13 @@ fn arthur_session_turns(
                 Ok(()) => !arthur_reply::owed(),
                 Err(_) => break 'serve Some(24),
             };
+            // OT-127 I1a: Super+G, served only with nothing owed to Arthur.
+            // The view itself is the next rung (#185's panel); until then the
+            // request is taken and reported.
+            #[cfg(feature = "sak-grants")]
+            if arthur_turn && grants_request::take() {
+                log(b"GRANTS served view=pending\n");
+            }
             if arthur_turn {
                 match try_recv_request(surface) {
                     Ok(Some(incoming)) => break incoming,
@@ -7856,6 +7863,66 @@ fn setup_menu_due() -> bool {
 #[cfg(feature = "login")]
 mod lock;
 
+/// OT-127 I1a: Super+G asks for *What Arthur holds*
+/// (`docs/THINK-2026-12-04-interface-i1-capabilities.md` §1), the kernel's
+/// `sak-grants` chord. The latch is read by every take of the SAK bits,
+/// whoever takes them, so a take that drops its action (a wait, Home's
+/// drain, the installer) can't drop the request with it; it's served by the
+/// session loop at its next turn with nothing owed to Arthur. The lock wins:
+/// a request taken while the lock is asked for or up is dropped, never
+/// carried past an unlock. Off = today's WM exactly (the kernel's chord bit
+/// is then never set, and nothing reads it).
+#[cfg(feature = "sak-grants")]
+mod grants_request {
+    use super::log;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    /// The lock is asked for or up.
+    fn locking() -> bool {
+        #[cfg(feature = "login")]
+        {
+            super::lock::locking()
+        }
+        #[cfg(not(feature = "login"))]
+        {
+            false
+        }
+    }
+
+    /// From `pointer::take_sak`, after the lock has seen the same bits (so
+    /// Super+L and Super+G in one take lock, and drop the request).
+    pub fn note_sak(bits: u8) {
+        if bits & libneo::SAK_GRANTS == 0 {
+            return;
+        }
+        if locking() {
+            log(b"GRANTS request dropped reason=lock\n");
+            return;
+        }
+        if !REQUESTED.swap(true, Ordering::AcqRel) {
+            log(b"GRANTS requested\n");
+        }
+    }
+
+    /// The session loop's turn, called only with nothing owed to Arthur
+    /// (the view holds the client, so a request made while a reply is owed
+    /// waits for it): whether to open the view now. A request is dropped if
+    /// the lock came up meanwhile.
+    pub fn take() -> bool {
+        if !REQUESTED.load(Ordering::Acquire) {
+            return false;
+        }
+        if locking() {
+            REQUESTED.store(false, Ordering::Release);
+            log(b"GRANTS request dropped reason=lock\n");
+            return false;
+        }
+        REQUESTED.swap(false, Ordering::AcqRel)
+    }
+}
+
 /// L1.3a: Arthur's actions behind the WM's permission prompt.
 #[cfg(feature = "arthur-actions")]
 mod permission;
@@ -9740,6 +9807,9 @@ mod pointer {
         // OT-66 L2: Super+L, and the activity bit (the idle time).
         #[cfg(feature = "login")]
         super::lock::note_sak(pending);
+        // OT-127 I1a: after the lock, so a lock in the same take wins.
+        #[cfg(feature = "sak-grants")]
+        super::grants_request::note_sak(pending);
         if arthur_focused && pending & (SAK_ESCAPE | SAK_SPACE) != 0 {
             return Some(Action::Escape(b"sak"));
         }
