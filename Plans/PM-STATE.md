@@ -236,6 +236,8 @@ None waiting (2026-12-04 16:20 UTC). J.c. started OT-129 (post-quantum cryptogra
 lifted, and the PM tells J.c. in one message: "Everything you asked for is landed." New work the seats start after
 this list was written is not part of it; it goes into the normal flow.
 
+**J.c. asked to be told when #182 and when #191 land (2026-12-06):** message him each time.
+
 **A. Open PRs that are reviewed and green, in landing order:** #179 (landing now), #182, #189, #140, #143, #157,
 #162, #136, #158, #192 then #168 back to back, #183 (once moved to the reviewed C1).
 
