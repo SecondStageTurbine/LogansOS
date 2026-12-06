@@ -27,6 +27,15 @@
 //! ML-DSA-87 key. Artifact kinds: `boot-image`, `kernel`, `system-volume`,
 //! `app-bundle`, `model`.
 //!
+//! `root --previous-seed` writes a rotation: the new root metadata signed by
+//! the new root pair and then by the previous one. The tool checks the rules
+//! a root body must meet on its own, and refuses a rotation to version 1.
+//! It cannot check the rules that depend on the root a device already
+//! trusts (the version is exactly one higher; the policy epoch and release
+//! key versions do not go down; the release pair changes exactly when its
+//! version rises): a previous seed does not carry that metadata. Check a
+//! rotation with `verify --root OLD --rotation NEW` before publishing it.
+//!
 //! Signatures are deterministic unless `--hedged` is given, so a release
 //! signed twice from the same inputs is the same bytes. Randomness, where it
 //! is used, is read from `--entropy` (default `/dev/urandom`); a short read
@@ -285,9 +294,21 @@ fn root(options: &Options<'_>, stack: StackBounds) -> Outcome<()> {
         "--min-release-key-version",
         "--previous-seed",
     ])?;
+    // A rotation is applied only at the trusted root's version plus one, and
+    // no root has version 0, so a rotation to version 1 could never be used.
+    // Refused before any seed is read or anything is signed or written.
+    let root_version = options.number("--root-version")?;
+    let previous_seed = options.optional("--previous-seed")?;
+    if previous_seed.is_some() && root_version < 2 {
+        return Err(
+            "--previous-seed makes a rotation, and a rotation needs --root-version 2 or higher: \
+             a device applies it only at its root version plus one"
+                .into(),
+        );
+    }
     let pair = signing_pair(options.required("--seed")?, stack)?;
     let metadata = RootMetadata {
-        root_version: options.number("--root-version")?,
+        root_version,
         policy_epoch: options.number("--policy-epoch")?,
         root: pair.public(),
         release_key_version: options.number("--release-key-version")?,
@@ -297,7 +318,7 @@ fn root(options: &Options<'_>, stack: StackBounds) -> Outcome<()> {
     let body = metadata.encode();
     // Refuse to sign what a verifier would refuse to read.
     RootMetadata::decode(&body).map_err(|e| format!("the root metadata breaks a rule: {e:?}"))?;
-    let object = match options.optional("--previous-seed")? {
+    let object = match previous_seed {
         Some(previous) => {
             let previous = signing_pair(previous, stack)?;
             sign_rotation(&body, &pair, &previous, stack)
