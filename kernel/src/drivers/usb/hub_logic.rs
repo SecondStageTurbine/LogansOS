@@ -21,6 +21,8 @@ pub const REQ_GET_STATUS: u8 = 0x00;
 pub const REQ_CLEAR_FEATURE: u8 = 0x01;
 pub const REQ_SET_FEATURE: u8 = 0x03;
 pub const REQ_GET_DESCRIPTOR: u8 = 0x06;
+/// CLEAR_TT_BUFFER (USB 2.0 §11.24.2.3; NetBSD and FreeBSD `UR_CLEAR_TT_BUFFER`).
+pub const REQ_CLEAR_TT_BUFFER: u8 = 0x08;
 
 /// Descriptor type of the hub descriptor.
 pub const DESC_HUB: u8 = 0x29;
@@ -399,4 +401,48 @@ fn walk_one<T: HubTransport>(
             isolated: isolate_port(t, p),
         },
     }
+}
+
+// --- Transaction-translator recovery (relay 649 B1) ----------------------------
+//
+// A control or bulk split transaction that is interrupted (a timeout, or an
+// error the host saw) can leave the hub's TT buffer for that endpoint busy.
+// The host resets its own queue head, but only CLEAR_TT_BUFFER to the hub
+// frees the translator side; until then the TT is not reused.
+
+/// Endpoint types as CLEAR_TT_BUFFER encodes them (USB 2.0 table 9-13).
+pub const TT_EP_CONTROL: u8 = 0;
+pub const TT_EP_BULK: u8 = 2;
+
+/// CLEAR_TT_BUFFER's wValue (USB 2.0 §11.24.2.3, table 11-18): endpoint
+/// number 3:0, device address 10:4, endpoint type 12:11, direction 15 (1 =
+/// IN). Linux `drivers/usb/core/hub.c` (master d14d00a5fea1,
+/// `usb_hub_clear_tt_buffer`) builds the same bits. FreeBSD
+/// `sys/dev/usb/usb_request.c` (main 8b2291704128) shifts the type by 12,
+/// which disagrees with the table; we follow the table. For control (type 0)
+/// the two agree.
+pub const fn tt_buffer_value(address: u8, endpoint: u8, ep_type: u8, dir_in: bool) -> u16 {
+    (endpoint as u16 & 0xf)
+        | ((address as u16 & 0x7f) << 4)
+        | ((ep_type as u16 & 0x3) << 11)
+        | ((dir_in as u16) << 15)
+}
+
+/// CLEAR_TT_BUFFER: class, to "other" (bmRequestType 0x23), wIndex the TT
+/// port. That is 1: we never select a multi-TT hub's alternate setting, so
+/// every hub runs with a single TT (USB 2.0 §11.14.1.3; Linux and FreeBSD
+/// both send 1 for a single-TT hub).
+pub fn clear_tt_buffer(value: u16) -> Request {
+    Request {
+        bm_request_type: RT_WRITE_CLASS_OTHER,
+        b_request: REQ_CLEAR_TT_BUFFER,
+        w_value: value,
+        w_index: 1,
+        w_length: 0,
+    }
+}
+
+/// Send CLEAR_TT_BUFFER for `value`. True only if the hub accepted it.
+pub fn clear_tt<T: HubTransport>(t: &mut T, value: u16) -> bool {
+    t.request(clear_tt_buffer(value), &mut []).is_ok()
 }
