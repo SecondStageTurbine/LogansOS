@@ -18668,6 +18668,8 @@ fn run_usb_storage_read() -> ! {
                     reachable,
                     unkept
                 );
+                // The stick's EP0, bulk-in and bulk-out, all async.
+                check_ehci_queue_heads(3, 0);
                 if reachable < 3 || unkept != 0 {
                     serial_println!(
                         "NEO_TEST/1 event=FAIL name={} reason=ehci_reachable_page_not_kept reachable={} unkept={}",
@@ -18913,6 +18915,57 @@ fn run_usb_storage_unplug() -> ! {
 /// key `k`. The reports travel the EHCI periodic schedule's interrupt queues
 /// and the class drivers decode them: motion (7, 3), the button down then
 /// up, and the byte `k`.
+/// Relay 649 B2: the queue heads controller 0 can actually reach, as it reads
+/// them. On these all-high-speed machines every async QH (EP0, bulk) has
+/// capabilities 0x4000_0000 (Mult 1, no masks, no TT), and every periodic QH
+/// (interrupt) 0x4000_0001 (S-mask microframe 0), each with EPS high (2). The
+/// split words (full and low speed) are KAT-only: QEMU puts no full- or
+/// low-speed device behind a high-speed hub on EHCI.
+#[cfg(any(feature = "neo-test-usb-ehci-hs", feature = "neo-test-usb-ehci-hid"))]
+fn check_ehci_queue_heads(min_async: usize, min_periodic: usize) {
+    use crate::drivers::usb::ehci_logic::Schedule;
+    let heads = crate::drivers::usb::ehci::queue_heads(0);
+    let (mut n_async, mut n_periodic, mut bad) = (0, 0, 0);
+    for (schedule, chars, caps) in &heads {
+        let high = (chars >> 12) & 0x3 == 2;
+        let ok = match schedule {
+            Schedule::Async => {
+                n_async += 1;
+                *caps == 0x4000_0000
+            }
+            Schedule::Periodic => {
+                n_periodic += 1;
+                *caps == 0x4000_0001
+            }
+        };
+        if !(ok && high) {
+            bad += 1;
+            serial_println!(
+                "USB_EHCI qh {:?} chars={:#010x} caps={:#010x} - wrong",
+                schedule,
+                chars,
+                caps
+            );
+        }
+    }
+    serial_println!(
+        "USB_EHCI queue_heads async={} periodic={} wrong={}",
+        n_async,
+        n_periodic,
+        bad
+    );
+    if bad != 0 || n_async < min_async || n_periodic < min_periodic {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=ehci_queue_head_words async={} periodic={} wrong={}",
+            SCENARIO,
+            n_async,
+            n_periodic,
+            bad
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+}
+
 #[cfg(feature = "neo-test-usb-ehci-hid")]
 fn run_usb_ehci_hid() -> ! {
     use crate::drivers::usb::{hid_keyboard, hid_mouse};
@@ -18942,6 +18995,8 @@ fn run_usb_ehci_hid() -> ! {
         );
         debug_exit(EXIT_FAILURE);
     }
+    // Two EP0s (async) and two interrupt-IN queues (periodic).
+    check_ehci_queue_heads(2, 2);
     serial_println!("USBEHCI_HID ready");
     let (mut dx, mut dy) = (0i32, 0i32);
     let mut buttons: alloc::vec::Vec<u8> = alloc::vec::Vec::new();

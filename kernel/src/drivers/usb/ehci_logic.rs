@@ -319,6 +319,82 @@ pub const fn qh_caps(s_mask: u8, c_mask: u8, hub_addr: u8, hub_port: u8) -> u32 
         | (1 << 30)
 }
 
+/// NAK reload for high-speed control and bulk queue heads.
+pub const ASYNC_NAK_RELOAD: u8 = 4;
+
+/// The endpoint a queue head serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueEndpoint {
+    /// EP0, at its first max packet for the target's speed.
+    Control,
+    Bulk {
+        endpoint: u8,
+        max_packet: u16,
+    },
+    Interrupt {
+        endpoint: u8,
+        max_packet: u16,
+    },
+}
+
+/// A queue head's static words and its schedule, computed in one place
+/// (relay 649 B2). The fields are private to this module, so the driver's
+/// `Queue::new` can only take what [`queue_params`] computed: a call site
+/// can't pass a hand-written caps word or the wrong schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueParams {
+    chars: u32,
+    caps: u32,
+    schedule: Schedule,
+}
+
+impl QueueParams {
+    pub const fn chars(self) -> u32 {
+        self.chars
+    }
+    pub const fn caps(self) -> u32 {
+        self.caps
+    }
+    pub const fn schedule(self) -> Schedule {
+        self.schedule
+    }
+}
+
+/// The queue head for endpoint `ep` of the device at `address`, reached as
+/// `target` says: its characteristics word, its capabilities word (split
+/// fields and masks for a full/low-speed device behind a TT), and its schedule
+/// (interrupt endpoints on the periodic one, control and bulk on the async).
+pub const fn queue_params(target: Target, address: u8, ep: QueueEndpoint) -> QueueParams {
+    let (endpoint, max_packet, interrupt, toggle_from_qtd) = match ep {
+        QueueEndpoint::Control => (0, target.ep0_initial_max_packet(), false, true),
+        QueueEndpoint::Bulk {
+            endpoint,
+            max_packet,
+        } => (endpoint, max_packet, false, false),
+        QueueEndpoint::Interrupt {
+            endpoint,
+            max_packet,
+        } => (endpoint, max_packet, true, false),
+    };
+    QueueParams {
+        chars: qh_chars(EndpointChars {
+            address,
+            endpoint,
+            speed: target.speed,
+            toggle_from_qtd,
+            head_of_list: false,
+            max_packet: max_packet & 0x7ff,
+            nak_reload: target.nak_reload(interrupt, ASYNC_NAK_RELOAD),
+        }),
+        caps: target.endpoint_caps(interrupt),
+        schedule: if interrupt {
+            Schedule::Periodic
+        } else {
+            Schedule::Async
+        },
+    }
+}
+
 /// The S-mask for a high-speed interrupt endpoint polled once per frame:
 /// microframe 0. (A poll interval below one frame is rounded up to a frame.)
 pub const HS_INTERRUPT_SMASK: u8 = 0x01;

@@ -75,7 +75,6 @@ const CONTROL_MAX: usize = 0x1000 - CONTROL_DATA;
 /// How long one control transfer may take.
 const CONTROL_TIMEOUT_MS: u64 = 1000;
 /// NAK counter reload for asynchronous (control, bulk) queue heads.
-const ASYNC_NAK_RELOAD: u8 = 4;
 /// At most this many controllers (the 80E3 has two).
 const MAX_CONTROLLERS: usize = 4;
 
@@ -325,6 +324,49 @@ pub fn schedule_audit(ctrl: usize) -> (usize, usize) {
         }
     }
     (reachable, unkept)
+}
+
+/// Every queue head controller `ctrl` can reach, with the schedule it is on
+/// and its characteristics and capabilities words as the controller reads
+/// them (relay 649 B2: the scenarios check the real words, not the
+/// constructor's arguments). The heads of both schedules are left out.
+#[cfg(feature = "neo-test")]
+pub fn queue_heads(ctrl: usize) -> Vec<(logic::Schedule, u32, u32)> {
+    let list = CONTROLLERS.lock();
+    let Some(c) = list.get(ctrl) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let head = lo(c.seg, c.async_head.physical_addr().as_u64());
+    let dummy = lo(c.seg, c.dummy.physical_addr().as_u64());
+    for (schedule, start, end) in [
+        (logic::Schedule::Async, &c.async_head, Some(head)),
+        (logic::Schedule::Periodic, &c.dummy, None),
+    ] {
+        let mut link = dma_read32(start, logic::QH_HLINK);
+        let mut hops = 0;
+        while link & logic::LINK_TERMINATE == 0 && hops < 256 {
+            let qh = link & !0x1f;
+            if Some(qh) == end || qh == dummy {
+                break;
+            }
+            let Some(page) = c
+                .keep
+                .iter()
+                .find(|p| lo(c.seg, p.physical_addr().as_u64()) == qh)
+            else {
+                break;
+            };
+            out.push((
+                schedule,
+                dma_read32(page, logic::QH_CHARS),
+                dma_read32(page, logic::QH_CAPS),
+            ));
+            link = dma_read32(page, logic::QH_HLINK);
+            hops += 1;
+        }
+    }
+    out
 }
 
 /// Keep `page` for the controller's life (see `Controller::keep`).
@@ -610,12 +652,10 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(
-        ctrl: usize,
-        schedule: logic::Schedule,
-        chars: u32,
-        caps: u32,
-    ) -> Result<Self, &'static str> {
+    /// A queue head and its qTD ring for `params` (relay 649 B2: the words
+    /// and the schedule come only from `logic::queue_params`).
+    fn new(ctrl: usize, params: logic::QueueParams) -> Result<Self, &'static str> {
+        let (chars, caps, schedule) = (params.chars(), params.caps(), params.schedule());
         let (seg, op) = {
             let list = CONTROLLERS.lock();
             (list[ctrl].seg, list[ctrl].op)
@@ -806,26 +846,12 @@ pub struct Pipe {
     pid: Pid,
 }
 
-fn ep0_chars(address: u8, target: logic::Target) -> u32 {
-    logic::qh_chars(logic::EndpointChars {
-        address,
-        endpoint: 0,
-        speed: target.speed,
-        toggle_from_qtd: true,
-        head_of_list: false,
-        max_packet: target.ep0_initial_max_packet(),
-        nak_reload: target.nak_reload(false, ASYNC_NAK_RELOAD),
-    })
-}
-
 impl Device {
     fn new(ctrl: usize, target: logic::Target) -> Result<Self, &'static str> {
         let seg = CONTROLLERS.lock()[ctrl].seg;
         let ep0 = Queue::new(
             ctrl,
-            logic::Schedule::Async,
-            ep0_chars(0, target),
-            target.endpoint_caps(false),
+            logic::queue_params(target, 0, logic::QueueEndpoint::Control),
         )?;
         let (data, data_addr) = arena_page()?;
         link(&ep0);
@@ -1017,22 +1043,21 @@ impl Device {
             if !ep.is_bulk() && !ep.is_interrupt() {
                 return Err("only bulk and interrupt endpoints are driven");
             }
-            let chars = logic::qh_chars(logic::EndpointChars {
-                address: seam.address,
-                endpoint: ep.number(),
-                speed: target.speed,
-                toggle_from_qtd: false,
-                head_of_list: false,
-                max_packet: ep.max_packet & 0x7ff,
-                nak_reload: target.nak_reload(ep.is_interrupt(), ASYNC_NAK_RELOAD),
-            });
-            let caps = target.endpoint_caps(ep.is_interrupt());
-            let schedule = if ep.is_interrupt() {
-                logic::Schedule::Periodic
+            let ep_kind = if ep.is_interrupt() {
+                logic::QueueEndpoint::Interrupt {
+                    endpoint: ep.number(),
+                    max_packet: ep.max_packet,
+                }
             } else {
-                logic::Schedule::Async
+                logic::QueueEndpoint::Bulk {
+                    endpoint: ep.number(),
+                    max_packet: ep.max_packet,
+                }
             };
-            let queue = Queue::new(self.ctrl, schedule, chars, caps)?;
+            let queue = Queue::new(
+                self.ctrl,
+                logic::queue_params(target, seam.address, ep_kind),
+            )?;
             link(&queue);
             pipes.push(Pipe {
                 queue,
