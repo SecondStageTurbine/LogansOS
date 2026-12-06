@@ -551,13 +551,13 @@ impl Model {
         self.output_count
     }
 
-    #[allow(dead_code)] // F2 accessor for feature-gated Qwen2 config selection.
     /// OT-128 M1: the model's KV reserve slot (`None` without one).
     #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
     pub(crate) fn kv_reserve(&self) -> Option<&KvReserveSlot> {
         self.kv_reserve.as_ref()
     }
 
+    #[allow(dead_code)] // F2 accessor for feature-gated Qwen2 config selection.
     pub const fn model_config(&self) -> Option<ModelConfig> {
         self.model_config
     }
