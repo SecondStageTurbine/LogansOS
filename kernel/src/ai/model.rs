@@ -109,8 +109,9 @@ pub(crate) const KV_RESERVE_CONTEXT: usize = super::generate_logic::MAX_GENERATE
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
 pub(crate) fn prepare_kv_reserve(
     config: Option<ModelConfig>,
-) -> Result<Option<super::forward_logic::Qwen2KvCacheSet>, ModelError> {
+) -> Result<Option<KvReserveSlot>, ModelError> {
     use super::forward_logic::{ForwardLayerError, Qwen2KvCacheSet, Qwen2LayerConfig};
+    let oom = || ModelError::Tensor(tensor::TensorError::OutOfMemory);
     let Some(cfg) = config else {
         return Ok(None);
     };
@@ -118,13 +119,36 @@ pub(crate) fn prepare_kv_reserve(
         return Ok(None);
     };
     let context = core::cmp::min(KV_RESERVE_CONTEXT, cfg.context);
-    match Qwen2KvCacheSet::try_new(cfg.layer_count, layer, context) {
-        Ok(set) => Ok(Some(set)),
-        Err(ForwardLayerError::OutOfMemory) => {
-            Err(ModelError::Tensor(tensor::TensorError::OutOfMemory))
-        }
-        Err(_) => Ok(None),
+    let set = match Qwen2KvCacheSet::try_new(cfg.layer_count, layer, context) {
+        Ok(set) => set,
+        Err(ForwardLayerError::OutOfMemory) => return Err(oom()),
+        Err(_) => return Ok(None),
+    };
+    // The slot that owns it (the Arc, its lock and the Option) is allocated
+    // fallibly too (relay 641 F2): the whole reserve exists, or the load is
+    // refused, before any weight is allocated or claimed.
+    #[cfg(feature = "neo-test-real-lm-generate")]
+    if debug_kv::FAIL_SLOT.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return Err(oom());
     }
+    Arc::try_new(crate::sync::SwitchMutex::new(Some(set)))
+        .map(Some)
+        .map_err(|_| oom())
+}
+
+/// OT-128 M1 scenario hook: fail the next reserve's slot allocation.
+#[cfg(all(
+    feature = "model-stream-load",
+    feature = "real-lm",
+    feature = "neo-test-real-lm-generate"
+))]
+pub(crate) mod debug_kv {
+    pub static FAIL_SLOT: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    /// Fail the next decode state's construction at its last fallible step
+    /// before the lease (where `GdnStateSet::new` can fail).
+    pub static FAIL_SETUP: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
 }
 
 /// OT-128 M1: [`prepare_kv_reserve`] for the streamed load, from the tables
@@ -133,13 +157,8 @@ pub(crate) fn prepare_kv_reserve(
 pub(crate) fn prepare_kv_reserve_from_tables(
     tables: &[u8],
     validated: &model_logic::ValidatedNeom,
-) -> Result<Option<super::forward_logic::Qwen2KvCacheSet>, ModelError> {
+) -> Result<Option<KvReserveSlot>, ModelError> {
     prepare_kv_reserve(optional_model_config(tables, validated)?)
-}
-
-#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-fn reserve_slot(set: Option<super::forward_logic::Qwen2KvCacheSet>) -> Option<KvReserveSlot> {
-    set.map(|s| Arc::new(crate::sync::SwitchMutex::new(Some(s))))
 }
 
 impl Model {
@@ -161,7 +180,7 @@ impl Model {
         let model_config = optional_model_config(bytes, &validated)?;
         // OT-128 M1: the KV reserve, fallibly, before any weight is allocated.
         #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-        let kv_reserve = reserve_slot(prepare_kv_reserve(model_config)?);
+        let kv_reserve = prepare_kv_reserve(model_config)?;
         // OT-16: resolve the walker's layer-kind schedule at load. validate_neom
         // already rejected a malformed v3 schedule; this re-resolves it (or
         // synthesizes the homogeneous Qwen2 schedule for v1/v2).
@@ -281,8 +300,6 @@ impl Model {
     ) -> Result<Self, ModelError> {
         #[cfg(not(all(feature = "model-stream-load", feature = "real-lm")))]
         let () = kv_reserve;
-        #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-        let kv_reserve = reserve_slot(kv_reserve);
         if storages.len() != validated.tensors.len() {
             return Err(ModelError::Format(
                 model_logic::ModelFormatError::InvalidBounds,
@@ -707,7 +724,7 @@ fn tensor_desc_from_meta(meta: &TensorMeta) -> TensorCreateDesc {
 /// OT-128 M1: what the streamed load prepares before its claim (the KV
 /// reserve with `real-lm`; nothing without it).
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
-pub(crate) type KvPrepared = Option<super::forward_logic::Qwen2KvCacheSet>;
+pub(crate) type KvPrepared = Option<KvReserveSlot>;
 #[cfg(all(feature = "model-stream-load", not(feature = "real-lm")))]
 pub(crate) type KvPrepared = ();
 
