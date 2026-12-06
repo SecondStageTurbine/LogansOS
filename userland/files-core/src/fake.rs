@@ -5,6 +5,13 @@
 //!   (`fs/mod.rs:656-659`): rename a folder away and its handle is stale (a
 //!   file at the path: `ENOTDIR`, also stale); make a new folder at the old
 //!   path and the handle acts on the new one.
+//! - **A handle's listing is stale once its folder changed by any other
+//!   way** (F0's directory generation): a create by path (a paste's), a
+//!   replace of a file in it (an editor's save), another process's change,
+//!   or a change through another handle makes the next `readdir` `ESTALE`.
+//!   A change through the handle itself keeps it current. Each folder path
+//!   has a generation ([`FakeFs::touch`]); a handle remembers the one it
+//!   last saw.
 //! - A folder holds at most 64 entries, names are at most 47 bytes, rename
 //!   never replaces, `unlink_at` takes only a file or an empty folder, and a
 //!   model can't be unlinked (`EISDIR`).
@@ -52,7 +59,11 @@ pub const REPLACE_MAX: usize = 4 * 1024 * 1024;
 
 pub struct FakeFs {
     root: Node,
-    dirs: Vec<Option<Vec<String>>>,
+    /// Each open folder handle: its path and the generation it last saw.
+    dirs: Vec<Option<(Vec<String>, u64)>>,
+    /// Each folder path's generation (absent: 0).
+    gens: BTreeMap<Vec<String>, u64>,
+    clock: u64,
     files: Vec<Option<(Vec<String>, usize)>>,
     pub batch: usize,
     fails: Vec<(Op, FsError)>,
@@ -84,6 +95,8 @@ impl FakeFs {
         FakeFs {
             root: Node::Dir(Vec::new()),
             dirs: Vec::new(),
+            gens: BTreeMap::new(),
+            clock: 0,
             files: Vec::new(),
             batch: 3,
             fails: Vec::new(),
@@ -133,7 +146,42 @@ impl FakeFs {
     }
 
     fn handle_path(&self, dir: &usize) -> Vec<String> {
-        self.dirs[*dir].clone().expect("a closed handle used")
+        self.dirs[*dir].clone().expect("a closed handle used").0
+    }
+
+    fn generation(&self, folder: &[String]) -> u64 {
+        self.gens.get(folder).copied().unwrap_or(0)
+    }
+
+    /// The folder at `folder` changed: its generation moves on, so every
+    /// handle on it but the one acting ([`FakeFs::seen_now`]) lists stale.
+    pub fn touch(&mut self, folder: &[String]) {
+        self.clock += 1;
+        self.gens.insert(folder.to_vec(), self.clock);
+    }
+
+    /// The folder at `path`, and every folder below it, is now a different
+    /// object at that path (moved away, removed, or put there).
+    fn touch_tree(&mut self, path: &[String]) {
+        let below: Vec<Vec<String>> = self
+            .gens
+            .keys()
+            .filter(|k| k.starts_with(path))
+            .cloned()
+            .collect();
+        for k in below {
+            self.touch(&k);
+        }
+        self.touch(path);
+    }
+
+    /// The acting handle stays current after its own change.
+    fn seen_now(&mut self, dir: &usize) {
+        let path = self.handle_path(dir);
+        let now = self.generation(&path);
+        if let Some((_, seen)) = self.dirs[*dir].as_mut() {
+            *seen = now;
+        }
     }
 
     // ---- Another process's changes ----
@@ -143,7 +191,10 @@ impl FakeFs {
         let name = path.pop().unwrap();
         self.dir_mut(&path)
             .expect("parent")
-            .push((name, Node::Dir(Vec::new())));
+            .push((name.clone(), Node::Dir(Vec::new())));
+        self.touch(&path);
+        path.push(name);
+        self.touch_tree(&path);
     }
 
     pub fn ext_file(&mut self, path: &str, bytes: &[u8]) {
@@ -160,6 +211,7 @@ impl FakeFs {
                 bytes: bytes.to_vec(),
             },
         ));
+        self.touch(&path);
     }
 
     pub fn ext_remove(&mut self, path: &str) -> Node {
@@ -167,14 +219,23 @@ impl FakeFs {
         let name = path.pop().unwrap();
         let kids = self.dir_mut(&path).expect("parent");
         let at = kids.iter().position(|(n, _)| *n == name).expect("entry");
-        kids.remove(at).1
+        let node = kids.remove(at).1;
+        self.touch(&path);
+        path.push(name);
+        self.touch_tree(&path);
+        node
     }
 
     pub fn ext_rename(&mut self, from: &str, to: &str) {
         let node = self.ext_remove(from);
         let mut to = p(to);
         let name = to.pop().unwrap();
-        self.dir_mut(&to).expect("parent").push((name, node));
+        self.dir_mut(&to)
+            .expect("parent")
+            .push((name.clone(), node));
+        self.touch(&to);
+        to.push(name);
+        self.touch_tree(&to);
     }
 
     // ---- What the KATs read ----
@@ -259,7 +320,9 @@ impl Fs for FakeFs {
             Some(Node::File { .. }) => return Err(FsError::Stale),
             None => return Err(FsError::NotFound),
         }
-        self.dirs.push(Some(path.to_vec()));
+        let now = self.generation(path);
+        self.gens.entry(path.to_vec()).or_insert(now);
+        self.dirs.push(Some((path.to_vec(), now)));
         Ok(self.dirs.len() - 1)
     }
 
@@ -270,7 +333,10 @@ impl Fs for FakeFs {
         out: &mut Vec<DirEntry>,
     ) -> Result<usize, FsError> {
         self.injected(Op::Readdir)?;
-        let path = self.handle_path(dir);
+        let (path, seen) = self.dirs[*dir].clone().expect("a closed handle used");
+        if self.generation(&path) != seen {
+            return Err(FsError::Stale);
+        }
         let batch = self.batch;
         let kids = self.dir_mut(&path)?;
         let start = *cursor as usize;
@@ -312,6 +378,11 @@ impl Fs for FakeFs {
         }
         kids.push((String::from(name), Node::Dir(Vec::new())));
         self.log.push(alloc::format!("mkdir {path:?} {name}"));
+        self.touch(&path);
+        let mut made = path.clone();
+        made.push(String::from(name));
+        self.touch_tree(&made);
+        self.seen_now(dir);
         Ok(())
     }
 
@@ -338,6 +409,10 @@ impl Fs for FakeFs {
         }
         kids.remove(at);
         self.log.push(alloc::format!("unlink {path:?} {name}"));
+        self.touch(&path);
+        path.push(String::from(name));
+        self.touch_tree(&path);
+        self.seen_now(dir);
         Ok(())
     }
 
@@ -382,6 +457,12 @@ impl Fs for FakeFs {
         self.log.push(alloc::format!(
             "rename {from_dir:?} {name} {to_dir:?} {to_name}"
         ));
+        self.touch(&from_dir);
+        self.touch(&to_dir);
+        self.touch_tree(&src);
+        self.touch_tree(&dst);
+        self.seen_now(dir);
+        self.seen_now(to);
         if self.stale_after_rename {
             // Committed, but the source handle's reload failed (Muse obs. 2).
             return Err(FsError::Stale);
@@ -423,6 +504,9 @@ impl Fs for FakeFs {
                     },
                 ));
                 self.log.push(alloc::format!("create {path:?}"));
+                // A create by path: every handle on the folder lists stale.
+                let folder = parent.to_vec();
+                self.touch(&folder);
             }
         }
         self.files.push(Some((path.to_vec(), 0)));
@@ -455,6 +539,10 @@ impl Fs for FakeFs {
         }
         *bytes = buf.to_vec();
         self.space = room - buf.len();
+        // F0's replace commits a new entry in the folder (an editor's save
+        // is enough to make Files' listing stale).
+        let folder = path[..path.len() - 1].to_vec();
+        self.touch(&folder);
         self.log
             .push(alloc::format!("replace {path:?} {} bytes", buf.len()));
         Ok(())

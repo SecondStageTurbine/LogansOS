@@ -1655,3 +1655,115 @@ fn a_folder_replaced_during_a_paste_is_reported_changed() {
         &v(&["x.txt"])
     ));
 }
+
+// ---- The handle model: a stale listing is a real event ----
+
+/// Open `/docs` holding `a.txt`, with `src.txt` at the root to copy from.
+fn in_docs() -> Files<FakeFs> {
+    let mut files = files_with(|fs| {
+        fs.ext_mkdir("/docs");
+        fs.ext_file("/docs/a.txt", b"a");
+        fs.ext_file("/src.txt", b"copy me");
+    });
+    select(&mut files, "src.txt");
+    files.handle(Input::Copy);
+    select(&mut files, "docs");
+    files.handle(Input::Open);
+    assert_eq!(files.path(), p("docs"));
+    files
+}
+
+#[test]
+fn a_paste_into_the_open_folder_reopens_it_silently() {
+    let mut files = in_docs();
+    files.handle(Input::Paste);
+    // The paste's create by path made the handle's listing stale; the
+    // reopen found the last listing plus the paste, so only "Pasted." shows.
+    assert_eq!(note(&files), Some(Msg::FilesPasted));
+    assert_eq!(names(&files), ["a.txt", "src.txt"]);
+    assert_eq!(files.fs().bytes("/docs/src.txt"), Some(&b"copy me"[..]));
+    // The reopened handle is current: a refresh lists without a note.
+    files.handle(Input::Refresh);
+    assert_eq!(note(&files), None);
+    assert_eq!(names(&files), ["a.txt", "src.txt"]);
+    // One folder handle open, the reopened one (the stale one was closed).
+    assert_eq!(files.fs().open_handles(), 1);
+}
+
+#[test]
+fn a_paste_while_another_app_adds_a_file_says_the_folder_changed() {
+    let mut files = in_docs();
+    // Another app adds a file before the paste's listing.
+    files.fs_mut().ext_file("/docs/b.txt", b"b");
+    files.handle(Input::Paste);
+    // The reopened listing isn't the last one plus the paste: the folder
+    // changed beyond Files' own create. "Pasted." is kept (the paste did
+    // land), and the new file is listed.
+    assert_eq!(note(&files), Some(Msg::FilesPasted));
+    assert_eq!(names(&files), ["a.txt", "b.txt", "src.txt"]);
+    // The next refresh is current and silent.
+    files.handle(Input::Refresh);
+    assert_eq!(note(&files), None);
+    // Without the paste, the same change says so.
+    files.fs_mut().ext_file("/docs/c.txt", b"c");
+    files.handle(Input::Refresh);
+    assert_eq!(note(&files), Some(Msg::FilesFolderChanged));
+    assert_eq!(names(&files), ["a.txt", "b.txt", "c.txt", "src.txt"]);
+}
+
+#[test]
+fn an_editor_save_in_the_open_folder_says_the_folder_changed() {
+    let mut files = in_docs();
+    // Another app replaces a.txt's bytes (the editor's save).
+    let fs = files.fs_mut();
+    let file = fs
+        .open_file(&p("docs/a.txt"), false, Rights::WRITE)
+        .unwrap();
+    fs.replace(&file, b"edited").unwrap();
+    fs.close_file(file);
+    files.handle(Input::Refresh);
+    assert_eq!(note(&files), Some(Msg::FilesFolderChanged));
+    assert_eq!(names(&files), ["a.txt"]);
+    let row = &files.rows()[at(&files, "a.txt")];
+    assert_eq!(row.size, 6, "the new size, from the reopened folder");
+}
+
+#[test]
+fn the_open_folder_renamed_by_another_process_says_it_moved() {
+    let mut files = in_docs();
+    files.fs_mut().ext_rename("/docs", "/archive");
+    files.handle(Input::Refresh);
+    // The reopen by path fails: the folder is gone from its path. Files
+    // falls back to the root, says it moved, and selects nothing gone.
+    assert_eq!(note(&files), Some(Msg::FilesErrStale));
+    assert_eq!(files.path(), Vec::<String>::new());
+    assert!(names(&files).contains(&"archive"));
+    assert_eq!(files.fs().open_handles(), 1);
+}
+
+#[test]
+fn the_open_folder_deleted_by_another_process_says_it_moved() {
+    let mut files = in_docs();
+    files.fs_mut().ext_remove("/docs/a.txt");
+    files.fs_mut().ext_remove("/docs");
+    files.handle(Input::Refresh);
+    assert_eq!(note(&files), Some(Msg::FilesErrStale));
+    assert_eq!(files.path(), Vec::<String>::new());
+    assert!(!names(&files).contains(&"docs"));
+    assert_eq!(files.fs().open_handles(), 1);
+}
+
+#[test]
+fn a_different_folder_at_the_same_path_says_the_folder_changed() {
+    let mut files = in_docs();
+    // Another process moves the folder away and puts a new one at its path.
+    files.fs_mut().ext_rename("/docs", "/old");
+    files.fs_mut().ext_mkdir("/docs");
+    files.fs_mut().ext_file("/docs/other.txt", b"o");
+    files.handle(Input::Refresh);
+    // The reopen finds a folder at the path, but not the one listed: no
+    // identity crosses F0, so Files says it changed and lists it as it is.
+    assert_eq!(note(&files), Some(Msg::FilesFolderChanged));
+    assert_eq!(files.path(), p("docs"));
+    assert_eq!(names(&files), ["other.txt"]);
+}

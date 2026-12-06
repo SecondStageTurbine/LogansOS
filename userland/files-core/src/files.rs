@@ -14,6 +14,23 @@
 //!   rename's post-commit reload error (Muse observation 2) can't leave a
 //!   handle behind; a stale reply to a rename that did commit is read back
 //!   from the fresh listing.
+//!
+//! **The handle model.** A folder handle is bound to the folder it opened,
+//! not to its path: F0's `readdir` is `ESTALE` once that folder changed by
+//! any way but the handle (a create by path, an editor's save, another
+//! process). A stale listing is a real event, handled here, not in the
+//! adapter ([`Files::read_listing`]): the listing reopens the folder by its
+//! path once and reads it again.
+//! - It is the same folder, silently, when Files' own creates by path since
+//!   the last listing explain the stale listing and the new listing holds
+//!   exactly the names the last one held plus those creates
+//!   ([`crate::fs::same_after_own_creates`]); a paste is the case.
+//! - Anything else says so ([`Msg::FilesFolderChanged`]): another app
+//!   changed the folder, even only a file's bytes (an editor's save), or
+//!   replaced it with a different one at the same path (no inode identity
+//!   crosses F0, so the two can't be told apart).
+//! - The reopen failing means the folder is gone from its path: the
+//!   listing is stale, and Files falls back as above ("That folder moved").
 
 use crate::fs::{COPY_MAX, DIR_RIGHTS, FOLDER_MAX, Fs, FsError, Kind, NAME_MAX, Rights};
 use crate::name::{self, NameError};
@@ -154,6 +171,11 @@ pub struct Files<F: Fs> {
     note: Option<Note>,
     /// The copied file's path, until it is pasted or replaced.
     clipboard: Option<Vec<String>>,
+    /// The names the current folder's last complete listing held.
+    listed: Vec<String>,
+    /// The files Files created by path in the current folder since it was
+    /// last listed (a paste's create), which a reopen expects to find.
+    created: Vec<String>,
 }
 
 impl<F: Fs> Files<F> {
@@ -169,6 +191,8 @@ impl<F: Fs> Files<F> {
             mode: Mode::Browse,
             note: None,
             clipboard: None,
+            listed: Vec::new(),
+            created: Vec::new(),
         };
         files.open_root();
         files
@@ -292,20 +316,36 @@ impl<F: Fs> Files<F> {
     /// is one the kernel refuses to stat (relay 463 item 6: a `.system` the
     /// listing names but Files has no SystemStore cap for). Neither fails the
     /// whole listing.
+    ///
+    /// A stale `readdir` reopens the folder by its path once and reads it
+    /// again (the handle model, above). The reopen failing is
+    /// [`FsError::Stale`]: the folder is gone from its path.
     fn read_listing(&mut self) -> Result<Vec<Row>, FsError> {
-        let dir = self.dir.as_ref().ok_or(FsError::Stale)?;
-        let mut entries = Vec::new();
-        let mut cursor = 0u64;
-        let mut done = false;
-        for _ in 0..READDIR_BATCHES {
-            if self.fs.readdir(dir, &mut cursor, &mut entries)? == 0 {
-                done = true;
-                break;
+        let entries = match self.read_entries() {
+            Err(FsError::Stale) => {
+                let fresh = self
+                    .fs
+                    .open_dir(&self.path, DIR_RIGHTS)
+                    .map_err(|_| FsError::Stale)?;
+                if let Some(old) = self.dir.replace(fresh) {
+                    self.fs.close_dir(old);
+                }
+                let entries = self.read_entries()?;
+                let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+                // Silent only when Files' own creates explain the stale
+                // listing and the folder holds exactly what they predict.
+                let own = !self.created.is_empty()
+                    && crate::fs::same_after_own_creates(&self.listed, &self.created, &names);
+                if !own && self.note.is_none() {
+                    self.note = Some(Note::of(Msg::FilesFolderChanged));
+                }
+                entries
             }
-        }
-        if !done {
-            return Err(FsError::Io);
-        }
+            other => other?,
+        };
+        self.listed = entries.iter().map(|e| e.name.clone()).collect();
+        self.created.clear();
+        let dir = self.dir.as_ref().ok_or(FsError::Stale)?;
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
             match self.fs.stat_at(dir, &entry.name) {
@@ -325,6 +365,19 @@ impl<F: Fs> Files<F> {
                 .then_with(|| name::order(&a.name, &b.name))
         });
         Ok(rows)
+    }
+
+    /// `readdir` the current folder to the end.
+    fn read_entries(&mut self) -> Result<Vec<crate::fs::DirEntry>, FsError> {
+        let dir = self.dir.as_ref().ok_or(FsError::Stale)?;
+        let mut entries = Vec::new();
+        let mut cursor = 0u64;
+        for _ in 0..READDIR_BATCHES {
+            if self.fs.readdir(dir, &mut cursor, &mut entries)? == 0 {
+                return Ok(entries);
+            }
+        }
+        Err(FsError::Io)
     }
 
     /// List the current folder again, keeping the selection by name: `keep`
@@ -365,10 +418,14 @@ impl<F: Fs> Files<F> {
         }
     }
 
+    /// Leave the current folder: its handle, and what a reopen of it would
+    /// have compared against.
     fn close_dir(&mut self) {
         if let Some(dir) = self.dir.take() {
             self.fs.close_dir(dir);
         }
+        self.listed.clear();
+        self.created.clear();
     }
 
     fn open_root(&mut self) {
@@ -680,6 +737,9 @@ impl<F: Fs> Files<F> {
             Ok(file) => file,
             Err(e) => return Err(self.full_or_invalid(e)),
         };
+        // Files' own create by path: the folder's next listing is stale, and
+        // the reopen expects this name.
+        self.created.push(String::from(name));
         let replaced = self.fs.replace(&file, &bytes[..len]);
         self.fs.close_file(file);
         if replaced.is_err() && !self.remove_empty(name) {
@@ -705,7 +765,10 @@ impl<F: Fs> Files<F> {
         };
         for _ in 0..UNLINK_TRIES {
             match self.fs.unlink_at(dir, name) {
-                Ok(()) | Err(FsError::NotFound) => return true,
+                Ok(()) | Err(FsError::NotFound) => {
+                    self.created.retain(|n| n != name);
+                    return true;
+                }
                 Err(FsError::Retry) => {}
                 Err(_) => return false,
             }

@@ -144,14 +144,6 @@ impl<F: Fs> FilesWindow<F> {
         self.answer = answer_msg(status).map(|m| String::from(text(lang, m)));
     }
 
-    /// The folder Files had open changed while it was in the background,
-    /// and was reopened by its path: say so (relay 462 P1). It may be a
-    /// different folder now at that path; nothing can tell.
-    pub fn folder_changed(&mut self) {
-        let lang = self.files.lang();
-        self.answer = Some(String::from(text(lang, Msg::FilesFolderChanged)));
-    }
-
     /// The file couldn't be opened from Files' own folder (before any
     /// request): F0's error, in `files-core`'s words. The listing is read
     /// again, as after every failed operation.

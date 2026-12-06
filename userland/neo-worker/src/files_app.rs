@@ -254,11 +254,9 @@ pub fn run() -> i32 {
                     };
                     log_pair(b"FILES turn n=", turns, b" discarded=", discarded);
                     // Another app may have changed the folder (the editor's
-                    // save, a rename): list it afresh.
+                    // save, a rename): list it afresh. A stale listing is
+                    // files-core's to reopen and report (its handle model).
                     window.refresh();
-                    if window.files_mut().fs_mut().take_changed() {
-                        window.folder_changed();
-                    }
                     if show(layer, window, pixels, &mut dumped) {
                         serial += 1;
                         if commit(surface, buffer, identity, next_id(), serial).is_err() {
@@ -339,10 +337,6 @@ pub fn run() -> i32 {
         if exit {
             log(b"FILES exit");
             return 0;
-        }
-        if window.files_mut().fs_mut().take_changed() {
-            window.folder_changed();
-            changed = true;
         }
         if changed && show(layer, window, pixels, &mut dumped) {
             serial += 1;
@@ -597,29 +591,13 @@ fn probe_above_root() {
 /// joined onto it; nothing above the root is ever named.
 pub struct Volume {
     path: String,
-    /// Files' own creates by path so far (see [`Dir`]).
-    creates: u64,
-    /// The names Files created by path, each with its folder's path, not yet
-    /// checked by a listing of that folder (relay 490 item 3).
-    created: Vec<(String, String)>,
-    /// A listing reopened a folder another app changed (see [`Dir`]).
-    changed: bool,
 }
 
 impl Volume {
     fn new() -> Self {
         Self {
             path: String::new(),
-            creates: 0,
-            created: Vec::new(),
-            changed: false,
         }
-    }
-
-    /// Whether a listing since the last call reopened a folder another app
-    /// had changed (the window then says so).
-    pub fn take_changed(&mut self) -> bool {
-        core::mem::take(&mut self.changed)
     }
 
     /// `FILES_ROOT`, then `/name` per component.
@@ -634,43 +612,18 @@ impl Volume {
     }
 }
 
-/// A folder's handle, with the path and rights it was opened with.
-///
-/// F0's `readdir` is `ESTALE` once the folder changed by any path but this
-/// handle. Files' own paste is one: it creates the copy by path (there's no
-/// create through a directory handle). So after Files' own create, the next
-/// listing reopens the folder by its path first (`seen` behind
-/// `Volume::creates`).
-///
-/// That reopen is checked too (relay 490 item 3): the reopened listing must
-/// hold exactly the names the handle last listed plus the names Files created
-/// in the folder since (`files_core::fs::same_after_own_creates`). Otherwise
-/// another app replaced or changed the folder between the create and the
-/// listing, and the window says so, as below.
-///
-/// An `ESTALE` with no own create behind it means another app changed the
-/// folder: the editor saving a file in it is enough. The listing reopens the
-/// folder by its path once. That may be a different folder now at the old
-/// path, and nothing here can tell (no inode identity crosses F0), so the
-/// window says the folder changed (`Volume::take_changed`, relay 462 P1).
-/// A folder gone from its path fails the reopen and is `Stale`: `files-core`
-/// opens the nearest folder above and says it moved.
+/// A folder's handle. F0's `readdir` on it is `ESTALE` once the folder
+/// changed by any way but this handle (Files' own paste creates by path;
+/// another app saves a file in it). That is `FsError::Stale`, and
+/// `files-core` reopens the folder by its path and decides what it means
+/// (its handle model, `files_core::files`): the adapter only makes the calls.
 pub struct Dir {
-    fd: core::cell::Cell<u32>,
-    path: String,
-    rights: Rights,
-    seen: core::cell::Cell<u64>,
-    /// The names of this handle's last complete listing.
-    listed: core::cell::RefCell<Vec<String>>,
-    /// The listing under way, and (after an own-create reopen) the names it
-    /// must hold.
-    listing: core::cell::RefCell<Vec<String>>,
-    expect: core::cell::RefCell<Option<Vec<String>>>,
+    fd: u32,
 }
 
 impl Dir {
     fn handle(&self) -> FileHandle {
-        FileHandle(self.fd.get())
+        FileHandle(self.fd)
     }
 }
 
@@ -706,18 +659,10 @@ impl Fs for Volume {
     /// handle (a plain open of a directory with WRITE is `TypeForbidden`).
     /// The kernel bounds it by Files' root scope, as every open.
     fn open_dir(&mut self, path: &[String], r: Rights) -> Result<Dir, FsError> {
-        let at = String::from(self.at(path));
-        let fd = libneo::sys_open(&at, libneo::OPEN_SCOPE_DIR, rights(r))
+        let at = self.at(path);
+        let fd = libneo::sys_open(at, libneo::OPEN_SCOPE_DIR, rights(r))
             .map_err(|e| failed(b"open_dir", e))?;
-        Ok(Dir {
-            fd: core::cell::Cell::new(fd.0),
-            path: at,
-            rights: r,
-            seen: core::cell::Cell::new(self.creates),
-            listed: core::cell::RefCell::new(Vec::new()),
-            listing: core::cell::RefCell::new(Vec::new()),
-            expect: core::cell::RefCell::new(None),
-        })
+        Ok(Dir { fd: fd.0 })
     }
 
     fn readdir(
@@ -727,65 +672,11 @@ impl Fs for Volume {
         out: &mut Vec<DirEntry>,
     ) -> Result<usize, FsError> {
         let mut buf = alloc::vec![0u8; READDIR_BUF];
-        if *cursor == 0 {
-            dir.listing.borrow_mut().clear();
-        }
-        if *cursor == 0 && dir.seen.get() != self.creates {
-            // Files created in a folder by path since this handle last
-            // listed: the handle is stale by Files' own change.
-            log(b"FILES fs readdir after own create; reopening by path");
-            dir.seen.set(self.creates);
-            let fresh = libneo::sys_open(&dir.path, libneo::OPEN_SCOPE_DIR, rights(dir.rights))
-                .map_err(|e| {
-                    // Gone from its path: the folder moved, as files-core
-                    // reads a stale listing.
-                    let _ = failed(b"reopen", e);
-                    FsError::Stale
-                })?;
-            let _ = libneo::sys_close(dir.handle());
-            dir.fd.set(fresh.0);
-            // What the reopened folder must list: the last listing, plus
-            // what Files created in it (relay 490 item 3).
-            let mut mine = Vec::new();
-            self.created.retain(|(at, name)| {
-                if *at == dir.path {
-                    mine.push(name.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            let mut want = dir.listed.borrow().clone();
-            want.append(&mut mine);
-            *dir.expect.borrow_mut() = Some(want);
-        }
-        let mut n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
-        if n == libneo::ESTALE && *cursor == 0 {
-            log(b"FILES fs readdir stale; reopening by path");
-            let fresh = libneo::sys_open(&dir.path, libneo::OPEN_SCOPE_DIR, rights(dir.rights))
-                .map_err(|e| {
-                    let _ = failed(b"reopen", e);
-                    FsError::Stale
-                })?;
-            let _ = libneo::sys_close(dir.handle());
-            dir.fd.set(fresh.0);
-            self.changed = true;
-            n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
-        }
+        let n = libneo::sys_readdir(dir.handle(), &mut buf, cursor);
         if n < 0 {
             return Err(failed(b"readdir", n));
         }
         if n == 0 {
-            // The listing is complete: check an own-create reopen, and keep
-            // the names for the next one.
-            let now = core::mem::take(&mut *dir.listing.borrow_mut());
-            if let Some(want) = dir.expect.borrow_mut().take()
-                && !files_core::fs::same_after_own_creates(&want, &[], &now)
-            {
-                log(b"FILES fs reopen after own create: the folder differs");
-                self.changed = true;
-            }
-            *dir.listed.borrow_mut() = now;
             return Ok(0);
         }
         let mut off = 0usize;
@@ -801,7 +692,6 @@ impl Fs for Volume {
             ) else {
                 continue;
             };
-            dir.listing.borrow_mut().push(String::from(name));
             out.push(DirEntry {
                 name: String::from(name),
                 kind,
@@ -870,15 +760,7 @@ impl Fs for Volume {
         };
         let at = self.at(path);
         let op: &[u8] = if create { b"create" } else { b"open_file" };
-        let file = libneo::sys_open(at, flags, rights(r)).map_err(|e| failed(op, e))?;
-        if create {
-            self.creates += 1;
-            if let Some((name, parent)) = path.split_last() {
-                let folder = String::from(self.at(parent));
-                self.created.push((folder, name.clone()));
-            }
-        }
-        Ok(file)
+        libneo::sys_open(at, flags, rights(r)).map_err(|e| failed(op, e))
     }
 
     fn read(&mut self, file: &FileHandle, buf: &mut [u8]) -> Result<usize, FsError> {
