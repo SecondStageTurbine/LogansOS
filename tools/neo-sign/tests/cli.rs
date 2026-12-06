@@ -510,16 +510,73 @@ fn every_plaintext_seed_buffer_is_wiped() {
     assert!(function_body(&tool, "seed_file").contains("Zeroizing::new([0u8; 64])"));
     assert!(function_body(&tool, "keygen").contains("Zeroizing::new([0u8; 64])"));
     assert!(function_body(&signer, "generate").contains("Zeroizing::new([0u8; 32])"));
-    // `--seed` and `--previous-seed` values reach only `signing_pair`.
-    for line in tool
-        .lines()
-        .filter(|l| l.contains("\"--seed\")") || l.contains("\"--previous-seed\")"))
-    {
+    // A seed file is opened in one place: `seed_file`, called only by
+    // `signing_pair`. No whole-file `read` is given a seed path.
+    assert_eq!(
+        tool.matches("seed_file(").count(),
+        2,
+        "definition + one call"
+    );
+    for line in tool.lines().filter(|l| l.contains("read(")) {
         assert!(
-            line.contains("signing_pair(")
-                || line.contains("Some(previous)")
-                || line.contains("match "),
-            "a seed path is used outside `signing_pair`: {line}"
+            !line.to_lowercase().contains("seed") || line.contains("read_exact(seeds"),
+            "a seed path is read outside `seed_file`: {line}"
         );
     }
+}
+
+/// A rotation to version 1 can never be applied (a device takes a rotation
+/// only at its root version plus one, and no root has version 0), so the
+/// tool refuses it before it reads a seed, signs or writes (relay 577).
+#[test]
+fn a_rotation_to_version_one_is_refused_before_anything_is_written() {
+    let d = fixture("rotation-v1");
+    let rotation = |version: &'static str, previous: &'static str| {
+        vec![
+            "root",
+            "--seed",
+            "root_b.seed",
+            "--previous-seed",
+            previous,
+            "--release-public",
+            "release_1.pub",
+            "--out",
+            "rotation.bin",
+            "--root-version",
+            version,
+            "--policy-epoch",
+            "1",
+            "--release-key-version",
+            "1",
+            "--min-release-key-version",
+            "1",
+        ]
+    };
+    for version in ["1", "0"] {
+        fails(
+            &d,
+            &rotation(version, "root_a.seed"),
+            "a rotation needs --root-version 2 or higher",
+        );
+        assert!(!d.join("rotation.bin").exists());
+    }
+    // It is refused before the previous seed is even opened.
+    fails(
+        &d,
+        &rotation("1", "no-such.seed"),
+        "a rotation needs --root-version 2 or higher",
+    );
+    assert!(!d.join("rotation.bin").exists());
+
+    // Controls: the same command at version 2 signs, and a first root at
+    // version 1 without --previous-seed still signs.
+    ok(&d, &rotation("2", "root_a.seed"));
+    assert!(d.join("rotation.bin").exists());
+    let mut first = rotation("1", "root_a.seed");
+    let at = first.iter().position(|a| *a == "--previous-seed").unwrap();
+    first.drain(at..at + 2);
+    let out = first.iter().position(|a| *a == "rotation.bin").unwrap();
+    first[out] = "first.bin";
+    ok(&d, &first);
+    assert!(d.join("first.bin").exists());
 }
