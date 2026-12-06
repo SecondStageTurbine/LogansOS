@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The DMAR scope parse and the RMRR preflight against a DMAR table laid out
-//! byte by byte here, from the specification's offsets (§8.1, §8.3, §8.3.1,
-//! §8.4), not produced by any writer.
+//! Unit coverage, the RMRR range check and the preflight, over Seat K's
+//! `dmar_logic` scope walk, against a DMAR table laid out byte by byte here
+//! from the specification's offsets (§8.1, §8.3, §8.3.1, §8.4), not produced
+//! by any writer.
 
-use crate::dmar_logic::{DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DmarStructs};
+use crate::dmar_logic::{
+    DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DmarStructs, ScopeMatch, device_scopes, drhd_include_pci_all,
+    drhd_segment, rmrr_base_limit, rmrr_segment, scope_match, scope_source_id,
+};
 use crate::dmar_scope_logic::*;
 
 /// 194 bytes: the 48-byte header, then
@@ -51,111 +55,133 @@ const TABLE: [u8; 194] = [
     0x03, 0x08, 0x00, 0x00, 0x02, 0xf0, 0x1f, 0x00,
 ];
 
-/// The machine behind the table: root port 00:1c.0 bridges to bus 1..=1.
-fn buses(b: Bdf) -> Option<(u8, u8)> {
-    (b == Bdf::new(0, 0x1c, 0)).then_some((1, 1))
+/// The machine behind the table: root port 00:1c.0 bridges to bus 1.
+fn secondary(bus: u8, device: u8, function: u8) -> Option<u8> {
+    ((bus, device, function) == (0, 0x1c, 0)).then_some(1)
 }
 
-fn no_bridges(_: Bdf) -> Option<(u8, u8)> {
+fn no_bridges(_: u8, _: u8, _: u8) -> Option<u8> {
     None
 }
 
-fn split(lookup: &impl BusLookup) -> (Vec<Drhd>, Vec<Rmrr>) {
-    let mut units = Vec::new();
-    let mut rmrrs = Vec::new();
-    for s in DmarStructs::new(&TABLE) {
-        match s.kind {
-            DMAR_TYPE_DRHD => units.push(parse_drhd(s.bytes, lookup).unwrap()),
-            DMAR_TYPE_RMRR => rmrrs.push(parse_rmrr(s.bytes, lookup).unwrap()),
-            _ => {}
-        }
-    }
-    (units, rmrrs)
+const fn sid(bus: u8, device: u8, function: u8) -> u16 {
+    ((bus as u16) << 8) | ((device as u16) << 3) | function as u16
+}
+
+/// Each DRHD's coverage facts for one requester.
+fn units_for(requester: u16, bridges: fn(u8, u8, u8) -> Option<u8>) -> Vec<UnitScope> {
+    DmarStructs::new(&TABLE)
+        .filter(|s| s.kind == DMAR_TYPE_DRHD)
+        .map(|s| {
+            let mut scopes = device_scopes(&s);
+            let names = scope_match(scopes.by_ref(), requester, bridges);
+            UnitScope {
+                segment: drhd_segment(&s).unwrap(),
+                include_all: drhd_include_pci_all(&s).unwrap(),
+                names: names.cut_short(scopes.malformed()),
+            }
+        })
+        .collect()
+}
+
+/// Each RMRR's preflight facts, with 00:14.0 the only USB controller.
+fn rmrr_facts() -> Vec<RmrrFacts> {
+    DmarStructs::new(&TABLE)
+        .filter(|s| s.kind == DMAR_TYPE_RMRR)
+        .map(|s| {
+            let (base, limit) = rmrr_base_limit(&s).unwrap();
+            let mut scopes = device_scopes(&s);
+            let mut usb_only = true;
+            for scope in scopes.by_ref() {
+                if scope.entry_type == 1 || scope.entry_type == 2 {
+                    usb_only &= scope_source_id(&scope, secondary) == Some(sid(0, 0x14, 0));
+                }
+            }
+            usb_only &= !scopes.malformed();
+            RmrrFacts {
+                segment: rmrr_segment(&s).unwrap(),
+                base,
+                limit,
+                usb_only,
+            }
+        })
+        .collect()
 }
 
 #[test]
-fn the_table_parses_to_the_hand_laid_values() {
+fn the_table_reads_as_laid_out() {
     assert_eq!(TABLE.len(), 48 + 34 + 16 + 32 + 32 + 32);
-    let (units, rmrrs) = split(&buses);
+    let facts = rmrr_facts();
     assert_eq!(
-        units,
+        facts,
         vec![
-            Drhd {
+            RmrrFacts {
                 segment: 0,
-                include_all: false,
-                base: 0xfed9_0000,
-                scopes: vec![
-                    Scope::Endpoint(Bdf::new(0, 2, 0)),
-                    Scope::Endpoint(Bdf::new(1, 0, 0)),
-                ],
+                base: 0x1000,
+                limit: 0x1fff,
+                usb_only: true
             },
-            Drhd {
+            RmrrFacts {
                 segment: 0,
-                include_all: true,
-                base: 0xfed9_1000,
-                scopes: vec![]
+                base: 0x3000,
+                limit: 0x2fff,
+                usb_only: false
+            },
+            RmrrFacts {
+                segment: 0,
+                base: 0xffff_ffff_ffff_f000,
+                limit: u64::MAX,
+                usb_only: true
             },
         ]
     );
-    assert_eq!(rmrrs.len(), 3);
-    assert_eq!((rmrrs[0].base, rmrrs[0].limit), (0x1000, 0x1fff));
-    assert_eq!(rmrrs[0].scopes, vec![Scope::Endpoint(Bdf::new(0, 0x14, 0))]);
-    assert_eq!((rmrrs[1].base, rmrrs[1].limit), (0x3000, 0x2fff));
-    assert_eq!(
-        (rmrrs[2].base, rmrrs[2].limit),
-        (0xffff_ffff_ffff_f000, u64::MAX)
-    );
-    assert_eq!(rmrrs[2].scopes, vec![Scope::NotPci]);
-}
-
-#[test]
-fn a_path_we_cannot_walk_is_unresolved() {
-    let (units, _) = split(&no_bridges);
-    assert_eq!(units[0].scopes[1], Scope::Unresolved);
-    assert_eq!(units[0].scopes[0], Scope::Endpoint(Bdf::new(0, 2, 0)));
 }
 
 #[test]
 fn coverage_prefers_a_named_scope_then_include_all() {
-    let (units, _) = split(&buses);
-    assert_eq!(covering_unit(&units, Bdf::new(0, 2, 0)), Some(0));
-    assert_eq!(covering_unit(&units, Bdf::new(1, 0, 0)), Some(0));
-    assert_eq!(covering_unit(&units, Bdf::new(0, 0x14, 0)), Some(1));
-    assert_eq!(covering_unit(&units[..1], Bdf::new(0, 0x14, 0)), None);
-}
-
-#[test]
-fn bridge_scopes_and_malformed_entries() {
-    // A bridge scope 00:1c.0 names every bus behind it.
-    let bridge = [0x02, 0x08, 0, 0, 0, 0x00, 0x1c, 0x00];
-    let s = parse_scopes(&bridge, &buses);
+    // 00:02.0 and, through the root port, 01:00.0 are named by unit 0.
     assert_eq!(
-        s,
-        vec![Scope::Bridge {
-            bridge: Bdf::new(0, 0x1c, 0),
-            secondary: 1,
-            subordinate: 1
-        }]
+        covering_unit(&units_for(sid(0, 2, 0), secondary)),
+        Ok(Some(0))
     );
-    assert!(s[0].names(Bdf::new(1, 3, 0)) && !s[0].names(Bdf::new(2, 0, 0)));
-    assert_eq!(parse_scopes(&bridge, &no_bridges), vec![Scope::Unresolved]);
-    // A length below the header, an odd path, a length past the end, a
-    // truncated header, and a device number above 31: each ends the list.
-    for bad in [
-        &[0x01, 0x04, 0, 0, 0, 0][..],
-        &[0x01, 0x07, 0, 0, 0, 0, 2][..],
-        &[0x01, 0x0a, 0, 0, 0, 0, 2, 0][..],
-        &[0x01, 0x08, 0][..],
-        &[0x01, 0x08, 0, 0, 0, 0, 0x20, 0][..],
-    ] {
-        assert_eq!(
-            parse_scopes(bad, &buses).last(),
-            Some(&Scope::Unresolved),
-            "{bad:x?}"
-        );
-    }
-    assert!(parse_drhd(&TABLE[48..48 + 15], &buses).is_none());
-    assert!(parse_rmrr(&TABLE[48..48 + 23], &buses).is_none());
+    assert_eq!(
+        covering_unit(&units_for(sid(1, 0, 0), secondary)),
+        Ok(Some(0))
+    );
+    // 00:14.0 falls to the INCLUDE_PCI_ALL unit.
+    assert_eq!(
+        covering_unit(&units_for(sid(0, 0x14, 0), secondary)),
+        Ok(Some(1))
+    );
+    // Without the bridge read, unit 0's two-hop scope can't be resolved, so
+    // 01:00.0 might be unit 0's: fail closed rather than give it to unit 1.
+    assert_eq!(covering_unit(&units_for(sid(1, 0, 0), no_bridges)), Err(()));
+    // A one-hop name before the unresolved entry still wins.
+    assert_eq!(
+        covering_unit(&units_for(sid(0, 2, 0), no_bridges)),
+        Ok(Some(0))
+    );
+    // Nothing covers a function when no unit names it and none includes all.
+    let only_scoped = [UnitScope {
+        segment: 0,
+        include_all: false,
+        names: ScopeMatch::Absent,
+    }];
+    assert_eq!(covering_unit(&only_scoped), Ok(None));
+    // Another segment's units are not ours.
+    let far = [
+        UnitScope {
+            segment: 1,
+            include_all: false,
+            names: ScopeMatch::Names,
+        },
+        UnitScope {
+            segment: 1,
+            include_all: true,
+            names: ScopeMatch::Absent,
+        },
+    ];
+    assert_eq!(covering_unit(&far), Ok(None));
 }
 
 #[test]
@@ -168,11 +194,6 @@ fn rmrr_ranges() {
     );
     assert_eq!(rmrr_range(0x1001, 0x1fff), Err(RangeError::Misaligned));
     assert_eq!(rmrr_range(0x1000, 0x1ffe), Err(RangeError::Misaligned));
-    assert_eq!(rmrr_range(0x1000, 0x1000 + 4095), Ok((0x1000, 0x2000)));
-}
-
-fn usb(b: Bdf) -> bool {
-    b == Bdf::new(0, 0x14, 0)
 }
 
 fn reserved(_: u64, _: u64) -> Memory {
@@ -181,114 +202,65 @@ fn reserved(_: u64, _: u64) -> Memory {
 
 #[test]
 fn the_preflight_on_the_table() {
-    let (_, rmrrs) = split(&buses);
+    let facts = rmrr_facts();
     // RMRR 2 is reversed and names 00:02.0, not USB: refused.
     assert_eq!(
-        preflight(&rmrrs, usb, reserved, &[]),
+        preflight(&facts, reserved, &[]),
         Err((1, Refusal::Range(RangeError::Reversed)))
     );
-    // With RMRR 2 out, RMRR 3 overflows but names no PCI function: ignored.
-    let kept = [rmrrs[0].clone(), rmrrs[2].clone()];
+    // Without RMRR 2: RMRR 3 overflows but names no PCI function: ignored.
+    let kept = [facts[0], facts[2]];
     assert_eq!(
-        preflight(&kept, usb, reserved, &[]),
+        preflight(&kept, reserved, &[]),
         Ok(vec![
             RmrrLine::Kept { reserve: false },
             RmrrLine::IgnoredMalformed(RangeError::Overflow)
         ])
     );
-    // A malformed range scoped only to USB is ignored, not refused.
-    let usb_bad = Rmrr {
-        base: 0x3000,
-        limit: 0x2fff,
-        ..rmrrs[0].clone()
-    };
-    assert_eq!(
-        preflight(&[usb_bad], usb, reserved, &[]),
-        Ok(vec![RmrrLine::IgnoredMalformed(RangeError::Reversed)])
-    );
 }
 
 #[test]
 fn the_preflight_rows() {
-    let one = |base: u64, limit: u64, scopes: Vec<Scope>| Rmrr {
+    let gpu = |base, limit| RmrrFacts {
         segment: 0,
         base,
         limit,
-        scopes,
+        usb_only: false,
     };
-    let gpu = vec![Scope::Endpoint(Bdf::new(0, 2, 0))];
-    // Usable and free: kept, its frames reserved now.
     assert_eq!(
-        preflight(
-            &[one(0x1000, 0x1fff, gpu.clone())],
-            usb,
-            |_, _| Memory::UsableFree,
-            &[]
-        ),
+        preflight(&[gpu(0x1000, 0x1fff)], |_, _| Memory::UsableFree, &[]),
         Ok(vec![RmrrLine::Kept { reserve: true }])
     );
-    // Usable and already handed out.
     assert_eq!(
-        preflight(
-            &[one(0x1000, 0x1fff, gpu.clone())],
-            usb,
-            |_, _| Memory::UsableAllocated,
-            &[]
-        ),
+        preflight(&[gpu(0x1000, 0x1fff)], |_, _| Memory::UsableAllocated, &[]),
         Err((0, Refusal::Conflict))
     );
-    // Overlapping an arena, by one page at either edge; touching is fine.
     for arena in [(0x1000, 0x2000), (0x0, 0x1001), (0x1fff, 0x3000)] {
         assert_eq!(
-            preflight(&[one(0x1000, 0x1fff, gpu.clone())], usb, reserved, &[arena]),
+            preflight(&[gpu(0x1000, 0x1fff)], reserved, &[arena]),
             Err((0, Refusal::Conflict)),
             "{arena:x?}"
         );
     }
-    assert!(
-        preflight(
-            &[one(0x1000, 0x1fff, gpu.clone())],
-            usb,
-            reserved,
-            &[(0x2000, 0x3000)]
-        )
-        .is_ok()
-    );
-    // Above the identity's 512 GiB.
+    assert!(preflight(&[gpu(0x1000, 0x1fff)], reserved, &[(0x2000, 0x3000)]).is_ok());
     let top = IDENTITY_END - PAGE;
-    assert!(
-        preflight(
-            &[one(top, IDENTITY_END - 1, gpu.clone())],
-            usb,
-            reserved,
-            &[]
-        )
-        .is_ok()
-    );
+    assert!(preflight(&[gpu(top, IDENTITY_END - 1)], reserved, &[]).is_ok());
     assert_eq!(
-        preflight(
-            &[one(top, IDENTITY_END + PAGE - 1, gpu.clone())],
-            usb,
-            reserved,
-            &[]
-        ),
+        preflight(&[gpu(top, IDENTITY_END + PAGE - 1)], reserved, &[]),
         Err((0, Refusal::AboveIdentity))
     );
-    // Another segment.
-    let mut far = one(0x1000, 0x1fff, gpu.clone());
-    far.segment = 1;
+    let far = RmrrFacts {
+        segment: 1,
+        ..gpu(0x1000, 0x1fff)
+    };
+    assert_eq!(preflight(&[far], reserved, &[]), Err((0, Refusal::Segment)));
+    // A malformed range used only by USB is ignored, never refused.
+    let usb_bad = RmrrFacts {
+        usb_only: true,
+        ..gpu(0x3000, 0x2fff)
+    };
     assert_eq!(
-        preflight(&[far], usb, reserved, &[]),
-        Err((0, Refusal::Segment))
-    );
-    // An unresolved scope counts as a non-USB device: a malformed range refuses.
-    let unresolved = one(
-        0x1001,
-        0x1fff,
-        vec![Scope::Endpoint(Bdf::new(0, 0x14, 0)), Scope::Unresolved],
-    );
-    assert_eq!(
-        preflight(&[unresolved], usb, reserved, &[]),
-        Err((0, Refusal::Range(RangeError::Misaligned)))
+        preflight(&[usb_bad], reserved, &[]),
+        Ok(vec![RmrrLine::IgnoredMalformed(RangeError::Reversed)])
     );
 }
