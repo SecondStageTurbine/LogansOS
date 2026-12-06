@@ -1463,10 +1463,12 @@ impl ActionLog {
 
 /// OT-133 `login_arthur_contained`: one Arthur per Home launch, each
 /// stalling at one point where the WM waits on him (the WM's test chose it:
-/// his handshake, `G`, the load, the handoff, the mailbox, Home's resume,
-/// his exit). Each time Super+L locks and the lock screen is drawn while he
-/// stalls, he is ended at the bound while the screen is still locked, and
-/// after the unlock Home is back. The last Arthur is healthy and answers.
+/// his handshake, his first commit, `G`, the load, the handoff, the
+/// LaunchCap, the mailbox five times, Home's resume, his exit). Each time
+/// Super+L locks and the lock screen is drawn while he stalls (but in four of
+/// the mailbox legs), he is ended at the bound while the screen is still
+/// locked, Home says so, and after the unlock Home is back. The last Arthur
+/// is healthy and answers.
 const CONTAINED: &[SerialScriptStep] = &[
     step(b"LOGIN prompt=name", b"ada\n"),
     step(b"LOGIN prompt=choose", P1),
@@ -1475,6 +1477,11 @@ const CONTAINED: &[SerialScriptStep] = &[
     // h: his surface handshake.
     step(b"LOGIN session started view=home", typed!(b'h', b'i')),
     step(b"DESKTOP arthur stalled at=h", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
+    // c: his first commit (Jarvis F2).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=c", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", &[PAUSE]),
     step(b"DESKTOP arthur failed code=", P1),
     // g: his `G`.
@@ -1492,13 +1499,24 @@ const CONTAINED: &[SerialScriptStep] = &[
     step(b"DESKTOP arthur stalled at=d", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", &[PAUSE]),
     step(b"DESKTOP arthur failed code=", P1),
+    // l: the LaunchCap grant (Jarvis F1, Depak 1).
+    step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur stalled at=l", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", &[PAUSE]),
+    step(b"DESKTOP arthur failed code=", P1),
     // r: the mailbox grant (he never takes the offer).
     step(b"LOCK unlocked", typed!(b'h', b'i')),
     step(b"DESKTOP arthur stalled at=r", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", &[PAUSE]),
     step(b"DESKTOP arthur failed code=", P1),
-    // y: Home's resume (he yields, then never takes the intent).
+    // r four more times, unlocked (Jarvis F4): a LaunchCap slot left behind
+    // each time would fail the fifth launch (the broker holds four).
     step(b"LOCK unlocked", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
+    // y: Home's resume (he yields, then never takes the intent).
+    step(b"DESKTOP arthur failed code=94", typed!(b'h', b'i')),
     step(b"DESKTOP arthur line=hi", &[PAUSE, 0x1b]),
     // Typed once Home holds the keyboard (keys before the hold are Home's
     // to discard).
@@ -1514,7 +1532,7 @@ const CONTAINED: &[SerialScriptStep] = &[
     step(b"DESKTOP arthur stalled at=x", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", &[PAUSE]),
     step(b"DESKTOP arthur failed code=", P1),
-    // A healthy Arthur: the session still works after seven failures.
+    // A healthy Arthur: the session still works after thirteen failures.
     step(b"LOCK unlocked", typed!(b'h', b'i')),
     step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
@@ -1540,14 +1558,21 @@ fn arthur_contained(
         Some(CONTAINED),
     )?;
     let mut lines: Vec<String> = Vec::new();
-    for (round, (point, code)) in [
-        (b'h', 5),
-        (b'g', 21),
-        (b'm', 21),
-        (b'd', 23),
-        (b'r', 94),
-        (b'y', 33),
-        (b'x', 30),
+    // (point, his failure code, whether the leg locks the screen)
+    for (round, (point, code, locks)) in [
+        (b'h', 5, true),
+        (b'c', 50, true),
+        (b'g', 21, true),
+        (b'm', 21, true),
+        (b'd', 23, true),
+        (b'l', 82, true),
+        (b'r', 94, true),
+        (b'r', 94, false),
+        (b'r', 94, false),
+        (b'r', 94, false),
+        (b'r', 94, false),
+        (b'y', 33, true),
+        (b'x', 30, true),
     ]
     .into_iter()
     .enumerate()
@@ -1558,15 +1583,21 @@ fn arthur_contained(
         ));
         lines.push(format!("DESKTOP arthur stall point={point}"));
         lines.push(format!("DESKTOP arthur stalled at={point}"));
-        // The lock engages and is drawn while he stalls ...
-        lines.push("LOCK locked reason=sak".into());
-        lines.push("LOCK prompt=password".into());
-        // ... and he is ended at the bound, the screen still locked.
+        if locks {
+            // The lock engages and is drawn while he stalls ...
+            lines.push("LOCK locked reason=sak".into());
+            lines.push("LOCK prompt=password".into());
+        }
+        // ... he is ended at the bound (the screen still locked), and Home
+        // says so on screen (Depak 4).
         lines.push(format!("DESKTOP arthur failed code={code} contained=1"));
-        lines.push("LOCK unlocked failures=0".into());
+        lines.push("DESKTOP notice shown arthur=failed rows=2".into());
+        if locks {
+            lines.push("LOCK unlocked failures=0".into());
+        }
     }
     lines.extend([
-        "DESKTOP arthur stall plan round=7 point=. written=1".into(),
+        "DESKTOP arthur stall plan round=13 point=. written=1".into(),
         "DESKTOP arthur stall point=.".into(),
         "DESKTOP arthur line=hi".into(),
         "LOCK locked reason=sak".into(),
