@@ -38,9 +38,17 @@ frame is drawn and checked. The content process still holds no dial capability.
 - The parser's prefetcher sends raw `CoreResourceMsg::Fetch(.., FetchChannels::Prefetch)` for script, image and link
   sources, after the first `</script>` (`prefetch.rs:154-218`).
 
-**Calls that block on an answer**, only when a page uses the feature: `document.cookie`
-(`GetCookieStringForUrl`, `document.rs:6801`), `history.state` (`GetHistoryState`, `history.rs:124`), keep-alive
-fetches, and the storage threads, whose receivers `host.rs` drops (`:421-424`).
+**Calls that block on an answer**, only when a page uses the feature (corrected after Chad's read, relay 634):
+- `document.cookie` sends `GetCookieStringForUrl` on the resource channel and waits (`document.rs:6801`).
+- `history.length` sends `JointSessionHistoryLength` on the **constellation** channel and waits
+  (`dom/window/history.rs:353-372`). The host plays the constellation and answers nothing of the kind today.
+- `GetHistoryState` (`history.rs:115-125`) blocks too, but only in `activate_state`, which runs when the
+  constellation sends `UpdateHistoryState` after a traversal (`script_thread.rs:3140-3153`). The host never sends it,
+  so N1 can't reach this call.
+- `history.replaceState`/`pushState` don't block: they send `SetHistoryState` (resource) and `ReplaceHistoryState`/
+  `PushHistoryState` (constellation) and cache the state, which the `history.state` getter returns without a message
+  (`history.rs:243-298`, `:344-350`).
+- Keep-alive fetches, and the storage threads, whose receivers `host.rs` drops (`:421-424`).
 
 **The host today** (`host.rs`) prints each `CoreResourceMsg` and pushes it to `seen.requests` (`:558-563`); it never
 answers. `online: false` (`:452`).
@@ -81,7 +89,9 @@ hermeticity rule), and QEMU forwards nothing to the host.
 - **D1: what answers script's fetches.**
   - (a) **A resource shim in the host**: it takes `CoreResourceMsg::Fetch`, sends the broker a FETCH, and turns
     HEAD/BODY/END/ERROR into `ProcessResponse`/`ProcessResponseChunk`/`ProcessResponseEOF`. It answers the blocking
-    cookie and history calls with "none", drops prefetches, and refuses everything else.
+    cookie call with "none", keeps history states (`SetHistoryState` stores, `GetHistoryState` returns,
+    `RemoveHistoryStates` drops), drops prefetches, and refuses everything else. The host's constellation side
+    answers `JointSessionHistoryLength` with 1 (one page, no traversal).
   - (b) Vendor Servo's `net` and replace its HTTP loader with the broker. `net` brings hyper, the cookie jar, the
     cache and its own socket code, which C2 forbids in the content process, so most of it would be stubbed.
   - **Recommendation: (a).** The broker already does what `net`'s loader does that this rung needs (policy, TLS,
@@ -127,6 +137,13 @@ hermeticity rule), and QEMU forwards nothing to the host.
     network.
   - N-3: a script that reads `document.cookie` gets `""` at once rather than hanging (the shim answers the cookie
     call).
+  - N-4 (Chad, relay 634): the page's script runs
+    `history.replaceState({probe: 1}, "", "#probe"); const state = history.state; const n = history.length;`
+    `console.log("history-state-returned " + JSON.stringify(state) + " " + n);`. The scenario requires
+    `history-state-returned {"probe":1} 1` within its bound. `history.length` is the blocking call: it waits on the
+    host's answer to `JointSessionHistoryLength`, and without it the page hangs. `history.state` returns the cached
+    state, and the shim's log shows the `SetHistoryState` it stored. `GetHistoryState` itself is reachable only
+    through a traversal, which N1 doesn't do; the shim answers it from its store, and a traversal leg belongs to N2.
 
 ## 5. Prior art and traps
 
@@ -141,7 +158,7 @@ hermeticity rule), and QEMU forwards nothing to the host.
 | T2. Script sees a `location_url` and fetches again, twice through the broker's redirect | The shim never sets `location_url`; the fetch log must show exactly two FETCHes |
 | T3. A second fetch arrives while the broker is busy | The shim queues; the broker would answer Busy, which the log names |
 | T4. A cancelled fetch's responses arrive after its callback is gone | The broker ignores CANCEL, so the shim drains the cancelled id's responses and drops them (logged) |
-| T5. A blocking cookie or history call hangs script | The shim answers both; N-3 is the leg |
+| T5. A blocking cookie or history call hangs script | The shim answers the cookie call (N-3); the host answers `history.length`'s `JointSessionHistoryLength`, and the shim stores and returns history states (N-4, required within the bound). `GetHistoryState` needs a traversal, so N1 can't reach it; N2 gets that leg |
 | T6. Prefetch requests reach the broker | The shim drops `FetchChannels::Prefetch` (logged), so the log stays at two FETCHes |
 | T7. TLS refuses the fixture | Fixed clock and fixture roots, as `fetch_broker` proves; the broker's ERROR(Tls) is printed |
 | T8. The probe dials anyway | N-1 |
