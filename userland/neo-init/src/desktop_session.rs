@@ -132,6 +132,10 @@ struct Client {
     /// The client's pixels, mapped read-only (S1-F2: read only through
     /// `SharedPixels`).
     pixels: SharedPixels,
+    /// A1b (§2.3's third guard): the generation its window was opened with,
+    /// fixed at its open; a commit names its window by `(slot, generation)`.
+    #[cfg_attr(not(feature = "atrium-windows"), allow(dead_code))]
+    generation: u32,
     /// Chad #177 item 4: unmaps `pixels` when the client is dropped, on every
     /// path, so its pin (and charge) don't outlive it in this long-lived WM.
     /// Declared after `pixels`, so `pixels` (the only view of the pages)
@@ -2233,6 +2237,7 @@ fn handshake(
         registry,
         identity,
         pixels: client,
+        generation: 0,
         _mapping: mapping,
     })
 }
@@ -3004,6 +3009,7 @@ fn arthur_session_turns(
                     client,
                     arthur_shown,
                     ARTHUR,
+                    0,
                 ) {
                     Ok(v) => v,
                     Err(Fault::Wm(code)) => return code,
@@ -3543,6 +3549,10 @@ fn arthur_session_turns(
     // OT-88 A1a: the other clients end with Arthur's session in A1a.
     #[cfg(feature = "atrium-apps")]
     apps::end_all(&mut apps);
+    // A1b (review item 5): the session's windows leave the set with it; their
+    // places are repainted when Home returns.
+    #[cfg(feature = "atrium-windows")]
+    scene.win_end_session();
     // PR #15 review item 3: Arthur is reaped like the others, without
     // waiting on him: killed if he hasn't exited within the grace. (Already
     // reaped when he failed.)
@@ -3683,7 +3693,11 @@ fn handle_commit(
     let (header, request) = link
         .recv_request(Some(&mut *scene), surface)
         .map_err(|_| 50)?;
-    let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown, ARTHUR)
+    // Review item 1 (relay 655): only Arthur's handshake has a window to
+    // commit into; another client's first commit is checked, and its pixels
+    // wait for its own window (`win_open` takes them).
+    let index = if shown { ARTHUR } else { HANDSHAKE };
+    let (_, opcode, _) = commit(&request, registry, identity, scene, client, shown, index, 0)
         .map_err(|fault| match fault {
             Fault::Wm(code) => code,
             Fault::Client(_) => 51,
@@ -3693,6 +3707,10 @@ fn handle_commit(
     }
     Ok(())
 }
+
+/// A1b review item 1: the `index` an app's handshake commit is made under.
+/// It names no window, so nothing is copied or presented.
+const HANDSHAKE: usize = usize::MAX;
 
 /// `DESKTOP client damage first=WxH at=X,Y band=yes|no`: what the present of
 /// the first damage commit actually wrote; `band=yes` when it lies inside the
@@ -3761,6 +3779,7 @@ fn commit(
     client: &SharedPixels,
     shown: bool,
     #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))] index: usize,
+    #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))] generation: u32,
 ) -> Result<(u64, u16, Rect), Fault> {
     let provenance = identity.surface_cap_provenance;
     let refused = |e: libneo::atrium_protocol::ProtocolError| Fault::Client(e.status());
@@ -3798,10 +3817,17 @@ fn commit(
     #[cfg(feature = "atrium-windows")]
     {
         let _ = shown;
-        if index == ARTHUR && scene.wins.id(ARTHUR).is_none() {
-            scene.win_open(ARTHUR, 0).map_err(Fault::Wm)?;
+        // An app's handshake commit: valid, and nothing copied or presented.
+        if index == HANDSHAKE {
+            Line::new()
+                .s(b"DESKTOP windows handshake commit held\n")
+                .emit();
+            return Ok((serial, opcode, Rect::default()));
         }
-        let region = scene.win_take(index, client, rect);
+        if index == ARTHUR && scene.wins.id(ARTHUR).is_none() {
+            scene.win_open(ARTHUR, 0, client).map_err(Fault::Wm)?;
+        }
+        let region = scene.win_take(index, generation, client, rect);
         // A1b step 6 (test only): the presented-rect log the minimise leg
         // reads (none while its window is minimised).
         #[cfg(feature = "windows-tick-test")]
@@ -4623,19 +4649,38 @@ mod apps {
             .n(others as u64)
             .s(b"\n")
             .emit();
-        if apps.front == ARTHUR
-            && let Some(next) = next_other(apps)
+        // A1b (review item 5): his window goes, and if he was in front the
+        // window the set focused next takes it.
+        #[cfg(feature = "atrium-windows")]
         {
-            switch(
-                scene,
-                apps,
-                next,
-                arthur_activator,
-                arthur_pixels,
-                b"arthur-failed",
-            )?;
+            scene.win_remove(ARTHUR)?;
+            if apps.front == ARTHUR {
+                fall_back(
+                    scene,
+                    apps,
+                    arthur_activator,
+                    arthur_pixels,
+                    b"arthur-failed",
+                )?;
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(feature = "atrium-windows"))]
+        {
+            if apps.front == ARTHUR
+                && let Some(next) = next_other(apps)
+            {
+                switch(
+                    scene,
+                    apps,
+                    next,
+                    arthur_activator,
+                    arthur_pixels,
+                    b"arthur-failed",
+                )?;
+            }
+            Ok(())
+        }
     }
 
     /// An ended client the WM is reaping without waiting on it.
@@ -5364,12 +5409,16 @@ mod apps {
                     // handoff's `K` (a new editor has had none).
                     first_editor_motion(scene, client.session);
                 }
-                apps.others[index - 1] = Some(client);
                 apps.pending[index - 1] = None;
                 apps.generation[index - 1] = apps.generation[index - 1].wrapping_add(1);
-                // A1b: the new client's window, at the cascade's next place.
+                let mut client = client;
+                client.generation = apps.generation[index - 1];
+                // A1b: the new client's window, at the cascade's next place,
+                // its copy taken from its own surface before anything shows
+                // (review item 6: never its slot's predecessor's pixels).
                 #[cfg(feature = "atrium-windows")]
-                scene.win_open(index, apps.generation[index - 1])?;
+                scene.win_open(index, client.generation, &client.pixels)?;
+                apps.others[index - 1] = Some(client);
                 CYCLE.store(true, Ordering::Relaxed);
                 log_client(b"connected", index, u64::from(apps.generation[index - 1]));
                 switch(
@@ -5486,6 +5535,7 @@ mod apps {
                                     &client.pixels,
                                     shown,
                                     index,
+                                    client.generation,
                                 ) {
                                     Ok((_, opcode, _)) => {
                                         reply(
@@ -5624,6 +5674,14 @@ mod apps {
             let next = next_live(apps);
             if next != apps.front {
                 switch(scene, apps, next, arthur_activator, arthur_pixels, via)?;
+            } else {
+                // A1b: nothing to switch to (one window shown, say).
+                #[cfg(feature = "atrium-windows")]
+                Line::new()
+                    .s(b"DESKTOP apps switch none via=")
+                    .s(via)
+                    .s(b"\n")
+                    .emit();
             }
         }
         // A2: a Spine chip clicked in the window view (dropped while locked,
@@ -5937,6 +5995,18 @@ mod apps {
         arthur_pixels: &SharedPixels,
         via: &[u8],
     ) -> Result<(), i32> {
+        // A1b (review item 4): the window the set focused once the ended one
+        // left (the next shown window down), if its client is live.
+        #[cfg(feature = "atrium-windows")]
+        if let Some(next) = scene.win_focused_client().filter(|&next| {
+            if next == ARTHUR {
+                !apps.arthur_gone
+            } else {
+                apps.others.get(next - 1).is_some_and(Option::is_some)
+            }
+        }) {
+            return switch(scene, apps, next, arthur_activator, arthur_pixels, via);
+        }
         if !apps.arthur_gone {
             return switch(scene, apps, ARTHUR, arthur_activator, arthur_pixels, via);
         }
@@ -5969,6 +6039,10 @@ mod apps {
         {
             open_with::rename_stale();
         }
+        // A1b (§2.4, review item 2): the window is raised and presented
+        // first, then the handoff (swap, discard, present) as before.
+        #[cfg(feature = "atrium-windows")]
+        scene.win_raise(index)?;
         if index == ARTHUR {
             home::swap_to(arthur_activator, 141)?;
             show(scene, ARTHUR, arthur_pixels)?;
@@ -6088,12 +6162,11 @@ mod apps {
     const DISCARD_FAILED: i32 = 144;
 
     /// Present a client's whole surface in the window (A1b: in its own
-    /// window, raised to the top first).
+    /// window, which [`switch`] raised before the handoff).
     #[cfg_attr(not(feature = "atrium-windows"), allow(unused_variables))]
     fn show(scene: &mut Scene, index: usize, pixels: &SharedPixels) -> Result<(), i32> {
         #[cfg(feature = "atrium-windows")]
         {
-            scene.win_raise(index)?;
             return scene.win_show(index, pixels);
         }
         #[cfg_attr(feature = "atrium-windows", allow(unreachable_code))]
@@ -11947,6 +12020,9 @@ mod wins {
         copies: [Option<Plane>; MAX_CLIENTS],
         /// Whose light the glow plane holds, and where.
         light: Option<(Id, neo_atrium::Rect)>,
+        /// Where the windows of an ended session were (review item 5): their
+        /// places, repainted when Home returns.
+        cleared: [Rect; MAX_CLIENTS],
     }
 
     impl Wins {
@@ -11958,6 +12034,7 @@ mod wins {
                 frames: [const { None }; MAX_CLIENTS],
                 copies: [const { None }; MAX_CLIENTS],
                 light: None,
+                cleared: [Rect::default(); MAX_CLIENTS],
             }
         }
 
@@ -11973,7 +12050,12 @@ mod wins {
         /// presented: the new window, and the light leaving the window that
         /// had the focus (its client area shows the copy's last pixels, or
         /// none yet, until `win_show` takes them).
-        pub(super) fn win_open(&mut self, index: usize, generation: u32) -> Result<(), i32> {
+        pub(super) fn win_open(
+            &mut self,
+            index: usize,
+            generation: u32,
+            pixels: &SharedPixels,
+        ) -> Result<(), i32> {
             let id = Id {
                 client: index,
                 generation,
@@ -12004,6 +12086,18 @@ mod wins {
             if index != super::ARTHUR && self.wins.copies[index].is_none() {
                 self.wins.copies[index] =
                     Some(Plane::create(BUFFER_W, BUFFER_H).map_err(|c| 151 + c)?.1);
+            }
+            // Review item 6: the copy is this client's surface before the
+            // open is presented, never what the slot's last client (or the
+            // last session's Arthur) left in it.
+            let (w, h) = self.win_client_size(index);
+            let copy = if index == super::ARTHUR {
+                Some(&mut self.client_copy)
+            } else {
+                self.wins.copies[index].as_mut()
+            };
+            if let Some(copy) = copy {
+                pixels.snapshot(Rect::new(0, 0, w, h), copy.slice_mut());
             }
             self.win_paint_frame(index)?;
             self.win_light()?;
@@ -12141,10 +12235,22 @@ mod wins {
         pub(super) fn win_take(
             &mut self,
             index: usize,
+            generation: u32,
             pixels: &SharedPixels,
             rect: Rect,
         ) -> neo_atrium::windows::Region {
-            let Some(id) = self.wins.id(index).filter(|&id| self.wins.set.is_live(id)) else {
+            // §2.3's third guard (review item 6): the commit names its window
+            // by `(slot, generation)`, the generation its client was opened
+            // with; a commit for any other generation copies nothing.
+            let named = Id {
+                client: index,
+                generation,
+            };
+            let Some(id) = self
+                .wins
+                .id(index)
+                .filter(|&id| id == named && self.wins.set.is_live(id))
+            else {
                 return self.wins.set.commit_damage(
                     Id {
                         client: index,
@@ -12168,7 +12274,8 @@ mod wins {
         /// A client's whole surface, taken and presented where it shows.
         pub(super) fn win_show(&mut self, index: usize, pixels: &SharedPixels) -> Result<(), i32> {
             let size = self.win_client_size(index);
-            let region = self.win_take(index, pixels, Rect::new(0, 0, size.0, size.1));
+            let generation = self.wins.id(index).map_or(u32::MAX, |id| id.generation);
+            let region = self.win_take(index, generation, pixels, Rect::new(0, 0, size.0, size.1));
             for r in region.rects() {
                 self.present(true, wm_rect(*r))?;
             }
@@ -12419,19 +12526,39 @@ mod wins {
         /// its planes go, and the places they held (with their lights) are
         /// returned for the caller to repaint.
         pub(super) fn win_clear_all(&mut self) -> [Rect; MAX_CLIENTS] {
-            let mut gone = [Rect::default(); MAX_CLIENTS];
-            for (index, slot) in gone.iter_mut().enumerate() {
+            self.win_end_session();
+            core::mem::take(&mut self.wins.cleared)
+        }
+
+        /// Review item 5: the session ended. Every window leaves the set
+        /// (frozen or not) and its planes go; where each was (with its
+        /// light) is kept for Home's return to repaint
+        /// ([`win_clear_all`](Self::win_clear_all)). A new session starts
+        /// with an empty set.
+        pub(super) fn win_end_session(&mut self) {
+            for index in 0..MAX_CLIENTS {
                 let Some(id) = self.wins.ids[index].take() else {
                     continue;
                 };
                 if let Some(w) = self.wins.set.get(id) {
-                    *slot = wm_rect(neo_atrium::windows::glow_rect(&w.frame));
+                    let place = wm_rect(neo_atrium::windows::glow_rect(&w.frame));
+                    let kept = &mut self.wins.cleared[index];
+                    *kept = if kept.is_empty() {
+                        place
+                    } else {
+                        kept.union(&place)
+                    };
                 }
                 let _ = self.wins.set.remove(id);
                 self.wins.frames[index] = None;
+                log(index, b"removed", 1);
             }
             self.wins.light = None;
-            gone
+        }
+
+        /// The client whose window the set has focused (the top shown one).
+        pub(super) fn win_focused_client(&self) -> Option<usize> {
+            self.wins.set.focused().map(|id| id.client)
         }
 
         /// Whether the focused window is Arthur's (or none is focused).

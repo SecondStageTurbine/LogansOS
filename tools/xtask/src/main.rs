@@ -337,6 +337,8 @@ const DESKTOP_APPS_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_APPS_GRAB_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_grab_boot.ppm";
 const DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_hang_boot.ppm";
+const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_arthur_hang_boot.ppm";
 const DESKTOP_APPS_ARTHUR_YIELD_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_yield_hang_boot.ppm";
 const DESKTOP_CLOCK_BOOT_MID_REL: &str = "target/neo-test/desktop_clock_boot_mid.ppm";
@@ -1372,8 +1374,11 @@ const PERF_STEP: u8 = 0x12;
 /// - `open probe app`: in front, its window over Arthur's;
 /// - a click on Files' chip minimises it; the WM's `T`s draw its six frames,
 ///   each committed while minimised;
-/// - once the sixth is logged, a click on the chip restores it (captured:
-///   its client rect is its last frame);
+/// - once the sixth is logged, Super+Tab: with one window shown (Arthur's)
+///   there is nothing to switch to (review item 3: the stack's order, not
+///   the slots', which would restore the probe app);
+/// - a click on the chip restores it (captured: its client rect is its last
+///   frame);
 /// - Arthur's chip, and his `again` ends the session.
 const DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
@@ -1394,7 +1399,11 @@ const DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
             0x04,
         ],
     ),
-    step(b"PROBEAPP frames done n=6", &[HMP_PAUSE_1S, 0x03, 0x04]),
+    step(b"PROBEAPP frames done n=6", &[HMP_PAUSE_1S, HMP_SUPER_TAB]),
+    step(
+        b"DESKTOP apps switch none via=sak-tab",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
     step(
         b"DESKTOP windows restored client=1",
         &[
@@ -1678,7 +1687,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 69] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 70] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1873,10 +1882,10 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 69] = [
             b"again\n",
         )
     },
-    // Captured when the restore is logged (step 5).
+    // Captured when the restore is logged (step 6).
     DesktopScenario {
         captures: &[(
-            5,
+            6,
             b"DESKTOP windows restored client=1",
             DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL,
         )],
@@ -2058,6 +2067,13 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 69] = [
         "desktop_apps_arthur_hang_boot",
         DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
         DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL,
+        b"a",
+    ),
+    // A1b review item 5: the same, every shown window on screen.
+    desktop(
+        "desktop_windows_arthur_hang_boot",
+        DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL,
         b"a",
     ),
     // PR #15 re-check 2: input served while his reply is settled.
@@ -5320,6 +5336,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b review item 5: a hung Arthur's window leaves the set.
+        name: "desktop_windows_arthur_hang_boot",
+        feature: "neo-test-desktop-windows-arthur-hang-boot",
+        user_feature: Some("desktop-windows-arthur-hang-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10547,7 +10571,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-windows-two-boot-test")
         | Some("desktop-windows-raise-boot-test")
         | Some("desktop-windows-move-boot-test")
-        | Some("desktop-windows-perf-boot-test") => {
+        | Some("desktop-windows-perf-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test") => {
             vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
         }
         // OT-88 A1b step 6: and the WM's tick pacing, the commit log and the
@@ -10786,6 +10811,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-apps-reuse-boot-test") => vec!["probe-app-exit-idle"],
         Some("desktop-apps-grab-boot-test")
         | Some("desktop-apps-arthur-hang-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test")
         | Some("desktop-apps-arthur-yield-hang-boot-test") => vec!["probe-app-exit-after-key"],
         Some("desktop-apps-flood-boot-test") => vec!["probe-app"],
         // DS-1c: the worker is the Lens (and, with no handles, DS-1b's probe).
@@ -11004,7 +11030,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-home",
             "atrium-apps-arthur-flood",
         ],
-        Some("desktop-apps-arthur-hang-boot-test") => vec![
+        Some("desktop-apps-arthur-hang-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-apps-arthur-hang",
@@ -24961,6 +24988,29 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
     }
     // PR #15 re-check item 3: Arthur's failure is his alone.
+    // A1b review item 5: Arthur's containment removes his window; the
+    // session's end removes the probe app's (already ended) and leaves the
+    // set empty for the next session.
+    if scenario.name == "desktop_windows_arthur_hang_boot" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP windows open client=0 frame=",
+                "DESKTOP windows open client=1 frame=706,369,656,442",
+                "DESKTOP apps front client=1 via=launch",
+                "DESKTOP apps client hung client=0",
+                "DESKTOP apps arthur failed code=24 wait=",
+                "DESKTOP windows removed client=0 n=0",
+                "PROBEAPP key code=4 count=1",
+                "DESKTOP windows removed client=1 n=0",
+                "DESKTOP apps client ended client=1 value=7",
+                "DESKTOP session end client=arthur contained=24",
+                "DESKTOP home return client=arthur exit=0",
+            ],
+            "A1b review item 5: a hung Arthur's window leaves the set; the probe app's goes when it ends",
+        )?;
+    }
     if scenario.name == "desktop_apps_arthur_hang_boot" {
         require_serial_sequence(
             scenario,
@@ -31834,12 +31884,17 @@ fn windows_oracle_checks(scenario: TestScenario, observed: &ObservedTest) -> Res
         scenario,
         observed,
         &[
+            // Review item 1: the probe app's handshake commit is held, not
+            // copied into Arthur's window, until its own window opens.
+            "DESKTOP windows handshake commit held",
             "DESKTOP windows open client=1 frame=706,369,656,442",
             "DESKTOP apps front client=1 via=launch",
             "DESKTOP windows minimised client=1",
             "DESKTOP apps front client=0 via=minimise",
             "PROBEAPP frame n=1 fnv1a64=",
             "PROBEAPP frames done n=6 fnv1a64=",
+            // Review item 3: the minimised window is not Super+Tab's next.
+            "DESKTOP apps switch none via=sak-tab",
             "DESKTOP windows restored client=1",
             "DESKTOP apps front client=1 via=launch",
             "DESKTOP apps front client=0 via=chip",
@@ -32036,6 +32091,9 @@ fn windows_raise_checks(scenario: TestScenario, observed: &ObservedTest) -> Resu
             "DESKTOP pointer forward client=arthur phase=down local=4,169",
             "DESKTOP windows click client=1",
             "DESKTOP windows raised client=1",
+            // Review item 2: raised and presented before the handoff's `K`
+            // (the probe app logs its turn on it).
+            "PROBEAPP turn n=2",
             "DESKTOP apps front client=1 via=click",
             "DESKTOP pointer forward client=arthur phase=down local=622,152",
             "PROBEAPP key code=4 count=1",
