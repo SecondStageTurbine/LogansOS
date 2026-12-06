@@ -391,7 +391,18 @@ pub fn init() {
     // I-14: read the machine-wide isolation state before any controller
     // gets bus mastering (review 508 on #168).
     let state = crate::drivers::dma_isolation::state();
-    match logic::isolation_plan(state, cfg!(feature = "vtd")) {
+    #[cfg(not(feature = "vtd"))]
+    if let Err(why) = logic::isolation_verdict(state) {
+        crate::serial_println!(
+            "ehci: {} controller(s) found - not driven: {}",
+            found.len(),
+            why
+        );
+        REFUSED.store(found.len(), Ordering::SeqCst);
+        return;
+    }
+    #[cfg(feature = "vtd")]
+    match logic::isolation_plan(state, true) {
         logic::IsolationPlan::Run => {}
         logic::IsolationPlan::Refuse(why) => {
             crate::serial_println!(
@@ -418,7 +429,11 @@ pub fn init() {
     };
     for dev in found {
         let (b, d, f) = dev.bdf();
-        match bring_up(dev, base, len, None) {
+        #[cfg(not(feature = "vtd"))]
+        let brought = bring_up(dev, base, len);
+        #[cfg(feature = "vtd")]
+        let brought = bring_up(dev, base, len, None);
+        match brought {
             Ok(index) => port_scan(index),
             Err(reason) => {
                 crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
@@ -430,8 +445,10 @@ pub fn init() {
 
 /// PCI configuration space through the kernel's config mechanism: the
 /// deferred path's only access before the fence (trap E11).
+#[cfg(feature = "vtd")]
 struct PciConfig;
 
+#[cfg(feature = "vtd")]
 impl logic::ConfigSpace for PciConfig {
     fn read16(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u16 {
         pci::config_read16_bdf(bus, device, function, offset)
@@ -445,9 +462,11 @@ impl logic::ConfigSpace for PciConfig {
 }
 
 /// Controllers waiting for VT-d (trap E11), bus mastering already cleared.
+#[cfg(feature = "vtd")]
 static DEFERRED: Mutex<Vec<PciDeviceId>> = Mutex::new(Vec::new());
 
 /// A requester's source-id: `bus << 8 | device << 3 | function`.
+#[cfg(feature = "vtd")]
 fn source_id(dev: PciDeviceId) -> u16 {
     let (b, d, f) = dev.bdf();
     ((b as u16) << 8) | ((d as u16) << 3) | f as u16
@@ -456,10 +475,14 @@ fn source_id(dev: PciDeviceId) -> u16 {
 /// Trap E11, before VT-d: per controller, clear bus mastering and read it
 /// back first, then quiesce its companions (E13). Config space only: no
 /// register write, no handoff, no reset, no DMA structure.
+#[cfg(feature = "vtd")]
 fn defer(found: Vec<PciDeviceId>) {
-    for dev in found {
-        let (b, d, f) = dev.bdf();
-        match logic::quiesce_for_defer(&mut PciConfig, (b, d, f)) {
+    let bdfs: Vec<(u8, u8, u8)> = found.iter().map(|d| d.bdf()).collect();
+    logic::defer_all(&mut PciConfig, &bdfs, |(b, d, f), outcome| {
+        let Some(&dev) = found.iter().find(|x| x.bdf() == (b, d, f)) else {
+            return;
+        };
+        match outcome {
             Ok((companions, n)) => {
                 for (cf, kind) in &companions[..n] {
                     crate::serial_println!(
@@ -496,7 +519,7 @@ fn defer(found: Vec<PciDeviceId>) {
                 REFUSED.fetch_add(1, Ordering::SeqCst);
             }
         }
-    }
+    });
 }
 
 /// Trap E11, after `iommu::init`: each deferred controller runs only once
@@ -627,10 +650,13 @@ fn bring_up(
     dev: PciDeviceId,
     arena_base: u64,
     arena_len: u64,
-    deferred: Option<bool>,
+    #[cfg(feature = "vtd")] deferred: Option<bool>,
 ) -> Result<usize, &'static str> {
     let (bus, device, function) = dev.bdf();
     let base = pci::map_bar_region(dev, 0, 0, BAR_WINDOW).ok_or("bar0 map failed")?;
+    #[cfg(not(feature = "vtd"))]
+    pci::enable_memory_and_bus_mastering(dev);
+    #[cfg(feature = "vtd")]
     if deferred.is_none() {
         pci::enable_memory_and_bus_mastering(dev);
     } else {
@@ -667,9 +693,15 @@ fn bring_up(
         arena_base,
         hi(seg),
     );
-    let handoff = legacy_handoff(dev, hcc.eecp);
-    if let Some(rmrr_scoped) = deferred {
-        logic::handoff_verdict(rmrr_scoped, handoff.released, handoff.smi_off)?;
+    #[cfg(not(feature = "vtd"))]
+    legacy_handoff(dev, hcc.eecp);
+    #[cfg(feature = "vtd")]
+    match deferred {
+        None => legacy_handoff(dev, hcc.eecp),
+        Some(rmrr_scoped) => {
+            let h = legacy_handoff_confirmed(dev, hcc.eecp);
+            logic::handoff_verdict(rmrr_scoped, h.released, h.smi_off)?;
+        }
     }
 
     let op = base + caplength as u64;
@@ -677,6 +709,7 @@ fn bring_up(
     // Halt, then reset; a reset leaves the controller halted, so the `?`
     // refusals below (arena pages) never leave it running.
     logic::halt_and_reset(&mut regs).map_err(|f| refusal(&mut regs, f))?;
+    #[cfg(feature = "vtd")]
     if deferred.is_some() {
         // Trap E11: bus mastering only now, on a halted, reset controller
         // whose requester is in the fence domain.
@@ -807,14 +840,7 @@ fn bring_up(
 static PORTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Trap E2: take the controller from the BIOS, then turn its SMIs off.
-/// The BIOS handoff's outcome: BIOS_OWNED cleared in time, and the SMI
-/// enables read back 0 (trap E12 needs both, read back, not assumed).
-struct Handoff {
-    released: bool,
-    smi_off: bool,
-}
-
-fn legacy_handoff(dev: PciDeviceId, eecp: u8) -> Handoff {
+fn legacy_handoff(dev: PciDeviceId, eecp: u8) {
     let mut offset = eecp;
     let mut hops = 0;
     while offset >= 0x40 && hops < 16 {
@@ -837,23 +863,49 @@ fn legacy_handoff(dev: PciDeviceId, eecp: u8) -> Handoff {
             // SMI enables (15:0) off; the change bits (31:29) are
             // write-1-to-clear.
             pci::config_write32(dev, offset + logic::LEGCTLSTS_OFFSET, 0xe000_0000);
-            let smi_off = pci::config_read32(dev, offset + logic::LEGCTLSTS_OFFSET) & 0xffff == 0;
             crate::serial_println!(
-                "ehci: handoff bios_owned_before={} released={} smi_off={}",
+                "ehci: handoff bios_owned_before={} released={} smi=off",
                 bios_before,
-                released,
-                smi_off
+                released
             );
-            return Handoff { released, smi_off };
+            return;
         }
         offset = ((cap >> 8) & 0xff) as u8;
         hops += 1;
     }
-    // No legacy-support capability: firmware has nothing to hand over.
-    Handoff {
-        released: true,
-        smi_off: true,
+}
+
+/// The confirmed BIOS handoff, for the deferred path only (trap E12): the same
+/// steps as [`legacy_handoff`], over `logic::confirmed_handoff`, which also
+/// reads back the SMI enables and tells a clean end of the capability chain
+/// from a malformed one (relay 654). E1's own path keeps `legacy_handoff`
+/// unchanged.
+#[cfg(feature = "vtd")]
+fn legacy_handoff_confirmed(dev: PciDeviceId, eecp: u8) -> logic::HandoffResult {
+    struct Regs(PciDeviceId);
+    impl logic::LegacyRegs for Regs {
+        fn read32(&mut self, offset: u8) -> u32 {
+            pci::config_read32(self.0, offset)
+        }
+        fn write32(&mut self, offset: u8, value: u32) {
+            pci::config_write32(self.0, offset, value)
+        }
+        fn wait_released(&mut self, offset: u8, timeout_ms: u64) -> bool {
+            let dev = self.0;
+            wait_ms(timeout_ms, || {
+                pci::config_read32(dev, offset) & logic::LEGSUP_BIOS_OWNED == 0
+            })
+        }
     }
+    let h = logic::confirmed_handoff(&mut Regs(dev), eecp);
+    crate::serial_println!(
+        "ehci: handoff cap={:?} bios_owned_before={} released={} smi_off={}",
+        h.cap,
+        h.bios_before,
+        h.released,
+        h.smi_off
+    );
+    h
 }
 
 // --- Endpoint queues --------------------------------------------------------------

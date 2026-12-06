@@ -1201,6 +1201,45 @@ mod defer_tests {
     }
 
     #[test]
+    fn defer_all_runs_only_config_accesses_and_clears_each_bus_master_first() {
+        // Relay 654 coverage note: the orchestration loop itself, over the
+        // recording bus. Two EHCIs on one device (functions 7 and 6, as some
+        // chipsets have), one UHCI companion at function 0. Every access is a
+        // config access (the fake has no other kind), and each controller's
+        // first three accesses are its own COMMAND read, BME clear and
+        // read-back.
+        let mut bus = Bus::new();
+        bus.add(7, EHCI_CLASS, FIRMWARE_COMMAND);
+        bus.add(6, EHCI_CLASS, FIRMWARE_COMMAND);
+        bus.add(0, UHCI_CLASS, FIRMWARE_COMMAND);
+        let mut seen = Vec::new();
+        defer_all(&mut bus, &[(0, 0x1d, 7), (0, 0x1d, 6)], |bdf, r| {
+            seen.push((bdf, r.map(|(_, n)| n)))
+        });
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|(_, r)| r.is_ok()));
+        assert_eq!(
+            &bus.ops[..3],
+            &[
+                Op::R16(7, PCI_COMMAND),
+                Op::W16(7, PCI_COMMAND, 0x0002),
+                Op::R16(7, PCI_COMMAND),
+            ]
+        );
+        // The second controller's run starts with its own BME clear.
+        let second = bus
+            .ops
+            .iter()
+            .position(|o| *o == Op::W16(6, PCI_COMMAND, 0x0002))
+            .unwrap();
+        assert_eq!(bus.ops[second - 1], Op::R16(6, PCI_COMMAND));
+        assert_eq!(bus.ops[second + 1], Op::R16(6, PCI_COMMAND));
+        for f in [0usize, 6, 7] {
+            assert_eq!(bus.command[f] & COMMAND_BUS_MASTER, 0);
+        }
+    }
+
+    #[test]
     fn companion_matching() {
         // Same device, another function, UHCI or OHCI.
         assert_eq!(
@@ -1232,5 +1271,148 @@ mod defer_tests {
         assert_eq!(n, 0);
         assert_eq!(bus.command[3], FIRMWARE_COMMAND);
         assert!(!bus.ops.contains(&Op::R16(3, PCI_COMMAND)));
+    }
+}
+
+/// Relay 654: the capability walk and the confirmed handoff, over fake config
+/// space. A dword is `id (7:0) | next (15:8) | capability-specific (31:16)`;
+/// USBLEGSUP is id 0x01, BIOS_OWNED bit 16, OS_OWNED bit 24; USBLEGCTLSTS is
+/// at +4, SMI enables 15:0 (EHCI 1.0 §2.1.7, §5.1).
+#[cfg(test)]
+mod handoff_tests {
+    use super::ehci_logic::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Cfg {
+        dwords: BTreeMap<u8, u32>,
+        writes: Vec<(u8, u32)>,
+        /// The BIOS lets go when asked.
+        releases: bool,
+        /// USBLEGCTLSTS's SMI enables ignore the write.
+        smi_stuck: bool,
+    }
+
+    impl LegacyRegs for Cfg {
+        fn read32(&mut self, offset: u8) -> u32 {
+            *self.dwords.get(&offset).unwrap_or(&0)
+        }
+        fn write32(&mut self, offset: u8, value: u32) {
+            self.writes.push((offset, value));
+            let keep_smi = self.smi_stuck && self.dwords.contains_key(&(offset.wrapping_sub(4)));
+            let old = *self.dwords.get(&offset).unwrap_or(&0);
+            let new = if keep_smi {
+                (old & 0xffff) | (value & !0xffff)
+            } else {
+                value
+            };
+            self.dwords.insert(offset, new & !0xe000_0000);
+        }
+        fn wait_released(&mut self, offset: u8, _: u64) -> bool {
+            if self.releases {
+                let v = self.dwords[&offset];
+                self.dwords.insert(offset, v & !LEGSUP_BIOS_OWNED);
+            }
+            self.dwords[&offset] & LEGSUP_BIOS_OWNED == 0
+        }
+    }
+
+    #[test]
+    fn a_capability_that_points_at_itself_is_malformed() {
+        // Jarvis's input: EECP 0x40, dword 0x0000_4002 at 0x40 (id 2, not
+        // legacy; next 0x40, itself).
+        let mut cfg = Cfg::default();
+        cfg.dwords.insert(0x40, 0x0000_4002);
+        assert_eq!(
+            find_legacy_cap(0x40, |o| cfg.read32(o)),
+            LegacyCap::Malformed
+        );
+        let h = confirmed_handoff(&mut cfg, 0x40);
+        assert_eq!(
+            h,
+            HandoffResult {
+                cap: LegacyCap::Malformed,
+                bios_before: false,
+                released: false,
+                smi_off: false
+            }
+        );
+        assert!(
+            cfg.writes.is_empty(),
+            "nothing written to a chain we can't read"
+        );
+        // So a controller with a scoped RMRR is refused (BME stays clear);
+        // without an RMRR, E1's rule still lets it run.
+        assert!(handoff_verdict(true, h.released, h.smi_off).is_err());
+        assert!(handoff_verdict(false, h.released, h.smi_off).is_ok());
+    }
+
+    #[test]
+    fn malformed_chains() {
+        // A pointer below 0x40.
+        let mut c = Cfg::default();
+        c.dwords.insert(0x40, 0x0000_2002);
+        assert_eq!(find_legacy_cap(0x40, |o| c.read32(o)), LegacyCap::Malformed);
+        // Not dword-aligned.
+        assert_eq!(find_legacy_cap(0x41, |_| 0), LegacyCap::Malformed);
+        // EECP itself below 0x40 (and not 0).
+        assert_eq!(find_legacy_cap(0x3c, |_| 0), LegacyCap::Malformed);
+        // A two-capability cycle: 0x40 -> 0x48 -> 0x40.
+        let mut c = Cfg::default();
+        c.dwords.insert(0x40, 0x0000_4802);
+        c.dwords.insert(0x48, 0x0000_4003);
+        assert_eq!(find_legacy_cap(0x40, |o| c.read32(o)), LegacyCap::Malformed);
+    }
+
+    #[test]
+    fn clean_chains() {
+        // EECP 0: no extended capabilities at all.
+        assert_eq!(find_legacy_cap(0, |_| unreachable!()), LegacyCap::Absent);
+        // One non-legacy capability, next 0.
+        let mut c = Cfg::default();
+        c.dwords.insert(0x68, 0x0000_0002);
+        assert_eq!(find_legacy_cap(0x68, |o| c.read32(o)), LegacyCap::Absent);
+        let h = confirmed_handoff(&mut c, 0x68);
+        assert!(h.released && h.smi_off && c.writes.is_empty());
+        // Legacy support second in the chain: 0x68 -> 0x70.
+        let mut c = Cfg::default();
+        c.dwords.insert(0x68, 0x0000_7002);
+        c.dwords.insert(0x70, 0x0000_0001);
+        assert_eq!(find_legacy_cap(0x68, |o| c.read32(o)), LegacyCap::At(0x70));
+    }
+
+    #[test]
+    fn the_handoff_is_confirmed_only_when_both_halves_read_back() {
+        // BIOS owns it (bit 16), SMI enables 0x0001 set at +4.
+        let setup = |releases, smi_stuck| {
+            let mut c = Cfg {
+                releases,
+                smi_stuck,
+                ..Cfg::default()
+            };
+            c.dwords.insert(0x68, 0x0001_0001);
+            c.dwords.insert(0x6c, 0x0000_0001);
+            c
+        };
+        let mut c = setup(true, false);
+        let h = confirmed_handoff(&mut c, 0x68);
+        assert_eq!(
+            (h.cap, h.bios_before, h.released, h.smi_off),
+            (LegacyCap::At(0x68), true, true, true)
+        );
+        // OS_OWNED requested first, then the SMI write (0xe000_0000).
+        assert_eq!(c.writes[0], (0x68, 0x0101_0001));
+        assert_eq!(*c.writes.last().unwrap(), (0x6c, 0xe000_0000));
+        assert!(handoff_verdict(true, h.released, h.smi_off).is_ok());
+        // The BIOS never lets go: taken anyway, but not confirmed.
+        let mut c = setup(false, false);
+        let h = confirmed_handoff(&mut c, 0x68);
+        assert!(!h.released && h.smi_off);
+        assert!(handoff_verdict(true, h.released, h.smi_off).is_err());
+        // The SMI enables won't clear: not confirmed.
+        let mut c = setup(true, true);
+        let h = confirmed_handoff(&mut c, 0x68);
+        assert!(h.released && !h.smi_off);
+        assert!(handoff_verdict(true, h.released, h.smi_off).is_err());
     }
 }

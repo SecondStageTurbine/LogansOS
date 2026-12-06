@@ -1092,3 +1092,135 @@ pub fn quiesce_for_defer<C: ConfigSpace>(
     }
     Ok((found, n))
 }
+
+/// The deferred path's whole pre-fence step for every controller found, in
+/// order (relay 654 coverage note): each one through [`quiesce_for_defer`],
+/// its outcome handed to `on` (which logs and records; no hardware access).
+/// Generic over the config bus so the host KATs drive this exact loop
+/// through the recording fake: the only hardware it can reach is `c`.
+pub fn defer_all<C: ConfigSpace>(
+    c: &mut C,
+    ehcis: &[(u8, u8, u8)],
+    mut on: impl FnMut((u8, u8, u8), Result<([(u8, Companion); 7], usize), QuiesceRefusal>),
+) {
+    for &bdf in ehcis {
+        let outcome = quiesce_for_defer(c, bdf);
+        on(bdf, outcome);
+    }
+}
+
+// --- The confirmed BIOS handoff (deferred path; relay 654) -----------------------
+
+/// Where the EHCI extended-capability walk (HCCPARAMS.EECP, then each
+/// capability's next pointer, bits 15:8) found the legacy-support capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyCap {
+    /// The USBLEGSUP capability, at this config offset.
+    At(u8),
+    /// A clean end of chain (EECP 0, or a next pointer of 0) with no legacy
+    /// capability: firmware has nothing to hand over.
+    Absent,
+    /// The chain is malformed: a pointer below 0x40 (other than 0) or not
+    /// dword-aligned, an offset seen twice (a cycle), or more hops than the
+    /// config space can hold. Nothing is known about the handoff.
+    Malformed,
+}
+
+/// The most capabilities the walk follows: 0x40..=0xfc holds 48 dwords.
+pub const LEGACY_WALK_MAX_HOPS: usize = 48;
+
+/// Walk the extended capabilities from `eecp`, reading each dword through
+/// `read32(offset)`, to the legacy-support capability.
+pub fn find_legacy_cap(eecp: u8, mut read32: impl FnMut(u8) -> u32) -> LegacyCap {
+    if eecp == 0 {
+        return LegacyCap::Absent;
+    }
+    let mut seen = [false; 64];
+    let mut offset = eecp;
+    for _ in 0..LEGACY_WALK_MAX_HOPS {
+        if offset < 0x40 || offset & 0x3 != 0 {
+            return LegacyCap::Malformed;
+        }
+        let slot = (offset >> 2) as usize;
+        if seen[slot] {
+            return LegacyCap::Malformed;
+        }
+        seen[slot] = true;
+        let cap = read32(offset);
+        if (cap & 0xff) as u8 == EC_ID_LEGACY {
+            return LegacyCap::At(offset);
+        }
+        let next = ((cap >> 8) & 0xff) as u8;
+        if next == 0 {
+            return LegacyCap::Absent;
+        }
+        offset = next;
+    }
+    LegacyCap::Malformed
+}
+
+/// Config space as the confirmed handoff sees it.
+pub trait LegacyRegs {
+    fn read32(&mut self, offset: u8) -> u32;
+    fn write32(&mut self, offset: u8, value: u32);
+    /// Wait, bounded by `timeout_ms`, for BIOS_OWNED at `offset` to clear.
+    fn wait_released(&mut self, offset: u8, timeout_ms: u64) -> bool;
+}
+
+/// What the confirmed handoff found and did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffResult {
+    pub cap: LegacyCap,
+    pub bios_before: bool,
+    /// BIOS_OWNED cleared within the timeout (or there was nothing to hand
+    /// over). False for a malformed chain.
+    pub released: bool,
+    /// The SMI enables (USBLEGCTLSTS 15:0) read back 0 after the write (or
+    /// there was nothing to turn off). False for a malformed chain.
+    pub smi_off: bool,
+}
+
+/// The BIOS handoff with its outcome confirmed (trap E12): request OS
+/// ownership and wait for BIOS_OWNED to clear (taking it anyway on a timeout,
+/// as E1 does, but reporting `released: false`), turn the SMI enables off and
+/// read them back. A clean chain with no legacy capability is confirmed; a
+/// malformed one is not, and nothing is written.
+pub fn confirmed_handoff<R: LegacyRegs>(r: &mut R, eecp: u8) -> HandoffResult {
+    let cap = find_legacy_cap(eecp, |o| r.read32(o));
+    let offset = match cap {
+        LegacyCap::At(offset) => offset,
+        LegacyCap::Absent => {
+            return HandoffResult {
+                cap,
+                bios_before: false,
+                released: true,
+                smi_off: true,
+            };
+        }
+        LegacyCap::Malformed => {
+            return HandoffResult {
+                cap,
+                bios_before: false,
+                released: false,
+                smi_off: false,
+            };
+        }
+    };
+    let legsup = r.read32(offset);
+    let bios_before = legsup & LEGSUP_BIOS_OWNED != 0;
+    r.write32(offset, legsup | LEGSUP_OS_OWNED);
+    let released = r.wait_released(offset, HANDOFF_TIMEOUT_MS);
+    if !released {
+        let v = r.read32(offset);
+        r.write32(offset, (v & !LEGSUP_BIOS_OWNED) | LEGSUP_OS_OWNED);
+    }
+    // SMI enables (15:0) off; the change bits (31:29) are write-1-to-clear.
+    r.write32(offset + LEGCTLSTS_OFFSET, 0xe000_0000);
+    let smi_off = r.read32(offset + LEGCTLSTS_OFFSET) & 0xffff == 0;
+    HandoffResult {
+        cap,
+        bios_before,
+        released,
+        smi_off,
+    }
+}
