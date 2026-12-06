@@ -24,7 +24,10 @@
 #![feature(abi_x86_interrupt)]
 // OT-128 M1: `Arc::try_new`, so a model's KV reserve slot is allocated
 // fallibly before its weights (relay 641 F2).
-#![feature(allocator_api)]
+#![cfg_attr(
+    all(feature = "model-stream-load", feature = "real-lm"),
+    feature(allocator_api)
+)]
 // The boot banner's build line reports what this kernel was compiled with.
 #![feature(cfg_ub_checks, cfg_overflow_checks)]
 

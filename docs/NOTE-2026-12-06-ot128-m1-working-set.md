@@ -58,7 +58,8 @@ These are still allocated per call from the heap, and stay infallible unless a l
 - the **prompt and context copies** in the syscall path, bounded by `MAX_GENERATE_PROMPT_TOKENS`;
 - the **batched-prefill buffers** under `phase9-batched-prefill`, `PREFILL_CHUNK` rows of the same;
 - **a Qwen3.5 decode's GDN state**: its 18 recurrent and convolution states (18 MiB + 1.27 MiB), allocated
-  infallibly per call after the KV is leased (`kernel/src/ai/qwen_inventory.rs:424`-`:425`);
+  infallibly per call while the decode state is built, before the KV is leased (the lease is taken last;
+  `kernel/src/ai/qwen_inventory.rs:424`-`:425`);
 - **an unquantized output projection's copies**: `tensor_to_ops_rhs` holds the raw f32 matrix and a transposed copy
   (`qwen_inventory.rs:1342`-`:1346`). That isn't bounded by the small scratch formula.
 
