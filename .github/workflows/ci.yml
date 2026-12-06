@@ -1553,6 +1553,7 @@ jobs:
     #   model-stream-load: OT-128 M1 (MAX_ORDER 18, the exact-block claim, the
     #                 primary zone's aligned-down layout) beside admitted zones
     #   model-stream-blocks: M1a/M1b's allocator scenario (its debug hooks)
+    #   model-stream-load-scenario: M1c's streamed-load scenario (its hooks)
     #
     # -A dead_code is deliberate: cross-feature scaffolding gated at the umbrella
     # level is "never used" when only a subset of features is enabled in one build.
@@ -1586,6 +1587,7 @@ jobs:
             "sak-grants|sak-grants,sak-lock-route"
             "model-stream-load|model-stream-load,model-boot-module"
             "model-stream-blocks|neo-test-model-stream-blocks"
+            "model-stream-load-scenario|neo-test-model-stream-load"
           )
           failed=()
           for entry in "${configs[@]}"; do
