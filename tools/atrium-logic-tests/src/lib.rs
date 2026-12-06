@@ -23,6 +23,8 @@
 
 #![allow(dead_code)]
 
+extern crate alloc;
+
 #[path = "../../../kernel/src/atrium/logic.rs"]
 mod logic;
 
@@ -125,6 +127,14 @@ mod arthur_ready;
 mod arthur_ready_kats;
 #[cfg(test)]
 mod lend_kats;
+
+// OT-88 C1: the WM's clipboard store, and the opcodes' byte oracle
+// (`docs/THINK-2026-12-04-c1-clipboard.md` §3).
+#[cfg(test)]
+#[path = "../../../userland/libneo/src/atrium_clipboard.rs"]
+mod atrium_clipboard;
+#[cfg(test)]
+mod clipboard_kats;
 
 // OT-22: the SYS_WAIT_ANY item ABI: the kernel's decoder (its own KATs) and
 // libneo's layout, each against the same hand-laid bytes.

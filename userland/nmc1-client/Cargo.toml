@@ -22,4 +22,6 @@ atrium-settings = []
 atrium-permission = []
 # F1b: OP_OPEN_WITH (declared so the mounted protocol's cfg is known).
 atrium-open-with = []
+# OT-88 C1: the clipboard opcodes in the mounted protocol (`atrium-clipboard`).
+atrium-clipboard = []
 atrium-keymap = []

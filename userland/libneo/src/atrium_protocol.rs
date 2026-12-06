@@ -147,6 +147,42 @@ pub const OPEN_WITH_NAME_MAX: usize = 47;
 #[cfg(any(feature = "atrium-open-with", test))]
 pub const OPEN_WITH_READY: u8 = b'R';
 
+/// OT-88 C1 (`docs/THINK-2026-12-04-c1-clipboard.md` §3): the WM's clipboard.
+/// `OP_CLIP_SET` (copy, cut): the request, then one raw message of exactly
+/// `len` bytes; the WM replies once it has both. `OP_CLIP_GET` (paste): on
+/// status 0 the reply is followed by one raw message holding the text (its
+/// length is what `recv` returns). Only the client holding the keyboard may
+/// do either; Arthur never reads this way (§2.1, §2.2).
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const OP_CLIP_SET: u16 = 15;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const OP_CLIP_GET: u16 = 16;
+/// The clipboard's cap, in bytes (§4).
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const CLIP_MAX: u32 = 65_536;
+/// The one kind in C1: UTF-8 text.
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const CLIP_KIND_TEXT: u16 = 1;
+/// The clipboard's refusals: not the client holding the keyboard; over the
+/// cap (a set) or over the asker's `max_len` (a get, never truncated); not
+/// UTF-8; a kind other than text; nothing copied yet; the session is locked;
+/// Arthur asked through the focus gate (only the trusted view lends him the
+/// clipboard).
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const STATUS_CLIP_FOCUS: u32 = 50;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const STATUS_CLIP_SIZE: u32 = 51;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const STATUS_CLIP_TEXT: u32 = 52;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const STATUS_CLIP_KIND: u32 = 53;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const STATUS_CLIP_EMPTY: u32 = 54;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const STATUS_CLIP_LOCKED: u32 = 55;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const STATUS_CLIP_GRANT: u32 = 56;
+
 /// Whether `opcode` is a request verb compiled into this build.
 const fn is_request_opcode(opcode: u16) -> bool {
     match opcode {
@@ -171,6 +207,8 @@ const fn is_request_opcode(opcode: u16) -> bool {
         OP_PERMISSION | OP_PERMISSION_DONE => true,
         #[cfg(any(feature = "atrium-open-with", test))]
         OP_OPEN_WITH => true,
+        #[cfg(any(feature = "atrium-clipboard", test))]
+        OP_CLIP_SET | OP_CLIP_GET => true,
         _ => false,
     }
 }
@@ -198,6 +236,8 @@ pub const PERMISSION_PAYLOAD_LEN: usize = 40;
 pub const PERMISSION_DONE_PAYLOAD_LEN: usize = 40;
 #[cfg(any(feature = "atrium-open-with", test))]
 pub const OPEN_WITH_PAYLOAD_LEN: usize = 40;
+#[cfg(any(feature = "atrium-clipboard", test))]
+pub const CLIP_PAYLOAD_LEN: usize = 40;
 
 pub const ROLE_WORKFIELD_ROOT: u32 = 1;
 pub const ROLE_TEXT: u32 = 2;
@@ -399,6 +439,20 @@ pub struct OpenWith {
     pub rights: u32,
 }
 
+/// OT-88 C1 `OP_CLIP_SET` and `OP_CLIP_GET`: identity, a byte count (`u32`
+/// at 48: a set's `len`, the raw message's length; a get's `max_len`, the
+/// largest answer the client takes; both 1..=[`CLIP_MAX`]), the kind (`u16`
+/// at 52) and zero reserved fields (`u16` at 54, `u64` at 56). The decoder
+/// checks the shape; the kind, the focus, the lock and the text are the
+/// store's (`atrium_clipboard`).
+#[cfg(any(feature = "atrium-clipboard", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub identity: Identity,
+    pub len: u32,
+    pub kind: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Create(CreateSurface),
@@ -424,6 +478,10 @@ pub enum Request {
     PermissionDone(PermissionDone),
     #[cfg(any(feature = "atrium-open-with", test))]
     OpenWith(OpenWith),
+    #[cfg(any(feature = "atrium-clipboard", test))]
+    ClipSet(Clip),
+    #[cfg(any(feature = "atrium-clipboard", test))]
+    ClipGet(Clip),
 }
 
 fn put_u16(out: &mut [u8], at: usize, value: u16) {
@@ -575,6 +633,18 @@ pub fn encode_request(request_id: u64, request: Request) -> ([u8; MAX_MESSAGE_LE
             put_u32(&mut out, 52, v.rights);
             (OP_OPEN_WITH, OPEN_WITH_PAYLOAD_LEN)
         }
+        #[cfg(any(feature = "atrium-clipboard", test))]
+        Request::ClipSet(v) | Request::ClipGet(v) => {
+            encode_identity(&mut out, v.identity);
+            put_u32(&mut out, 48, v.len);
+            put_u16(&mut out, 52, v.kind);
+            let op = if matches!(request, Request::ClipSet(_)) {
+                OP_CLIP_SET
+            } else {
+                OP_CLIP_GET
+            };
+            (op, CLIP_PAYLOAD_LEN)
+        }
     };
     encode_header(&mut out, opcode, payload_len, request_id);
     (out, HEADER_LEN + payload_len)
@@ -710,6 +780,8 @@ pub fn decode_request(input: &[u8]) -> Result<(Header, Request), ProtocolError> 
         OP_PERMISSION_DONE => PERMISSION_DONE_PAYLOAD_LEN,
         #[cfg(any(feature = "atrium-open-with", test))]
         OP_OPEN_WITH => OPEN_WITH_PAYLOAD_LEN,
+        #[cfg(any(feature = "atrium-clipboard", test))]
+        OP_CLIP_SET | OP_CLIP_GET => CLIP_PAYLOAD_LEN,
         _ => return Err(ProtocolError::BadVersion),
     };
     if payload_len != expected || input.len() != HEADER_LEN + expected {
@@ -878,6 +950,23 @@ pub fn decode_request(input: &[u8]) -> Result<(Header, Request), ProtocolError> 
                 name_len,
                 rights,
             })
+        }
+        #[cfg(any(feature = "atrium-clipboard", test))]
+        OP_CLIP_SET | OP_CLIP_GET => {
+            let (len, kind) = (get_u32(input, 48), get_u16(input, 52));
+            if len == 0 || len > CLIP_MAX || get_u16(input, 54) != 0 || get_u64(input, 56) != 0 {
+                return Err(ProtocolError::BadField);
+            }
+            let clip = Clip {
+                identity,
+                len,
+                kind,
+            };
+            if opcode == OP_CLIP_SET {
+                Request::ClipSet(clip)
+            } else {
+                Request::ClipGet(clip)
+            }
         }
         _ => unreachable!(),
     };

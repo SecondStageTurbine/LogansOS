@@ -68,6 +68,9 @@ atrium-settings = []
 # L1.3: OP_PERMISSION / OP_PERMISSION_DONE (Arthur asks the WM's prompt for one
 # action on one path; THINK-2026-10-30-l1.3).
 atrium-permission = []
+# OT-88 C1: OP_CLIP_SET / OP_CLIP_GET and the WM's clipboard store
+# (`atrium_clipboard`). Off: the opcodes are unknown, no store.
+atrium-clipboard = []
 # F11 S5: an OP_CREATE_SURFACE reply carries the session's keyboard layout id
 # in its reserved word (byte 28), for a client that decodes text (Arthur).
 # Off, the word is zero and every reply decodes as before.

@@ -33,6 +33,7 @@ atrium-permission = []
 # OT-88 F1b: OP_OPEN_WITH (compiled in under test anyway) and the
 # manifest judge (atrium_launch, `atrium-files`).
 atrium-open-with = []
+atrium-clipboard = []
 atrium-files = []
 # F11 S5: the create reply's layout word (compiled in under test anyway).
 atrium-keymap = []

@@ -43,6 +43,8 @@ pub mod action;
 pub mod arthur_ready;
 #[cfg(feature = "atrium-yield")]
 pub mod atrium_client;
+#[cfg(feature = "atrium-clipboard")]
+pub mod atrium_clipboard;
 #[cfg(any(feature = "atrium-configure", test))]
 pub mod atrium_configure;
 pub mod atrium_desktop;
