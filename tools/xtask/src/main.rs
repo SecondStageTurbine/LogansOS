@@ -25827,7 +25827,6 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "model_load_resident bytes=",
             "vocab_load tokens=151936",
             "prompt_tokenize n=",
-            "forward token=0 ms=",
             "decode done tokens=",
             "reply=\"",
             "arthur_real_brain_boot=ok",
@@ -25870,7 +25869,15 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             // emits id 3 (TOKEN_REPLY). Asserting the exact non-EOS id makes a
             // regression to the old hardcoded-EOS behavior fail CI red instead of
             // passing through silently.
-            for needle in ["model_kind=graph(fixture)", "fixture_reply_id=1 [3]"] {
+            // `forward token=0 ms=` is the fixture's single-forward smoke
+            // breadcrumb (neo-arthur's fixture path prints it); the real-brain
+            // path generates through sys_generate and never printed it, so the
+            // needle belongs to this mode only.
+            for needle in [
+                "model_kind=graph(fixture)",
+                "fixture_reply_id=1 [3]",
+                "forward token=0 ms=",
+            ] {
                 require_serial_contains(
                     scenario,
                     observed,
