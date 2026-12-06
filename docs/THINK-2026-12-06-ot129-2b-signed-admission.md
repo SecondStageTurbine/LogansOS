@@ -263,3 +263,23 @@ what I think is J.c.'s.
 - How the loader half (S13) reports which slot booted, which the boot check needs.
 - Timing of a verification on a slow machine. A dual verify on the A8-6410 is not measured; it runs once per
   install and once per boot, so it matters only if it is seconds.
+
+## 11. Decided (the PM, 2026-12-06), and the order of work
+
+The PM answered section 9 the same day. These are decisions now, not recommendations:
+
+1. **The verifier runs in the kernel.** 2b.0 measures the kernel-target build, size and stack first; the size
+   budget is set from that measurement.
+2. **The admission rule is a new ledger row**: nothing is placed, selected or marked good unless both signatures
+   verify under the trusted root, and no floor is ever lowered. It adds a guarantee and relaxes none. Its guard
+   ships in the build that first enforces it, 2b.3, and the row goes into the ledger's due consolidation.
+3. **The curve25519-dalek serial pin is global**, TLS's X25519 included.
+4. **S14 is unassigned.** It belongs with OT-51 and the update system. **2b.4 is blocked on it**, and on OT-51
+   slice 1 and S13.
+5. **The installer's BLAKE3 pin stays** beside the signatures.
+6. **The production root key ceremony goes to J.c. when 2b.4 comes up.**
+
+**Order of work (the PM, 2026-12-06): rung 1, hybrid TLS, is built before any of this.** Nothing in this note is
+built yet. Sections 4, 5 and 6 (the anti-rollback state, the serial pin, `Secret`'s fill-in-place constructor) stay
+here as the plan for 2b.0 to 2b.3. Dexter reads this design as relay 597; its findings are folded in here before
+2b.0 starts.
