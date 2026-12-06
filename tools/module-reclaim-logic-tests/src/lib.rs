@@ -253,7 +253,7 @@ mod tests {
                 "no whole page lost"
             );
             let zb = zone_base(span.start, MAX);
-            assert!(zb <= span.start && zb % gib == 0);
+            assert!(zb <= span.start && zb.is_multiple_of(gib));
             let mut pages = 0u64;
             for (addr, order) in blocks(span, MAX) {
                 let size = PAGE << order;
@@ -263,7 +263,7 @@ mod tests {
             }
             assert_eq!(pages, span.pages());
             let legacy_trimmed = (span.start + gib - 1) & !(gib - 1);
-            if span.end - span.start < gib && span.start % gib != 0 {
+            if span.end - span.start < gib && !span.start.is_multiple_of(gib) {
                 assert!(legacy_trimmed >= span.end, "the old trim would assert");
             }
         }
