@@ -237,3 +237,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.compiler_builtins]
 opt-level = 3
+# A1b relay 668: the same for the WM's own frames. Unoptimized, its session
+# loop alone holds ~49 KiB of the 64 KiB userland stack (`run` 28.5 KiB,
+# `arthur_session_turns` 12.7 KiB, `apps::turns` 7.2 KiB), so a client ending
+# in a login session (end -> fall_back -> switch -> repaint -> a font parse,
+# ~16 KiB more) faulted at the guard page. opt-level 1 cuts the loop to ~19 KiB
+# without touching the kernel's stack size.
+[profile.dev.package.neo-init]
+opt-level = 1
