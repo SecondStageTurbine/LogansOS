@@ -429,6 +429,24 @@ impl GdnLayerConfig {
         }
         checked_mul(self.conv_dim(), self.conv_kernel_size - 1)
     }
+    /// OT-128: the recurrent and causal-conv state sizes with every product
+    /// and sum checked (relay 658: a reserve prepared from a file's tables
+    /// must not trust its shapes). `Shape` on overflow or a kernel size <= 1.
+    pub fn checked_state_sizes(&self) -> Result<(usize, usize), GdnError> {
+        let state = checked_mul(
+            checked_mul(self.num_v_heads, self.head_k_dim)?,
+            self.head_v_dim,
+        )?;
+        if self.conv_kernel_size <= 1 {
+            return Err(GdnError::Shape);
+        }
+        let key = checked_mul(self.num_k_heads, self.head_k_dim)?;
+        let value = checked_mul(self.num_v_heads, self.head_v_dim)?;
+        let conv_dim = checked_mul(key, 2)?
+            .checked_add(value)
+            .ok_or(GdnError::Shape)?;
+        Ok((state, checked_mul(conv_dim, self.conv_kernel_size - 1)?))
+    }
 }
 
 #[allow(dead_code)]

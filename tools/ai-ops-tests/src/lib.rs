@@ -626,6 +626,77 @@ mod tests {
         );
     }
 
+    /// OT-128: the GDN-reserve KAT fixture the kernel `gdn_reserve` scenario
+    /// loads passes the kernel's own validation, derives its config and
+    /// resolves its schedule: attention, then two GDN layers (refs 0, 1, 2).
+    #[test]
+    fn gdn_reserve_kat_fixture_validates_derives_and_schedules() {
+        let bytes: &[u8] = include_bytes!("../../../kernel/src/ai/fixtures/gdn_reserve_kat.neom");
+        let model = super::model_logic::validate_neom(bytes).expect("fixture validates");
+        let config = derive_model_config(bytes, &model)
+            .expect("fixture config derives")
+            .expect("fixture has a config block");
+        assert_eq!(config.hidden_size, 128);
+        assert_eq!(config.intermediate_size, 64);
+        assert_eq!(config.layer_count, 3);
+        assert_eq!(config.vocab, 16);
+        let schedule =
+            super::model_logic::resolve_schedule(bytes, &model.header, config.layer_count)
+                .expect("fixture schedule resolves");
+        let entries: Vec<_> = schedule
+            .layers
+            .iter()
+            .map(|e| (e.kind, e.config_ref))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (super::model_logic::LayerKind::Qwen2AttentionFFN, 0),
+                (super::model_logic::LayerKind::GatedDeltaNetLinear, 1),
+                (super::model_logic::LayerKind::GatedDeltaNetLinear, 2),
+            ]
+        );
+    }
+
+    /// OT-128 (relay 658): the reserve's checked sizes equal the unchecked
+    /// formulas where those don't overflow, and refuse where they would.
+    #[test]
+    fn gdn_checked_state_sizes_match_and_refuse_overflow() {
+        let config = super::ops::gdn::GdnLayerConfig {
+            hidden_size: 1024,
+            num_k_heads: 16,
+            num_v_heads: 16,
+            head_k_dim: 128,
+            head_v_dim: 128,
+            conv_kernel_size: 4,
+            rms_norm_eps: 1e-6,
+        };
+        assert_eq!(
+            config.checked_state_sizes().expect("Qwen3.5-0.8B geometry"),
+            (
+                config.state_size(),
+                config.conv_state_size().expect("conv size")
+            )
+        );
+        // 0.8B: 1 MiB of recurrent state and ~72 KiB of conv state per layer.
+        assert_eq!(config.checked_state_sizes().unwrap(), (262_144, 18_432));
+        let huge = super::ops::gdn::GdnLayerConfig {
+            num_v_heads: usize::MAX / 2,
+            ..config
+        };
+        assert!(huge.checked_state_sizes().is_err());
+        let conv_overflow = super::ops::gdn::GdnLayerConfig {
+            num_k_heads: usize::MAX / 128,
+            ..config
+        };
+        assert!(conv_overflow.checked_state_sizes().is_err());
+        let one_tap = super::ops::gdn::GdnLayerConfig {
+            conv_kernel_size: 1,
+            ..config
+        };
+        assert!(one_tap.checked_state_sizes().is_err());
+    }
+
     #[test]
     fn neom_config_qwen35_mixed_gdn_inventory_derives_values() {
         let (bytes, model) = qwen35_mixed_config_inventory();

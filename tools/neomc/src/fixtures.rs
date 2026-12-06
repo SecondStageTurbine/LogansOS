@@ -96,6 +96,168 @@ pub fn kv_persist_kat_inventory_bytes() -> crate::format::NeomResult<Vec<u8>> {
         .build()
 }
 
+/// OT-128 GDN-reserve KAT fixture: a minimal Qwen3.5-shaped **inventory** model
+/// with a v3 schedule of one Qwen2 attention layer then two gated-delta-net
+/// layers (`config_ref` 0, 1, 2, as the Qwen3.5 importer numbers them). Same
+/// attention/FFN geometry as [`kv_persist_kat_inventory_bytes`]
+/// (`hidden = 128`, `vocab = 16`, `intermediate = 64`); each GDN layer has
+/// `num_k_heads = num_v_heads = 2`, `head_k_dim = head_v_dim = 16` and a
+/// 4-tap convolution (`conv_dim = 96`). All F32, deterministic weights. The
+/// committed `kernel/src/ai/fixtures/gdn_reserve_kat.neom` is byte-oracle'd
+/// against this function; the kernel `gdn_reserve` scenario leases, resets and
+/// returns its GDN state.
+pub fn gdn_reserve_kat_inventory_bytes() -> crate::format::NeomResult<Vec<u8>> {
+    use crate::format::LayerKind;
+    use crate::writer::ScheduleEntrySpec;
+
+    const HIDDEN: u64 = 128;
+    const VOCAB: u64 = 16;
+    const INTER: u64 = 64;
+    const Q_PROJ: u64 = 128;
+    const KV_PROJ: u64 = 128;
+    const HEADS: u64 = 2;
+    const HEAD: u64 = 16;
+    const KEY: u64 = HEADS * HEAD;
+    const VALUE: u64 = HEADS * HEAD;
+    const CONV: u64 = 2 * KEY + VALUE;
+    const TAPS: u64 = 4;
+
+    let rank2 = |name: String, d0: u64, d1: u64, seed: u64| TensorSpec {
+        name,
+        dtype: Dtype::F32,
+        dims: [d0, d1, 0, 0, 0, 0, 0, 0],
+        rank: 2,
+        data: kat_weight_bytes(seed, (d0 * d1) as usize),
+    };
+    let norm = |name: String, d0: u64, seed: u64| TensorSpec {
+        name,
+        dtype: Dtype::F32,
+        dims: [d0, 0, 0, 0, 0, 0, 0, 0],
+        rank: 1,
+        data: kat_norm_bytes(seed, d0 as usize),
+    };
+    let small = |name: String, d0: u64, seed: u64| TensorSpec {
+        name,
+        dtype: Dtype::F32,
+        dims: [d0, 0, 0, 0, 0, 0, 0, 0],
+        rank: 1,
+        data: kat_weight_bytes(seed, d0 as usize),
+    };
+
+    let mut builder = NeomBuilder::new()
+        .set_layer_count(3)
+        .set_rope_theta(1_000_000.0)
+        .set_rms_norm_eps(1e-6)
+        .set_schedule_entries(vec![
+            ScheduleEntrySpec {
+                kind: LayerKind::Qwen2AttentionFFN,
+                config_ref: 0,
+            },
+            ScheduleEntrySpec {
+                kind: LayerKind::GatedDeltaNetLinear,
+                config_ref: 1,
+            },
+            ScheduleEntrySpec {
+                kind: LayerKind::GatedDeltaNetLinear,
+                config_ref: 2,
+            },
+        ])
+        .add_tensor(rank2("token_embd.weight".into(), HIDDEN, VOCAB, 0x2001))
+        .add_tensor(norm("blk.0.attn_norm.weight".into(), HIDDEN, 0x2002))
+        .add_tensor(rank2("blk.0.attn_q.weight".into(), HIDDEN, Q_PROJ, 0x2003))
+        .add_tensor(rank2("blk.0.attn_k.weight".into(), HIDDEN, KV_PROJ, 0x2004))
+        .add_tensor(rank2("blk.0.attn_v.weight".into(), HIDDEN, KV_PROJ, 0x2005))
+        .add_tensor(rank2(
+            "blk.0.attn_output.weight".into(),
+            Q_PROJ,
+            HIDDEN,
+            0x2006,
+        ));
+    for layer in 0..3u64 {
+        let seed = 0x2100 + layer * 0x100;
+        builder = builder
+            .add_tensor(norm(
+                format!("blk.{layer}.ffn_norm.weight"),
+                HIDDEN,
+                seed + 1,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.ffn_gate.weight"),
+                HIDDEN,
+                INTER,
+                seed + 2,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.ffn_up.weight"),
+                HIDDEN,
+                INTER,
+                seed + 3,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.ffn_down.weight"),
+                INTER,
+                HIDDEN,
+                seed + 4,
+            ));
+        if layer == 0 {
+            continue;
+        }
+        builder = builder
+            .add_tensor(norm(
+                format!("blk.{layer}.attn_norm.weight"),
+                HIDDEN,
+                seed + 5,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.attn_qkv.weight"),
+                HIDDEN,
+                CONV,
+                seed + 6,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.attn_gate.weight"),
+                HIDDEN,
+                VALUE,
+                seed + 7,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.ssm_beta.weight"),
+                HIDDEN,
+                HEADS,
+                seed + 8,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.ssm_alpha.weight"),
+                HIDDEN,
+                HEADS,
+                seed + 9,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.ssm_conv1d.weight"),
+                CONV,
+                TAPS,
+                seed + 10,
+            ))
+            .add_tensor(small(format!("blk.{layer}.ssm_a"), HEADS, seed + 11))
+            .add_tensor(small(format!("blk.{layer}.ssm_dt.bias"), HEADS, seed + 12))
+            .add_tensor(norm(
+                format!("blk.{layer}.ssm_norm.weight"),
+                HEAD,
+                seed + 13,
+            ))
+            .add_tensor(rank2(
+                format!("blk.{layer}.ssm_out.weight"),
+                VALUE,
+                HIDDEN,
+                seed + 14,
+            ));
+    }
+    builder
+        .add_tensor(norm("output_norm.weight".into(), HIDDEN, 0x2FF0))
+        .add_tensor(rank2("output.weight".into(), HIDDEN, VOCAB, 0x2FF1))
+        .build()
+}
+
 /// Generate the valid MLP fixture and all negative fixtures into `output_dir`.
 /// Returns a map of fixture name -> path.
 pub fn generate_all(
