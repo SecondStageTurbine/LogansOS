@@ -1,7 +1,11 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# NOTE: OT-128 M1, models larger than 2 GiB (revision 3)
+# NOTE: OT-128 M1, models larger than 2 GiB (revision 4)
 
-Revision 3 answers Jarvis's re-read (relay 609, `Plans/RETURN-2026-12-06-m1-design-recheck-jarvis.md`). It closed
+Revision 4 answers Jarvis's third read (relay 610, `Plans/RETURN-2026-12-06-m1-design-recheck2-jarvis.md`), which
+closed everything except two narrow items, marked **(r4)**: the floor-breach cleanup (F1) and the concurrency test's
+funding (F2).
+
+Revision 3 answered Jarvis's re-read (relay 609, `Plans/RETURN-2026-12-06-m1-design-recheck-jarvis.md`). It closed
 the file length and version, the kill-switch, the pitfall classes, the QEMU gate and the atomic-claim rule. Three items
 were left open: the floor's shape and the transaction's preparation, the concurrency control's barrier, and what raising
 `MAX_ORDER` touches. Their answers are marked **(r3)** below.
@@ -94,8 +98,14 @@ of the whole file that `read_model_file` builds (`kernel/src/arch/x86_64/syscall
   steps, independent of fragmentation.
   - Tails are **not** returned inside the hold. They stay owned by the load (counted against it, which only makes the
     floor check stricter) and are freed after the lock, in batches, through the ordinary coalescing free.
-  - **Rollback is the same:** `claim` reports how many blocks it took before the refusal, and the loader frees those
-    after the lock. Admission's atomicity needs only the claim to be atomic; freeing what was claimed can take several
+  - **Rollback is the same:** `claim` reports how many blocks it holds at the refusal, and the loader frees those
+    after the lock.
+  - **(r4) The block that breaches the floor is one of them (F1).** When a claim's block (possibly split from a larger
+    one) would leave the floor short, it stays claimed and is counted in the cleanup, never pushed back raw inside the
+    hold. The loader's after-the-lock free coalesces it with its split halves, so an order-16 block split for an
+    order-15 claim comes back as order 16. Jarvis's input (`free[16] = 1`, one order-15 claim, floor order 16 count 1)
+    is host test `a_floor_breach_returns_the_split_block_whole`: `supply(16)` is restored. With the old raw push it
+    fails. Admission's atomicity needs only the claim to be atomic; freeing what was claimed can take several
     holds.
   - The QEMU scenario measures the worst hold (TSC, adversarial fragmentation, 4096 tensors) and the PR records it.
   - Jarvis's rollback discriminator (`Pool { free: [2, 0, 1] }`, tensors `[4, 2]`) is a host test
@@ -117,6 +127,11 @@ of the whole file that `read_model_file` builds (`kernel/src/arch/x86_64/syscall
     reports the shortfall, as a full arena does today. It never takes the floor's blocks for anything else.
   - A small page margin for page tables and drivers sits beside it, in pages.
   - The values and their derivation go in the PR, measured on a booted product image.
+  - **(r4) What the floor promises, and what it doesn't.** It is an **admission invariant**: a model load is admitted
+    only if, at its claim, the floor's blocks remain. Ordinary allocations (page tables, other tensors, drivers) don't
+    check it, today or after M1, so they may later spend it, as they may spend any free memory. It reserves headroom
+    *against the model load*; it doesn't fence memory from the rest of the kernel. Fencing it from every allocator is
+    not part of M1.
 - **(r3) The heap working set is allocated, not just checked.** The heap is a separate, already-committed pool. At
   admission the load allocates the KV cache and its fixed buffers fallibly (`try_reserve`) and holds them in the decode
   state, before any block is claimed. A model whose working set doesn't fit is refused there, and two loads can't both
@@ -173,20 +188,28 @@ run where the 0.5B's logits match with the feature on and off.
   - Refusals leave the baseline unchanged: over the floor, a forced fragmentation, an injected read failure halfway,
     and a file truncated through a second handle mid-load (the commit check).
   - A control build with an off-by-one-page read offset must fail the byte comparison.
-- **(r3) The concurrency discriminator (point 2), with its barrier in the window.** A test feature gives the loader
-  a pause point **between its budget observation and its claim**:
-  - in the control build, which observes in one hold and claims in another, both loads and an ordinary allocation are
-    released together at the barrier;
+- **(r4) The concurrency discriminator (point 2), in two separately funded phases.** A test feature gives the
+  loader a pause point **between its budget observation and its claim**:
+  - in the control build, which observes in one hold and claims in another, the participants are released together at
+    the barrier;
   - in the real build, observation and claim are one hold, so the barrier sits just before it, never inside it (no
     thread waits on another while holding the IRQ-off allocator lock).
 
-  Setup: two loads each needing 65,536 frames, 131,072 free, and a floor of one order-16 block.
-  - **The control must fail deterministically:** both admitted, floor breached.
-  - **The real build must admit one and refuse the other**, keeping the floor, and the refused load must leave no
-    frames, tensors or model.
+  **Phase 1, two loads (the race itself).** Pool: two free order-16 blocks and nothing else. Floor: one order-16 block.
+  Two loads each need one order-16 block (65,536 frames).
+  - **Control:** both admitted and the floor breached, deterministically.
+  - **Real:** exactly one admitted, the floor intact, and the refused load leaves no frames, tensors or model.
 
-  The pure model is host test `observe_then_claim_breaches_the_floor_and_one_hold_does_not`: the split version
-  admits both and breaches the floor, while the single hold admits one.
+  This is host test `observe_then_claim_breaches_the_floor_and_one_hold_does_not`.
+
+  **Phase 2, an ordinary allocation beside the loads (F2).** Pool: two free order-16 blocks plus one free order-0 page,
+  funded separately for the ordinary consumer, so its one-page allocation is served from that page without splitting a
+  load's block. Same loads, same floor, all three released together.
+  - **Real:** exactly one load admitted, the floor intact, and the ordinary allocation succeeds from its page.
+  - **Control:** both loads admitted and the floor breached, and the ordinary allocation succeeds.
+
+  An ordinary allocation that lands on the floor's block isn't a failure of either build: the floor is an admission
+  invariant only (above), and phase 2's funding keeps that case out of its required outcomes.
 - **Acceptance (Zenbook, 32 GB):** load a 7B Q8_0 `.neom` from the stick and run M0's parity prompts. That's the
   milestone, not the merge bar.
 - **Review:** it changes the frame allocator, so it is full-alone, with the memory-core reviewer (GPT-6.1-Sol, high).
