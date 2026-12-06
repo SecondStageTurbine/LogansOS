@@ -303,3 +303,116 @@ The PM answered section 9; Jarvis reads this design as relay 601.
 
 Rung 1.1 was built the same day (`Plans/RETURN-2026-12-06-seat-q-pq-1-1-tls-policy.md`). Rung 1.2 waits for relay
 601 and for the group's specification text (section 11, item 3).
+
+## 13. Changes after the design read (relay 601, Jarvis, 2026-12-06)
+
+Jarvis read the plan at `394088b2c` (`Plans/RETURN-2026-12-06-pq1-design-jarvis.md`). The byte layout and the
+oracle design passed; he read the layout in the specification's raw text, which I could not fetch. Five points
+failed as a build specification. All five are accepted. **Where this section and sections 4 to 6 differ, this
+section is the specification.**
+
+**The layout is now confirmed from the specification, by him, not by me.** He fetched
+`draft-ietf-tls-ecdhe-mlkem-05` raw (SHA-256 `56e71ec9ebb07d649ba7b9af17b9386156f273de93dcdeb6f27bd534c2aca3c2`),
+§§4.1 to 4.3: client share = encapsulation key then X25519 key, 1216 bytes; server share = ciphertext then X25519
+key, 1120 bytes; the secret given to TLS = ML-KEM secret then X25519 secret, 64 bytes, with no length prefix, hash
+or XOR inside it. The TLS group number is `0x11ec`. **`pq-core`'s registry identifier `0x0302` is ours and never
+goes on the TLS wire.** He reports the draft has been published as an RFC; I have not seen it, so the oracle pins
+the draft revision and hash above until the raw file is committed under `third_party/`.
+
+### 13.1 X25519's validity checks are ours (point 1)
+
+The provider's X25519 checks only that the peer's share is 32 bytes (`rustls-rustcrypto` 0.0.2-alpha,
+`src/kx.rs:29`). A share of 32 zero bytes gives an all-zero X25519 secret, which silently removes the classical
+half; the specification requires that to be refused. So the composition does not delegate this:
+
+- after the X25519 operation and **before** concatenation, the 32-byte X25519 secret is compared with zero **in
+  constant time** and the handshake fails if it is zero;
+- on both sides (client `complete`, server `start_and_complete`) **and** in the hook that completes the classical
+  share alone (`complete_hybrid_component`);
+- the check is on the X25519 half, not on the 64 bytes together, since the ML-KEM half is not zero;
+- negatives, exactly: a server share `valid ciphertext ‖ 00×32`, a client share `valid encapsulation key ‖ 00×32`,
+  and the classical-only completion with `00×32`. A mutation that swaps the two halves must also fail the oracle.
+
+### 13.2 Every random draw can fail, and none panics (point 5)
+
+The provider's X25519 key generation draws through `rand_core` 0.6's `OsRng`, which **panics** if the random source
+fails (`x25519-dalek` 2.0.1 `src/x25519.rs:94`; `rand_core` 0.6.4 `src/os.rs:61`). So the hybrid group cannot reuse
+the provider's X25519 `start`. Instead:
+
+- the group draws the X25519 private key itself, through the same fallible `Entropy` the ML-KEM seed uses, and
+  calls `x25519-dalek` for the arithmetic (already in the lockfile; a direct dependency of `libneo` behind
+  `tls-hybrid`). No primitive is written here;
+- the four draws are: the client's ML-KEM seed, the client's X25519 key, the server's X25519 key, and the server's
+  encapsulation randomness. **Each has a test that fails that draw and only that draw**, and asserts an error
+  result: no panic, no retry, no reuse of an earlier key, no fixed key, no weaker group;
+- **with `tls-hybrid` on, the standalone X25519 group offered for browsing is this fallible one too**, with the
+  zero check. With the feature off, the provider's X25519 is unchanged, panic included: that is today's behaviour
+  and the kill-switch keeps it. It is named in the RETURN as a known defect of the classical path.
+
+### 13.3 Exactly what is sent, per feature and profile (point 2)
+
+| `tls-hybrid` | Profile | Groups offered (`supported_groups`, in order) | Key shares sent | Versions |
+|---|---|---|---|---|
+| off | Browsing | X25519, P-256, P-384 | X25519 | as the record layer allows |
+| off | Strict | **none: `PolicyError::StrictUnavailable`, returned before any connection object exists** | none | none |
+| on | Browsing | X25519MLKEM768, X25519, P-256, P-384 | X25519MLKEM768 **and** X25519. rustls adds the classical share itself (`src/client/hs.rs:301-305`) because X25519 is also configured; it reuses the hybrid's X25519 key. | as the record layer allows |
+| on | Strict | X25519MLKEM768 only | X25519MLKEM768 only: no classical group is configured, so rustls adds no second share | 1.3 only |
+
+- **The "same hello as before" promise is for Browsing with the feature off, and only that.** Rung 1.1 built it so
+  (strict refuses), and the plan's earlier "both profiles' classical behaviour" was wrong.
+- **Tests, added to 1.2:** this whole matrix, read from the ClientHello; a TLS-1.2-only server and a server that
+  answers with a HelloRetryRequest for a classical group, both under Strict, each refused; **a count of connection
+  attempts after an induced failure (malformed share, bad Finished, certificate error, timeout, random-source
+  failure): one, with no second ClientHello**; early data off under Strict; a resumed session under Strict does a
+  fresh hybrid exchange.
+
+### 13.4 The seam owns suites too (point 3)
+
+The plan's "the suite list is a parameter set by the caller" let a caller pick suites without naming one. As
+built in 1.1, a caller passes only a **record-layer capability**, `RecordLayer::Kernel` or
+`RecordLayer::UserSpace`, and `tls_policy` maps it to suites and versions. A caller cannot pass a suite, a group
+or a version. Still to add:
+
+- an empty intersection of the record layer's suites and the profile's floor is an error, not an empty offer;
+- the source guard gets **a seeded negative control for each thing it forbids** (a provider built in place, a
+  group or suite assignment, a version list, a verifier, a clock): each is planted in a copy of the source and the
+  guard must fail on it. This is added to 1.1's test with this revision;
+- the test server in `libneo::tls` builds from the seam as well (done in 1.1).
+
+### 13.5 The ClientHello comparison is of the bytes (point 4 of the read)
+
+Rung 1.1's first test compared fields and dropped the random ones. Jarvis showed a byte comparison is feasible,
+and it is the stronger test, so 1.1's test is rebuilt:
+
+- the random source is fixed for the whole capture: rustls takes its random, session id and extension-order seed
+  from the provider's `secure_random`, and X25519's key comes from a separate draw, so **both** are replaced, the
+  second by a test-only group that injects the private key and uses the real X25519 arithmetic;
+- the hook for this is an internal function of `tls_policy` that takes the base provider as an argument. It is not
+  exported from `libneo`; the test crate reaches it because it compiles the module by path. No deterministic
+  random source exists in any product build;
+- the baseline is **committed bytes**, captured from the frozen copy of the old code, so the new code can't
+  produce both sides. The test asserts three things: two captures of the old code agree with each other; the old
+  code equals the committed bytes; the new code equals the committed bytes. Nothing is masked;
+- dependency and feature identity is a separate test (the rung 0b tripwire), since equal hellos can't show it.
+
+### 13.6 The independent peer (point 5 of the read)
+
+A passive capture of someone else's handshake can't complete a new one: the ciphertext is for another key and the
+transcript is bound to other bytes. So:
+
+- **A pinned OpenSSL 3.5 build** (exact version and source hash recorded) is used **only to make fixtures**. The
+  gate's hosts have 3.0.13 and are not changed.
+- **Client fixture:** our client, with a recorded test-only random stream, handshakes with `openssl s_server
+  -tls1_3 -groups X25519MLKEM768` over a fixture certificate valid at the fixed clock. Every byte both ways is
+  recorded. **The gate replays it:** the same random stream gives the same ClientHello, the server's recorded
+  flights are fed in, and our client must verify the certificate and the Finished and decrypt the recorded
+  application data. A second replay with one byte of our key share changed must fail.
+- **Server fixture:** the same in the other direction, `openssl s_client` against our test server with a recorded
+  random stream, replayed into our server.
+- **Acceptance:** rung 1.3 is not cleared, and 1.4 not entered, without both recorded exchanges. A developer
+  without the 3.5 build sees the live test skipped with a notice; the replay tests never skip.
+- Whether OpenSSL 3.5 can be built in this seat's container is not yet tried.
+
+### 13.7 Order
+
+1.1's test is rebuilt to 13.5 now. 1.2 follows 13.1 to 13.4. Nothing else in sections 1 to 12 changes.
