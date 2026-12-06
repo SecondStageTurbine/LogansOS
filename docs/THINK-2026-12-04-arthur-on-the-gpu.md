@@ -305,8 +305,58 @@ On paper the Panther Lake NPU has high int8 throughput (see §5 for the stated f
 3. **C3: lm_head on the last prompt token only** (already the `fixed` path in the bench; check it is what the kernel
    ships), and the non-matvec serial work in parallel where it is big enough to pay.
 
-**Testing:** all host KATs for bytes. QEMU's TCG implements AVX2; whether it implements AVX-VNNI is a trap to check
-(if not, the AVX2 form runs under QEMU and the VNNI form is covered by the host KAT and the Zenbook ride-along).
+**C1 byte identity, the argument.** The C1 code carries the same text (`mod vnni`'s doc comment in
+`kernel/src/ai/ops/qk_matmul.rs`, PR #183), and relay 567 (Jarvis) passed the shape argument as item 2. The argument
+has four parts.
+
+*Today's computation.* For one output (activation row *r*, weight row *c*) the per-column path
+(`vec_dot_block_q8_0_q8_0`, scalar and AVX2 alike) does, block by block in block order, starting from `sum = +0.0`:
+
+```text
+dot_b = Σ over the block's 32 lanes of (w as i8 as i32) * (a as i32)     an exact i32
+d_b   = f16_to_f32(w.scale) * a.d                                         one f32 multiply
+sum   = sum + d_b * (dot_b as f32)                                        one f32 multiply, then one f32 add
+```
+
+*1. `vpdpbusd` is unsigned × signed, so the weights are biased and corrected.* `vpdpbusd` multiplies an unsigned byte by
+a signed byte, adds four adjacent products and adds that to an i32 lane, wrapping without saturation. The weight bytes
+are signed, so the kernel flips their top bit: `w ^ 0x80` read as unsigned is `w + 128`, in 0..=255. Then
+`Σ (w + 128)·a − 128·Σ a = Σ w·a`. The correction `128·Σ a` comes from one more `vpdpbusd` with an all-ones unsigned
+operand (giving `Σ a` per four lanes), shifted left by 7. This holds for every byte value, `−128` included, so it doesn't
+rely on the quantizer never producing `−128`. A host test checks the identity on all 65,536 (w, a) pairs.
+
+*2. Bounds on every intermediate, none near i32's limits.*
+
+| Intermediate | Range | Why |
+|---|---|---|
+| a `vpdpbusd` lane, biased weights (4 products) | −130,560 … 129,540 | 4 × 255 × (−128) and 4 × 255 × 127 |
+| a correction lane, `Σ a` over 4 lanes, ×128 | −65,536 … 65,024 | 4 × (−128) × 128 and 4 × 127 × 128 |
+| a corrected lane, `Σ w·a` over 4 lanes | −65,024 … 65,536 | 4 × (−128) × 127 and 4 × (−128) × (−128) |
+| one block's dot after the two `vphaddd` stages and the half-add (32 products) | −520,192 … 524,288 | 32 × (−128) × 127 and 32 × (−128) × (−128) = 32 × 128 × 128 |
+
+Every value fits in i32 with orders of magnitude to spare, so the wrapping `vpdpbusd` never wraps. Every block dot's
+magnitude is at most 524,288 < 2^24, so `dot_b as f32` (`cvtdq2ps` here, `as f32` today) is exact: nothing rounds.
+
+*3. The integer accumulator resets every block.* Each block's `vpdpbusd` starts from a zero vector, so no integer
+carries from one block to the next; the bounds above are per block and don't grow with the row length. The block's
+corrected dot is reduced to one i32 per output, converted to f32 once, scaled and added to the f32 running sum. Only
+that f32 sum carries across blocks, as it does today.
+
+*4. The f32 operations are today's, in today's order.* `f16_to_f32` is exact for every input; the vector form is an
+integer bit rearrangement with one exact subtraction for subnormals, checked against the scalar conversion on all
+65,536 inputs. Then, per output lane: `d_b = f16_to_f32(scale) * a.d` (one `mulps`), `d_b * (dot_b as f32)` (one
+`mulps`), and `sum + that` (one `addps`). These are single IEEE-754 binary32 operations, rounded to nearest-even, with
+no fused multiply-add, the same operands in the same order. Each SSE lane is one output with its own running sum,
+starting from `+0.0`, so every output sees exactly today's sequence of roundings. Columns that don't fill a tile of
+four use the per-column AVX2 dot itself.
+
+The host KATs check the result: tiled vs scalar bytes over every model shape (0.5B to 7B, the 0.5B lm_head), 200
+randomized shapes with edge scales, more than four rows, and `−128` activation bytes. The boot self-check repeats a
+small case on the running machine and latches the kernel off for good on a mismatch.
+
+**Testing:** all host KATs for bytes. QEMU's TCG implements AVX2 but **not AVX-VNNI**: QEMU 10.2.3, the gate's
+version, leaves it out of `TCG_7_1_EAX_FEATURES` (`target/i386/cpu.c:1024`), so the gate's guest reports `vnni=no`
+and runs the fallback. The VNNI form is covered by the host KATs (run on an AVX-VNNI host) and the Zenbook ride-along.
 
 ### 2.7 On a capable machine (J.c., 2026-12-04: the real target)
 
@@ -582,7 +632,7 @@ not compiled) plus, where it runs on silicon, a runtime switch. "Off" is proven 
 |---|---|---|---|
 | C0 | feature `arthur-perf-probe` off | the product image, unchanged | product build hash/size check, as the timing image did |
 | M0 | per-candidate import features off | today's single-model image | product build check; a variant's forward graph is selected by the model's metadata, and the shipped model's graph is untouched (its logit KAT unchanged) |
-| C1 | feature `phase9-vnni-matmul` off, or runtime `Q8_0_VNNI_ENABLE` false | today's per-column AVX2/scalar Q8_0 matmul | host KAT: off-path vs scalar bytes; **and** on-path vs scalar bytes over every model shape (the on-state is also byte-identical, so off ≡ on ≡ today) |
+| C1 | feature `phase9-vnni-matmul` off, or the runtime switch off (`set_q8_0_vnni_enabled(false)`; a failed boot self-check latches it off for good) | today's per-column AVX2/scalar Q8_0 matmul | host KAT: off-path vs scalar bytes; **and** on-path vs scalar bytes over every model shape (the on-state is also byte-identical, so off ≡ on ≡ today) |
 | C2 | feature off: prompts go through `advance` one token at a time | today's token-at-a-time prefill | host KAT and QEMU scenario: logits **and** every layer's KV bytes equal for every KAT prompt, batched vs token-at-a-time |
 | C3 | the new model file absent | today's model, today's pins | boot reply and logit KAT unchanged |
 | C3b | feature off: one model, no preemption | today's generate loop | each model's tokens identical to running alone; the off build's scheduler unchanged (product build check) |
@@ -594,7 +644,7 @@ not compiled) plus, where it runs on silicon, a runtime switch. "Off" is proven 
 |---|---|---|---|---|
 | **C0** | **Measurement probe, rides the next Zenbook run.** Default-off feature, not buildable into the product image. Prints: streaming read GB/s at 1, 4, 8, 16 threads and per core type; the `vpdpbusd` peak per core type; Arthur's Q8_0 per-piece split (`lm= mv= sw= at=`) at prompt lengths 30 and 512. Failure-mode/discriminator table per the blind-hardware rule. | Line format, in a QEMU scenario | quick | contained code (GPT-6-Luna, high) |
 | **M0 (speed half)** | **Per-candidate speed, owned here (the task half is Seat L's).** Candidates agreed with Seat L through the PM (today's list: Qwen2.5-1.5B/7B, Qwen3.5-2B/4B, Qwen3-4B-Instruct-2507/8B, Phi-4-mini). For each: host-harness top-1 parity against llama.cpp (`tools/quant-drift-tests`), the importer and any forward-graph variant it needs (dense Qwen3's per-head q/k norm; Qwen3.5's hybrid at 2B/4B, run today at 0.8B; Phi-4-mini's architecture), then ms/token and prefill at 30 and 2,000 prompt tokens on the host and on the Zenbook (the same run as C0). Each variant is its own small PR. | llama.cpp top-1 parity (bar A) per candidate; the timing line format in QEMU | quick per variant; full-alone if the forward graph's core changes | contained code |
-| **C1** | Tiled Q8_0 matvec (AVX-VNNI first; AVX2 and SSE4.1 forms later), exact f16 scales, rows in parallel, each row's sum in today's order. The byte-identity proof (integer accumulation and its overflow bounds, the exact scale conversion, the f32 operation order) is written out in the C1 PR and in `mod vnni`'s doc comment. | **Byte equality** with today's dot: host KAT over random and edge blocks, all 65,536 f16 scales, every shape Arthur uses; QEMU scenario on the real model logits | quick (full-alone if `par_matmul` changes) | contained code |
+| **C1** | Tiled Q8_0 matvec (AVX-VNNI first; AVX2 and SSE4.1 forms later), exact f16 scales, rows in parallel, each row's sum in today's order. The byte-identity argument (the biased `vpdpbusd` and its correction, the bounds on every intermediate, the per-block reset, the f32 operation order) is in §2.6, and the same text is in `mod vnni`'s doc comment. | **Byte equality** with today's dot: host KAT over random and edge blocks, all 65,536 f16 scales, every shape Arthur uses; QEMU scenario on the real model logits | quick (full-alone if `par_matmul` changes) | contained code |
 | **C2** | Batched prefill: the prompt as a matrix through each layer; causal attention per position in decode order. | **Logits and KV bytes** equal token-at-a-time, for every prompt in the KAT | full-alone if it touches the fork-join core | SMP/memory-core reviewer (GPT-6.1-Sol, high) if `par_matmul` changes |
 | **C3** | Model scale-up, with Seat L's choice: import, pins, untied output, NeoFS large-file KAT, KV budget. | quant-drift bars A and B on the new model; the boot reply | full | contained code |
 | **C3b** | Two resident models with token-boundary preemption: the quick-reply model interleaves into a long generation. | Each model's tokens byte-identical to running alone; quick-reply latency under load measured | full-alone (scheduler) | SMP/scheduler cross-family (GPT-6.1-Sol, high) |
