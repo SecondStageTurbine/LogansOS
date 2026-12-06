@@ -62,6 +62,12 @@ These are still allocated per call from the heap, and stay infallible unless a l
 - **an unquantized output projection's copies**: `tensor_to_ops_rhs` holds the raw f32 matrix and a transposed copy
   (`qwen_inventory.rs:1342`-`:1346`). That isn't bounded by the small scratch formula.
 
+**Why the GDN state isn't reserved too, for now.** It exists only on the OT-16 walker's Qwen3.5 path
+(`ot16-graph-walker`). M1's models are Qwen2-shaped (the 0.5B on the product image and the 7B target), whose decode
+has no GDN state, so reserving it would add lease plumbing for a path M1 doesn't ship. A Qwen3.5 decode still
+allocates its 19.3 MiB infallibly per call, with 96.7 MiB of its tier left after the KV reserve. Reserving it goes
+in the rung that brings a Qwen3.5 model to the streamed load: the `GdnStateSet` joins the same lease.
+
 So the reserve makes "one decode has its KV" a guarantee. It does not make "admitted means can decode" unconditional:
 other heap users can still take the margin, and the items above are still allocated per call. Reserving or bounding
 them is a later rung.
