@@ -1713,6 +1713,14 @@ fn arthur_permission(
         data,
         Some(PERMISSION1),
     )?;
+    // Lost keys (2026-12-06): no present blit ran long with interrupts off
+    // (`atrium::buffer` logs one past 100 M TSC cycles).
+    absent(
+        scenario,
+        &first,
+        "atrium present long",
+        "a present's blit stays short (it runs at IF=0)",
+    )?;
     const NOTES: &str = "action=read path=/neofs/notes.txt";
     const TODO: &str = "action=read path=/neofs/todo.txt";
     let notes = |what: &str| format!("{what} {NOTES}");
@@ -2087,6 +2095,12 @@ fn arthur_permission(
         boot_disk,
         data,
         Some(PERMISSION2),
+    )?;
+    absent(
+        scenario,
+        &second,
+        "atrium present long",
+        "a present's blit stays short (it runs at IF=0)",
     )?;
     require_serial_sequence(
         scenario,
