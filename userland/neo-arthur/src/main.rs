@@ -113,7 +113,6 @@ use libneo::action::{
 use libneo::action::{ActionSyscalls, TcpRights};
 #[cfg(any(feature = "arthur-grants", feature = "agentic-actions-a3"))]
 use libneo::process_rights;
-use libneo::sys_exit;
 #[cfg(feature = "arthur-compositor")]
 use libneo::sys_sysstat;
 #[cfg(any(
@@ -525,6 +524,14 @@ const BPE_MERGES: &[BpeMergeEntry<'static>] = &[
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     sys_exit(run())
+}
+
+/// Every exit of Arthur's: the log line he had begun reaches the console
+/// first ([`stage_b_log_flush`]), then `libneo::sys_exit`.
+fn sys_exit(code: i32) -> ! {
+    #[cfg(feature = "arthur-real-brain-boot")]
+    stage_b_log_flush();
+    libneo::sys_exit(code)
 }
 
 #[cfg_attr(feature = "arthur-compositor", allow(unreachable_code))]
@@ -1846,7 +1853,7 @@ fn lock_probe_forever(surface: &mut showcase_surface::ArthurSurface) -> ! {
     let mut n = 1usize;
     loop {
         if surface.lock_probe(n).is_err() {
-            libneo::sys_exit(48);
+            sys_exit(48);
         }
         if n <= 3 {
             stage_b_log_bytes(b"DESKTOP arthur lock probe committed picture=");
@@ -2158,6 +2165,23 @@ fn stage_b_log_bytes(bytes: &[u8]) {
     // SAFETY: `busy` is held (above): nothing else touches the line.
     let line = unsafe { &mut *LOG_LINE.line.get() };
     line.push(bytes, |out| {
+        let _ = libneo::sys_write(1, out.as_ptr(), out.len());
+    });
+    LOG_LINE.busy.store(false, Ordering::Release);
+}
+
+/// Write the line in progress, unended, if there is one (before an exit).
+/// Skipped if a log write is under way (a panic inside one): its bytes are
+/// that write's to finish, never to be raced.
+#[cfg(feature = "arthur-real-brain-boot")]
+fn stage_b_log_flush() {
+    use core::sync::atomic::Ordering;
+    if LOG_LINE.busy.swap(true, Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `busy` is held (above): nothing else touches the line.
+    let line = unsafe { &mut *LOG_LINE.line.get() };
+    line.flush(|out| {
         let _ = libneo::sys_write(1, out.as_ptr(), out.len());
     });
     LOG_LINE.busy.store(false, Ordering::Release);

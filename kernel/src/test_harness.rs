@@ -5179,6 +5179,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init"
         );
         let exit_code = _ipc_smoke();
+        // Lost keys (2026-12-06): every key press the USB keyboard decoded,
+        // for the oracle to compare with the keys xtask sent.
+        #[cfg(feature = "usb-hid")]
+        serial_println!(
+            "hid-keyboard: key presses={}",
+            crate::drivers::usb::hid_keyboard::key_presses()
+        );
         if exit_code == 0 {
             pass("login=ok session=neo_init_wm gate=userland exit=0");
         }

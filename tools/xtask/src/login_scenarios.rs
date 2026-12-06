@@ -741,6 +741,35 @@ fn boot(
     Ok(observed)
 }
 
+/// Lost keys (2026-12-06): the guest decoded as many key presses as the
+/// harness sent (`hid-keyboard: key presses=N` from the kernel at the end of
+/// the session, `XTASK hmp keys_sent=N` from xtask when the script closes).
+fn keys_all_arrived(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let serial = read_serial(observed)?;
+    let decoded = last_number_after(&serial, "hid-keyboard: key presses=");
+    let sent = last_number_after(&serial, crate::HMP_KEYS_SENT_LINE);
+    match (sent, decoded) {
+        (Some(sent), Some(decoded)) if sent == decoded => Ok(()),
+        (sent, decoded) => Err(format!(
+            "`{}` keys lost: xtask sent {} key(s), the guest decoded {} press(es); serial={}",
+            scenario.name,
+            sent.map_or("?".into(), |n| n.to_string()),
+            decoded.map_or("?".into(), |n| n.to_string()),
+            observed.serial_log.display()
+        )),
+    }
+}
+
+/// The number after the last `prefix` in `text`.
+fn last_number_after(text: &str, prefix: &str) -> Option<u64> {
+    let at = text.rfind(prefix)? + prefix.len();
+    let digits: String = text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 fn absent(
     scenario: TestScenario,
     observed: &ObservedTest,
@@ -1953,9 +1982,12 @@ fn arthur_permission(
         "PERMISSION picker",
         "a recorded grant must not prompt again",
     )?;
-    // Lost keys (2026-12-06): no pump found every report slot used (the
-    // device had nowhere to put a key; past QEMU's own queue, keys were lost).
+    // Lost keys (2026-12-06): every key xtask sent was decoded by the guest
+    // (the direct witness: a key dropped anywhere fails here, by name), and
+    // no pump found every report slot used (the device had nowhere to put a
+    // key; past QEMU's own queue, keys were lost).
     for observed in [&first, &second] {
+        keys_all_arrived(scenario, observed)?;
         require_serial_sequence(
             scenario,
             observed,
@@ -3325,6 +3357,24 @@ fn settings_cut(
         println!("SETTINGS_CUT/1 step {row}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod keys_witness_tests {
+    use super::last_number_after;
+
+    #[test]
+    fn the_last_count_is_read() {
+        let serial = "hid-keyboard: key presses=3\nXTASK hmp keys_sent=412\n";
+        assert_eq!(last_number_after(serial, "XTASK hmp keys_sent="), Some(412));
+        assert_eq!(
+            last_number_after(serial, "hid-keyboard: key presses="),
+            Some(3)
+        );
+        assert_eq!(last_number_after(serial, "absent="), None);
+        assert_eq!(last_number_after("a=1 a=22\n", "a="), Some(22));
+        assert_eq!(last_number_after("a=\n", "a="), None);
+    }
 }
 
 #[cfg(test)]

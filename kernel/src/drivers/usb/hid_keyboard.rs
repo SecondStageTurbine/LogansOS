@@ -37,6 +37,10 @@ const EVENT_PASSES: usize = REPORT_SLOTS / 16 + 1;
 const PENDING_MAX: usize = 64;
 
 static REPORTS: AtomicU64 = AtomicU64::new(0);
+/// Key presses decoded from the reports (routed path): one per non-modifier
+/// key going down. The guest's half of the lost-keys witness: a scenario
+/// compares it with the keys its harness sent (`key_presses`).
+static KEY_PRESSES: AtomicU64 = AtomicU64::new(0);
 /// Lost-keys discriminator (2026-12-06): the most completions one pump took,
 /// the pumps that took every posted slot (the device had nowhere to put the
 /// next report until this pump), and the longest gap between pumps (ticks).
@@ -306,6 +310,9 @@ impl Inner {
                     #[cfg(feature = "key-autorepeat")]
                     self.repeat.on_modifiers(report[0]);
                     for event in &events[..n] {
+                        if event.pressed {
+                            KEY_PRESSES.fetch_add(1, Ordering::Relaxed);
+                        }
                         let locks = crate::drivers::key_locks::on_key(event.keycode, event.pressed);
                         let event = crate::atrium::input_logic::InputEventV1::key_locked(
                             event.keycode,
@@ -404,6 +411,11 @@ fn note_pump(taken: usize) {
     if taken >= REPORT_SLOTS {
         SLOTS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Key presses decoded so far ([`KEY_PRESSES`]).
+pub fn key_presses() -> u64 {
+    KEY_PRESSES.load(Ordering::Relaxed)
 }
 
 /// The discriminator's counters: (pumps that found every slot used, most

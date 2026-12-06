@@ -2990,6 +2990,30 @@ mod log_line_tests {
         assert_eq!(line.pending(), 0);
     }
 
+    /// Atlas 670 (3): a line begun when the process exits still reaches the
+    /// console, as one write, and an empty assembler writes nothing.
+    #[test]
+    fn a_line_in_progress_is_written_at_exit() {
+        let mut writes = Vec::new();
+        let mut line = LineAssembler::new();
+        line.flush(|out| writes.push(out.to_vec()));
+        assert!(writes.is_empty());
+        line.push(b"a=1\nDESKTOP arthur done stall status=", |out| {
+            writes.push(out.to_vec())
+        });
+        line.flush(|out| writes.push(out.to_vec()));
+        assert_eq!(
+            writes,
+            vec![
+                b"a=1\n".to_vec(),
+                b"DESKTOP arthur done stall status=".to_vec()
+            ]
+        );
+        assert_eq!(line.pending(), 0);
+        line.flush(|out| writes.push(out.to_vec()));
+        assert_eq!(writes.len(), 2);
+    }
+
     #[test]
     fn a_line_longer_than_the_buffer_is_written_in_full_pieces() {
         let mut writes = Vec::new();

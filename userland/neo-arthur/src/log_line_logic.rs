@@ -39,6 +39,15 @@ impl LineAssembler {
         }
     }
 
+    /// Write whatever is held for a line not yet ended (a process about to
+    /// exit), as one write, and empty the buffer. Nothing held: no write.
+    pub fn flush(&mut self, mut write: impl FnMut(&[u8])) {
+        if self.len > 0 {
+            write(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+
     /// Bytes held for a line not yet ended (the host tests' view).
     #[cfg(test)]
     pub fn pending(&self) -> usize {
