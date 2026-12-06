@@ -282,6 +282,8 @@ const DESKTOP_CLOCK_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_clock_boot
 const DESKTOP_APPS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_boot.ppm";
 /// OT-88 A1b: Arthur's window and the probe app's, both on screen.
 const DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_two_boot.ppm";
+const DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_raise_boot.ppm";
 /// OT-61 L5: the end view (Home, after Arthur's second line) and the capture
 /// with the browser in front, which the pixel check reads.
 const DESKTOP_BROWSER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_browser_boot.ppm";
@@ -1220,6 +1222,46 @@ const DESKTOP_APPS_FLOOD_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// a press in Arthur's client held while he opens the probe app (the move
 /// after the switch is consumed), then a press held on the probe app while
 /// its key ends it (the move after its death is consumed). Then `again`.
+/// OT-88 A1b (THINK §2.4, §7): a click on the unfocused window raises and
+/// focuses it, and the app doesn't receive that click. The pointer starts at
+/// the screen's centre (960, 540) on a 1920 x 1080 screen; Arthur's frame is
+/// (674, 337, 656, 442), client (682, 371, 640, 400); the probe app's frame
+/// (706, 369, 656, 442), client (714, 403, 640, 400), on top.
+/// 1. Left 280 to (680, 540), Arthur's left border (the probe's frame starts
+///    at 706): a click raises Arthur, forwarding nothing.
+/// 2. Right 6 to (686, 540), in Arthur's client: a click forwards local
+///    (4, 169).
+/// 3. Right 650 and down 15 to (1336, 555): past Arthur's right edge (1330),
+///    in the probe's client: a click raises the probe, forwarding nothing.
+/// 4. The same place again: forwarded at local (622, 152).
+/// 5. A key reaches the probe (in front); Super+Tab gives Arthur the front.
+const DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[0x17, 0x17, 0x19, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[0x12, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down local=4,169",
+        &[0x10, 0x10, 0x10, 0x10, 0x10, 0x13, 0x03, 0x04],
+    ),
+    step(b"DESKTOP apps front client=1 via=click", &[0x03, 0x04]),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down local=622,152",
+        b"a",
+    ),
+    step(b"PROBEAPP key code=4 count=1", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
+];
 const DESKTOP_APPS_GRAB_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1414,7 +1456,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 64] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 65] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1587,6 +1629,12 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 64] = [
         DESKTOP_APPS_BOOT_HID_STEPS,
         DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL,
         b"ab",
+    ),
+    desktop(
+        "desktop_windows_raise_boot",
+        DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL,
+        b"a",
     ),
     desktop(
         "desktop_apps_fault_boot",
@@ -4983,6 +5031,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: click to raise and focus, the click consumed.
+        name: "desktop_windows_raise_boot",
+        feature: "neo-test-desktop-windows-raise-boot",
+        user_feature: Some("desktop-windows-raise-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10165,7 +10221,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             vec!["atrium-apps", "desktop-home-boot-test", "desktop-park"]
         }
         // OT-88 A1b: the same WM with every shown window on screen.
-        Some("desktop-windows-two-boot-test") => {
+        Some("desktop-windows-two-boot-test") | Some("desktop-windows-raise-boot-test") => {
             vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
         }
         // A3p CP-61: parked, with the park witness (its oracle reads the
@@ -10351,6 +10407,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // probe, as the Lens is).
         Some("desktop-apps-boot-test")
         | Some("desktop-windows-two-boot-test")
+        | Some("desktop-windows-raise-boot-test")
         | Some("desktop-drag-cross-boot-test")
         | Some("desktop-drag-cross-control-boot-test") => vec!["probe-app"],
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
@@ -10548,6 +10605,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-88 A1a: Home's Arthur, who opens the probe app on its line.
         Some("desktop-apps-boot-test")
         | Some("desktop-windows-two-boot-test")
+        | Some("desktop-windows-raise-boot-test")
         | Some("desktop-apps-fault-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
@@ -24684,6 +24742,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_windows_two_boot" {
         windows_two_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_windows_raise_boot" {
+        windows_raise_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
         let ended = if fault {
@@ -31398,6 +31459,46 @@ fn check_arthur_boot_module_serial(
         )?;
     }
     Ok(())
+}
+
+/// OT-88 A1b `desktop_windows_raise_boot` (THINK §7: "a click on the
+/// unfocused window focuses and raises it, and the app does not receive that
+/// click"; "keys reach only the focused window"). The raising clicks forward
+/// nothing: the WM forwards exactly the two clicks made inside the focused
+/// window's client, at the local points the geometry gives.
+fn windows_raise_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows click client=0",
+            "DESKTOP windows raised client=0",
+            "DESKTOP apps front client=0 via=click",
+            "DESKTOP pointer forward client=arthur phase=down local=4,169",
+            "DESKTOP windows click client=1",
+            "DESKTOP windows raised client=1",
+            "DESKTOP apps front client=1 via=click",
+            "DESKTOP pointer forward client=arthur phase=down local=622,152",
+            "PROBEAPP key code=4 count=1",
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b: a click raises and focuses its window; in front, the next click is the window's",
+    )?;
+    let serial = read_serial(observed)?;
+    let forwards = serial
+        .lines()
+        .filter(|l| l.contains("DESKTOP pointer forward"))
+        .count();
+    if forwards != 2 {
+        return Err(format!(
+            "`{}`: {forwards} pointer forwards; exactly the two clicks inside the focused window's client are forwarded (the two raising clicks are consumed)",
+            scenario.name
+        ));
+    }
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL)
 }
 
 /// OT-88 A1b `desktop_windows_two_boot`: desktop_apps_boot's legs (the probe

@@ -355,6 +355,10 @@ struct Scene {
     /// OT-88 A1b: every shown window, its frame and its copy.
     #[cfg(feature = "atrium-windows")]
     wins: alloc::boxed::Box<wins::Wins>,
+    /// A1b: a window the pointer tick took a press on, for `apps::turns` to
+    /// raise and focus.
+    #[cfg(feature = "atrium-windows")]
+    window_click: Option<usize>,
 }
 
 impl Scene {
@@ -429,6 +433,8 @@ impl Scene {
             turn: workfield::Turn::default(),
             #[cfg(feature = "atrium-windows")]
             wins: alloc::boxed::Box::new(wins::Wins::new(geo_workfield)),
+            #[cfg(feature = "atrium-windows")]
+            window_click: None,
         };
         // A2: the app chips are on the Spine wherever the client table is.
         #[cfg(feature = "atrium-apps")]
@@ -550,11 +556,19 @@ impl Scene {
             feature = "desktop-lens",
             not(feature = "desktop-resize")
         )) && self.chrome.lens_shown();
+        // A1b: the window in front is the focused (top) one, wherever it is;
+        // another client's window has no title-band move or resize yet (A1c
+        // and step 3).
+        #[cfg(feature = "atrium-windows")]
+        let (front_client, front_frame, front_is_arthur, others, others_len) =
+            self.wins.ctx(self.geo.client);
+        #[cfg(not(feature = "atrium-windows"))]
+        let (front_client, front_frame, front_is_arthur) = (self.geo.client, r(layout.frame), true);
         let ctx = pointer::Ctx {
-            client: self.geo.client,
-            frame: r(layout.frame),
+            client: front_client,
+            frame: front_frame,
             spine: r(layout.spine),
-            title: if window_fixed {
+            title: if window_fixed || !front_is_arthur {
                 Rect::default()
             } else {
                 r(layout.title_band())
@@ -562,8 +576,10 @@ impl Scene {
             arthur_focused: !*escaped,
             activator: (!*escaped).then_some(arthur),
             #[cfg(feature = "desktop-resize")]
-            resize: (!window_fixed && self.configure.as_ref().is_none_or(|c| c.pending.is_none()))
-                .then_some(layout),
+            resize: (front_is_arthur
+                && !window_fixed
+                && self.configure.as_ref().is_none_or(|c| c.pending.is_none()))
+            .then_some(layout),
             #[cfg(feature = "desktop-lens")]
             chip: r(layout.chip),
             #[cfg(feature = "desktop-lens")]
@@ -588,6 +604,10 @@ impl Scene {
                     r(apps[2]),
                 ]
             },
+            #[cfg(feature = "atrium-windows")]
+            others,
+            #[cfg(feature = "atrium-windows")]
+            others_len,
         };
         let (moved, press) = pointer_state.poll(&ctx);
         let at = pointer_state.position();
@@ -5557,6 +5577,34 @@ mod apps {
                 chip_clicked(scene, apps, chip, arthur_activator, arthur_pixels)?;
             }
         }
+        // A1b: a window clicked in the window view (dropped while locked).
+        #[cfg(feature = "atrium-windows")]
+        if let Some(index) = scene.window_click.take() {
+            #[cfg(feature = "login")]
+            let locked = super::lock::locking();
+            #[cfg(not(feature = "login"))]
+            let locked = false;
+            let live = index == ARTHUR && !apps.arthur_gone
+                || apps
+                    .others
+                    .get(index.wrapping_sub(1))
+                    .is_some_and(Option::is_some);
+            if !locked && live && index != apps.front {
+                Line::new()
+                    .s(b"DESKTOP windows click client=")
+                    .n(index as u64)
+                    .s(b"\n")
+                    .emit();
+                switch(
+                    scene,
+                    apps,
+                    index,
+                    arthur_activator,
+                    arthur_pixels,
+                    b"click",
+                )?;
+            }
+        }
         refresh_chips(scene, apps).map_err(|c| 100 + c)?;
         Ok(())
     }
@@ -9396,6 +9444,10 @@ mod pointer {
         /// chip's `apps::CHIP_APPS + i`); `apps::turns` launches or switches.
         #[cfg(feature = "atrium-apps")]
         Chip(usize),
+        /// OT-88 A1b: a press on client `n`'s window, not the focused one:
+        /// it is raised and focused (`apps::turns`); the press is consumed.
+        #[cfg(feature = "atrium-windows")]
+        Raise(usize),
     }
 
     /// DI-1b: what a held drag is doing, and how far it has gone.
@@ -9437,6 +9489,13 @@ mod pointer {
         /// chips. Empty in Home's ctx.
         #[cfg(feature = "atrium-apps")]
         pub app_chips: [Rect; 4],
+        /// OT-88 A1b: the other shown windows' frames, top first, with their
+        /// client index. A press on one (outside the focused window) raises
+        /// it and is consumed (THINK §2.4).
+        #[cfg(feature = "atrium-windows")]
+        pub others: [(Rect, usize); 5],
+        #[cfg(feature = "atrium-windows")]
+        pub others_len: usize,
     }
 
     impl Pointer {
@@ -9659,6 +9718,10 @@ mod pointer {
                         };
                     } else if let Some(chip) = chip_action(ctx, x, y) {
                         action = Some(chip);
+                    } else if let Some(index) = other_window_at(ctx, x, y) {
+                        // A1b: the focusing click goes to no client (§2.4).
+                        action = raise(index);
+                        self.grab = Grab::Consumed;
                     } else if ctx.frame.contains(x, y) && !ctx.arthur_focused {
                         action = Some(Action::FocusWindow(b"click"));
                     } else if ctx.spine.contains(x, y) && ctx.arthur_focused {
@@ -9741,6 +9804,35 @@ mod pointer {
             }
             (moved, action)
         }
+    }
+
+    /// A1b: the window a press lands on, if it is another shown window than
+    /// the focused one: the top frame holding `(x, y)`, outside the focused
+    /// window's own frame (which is on top of every other).
+    #[cfg(feature = "atrium-windows")]
+    fn other_window_at(ctx: &Ctx, x: usize, y: usize) -> Option<usize> {
+        if ctx.frame.contains(x, y) {
+            return None;
+        }
+        ctx.others[..ctx.others_len]
+            .iter()
+            .find(|(frame, _)| frame.contains(x, y))
+            .map(|&(_, index)| index)
+    }
+
+    #[cfg(not(feature = "atrium-windows"))]
+    fn other_window_at(_ctx: &Ctx, _x: usize, _y: usize) -> Option<core::convert::Infallible> {
+        None
+    }
+
+    #[cfg(feature = "atrium-windows")]
+    fn raise(index: usize) -> Option<Action> {
+        Some(Action::Raise(index))
+    }
+
+    #[cfg(not(feature = "atrium-windows"))]
+    fn raise(never: core::convert::Infallible) -> Option<Action> {
+        match never {}
     }
 
     /// DS-1c: a press on a Spine chip switches: the Lens's chip to the Lens,
@@ -9962,6 +10054,11 @@ mod pointer {
                 #[cfg(feature = "atrium-apps")]
                 Action::Chip(chip) => {
                     scene.chip_click = Some(chip);
+                    return Ok(());
+                }
+                #[cfg(feature = "atrium-windows")]
+                Action::Raise(index) => {
+                    scene.window_click = Some(index);
                     return Ok(());
                 }
             };
@@ -12056,7 +12153,36 @@ mod wins {
             )
             .map_err(|_| 40)
         }
+    }
 
+    impl Wins {
+        /// The pointer's view of the windows (§2.5): the focused window's
+        /// client rect and frame, whether it is Arthur's, and the other shown
+        /// windows' frames, top first, with their client index. `fallback`
+        /// is the client rect when no window is shown.
+        #[allow(clippy::type_complexity)]
+        pub(super) fn ctx(&self, fallback: Rect) -> (Rect, Rect, bool, [(Rect, usize); 5], usize) {
+            let mut others = [(Rect::default(), 0); 5];
+            let mut len = 0;
+            let focused = self.set.focused();
+            let mut front = (fallback, Rect::default(), true);
+            for w in self.set.shown().rev() {
+                if Some(w.id) == focused {
+                    front = (
+                        wm_rect(neo_atrium::windows::client_rect(&w.frame)),
+                        wm_rect(w.frame),
+                        w.id.client == super::ARTHUR,
+                    );
+                } else if len < others.len() {
+                    others[len] = (wm_rect(w.frame), w.id.client);
+                    len += 1;
+                }
+            }
+            (front.0, front.1, front.2, others, len)
+        }
+    }
+
+    impl Scene {
         /// Whether client `index`'s window is on screen (not minimised, not
         /// gone).
         pub(super) fn win_shown(&self, index: usize) -> bool {

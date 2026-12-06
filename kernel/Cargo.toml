@@ -1374,6 +1374,7 @@ neo-test-app-chips = []
 neo-test-desktop-apps-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 # OT-88 A1b: the same kernel; the WM shows every window.
 neo-test-desktop-windows-two-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+neo-test-desktop-windows-raise-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 # OT-61 L5: the same session, with the browser (a real-std client,
 # /modules/neo-browser) as the client Arthur opens. browser-runtime: its
 # threads (SYS_THREAD_CREATE, a BrowserRuntime handle neo-init passes on);
