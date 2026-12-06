@@ -61,6 +61,36 @@ These are still allocated per call from the heap, and stay infallible unless a l
 The heap tiers keep their headroom for these. The measured heap high water of the 0.5B streamed from NeoFS is
 6.4 MB at the end of its load. The high water during generation is measured with the reserve and goes in its PR.
 
+## Do the M1e heap tiers fund the reserve? (the PM's check)
+
+With the streamed load, a tier holds the KV reserve, the per-call scratch listed above, and the rest of the kernel
+heap. The weights aren't in it. The reserve sizes come from `2 × layers × kv_heads × head_dim × context × 4`:
+
+| Tier (M1e, streamed) | Shape (layers, KV heads, head dim) | Reserve at 2304 | Left for the rest | At 4096 instead | Left |
+|---|---|---|---|---|---|
+| 0.5B: 305 MiB | 24, 2, 64 | 54 MiB | 251 MiB | 96 MiB | 209 MiB |
+| 1.5B: 732 MiB | 28, 2, 128 | 126 MiB | 606 MiB | 224 MiB | 508 MiB |
+| 3B: 814 MiB | 36, 2, 128 | 162 MiB | 652 MiB | 288 MiB | 526 MiB |
+| Qwen3.5-0.8B: 332 MiB | 6 attention layers + 18 GDN states | not yet computed | | | |
+| 7B: **no tier of its own** | 28, 4, 128 | 252 MiB | 53 MiB on the 305 MiB tier | 448 MiB | doesn't fit |
+
+**The rest** is the logits (about 0.6 MiB), the per-token activation scratch (well under 1 MiB at the 7B's widths),
+the batched-prefill buffers (`PREFILL_CHUNK` = 64 rows of the same, tens of MiB at most) and the rest of the kernel
+heap. The 0.5B's whole load from NeoFS peaked at 6.4 MB.
+
+**Verdict:**
+- **0.5B, 1.5B and 3B:** M1e's numbers hold at either context, with hundreds of MiB to spare.
+- **Qwen3.5-0.8B:** checked when the reserve code reads its config. Its 6 attention layers' KV and 18 recurrent
+  states are what the 1024 MiB tier was sized for beside the model. If 332 MiB is short, the reserve's own admission
+  check refuses the load with `ENOMEM` instead of aborting, and the tier is raised in the same PR.
+- **7B: needs a tier.** It has no feature of its own, so the product's real-LM image would give it the 305 MiB tier.
+  At 2304 tokens that leaves 53 MiB, which is too thin to rely on; at 4096 the reserve alone doesn't fit. The
+  proposal is a streamed 7B tier of 512 MiB: the 252 MiB reserve plus 260 MiB of headroom, the 3B's margin
+  rounded. It is selected by the 7B image's feature when the Zenbook image is defined, and the Zenbook acceptance run
+  records the heap high water against it.
+- **In every case:** a tier that can't fund the reserve refuses at admission with `ENOMEM`, before any block is
+  claimed. That's the point of preparing it fallibly.
+
 ## Tests the code will carry
 
 - **Admission:** a heap too small for the reserve refuses the load with `ENOMEM` and claims no block.
