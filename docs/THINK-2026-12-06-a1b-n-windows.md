@@ -275,9 +275,16 @@ backdrop is set, and cuts each window's frost out of that plane:
 - one more full-screen plane: 1920×1080×4 B ≈ 8 MiB at the larger reference screen;
 - one full-screen blur at startup and on each wallpaper change, instead of a frame-sized blur per move.
 
-**The visible difference:** at a frame's edge, today's per-rect blur clamps its samples to the rect, and the
-full-screen blur samples the backdrop beyond it. So the frost's edge pixels change, and **every capture that shows a
-frame changes once**. That is why A1b has its own switch (§3.4), so the old captures still hold with it off.
+**No visible difference (corrected 2026-12-06, by KAT).** This note first expected the frost's edge pixels to change,
+on the theory that today's per-rect blur clamps its samples to the rect. It doesn't, for two reasons:
+- `blur_region` sources `BLUR_MARGIN` = 3 × `BLUR_RADIUS` pixels around its box, exactly the reach of its three box
+  passes per axis;
+- both blurs clamp at the screen's edge.
+
+So the full-screen frost equals today's per-frame frost at every pixel of every frame. The KAT
+`the_screen_frost_equals_the_per_frame_blur_everywhere` (branch `claude/a1b-frost`) compares every pixel of eleven
+rects: interior, each edge, the corners, 1 × 1, exactly one margin in and one past it, and the whole screen. Making the
+margin one pixel short fails it. **The frost changes no capture.**
 
 ### 3.4 The kill-switch
 
@@ -288,9 +295,10 @@ A new feature, `atrium-windows`, implies `atrium-apps`.
 
 Image A turns it on only when A1b's gate passes; the image plan is the PM's.
 
-**The rebaseline (the PM's decision 3, §10).** Turning the feature on changes every capture that shows a window frame
-once, because of the frost's edge pixels (§3.3). **The PR lists every capture hash it rebaselines:** the scenario, the
-old and new hash, and the reason (the frost's edge, or a second window now on screen). Any capture that changes with
+**The rebaseline (the PM's decision 3, §10).** The frost no longer forces one (§3.3, corrected): a capture changes
+only where A1b changes what is on screen, for example a second window shown, or a title strip drawn as its own
+layer if it differs from today's base. **The PR lists every capture hash it rebaselines:** the scenario, the
+old and new hash, and the reason (a second window on screen, a title strip). Any capture that changes with
 the feature off is a failure, not a rebaseline.
 
 ### 3.5 Moving windows by the title band, in A1b
@@ -468,3 +476,6 @@ one-window-first decision), so it can go when the landing order allows.
    `atrium-windows`. Two conditions:
    - with the feature off, every capture stays byte-identical;
    - the PR lists each rebaselined hash, with the reason for it.
+
+   *Later (2026-12-06):* the frost turned out byte-identical (§3.3, corrected), so it causes no rebaseline. The two
+   conditions still hold for any capture A1b does change.
