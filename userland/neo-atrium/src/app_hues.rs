@@ -18,6 +18,20 @@
 //! The hue goes on the chip's icon accent (today every icon's accent is
 //! Electric Blue). Arthur, the Lens and Install keep the system colour: they
 //! are not apps.
+//!
+//! **Scope: this is the palette only.** Nothing drawn uses it yet: the
+//! icons are pre-rendered with Electric Blue baked in (`icons.rs`), and the
+//! scene's accents (`scene.rs`: the focus accent, the held dot, the
+//! running dot, the tick, the status mark) stay Electric Blue, which is the
+//! system's colour and correct there. So `app_hues_tests`'
+//! `every_accent_shows_on_the_chip` (3:1 against the chip's fill, #222A3C)
+//! is a floor on the palette, not a check of anything rendered.
+//! Wiring is a later step (recolouring each app icon's accent at paint, behind
+//! this feature), and that step carries the rendered checks: a KAT over the
+//! painted chip pixels that each app's accent is at least 3:1 against the
+//! chip's actual background (WCAG 1.4.11, non-text), and that the chip's
+//! name stays `LABEL_PRIMARY` at 4.5:1 or more (WCAG 1.4.3), unchanged by
+//! the hue.
 
 use crate::material::{ELECTRIC_BLUE, MAGENTA};
 
