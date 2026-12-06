@@ -19444,8 +19444,11 @@ thread_local! {
 /// The harness's half of the lost-keys witness (2026-12-06): an HMP script
 /// appends how many keys it sent to its serial log, after everything the
 /// guest wrote. The kernel logs how many key presses its USB keyboard decoded
-/// (`hid-keyboard: key presses=`); an oracle compares the two, so a key lost
-/// anywhere on the way fails the run as lost, not as a timeout.
+/// (`hid-keyboard: key presses=`) and how many keys a full input queue
+/// evicted after decode (`input: keys evicted=`). Together they cover the
+/// path from QEMU to a focus queue: a key lost on it fails the run as lost,
+/// not as a timeout. What they don't cover is in `login_scenarios`'
+/// `keys_all_arrived`.
 pub(crate) const HMP_KEYS_SENT_LINE: &str = "XTASK hmp keys_sent=";
 
 fn log_keys_sent(log: &mut fs::File, target: &CommandTargetState) {

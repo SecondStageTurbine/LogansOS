@@ -414,6 +414,7 @@ fn note_pump(taken: usize) {
 }
 
 /// Key presses decoded so far ([`KEY_PRESSES`]).
+#[cfg(feature = "neo-test")]
 pub fn key_presses() -> u64 {
     KEY_PRESSES.load(Ordering::Relaxed)
 }

@@ -5186,6 +5186,11 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             "hid-keyboard: key presses={}",
             crate::drivers::usb::hid_keyboard::key_presses()
         );
+        // ...and every key a full input queue evicted after it was decoded.
+        serial_println!(
+            "input: keys evicted={}",
+            crate::atrium::focus::keys_evicted()
+        );
         if exit_code == 0 {
             pass("login=ok session=neo_init_wm gate=userland exit=0");
         }
