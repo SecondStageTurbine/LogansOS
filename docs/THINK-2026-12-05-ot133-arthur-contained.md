@@ -45,12 +45,16 @@ The five points, each moved onto it:
 
 | # | Point (Chad §2) | Today | After | Bound | Failure code |
 |---|---|---|---|---|---|
-| 1 | Handshake: surface, buffer, focus (`connect`, `Link::Blocking`) | blocking send/recv/grant | `Link::Served` | `HANDSHAKE_NS` (2 s, as the client table) | 7-13, 16-20 (existing) |
-| 1b | `G` and `M` (`M` follows the model load) | `G` blocking; `M` lock-serving, no bound | both served | `G`: `HANDSHAKE_NS`; `M`: `bound_ns(size)` (below) | 21 |
-| 2 | Handoff: `K`, the intent, `D` | blocking | served | `DISCARD_NS` (1 s) | 23, 31, 35 |
-| 3 | Mailbox grant (`resize::mint`, `grant_over`) | blocking | `link.grant_over` | `DISCARD_NS` | new code, counted as Arthur's |
-| 4 | Home's `send_intent` / resume `D` | blocking in image A | served (the `atrium-apps` branch, with the lock served too) | `DISCARD_NS` | 33, 36 |
-| 5 | `sys_wait` on Arthur's exit | no bound | `reap_bounded`, lock served while polling | `EXIT_NS` (1 s), then kill | none: he is killed, the session ends normally |
+| 1 | Handshake: surface, buffer, focus, and the first commit (`connect`, `Link::Blocking`) | blocking send/recv/grant | `Link::Served`, the commit's receive and reply too | `ARTHUR_HANDSHAKE_NS` (10 s, the whole handshake) | 5, 7-13, 16-20, 50-52 (existing) |
+| 1b | `G` and `M` (`M` follows the model load) | `G` blocking; `M` lock-serving, no bound | both served | `G`: `ARTHUR_HANDSHAKE_NS`; `M`: `bound_ns(size)` (below) | 21 |
+| 2 | Handoff: `K`, the intent, `D` | blocking | served | `ARTHUR_STEP_NS` (5 s) | 23, 31, 35 |
+| 2b | The LaunchCap grant (`launch::mint`; found by relays 574/575) | blocking | `link.grant_over`; on failure its broker slot and both ends are given back | `ARTHUR_STEP_NS` | 82, now counted as Arthur's |
+| 3 | Mailbox grant (`resize::mint`, `grant_over`) | blocking | `link.grant_over`; on failure the LaunchCap, its slot and the buffer handle are given back | `ARTHUR_STEP_NS` | 94, counted as Arthur's |
+| 4 | Home's `send_intent` / resume `D` | blocking in image A | served | `ARTHUR_STEP_NS` | 33, 36 |
+| 5 | `sys_wait` on Arthur's exit | no bound | polled, the lock served; then killed, and reaped by polling too (a killed process isn't reaped at once); past that grace the WM stops waiting | `ARTHUR_STEP_NS`, then kill, then `ARTHUR_STEP_NS` | 30 when he is killed |
+
+The bounds are longer than the client table's (2 s, 1 s): every one of these waits serves the lock, so the bound only
+decides when a hung Arthur is declared dead, and Arthur on a slow machine is slower to answer than a probe app.
 
 **The model-load bound (PM, 2026-12-05).** Between `G` and `M`, Arthur loads his vocabulary and model. The lock is
 served throughout, so this bound only decides when a hung Arthur is declared dead. It is generous, and it grows with
