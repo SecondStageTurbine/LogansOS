@@ -738,7 +738,7 @@ const DESKTOP_PASS: &str =
 #[cfg(feature = "neo-test-desktop-browser-boot")]
 const DESKTOP_PASS: &str = "desktop_browser_boot=ok view=home clients=arthur,browser page=oracle_640x400 screen=hand_derived_frame";
 #[cfg(feature = "neo-test-desktop-browser-script-boot")]
-const DESKTOP_PASS: &str = "desktop_browser_script_boot=ok view=home clients=arthur,browser page=s3_640x400 script=servo_0.8.0 frames=f0,f1 screen=hand_derived_f1";
+const DESKTOP_PASS: &str = "desktop_browser_script_boot=ok view=home clients=arthur,browser page=s3_640x400 script=servo_0.8.0 frames=f0,f1,f2 click=wm_forward screen=hand_derived_f1,f2";
 #[cfg(feature = "neo-test-desktop-apps-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_boot=ok view=home clients=arthur,probe_app front=launch_then_sak_tab keys=front_client_only probe_app_end=with_session";
 #[cfg(feature = "neo-test-desktop-launch-chip-boot")]
