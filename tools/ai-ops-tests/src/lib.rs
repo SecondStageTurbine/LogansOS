@@ -44,6 +44,8 @@ mod intel_gen9_4a;
 mod intel_gen9_execlist;
 #[path = "../../../kernel/src/drivers/accel/intel_gen9_ppgtt.rs"]
 mod intel_gen9_ppgtt;
+#[path = "../../../kernel/src/ai/model_region_logic.rs"]
+mod model_region_logic;
 // The Intel accel device-ID allowlist. QEMU has no Intel iGPU, so the 4-shard
 // QEMU gate structurally cannot exercise an allowlist — every scenario reports
 // `candidates=0` regardless of the table. That gap escaped to bare metal (the
