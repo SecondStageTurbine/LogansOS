@@ -239,7 +239,7 @@ this list was written is not part of it; it goes into the normal flow.
 **J.c. asked to be told when #182 and when #191 land (2026-12-06):** message him each time.
 
 **A. Open PRs that are reviewed and green, in landing order:** #179 (landing now), #182, #189, #140, #143, #157,
-#162, #136, #158, #192 then #168 back to back, #183 (once moved to the reviewed C1).
+#162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step).
 
 **B. Open PRs still needing something:** #172 (fresh run on main), #166 (drop the pilot folder), #191 (Janus
 re-check), #178 OT-133 (Jarvis's F3 re-check), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
@@ -247,4 +247,4 @@ runs), #134, #150, #173, #115 (state to be checked).
 
 **C. Reviewed work waiting to open as PRs:** audio R1B and R2A, browser S3b, S4a (Chad's 572) and S4b, the #177
 follow-ups, the action-log fix, the WM forward-log fix, OT-129 rung 2a, app hues (Atlas's 569), R14 (last re-check),
-files-core handle model (Seat J's fix), C2 (Atlas's 598).
+files-core handle model (Seat J's fix), C2 (cleared).
