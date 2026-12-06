@@ -88,7 +88,7 @@ One record, **`NEOTRUST1`**. It holds what the verifier takes on trust from its 
 
 | Part | Meaning | What protects it |
 |---|---|---|
-| **The rotation chain**: every root rotation object from the compiled anchor's version to the current root, as signed (two envelopes each) | Which root the device has advanced to | **Signatures.** At every boot the kernel starts from its compiled anchor and re-verifies the chain with `TrustedRoot::advance_all`. Whoever wrote the bytes, a root the chain doesn't prove is not trusted. |
+| **The root chain**: the signed root object the device was installed with (the base), then every rotation object up to the current root, as signed (two envelopes each) | Which root the device has advanced to | **Signatures.** At every boot the kernel finds its compiled anchor on this chain (4.6) and re-verifies every rotation above it with `TrustedRoot::advance_all`. Whoever wrote the bytes, a root the chain doesn't prove is not trusted. |
 | **Pending rotations**: rotation objects that arrived with an update not yet marked good | The root a candidate slot is checked against | Signatures, the same way |
 | `policy_epoch` floor | The highest epoch the device has accepted | **Provenance only** (4.2). It has one signed lower bound: the current root's own `policy_epoch`. |
 | `good_sequence` | The highest release sequence marked good | **Provenance only.** No signed bound. |
@@ -99,10 +99,11 @@ So the earlier draft's "the stored root body" is gone. A stored 5,264-byte body 
 nothing; a forged one with a higher version would have replaced the root keys. The chain is what is stored, and it
 is checked every time.
 
-**Size.** A rotation object is 20,086 bytes (two envelopes of a 5,264-byte body). The record keeps at most **8**
-rotations past the compiled anchor, about 160 KiB; a ninth is refused until a kernel with a newer anchor is
-installed, which shortens the chain. Eight is a first figure, chosen so a boot re-verifies at most sixteen
-signature pairs; the cost of that on a slow machine is not measured (section 10).
+**Size.** A root object is 10,043 bytes and a rotation object 20,086 (two envelopes of a 5,264-byte body). The
+record keeps at most **8** rotations above its base, about 170 KiB with the base; a ninth is refused. The chain is
+shortened only at mark good: when a release whose kernel anchor is above the base is marked good, that anchor
+becomes the record's base and the rotations at or below it are dropped. Eight is a first figure, chosen so a boot
+re-verifies at most sixteen signature pairs; the cost of that on a slow machine is not measured (section 10).
 
 ### 4.2 Who can write it
 
@@ -111,8 +112,10 @@ lacks, and no TPM. So for the floors the guarantee is exactly "only the kernel w
 built, not asserted.
 
 **It is not built today, and the settings store is the wrong model.** `/neofs/.system/` is refused to a process
-without `SystemStore` (`kernel/src/arch/x86_64/syscall.rs:10178-10190`), but that capability is minted into
-neo-init (`kernel/src/sched/process.rs:1055-1059`) and the window manager is the settings store's writer by design.
+without `SystemStore` (`private_tree_check`, `kernel/src/arch/x86_64/syscall.rs:10336-10360` on `main` at
+`a7fc92167`; its pure rule is `store_check`, `kernel/src/fs/private_tree_logic.rs:192-199`), but that capability
+is minted for neo-init (`root_system_store_cap`, `kernel/src/sched/process.rs:1514-1519`) and the window manager
+is the settings store's writer by design.
 A record there could be rewritten or unlinked by userland. NeoFS has no per-caller ownership to fall back on
 (`kernel/src/fs/neofs/inode.rs:418-419`).
 
@@ -124,15 +127,18 @@ there, but as an object no file capability can reach:
 - it covers **every** userland path operation: open in any mode (reads too), create, write, truncate, unlink,
   rename into or out of, and listing its directory's entry for change;
 - it applies **even to `SystemStore`**;
-- 2b.1's first task is the mechanism and one negative test per syscall, as `SystemStore`'s holder and as an
-  ordinary process. The record format is not frozen before those tests pass.
+- the rule's pure decision is host-tested in 2b.1, beside `store_check`; **the mechanism at the object and one
+  negative test per syscall, as `SystemStore`'s holder and as an ordinary process, are a kernel rung of their own,
+  2b.1a** (section 7). Those tests need a real handle table, so they run under QEMU. **The record format is frozen
+  after 2b.1a passes, not at 2b.1.**
 
 **If NeoFS can't give that cleanly,** the fallback is a fixed, sealed region outside any filesystem, as
 `NEO_LOG_v1` is (`kernel/src/write_guard_logic.rs:11`, `:55-62`): no path, so no capability can name it. That
 departs from the wording of decision 3(e), so it goes to the PM before it is chosen.
 
 **One writer, by construction.** The verification worker of section 3 is the only code that reads or writes the
-record. Admission requests queue to it and one is in flight at a time, so a read, a decision and a write can't
+record. That includes the first record of a fresh install: the installer in 2b.3 asks the worker to write it and
+does not write it itself. Admission requests queue to it and one is in flight at a time, so a read, a decision and a write can't
 interleave with another's, and no caller gets a verdict for a state that wasn't persisted. No new lock enters the
 lock order beyond the queue's own.
 
@@ -210,22 +216,43 @@ state or the new one. The floors only rise, so a lost write never loosens the de
 
 ### 4.6 The anchor, a newer kernel, and a missing record
 
-The anchor is compiled into the kernel: the root metadata object the image was built against.
+*Revised again after relay 605: the earlier text let a newer compiled anchor become the trusted root on its own.*
 
-- **Record's chain reaches past the anchor** (the usual case): verify the rotations above the anchor's version
-  from the anchor. Rotations at or below it are dropped; the new kernel no longer needs them.
-- **The anchor is newer than the record's root** (a new kernel with a newer anchor): the anchor is the trusted
-  root and the stored chain is dropped. **The floors are kept**, and the epoch floor becomes the higher of the
-  stored one and the anchor's. A newer kernel never lowers a floor and never refuses to boot for this.
-- **The chain doesn't verify** (damaged, or not signed): the trusted root is the anchor, the floors are kept if the
-  record itself is readable, and admission of updates is off until a recovery path repairs the chain.
-- **No readable record** (both copies missing or torn): the anchor, floors unknown, and **admission of updates is
-  off.** The running deployment is kept. That is the research's kill-switch. With the store kernel-private (4.2),
-  userland can't cause this; someone with the disk can, and that is the limit decision 3(e) accepts.
-- **Test roots and the production root never mix.** Gate images are built against a test root whose seeds are in
-  the repo's fixtures. A product image built against the test root is refused by the build, the way
-  `refuse_guard_off_image` scans an image for a marker (`tools/xtask/src/main.rs:9154-9183`). The production root
-  key is J.c.'s to make, offline (decision 3(a)); nothing in this plan makes or holds it.
+The anchor is compiled into the kernel: the root metadata object the image was built against. **On a device that
+has a record, the anchor is never a source of new trust. The trusted root changes only by a verified rotation.**
+A kernel image is signed by the release pair; if its anchor could replace the device's root just by being newer,
+the release key alone could replace the root pair, which is exactly what the root and release split exists to
+prevent.
+
+At boot the kernel looks for its anchor on the record's chain (the base, the rotations, then the pending
+rotations):
+
+| What the kernel finds | What it does |
+|---|---|
+| The anchor is on the chain, byte for byte the root at its version | The usual case, including a new kernel whose anchor is a root the device already rotated to, or one its own update's pending rotations lead to. The rotations above the anchor are re-verified from it. The trusted root is the chain's tip (or, for a `placed` or `trial` slot, the tip the pending rotations lead to). |
+| The anchor's version is beyond everything the chain and the pending rotations reach | **Refused.** This kernel's root was not reached by rotation on this device. The slot fails its boot check, and is not marked good. What boots instead is S13's. |
+| The anchor's version is on the chain but its bytes differ from the root there | **Refused**, the same way. It is a fork. |
+| The chain's own rotations above the anchor don't verify | The trusted root is the anchor, the floors are kept if the record is readable, and admission of updates is off until a recovery path repairs the chain. |
+| No readable record (both copies missing or torn) | The anchor, floors unknown, **admission of updates off**, the running deployment kept. With the store kernel-private (4.2), userland can't cause this; someone with the disk can, and that is the limit decision 3(e) accepts. |
+
+Three consequences:
+
+- **An update whose kernel was built against a newer root must carry the rotations that lead to it.** They arrive
+  as pending (4.5), so the new kernel finds its anchor on the chain at its first, trial boot. The release tooling
+  checks this before it signs: a release whose kernel anchor isn't reached from the previous release's anchor by
+  the rotations it ships is refused on the build host, so a mistake there can't strand devices.
+- **A newer kernel never lowers a floor.** The floors are read from the record in every row above where the record
+  is readable.
+- **What this rule does not do, stated plainly.** Whoever holds the release key can sign a kernel that doesn't run
+  this check at all. No rule inside a kernel protects against a kernel that isn't ours. What the rule guarantees is
+  that *our* kernels never adopt a root that wasn't rotated to, so a wrong anchor in a build, or a release signed
+  with a stolen release key around an otherwise honest kernel, doesn't quietly change who the root is. Recovery
+  from a stolen release key is the offline root rotating it out, which is what the split is for.
+
+**Test roots and the production root never mix.** Gate images are built against a test root whose seeds are in the
+repo's fixtures. A product image built against the test root is refused by the build, the way
+`refuse_guard_off_image` scans an image for a marker (`tools/xtask/src/main.rs:9154-9183`). The production root
+key is J.c.'s to make, offline (decision 3(a)); nothing in this plan makes or holds it.
 
 ### 4.7 What 2b does not store
 
@@ -298,7 +325,8 @@ Scope is given in dependencies, cycles and gate cost, not in time.
 |---|---|---|---|---|
 | **2b.0 Qualify for the image targets** | The serial pin and its two guards; `Secret::fill_with` and the migration; build the verify half of `signed-manifest-core` for the user target and the kernel target; measure size and stack on both; settle section 3 on the numbers | #162 and rung 2a landed | Touches build configuration, so `full-alone`. No new scenario. | 1 to 2; the kernel-target build is the unknown |
 | **2b.1 The trust state, host only** | `NEOTRUST1`: format, byte oracle, two-copy selection, the monotonic rules, a power-cut model that cuts at every write | 2b.0's API | Host only | 1 to 2; mechanical |
-| **2b.2 The admission decision, host only** | A pure function: anchor, trust state, manifest object, rotations, artifact digests, device identity, clock → admit with the next trust state, or refuse with a reason. `verify_bootable`. One negative test per gate in the research's list. The kill-switch regression. | 2b.1 | Host only | 1 to 2 |
+| **2b.1a The kernel-private store** | The mechanism that refuses every userland operation on the record's object, at the resolved object and even to `SystemStore` (4.2); one negative QEMU test per syscall, as `SystemStore`'s holder and as an ordinary process; the record's format is frozen when this passes | 2b.1's pure rule | Kernel-touching (the filesystem and syscall paths): the PR's gate tier as `gate-plan` gives it, and an AAG. Not SMP-core unless the mechanism needs a lock. | 1 to 3; whether NeoFS can refuse at the object is the unknown |
+| **2b.2 The admission decision, host only** | A pure function: anchor, trust state, manifest object, rotations, artifact digests, device identity, clock → admit with the next trust state, or refuse with a reason. `verify_bootable`. One negative test per gate in the research's list. The kill-switch regression. | 2b.1a (the frozen format) | Host only | 1 to 2 |
 | **2b.3 Fresh-install admission, in the kernel** | The verification worker and its stack; the installer verifies the bundle's manifest against the compiled anchor before it writes anything, checks each part's SHA-512 as it copies, and writes the first `NEOTRUST1`. The BLAKE3 pin stays as a second check. | 2b.2; section 3 decided | Kernel-touching and SMP-core: `full-alone`, AAG with a cross-family lens, pitfall bank. New QEMU scenarios: unsigned, one signature, wrong root, wrong platform, damaged part, power cut. VM only, as the installer is. | 2 to 4; the worker hand-off is where the risk is |
 | **2b.4 Update and boot admission** | Admit an update into the other slot; re-check at select and at boot; mark good raises the floors; recovery | **Not startable:** needs OT-51 slice 1 (slot B and the flip), S13 (tries and "boot good"), the UEFI variable writer, and S14's design | Kernel-touching, and a Zenbook run for the loader half | Unknown until S13 and S14 exist |
 
@@ -314,7 +342,9 @@ first kernel gate of this lane.
 - *"Mark good" in 2b.3 is the end of a successful install, not a first boot.* A fresh install has one slot and no
   fallback; if the installed system doesn't boot, the installer is run again. That is a stated limit of 2b.3.
 
-**2b.1 does not freeze `NEOTRUST1`'s format** until 4.2's kernel-private store passes its negative tests.
+**`NEOTRUST1`'s format is frozen at 2b.1a**, when the kernel-private store passes its per-syscall negative tests,
+not at 2b.1. 2b.2 and 2b.3 build on the frozen format. In 2b.3 the installer's first record goes through the
+worker, the record's only writer (4.2).
 
 **Kill-switch (I-2).** Two levels, both tested:
 - **Build:** with the admission feature off, the kernel and the installer are what they are today, checked the way
@@ -417,3 +447,15 @@ and S14. It failed two points; both were right.
 Not established by this revision: whether NeoFS can refuse userland at the resolved object; how long sixteen
 signature-pair verifications take at boot on a slow machine; whether hashing each artifact as it loads is cheap
 enough on the boot path. These join section 10.
+
+## 13. Changes after the re-check (relay 605, Dexter, 2026-12-06)
+
+The re-check closed the stored-root chain, the root-at-admission rule and the boot check's inputs. Two items
+remained; both are changed here.
+
+| Finding | Change |
+|---|---|
+| 4.6 trusted a newer compiled anchor without proving it was reached from the stored chain, so a release-key-signed kernel could replace the root pair | 4.6 rewritten: on a device with a record the anchor is never a source of new trust. It must be found on the record's chain or reached by the update's pending rotations, byte for byte, or the slot is refused. The record now also stores its base root object (4.1). The release tooling refuses a release whose kernel anchor isn't reached by the rotations it ships. The note says what the rule can't do against a kernel that isn't ours. |
+| The kernel-private store's per-syscall tests had no kernel rung; 2b.1 is host only | A new rung, **2b.1a**, kernel-touching: the mechanism and the per-syscall negative tests under QEMU. The format is frozen there. 2b.2 depends on it. |
+| The installer's first record write and "one writer" disagreed | 4.2 and section 7: the installer asks the worker to write it. |
+| The `.system` guard's citation was stale | 4.2 cites `private_tree_check`, `store_check` and `root_system_store_cap` as Dexter found them on `main` at `a7fc92167`. I did not re-read those lines myself; they are his citations. |
