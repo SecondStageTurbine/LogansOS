@@ -62,6 +62,15 @@ guards is already kernel code. The stack is the cost. The plan for it:
   is an error, not an overflow.
 - This touches thread creation, so the rung that builds it is SMP-core for gate and review purposes: `full-alone`,
   a cross-family lens, and the pitfall bank (CP classes for a worker hand-off and a sleeping caller).
+- **How the worker gets its stack (relay 597, condition 1).** Kernel threads are created at one global size,
+  32 KiB (`kernel/src/sched/thread.rs:58`, `:313-318`). 2b.0 adds either a per-thread stack size to thread creation
+  or one dedicated static stack for this worker, and proves it on the kernel target. **The global size is not
+  raised:** that would give every kernel thread the larger stack.
+- **The hand-off is a bounded copy (condition 2).** The worker has no view of the caller's memory. The syscall
+  copies the object into a kernel buffer bounded by the envelope's own limits (a 16-byte header, a body of at most
+  64 KiB, a 4,763-byte signature section; a rotation is two envelopes), and the queue holds one request in flight.
+  That, not "one worker", is the bound on memory.
+- **The stack size comes from the kernel-target measurement (condition 3)**, not from the user-target constant.
 - **Not measured yet, and it decides whether A stands:** whether `ml-dsa`, `sha3` and `curve25519-dalek` (serial)
   build for `kernel/x86_64-neoplutarch.json`, what they add to the kernel image, and the real stack on that target.
   Rung 0b measured the user target only. Section 7's first rung is that measurement. If the kernel build fails or
@@ -69,70 +78,156 @@ guards is already kernel code. The stack is the cost. The plan for it:
 
 ## 4. The anti-rollback state
 
-### 4.1 What is stored
+*Revised 2026-12-06 after Dexter's design read (relay 597,
+`Plans/RETURN-2026-12-06-pq2b-design-dexter.md`). Section 12 maps each finding to the change.*
 
-One record, **`NEOTRUST1`**, kernel-owned. It holds what the verifier takes on trust from its caller
-(`verify.rs:153-161`, `:79-101`):
+### 4.1 What is stored, and what protects each part
 
-| Field | Meaning | Rule |
+One record, **`NEOTRUST1`**. It holds what the verifier takes on trust from its caller (`verify.rs:153-161`,
+`:79-101`). Its parts are protected in two different ways, and the note keeps them apart:
+
+| Part | Meaning | What protects it |
 |---|---|---|
-| Format version, record generation | Which layout; which copy is newer | I-12: a hand-laid byte oracle |
-| Trusted root metadata (the 5,264-byte body) | The root the device has advanced to | Changes only by a verified rotation, version + 1 |
-| `policy_epoch` floor | The highest epoch the device has accepted | Never lowered, by anything |
-| `good_sequence` | The highest release sequence the device has marked good | Never lowered |
-| Per slot: release sequence, manifest SHA-512, state (empty, placed, trial, good) | What each slot holds | Written only by admission and by "mark good" |
-| Checksum | Detects a torn or damaged copy | Not a security boundary; the content is checked against the anchor (4.3) |
+| **The rotation chain**: every root rotation object from the compiled anchor's version to the current root, as signed (two envelopes each) | Which root the device has advanced to | **Signatures.** At every boot the kernel starts from its compiled anchor and re-verifies the chain with `TrustedRoot::advance_all`. Whoever wrote the bytes, a root the chain doesn't prove is not trusted. |
+| **Pending rotations**: rotation objects that arrived with an update not yet marked good | The root a candidate slot is checked against | Signatures, the same way |
+| `policy_epoch` floor | The highest epoch the device has accepted | **Provenance only** (4.2). It has one signed lower bound: the current root's own `policy_epoch`. |
+| `good_sequence` | The highest release sequence marked good | **Provenance only.** No signed bound. |
+| Per slot: release sequence, manifest SHA-512, the root version it was admitted under, state (empty, placing, placed, trial, good) | What each slot holds | Provenance for the state; the slot's content is re-checked against its signed manifest (4.4) |
+| Format version, generation, checksum | Which layout, which copy is newer, a torn copy | Not a security boundary |
 
-It is stored the way settings already are: **two copies with a generation, the valid one with the higher generation
-wins, and a write goes only to the other copy** (`userland/settings-core/src/lib.rs:8-27`). The difference from
-settings is the writer: only the kernel writes it, and no file capability reaches it. Whether NeoFS can already
-refuse userland opens of a path is **not checked**; if it can't, that guard is part of the rung.
+So the earlier draft's "the stored root body" is gone. A stored 5,264-byte body has no signature and proves
+nothing; a forged one with a higher version would have replaced the root keys. The chain is what is stored, and it
+is checked every time.
 
-### 4.2 Two different questions, two different checks
+**Size.** A rotation object is 20,086 bytes (two envelopes of a 5,264-byte body). The record keeps at most **8**
+rotations past the compiled anchor, about 160 KiB; a ninth is refused until a kernel with a newer anchor is
+installed, which shortens the chain. Eight is a first figure, chosen so a boot re-verifies at most sixteen
+signature pairs; the cost of that on a slow machine is not measured (section 10).
+
+### 4.2 Who can write it
+
+The floors are plain numbers. Nothing the kernel holds can authenticate them: it has no secret a userland process
+lacks, and no TPM. So for the floors the guarantee is exactly "only the kernel writes this", and that has to be
+built, not asserted.
+
+**It is not built today, and the settings store is the wrong model.** `/neofs/.system/` is refused to a process
+without `SystemStore` (`kernel/src/arch/x86_64/syscall.rs:10178-10190`), but that capability is minted into
+neo-init (`kernel/src/sched/process.rs:1055-1059`) and the window manager is the settings store's writer by design.
+A record there could be rewritten or unlinked by userland. NeoFS has no per-caller ownership to fall back on
+(`kernel/src/fs/neofs/inode.rs:418-419`).
+
+**The plan: a kernel-private object in NeoFS.** J.c.'s decision 3(e) puts the counter on NeoFS, so the record stays
+there, but as an object no file capability can reach:
+
+- the refusal is on the **resolved object, not the path text**, so a rename, a second name or a parent rename
+  can't go around it;
+- it covers **every** userland path operation: open in any mode (reads too), create, write, truncate, unlink,
+  rename into or out of, and listing its directory's entry for change;
+- it applies **even to `SystemStore`**;
+- 2b.1's first task is the mechanism and one negative test per syscall, as `SystemStore`'s holder and as an
+  ordinary process. The record format is not frozen before those tests pass.
+
+**If NeoFS can't give that cleanly,** the fallback is a fixed, sealed region outside any filesystem, as
+`NEO_LOG_v1` is (`kernel/src/write_guard_logic.rs:11`, `:55-62`): no path, so no capability can name it. That
+departs from the wording of decision 3(e), so it goes to the PM before it is chosen.
+
+**One writer, by construction.** The verification worker of section 3 is the only code that reads or writes the
+record. Admission requests queue to it and one is in flight at a time, so a read, a decision and a write can't
+interleave with another's, and no caller gets a verdict for a state that wasn't persisted. No new lock enters the
+lock order beyond the queue's own.
+
+### 4.3 Two different questions, two different checks
 
 The 2a verifier answers "may this release be installed over what is here?" It refuses a sequence at or below the
-installed one (`verify.rs:206-208`). At boot the question is different: "may this slot, which was admitted earlier,
-still run?" J.c.'s decision keeps A/B fallback and the survey keeps same-epoch downgrade allowed (`neo> rollback`),
-so the boot check must not refuse an older sequence just for being older.
+installed one (`verify.rs:206-208`). At boot the question is "may this slot, admitted earlier, still run?" J.c.'s
+decision keeps A/B fallback and same-epoch downgrade (`neo> rollback`), so the boot check must not refuse an older
+sequence for being older.
 
-| When | Signatures | Key and epoch | Sequence |
-|---|---|---|---|
-| **Admit an update** (before anything is placed) | both, under the trusted root | release key version current; epoch at or above the floor | strictly above `good_sequence`; `min_installed_sequence` met |
-| **Select or boot a slot** | both, re-checked from the stored manifest | the same | not compared |
-| **Mark good** | already checked | raises the epoch floor to the manifest's | raises `good_sequence` to the manifest's |
+| | Admit an update (before anything is placed) | Select or boot a slot |
+|---|---|---|
+| Signatures | both | both, re-checked from the stored manifest |
+| Root used | the current root advanced by the rotations that came with the update | a `good` slot: the current root. A `placed` or `trial` slot: the current root advanced by the pending rotations |
+| Release key version, epoch | current for that root; epoch at or above the floor | the same |
+| Sequence | strictly above `good_sequence` | **not compared** |
+| `min_installed_sequence` | met by `good_sequence` | **not checked**: it is a rule about the upgrade path, already applied at admission |
+| Product, platform | checked | checked |
+| Expiry | checked when the clock is confirmed | **not checked**: an installed release that has aged must still boot. Expiry is a freshness rule for admitting, not for running |
+| Artifacts | each part's length and SHA-512 as it is copied, then read back | 4.4 |
 
-So **revocation is by epoch, not by sequence.** A release that must never run again is shut out by publishing a root
-or a release with a higher `policy_epoch`; once a device marks that release good, every slot signed under a lower
-epoch fails the boot check. An older release under the same epoch stays a permitted fallback. This is the research's
-rule: recovery "may choose an older permitted deployment but cannot roll back a revoked trust policy" (§7a.1).
+The boot check is a second entry point in `signed-manifest-core`, `verify_bootable`. It takes the root, the object,
+the product and platform and the epoch floor, and **has no sequence or clock parameter at all**, so the missing
+checks can't be re-enabled or mis-fed by a caller. It is a separate function with its own negative tests, not a
+flag on `verify_release`, so the admission path can't be called in the weaker mode.
 
-The boot check needs a second entry point in `signed-manifest-core`, a `verify_bootable` that shares every check
-with `verify_release` except the sequence comparison. It is a small, reviewed addition to the 2a crate with its own
-negative tests, not a flag on the existing function, so the admission path can't be called in the weaker mode by
-mistake.
+**Revocation is by epoch.** A release that must never run again is shut out by a root or release with a higher
+`policy_epoch`. An older release under the same epoch stays a permitted fallback. This is the research's rule
+(§7a.1): recovery "may choose an older permitted deployment but cannot roll back a revoked trust policy".
 
-### 4.3 When the floors move, and the anchor
+### 4.4 Artifacts at select and at boot
 
-- **The floors move at "mark good", not at placement.** If they moved when an update was placed, a bad update that
-  never boots would lock the device out of its working slot. Until S13 defines "boot good", this rung's only caller
-  is the fresh installer, which marks its one slot good at the end of a successful install.
-- **The root moves at admission**, when a verified rotation is presented, because a rotation is authentic on its
-  own and delaying it helps nobody.
-- **Every write is: new record to the other copy, sync, then act.** A power cut leaves either the old state or the
-  new one. The floors only rise, so a lost write never loosens the device: it leaves it where it was. The host model tests cut the power at every write.
-- **The anchor is compiled into the kernel:** the root metadata object the image was built against. At boot the
-  stored root must be the anchor or a later version reached from it; a stored root below the anchor's version is
-  refused. **If the record is missing or both copies are damaged, the device falls back to the anchor with zero
-  floors and admission of updates is switched off until a recovery path re-establishes the state.** That fails
-  closed for new updates and keeps the running deployment, which is the research's kill-switch. It also means
-  deleting the record lowers the floors to the anchor's: that is the disk-holder attack the decision already
-  accepts, and the note says so here so nobody reads the record as tamper-proof.
+A valid signature on a manifest says nothing about the bytes in the slot. An interrupted write leaves the manifest
+intact and the files torn. So:
+
+- **At select** (before a slot can be tried): every artifact the manifest lists is read back and checked with
+  `check_artifact`. A mismatch leaves the slot `placing`, which is never bootable.
+- **At boot:** every artifact is checked against the manifest's digest **at the point the kernel reads it to use
+  it**, hashing as it loads. A mismatch fails that slot. What happens next (the other slot) is S13's.
+- **What can't be checked:** the kernel image that is doing the checking. The loader's own per-file hash from
+  `limine.conf` is the only check on it, and it is not ours to sign. Section 1 already says the chain starts at the
+  kernel.
+
+Both steps are named in 2b.2's pure function and in 2b.4's boot step; they are not left to the installer's copy
+loop.
+
+### 4.5 When things move
+
+**Everything that can strand a device moves at "mark good", and nothing moves earlier.**
+
+- **The floors** rise to the manifest's epoch and sequence when its slot is marked good.
+- **The root advances at mark good too**, not at admission. The earlier draft advanced it at admission ("delaying
+  it helps nobody"); that was wrong. A rotation can change the release pair or raise the epoch, after which the
+  running slot no longer verifies, and a power cut before the new release is good would leave nothing bootable.
+  So rotations that arrive with an update are stored as **pending**, the candidate slot is checked against the
+  root they lead to, and the old slot keeps verifying under the current root until the new one is good. Then the
+  pending rotations join the chain and the old slot stops verifying, which is the revocation doing its job, after
+  there is something else to boot.
+- **A rotation with no release** is stored as pending and has no effect until a release under it is marked good.
+
+**The cost, stated:** revocation takes effect on a device only when a newer release is marked good there. A release
+key known to be compromised stays trusted on a device until then, and if the newer release can't boot, the device
+stays on the old one. The alternative (move at admission) trades that for a device that may not boot at all. I
+recommend accepting the latency; it is a policy choice and is listed in section 9.
+
+**Order of record and action, per operation.** The record never claims more than has happened.
+
+| Operation | Order |
+|---|---|
+| Fresh install (2b.3) | Verify the manifest; place and check every part; sync; **then** write the first record with the slot `good`. A crash before the record leaves no record, and the installer is run again. |
+| Update (2b.4) | Record the slot `placing` (it claims nothing, and it retires the slot's old content before it is overwritten); place; read back and check (4.4); record `placed` with the pending rotations; S13 selects it (`trial`); on "boot good", record `good`, the floors and the chain in **one** record write. |
+
+Every record write is: the new record to the copy not holding the current one, sync. A power cut leaves the old
+state or the new one. The floors only rise, so a lost write never loosens the device: it leaves it where it was.
+
+### 4.6 The anchor, a newer kernel, and a missing record
+
+The anchor is compiled into the kernel: the root metadata object the image was built against.
+
+- **Record's chain reaches past the anchor** (the usual case): verify the rotations above the anchor's version
+  from the anchor. Rotations at or below it are dropped; the new kernel no longer needs them.
+- **The anchor is newer than the record's root** (a new kernel with a newer anchor): the anchor is the trusted
+  root and the stored chain is dropped. **The floors are kept**, and the epoch floor becomes the higher of the
+  stored one and the anchor's. A newer kernel never lowers a floor and never refuses to boot for this.
+- **The chain doesn't verify** (damaged, or not signed): the trusted root is the anchor, the floors are kept if the
+  record itself is readable, and admission of updates is off until a recovery path repairs the chain.
+- **No readable record** (both copies missing or torn): the anchor, floors unknown, and **admission of updates is
+  off.** The running deployment is kept. That is the research's kill-switch. With the store kernel-private (4.2),
+  userland can't cause this; someone with the disk can, and that is the limit decision 3(e) accepts.
 - **Test roots and the production root never mix.** Gate images are built against a test root whose seeds are in
-  the repo's fixtures. A product image built against the test root must be refused by the build, the way
+  the repo's fixtures. A product image built against the test root is refused by the build, the way
   `refuse_guard_off_image` scans an image for a marker (`tools/xtask/src/main.rs:9154-9183`). The production root
-  key itself is J.c.'s to make, offline (decision 3(a)); nothing in this plan makes or holds it.
+  key is J.c.'s to make, offline (decision 3(a)); nothing in this plan makes or holds it.
 
-### 4.4 What 2b does not store
+### 4.7 What 2b does not store
 
 Slot priority, tries left and the one-shot boot entry are boot-assessment state (S13) and live where the loader can
 act on them. `NEOTRUST1` records what is *permitted*; S13's state records what is *being tried*. Keeping them apart
@@ -210,6 +305,17 @@ Scope is given in dependencies, cycles and gate cost, not in time.
 2b.0 to 2b.2 are no-QEMU-design work for most of their length and don't conflict with other lanes. 2b.3 is the
 first kernel gate of this lane.
 
+**Two things 2b.3's dispatch must settle (relay 597, integration notes).**
+- *How the signed manifest reaches the installer.* The installer's bundle has its own part table, `NEOINST1`
+  (`kernel/src/install_bundle_logic.rs:2`); the signed release manifest is a `NEOSIG1` envelope. My proposal: the
+  signed manifest becomes one more part of the bundle, and its artifact list names every other part, **the
+  `NEOINST1` table included**, by name, length and SHA-512. Then nothing in the bundle is outside a signature. The
+  dispatch fixes the exact mapping and gives it a byte oracle.
+- *"Mark good" in 2b.3 is the end of a successful install, not a first boot.* A fresh install has one slot and no
+  fallback; if the installed system doesn't boot, the installer is run again. That is a stated limit of 2b.3.
+
+**2b.1 does not freeze `NEOTRUST1`'s format** until 4.2's kernel-private store passes its negative tests.
+
 **Kill-switch (I-2).** Two levels, both tested:
 - **Build:** with the admission feature off, the kernel and the installer are what they are today, checked the way
   rung 0b checks `pq` (no change to any other crate's resolved features; the installer's behaviour byte for byte).
@@ -252,6 +358,11 @@ what I think is J.c.'s.
    weakening that should be its own reviewed change.
 6. **J.c.'s, not now:** the production root key ceremony (who, where, on what machine, and the `neo-sign` seed
    file's handling). Nothing before 2b.4 needs it; gate images use the test root.
+7. **Revocation latency (4.5).** Recommend: the floors and the root move at mark good, and the latency is
+   accepted and documented. The alternative can leave a device with nothing to boot.
+8. **Where the record lives (4.2).** Recommend a kernel-private object in NeoFS, as decision 3(e) says, with the
+   sealed raw region as the fallback only if NeoFS can't refuse userland at the object. The fallback changes the
+   wording of J.c.'s decision, so it comes back to the PM first.
 
 ## 10. What this note has not established
 
@@ -283,3 +394,26 @@ The PM answered section 9 the same day. These are decisions now, not recommendat
 built yet. Sections 4, 5 and 6 (the anti-rollback state, the serial pin, `Secret`'s fill-in-place constructor) stay
 here as the plan for 2b.0 to 2b.3. Dexter reads this design as relay 597; its findings are folded in here before
 2b.0 starts.
+
+## 12. Changes after the design read (relay 597, Dexter, 2026-12-06)
+
+The read passed the bounded verifier (with three conditions) and the independence of 2b.0 to 2b.3 from OT-51, S13
+and S14. It failed two points; both were right.
+
+| Finding | Change |
+|---|---|
+| 1b. The stored root body is not authenticated; a forged body replaces the root keys | 4.1: the record stores the signed rotation chain, re-verified from the compiled anchor at every boot. Bounded at 8 rotations. |
+| 1c. "Kernel-written only" was asserted; `.system` is writable by the window manager | 4.2: a kernel-private NeoFS object, refused at the resolved object, for every operation, even to `SystemStore`; a negative test per syscall before the format is frozen. A sealed raw region as the fallback. The note now says the floors are protected by provenance only. |
+| 1d. A newer anchor than the record's root was undefined | 4.6: the anchor becomes the root, the floors are kept, the device boots. |
+| 1d. The read, plan and write were not serialized | 4.2: the verification worker is the only reader and writer; one request in flight. |
+| 1d. The record-and-act order was stated two ways | 4.5: one table, per operation. |
+| 1d. Revocation latency was not stated as a limit | 4.5, and decision 7 in section 9. |
+| 2b. Advancing the root at admission can strand the device | 4.5: the root advances at mark good; rotations that come with an update are pending until then; 4.3 says which root each slot is checked against. |
+| 2c. The boot check's inputs were undefined (`min_installed_sequence`, the clock) | 4.3: `verify_bootable` has no sequence or clock parameter; `min_installed_sequence` and expiry are admission rules only. |
+| 2c. The boot check didn't check artifacts | 4.4: all of them at select; each as it is loaded at boot. |
+| 3, conditions 1 to 3 | Section 3: a per-thread stack or a dedicated one, never the global size; a bounded copy and one request in flight; the size from the kernel-target measurement. |
+| 4, integration notes | Section 7: how the signed manifest relates to `NEOINST1`; what "mark good" means in 2b.3. |
+
+Not established by this revision: whether NeoFS can refuse userland at the resolved object; how long sixteen
+signature-pair verifications take at boot on a slow machine; whether hashing each artifact as it loads is cheap
+enough on the boot path. These join section 10.
