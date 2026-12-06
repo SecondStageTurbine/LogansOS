@@ -13,7 +13,7 @@ memory (`GovernedKvCache`, buddy blocks). That cache has no consumer on the gene
   layer's key and value are `Vec<f32>` buffers allocated with `vec![0.0; n]`
   (`kernel/src/ai/forward_logic.rs:337-349`).
 - **The allocation is per generate call, and infallible.** `InventoryDecodeState::new(model, max_context)` runs
-  inside `sys_generate`'s prefill (`kernel/src/arch/x86_64/syscall.rs:4623`). A heap too small for it aborts the
+  inside `sys_generate`'s prefill (`kernel/src/arch/x86_64/syscall.rs:4658`). A heap too small for it aborts the
   kernel instead of returning an error.
 - **The size:** `2 × layers × kv_heads × head_dim × context × 4` bytes. At 4096 tokens that's 96 MiB for the 0.5B and
   448 MiB for the 7B shape. `sys_generate`'s largest context is `MAX_GENERATE_PROMPT_TOKENS` +
@@ -56,7 +56,15 @@ These are still allocated per call from the heap, and stay infallible unless a l
 - the **activation scratch** of each layer's forward (hidden, q/k/v, FFN intermediate), sized by the model's widths,
   per token;
 - the **prompt and context copies** in the syscall path, bounded by `MAX_GENERATE_PROMPT_TOKENS`;
-- the **batched-prefill buffers** under `phase9-batched-prefill`, `PREFILL_CHUNK` rows of the same.
+- the **batched-prefill buffers** under `phase9-batched-prefill`, `PREFILL_CHUNK` rows of the same;
+- **a Qwen3.5 decode's GDN state**: its 18 recurrent and convolution states (18 MiB + 1.27 MiB), allocated
+  infallibly per call after the KV is leased (`kernel/src/ai/qwen_inventory.rs:424`-`:425`);
+- **an unquantized output projection's copies**: `tensor_to_ops_rhs` holds the raw f32 matrix and a transposed copy
+  (`qwen_inventory.rs:1342`-`:1346`). That isn't bounded by the small scratch formula.
+
+So the reserve makes "one decode has its KV" a guarantee. It does not make "admitted means can decode" unconditional:
+other heap users can still take the margin, and the items above are still allocated per call. Reserving or bounding
+them is a later rung.
 
 The heap tiers keep their headroom for these. The measured heap high water of the 0.5B streamed from NeoFS is
 6.4 MB at the end of its load. The high water during generation is measured with the reserve and goes in its PR.
@@ -71,7 +79,7 @@ heap. The weights aren't in it. The reserve sizes come from `2 × layers × kv_h
 | 0.5B: 305 MiB | 24, 2, 64 | 54 MiB | 251 MiB | 96 MiB | 209 MiB |
 | 1.5B: 732 MiB | 28, 2, 128 | 126 MiB | 606 MiB | 224 MiB | 508 MiB |
 | 3B: 814 MiB | 36, 2, 128 | 162 MiB | 652 MiB | 288 MiB | 526 MiB |
-| Qwen3.5-0.8B: 332 MiB | 6 attention layers + 18 GDN states | not yet computed | | | |
+| Qwen3.5-0.8B: 332 MiB | today's cache: all 24 layers, 2, 256 | 216 MiB | 96.7 MiB after 19.3 MiB GDN state | 384 MiB | doesn't fit |
 | 7B: **no tier of its own** | 28, 4, 128 | 252 MiB | 53 MiB on the 305 MiB tier | 448 MiB | doesn't fit |
 
 **The rest** is the logits (about 0.6 MiB), the per-token activation scratch (well under 1 MiB at the 7B's widths),
@@ -80,11 +88,13 @@ heap. The 0.5B's whole load from NeoFS peaked at 6.4 MB.
 
 **Verdict:**
 - **0.5B, 1.5B and 3B:** M1e's numbers hold at either context, with hundreds of MiB to spare.
-- **Qwen3.5-0.8B:** checked when the reserve code reads its config. Its 6 attention layers' KV and 18 recurrent
-  states are what the 1024 MiB tier was sized for beside the model. If 332 MiB is short, the reserve's own admission
-  check refuses the load with `ENOMEM` instead of aborting, and the tier is raised in the same PR.
+- **Qwen3.5-0.8B:** fits at 2304, with less margin (Chad's relay 639 figures). The inventory decode builds KV for
+  all 24 layers, not only the 6 attention layers (`qwen_inventory.rs:132` builds it before reading the schedule).
+  That is 216 MiB, plus 19.3 MiB of GDN state, leaving 96.7 MiB. A sparse cache for the attention layers alone (54
+  MiB) would be a separate change. At 4096 it wouldn't fit, and `sys_generate`'s bound keeps it at 2304.
 - **7B: needs a tier.** It has no feature of its own, so the product's real-LM image would give it the 305 MiB tier.
-  At 2304 tokens that leaves 53 MiB, which is too thin to rely on; at 4096 the reserve alone doesn't fit. The
+  At 2304 tokens that leaves 53 MiB. Less the 16.2 MiB logits-and-prefill allowance, that is 36.8 MiB before the
+  kernel's own use, which is too thin to rely on. At 4096 the reserve alone doesn't fit. The
   proposal is a streamed 7B tier of 512 MiB: the 252 MiB reserve plus 260 MiB of headroom, the 3B's margin
   rounded. It is selected by the 7B image's feature when the Zenbook image is defined, and the Zenbook acceptance run
   records the heap high water against it.

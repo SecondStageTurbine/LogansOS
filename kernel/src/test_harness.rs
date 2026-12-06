@@ -18252,6 +18252,7 @@ mod dedup_movement_gate {
     pub static WRONG_BYTES: AtomicU64 = AtomicU64::new(0);
     /// The probe target: W1's content hash + its first-8-bytes snapshot,
     /// and the key the hit must resolve to.
+    #[allow(clippy::type_complexity)] // one-off probe tuple (relay 639)
     pub static TARGET: SwitchMutex<Option<([u8; 32], [u8; 8], SlotKey)>> = SwitchMutex::new(None);
 
     /// The racing prober: continuously probes the dedup table for W1 and
