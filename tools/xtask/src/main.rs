@@ -287,6 +287,14 @@ const DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_win
 const DESKTOP_WINDOWS_MOVE_BOOT_END_REL: &str = "target/neo-test/desktop_windows_move_boot_end.ppm";
 const DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_windows_raise_boot.ppm";
+/// OT-88 A1b step 4: the terminal minimised (Arthur's window alone), then
+/// restored; the end view is Home, not checked beyond its presence.
+const DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot.ppm";
+const DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot_restored.ppm";
+const DESKTOP_WINDOWS_MINIMISE_BOOT_END_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot_end.ppm";
 /// OT-61 L5: the end view (Home, after Arthur's second line) and the capture
 /// with the browser in front, which the pixel check reads.
 const DESKTOP_BROWSER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_browser_boot.ppm";
@@ -1265,6 +1273,50 @@ const DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"PROBEAPP key code=4 count=1", &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
+/// OT-88 A1b step 4, `desktop_windows_minimise_boot` (THINK §2.4, PM
+/// decision 2: the focused app's chip toggles minimise). Arthur's second line
+/// ends the session, so every switch is by a chip:
+/// - a click on Terminal's chip launches it, in front;
+/// - a second click on its chip minimises it: the focus falls to Arthur
+///   (captured, the cursor still on the chip);
+/// - a third click restores it, on top and in front (captured);
+/// - a click on Arthur's chip, and his `again` ends the session.
+const DESKTOP_WINDOWS_MINIMISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_TERMINAL_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(
+        b"DESKTOP apps chip look app=terminal look=front",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps chip look app=terminal look=background",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP windows restored client=3",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_ARTHUR_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP apps front client=0 via=chip", b"again\n"),
+];
 /// OT-88 A1b step 3 (THINK §3.5): each window moves by its title band, and
 /// two windows end side by side. From the screen's centre (960, 540), with
 /// the probe app's frame at (706, 369, 656, 442) on top of Arthur's
@@ -1490,7 +1542,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 66] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 67] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1682,6 +1734,28 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 66] = [
             "desktop_windows_move_boot",
             DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS,
             DESKTOP_WINDOWS_MOVE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    // Captured with the terminal minimised (step 4), and when the restore
+    // is logged (step 5).
+    DesktopScenario {
+        captures: &[
+            (
+                4,
+                b"DESKTOP apps chip look app=terminal look=background",
+                DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL,
+            ),
+            (
+                5,
+                b"DESKTOP windows restored client=3",
+                DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL,
+            ),
+        ],
+        ..desktop(
+            "desktop_windows_minimise_boot",
+            DESKTOP_WINDOWS_MINIMISE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_MINIMISE_BOOT_END_REL,
             b"again\n",
         )
     },
@@ -5080,6 +5154,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_boot",
         feature: "neo-test-desktop-apps-boot",
         user_feature: Some("desktop-apps-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 4: the focused app's chip minimises its window.
+        name: "desktop_windows_minimise_boot",
+        feature: "neo-test-desktop-windows-minimise-boot",
+        user_feature: Some("desktop-windows-minimise-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10283,6 +10365,13 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-windows-move-boot-test") => {
             vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
         }
+        // OT-88 A1b step 4: and the terminal, whose chip toggles minimise.
+        Some("desktop-windows-minimise-boot-test") => vec![
+            "atrium-windows",
+            "atrium-terminal",
+            "desktop-home-boot-test",
+            "desktop-park",
+        ],
         // A3p CP-61: parked, with the park witness (its oracle reads the
         // park's client set and the wakes the clients' items caused).
         Some("desktop-apps-reuse-boot-test") => vec![
@@ -10473,9 +10562,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
         // L1a.3: the worker is the terminal (and, spawned by it with a stdio,
         // its test child).
-        Some("desktop-terminal-shell-boot-test") | Some("desktop-launch-boot-test") => {
-            vec!["terminal-app"]
-        }
+        Some("desktop-terminal-shell-boot-test")
+        | Some("desktop-launch-boot-test")
+        | Some("desktop-windows-minimise-boot-test") => vec!["terminal-app"],
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
         // terminal's buffer is the size it imports.
@@ -10707,7 +10796,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "atrium-files",
         ],
         // A2: and Files' and Settings' "not available yet".
-        Some("desktop-launch-boot-test") => vec![
+        Some("desktop-launch-boot-test") | Some("desktop-windows-minimise-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-terminal",
@@ -24809,6 +24898,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_windows_move_boot" {
         windows_move_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_windows_minimise_boot" {
+        windows_minimise_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
         let ended = if fault {
@@ -31530,6 +31622,41 @@ fn check_arthur_boot_module_serial(
 /// moves by his, and they end apart. Every frame is the geometry's (the
 /// scenario's comment). The capture holds both windows whole: Arthur's frame
 /// at x 174..830 and the probe's at 1202..1858.
+/// OT-88 A1b step 4 `desktop_windows_minimise_boot` (THINK §2.4, §2.6): the
+/// focused terminal's chip minimises it and the focus falls to Arthur; the
+/// chip restores it on top, in front; Arthur's chip, and his line is `again`; one terminal is
+/// spawned (the chip toggles, it never launches a second).
+fn windows_minimise_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=3 frame=",
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps chip look app=terminal look=front",
+            "DESKTOP windows minimised client=3",
+            "DESKTOP apps front client=0 via=minimise",
+            "DESKTOP apps chip look app=terminal look=background",
+            "DESKTOP windows restored client=3",
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps front client=0 via=chip",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 4: the focused app's chip minimises and restores its window",
+    )?;
+    let serial = read_serial(observed)?;
+    let spawned = serial.matches("DESKTOP apps client connected").count();
+    if spawned != 1 || serial.contains("DESKTOP windows minimise refused") {
+        return Err(format!(
+            "`{}`: {spawned} clients connected (one terminal), or a minimise refused: serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL)?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL)
+}
+
 fn windows_move_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
     require_serial_sequence(
         scenario,

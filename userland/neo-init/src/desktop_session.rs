@@ -5592,6 +5592,12 @@ mod apps {
                 .emit();
         }
         if let Some(via) = scene.next_client.take() {
+            // A1b (§2.4): the next shown window in stacking order; a
+            // minimised one is skipped, and with one window shown there is
+            // nothing to switch to.
+            #[cfg(feature = "atrium-windows")]
+            let next = scene.win_next().unwrap_or(apps.front);
+            #[cfg(not(feature = "atrium-windows"))]
             let next = next_live(apps);
             if next != apps.front {
                 switch(scene, apps, next, arthur_activator, arthur_pixels, via)?;
@@ -5695,6 +5701,29 @@ mod apps {
             .checked_sub(CHIP_APPS)
             .filter(|&a| a < CHIP_NAMES.len())
         {
+            // A1b step 4: the focused app's chip minimises its window, and
+            // the keys go to the window the focus fell to.
+            #[cfg(feature = "atrium-windows")]
+            if let Some(index) = chip_module(app).and_then(index_of)
+                && apps.front == index
+                && apps.others[index - 1].is_some()
+                && scene.win_shown(index)
+            {
+                if let Some(next) = scene.win_minimise(index)? {
+                    switch(
+                        scene,
+                        apps,
+                        next,
+                        arthur_activator,
+                        arthur_pixels,
+                        b"minimise",
+                    )?;
+                }
+                let spine = super::wm_rect(scene.chrome.layout.spine);
+                scene.repaint_chrome(spine);
+                scene.present(false, spine).map_err(|c| 100 + c)?;
+                return Ok(());
+            }
             match chip_module(app) {
                 Some(module) => {
                     let status = open(scene, apps, module, arthur_activator, arthur_pixels)?;
@@ -11956,19 +11985,61 @@ mod wins {
 
         /// Raise client `index`'s window to the top (which focuses it) and
         /// present what changed: before its keyboard handoff, so the window
-        /// the keys go to is the one on top.
+        /// the keys go to is the one on top. A minimised window is restored
+        /// (§2.6: back on top, focused): the keys never go to a window that
+        /// isn't on screen.
         pub(super) fn win_raise(&mut self, index: usize) -> Result<(), i32> {
             let Some(id) = self.wins.id(index) else {
                 return Ok(());
             };
-            let Ok(damage) = self.wins.set.raise(id) else {
+            let minimised = self
+                .wins
+                .set
+                .get(id)
+                .is_some_and(|w| w.state == State::Minimised);
+            let changed = if minimised {
+                self.wins.set.restore(id)
+            } else {
+                self.wins.set.raise(id)
+            };
+            let Ok(damage) = changed else {
                 return Ok(());
             };
             self.win_light()?;
-            if !damage.rects().is_empty() {
+            self.win_present(damage)?;
+            if minimised {
+                log(index, b"restored", 0);
+            } else if !damage.rects().is_empty() {
                 log(index, b"raised", 0);
             }
-            self.win_present(damage)
+            Ok(())
+        }
+
+        /// Step 4 (§2.4, PM decision 2): the focused app's chip minimises its
+        /// window. Refused while it is the only window shown, so the keys
+        /// always have a window on screen. Returns the client the focus went
+        /// to (the next shown window down), for the caller's handoff.
+        pub(super) fn win_minimise(&mut self, index: usize) -> Result<Option<usize>, i32> {
+            let Some(id) = self.wins.id(index) else {
+                return Ok(None);
+            };
+            if self.wins.set.focused() != Some(id) || self.wins.set.shown().count() < 2 {
+                log(index, b"minimise refused", 0);
+                return Ok(None);
+            }
+            let Ok(damage) = self.wins.set.minimise(id) else {
+                return Ok(None);
+            };
+            self.win_light()?;
+            self.win_present(damage)?;
+            log(index, b"minimised", 0);
+            Ok(self.wins.set.focused().map(|f| f.client))
+        }
+
+        /// Super+Tab (§2.4): the next shown window in stacking order (the
+        /// bottom one), if two or more are shown.
+        pub(super) fn win_next(&self) -> Option<usize> {
+            self.wins.set.next_in_order().map(|id| id.client)
         }
 
         /// Take `rect` (surface coordinates) of client `index`'s pixels into
