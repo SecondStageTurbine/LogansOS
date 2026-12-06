@@ -249,7 +249,7 @@ this list was written is not part of it; it goes into the normal flow.
 **J.c. asked to be told when #182 and when #191 land (2026-12-06):** message him each time.
 
 **A. Open PRs that are reviewed and green, in landing order:** #179 (landed), #182 (landed 03:15 UTC as `c74f24446`; landing runs are now 8 shards), #189 (landed 04:29 UTC as `4bf73833c`), #191 (landing now, run 47608448088; then stacked batches are available), #140, #143, #157,
-#162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449), #178 OT-133 (cleared; head `2e297a35d`, out of draft, after its PR run is green).
+#162, #136, #158, #192 then #168 back to back, #183 (cleared at `116fb528`; its run is the last step), #172 (green on 7040e449), #178 OT-133 (cleared; head `0e8dd2a61` on #189; held until Seat L finds why login_arthur_permission timed out once at boot 1 step 12 after an action-log rotation, run three times on plain main).
 
 **B. Open PRs still needing something:** #166 (drop the pilot folder), #169 and #170 (restack after #168), the quick batch #184-#188 (smoke
 runs), #134, #150, #173, #115 (state to be checked).
