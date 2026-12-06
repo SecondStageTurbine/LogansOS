@@ -14825,7 +14825,11 @@ fn run_model_stream_blocks() -> ! {
         want: LoadRefusal,
     ) {
         let used0 = crate::mm::frames_in_use();
-        let zones0 = [debug_split::zone(0), debug_split::zone(1)];
+        let zones0 = [
+            debug_split::zone(0),
+            debug_split::zone(1),
+            debug_split::zone(2),
+        ];
         match frame::claim_model_blocks(plans, floor, out) {
             Err(got) if got == want => {}
             other => {
@@ -14838,7 +14842,11 @@ fn run_model_stream_blocks() -> ! {
                 fail("reason=wrong_refusal");
             }
         }
-        let zones1 = [debug_split::zone(0), debug_split::zone(1)];
+        let zones1 = [
+            debug_split::zone(0),
+            debug_split::zone(1),
+            debug_split::zone(2),
+        ];
         if crate::mm::frames_in_use() != used0 || zones0 != zones1 {
             serial_println!(
                 "model_stream_blocks refusal {} before={:?} after={:?}",
@@ -14878,22 +14886,75 @@ fn run_model_stream_blocks() -> ! {
     }
     let _ = touched;
 
-    // An admitted zone: the rest of the high region, ending on a 1 GiB
-    // boundary. Drain the primary zone's order-17/18 blocks so those claims
-    // come from it.
-    let Some((zstart, zend)) = debug_split::admit_rest() else {
+    // Relay 614 F1: a corrupt free list met inside the claim hold comes back
+    // as a fault, with the list untouched and the lock released (the next
+    // `with_frame_alloc` on this CPU would spin forever otherwise).
+    {
+        let plan =
+            exact_block((1 << 17) + 1, MAX_ORDER as u32).unwrap_or_else(|| fail("reason=plan"));
+        let mut out = [0u64; 1];
+        let used0 = crate::mm::frames_in_use();
+        let mut faults = 0;
+        #[cfg(debug_assertions)]
+        {
+            let old = debug_split::swap_head_marker(0, 18, 0x0BAD_0BAD)
+                .unwrap_or_else(|| fail("reason=no_order_18_head"));
+            let r = crate::mm::with_frame_alloc(|fa| fa.claim_exact(&[plan], NO_FLOOR, &mut out));
+            let again = crate::mm::with_frame_alloc(|fa| fa.supply(18));
+            debug_split::swap_head_marker(0, 18, old);
+            if r != Err((LoadRefusal::AllocatorFault { order: 18 }, 0)) {
+                serial_println!("model_stream_blocks marker fault got={:?}", r);
+                fail("reason=marker_not_a_fault");
+            }
+            serial_println!(
+                "model_stream_blocks fault marker order=18 lock_released supply18={}",
+                again
+            );
+            faults += 1;
+        }
+        let old = debug_split::swap_count(0, 18, 0).unwrap_or_else(|| fail("reason=no_zone"));
+        let r = crate::mm::with_frame_alloc(|fa| fa.claim_exact(&[plan], NO_FLOOR, &mut out));
+        let again = crate::mm::with_frame_alloc(|fa| fa.supply(0));
+        debug_split::swap_count(0, 18, old);
+        if r != Err((LoadRefusal::AllocatorFault { order: 18 }, 0)) {
+            serial_println!("model_stream_blocks counter fault got={:?}", r);
+            fail("reason=counter_not_a_fault");
+        }
+        serial_println!(
+            "model_stream_blocks fault counter order=18 lock_released supply0={}",
+            again
+        );
+        faults += 1;
+        if crate::mm::frames_in_use() != used0 {
+            fail("reason=fault_changed_frames");
+        }
+        counters_match_walk(0);
+        serial_println!("model_stream_blocks faults={}", faults);
+    }
+
+    // Two admitted zones: the rest of the high region, ending on a 1 GiB
+    // boundary; slot 2 is that last 1 GiB block. Drain the primary zone's
+    // order-17/18 blocks so those claims come from them.
+    let Some(zones) = debug_split::admit_rest() else {
         fail("reason=admit_rest");
     };
-    serial_println!("model_stream_blocks admitted={:#x}..{:#x}", zstart, zend);
+    serial_println!(
+        "model_stream_blocks admitted={:#x}..{:#x} {:#x}..{:#x}",
+        zones[0].0,
+        zones[0].1,
+        zones[1].0,
+        zones[1].1
+    );
     counters_match_walk(1);
+    counters_match_walk(2);
     let mut drained18 = [0u64; 16];
     let mut drained17 = [0u64; 16];
     let n18 = debug_split::drain(0, 18, &mut drained18);
     let n17 = debug_split::drain(0, 17, &mut drained17);
     let mut boundary = false;
-    for order in [18, 17] {
+    for (zone, order) in [(2, 18), (1, 17)] {
         for head in [Head::Drop, Head::Rollback] {
-            boundary |= sentinel_cell(1, order, head);
+            boundary |= sentinel_cell(zone, order, head);
         }
     }
     if !boundary {
@@ -14971,6 +15032,7 @@ fn run_model_stream_blocks() -> ! {
     debug_split::undrain(18, &drained18[..n18]);
     counters_match_walk(0);
     counters_match_walk(1);
+    counters_match_walk(2);
 
     // The worst hold: 4096 tensors (NEOM_MAX_TENSORS) of orders 6 down to 0,
     // largest first, claimed in one hold; TSC cycles around the claim only.
@@ -15019,7 +15081,7 @@ fn run_model_stream_blocks() -> ! {
         cycles,
         cycles / TENSORS as u64
     );
-    pass("cells=8 refusals=5 hold_measured=1");
+    pass("cells=8 faults=ok refusals=5 hold_measured=1");
 }
 
 /// Exhaust the buddy by allocating frames in a loop. Verifies

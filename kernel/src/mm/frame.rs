@@ -423,6 +423,61 @@ impl Zone {
         }
     }
 
+    /// OT-128 M1b (relay 614 F1): [`Self::pop_block_from_free_list`] for the
+    /// claim transaction, which runs under `FRAME_ALLOC`: a corrupt list (a
+    /// bad debug marker, or a count of zero on a non-empty list) is returned as
+    /// a fault with the list untouched, never asserted, so no panic path runs
+    /// inside the hold (CP-60). The caller reports it after the lock.
+    #[cfg(feature = "model-stream-load")]
+    unsafe fn pop_block_checked(&mut self, order: usize) -> Result<Option<u64>, usize> {
+        let head = self.free_heads[order];
+        if head.is_null() {
+            return Ok(None);
+        }
+        let Some(left) = self.free_counts[order].checked_sub(1) else {
+            return Err(order);
+        };
+        // SAFETY: `head` is a node on this zone's list, an owned free frame
+        // under the FRAME_ALLOC lock.
+        unsafe {
+            #[cfg(debug_assertions)]
+            {
+                if (*head).debug_marker != FREE_POISON_MASK | (order as u64) {
+                    return Err(order);
+                }
+                (*head).debug_marker = 0;
+            }
+            self.free_heads[order] = (*head).next;
+        }
+        self.free_counts[order] = left;
+        let virt = x86_64::VirtAddr::from_ptr(head);
+        Ok(Some(virt.as_u64() - super::hhdm_offset()))
+    }
+
+    /// [`Self::allocate_block`] on [`Self::pop_block_checked`]. A fault is
+    /// returned before anything at that order or below was changed (the
+    /// recursion pops the higher block first and pushes split halves only on
+    /// the way back down).
+    #[cfg(feature = "model-stream-load")]
+    fn allocate_block_checked(&mut self, order: usize) -> Result<Option<u64>, usize> {
+        if order > MAX_ORDER {
+            return Ok(None);
+        }
+        // SAFETY: a popped block is ours.
+        if let Some(addr) = unsafe { self.pop_block_checked(order) }? {
+            return Ok(Some(addr));
+        }
+        let Some(higher_addr) = self.allocate_block_checked(order + 1)? else {
+            return Ok(None);
+        };
+        let half_size: u64 = 1u64 << (order as u32 + FRAME_SHIFT);
+        // SAFETY: the second half was just split off the block we own.
+        unsafe {
+            self.push_block_to_free_list(higher_addr + half_size, order);
+        }
+        Ok(Some(higher_addr))
+    }
+
     /// OT-128 M1b: blocks of `order` this zone's free lists can supply,
     /// splitting larger ones (`model_region_logic::Pool::supply`), from the
     /// counters: O(`MAX_ORDER`), no list walk.
@@ -718,14 +773,32 @@ impl BuddyAllocator {
             {
                 return Err((LoadRefusal::TensorTooLarge { index }, index));
             }
-            let Some(addr) = self.allocate_block(plan.order as usize) else {
-                return Err((
-                    LoadRefusal::Fragmented {
+            let mut found = self.primary.allocate_block_checked(plan.order as usize);
+            for zone in self.admitted.iter_mut().flatten() {
+                if !matches!(found, Ok(None)) {
+                    break;
+                }
+                found = zone.allocate_block_checked(plan.order as usize);
+            }
+            let addr = match found {
+                Ok(Some(addr)) => addr,
+                Ok(None) => {
+                    return Err((
+                        LoadRefusal::Fragmented {
+                            index,
+                            order: plan.order,
+                        },
                         index,
-                        order: plan.order,
-                    },
-                    index,
-                ));
+                    ));
+                }
+                Err(order) => {
+                    return Err((
+                        LoadRefusal::AllocatorFault {
+                            order: order as u32,
+                        },
+                        index,
+                    ));
+                }
             };
             FRAMES_IN_USE.fetch_add(1u64 << plan.order, Ordering::AcqRel);
             *slot = addr;
@@ -847,6 +920,14 @@ pub fn claim_model_blocks(
     out: &mut [u64],
 ) -> Result<(), LoadRefusal> {
     let result = crate::mm::with_frame_alloc(|fa| fa.claim_exact(plans, floor, out));
+    // A corrupt free list (relay 614 F1): reported and stopped here, after the
+    // hold. The claimed blocks are not freed into a corrupt allocator.
+    if let Err((LoadRefusal::AllocatorFault { order }, claimed)) = result {
+        panic!(
+            "frame allocator: free list at order {} is corrupt (model claim stopped after {} blocks, lock released)",
+            order, claimed
+        );
+    }
     match result {
         Ok(()) => {
             for (plan, &addr) in plans.iter().zip(out.iter()) {
@@ -903,17 +984,54 @@ pub mod debug_split {
     }
 
     /// Admit the rest of the region, from its first whole page to its last
-    /// 1 GiB boundary, as an admitted zone: its top order-18 block then ends
-    /// exactly at the zone's end. Returns the zone's `[start, end)`.
-    pub fn admit_rest() -> Option<(u64, u64)> {
+    /// 1 GiB boundary, as two admitted zones: slot 1 up to the last 1 GiB
+    /// below that end, slot 2 that one aligned 1 GiB block, which then ends
+    /// exactly at its zone's end (and frees route to the second slot). Returns
+    /// both zones' `[start, end)`.
+    pub fn admit_rest() -> Option<[(u64, u64); 2]> {
         let start = REST_START.load(Ordering::Acquire).div_ceil(4096) * 4096;
         let end = REST_END.load(Ordering::Acquire) & !(GIB - 1);
-        if start >= end {
+        let mid = end.checked_sub(GIB)?;
+        if start >= mid {
             return None;
         }
-        crate::mm::with_frame_alloc(|fa| fa.admit_external_region(start, end))
-            .ok()
-            .map(|_| (start, end))
+        crate::mm::with_frame_alloc(|fa| {
+            fa.admit_external_region(start, mid).ok()?;
+            fa.admit_external_region(mid, end).ok()
+        })?;
+        Some([(start, mid), (mid, end)])
+    }
+
+    /// Relay 614 F1's cells: overwrite the debug marker of zone `index`'s
+    /// head block at `order`, returning the old one (`None`: empty list).
+    #[cfg(debug_assertions)]
+    pub fn swap_head_marker(index: usize, order: usize, marker: u64) -> Option<u64> {
+        crate::mm::with_frame_alloc(|fa: &mut BuddyAllocator| {
+            let z = if index == 0 {
+                Some(&mut fa.primary)
+            } else {
+                fa.admitted.get_mut(index - 1).and_then(Option::as_mut)
+            }?;
+            let head = z.free_heads[order];
+            if head.is_null() {
+                return None;
+            }
+            // SAFETY: the head is an owned free frame under the lock.
+            unsafe { Some(core::mem::replace(&mut (*head).debug_marker, marker)) }
+        })
+    }
+
+    /// Relay 614 F1's cells: set zone `index`'s counter at `order`,
+    /// returning the old value.
+    pub fn swap_count(index: usize, order: usize, count: u64) -> Option<u64> {
+        crate::mm::with_frame_alloc(|fa: &mut BuddyAllocator| {
+            let z = if index == 0 {
+                Some(&mut fa.primary)
+            } else {
+                fa.admitted.get_mut(index - 1).and_then(Option::as_mut)
+            }?;
+            Some(core::mem::replace(&mut z.free_counts[order], count))
+        })
     }
 
     /// Zone `index` (0 the primary, then admitted slots): its owned
