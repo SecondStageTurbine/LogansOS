@@ -306,6 +306,8 @@ const SCENARIO: &str = "q7b_cr3_cache_skip_count";
 const SCENARIO: &str = "q7c_shootdown_synthetic_round_trip";
 #[cfg(feature = "neo-test-sys-generate-kv-persist-equivalence")]
 const SCENARIO: &str = "sys_generate_kv_persist_equivalence";
+#[cfg(feature = "neo-test-avx2-late-refusal")]
+const SCENARIO: &str = "avx2_late_refusal";
 #[cfg(feature = "neo-test-q7c-shootdown-timeout-panic")]
 const SCENARIO: &str = "q7c_shootdown_timeout_panic";
 #[cfg(feature = "neo-test-swapgs-irq-ring3")]
@@ -1604,6 +1606,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-q7b-cr3-cache-skip-count",
     feature = "neo-test-q7c-shootdown-synthetic-round-trip",
     feature = "neo-test-sys-generate-kv-persist-equivalence",
+    feature = "neo-test-avx2-late-refusal",
     feature = "neo-test-q7c-shootdown-timeout-panic",
     feature = "neo-test-swapgs-irq-ring3",
     feature = "neo-test-syscall-mxcsr-entry",
@@ -2023,6 +2026,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-q7b-cr3-cache-skip-count",
         feature = "neo-test-q7c-shootdown-synthetic-round-trip",
         feature = "neo-test-sys-generate-kv-persist-equivalence",
+        feature = "neo-test-avx2-late-refusal",
         feature = "neo-test-q7c-shootdown-timeout-panic",
         feature = "neo-test-swapgs-irq-ring3",
         feature = "neo-test-syscall-mxcsr-entry",
@@ -6704,6 +6708,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-sys-generate-kv-persist-equivalence")]
     run_sys_generate_kv_persist_equivalence();
 
+    #[cfg(feature = "neo-test-avx2-late-refusal")]
+    run_avx2_late_refusal();
+
     #[cfg(feature = "neo-test-atrium-hw-present")]
     run_atrium_hw_present();
 
@@ -10367,6 +10374,60 @@ fn run_sys_generate_kv_persist_equivalence() -> ! {
         }
     }
     pass("kv_persist_fast_eq_slow=ok mode=persistent_vs_reprefill_baseline negative_control=red");
+}
+
+/// Relay 603 F1 witness (CP-108, CP-114): an AP the matmul census refuses
+/// after it published "yes" (the boot CPU publishes at once in this build; the
+/// first AP answers "no") must halt without signalling ready, must not be
+/// counted, and must be out of the IPI/NMI registry `cpu_stop::stop_others`
+/// targets, by its own retirement; the decision stays "yes", and the APs that
+/// agreed stay registered. Control `neo-test-avx2-late-refusal-control` skips
+/// the AP's retirement and must fail here.
+#[cfg(feature = "neo-test-avx2-late-refusal")]
+fn run_avx2_late_refusal() -> ! {
+    use crate::ai::ops::qk_matmul::{AVX2_CENSUS, Avx2Decision};
+    use crate::arch::x86_64::smp;
+    let decision = AVX2_CENSUS.decision();
+    let reported = AVX2_CENSUS.reported();
+    let up = smp::cpus_up();
+    let rejected = smp::aps_rejected_for_test();
+    let (started, ready) = smp::aps_started_ready_for_test();
+    let refused_registered = smp::cpu_registered_for_test(1);
+    let next_registered = smp::cpu_registered_for_test(2);
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} decision={:?} reported={} cpus_up={} rejected={} started={} ready={} cpu1_registered={} cpu2_registered={}",
+        SCENARIO,
+        decision,
+        reported,
+        up,
+        rejected,
+        started,
+        ready,
+        refused_registered,
+        next_registered
+    );
+    if up < 3 {
+        fail("reason=needs_two_admitted_aps (NEO_SMP>=3, -cpu max)");
+    }
+    if decision != Avx2Decision::Yes {
+        fail("reason=late_refusal_changed_decision");
+    }
+    if rejected != 1 {
+        fail("reason=late_ap_not_refused");
+    }
+    if reported != up {
+        fail("reason=refused_ap_counted");
+    }
+    if started != ready {
+        fail("reason=refused_ap_signalled_ready");
+    }
+    if refused_registered {
+        fail("reason=late_refused_ap_still_registered");
+    }
+    if !next_registered {
+        fail("reason=admitted_ap_not_registered");
+    }
+    pass("late_refused_ap=offline unregistered=yes counted=no decision=yes");
 }
 
 #[cfg(feature = "neo-test-q7c-shootdown-synthetic-round-trip")]

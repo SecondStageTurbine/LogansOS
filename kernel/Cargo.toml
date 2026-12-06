@@ -762,6 +762,14 @@ neo-test-xsave-ap-policy-control = ["neo-test-xsave-ap-policy"]
 # will never signal: must FAIL (times out; rejected_ap_counted_as_started if
 # it ever got there).
 neo-test-xsave-ap-policy-late-sample = ["neo-test-xsave-ap-policy"]
+# Relay 603 F1: an AP refused by the matmul census after it published "yes"
+# (the boot CPU publishes at once; the first AP answers "no") halts without
+# signalling ready, isn't counted, and is out of the IPI/NMI registry; the
+# decision stays "yes". Needs NEO_SMP>=3 and -cpu max. Control:
+# NEO_TEST_EXTRA_FEATURES=neo-test-avx2-late-refusal-control (the AP doesn't
+# retire its registration): must FAIL (late_refused_ap_still_registered).
+neo-test-avx2-late-refusal = ["neo-test", "phase9-avx2-matmul"]
+neo-test-avx2-late-refusal-control = ["neo-test-avx2-late-refusal"]
 # Regression for interrupt-entry state: a test-only vector (swapgs_irq_entry)
 # and the timer stub, entered with AC=1/DF=1 and a hostile MXCSR, must
 # preserve the interrupted xmm0-15/flags/MXCSR and run their bodies with DF=0

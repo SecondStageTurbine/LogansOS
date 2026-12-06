@@ -212,10 +212,13 @@ pub fn write_q8_k_blocks(blocks: &[BlockQ8K], out: &mut [u8]) -> Result<(), QKMa
 ///    matmul;
 /// 2. any "no" vetoes at once: the decision becomes "no", which is safe on
 ///    every CPU (scalar runs everywhere);
-/// 3. "yes" is published ([`publish_avx2_decision`]) only when every online CPU
-///    has reported and none vetoed; a CPU that reports later still vetoes,
-///    on itself, before it runs any matmul;
-/// 4. until a decision exists, the hot path runs the old local check.
+/// 3. "yes" is published ([`publish_avx2_decision`]) only when every CPU that
+///    came up (`smp::cpus_up()`) has reported and none vetoed;
+/// 4. a CPU that comes up after a published "yes" and says "no" is refused
+///    ([`report_cpu_avx2_or_refuse`]): the decision stays "yes" and that CPU
+///    stays offline, so no thread running AVX2 code can be moved onto it;
+/// 5. until a decision exists, the kernel runs scalar (host tools keep their
+///    local check). See docs/NOTE-2026-12-06-avx2-census-degraded-boot.md.
 ///
 /// The state is one atomic word changed only by read-modify-write, so a veto
 /// and a publish cannot interleave into a stale "yes".
@@ -363,6 +366,22 @@ pub fn report_cpu_avx2() -> bool {
 /// CPU may join ([`Avx2Census::report_or_refuse`]). A CPU without AVX2 that
 /// comes up after a published "yes" must stay offline.
 pub fn report_cpu_avx2_or_refuse() -> bool {
+    #[cfg(feature = "neo-test-avx2-late-refusal")]
+    {
+        // `avx2_late_refusal`: the boot CPU reports and publishes "yes" at once,
+        // as if bring-up had already returned; the first AP then answers "no",
+        // like an AP without AVX2 that came up after publication.
+        static REPORTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        match REPORTS.fetch_add(1, core::sync::atomic::Ordering::AcqRel) {
+            0 => {
+                let admitted = AVX2_CENSUS.report_or_refuse(local_avx2_check());
+                AVX2_CENSUS.publish(1);
+                return admitted;
+            }
+            1 => return AVX2_CENSUS.report_or_refuse(false),
+            _ => {}
+        }
+    }
     AVX2_CENSUS.report_or_refuse(local_avx2_check())
 }
 

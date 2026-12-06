@@ -51,11 +51,17 @@ static APS_READY: AtomicU32 = AtomicU32::new(0);
 static APS_REJECTED: AtomicU32 = AtomicU32::new(0);
 
 /// `xsave_ap_policy`: how many APs bringup counted as started.
-#[cfg(feature = "neo-test-xsave-ap-policy")]
+#[cfg(any(
+    feature = "neo-test-xsave-ap-policy",
+    feature = "neo-test-avx2-late-refusal"
+))]
 static APS_STARTED: AtomicU32 = AtomicU32::new(0);
 
 /// `xsave_ap_policy`: (APs counted as started, APs that signalled ready).
-#[cfg(feature = "neo-test-xsave-ap-policy")]
+#[cfg(any(
+    feature = "neo-test-xsave-ap-policy",
+    feature = "neo-test-avx2-late-refusal"
+))]
 pub fn aps_started_ready_for_test() -> (u32, u32) {
     (
         APS_STARTED.load(Ordering::Acquire),
@@ -65,13 +71,19 @@ pub fn aps_started_ready_for_test() -> (u32, u32) {
 
 /// `xsave_ap_policy`: whether `cpu_id` is in the registry IPIs and
 /// `cpu_stop::stop_others` target.
-#[cfg(feature = "neo-test-xsave-ap-policy")]
+#[cfg(any(
+    feature = "neo-test-xsave-ap-policy",
+    feature = "neo-test-avx2-late-refusal"
+))]
 pub fn cpu_registered_for_test(cpu_id: u32) -> bool {
     apic::cpu_registered(cpu_id)
 }
 
 /// `xsave_ap_policy`: how many APs stayed offline for the FPU save policy.
-#[cfg(feature = "neo-test-xsave-ap-policy")]
+#[cfg(any(
+    feature = "neo-test-xsave-ap-policy",
+    feature = "neo-test-avx2-late-refusal"
+))]
 pub fn aps_rejected_for_test() -> u32 {
     APS_REJECTED.load(Ordering::Acquire)
 }
@@ -267,12 +279,13 @@ pub fn bring_up_aps() {
             spins += 1;
         }
         if APS_REJECTED.load(Ordering::Acquire) != rejected_before {
-            // It halted in `ap_entry` and never signals ready: not started,
-            // and no longer a CPU anything may send an IPI or NMI to.
+            // It halted in `ap_entry` and never signals ready: not started. It
+            // retired its own LAPIC registration before counting the
+            // rejection (relay 603 F1), so nothing may send it an IPI or NMI,
+            // whether the rejection lands here or after bring-up returned.
             started -= 1;
-            apic::unregister_lapic_id(cpu_id);
             serial_println!(
-                "[ kernel ] smp: cpu_id={} lapic_id={} left offline - it cannot run under the FPU save policy",
+                "[ kernel ] smp: cpu_id={} lapic_id={} left offline - it cannot run under this boot's FPU save policy or matmul census",
                 cpu_id,
                 cpu.lapic_id
             );
@@ -288,7 +301,10 @@ pub fn bring_up_aps() {
         "[ kernel ] smp: started {} AP(s) (serialized bringup)",
         started
     );
-    #[cfg(feature = "neo-test-xsave-ap-policy")]
+    #[cfg(any(
+        feature = "neo-test-xsave-ap-policy",
+        feature = "neo-test-avx2-late-refusal"
+    ))]
     APS_STARTED.store(started, Ordering::Release);
 
     // Backstop barrier: with serialized bringup every started AP has already
@@ -326,12 +342,22 @@ unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     // policy stays offline (it never changes the policy). It halts before it
     // touches any shared state, and the bringup loop moves on.
     // SAFETY: this AP owns its CR0/CR4; nothing else runs on it yet.
+    // The CPU id the BSP assigned (Limine's extra argument); read before
+    // anything else so a rejection can retire this CPU's registration without
+    // per-CPU state.
+    let cpu_id = info.extra_argument() as u32;
     if !unsafe { x86_64::enable_sse() } {
+        // Relay 603 F1 (CP-108): a rejected AP has no kernel IDT, so it must
+        // leave the IPI/NMI registry before it halts, here on its own path. A
+        // rejection can come after `bring_up_aps` returned (the matmul census
+        // refusing a late AP), when no BSP code would retire it. The store is
+        // Release and precedes the Release count of the rejection.
+        #[cfg(not(feature = "neo-test-avx2-late-refusal-control"))]
+        apic::unregister_lapic_id(cpu_id);
         APS_REJECTED.fetch_add(1, Ordering::Release);
         halt_forever();
     }
 
-    let cpu_id = info.extra_argument() as u32;
     if cpu_id as usize >= per_cpu::MAX_CPUS {
         serial_println!(
             "[ kernel ] smp: AP invalid cpu_id={} (lapic_id={}, processor_id={}) - halting",

@@ -10,6 +10,8 @@ license = "MPL-2.0"
 publish = false
 
 [features]
+# Declared so the `avx2_late_refusal` test hook in path-`mod`'d `qk_matmul.rs` is a known cfg.
+neo-test-avx2-late-refusal = []
 phase9-avx2-matmul = []
 phase9-quantized-matmul = []
 # Kill-switch of the path-`mod`'d kernel `soft_f32.rs`: integer add/sub/mul only.

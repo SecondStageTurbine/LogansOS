@@ -228,7 +228,11 @@ pub fn send_nmi_ipi(target_cpu: u32) {
 }
 
 /// Whether `cpu_id` has a registered local APIC (it was started).
-#[cfg(any(feature = "power-stop-cpus", feature = "neo-test-xsave-ap-policy"))]
+#[cfg(any(
+    feature = "power-stop-cpus",
+    feature = "neo-test-xsave-ap-policy",
+    feature = "neo-test-avx2-late-refusal"
+))]
 pub fn cpu_registered(cpu_id: u32) -> bool {
     (cpu_id as usize) < per_cpu::MAX_CPUS && lapic_id_for_cpu(cpu_id) != INVALID_LAPIC_ID
 }

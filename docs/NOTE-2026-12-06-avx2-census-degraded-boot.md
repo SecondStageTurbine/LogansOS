@@ -56,8 +56,18 @@ This branch has no PR yet (landing mode), so the table lives here and moves into
 | CP-17 / CP-8 (publication before ready) | **Guards**: a CPU reports before it signals ready, and a CPU joining after publication is checked against it before it runs threads | `avx2_census_late_join_races_publish` |
 | CP-11 (wrong atomic ordering) | **Guards**: `report_or_refuse` and `publish` are `fetch_update` on one word with AcqRel/Acquire, as before | relay 567 item 7 checked the same word |
 | CP-13 (torn multi-word read) | **N-A**: the decision, veto and count are one `AtomicU64` | — |
+| CP-108 (a rejected AP left as an IPI/NMI target) | **Guards**: the AP retires its own registration on every rejection path, early or late | `avx2_late_refusal` and its control; `xsave_ap_policy` |
 | CP-29 / CP-27 (AP bring-up and per-CPU init) | **Leaves** the serialized bring-up unchanged; the refusal runs in `enable_sse` before the AP touches shared scheduler state, on the same path as an FPU-policy rejection | `threaded_matmul_parity` boots 4 CPUs (local QEMU) |
 | CP-80 (a deadline counted in spins) | **Leaves**: the ready deadline is unchanged; this change only stops a missed deadline from holding the census open | the degraded-boot test |
+
+## Relay 603 (Janus) fixes
+
+- **F1:** a refused AP retires its own LAPIC registration in `ap_entry`'s rejection path, before it counts the
+  rejection and halts; the BSP-side unregister is gone (one owner for every rejection). Witness: QEMU
+  scenario `avx2_late_refusal`; control `neo-test-avx2-late-refusal-control` must fail. CP-108 records it.
+- **F2:** the race test keeps every publish result and admission; the forced-window oracle
+  (`late_join_oracle`) passes the real census and must reject Janus's admit-then-downgrade and split
+  check/report joins (`avx2_census_late_join_oracle_rejects_broken_joins`).
 
 ## Gate and review
 

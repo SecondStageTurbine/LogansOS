@@ -122,7 +122,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-76 | The I/O APIC's `IOREGSEL`/`IOWIN` index/data pair written by two contexts that can interleave (an ISR on the same CPU, or another CPU) ⇒ one writer's data lands in the other's selected register: a redirection entry half-programmed, unmasked, or pointed at the wrong vector | Interrupts / I/O APIC MMIO | **Guarded at introduction (I2C-HID touchpad lane):** after boot only one entry is written at run time, by a single-writer-per-phase protocol: the ISR writes only while the pin is unmasked (the only time it can fire), the thread only while it is masked, with IF=0 on its CPU; every write selects the same index | **Review item (no QEMU device asserts GSI 0x69)** |
 | CP-77 | A DMA master granted Bus Master Enable before its ring bases are programmed (it fetches a garbage base), or a driver that trusts the Bus Master Enable firmware left set (a UEFI PXE stack) instead of clearing it ⇒ a device the containment decision refused can still DMA | DMA ordering / I-14(c) | **Guarded (RTL8125 rung 1):** bind clears BME before touching the chip; one `grant_bus_master`, only for an allowed mode, after both rings are programmed | **Yes (`rtl8125_absent`: pre-set BME comes out clear, control with the opt-in FAILs `bus_master_set`; `rtl8125_vtd`: clear after bind, set only by the grant)** |
 | CP-78 | Device-shared descriptor ring ordering: buffer/length read passing the OWN-bit read (RX consumes a frame still being written), OWN visible before the address (device fetches a stale address), doorbell MMIO passing the descriptor stores (device misses the new descriptor) | Memory ordering / device rings | **Guarded (RTL8125 rung 1):** acquire after each OWN-clear read, release before every OWN store, full fence before the `TX_POLL` doorbell, all counted | **Partial (host: `publish_writes_own_last`, ring model tests; silicon: the `link=up rx=0` / `tx=wedged` failure-bank rows)** |
-| CP-79 | A per-CPU capability (CPUID + XCR0) decided once on the BSP and used on every CPU: an AP with different CPUID or XCR0 runs an instruction its own check rejects (`#UD`) | Cross-CPU publication / CPU-local state | **Guarded (Arthur latency fix 2):** every CPU reports its own check into one atomic census; "yes" only when all online CPUs reported and none vetoed; a late "no" still downgrades; undecided keeps the per-call local check | **Yes (host: `avx2_census_requires_every_cpu`, `avx2_census_veto_wins_under_concurrency`, `avx2_census_global_agrees_with_local_check`; QEMU: `threaded_matmul_parity` with `NEO_SMP=4` + `phase9-avx2-matmul`, `avx2=No (census: 4/4 cpus reported)` on qemu64, `avx2=Yes (census: 4/4 ...)` on `-cpu max`)** |
+| CP-79 | A per-CPU capability (CPUID + XCR0) decided once on the BSP and used on every CPU: an AP with different CPUID or XCR0 runs an instruction its own check rejects (`#UD`) | Cross-CPU publication / CPU-local state | **Guarded (Arthur latency fix 2):** every CPU reports its own check into one atomic census; "yes" only when every CPU that came up reported and none vetoed; a late "no" CPU after "yes" is refused and stays offline; undecided means scalar in the kernel (CP-114) | **Yes (host: `avx2_census_requires_every_cpu`, `avx2_census_veto_wins_under_concurrency`, `avx2_census_global_agrees_with_local_check`; QEMU: `threaded_matmul_parity` with `NEO_SMP=4` + `phase9-avx2-matmul`, `avx2=No (census: 4/4 cpus reported)` on qemu64, `avx2=Yes (census: 4/4 ...)` on `-cpu max`)** |
 | CP-80 | A wait or grace window counted in `PAUSE`/spin iterations: its real length is CPU-dependent (`PAUSE` is ~10 cycles on some cores and ~140 on Skylake-and-later Intel cores), so a bound sized "sub-millisecond" on one CPU is ~0.1 s on another, paid on every fork-join job that has a busy AP | Timeouts / fork-join | **Guarded (Arthur latency round 2, `matmul-steal-grace-time`):** the par_matmul steal grace is 50 us of TSC time from the job's publish (spins only when the TSC rate is unknown); the fail-stop `BARRIER_LIMIT` stays a spin bound (a backstop, not a latency) | **Yes (host: `steal_grace_is_time_when_calibrated_else_spins`, `steal_grace_cycles_rounds_up_without_truncation`; QEMU gate: `threaded_matmul_parity_grace_time`, a held AP slot stolen no earlier than a test-set 500M-cycle grace, parity byte-identical)** |
 | CP-81 | A kernel service loop that idles with a "nap" whose timed-sleep path is compiled out (here `wait_any::sleep_ticks`, only with `wait-multiplex`) ⇒ the fallback is `yield_now` + spin every tick: an always-runnable thread for the life of the system, competing with every other thread on its CPU | Scheduler / idle waits | **Was EXPOSED (I2C-HID touchpad, image A5) → guarded:** in IRQ mode the service thread parks on a wake token the ISR takes (`PENDING` re-checked under `WAITER` before parking, CP-8/CP-14), a stopped service parks until stopped. **Also EXPOSED in `usb::nap_ticks` (the USB port service, the boot input check) → guarded by `tick-sleep` (image A):** a timed park (deadline + wake token, expired by the timer tick), used by both naps without `wait-multiplex`; a full table falls back to the yield loop and is counted | **Yes (QEMU `usb_hotplug`: 20-tick sleep parks, wakes after exactly 20 ticks, past deadline does not park, every nap parks (`spins=0`); control `neo-test-tick-sleep-control` FAILs `tick_sleep_not_parked`; overlay `tp: loops=` and `sleep spins=`)** |
 | CP-82 | A `spin::Once` (or any lazy-init cell) whose initializer blocks or can be preempted (here the write guard's first-write judgement, which does block I/O) ⇒ a second caller at IF=0 on the initializer's CPU spins in `call_once` forever (CP-37 with a `Once` for the lock) | Block write guard / lazy init | **Was EXPOSED on main (`arthur_memory_forgetting` 900 s timeouts, #119 gate) → guarded:** only the `judging` CAS winner runs the judgement; other callers wait on `get()` with interrupts on, yielding (the io_gate discipline) | **Yes (`block_write_guard` judge-contention leg + `neo-test-write-guard-judge-spin-control`)** |
@@ -3692,11 +3692,14 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     before it can poll for matmul work (the CP-19 ordering).
   - A "no" sets the veto and the decision "no" at once. "No" is always safe: the scalar kernels are the
     reference.
-  - `publish(online)`, called in `_kernel_start` after `bring_up_aps`, sets "yes" only when the census is
-    undecided, unvetoed, and `reported == online > 0`. A short count (a degraded AP) leaves it undecided.
-  - Undecided means every call runs its own local check, the old behaviour.
-  - A report that lands after a "yes" and says no still downgrades it to "no", before that CPU runs a
-    matmul.
+  - `publish(online)`, called in `_kernel_start` after `bring_up_aps` with `online = smp::cpus_up()` (the
+    BSP plus every AP that signalled ready), sets "yes" only when the census is undecided, unvetoed, and
+    `reported >= online > 0`. A CPU reports before it signals ready, so a rejected or late AP no longer holds
+    it open (CP-114).
+  - In the kernel, undecided means scalar; no call decides for itself. Host tools keep the local check.
+  - A CPU that comes up after a published "yes" and says no is refused (`report_or_refuse`): the decision
+    stays "yes", the CPU stays offline and retires its own IPI registration (CP-108's third trap). The old
+    late downgrade let CPUs that had already read "yes" keep running AVX2 while a no CPU joined.
 - **Discriminator.** Host KATs: `avx2_census_requires_every_cpu` (asymmetric reports; short count;
   late veto), `avx2_census_veto_wins_under_concurrency` (200 rounds, 8 threads, one vetoes: never "yes"),
   `avx2_census_global_agrees_with_local_check` (on this host, the census decision equals the local check,
@@ -4787,9 +4790,18 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   launch) times out.
 - **Third, from CP-105's stop path.** A rejected AP halts before its IDT is loaded, but it was registered
   (`apic::register_lapic_id`) before launch, and `cpu_stop::stop_others` sends a STOP IPI and then an NMI to
-  every registered CPU. Bringup now unregisters it (`apic::unregister_lapic_id`). `xsave_ap_policy` requires
-  CPU 1 (the rejected one) out of the registry and CPU 2 in it; with the unregister removed it FAILs
-  `rejected_ap_still_registered`.
+  every registered CPU. The rejected AP now retires its own registration (`apic::unregister_lapic_id`, with
+  the CPU id the BSP assigned and no per-CPU state) in `ap_entry`'s rejection path, before it counts the
+  rejection and halts. `xsave_ap_policy` requires CPU 1 (the rejected one) out of the registry and CPU 2 in
+  it; with the unregister removed it FAILs `rejected_ap_still_registered`.
+  - **The same trap, reached late (relay 603 F1, Janus).** The first fix unregistered from `bring_up_aps`, on
+    the BSP. The matmul census (CP-114) refuses an AP that comes up *after* it published "yes", which is
+    after `bring_up_aps` returned, so no BSP code ran: the refused AP halted pre-IDT but stayed an IPI/NMI
+    target, and `power-stop-cpus` shutdown would NMI it. Hence the retirement moved to the AP's own path,
+    one owner for every rejection, early or late. Discriminator: `avx2_late_refusal` (the boot CPU publishes
+    "yes" at once, the first AP answers "no"): the refused AP is not counted, never signals ready, and is out
+    of the registry, the decision stays "yes", CPU 2 stays registered. Control
+    `neo-test-avx2-late-refusal-control` (no self-retirement) FAILs `late_refused_ap_still_registered`.
 
 ### CP-109 — A fatal trap that prints before it panics
 

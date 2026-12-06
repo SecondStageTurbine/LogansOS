@@ -8968,10 +8968,10 @@ mod tests {
         assert_eq!(c.publish(2), Avx2Decision::Undecided);
     }
 
-    /// Late joiners racing a publisher: whatever the interleaving, a CPU
-    /// without AVX2 is either counted before "yes" (and the decision ends "no")
-    /// or refused after it (and the decision stays "yes"). Never both "yes"
-    /// and an admitted "no" CPU.
+    /// Late joiners racing a publisher (relay 603 F2): every publish result and
+    /// every admission is kept, and a CPU without AVX2 must never be admitted
+    /// while "yes" is (or was) published: not just in the final state, where a
+    /// later downgrade to "no" would hide it from CPUs already running AVX2.
     #[test]
     fn avx2_census_late_join_races_publish() {
         use super::ops::qk_matmul::{Avx2Census, Avx2Decision};
@@ -8989,16 +8989,108 @@ mod tests {
                 std::thread::spawn(move || c.publish(2))
             };
             let admitted = joiner.join().unwrap();
-            publisher.join().unwrap();
+            let published = publisher.join().unwrap();
             let decision = c.decision();
+            assert!(
+                !(admitted && published == Avx2Decision::Yes),
+                "a no CPU was admitted while yes was published"
+            );
             assert!(
                 !(admitted && decision == Avx2Decision::Yes),
                 "a no CPU was admitted under yes"
             );
-            if !admitted {
+            if admitted {
+                assert_eq!(decision, Avx2Decision::No, "an admitted no CPU vetoes");
+                assert_ne!(published, Avx2Decision::Yes);
+            } else {
+                assert_eq!(published, Avx2Decision::Yes);
                 assert_eq!(decision, Avx2Decision::Yes);
             }
         }
+    }
+
+    /// The join/publish oracle for relay 603 F2, with the publish forced into
+    /// the joiner's window: `join` gets a `mid` callback that it must run at
+    /// the point a split implementation would be preempted (between its check
+    /// and its report). Returns `Err` if a "no" CPU was admitted while "yes" was
+    /// published, at any point.
+    trait LateJoin {
+        fn join(&self, local_yes: bool, mid: &mut dyn FnMut()) -> bool;
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum JoinKind {
+        Real,
+        AdmitThenDowngrade,
+        SplitCheckThenReport,
+    }
+    fn late_join_oracle(kind: JoinKind) -> Result<(), String> {
+        use super::ops::qk_matmul::{Avx2Census, Avx2Decision};
+        let census = Avx2Census::new();
+        census.report_or_refuse(true);
+        census.report_or_refuse(true);
+        let mut published = Avx2Decision::Undecided;
+        let mut mid = || published = census.publish(2);
+        let admitted = match kind {
+            JoinKind::Real => RealJoin(&census).join(false, &mut mid),
+            JoinKind::AdmitThenDowngrade => AdmitThenDowngrade(&census).join(false, &mut mid),
+            JoinKind::SplitCheckThenReport => SplitCheckThenReport(&census).join(false, &mut mid),
+        };
+        if admitted && published == Avx2Decision::Yes {
+            return Err(format!(
+                "published={published:?} admitted=true final={:?}",
+                census.decision()
+            ));
+        }
+        Ok(())
+    }
+    /// The real join: one atomic step, so there is no window; `mid` runs before it.
+    struct RealJoin<'a>(&'a super::ops::qk_matmul::Avx2Census);
+    impl LateJoin for RealJoin<'_> {
+        fn join(&self, local_yes: bool, mid: &mut dyn FnMut()) -> bool {
+            mid();
+            self.0.report_or_refuse(local_yes)
+        }
+    }
+    /// Janus's control 2: no refusal, the old report (admit, then veto).
+    struct AdmitThenDowngrade<'a>(&'a super::ops::qk_matmul::Avx2Census);
+    impl LateJoin for AdmitThenDowngrade<'_> {
+        fn join(&self, local_yes: bool, mid: &mut dyn FnMut()) -> bool {
+            mid();
+            self.0.report(local_yes);
+            true
+        }
+    }
+    /// Janus's control 3: check the decision, then report in a second step.
+    struct SplitCheckThenReport<'a>(&'a super::ops::qk_matmul::Avx2Census);
+    impl LateJoin for SplitCheckThenReport<'_> {
+        fn join(&self, local_yes: bool, mid: &mut dyn FnMut()) -> bool {
+            use super::ops::qk_matmul::Avx2Decision;
+            if !local_yes && self.0.decision() == Avx2Decision::Yes {
+                return false;
+            }
+            mid();
+            self.0.report(local_yes);
+            true
+        }
+    }
+
+    /// The real census passes the forced-window oracle.
+    #[test]
+    fn avx2_census_late_join_oracle_passes_the_real_census() {
+        late_join_oracle(JoinKind::Real).unwrap();
+    }
+
+    /// Negative controls (relay 603 F2): both broken joins must FAIL the
+    /// oracle. If either passes, the oracle has stopped discriminating.
+    #[test]
+    fn avx2_census_late_join_oracle_rejects_broken_joins() {
+        let downgrade = late_join_oracle(JoinKind::AdmitThenDowngrade);
+        assert!(
+            downgrade.is_err(),
+            "admit-then-downgrade passed: {downgrade:?}"
+        );
+        let split = late_join_oracle(JoinKind::SplitCheckThenReport);
+        assert!(split.is_err(), "split check/report passed: {split:?}");
     }
 
     /// The census under concurrent reporters and publishers: with one "no"

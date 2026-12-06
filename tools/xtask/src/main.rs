@@ -4149,6 +4149,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 603 F1 (CP-108, CP-114): an AP the matmul census refuses after it
+    // published "yes" stays offline and out of the IPI/NMI registry, by its own
+    // retirement. Needs NEO_SMP>=3 (the gate runs 4) and -cpu max. Control:
+    // NEO_TEST_EXTRA_FEATURES=neo-test-avx2-late-refusal-control (the AP
+    // doesn't retire its registration): must FAIL.
+    TestScenario {
+        name: "avx2_late_refusal",
+        feature: "neo-test-avx2-late-refusal",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "q7c_shootdown_timeout_panic",
         feature: "neo-test-q7c-shootdown-timeout-panic",
@@ -17761,6 +17773,7 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "xsave_ymm_context_switch"
             | "xsave_ebx_understated"
             | "xsave_ap_policy"
+            | "avx2_late_refusal"
             // CP-38: without AVX/XSAVE (qemu64) the xsave-fpu stub silently takes
             // the FXSAVE fallback; `-cpu max` exercises the real XSAVE/XRSTOR path.
             | "irq_xmm_preserve"
