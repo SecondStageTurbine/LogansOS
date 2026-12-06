@@ -2505,7 +2505,7 @@ fn arthur_session_turns(
     // idle-lock view will.
     #[cfg(feature = "settings-standin-test")]
     let _ = settings::set_wm(scene, settings_core::Key::IdleLockMinutes.id(), 5);
-    #[cfg(feature = "arthur-actions-test")]
+    #[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
     permission::note_client(process);
     #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
     lock::note_arthur(process);
