@@ -481,6 +481,9 @@ fn attempt(scene: &mut Scene, focus: &HomeFocus) -> Result<bool, i32> {
 
 fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
     let failures = scene.lock.failures;
+    // OT-127 I1a: a Super+G typed at the lock screen is dropped here.
+    #[cfg(feature = "sak-grants")]
+    super::grants_request::drain_at_unlock();
     LOCKED.store(false, Ordering::Release);
     REQUESTED.store(false, Ordering::Release);
     LAST_INPUT_NS.store(now_ns(), Ordering::Release);
@@ -680,7 +683,8 @@ mod test {
         feature = "lock-park-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test",
-        feature = "arthur-actions-test"
+        feature = "arthur-actions-test",
+        feature = "grants-owed-test"
     )))]
     pub const UNLOCKS: u32 = 2;
     /// `login_arthur_permission`, each boot: the lock over a held cap (#138
@@ -699,7 +703,8 @@ mod test {
         feature = "lock-stall-test",
         feature = "lock-park-test",
         feature = "settings-boot-test",
-        feature = "settings-refused-test"
+        feature = "settings-refused-test",
+        feature = "grants-owed-test"
     ))]
     pub const UNLOCKS: u32 = 1;
 }
