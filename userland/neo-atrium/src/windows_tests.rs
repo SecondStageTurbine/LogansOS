@@ -26,6 +26,8 @@
 //! | M4 | `minimise`: compute `had_focus` after `set_state(.., Minimised)` | `minimise_and_restore` |
 //! | M5 | `frame_size`: `client_w.wrapping_add(2 * PAD)` in place of `checked_add` | `a_size_that_cannot_be_framed_has_no_room` |
 //! | M6 | `blur.rs`: `BLUR_MARGIN` = `3 * BLUR_RADIUS - 1` | `the_screen_frost_equals_the_per_frame_blur_everywhere` |
+//! | M7 | `plan`: `if focused == Some(w.id)` becomes `if true` (every window lit) | `composing_the_plan_equals_composing_everything`, `the_plan_starts_at_the_covering_client` |
+//! | M8 | `plan`: the occlusion skip keeps the windows below (`Some(s) if pos < s => continue` dropped) | `the_plan_starts_at_the_covering_client` (only: the extra layers are covered, so the pixels stay right; the skip saves work, it doesn't make the pixels) |
 
 extern crate std;
 
@@ -610,4 +612,184 @@ fn the_screen_frost_equals_the_per_frame_blur_everywhere() {
             }
         }
     }
+}
+
+// --- Compose (§2.2, §7 item 5) ------------------------------------------
+//
+// An 800 x 600 work area at the screen's origin, two 320 x 200 clients
+// (336 x 242 frames). The cascade's range is x 14..=450, y 14..=344:
+//
+// | | frame | title | client | light |
+// |---|---|---|---|---|
+// | A | (232, 179, 336, 242) | (232, 179, 336, 34) | (240, 213, 320, 200) | (218, 165, 364, 270) |
+// | B | (264, 211, 336, 242) | (264, 211, 336, 34) | (272, 245, 320, 200) | (250, 197, 364, 270) |
+//
+// Each plane is one solid colour; the light is white at alpha 128 over
+// whatever is under it, blended per channel as `(255·a + d·(255 − a)) / 255`
+// (floor). The test's own compositor; the WM's is `compose_layers_xrgb8888`.
+
+const SCREEN: (usize, usize) = (800, 600);
+const BASE: u32 = 0x10_10_10;
+const LIGHT_A: u32 = 128;
+
+fn plane_px(p: Plane) -> u32 {
+    let a = |id: Id| id == A;
+    match p {
+        Plane::Base => BASE,
+        Plane::Light(_) => 0xFF_FF_FF,
+        Plane::Frost(id) if a(id) => 0x20_20_A0,
+        Plane::Title(id) if a(id) => 0x30_30_C0,
+        Plane::Client(id) if a(id) => 0x20_A0_20,
+        Plane::Frost(_) => 0xA0_20_20,
+        Plane::Title(_) => 0xC0_30_30,
+        Plane::Client(_) => 0xA0_A0_20,
+    }
+}
+
+fn over(src: u32, dst: u32, a: u32) -> u32 {
+    let ch = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
+    let mut out = 0;
+    for shift in [16, 8, 0] {
+        out |= ch((src >> shift) & 0xFF, (dst >> shift) & 0xFF) << shift;
+    }
+    out
+}
+
+fn compose_items(out: &mut [u32], items: &[(Plane, Rect)]) {
+    for &(p, r) in items {
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                let i = y * SCREEN.0 + x;
+                out[i] = match p {
+                    Plane::Light(_) => over(plane_px(p), out[i], LIGHT_A),
+                    _ => plane_px(p),
+                };
+            }
+        }
+    }
+}
+
+/// Every layer over the whole screen, no plan, no skip: the reference.
+fn compose_everything(w: &Windows) -> Vec<u32> {
+    let screen = Rect::new(0, 0, SCREEN.0, SCREEN.1);
+    let mut items = alloc::vec![(Plane::Base, screen)];
+    let focused = w.focused();
+    for win in w.shown() {
+        if focused == Some(win.id) {
+            items.push((Plane::Light(win.id), glow_rect(&win.frame)));
+        }
+        items.push((Plane::Frost(win.id), win.frame));
+        items.push((Plane::Title(win.id), title_band(&win.frame)));
+        items.push((Plane::Client(win.id), client_rect(&win.frame)));
+    }
+    let mut out = alloc::vec![0; SCREEN.0 * SCREEN.1];
+    compose_items(&mut out, &items);
+    out
+}
+
+fn compose_windows() -> Windows {
+    let mut w = Windows::new(Rect::new(0, 0, SCREEN.0, SCREEN.1));
+    w.open(A, 320, 200).unwrap();
+    w.open(B, 320, 200).unwrap();
+    assert_eq!(w.get(A).unwrap().frame, Rect::new(232, 179, 336, 242));
+    assert_eq!(w.get(B).unwrap().frame, Rect::new(264, 211, 336, 242));
+    w
+}
+
+#[test]
+fn the_composed_screen_by_hand() {
+    let w = compose_windows();
+    let px = compose_everything(&w);
+    let at = |x: usize, y: usize| px[y * SCREEN.0 + x];
+    // Nothing there; A's light alone (A isn't focused, so unlit).
+    assert_eq!(at(100, 100), BASE);
+    assert_eq!(at(220, 170), BASE);
+    // B's light over A's title: 0x30 -> (32640 + 6096) / 255 = 151 = 0x97,
+    // 0xC0 -> (32640 + 24384) / 255 = 223 = 0xDF.
+    assert_eq!(at(255, 200), 0x97_97_DF);
+    // B's light over A's client: 0x20 -> 143 = 0x8F, 0xA0 -> 207 = 0xCF.
+    assert_eq!(at(255, 300), 0x8F_CF_8F);
+    // B's light over the base: 0x10 -> 135 = 0x87.
+    assert_eq!(at(605, 300), 0x87_87_87);
+    // A's client clear of B and its light.
+    assert_eq!(at(245, 300), 0x20_A0_20);
+    // B's title, border and client; the light is under the frame.
+    assert_eq!(at(268, 230), 0xC0_30_30);
+    assert_eq!(at(266, 300), 0xA0_20_20);
+    assert_eq!(at(300, 300), 0xA0_A0_20);
+    assert_eq!(at(591, 300), 0xA0_A0_20);
+    assert_eq!(at(595, 300), 0xA0_20_20);
+}
+
+#[test]
+fn composing_the_plan_equals_composing_everything() {
+    let mut w = compose_windows();
+    for step in 0..3 {
+        let want = compose_everything(&w);
+        // Start from garbage, so a layer the plan leaves out shows.
+        let mut got = alloc::vec![0xDEAD_BEEF; SCREEN.0 * SCREEN.1];
+        let rects = [
+            Rect::new(0, 0, SCREEN.0, SCREEN.1),
+            Rect::new(300, 300, 20, 20),
+            Rect::new(241, 214, 5, 5),
+            Rect::new(250, 200, 40, 120),
+            Rect::new(560, 400, 60, 60),
+            Rect::new(200, 150, 450, 330),
+            Rect::new(255, 300, 2, 2),
+        ];
+        for r in rects {
+            got.iter_mut().for_each(|p| *p = 0xDEAD_BEEF);
+            compose_items(&mut got, w.plan(r).items());
+            for y in r.y..r.bottom() {
+                for x in r.x..r.right() {
+                    let i = y * SCREEN.0 + x;
+                    assert_eq!(got[i], want[i], "step {step}, rect {r:?}, at ({x}, {y})");
+                }
+            }
+        }
+        // Then: A raised over B; then B moved away.
+        match step {
+            0 => {
+                w.raise(A).unwrap();
+            }
+            1 => {
+                w.move_to(B, 20, 20).unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn the_plan_starts_at_the_covering_client() {
+    let w = compose_windows();
+    // Inside B's client: B's client alone.
+    assert_eq!(
+        w.plan(Rect::new(300, 300, 20, 20)).items(),
+        [(Plane::Client(B), Rect::new(300, 300, 20, 20))]
+    );
+    // Inside A's client, clear of B's light: A's client alone.
+    assert_eq!(
+        w.plan(Rect::new(241, 214, 5, 5)).items(),
+        [(Plane::Client(A), Rect::new(241, 214, 5, 5))]
+    );
+    // Inside A's client under B's light: A's client, then the light. B's
+    // frost, title and client miss the rect, so they're left out.
+    assert_eq!(
+        w.plan(Rect::new(255, 300, 2, 2)).items(),
+        [
+            (Plane::Client(A), Rect::new(255, 300, 2, 2)),
+            (Plane::Light(B), Rect::new(255, 300, 2, 2)),
+        ]
+    );
+    // On the desktop: the base alone.
+    assert_eq!(
+        w.plan(Rect::new(10, 10, 5, 5)).items(),
+        [(Plane::Base, Rect::new(10, 10, 5, 5))]
+    );
+    // The whole screen: every layer, A unlit, bounded by PLAN_MAX.
+    let all = w.plan(Rect::new(0, 0, SCREEN.0, SCREEN.1));
+    assert_eq!(all.items().len(), 1 + 3 + 4);
+    assert!(all.items().len() <= PLAN_MAX);
+    assert!(w.plan(Rect::default()).items().is_empty());
 }

@@ -529,6 +529,43 @@ impl Windows {
             .map(|from_top| n - 1 - from_top)
     }
 
+    /// The layers to compose over `r`, bottom to top, each cut to `r` and to
+    /// its own rect (§2.2). The base, then for each shown window: its light
+    /// (the focused one only), its frost (the frame), its title strip and
+    /// its client. Where a window's client holds all of `r`, nothing under
+    /// that client shows there, so the plan starts at it
+    /// ([`first_visible`](Self::first_visible)); the window's own light,
+    /// frost and title lie under its client, so they go too. Empty pieces
+    /// are left out. At most [`PLAN_MAX`] entries.
+    pub fn plan(&self, r: Rect) -> Plan {
+        let mut plan = Plan::default();
+        if r.is_empty() {
+            return plan;
+        }
+        let focused = self.focused();
+        let start = self.first_visible(&r);
+        if start.is_none() {
+            plan.push(Plane::Base, r);
+        }
+        for (pos, w) in self.shown().enumerate() {
+            match start {
+                Some(s) if pos < s => continue,
+                Some(s) if pos == s => {
+                    plan.push(Plane::Client(w.id), r);
+                    continue;
+                }
+                _ => {}
+            }
+            if focused == Some(w.id) {
+                plan.push(Plane::Light(w.id), r.intersect(&glow_rect(&w.frame)));
+            }
+            plan.push(Plane::Frost(w.id), r.intersect(&w.frame));
+            plan.push(Plane::Title(w.id), r.intersect(&title_band(&w.frame)));
+            plan.push(Plane::Client(w.id), r.intersect(&client_rect(&w.frame)));
+        }
+        plan
+    }
+
     fn live(&self, id: Id) -> Result<Window, Refused> {
         if self.frozen {
             return Err(Refused::Frozen);
@@ -554,6 +591,54 @@ impl Windows {
             && w.state == State::Shown
         {
             d.add(glow_rect(&w.frame));
+        }
+    }
+}
+
+/// One layer of the composed screen (§2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plane {
+    /// The backdrop and the desktop chrome (no window in it).
+    Base,
+    /// A window's focus light (alpha), only the focused window's.
+    Light(Id),
+    /// A window's frost: the frame's glass, cut from the screen frost.
+    Frost(Id),
+    /// A window's title strip, over its frost.
+    Title(Id),
+    /// A window's client copy (opaque).
+    Client(Id),
+}
+
+/// The most entries a [`Plan`] holds: the base and four per window.
+pub const PLAN_MAX: usize = 1 + 4 * MAX;
+
+/// [`Windows::plan`]'s answer: the layers to compose over one rect, bottom
+/// to top, each with the part of the rect it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    items: [(Plane, Rect); PLAN_MAX],
+    len: usize,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Plan {
+            items: [(Plane::Base, Rect::default()); PLAN_MAX],
+            len: 0,
+        }
+    }
+}
+
+impl Plan {
+    pub fn items(&self) -> &[(Plane, Rect)] {
+        &self.items[..self.len]
+    }
+
+    fn push(&mut self, plane: Plane, r: Rect) {
+        if !r.is_empty() && self.len < PLAN_MAX {
+            self.items[self.len] = (plane, r);
+            self.len += 1;
         }
     }
 }
