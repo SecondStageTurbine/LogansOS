@@ -473,3 +473,69 @@ mod walk {
         );
     }
 }
+
+/// Relay 649 B1: CLEAR_TT_BUFFER after an interrupted split transaction.
+/// Values from USB 2.0 §11.24.2.3 (table 11-18), cross-checked against Linux
+/// `drivers/usb/core/hub.c` (master d14d00a5fea1, read for the bit layout):
+/// endpoint 3:0, device address 10:4, type 12:11, direction 15.
+mod tt_clear {
+    use super::*;
+
+    #[test]
+    fn the_request_bytes() {
+        // Bulk IN EP1 of device 7: 0x1 | 7 << 4 (0x70) | 2 << 11 (0x1000) |
+        // 1 << 15 (0x8000) = 0x9071.
+        assert_eq!(tt_buffer_value(7, 1, TT_EP_BULK, true), 0x9071);
+        // Bulk OUT EP2 of device 7: 0x2 | 0x70 | 0x1000 = 0x1072.
+        assert_eq!(tt_buffer_value(7, 2, TT_EP_BULK, false), 0x1072);
+        // Control EP0 of device 0x7f, IN: 0x7f << 4 = 0x7f0 | 0x8000 = 0x87f0.
+        assert_eq!(tt_buffer_value(0x7f, 0, TT_EP_CONTROL, true), 0x87f0);
+        // Out-of-range fields are masked, never spill into a neighbour.
+        assert_eq!(tt_buffer_value(0xff, 0x1f, 0x7, false), 0x1fff);
+        // UT_WRITE_CLASS_OTHER 0x23, UR_CLEAR_TT_BUFFER 0x08, wIndex 1 (a
+        // single TT), no data.
+        let r = clear_tt_buffer(0x9071);
+        assert_eq!(
+            (
+                r.bm_request_type,
+                r.b_request,
+                r.w_value,
+                r.w_index,
+                r.w_length
+            ),
+            (0x23, 0x08, 0x9071, 1, 0)
+        );
+    }
+
+    struct Fake {
+        accept: bool,
+        sent: Vec<Request>,
+    }
+
+    impl HubTransport for Fake {
+        fn request(&mut self, req: Request, _: &mut [u8]) -> Result<(), &'static str> {
+            self.sent.push(req);
+            if self.accept { Ok(()) } else { Err("stall") }
+        }
+        fn delay_ms(&mut self, _: u64) {}
+        fn now_ms(&mut self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn clear_tt_reports_whether_the_hub_accepted() {
+        let mut ok = Fake {
+            accept: true,
+            sent: Vec::new(),
+        };
+        assert!(clear_tt(&mut ok, 0x9071));
+        assert_eq!(ok.sent, vec![clear_tt_buffer(0x9071)]);
+        let mut refused = Fake {
+            accept: false,
+            sent: Vec::new(),
+        };
+        assert!(!clear_tt(&mut refused, 0x9071));
+        assert_eq!(refused.sent.len(), 1);
+    }
+}

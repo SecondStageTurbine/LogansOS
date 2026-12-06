@@ -893,3 +893,56 @@ mod queue_params_tests {
         assert_eq!((p.chars() >> 16) & 0x7ff, 0x400);
     }
 }
+
+/// Relay 649 B1: which queues have a TT to clear, and the blocked set.
+#[cfg(test)]
+mod tt_block_tests {
+    use super::ehci_logic::*;
+
+    #[test]
+    fn only_split_queues_name_a_tt_hub() {
+        let bulk = QueueEndpoint::Bulk {
+            endpoint: 1,
+            max_packet: 64,
+        };
+        assert_eq!(queue_params(Target::HIGH, 2, bulk).tt_hub(), None);
+        let fs = Target {
+            speed: Eps::Full,
+            hub_addr: 3,
+            hub_port: 2,
+        };
+        assert_eq!(queue_params(fs, 7, bulk).tt_hub(), Some(3));
+        assert_eq!(
+            queue_params(fs, 0, QueueEndpoint::Control).tt_hub(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_blocked_translator_stays_blocked_and_only_it() {
+        let mut b = TtBlocks::new();
+        assert!(!b.is_blocked(0, 3));
+        b.block(0, 3);
+        assert!(b.is_blocked(0, 3));
+        // Another hub, or the same address on another controller: not blocked.
+        assert!(!b.is_blocked(0, 4));
+        assert!(!b.is_blocked(1, 3));
+        // Blocking twice takes one slot.
+        b.block(0, 3);
+        for hub in 10..25 {
+            b.block(0, hub);
+        }
+        assert!(!b.is_blocked(1, 99), "15 more fit in 16 slots");
+    }
+
+    #[test]
+    fn a_full_table_fails_closed() {
+        let mut b = TtBlocks::new();
+        for hub in 0..17 {
+            b.block(0, hub);
+        }
+        // The 17th didn't fit: every translator now reads as blocked.
+        assert!(b.is_blocked(0, 16));
+        assert!(b.is_blocked(1, 99));
+    }
+}

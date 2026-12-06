@@ -346,6 +346,7 @@ pub struct QueueParams {
     chars: u32,
     caps: u32,
     schedule: Schedule,
+    tt_hub: Option<u8>,
 }
 
 impl QueueParams {
@@ -357,6 +358,11 @@ impl QueueParams {
     }
     pub const fn schedule(self) -> Schedule {
         self.schedule
+    }
+    /// The high-speed hub whose TT carries this queue's split transactions
+    /// (`None` at high speed).
+    pub const fn tt_hub(self) -> Option<u8> {
+        self.tt_hub
     }
 }
 
@@ -392,6 +398,50 @@ pub const fn queue_params(target: Target, address: u8, ep: QueueEndpoint) -> Que
         } else {
             Schedule::Async
         },
+        tt_hub: if target.split() {
+            Some(target.hub_addr)
+        } else {
+            None
+        },
+    }
+}
+
+/// Translators that may not be used: CLEAR_TT_BUFFER failed after an
+/// interrupted split transaction through them (relay 649 B1). Keyed by
+/// controller and hub address (every hub runs with a single TT). Fail
+/// closed: once the table is full, every translator reads as blocked.
+#[derive(Clone, Copy, Debug)]
+pub struct TtBlocks {
+    slots: [Option<(u8, u8)>; 16],
+    saturated: bool,
+}
+
+impl TtBlocks {
+    pub const fn new() -> Self {
+        TtBlocks {
+            slots: [None; 16],
+            saturated: false,
+        }
+    }
+
+    pub fn block(&mut self, ctrl: u8, hub: u8) {
+        if self.is_blocked(ctrl, hub) {
+            return;
+        }
+        match self.slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => *slot = Some((ctrl, hub)),
+            None => self.saturated = true,
+        }
+    }
+
+    pub fn is_blocked(&self, ctrl: u8, hub: u8) -> bool {
+        self.saturated || self.slots.contains(&Some((ctrl, hub)))
+    }
+}
+
+impl Default for TtBlocks {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

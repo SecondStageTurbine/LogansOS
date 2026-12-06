@@ -643,6 +643,8 @@ struct Queue {
     ctrl: usize,
     op: VirtAddr,
     schedule: logic::Schedule,
+    /// The hub whose TT carries this queue's split transactions (E3).
+    tt_hub: Option<u8>,
     /// Next qTD to fill.
     head: usize,
     /// Oldest qTD not yet reported complete.
@@ -656,6 +658,7 @@ impl Queue {
     /// and the schedule come only from `logic::queue_params`).
     fn new(ctrl: usize, params: logic::QueueParams) -> Result<Self, &'static str> {
         let (chars, caps, schedule) = (params.chars(), params.caps(), params.schedule());
+        let tt_hub = params.tt_hub();
         let (seg, op) = {
             let list = CONTROLLERS.lock();
             (list[ctrl].seg, list[ctrl].op)
@@ -668,6 +671,7 @@ impl Queue {
             ctrl,
             op,
             schedule,
+            tt_hub,
             head: 0,
             tail: 0,
             posted: [0; RING_QTDS],
@@ -881,6 +885,9 @@ impl Device {
         if !healthy(self.ctrl, self.ep0.op) {
             return Err("controller stopped");
         }
+        if tt_blocked(self.ctrl, self.ep0.tt_hub) {
+            return Err("translator blocked (CLEAR_TT_BUFFER failed)");
+        }
         let dir_in = setup[0] & 0x80 != 0;
         for (i, b) in setup.iter().enumerate() {
             // SAFETY: the data page is exclusively ours; 8 < 4096.
@@ -940,6 +947,7 @@ impl Device {
         }
         if !finished || self.ep0.in_flight() != 0 {
             self.ep0.reset()?;
+            recover_tt(&self.ep0, true, dir_in);
             return Err(if finished {
                 "control transfer halted"
             } else {
@@ -1106,6 +1114,9 @@ impl Pipe {
         if !healthy(self.queue.ctrl, self.queue.op) {
             return RING_QTDS - 1;
         }
+        if tt_blocked(self.queue.ctrl, self.queue.tt_hub) {
+            return RING_QTDS - 1;
+        }
         self.queue
             .push(self.pid, addr.phys(), len, false, true)
             .unwrap_or(RING_QTDS - 1)
@@ -1124,7 +1135,9 @@ impl Pipe {
     /// Restart a halted queue empty (bulk recovery, `msc`). On a stopped
     /// controller nothing is rewritten; the next transfer fails the same way.
     pub fn requeue(&mut self) {
-        let _ = self.queue.reset();
+        if self.queue.reset().is_ok() {
+            recover_tt(&self.queue, false, matches!(self.pid, Pid::In));
+        }
     }
 }
 
@@ -1333,12 +1346,23 @@ fn hub_request(
     }
 }
 
-/// A hub's control pipe as the port walk's transport (`hub_logic::walk_ports`).
-struct HubLink<'a>(&'a mut Device);
+/// A registered hub's control pipe, found in `HUBS` for each request (the
+/// port walk's transport, and TT recovery's). The lock is held for one
+/// request at a time, never across a child's enumeration, so a child's TT
+/// recovery can reach its parent hub mid-walk.
+struct HubRef {
+    ctrl: usize,
+    address: u8,
+}
 
-impl hub_logic::HubTransport for HubLink<'_> {
+impl hub_logic::HubTransport for HubRef {
     fn request(&mut self, req: hub_logic::Request, data: &mut [u8]) -> Result<(), &'static str> {
-        hub_request(self.0, req, data)
+        let mut hubs = HUBS.lock();
+        let hub = hubs
+            .iter_mut()
+            .find(|h| h.ctrl == self.ctrl && h.address == self.address)
+            .ok_or("hub not registered")?;
+        hub_request(hub, req, data)
     }
     fn delay_ms(&mut self, ms: u64) {
         spin_ms(ms);
@@ -1346,6 +1370,57 @@ impl hub_logic::HubTransport for HubLink<'_> {
     fn now_ms(&mut self) -> u64 {
         rdtsc() / cycles(1).max(1)
     }
+}
+
+/// Translators blocked after a failed CLEAR_TT_BUFFER (relay 649 B1).
+static TT_BLOCKED: Mutex<logic::TtBlocks> = Mutex::new(logic::TtBlocks::new());
+
+fn tt_blocked(ctrl: usize, hub: Option<u8>) -> bool {
+    hub.is_some_and(|h| TT_BLOCKED.lock().is_blocked(ctrl as u8, h))
+}
+
+/// After an interrupted or failed control/bulk split transaction on `q`
+/// (its host side already reset): CLEAR_TT_BUFFER to the parent hub. If the
+/// hub doesn't accept it, the translator is blocked: every later transfer
+/// through it is refused. Interrupt (periodic) queues and high-speed queues
+/// have no TT buffer to clear.
+fn recover_tt(q: &Queue, control: bool, dir_in: bool) {
+    let Some(hub) = q.tt_hub else {
+        return;
+    };
+    if !matches!(q.schedule, logic::Schedule::Async) {
+        return;
+    }
+    let chars = dma_read32(&q.page, logic::QH_CHARS);
+    let (address, endpoint) = ((chars & 0x7f) as u8, ((chars >> 8) & 0xf) as u8);
+    let ep_type = if control {
+        hub_logic::TT_EP_CONTROL
+    } else {
+        hub_logic::TT_EP_BULK
+    };
+    let value = hub_logic::tt_buffer_value(address, endpoint, ep_type, dir_in);
+    let cleared = hub_logic::clear_tt(
+        &mut HubRef {
+            ctrl: q.ctrl,
+            address: hub,
+        },
+        value,
+    );
+    if !cleared {
+        TT_BLOCKED.lock().block(q.ctrl as u8, hub);
+    }
+    crate::serial_println!(
+        "ehci: controller {} hub {} TT buffer for device {} ep {}: {}",
+        q.ctrl,
+        hub,
+        address,
+        endpoint,
+        if cleared {
+            "cleared"
+        } else {
+            "clear failed - translator blocked"
+        }
+    );
 }
 
 /// Log one port's outcome from the walk.
@@ -1463,8 +1538,11 @@ fn drive_hub(
     // Relay 649 (A1): every port given up on is isolated, and the walk stops
     // at the first one whose isolation can't be confirmed, before any later
     // port's device is reset to the default address.
+    // Registered before the walk, so a child's TT recovery can reach it
+    // (relay 649 B1).
+    HUBS.lock().push(hub);
     let walk = hub_logic::walk_ports(
-        &mut HubLink(&mut hub),
+        &mut HubRef { ctrl, address },
         desc.ports,
         |_, p, speed| {
             let target = match hub_logic::ehci_child_plan(speed) {
@@ -1490,6 +1568,5 @@ fn drive_hub(
             p
         );
     }
-    HUBS.lock().push(hub);
     Ok(())
 }
