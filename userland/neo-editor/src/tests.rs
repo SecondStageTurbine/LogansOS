@@ -33,9 +33,9 @@ fn the_key_map_row_by_row() {
         (Z, CTRL, Command::Undo),
         (Y, CTRL, Command::Redo),
         (Z, CTRL | SHIFT, Command::Redo),
-        (X, CTRL, Command::Clipboard),
-        (C, CTRL, Command::Clipboard),
-        (V, CTRL, Command::Clipboard),
+        (X, CTRL, Command::Cut),
+        (C, CTRL, Command::Copy),
+        (V, CTRL, Command::Paste),
         (A, CTRL, Command::SelectAll),
         (F, CTRL, Command::Find),
         (W, CTRL, Command::Close),
@@ -940,4 +940,163 @@ fn a_language_change_redraws_an_open_prompt() {
         "the prompt is in the damage"
     );
     assert_ne!(prompt_px(&px), english, "the prompt is redrawn in Spanish");
+}
+
+// --- E3: cut, copy and paste through the WM clipboard (C1) ----------------
+//
+// Mutations (each made by hand in `view.rs`, one at a time, then `cargo test
+// -p neo-editor`; each fails exactly the KAT named, as run at the commit that
+// added this list):
+// - E1: `copy` cuts at once instead of waiting for the WM:
+//   `a_cut_removes_its_text_only_once_the_wm_has_it`.
+// - E2: `clip_set_done` cuts whatever is selected (the `range == sel` guard
+//   dropped): `a_cut_removes_its_text_only_once_the_wm_has_it`.
+// - E3: a refused set still cuts (`status != 0 && cut.is_none()`): the same.
+// - E4: `paste` skips the read-only check:
+//   `a_read_only_view_copies_but_neither_cuts_nor_pastes`.
+// - E5: `copy` skips the C1 cap check: `the_caps_hold_on_copy_and_on_paste`.
+
+/// The clipboard on, "one two" with "two" selected (Shift+Ctrl+Right from
+/// after the space).
+fn with_two_selected() -> Editor<Fixed> {
+    let mut e = editor(b"one two\n", Access::ReadWrite);
+    e.set_clipboard(true);
+    e.key(RIGHT, CTRL);
+    e.key(RIGHT, 0);
+    e.key(RIGHT, CTRL | SHIFT);
+    assert_eq!(e.document().selected_text(), "two");
+    e
+}
+
+#[test]
+fn with_the_clipboard_off_the_keys_say_not_yet() {
+    let mut e = editor(b"one\n", Access::ReadWrite);
+    e.key(A, CTRL);
+    for k in [X, C, V] {
+        assert_eq!(e.key(k, CTRL), Effect::None);
+        assert_eq!(e.message(), Some(Message::ClipboardLater));
+        assert_eq!(e.document().text(), "one\n");
+    }
+}
+
+#[test]
+fn copy_hands_the_selection_over_and_changes_nothing() {
+    let mut e = with_two_selected();
+    assert_eq!(e.key(C, CTRL), Effect::ClipSet(String::from("two")));
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one two\n");
+    assert!(!e.document().is_dirty());
+    assert_eq!(e.message(), None);
+    // Nothing selected: nothing copied.
+    let mut e = editor(b"one\n", Access::ReadWrite);
+    e.set_clipboard(true);
+    assert_eq!(e.key(C, CTRL), Effect::None);
+    assert_eq!(e.key(X, CTRL), Effect::None);
+}
+
+#[test]
+fn a_cut_removes_its_text_only_once_the_wm_has_it() {
+    let mut e = with_two_selected();
+    assert_eq!(e.key(X, CTRL), Effect::ClipSet(String::from("two")));
+    // Not yet removed.
+    assert_eq!(e.document().text(), "one two\n");
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one \n");
+    // One undo step brings it back.
+    e.key(Z, CTRL);
+    assert_eq!(e.document().text(), "one two\n");
+
+    // The WM refuses the set: nothing is removed.
+    let mut e = with_two_selected();
+    e.key(X, CTRL);
+    e.clip_set_done(50);
+    assert_eq!(e.document().text(), "one two\n");
+    assert_eq!(e.message(), Some(Message::ClipUnavailable));
+
+    // The selection moved before the answer: nothing is removed, neither
+    // the text copied nor the new selection ("one", which wasn't copied).
+    let mut e = with_two_selected();
+    e.key(X, CTRL);
+    e.key(HOME, CTRL);
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one two\n");
+    let mut e = with_two_selected();
+    e.key(X, CTRL);
+    e.key(HOME, CTRL);
+    e.key(RIGHT, CTRL | SHIFT);
+    assert_eq!(e.document().selected_text(), "one");
+    e.clip_set_done(0);
+    assert_eq!(e.document().text(), "one two\n");
+}
+
+#[test]
+fn paste_replaces_the_selection_as_one_undo_step() {
+    let mut e = with_two_selected();
+    assert_eq!(e.key(V, CTRL), Effect::ClipGet);
+    e.clip_get_done(Ok("caf\u{e9}".as_bytes()));
+    assert_eq!(e.document().text(), "one caf\u{e9}\n");
+    e.key(Z, CTRL);
+    assert_eq!(e.document().text(), "one two\n");
+    // CRLF in the clipboard is normalised like any paste.
+    let mut e = with_two_selected();
+    e.key(V, CTRL);
+    e.clip_get_done(Ok(&b"a\r\nb"[..]));
+    assert_eq!(e.document().text(), "one a\nb\n");
+}
+
+#[test]
+fn a_refused_or_odd_paste_changes_nothing_and_says_why() {
+    for (got, want) in [
+        (Err(54), Message::ClipEmpty),
+        (Err(51), Message::ClipTooMuch),
+        (Err(50), Message::ClipUnavailable),
+        (Err(55), Message::ClipUnavailable),
+        (Ok(&b"\xff"[..]), Message::ClipUnavailable),
+    ] {
+        let mut e = with_two_selected();
+        e.key(V, CTRL);
+        e.clip_get_done(got);
+        assert_eq!(e.document().text(), "one two\n", "{got:?}");
+        assert_eq!(e.message(), Some(want), "{got:?}");
+    }
+}
+
+#[test]
+fn a_read_only_view_copies_but_neither_cuts_nor_pastes() {
+    let mut e = editor(b"one two\n", Access::ReadOnly);
+    e.set_clipboard(true);
+    e.key(A, CTRL);
+    assert_eq!(e.key(C, CTRL), Effect::ClipSet(String::from("one two\n")));
+    e.clip_set_done(0);
+    assert_eq!(e.key(X, CTRL), Effect::None);
+    assert_eq!(e.message(), Some(Message::ReadOnly));
+    assert_eq!(e.key(V, CTRL), Effect::None);
+    assert_eq!(e.message(), Some(Message::ReadOnly));
+    assert_eq!(e.document().text(), "one two\n");
+}
+
+#[test]
+fn the_caps_hold_on_copy_and_on_paste() {
+    // A selection one byte over C1's cap is refused here, before the WM.
+    let big = alloc::vec![b'a'; editor_logic::CLIP_MAX + 1];
+    let mut e = editor(&big, Access::ReadWrite);
+    e.set_clipboard(true);
+    e.key(A, CTRL);
+    assert_eq!(e.key(C, CTRL), Effect::None);
+    assert_eq!(e.message(), Some(Message::ClipTooMuch));
+    // Exactly the cap goes.
+    let cap = alloc::vec![b'a'; editor_logic::CLIP_MAX];
+    let mut e = editor(&cap, Access::ReadWrite);
+    e.set_clipboard(true);
+    e.key(A, CTRL);
+    assert!(matches!(e.key(C, CTRL), Effect::ClipSet(t) if t.len() == editor_logic::CLIP_MAX));
+    // A paste that would take the file past the editor's 4 MiB cap (D7)
+    // is refused whole.
+    let near = alloc::vec![b'a'; 4 * 1024 * 1024 - 2];
+    let mut e = editor(&near, Access::ReadWrite);
+    e.set_clipboard(true);
+    e.key(V, CTRL);
+    e.clip_get_done(Ok(&b"abc"[..]));
+    assert_eq!(e.message(), Some(Message::TooLarge));
+    assert_eq!(e.document().len(), near.len());
 }

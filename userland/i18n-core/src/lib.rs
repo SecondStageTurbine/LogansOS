@@ -693,6 +693,14 @@ pub mod editor {
         EditorHistoryTrimmed = "Undo history trimmed", "Se redujo el historial de deshacer";
         EditorClipboardLater = "Cut, copy and paste aren't available yet",
             "Cortar, copiar y pegar aún no están disponibles";
+        /// E3: a paste with nothing copied yet.
+        EditorClipEmpty = "Nothing to paste", "No hay nada que pegar";
+        /// E3: a selection over the clipboard's cap (C1, 64 KiB).
+        EditorClipTooMuch = "Too much to copy: 64 KB at most",
+            "Demasiado para copiar: 64 KB como máximo";
+        /// E3: the WM refused the copy or the paste.
+        EditorClipUnavailable = "The clipboard isn't available",
+            "El portapapeles no está disponible";
         /// The status line's right end: the line, then the column.
         EditorLineCol = "Ln {}, Col {}", "Lín {}, Col {}";
         /// The status line's right end before the document opens, or with a

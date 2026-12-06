@@ -122,8 +122,11 @@ pub enum Command {
     Save,
     Close,
     Find,
-    /// Ctrl+X, Ctrl+C, Ctrl+V: E3's, through the WM clipboard (C1).
-    Clipboard,
+    /// Ctrl+X, Ctrl+C, Ctrl+V: E3's, through the WM clipboard (C1). With the
+    /// clipboard off (C1's switch), each shows [`Message::ClipboardLater`].
+    Cut,
+    Copy,
+    Paste,
     /// A key the editor doesn't use.
     Nothing,
 }
@@ -172,7 +175,9 @@ pub fn map_key(usage: u8, mods: u8) -> Command {
             A => Command::SelectAll,
             F => Command::Find,
             W => Command::Close,
-            X | C | V => Command::Clipboard,
+            X => Command::Cut,
+            C => Command::Copy,
+            V => Command::Paste,
             LEFT => mv(Move::WordLeft),
             RIGHT => mv(Move::WordRight),
             HOME => mv(Move::DocStart),
@@ -337,6 +342,12 @@ pub enum Message {
     HistoryTrimmed,
     /// E3: cut, copy and paste need the WM clipboard.
     ClipboardLater,
+    /// E3: a paste with nothing copied.
+    ClipEmpty,
+    /// E3: a selection over [`CLIP_MAX`].
+    ClipTooMuch,
+    /// E3: the WM refused the copy or the paste.
+    ClipUnavailable,
 }
 
 /// Why a W1 save failed (the errno `SYS_FILE_REPLACE` returned).
@@ -355,7 +366,7 @@ pub enum SaveFailure {
 
 impl Message {
     /// Every message, for the KATs that measure them.
-    pub const ALL: [Message; 13] = [
+    pub const ALL: [Message; 16] = [
         Message::Saved,
         Message::SaveUnavailable,
         Message::ReadOnly,
@@ -369,6 +380,9 @@ impl Message {
         Message::MixedEndings,
         Message::HistoryTrimmed,
         Message::ClipboardLater,
+        Message::ClipEmpty,
+        Message::ClipTooMuch,
+        Message::ClipUnavailable,
     ];
 
     /// The catalog row the message shows.
@@ -387,11 +401,31 @@ impl Message {
             Message::MixedEndings => Msg::EditorMixedEndings,
             Message::HistoryTrimmed => Msg::EditorHistoryTrimmed,
             Message::ClipboardLater => Msg::EditorClipboardLater,
+            Message::ClipEmpty => Msg::EditorClipEmpty,
+            Message::ClipTooMuch => Msg::EditorClipTooMuch,
+            Message::ClipUnavailable => Msg::EditorClipUnavailable,
         }
     }
 
     pub fn text(self, lang: Lang) -> &'static str {
         text(lang, self.msg())
+    }
+}
+
+/// C1's cap (`atrium_protocol::CLIP_MAX`): the most a copy may hold.
+pub const CLIP_MAX: usize = 65_536;
+/// C1's statuses the editor tells apart (`atrium_protocol`): the copy was
+/// over the cap; nothing was copied yet. Any other refusal is
+/// [`Message::ClipUnavailable`].
+pub const STATUS_CLIP_SIZE: u32 = 51;
+pub const STATUS_CLIP_EMPTY: u32 = 54;
+
+/// A refused C1 set or get as the status line's message.
+pub fn clip_message(status: u32) -> Message {
+    match status {
+        STATUS_CLIP_SIZE => Message::ClipTooMuch,
+        STATUS_CLIP_EMPTY => Message::ClipEmpty,
+        _ => Message::ClipUnavailable,
     }
 }
 

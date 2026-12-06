@@ -17,6 +17,9 @@ EditorNotFound	Not found
 EditorMixedEndings	Mixed line endings: saving will use LF
 EditorHistoryTrimmed	Undo history trimmed
 EditorClipboardLater	Cut, copy and paste aren't available yet
+EditorClipEmpty	Nothing to paste
+EditorClipTooMuch	Too much to copy: 64 KB at most
+EditorClipUnavailable	The clipboard isn't available
 EditorLineCol	Ln {}, Col {}
 EditorCloseHint	Ctrl+W closes
 EditorFind	Find: {}

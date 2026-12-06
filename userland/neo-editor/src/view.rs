@@ -71,6 +71,12 @@ pub enum Effect {
     Save(Vec<u8>),
     /// End the window.
     Exit,
+    /// E3: copy (or cut) this text to the WM clipboard (C1's
+    /// `OP_CLIP_SET`), then call [`Editor::clip_set_done`].
+    ClipSet(String),
+    /// E3: paste: ask the WM clipboard for its text (C1's `OP_CLIP_GET`),
+    /// then call [`Editor::clip_get_done`].
+    ClipGet,
 }
 
 /// A visual row on screen: its line, its row in that line, and its bytes.
@@ -99,6 +105,12 @@ pub struct Editor<L: TextLayer = T0Layer> {
     /// The language every string the window shows is in (English until the
     /// app sets the session's).
     lang: Lang,
+    /// E3: the WM has a clipboard (C1's switch). Off: Ctrl+X/C/V say so.
+    clipboard: bool,
+    /// E3: a cut waiting for its copy to be stored: the selection it copied.
+    /// It is deleted only once the WM has the text, and only if it is still
+    /// the selection.
+    pending_cut: Option<core::ops::Range<usize>>,
     closer: Closer,
     clicks: Clicks,
     /// THINK §4.2: the caret's blink, and the clock it reads.
@@ -153,6 +165,8 @@ impl<L: TextLayer> Editor<L> {
             find: None,
             message,
             lang: Lang::En,
+            clipboard: false,
+            pending_cut: None,
             closer: Closer::default(),
             clicks: Clicks::default(),
             blink: Blink::new(0, false),
@@ -370,10 +384,119 @@ impl<L: TextLayer> Editor<L> {
                 _ => self.log.push(String::from("prompt shown")),
             },
             Command::Find => self.find = Some(String::new()),
-            Command::Clipboard => self.message = Some(Message::ClipboardLater),
+            Command::Cut => return self.copy(true),
+            Command::Copy => return self.copy(false),
+            Command::Paste => return self.paste(),
             Command::Nothing => {}
         }
         Effect::None
+    }
+
+    /// E3: whether the WM has a clipboard (C1). Off, the default: Ctrl+X/C/V
+    /// say "not available yet", as before E3.
+    pub fn set_clipboard(&mut self, on: bool) {
+        self.clipboard = on;
+    }
+
+    /// Ctrl+C (and Ctrl+X, `cut`): the selection to the clipboard. An empty
+    /// selection does nothing; one over the cap is refused here. A cut is
+    /// an edit, so a read-only view refuses it (a copy is not).
+    fn copy(&mut self, cut: bool) -> Effect {
+        if !self.clipboard {
+            self.message = Some(Message::ClipboardLater);
+            return Effect::None;
+        }
+        if cut && !self.editable() {
+            return Effect::None;
+        }
+        let sel = self.doc.selection();
+        if sel.start() == sel.end() {
+            return Effect::None;
+        }
+        let text = self.doc.selected_text();
+        if text.len() > editor_logic::CLIP_MAX {
+            self.message = Some(Message::ClipTooMuch);
+            self.log
+                .push(format!("clip refused reason=size len={}", text.len()));
+            return Effect::None;
+        }
+        self.pending_cut = cut.then(|| sel.start()..sel.end());
+        Effect::ClipSet(text)
+    }
+
+    /// The set the last [`Effect::ClipSet`] asked for: `status` 0 if the WM
+    /// stored it. A cut then removes its text, as one undo step, if the
+    /// selection is still the one it copied; a refused set removes nothing.
+    pub fn clip_set_done(&mut self, status: u32) {
+        let cut = self.pending_cut.take();
+        if status != 0 {
+            self.message = Some(editor_logic::clip_message(status));
+            self.log.push(format!("clip set refused status={status}"));
+            return;
+        }
+        let sel = self.doc.selection();
+        match cut {
+            Some(range) if range == (sel.start()..sel.end()) => {
+                let (_, change) = self.doc.cut();
+                self.changed(Some(change));
+                self.ensure_visible();
+                self.log.push(format!("clip set cut={}", range.len()));
+            }
+            Some(range) => self
+                .log
+                .push(format!("clip set cut-skipped moved={}", range.len())),
+            None => self.log.push(String::from("clip set")),
+        }
+    }
+
+    /// Ctrl+V: ask the WM for the clipboard's text.
+    fn paste(&mut self) -> Effect {
+        if !self.clipboard {
+            self.message = Some(Message::ClipboardLater);
+            return Effect::None;
+        }
+        if !self.editable() {
+            return Effect::None;
+        }
+        Effect::ClipGet
+    }
+
+    /// The get the last [`Effect::ClipGet`] asked for: the text, or the
+    /// WM's refusal. The text replaces the selection as one undo step,
+    /// through the core's cap (D7): past it, nothing changes.
+    pub fn clip_get_done(&mut self, got: Result<&[u8], u32>) {
+        let text = match got.map(core::str::from_utf8) {
+            Ok(Ok(text)) => text,
+            Ok(Err(_)) => {
+                self.message = Some(Message::ClipUnavailable);
+                self.log
+                    .push(String::from("clip get refused reason=not-text"));
+                return;
+            }
+            Err(status) => {
+                self.message = Some(editor_logic::clip_message(status));
+                self.log.push(format!("clip get refused status={status}"));
+                return;
+            }
+        };
+        if !self.editable() {
+            return;
+        }
+        match self.doc.try_paste(text) {
+            Ok(change) => {
+                self.changed(Some(change));
+                self.ensure_visible();
+                self.log.push(format!("clip pasted len={}", text.len()));
+            }
+            Err(too_large) => {
+                self.message = Some(Message::TooLarge);
+                self.log.push(format!(
+                    "edit refused reason=cap would_be={} len={}",
+                    too_large.would_be,
+                    self.doc.serialized_len()
+                ));
+            }
+        }
     }
 
     /// D6: a read-only view takes no edit.
