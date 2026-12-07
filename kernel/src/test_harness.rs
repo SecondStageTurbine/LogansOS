@@ -584,8 +584,14 @@ const SCENARIO: &str = "login_arthur_contained";
 #[cfg(feature = "neo-test-arthur-contained-mailbox")]
 const SCENARIO: &str = "login_arthur_contained_mailbox";
 /// OT-127 I1a: the arthur-permission kernel with Super+G in the SAK table.
-#[cfg(feature = "neo-test-grants-owed")]
+#[cfg(all(
+    feature = "neo-test-grants-owed",
+    not(feature = "neo-test-grants-view")
+))]
 const SCENARIO: &str = "login_grants_owed";
+/// OT-127 I1a: the same kernel; Super+G opens *What Arthur holds*.
+#[cfg(feature = "neo-test-grants-view")]
+const SCENARIO: &str = "login_grants_view";
 /// A9-D: DS-1's session answered by a real generation, the WM turning the
 /// busy emblem meanwhile (the same Home end view).
 #[cfg(feature = "neo-test-desktop-busy-boot")]

@@ -3303,6 +3303,7 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_lock_idle"
         | "login_lock_stall"
         | "login_grants_owed"
+        | "login_grants_view"
         | "login_lock_park"
         | "login_terminal_lock"
         | "login_switch_lock"
@@ -4899,6 +4900,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_GRANTS_OWED_SCENARIO,
         feature: "neo-test-grants-owed",
         user_feature: Some("grants-owed-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I1a, the WM half: Super+G opens *What Arthur holds* in the
+        // WM's focus (empty until Seat L's A0b-2 fills it, vault not set
+        // up); Down and Backspace act on no row; Esc closes it and the route
+        // is Arthur's again; opened again, Super+L closes it and locks.
+        name: login_scenarios::LOGIN_GRANTS_VIEW_SCENARIO,
+        feature: "neo-test-grants-view",
+        user_feature: Some("grants-view-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10117,6 +10129,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-pointer",
             "cap-rooted-open",
         ],
+        Some("grants-view-test") => vec![
+            "grants-view-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            // OT-133: its Arthur sends a sized G, so the WM is contained.
+            "arthur-contained",
+        ],
         Some("grants-owed-test") => vec![
             "grants-owed-test",
             "desktop-busy",
@@ -10331,6 +10351,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("arthur-stall-test-mailbox")
         | Some("arthur-contained-control")
         | Some("grants-owed-test")
+        | Some("grants-view-test")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
         | Some("desktop-scroll-boot-test")
@@ -10683,6 +10704,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         ],
         Some("arthur-actions-test")
         | Some("grants-owed-test")
+        | Some("grants-view-test")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control") => vec![
             "desktop-session",

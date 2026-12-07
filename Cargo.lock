@@ -1450,6 +1450,7 @@ name = "neo-init"
 version = "0.0.1"
 dependencies = [
  "action-log-core",
+ "arthur-view-core",
  "fetch-proto",
  "i18n-core",
  "libneo",

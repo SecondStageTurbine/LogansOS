@@ -28,6 +28,8 @@ action-log-core = { path = "../action-log-core", optional = true }
 picker-core = { path = "../picker-core", optional = true }
 # Desktop S3 (feature `desktop-glass`): the glass chrome scene.
 neo-atrium = { path = "../neo-atrium", optional = true }
+# OT-127 I1a (`desktop-caps`): the vault state the grants view draws, as plain data.
+arthur-view-core = { path = "../arthur-view-core", optional = true }
 # F11 S6b: the catalog (setup, Home's clock verbs and readout).
 i18n-core = { path = "../i18n-core" }
 # OT-61 rung 5c: the fetch broker's wire format (the content side of the
@@ -247,10 +249,16 @@ login = ["desktop-intro", "dep:login-core"]
 # bits, drops it under the lock, and serves it at the session loop's next turn
 # with nothing owed to Arthur. Off = today's WM exactly.
 sak-grants = ["desktop-home"]
+# OT-127 I1a, the WM half: Super+G opens *What Arthur holds*
+# (`desktop_session/grants_view.rs`, `neo-atrium/grants-panel`), modal in the
+# WM's focus. Off: Super+G is taken and reported only, as `sak-grants` does.
+desktop-caps = ["sak-grants", "neo-atrium/grants-panel", "dep:arthur-view-core"]
 # Boot test (`login_grants_owed`): Arthur's actions and the lock's boot test
 # (one unlock), with Super+G: served at once with nothing owed, held while a
 # reply to Arthur is owed, and dropped when typed at the lock screen.
 grants-owed-test = ["arthur-actions", "lock-boot-test", "sak-grants"]
+# Boot test (`login_grants_view`): the same, with Super+G opening the view.
+grants-view-test = ["grants-owed-test", "desktop-caps"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]
