@@ -59,7 +59,8 @@ static mut TIMER_SCRATCH: [u64; 2] = [0; 2];
 /// every build (a thread of a force-killed process ends there too).
 macro_rules! timer_ring3_arg {
     () => {
-        "    mov rdi, [rbp + 136]\n"
+        // The interrupted RIP sits just below CS, for the tick-gap witness.
+        "    mov rdi, [rbp + 136]\n    mov rsi, [rbp + 128]\n"
     };
 }
 
@@ -342,7 +343,7 @@ unsafe extern "C" {
 /// anchor — we must not clobber it (Rust's epilogue won't, since rbp is
 /// callee-saved and we don't take its address).
 #[unsafe(no_mangle)]
-extern "C" fn timer_rust_handler(interrupted_cs: u64) {
+extern "C" fn timer_rust_handler(interrupted_cs: u64, interrupted_rip: u64) {
     // irq_xmm_preserve: the entry state this stub hands its body (CP-39/40/41).
     #[cfg(feature = "neo-test-irq-xmm-preserve")]
     {
@@ -351,6 +352,10 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
         crate::arch::x86_64::idt::irq_test_clobber_xmm();
     }
     TICKS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "neo-test")]
+    gap_witness::note(interrupted_cs, interrupted_rip);
+    #[cfg(not(feature = "neo-test"))]
+    let _ = interrupted_rip;
     // OT-61 C1.1 hang discriminator: count ticks PER CPU. The expectation is
     // that every AP reads 0 — this is PIC IRQ0 (vector 32), delivered to the
     // BSP only, and there is no LAPIC timer — which means APs have no
@@ -413,4 +418,90 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
         crate::sched::exit_current_if_force_killed();
     }
     sched::on_tick();
+}
+
+/// Tick-stall witness (2026-12-07, boot tests only): a run of seconds of TSC
+/// with one timer tick is either the guest holding interrupts off (it ran,
+/// IF=0) or the vCPU not running at all (the host, or QEMU's timers). Where
+/// the tick that ends the gap lands tells them apart from inside the guest:
+/// - the idle thread's `hlt` (IF=1 while halted) or ring 3 (user code can't
+///   clear IF): interrupts were on, so the gap is the host's or QEMU's;
+/// - kernel code that isn't the idle thread: an IF=0 section was ending,
+///   and `rip` says where.
+/// A gap is "long" at 50 ticks' worth of TSC or more, a tick's worth being
+/// the smallest tick-to-tick TSC delta seen. The ISR only updates atomics;
+/// [`gap_witness::line`] is printed by the harness (no logging at IF=0).
+#[cfg(feature = "neo-test")]
+pub mod gap_witness {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static LAST_TSC: AtomicU64 = AtomicU64::new(0);
+    static MIN_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LONG: AtomicU64 = AtomicU64::new(0);
+    /// Long gaps by where they ended: [idle, user, kernel].
+    static LANDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static MAX_GAP: AtomicU64 = AtomicU64::new(0);
+    static MAX_AT: AtomicU64 = AtomicU64::new(0);
+    static MAX_RIP: AtomicU64 = AtomicU64::new(0);
+
+    /// Gaps at least this many ticks' worth of TSC are long.
+    pub const LONG_TICKS: u64 = 50;
+
+    /// Where a tick landed: 0 the idle thread, 1 ring 3, 2 other kernel code.
+    pub const fn landing(ring3: bool, idle: bool) -> u64 {
+        if ring3 {
+            1
+        } else if idle {
+            0
+        } else {
+            2
+        }
+    }
+
+    pub const fn is_long(gap: u64, min_tick: u64) -> bool {
+        min_tick != u64::MAX && min_tick != 0 && gap / min_tick >= LONG_TICKS
+    }
+
+    pub(super) fn note(cs: u64, rip: u64) {
+        // Ticks reach the BSP only (PIC IRQ0); the APs never get here.
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let last = LAST_TSC.swap(now, Ordering::Relaxed);
+        if last == 0 || now <= last {
+            return;
+        }
+        let gap = now - last;
+        let min = MIN_TICK.fetch_min(gap, Ordering::Relaxed).min(gap);
+        if !is_long(gap, min) {
+            return;
+        }
+        let at = landing(cs & 3 == 3, crate::sched::scheduler::current_is_idle());
+        LONG.fetch_add(1, Ordering::Relaxed);
+        LANDED[at as usize].fetch_add(1, Ordering::Relaxed);
+        if gap > MAX_GAP.fetch_max(gap, Ordering::Relaxed) {
+            MAX_AT.store(at, Ordering::Relaxed);
+            MAX_RIP.store(rip, Ordering::Relaxed);
+        }
+    }
+
+    /// `timer: long gaps=N idle=I user=U kernel=K max_mcycles=M
+    /// max_ticks_worth=T max_at=idle|user|kernel max_rip=0x...`
+    pub fn print() {
+        let min = MIN_TICK.load(Ordering::Relaxed);
+        let max = MAX_GAP.load(Ordering::Relaxed);
+        crate::serial_println!(
+            "timer: long gaps={} idle={} user={} kernel={} max_mcycles={} max_ticks_worth={} max_at={} max_rip={:#x}",
+            LONG.load(Ordering::Relaxed),
+            LANDED[0].load(Ordering::Relaxed),
+            LANDED[1].load(Ordering::Relaxed),
+            LANDED[2].load(Ordering::Relaxed),
+            max / 1_000_000,
+            if min == u64::MAX || min == 0 {
+                0
+            } else {
+                max / min
+            },
+            ["idle", "user", "kernel"][MAX_AT.load(Ordering::Relaxed) as usize],
+            MAX_RIP.load(Ordering::Relaxed),
+        );
+    }
 }
