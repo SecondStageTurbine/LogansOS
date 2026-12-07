@@ -9,7 +9,8 @@
 #
 #   1. a relay line whose dispatch path is not on main (or that has none);
 #   2. a relay whose RETURN file is on main but whose line has no RETURNED note;
-#   3. a relay number used on more than one line;
+#   3. a relay number used on more than one RELAY line (a WITHDRAWN one
+#      counts; a NOTE line with a relay's number does not);
 #   4. a RETURNED note whose RETURN file is not on main.
 #   5. for relays numbered 786 or higher: a dispatch path that is neither
 #      the standing file (Plans/DISPATCH-standing-review-relay.md) nor a
@@ -121,7 +122,9 @@ awk -v from="$from" -v unrelated_file="$tmp/unrelated" '
     id = head
     sub(/.* /, "", id)
     order[++n] = id
-    lines[id]++
+    # A NOTE line is a note about a relay, often one with its own RELAY
+    # line, so it does not count toward a duplicated number.
+    if (head !~ /^NOTE /) lines[id]++
     if (id + 0 < from + 0) next
 
     # 1. The dispatch path: the first field that is a bare .md path.

@@ -77,6 +77,8 @@ fn a_clean_queue_has_no_findings() {
          RELAY 9 | chad | GPT | high | {D} | Section 9; RETURN `Plans/RETURN-2.md` RETURNED 2026-12-03**: PASS\n\
          NOTE 5 | prometheus | local | **RETURNED 2026-12-05:** banked | {D} | research\n\
          WITHDRAWN 2026-12-04 (never ran) RELAY 6 | prometheus | Qwen | - | {D} | Section 6\n\
+         NOTE 6 | prometheus | local | {D} | a note about relay 6 is not a second relay 6\n\
+         NOTE 6 | prometheus | local | {D} | nor is another\n\
          - not a relay line: RELAY 1 | x | y | z | Plans/NOPE.md | w\n"
     );
     let dir = repo("clean", &queue, &[D, "Plans/RETURN-2.md"]);
@@ -96,7 +98,9 @@ fn each_finding_names_its_relay_and_reason() {
          RELAY 12 | janus | GPT | high | {D} | Section 12 again\n\
          RELAY 13 | chad | GPT | high | {D} | Section 13; RETURN `Plans/RETURN-13.md` **RETURNED 2026-12-06:** PASS\n\
          RELAY 14 | chad | GPT | high | the task is this line | Section 14\n\
-         RELAY 15 | chad | GPT | high | {D} | Section 15\n"
+         RELAY 15 | chad | GPT | high | {D} | Section 15\n\
+         WITHDRAWN 2026-12-04 (never ran) RELAY 16 | chad | GPT | high | {D} | Section 16\n\
+         RELAY 16 | janus | GPT | high | {D} | Section 16, sent again under the same number\n"
     );
     let dir = repo("findings", &queue, &[D, "Plans/RETURN-11.md"]);
     let (code, out, err) = lint(&dir, &[]);
@@ -105,9 +109,10 @@ fn each_finding_names_its_relay_and_reason() {
                 relay 11: RETURN file is on main but the line has no RETURNED note: Plans/RETURN-11.md\n\
                 relay 12: the number is on 2 lines\n\
                 relay 13: RETURNED note, but its RETURN file is not on main: Plans/RETURN-13.md\n\
-                relay 14: no dispatch path on its line\n";
+                relay 14: no dispatch path on its line\n\
+                relay 16: the number is on 2 lines\n";
     assert_eq!(out, want, "{err}");
-    assert!(err.contains("5 finding(s)"), "{err}");
+    assert!(err.contains("6 finding(s)"), "{err}");
 
     // --from leaves older relays out, except a duplicated number.
     let (code, out, _) = lint(&dir, &["--from", "13"]);
@@ -116,12 +121,16 @@ fn each_finding_names_its_relay_and_reason() {
         out,
         "relay 12: the number is on 2 lines\n\
          relay 13: RETURNED note, but its RETURN file is not on main: Plans/RETURN-13.md\n\
-         relay 14: no dispatch path on its line\n"
+         relay 14: no dispatch path on its line\n\
+         relay 16: the number is on 2 lines\n"
     );
     let (code, out, _) = lint(&dir, &["--from", "15"]);
     assert_eq!(
         (code, out.as_str()),
-        (1, "relay 12: the number is on 2 lines\n")
+        (
+            1,
+            "relay 12: the number is on 2 lines\nrelay 16: the number is on 2 lines\n"
+        )
     );
 
     // --queue reads another file as the queue; files are still HEAD's.
