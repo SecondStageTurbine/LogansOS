@@ -61,7 +61,8 @@ pub fn encapsulate(
     let (c, k) = ek.encapsulate_deterministic(m_ref);
     let mut ciphertext = [0u8; CIPHERTEXT_LEN];
     ciphertext.copy_from_slice(c.as_slice());
-    Ok((ciphertext, Secret::from_bytes(k.into())))
+    // Copied into place; `k` is the backend's value and is not ours to wipe.
+    Ok((ciphertext, Secret::copy_from(k.as_ref())))
 }
 
 /// Check an encapsulation key without using it: the length, then that every
@@ -82,7 +83,8 @@ pub fn decapsulate(
 ) -> Result<Secret<SHARED_SECRET_LEN>, Error> {
     let c: &ml_kem_768::Ciphertext = ciphertext.try_into().map_err(|_| Error::InvalidLength)?;
     let dk = decapsulation_key(seed);
-    Ok(Secret::from_bytes(dk.decapsulate(c).into()))
+    let k = dk.decapsulate(c);
+    Ok(Secret::copy_from(k.as_ref()))
 }
 
 fn decapsulation_key(seed: &Secret<SEED_LEN>) -> DecapsulationKey768 {

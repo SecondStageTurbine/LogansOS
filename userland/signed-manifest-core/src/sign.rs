@@ -8,7 +8,6 @@ use alloc::vec::Vec;
 use ed25519_dalek::Signer;
 use pq_core::mldsa87::{self, Hedge, StackBounds};
 use pq_core::{Entropy, Secret};
-use zeroize::Zeroizing;
 
 use crate::envelope::{Envelope, MAX_BODY_LEN, Role};
 use crate::keys::PublicPair;
@@ -53,16 +52,14 @@ impl SigningPair {
     /// Make a new pair. Reads 64 bytes from `entropy`: the Ed25519 seed,
     /// then the ML-DSA-87 seed.
     pub fn generate(entropy: &mut dyn Entropy, stack: StackBounds) -> Result<Self, SignError> {
-        let mut ed25519 = Secret::from_bytes([0u8; 32]);
-        let mut mldsa87 = Secret::from_bytes([0u8; 32]);
-        for seed in [&mut ed25519, &mut mldsa87] {
-            // Wiped when it goes out of scope, also when the fill fails.
-            let mut bytes = Zeroizing::new([0u8; 32]);
-            entropy
-                .fill(bytes.as_mut_slice())
-                .map_err(|e| SignError::Primitive(e.into()))?;
-            *seed = Secret::from_bytes(*bytes);
-        }
+        // Each seed is drawn straight into its `Secret`: there is no second
+        // buffer to wipe, and a failed draw drops (and wipes) the part read.
+        let mut draw = || {
+            Secret::<32>::fill_with(|seed| entropy.fill(seed))
+                .map_err(|e| SignError::Primitive(e.into()))
+        };
+        let ed25519 = draw()?;
+        let mldsa87 = draw()?;
         Self::from_seeds(ed25519, mldsa87, stack)
     }
 

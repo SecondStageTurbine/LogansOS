@@ -522,8 +522,7 @@ fn every_plaintext_seed_buffer_is_wiped() {
         let body = function_body(source, name);
         for (at, _) in body.match_indices("[0u8;") {
             let before = &body[..at];
-            let wrapped =
-                before.ends_with("Zeroizing::new(") || before.ends_with("Secret::from_bytes(");
+            let wrapped = before.ends_with("Zeroizing::new(");
             assert!(
                 wrapped,
                 "`{name}` holds a seed in a plain array: ...{}",
@@ -545,12 +544,25 @@ fn every_plaintext_seed_buffer_is_wiped() {
         }
     }
 
+    // No seed is made from an array passed by value: the moved-from array
+    // would stay behind unwiped. Seeds are written in place.
+    for (source, name) in [(&tool, "neo-sign"), (&signer, "the signer")] {
+        assert!(
+            !source.contains("Secret::from_bytes("),
+            "{name} builds a secret from an array by value"
+        );
+    }
+    assert!(function_body(&signer, "generate").contains("Secret::<32>::fill_with("));
+    assert!(function_body(&tool, "split_seeds").contains("Secret::copy_from("));
+
     // The seed file is read through `seed_file` and nowhere else, and both
     // places that make a seed buffer use a wiping one.
     assert!(function_body(&tool, "signing_pair").contains("seed_file(path)"));
     assert!(function_body(&tool, "seed_file").contains("Zeroizing::new([0u8; 64])"));
     assert!(function_body(&tool, "keygen").contains("Zeroizing::new([0u8; 64])"));
-    assert!(function_body(&signer, "generate").contains("Zeroizing::new([0u8; 32])"));
+    // `generate` has no buffer of its own any more (asserted above: it
+    // draws straight into the `Secret`), so there is none to wrap.
+    assert!(!function_body(&signer, "generate").contains("[0u8;"));
     // A seed file is opened in one place: `seed_file`, called only by
     // `signing_pair`. No whole-file `read` is given a seed path.
     assert_eq!(

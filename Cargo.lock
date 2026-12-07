@@ -2356,7 +2356,6 @@ dependencies = [
  "ed25519-dalek",
  "pq-core",
  "sha2",
- "zeroize",
 ]
 
 [[package]]

@@ -171,6 +171,42 @@ From my memory of the Limine protocol that default is 64 KiB; **I have not check
 verify's need, and under the accepted design nothing verifies on it. If a known boot stack is wanted, the fix is
 one `StackSizeRequest` in `main.rs`; that is not part of this rung.
 
+## `Secret`'s fill-in-place constructors, and the migration (plan section 6)
+
+- `pq_core::Secret::fill_with(|bytes| …) -> Result<Secret<N>, E>`: the closure writes straight into the secret's
+  own storage; on an error the partly written secret is dropped, which wipes it.
+- `Secret::copy_from(&[u8; N])`: the same for a caller that already holds the bytes in a buffer it will wipe.
+  **This is a second constructor; the plan named one.** `fill_with` with an error type that cannot occur did the
+  same job less readably at the three call sites that copy, so I added it. It is five lines and has its own test.
+- `Secret::from_bytes` stays, documented as for known-answer tests only.
+
+Migrated (every non-test use of `from_bytes` in the lane):
+
+| Site | Before | After |
+|---|---|---|
+| `signed-manifest-core/src/sign.rs`, `generate` | drew each seed into a `Zeroizing` array, then `from_bytes(*bytes)` | `Secret::<32>::fill_with(|seed| entropy.fill(seed))`: no second buffer exists |
+| `tools/neo-sign/src/main.rs`, `split_seeds` | `from_bytes(slice.try_into())` | `Secret::copy_from(…)` from the caller's wiping buffer |
+| `pq-core/src/mlkem768.rs`, `encapsulate` and `decapsulate` | `from_bytes(k.into())` | `Secret::copy_from(k.as_ref())`. The backend's own `k` is still not ours to wipe. |
+
+**Consequences, declared:**
+- `signed-manifest-core` no longer uses `zeroize` itself, so its optional `zeroize` dependency and
+  `sign = ["dep:zeroize"]` are removed; `sign = []` again. The inventory test that pinned the dependency line now
+  pins its absence. This reverses the change rung 2a's seed-wiping fix made to that test, for the reason that
+  fix existed: there is no longer a buffer to wipe.
+- `every_plaintext_seed_buffer_is_wiped` (neo-sign's source guard) no longer accepts `Secret::from_bytes(` as a
+  wrapper, asserts neither source uses it, and asserts `generate` draws through `fill_with` and holds no array.
+  One old assertion (that `generate` contains a `Zeroizing` buffer) is replaced by its opposite.
+- New in `pq-logic-tests` (`secret.rs`): the constructors' behaviour, and a source guard over `pq-core`,
+  `signed-manifest-core` and `neo-sign` that fails on any `Secret::from_bytes(`.
+
+What it does not fix, as the plan says: the compiler may still move a `Secret` when it is returned or passed by
+value. And rung 1.2's `tls_hybrid` is on another branch and is not migrated here; it builds its ML-KEM secrets
+through `pq-core`, so it gets the `mlkem768` change when the branches meet, and its own X25519 key is a
+`Zeroizing` array written in place already.
+
+Run: `pq-logic-tests` 49 passed (was 45), `signed-manifest-tests` 22, `neo-sign` 9; workspace clippy
+`-D warnings` clean; `tools/pq-probe/measure.sh` gives the same size and stack as before.
+
 ## What this does not show
 
 - **The exact gate-kernel stack** (dev profile with the workspace's overrides, in the kernel, with interrupt
@@ -182,6 +218,6 @@ one `StackSizeRequest` in `main.rs`; that is not part of this rung.
 
 - (Done: the dev-profile bound. Section 3's decision is the PM's: verification is in the kernel, 2026-12-07.)
 - The serial pin in xtask for every image build, and its two guards (section 5).
-- `Secret::fill_with` and the migration off `from_bytes` (section 6).
+- (Done: `Secret::fill_with`, `copy_from` and the migration.)
 - (Decided: the inference stack's mechanism, a second instance. The caller-or-worker shape is 2b.3's.)
 - (Done: the probes are `tools/pq-probe/measure.sh`. Not an xtask step and not run by CI.)
