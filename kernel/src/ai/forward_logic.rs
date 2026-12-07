@@ -553,6 +553,10 @@ impl Qwen2KvCacheLayer {
 #[derive(Clone, Debug)]
 pub struct Qwen2KvCacheSet {
     layers: Vec<Qwen2KvCacheLayer>,
+    /// OT-128 sparse KV: the schedule layer index of each entry of `layers`,
+    /// strictly increasing, when the set holds only some layers (a Qwen3.5
+    /// model's attention layers). Empty: dense, entry `i` is layer `i`.
+    layer_ids: Vec<usize>,
 }
 
 impl Qwen2KvCacheSet {
@@ -570,7 +574,10 @@ impl Qwen2KvCacheSet {
             layers.push(Qwen2KvCacheLayer::new(config, max_context)?);
             idx += 1;
         }
-        Ok(Self { layers })
+        Ok(Self {
+            layers,
+            layer_ids: Vec::new(),
+        })
     }
 
     /// OT-128 M1: [`Self::new`] with fallible allocation (the model's KV
@@ -590,24 +597,78 @@ impl Qwen2KvCacheSet {
         for _ in 0..layer_count {
             layers.push(Qwen2KvCacheLayer::try_new(config, max_context)?);
         }
-        Ok(Self { layers })
+        Ok(Self {
+            layers,
+            layer_ids: Vec::new(),
+        })
     }
 
-    /// OT-128 M1: whether this set can serve a decode of `layer_count` layers
-    /// of `config` up to `max_context` tokens (a larger set serves a shorter
-    /// decode: each layer indexes by its own `max_context`).
-    pub fn fits(&self, layer_count: usize, config: Qwen2LayerConfig, max_context: usize) -> bool {
-        self.layers.len() == layer_count
+    /// OT-128 sparse KV: a set holding only the layers in `layer_ids` (the
+    /// schedule's attention layers), each looked up by its schedule index.
+    /// `layer_ids` must be strictly increasing and non-empty; it is taken by
+    /// value so the caller allocates it fallibly. Every allocation here is
+    /// fallible.
+    pub fn try_new_sparse(
+        layer_ids: Vec<usize>,
+        config: Qwen2LayerConfig,
+        max_context: usize,
+    ) -> Result<Self, ForwardLayerError> {
+        if layer_ids.is_empty() || !layer_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(ForwardLayerError::Shape);
+        }
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(layer_ids.len())
+            .map_err(|_| ForwardLayerError::OutOfMemory)?;
+        for _ in 0..layer_ids.len() {
+            layers.push(Qwen2KvCacheLayer::try_new(config, max_context)?);
+        }
+        Ok(Self { layers, layer_ids })
+    }
+
+    /// The schedule layer index of each held layer, in order.
+    pub fn layer_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        let dense = self.layer_ids.is_empty();
+        (0..self.layers.len()).map(move |pos| if dense { pos } else { self.layer_ids[pos] })
+    }
+
+    /// OT-128 sparse KV: whether this set can serve a decode whose
+    /// attention layers are exactly `layer_ids` (in schedule order), of
+    /// `config`, up to `max_context` tokens. Compares without allocating; a
+    /// dense set matches `0..n`.
+    pub fn fits_layers(
+        &self,
+        layer_ids: impl Iterator<Item = usize>,
+        config: Qwen2LayerConfig,
+        max_context: usize,
+    ) -> bool {
+        let mut held = self.layer_ids();
+        for wanted in layer_ids {
+            if held.next() != Some(wanted) {
+                return false;
+            }
+        }
+        held.next().is_none()
             && self
                 .layers
                 .iter()
                 .all(|l| l.config == config && l.max_context >= max_context)
     }
 
+    /// OT-128 M1: whether this set can serve a decode of `layer_count` layers
+    /// of `config` up to `max_context` tokens (a larger set serves a shorter
+    /// decode: each layer indexes by its own `max_context`).
+    pub fn fits(&self, layer_count: usize, config: Qwen2LayerConfig, max_context: usize) -> bool {
+        self.fits_layers(0..layer_count, config, max_context)
+    }
+
     /// OT-128 M1: a set with no layers and no allocation (what a decode state
     /// holds after handing its leased reserve back).
     pub const fn empty() -> Self {
-        Self { layers: Vec::new() }
+        Self {
+            layers: Vec::new(),
+            layer_ids: Vec::new(),
+        }
     }
 
     /// OT-128 M1: reset every layer for a new decode.
@@ -617,8 +678,18 @@ impl Qwen2KvCacheSet {
         }
     }
 
+    /// The cache of schedule layer `idx`. A sparse set looks it up by its
+    /// schedule index (relay 658: never by position), and a layer it doesn't
+    /// hold is a `Shape` error.
     pub fn layer_mut(&mut self, idx: usize) -> Result<&mut Qwen2KvCacheLayer, ForwardLayerError> {
-        self.layers.get_mut(idx).ok_or(ForwardLayerError::Shape)
+        let pos = if self.layer_ids.is_empty() {
+            idx
+        } else {
+            self.layer_ids
+                .binary_search(&idx)
+                .map_err(|_| ForwardLayerError::Shape)?
+        };
+        self.layers.get_mut(pos).ok_or(ForwardLayerError::Shape)
     }
 
     pub fn layers(&self) -> &[Qwen2KvCacheLayer] {

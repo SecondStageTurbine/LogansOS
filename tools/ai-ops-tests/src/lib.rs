@@ -7458,6 +7458,62 @@ mod tests {
         assert_eq!(cache.active_value().unwrap(), vec![10.0, 20.0, 30.0, 40.0]);
     }
 
+    /// OT-128 sparse KV: a set holding schedule layers 1 and 3 looks each up
+    /// by its schedule index, never by position (relay 658): layer 3 is the
+    /// second entry, and layers 0 and 2 aren't held. `fits_layers` matches
+    /// exactly that index list; a dense set matches `0..n`. Unordered or
+    /// empty index lists are refused.
+    #[test]
+    fn sparse_kv_looks_layers_up_by_schedule_index() {
+        let config = Qwen2LayerConfig {
+            hidden_size: 4,
+            intermediate_size: 3,
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 2,
+            rope_dimension_count: 2,
+            attn_q_projection_size: 4,
+            rope_theta_scale_bits: f32_to_bits(0.5),
+            rms_norm_eps_bits: f32_to_bits(RMS_NORM_EPS),
+        };
+        let mut sparse = Qwen2KvCacheSet::try_new_sparse(vec![1, 3], config, 8).unwrap();
+        assert_eq!(sparse.layer_ids().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(sparse.layers().len(), 2);
+        assert!(sparse.layer_mut(0).is_err(), "layer 0 isn't held");
+        assert!(sparse.layer_mut(2).is_err(), "layer 2 isn't held");
+        assert!(sparse.layer_mut(4).is_err(), "layer 4 isn't held");
+        // Layer 3 is the second entry: writing it must not touch layer 1.
+        sparse
+            .layer_mut(3)
+            .unwrap()
+            .append_rope_kv(0, &[1.0, 2.0], &[3.0, 4.0])
+            .unwrap();
+        assert_eq!(sparse.layers()[0].used_len(), 0);
+        assert_eq!(sparse.layers()[1].used_len(), 1);
+        assert_eq!(sparse.layer_mut(1).unwrap().used_len(), 0);
+        assert_eq!(sparse.layer_mut(3).unwrap().used_len(), 1);
+        sparse.reset();
+        assert!(sparse.layers().iter().all(|l| l.used_len() == 0));
+
+        assert!(sparse.fits_layers([1, 3].into_iter(), config, 8));
+        assert!(sparse.fits_layers([1, 3].into_iter(), config, 4));
+        assert!(!sparse.fits_layers([1, 3].into_iter(), config, 9));
+        assert!(!sparse.fits_layers([1].into_iter(), config, 8));
+        assert!(!sparse.fits_layers([1, 3, 5].into_iter(), config, 8));
+        assert!(!sparse.fits_layers([0, 1].into_iter(), config, 8));
+        assert!(!sparse.fits(2, config, 8), "a sparse set isn't dense 0..2");
+
+        let dense = Qwen2KvCacheSet::try_new(2, config, 8).unwrap();
+        assert_eq!(dense.layer_ids().collect::<Vec<_>>(), [0, 1]);
+        assert!(dense.fits(2, config, 8));
+        assert!(dense.fits_layers(0..2, config, 8));
+        assert!(!dense.fits_layers([1, 3].into_iter(), config, 8));
+
+        for bad in [vec![], vec![3, 1], vec![1, 1]] {
+            assert!(Qwen2KvCacheSet::try_new_sparse(bad, config, 8).is_err());
+        }
+    }
+
     /// OT-128 M1, the KV reserve: a set allocated fallibly at a larger
     /// context, used by one decode and reset, serves the next shorter decode
     /// with bit-identical attention to a fresh set sized for it (each layer

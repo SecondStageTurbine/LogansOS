@@ -15765,11 +15765,14 @@ mod model_stream_load_scenario {
 /// 667's fixes). A tiny Qwen3.5-shaped model (attention, GDN, GDN;
 /// `ai/fixtures/gdn_reserve_kat.neom`, byte-oracle'd by
 /// `tools/neomc/tests/gdn_reserve_kat_fixture.rs`):
-/// - the preparation makes exactly six allocations after the KV set exists
-///   (the expected-layer list, the layer list, four buffers); failing each
-///   in turn refuses the load with `ENOMEM` and leaves no heap or frame
-///   behind. The schedule is read in place and names are formatted on the
-///   stack, so nothing else in it allocates;
+/// - the preparation makes exactly seven hooked allocations (the sparse
+///   KV's attention-layer list, then, after the KV set exists, the
+///   expected-layer list, the layer list and four buffers); failing each in
+///   turn refuses the load with `ENOMEM` and leaves no heap or frame behind.
+///   The schedule is read in place and names are formatted on the stack, so
+///   nothing else in it allocates;
+/// - the reserve's KV holds only the attention layer (schedule index 0):
+///   sparse KV, looked up by schedule index;
 /// - a lease retains no heap and the decode runs in the reserve's buffers;
 /// - tokens and all ten logit vectors (four prompt, six decode) equal a
 ///   no-reserve twin's (the per-call path), with the GDN state carried;
@@ -15791,9 +15794,10 @@ fn run_gdn_reserve() -> ! {
     const CTX: usize = 32;
     const PROMPT: [u32; 4] = [3, 7, 1, 12];
     const NEW: usize = 6;
-    /// The preparation's allocations after the KV set: the expected-layer
-    /// list, the layer list, then each GDN layer's recurrent and conv state.
-    const PREP_ALLOCS: usize = 6;
+    /// The preparation's hooked allocations: the sparse KV's attention-layer
+    /// list, then (after the KV set) the expected-layer list, the layer list,
+    /// then each GDN layer's recurrent and conv state.
+    const PREP_ALLOCS: usize = 7;
     let oom = ModelError::Tensor(crate::ai::tensor::TensorError::OutOfMemory);
     let load = || {
         Model::from_neom_bytes(
@@ -15825,7 +15829,7 @@ fn run_gdn_reserve() -> ! {
         }
     }
     // One past the last: the load succeeds with the counter one short, so
-    // the six cells above are every allocation the preparation makes.
+    // the cells above are every allocation the preparation makes.
     debug_gdn::FAIL_ALLOC_AT.store(PREP_ALLOCS + 1, Ordering::Release);
     let counted = load();
     let left = debug_gdn::FAIL_ALLOC_AT.swap(0, Ordering::AcqRel);
@@ -15851,6 +15855,12 @@ fn run_gdn_reserve() -> ! {
     };
     if fresh.layers != 2 || !fresh.clear {
         fail("reason=gdn_reserve_shape");
+    }
+    // Sparse KV: the reserve holds the attention layer only, by index.
+    let kv_ids = slot.lock().as_ref().map(|r| r.kv_layer_ids());
+    serial_println!("gdn_reserve kv_layer_ids={:?}", kv_ids);
+    if kv_ids.as_deref() != Some(&[0usize][..]) {
+        fail("reason=gdn_reserve_kv_not_sparse");
     }
 
     // One greedy decode: all ten logit vectors (after each prompt token and
@@ -16041,7 +16051,7 @@ fn run_gdn_reserve() -> ! {
     }
 
     pass(
-        "gdn_reserve=ok admission=enomem_clean_x6_after_kv lease_retained_heap=0 \
+        "gdn_reserve=ok admission=enomem_clean_x7 kv=sparse_attention_only lease_retained_heap=0 \
          equivalent=tokens_and_10_logit_vectors state_carried=true reset=zeroed \
          refusals=larger,mismatch,expect_oom_unchanged busy=second errors=returned_dirty",
     );

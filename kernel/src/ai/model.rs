@@ -140,27 +140,32 @@ pub(crate) fn prepare_decode_reserve(
         return Ok(None);
     }
     let context = core::cmp::min(KV_RESERVE_CONTEXT, cfg.context);
-    let set = match Qwen2KvCacheSet::try_new(cfg.layer_count, layer, context) {
-        Ok(set) => set,
-        Err(ForwardLayerError::OutOfMemory) => return Err(oom()),
-        Err(_) => return Ok(None),
-    };
+    // With the OT-16 walker and the file's tables: the sparse KV (attention
+    // layers only) and the GDN state, from the schedule.
     #[cfg(feature = "ot16-graph-walker")]
-    let reserve = match tables {
+    let walker = match tables {
         Some((tables, validated)) => {
-            use super::qwen_inventory::{GdnReserveError, prepare_gdn_reserve};
-            match prepare_gdn_reserve(tables, validated, cfg) {
-                Ok(gdn) => DecodeReserve::with_gdn(set, gdn),
+            use super::qwen_inventory::{GdnReserveError, prepare_walker_reserve};
+            match prepare_walker_reserve(tables, validated, cfg, context) {
+                Ok(reserve) => Some(reserve),
                 Err(GdnReserveError::OutOfMemory) => return Err(oom()),
                 Err(GdnReserveError::Invalid) => return Ok(None),
             }
         }
-        None => DecodeReserve::kv_only(set),
+        None => None,
     };
     #[cfg(not(feature = "ot16-graph-walker"))]
-    let reserve = {
+    let walker: Option<DecodeReserve> = {
         let _ = tables;
-        DecodeReserve::kv_only(set)
+        None
+    };
+    let reserve = match walker {
+        Some(reserve) => reserve,
+        None => match Qwen2KvCacheSet::try_new(cfg.layer_count, layer, context) {
+            Ok(set) => DecodeReserve::kv_only(set),
+            Err(ForwardLayerError::OutOfMemory) => return Err(oom()),
+            Err(_) => return Ok(None),
+        },
     };
     // The slot that owns it (the Arc, its lock and the Option) is allocated
     // fallibly too (relay 641 F2): the whole reserve exists, or the load is

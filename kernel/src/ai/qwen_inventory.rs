@@ -147,6 +147,39 @@ enum GdnPlan {
     Reserved(Vec<GdnLayerExpect>),
 }
 
+/// OT-128: the leased reserve's KV holds exactly this decode's attention
+/// layers (with the walker, the schedule's `Qwen2AttentionFFN` entries by
+/// index, so a sparse reserve matches; without it, every layer), of this
+/// config, for at least this context. Compares without allocating.
+#[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
+fn kv_reserve_fits(
+    reserve: &DecodeReserve,
+    model: &Model,
+    layer_count: usize,
+    config: Qwen2LayerConfig,
+    max_context: usize,
+) -> bool {
+    #[cfg(feature = "ot16-graph-walker")]
+    {
+        let Some(schedule) = model.schedule() else {
+            return false;
+        };
+        let attention = schedule
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == super::model_logic::LayerKind::Qwen2AttentionFFN)
+            .map(|(i, _)| i);
+        schedule.layers.len() == layer_count
+            && reserve.kv.fits_layers(attention, config, max_context)
+    }
+    #[cfg(not(feature = "ot16-graph-walker"))]
+    {
+        let _ = model;
+        reserve.kv.fits(layer_count, config, max_context)
+    }
+}
+
 /// OT-128: the leased reserve's GDN state matches this decode's layers
 /// exactly (a model without the walker has none to match).
 #[cfg(all(feature = "model-stream-load", feature = "real-lm"))]
@@ -264,7 +297,7 @@ impl InventoryDecodeState {
                 let mut free = slot.lock();
                 match free.take() {
                     Some(reserve)
-                        if reserve.kv.fits(layer_count, config, max_context)
+                        if kv_reserve_fits(&reserve, model, layer_count, config, max_context)
                             && gdn_reserve_fits(&reserve, &gdn_states) =>
                     {
                         drop(free);
@@ -665,12 +698,6 @@ impl DecodeReserve {
         }
     }
 
-    /// A reserve with its prepared GDN state.
-    #[cfg(feature = "ot16-graph-walker")]
-    pub(crate) fn with_gdn(kv: Qwen2KvCacheSet, gdn: GdnReservePart) -> Self {
-        Self { kv, gdn: gdn.0 }
-    }
-
     /// Ready for a new decode: the KV's used length and every GDN buffer and
     /// counter back to zero. Allocation-free and infallible; the lease calls
     /// it after the slot lock is released (relay 658).
@@ -678,6 +705,12 @@ impl DecodeReserve {
         self.kv.reset();
         #[cfg(feature = "ot16-graph-walker")]
         self.gdn.reset();
+    }
+
+    /// Scenario probe: the schedule index of each layer the KV holds.
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    pub(crate) fn kv_layer_ids(&self) -> Vec<usize> {
+        self.kv.layer_ids().collect()
     }
 
     /// Scenario probe: the GDN state's [`GdnProbe`].
@@ -699,14 +732,6 @@ pub(crate) enum GdnReserveError {
     OutOfMemory,
     Invalid,
 }
-
-/// OT-128: a prepared GDN state set, opaque outside this module.
-#[cfg(all(
-    feature = "model-stream-load",
-    feature = "real-lm",
-    feature = "ot16-graph-walker"
-))]
-pub(crate) struct GdnReservePart(GdnStateSet);
 
 /// OT-128: one GDN layer's geometry from [`gdn_config_in`]; a leased reserve
 /// must match the decode's list exactly.
@@ -887,19 +912,24 @@ impl GdnStateSet {
     }
 }
 
-/// OT-128: prepare a reserve's GDN state from a `.neom`'s tables, before any
-/// weight exists: the schedule, then each GDN layer's geometry through the
-/// decode's own checks ([`gdn_config_in`]) over the tables' shapes.
+/// OT-128: prepare a walker model's decode reserve from a `.neom`'s tables,
+/// before any weight exists. The schedule is read in place: its attention
+/// layers get a sparse KV set (looked up by schedule index), then each GDN
+/// layer's state is built from its geometry, checked by the decode's own
+/// [`gdn_config_in`] over the tables' shapes. Every entry is read before
+/// anything is allocated, so a malformed schedule is refused first.
 #[cfg(all(
     feature = "model-stream-load",
     feature = "real-lm",
     feature = "ot16-graph-walker"
 ))]
-pub(crate) fn prepare_gdn_reserve(
+pub(crate) fn prepare_walker_reserve(
     tables: &[u8],
     validated: &super::model_logic::ValidatedNeom,
     config: super::model_logic::ModelConfig,
-) -> Result<GdnReservePart, GdnReserveError> {
+    context: usize,
+) -> Result<DecodeReserve, GdnReserveError> {
+    use super::model_logic::LayerKind;
     let qwen =
         Qwen2LayerConfig::for_model_config(Some(config)).map_err(|_| GdnReserveError::Invalid)?;
     // Read in place: no schedule Vec (relay 667 F1).
@@ -909,6 +939,27 @@ pub(crate) fn prepare_gdn_reserve(
     if schedule.len() != config.layer_count {
         return Err(GdnReserveError::Invalid);
     }
+    let mut attention = 0usize;
+    for i in 0..schedule.len() {
+        let entry = schedule.get(i).map_err(|_| GdnReserveError::Invalid)?;
+        if entry.kind == LayerKind::Qwen2AttentionFFN {
+            attention += 1;
+        }
+    }
+    // The sparse KV: the attention layers only, by schedule index.
+    let mut layer_ids = try_vec(attention)?;
+    for i in 0..schedule.len() {
+        if schedule
+            .get(i)
+            .is_ok_and(|e| e.kind == LayerKind::Qwen2AttentionFFN)
+        {
+            layer_ids.push(i);
+        }
+    }
+    let kv = Qwen2KvCacheSet::try_new_sparse(layer_ids, qwen, context).map_err(|e| match e {
+        ForwardLayerError::OutOfMemory => GdnReserveError::OutOfMemory,
+        _ => GdnReserveError::Invalid,
+    })?;
     let shapes = |name: &str| -> Option<(TensorMeta, usize)> {
         let meta = validated.tensors.iter().find(|meta| {
             super::model_logic::tensor_name(tables, &validated.header, meta)
@@ -917,7 +968,8 @@ pub(crate) fn prepare_gdn_reserve(
         Some((*meta, usize::try_from(meta.weight_len).ok()?))
     };
     let expect = gdn_expected(&shapes, schedule.len(), |i| schedule.get(i).ok(), qwen)?;
-    GdnStateSet::try_reserved(&expect).map(GdnReservePart)
+    let gdn = GdnStateSet::try_reserved(&expect)?;
+    Ok(DecodeReserve { kv, gdn })
 }
 
 /// OT-128 scenario probe of a GDN state set (relay 667 F2b): its layers,

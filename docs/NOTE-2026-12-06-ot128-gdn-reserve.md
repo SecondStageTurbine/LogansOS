@@ -2,7 +2,7 @@
 # NOTE: OT-128, reserving a Qwen3.5 decode's GDN state (design for a later rung)
 
 **Status:** accepted (relay 658) and built on `claude/ot128-gdn-reserve`, with relay 658's build checks; the
-`gdn_reserve` scenario carries the tests below. The sparse KV is not built yet: it's a separate, later commit. The M1
+`gdn_reserve` scenario carries the tests below. The sparse KV is built on `claude/ot128-sparse-kv`, as its own commit on top. The M1
 KV-reserve NOTE (`docs/NOTE-2026-12-06-ot128-m1-working-set.md`, r2) explains why M1 left this out.
 
 ## What is allocated today
