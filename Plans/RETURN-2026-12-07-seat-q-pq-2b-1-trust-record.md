@@ -33,7 +33,7 @@ still builds for the kernel target with the verifier (`tools/pq-probe`, serial f
 |---|---|
 | Byte oracle | `hand_laid_record_matches_the_encoder_and_the_decoder` (the layout note's example, written out by hand, checksum from `sha2` directly); `the_sizes_are_the_plans` |
 | One encoding | `any_altered_byte_is_refused` (every byte of the header and slots, a sample of the rest, a byte more, a byte less); `the_layout_has_one_encoding` (15 resealed negatives, and an unknown version) |
-| The record's rules | `a_record_that_breaks_a_rule_is_not_read`: eleven resealed records, one per rule, with a control for the epoch rule |
+| The record's rules | `a_record_that_breaks_a_rule_is_not_read`: twelve resealed records across rules 1 and 3 to 8, with a control for the epoch rule. Rule 2 (the cap) is refused earlier, as a count the length does not match |
 | The fixtures are real | `the_chain_fixture_verifies_and_a_rotation_starts_with_a_root_object`: the twelve-root chain verifies with rung 2a's verifier, and the first half of a rotation is a root object a kernel can anchor on (which is what the base becomes when it rises) |
 | First record | `the_first_record_is_one_good_slot_on_its_own_root` |
 | Base rule, the plan's named cases | `anchor_cleared_on_placing`; `base_does_not_rise_above_the_slot_being_placed` (relay 751's sequence); `base_rises_only_to_lowest_live_anchor_on_chain`; `an_abandoned_placing_slot_holds_the_base_until_it_is_placed_again`; `a_pending_anchor_does_not_move_the_base_until_it_is_on_the_chain`; `placed_needs_the_anchor_recorded_at_placing` |
