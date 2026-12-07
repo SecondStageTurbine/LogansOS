@@ -23219,8 +23219,64 @@ fn host_check_trust_store() -> Result<(), String> {
             return fail(&format!("{name}: a directory entry on the disk"), "");
         }
     }
+    // The inode record, field by field from the format's table
+    // (docs/specs/neofs-format.md 4.2), for each copy as it is now. An old
+    // version's entry may point at a block since reused, so the check is
+    // that one entry's inode matches in every field.
+    for (name, bytes) in &copies {
+        let mut entry = [0u8; 48];
+        entry[..name.len()].copy_from_slice(name.as_bytes());
+        let blocks = bytes.len().div_ceil(4096);
+        let matches = |inode: &[u8]| {
+            let u64_at = |at: usize| u64::from_le_bytes(inode[at..at + 8].try_into().unwrap());
+            let direct: Vec<u64> = (0..8).map(|i| u64_at(32 + 8 * i)).collect();
+            let total = (raw.len() / 4096) as u64;
+            inode[0..8] == *b"NEOFSINO"
+                && inode[8] == 4 // kind: KernelPrivate
+                && inode[9] == 1 // type_version
+                && inode[10..12] == [0, 0] // flags
+                && inode[12..16] != [0; 4] // generation, from 1
+                && u64_at(16) == bytes.len() as u64 // file_size
+                && u64_at(24) == blocks as u64 // block_count
+                && if blocks <= 8 {
+                    // Direct blocks only: the first `blocks` set, the rest and
+                    // every indirect root zero.
+                    direct[..blocks].iter().all(|&b| b != 0 && b < total)
+                        && direct[blocks..].iter().all(|&b| b == 0)
+                        && u64_at(96) == 0
+                } else {
+                    direct.iter().all(|&b| b != 0 && b < total)
+                        && u64_at(96) != 0
+                        && u64_at(96) < total
+                }
+                && u64_at(136) == 0 // double indirect
+                && u64_at(144) == 0 // triple indirect
+                && inode[104..136] == *blake3::hash(bytes).as_bytes() // content_hash
+                && inode[152..156] == [0; 4] // available_rights: none
+                && inode[156..160] == [0; 4] // directory_entry_count
+                && inode[160..224] == [0; 64] // reserved
+                && inode[224..256] == *blake3::hash(&inode[..224]).as_bytes() // checksum
+        };
+        let mut matched = false;
+        for at in (0..raw.len().saturating_sub(64)).step_by(64) {
+            if raw[at..at + 48] != entry {
+                continue;
+            }
+            let child = u64::from_le_bytes(raw[at + 48..at + 56].try_into().unwrap()) as usize;
+            let start = child.saturating_mul(4096);
+            if child != 0 && start + 256 <= raw.len() && matches(&raw[start..start + 256]) {
+                matched = true;
+            }
+        }
+        if !matched {
+            return fail(
+                &format!("{name}: an inode record that matches the format table in every field"),
+                "",
+            );
+        }
+    }
     eprintln!(
-        "[xtask] neo-test: `trust_store_private` host check PASS (neofs-inspect.py: both copies KernelPrivate, CONTENT OK, bytes equal; neofs-mkfs verify ok; directory entries carry kind 4)"
+        "[xtask] neo-test: `trust_store_private` host check PASS (neofs-inspect.py: both copies KernelPrivate, CONTENT OK, bytes equal; neofs-mkfs verify ok; directory entries carry kind 4; each inode record matches the format table field by field)"
     );
     Ok(())
 }
