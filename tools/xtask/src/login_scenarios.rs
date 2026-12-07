@@ -2218,6 +2218,19 @@ fn arthur_permission(
         &[&log.verify_line()],
         "boot 2's action log must carry on boot 1's chain",
     )?;
+    // Janus 811 item 1: `holdready` is sequenced on the lock, and a hold
+    // whose cap ran out (or that began unrouted) fails by name.
+    for needle in [
+        "DESKTOP arthur lend delay capped",
+        "DESKTOP arthur lend delay unrouted",
+    ] {
+        absent(
+            scenario,
+            &first,
+            needle,
+            "the lock must take Arthur's route before his lend hold's cap",
+        )?;
+    }
     absent(
         scenario,
         &second,
