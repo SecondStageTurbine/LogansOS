@@ -287,6 +287,85 @@ fence orders our table writes; it is not a device or fabric drain, and the note 
 A host KAT feeds the completion predicate each register value and queue status, including an
 `IAIG = 0` (ignored) result and each `FSTS` error bit.
 
+### 4.5 Every exit and every grant, enumerated (relays 724/725)
+
+The reviewers kept finding paths one at a time, so this section lists all of them. The code is made
+to match it, and each row names its discriminator. "Blocked" holds only where the §6 table says
+`Blocked` for an unbound USB controller, which is on `Remapping`. On `NotDriven`/`NoIommu` no unit
+walks a context entry, so the condition is "halted, bus mastering 0", with no domain claimed.
+
+**A. The xHCI bind, under `vtd` (`xhci::init` → `bring_up`).** The failure guard
+(`vtd_bind::FailGuard`) is armed in `xhci::init` as soon as a quiesced controller is chosen, so every
+later exit runs it. On any exit the guard does the following, in order:
+1. Halt the controller: `USBCMD.RS` and `INTE` to 0. It counts as halted only if `USBSTS` is readable
+   (not all ones) and `HCH` is 1. That is the early Q4 predicate, `quiesce_logic::halted`.
+2. Turn bus mastering, MSI and MSI-X off and INTx off, then read COMMAND back.
+3. Where the table says `Blocked`, run the checked re-point to the blocked domain. It runs even when
+   bus mastering is stuck, since a fault is better than a reach.
+4. Read the context entry back and print `halted=`, `bme=`, `domain=` exactly as read.
+
+A stuck bit is `UNCONTAINED`, and every DMA buffer the controller was given is retained for the
+kernel's life.
+
+| # | Exit | Leaves (Remapping) | Leaves (NotDriven / NoIommu) | Line | Discriminator |
+|---|---|---|---|---|---|
+| A1 | no xHCI on the bus | — | — | `xhci: no controller` | — |
+| A2 | no quiesced controller to choose | every quiesced xHCI blocked, BME 0; failed ones identity, Q5's BME | quiesced ones halted, BME 0 | `xhci: no controller (none quiesced)` + per-controller `unbound … blocked=` | `vtd_quiesce_fail_*` |
+| A3 | unbound quiesced controllers (the chosen one bound or not) | blocked, before the arena check; a failed re-point prints `isolation: partial (… domain=<read>)` | halted, BME 0 | `xhci: unbound … blocked=` | `vtd_unbound_usb_blocked` |
+| A4 | arena unavailable (guard armed) | guard: halted (Q4's), BME 0, blocked | guard: halted, BME 0 | `xhci: … bind failed: …` | `vtd_xhci_arena_fail` |
+| A5 | BAR map fails | as A4 | as A4 | as A4 | as A4 (same guard path, no op registers) |
+| A6 | `check_quiesced`: BME won't clear before the fence | guard: UNCONTAINED, blocked attempted | guard: UNCONTAINED | `… UNCONTAINED …` | host KAT (`quiesce_logic`) |
+| A7 | halt / reset / CNR timeout, or not halted after reset | guard | guard | `bind failed` | code read; the guard is common |
+| A8 | fence refused (table not `Fence`/`ArenaOnly`, or the checked re-point failed) | guard: BME 0, blocked (or identity with the reason printed) | n/a (`ArenaOnly`) | `xhci: dma refused (…)` + `bind failed` | `vtd_uncovered`, `vtd_remap_failed` |
+| A9 | grant refused (`vtd-unconfirmed`) | guard | — | as A8 | `vtd_invalidate_timeout*` |
+| A10 | DCBAA / scratchpad / ring / ERST allocation or fence fails after the grant | guard; buffers held until the readback | same | `bind failed` | `vtd_xhci_bind_fail` (injected after the rings, controller halted) |
+| A11 | the controller won't run (`run-timeout`), or fails after `RS` | guard halts a running controller | same | `bind failed: halted=…` | `vtd_xhci_bind_fail_running` (injected after `RS`) |
+| A12 | success | `DID_FENCE`, BME 1; guard disarmed | arena-only, BME 1 | `xhci: running` | `vtd_usb_fence` |
+
+**B. Every place that can set Bus Master Enable, on a `vtd` image.** "Table" means the site's
+decision is `vtd_policy_logic::action(state, class)`. A hardware proof (did the fence complete, is
+the sid unconfirmed) can only refuse on top of it, never grant.
+
+| Site | Class | Decision | On a refusing state |
+|---|---|---|---|
+| `block::init` → AHCI `ahci.rs`, NVMe `nvme.rs`, virtio-blk `virtio_blk.rs` | `Storage` (virtio-blk: `Paravirtual`, same column) | table, before any probe | no probe; the sweep cleared BME |
+| `net::init` → virtio-net `virtio_net.rs` | `Paravirtual` | table, before any probe | no probe |
+| xHCI `vtd_bind::grant` | `UsbBound` | table (`vtd_bind::fence`: `Fence` = checked re-point, `ArenaOnly`, else refuse); then refuses an unconfirmed sid | refused (A8) |
+| EHCI `bring_up` (E1 path and deferred) | `UsbBound` (EHCI is "as xHCI") | table (`ehci::plan`: `ArenaOnly` = E1's path, `Fence` = defer until fenced, else refuse); the deferred grant also needs `fence_verdict` | refused; the early E11 quiesce already cleared BME |
+| RTL8125 `grant_bus_master` | `Rtl8125 { opt_in }` | table (`vtd_fence`), then the unconfirmed check | refused |
+| HD Audio `hda.rs` admission | `Audio` | table: `Fence` = remapped admission, `ArenaOnly` = arena mode, else the refusal named by state | refused |
+| Intel accel `accel_intel.rs` | `Gpu` (new row: new GPU work, separate from GOP scanout) | table: only `Fence` may grant, and only once `containment_armed` proves the graphics domain | refused |
+| virtio-accel `virtio_accel.rs` | `Paravirtual` | table | refused (`ProbeError::Dma`) |
+| BE211 probe `iwl/mod.rs` | `Wifi` | never sets BME (adds memory decode only, restores the firmware value) | — |
+| I2C touchpad `touchpad.rs` | PIO | never sets BME (clears decode bits, restores) | — |
+| xHCI `xhci.rs` `enable_memory_and_bus_mastering` | — | compiled only without `vtd` | — |
+| test seams (`dma_isolation` hold seams, quiesce-fail seam, harness pokes) | — | `neo-test` scenario features only | — |
+
+**C. The refusal sweep, completely.** On `Unreadable`, `RemapFailed` and an undecided state
+(`Unknown`), the sweep runs before block init. It clears bus mastering, and reads it back, on every
+function whose action says bus mastering off. It leaves alone only display, USB4 and the non-DMA
+deny-list (bridges, memory controllers, SMBus, an IOMMU function), and it names each of those.
+
+**D. EHCI's early phase (relay 724 F6).** `quiesce_all` runs EHCI's Q1–Q5 before the first VT-d
+write, as §4.1 says, for **every** EHCI on the bus, not only the four the driver binds:
+- bus mastering off first (E11), companions too;
+- then the BAR mapped;
+- the confirmed handoff: BIOS released, SMIs off, read back;
+- `USBCMD.RS` and `USBINTR` cleared, then `HCHalted` read back as readable and set.
+
+A controller that fails any step is quiesce-failed: never driven, and kept in identity. One beyond
+the driver's cap of four is quiesced and, on `Remapping`, blocked after VT-d.
+
+**E. Allocation under the VT-d state lock (relay 706 F9).** Nothing allocates while `STATE` is held:
+- the census enumerates PCI before it takes the lock;
+- the unconfirmed set is a fixed array (when full, every sid counts as unconfirmed, which fails
+  closed);
+- graphics sids are copied out of a fixed array;
+- `repoint` refuses a bus with no context table instead of allocating one.
+
+On a `neo-test` kernel the frame and heap allocators panic if `STATE` is held, so every cell checks
+this on success and failure paths alike.
+
 ## 5. RMRRs
 
 **What changes in the DMAR parse (§2 step 1).** `DmarInfo` keeps, for every DRHD, its segment,
