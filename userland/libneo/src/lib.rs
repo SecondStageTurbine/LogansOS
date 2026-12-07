@@ -1757,9 +1757,18 @@ pub fn sys_audio_read(stream: u32, buf: &mut [u8]) -> i64 {
 
 /// OT-126 R3B: a capture stream read as 16 kHz mono, the rate recognition
 /// and wake models take ([`audio_resample`]). Opened from a capture cap;
-/// stopped and closed on drop. Each [`Capture16k::read`] asks the kernel
-/// for no more frames than the caller's buffer can take after decimation,
-/// and clears its private copy of the samples before returning.
+/// stopped and closed when dropped normally. Each [`Capture16k::read`] asks
+/// the kernel for no more frames than the caller's buffer can take after
+/// decimation, and clears its private copy of the samples before returning.
+///
+/// **On a panic, `Drop` does not run:** the workspace builds with
+/// `panic = "abort"`, and a process's panic handler exits (neo-init's calls
+/// `sys_exit(255)`). The kernel ends the stream instead: process teardown
+/// releases the handle table (`Detached::release` →
+/// `HandleTable::release_audio`), the stream's last table entry goes
+/// (`AudioStream::release` → `kill`), and the audio service's next pass sees
+/// it dead and runs `capture::teardown` (RUN read back clear, muted, ring and
+/// staging zeroed, then the indicator off).
 pub struct Capture16k {
     stream: u32,
     dec: audio_resample::Decimator,
