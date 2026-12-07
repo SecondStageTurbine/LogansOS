@@ -37,7 +37,7 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **705**. Outstanding: 704 (G0 THINK re-check, Dexter), 703 (product feature guard, Jarvis), 702 (FB present bounds, Chad), 700 + 701 (x87 scrub re-checks, Atlas and Depak). With the seat for fixes: 688 (#115, Seat Q),
+**Relays:** next number is **706**. Outstanding: 705 (FB present build fix, Chad), 704 (G0 THINK re-check, Dexter), 703 (product feature guard, Jarvis), 702 (FB present bounds, Chad), 700 + 701 (x87 scrub re-checks, Atlas and Depak). With the seat for fixes: 688 (#115, Seat Q),
 689 + 690 (x87 scrub, Seat K), 692 (FB present, Seat L).
 
 **Landing queue 00:50 UTC 12-07, in order (each chained in the PM's scratchpad):** #197 (run 47722780188), #166, #158
@@ -87,6 +87,10 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   lines `hid-keyboard: key presses=K`, `input: keys evicted=0`, `XTASK hmp keys_sent=K` with both K equal. Then re-run
   the failed job once and record it. Sent != decoded or evicted > 0 is a real loss. The check is not weakened while
   the stall is being diagnosed (Seat L, `diag/tick-stall`).
+- *Close-gate gap (Seat L, 12-07):* `scripts/worker-close-gate.sh` runs kernel clippy on default features only, so a
+  change confined to feature-gated code (atrium, the g1 compositor) can pass it and not compile. Seats build a
+  scenario kernel (`cargo xtask neo-test --build-only <scenario>`) before reporting a kernel change. Seat P is adding
+  CI's feature-clippy list to the close-gate.
 - *An hourly check runs in the PM session (J.c., 2026-12-06):* board, idle seats, landing-mode lift condition.
 
 
