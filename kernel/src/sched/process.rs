@@ -188,6 +188,11 @@ pub mod net_dial_rights {
     /// cap derived without it reaches only public addresses, checked after
     /// the kernel's own resolution (the fetch broker's per-request caps).
     pub const NON_PUBLIC: u8 = 1 << 1;
+    /// K1 (`net-socket-lineage`): the cap may listen, besides having the root
+    /// pattern. Root caps carry it; the fetch broker derives its request root
+    /// without it, so a broker can't listen whatever its scope.
+    #[cfg(feature = "net-socket-lineage")]
+    pub const LISTEN: u8 = 1 << 2;
 }
 
 /// OT-61 C1.1 — semantic rights for the `BrowserRuntime` cap (the thread/VM
@@ -430,7 +435,22 @@ pub const fn power_control_cap_rights() -> CapRights {
 
 #[cfg(not(feature = "net-dial-public-only"))]
 pub const fn full_net_dial_rights() -> CapRights {
-    CapRights::new(full_meta_rights(), net_dial_rights::DIAL)
+    CapRights::new(
+        full_meta_rights(),
+        net_dial_rights::DIAL | root_listen_right(),
+    )
+}
+
+/// K1: the root also carries `LISTEN` (0 without `net-socket-lineage`).
+pub const fn root_listen_right() -> u8 {
+    #[cfg(feature = "net-socket-lineage")]
+    {
+        net_dial_rights::LISTEN
+    }
+    #[cfg(not(feature = "net-socket-lineage"))]
+    {
+        0
+    }
 }
 
 /// With `net-dial-public-only`, a root cap also carries `NON_PUBLIC`, so every
@@ -439,7 +459,7 @@ pub const fn full_net_dial_rights() -> CapRights {
 pub const fn full_net_dial_rights() -> CapRights {
     CapRights::new(
         full_meta_rights(),
-        net_dial_rights::DIAL | net_dial_rights::NON_PUBLIC,
+        net_dial_rights::DIAL | net_dial_rights::NON_PUBLIC | root_listen_right(),
     )
 }
 
@@ -2069,6 +2089,54 @@ impl Drop for Detached {
     }
 }
 
+/// K1 (§3): a revoke's removed handles. When it drops, after `CAP_GRAPH`, a
+/// socket or listener whose last handle this was is reset (its peer gets a
+/// RST), not silently closed; the rest release as any `Detached`.
+#[cfg(feature = "net-socket-lineage")]
+pub struct ResetOnDrop(Detached);
+
+#[cfg(feature = "net-socket-lineage")]
+impl From<Detached> for ResetOnDrop {
+    fn from(d: Detached) -> Self {
+        Self(d)
+    }
+}
+
+#[cfg(feature = "net-socket-lineage")]
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        self.0.0.retain(|handle| {
+            if HandleTable::is_net(handle) {
+                HandleTable::release_net_reset(handle);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// What a revoke collects its removed handles into.
+#[cfg(feature = "net-socket-lineage")]
+type RevokeDetached = ResetOnDrop;
+#[cfg(not(feature = "net-socket-lineage"))]
+type RevokeDetached = Detached;
+
+/// Wraps a revoke's removed handles for disposal: with `net-socket-lineage`
+/// a socket among them is reset when it drops (K1 §3b); without it this is
+/// the identity.
+#[inline]
+fn revoke_detached(d: Detached) -> RevokeDetached {
+    #[cfg(feature = "net-socket-lineage")]
+    {
+        ResetOnDrop::from(d)
+    }
+    #[cfg(not(feature = "net-socket-lineage"))]
+    {
+        d
+    }
+}
+
 impl HandleTable {
     pub fn new() -> Self {
         Self {
@@ -2245,6 +2313,35 @@ impl HandleTable {
             Handle::TcpListener { listener, .. } => crate::net::tcp::close_listener(listener),
             _ => {}
         });
+    }
+
+    /// K1: `release_net` for a revoke. The last handle leaving resets a TCP
+    /// connection (RST) and closes a listener, whose queued connections are
+    /// reset too (`close_listener`).
+    #[cfg(feature = "net-socket-lineage")]
+    fn release_net_reset(h: &Handle) {
+        let last = match h {
+            Handle::Socket { socket, .. } => socket.handles.release(),
+            Handle::TcpSocket { socket, .. } => socket.handles.release(),
+            Handle::TcpListener { listener, .. } => listener.handles.release(),
+            _ => return,
+        };
+        if !last {
+            return;
+        }
+        #[cfg(feature = "neo-test")]
+        assert!(
+            !cap_graph_held_here(),
+            "a socket reset while this CPU holds CAP_GRAPH"
+        );
+        match h {
+            Handle::Socket { socket, .. } => without_interrupts(|| socket.close()),
+            Handle::TcpSocket { socket, .. } => crate::net::tcp::reset_close(socket),
+            Handle::TcpListener { listener, .. } => {
+                crate::net::tcp::close_listener(listener);
+            }
+            _ => {}
+        }
     }
 
     /// L1a.1 step 2a: a pipe handle entering a table is one more endpoint on
@@ -3849,7 +3946,7 @@ pub fn revoke_handle(pid: ProcessId, h: u32) -> Result<(), i64> {
         // Declared before the guard, so they drop after it (K1a-0 F1/F2): the
         // caller's Arc, and the removed handles with their tensor releases.
         let caller = get(pid).ok_or(EINVAL)?;
-        let mut detached: Vec<Detached> = Vec::new();
+        let mut detached: Vec<RevokeDetached> = Vec::new();
         let mut g = lock_cap_graph();
         let mut revoked = BTreeSet::new();
         {
@@ -3859,7 +3956,7 @@ pub fn revoke_handle(pid: ProcessId, h: u32) -> Result<(), i64> {
                 return Err(EPERM);
             }
             revoked.insert(root.cap_id());
-            detached.push(caller_handles.remove_cap_ids(&revoked));
+            detached.push(revoke_detached(caller_handles.remove_cap_ids(&revoked)));
         }
 
         // Pinned in the guard until after the unlock (F1).
@@ -3887,19 +3984,97 @@ pub fn revoke_handle(pid: ProcessId, h: u32) -> Result<(), i64> {
         cap_graph_race::between_walk_and_removal();
 
         for proc in &processes {
-            detached.push(proc.handles.lock().remove_cap_ids(&revoked));
+            detached.push(revoke_detached(
+                proc.handles.lock().remove_cap_ids(&revoked),
+            ));
             proc.derivations.remove_all(&g, &revoked);
         }
         g.forget(&revoked);
+        // K1's seams: the walk has removed every handle (T13 waits for this).
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        lineage_seam::WALK_DONE.fetch_add(1, Ordering::SeqCst);
         // `processes` holds clones of Arcs the guard has pinned, so none of
         // them is a last reference here; `g`, then `detached`, drop next.
         drop(processes);
 
         Ok(())
     })?;
+    // K1's seams: the removed handles have been released (T12, T14).
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    lineage_seam::RELEASE_DONE.fetch_add(1, Ordering::SeqCst);
     #[cfg(feature = "neo-test-cap-graph-revoke")]
     cap_graph_race::after_revoke();
     Ok(())
+}
+
+/// K1's test seams (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6), in
+/// both scenario kernels. A syscall to one of the ports below parks, yielding
+/// (so one CPU works), until the next revoke reaches a point. Init sees it
+/// parked through `SYS_TEST_LINEAGE_SEAM` before it revokes. Never ships.
+#[cfg(any(
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
+pub mod lineage_seam {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Revokes whose walk has removed their handles.
+    pub static WALK_DONE: AtomicU64 = AtomicU64::new(0);
+    /// Revokes whose removed handles have been released.
+    pub static RELEASE_DONE: AtomicU64 = AtomicU64::new(0);
+    /// Seams parked now.
+    pub static PARKED: AtomicU64 = AtomicU64::new(0);
+
+    /// T7: the dial revokes its own cap between the network work and the install.
+    pub const DIAL_PORT: u16 = 4436;
+    /// T7b: as T7, then a fresh cap is installed in the freed slot.
+    pub const DIAL_REUSE_PORT: u16 = 4437;
+    /// T12: a read parks after its socket lookup, until a revoke's release.
+    pub const READ_PORT: u16 = 4438;
+    /// T13: a send parks prepared, holding `tx`, until a revoke's walk.
+    pub const WRITE_PORT: u16 = 4439;
+    /// T14: a send parks before `tx`, until a revoke's release.
+    pub const PREPARE_PORT: u16 = 4440;
+    /// T11a: an accept revokes its own listener between the dequeue and the install.
+    pub const ACCEPT_PORT: u16 = 4442;
+
+    pub enum Until {
+        Walk,
+        Release,
+    }
+
+    /// Park until the next revoke reaches `until`. False on timeout (the leg
+    /// then fails on its result; the line says so).
+    pub fn park(label: &str, until: Until) -> bool {
+        let counter = match until {
+            Until::Walk => &WALK_DONE,
+            Until::Release => &RELEASE_DONE,
+        };
+        let start = counter.load(Ordering::SeqCst);
+        PARKED.fetch_add(1, Ordering::SeqCst);
+        crate::serial_println!("[ kernel ] lineage seam {} reached", label);
+        let mut released = false;
+        for _ in 0..20_000_000u64 {
+            if counter.load(Ordering::SeqCst) > start {
+                released = true;
+                break;
+            }
+            crate::sched::yield_now();
+        }
+        PARKED.fetch_sub(1, Ordering::SeqCst);
+        if released {
+            crate::serial_println!("[ kernel ] lineage seam {} released", label);
+        } else {
+            crate::serial_println!("[ kernel ] lineage seam {} TIMEOUT", label);
+        }
+        released
+    }
 }
 
 /// K1a-0 test hooks (`cap_graph_revoke`). Each places, deterministically, the
