@@ -640,6 +640,55 @@ fn structural_inconsistencies_are_refused() {
     )));
 }
 
+/// Relay 773 (PM ruling): a standard descriptor may be longer than its
+/// defined size (extra bytes ignored); shorter refuses. Class-specific
+/// lengths stay exact.
+#[test]
+fn standard_descriptors_may_be_longer_never_shorter() {
+    let base = headset();
+    let want = parse(&base).unwrap();
+    // Atlas's input: the configuration descriptor at 10 bytes (one byte
+    // inserted), wTotalLength one more.
+    let mut long = base.clone();
+    long.insert(9, 0xee);
+    long[0] = 10;
+    retotal(&mut long);
+    assert_eq!(parse(&long), Ok(want.clone()));
+    // An interface descriptor and an endpoint descriptor one byte longer.
+    for pat in [
+        &[0x09u8, 0x04, 0x01, 0x01][..],
+        &[0x09, 0x05, 0x83, 0x05][..],
+    ] {
+        let mut d = base.clone();
+        let at = find(&d, pat).unwrap();
+        d.insert(at + 9, 0xee);
+        d[at] = 10;
+        retotal(&mut d);
+        assert_eq!(parse(&d), Ok(want.clone()), "{pat:02x?}");
+    }
+    // The configuration descriptor at 8 bytes: refused.
+    let mut short = base.clone();
+    short.remove(8);
+    short[0] = 8;
+    retotal(&mut short);
+    assert!(refused(&short));
+    // An interface descriptor at 8 bytes: refused.
+    let mut short = base.clone();
+    let at = find(&short, &[0x09, 0x04, 0x01, 0x01]).unwrap();
+    short.remove(at + 8);
+    short[at] = 8;
+    retotal(&mut short);
+    assert!(refused(&short));
+    // A class-specific descriptor one byte longer (the output terminal):
+    // refused.
+    let mut d = base.clone();
+    let at = find(&d, &[0x09, 0x24, 0x03, 0x03]).unwrap();
+    d.insert(at + 9, 0x00);
+    d[at] = 10;
+    retotal(&mut d);
+    assert!(refused(&d));
+}
+
 /// Atlas (relay 764, item 2): endpoint roles come from the class fields.
 #[test]
 fn endpoint_roles_follow_the_class_fields() {
