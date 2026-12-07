@@ -934,6 +934,8 @@ const SCENARIO: &str = "smp_concurrent_reap_after_terminate";
 const SCENARIO: &str = "threaded_matmul_parity";
 #[cfg(feature = "neo-test-threaded-matmul-parity-grace-time")]
 const SCENARIO: &str = "threaded_matmul_parity_grace_time";
+#[cfg(feature = "neo-test-perf-probe")]
+const SCENARIO: &str = "perf_probe";
 #[cfg(feature = "neo-test-usb-hid-mouse")]
 const SCENARIO: &str = "usb_hid_mouse";
 #[cfg(feature = "neo-test-usb-xhci-select")]
@@ -1782,6 +1784,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-smp-concurrent-reap-after-terminate",
     feature = "neo-test-ot31-exit-reap-race",
     feature = "neo-test-threaded-matmul-parity",
+    feature = "neo-test-perf-probe",
     feature = "neo-test-usb-hid-mouse",
     feature = "neo-test-usb-xhci-select",
     feature = "neo-test-usb-hotplug",
@@ -2196,6 +2199,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-smp-concurrent-reap-after-terminate",
         feature = "neo-test-ot31-exit-reap-race",
         feature = "neo-test-threaded-matmul-parity",
+        feature = "neo-test-perf-probe",
         feature = "neo-test-usb-hid-mouse",
         feature = "neo-test-usb-xhci-select",
         feature = "neo-test-usb-hotplug",
@@ -5803,6 +5807,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-threaded-matmul-parity")]
     run_threaded_matmul_parity();
+
+    #[cfg(feature = "neo-test-perf-probe")]
+    run_perf_probe();
 
     #[cfg(feature = "neo-test-usb-hid-mouse")]
     run_usb_hid_mouse();
@@ -28312,6 +28319,48 @@ fn run_smp_per_cpu_scheduler_smoke() -> ! {
 // scheduled an AP. The absolute speedup is a bare-metal OT-7 read (TCG can't
 // overlap cores); this proves the CORRECTNESS half — threading changes zero
 // matmul bytes ⇒ zero logit bytes ⇒ the OT-30 parity oracle is invariant.
+// OT-128 C0: the measurement probe ran at boot (`arthur-perf-probe`, before
+// the scenario); check it covered what it says it measures. QEMU's numbers mean
+// nothing and aren't checked: xtask checks every `perf_probe` line's format.
+#[cfg(feature = "neo-test-perf-probe")]
+fn run_perf_probe() -> ! {
+    let s = crate::ai::perf_probe::summary();
+    let online = crate::arch::x86_64::smp::online_cpu_count();
+    serial_println!(
+        "perf_probe summary done={} online={} identified={} types={} bw_rows={} vnni_rows={} errors={}",
+        s.done,
+        s.online,
+        s.identified,
+        s.types,
+        s.bw_rows,
+        s.vnni_rows,
+        s.errors
+    );
+    if !s.done {
+        fail("reason=probe_not_done");
+    }
+    if s.online != online || s.identified != online {
+        fail("reason=probe_cpu_count");
+    }
+    if online < 2 {
+        fail("reason=probe_needs_smp");
+    }
+    if s.types == 0 {
+        fail("reason=probe_no_core_type");
+    }
+    // One row per thread count, then one per core type.
+    if s.bw_rows != 4 + s.types {
+        fail("reason=probe_bw_rows");
+    }
+    if s.vnni_rows != s.types {
+        fail("reason=probe_vnni_rows");
+    }
+    if s.errors != 0 {
+        fail("reason=probe_errors");
+    }
+    pass("perf_probe=ok");
+}
+
 #[cfg(feature = "neo-test-threaded-matmul-parity")]
 fn tmp_q4_k_block(v: u8) -> alloc::vec::Vec<u8> {
     let mut block = alloc::vec![0u8; crate::ai::ops::q4_k::Q4_K_BLOCK_BYTES];
