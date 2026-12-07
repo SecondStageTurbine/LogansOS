@@ -53,8 +53,13 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   full-alone run goes after relay 688 clears. Seat Q is adding the missing throttle-across-a-flip scenario.
 - Seat Q opened #198/#199 on the PM's wrong message and closed them on the correction; nothing ran to completion.
 - Pushing to `claude/ot61-**` starts the 8-job closure build: Seat D holds work on `backup/ot61-*` names instead.
-- 56 `claude/*` branches older than 11-29 carry commits not on main with no PR (the seats that stopped 11-13).
-  Seat D is triaging them into `Plans/AUDIT-2026-12-07-old-branches.md` (branch `backup/audit-old-branches`).
+- Old-branch triage done (Seat D, `Plans/AUDIT-2026-12-07-old-branches.md`): 55 `claude/*` branches older than 11-29
+  with commits not on main and no PR. 34 landed otherwise, 13 superseded, 6 scratch, **2 live**: (1)
+  `claude/a2-lock-hold-belt` commit `781341a63`, a 6-line `compile_error!` that refuses `lock-switch-test` with
+  `product-integration` (Muse's note on #111); main has the feature and no guard. Seat D re-applies it as a small PR
+  when landing mode lifts. (2) `claude/ot58-docs-followup`: the rule that a PR adding a file under `kernel/`
+  classifies it in the same PR (CORE_PATHS / NON_CORE_PATHS), and the relay-283 THINK paragraph; docs only, to be
+  re-applied by hand.
 - The repo has 763 branches. For J.c. to delete when convenient (seats and the PM get 403): the five ot61 ones
   already listed, `claude/seatd-n1-fetch-backup`, `claude/seatd-s3b-r2-backup`, `claude/seatd-s4a-r2-backup`, the
   audio `-onmain` and `-d99720b` copies once Seat O confirms, and whatever the triage marks SCRATCH.
