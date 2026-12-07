@@ -24838,17 +24838,23 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         )?;
     }
     if scenario.name == "desktop_pointer_boot" || scenario.name == "desktop_resize_boot" {
+        // Two processes print these lines, so each one's order is checked on
+        // its own lines only: under load either process's line can reach the
+        // serial first. The two are tied by content instead: the WM's
+        // forwards and Arthur's presses, paired in order by `local=`.
+        const WHY: &str = "the WM must escape on the SAK, refocus on a click it consumes, \
+            forward the next click to Arthur at exact local coordinates, and move the window \
+            by a title-band drag without telling the client";
         require_serial_sequence(
             scenario,
             observed,
             &[
+                // The WM's lines.
                 "DESKTOP pointer route claimed authority=input-system policy=wm",
-                "DESKTOP arthur input_system claim=EPERM forward=EPERM sak=EPERM activate=EPERM",
                 // Janus DS-1b: the SAK is honoured while the broker waits for
                 // a withheld proof (before the deadline refuses it). Enter on
                 // the WM's own focus then refocuses Arthur (checked below; it
                 // may land before or after the deadline).
-                "DESKTOP arthur launch module=probe proof=withheld",
                 "DESKTOP launchcap awaiting-proof module=2 value=0",
                 "DESKTOP pointer escape focus=spine via=sak",
                 "DESKTOP launchcap proof-timeout module=2 value=3000",
@@ -24856,19 +24862,30 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 // instead of blocking short of the reply).
                 "DESKTOP launchcap revoked module=2 value=0",
                 "DESKTOP launchcap refused module=2 value=7",
-                "DESKTOP arthur launch module=probe refused=no-proof",
-                "DESKTOP arthur answer composited round=1",
                 "DESKTOP pointer escape focus=spine via=sak",
                 "DESKTOP pointer focus client=arthur via=click",
                 "DESKTOP pointer forward client=arthur phase=down local=278,169",
-                "DESKTOP arthur pointer buttons=1 phase=1 local=278,169",
-                "DESKTOP arthur pointer buttons=0 phase=3 local=278,169",
                 // DI-1b: a real usb-mouse title-band drag moves the frame by
                 // exactly the drag, re-blurs once (5 at build + 1), leaves no
                 // residue, and the client is never told: its next click is
                 // still window-relative.
                 "DESKTOP pointer move from=674,337 to=554,397 client_at=562,431 blur_regions_total=6 residue_pixels=0",
                 "DESKTOP pointer forward client=arthur phase=down local=278,31",
+                "DESKTOP home hold client=arthur",
+            ],
+            WHY,
+        )?;
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                // Arthur's lines.
+                "DESKTOP arthur input_system claim=EPERM forward=EPERM sak=EPERM activate=EPERM",
+                "DESKTOP arthur launch module=probe proof=withheld",
+                "DESKTOP arthur launch module=probe refused=no-proof",
+                "DESKTOP arthur answer composited round=1",
+                "DESKTOP arthur pointer buttons=1 phase=1 local=278,169",
+                "DESKTOP arthur pointer buttons=0 phase=3 local=278,169",
                 "DESKTOP arthur pointer buttons=1 phase=1 local=278,31",
                 "DESKTOP arthur pointer buttons=0 phase=3 local=278,31",
                 // A grab dragged 508 px left, past the client's left edge
@@ -24876,10 +24893,11 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 // negative offset that would reveal the window's position.
                 "DESKTOP arthur pointer buttons=1 phase=1 local=278,31",
                 "DESKTOP arthur pointer buttons=0 phase=3 local=0,31",
-                "DESKTOP home hold client=arthur",
             ],
-            "the WM must escape on the SAK, refocus on a click it consumes, forward the next click to Arthur at exact local coordinates, and move the window by a title-band drag without telling the client",
+            WHY,
         )?;
+        forwards_paired(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}; {WHY}", scenario.name))?;
         require_serial_contains(
             scenario,
             observed,
@@ -28109,6 +28127,47 @@ fn require_serial_sequence(
             ));
         };
         search_from += relative + needle.len();
+    }
+    Ok(())
+}
+
+/// The WM's forwarded presses and the client's received presses, tied by
+/// content rather than by serial position (the two are printed by different
+/// processes): the nth `DESKTOP pointer forward client=arthur phase=down
+/// local=X` is the nth `DESKTOP arthur pointer buttons=1 phase=1 local=X`.
+/// The client may see presses after the last forward (a title-band grab is
+/// forwarded as a drag, not a down), never fewer than were forwarded.
+fn forwards_paired(serial: &str) -> Result<(), String> {
+    fn locals<'a>(serial: &'a str, prefix: &str) -> Vec<&'a str> {
+        serial
+            .lines()
+            .filter_map(|l| l.split_once(prefix).map(|(_, rest)| rest))
+            .map(|rest| rest.split_whitespace().next().unwrap_or(""))
+            .collect()
+    }
+    let forwards = locals(
+        serial,
+        "DESKTOP pointer forward client=arthur phase=down local=",
+    );
+    let presses = locals(serial, "DESKTOP arthur pointer buttons=1 phase=1 local=");
+    if forwards.is_empty() {
+        return Err("the WM forwarded no press".into());
+    }
+    if presses.len() < forwards.len() {
+        return Err(format!(
+            "the WM forwarded {} presses ({forwards:?}) and the client received {} ({presses:?})",
+            forwards.len(),
+            presses.len()
+        ));
+    }
+    for (n, (f, p)) in forwards.iter().zip(&presses).enumerate() {
+        if f != p {
+            return Err(format!(
+                "forward {} was at local={f} but the client's press {} was at local={p}",
+                n + 1,
+                n + 1
+            ));
+        }
     }
     Ok(())
 }
@@ -35559,5 +35618,60 @@ PROBEAPP idling before exit ms=2000
             "docs/SDK-ABI.md rows name syscall(s) the kernel does not define: {}",
             stale.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod forwards_paired_tests {
+    use super::forwards_paired;
+
+    const FWD_A: &str = "DESKTOP pointer forward client=arthur phase=down local=278,169";
+    const FWD_B: &str = "DESKTOP pointer forward client=arthur phase=down local=278,31";
+    const PRESS_A: &str = "DESKTOP arthur pointer buttons=1 phase=1 local=278,169";
+    const PRESS_B: &str = "DESKTOP arthur pointer buttons=1 phase=1 local=278,31";
+
+    #[test]
+    fn the_wm_line_first_pairs() {
+        let serial = [FWD_A, PRESS_A, FWD_B, PRESS_B, PRESS_B].join("\n");
+        assert_eq!(forwards_paired(&serial), Ok(()));
+    }
+
+    /// desktop_pointer_boot attempt 2 (2026-12-07, under host load): the
+    /// client's line reached the serial before the WM's.
+    #[test]
+    fn the_client_line_first_pairs() {
+        let serial = [PRESS_A, FWD_A, PRESS_B, FWD_B, PRESS_B].join("\n");
+        assert_eq!(forwards_paired(&serial), Ok(()));
+    }
+
+    #[test]
+    fn a_press_at_other_coordinates_fails() {
+        let serial = [
+            FWD_A,
+            "DESKTOP arthur pointer buttons=1 phase=1 local=278,170",
+        ]
+        .join("\n");
+        assert!(
+            forwards_paired(&serial)
+                .unwrap_err()
+                .contains("local=278,170")
+        );
+    }
+
+    #[test]
+    fn a_forward_the_client_never_got_fails() {
+        let serial = [FWD_A, PRESS_A, FWD_B].join("\n");
+        assert!(forwards_paired(&serial).unwrap_err().contains("received 1"));
+    }
+
+    #[test]
+    fn swapped_presses_fail() {
+        let serial = [FWD_A, FWD_B, PRESS_B, PRESS_A].join("\n");
+        assert!(forwards_paired(&serial).is_err());
+    }
+
+    #[test]
+    fn no_forward_fails() {
+        assert!(forwards_paired(PRESS_A).is_err());
     }
 }
