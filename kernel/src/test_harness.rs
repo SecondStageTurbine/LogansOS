@@ -294,6 +294,11 @@ const SCENARIO: &str = "xsave_ebx_understated";
     not(feature = "neo-test-irq-xmm-preserve-fxsave")
 ))]
 const SCENARIO: &str = "irq_xmm_preserve";
+/// OT-123: the x87 pointer scrub, and its control without it.
+#[cfg(feature = "neo-test-fpu-pointer-scrub")]
+const SCENARIO: &str = "fpu_pointer_scrub";
+#[cfg(feature = "neo-test-fpu-pointer-scrub-off")]
+const SCENARIO: &str = "fpu_pointer_scrub_off";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(feature = "neo-test-exception-entry-flags")]
@@ -1630,6 +1635,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-irqsafe-mutex-bench",
     feature = "neo-test-xsave-ymm-context-switch",
     feature = "neo-test-irq-xmm-preserve",
+    feature = "neo-test-fpu-pointer-scrub",
+    feature = "neo-test-fpu-pointer-scrub-off",
     feature = "neo-test-exception-entry-flags",
     feature = "neo-test-phase2-perf-proxy-baseline",
     feature = "neo-test-q7b-cr3-cache-skip-count",
@@ -6782,6 +6789,12 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-irq-xmm-preserve")]
     run_irq_xmm_preserve();
+
+    #[cfg(any(
+        feature = "neo-test-fpu-pointer-scrub",
+        feature = "neo-test-fpu-pointer-scrub-off"
+    ))]
+    fpu_pointer_scrub::run();
 
     #[cfg(feature = "neo-test-exception-entry-flags")]
     run_exception_entry_flags();
@@ -51388,4 +51401,138 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-123: the x87 pointer leak across a context switch, with the scrub
+/// (`fpu_pointer_scrub`) and without it (`fpu_pointer_scrub_off`, the
+/// control). QEMU TCG does not restore FIP/FDP from a saved image, so it
+/// behaves like an AMD part without XSaveErPtr: without the scrub the
+/// incoming thread sees the outgoing thread's data pointer.
+///
+/// A reader thread first loads its own word (so its saved image is not the
+/// init image), then waits. The main thread loads its mark, so FDP names it,
+/// and switches to the reader, which reads FDP through FNSTENV as soon as it
+/// runs. With the scrub, FDP must not name the main thread's mark; the
+/// control must see it, or the check has lost its power.
+#[cfg(any(
+    feature = "neo-test-fpu-pointer-scrub",
+    feature = "neo-test-fpu-pointer-scrub-off"
+))]
+mod fpu_pointer_scrub {
+    use super::{EXIT_FAILURE, SCENARIO, debug_exit};
+    use crate::serial_println;
+    use core::arch::asm;
+    use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+    static MARK_MAIN: u32 = 0x3f80_0000;
+    static MARK_READER: u32 = 0x4000_0000;
+    static READY: AtomicU8 = AtomicU8::new(0);
+    static GO: AtomicU8 = AtomicU8::new(0);
+    static DONE: AtomicU8 = AtomicU8::new(0);
+    static SEEN_FDP: AtomicU32 = AtomicU32::new(0);
+    const WAIT_YIELDS: u32 = 100_000;
+
+    fn load_from(word: &'static u32) {
+        // SAFETY: FNINIT resets the x87 unit, which kernel code never uses;
+        // FLD reads four bytes of a static word.
+        unsafe {
+            asm!(
+                "fninit",
+                "fld dword ptr [{w}]",
+                w = in(reg) word as *const u32,
+                options(nostack, readonly),
+            );
+        }
+    }
+
+    /// The low 32 bits of FDP, through FNSTENV (byte 20 of the 32-bit image).
+    fn live_fdp() -> u32 {
+        let mut env = [0u8; 28];
+        // SAFETY: `env` is the 28-byte FNSTENV image; FLDCW reads its first
+        // word back (FNSTENV masks every exception).
+        unsafe {
+            asm!(
+                "fnstenv [{e}]",
+                "fldcw word ptr [{e}]",
+                e = in(reg) env.as_mut_ptr(),
+                options(nostack),
+            );
+        }
+        u32::from_le_bytes([env[20], env[21], env[22], env[23]])
+    }
+
+    extern "C" fn reader() -> ! {
+        load_from(&MARK_READER);
+        READY.store(1, Ordering::Release);
+        while GO.load(Ordering::Acquire) == 0 {
+            crate::sched::yield_now();
+        }
+        // The first thing after the switch from the main thread.
+        SEEN_FDP.store(live_fdp(), Ordering::Release);
+        DONE.store(1, Ordering::Release);
+        crate::sched::exit();
+    }
+
+    fn wait_for(flag: &AtomicU8, what: &str) {
+        for _ in 0..WAIT_YIELDS {
+            if flag.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            crate::sched::yield_now();
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=timeout_waiting_for_{}",
+            SCENARIO,
+            what
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
+    pub fn run() -> ! {
+        crate::sched::spawn("fpu-ptr-reader", reader);
+        wait_for(&READY, "reader");
+        load_from(&MARK_MAIN);
+        GO.store(1, Ordering::Release);
+        crate::sched::yield_now();
+        wait_for(&DONE, "read");
+
+        let mark = core::ptr::addr_of!(MARK_MAIN) as usize as u32;
+        let reader_mark = core::ptr::addr_of!(MARK_READER) as usize as u32;
+        let seen = SEEN_FDP.load(Ordering::Acquire);
+        let leaked = seen == mark;
+        #[cfg(feature = "neo-test-fpu-pointer-scrub")]
+        let scrub = crate::arch::x86_64::fpu::FPU_PTR_SCRUB.load(Ordering::Acquire);
+        #[cfg(not(feature = "neo-test-fpu-pointer-scrub"))]
+        let scrub = 0u8;
+        serial_println!(
+            "[ test ] fpu_pointer_scrub: reader_fdp={:#x} main_mark={:#x} reader_mark={:#x} leaked={} scrub={}",
+            seen,
+            mark,
+            reader_mark,
+            u8::from(leaked),
+            scrub
+        );
+        let want_leak = cfg!(feature = "neo-test-fpu-pointer-scrub-off");
+        if leaked == want_leak {
+            serial_println!(
+                "NEO_TEST/1 event=PASS name={} leaked={} scrub={}",
+                SCENARIO,
+                u8::from(leaked),
+                scrub
+            );
+            super::debug_exit(super::EXIT_SUCCESS);
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason={} reader_fdp={:#x} main_mark={:#x}",
+            SCENARIO,
+            if want_leak {
+                "control_saw_no_leak_check_has_no_power"
+            } else {
+                "reader_saw_previous_threads_fdp"
+            },
+            seen,
+            mark
+        );
+        debug_exit(EXIT_FAILURE);
+    }
 }

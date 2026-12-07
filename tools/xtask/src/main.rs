@@ -4103,6 +4103,22 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     // The same rounds also go through the timer stub; both bodies must see DF=0,
     // AC=0 and the default MXCSR whatever the caller had (CP-39/CP-40/CP-41).
     TestScenario {
+        // OT-123: the AMD x87 pointer leak, scrubbed before every restore.
+        name: "fpu_pointer_scrub",
+        feature: "neo-test-fpu-pointer-scrub",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-123: its control, built without the scrub, must see the leak.
+        name: "fpu_pointer_scrub_off",
+        feature: "neo-test-fpu-pointer-scrub-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "irq_xmm_preserve",
         feature: "neo-test-irq-xmm-preserve",
         user_feature: None,

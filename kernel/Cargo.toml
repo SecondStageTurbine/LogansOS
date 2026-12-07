@@ -812,6 +812,10 @@ neo-test-xsave-ap-policy-late-sample = ["neo-test-xsave-ap-policy"]
 # preserve the interrupted xmm0-15/flags/MXCSR and run their bodies with DF=0
 # (CP-39), AC=0 (CP-40) and the default MXCSR (CP-41).
 neo-test-irq-xmm-preserve = ["neo-test"]
+# OT-123: the x87 pointer scrub across a context switch, and its control
+# (no scrub: the reader must see the previous thread's FDP under TCG).
+neo-test-fpu-pointer-scrub = ["neo-test", "fpu-pointer-scrub"]
+neo-test-fpu-pointer-scrub-off = ["neo-test", "xsave-fpu"]
 # Same scenario on qemu64 (no XSAVE): covers the FXSAVE fallback inside the
 # xsave-fpu stub, where the DF leg is the only cld on the path.
 neo-test-irq-xmm-preserve-fxsave = ["neo-test-irq-xmm-preserve"]
