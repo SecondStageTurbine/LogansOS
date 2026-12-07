@@ -105,6 +105,7 @@ impl DmaBuffer {
     /// only allocation path connectivity drivers (7.5-A onward) may use.
     /// Fails when the arena is uninitialized (the gate fails closed) or
     /// exhausted. Existing users keep [`DmaBuffer::alloc_zeroed`] untouched.
+    #[cfg_attr(all(feature = "vtd", feature = "boot-evidence-holds"), track_caller)]
     pub fn alloc_in_arena(len: usize) -> Result<Arc<Self>, DmaError> {
         if len == 0 {
             return Err(DmaError::ZeroLength);
@@ -120,6 +121,24 @@ impl DmaBuffer {
         // the same argument as alloc_zeroed's, over the arena's frames.
         unsafe {
             ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, allocation_len);
+        }
+
+        // OT-132 §8.4 V6: on the VT-d run image, name each arena buffer's
+        // owner, so a fault address in the hold maps to an allocation (or to
+        // none: unattributed). The first 256 only.
+        #[cfg(all(feature = "vtd", feature = "boot-evidence-holds"))]
+        {
+            static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
+                let at = core::panic::Location::caller();
+                crate::serial_println!(
+                    "dma buf {:#x}+{:#x} {}:{}",
+                    phys.as_u64(),
+                    allocation_len,
+                    at.file(),
+                    at.line()
+                );
+            }
         }
 
         #[cfg(feature = "neo-test")]
