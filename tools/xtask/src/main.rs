@@ -100,6 +100,8 @@ mod s2_check7_tests;
 #[cfg(test)]
 mod s3_teardown_tests;
 #[cfg(test)]
+mod unbanked_returns_tests;
+#[cfg(test)]
 mod vendored_table_tests;
 
 mod qwen35_llama_cpp_golden {
