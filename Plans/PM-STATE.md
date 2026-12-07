@@ -102,6 +102,13 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   three traced runs without that load caught nothing. Working hypothesis: host load stalls QEMU (vCPU not scheduled,
   or the main loop blocked on disk). Runs under CPU-only and disk-only load are in progress.
 - *Refusal codes claimed:* 12 REFUSED_BUSY and 13 REFUSED_OUT_OF_TURN are Seat L's (10 and 11 are taken on main).
+- *A defect on main from #197 (Seat J's own audit, 12-07):* `e7dc39ec7` put the click-latch checks inside the shared
+  `Scene::park`, and nothing clears the latches when the session loop exits. A chip or window click latched in the
+  same pass as Arthur's Yield to Home makes Home's park spin at 100% CPU and fires the stale click on resume
+  (`next_client` had the same shape before #197). Narrow, not red. Seat J is fixing it first on
+  `claude/wm-park-latch-scope` (checks move to the session loop's deadline; latches cleared on exit; a test that
+  fails on `0ebaa11aa`). It opens and lands as a fix under landing mode, after a cross-family re-check. H2 to H6
+  (missed service while Home shows, an unwatched Lens exit, and others) go in `claude/wm-park-pending-work`.
 - *An hourly check runs in the PM session (J.c., 2026-12-06):* board, idle seats, landing-mode lift condition.
 
 
