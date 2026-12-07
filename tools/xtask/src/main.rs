@@ -9553,6 +9553,14 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // PowerControl cap's alone. K6 stops only disks the write guard armed, so
     // the Zenbook's Windows NVMe is never touched.
     "power-cap",
+    // The capability-free network syscalls compiled out
+    // (docs/THINK-2026-12-07-image-a-net-dial-cap.md): socket create, bind,
+    // sendto and recvfrom, connect, resolve and the three-argument dial
+    // answer ENOSYS, and dial and listen need a NetDial, which only init
+    // holds (the kernel's root; image A passes it to no one). The kernel's
+    // own DHCP isn't a syscall. Not `net-dial-public-only` yet: nothing in
+    // image A dials, and that costs about 4.7 KB of `.text`.
+    "net-dial-cap",
 ];
 
 /// The product image's kernel opt-level (Arthur latency NOTE, fix 1). The
@@ -26600,6 +26608,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                     "DW1 focus switch=A delivered=1 unfocused_b=0 wm_event_bytes=0",
                     "DW1 focus switch=B delivered=1 unfocused_a=0 focus_atomicity=count_conserved injected=2 delivered=2 lost=0 duplicated=0",
                     "stage=desktop role_text_surfaces=2 focus_switches=2 focused_deliveries=2 unfocused_deliveries=0 direct_present=eperm,eperm",
+                    "stage=network legacy_syscalls=enosys root_slot0=net_dial",
                     "SHOWCASE surface created role=TEXT client=arthur cap=dedicated-channel",
                     "SHOWCASE focus activated surface=arthur no_snoop=true",
                     "SHOWCASE product typed question=hello_world bytes=12 source=input_focus_test_router",
@@ -33687,6 +33696,15 @@ mod tests {
     /// sign-in draws from; the WM's `login` without `kernel-rng` would exit
     /// at first boot. L2: and the lock, without which the WM never arms it
     /// (`LOCK unavailable`).
+    /// Image A keeps `net-dial-cap`, so no process there has network access
+    /// without a capability. Dropping it reopens the ambient syscalls to
+    /// every process (on an RTL8125 machine the kernel takes a DHCP lease at
+    /// boot, so they reach the real network).
+    #[test]
+    fn product_image_closes_the_ambient_network_syscalls() {
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"net-dial-cap"));
+    }
+
     #[test]
     fn product_image_pairs_login_with_kernel_rng() {
         assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"kernel-rng"));

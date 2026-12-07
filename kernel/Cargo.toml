@@ -1216,7 +1216,9 @@ neo-test-arthur-compositor-baremetal = ["neo-test-arthur-compositor"]
 # scenario. Reuse the proved Arthur/Atrium substrate while adding `product`
 # itself; the scenario-specific userland driver composes DW-1, typed Arthur
 # input, the no-dongle eth0 outcome, and persistent NeoFS read-back.
-neo-test-product-integration = ["neo-test-arthur-compositor", "product"]
+# net-dial-cap: image A's kernel has it (the capability-free network
+# syscalls compiled out); the product scenario boots with it and checks them.
+neo-test-product-integration = ["neo-test-arthur-compositor", "product", "net-dial-cap"]
 # Item 3a: the same five-rung product composition, exported for one physical
 # boot per invocation. The operator supplies the reboot and the persistent AHCI
 # NeoFS volume; the boot NVMe is reserved for the block log sink.
@@ -1462,7 +1464,10 @@ neo-test-desktop-full-boot = ["neo-test-desktop-pointer"]
 # help card), then DS-1's round; the final Home is read back with the hint
 # masked and its words held to the exact-area column pattern. Kernel-
 # identical to desktop_full_boot.
-neo-test-desktop-intro-boot = ["neo-test-desktop-pointer"]
+# net-dial-cap as image A has it: the intro is image A's session, and with the
+# feature on init's root caps sit one slot later (the NetDial is pushed first),
+# so this boots the WM that ships with them there.
+neo-test-desktop-intro-boot = ["neo-test-desktop-pointer", "net-dial-cap"]
 # OT-85: the intro session with the wall clock (neo-init `desktop-clock`) on a
 # QEMU RTC pinned to 2026-10-21T17:48:00 — the time-aware greeting and date
 # row on the card, the Home readout. The final Home is read back with the

@@ -1616,7 +1616,7 @@ jobs:
             "rng-witness|rng-fail-closed-witness"
             "boot-eth0|boot-eth0,net-info"
             "desktop|desktop"
-            "product-real-lm|desktop,atrium-pointer-forward,real-lm,model-boot-module,fb-progress-console,lapic-timer,boot-model-preload,freeze-watchdog,i2c-hid-touchpad,i2c-hid-bar-assign,key-autorepeat,rtl8125,rtl8125-dma-without-iommu,prefill-perf,matmul-steal-grace-time,tick-sleep,hwp-performance,net-tick"
+            "product-real-lm|desktop,atrium-pointer-forward,real-lm,model-boot-module,fb-progress-console,lapic-timer,boot-model-preload,freeze-watchdog,i2c-hid-touchpad,i2c-hid-bar-assign,key-autorepeat,rtl8125,rtl8125-dma-without-iommu,prefill-perf,matmul-steal-grace-time,tick-sleep,hwp-performance,net-tick,net-dial-cap"
             "kill-inference|neo-test-inference-kill"
             "kill-inference-control|neo-test-inference-kill-control"
             "kill-admission-park-control|neo-test-admission-park-kill-control"
