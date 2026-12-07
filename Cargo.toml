@@ -116,6 +116,9 @@ members = [
     "tools/xtask",
 ]
 exclude = [
+    # OT-129 rung 2b.0: a measurement probe built for the image targets by
+    # its own script (tools/pq-probe/measure.sh).
+    "tools/pq-probe",
     # Std-only benchmark harness; keep it out of the no_std workspace graph.
     "tools/bench-harness",
     # Host-only inference timing (Arthur latency NOTE); a measurement tool.
