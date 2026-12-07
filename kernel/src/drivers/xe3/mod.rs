@@ -31,6 +31,17 @@ use probe_logic::Line;
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Test only: set by the scenario before its re-run, so the controls can
+/// target the boot run or the re-run.
+#[cfg(feature = "neo-test-xe3-probe")]
+static CONTROL_RERUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Test only: arm the re-run controls.
+#[cfg(feature = "neo-test-xe3-probe")]
+pub fn arm_rerun_for_test() {
+    CONTROL_RERUN.store(true, core::sync::atomic::Ordering::SeqCst);
+}
+
 fn say(line: &str) {
     serial_println!("{}", line);
     LINES.lock().push(String::from(line));
@@ -51,8 +62,9 @@ fn is_target(d: &pci::Device) -> bool {
     d.bdf() == (b, dv, f) && vendor_ok && d.class_code == probe_logic::CLASS_DISPLAY
 }
 
-/// Report the found function: config reads only.
-fn report(dev: pci::Device) {
+/// Report the found function: config reads only. Returns false when its
+/// header isn't type 0, so nothing past the common header was interpreted.
+fn report(dev: pci::Device) -> bool {
     let ptl = dev.vendor_id == probe_logic::VENDOR_INTEL && probe_logic::is_ptl(dev.device_id);
     step("begin", "header");
     let command = pci::config_read16(dev, 0x04);
@@ -83,6 +95,16 @@ fn report(dev: pci::Device) {
         status
     );
     say(l.as_str());
+    // Relay 745 item 2: the type-0 fields below are interpreted only for a
+    // type-0 header.
+    let header_type = dev.header_type;
+    if !probe_logic::is_type0(header_type) {
+        let mut l = Line::new();
+        let _ = write!(l, "xe: header_type={:#04x} type0=0", header_type);
+        say(l.as_str());
+        step("end", "header");
+        return false;
+    }
     // BAR0 (GTTMMADR) and BAR2 (the aperture), each with its upper dword when
     // 64-bit: raw, and decoded only as the spec defines. No extent.
     for (idx, off) in [(0u8, 0x10u8), (2, 0x18)] {
@@ -112,13 +134,21 @@ fn report(dev: pci::Device) {
     step("begin", "capabilities");
     let mut l = Line::new();
     let _ = l.write_str("xe: pm=");
-    match pci::power_management_csr(dev) {
-        Some(p) => {
-            let _ = write!(l, "{:#06x} state={}", p, probe_logic::power_state(p));
-        }
+    // The PM capability's whole extent is checked before PMCSR is read
+    // (relay 745 item 2); the shared helper reads `cap + 4` unchecked.
+    match pci::capability_offset(dev, probe_logic::CAP_PM) {
         None => {
             let _ = l.write_str("none state=unknown");
         }
+        Some(cap) => match probe_logic::pm_csr_offset(cap) {
+            Some(off) => {
+                let p = pci::config_read16(dev, off);
+                let _ = write!(l, "{:#06x} state={}", p, probe_logic::power_state(p));
+            }
+            None => {
+                let _ = write!(l, "malformed cap={:#04x} state=unknown", cap);
+            }
+        },
     }
     let _ = write!(
         l,
@@ -131,13 +161,22 @@ fn report(dev: pci::Device) {
     step("end", "capabilities");
 
     // Test-only controls: writes the probe must never make, each caught by
-    // its own scenario check.
-    // Flips bus mastering, so every run changes COMMAND (the boot run's flip
-    // is still in place when the scenario's run reads `before`).
+    // its own scenario check. The first two act on the scenario's re-run
+    // only (armed by the harness), the third on the boot run only.
+    // Flips bus mastering, so the re-run changes COMMAND.
     #[cfg(feature = "neo-test-xe3-probe-control")]
-    pci::config_write32(dev, 0x04, u32::from(command ^ 0x4));
+    if CONTROL_RERUN.load(core::sync::atomic::Ordering::SeqCst) {
+        pci::config_write32(dev, 0x04, u32::from(command ^ 0x4));
+    }
     #[cfg(feature = "neo-test-xe3-probe-control-same")]
-    pci::config_write32(dev, 0x04, u32::from(command));
+    if CONTROL_RERUN.load(core::sync::atomic::Ordering::SeqCst) {
+        pci::config_write32(dev, 0x04, u32::from(command));
+    }
+    #[cfg(feature = "neo-test-xe3-probe-control-boot")]
+    if !CONTROL_RERUN.load(core::sync::atomic::Ordering::SeqCst) {
+        pci::config_write32(dev, 0x04, u32::from(command));
+    }
+    true
 }
 
 /// The boot probe. Runs once; prints and keeps its lines.
@@ -151,11 +190,16 @@ pub fn identity_probe() {
     step("end", "discovery");
     match target {
         Some(dev) => {
-            report(dev);
+            let type0 = report(dev);
             let ptl =
                 dev.vendor_id == probe_logic::VENDOR_INTEL && probe_logic::is_ptl(dev.device_id);
             let mut l = Line::new();
-            let _ = write!(l, "xe: done outcome={}", probe_logic::outcome(true, ptl));
+            let outcome = if type0 {
+                probe_logic::outcome(true, ptl)
+            } else {
+                probe_logic::OUTCOME_UNSUPPORTED_HEADER
+            };
+            let _ = write!(l, "xe: done outcome={}", outcome);
             say(l.as_str());
         }
         None => {

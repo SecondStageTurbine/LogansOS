@@ -6,6 +6,50 @@ FAIL, revise). G1 is from `docs/THINK-2026-12-04-arthur-on-the-gpu.md` §6 and t
 `docs/THINK-2026-12-07-ot128-g0-xe3.md` §2. Branch `claude/ot128-g1-xe3-probe`; the code implements this revision.
 The run follows `docs/runbook-baremetal-zenbook-s14.md`: photos are the evidence, since there is no serial port.
 
+## Relay 745 (Atlas's re-read of revision 2): the three blockers, answered by number
+
+Atlas confirmed the ordinary path is config-only and the MMIO code is gone (items 1, 3, 5 and 7 pass). The three
+blockers, with what the code does now:
+
+- **2, a malformed PM capability.** The shared `pci::power_management_csr` reads `cap + 4` with unchecked `u8`
+  arithmetic: a PM header at `0xFC` panics with overflow checks, or wraps to `0x00` and reads the vendor ID as PMCSR.
+  The PM tells me Seat K takes the shared helper's fix as a defect on `main`. G1 no longer uses that helper:
+  - It gets the capability's offset from the bounded walk (`pci::capability_offset`).
+  - It checks the PM capability's whole extent with checked arithmetic, `probe_logic::pm_csr_offset`. The capability
+    is 8 bytes, so its header must be dword-aligned, at least `0x40`, and its last byte must be inside configuration
+    space; that means at most `0xF8`.
+  - Only then does it read PMCSR. A header outside that prints `pm=malformed cap=0x.. state=unknown`, and nothing past
+    the header is read.
+  - The header type is validated too: only a type-0 header (`header_type & 0x7F == 0`) has its BARs, subsystem IDs and
+    capabilities interpreted. Any other type prints `header_type=… type0=0`, ends the header step, and ends with
+    `done outcome=unsupported_header`.
+  - **Fixtures** (`tools/xe3-probe-logic-tests`, now 11):
+    - `0xFC` gives `None`, `0xF8` gives `0xFC`, and `0x40` gives `0x44`;
+    - below `0x40`, or unaligned, gives `None`;
+    - for all 256 header values, every accepted offset keeps the capability inside `0x00..=0xFF`;
+    - the header-type cases cover type 0, multi-function type 0, a bridge and CardBus.
+  - When Seat K's shared fix lands, the local check can give way to it.
+- **4, the write counter's coverage, and the boot counts.**
+  - The kernel has two raw configuration data-port writers: `drivers/pci.rs`'s `config_write_u32`, and the ACPI power
+    path's `SPACE_PCI_CONFIG` byte write in `acpi/power.rs` (found by grepping every `0xCFC` port use). Both now
+    increment the counter while the window is open, so "zero config writes" covers every CFC write in the kernel.
+  - **The boot counts** are now checked before anything resets the window. A write during the boot run FAILs
+    `boot_config_write`.
+  - **The step lines are all required:** `begin` and `end` for discovery, header and capabilities. For the stand-in,
+    which has no PM capability, the exact `pm=none state=unknown` is required.
+  - **Three controls, each with its own exact failure:**
+    - `-control` flips bus mastering on the scenario's re-run: `command_changed`;
+    - `-control-same` rewrites COMMAND on the re-run: `config_write`;
+    - `-control-boot` rewrites COMMAND during the boot run only: `boot_config_write`.
+    - The re-run controls are armed by the scenario, so the boot run is clean in both.
+- **6, product builds.**
+  - **The image:** the Zenbook run uses C0's measurement image, which is non-product (`arthur-perf-probe` is refused
+    with `product` too), with `xe3-probe` added.
+  - **The guard:** so `xe3-probe` is refused with `product` at compile time, by an always-compiled
+    `#[cfg(all(feature = "xe3-probe", feature = "product"))] compile_error!` in `main.rs`. `desktop` with `xe3-probe`
+    was checked to fail with that error.
+  - **The test features** imply `neo-test`, never `product`, so the controls can't reach a product image either.
+
 ## What changed, and why: G1 is configuration space only
 
 Revision 1 planned six MMIO reads through BAR0. Atlas showed that none could be established as safe and in range:
@@ -35,7 +79,7 @@ behaviour on this part are unestablished.
 | Subsystem vendor and ID | `0x2C`, `0x2E` | Which board variant it is |
 | COMMAND (memory decode, bus master) and STATUS | `0x04`, `0x06` | The firmware's state, printed as found. `bus_master=1` from firmware is expected (scanout) and isn't the probe's doing. |
 | BAR0 (GTTMMADR) and BAR2 (aperture), raw, with the upper dword when 64-bit | `0x10`/`0x14`, `0x18`/`0x1C` | G3a maps BAR0. The type, 64-bit and prefetch bits are decoded; the extent is printed `unknown`, never inferred. |
-| Power management: PMCSR and its state | the PM capability | Whether firmware left it in D0 |
+| Power management: PMCSR and its state | the PM capability, read only after its whole extent is checked (relay 745 item 2) | Whether firmware left it in D0 |
 | Whether MSI, MSI-X and PCI Express capabilities exist | the capability list | G4's interrupt choice |
 
 **DMAR facts come from OT-132, not G1.** OT-132's `vtd=preflight` (design `docs/DESIGN-2026-12-05-ot132-vtd-in-images.md`,
@@ -84,7 +128,8 @@ Nothing is skipped on power state, because nothing in G1 depends on it.
 
 - **Feature `xe3-probe`, default off; off, the module isn't compiled.** Its users are gated too: the boot hook and the
   summary call in `main.rs`, and the `has_capability` gate in `drivers/pci.rs`.
-- **It may ride the Zenbook bring-up image,** as `iwl-be211-probe` does. It isn't refused with `product`.
+- **It rides the non-product measurement image only** (relay 745 item 6): `main.rs` refuses it with `product`, and
+  `desktop` implies `product`.
 - **The product check:** the product kernel without the feature is byte-identical to the base. Both sides use the same
   toolchain, features and paths, with the build ID fixed and panic locations stripped (`-Zlocation-detail=none`), so
   line shifts don't count. Nothing else is normalized.
@@ -97,25 +142,30 @@ feature, and it reports `ptl=0`, `outcome=identified_other`.
 
 **The independent check, at the access boundary.** Under the test feature only, `drivers/pci.rs` counts two things
 while the probe's window is open:
-- every configuration write, in `config_write_u32`, through which every config write passes;
+- every configuration write, at both raw data-port writers in the kernel (`config_write_u32`, and the ACPI power
+  path's `SPACE_PCI_CONFIG` byte write);
 - every BAR mapping, in both `map_bar_region` functions.
 
 The window is open from the probe's first step to its `done` line.
 
 The scenario checks four things:
-1. **The boot run** found the stand-in at `00:02.0` and printed every step, ending `done outcome=identified_other`.
+1. **The boot run** made zero config writes and zero mappings (its counts are checked before the window is reset),
+   found the stand-in at `00:02.0`, and printed every step's `begin` and `end` line, ending
+   `done outcome=identified_other`.
 2. **A second run, with COMMAND read before and after:**
    - COMMAND is unchanged, else `command_changed`;
    - zero config writes, else `config_write` (a same-value or restored write counts);
    - zero BAR mappings, else `bar_mapped`.
 3. **Decode off.** The scenario clears memory decode itself, outside the window, and runs the probe. The probe reports
    `decode=off`, still with zero writes and zero mappings. Then the scenario restores COMMAND.
-4. **No PM capability:** the stand-in has none, so `pm=none state=unknown` is exercised.
+4. **No PM capability:** the stand-in has none, so the exact `pm=none state=unknown` is required.
 
-**Two controls, each with its own exact failure:**
-- `neo-test-xe3-probe-control` flips bus mastering and leaves it until after the check: FAILs `command_changed`.
-- `neo-test-xe3-probe-control-same` rewrites COMMAND with its own value: FAILs `config_write`, which a before/after
-  compare alone couldn't see.
+**Three controls, each with its own exact failure:**
+- `neo-test-xe3-probe-control` flips bus mastering on the re-run and leaves it until after the check: FAILs
+  `command_changed`.
+- `neo-test-xe3-probe-control-same` rewrites COMMAND with its own value on the re-run: FAILs `config_write`, which a
+  before/after compare alone couldn't see.
+- `neo-test-xe3-probe-control-boot` rewrites COMMAND during the boot run only: FAILs `boot_config_write`.
 
 **What QEMU proves and doesn't.** It proves the probe's access discipline: reads only, no write, no mapping, every
 step, a terminal line. It can't prove anything about Panther Lake's power or registers, and G1 now claims nothing that
@@ -128,7 +178,7 @@ needs it.
 | F1 | No Intel display function at `00:02.0`, or it doesn't answer | `absent_or_unreadable slot=00:02.0`, plus the display-class functions found elsewhere |
 | F2 | A different device ID | The `pci` line shows it, with `ptl=0`, and `done outcome=identified_other` |
 | F3 | Memory decode off | `decode=off`. A finding about firmware: G1 reads nothing through BARs, so nothing changes. |
-| F4 | Not in D0 | `state=` from PMCSR (D1, D2 or D3hot), or `pm=none` |
+| F4 | Not in D0 | `state=` from PMCSR (D1, D2 or D3hot). `pm=none` means unknown, not "not D0". A PM header whose capability wouldn't fit prints `pm=malformed cap=… state=unknown`. |
 | F5 | (retired: no MMIO samples) | |
 | F6 | BAR0 isn't a 64-bit memory BAR | The `bar0` line's `io=`/`64bit=` bits; G3a's mapping plan changes |
 | F7 | (retired: no media-GT read) | |

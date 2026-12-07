@@ -31397,12 +31397,27 @@ fn run_xe3_probe() -> ! {
     use crate::drivers::pci;
     use crate::drivers::xe3::{identity_probe, kept_lines};
     let has = |needle: &str| kept_lines().iter().any(|l| l.starts_with(needle));
+    // The boot run's own counts, before any rerun resets the window
+    // (relay 745 item 4): no config write, no mapping.
+    let (boot_writes, boot_maps) = pci::xe3_probe_counts();
+    if boot_writes != 0 || boot_maps != 0 {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=boot_config_write writes={} maps={}",
+            SCENARIO,
+            boot_writes,
+            boot_maps
+        );
+        debug_exit(EXIT_FAILURE);
+    }
     for needle in [
         "xe: begin step=discovery",
         "xe: end step=discovery",
+        "xe: begin step=header",
         "xe: pci 00:02.0",
         "xe: end step=header",
-        "xe: pm=",
+        "xe: begin step=capabilities",
+        // The stand-in has no PM capability: exactly the unknown outcome.
+        "xe: pm=none state=unknown ",
         "xe: end step=capabilities",
         "xe: done outcome=identified_other",
     ] {
@@ -31422,6 +31437,7 @@ fn run_xe3_probe() -> ! {
         fail("reason=xe3_no_stand_in");
     };
     let before = pci::config_read16(dev, 0x04);
+    crate::drivers::xe3::arm_rerun_for_test();
     identity_probe();
     let after = pci::config_read16(dev, 0x04);
     let (writes, maps) = pci::xe3_probe_counts();
