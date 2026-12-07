@@ -8,6 +8,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+#[cfg(feature = "vtd")]
+use super::dmar_logic::rmrr_segment;
 use super::dmar_logic::{
     DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DmarStructs, device_scopes, dmar_flags, dmar_host_addr_width,
     drhd_include_pci_all, drhd_register_base, rmrr_base_limit,
@@ -57,6 +59,10 @@ pub struct DmarInfo {
     /// short by an entry the parser could not read
     /// ([`super::dmar_logic::DeviceScopes::malformed`]).
     pub rmrr_scopes_malformed: Vec<bool>,
+    /// OT-132: each RMRR's PCI segment, index-parallel with `rmrrs` (the
+    /// preflight refuses any but 0).
+    #[cfg(feature = "vtd")]
+    pub rmrr_segments: Vec<u16>,
 }
 
 impl DmarInfo {
@@ -75,6 +81,8 @@ impl DmarInfo {
         let mut rmrr_structs = Vec::new();
         let mut rmrr_scopes = Vec::new();
         let mut rmrr_scopes_malformed = Vec::new();
+        #[cfg(feature = "vtd")]
+        let mut rmrr_segments = Vec::new();
 
         for s in DmarStructs::new(table) {
             match s.kind {
@@ -103,6 +111,8 @@ impl DmarInfo {
                                 .collect(),
                         );
                         rmrr_scopes_malformed.push(scopes.malformed());
+                        #[cfg(feature = "vtd")]
+                        rmrr_segments.push(rmrr_segment(&s).unwrap_or(u16::MAX));
                     }
                 }
                 _ => {}
@@ -125,6 +135,8 @@ impl DmarInfo {
             rmrr_structs,
             rmrr_scopes,
             rmrr_scopes_malformed,
+            #[cfg(feature = "vtd")]
+            rmrr_segments,
         })
     }
 

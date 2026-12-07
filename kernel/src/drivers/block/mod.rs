@@ -792,6 +792,12 @@ static REGISTRY: Lazy<SwitchMutex<Registry>> = Lazy::new(|| {
 
 pub fn init() {
     serial_println!("[ kernel ] block: init (generic block-device substrate)");
+    // OT-132 §6: no storage DMA on tables-unreadable or remap-failed.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    if let Some(why) = crate::drivers::dma_isolation::refuses_all_dma() {
+        serial_println!("[ kernel ] block: dma refused (isolation={})", why);
+        return;
+    }
     let summary = crate::drivers::pci::scan_storage_devices();
     serial_println!(
         "[ kernel ] block: pci scan complete functions={} virtio_blk={} ahci={} ahci_ok={} nvme={} nvme_ok={} attached_devices={}",

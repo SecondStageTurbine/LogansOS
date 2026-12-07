@@ -121,6 +121,12 @@ pub enum Unsupported {
     Mgaw,
     /// `VER` 6 or later without `ECAP.QI`: no invalidation interface we may use.
     Invalidation,
+    /// A malformed RMRR range scoped to a non-USB device (§5).
+    RmrrRange,
+    /// An RMRR reaching above the identity's 512 GiB (§5).
+    RmrrAboveIdentity,
+    /// A unit, scope or RMRR outside segment 0 (§5).
+    Segment,
 }
 
 impl Unsupported {
@@ -131,6 +137,9 @@ impl Unsupported {
             Unsupported::Pages1G => "1g-pages",
             Unsupported::Mgaw => "mgaw",
             Unsupported::Invalidation => "invalidation",
+            Unsupported::RmrrRange => "rmrr-range",
+            Unsupported::RmrrAboveIdentity => "rmrr-above-identity",
+            Unsupported::Segment => "segment",
         }
     }
 }

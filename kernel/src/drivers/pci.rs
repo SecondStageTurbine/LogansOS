@@ -970,8 +970,9 @@ pub fn config_write16_bdf(bus: u8, device: u8, function: u8, offset: u8, value: 
     config_write_u16(bus, device, function, offset, value)
 }
 
-/// See [`config_read16_bdf`].
-#[cfg(all(feature = "usb-ehci", feature = "vtd"))]
+/// See [`config_read16_bdf`]. Also OT-132's RMRR preflight (bridge buses
+/// and class codes on a scope's path).
+#[cfg(feature = "vtd")]
 pub fn config_read32_bdf(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     config_read_u32(bus, device, function, offset)
 }

@@ -152,3 +152,47 @@ pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State) {
         crate::serial_println!("[ kernel ] NOTICE: {}", logic::NOTICE);
     }
 }
+
+/// OT-132 §6: on a VT-d image, the states where **every** DMA driver,
+/// storage included, refuses: `tables-unreadable` (J.c., 2026-12-05: a
+/// damaged DMAR can hide translation firmware left on) and `remap-failed`
+/// (a unit may still translate with tables we don't vouch for). `None`
+/// when DMA may run.
+#[cfg(feature = "vtd")]
+pub fn refuses_all_dma() -> Option<&'static str> {
+    match state() {
+        s @ (Isolation::Unreadable | Isolation::RemapFailed) => Some(s.name()),
+        _ => None,
+    }
+}
+
+/// OT-132 §6: before block init, print why storage won't run and, on an
+/// image with `boot-evidence-holds`, hold it on screen 30 s (the screen is
+/// the GOP framebuffer; it needs no storage).
+#[cfg(feature = "vtd")]
+pub fn hold_if_refusing() {
+    let Some(why) = refuses_all_dma() else {
+        return;
+    };
+    #[cfg(feature = "vtd")]
+    if let Some((_, reason)) = crate::drivers::iommu::outcome() {
+        crate::serial_println!(
+            "[ kernel ] dma: isolation={} reason={}: storage and every other DMA driver refused",
+            why,
+            crate::drivers::iommu::reason_text(reason)
+        );
+    } else {
+        crate::serial_println!(
+            "[ kernel ] dma: isolation={}: storage and every other DMA driver refused",
+            why
+        );
+    }
+    #[cfg(feature = "boot-evidence-holds")]
+    {
+        let start = unsafe { core::arch::x86_64::_rdtsc() };
+        // At least 30 s on any TSC up to 10 GHz.
+        while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < 300_000_000_000 {
+            core::hint::spin_loop();
+        }
+    }
+}

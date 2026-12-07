@@ -812,7 +812,16 @@ extern "C" fn _kernel_start() -> ! {
     #[cfg(all(feature = "vtd", feature = "usb-host"))]
     drivers::usb::quiesce::quiesce_all();
     #[cfg(feature = "vtd")]
-    drivers::iommu::init();
+    {
+        drivers::iommu::set_usable_memory(
+            memmap
+                .iter()
+                .filter(|e| e.type_ == limine::memmap::MEMMAP_USABLE)
+                .map(|e| (e.base, e.base + e.length))
+                .collect(),
+        );
+        drivers::iommu::init();
+    }
 
     // Real AHCI/NVMe controllers can raise MSI/MSI-X as soon as the block
     // probe enables them. Initialize the BSP local APIC before block probing
@@ -823,6 +832,9 @@ extern "C" fn _kernel_start() -> ! {
     // kernel page-table mutation, the frame allocator from mm::init, and a
     // BSP local APIC ready for any real-device MSI/MSI-X acknowledgement.
     // Keeping AP startup later still avoids cross-CPU scheduler ordering here.
+    // OT-132 §6: a VT-d image that won't run DMA says why, and holds it.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    drivers::dma_isolation::hold_if_refusing();
     drivers::block::init();
     // The MT7601U bare-metal evidence sink must be durable before either
     // network stack or USB initialization can touch the dongle. This is a
@@ -907,6 +919,11 @@ extern "C" fn _kernel_start() -> ! {
         not(feature = "neo-test-accel-intel-blur-silicon")
     ))]
     drivers::graphics_arena::arm_boot_containment();
+
+    // OT-132 §7: every function's domain and bus mastering, once the
+    // DMA drivers have bound.
+    #[cfg(feature = "vtd")]
+    drivers::iommu::census();
 
     #[cfg(feature = "neo-test")]
     {

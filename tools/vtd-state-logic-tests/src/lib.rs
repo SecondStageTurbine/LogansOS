@@ -126,6 +126,9 @@ mod tests {
             Err((Unsupported::Invalidation, 1))
         );
         assert_eq!(Unsupported::Invalidation.name(), "invalidation");
+        assert_eq!(Unsupported::RmrrRange.name(), "rmrr-range");
+        assert_eq!(Unsupported::RmrrAboveIdentity.name(), "rmrr-above-identity");
+        assert_eq!(Unsupported::Segment.name(), "segment");
     }
 
     const OFF: UnitReadback = UnitReadback {

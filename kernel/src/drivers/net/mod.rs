@@ -42,6 +42,12 @@ static REGISTRY: Lazy<IrqSafeMutex<Registry>> = Lazy::new(|| {
 
 pub fn init() {
     serial_println!("[ kernel ] net: init (generic link-device substrate)");
+    // OT-132 §6: no DMA on tables-unreadable or remap-failed.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    if let Some(why) = crate::drivers::dma_isolation::refuses_all_dma() {
+        serial_println!("[ kernel ] net: dma refused (isolation={})", why);
+        return;
+    }
     let summary = crate::drivers::pci::scan_network_devices();
     serial_println!(
         "[ kernel ] net: pci scan complete functions={} virtio_net={} virtio_net_ok={} attached_devices={}",

@@ -583,6 +583,118 @@ fn process_faults(unit: &Unit) -> u32 {
 
 // ── public API ───────────────────────────────────────────────────────────────────
 
+/// Usable RAM from the boot memory map, `[start, end)`, for the RMRR
+/// preflight (§5). Set once by `kernel_main` before `init`.
+static USABLE: SwitchMutex<Vec<(u64, u64)>> = SwitchMutex::new(Vec::new());
+
+/// Record the usable RAM ranges the RMRR preflight checks against.
+pub fn set_usable_memory(ranges: Vec<(u64, u64)>) {
+    *USABLE.lock() = ranges;
+}
+
+/// The §5 preflight, before any `TE` write: every RMRR well formed, inside
+/// the identity coverage, on segment 0, clear of the arenas, and not in
+/// usable RAM. One line per RMRR.
+///
+/// Usable RAM: the design reserves an RMRR's frames when they are usable but
+/// not yet handed out. The frame allocator has no way to take a specific
+/// range out of its free lists, and we can't tell a free usable frame from
+/// one in use, so any overlap with usable RAM is treated as a conflict
+/// (`rmrr-conflict`: the tables and the memory map disagree). Firmware marks
+/// its RMRRs reserved; this refuses only a machine whose firmware doesn't.
+fn rmrr_preflight() -> Result<(), st::Init> {
+    use crate::acpi::dmar_logic::{DMAR_SCOPE_BRIDGE, DMAR_SCOPE_ENDPOINT, DeviceScope};
+    use crate::acpi::dmar_scope_logic::{self as sl, Memory, Refusal, RmrrFacts};
+
+    let usable = USABLE.lock().clone();
+    let read_bridge = |bus: u8, device: u8, function: u8| {
+        crate::acpi::dmar_logic::pci_bridge_secondary_bus(|off| {
+            pci::config_read32_bdf(bus, device, function, off)
+        })
+    };
+    let is_usb = |sid: u16| {
+        let (b, d, f) = ((sid >> 8) as u8, ((sid >> 3) & 0x1f) as u8, (sid & 7) as u8);
+        let class = pci::config_read32_bdf(b, d, f, 0x08) >> 16;
+        class == 0x0c03
+    };
+    let Some(facts) = crate::acpi::with_dmar(|info| {
+        info.rmrrs
+            .iter()
+            .zip(info.rmrr_scopes.iter())
+            .zip(info.rmrr_scopes_malformed.iter())
+            .zip(info.rmrr_segments.iter())
+            .map(|((((base, limit), scopes), &malformed), &segment)| {
+                let mut usb_only = !malformed;
+                for o in scopes {
+                    if o.entry_type != DMAR_SCOPE_ENDPOINT && o.entry_type != DMAR_SCOPE_BRIDGE {
+                        continue;
+                    }
+                    let scope = DeviceScope {
+                        entry_type: o.entry_type,
+                        start_bus: o.start_bus,
+                        path: &o.path,
+                    };
+                    usb_only &= o.entry_type == DMAR_SCOPE_ENDPOINT
+                        && crate::acpi::dmar_logic::scope_source_id(&scope, read_bridge)
+                            .is_some_and(is_usb);
+                }
+                RmrrFacts {
+                    segment,
+                    base: *base,
+                    limit: *limit,
+                    usb_only,
+                }
+            })
+            .collect::<Vec<_>>()
+    }) else {
+        return Ok(());
+    };
+    let memory = |base: u64, end: u64| {
+        if usable.iter().any(|&(a, b)| base < b && a < end) {
+            Memory::UsableAllocated
+        } else {
+            Memory::Reserved
+        }
+    };
+    let mut arenas = Vec::new();
+    if let Some((b, l)) = crate::drivers::dma_arena::bounds() {
+        arenas.push((b, b + l));
+    }
+    #[cfg(feature = "accel-intel")]
+    if let Some((b, l)) = crate::drivers::graphics_arena::bounds() {
+        arenas.push((b, b + l));
+    }
+    for (i, r) in facts.iter().enumerate() {
+        crate::serial_println!(
+            "[ kernel ] vtd: rmrr {} [{:#x},{:#x}] seg={} usb_only={}",
+            i,
+            r.base,
+            r.limit,
+            r.segment,
+            r.usb_only
+        );
+    }
+    match sl::preflight(&facts, memory, &arenas) {
+        Ok(lines) => {
+            for (i, line) in lines.iter().enumerate() {
+                crate::serial_println!("[ kernel ] vtd: rmrr {} preflight {:?}", i, line);
+            }
+            Ok(())
+        }
+        Err((i, why)) => {
+            crate::serial_println!("[ kernel ] vtd: rmrr {} preflight refused: {:?}", i, why);
+            Err(match why {
+                Refusal::Range(_) => st::Init::Unsupported(st::Unsupported::RmrrRange, i),
+                Refusal::AboveIdentity => {
+                    st::Init::Unsupported(st::Unsupported::RmrrAboveIdentity, i)
+                }
+                Refusal::Segment => st::Init::Unsupported(st::Unsupported::Segment, i),
+                Refusal::Conflict => st::Init::RmrrConflict,
+            })
+        }
+    }
+}
+
 /// The outcome `init` recorded (OT-132 §3), for the census and the holds.
 static OUTCOME: SwitchMutex<Option<(st::State, st::Reason)>> = SwitchMutex::new(None);
 
@@ -730,6 +842,11 @@ pub fn init() -> bool {
         failed = Some(st::Init::Unsupported(st::Unsupported::Sagaw, 0));
     }
     let coherent = common.is_some_and(|c| !c.flush_tables);
+
+    // §5: the RMRR preflight, still before any TE write.
+    if failed.is_none() {
+        failed = rmrr_preflight().err();
+    }
 
     // The identity domain and the root table, every enumerated function in it.
     let mut built = None;
@@ -1224,6 +1341,61 @@ pub fn context_domain(sid: u16) -> Option<u16> {
         return None;
     }
     Some(((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16)
+}
+
+/// OT-132 §7: the runtime census, one line per PCI function: its domain as
+/// the table the hardware walks names it, and bus mastering as read now.
+/// Printed once the drivers have bound.
+pub fn census() {
+    let guard = STATE.lock();
+    let Some(state) = guard.as_ref() else {
+        crate::serial_println!(
+            "[ kernel ] vtd: census: translation not on, every function physical"
+        );
+        return;
+    };
+    let devices = pci::enumerate_all();
+    crate::serial_println!("[ kernel ] vtd: census functions={}", devices.len());
+    for dev in &devices {
+        let sid = logic::source_id(dev.bus, dev.device, dev.function);
+        let root_low = read_slot(state.root_table_phys, (dev.bus as usize) * 2);
+        let did = if root_low & logic::ROOT_PRESENT == 0 {
+            None
+        } else {
+            let ctx = root_low & logic::ADDR_4K_MASK;
+            let devfn = logic::source_id_devfn(sid) as usize;
+            (read_slot(ctx, devfn * 2) & logic::CTX_PRESENT != 0)
+                .then(|| ((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16)
+        };
+        let domain = match did {
+            None => "none",
+            Some(DID_IDENTITY) if dev.vendor_id == 0x1af4 => "identity (paravirtual)",
+            Some(DID_IDENTITY) => "identity",
+            Some(DID_FENCE) => "fence",
+            Some(DID_GRAPHICS) => "graphics",
+            Some(DID_BLOCKED) => "blocked",
+            Some(_) => "other",
+        };
+        let command = pci::command(*dev);
+        crate::serial_println!(
+            "[ kernel ] vtd: census {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} domain={} bme={}{}",
+            dev.bus,
+            dev.device,
+            dev.function,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class_code,
+            dev.subclass,
+            dev.prog_if,
+            domain,
+            command & 0x4 != 0,
+            if state.unconfirmed.contains(&sid) {
+                " vtd-unconfirmed"
+            } else {
+                ""
+            }
+        );
+    }
 }
 
 /// Restore a device to the identity domain (+ context invalidation).

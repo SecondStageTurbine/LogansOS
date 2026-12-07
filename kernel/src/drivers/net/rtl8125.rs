@@ -398,6 +398,14 @@ fn ensure_arena() -> bool {
 #[cfg(feature = "vtd")]
 fn vtd_fence(dev: Device) -> bool {
     use crate::drivers::iommu;
+    // OT-132 §6: the isolation state, not "some unit translates": a machine
+    // where one unit failed is never `Remapping`.
+    #[cfg(feature = "dma-isolation")]
+    if crate::drivers::dma_isolation::state()
+        != crate::drivers::dma_isolation_logic::Isolation::Remapping
+    {
+        return false;
+    }
     if !iommu::enabled() {
         return false;
     }
