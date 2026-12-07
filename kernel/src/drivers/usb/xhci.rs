@@ -706,9 +706,15 @@ fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
         return Err("reset/CNR timeout");
     }
     // OT-132 §4.2 step 4: fence by the isolation state, before any DMA
-    // structure is handed to the controller.
+    // structure is handed to the controller; then bus mastering, the only
+    // place USB sets it. It is granted here, after the fence (CP-77), and
+    // before the rings are programmed: an xHCI may read its event-ring
+    // segment table as soon as ERSTBA is written (QEMU's does), which needs
+    // bus mastering on.
     #[cfg(feature = "vtd")]
     vtd_bind::fence(dev)?;
+    #[cfg(feature = "vtd")]
+    vtd_bind::grant(dev)?;
 
     // DCBAA + scratchpads (F2): allocate per HCSPARAMS2, breadcrumb both.
     let dcbaa = DmaBuffer::alloc_in_arena(4096).map_err(|_| "dcbaa alloc")?;
@@ -773,10 +779,6 @@ fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
     crate::serial_println!("xhci: msi_configured={} vector={:#x}", msi, XHCI_MSI_VECTOR);
     #[cfg(feature = "xhci-silicon")]
     silicon::note_msi(msi);
-
-    // OT-132 §4.2 step 6: grant bus mastering, the only place USB sets it.
-    #[cfg(feature = "vtd")]
-    vtd_bind::grant(dev)?;
 
     // Run + interrupts on.
     mmio_write32(op, OP_USBCMD, USBCMD_RS | USBCMD_INTE);
@@ -2720,6 +2722,20 @@ fn control_out(
     }
 }
 
+/// Gate seam (OT-132 `vtd_usb_fence`): point interrupter 0's event-ring
+/// segment table at `phys`. QEMU's xHCI reads the table as soon as the high
+/// half is written, so a `phys` outside the arena is an out-of-arena DMA.
+/// Ends the controller's usefulness; the scenario does it last.
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub fn test_point_erst_at(phys: u64) -> bool {
+    let rt = RT_BASE.load(Ordering::Acquire);
+    if rt == 0 {
+        return false;
+    }
+    mmio_write64(VirtAddr::new(rt), RT_ERSTBA0, phys);
+    true
+}
+
 /// Put every quiesced xHCI but `chosen` in the blocked domain.
 #[cfg(feature = "vtd")]
 fn block_unbound(chosen: PciDeviceId) {
@@ -2740,7 +2756,9 @@ fn block_unbound(chosen: PciDeviceId) {
 #[cfg(feature = "vtd")]
 mod vtd_bind {
     use super::super::quiesce::{self, Bdf};
-    use super::super::quiesce_logic::{CMD_BUS_MASTER, CMD_MEMORY, Handoff, Outcome};
+    use super::super::quiesce_logic::{
+        CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEMORY, Handoff, Outcome,
+    };
     use crate::drivers::iommu;
     use crate::drivers::pci::{self, Device};
 
@@ -2812,8 +2830,14 @@ mod vtd_bind {
         if iommu::outcome().is_some() && iommu::enabled() && !iommu::grant_allowed(sid(dev)) {
             return Err(refuse("vtd-unconfirmed"));
         }
+        // The quiesce turned INTx off (Q5); the bound controller gets its
+        // interrupt back with its bus mastering (it runs on INTx when MSI
+        // isn't configured).
         let command = pci::command(dev);
-        pci::write_command_dword(dev, command | CMD_MEMORY | CMD_BUS_MASTER);
+        pci::write_command_dword(
+            dev,
+            (command | CMD_MEMORY | CMD_BUS_MASTER) & !CMD_INTX_DISABLE,
+        );
         Ok(())
     }
 }

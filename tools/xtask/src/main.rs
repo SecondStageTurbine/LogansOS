@@ -8477,6 +8477,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-132: the xHCI behind an IOMMU we drive: quiesced before VT-d,
+    // fenced at bind, a stick read through it; then an out-of-arena DMA from
+    // it (its event-ring segment table, which QEMU reads at once) must fault.
+    TestScenario {
+        name: "vtd_usb_fence",
+        feature: "neo-test-vtd-usb-fence",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -18668,6 +18678,7 @@ fn run_qemu_test_invocation(
         || audio_hda_scenario_uses_iommu(scenario.name)
         || scenario.name == "usb_ehci_vtd"
         || scenario.name == "usb_ehci_vtd_nofence"
+        || scenario.name == "vtd_usb_fence"
     {
         qemu.arg("-device")
             .arg("intel-iommu,intremap=off,caching-mode=on");
@@ -18965,7 +18976,10 @@ fn run_qemu_test_invocation(
         qemu.arg("-trace").arg("usb_xhci_reset");
     }
 
-    if scenario.name == "usb_storage_read" || scenario.name == "usb_storage_off" {
+    if scenario.name == "usb_storage_read"
+        || scenario.name == "usb_storage_off"
+        || scenario.name == "vtd_usb_fence"
+    {
         // L3u-2: QEMU's Bulk-Only usb-storage (46f4:0001) on qemu-xhci,
         // holding the FAT32 fixture volume (the same image the phase3_fat32_*
         // scenarios mount from virtio).

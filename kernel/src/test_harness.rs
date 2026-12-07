@@ -1340,6 +1340,8 @@ const SCENARIO: &str = "usb_ehci_iommu";
 const SCENARIO: &str = "usb_ehci_vtd";
 #[cfg(feature = "neo-test-usb-ehci-vtd-nofence")]
 const SCENARIO: &str = "usb_ehci_vtd_nofence";
+#[cfg(feature = "neo-test-vtd-usb-fence")]
+const SCENARIO: &str = "vtd_usb_fence";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
 const SCENARIO: &str = "ot90_s5_exits_qemu";
 #[cfg(feature = "neo-test-ot90-restart-second-boot")]
@@ -2026,7 +2028,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-ivrs",
     feature = "neo-test-usb-ehci-iommu",
     feature = "neo-test-usb-ehci-vtd",
-    feature = "neo-test-usb-ehci-vtd-nofence"
+    feature = "neo-test-usb-ehci-vtd-nofence",
+    feature = "neo-test-vtd-usb-fence"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6273,6 +6276,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-usb-ehci-vtd-nofence"
     ))]
     run_usb_ehci_vtd();
+
+    #[cfg(feature = "neo-test-vtd-usb-fence")]
+    run_vtd_usb_fence();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -51533,4 +51539,107 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-132 `vtd_usb_fence` (design §10): on q35 + intel-iommu with a
+/// qemu-xhci and a usb-storage stick. The xHCI was quiesced before VT-d,
+/// put in the fence domain at bind, and granted bus mastering last; a block
+/// read through it works (every buffer it uses is in the arena). Then the
+/// negative control: its event-ring segment table pointed outside the arena
+/// (QEMU reads the table at once) must fault, from the xHCI's source-id, at
+/// an address outside the arena.
+#[cfg(feature = "neo-test-vtd-usb-fence")]
+fn run_vtd_usb_fence() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::drivers::usb::{quiesce, quiesce_logic::Outcome};
+    use crate::drivers::{dma_arena, iommu, pci};
+
+    let Some(dev) = pci::enumerate_all()
+        .into_iter()
+        .find(|d| d.class_code == 0x0c && d.subclass == 0x03 && d.prog_if == 0x30)
+    else {
+        fail("reason=vtd_usb_no_xhci");
+    };
+    let (b, d, f) = dev.bdf();
+    let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
+    let state = iommu::outcome().map(|(s, _)| s);
+    let quiesced = matches!(quiesce::outcome((b, d, f)), Some(Outcome::Quiesced(_)));
+    let domain = iommu::context_domain(sid);
+    let bme = pci::command(dev) & 0x4 != 0;
+    let stick = crate::drivers::usb::devices()
+        .into_iter()
+        .any(|u| u.vendor_id == 0x46f4 && u.product_id == 0x0001);
+    let read_ok = match crate::drivers::block::find_device_by_driver("usb-storage") {
+        Some((_, device)) => {
+            let one = DmaBuffer::alloc_in_arena(512).unwrap_or_else(|_| fail("reason=alloc"));
+            // SAFETY: freshly allocated, exclusively ours.
+            device.read_block(0, core::slice::from_ref(&one)).is_ok()
+                && unsafe { one.as_slice()[510] == 0x55 && one.as_slice()[511] == 0xaa }
+        }
+        None => false,
+    };
+    iommu::poll_faults();
+    serial_println!(
+        "VTD_USB_FENCE bring-up faults={} last_sid={:#06x} last_addr={:#x}",
+        iommu::faults_recorded(),
+        iommu::last_fault_source_id(),
+        iommu::last_fault_addr()
+    );
+    serial_println!(
+        "VTD_USB_FENCE sid={:#06x} state={:?} quiesced={} domain={:?} bme={} stick={} read={}",
+        sid,
+        state,
+        quiesced,
+        domain,
+        bme,
+        stick,
+        read_ok
+    );
+    if state != Some(iommu::vtd_state_logic::State::Remapping)
+        || !quiesced
+        || domain != Some(iommu::DID_FENCE_ID)
+        || !bme
+        || !stick
+        || !read_ok
+    {
+        fail("reason=vtd_usb_bring_up");
+    }
+
+    // (c2): out-of-arena DMA from the xHCI. Last: it ends the controller.
+    let Some((arena_base, arena_len)) = dma_arena::bounds() else {
+        fail("reason=vtd_usb_no_arena");
+    };
+    let poke = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=alloc"));
+    let phys = poke.physical_addr().as_u64();
+    if phys >= arena_base && phys < arena_base + arena_len {
+        fail_with_hex("reason=vtd_usb_poke_page_in_arena phys", phys);
+    }
+    iommu::reset_fault_counters();
+    if !crate::drivers::usb::xhci::test_point_erst_at(phys) {
+        fail("reason=vtd_usb_poke_not_applied");
+    }
+    let mut seen = false;
+    for _ in 0..2_000_000u64 {
+        iommu::poll_faults();
+        if iommu::faults_recorded() > 0 {
+            seen = true;
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    if !seen {
+        fail("reason=vtd_usb_no_fault_on_out_of_arena_dma");
+    }
+    if iommu::last_fault_source_id() != sid {
+        fail_with_hex(
+            "reason=vtd_usb_fault_wrong_sid got",
+            iommu::last_fault_source_id() as u64,
+        );
+    }
+    let addr = iommu::last_fault_addr();
+    if addr >= arena_base && addr < arena_base + arena_len {
+        fail_with_hex("reason=vtd_usb_fault_addr_in_arena addr", addr);
+    }
+    serial_println!("VTD_USB_FENCE fault sid={:#06x} addr={:#x}", sid, addr);
+    pass("vtd_usb_fence=ok quiesced=true fenced=true read=ok out_of_arena=faulted");
 }

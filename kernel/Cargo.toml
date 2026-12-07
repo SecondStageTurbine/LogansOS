@@ -2543,6 +2543,9 @@ neo-test-usb-ehci-iommu = ["neo-test", "usb-ehci"]
 # _nofence twin skips the fence call and expects no fault (negative control).
 neo-test-usb-ehci-vtd = ["neo-test", "usb-storage", "usb-ehci", "vtd"]
 neo-test-usb-ehci-vtd-nofence = ["neo-test", "usb-storage", "usb-ehci", "vtd"]
+# OT-132: the xHCI behind an IOMMU we drive: quiesced before VT-d, fenced at
+# bind, a stick read through it; an out-of-arena DMA from it faults.
+neo-test-vtd-usb-fence = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
 neo-test-ot90-s5-exits-qemu = ["neo-test", "power-control"]

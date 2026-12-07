@@ -55,6 +55,9 @@ use vtd_state_logic as st;
 /// 5). (Per-device domains are otherwise unnecessary.)
 const DID_IDENTITY: u16 = 1;
 const DID_FENCE: u16 = 2;
+/// The fence domain's id, for the gate's read-back.
+#[cfg(feature = "neo-test")]
+pub const DID_FENCE_ID: u16 = DID_FENCE;
 /// OT-63 GPU P1 Slice 5 (ADR-077 §Slice-5 + amendment 5): the iGPU's own
 /// translated domain, mapping the named graphics arena (all GPU-reachable
 /// allocations) and nothing else — I-14(c2) for the graphics device.
@@ -1202,6 +1205,25 @@ pub fn block_source_id(sid: u16) -> bool {
     }
     let blocked = state.blocked.unwrap();
     repoint(state, sid, &blocked)
+}
+
+/// The domain id the context entry for `sid` names, read from the table the
+/// hardware walks, or `None` if the entry isn't present (gate read-back).
+#[cfg(feature = "neo-test")]
+pub fn context_domain(sid: u16) -> Option<u16> {
+    let guard = STATE.lock();
+    let state = guard.as_ref()?;
+    let bus = logic::source_id_bus(sid);
+    let root_low = read_slot(state.root_table_phys, (bus as usize) * 2);
+    if root_low & logic::ROOT_PRESENT == 0 {
+        return None;
+    }
+    let ctx = root_low & logic::ADDR_4K_MASK;
+    let devfn = logic::source_id_devfn(sid) as usize;
+    if read_slot(ctx, devfn * 2) & logic::CTX_PRESENT == 0 {
+        return None;
+    }
+    Some(((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16)
 }
 
 /// Restore a device to the identity domain (+ context invalidation).
