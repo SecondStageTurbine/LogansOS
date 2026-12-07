@@ -647,6 +647,49 @@ mod ccp {
     }
 
     #[test]
+    fn the_power_state_is_read_and_named_never_inferred() {
+        // PMCSR bits 1:0 (PCI PM 1.2): 00 D0, 01 D1, 10 D2, 11 D3hot. Other
+        // bits (PME_En, NoSoftReset, PME_Status) don't matter.
+        assert_eq!(PMCSR_POWER_STATE, 0x0003);
+        assert_eq!(check_power(None), Ok(()), "no PM capability: always D0");
+        assert_eq!(check_power(Some(0x0000)), Ok(()));
+        assert_eq!(check_power(Some(0x8108)), Ok(()), "D0 with PME bits set");
+        assert_eq!(
+            check_power(Some(0x0001)),
+            Err(CcpStatus::NotD0 { state: 1 })
+        );
+        assert_eq!(
+            check_power(Some(0x0002)),
+            Err(CcpStatus::NotD0 { state: 2 })
+        );
+        assert_eq!(
+            check_power(Some(0x0103)),
+            Err(CcpStatus::NotD0 { state: 3 })
+        );
+        assert_eq!(
+            CcpStatus::NotD0 { state: 3 }.to_string(),
+            "not-d0 state=D3hot"
+        );
+        assert_eq!(CcpStatus::NotD0 { state: 1 }.to_string(), "not-d0 state=D1");
+        assert!(CcpStatus::NotD0 { state: 2 }.retired());
+    }
+
+    #[test]
+    fn the_line_before_the_first_read_names_the_function() {
+        let line = ReadingLine {
+            bus: 0,
+            device: 8,
+            function: 0,
+            bar2: 0xfeb0_0000,
+            command: 0x0006,
+        };
+        assert_eq!(
+            line.to_string(),
+            "rng: ccp reading 00:08.0 bar2=0xfeb00000 cmd=0x0006"
+        );
+    }
+
+    #[test]
     fn the_queue_mask_must_show_a_queue() {
         assert_eq!(check_queues(0), Err(CcpStatus::QueuesDisabled { qmr: 0 }));
         assert_eq!(check_queues(u32::MAX), Err(CcpStatus::AllOnes));

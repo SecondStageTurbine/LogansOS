@@ -203,12 +203,25 @@ fn find_and_map() -> Result<(Reg, u32), CcpStatus> {
         dev.subclass,
         command,
     )?;
-    match pci::bar(dev, ccp_logic::BAR_INDEX) {
-        Some(pci::PciBar::Memory32 { .. } | pci::PciBar::Memory64 { .. }) => {}
+    ccp_logic::check_power(pci::power_management_csr(dev))?;
+    let bar2 = match pci::bar(dev, ccp_logic::BAR_INDEX) {
+        Some(pci::PciBar::Memory32 { base, .. } | pci::PciBar::Memory64 { base, .. }) => base,
         _ => return Err(CcpStatus::NoBar),
-    }
+    };
     let base = pci::map_bar_region(dev, ccp_logic::BAR_INDEX, 0, ccp_logic::MAP_LEN)
         .ok_or(CcpStatus::NoBar)?;
+    // Printed before the first MMIO read: a read that never completes leaves
+    // this as the last line on screen (THINK §9, B9).
+    crate::serial_println!(
+        "[ kernel ] {}",
+        ccp_logic::ReadingLine {
+            bus: dev.bus,
+            device: dev.device,
+            function: dev.function,
+            bar2,
+            command,
+        }
+    );
     let mut reg = Reg::Mmio(base.as_u64());
     let qmr = reg.read(ccp_logic::Q_MASK_REG);
     ccp_logic::check_queues(qmr)?;

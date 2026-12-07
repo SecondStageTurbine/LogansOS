@@ -109,6 +109,9 @@ pub enum CcpStatus {
     DecodeOff { command: u16 },
     /// BAR 2 missing, or an I/O BAR.
     NoBar,
+    /// The PM capability says the function is not in D0 (`state` is PMCSR's
+    /// PowerState field, 1..=3). We don't wake it.
+    NotD0 { state: u8 },
     /// No command queue available: the firmware disabled the CCP.
     QueuesDisabled { qmr: u32 },
     /// A read returned all-ones: not decoding, or powered down.
@@ -136,6 +139,7 @@ impl core::fmt::Display for CcpStatus {
             CcpStatus::Absent => write!(f, "absent"),
             CcpStatus::DecodeOff { command } => write!(f, "decode-off cmd={:#06x}", command),
             CcpStatus::NoBar => write!(f, "no-bar"),
+            CcpStatus::NotD0 { state } => write!(f, "not-d0 state={}", power_state_name(state)),
             CcpStatus::QueuesDisabled { qmr } => write!(f, "queues-disabled qmr={:#x}", qmr),
             CcpStatus::AllOnes => write!(f, "all-ones"),
             CcpStatus::NotReady { zeros } => write!(f, "not-ready zeros={}", zeros),
@@ -161,6 +165,50 @@ pub fn check_function(
         return Err(CcpStatus::DecodeOff { command });
     }
     Ok(())
+}
+
+/// PMCSR's PowerState field (bits 1:0): D0, D1, D2, D3hot.
+pub const PMCSR_POWER_STATE: u16 = 0x0003;
+
+/// The power state's name for the boot line.
+pub fn power_state_name(state: u8) -> &'static str {
+    match state & 3 {
+        0 => "D0",
+        1 => "D1",
+        2 => "D2",
+        _ => "D3hot",
+    }
+}
+
+/// The function's power state, from its PMCSR (a configuration read; `None`:
+/// no PM capability, so it is always in D0). Anything but D0 is reported by
+/// name instead of being inferred from all-ones reads.
+pub fn check_power(pmcsr: Option<u16>) -> Result<(), CcpStatus> {
+    match pmcsr.map(|v| (v & PMCSR_POWER_STATE) as u8) {
+        None | Some(0) => Ok(()),
+        Some(state) => Err(CcpStatus::NotD0 { state }),
+    }
+}
+
+/// The line printed just before the first MMIO read of the function, so a
+/// read that never completes leaves it as the last line on screen:
+/// `rng: ccp reading 00:08.0 bar2=0xfeb00000 cmd=0x0006`.
+pub struct ReadingLine {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub bar2: u64,
+    pub command: u16,
+}
+
+impl core::fmt::Display for ReadingLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "rng: ccp reading {:02x}:{:02x}.{} bar2={:#x} cmd={:#06x}",
+            self.bus, self.device, self.function, self.bar2, self.command
+        )
+    }
 }
 
 /// The queue mask, read once after mapping: at least one queue, and not the

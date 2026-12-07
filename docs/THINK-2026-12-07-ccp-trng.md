@@ -65,7 +65,8 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
   reseeds.
 - **Boot lines**, on the progress console like every `rng:` line:
   `rng: ccp startup qmr=… words=… rct_max=… apt_max=… -> <verdict>` (when the function was found and mapped),
-  `rng: ccp=<ok|absent|decode-off cmd=…|no-bar|queues-disabled qmr=…|not-ready zeros=…|all-ones|FAIL <test> count=n>`,
+  `rng: ccp reading <bdf> bar2=… cmd=…` (just before the first MMIO read),
+  `rng: ccp=<ok|absent|decode-off cmd=…|not-d0 state=…|no-bar|queues-disabled qmr=…|not-ready zeros=…|all-ones|FAIL <test> count=n>`,
   and on success `rng: ccp joined the seed (reseeds crediting it: 1)`. A later change of state prints
   `rng: ccp=<verdict> (at reseed)`.
 
@@ -92,10 +93,10 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 - **Bounds:** one 16-byte mapping of BAR 2 at offset 0; reads at `0x000` (once) and `0x00c` only, 32-bit aligned.
   No write to the device, in MMIO or configuration space.
 - **Power and clock:** we don't change the function's power state (Linux's `pcim_enable_device` brings it to D0;
-  we don't). A function in D3hot, or one whose clock the PSP has gated, answers MMIO with all-ones or never
-  produces a value: `all-ones` or `not-ready`, never credited. **Proposed (not built; for the design read):**
-  read the PCI power-management capability's PMCSR (a configuration *read*) before mapping, and report
-  `rng: ccp=not-d0 state=D3hot` instead of relying on the all-ones symptom. It makes CC3 self-describing.
+  we don't). The probe reads the PCI power-management capability's PMCSR (a configuration *read*) before mapping:
+  D1, D2 or D3hot is reported as `rng: ccp=not-d0 state=D3hot` (and the source stays off), not inferred from
+  all-ones (PM's design read, 2026-12-07). A function whose clock the PSP has gated while it claims D0 answers MMIO
+  with all-ones or never produces a value: `all-ones` or `not-ready`, never credited.
 - **Exclusivity:** nothing else in the kernel touches the PSP or `1022:1537` (`git grep` of `kernel/src` on `main`:
   no match outside this module). The PSP's own firmware keeps running; Linux reads `TRNG_OUT` while it does, so a
   host read of that register alongside the PSP is the normal case, not a new one.
@@ -110,7 +111,7 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 |---|---|---|---|
 | CC1 | Firmware leaves the CCP disabled (`Q_MASK_REG` = 0; Linux registers no RNG then) | `rng: ccp=queues-disabled qmr=0x0` | `qmr=` printed; not credited |
 | CC2 | TRNG not running, or a bad-entropy error (reads return 0) | `rng: ccp=not-ready zeros=12` | the zero run printed; not credited |
-| CC3 | Function powered down or not decoding (reads return all-ones) | `rng: ccp=all-ones` | not credited, boot goes on |
+| CC3 | Function powered down or not decoding | `rng: ccp=not-d0 state=…` (PMCSR), or `rng: ccp=all-ones` | not credited, boot goes on |
 | CC4 | Memory decode left off by firmware | `rng: ccp=decode-off cmd=0x…` | we never write COMMAND; not credited |
 | CC5 | BAR 2 missing or I/O | `rng: ccp=no-bar` | not credited |
 | CC6 | Stuck or biased output | `rng: ccp=FAIL rct[-permanent]` or `apt[-permanent] count=n` | the counts; permanent retires it |
@@ -143,7 +144,7 @@ The change adds one spin lock (the CCP state) and a bounded wait under `KERNEL_R
     this change adds.
   - **A hung read:** a read of a function that has stopped decoding normally completes as all-ones (an unsupported
     request), which ends the draw. If the SoC fabric never completed the read, the CPU would stall in that one
-    instruction and no software bound can help. **Proposed (not built):** print
+    instruction and no software bound can help. The probe prints
     `rng: ccp reading 00:08.0 bar2=0x… cmd=0x…` *before* the first MMIO read, so a hang there is localized on the
     photo (the last line on screen). The probe runs after the scheduler and the fb console are up, so that line is
     visible.
@@ -179,10 +180,10 @@ lines (`sched:` / smoke test) and before USB.
 | B1 | The CCP works | `rng: ccp startup qmr=0x… words=1024 rct_max=… apt_max=… -> ok`, `rng: ccp=ok`, `rng: ccp joined the seed (reseeds crediting it: 1)` | record `qmr`, `rct_max`, `apt_max`; nothing to fix |
 | B2 | Firmware disabled the CCP | `rng: ccp=queues-disabled qmr=0x0` (no startup line) | none; jitter seeds as today. A firmware setting, if any, would be in the PSP/security menu |
 | B3 | Decode off | `rng: ccp=decode-off cmd=0x…` | none; we don't enable it |
-| B4 | Powered down / gated | `rng: ccp=all-ones` alone (the queue-mask read already returned all-ones, so no startup line), or a startup line ending `-> not-ready zeros=12` | if PMCSR is read (proposed): `not-d0 state=…` names it |
+| B4 | Powered down / gated | `rng: ccp=not-d0 state=D3hot` (PMCSR, before any MMIO); or, gated while claiming D0, `rng: ccp=all-ones` after the `reading` line, or a startup line ending `-> not-ready zeros=12` | none; never credited |
 | B5 | TRNG never ready | `rng: ccp startup … -> not-ready zeros=12` | none; the source stays off. More than 1.1 ms (eleven 100 µs waits) without a value |
 | B6 | Bad output | `rng: ccp startup … rct_max=… apt_max=… -> FAIL rct|apt count=n` | the counts are the evidence; never credited |
 | B7 | Fails later, at a reseed | `rng: ccp=<verdict> (at reseed)` mid-boot or later | retired; jitter carries on as today |
 | B8 | Absent | `rng: ccp=absent` | not this machine, or the function is hidden by firmware |
-| B9 | Hang in the first MMIO read | the last line is the one before the probe (or, with the proposed line, `rng: ccp reading 00:08.0 …`) | the corner overlay frozen confirms a hang; rebuild without `rng-ccp-trng` |
+| B9 | Hang in the first MMIO read | the last line is `rng: ccp reading 00:08.0 bar2=0x… cmd=0x…` | the corner overlay frozen confirms a hang; rebuild without `rng-ccp-trng` |
 | B10 | Jitter fails at a later reseed while the CCP is healthy | the jitter `rng: cpu=… jitter=FAIL …` line, and no fail-closed panic | expected: the CCP carried the reseed (the design's one behaviour change) |

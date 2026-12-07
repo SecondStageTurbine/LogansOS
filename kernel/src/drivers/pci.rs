@@ -900,16 +900,19 @@ unsafe fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
 #[cfg(any(
     feature = "xhci-silicon",
     feature = "i2c-hid-touchpad",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "rng-ccp-trng"
 ))]
 const PCI_CAP_ID_PM: u8 = 0x01;
 
 /// The function's PMCSR (Power Management Control/Status, PM capability +
-/// 4), or `None` when it has no PM capability. Zenbook USB input lane.
+/// 4), or `None` when it has no PM capability. Zenbook USB input lane; the
+/// OT-123 CCP probe reads it (never writes it).
 #[cfg(any(
     feature = "xhci-silicon",
     feature = "i2c-hid-touchpad",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "rng-ccp-trng"
 ))]
 pub fn power_management_csr(dev: Device) -> Option<u16> {
     let cap = find_capability(dev, PCI_CAP_ID_PM)?;
