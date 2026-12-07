@@ -3768,6 +3768,7 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_terminal_lock"
         | "login_windows_lock"
         | "login_windows_open_with_lock"
+        | "login_windows_open_with_yield"
         | "login_switch_lock"
         | "login_settings_store"
         | "login_settings_refused"
@@ -5284,6 +5285,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO,
         feature: "neo-test-windows-open-with-lock",
         user_feature: Some("lock-open-with-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 739: the held "open with" is answered when Arthur yields on
+        // the unlock's own pass.
+        name: login_scenarios::LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO,
+        feature: "neo-test-windows-open-with-yield",
+        user_feature: Some("open-with-yield-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10643,6 +10653,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("lock-open-with-test") => {
             vec!["lock-open-with-test", "desktop-busy", "atrium-windows"]
         }
+        Some("open-with-yield-test") => {
+            vec!["open-with-yield-test", "desktop-busy", "atrium-windows"]
+        }
         Some("lock-switch-test") => vec!["lock-switch-test", "desktop-busy"],
         Some("settings-boot-test") => vec!["settings-boot-test", "desktop-busy"],
         Some("settings-refused-test") => vec!["settings-refused-test", "desktop-busy"],
@@ -10961,7 +10974,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         }
         // A1b relay 668 item 3: Files and the editor, at the login VM's size;
         // Files' "open with" waits until the session has locked.
-        Some("lock-open-with-test") => vec![
+        Some("lock-open-with-test") | Some("open-with-yield-test") => vec![
             "files-desktop-resize",
             "editor-desktop-resize",
             "files-open-with-lock-test",
@@ -11280,7 +11293,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         ],
         // A1b relay 668 item 3: the same Arthur, whose `files` intent opens
         // Files.
-        Some("lock-open-with-test") => vec![
+        Some("lock-open-with-test") | Some("open-with-yield-test") => vec![
             "desktop-session",
             "desktop-home",
             "desktop-lens",

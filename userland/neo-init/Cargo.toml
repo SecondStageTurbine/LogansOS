@@ -438,6 +438,9 @@ lock-switch-test = ["lock-terminal-test"]
 # boot with Files and the editor; Files' root gets `notes.txt`, and Files'
 # "open with" arrives as the session locks.
 lock-open-with-test = ["lock-terminal-test", "atrium-open-with"]
+# Test only (`login_windows_open_with_yield`, relay 739): no client turn for a
+# second after an unlock, so a Yield sent with it is read first.
+open-with-yield-test = ["lock-open-with-test"]
 # `login_settings_store` (OT-88 S1): the store's boot test. A setting's minute is
 # four seconds (the idle lock fires at the chosen time, scaled); the session
 # ends at the first unlock.
