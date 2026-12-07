@@ -171,7 +171,8 @@ test crate depends on `pq-core` is changed, deliberately, to name this crate too
    different key; one valid signature plus one for another body; a signature from the root pair on a release
    manifest and the reverse; a release manifest re-labelled as root metadata; wrong key identifier; wrong pair
    identifier; lower sequence, equal sequence, lower policy epoch, lower release key version, a retired release
-   key; wrong product or platform; expired; a root chain with a gap, out of order, or a step signed only by the
+   key; a kernel root version of zero, or above the trusted root's version (under the first root and under a
+   rotated one), and the field changed in a signed object; wrong product or platform; expired; a root chain with a gap, out of order, or a step signed only by the
    new root, or only by the old one, or by one algorithm of each; artifact misordered, duplicated, with an
    unknown kind, a bad name, a wrong length, a wrong digest; every truncation length; trailing bytes; a
    non-zero reserved byte; an unknown envelope version or suite tag.
