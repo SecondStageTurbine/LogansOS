@@ -512,6 +512,10 @@ impl Scene {
             deadline_ns
         };
         let rc = libneo::sys_wait_any(&items[..n], deadline_ns);
+        // Test only: every park is counted, so `park-latch-test` can show
+        // whether Home's loop sleeps or spins.
+        #[cfg(feature = "park-latch-test")]
+        park_latch_test::PARKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // A3p: the first park says the loop parks (rc >= 0: an item was
         // ready; ETIMEDOUT: the deadline), or why it can't (ENOSYS: a kernel
         // without `wait-multiplex`), once.
@@ -3442,6 +3446,10 @@ fn arthur_session_turns(
                     Ok(None) => break 'serve Some(24),
                     Err(code) => return code,
                 };
+                // Test only: a Terminal chip click read in the same pass as
+                // this Yield (the race the scenario can't time by keys).
+                #[cfg(feature = "park-latch-test")]
+                park_latch_test::latch(scene);
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
@@ -3458,6 +3466,8 @@ fn arthur_session_turns(
                     Ok(intent) => intent,
                     Err(code) => return code,
                 };
+                #[cfg(feature = "park-latch-test")]
+                park_latch_test::report();
                 // OT-127 I0: a named intent is a new turn (an empty one only
                 // brings Arthur back).
                 #[cfg(feature = "desktop-workfield")]
@@ -3561,6 +3571,8 @@ fn arthur_session_turns(
         scene.set_focused(false);
     }
 
+    #[cfg(feature = "park-latch-test")]
+    park_latch_test::at_end(scene);
     // OT-88 A1a: the other clients end with Arthur's session in A1a.
     #[cfg(feature = "atrium-apps")]
     apps::end_all(&mut apps);
@@ -12825,6 +12837,56 @@ mod wins {
             .n(index as u64)
             .s(b" n=")
             .n(n)
+            .s(b"\n")
+            .emit();
+    }
+}
+
+/// Test only (`park-latch-test`, `desktop_park_latch_boot`): audit H1. A Spine
+/// chip click latched in the same pass as Arthur's Yield must not make Home's
+/// park spin, nor run when Arthur resumes.
+#[cfg(feature = "park-latch-test")]
+mod park_latch_test {
+    use super::{Line, Scene};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Every `Scene::park` so far.
+    pub static PARKS: AtomicU64 = AtomicU64::new(0);
+    static AT_LATCH: AtomicU64 = AtomicU64::new(0);
+
+    /// Latch a click on the Terminal chip (the first app chip, after
+    /// Arthur's), as the pointer tick would.
+    pub fn latch(scene: &mut Scene) {
+        scene.chip_click = Some(super::apps::CHIP_APPS);
+        AT_LATCH.store(PARKS.load(Ordering::Relaxed), Ordering::Relaxed);
+        Line::new()
+            .s(b"DESKTOP park test latched chip=terminal\n")
+            .emit();
+    }
+
+    /// The session ends: is the click latched at the Yield still waiting?
+    /// (Arthur's answer ends this boot test before a turn would run it; a
+    /// latch left set would run on his next return instead.)
+    pub fn at_end(scene: &Scene) {
+        Line::new()
+            .s(b"DESKTOP park test latch at end=")
+            .s(if scene.chip_click.is_some() {
+                b"set" as &[u8]
+            } else {
+                b"clear"
+            })
+            .s(b"\n")
+            .emit();
+    }
+
+    /// Home returned: how many times it parked since the latch.
+    pub fn report() {
+        let parks = PARKS
+            .load(Ordering::Relaxed)
+            .saturating_sub(AT_LATCH.load(Ordering::Relaxed));
+        Line::new()
+            .s(b"DESKTOP park test home parks=")
+            .n(parks)
             .s(b"\n")
             .emit();
     }
