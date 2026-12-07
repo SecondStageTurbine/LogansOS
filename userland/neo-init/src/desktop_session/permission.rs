@@ -1339,16 +1339,15 @@ pub(super) mod hand {
             },
             |(_, action, _)| *action,
         );
-        if plan.revoke_lent {
-            if let Some((cap, lent_action, path)) = lent {
-                // Still the same cap (the WM is one thread; this is belt and
-                // braces): it goes now, and the session logs its `Done`.
-                if lent_now::take_if(cap, lent_action) {
-                    let _ = sys_revoke(cap);
-                    lent_now::REVOKED.store(DONE_REVOKED, Ordering::Release);
-                    log(b"lent revoked reason=hand", lent_action, &path);
-                }
-            }
+        if plan.revoke_lent
+            && let Some((cap, lent_action, path)) = lent
+            // Still the same cap (the WM is one thread; this is belt and
+            // braces): it goes now, and the session logs its `Done`.
+            && lent_now::take_if(cap, lent_action)
+        {
+            let _ = sys_revoke(cap);
+            lent_now::REVOKED.store(DONE_REVOKED, Ordering::Release);
+            log(b"lent revoked reason=hand", lent_action, &path);
         }
         let result = match plan.result {
             Some(result) => result,
