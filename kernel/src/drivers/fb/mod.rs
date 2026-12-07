@@ -215,6 +215,29 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
     clear_screen(Color::BLACK);
 }
 
+// Every function in the kernel that stores to the framebuffer (OT-126 R3,
+// relay 741). The framebuffer's address leaves Limine only here (`init`,
+// which publishes it to the watchdog) and in `main.rs`'s one log line, so
+// these two files hold every store. `tools/audio-hda-logic-tests` walks the
+// whole kernel source and fails if a file outside them touches the address,
+// or if a storing function here or in `watchdog.rs` is not on this list.
+// The kinds: `keep` skips the microphone strip while the indicator is on;
+// `clip` is the helper that does the skipping; `strip` is the indicator
+// itself; `boot` runs before any capture can start.
+//
+// fb-store: drivers/fb/mod.rs | unsafe fn show_refusal( | boot
+// fb-store: drivers/fb/mod.rs | pub unsafe fn init( | boot
+// fb-store: drivers/fb/mod.rs | unsafe fn fill_row_keep( | clip
+// fb-store: drivers/fb/mod.rs | fn fill(&self, | keep
+// fb-store: drivers/fb/mod.rs | fn draw_mic( | strip
+// fb-store: drivers/fb/mod.rs | fn clear_screen( | keep
+// fb-store: drivers/fb/mod.rs | pub fn plot( | keep
+// fb-store: drivers/fb/mod.rs | pub fn fill_rect( | keep
+// fb-store: drivers/fb/mod.rs | fn scroll_up_pixels( | keep
+// fb-store: drivers/fb/mod.rs | pub fn blit_rgba( | keep
+// fb-store: drivers/fb/mod.rs | pub fn copy_row_px( | keep
+// fb-store: watchdog.rs | fn paint( | keep
+
 /// OT-126 R3 (Janus F3, relay 712): while the microphone indicator is on, the
 /// kernel owns its strip against every framebuffer writer, not only the
 /// compositor's present. Each pixel primitive below skips the strip's pixels

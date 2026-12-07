@@ -11955,6 +11955,9 @@ mod audio_capture_tests {
         expect(code + 1, spawned.err().unwrap_or(0), EPERM)?;
         let (a, b) = sys_chan_create().map_err(|_| code + 2)?;
         expect(code + 3, sys_grant(a, Handle(h), rights), EPERM)?;
+        // Depak relay 742: the second grant syscall too (this kernel has
+        // `ipc-try-send`).
+        expect(code + 5, libneo::sys_try_grant(a, Handle(h), rights), EPERM)?;
         let _ = libneo::sys_channel_close(a);
         let _ = libneo::sys_channel_close(b);
         if code == 60 {

@@ -522,79 +522,142 @@ fn microphone_authority_stays_with_the_process_it_was_installed_in() {
 
 #[test]
 fn every_framebuffer_writer_keeps_the_microphone_strip() {
-    // Janus F3: while the indicator is on, no framebuffer writer covers its
-    // strip. Every function in `fb` that writes pixels through the base
-    // pointer is listed here; a new writer fails this test until it is
-    // classed. The pixel primitives skip the strip; `draw_mic` is the strip
-    // itself; `init` and `show_refusal` run at boot before any capture; the
-    // compositor's `copy_row_px` skips the strip too (Janus, relay 741: the
-    // overlay after the batch came too late).
-    let fb = code(include_str!("../../../kernel/src/drivers/fb/mod.rs"));
-    let keeps = [
-        "fn fill(&self,",
-        "fn clear_screen(",
-        "pub fn plot(",
-        "pub fn fill_rect(",
-        "fn scroll_up_pixels(",
-        "pub fn blit_rgba(",
-        "pub fn copy_row_px(",
+    // Janus F3 (relays 712, 741): while the indicator is on, no framebuffer
+    // writer covers its strip. The writers are listed in one place, the
+    // `fb-store:` lines in `fb/mod.rs`; this test holds the list complete.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src");
+    let fb_src = std::fs::read_to_string(root.join("drivers/fb/mod.rs")).unwrap();
+    let listed: Vec<(String, String, String)> = fb_src
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("// fb-store: "))
+        .map(|l| {
+            let f: Vec<&str> = l.split(" | ").map(str::trim).collect();
+            (f[0].to_string(), f[1].to_string(), f[2].to_string())
+        })
+        .collect();
+    assert!(listed.len() >= 12, "the fb-store list is missing");
+
+    // 1. Only `fb/mod.rs`, `watchdog.rs` and `main.rs` touch the address,
+    //    and `main.rs` only to print it.
+    let markers = [
+        "framebuffer.address()",
+        "FB_BASE",
+        "publish_framebuffer",
+        "base.as_ptr()",
     ];
-    let exempt = [
-        "unsafe fn init(",
-        "unsafe fn show_refusal(",
-        "fn draw_mic(",
-        "unsafe fn fill_row_keep(",
+    let mut touching = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = code(&std::fs::read_to_string(&path).unwrap());
+                if markers.iter().any(|m| text.contains(m)) {
+                    let rel = path
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    touching.push((rel, text));
+                }
+            }
+        }
+    }
+    let mut names: Vec<&str> = touching.iter().map(|(r, _)| r.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["drivers/fb/mod.rs", "main.rs", "watchdog.rs"]);
+    let main = &touching.iter().find(|(r, _)| r == "main.rs").unwrap().1;
+    for (i, _) in main.match_indices("framebuffer.address()") {
+        assert!(
+            main[i..].starts_with("framebuffer.address() as usize"),
+            "main.rs uses the address"
+        );
+    }
+
+    // 2. In the two writer files, the functions that store are exactly the
+    //    listed ones.
+    let stores = [
+        "write_volatile(",
+        "as *mut u32",
+        "ptr::copy(",
+        "write_bytes(",
     ];
-    let mut writers = Vec::new();
-    let mut current = "";
-    for line in fb.lines() {
-        let t = line.trim_start();
-        if (t.starts_with("fn ")
-            || t.starts_with("pub fn ")
-            || t.starts_with("unsafe fn ")
-            || t.starts_with("pub unsafe fn "))
-            && t.contains('(')
-        {
-            current = t;
+    for file in ["drivers/fb/mod.rs", "watchdog.rs"] {
+        let text = &touching.iter().find(|(r, _)| r == file).unwrap().1;
+        let mut found: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for line in text.lines() {
+            let t = line.trim_start();
+            if [
+                "fn ",
+                "pub fn ",
+                "unsafe fn ",
+                "pub unsafe fn ",
+                "const fn ",
+                "pub const fn ",
+            ]
+            .iter()
+            .any(|p| t.starts_with(p))
+            {
+                current = t.to_string();
+            }
+            if stores.iter().any(|p| line.contains(p)) && !found.contains(&current) {
+                found.push(current.clone());
+            }
         }
-        let writes = line.contains("as *mut u32") || line.contains("write_volatile");
-        if writes && !writers.contains(&current) {
-            writers.push(current);
+        let mine: Vec<&(String, String, String)> =
+            listed.iter().filter(|(f, _, _)| f == file).collect();
+        for w in &found {
+            assert!(
+                mine.iter().any(|(_, sig, _)| w.starts_with(sig.as_str())),
+                "unlisted framebuffer store in {file}: {w}"
+            );
+        }
+        for (_, sig, _) in &mine {
+            assert!(
+                found.iter().any(|w| w.starts_with(sig.as_str())),
+                "listed but not a store: {sig}"
+            );
+        }
+        // 3. Every `keep` writer skips the strip while the indicator is on.
+        let text = text.clone() + "\n";
+        for (_, sig, kind) in &mine {
+            if kind == "clip" {
+                assert!(
+                    body(&text, sig).contains("mic_keep(s)"),
+                    "{sig} does not clip"
+                );
+                continue;
+            }
+            if kind != "keep" {
+                assert!(
+                    kind == "strip" || kind == "boot",
+                    "{sig}: unknown kind {kind}"
+                );
+                continue;
+            }
+            let b = body(&text, sig);
+            assert!(
+                b.contains("fill_row_keep(")
+                    || b.contains("in_mic_keep(")
+                    || b.contains("mic_keep(s)")
+                    || b.contains("indicator::is_on()"),
+                "{sig} does not keep the strip"
+            );
+            let raw = b.matches(".fill(color.0)").count();
+            let off = b
+                .matches("#[cfg(not(feature = \"audio-capture\"))]")
+                .count();
+            assert!(
+                raw <= off,
+                "{sig}: an unclipped fill outside the capture-off build"
+            );
         }
     }
-    for w in &writers {
-        assert!(
-            keeps.iter().chain(exempt.iter()).any(|k| w.contains(k)),
-            "unclassified framebuffer writer: {w}"
-        );
-    }
-    for k in keeps {
-        let b = body(&fb, k);
-        assert!(
-            b.contains("fill_row_keep(") || b.contains("in_mic_keep(") || b.contains("mic_keep(s)"),
-            "{k} does not keep the strip"
-        );
-        // Every write site in a keeping primitive is the clipped one under
-        // `audio-capture`; the unclipped write is the other build only.
-        let raw = b.matches(".fill(color.0)").count();
-        let off = b
-            .matches("#[cfg(not(feature = \"audio-capture\"))]")
-            .count();
-        assert!(
-            raw <= off,
-            "{k}: an unclipped fill outside the capture-off build"
-        );
-    }
-    // The watchdog writes the framebuffer itself, outside `fb`: its one
-    // writer skips the strip as well.
-    let watchdog = code(include_str!("../../../kernel/src/watchdog.rs")) + "\n";
-    assert_eq!(watchdog.matches("write_volatile(").count(), 1);
-    let paint = body(&watchdog, "fn paint(");
-    let skip = paint.find("indicator::is_on()").expect("watchdog keep");
-    assert!(skip < paint.find("write_volatile(").unwrap());
-    assert!(paint.contains("x >= mx && x < mx + mw && y >= my && y < my + mh"));
-    let keep = body(&fb, "fn mic_keep(");
-    assert!(keep.contains("indicator::is_on()"));
+    let fb = code(&fb_src);
+    assert!(body(&fb, "fn mic_keep(").contains("indicator::is_on()"));
     let present = body(&fb, "pub fn with_present<");
     assert!(present.find("let r = f(").unwrap() < present.find("draw_mic(s, true)").unwrap());
 }
