@@ -1415,16 +1415,13 @@ impl ArthurSurface {
     }
 
     /// Boot test (`desktop-actions-probe`, #138 re-check 2): a read request
-    /// for `path`, sent whole, whose reply is never taken: Arthur waits
-    /// `wait_ns` and returns without receiving (the WM must give it up, as
-    /// a refusal, and keep the lock live meanwhile).
+    /// for `path`, sent whole, whose reply Arthur doesn't take until a key
+    /// reaches him (the script types it once the WM has given the request up
+    /// and the lock is undone): the WM must give it up, as a refusal, keep the
+    /// lock live meanwhile, and owe him the reply (Janus 811 item 7: released
+    /// by that event, not by a timer).
     #[cfg(feature = "desktop-actions-probe")]
-    pub fn permission_unanswered(
-        &mut self,
-        path: &str,
-        intent: &str,
-        wait_ns: u64,
-    ) -> Result<u32, i32> {
+    pub fn permission_unanswered(&mut self, path: &str, intent: &str) -> Result<u32, i32> {
         use libneo::atrium_protocol::{PERMISSION_READ, Permission};
         let request_id = self.next_request_id();
         let request = Request::Permission(Permission {
@@ -1441,11 +1438,7 @@ impl ArthurSurface {
         }
         crate::stage_b_log_bytes(b"DESKTOP arthur reply stall armed");
         crate::stage_b_log_newline();
-        let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
-        let until = now().saturating_add(wait_ns);
-        while now() < until {
-            libneo::sys_sched_yield();
-        }
+        self.hold_for_key(b"reply");
         // Landing run 47735067681: the WM gave the request up, and owes its
         // reply (the given-up status: a lend would have followed). Taken late,
         // it lands.
@@ -1458,8 +1451,10 @@ impl ArthurSurface {
         .ok_or(49)
     }
 
-    /// Boot test: hold a lend at `step` until a key reaches Arthur's focus
-    /// (at most 60 s), logging `DESKTOP arthur late hold armed step=<step>`.
+    /// Boot test: hold a lend at `step` until a key reaches Arthur's focus,
+    /// logging `DESKTOP arthur late hold armed step=<step>`. A hold that
+    /// reaches its 60 s cap with no key logs `late hold capped`, which the
+    /// scenario fails on: the cap is a bound, never a pass (Janus 811 item 7).
     #[cfg(feature = "desktop-actions-probe")]
     fn hold_for_key(&self, step: &[u8]) {
         HOLD_KEY.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -1470,10 +1465,13 @@ impl ArthurSurface {
         let until = now().saturating_add(60_000_000_000);
         while now() < until {
             if let Ok(Some(_)) = self.poll_ascii() {
-                break;
+                return;
             }
             libneo::sys_sched_yield();
         }
+        crate::stage_b_log_bytes(b"DESKTOP arthur late hold capped step=");
+        crate::stage_b_log_bytes(step);
+        crate::stage_b_log_newline();
     }
 
     /// Boot test (`desktop-actions-probe`, #138 re-check, Chad 5): a read

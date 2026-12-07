@@ -1788,7 +1788,7 @@ const ARTHUR_REPLY_TICK_NS: u64 = 10_000_000;
 mod arthur_reply {
     use super::monotonic_ns;
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use libneo::atrium_lend::{Tail, TailIo, Try};
     use libneo::atrium_protocol::REPLY_LEN;
     use libneo::{EAGAIN, ENOSYS, Handle};
@@ -1848,6 +1848,15 @@ mod arthur_reply {
     /// on his side, so a step the WM stopped trying left him waiting for good.
     /// Only the session loop's thread touches it (as the owed reply).
     static LEND_TAIL: AtomicU8 = AtomicU8::new(0);
+    /// When the tail was owed (monotonic ns).
+    static TAIL_SINCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Janus 811 item 6: a released grant ends at Arthur's next message,
+    /// which may never come (he heard "given up" and waits for the owner).
+    /// Past this, the WM stops retrying it and says so. To still be owed it,
+    /// Arthur must have taken `G` and not reached his grant receive for the
+    /// WM's 5 s grant bound plus this: he is hung, a failure of his own.
+    const RELEASE_GRANT_NS: u64 = 30_000_000_000;
 
     fn set_tail(tail: Option<Tail>) {
         LEND_TAIL.store(
@@ -1908,6 +1917,7 @@ mod arthur_reply {
                     .emit();
             }
             Owe::Tail(tail) => {
+                TAIL_SINCE.store(monotonic_ns(), Ordering::Relaxed);
                 set_tail(Some(tail));
                 super::Line::new()
                     .s(b"PERMISSION given up owes=")
@@ -1974,6 +1984,15 @@ mod arthur_reply {
         let Some(owed) = tail() else {
             return;
         };
+        if owed == Tail::ReleaseGrant
+            && monotonic_ns().saturating_sub(TAIL_SINCE.load(Ordering::Relaxed)) >= RELEASE_GRANT_NS
+        {
+            set_tail(None);
+            super::Line::new()
+                .s(b"PERMISSION given up expired after=release-grant\n")
+                .emit();
+            return;
+        }
         let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
         let next = libneo::atrium_lend::drive(owed, &mut TailChan(surface));
         set_tail(next);
