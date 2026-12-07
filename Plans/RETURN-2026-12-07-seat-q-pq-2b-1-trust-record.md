@@ -1,0 +1,111 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN: OT-129 rung 2b.1, the `NEOTRUST1` record, host only (Seat Q)
+
+Branch `claude/ot129-pq-2b-1`, stacked on `claude/ot129-pq-2b-0` @ `aa1c45efd`. Branch-only under landing mode: no
+PR, no CI run. The plan is `docs/THINK-2026-12-06-ot129-2b-signed-admission.md` on `claude/ot129-pq-2b-think`
+(section 4, and the "what this adds to the build" lines of sections 14 to 17). The layout and its worked example
+are `docs/THINK-2026-12-07-ot129-2b1-trust-record.md` on this branch.
+
+## What is built
+
+`userland/signed-manifest-core/src/trust.rs`, a new module of the existing crate (no new crate, no new
+dependency; the crypto inventory test is unchanged and passes):
+
+- **The format**: `Record::encode`, `Record::decode`, `Record::decode_region`. One encoding per record.
+- **The record's own rules**: `Record::check`, eight rules, run at the end of every decode and every change. The
+  base rule's invariant is rule 4. A `Record` value can't be made any other way, so every one satisfies them.
+- **The state changes**: `Record::first`, `placing`, `placed`, `trial`, `good`. Each returns a new record with the
+  next generation, or a `Refusal` naming the rule.
+- **The base rule** is inside `placing`, as one function over the whole record (plan 4.1, steps 1 to 4).
+- **Two copies**: `select` picks the readable copy with the higher generation and names the copy to write next.
+- **Step rules**: `check_step(old, new)`: the generation rises by one, no floor falls, and the base is the old
+  base or a root from the old chain. The writer runs it before every write.
+
+It checks **no signature**. The chain is read for layout and version numbers only; it is re-verified from the
+compiled anchor at boot (rung 2b.2 and later).
+
+## Tests: 26 new, `tools/signed-manifest-tests/src/trust.rs`
+
+`cargo test -p signed-manifest-tests`: 48 passed (22 before). Clippy `-D warnings` clean on both crates. The crate
+still builds for the kernel target with the verifier (`tools/pq-probe`, serial flag).
+
+| Area | Tests |
+|---|---|
+| Byte oracle | `hand_laid_record_matches_the_encoder_and_the_decoder` (the layout note's example, written out by hand, checksum from `sha2` directly); `the_sizes_are_the_plans` |
+| One encoding | `any_altered_byte_is_refused` (every byte of the header and slots, a sample of the rest, a byte more, a byte less); `the_layout_has_one_encoding` (15 resealed negatives, and an unknown version) |
+| The record's rules | `a_record_that_breaks_a_rule_is_not_read`: eleven resealed records, one per rule, with a control for the epoch rule |
+| The fixtures are real | `the_chain_fixture_verifies_and_a_rotation_starts_with_a_root_object`: the twelve-root chain verifies with rung 2a's verifier, and the first half of a rotation is a root object a kernel can anchor on (which is what the base becomes when it rises) |
+| First record | `the_first_record_is_one_good_slot_on_its_own_root` |
+| Base rule, the plan's named cases | `anchor_cleared_on_placing`; `base_does_not_rise_above_the_slot_being_placed` (relay 751's sequence); `base_rises_only_to_lowest_live_anchor_on_chain`; `an_abandoned_placing_slot_holds_the_base_until_it_is_placed_again`; `a_pending_anchor_does_not_move_the_base_until_it_is_on_the_chain`; `placed_needs_the_anchor_recorded_at_placing` |
+| Refusals | `placing_refuses_an_anchor_below_the_base_and_a_last_good_slot`; `placed_refuses_what_admission_refuses`; `placed_refuses_an_anchor_above_the_root_it_was_admitted_under`; `trial_and_good_follow_in_order`; `good_refuses_an_epoch_below_the_floor_or_below_the_new_root`; `the_generation_cannot_wrap` |
+| Floors | `the_floors_and_the_chain_move_at_good_and_not_before` |
+| Cap | `cap_refuses_ninth_rotation_under_a_pinned_base` (names slot A as the holder, then shows the way out); `cap_refuses_one_update_with_nine_rotations` |
+| Step rules | `check_step_refuses_what_no_change_may_do` |
+| Two copies | `select_takes_the_newer_readable_copy_and_writes_the_other` |
+| Power cut | `a_power_cut_at_any_write_leaves_the_old_record_or_the_new_one`; `the_power_cut_model_can_see_a_mixed_copy` |
+
+Every change in every test goes through a helper that also runs `check_step`, `check`, and an encode/decode round
+trip on the result.
+
+**The power-cut model.** Two regions of 171,011 bytes. Fourteen writes: a fresh install, an update with two
+rotations, an update where the base rises, an abandoned `placing`, and another update. For each write the model
+cuts the power with: the first *n* 512-byte blocks landed, for every *n*; the last *n* landed, for every *n*; every
+block but one (a sample of 40); and 60 seeded random subsets. After each cut it reads both copies and requires the
+old record exactly, or the new one when every byte is in place, and that the next write goes to the torn copy. It
+fails if fewer than 2,000 cuts ran. **What it does not model:** a block that is itself half written (a sector is
+taken as atomic), a sync that lies, or bytes outside the record's two regions.
+
+**Two mutation controls, run and then reverted.**
+
+| Mutation | Tests that failed |
+|---|---|
+| The minimum in `placing` taken over the other slot only (the rule relay 751 rejected) | 6, among them `base_does_not_rise_above_the_slot_being_placed` and `base_rises_only_to_lowest_live_anchor_on_chain` |
+| The checksum not checked | 4: the power-cut test, its control, `select…` and `any_altered_byte_is_refused` |
+
+## Choices I made that the plan does not state. Each is for the reviewer to accept or reverse
+
+1. **`placing` is refused unless the other slot is good** (`Refusal::NoGoodSlot`). Without it a `placing` write
+   could clear the only slot the device can boot. So rule 6 (at least one good slot) holds of every record.
+   Consequence: the plan's named test `base_stays_when_no_live_slot_remains` (section 16) has no case left to
+   test: the slot being placed is in the minimum (section 17), and the other slot is good. I wrote the refusal's
+   test in its place.
+2. **Pending rotations are written only by `placed` and cleared by `placing`.** Plan 4.5 says "a rotation with no
+   release is stored as pending". Nothing here stores one: with two slots, pending rotations belong to the one
+   update in flight, and an update must bring the rotations that reach its root anyway. If a rotation must be
+   storable on its own, that is one more state change, and rule 7 changes.
+3. **`good` is only reached from `trial`**, and takes the manifest's policy epoch as an argument (the record does
+   not keep a slot's epoch; plan 4.1's table lists none). It refuses an epoch below the floor, and one below the
+   new chain tip's own epoch.
+4. **`placed` repeats two of admission's checks**: the sequence is above `good_sequence`, and the root the release
+   was admitted under is reached by the chain and the rotations given. They are cheap, and they keep rule 5 true of
+   every record whatever the caller checked.
+5. **`placing` cannot check that an anchor above the chain is reached**: the rotations arrive at `placed`.
+   Admission checks it (plan 4.1). If `placed` never comes, the slot stays `placing` and holds the base down.
+6. **Rules 5 to 8 are checked when a copy is read**, not only when it is written. A copy that breaks one is
+   unreadable, which is the plan's "no readable record" row if both do.
+7. **Format details**: a 10-byte magic; exactly two slots, with the count stored; SHA-512 as the checksum (the
+   crate already links it); a region per copy of the largest record's size; equal generations take copy A.
+8. **The code is a module of `signed-manifest-core`**, not a new crate. Rung 2b.2's admission function and
+   `verify_bootable` go in the same crate by the plan, and they need the record.
+
+## Not done, and why
+
+- **The kernel-private store's pure rule** (plan 4.2 puts its host test in 2b.1, "beside `store_check`"). It is
+  kernel code whose shape depends on how NeoFS names the record's object, which is the unknown rung 2b.1a opens
+  with. I will write it there, with its host test, before the mechanism.
+- **The prior-art reads the plan's section 8 asks for before 2b.1**: Android Verified Boot's rollback index, and a
+  TPM NV counter. I could not read AVB at source: `android.googlesource.com` is refused by this session's network
+  rules (HTTP 403 at the proxy on `git clone`). I have not read it another way and claim nothing from it. No code
+  is borrowed in this rung. If the read is wanted before the format freezes at 2b.1a, it needs a seat that can
+  reach that host.
+- **The close-gate.** This branch is stacked on rung 2a's branches, which are not rebased onto `main` while
+  landing mode holds. Run so far: the test crate, clippy on the two crates, `cargo fmt`, and the kernel-target
+  build. Not run: the full workspace tests, any QEMU scenario.
+- **No image links this yet.** The module is host-tested only. The kill-switch does not apply to a module nothing
+  calls; it applies from 2b.2 and 2b.3.
+
+## Next
+
+Rung 2b.1a: read NeoFS for whether an object can be refused at the resolved object, to every userland path
+operation and even to `SystemStore`; write the pure rule and its host test; then the mechanism and one negative
+QEMU test per syscall. That rung is kernel-touching.
