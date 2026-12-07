@@ -5254,6 +5254,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             "input: keys evicted={}",
             crate::atrium::focus::keys_evicted()
         );
+        // Tick stalls (2026-12-07): the long gaps between timer ticks, and
+        // where each ended (idle/user: interrupts were on, so not the guest).
+        crate::arch::x86_64::timer::gap_witness::print();
         if exit_code == 0 {
             pass("login=ok session=neo_init_wm gate=userland exit=0");
         }
