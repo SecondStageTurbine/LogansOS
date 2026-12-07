@@ -350,6 +350,17 @@ fn run_selected_scenario() -> i32 {
         b"role_text_surfaces=2 focus_switches=2 focused_deliveries=2 unfocused_deliveries=0 direct_present=eperm,eperm",
     );
 
+    // Image A's network check (docs/THINK-2026-12-07-image-a-net-dial-cap.md
+    // §6): the kernel has `net-dial-cap`, so the capability-free network
+    // syscalls answer ENOSYS, and the root NetDial init now holds sits at
+    // slot 0, ahead of the root caps the desktop above found by kind.
+    let network = product_integration_tests::network_closed();
+    if network != 0 {
+        product_integration_tests::log_failure(b"network", network);
+        return 300 + network;
+    }
+    product_integration_tests::log_stage(b"network", b"legacy_syscalls=enosys root_slot0=net_dial");
+
     let arthur = arthur_compositor::run();
     if arthur != 0 {
         product_integration_tests::log_failure(b"arthur", arthur);
@@ -536,6 +547,18 @@ mod product_integration_tests {
             return 245;
         }
         0
+    }
+
+    /// 0, or which check failed: 1 a legacy network syscall answered, 2 slot
+    /// 0 isn't the root NetDial.
+    pub fn network_closed() -> i32 {
+        if !super::legacy_egress::closed() {
+            return 1;
+        }
+        match libneo::sys_handle_info(0) {
+            Ok(info) if info.kind == libneo::handle_info::HandleKind::NetDial => 0,
+            _ => 2,
+        }
     }
 
     pub fn log_stage(stage: &[u8], detail: &[u8]) {
@@ -8707,13 +8730,99 @@ mod fetch_broker_tests {
     }
 }
 
+/// The capability-free network syscalls are compiled out (`net-dial-cap`):
+/// each answers ENOSYS without a capability, and listen and accept need one.
+/// `phase4_https_fetch`'s negative controls, and image A's product check
+/// (`docs/THINK-2026-12-07-image-a-net-dial-cap.md` §6), which boots the
+/// product composition with `net-dial-cap` on.
+#[cfg(any(feature = "phase4-https-fetch", feature = "product-integration"))]
+mod legacy_egress {
+    use libneo::{
+        AF_INET, EACCES, EBADF, ENOSYS, NetCandidate, SOCK_DGRAM, SYS_NET_ACCEPT_TCP,
+        SYS_NET_CONNECT_TCP, SYS_NET_LISTEN_TCP, SYS_NET_RESOLVE, SYS_SOCKET_BIND,
+        SYS_SOCKET_CREATE, SYS_SOCKET_RECVFROM, SYS_SOCKET_SEND, SYS_SOCKET_SENDTO, SockAddr,
+        SockAddrIn, raw3, raw4, raw6,
+    };
+
+    /// Any name and port: none of these calls may reach the network.
+    const HOST: &str = "phase4.test";
+    const PORT: u16 = 4433;
+
+    pub fn closed() -> bool {
+        let addr = SockAddr::Inet(SockAddrIn::new_loopback(PORT));
+        let payload = b"capless-egress-probe";
+        let name = HOST.as_bytes();
+        let mut candidates = [NetCandidate::default(); 1];
+        let mut recv_buf = [0u8; 1];
+        let mut recv_addr = SockAddr::Inet(SockAddrIn::new_loopback(1));
+        let mut recv_addr_len = recv_addr.len();
+        let forged = u32::MAX as u64;
+
+        unsafe {
+            raw3(
+                SYS_NET_CONNECT_TCP,
+                addr.as_ptr() as u64,
+                addr.len() as u64,
+                0,
+            ) == ENOSYS
+                && raw3(SYS_SOCKET_CREATE, AF_INET as u64, SOCK_DGRAM as u64, 0) == ENOSYS
+                && raw3(
+                    SYS_SOCKET_BIND,
+                    forged,
+                    addr.as_ptr() as u64,
+                    addr.len() as u64,
+                ) == ENOSYS
+                && raw4(
+                    SYS_SOCKET_SEND,
+                    forged,
+                    payload.as_ptr() as u64,
+                    payload.len() as u64,
+                    0,
+                ) == ENOSYS
+                && raw6(
+                    SYS_SOCKET_SENDTO,
+                    forged,
+                    payload.as_ptr() as u64,
+                    payload.len() as u64,
+                    0,
+                    addr.as_ptr() as u64,
+                    addr.len() as u64,
+                ) == ENOSYS
+                && raw6(
+                    SYS_SOCKET_RECVFROM,
+                    forged,
+                    recv_buf.as_mut_ptr() as u64,
+                    recv_buf.len() as u64,
+                    0,
+                    recv_addr.as_mut_ptr() as u64,
+                    (&mut recv_addr_len as *mut usize) as u64,
+                ) == ENOSYS
+                && raw4(
+                    SYS_NET_LISTEN_TCP,
+                    addr.as_ptr() as u64,
+                    addr.len() as u64,
+                    1,
+                    forged,
+                ) == EACCES
+                && raw3(SYS_NET_ACCEPT_TCP, forged, 0, 0) == EBADF
+                && raw6(
+                    SYS_NET_RESOLVE,
+                    name.as_ptr() as u64,
+                    name.len() as u64,
+                    AF_INET as u64,
+                    candidates.as_mut_ptr() as u64,
+                    candidates.len() as u64,
+                    0,
+                ) == ENOSYS
+        }
+    }
+}
+
 #[cfg(feature = "phase4-https-fetch")]
 mod https_fetch_tests {
+    use super::legacy_egress;
     use libneo::{
-        AF_INET, EACCES, EAGAIN, EBADF, ENOSYS, Handle, NO_NET_DIAL_CAP, NetCandidate, NetDialCap,
-        SOCK_DGRAM, SYS_NET_ACCEPT_TCP, SYS_NET_CONNECT_TCP, SYS_NET_LISTEN_TCP, SYS_NET_RESOLVE,
-        SYS_SOCKET_BIND, SYS_SOCKET_CREATE, SYS_SOCKET_RECVFROM, SYS_SOCKET_SEND,
-        SYS_SOCKET_SENDTO, SockAddr, SockAddrIn, raw3, raw4, raw6, sys_chan_create, sys_net_dial,
+        EACCES, EAGAIN, Handle, NO_NET_DIAL_CAP, NetDialCap, sys_chan_create, sys_net_dial,
         sys_net_dial_cap_derive, sys_recv, sys_revoke, sys_spawn, sys_tcp_close, sys_wait,
         sys_write,
     };
@@ -8746,7 +8855,7 @@ mod https_fetch_tests {
         // must reject it before handle lookup.  The remaining legacy roots are
         // pinned for the same reason, so reopening any one path breaks this
         // scenario rather than silently weakening confinement.
-        if !legacy_egress_surface_closed() {
+        if !legacy_egress::closed() {
             return 94;
         }
 
@@ -8855,75 +8964,6 @@ mod https_fetch_tests {
             }
             Ok(_) => 87,
             Err(_) => 88,
-        }
-    }
-
-    fn legacy_egress_surface_closed() -> bool {
-        let addr = SockAddr::Inet(SockAddrIn::new_loopback(libneo::tls::PHASE4_TEST_PORT));
-        let payload = b"capless-egress-probe";
-        let name = libneo::tls::PHASE4_TEST_HOST.as_bytes();
-        let mut candidates = [NetCandidate::default(); 1];
-        let mut recv_buf = [0u8; 1];
-        let mut recv_addr = SockAddr::Inet(SockAddrIn::new_loopback(1));
-        let mut recv_addr_len = recv_addr.len();
-        let forged = u32::MAX as u64;
-
-        unsafe {
-            raw3(
-                SYS_NET_CONNECT_TCP,
-                addr.as_ptr() as u64,
-                addr.len() as u64,
-                0,
-            ) == ENOSYS
-                && raw3(SYS_SOCKET_CREATE, AF_INET as u64, SOCK_DGRAM as u64, 0) == ENOSYS
-                && raw3(
-                    SYS_SOCKET_BIND,
-                    forged,
-                    addr.as_ptr() as u64,
-                    addr.len() as u64,
-                ) == ENOSYS
-                && raw4(
-                    SYS_SOCKET_SEND,
-                    forged,
-                    payload.as_ptr() as u64,
-                    payload.len() as u64,
-                    0,
-                ) == ENOSYS
-                && raw6(
-                    SYS_SOCKET_SENDTO,
-                    forged,
-                    payload.as_ptr() as u64,
-                    payload.len() as u64,
-                    0,
-                    addr.as_ptr() as u64,
-                    addr.len() as u64,
-                ) == ENOSYS
-                && raw6(
-                    SYS_SOCKET_RECVFROM,
-                    forged,
-                    recv_buf.as_mut_ptr() as u64,
-                    recv_buf.len() as u64,
-                    0,
-                    recv_addr.as_mut_ptr() as u64,
-                    (&mut recv_addr_len as *mut usize) as u64,
-                ) == ENOSYS
-                && raw4(
-                    SYS_NET_LISTEN_TCP,
-                    addr.as_ptr() as u64,
-                    addr.len() as u64,
-                    1,
-                    forged,
-                ) == EACCES
-                && raw3(SYS_NET_ACCEPT_TCP, forged, 0, 0) == EBADF
-                && raw6(
-                    SYS_NET_RESOLVE,
-                    name.as_ptr() as u64,
-                    name.len() as u64,
-                    AF_INET as u64,
-                    candidates.as_mut_ptr() as u64,
-                    candidates.len() as u64,
-                    0,
-                ) == ENOSYS
         }
     }
 
