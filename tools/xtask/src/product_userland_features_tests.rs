@@ -112,66 +112,119 @@ fn manifest(dir: &Path) -> Manifest {
     let path = dir.join("Cargo.toml");
     let text =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let deps = path_deps(&text, dir).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}. The product feature walk can't read this dependency, so it would \
+             silently miss what it turns on: write it as one line, \
+             `name = {{ path = \"..\", ... }}`, under [dependencies]",
+            path.display()
+        )
+    });
     Manifest {
         features: crate::parse_features(&text),
-        deps: path_deps(&text, dir),
+        deps,
     }
 }
 
-/// `[dependencies]`'s one-line `name = { path = "…", … }` entries (the form
-/// every userland crate uses). A table form would be missed, so
-/// [`the_dependency_reader_reads_neo_inits_deps`] checks the reader on the
-/// real members.
-fn path_deps(text: &str, dir: &Path) -> BTreeMap<String, PathDep> {
+/// `[dependencies]`'s entries, read line by line, failing closed (Jarvis,
+/// relay 703, item 2): every form the reader can't classify is an error, never
+/// a dependency silently left out of the walk. Read: a one-line
+/// `name = { ... }` inline table (a path dependency is kept; a registry one,
+/// with no `path`, is skipped, as is `name = "1.0"`). Refused:
+/// - a `[dependencies.name]` table;
+/// - any `[target.….dependencies]` table (target-specific dependencies);
+/// - an inline table that spans lines;
+/// - `workspace = true`, or any dotted key (`name.workspace = true`);
+/// - a line under `[dependencies]` that isn't one of the above.
+///
+/// `[dev-dependencies]` and `[build-dependencies]` are not read: neither puts
+/// code into the shipped binary.
+fn path_deps(text: &str, dir: &Path) -> Result<BTreeMap<String, PathDep>, String> {
     let mut out = BTreeMap::new();
     let mut in_deps = false;
-    for raw in text.lines() {
+    for (n, raw) in text.lines().enumerate() {
+        let n = n + 1;
         let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
         if line.starts_with('[') {
-            in_deps = line == "[dependencies]";
+            let header = line.trim_matches(|c| c == '[' || c == ']');
+            if header.starts_with("dependencies.") {
+                return Err(format!("line {n}: a `[{header}]` table"));
+            }
+            if header.starts_with("target.")
+                && (header.ends_with("dependencies") || header.contains("dependencies."))
+                && !header.ends_with("dev-dependencies")
+                && !header.ends_with("build-dependencies")
+            {
+                return Err(format!(
+                    "line {n}: a target-specific dependency table `[{header}]`"
+                ));
+            }
+            in_deps = header == "dependencies";
             continue;
         }
         if !in_deps {
             continue;
         }
         let Some((name, rest)) = line.split_once('=') else {
+            return Err(format!("line {n}: `{line}` is not a `name = ...` entry"));
+        };
+        let name = name.trim();
+        if name.contains('.') {
+            return Err(format!("line {n}: a dotted key `{name}`"));
+        }
+        // No whitespace, so `path="x"` and `path = "x"` read alike.
+        let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.starts_with('"') {
+            // `name = "1.0"`: a registry version.
+            continue;
+        }
+        if !compact.starts_with('{') || !compact.ends_with('}') {
+            return Err(format!(
+                "line {n}: `{name}`'s inline table doesn't end on its line"
+            ));
+        }
+        if compact.contains("workspace=true") {
+            return Err(format!("line {n}: `{name}` takes `workspace = true`"));
+        }
+        let Some(path) = field(&compact, "path") else {
+            // A registry dependency (`version = ...`): not ours to walk.
             continue;
         };
-        let Some(path) = field(rest, "path") else {
-            continue;
-        };
-        let features = rest
-            .split_once("features")
-            .filter(|(before, _)| !before.trim_end().ends_with("default-"))
-            .and_then(|(_, after)| {
-                let a = after.find('[')?;
-                let b = after[a..].find(']')?;
-                Some(
-                    after[a + 1..a + b]
-                        .split('"')
-                        .enumerate()
-                        .filter(|(i, _)| i % 2 == 1)
-                        .map(|(_, v)| v.to_string())
-                        .collect(),
-                )
+        let features = compact
+            .find(",features=[")
+            .or_else(|| compact.find("{features=["))
+            .map(|i| {
+                let a = i + compact[i..].find('[').expect("found above") + 1;
+                let b = a + compact[a..].find(']').unwrap_or(0);
+                compact[a..b]
+                    .split('"')
+                    .enumerate()
+                    .filter(|(i, _)| i % 2 == 1)
+                    .map(|(_, v)| v.to_string())
+                    .collect()
             })
             .unwrap_or_default();
         out.insert(
-            name.trim().to_string(),
+            name.to_string(),
             PathDep {
                 dir: dir.join(path),
-                optional: rest.contains("optional = true"),
-                default_features: !rest.contains("default-features = false"),
+                optional: compact.contains("optional=true"),
+                default_features: !compact.contains("default-features=false"),
                 features,
             },
         );
     }
-    out
+    Ok(out)
 }
 
-/// The quoted value of `key = "…"` in an inline table.
+/// The quoted value of `key="…"` in a whitespace-free inline table.
 fn field<'a>(table: &'a str, key: &str) -> Option<&'a str> {
-    let at = table.find(&format!("{key} = \""))? + key.len() + 4;
+    let at = [format!("{{{key}=\""), format!(",{key}=\"")]
+        .iter()
+        .find_map(|k| table.find(k.as_str()).map(|i| i + k.len()))?;
     let end = table[at..].find('"')?;
     Some(&table[at..at + end])
 }
@@ -442,4 +495,77 @@ fn the_dependency_reader_reads_neo_inits_deps() {
             .features,
         vec!["inter".to_string(), "plex-mono".to_string()]
     );
+}
+
+/// Item 2's fixtures: each form the reader can't classify fails, and the
+/// forms it reads give the right dependency.
+#[test]
+fn the_dependency_reader_fails_closed() {
+    let dir = Path::new("/x/crate");
+    let refused = [
+        (
+            "a dependency table",
+            "[dependencies.libneo]\npath = \"../libneo\"\n",
+        ),
+        (
+            "a multi-line inline table",
+            "[dependencies]\nlibneo = { path = \"../libneo\",\n  features = [\"neo-test\"] }\n",
+        ),
+        (
+            "workspace = true",
+            "[dependencies]\nlibneo = { workspace = true }\n",
+        ),
+        ("a dotted key", "[dependencies]\nlibneo.workspace = true\n"),
+        (
+            "a dotted path key",
+            "[dependencies]\nlibneo.path = \"../libneo\"\n",
+        ),
+        (
+            "a target-specific table",
+            "[target.'cfg(target_os = \"none\")'.dependencies]\nlibneo = { path = \"../libneo\" }\n",
+        ),
+        (
+            "a target-specific dependency table",
+            "[target.x86_64-unknown-none.dependencies.libneo]\npath = \"../libneo\"\n",
+        ),
+        ("a stray line", "[dependencies]\nlibneo\n"),
+    ];
+    for (what, text) in refused {
+        assert!(
+            path_deps(text, dir).is_err(),
+            "{what} must fail the reader, not drop the dependency"
+        );
+    }
+
+    let read = path_deps(
+        "[package]\nname = \"c\"\n\n[dependencies]\n\
+         libneo = { path = \"../libneo\" }\n\
+         tight={path=\"../tight\",features=[\"a\",\"b\"],optional=true}\n\
+         spaced = { version = \"1\", path = \"../spaced\", default-features = false }\n\
+         registry = \"1.0\"\n\
+         registry-table = { version = \"1\", features = [\"x\"] }\n\n\
+         [dev-dependencies]\nfixture = { path = \"../fixture\", features = [\"neo-test\"] }\n\
+         [build-dependencies]\ncc = { path = \"../cc\" }\n",
+        dir,
+    )
+    .expect("the one-line forms read");
+    assert_eq!(
+        read.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["libneo", "spaced", "tight"]
+    );
+    let tight = &read["tight"];
+    assert!(tight.optional && tight.default_features);
+    assert_eq!(tight.features, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(tight.dir, dir.join("../tight"));
+    let spaced = &read["spaced"];
+    assert!(!spaced.optional && !spaced.default_features && spaced.features.is_empty());
+}
+
+/// Every manifest the product walk reaches reads under the fail-closed
+/// reader (it panics otherwise), from every member.
+#[test]
+fn every_reached_manifest_reads() {
+    for member in ["neo-init", "neo-worker", "neo-shell", "neo-arthur"] {
+        let _ = reach(&userland(member), &[]);
+    }
 }
