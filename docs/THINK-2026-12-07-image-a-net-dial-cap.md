@@ -10,7 +10,8 @@ Source references are to `origin/main` @ `147b6fcc`.
 - Adding `net-dial-cap` to `PRODUCT_IMAGE_KERNEL_FEATURES` compiles the ambient syscalls out of image A. Every network
   syscall then needs a capability that only `init` holds.
 - Nothing that ships uses the network from user space, so nothing stops working.
-- The kernel `.text` cost is §5's measurement: __TEXT_DELTA__.
+- **The kernel gets smaller:** `.text` falls by 608 B (§5). The ambient code that goes is bigger than the capability
+  path that comes in.
 
 ## 1. What image A's kernel does today
 
@@ -90,11 +91,14 @@ Measured locally on `origin/main` @ `0c296051`, building image A's kernel the wa
 
 | Build | `.text` (bytes) | Δ vs image A |
 |---|---|---|
-| image A as shipped | __BASE__ | — |
-| + `net-dial-cap` | __NDC__ | __D1__ |
-| + `net-dial-cap` + `net-dial-public-only` | __NDCPO__ | __D2__ |
+| image A as shipped | 1,612,293 | — |
+| + `net-dial-cap` | 1,611,685 | **−608** |
+| + `net-dial-cap` + `net-dial-public-only` | 1,616,997 | +4,704 |
 
-The ceiling is 1,633,221 B (`tools/size-budget.toml`), and CI measured image A at 1,600,453 B when it was set.
+The ceiling is 1,633,221 B (`tools/size-budget.toml`). CI measured image A at 1,600,453 B when it was set, and
+main has grown since (this local build of `0c296051` is 1,612,293 B, 20,928 B under the ceiling).
+- **`net-dial-cap` alone fits with room to spare:** it removes 608 B, and needs no ceiling change.
+- **The other lane that is over the ceiling** is unaffected, or helped by the 608 B.
 
 **Caveats:**
 - These are local numbers. CI's runner may differ by a few hundred bytes, and the CI run on the PR is the measure of
@@ -114,9 +118,8 @@ The ceiling is 1,633,221 B (`tools/size-budget.toml`), and CI measured image A a
 4. A host test (`tools/xtask`, beside 33553-33694) asserting `PRODUCT_IMAGE_KERNEL_FEATURES` contains
    `net-dial-cap`, so it can't be dropped silently.
 
-**If the size budget is exceeded:** raise the ceiling in the same PR with the reason (L7.2). The growth is the
-capability-gated network path, which pays for itself: it removes ambient network access from every process in the
-shipped image.
+**The size budget:** `net-dial-cap` alone shrinks `.text` (§5), so no ceiling change. If `net-dial-public-only` is
+added later, its 4,704 B is that slice's to justify.
 
 **What a reviewer checks:**
 - §2's claim that nothing shipped calls a network syscall: a search of every user-space caller of `SYS_SOCKET_*`,
