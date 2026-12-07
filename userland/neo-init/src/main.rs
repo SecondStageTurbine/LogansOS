@@ -11933,6 +11933,36 @@ mod audio_capture_tests {
         expect(65, sys_revoke(Handle(s)), 0)?;
         expect(66, state(s), EBADF)?;
         expect(67, sys_audio_read(s, &mut buf), EBADF)?;
+
+        // R3B: the 16 kHz mono client. Half a second, every sample the
+        // device's silence through the decimator; dropping it stops and
+        // closes the stream.
+        {
+            let mut mic = libneo::Capture16k::open(cap).map_err(|_| 70)?;
+            expect(71, mic.start(), 0)?;
+            let mut out = [1i16; 200];
+            let mut got = 0usize;
+            let mut spins = 0u64;
+            while got < 8_000 {
+                match mic.read(&mut out) {
+                    Ok(n) => {
+                        check(72, out[..n].iter().all(|&v| v == 0))?;
+                        got += n;
+                        spins = 0;
+                    }
+                    Err(e) => {
+                        expect(73, e, EAGAIN)?;
+                        spins += 1;
+                        check(74, spins < LIMIT)?;
+                        libneo::sys_sched_yield();
+                    }
+                }
+            }
+        }
+        // Dropped: the slot is free again.
+        let again = sys_audio_open(cap, &config(abi::DIRECTION_CAPTURE));
+        check(75, again >= 0)?;
+        expect(76, sys_revoke(Handle(again as u32)), 0)?;
         Ok(())
     }
 
@@ -11985,7 +12015,7 @@ mod audio_capture_tests {
                 say(if privacy {
                     "audio-capture-fixture: privacy refused=ok stop=ok revoke=ok\n"
                 } else {
-                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok\n"
+                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000\n"
                 });
                 0
             }
