@@ -34,7 +34,8 @@ pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
 /// USBLEGCTLSTS, at USBLEGSUP + 4: the SMI enables and status (trap E2: we
 /// write the enables to zero after the handoff).
 pub const LEGCTLSTS_OFFSET: u8 = 0x04;
-/// The byte of USBLEGSUP holding HC BIOS Owned (bit 16).
+/// The byte of USBLEGSUP holding HC BIOS Owned (bit 16). The two semaphores
+/// are adjacent bytes (EHCI 1.0 §2.1.7; §5.1).
 pub const LEGSUP_BIOS_BYTE: u8 = 2;
 /// The byte of USBLEGSUP holding HC OS Owned (bit 24).
 pub const LEGSUP_OS_BYTE: u8 = 3;
@@ -133,8 +134,17 @@ pub enum Handoff {
 /// The OS-owned semaphore is set with a byte write at USBLEGSUP + 3, so the
 /// BIOS-owned byte at + 2 is never written back: a whole-dword write echoed
 /// it, and a BIOS that released between our read and our write had it set
-/// again. If the BIOS doesn't let go within [`HANDOFF_TIMEOUT_MS`], its byte
-/// is cleared and the controller taken anyway, as every driver does.
+/// again (registers: EHCI 1.0 §2.1.7 USBLEGSUP, §2.1.8 USBLEGCTLSTS;
+/// protocol: §5.1).
+///
+/// If the BIOS doesn't let go within [`HANDOFF_TIMEOUT_MS`], its byte is
+/// cleared and the controller taken anyway. That is our policy, not the
+/// specification's: §5.1 has the OS set OS Owned and wait for BIOS Owned to
+/// clear, and leaves the wait to the OS. Drivers differ: NetBSD forces after
+/// a one-second timeout; FreeBSD reports the timeout and leaves BIOS Owned
+/// set. We force, keeping the previous code's behaviour, so a firmware that
+/// never answers can't leave the controller unusable; the log line says
+/// `released=false` when it happens.
 pub fn handoff(regs: &mut impl LegacyRegs, eecp: u8) -> Handoff {
     let at = match find_legacy_cap(eecp, |o| regs.read32(o)) {
         LegacyCap::At(at) => at,
