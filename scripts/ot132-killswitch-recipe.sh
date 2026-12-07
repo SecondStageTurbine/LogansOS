@@ -99,7 +99,9 @@ def elf(path):
             for o in range(0, len(data), 24):
                 r_off, r_info, r_add = struct.unpack_from('<QQq', data, o)
                 if r_info & 0xffffffff == 8:  # R_X86_64_RELATIVE
-                    relocs[r_off] = r_add
+                    # The addend is signed; a higher-half address reads
+                    # negative, so take it as the unsigned address it is.
+                    relocs[r_off] = r_add & 0xffffffffffffffff
     return secs, relocs
 
 def location_only(da, db, vma, rodata, rodata_vma, relocs):
@@ -140,6 +142,11 @@ _loc2 = struct.pack('<QQII', 0x1000, len(_ro), 12, 5)
 assert location_only(_loc, _loc2, 0x2000, _ro, 0x1000, {})[0]
 assert not location_only(_loc + struct.pack('<Q', 1), _loc + struct.pack('<Q', 2), 0x2000, _ro, 0x1000, {})[0]
 assert not location_only(struct.pack('<I', 1), struct.pack('<I', 2), 0x2000, _ro, 0x1000, {})[0]
+# A relocated (zero-stored) higher-half pointer resolves through its
+# RELATIVE addend.
+_hi = 0xffffffff80001000
+assert location_only(struct.pack('<QQII', 0, len(_ro), 10, 5), struct.pack('<QQII', 0, len(_ro), 11, 5),
+                     0xffffffff80002000, _ro, _hi, {0xffffffff80002000: _hi})[0]
 # A changed file pointer is not a line move.
 assert not location_only(_loc, struct.pack('<QQII', 0x1001, 7, 10, 5), 0x2000, _ro, 0x1000, {})[0]
 

@@ -594,6 +594,38 @@ fn spin_until_budget(mut check: impl FnMut() -> bool, budget: u64) -> bool {
 
 // --- Discovery + bring-up ------------------------------------------------------
 
+/// Without `vtd`: today's bind, unchanged (the kill-switch compares it
+/// byte for byte).
+#[cfg(not(feature = "vtd"))]
+pub fn init() {
+    #[cfg(not(feature = "xhci-silicon"))]
+    let Some(dev) = find_xhci() else {
+        crate::serial_println!("xhci: no controller (class 0x0C0330) — usb inactive");
+        return;
+    };
+    #[cfg(feature = "xhci-silicon")]
+    let Some(dev) = silicon::census_and_choose() else {
+        crate::serial_println!("xhci: no controller (class 0x0C0330) — usb inactive");
+        return;
+    };
+    // The fence precedes the feature (ADR-045): the arena must exist before
+    // any USB DMA structure does. A previously initialized arena is fine.
+    let _ = dma_arena::init(ARENA_PAGES);
+    if dma_arena::bounds().is_none() {
+        crate::serial_println!("xhci: dma arena unavailable — refusing unfenced bring-up");
+        return;
+    }
+    match bring_up(dev) {
+        Ok(()) => {}
+        Err(reason) => {
+            crate::serial_println!("xhci: bring-up failed: {}", reason);
+            crate::log::flush();
+        }
+    }
+}
+
+/// Under `vtd` (design §4.5 A).
+#[cfg(feature = "vtd")]
 pub fn init() {
     #[cfg(not(feature = "xhci-silicon"))]
     let chosen = find_xhci();
@@ -604,7 +636,6 @@ pub fn init() {
     // turns bus mastering back on, whether or not one was chosen and before
     // any exit below. One that failed its quiesce keeps identity (and its
     // RMRRs).
-    #[cfg(feature = "vtd")]
     block_unbound(chosen);
     let Some(dev) = chosen else {
         crate::serial_println!("xhci: no controller (class 0x0C0330) — usb inactive");
@@ -612,22 +643,22 @@ pub fn init() {
     };
     // Design §4.5 A: the failure guard is armed before any exit, so the
     // arena and BAR exits run it too (relay 724 F8).
-    #[cfg(feature = "vtd")]
     let Some(mut guard) = vtd_bind::arm(dev) else {
         return;
     };
     // The fence precedes the feature (ADR-045): the arena must exist before
     // any USB DMA structure does. A previously initialized arena is fine.
     let _ = dma_arena::init(ARENA_PAGES);
-    // Gate seam (vtd_xhci_arena_fail): the arena is unavailable.
-    let arena = dma_arena::bounds().filter(|_| !cfg!(feature = "neo-test-vtd-xhci-arena-fail"));
-    if arena.is_none() {
+    // Gate seam (vtd_xhci_arena_fail): the arena is unavailable. Kept out
+    // of every other build, so a vtd-off kernel's code is unchanged.
+    #[cfg(not(feature = "neo-test-vtd-xhci-arena-fail"))]
+    let arena_missing = dma_arena::bounds().is_none();
+    #[cfg(feature = "neo-test-vtd-xhci-arena-fail")]
+    let arena_missing = true;
+    if arena_missing {
         crate::serial_println!("xhci: dma arena unavailable — refusing unfenced bring-up");
         return;
     }
-    #[cfg(not(feature = "vtd"))]
-    let brought = bring_up(dev);
-    #[cfg(feature = "vtd")]
     let brought = bring_up(dev, &mut guard);
     match brought {
         Ok(()) => {}
@@ -818,7 +849,8 @@ fn bring_up(
 
     // Gate seam (vtd_xhci_bind_fail): a failure after the grant, with the
     // rings handed to the controller, still halted.
-    if cfg!(feature = "neo-test-vtd-xhci-bind-fail") {
+    #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
+    if inject_bind_failure() {
         return Err("injected failure after the grant");
     }
 
@@ -830,7 +862,8 @@ fn bring_up(
     }
     // Gate seam (vtd_xhci_bind_fail_running): a failure with the controller
     // running; the guard must halt it.
-    if cfg!(feature = "neo-test-vtd-xhci-bind-fail-running") {
+    #[cfg(feature = "neo-test-vtd-xhci-bind-fail-running")]
+    if inject_bind_failure() {
         return Err("injected failure with the controller running");
     }
 
@@ -2783,6 +2816,16 @@ pub fn test_point_erst_at(phys: u64) -> bool {
         return false;
     }
     mmio_write64(VirtAddr::new(rt), RT_ERSTBA0, phys);
+    true
+}
+
+/// Gate seam (vtd_xhci_bind_fail*): the injected failure, as a call so the
+/// code after it isn't unreachable in those builds.
+#[cfg(any(
+    feature = "neo-test-vtd-xhci-bind-fail",
+    feature = "neo-test-vtd-xhci-bind-fail-running"
+))]
+fn inject_bind_failure() -> bool {
     true
 }
 
