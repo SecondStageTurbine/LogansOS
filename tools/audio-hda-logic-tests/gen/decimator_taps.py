@@ -55,9 +55,9 @@ if __name__ == "__main__":
     for i in range(0, N, 9):
         print("    " + ", ".join(str(v) for v in q[i:i + 9]) + ",")
     print("];")
-    pb = max(abs(response_db(q, f)) for f in range(0, 6001, 50))
-    sb = max(response_db(q, f) for f in range(10000, 24001, 50))
+    pb = max(abs(response_db(q, f)) for f in range(0, 6001, 10))
+    sb = max(response_db(q, f) for f in range(10000, 24001, 10))
     print("passband max |dB| 0..6 kHz: %.3f" % pb)
-    print("stopband max dB 10..24 kHz: %.1f" % sb)
+    print("stopband max dB 10..24 kHz: %.2f" % sb)
     for f in (1000, 3000, 6000, 7000, 8000, 9000, 10000, 12000, 15000):
         print("  %5d Hz: %7.2f dB" % (f, response_db(q, f)))
