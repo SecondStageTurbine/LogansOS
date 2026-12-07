@@ -45,6 +45,8 @@ mod policy {
         (Class::Paravirtual, [Identity, Physical, Refuse]),
         (Class::Storage, [Identity, Physical, Refuse]),
         (Class::Display, [Identity, Physical, AsFirmware]),
+        // Relay 724 (a): new GPU work, only in the graphics domain.
+        (Class::Gpu, [Fence, Refuse, Refuse]),
         (Class::Audio, [Fence, ArenaOnly, Refuse]),
         (Class::Unclaimed, [AsFirmware, AsFirmware, Refuse]),
     ];

@@ -162,8 +162,10 @@ pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State, reason
 #[cfg(feature = "vtd")]
 pub fn refuses_all_dma() -> Option<&'static str> {
     use crate::drivers::vtd_policy_logic::{Action, Class, action};
+    // Relay 724 (c): an undecided state is the refusing column too, so the
+    // sweep runs on it (no local exception to the table).
     let s = state();
-    (s != Isolation::Unknown && action(s, Class::Storage) == Action::Refuse).then(|| s.name())
+    (action(s, Class::Storage) == Action::Refuse).then(|| s.name())
 }
 
 /// OT-132 §6: before block init, on a state that refuses every DMA driver,

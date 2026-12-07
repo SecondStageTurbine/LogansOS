@@ -1340,6 +1340,8 @@ const SCENARIO: &str = "usb_ehci_iommu";
 const SCENARIO: &str = "usb_ehci_vtd";
 #[cfg(feature = "neo-test-usb-ehci-vtd-nofence")]
 const SCENARIO: &str = "usb_ehci_vtd_nofence";
+#[cfg(feature = "neo-test-usb-ehci-vtd-five")]
+const SCENARIO: &str = "usb_ehci_vtd_five";
 #[cfg(feature = "neo-test-vtd-usb-fence")]
 const SCENARIO: &str = "vtd_usb_fence";
 #[cfg(feature = "neo-test-vtd-invalidate-timeout")]
@@ -2071,6 +2073,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-ehci-iommu",
     feature = "neo-test-usb-ehci-vtd",
     feature = "neo-test-usb-ehci-vtd-nofence",
+    feature = "neo-test-usb-ehci-vtd-five",
     feature = "neo-test-vtd-usb-fence",
     feature = "neo-test-vtd-invalidate-timeout",
     feature = "neo-test-vtd-invalidate-timeout-qi",
@@ -6339,6 +6342,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-usb-ehci-vtd-nofence"
     ))]
     run_usb_ehci_vtd();
+
+    #[cfg(feature = "neo-test-usb-ehci-vtd-five")]
+    run_usb_ehci_vtd_five();
 
     #[cfg(feature = "neo-test-vtd-usb-fence")]
     run_vtd_usb_fence();
@@ -51491,6 +51497,48 @@ fn run_usb_ehci_iommu() -> ! {
 /// - (c2): its async schedule pointed outside the arena faults, from its own
 ///   sid, at an out-of-arena address. The `_nofence` twin skips the fence
 ///   call and must see no fault: the negative control.
+/// Relay 724 F6, `usb_ehci_vtd_five`: five EHCIs with bus mastering on
+/// (the seam). Every one has bus mastering read back off and HCHalted read
+/// back, before VT-d's first write; the fifth, past the driver's cap, ends
+/// in the blocked domain with bus mastering 0.
+#[cfg(feature = "neo-test-usb-ehci-vtd-five")]
+fn run_usb_ehci_vtd_five() -> ! {
+    use crate::drivers::{iommu, pci, usb::ehci};
+    let early = ehci::early_quiesce();
+    for q in &early {
+        serial_println!("USB_EHCI_FIVE early {:?}", q);
+    }
+    let all_ok = early.len() == 5
+        && early
+            .iter()
+            .all(|q| q.bme_off && q.halted == Some(true) && q.before_vtd);
+    let ehcis: alloc::vec::Vec<_> = pci::enumerate_all()
+        .into_iter()
+        .filter(|d| d.class_code == 0x0c && d.subclass == 0x03 && d.prog_if == 0x20)
+        .collect();
+    let Some(fifth) = ehcis.get(4).copied() else {
+        fail("reason=ehci_five_missing");
+    };
+    let (b, d, f) = fifth.bdf();
+    let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
+    let domain = iommu::context_domain(sid);
+    let bme = pci::command(fifth) & 0x4 != 0;
+    serial_println!(
+        "USB_EHCI_FIVE controllers={} early_ok={} fifth={:02x}:{:02x}.{} domain={:?} bme={}",
+        ehcis.len(),
+        all_ok,
+        b,
+        d,
+        f,
+        domain,
+        bme
+    );
+    if !all_ok || ehcis.len() != 5 || domain != Some(4) || bme {
+        fail("reason=ehci_five_not_quiesced_early");
+    }
+    pass("usb_ehci_vtd_five=ok early=5 halted=5 fifth=blocked");
+}
+
 #[cfg(any(
     feature = "neo-test-usb-ehci-vtd",
     feature = "neo-test-usb-ehci-vtd-nofence"

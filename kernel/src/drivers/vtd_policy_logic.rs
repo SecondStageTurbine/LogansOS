@@ -36,8 +36,12 @@ pub enum Class {
     Storage,
     /// HD Audio.
     Audio,
-    /// The iGPU's GOP scanout.
+    /// The iGPU's GOP scanout (we neither start nor stop it).
     Display,
+    /// New GPU work on the iGPU (`accel-intel`): only in the graphics
+    /// domain, so only on `Remapping` (relay 724 (a)). Not from `classify`
+    /// (it is the same function as `Display`); the accelerator names it.
+    Gpu,
     /// A function no driver here binds: every class but the few
     /// [`classify`] names or knows to be non-DMA (an NPU, ISH/HECI,
     /// Thunderbolt, another NIC or storage class; relay 725 N1).
@@ -120,7 +124,9 @@ pub const fn action(state: Isolation, class: Class) -> Action {
     }
     match state {
         Isolation::Remapping => match class {
-            Class::UsbBound | Class::Rtl8125 { .. } | Class::Wifi | Class::Audio => Action::Fence,
+            Class::UsbBound | Class::Rtl8125 { .. } | Class::Wifi | Class::Audio | Class::Gpu => {
+                Action::Fence
+            }
             Class::UsbUnbound => Action::Blocked,
             Class::Paravirtual | Class::Storage | Class::Display => Action::Identity,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,
@@ -129,7 +135,7 @@ pub const fn action(state: Isolation, class: Class) -> Action {
         Isolation::NoIommu | Isolation::NotDriven => match class {
             Class::UsbBound | Class::Wifi | Class::Audio => Action::ArenaOnly,
             Class::Rtl8125 { opt_in: true } => Action::ArenaOnly,
-            Class::Rtl8125 { opt_in: false } => Action::Refuse,
+            Class::Rtl8125 { opt_in: false } | Class::Gpu => Action::Refuse,
             Class::UsbUnbound => Action::Halted,
             Class::Paravirtual | Class::Storage | Class::Display => Action::Physical,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,

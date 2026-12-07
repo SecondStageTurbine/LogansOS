@@ -157,7 +157,17 @@ pub fn quiesce_all() {
         }
     }
     // Relay 706 F6: EHCI's E11 quiesce runs here, before VT-d, not from
-    // `usb::init` after it.
+    // `usb::init` after it. Gate seam (usb_ehci_vtd_five): firmware left
+    // bus mastering on every EHCI.
+    #[cfg(feature = "neo-test-usb-ehci-vtd-five")]
+    for d in pci::enumerate_all() {
+        if d.class_code == CLASS_SERIAL_BUS && d.subclass == SUBCLASS_USB && d.prog_if == 0x20 {
+            pci::write_command_dword(
+                d,
+                pci::command(d) | logic::CMD_MEMORY | logic::CMD_BUS_MASTER,
+            );
+        }
+    }
     #[cfg(feature = "usb-ehci")]
     super::ehci::defer_early();
     let partial: Vec<_> = OUTCOMES

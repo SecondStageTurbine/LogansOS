@@ -379,29 +379,35 @@ fn admit_remapped(_dev: Device) -> Result<Admitted, Refusal> {
 /// unreadable tables, or a state not yet decided, refuse.
 fn admit(dev: Device) -> Result<Admitted, Refusal> {
     use crate::drivers::dma_isolation_logic::Isolation;
-    // OT-132 §6, from the table: the refusal comes from it; the reason
-    // names the state.
+    // OT-132 §6 (relay 724 (a)): the mode is the table's action; the state
+    // only names which arena-only notice, or which refusal.
     #[cfg(feature = "vtd")]
-    {
+    let mode = {
         use crate::drivers::vtd_policy_logic::{Action, Class, action};
         let state = crate::drivers::dma_isolation::state();
-        if action(state, Class::Audio) == Action::Refuse {
-            return Err(match state {
-                Isolation::Unreadable => Refusal::FirmwareTablesUnreadable,
-                Isolation::Unknown => Refusal::IsolationUnknown,
-                _ => Refusal::NotInitialised,
-            });
+        match action(state, Class::Audio) {
+            Action::Fence => None,
+            Action::ArenaOnly => Some(if state == Isolation::NoIommu {
+                DmaMode::ArenaOnlyNoIommu
+            } else {
+                DmaMode::ArenaOnlyNotDriven
+            }),
+            _ => {
+                return Err(match state {
+                    Isolation::Unreadable => Refusal::FirmwareTablesUnreadable,
+                    Isolation::Unknown => Refusal::IsolationUnknown,
+                    _ => Refusal::NotInitialised,
+                });
+            }
         }
-    }
+    };
+    #[cfg(not(feature = "vtd"))]
     let mode = match crate::drivers::dma_isolation::state() {
         Isolation::Unreadable => return Err(Refusal::FirmwareTablesUnreadable),
         Isolation::Unknown => return Err(Refusal::IsolationUnknown),
         Isolation::Remapping => None,
         Isolation::NoIommu => Some(DmaMode::ArenaOnlyNoIommu),
         Isolation::NotDriven => Some(DmaMode::ArenaOnlyNotDriven),
-        // OT-132: VT-d init failed with a unit not proven off.
-        #[cfg(feature = "vtd")]
-        Isolation::RemapFailed => return Err(Refusal::NotInitialised),
     };
     // The arena, if no earlier driver reserved it (a second init refuses,
     // which is fine). Not reserved for a machine we refuse outright.

@@ -381,6 +381,23 @@ pub fn probe_pci(dev: PciDevice) -> Result<(), ProbeError> {
     // can master the bus with unrestricted physical addresses is exactly what
     // I-14(c) forbids. Refusing here leaves the device decode-only and
     // unregistered, so no GPU-reachable allocation or submission can occur.
+    // OT-132 §6 (relay 724 (a)): new GPU work is the table's `Gpu` row; it
+    // may grant only where that row is `Fence`, and then only once the
+    // graphics domain is proven below.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    {
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let state = crate::drivers::dma_isolation::state();
+        let a = action(state, Class::Gpu);
+        if a != Action::Fence {
+            serial_println!(
+                "[ kernel ] accel-intel: {} (isolation={}); iGPU left decode-only",
+                a.line(),
+                state.name()
+            );
+            return Err(ProbeError::ContainmentNotArmed);
+        }
+    }
     if !crate::drivers::graphics_arena::containment_armed() {
         // DECISION 2026-08-01 condition 2: the cause must never be silent. One
         // line naming the matched device, that the graphics IOMMU domain could

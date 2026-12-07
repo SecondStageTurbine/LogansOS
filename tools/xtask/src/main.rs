@@ -8477,6 +8477,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 724 F6: five EHCIs, every one quiesced before VT-d.
+    TestScenario {
+        name: "usb_ehci_vtd_five",
+        feature: "neo-test-usb-ehci-vtd-five",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-132: the xHCI behind an IOMMU we drive: quiesced before VT-d,
     // fenced at bind, a stick read through it; then an out-of-arena DMA from
     // it (its event-ring segment table, which QEMU reads at once) must fault.
@@ -18961,6 +18969,7 @@ fn run_qemu_test_invocation(
         || audio_hda_scenario_uses_iommu(scenario.name)
         || scenario.name == "usb_ehci_vtd"
         || scenario.name == "usb_ehci_vtd_nofence"
+        || scenario.name == "usb_ehci_vtd_five"
         || scenario.name == "vtd_usb_fence"
         || OT132_CELLS.contains(&scenario.name)
     {
@@ -19317,6 +19326,12 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
+    if scenario.name == "usb_ehci_vtd_five" {
+        // Relay 724 F6: one past the EHCI driver's cap of four.
+        for i in 0..5 {
+            qemu.arg("-device").arg(format!("usb-ehci,id=ehcif{i}"));
+        }
+    }
     if scenario.name == "usb_ehci_vtd" || scenario.name == "usb_ehci_vtd_nofence" {
         // OT-123 E11: the ich9 shape, an EHCI at 00:1d.7 with three UHCI
         // companions at 00:1d.0-2 (trap E13), the stick on the EHCI.

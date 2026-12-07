@@ -374,7 +374,9 @@ fn keep(ctrl: usize, page: &Arc<DmaBuffer>) {
     CONTROLLERS.lock()[ctrl].keep.push(page.clone());
 }
 
-/// Every EHCI on the bus, up to the cap.
+/// Every EHCI on the bus. No cap: the driver binds at most
+/// `MAX_CONTROLLERS`, but the early safety quiesce covers them all (relay
+/// 724 F6).
 #[cfg(feature = "vtd")]
 fn find_all() -> Vec<PciDeviceId> {
     pci::enumerate_all()
@@ -384,8 +386,60 @@ fn find_all() -> Vec<PciDeviceId> {
                 && d.subclass == SUBCLASS_USB
                 && d.prog_if == PROGIF_EHCI
         })
-        .take(MAX_CONTROLLERS)
         .collect()
+}
+
+/// One EHCI's early quiesce (design §4.5 D), recorded before VT-d's first
+/// write: bus mastering read back off, the halt read back (`None`:
+/// unreadable), and the confirmed handoff `(released, smi_off)`.
+#[cfg(feature = "vtd")]
+#[derive(Clone, Copy, Debug)]
+pub struct EarlyQuiesce {
+    pub bdf: (u8, u8, u8),
+    pub bme_off: bool,
+    pub halted: Option<bool>,
+    pub handoff: Option<(bool, bool)>,
+    pub before_vtd: bool,
+}
+
+#[cfg(feature = "vtd")]
+static EARLY_QUIESCE: Mutex<Vec<EarlyQuiesce>> = Mutex::new(Vec::new());
+
+/// Gate read-back: every EHCI's early quiesce.
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub fn early_quiesce() -> Vec<EarlyQuiesce> {
+    EARLY_QUIESCE.lock().clone()
+}
+
+/// Q1–Q4 for an EHCI whose bus mastering E11 already cleared (§4.1: EHCI
+/// "follows the same shape"): map the BAR, the confirmed BIOS handoff with
+/// the SMI enables read back, interrupts off, then the schedules stopped and
+/// HCHalted read back from a readable USBSTS. Returns the halt evidence and
+/// the handoff.
+#[cfg(feature = "vtd")]
+fn quiesce_registers(dev: PciDeviceId) -> (Option<bool>, Option<(bool, bool)>) {
+    let Some(base) = pci::map_bar_region(dev, 0, 0, BAR_WINDOW) else {
+        return (None, None);
+    };
+    pci::enable_memory_decode(dev);
+    let cap = mmio_read32(base, logic::CAP_CAPLENGTH);
+    if cap == u32::MAX {
+        return (None, None);
+    }
+    let caplength = (cap & 0xff) as usize;
+    let hcc = logic::hcc_params(mmio_read32(base, logic::CAP_HCCPARAMS));
+    let h = legacy_handoff_confirmed(dev, hcc.eecp);
+    let op = base + caplength as u64;
+    mmio_write32(op, logic::OP_USBINTR, 0);
+    let mut regs = Mmio(op);
+    let _ = logic::stop(&mut regs);
+    let sts = mmio_read32(op, logic::OP_USBSTS);
+    let halted = if sts == u32::MAX {
+        None
+    } else {
+        Some(sts & logic::STS_HCH != 0)
+    };
+    (halted, Some((h.released, h.smi_off)))
 }
 
 /// Relay 706 F6: E11's bus-mastering-first quiesce, run in OT-132's early
@@ -575,16 +629,46 @@ fn defer(found: Vec<PciDeviceId>) {
                         kind.name()
                     );
                 }
+                // Relay 724 F6: Q1-Q4 too, before VT-d's first write.
+                let (halted, handoff) = quiesce_registers(dev);
+                EARLY_QUIESCE.lock().push(EarlyQuiesce {
+                    bdf: (b, d, f),
+                    bme_off: true,
+                    halted,
+                    handoff,
+                    before_vtd: crate::drivers::iommu::outcome().is_none(),
+                });
+                if halted != Some(true) {
+                    crate::serial_println!(
+                        "ehci: {:02x}:{:02x}.{} quiesce-failed:halt (halted={:?} handoff={:?}): never driven, identity, bme=0 sid={:#06x}",
+                        b,
+                        d,
+                        f,
+                        halted,
+                        handoff,
+                        source_id(dev)
+                    );
+                    REFUSED.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
                 crate::serial_println!(
-                    "ehci: {:02x}:{:02x}.{} deferred until VT-d: isolation=remapping bme=0 sid={:#06x}",
+                    "ehci: {:02x}:{:02x}.{} deferred until VT-d: isolation=remapping bme=0 halted=yes handoff={:?} sid={:#06x}",
                     b,
                     d,
                     f,
+                    handoff,
                     source_id(dev)
                 );
                 DEFERRED.lock().push(dev);
             }
             Err(refusal) => {
+                EARLY_QUIESCE.lock().push(EarlyQuiesce {
+                    bdf: (b, d, f),
+                    bme_off: false,
+                    halted: None,
+                    handoff: None,
+                    before_vtd: crate::drivers::iommu::outcome().is_none(),
+                });
                 let what = match refusal {
                     logic::QuiesceRefusal::EhciBmeStuck => "bme=stuck",
                     logic::QuiesceRefusal::CompanionBmeStuck(_) => "companion bme=stuck",
@@ -612,9 +696,30 @@ fn defer(found: Vec<PciDeviceId>) {
 #[cfg(feature = "vtd")]
 pub fn init_after_iommu() {
     use crate::drivers::iommu;
-    let deferred: Vec<PciDeviceId> = core::mem::take(&mut *DEFERRED.lock());
+    let mut deferred: Vec<PciDeviceId> = core::mem::take(&mut *DEFERRED.lock());
     if deferred.is_empty() {
         return;
+    }
+    // Relay 724 F6: past the driver's cap, a quiesced controller is not
+    // driven; where the table blocks an unbound USB controller, it is
+    // blocked.
+    if deferred.len() > MAX_CONTROLLERS {
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let blocking =
+            action(crate::drivers::dma_isolation::state(), Class::UsbUnbound) == Action::Blocked;
+        for dev in deferred.split_off(MAX_CONTROLLERS) {
+            let (b, d, f) = dev.bdf();
+            let blocked = blocking && iommu::block_source_id(source_id(dev));
+            crate::serial_println!(
+                "ehci: {:02x}:{:02x}.{} beyond the driver's {} controllers: quiesced, not driven, blocked={} domain={}",
+                b,
+                d,
+                f,
+                MAX_CONTROLLERS,
+                blocked,
+                iommu::domain_name(iommu::context_domain(source_id(dev)))
+            );
+        }
     }
     let _ = dma_arena::init(ARENA_PAGES);
     let Some((base, len)) = dma_arena::bounds() else {

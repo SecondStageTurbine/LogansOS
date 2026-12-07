@@ -353,8 +353,11 @@ write, as §4.1 says, for **every** EHCI on the bus, not only the four the drive
 - the confirmed handoff: BIOS released, SMIs off, read back;
 - `USBCMD.RS` and `USBINTR` cleared, then `HCHalted` read back as readable and set.
 
-A controller that fails any step is quiesce-failed: never driven, and kept in identity. One beyond
-the driver's cap of four is quiesced and, on `Remapping`, blocked after VT-d.
+A controller whose bus mastering won't clear (UNCONTAINED) or whose halt isn't read back from a
+readable `USBSTS` is quiesce-failed: never driven, and kept in identity. The handoff result is read
+back and printed. Whether an unconfirmed handoff refuses the controller is still E12's rule: refused
+when an RMRR is scoped to it, taken anyway otherwise. A controller beyond the driver's cap of four is
+quiesced and, on `Remapping`, blocked after VT-d. Cell: `usb_ehci_vtd_five`.
 
 **E. Allocation under the VT-d state lock (relay 706 F9).** Nothing allocates while `STATE` is held:
 - the census enumerates PCI before it takes the lock;
