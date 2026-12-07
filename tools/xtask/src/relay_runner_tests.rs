@@ -361,7 +361,7 @@ fn the_free_space_floor() {
     let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
     let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("`{needle}`"));
     let floor = at("  if low_on_space; then\n    sleep \"$INTERVAL\"; continue");
-    assert!(floor < at("fetch -q origin main"));
+    assert!(floor < at("if git -C \"$REPO\" fetch -q origin main"));
     assert!(floor < at("echo $((tries + 1)) > \"$STATE/tries-$id\""));
     assert!(
         at("      clean_after_relay \"$coder\" \"$id\"") < at("      rmdir \"$lock\" 2>/dev/null")
