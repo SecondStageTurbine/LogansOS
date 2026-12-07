@@ -105,6 +105,11 @@ struct Zone {
     /// `free_heads[N]` is the head of the list of free blocks at order N.
     /// A block at order N spans 2^N pages = 2^(N+12) bytes.
     free_heads: [*mut FreeBlock; NUM_ORDERS],
+    /// OT-128 T0b (relay 778 F2): the pages on `free_heads`, kept by the three
+    /// list mutators below, so `SYS_MACHINE_REPORT` reads free memory in
+    /// constant time instead of walking the lists with interrupts off.
+    #[cfg(feature = "machine-report")]
+    free_count: u64,
     /// Base physical address of the buddy's managed range.
     /// Trimmed UP to MAX_ORDER alignment so buddy XOR arithmetic
     /// `(addr - base) ^ (1 << (N + FRAME_SHIFT))` works in
@@ -168,6 +173,8 @@ impl Zone {
 
         let mut buddy = Self {
             free_heads: [null_mut(); NUM_ORDERS],
+            #[cfg(feature = "machine-report")]
+            free_count: 0,
             base_phys: trimmed_base,
             start_phys: trimmed_base,
             end_phys: trimmed_end,
@@ -224,6 +231,10 @@ impl Zone {
             }
         }
         self.free_heads[order] = block_ptr;
+        #[cfg(feature = "machine-report")]
+        {
+            self.free_count += 1u64 << order;
+        }
     }
 
     /// Pop a block from the free list at `order`, or None if empty.
@@ -250,6 +261,10 @@ impl Zone {
                 (*head).debug_marker = 0;
             }
             self.free_heads[order] = (*head).next;
+        }
+        #[cfg(feature = "machine-report")]
+        {
+            self.free_count -= 1u64 << order;
         }
         let virt = x86_64::VirtAddr::from_ptr(head);
         let phys = virt.as_u64() - super::hhdm_offset();
@@ -278,6 +293,10 @@ impl Zone {
                     #[cfg(debug_assertions)]
                     {
                         (*target_ptr).debug_marker = 0;
+                    }
+                    #[cfg(feature = "machine-report")]
+                    {
+                        self.free_count -= 1u64 << order;
                     }
                     return true;
                 }
@@ -575,6 +594,8 @@ impl BuddyAllocator {
             .ok_or(AdmitError::NoSlot)?;
         let mut zone = Zone {
             free_heads: [null_mut(); NUM_ORDERS],
+            #[cfg(feature = "machine-report")]
+            free_count: 0,
             base_phys: zone_base(start, MAX_ORDER),
             start_phys: start,
             end_phys: end,
@@ -590,6 +611,19 @@ impl BuddyAllocator {
         let pages = span.pages();
         ADMITTED_PAGES.fetch_add(pages, Ordering::AcqRel);
         Ok(pages)
+    }
+
+    /// OT-128 T0b (relay 778 F2): free pages in every zone, from the counts
+    /// the list mutators keep. Constant work: one read per zone (the primary
+    /// and at most `MAX_ADMITTED_ZONES` admitted), no list walk.
+    #[cfg(feature = "machine-report")]
+    pub fn free_pages_counted(&self) -> u64 {
+        self.admitted
+            .iter()
+            .flatten()
+            .fold(self.primary.free_count, |sum, z| {
+                sum.saturating_add(z.free_count)
+            })
     }
 
     /// Free pages per zone: the primary first, then each admitted slot
