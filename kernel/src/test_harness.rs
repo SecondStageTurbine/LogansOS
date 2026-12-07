@@ -934,8 +934,13 @@ const SCENARIO: &str = "smp_concurrent_reap_after_terminate";
 const SCENARIO: &str = "threaded_matmul_parity";
 #[cfg(feature = "neo-test-threaded-matmul-parity-grace-time")]
 const SCENARIO: &str = "threaded_matmul_parity_grace_time";
-#[cfg(feature = "neo-test-perf-probe")]
+#[cfg(all(
+    feature = "neo-test-perf-probe",
+    not(feature = "neo-test-perf-probe-grace-time")
+))]
 const SCENARIO: &str = "perf_probe";
+#[cfg(feature = "neo-test-perf-probe-grace-time")]
+const SCENARIO: &str = "perf_probe_grace_time";
 #[cfg(feature = "neo-test-usb-hid-mouse")]
 const SCENARIO: &str = "usb_hid_mouse";
 #[cfg(feature = "neo-test-usb-xhci-select")]
@@ -28325,7 +28330,11 @@ fn run_smp_per_cpu_scheduler_smoke() -> ! {
 #[cfg(feature = "neo-test-perf-probe")]
 fn run_perf_probe() -> ! {
     let s = crate::ai::perf_probe::summary();
-    let online = crate::arch::x86_64::smp::online_cpu_count();
+    // The admitted CPUs, counted as the probe counts them (relay 732 1b).
+    let me = crate::arch::x86_64::per_cpu::current_cpu_id();
+    let online = (0..crate::arch::x86_64::smp::online_cpu_count() as u32)
+        .filter(|&c| c == me || crate::arch::x86_64::per_cpu::tlb_shootdown_ready(c))
+        .count();
     serial_println!(
         "perf_probe summary done={} online={} identified={} ids={} bw_rows={} vnni_rows={} errors={}",
         s.done,
@@ -28386,9 +28395,43 @@ fn perf_probe_submission_legs(online: u32) -> (&'static str, &'static str) {
     let held = N - 1;
     let me = crate::arch::x86_64::per_cpu::current_cpu_id();
     let mut out = [0f32; N * PROBE_OUT_WORDS];
+    // With `matmul-steal-grace-time` (relay 732 1a): a fixed 1 GHz x 1 ms
+    // grace (1,000,000 cycles). The held slot's steal must be decided no
+    // earlier than the grace, and at fewer spins than the spin grace's count:
+    // spanning 2,000,000 spins in 1,000,000 cycles is impossible, while the
+    // spin grace decides at exactly that count. Spin counts, not cycles, so the
+    // check doesn't depend on how fast a spin is on the runner (CP-80).
+    #[cfg(feature = "neo-test-perf-probe-grace-time")]
+    let grace = {
+        crate::ai::par_matmul::set_grace_for_test(1_000_000_000, 1_000);
+        crate::ai::par_matmul::reset_steal_decisions_for_test();
+        let Some(g) = crate::ai::par_matmul::steal_grace_cycles() else {
+            fail("reason=grace_override_not_applied");
+        };
+        g
+    };
     hold_slot_for_test(held);
     let run = run_probe_targeted(ProbeKernel::Identify, &targets, &mut out);
     hold_slot_for_test(0);
+    #[cfg(feature = "neo-test-perf-probe-grace-time")]
+    {
+        crate::ai::par_matmul::set_grace_for_test(0, 0);
+        let waited = crate::ai::par_matmul::min_steal_decision_cycles();
+        let (spins, spin_grace) = crate::ai::par_matmul::probe_steal_spins_for_test();
+        serial_println!(
+            "perf_probe grace grace_cycles={} steal_decided_at={} spins={} spin_grace={}",
+            grace,
+            waited,
+            spins,
+            spin_grace
+        );
+        if waited == u64::MAX || waited < grace {
+            fail("reason=stole_before_grace");
+        }
+        if spins >= spin_grace {
+            fail("reason=spin_grace_decided");
+        }
+    }
     let Ok(run) = run else {
         fail("reason=probe_steal_leg_refused");
     };
@@ -28406,6 +28449,22 @@ fn perf_probe_submission_legs(online: u32) -> (&'static str, &'static str) {
     for (u, &t) in targets.iter().enumerate().take(held) {
         if ran_on(u) != t {
             fail("reason=probe_steal_leg_other_unit_moved");
+        }
+    }
+    // The claim witness (relay 732 5c): every unit reached the captured phase,
+    // written by the CPU that ran it: the caller for the stolen unit.
+    for (u, &t) in targets.iter().enumerate() {
+        let w = crate::ai::par_matmul::probe_witness(u);
+        let want = if u == held { me } else { t };
+        if w & 0xff != crate::ai::par_matmul::WITNESS_CAPTURED || w >> 8 != want {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=probe_witness unit={} witness={:#x} want_cpu={}",
+                SCENARIO,
+                u,
+                w,
+                want
+            );
+            debug_exit(EXIT_FAILURE);
         }
     }
 

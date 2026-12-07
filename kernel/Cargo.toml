@@ -1945,6 +1945,13 @@ neo-test-threaded-matmul-parity = ["neo-test", "threaded-matmul", "par-elementwi
 # OT-128 C0: the measurement probe runs at boot; the scenario checks its counts
 # and xtask checks every `perf_probe` line's format. Needs -smp>=2.
 neo-test-perf-probe = ["neo-test", "arthur-perf-probe"]
+# OT-128 C0 (relay 732 1a): the same scenario with image A's
+# `matmul-steal-grace-time`. The targeted join's steal must come no earlier
+# than the calibrated grace (a 1 GHz x 1 ms override), at fewer spins than
+# the spin grace's count.
+neo-test-perf-probe-grace-time = ["neo-test-perf-probe", "matmul-steal-grace-time", "lapic-timer"]
+# Control: the targeted join uses the spin grace; must FAIL `spin_grace_decided`.
+neo-test-perf-probe-grace-time-control = ["neo-test-perf-probe-grace-time"]
 # Lever 2, test only: the attention fork threshold drops to 1, so every cached
 # decode step of a short-context forward scenario forks by q-head range. Run with
 # NEO_TEST_EXTRA_FEATURES=threaded-matmul,par-elementwise,neo-test-par-attention-every-step

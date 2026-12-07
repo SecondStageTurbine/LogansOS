@@ -6766,6 +6766,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-128 C0 (relay 732 1a): the probe with `matmul-steal-grace-time`; the
+    // targeted join's steal comes no earlier than the calibrated grace.
+    // Control: NEO_TEST_EXTRA_FEATURES=neo-test-perf-probe-grace-time-control
+    // must FAIL `spin_grace_decided`.
+    TestScenario {
+        name: "perf_probe_grace_time",
+        feature: "neo-test-perf-probe-grace-time",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // USB HID boot-protocol MOUSE (the GUI pointer). Boots with a real qemu-xhci +
     // usb-mouse (see the device gate): proves enumeration → claim → boot-protocol
     // bind, then injects hand-laid boot mouse reports through the bound driver's
@@ -19027,6 +19038,7 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "xsave_ymm_context_switch"
             // OT-128 C0: AVX and AVX-VNNI, so the probe's `vpdpbusd` path runs.
             | "perf_probe"
+            | "perf_probe_grace_time"
             | "xsave_ebx_understated"
             | "xsave_ap_policy"
             // CP-38: without AVX/XSAVE (qemu64) the xsave-fpu stub silently takes
@@ -26693,7 +26705,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "DW-1 must prove root+two text clients, WM-owned full-scene composition, focus isolation, direct-present refusal, INV-WM-1, stacking bytes, and focus atomicity",
         )?;
     }
-    if scenario.name == "perf_probe" {
+    if scenario.name == "perf_probe" || scenario.name == "perf_probe_grace_time" {
         let serial = fs::read_to_string(&observed.serial_log)
             .map_err(|e| format!("read serial log {}: {e}", observed.serial_log.display()))?;
         perf_probe_format::check(&serial).map_err(|e| {
