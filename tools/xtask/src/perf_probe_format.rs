@@ -33,7 +33,8 @@ const SHAPES: &[(&str, &[(&str, V)])] = &[
         "start",
         &[
             ("reported", V::Num),
-            ("admitted", V::Num),
+            ("admitted_at_start", V::Num),
+            ("admitted_cpus", V::Cpus),
             ("tsc_hz", V::Num),
             ("tsc_invariant", V::Bit),
             ("tsc_rate", V::Word),
@@ -122,6 +123,7 @@ const SHAPES: &[(&str, &[(&str, V)])] = &[
     ),
     ("", &[("error", V::Word)]),
     ("done", &[("errors", V::Num)]),
+    ("leg_targets", &[("cpus", V::Cpus), ("held", V::Num)]),
     ("legs", &[("steal", V::Word), ("busy", V::Word)]),
     (
         "grace",
@@ -136,7 +138,7 @@ const SHAPES: &[(&str, &[(&str, V)])] = &[
         "summary",
         &[
             ("done", V::Lit("true")),
-            ("online", V::Num),
+            ("admitted_at_start", V::Num),
             ("identified", V::Num),
             ("ids", V::Num),
             ("bw_rows", V::Num),

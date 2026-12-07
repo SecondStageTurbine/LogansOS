@@ -28330,13 +28330,16 @@ fn run_smp_per_cpu_scheduler_smoke() -> ! {
 #[cfg(feature = "neo-test-perf-probe")]
 fn run_perf_probe() -> ! {
     let s = crate::ai::perf_probe::summary();
-    // The admitted CPUs, counted as the probe counts them (relay 732 1b).
+    // The CPUs the probe admitted at its start (relay 749 1b). The readiness
+    // bits are a snapshot, not a census: an AP can set its bit after the probe
+    // read it, and shootdown quiesce withdraws and republishes it. So the
+    // scenario checks the recorded set itself and never recounts the bits:
+    // a late AP can't fail it, and a rejected id can't be submitted.
     let me = crate::arch::x86_64::per_cpu::current_cpu_id();
-    let online = (0..crate::arch::x86_64::smp::online_cpu_count() as u32)
-        .filter(|&c| c == me || crate::arch::x86_64::per_cpu::tlb_shootdown_ready(c))
-        .count();
+    let reported = crate::arch::x86_64::smp::online_cpu_count() as u32;
+    let admitted = &s.admitted[..s.online.min(crate::ai::perf_probe::MAX_CPUS)];
     serial_println!(
-        "perf_probe summary done={} online={} identified={} ids={} bw_rows={} vnni_rows={} errors={}",
+        "perf_probe summary done={} admitted_at_start={} identified={} ids={} bw_rows={} vnni_rows={} errors={}",
         s.done,
         s.online,
         s.identified,
@@ -28348,10 +28351,16 @@ fn run_perf_probe() -> ! {
     if !s.done {
         fail("reason=probe_not_done");
     }
-    if s.online != online {
+    // The recorded set: within the reported ids, ascending (so no duplicates),
+    // and holding the caller, which the probe always admits.
+    if admitted.len() != s.online
+        || admitted.iter().any(|&c| c >= reported)
+        || admitted.windows(2).any(|w| w[0] >= w[1])
+        || !admitted.contains(&me)
+    {
         fail("reason=probe_cpu_count");
     }
-    if online < 2 {
+    if admitted.len() < 2 {
         fail("reason=probe_needs_smp");
     }
     // Participation is reported, not gated (a TCG vCPU may be stolen from):
@@ -28369,32 +28378,50 @@ fn run_perf_probe() -> ! {
     if s.errors != 0 {
         fail("reason=probe_errors");
     }
-    let (steal, busy) = perf_probe_submission_legs(online as u32);
+    let (steal, busy) = perf_probe_submission_legs(admitted);
     serial_println!("perf_probe legs steal={} busy={}", steal, busy);
     pass("perf_probe=ok steal=ok busy=ok");
 }
 
 /// The targeted submission's two refusal/fallback paths, which a healthy boot
-/// never takes:
-/// - **steal:** with the last CPU's slot held (its AP won't claim), an identify
-///   over every CPU must finish with that unit stolen: it ran on the caller,
-///   the run counts one steal, and every other unit ran on its own CPU;
+/// never takes. Targets come from the probe's recorded start snapshot
+/// (`admitted`, relay 749 1b): the caller, then up to three other admitted
+/// CPUs, so a rejected or sparse id is never submitted.
+/// - **steal:** with the last target's slot held (its AP won't claim), an
+///   identify over the targets must finish with that unit stolen: it ran on
+///   the caller, the run counts one steal, and every other unit ran on its own
+///   CPU;
 /// - **busy:** with `PAR_BUSY` held as another job would hold it, a submission
 ///   is refused with `Busy`, and its output stays untouched (no inline run).
 #[cfg(feature = "neo-test-perf-probe")]
-fn perf_probe_submission_legs(online: u32) -> (&'static str, &'static str) {
+fn perf_probe_submission_legs(admitted: &[u32]) -> (&'static str, &'static str) {
     use crate::ai::par_matmul::{
         PROBE_OUT_WORDS, ProbeError, ProbeKernel, hold_busy_for_test, hold_slot_for_test,
         run_probe_targeted,
     };
-    const N: usize = 4;
-    if online < N as u32 {
-        fail("reason=probe_legs_need_4_cpus");
-    }
-    let targets: [u32; N] = [0, 1, 2, 3];
-    let held = N - 1;
+    const MAX: usize = 4;
     let me = crate::arch::x86_64::per_cpu::current_cpu_id();
-    let mut out = [0f32; N * PROBE_OUT_WORDS];
+    let mut picked = [me; MAX];
+    let mut n = 1;
+    for &c in admitted {
+        // CPU 0 never polls a slot (`ap_poll`), so it is only ever the caller.
+        if n < MAX && c != me && c != 0 {
+            picked[n] = c;
+            n += 1;
+        }
+    }
+    if n < 2 {
+        fail("reason=probe_legs_need_2_cpus");
+    }
+    let targets = &picked[..n];
+    let held = n - 1;
+    serial_println!(
+        "perf_probe leg_targets cpus={} held={}",
+        crate::ai::perf_probe::cpu_list(targets),
+        targets[held]
+    );
+    let mut out = [0f32; MAX * PROBE_OUT_WORDS];
+    let out = &mut out[..n * PROBE_OUT_WORDS];
     // With `matmul-steal-grace-time` (relay 732 1a): a fixed 1 GHz x 1 ms
     // grace (1,000,000 cycles). The held slot's steal must be decided no
     // earlier than the grace, and at fewer spins than the spin grace's count:
@@ -28410,8 +28437,9 @@ fn perf_probe_submission_legs(online: u32) -> (&'static str, &'static str) {
         };
         g
     };
-    hold_slot_for_test(held);
-    let run = run_probe_targeted(ProbeKernel::Identify, &targets, &mut out);
+    // The hold is keyed by CPU id (`ap_poll`), not by unit position.
+    hold_slot_for_test(targets[held] as usize);
+    let run = run_probe_targeted(ProbeKernel::Identify, targets, out);
     hold_slot_for_test(0);
     #[cfg(feature = "neo-test-perf-probe-grace-time")]
     {

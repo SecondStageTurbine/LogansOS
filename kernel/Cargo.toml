@@ -1952,6 +1952,12 @@ neo-test-perf-probe = ["neo-test", "arthur-perf-probe"]
 neo-test-perf-probe-grace-time = ["neo-test-perf-probe", "matmul-steal-grace-time", "lapic-timer"]
 # Control: the targeted join uses the spin grace; must FAIL `spin_grace_decided`.
 neo-test-perf-probe-grace-time-control = ["neo-test-perf-probe-grace-time"]
+# OT-128 C0 (relay 749 1b): the start snapshot leaves CPU 1 out, as a late or
+# rejected AP would be left out, while CPU 1 itself still polls. perf_probe with
+# NEO_TEST_EXTRA_FEATURES=neo-test-perf-probe-sparse must PASS with
+# admitted_cpus=0,2,3: the scenario compares against the recorded set and picks
+# its leg targets from it, never recounting the bits or submitting CPU 1.
+neo-test-perf-probe-sparse = ["neo-test-perf-probe"]
 # Lever 2, test only: the attention fork threshold drops to 1, so every cached
 # decode step of a short-context forward scenario forks by q-head range. Run with
 # NEO_TEST_EXTRA_FEATURES=threaded-matmul,par-elementwise,neo-test-par-attention-every-step
