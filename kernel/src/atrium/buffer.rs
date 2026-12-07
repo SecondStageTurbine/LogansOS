@@ -841,15 +841,19 @@ fn note_blit(cycles: u64, rows: u32) {
         );
     }
     match long {
-        LongLine::Line => crate::serial_println!(
-            "atrium present long mcycles={} rows={}",
-            cycles / 1_000_000,
-            rows
-        ),
-        LongLine::Capped => crate::serial_println!(
-            "atrium present long lines capped at {}; further long blits counted on the max line",
-            LONG_LINES
-        ),
+        LongLine::Line => {
+            crate::serial_println!(
+                "atrium present long mcycles={} rows={}",
+                cycles / 1_000_000,
+                rows
+            );
+        }
+        LongLine::Capped => {
+            crate::serial_println!(
+                "atrium present long lines capped at {}; further long blits counted on the max line",
+                LONG_LINES
+            );
+        }
         LongLine::Counted => {}
     }
     crate::log::leave_stage_only(stage_only);
