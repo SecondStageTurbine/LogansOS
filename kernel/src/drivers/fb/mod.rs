@@ -216,27 +216,38 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
 }
 
 // Every function in the kernel that stores to the framebuffer (OT-126 R3,
-// relay 741). The framebuffer's address leaves Limine only here (`init`,
-// which publishes it to the watchdog) and in `main.rs`'s one log line, so
-// these two files hold every store. `tools/audio-hda-logic-tests` walks the
-// whole kernel source and fails if a file outside them touches the address,
-// or if a storing function here or in `watchdog.rs` is not on this list.
-// The kinds: `keep` skips the microphone strip while the indicator is on;
-// `clip` is the helper that does the skipping; `strip` is the indicator
-// itself; `boot` runs before any capture can start.
+// relays 741 and 762). The framebuffer's address leaves Limine only here
+// (`init`, which publishes it to the watchdog) and in `main.rs`'s one log
+// line, so these two files hold every store. In a capture build the
+// writers store only through three primitives that decide the strip
+// themselves (`fill_row_keep`, `store_px`, `copy_span`, built on the
+// host-tested `indicator_logic::split_span` and `in_keep`); a caller can't
+// skip the check. The kinds:
+// - `store`: a primitive; it holds the build's raw stores;
+// - `keep`: a writer; in a capture build it has no raw store of its own;
+// - `logic`: the watchdog, whose raster (`watchdog_paint_logic`, host-tested)
+//   never stores in the strip's rectangle;
+// - `strip`: the indicator itself; `boot`: runs before any capture.
+// `tools/audio-hda-logic-tests` checks this list against the store sites of
+// the capture build (code under `cfg(not(feature = "audio-capture"))` is the
+// capture-off build, unchanged). A text scan: it catches a raw store in a
+// new function, a new file or a `keep` writer, not a primitive whose own
+// check is broken; the primitives' arithmetic has its own host tests.
 //
 // fb-store: drivers/fb/mod.rs | unsafe fn show_refusal( | boot
 // fb-store: drivers/fb/mod.rs | pub unsafe fn init( | boot
-// fb-store: drivers/fb/mod.rs | unsafe fn fill_row_keep( | clip
-// fb-store: drivers/fb/mod.rs | fn fill(&self, | keep
+// fb-store: drivers/fb/mod.rs | unsafe fn fill_row_keep( | store
+// fb-store: drivers/fb/mod.rs | unsafe fn store_px( | store
+// fb-store: drivers/fb/mod.rs | unsafe fn copy_span( | store
 // fb-store: drivers/fb/mod.rs | fn draw_mic( | strip
+// fb-store: drivers/fb/mod.rs | fn fill(&self, | keep
 // fb-store: drivers/fb/mod.rs | fn clear_screen( | keep
 // fb-store: drivers/fb/mod.rs | pub fn plot( | keep
 // fb-store: drivers/fb/mod.rs | pub fn fill_rect( | keep
 // fb-store: drivers/fb/mod.rs | fn scroll_up_pixels( | keep
 // fb-store: drivers/fb/mod.rs | pub fn blit_rgba( | keep
 // fb-store: drivers/fb/mod.rs | pub fn copy_row_px( | keep
-// fb-store: watchdog.rs | fn paint( | keep
+// fb-store: watchdog.rs | fn paint( | logic
 
 /// OT-126 R3 (Janus F3, relay 712): while the microphone indicator is on, the
 /// kernel owns its strip against every framebuffer writer, not only the
@@ -255,39 +266,65 @@ fn mic_keep(s: &FbState) -> Option<(usize, usize, usize, usize)> {
 }
 
 /// Fill row `yy`, columns `x..x_end` (inside the framebuffer), skipping the
-/// microphone strip's columns on the rows it occupies.
+/// microphone strip while the indicator is on. One of the three stores of a
+/// capture build (with [`store_px`] and [`copy_span`]): each decides the
+/// strip itself, so a caller can't skip the check (OT-126 R3, relay 762).
 ///
 /// # Safety
 /// `yy < s.height` and `x <= x_end <= s.width`.
 #[cfg(feature = "audio-capture")]
 unsafe fn fill_row_keep(s: &FbState, yy: usize, x: usize, x_end: usize, color: Color) {
-    // SAFETY: the caller keeps the row and columns inside the framebuffer.
-    unsafe {
-        let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
-        if let Some((mx, my, mw, mh)) = mic_keep(s)
-            && yy >= my
-            && yy < my + mh
-            && x < mx + mw
-            && x_end > mx
-        {
-            if x < mx {
-                slice::from_raw_parts_mut(row_ptr.add(x), mx - x).fill(color.0);
+    use crate::drivers::audio::indicator_logic::split_span;
+    for (a, b) in split_span(mic_keep(s), yy, x, x_end) {
+        if a < b {
+            // SAFETY: the caller keeps the row and columns inside the
+            // framebuffer; `split_span` returns sub-ranges of them.
+            unsafe {
+                let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
+                slice::from_raw_parts_mut(row_ptr.add(a), b - a).fill(color.0);
             }
-            let after = mx + mw;
-            if x_end > after {
-                slice::from_raw_parts_mut(row_ptr.add(after), x_end - after).fill(color.0);
-            }
-            return;
         }
-        slice::from_raw_parts_mut(row_ptr.add(x), x_end - x).fill(color.0);
     }
 }
 
-/// Whether pixel `(x, y)` is in the microphone strip while it is on.
+/// Store one pixel, unless it is in the microphone strip while the
+/// indicator is on.
+///
+/// # Safety
+/// `x < s.width` and `y < s.height`.
 #[cfg(feature = "audio-capture")]
 #[inline]
-fn in_mic_keep(keep: Option<(usize, usize, usize, usize)>, x: usize, y: usize) -> bool {
-    keep.is_some_and(|(mx, my, mw, mh)| x >= mx && x < mx + mw && y >= my && y < my + mh)
+unsafe fn store_px(s: &FbState, x: usize, y: usize, v: u32) {
+    if crate::drivers::audio::indicator_logic::in_keep(mic_keep(s), x, y) {
+        return;
+    }
+    // SAFETY: the caller keeps (x, y) inside the framebuffer.
+    unsafe {
+        let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+        *row_ptr.add(x) = v;
+    }
+}
+
+/// Copy row `src_y`, columns `0..width`, onto row `y`, skipping the
+/// microphone strip while the indicator is on (`ptr::copy`: the scroll's
+/// rows may overlap in memory).
+///
+/// # Safety
+/// `y < s.height` and `src_y < s.height`.
+#[cfg(feature = "audio-capture")]
+unsafe fn copy_span(s: &FbState, y: usize, src_y: usize) {
+    use crate::drivers::audio::indicator_logic::split_span;
+    for (a, b) in split_span(mic_keep(s), y, 0, s.width) {
+        if a < b {
+            // SAFETY: both rows are inside the framebuffer; `split_span`
+            // returns sub-ranges of `0..width`.
+            unsafe {
+                let dst = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                let src = (s.base.as_ptr() as *mut u8).add(src_y * s.pitch_bytes) as *const u32;
+                core::ptr::copy(src.add(a), dst.add(a), b - a);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "fb-progress-console")]
@@ -504,11 +541,13 @@ pub fn plot(x: usize, y: usize, color: Color) {
         if x >= s.width || y >= s.height {
             return;
         }
-        #[cfg(feature = "audio-capture")]
-        if in_mic_keep(mic_keep(s), x, y) {
-            return;
-        }
         // SAFETY: bounds checked above.
+        #[cfg(feature = "audio-capture")]
+        unsafe {
+            store_px(s, x, y, color.0)
+        };
+        // SAFETY: bounds checked above.
+        #[cfg(not(feature = "audio-capture"))]
         unsafe {
             let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
             *row_ptr.add(x) = color.0;
@@ -551,25 +590,17 @@ fn scroll_up_pixels(rows: usize, color: Color) {
         // SAFETY: both source and destination rows are clamped inside the
         // Limine-provided framebuffer. `copy` handles the overlapping row
         // ranges while scrolling toward lower addresses.
-        #[cfg(feature = "audio-capture")]
-        let keep = mic_keep(s);
         unsafe {
             for y in 0..s.height.saturating_sub(rows) {
-                let dst = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
-                let src =
-                    (s.base.as_ptr() as *mut u8).add((y + rows) * s.pitch_bytes) as *const u32;
-                // The microphone strip's rows keep the strip's columns.
                 #[cfg(feature = "audio-capture")]
-                if let Some((mx, my, mw, mh)) = keep
-                    && y >= my
-                    && y < my + mh
+                copy_span(s, y, y + rows);
+                #[cfg(not(feature = "audio-capture"))]
                 {
-                    core::ptr::copy(src, dst, mx);
-                    let after = (mx + mw).min(s.width);
-                    core::ptr::copy(src.add(after), dst.add(after), s.width - after);
-                    continue;
+                    let dst = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                    let src =
+                        (s.base.as_ptr() as *mut u8).add((y + rows) * s.pitch_bytes) as *const u32;
+                    core::ptr::copy(src, dst, s.width);
                 }
-                core::ptr::copy(src, dst, s.width);
             }
             for y in s.height.saturating_sub(rows)..s.height {
                 #[cfg(feature = "audio-capture")]
@@ -598,8 +629,6 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
     }
 
     if let Some(s) = FB.lock().as_ref() {
-        #[cfg(feature = "audio-capture")]
-        let keep = mic_keep(s);
         // SAFETY: destination coordinates are bounds-checked before every
         // write, and each row pointer is derived from Limine's valid
         // framebuffer base and pitch.
@@ -621,11 +650,6 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
                     if dst_x >= s.width {
                         continue;
                     }
-                    #[cfg(feature = "audio-capture")]
-                    if in_mic_keep(keep, dst_x, dst_y) {
-                        continue;
-                    }
-
                     let src_i = (src_y * w + src_x) * 4;
                     let r = rgba[src_i] as u32;
                     let g = rgba[src_i + 1] as u32;
@@ -638,7 +662,12 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
 
                     let dst = row_ptr.add(dst_x);
                     if a == 255 {
-                        *dst = Color::rgb(r as u8, g as u8, b as u8).0;
+                        #[cfg(feature = "audio-capture")]
+                        store_px(s, dst_x, dst_y, Color::rgb(r as u8, g as u8, b as u8).0);
+                        #[cfg(not(feature = "audio-capture"))]
+                        {
+                            *dst = Color::rgb(r as u8, g as u8, b as u8).0;
+                        }
                         continue;
                     }
 
@@ -651,7 +680,17 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
                     let out_g = (g * a + old_g * inv_a + 127) / 255;
                     let out_b = (b * a + old_b * inv_a + 127) / 255;
 
-                    *dst = Color::rgb(out_r as u8, out_g as u8, out_b as u8).0;
+                    #[cfg(feature = "audio-capture")]
+                    store_px(
+                        s,
+                        dst_x,
+                        dst_y,
+                        Color::rgb(out_r as u8, out_g as u8, out_b as u8).0,
+                    );
+                    #[cfg(not(feature = "audio-capture"))]
+                    {
+                        *dst = Color::rgb(out_r as u8, out_g as u8, out_b as u8).0;
+                    }
                 }
             }
         }
@@ -669,18 +708,25 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
 pub fn with_present<R>(f: impl FnOnce(Option<PresentTarget<'_>>) -> R) -> R {
     take_screen();
     let guard = FB.lock();
-    #[allow(clippy::let_and_return)]
-    let r = f(guard.as_ref().map(|s| PresentTarget { s }));
-    // OT-126 rung 3: the microphone indicator is drawn last, over the frame
-    // just copied, under the same lock, so no process's frame can leave it
-    // covered.
-    #[cfg(feature = "audio-capture")]
-    if crate::drivers::audio::indicator::is_on()
-        && let Some(s) = guard.as_ref()
+    // Without capture: exactly the expression it was (the kill-switch build
+    // must not change).
+    #[cfg(not(feature = "audio-capture"))]
     {
-        draw_mic(s, true);
+        f(guard.as_ref().map(|s| PresentTarget { s }))
     }
-    r
+    #[cfg(feature = "audio-capture")]
+    {
+        let r = f(guard.as_ref().map(|s| PresentTarget { s }));
+        // OT-126 rung 3: the microphone indicator is drawn last, over the frame
+        // just copied, under the same lock, so no process's frame can leave it
+        // covered.
+        if crate::drivers::audio::indicator::is_on()
+            && let Some(s) = guard.as_ref()
+        {
+            draw_mic(s, true);
+        }
+        r
+    }
 }
 
 /// Access token proving the framebuffer lock is held (constructed only by
@@ -711,27 +757,27 @@ impl PresentTarget<'_> {
         // OT-126 R3 (Janus, relay 741): while the microphone indicator is
         // on, a client frame never lands on its strip, not even until the
         // overlay after the batch redraws it.
-        #[cfg(feature = "audio-capture")]
-        let keep = mic_keep(self.s);
         // SAFETY: dst_y/dst_x bounds-checked above, `px` clipped to the row
         // remainder; the row pointer derives from Limine's valid base+pitch.
         // Source pixels are read as unaligned little-endian u32s (frame
         // chunks are 4-byte multiples but carry no alignment guarantee).
         unsafe {
+            #[cfg(not(feature = "audio-capture"))]
             let row_ptr =
                 (self.s.base.as_ptr() as *mut u8).add(dst_y * self.s.pitch_bytes) as *mut u32;
             for i in 0..px {
-                #[cfg(feature = "audio-capture")]
-                if in_mic_keep(keep, dst_x + i, dst_y) {
-                    continue;
-                }
                 let v = u32::from_le_bytes([
                     src[i * 4],
                     src[i * 4 + 1],
                     src[i * 4 + 2],
                     src[i * 4 + 3],
                 ]);
-                *row_ptr.add(dst_x + i) = v;
+                #[cfg(feature = "audio-capture")]
+                store_px(self.s, dst_x + i, dst_y, v);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    *row_ptr.add(dst_x + i) = v;
+                }
             }
         }
     }

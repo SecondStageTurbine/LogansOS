@@ -42,6 +42,17 @@ mod codec_logic;
 #[path = "../../../kernel/src/drivers/audio/indicator_logic.rs"]
 mod indicator_logic;
 
+// The kernel's path to it, for `watchdog_paint_logic`.
+mod drivers {
+    pub mod audio {
+        pub(crate) use crate::indicator_logic;
+    }
+}
+
+// OT-126 R3 (relay 762): the freeze watchdog's raster.
+#[path = "../../../kernel/src/watchdog_paint_logic.rs"]
+mod watchdog_paint_logic;
+
 /// The playback fixture's tables, which the capture measures correlate
 /// against (`crate::audio_fixture` in the file below).
 #[allow(dead_code)]

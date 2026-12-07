@@ -486,11 +486,14 @@ fn input_counters() -> (u64, u64, u64) {
     (irqs, kbd, mouse)
 }
 
+#[cfg(not(feature = "audio-capture"))]
 const FG: u32 = 0x00ff_ff00; // yellow
+#[cfg(not(feature = "audio-capture"))]
 const BG: u32 = 0x0000_0000;
 
 /// Draw the lines in the bottom-left corner, glyph by glyph, straight into
 /// the framebuffer.
+#[cfg(not(feature = "audio-capture"))]
 fn paint(lines: &[&Line]) {
     let base = FB_BASE.load(Ordering::Acquire);
     let width = FB_WIDTH.load(Ordering::Relaxed);
@@ -507,15 +510,6 @@ fn paint(lines: &[&Line]) {
         return;
     }
     let top = height - block_h - 4;
-    // OT-126 R3 (Janus, relay 741): while the microphone indicator is on,
-    // its strip is the kernel's; this writer skips it like every fb
-    // primitive. `is_on` is a lock-free load (no lock is taken here).
-    #[cfg(feature = "audio-capture")]
-    let keep = if crate::drivers::audio::indicator::is_on() {
-        crate::drivers::audio::indicator_logic::strip(width, height)
-    } else {
-        None
-    };
     for (row, line) in lines.iter().enumerate() {
         let y0 = top + row * glyph_h;
         let columns = (width / glyph_w).min(line.len);
@@ -539,12 +533,6 @@ fn paint(lines: &[&Line]) {
                         let on = bits & (0x80 >> gx) != 0;
                         for sx in 0..scale {
                             let x = x0 + gx * scale + sx;
-                            #[cfg(feature = "audio-capture")]
-                            if keep.is_some_and(|(mx, my, mw, mh)| {
-                                x >= mx && x < mx + mw && y >= my && y < my + mh
-                            }) {
-                                continue;
-                            }
                             if x < width {
                                 unsafe {
                                     core::ptr::write_volatile(
@@ -559,4 +547,37 @@ fn paint(lines: &[&Line]) {
             }
         }
     }
+}
+
+/// With capture: the same raster (`watchdog_paint_logic`), never storing
+/// inside the microphone strip's rectangle, whether the indicator is on or
+/// not (OT-126 R3, relay 762: a fixed rectangle has no state to race).
+#[cfg(feature = "audio-capture")]
+fn paint(lines: &[&Line]) {
+    let base = FB_BASE.load(Ordering::Acquire);
+    let width = FB_WIDTH.load(Ordering::Relaxed);
+    let height = FB_HEIGHT.load(Ordering::Relaxed);
+    let pitch = FB_PITCH.load(Ordering::Relaxed);
+    if base == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let mut rows: [(&[u8], usize); 8] = [(&[], 0); 8];
+    let n = lines.len().min(rows.len());
+    for (slot, line) in rows.iter_mut().zip(lines) {
+        *slot = (&line.buf[..], line.len);
+    }
+    crate::watchdog_paint_logic::paint(
+        width,
+        height,
+        &rows[..n],
+        &|b| *crate::drivers::fb::font::glyph(b as char),
+        crate::watchdog_paint_logic::keep(width, height),
+        // SAFETY: the raster stores only at `x < width`, `y < height`, so
+        // the address is inside Limine's framebuffer (base + y * pitch +
+        // x * 4), mapped for the kernel's life. Racing the compositor costs
+        // only pixels, and never the strip's.
+        &mut |x, y, v| unsafe {
+            core::ptr::write_volatile((base + y * pitch + x * 4) as *mut u32, v)
+        },
+    );
 }

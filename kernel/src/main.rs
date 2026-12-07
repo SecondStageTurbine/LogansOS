@@ -136,6 +136,8 @@ mod test_harness;
 mod user_fault_logic;
 #[cfg(feature = "freeze-watchdog")]
 mod watchdog;
+#[cfg(all(feature = "freeze-watchdog", feature = "audio-capture"))]
+mod watchdog_paint_logic;
 #[cfg(feature = "freeze-watchdog")]
 mod watchdog_timeline_logic;
 

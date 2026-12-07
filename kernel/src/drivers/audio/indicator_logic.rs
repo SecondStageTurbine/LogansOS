@@ -175,3 +175,38 @@ pub fn ordering(events: &[u8]) -> Result<(), usize> {
         Ok(())
     }
 }
+
+/// A rectangle `(x, y, w, h)` kept from framebuffer writers.
+pub type Keep = Option<(usize, usize, usize, usize)>;
+
+/// Whether pixel `(x, y)` is inside `keep`.
+pub const fn in_keep(keep: Keep, x: usize, y: usize) -> bool {
+    match keep {
+        Some((kx, ky, kw, kh)) => x >= kx && x < kx + kw && y >= ky && y < ky + kh,
+        None => false,
+    }
+}
+
+/// The parts of row `y`, columns `x0..x1`, a writer may store to: the span
+/// minus `keep`, as at most two half-open ranges (an empty one is `(a, a)`).
+/// Every framebuffer span store in a capture build goes through this
+/// (OT-126 R3, relay 762).
+pub const fn split_span(keep: Keep, y: usize, x0: usize, x1: usize) -> [(usize, usize); 2] {
+    if x0 >= x1 {
+        return [(x0, x0), (x0, x0)];
+    }
+    let Some((kx, ky, kw, _kh)) = keep else {
+        return [(x0, x1), (x1, x1)];
+    };
+    if !in_keep(keep, kx, y) || x1 <= kx || x0 >= kx + kw {
+        return [(x0, x1), (x1, x1)];
+    }
+    let left = if x0 < kx { (x0, kx) } else { (x0, x0) };
+    let right = if x1 > kx + kw {
+        (kx + kw, x1)
+    } else {
+        (x1, x1)
+    };
+    let _ = ky;
+    [left, right]
+}
