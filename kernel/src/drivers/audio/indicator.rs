@@ -73,7 +73,7 @@ pub fn is_on() -> bool {
 
 /// On, and its latest request reached the screen: the strip's pixels were
 /// written and then read back from the framebuffer under its lock
-/// (`fb::mic_sync`). While it is on, every kernel framebuffer writer skips
+/// (`fb::mic_sync_checked`, in [`show`]). While it is on, every kernel framebuffer writer skips
 /// the strip, so nothing in the kernel takes those pixels away again.
 pub fn visible() -> bool {
     LAMP.lock().visible()
@@ -103,7 +103,9 @@ pub fn show() -> bool {
         ON.store(true, Ordering::Release);
         g
     };
-    let drawn = sync() == Some(true);
+    // The acknowledgement reads the strip back from the framebuffer.
+    let drawn =
+        screen_is_the_kernels() && crate::drivers::fb::mic_sync_checked(is_on) == Some(true);
     if drawn {
         LAMP.lock().drawn(generation);
         SHOWN_COUNT.fetch_add(1, Ordering::Relaxed);

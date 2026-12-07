@@ -12306,9 +12306,16 @@ mod audio_bringup {
             }
             match sys_audio_query(s, abi::QUERY_STATE) {
                 x if x == abi::State::Running as i64 => {}
-                x if x == abi::State::Xrun as i64 && restarts < RESTARTS_MAX => {
+                x if x == abi::State::Xrun as i64 => {
+                    // The last period can finish between the count above
+                    // and this state read: a drained stream reads XRUN with
+                    // every frame played and nothing left to start. Read
+                    // the count again before calling it a gap.
+                    if sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES) >= fixture::FRAMES as i64 {
+                        break;
+                    }
                     restarts += 1;
-                    if sys_audio_control(s, abi::ACTION_START) != 0 {
+                    if restarts > RESTARTS_MAX || sys_audio_control(s, abi::ACTION_START) != 0 {
                         let _ = sys_close(FileHandle(s));
                         return Err(19);
                     }

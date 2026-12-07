@@ -518,11 +518,8 @@ fn stage_period(ctrl: &Controller, slot: &mut CaptureSlot, p: usize) {
     let pushed = slot.staging.push(&period);
     debug_assert_eq!(pushed, period.len());
     // The stack copy held the period's samples too (Depak, check 4).
-    for b in period.iter_mut() {
-        // SAFETY: an in-bounds write to a local byte.
-        unsafe { core::ptr::write_volatile(b, 0) };
-    }
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    period.fill(0);
+    core::hint::black_box(&period);
 }
 
 // --- the public calls ------------------------------------------------------------------------
