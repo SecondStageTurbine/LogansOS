@@ -102,6 +102,12 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   local=X,Y` before Arthur's `DESKTOP arthur pointer ... local=X,Y`, but the two lines come from different processes
   and can print in either order under host load. Every pointer event present with only that order wrong is the
   flake: re-run the job once. Seat L is fixing the check (`claude/desktop-pointer-order-check`).
+- *More ordering races in scenario checks (Seat D's audit, `Plans/AUDIT-2026-12-07-cross-process-ordered-checks.md`):*
+  of 23 checks that order lines from two processes, 7 are races in 6 sequences, 14 are safe, 2 are held only by
+  timers. The worst is the shared yield-to-hold block (xtask 25463), used by desktop_idle_parks, desktop_idle_spins,
+  desktop_home_boot, desktop_icons_boot, desktop_pointer_boot and desktop_resize_boot, and the Lens block has the
+  same shape. Two (desktop_apps_arthur_yield_hang_boot, desktop_windows_arthur_hang_boot) type a key on an early
+  line and can lose it. Seat D is fixing them on Seat L's pattern (one sequence per process, tied by content).
 - *The stall, so far (Seat L):* a 14 s gap in guest TSC with one timer tick, seen only while the host was building;
   three traced runs without that load caught nothing. Working hypothesis: host load stalls QEMU (vCPU not scheduled,
   or the main loop blocked on disk). Runs under CPU-only and disk-only load are in progress.
