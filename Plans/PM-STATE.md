@@ -1,7 +1,58 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-05 04:30 UTC, `main` @ `782d3ae2` (+ docs).
+**Last updated:** 2026-12-07 00:15 UTC, `main` @ `4484d660a` (+ docs). The snapshot just below is current; sections
+further down that predate it are history where they disagree.
+
+## Snapshot 2026-12-07 00:15 UTC (read this before the older sections)
+
+**Landing mode is still in force** (J.c., 2026-12-05; rule under "How the PM works"). No new code PRs, no branch runs;
+seats do branch-only work and push at checkpoints. The PM lifts it when the queue is down to a few PRs or #158 lands.
+On 12-06 the PM forgot the rule after a context reset and told seven seats to open PRs and fire runs; it retracted
+before any started. Seat D had been idle *because* of the rule.
+
+**Landed 12-06:** #194, #195 (tick limit 30→40 ms, recorded as weakened), #178 (OT-133), #168 (EHCI E1), #196 (WM
+stack fix, `62fb5a160`), #172 (BE211 groundwork, `d99720b60`), #169 (EHCI E2, `e680e06bb`), #170 (EHCI E3,
+`4484d660a`, stacked on #169). #150 closed as superseded (Seat L).
+
+**Open PRs, in landing order:**
+- **#184–#188 + #134** (Seat M; all cleared, relays 533/534/536/542/543/449 plus the scrim relays 676/677): Seat M is
+  rebasing each and checking its head carries exactly the cleared content; then one shared batch run.
+- **#197** (A1b, Seat J; cleared at `44fa10ba0`, relay 682): its batch on main went red only with #172 present
+  (`desktop_windows_minimise_boot` hangs 4/4, run 47703428582; passes in 60 s on the pre-#172 branch). Seat J is
+  diagnosing; head now `e7dc39ec7`. A code change beyond the rebase needs a narrow re-check.
+- **#158** (Seat P, shared full batches; the landing-mode unlock): relay 659 FAIL item 3 (four-shard evidence has no
+  pre-reshard date check). Sent to Seat P 12-07.
+- **#193** (Seat P): review queued as relay 684. **#166**: Seat P dropping `tools/b9-property-pilot/` (relay 568's
+  last item). **#173** (docs-only runbook): PM to read and land. **#115** (orphaned since 11-13): Seat Q adopting,
+  branch-only rebase; it needs a cross-family review and a CP table.
+
+**Cleared branches waiting for landing mode to lift (part C below, still accurate):** plus Seat K's AMD rehearsal
+(`claude/ot123-amd-rehearsal` 86c89c7b6), Seat N's M1+GDN rebased (`claude/ot128-gdn-reserve` a0ae431f2, local QEMU
+4/4 PASS, body on `claude/ot128-m1-pr-body` 25d0d7848), Seat L's FB present step 1 (`claude/fb-present-irq-window`).
+
+**Seats now (all branch-only):** D N1 fetch shim; J #197 diagnosis; K the AMD x87 FXSAVE pointer leak (measured
+scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–#188 refresh, then I1 caps wiring
+(stacked on #185); N sparse KV; O audio rebases; P #158 fix, #166; Q #115 + next PQ rung; R OT-132 slice 3b (VT-d
+boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
+there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
+
+**Relays:** next number is **685**. Outstanding: 683 (re-queue of 637, never run), 684 (#193).
+
+**Lessons from 12-06 (standing):**
+- *Every relay names a RETURN file that doesn't exist on main.* Relay 659 reused relay 564's file name, so
+  `unbanked.sh` (which only checks the name is on main) never flagged it and #158 sat 15 h on an unread FAIL.
+  `unbanked.sh` now also flags a RETURN whose content differs from main's.
+- *A relay with no return branch after a few hours didn't run:* re-queue it under a new id (the runner runs each id
+  once).
+- *Track the queue from the board, not memory:* `scratchpad/board.sh` lists every open PR against its last
+  review-log line; branches with cleared reviews and no PR are listed by the branch audit (cleared, part C).
+- *Hold docs pushes to main while a stacked run is pending*; a push voids the stack.
+- *Publish-scan false positive:* USB/spec section numbers (four-part § references) read as IPv4. Check each hit, then land by
+  hand: ancestor check, push, comment (GitHub marks the PR merged).
+- *Full-alone PRs need a green full run on their own head before the batch.*
+- *An hourly check runs in the PM session (J.c., 2026-12-06):* board, idle seats, landing-mode lift condition.
+
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
