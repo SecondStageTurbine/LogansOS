@@ -139,6 +139,7 @@ mod tests {
         assert_eq!(Unsupported::Segment.name(), "segment");
         assert_eq!(Unsupported::FbAboveIdentity.name(), "fb-above-identity");
         assert_eq!(Unsupported::TooManyUnits.name(), "too-many-units");
+        assert_eq!(Unsupported::FbUnknown.name(), "fb-unknown");
     }
 
     const OFF: UnitReadback = UnitReadback {
@@ -247,6 +248,15 @@ mod tests {
         assert_eq!(
             outcome(TableClass::Dmar, u, &[OFF, OFF]),
             (State::NotDriven, Reason::Unsupported(Unsupported::Sagaw, 1))
+        );
+        // Relay 707 F12: no framebuffer response aborts before TE as well.
+        let fb = Init::Unsupported(Unsupported::FbUnknown, 0);
+        assert_eq!(
+            outcome(TableClass::Dmar, fb, &[OFF]),
+            (
+                State::NotDriven,
+                Reason::Unsupported(Unsupported::FbUnknown, 0)
+            )
         );
         assert_eq!(
             outcome(TableClass::Dmar, Init::Alloc, &[OFF]),
