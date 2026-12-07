@@ -64,6 +64,8 @@ pub mod audio_fixture;
 /// OT-126 rung 3: the bring-up step's capture measures (RMS and tone
 /// amplitudes; no samples printed).
 pub mod audio_measure;
+/// OT-126 R3B: capture's 48 kHz stereo to 16 kHz mono (pure, integer).
+pub mod audio_resample;
 /// L7.1: the `SYS_BOOT_TIMES` record and the boot-time lines, one source
 /// with the kernel's encoder.
 #[path = "../../../kernel/src/boot_time_logic.rs"]
@@ -1750,6 +1752,83 @@ pub fn sys_audio_read(stream: u32, buf: &mut [u8]) -> i64 {
             0,
             0,
         )
+    }
+}
+
+/// OT-126 R3B: a capture stream read as 16 kHz mono, the rate recognition
+/// and wake models take ([`audio_resample`]). Opened from a capture cap;
+/// stopped and closed on drop. Each [`Capture16k::read`] asks the kernel
+/// for no more frames than the caller's buffer can take after decimation,
+/// and clears its private copy of the samples before returning.
+pub struct Capture16k {
+    stream: u32,
+    dec: audio_resample::Decimator,
+}
+
+impl Capture16k {
+    /// Open a capture stream (48 kHz stereo S16LE, 480 x 4) from `cap`.
+    pub fn open(cap: u32) -> Result<Self, i64> {
+        let cfg = audio_abi::encode_config(
+            audio_abi::DIRECTION_CAPTURE,
+            audio_abi::Config {
+                rate_hz: audio_abi::SUPPORTED_RATE_HZ,
+                channels: audio_abi::SUPPORTED_CHANNELS,
+                period_frames: audio_abi::SUPPORTED_PERIOD_FRAMES,
+                period_count: audio_abi::SUPPORTED_PERIOD_COUNT,
+            },
+        );
+        let s = sys_audio_open(cap, &cfg);
+        if s < 0 {
+            return Err(s);
+        }
+        Ok(Self {
+            stream: s as u32,
+            dec: audio_resample::Decimator::new(),
+        })
+    }
+
+    /// The stream handle (for queries).
+    pub fn stream(&self) -> u32 {
+        self.stream
+    }
+
+    /// START, with fresh filter history.
+    pub fn start(&mut self) -> i64 {
+        self.dec.reset();
+        sys_audio_control(self.stream, audio_abi::ACTION_START)
+    }
+
+    pub fn stop(&mut self) -> i64 {
+        sys_audio_control(self.stream, audio_abi::ACTION_STOP)
+    }
+
+    /// Read up to one period and decimate it into `out`. `Ok(n)` samples
+    /// written (0 is possible: a read too short to complete a sample);
+    /// `Err(EAGAIN)` with nothing staged, or the read's errno.
+    pub fn read(&mut self, out: &mut [i16]) -> Result<usize, i64> {
+        let mut buf = [0u8; 1920];
+        let frames = self.dec.frames_fitting(out.len()).min(480);
+        let r = sys_audio_read(self.stream, &mut buf[..frames * 4]);
+        let res = if r < 0 {
+            Err(r)
+        } else {
+            let (n, dropped) = self.dec.process(&buf[..r as usize * 4], out);
+            debug_assert_eq!(dropped, 0);
+            Ok(n)
+        };
+        // The buffer held microphone samples.
+        for b in buf.iter_mut() {
+            // SAFETY: an in-bounds write; volatile so it isn't elided.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        res
+    }
+}
+
+impl Drop for Capture16k {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        let _ = sys_close(FileHandle(self.stream));
     }
 }
 
