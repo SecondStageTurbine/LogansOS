@@ -22,44 +22,87 @@ mod boot_identity_logic;
 mod present_logic;
 
 /// The present blit's row copy (lost keys, 2026-12-06): one byte copy per
-/// row writes exactly what the old per-pixel loop wrote, clipping included.
+/// row writes exactly what the old per-pixel loop wrote, at the row the
+/// framebuffer's pitch puts it, clipping included (Chad 692 item 2: the
+/// addressing is `present_logic::span`'s, which the kernel copies at).
 #[cfg(test)]
 mod present_row_tests {
-    use super::present_logic::{copy_row, row_copy_px};
+    use super::present_logic::{
+        Geometry, LONG_LINES, LongLine, copy_row, long_line, row_copy_px, span,
+    };
 
-    /// The old loop, as `PresentTarget::copy_row_px` had it, over a byte row:
-    /// each pixel rebuilt from its little-endian bytes and stored as a
-    /// little-endian `u32`.
-    fn old_copy(row: &mut [u8], width: usize, dst_x: usize, src: &[u8]) {
-        if dst_x >= width {
+    /// Chad 692 item 4: a boot prints at most 8 long-blit lines, then one cap
+    /// line, then counts the rest silently.
+    #[test]
+    fn long_blit_lines_are_capped() {
+        assert_eq!(LONG_LINES, 8);
+        let printed: Vec<LongLine> = (1..=20).map(long_line).collect();
+        assert!(printed[..8].iter().all(|l| *l == LongLine::Line));
+        assert_eq!(printed[8], LongLine::Capped);
+        assert!(printed[9..].iter().all(|l| *l == LongLine::Counted));
+        assert_eq!(long_line(u64::MAX), LongLine::Counted);
+    }
+
+    /// The Lenovo 80E3's panel: 1366 pixels wide, rows 1408 pixels (5632
+    /// bytes) apart (Linux: `efifb: mode is 1366x768x32, linelength=5632`).
+    /// Fewer rows than the panel's 768, for the test's size.
+    const PANEL: Geometry = Geometry {
+        width: 1366,
+        height: 6,
+        pitch_bytes: 5632,
+    };
+
+    /// The old loop, as `PresentTarget::copy_row_px` had it, over a whole
+    /// framebuffer's bytes: bounds checked, then each pixel rebuilt from its
+    /// little-endian bytes and stored as a little-endian `u32` at
+    /// `dst_y * pitch + (dst_x + i) * 4`.
+    fn old_copy(fb: &mut [u8], g: Geometry, dst_x: usize, dst_y: usize, src: &[u8]) {
+        if dst_y >= g.height || dst_x >= g.width {
             return;
         }
-        let px = (src.len() / 4).min(width - dst_x);
+        let px = (src.len() / 4).min(g.width - dst_x);
         for i in 0..px {
             let v =
                 u32::from_le_bytes([src[i * 4], src[i * 4 + 1], src[i * 4 + 2], src[i * 4 + 3]]);
-            row[(dst_x + i) * 4..(dst_x + i) * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            let at = dst_y * g.pitch_bytes + (dst_x + i) * 4;
+            fb[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
 
-    /// A row of `width` pixels whose bytes count up from `seed`.
-    fn row_of(width: usize, seed: u8) -> Vec<u8> {
-        (0..width * 4).map(|i| seed.wrapping_add(i as u8)).collect()
+    /// A framebuffer of `g`'s shape whose bytes count up from `seed`, padding
+    /// included.
+    fn fb_of(g: Geometry, seed: u8) -> Vec<u8> {
+        (0..g.height * g.pitch_bytes)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
     }
 
     #[test]
-    fn a_hand_laid_row() {
-        // Width 3, two source pixels at pixel 1: bytes 4..12 take them,
-        // pixel 0 is untouched.
-        let mut row = [0xEE; 12];
+    fn a_hand_laid_span_on_the_panel() {
+        // Row 2, pixel 3: 2 * 5632 + 3 * 4 = 11276, two whole pixels.
+        assert_eq!(span(PANEL, 3, 2, 8), Some((11_276, 2)));
+        // The row's first pixel is at 2 * 5632, never 2 * 1366 * 4 = 10928
+        // (width for pitch) nor 1 * 5632 or 3 * 5632 (a row off).
+        assert_eq!(span(PANEL, 0, 2, 4), Some((11_264, 1)));
+        // The last pixel of the last row.
+        assert_eq!(span(PANEL, 1365, 5, 4), Some((5 * 5632 + 1365 * 4, 1)));
+    }
+
+    #[test]
+    fn the_bytes_land_on_the_right_row_and_nowhere_else() {
         let src = [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD];
-        assert_eq!(copy_row(&mut row, 3, 1, &src), 2);
-        assert_eq!(
-            row,
-            [
-                0xEE, 0xEE, 0xEE, 0xEE, 0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD
-            ]
-        );
+        let before = fb_of(PANEL, 0x40);
+        let mut fb = before.clone();
+        assert_eq!(copy_row(&mut fb, PANEL, 3, 2, &src), 2);
+        let at = 2 * 5632 + 3 * 4;
+        assert_eq!(&fb[at..at + 8], &src);
+        // Every other byte is unchanged: the row above and below, this row's
+        // other pixels, and every row's padding (bytes 5464..5632).
+        for (i, (new, old)) in fb.iter().zip(&before).enumerate() {
+            if !(at..at + 8).contains(&i) {
+                assert_eq!(new, old, "byte {i} changed");
+            }
+        }
     }
 
     #[test]
@@ -72,20 +115,44 @@ mod present_row_tests {
         assert_eq!(row_copy_px(4, 0, 15), 3);
         assert_eq!(row_copy_px(4, 1, 3), 0);
         assert_eq!(row_copy_px(1920, 0, 1920 * 4), 1920);
+        // Off the screen below, and nothing whole to write.
+        assert_eq!(span(PANEL, 0, 6, 16), None);
+        assert_eq!(span(PANEL, 0, 0, 3), None);
+        assert_eq!(span(PANEL, 1366, 0, 16), None);
     }
 
     #[test]
-    fn every_offset_and_length_matches_the_old_loop() {
-        for width in [1usize, 2, 3, 7, 16, 33] {
-            for dst_x in 0..width + 2 {
-                for src_len in 0..(width * 4 + 9) {
-                    let src = row_of(src_len.div_ceil(4).max(1), 0x40);
-                    let src = &src[..src_len];
-                    let mut old = row_of(width, 0x90);
-                    let mut new = old.clone();
-                    old_copy(&mut old, width, dst_x, src);
-                    copy_row(&mut new, width, dst_x, src);
-                    assert_eq!(old, new, "width {width} dst_x {dst_x} src_len {src_len}");
+    fn every_row_offset_and_length_matches_the_old_loop() {
+        // The panel's pitch, a pitch equal to width * 4, and a small odd one.
+        let shapes = [
+            PANEL,
+            Geometry {
+                width: 7,
+                height: 4,
+                pitch_bytes: 28,
+            },
+            Geometry {
+                width: 5,
+                height: 3,
+                pitch_bytes: 36,
+            },
+        ];
+        for g in shapes {
+            let widths = [0, 1, 2, g.width.saturating_sub(1), g.width, g.width + 1];
+            for dst_y in 0..g.height + 2 {
+                for &dst_x in &widths {
+                    for src_len in [0, 3, 4, 7, 8, 12, g.width * 4, g.width * 4 + 5] {
+                        let src: Vec<u8> = (0..src_len).map(|i| 0xA0 ^ i as u8).collect();
+                        let mut old = fb_of(g, 0x90);
+                        let mut new = old.clone();
+                        old_copy(&mut old, g, dst_x, dst_y, &src);
+                        copy_row(&mut new, g, dst_x, dst_y, &src);
+                        assert!(
+                            old == new,
+                            "pitch {} dst_x {dst_x} dst_y {dst_y} src_len {src_len}",
+                            g.pitch_bytes
+                        );
+                    }
                 }
             }
         }

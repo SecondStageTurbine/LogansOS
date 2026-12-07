@@ -807,29 +807,50 @@ static BLIT_MAX_CYCLES: AtomicU64 = AtomicU64::new(0);
 /// 2026-12-06).
 pub const BLIT_LONG_CYCLES: u64 = 100_000_000;
 
+/// Blits past [`BLIT_LONG_CYCLES`] so far.
+static BLIT_LONG_COUNT: AtomicU64 = AtomicU64::new(0);
+
 /// Record a blit's length (`rows` damaged rows), after the framebuffer lock
-/// is released. Two lines, both staged (the caller is a syscall at IF=0,
-/// CP-71): each new longest blit, and every blit past [`BLIT_LONG_CYCLES`].
+/// is released. Lines, all staged (the caller is a syscall at IF=0, CP-71):
+/// - each new longest blit, with how many were long so far
+///   (`atrium present max kcycles=N rows=R long=L`): unbounded only in that
+///   each one is longer than every one before;
+/// - each blit past [`BLIT_LONG_CYCLES`], for the first
+///   `present_logic::LONG_LINES` of a boot (`atrium present long mcycles=N
+///   rows=R`);
+/// - once, at the next long blit after those: `atrium present long lines
+///   capped at 8; further long blits counted on the max line`.
 fn note_blit(cycles: u64, rows: u32) {
+    use crate::drivers::fb::present_logic::{LONG_LINES, LongLine, long_line};
     let longest = BLIT_MAX_CYCLES.fetch_max(cycles, Ordering::Relaxed) < cycles;
-    let long = cycles > BLIT_LONG_CYCLES;
-    if !longest && !long {
+    let long = if cycles > BLIT_LONG_CYCLES {
+        long_line(BLIT_LONG_COUNT.fetch_add(1, Ordering::Relaxed) + 1)
+    } else {
+        LongLine::Counted
+    };
+    if !longest && long == LongLine::Counted {
         return;
     }
     let stage_only = crate::log::enter_stage_only();
     if longest {
         crate::serial_println!(
-            "atrium present max kcycles={} rows={}",
+            "atrium present max kcycles={} rows={} long={}",
             cycles / 1_000,
-            rows
+            rows,
+            BLIT_LONG_COUNT.load(Ordering::Relaxed)
         );
     }
-    if long {
-        crate::serial_println!(
+    match long {
+        LongLine::Line => crate::serial_println!(
             "atrium present long mcycles={} rows={}",
             cycles / 1_000_000,
             rows
-        );
+        ),
+        LongLine::Capped => crate::serial_println!(
+            "atrium present long lines capped at {}; further long blits counted on the max line",
+            LONG_LINES
+        ),
+        LongLine::Counted => {}
     }
     crate::log::leave_stage_only(stage_only);
 }

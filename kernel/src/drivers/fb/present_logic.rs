@@ -20,15 +20,76 @@ pub fn row_copy_px(width: usize, dst_x: usize, src_len: usize) -> usize {
     (src_len / 4).min(width - dst_x)
 }
 
-/// The row copy over a byte row of `width` pixels: `src`'s first
-/// [`row_copy_px`] pixels land at pixel `dst_x`. Returns the pixels written.
-/// `row` must be at least `width * 4` bytes.
-pub fn copy_row(row: &mut [u8], width: usize, dst_x: usize, src: &[u8]) -> usize {
-    let px = row_copy_px(width, dst_x, src.len());
-    if px == 0 {
-        return 0;
+/// The framebuffer's geometry: what a row copy is clipped to and addressed by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub width: usize,
+    pub height: usize,
+    /// Bytes from one row's start to the next's. At least `width * 4`, and
+    /// often more (the Lenovo 80E3's 1366-pixel rows are 5632 bytes apart,
+    /// not 5464).
+    pub pitch_bytes: usize,
+}
+
+/// Where a row copy of `src_len` bytes to pixel (`dst_x`, `dst_y`) lands:
+/// its byte offset from the framebuffer's base, and the whole pixels it
+/// writes. `None` when nothing is written (the pixel is off the screen, or
+/// the source holds no whole pixel). The kernel copies exactly this span, so
+/// the host KAT covers its addressing, not only its clipping.
+pub fn span(
+    geometry: Geometry,
+    dst_x: usize,
+    dst_y: usize,
+    src_len: usize,
+) -> Option<(usize, usize)> {
+    if dst_y >= geometry.height {
+        return None;
     }
-    let at = dst_x * 4;
-    row[at..at + px * 4].copy_from_slice(&src[..px * 4]);
+    let px = row_copy_px(geometry.width, dst_x, src_len);
+    if px == 0 {
+        return None;
+    }
+    Some((dst_y * geometry.pitch_bytes + dst_x * 4, px))
+}
+
+/// The row copy over a whole framebuffer's bytes (`fb`, at least
+/// `height * pitch_bytes` long): the host model of `PresentTarget::copy_row_px`,
+/// through the same [`span`]. Returns the pixels written.
+pub fn copy_row(
+    fb: &mut [u8],
+    geometry: Geometry,
+    dst_x: usize,
+    dst_y: usize,
+    src: &[u8],
+) -> usize {
+    let Some((at, px)) = span(geometry, dst_x, dst_y, src.len()) else {
+        return 0;
+    };
+    fb[at..at + px * 4].copy_from_slice(&src[..px * 4]);
     px
+}
+
+/// The long-blit lines a boot prints, at most (Chad 692 item 4): repeated
+/// slow presents must not flood the log.
+pub const LONG_LINES: u64 = 8;
+
+/// What the `n`th long blit of a boot (from 1) prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongLine {
+    /// Its own `atrium present long` line.
+    Line,
+    /// The one line saying the cap is reached.
+    Capped,
+    /// Nothing: it is only counted (on the max line).
+    Counted,
+}
+
+pub fn long_line(n: u64) -> LongLine {
+    if n <= LONG_LINES {
+        LongLine::Line
+    } else if n == LONG_LINES + 1 {
+        LongLine::Capped
+    } else {
+        LongLine::Counted
+    }
 }

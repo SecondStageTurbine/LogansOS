@@ -510,9 +510,9 @@ impl PresentTarget<'_> {
         if dst_y >= self.s.height || dst_x >= self.s.width {
             return;
         }
-        let px = present_logic::row_copy_px(self.s.width, dst_x, src.len());
         // Kill-switch: the per-pixel loop, as before.
         if cfg!(feature = "fb-present-legacy") {
+            let px = present_logic::row_copy_px(self.s.width, dst_x, src.len());
             // SAFETY: dst_y/dst_x bounds-checked above, `px` clipped to the
             // row remainder; the row pointer derives from Limine's valid
             // base+pitch. Source pixels are read as unaligned little-endian
@@ -534,14 +534,24 @@ impl PresentTarget<'_> {
             return;
         }
         // One byte copy per row ([`present_logic`]: on little-endian x86-64
-        // it writes the bytes the per-pixel loop wrote).
-        // SAFETY: as above: `dst_x + px <= width`, so the `px * 4` bytes from
-        // pixel `dst_x` stay inside row `dst_y` (pitch >= width * 4), and
+        // it writes the bytes the per-pixel loop wrote), at the offset
+        // `present_logic::span` computes (the host KAT's function).
+        let geometry = present_logic::Geometry {
+            width: self.s.width,
+            height: self.s.height,
+            pitch_bytes: self.s.pitch_bytes,
+        };
+        let Some((at, px)) = present_logic::span(geometry, dst_x, dst_y, src.len()) else {
+            return;
+        };
+        // SAFETY: `span` keeps `dst_y < height` and `dst_x + px <= width`, so
+        // the `px * 4` bytes at `at = dst_y * pitch + dst_x * 4` stay inside
+        // row `dst_y` (pitch >= width * 4) of the Limine framebuffer, and
         // `px * 4 <= src.len()`. The source is a client buffer's frame and the
         // destination the framebuffer: they never overlap.
         unsafe {
-            let row = (self.s.base.as_ptr() as *mut u8).add(dst_y * self.s.pitch_bytes);
-            core::ptr::copy_nonoverlapping(src.as_ptr(), row.add(dst_x * 4), px * 4);
+            let fb = self.s.base.as_ptr() as *mut u8;
+            core::ptr::copy_nonoverlapping(src.as_ptr(), fb.add(at), px * 4);
         }
     }
 }
