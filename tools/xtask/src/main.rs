@@ -3305,6 +3305,7 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_grants_owed"
         | "login_grants_view"
         | "login_grants_revoke"
+        | "login_grants_revoke_done"
         | "login_grants_revoke_crash_new"
         | "login_grants_revoke_crash_unlinked"
         | "login_grants_revoke_crash_renamed"
@@ -4953,6 +4954,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_UNLINKED_SCENARIO,
         feature: "neo-test-grants-revoke-crash-unlinked",
         user_feature: Some("grants-revoke-crash-unlinked"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Janus 754 item 4: two revokes refused at the cap leave two pending
+        // marks; Arthur's DONE takes the cap, and must clear both marks and
+        // log both grants revoked.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_DONE_SCENARIO,
+        feature: "neo-test-grants-revoke-done",
+        user_feature: Some("grants-revoke-test"),
         ignored: false,
         limine_kaslr: None,
     },

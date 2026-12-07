@@ -341,6 +341,19 @@ pub(super) fn replace_whole(dir: &str, name: &str, bytes: &[u8]) -> bool {
     // (`fs/neofs/inode.rs`, `fsync_regular`). Until this fsync returns, a
     // power cut can bring the old record back, so the replace holds only
     // once it does.
+    // Boot test (`login_grants_revoke`, Depak 755): the first post-rename
+    // fsync is reported failed (the rename stays in the cache, undrained).
+    #[cfg(all(
+        feature = "grants-revoke-test",
+        not(feature = "grants-revoke-crash-test")
+    ))]
+    {
+        static FAILED_ONCE: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if ok && !FAILED_ONCE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            return fail(b"fsync", -5);
+        }
+    }
     ok && {
         let path = alloc::format!("{dir}/{name}");
         match sys_open(&path, OPEN_ROOT_TEMPORARY, FileRights::READ) {

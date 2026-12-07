@@ -109,10 +109,18 @@ Arthur's DONE revokes it first, nothing is left to do, and the record already ha
 
 **Pending is per cap and grant (Janus 735 item 4).** One cap can be lent from two grants' entries (a read cap within
 both a read and a write entry). A single pending slot let a second refused revoke overwrite the first, so the first's
-retry found neither an entry nor a mark and the cap stayed lent untracked. The marks are now a table of (cap, grant
-rights), eight entries. A revoke finding the table full refuses before touching the record. When the cap's revoke
+retry found neither an entry nor a mark and the cap stayed lent untracked. The marks are now a table of (cap, path,
+grant rights), eight entries. A revoke finding the table full refuses before touching the record. When the cap's revoke
 finally succeeds, every mark on that cap is cleared, and each other grant is logged `GrantRevoked` with its own
 action (`grant revoked pending`).
+
+**One place clears the marks (Janus 754 item 4).** The lock, Arthur's DONE and the session's end revoke a lent cap
+too, and they first left its marks behind, so stale marks piled up until the table was full for good and every
+later revoke was refused (`pending-full`). Every revoke of a lent cap now goes through `revoke_lent_cap`: the hand
+revoke, `on_lock`, `done`, `Session::revoke_lent`, and the lock's second-line revoke. On success it clears the cap's
+marks and logs each owed grant, so no mark outlives its cap, and a later cap given the same handle number can't
+inherit one. `login_grants_revoke_done` runs it: two refused revokes leave two marks, Arthur's DONE takes the cap,
+and both grants are logged revoked.
 
 **Evidence:**
 - `login_grants_revoke`, on a record with a standing read and a standing write of todo.txt: the write row's revoke,
@@ -141,6 +149,38 @@ action (`grant revoked pending`).
   a revoke that takes, which matches the panel's "Couldn't be taken back. Try again."
 - Host tests: `revoke::grant_action`, and the F2 history case (`a_revoke_names_the_grant_not_the_cap_lent`).
 - action-log-core's hand-laid oracle for `GrantRevoked` and `Done` with `DONE_REVOKED`.
+
+**The record step never trusts the cache, and a mark never skips it (Depak 755, PM).**
+- Step 1 holds only when `login::replace_whole` itself returns true, with its post-rename fsync drained. The
+  read-back is a second check, never a substitute. `login_grants_revoke` injects a failed post-rename fsync on the
+  first try: it is `Failed`, the cap is kept and marked owed, and no `Revoked` line appears.
+- When the record read now already lacks the entry (a retry after a failure that touched the cache), step 1 still
+  runs: it drains the volume (`drain_record`, any regular-file fsync drains the mount) and reads back. `NotFound` is
+  answered only after that drain, so "already gone" is said only of an absence that is on the disk. The serial says
+  which happened: `grant removed from record` when this try's replace removed the entry, `grant absence drained`
+  when an earlier try's rename had and this try made it durable.
+- A pending mark names its grant in full (cap, path, rights) plus whether step 1 was durable. It only tells a retry
+  that this grant's cap is owed even though the record no longer names it. **Chosen:** the mark never lets a revoke
+  skip the record step, and the record is always rewritten (or drained) and verified. The alternative, where a mark
+  stands in for the record step, is exactly what let a stale mark on a reused handle number report a revoke whose
+  entry was still in the record. A mark is never trusted for durability, only for which cap to revoke.
+- Every successful revoke of a lent cap goes through `revoke_lent_cap`, which clears that cap's marks. A mark whose
+  step 1 wasn't durable is drained first and logged revoked only if the drain holds (otherwise `grant revoke
+  incomplete`, and the row's retry drains again).
+
+**Where a revoke can say a grant is gone, and what is durably true at that point:**
+1. `hand::revoke`, standing grant, `Revoked`: step 1 held (the replace returned true with its rename drained, or
+   the drain returned 0, and the read-back has no entry), and step 2 took every cap lent from the grant (the kernel
+   confirmed it), or none was lent. On disk: no entry. In the kernel: no cap.
+2. `hand::revoke`, this-request grant, `Revoked`: the kernel confirmed the cap's revoke. Nothing was in the record.
+3. `hand::revoke`, `NotFound`: the record durably lacks the entry (drained), and no cap is lent from it or owed to it.
+4. `revoke_lent_cap`, `grant revoked pending` (a `GrantRevoked` in NAL1, with no view answer): the kernel confirmed
+   the cap's revoke, and the mark's step 1 was durable, or a drain just returned 0.
+5. The record control (`arthur-actions-revoke-record-control`): test only, and it fails its scenario by design.
+
+In each case the grant can't lend again: the record durably lacks it, and the cap is gone. The NAL1 append is
+separate. `GrantRevoked` may itself be lost to a power cut before the log's next drain, and the history would then
+show the grant as active while the record has none: the safe direction.
 
 **Stated gaps.** Only things that can't keep a revoked grant lending (Depak 736 item 5):
 - A child's copy, a derived cap or a duplicate. The kernel's revoke walks every derivation edge across processes
