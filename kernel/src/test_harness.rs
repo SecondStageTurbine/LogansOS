@@ -1218,8 +1218,13 @@ const SCENARIO: &str = "usb_persist_second_stick";
 const SCENARIO: &str = "usb_persist_two_sticks";
 #[cfg(feature = "neo-test-usb-persist-flip-user")]
 const SCENARIO: &str = "usb_persist_flip_race_user";
-#[cfg(feature = "neo-test-usb-persist-flip-failure")]
+#[cfg(all(
+    feature = "neo-test-usb-persist-flip-failure",
+    not(feature = "neo-test-usb-persist-flip-throttle")
+))]
 const SCENARIO: &str = "usb_persist_flip_race_failure";
+#[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+const SCENARIO: &str = "usb_persist_flip_race_throttle";
 #[cfg(feature = "neo-test-usb-enumerate")]
 const SCENARIO: &str = "usb_enumerate";
 #[cfg(feature = "neo-test-usb-storm")]
@@ -18317,6 +18322,10 @@ fn run_usb_persist() -> ! {
     feature = "neo-test-usb-persist-flip-failure"
 ))]
 fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>, failure: bool) {
+    /// NeoFS's dirty-throttle threshold with `neofs-cache-evict`
+    /// (`cache.rs`, `DIRTY_THROTTLE_BLOCKS`); the serial line prints both.
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    const FLIP_THROTTLE_BLOCKS: u64 = 128;
     use crate::drivers::block::partition::flip_race as device;
     use crate::fs::neofs::admission_hold as hold;
     use crate::sched::kthread::{KthreadExitState, KthreadJoinResult};
@@ -18336,6 +18345,57 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
             .is_err()
         {
             fail("reason=usb_persist_flip_trigger");
+        }
+        // `usb_persist_flip_race_throttle`: fill the cache past the dirty
+        // threshold while the volume is still healthy, so the writers held
+        // below throttle when they go on, after the flip. Each mutation
+        // throttles on the blocks dirty before it, so the write that crosses
+        // the threshold is the last one here.
+        #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+        {
+            // One block per write, as the cache scenarios write their
+            // pattern files; stop at the first write that reaches the
+            // threshold, so no later mutation here drains it away.
+            let block = [0x44u8; 4096];
+            let (mut file, mut writes) = (0u32, 0u32);
+            'fill: while f.debug_cache_stats().dirty_blocks < FLIP_THROTTLE_BLOCKS {
+                if file >= 40 {
+                    fail("reason=usb_persist_flip_never_over_throttle");
+                }
+                let name = alloc::format!("ballast-{file:02}");
+                let inode = match f.create_regular(&name) {
+                    Ok(inode) => inode,
+                    Err(error) => {
+                        serial_println!(
+                            "USB_PERSIST flip-race ballast create file={} error={:?}",
+                            file,
+                            error
+                        );
+                        fail("reason=usb_persist_flip_ballast");
+                    }
+                };
+                for index in 0..8usize {
+                    if let Err(error) = inode.write_at(index * 4096, &block) {
+                        serial_println!(
+                            "USB_PERSIST flip-race ballast write file={} block={} error={:?}",
+                            file,
+                            index,
+                            error
+                        );
+                        fail("reason=usb_persist_flip_ballast");
+                    }
+                    writes += 1;
+                    if f.debug_cache_stats().dirty_blocks >= FLIP_THROTTLE_BLOCKS {
+                        break 'fill;
+                    }
+                }
+                file += 1;
+            }
+            serial_println!(
+                "USB_PERSIST flip-race ballast writes={} dirty={}",
+                writes,
+                f.debug_cache_stats().dirty_blocks
+            );
         }
     }
     hold::RELEASE.store(false, SeqCst);
@@ -18392,6 +18452,11 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
         fail("reason=usb_persist_flip_still_writable");
     }
     let at_flip = device::SUBMITTED.load(SeqCst);
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    let (dirty_at_flip, throttles_at_flip) = (
+        f.debug_cache_stats().dirty_blocks,
+        crate::fs::neofs::debug_throttle_drains(),
+    );
     hold::RELEASE.store(true, SeqCst);
     for (name, handle) in [("small", small), ("large", large)] {
         if !matches!(
@@ -18417,6 +18482,24 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
         after - at_flip,
         if later_sync.is_ok() { "ok" } else { "refused" }
     );
+    // The throttle leg is only a test if it was armed and a held writer
+    // really started a throttling drain after the flip.
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    {
+        let throttled = crate::fs::neofs::debug_throttle_drains() - throttles_at_flip;
+        serial_println!(
+            "USB_PERSIST flip-race throttle dirty_at_flip={} threshold={} throttle_drains_after_flip={}",
+            dirty_at_flip,
+            FLIP_THROTTLE_BLOCKS,
+            throttled
+        );
+        if dirty_at_flip < FLIP_THROTTLE_BLOCKS {
+            fail("reason=usb_persist_flip_throttle_not_armed");
+        }
+        if throttled == 0 {
+            fail("reason=usb_persist_flip_no_throttle_after_flip");
+        }
+    }
     if after != at_flip {
         fail("reason=usb_persist_flip_write_after_flip");
     }

@@ -2479,6 +2479,11 @@ neo-test-usb-persist-second-stick = ["neo-test", "usb-persistence", "boot-neofs"
 neo-test-usb-persist-two-sticks = ["neo-test", "usb-persistence", "boot-neofs"]
 neo-test-usb-persist-flip-user = ["neo-test", "usb-persistence", "boot-neofs", "neofs-large-write"]
 neo-test-usb-persist-flip-failure = ["neo-test", "usb-persistence", "boot-neofs", "neofs-large-write"]
+# OT-101 (CP-113's source guard has a runtime twin): the failure flip race
+# with dirty throttling on (`neofs-cache-evict`), and the cache filled past
+# the threshold before the flip, so the held writers throttle after it. A
+# throttle drain that skipped `pass_locked` would write to the lost volume.
+neo-test-usb-persist-flip-throttle = ["neo-test-usb-persist-flip-failure", "neofs-cache-evict"]
 # #30: a stick hot-plugged, bound and read, then pulled while a reader runs:
 # the driver is told, the block device leaves the registry, and every read
 # after (and the one in flight) fails NoDevice.

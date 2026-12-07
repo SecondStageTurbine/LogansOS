@@ -6993,6 +6993,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-101: the failure flip race with dirty throttling on and the cache
+    // past the threshold, so a held writer's throttle drain runs after the
+    // flip; it must write nothing (CP-113).
+    TestScenario {
+        name: "usb_persist_flip_race_throttle",
+        feature: "neo-test-usb-persist-flip-throttle",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // #30: the stick hot-plugged, bound, read, then pulled with a reader
     // running: every read after (and the one in flight) is NoDevice and the
     // block device leaves the registry.
