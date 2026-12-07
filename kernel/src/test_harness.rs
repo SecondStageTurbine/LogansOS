@@ -31381,75 +31381,79 @@ fn rtl8125_stand_in() -> crate::drivers::pci::Device {
 /// found, bus mastering clear, and no DMA admitted. Control
 /// (`neo-test-iwl-be211-absent-control`): the restore is skipped and this
 /// must FAIL `command_not_restored`.
-// OT-128 G1: the Xe3 probe on q35, which has no Panther Lake GPU.
-// 1. The boot probe took the absent path: `xe: absent slot=00:02.0`, then
-//    `xe: done`, and no MMIO line.
-// 2. On the boot VGA, whose BAR0 is the framebuffer under a huge kernel
-//    mapping: `reason=hhdm_huge_page`, no read, no panic (F12).
-// 3. The read discipline, on a `secondary-vga` as a stand-in: the found-device path
-//    leaves PCI COMMAND exactly as it was (bus mastering never set) and reads
-//    exactly the six offsets of `probe_logic::READS`, in order. QEMU's values
-//    mean nothing and aren't checked.
-// Control `neo-test-xe3-probe-control` sets bus mastering once and must FAIL
-// `command_changed`.
+// OT-128 G1: the Xe3 probe (config space only) on a stand-in display
+// function that xtask places at 00:02.0. Every config write and BAR mapping
+// is counted at the PCI boundary while the probe runs.
+// 1. The boot probe found the stand-in and ran every step to `done`.
+// 2. Run again with COMMAND read before and after: COMMAND unchanged, then
+//    zero config writes (a same-value write counts) and zero BAR mappings.
+// 3. Decode off (set by the scenario, outside the window): the probe reports
+//    `decode=off` and still makes no write and no mapping.
+// Controls: `neo-test-xe3-probe-control` flips bus mastering and must FAIL
+// `command_changed`; `neo-test-xe3-probe-control-same` rewrites COMMAND with
+// its own value and must FAIL `config_write`.
 #[cfg(feature = "neo-test-xe3-probe")]
 fn run_xe3_probe() -> ! {
-    use crate::drivers::xe3::{kept_lines, probe_logic, report_stand_in_for_test};
-    let boot = kept_lines();
-    let has =
-        |lines: &[alloc::string::String], needle: &str| lines.iter().any(|l| l.starts_with(needle));
-    if !has(&boot, "xe: absent slot=00:02.0") || !has(&boot, "xe: done") {
-        fail("reason=xe3_boot_not_absent");
+    use crate::drivers::pci;
+    use crate::drivers::xe3::{identity_probe, kept_lines};
+    let has = |needle: &str| kept_lines().iter().any(|l| l.starts_with(needle));
+    for needle in [
+        "xe: begin step=discovery",
+        "xe: end step=discovery",
+        "xe: pci 00:02.0",
+        "xe: end step=header",
+        "xe: pm=",
+        "xe: end step=capabilities",
+        "xe: done outcome=identified_other",
+    ] {
+        if !has(needle) {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=xe3_boot_missing_line needle={:?}",
+                SCENARIO,
+                needle
+            );
+            debug_exit(EXIT_FAILURE);
+        }
     }
-    if has(&boot, "xe: mmio") || has(&boot, "xe: begin") {
-        fail("reason=xe3_absent_read_mmio");
-    }
-    // The boot VGA (00:01.0): its BAR0 is the GOP framebuffer, already under
-    // a huge kernel mapping. The probe must skip it (F12), not panic, and
-    // read nothing.
-    let displays: alloc::vec::Vec<_> = crate::drivers::pci::enumerate_all()
+    let Some(dev) = pci::enumerate_all()
         .into_iter()
-        .filter(|d| d.class_code == probe_logic::CLASS_DISPLAY)
-        .collect();
-    let Some(&boot_vga) = displays.iter().find(|d| d.bdf() == (0, 1, 0)) else {
-        fail("reason=xe3_no_boot_vga");
-    };
-    let (vga_lines, vga_reads) = report_stand_in_for_test(boot_vga);
-    if !vga_reads.is_empty() || !has(&vga_lines, "xe: mmio skipped reason=hhdm_huge_page") {
-        fail("reason=xe3_huge_page_not_skipped");
-    }
-    // The stand-in: xtask's `secondary-vga`, whose BAR0 nothing maps yet.
-    let Some(&dev) = displays.iter().find(|d| d.bdf() != (0, 1, 0)) else {
+        .find(|d| d.bdf() == (0, 2, 0))
+    else {
         fail("reason=xe3_no_stand_in");
     };
-    let before = crate::drivers::pci::config_read16(dev, 0x04);
-    let (lines, offsets) = report_stand_in_for_test(dev);
-    let after = crate::drivers::pci::config_read16(dev, 0x04);
+    let before = pci::config_read16(dev, 0x04);
+    identity_probe();
+    let after = pci::config_read16(dev, 0x04);
+    let (writes, maps) = pci::xe3_probe_counts();
     serial_println!(
-        "xe3_probe stand_in={:02x}:{:02x}.{} {:04x}:{:04x} command_before={:#06x} command_after={:#06x} reads={}",
-        dev.bus,
-        dev.device,
-        dev.function,
-        dev.vendor_id,
-        dev.device_id,
+        "xe3_probe command_before={:#06x} command_after={:#06x} config_writes={} bar_maps={}",
         before,
         after,
-        offsets.len()
+        writes,
+        maps
     );
     if after != before {
         fail("reason=command_changed");
     }
-    if after & 0x4 != 0 {
-        fail("reason=bus_master_set");
+    if writes != 0 {
+        fail("reason=config_write");
     }
-    let want: alloc::vec::Vec<u32> = probe_logic::READS.iter().map(|&(_, o)| o).collect();
-    if offsets != want {
-        fail("reason=xe3_wrong_offsets");
+    if maps != 0 {
+        fail("reason=bar_mapped");
     }
-    if !has(&lines, "xe: gmd_id gt=primary") || !has(&lines, "xe: dsmbase") {
-        fail("reason=xe3_no_decoded_lines");
+
+    // Decode off, by the scenario (outside the window), then restored.
+    pci::config_write32(dev, 0x04, u32::from(before & !0x2));
+    identity_probe();
+    let (writes, maps) = pci::xe3_probe_counts();
+    let decode_off = kept_lines()
+        .iter()
+        .any(|l| l.starts_with("xe: command=") && l.contains("decode=off"));
+    pci::config_write32(dev, 0x04, u32::from(before));
+    if !decode_off || writes != 0 || maps != 0 {
+        fail("reason=xe3_decode_off_leg");
     }
-    pass("xe3_probe=ok absent=ok huge_page=skipped command=unchanged bus_master=clear reads=6");
+    pass("xe3_probe=ok steps=all config_writes=0 bar_maps=0 command=unchanged decode_off=reported");
 }
 
 #[cfg(feature = "neo-test-iwl-be211-absent")]

@@ -676,6 +676,8 @@ fn bar_size(dev: Device, bar_index: u8) -> Option<u64> {
 /// [`map_bar_region_validated`] for the checked variant the Slice-4 AAG asked
 /// for, and the RETURN for the over-mapping finding.
 pub fn map_bar_region(dev: Device, bar_index: u8, offset: u32, length: u32) -> Option<VirtAddr> {
+    #[cfg(feature = "neo-test-xe3-probe")]
+    xe3_count(&XE3_MAPS);
     let base = match bar(dev, bar_index)? {
         PciBar::Memory32 { base, .. } | PciBar::Memory64 { base, .. } => base,
         PciBar::Io { .. } => return None,
@@ -703,6 +705,8 @@ pub fn map_bar_region_validated(
     offset: u32,
     length: u32,
 ) -> Option<VirtAddr> {
+    #[cfg(feature = "neo-test-xe3-probe")]
+    xe3_count(&XE3_MAPS);
     let size = bar_size(dev, bar_index)?;
     let len = length.max(1) as u64;
     let end = (offset as u64).checked_add(len)?;
@@ -920,7 +924,7 @@ pub fn power_management_csr(dev: Device) -> Option<u16> {
 
 /// Whether the function lists capability `cap_id` (the USB summary's MSI /
 /// MSI-X columns). Zenbook USB input lane.
-#[cfg(feature = "xhci-silicon")]
+#[cfg(any(feature = "xhci-silicon", feature = "xe3-probe"))]
 pub fn has_capability(dev: Device, cap_id: u8) -> bool {
     find_capability(dev, cap_id).is_some()
 }
@@ -985,7 +989,7 @@ pub fn config_read32(dev: Device, offset: u8) -> u32 {
     feature = "i2c-hid-touchpad",
     feature = "usb-ehci",
     feature = "iwl-be211-probe",
-    feature = "neo-test-xe3-probe-control"
+    feature = "neo-test-xe3-probe"
 ))]
 pub fn config_write32(dev: Device, offset: u8, value: u32) {
     config_write_u32(dev.bus, dev.device, dev.function, offset, value)
@@ -1321,7 +1325,48 @@ fn config_write_u16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
     config_write_u32(bus, device, function, offset, new);
 }
 
+/// OT-128 G1 test: while the Xe3 probe's window is open, every config write
+/// and every BAR mapping is counted at this boundary, so the scenario sees a
+/// same-value or restored write too, not only a changed final value.
+#[cfg(feature = "neo-test-xe3-probe")]
+static XE3_WINDOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test-xe3-probe")]
+static XE3_WRITES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test-xe3-probe")]
+static XE3_MAPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Open (zeroing the counts) or close the Xe3 probe's counting window.
+#[cfg(feature = "neo-test-xe3-probe")]
+pub fn xe3_probe_window(open: bool) {
+    use core::sync::atomic::Ordering;
+    if open {
+        XE3_WRITES.store(0, Ordering::SeqCst);
+        XE3_MAPS.store(0, Ordering::SeqCst);
+    }
+    XE3_WINDOW.store(open, Ordering::SeqCst);
+}
+
+/// The window's (config writes, BAR mappings).
+#[cfg(feature = "neo-test-xe3-probe")]
+pub fn xe3_probe_counts() -> (u32, u32) {
+    use core::sync::atomic::Ordering;
+    (
+        XE3_WRITES.load(Ordering::SeqCst),
+        XE3_MAPS.load(Ordering::SeqCst),
+    )
+}
+
+#[cfg(feature = "neo-test-xe3-probe")]
+fn xe3_count(counter: &core::sync::atomic::AtomicU32) {
+    use core::sync::atomic::Ordering;
+    if XE3_WINDOW.load(Ordering::SeqCst) {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 fn config_write_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    #[cfg(feature = "neo-test-xe3-probe")]
+    xe3_count(&XE3_WRITES);
     let address = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((device as u32) << 11)

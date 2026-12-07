@@ -515,30 +515,6 @@ pub fn phys_to_virt(phys: PhysAddr) -> VirtAddr {
     VirtAddr::new(phys.as_u64() + hhdm_offset())
 }
 
-/// OT-128 G1: whether `phys`'s HHDM address already lies under a huge-page
-/// kernel mapping, which [`map_kernel_mmio_page`] refuses with a panic (and
-/// which may be cacheable, so not a mapping to read device registers
-/// through). A read-only walk of the active kernel root; changes nothing.
-#[cfg(feature = "xe3-probe")]
-pub fn hhdm_huge_mapped(phys: PhysAddr) -> bool {
-    let indices = page_indices(phys_to_virt(phys));
-    // SAFETY: KERNEL_PML4_PHYS is the active kernel root, reachable through
-    // HHDM; each next table is reached only through a present, non-huge entry.
-    let mut current = unsafe { &*(phys_to_virt(kernel_pml4_phys()).as_ptr::<PageTable>()) };
-    for &idx in &indices[..3] {
-        let entry = &current[idx as usize];
-        if entry.is_unused() || !entry.flags().contains(PageTableFlags::PRESENT) {
-            return false;
-        }
-        if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return true;
-        }
-        // SAFETY: a present, non-huge entry names the next table's frame.
-        current = unsafe { &*(phys_to_virt(entry.addr()).as_ptr::<PageTable>()) };
-    }
-    false
-}
-
 /// Map one kernel MMIO page at its HHDM virtual address.
 ///
 /// Limine's HHDM covers usable RAM, but device MMIO holes such as the local

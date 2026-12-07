@@ -445,11 +445,10 @@ audio-hda = ["tick-sleep", "dma-isolation"]
 # are re-printed above the touchpad check for the photo. Off => not compiled.
 iwl-be211-probe = []
 # OT-128 G1: the Xe3 GPU's identity probe for the Zenbook run
-# (`docs/NOTE-2026-12-07-ot128-g1-xe3-probe.md`). Read-only: PCI config reads
-# of 00:02.0 (no BAR sizing, COMMAND never written) and six MMIO reads through
-# BAR0 on a Panther Lake ID with decode on, in D0. Never sets bus mastering,
-# binds nothing. Its `xe:` lines are re-printed above the touchpad check.
-# Off => not compiled.
+# (`docs/NOTE-2026-12-07-ot128-g1-xe3-probe.md`, revision 2). PCI configuration
+# reads of 00:02.0 only: the standard header and capability list. No config
+# write, no BAR mapping, no MMIO. Its `xe:` lines are re-printed above the
+# touchpad check. Off => not compiled.
 xe3-probe = []
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
@@ -1025,11 +1024,16 @@ neo-test-rtl8125-absent-control = ["neo-test-rtl8125-absent"]
 # COMMAND exactly as found, bus mastering untouched, no DMA. Control: the
 # COMMAND restore skipped => FAIL `command_not_restored`.
 neo-test-iwl-be211-absent = ["neo-test", "iwl-be211-probe"]
-# OT-128 G1: the absent path on q35, then the read discipline on QEMU's VGA as
-# a stand-in (COMMAND unchanged, no bus mastering, exactly the six offsets).
+# OT-128 G1: the probe on a stand-in display function placed at 00:02.0
+# (xtask), counted at the PCI boundary: zero config writes and zero BAR
+# mappings, COMMAND unchanged, a decode-off leg.
 neo-test-xe3-probe = ["neo-test", "xe3-probe"]
-# Control: sets bus mastering once; `xe3_probe` must FAIL `command_changed`.
+# Control: flips bus mastering and leaves it until after the check;
+# `xe3_probe` must FAIL `command_changed`.
 neo-test-xe3-probe-control = ["neo-test-xe3-probe"]
+# Control: rewrites COMMAND with its own value; `xe3_probe` must FAIL
+# `config_write` (a same-value write leaves no trace in the final state).
+neo-test-xe3-probe-control-same = ["neo-test-xe3-probe"]
 neo-test-iwl-be211-absent-control = ["neo-test-iwl-be211-absent"]
 # The VT-d leg on QEMU's intel-iommu: the stand-in is fenced, mode `iommu`,
 # Bus Master Enable clear after bind and set only by the grant.
