@@ -37,12 +37,12 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **717**. Outstanding: 715 (OT-129 rung 2b plan re-read, Dexter), 711 (x87 scrub round 3, Depak; Atlas closed it in 710), 712 + 713 (audio R3: Janus code, Depak privacy), 714 (audio R3B, Chad). With the seat: 706 + 707 (OT-132, R), 699 (C0 design, N). Seats also report on their PRs: sweep PR comments every hour. Audio's live branches are the `-d99720b` names (R1B `a1b163d8a`, R2A `a92acdc3c`, both still cleared: context-only rebase; R3 `4d334c8cf`); R3B is `claude/ot126-audio-r3b` `de442ff9d`.
+**Relays:** next number is **717**. Outstanding: 715 (OT-129 rung 2b plan re-read, Dexter), 711 (x87 scrub round 3, Depak; Atlas closed it in 710), 712 + 713 (audio R3: Janus code, Depak privacy). With the seat: 706 + 707 (OT-132, R), 699 (C0 design, N). Seats also report on their PRs: sweep PR comments every hour. Audio's live branches are the `-d99720b` names (R1B `a1b163d8a`, R2A `a92acdc3c`, both still cleared: context-only rebase; R3 `4d334c8cf`); R3B is `claude/ot126-audio-r3b` `de442ff9d`.
 689 + 690 (x87 scrub, Seat K), 692 (FB present, Seat L).
 
-**Landing queue 00:50 UTC 12-07, in order (each chained in the PM's scratchpad):** #197 (run 47722780188), #166, #158
-(cleared at `d664cb976`, relay 694: the landing-mode unlock), then Seat M's replacements #200 alone, #201-#204 as
-one batch, #205 alone (these replace #184-#188 and #134, cleared by relay 691), then #193 (cleared at `35f6cb02a`).
+**Landing queue 02:00 UTC 12-07:** #197 LANDED as `0ebaa11aa`. Then, chained: #166 (run 47731992715), #158 (the
+landing-mode unlock), #200 alone, #201-#204 as one batch, #205 alone, #193. CI is saturated (a dozen PR runs from the
+catch-up), so each step waits on runners.
 
 **Audit 2026-12-07 00:30 UTC (J.c. asked for a full one). Checked: every relay line, every open PR's last comment and
 checks, every claude/* branch against main, the ten seats, the scheduled tasks, 24 h of CI runs, this file.**
