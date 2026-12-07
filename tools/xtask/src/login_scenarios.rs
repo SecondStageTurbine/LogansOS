@@ -544,8 +544,9 @@ const LOCK_STALL: &[SerialScriptStep] = &[
 /// `login_grants_owed` (OT-127 I1a): Arthur, launched from Home. Super+G
 /// with nothing owed is served at once. Then a done whose reply Arthur takes
 /// 10 s late: Super+G during it is held, and served after he takes it. Then
-/// Super+L, and Super+G at the lock screen: dropped at the unlock, never
-/// served after it.
+/// Esc to Home (Arthur held) and Super+G over Home: dropped, and Home's
+/// resume of Arthur opens nothing. Then Super+L, and Super+G at the lock
+/// screen: dropped at the unlock, never served after it.
 const GRANTS_OWED: &[SerialScriptStep] = &[
     step(b"LOGIN prompt=name", b"ada\n"),
     step(b"LOGIN prompt=choose", P1),
@@ -555,7 +556,16 @@ const GRANTS_OWED: &[SerialScriptStep] = &[
     step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_G]),
     step(b"GRANTS served view=pending waited=0", b"\x80donestall\n"),
     step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_G]),
-    step(b"DESKTOP arthur done stall status=", &[PAUSE, HMP_SUPER_L]),
+    step(b"DESKTOP arthur done stall status=", &[PAUSE, 0x1b]),
+    // Super+G over Home, then `hi` resumes the held Arthur: no serve.
+    step(
+        b"DESKTOP arthur yield focus=home held=true",
+        &[PAUSE, HMP_SUPER_G, PAUSE, b'h', b'i', b'\n'],
+    ),
+    step(
+        b"DESKTOP home resume client=arthur intent_bytes=002",
+        &[PAUSE, PAUSE, HMP_SUPER_L],
+    ),
     // Super+G at the lock screen, then the password (P1) in the same step:
     // the lock screen prompts once.
     step(
@@ -2482,15 +2492,27 @@ fn grants_owed_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
             "DESKTOP arthur done stall armed",
             "GRANTS requested",
             "GRANTS served view=pending waited=1",
+            "DESKTOP arthur yield focus=home held=true",
+            "GRANTS request dropped reason=home",
+            "DESKTOP home resume client=arthur intent_bytes=002",
             "LOCK locked reason=sak",
             "GRANTS request dropped reason=lock",
             "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],
         "Super+G must be served with nothing owed, held while a reply to Arthur is owed, \
-         and dropped when typed at the lock screen",
+         and dropped when typed over Home or at the lock screen",
     )?;
     let serial = read_serial(observed)?;
+    // The one over Home is never requested: the two served are the only two.
+    let requested = serial.matches("GRANTS requested").count();
+    if requested != 2 {
+        return Err(format!(
+            "`{}`: expected 2 grants requests, got {requested} (Super+G over Home must be dropped, not requested); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
     // Exactly two serves: the one at the lock screen never comes after the
     // unlock.
     let served = serial.matches("GRANTS served").count();
