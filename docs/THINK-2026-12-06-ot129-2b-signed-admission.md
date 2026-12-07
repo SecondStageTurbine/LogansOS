@@ -711,7 +711,7 @@ sub-points. 2b.0 is not blocked. Changed here, before the 2b.1a format freeze:
 
 **What this adds to the build.** 2b.1: the `placing` step's three parts as one tested function, with
 `base_stays_when_no_live_slot_remains` and `cap_refuses_ninth_rotation_under_a_pinned_base`. *(The first name is
-retired: section 17 put the slot being placed into the minimum, and section 18 requires the other slot to be good,
+retired: section 17 put the slot being placed into the minimum, and 4.1 now requires the other slot to be good,
 so there is no "no live slot" case. Its place is taken by `base_does_not_rise_above_the_slot_being_placed` and by
 the refusal's own test.)* 2b.2:
 `verify_bootable` with the two new inputs; negatives `manifest_hash_mismatch_refused` (a validly signed older
