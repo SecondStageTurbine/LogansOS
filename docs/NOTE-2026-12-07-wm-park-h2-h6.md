@@ -75,6 +75,16 @@ Two open questions for the PM:
 - Is the 50 ms tick in (3) acceptable, or should row 2's kernels simply be refused a desktop session?
 - Should the probe's result also gate the "idle lock" claims in the lock's own log?
 
+**The PM's answers (2026-12-07):**
+- **The 50 ms tick is accepted, for the degraded cases only:** the claim failed, or the kernel fills the latch but
+  can't answer the wait. Such a session isn't refused; a lock shortcut that answers within 50 ms beats no session.
+  The shipped images have `atrium-pointer-forward`, so their normal path stays a real wait with no tick. The
+  session logs which path it is on, once: `DESKTOP park sak path=wait|tick|none`.
+- **The probe gates the lock shortcut's claims.** If the probe finds the SAK wait isn't answered and the latch
+  doesn't fill either (no SAK at all, row 1), the session must not present a lock shortcut as available.
+  Everything that tells the user the screen can be locked from the keyboard follows the probe: the lock's own log
+  and any keyboard hint the session shows. The idle lock, a timer, isn't affected.
+
 ## H2: clients aren't served while Home shows
 
 ### What happens
@@ -152,9 +162,22 @@ Not in `apps::turns`, but checked:
   wait for the resume and the reap is late.
 - **The kill-switch:** without `atrium-apps` it isn't compiled. With it, Home's loops behave as today unless a
   client is live.
+- **A bound on the work done per pass behind Home** (added at the PM's request, 2026-12-07). Without one, a client
+  flooding requests could keep Home's loop busy serving it and starve Home's own input. Behind Home, one pass of
+  `apps::turns(Behind::Home)` takes:
+  - at most `TURN_REQUESTS` (one) request per client, as today;
+  - in all, at most `BEHIND_HOME_REQUESTS` requests per pass, a small total such as 4, whichever clients they
+    come from. The slot the pass starts at rotates, as `apps.start` does now, so no client always goes first.
+
+  A client with more queued keeps its surface ready, so the next pass serves it (the wait is level-triggered).
+  Home reads its own input and repaints every pass, between the client turns, so a flood slows only the clients
+  behind Home and never Home's keys. The scenario adds a third leg: a client sends a burst of commits behind Home,
+  and Home's typed intent must still echo each key within the usual frame budget (`DESKTOP home keystroke`
+  lines, one per key, in time).
 
 Because this changes who runs while the screen belongs to Home, it needs a cross-family read before code. The
 things to check:
 - the "Hold" list is complete;
+- the per-pass bound keeps Home's input first under a flood;
 - `end` behind Home can't hand input to a client;
 - a commit taken while frozen can't reach the screen before the resume.
