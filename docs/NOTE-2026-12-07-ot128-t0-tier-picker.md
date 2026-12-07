@@ -74,7 +74,8 @@ which vary from boot to boot. It is FNV-1a over a fixed byte layout, never 0 (0 
 `SYS_MACHINE_REPORT` (`0x56`, feature `machine-report`) writes a 40-byte record, version 1. The layout table is in
 `kernel/src/machine_report_logic.rs`; `tools/machine-report-logic-tests` checks it against hand-laid bytes. Its
 fields come from:
-- **CPU features usable on every CPU up:** CPUID leaves 1, 7.0 and 7.1, AND'd with XCR0, so a feature whose register
+- **CPU features usable on every admitted CPU** (the caller's own, AND every ever-admitted CPU's record; not the
+  CPUs-up membership below): CPUID leaves 1, 7.0 and 7.1, AND'd with XCR0, so a feature whose register
   state the kernel hasn't enabled doesn't count. Today that rules out AVX-512 and AMX on every machine. The host KAT
   checks the bit positions against the SDM, including QEMU `-cpu max`'s logged registers.
   - **Per CPU, not assumed uniform** (relay 778 F3). Each CPU reads its own features once, just before it first marks

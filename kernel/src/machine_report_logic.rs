@@ -11,10 +11,10 @@
 //! | Offset | Size | Field |
 //! |---|---|---|
 //! | 0 | 4 | version, 1 |
-//! | 4 | 4 | CPU features usable now on every CPU up, the intersection ([`FEATURE_AVX2`] …) |
+//! | 4 | 4 | CPU features ([`FEATURE_AVX2`] …): the caller's own, read now, intersected with the recorded features of every CPU ever admitted (a sticky set, never cleared). Independent of offset 24: a quiescing CPU still counts here |
 //! | 8 | 8 | usable RAM: the bytes Limine's memory map calls usable |
 //! | 16 | 8 | free now: the frame allocator's free bytes, every zone |
-//! | 24 | 4 | CPUs up: the caller and every CPU whose ready bit is set, read once |
+//! | 24 | 4 | CPUs up: the caller and every CPU whose ready bit is set, read once (a snapshot; not offset 4's membership) |
 //! | 28 | 4 | streaming-read bandwidth, MB/s; 0 = not measured |
 //! | 32 | 8 | memory of GPUs whose driver passed its logit oracle here; 0 = none |
 //!

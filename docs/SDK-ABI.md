@@ -235,7 +235,7 @@ Notes:
 | 83 | 0x53 | `SYS_MEM_INFO` | `out: ptr, len` (32 = v1, 48 = v2) | 0, fills the account record | `EINVAL` (size), `EFAULT` | `mem-quota` | **no** | `sys_mem_info`, `sys_mem_info_v2` |
 | 84 | 0x54 | `SYS_SPAWN_BUDGETED2` | `name, name_len, handles, n, frame_bytes, obj_bytes` | packed pid \| `ProcessHandle` | `EINVAL` (`obj_bytes` 0), `EAGAIN` (object quota), `ENOMEM`, plus `SYS_SPAWN`'s | `obj-quota` | **no** | `sys_spawn_budgeted2` |
 | 85 | 0x55 | `SYS_BOOT_TIMES` | `out: ptr, len` (80 = v1) | 0, fills the boot-time record (flags: bit 0 firmware times present, bit 1 estimated TSC rate) | `EINVAL` (len), `EFAULT` (`out`) | `boot-time` | **no** (only `iso --boot-time`) | `sys_boot_times` |
-| 86 | 0x56 | `SYS_MACHINE_REPORT` | `out: ptr, len` (40 = v1) | 0, fills the machine record (`machine_report_logic`: the CPU features usable on every CPU up (the intersection), usable RAM, free bytes, CPUs up (the caller and every CPU whose ready bit is set, read once), bandwidth MB/s or 0, usable GPU bytes or 0) | `EINVAL` (len), `EFAULT` (`out`) | `machine-report` | **no** | `sys_machine_report` |
+| 86 | 0x56 | `SYS_MACHINE_REPORT` | `out: ptr, len` (40 = v1) | 0, fills the machine record (`machine_report_logic`: CPU features: the caller's own intersected with every ever-admitted CPU's recorded features, independent of the CPUs-up count, usable RAM, free bytes, CPUs up (the caller and every CPU whose ready bit is set, read once), bandwidth MB/s or 0, usable GPU bytes or 0) | `EINVAL` (len), `EFAULT` (`out`) | `machine-report` | **no** | `sys_machine_report` |
 
 Notes:
 - `SYS_VM_MAP` enforces W^X: `PROT_WRITE|PROT_EXEC` is `EINVAL`. `guard != 0` leaves an unmapped page
