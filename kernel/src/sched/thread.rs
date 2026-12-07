@@ -186,10 +186,18 @@ pub struct Thread {
     /// What the most recently opened hold is for (a lock's name, a device
     /// gate), for the stalled-kill report. Empty when `park_holds` is zero.
     pub(super) park_hold_what: &'static str,
-    /// The tick at which a force-kill was first seen deferred by this
-    /// thread's holds (0: none). Cleared when the last hold closes.
+    /// A force-kill of this thread's process has been deferred by its holds
+    /// at least once. Sticky: a killed thread stays killed. It lets the
+    /// stalled-kill check find the thread again at a later park even when
+    /// it has no process anchor.
+    pub(super) kill_deferred: bool,
+    /// The tick at which the stalled-kill check (or `terminate`) first saw
+    /// the thread in its **current** park, deferred (0: no clock running).
+    /// Cleared whenever the thread is woken: a holder that keeps being
+    /// scheduled is making progress, however long the kill has waited.
     pub(super) kill_deferred_since: u64,
-    /// The stalled-kill report for this deferral was printed (once).
+    /// The stalled-kill report for the current park was printed. Cleared
+    /// with the clock, so the rule is once per stalled park.
     pub(super) kill_stall_reported: bool,
     /// OT-93 (CP-95): the thread is inside a syscall, from `syscall_dispatch`'s
     /// entry to its return decision. A Ready thread with this set resumes in
@@ -288,6 +296,9 @@ impl Thread {
             // this thread can no longer dereference the process — and
             // dropped after this IF-off block, so a last `Arc` it holds drops
             // in the reaper's own context (Janus #188 recheck 2, item 3).
+            // OT-101 F3: this thread no longer counts as one whose kill is
+            // deferred (it ended, or the control reaped it).
+            super::scheduler::forget_kill_deferred(&mut thread);
             let anchor = thread.process.take();
             // CP-67: a thread reaped while parked in IPC (force-killed).
             thread.ipc_anchor = None;
@@ -382,6 +393,7 @@ impl Thread {
             park_owns_state: false,
             park_holds: 0,
             park_hold_what: "",
+            kill_deferred: false,
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
@@ -451,6 +463,7 @@ impl Thread {
             park_owns_state: false,
             park_holds: 0,
             park_hold_what: "",
+            kill_deferred: false,
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
@@ -583,6 +596,7 @@ impl Thread {
             park_owns_state: false,
             park_holds: 0,
             park_hold_what: "",
+            kill_deferred: false,
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
@@ -668,6 +682,7 @@ impl Thread {
             park_owns_state: false,
             park_holds: 0,
             park_hold_what: "",
+            kill_deferred: false,
             kill_deferred_since: 0,
             kill_stall_reported: false,
             in_syscall: false,
