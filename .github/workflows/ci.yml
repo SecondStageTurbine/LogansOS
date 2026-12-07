@@ -1605,32 +1605,14 @@ jobs:
       - name: "cargo clippy kernel, every feature-gated configuration (blocking)"
         if: success() || failure()
         run: |
-          configs=(
-            "wifi-usb|mt7601u,wpa3-sae"
-            "gpu-iommu|accel-intel,vtd"
-            "audio|audio-hda,vtd"
-            "audio-no-vtd|audio-hda"
-            "atrium-ai|atrium-compositor-g1,threaded-matmul,forward-perf,ot16-graph-walker,phase9-data-driven-config"
-            "misc|browser-runtime,net-dial-cap,net-dial-public-only,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info"
-            "rng-seed|rng-jitter-seed"
-            "rng-witness|rng-fail-closed-witness"
-            "boot-eth0|boot-eth0,net-info"
-            "desktop|desktop"
-            "product-real-lm|desktop,atrium-pointer-forward,real-lm,model-boot-module,fb-progress-console,lapic-timer,boot-model-preload,freeze-watchdog,i2c-hid-touchpad,i2c-hid-bar-assign,key-autorepeat,rtl8125,rtl8125-dma-without-iommu,prefill-perf,matmul-steal-grace-time,tick-sleep,hwp-performance,net-tick"
-            "kill-inference|neo-test-inference-kill"
-            "kill-inference-control|neo-test-inference-kill-control"
-            "kill-admission-park-control|neo-test-admission-park-kill-control"
-            "real-lm-generate|neo-test-real-lm-generate"
-            "kill-ipc-park-control|neo-test-ipc-park-kill-control"
-            "preemptible-liveness|neo-test-inference-preemptible-liveness"
-            "neofs-dir-ops|neo-test-neofs-dir-ops"
-            "arthur-store|arthur-store"
-            "arthur-store-system-store|arthur-store,system-store"
-            "system-store|system-store"
-            "arthur-store-gate|neo-test-arthur-store-gate"
-            "neofs-dir-ops-arthur|neo-test-neofs-dir-ops-arthur"
-            "sak-grants|sak-grants,sak-lock-route"
-          )
+          # The list is kernel/clippy-feature-configs.txt, one `name|features`
+          # per line. scripts/worker-close-gate.sh reads the same file, so a
+          # coder's close-gate builds what this step builds.
+          mapfile -t configs < <(grep -Ev '^[[:space:]]*(#|$)' kernel/clippy-feature-configs.txt)
+          if [ "${#configs[@]}" -eq 0 ]; then
+            echo "::error::kernel/clippy-feature-configs.txt lists no configuration"
+            exit 1
+          fi
           failed=()
           for entry in "${configs[@]}"; do
             name="${entry%%|*}"

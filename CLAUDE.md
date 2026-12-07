@@ -587,6 +587,12 @@ from running *part* of the ritual. The script (and therefore the ritual) does fo
    warnings`, then the **blocking** kernel clippy (`cd kernel && cargo clippy -Zjson-target-spec -- -D
    warnings`). Running *all* of them, on the *rebased* tree — not "clippy passed locally" while fmt silently
    fails (the exact miss that bounced CSPRNG 10.1).
+   - It also lints the kernel under **every feature-gated configuration** CI's "Build Checks" job lints. Both read
+     the one list, `kernel/clippy-feature-configs.txt`, and a host test fails if either stops reading it. (Before
+     2026-12-07 the script built default features only, and a commit that broke code under `atrium-compositor-g1`
+     passed it.) The script prints how long this took.
+   - `scripts/worker-close-gate.sh --quick` skips that list. It is only for a branch that changes no code
+     (`Plans/`, `docs/`, `*.md`); the evidence block says when it was used.
 3. **SPDX** on every changed source file.
 4. **Self-inspection + the RETURN-evidence block** — it prints your own `git diff --stat` vs `main` (inspect it
    like the PM will — no phantom deletions), flags whether the build is **kernel-touching** (⇒ the pre-merge

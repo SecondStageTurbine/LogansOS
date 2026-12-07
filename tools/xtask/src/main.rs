@@ -83,6 +83,8 @@ mod build_id_tests;
 #[cfg(test)]
 mod ci_memory_floor_tests;
 #[cfg(test)]
+mod close_gate_tests;
+#[cfg(test)]
 mod i8042_tests;
 #[cfg(test)]
 mod keymap_layout_tests;
@@ -14888,6 +14890,8 @@ const CORE_PATHS: &[&str] = &[
     ".cargo/",
     "kernel/.cargo/",
     "kernel/build.rs",
+    // The feature-gated clippy list CI and the close-gate both read.
+    "kernel/clippy-feature-configs.txt",
     "kernel/linker.ld",
     "kernel/x86_64-neoplutarch.json",
     // 7. The test machinery and the workflow.
