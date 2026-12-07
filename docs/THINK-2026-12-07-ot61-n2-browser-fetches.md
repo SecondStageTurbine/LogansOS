@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: OT-61 N2, the browser app loads a page through its own fetch broker
 
-Status: design note, revision 4. Nothing is built yet. By Seat D.
+Status: design note, revision 5. Nothing is built yet. By Seat D.
 
 **Revision history.**
 - **r1** (`01d90f9b`, plus §4a at `fea25fbe`) was read by relay 757 (Atlas,
@@ -9,7 +9,9 @@ Status: design note, revision 4. Nothing is built yet. By Seat D.
 - **r2** (`8959b287`) answered each of that read's six items in its own section.
 - **r3** (`bb40c7fd`) proposed a NetDial holder table (K0) as the answer to D2. It crossed with the PM's decisions on
   r2 and is withdrawn.
-- **r4** (this one) applies the PM's decisions on r2 (2026-12-07), and is the text for relay 772 (Atlas):
+- **r5** (this one) folds in relay 772's L1 corrections (Atlas read r2, `Plans/RETURN-2026-12-07-ot61-n2-design-r2-atlas.md`:
+  A1 and K1 PASS; L1 acceptable for the scenario, with corrections). Each correction is marked "(772)" where it lands.
+- **r4** (`b3ac3ace`) applied the PM's decisions on r2 (2026-12-07):
   - **A1:** the broker gets its dial capability by a grant over a bootstrap channel;
   - **the runtime capability by grant** under `browser-net`;
   - **K1 first,** in its own THINK;
@@ -310,20 +312,32 @@ broker can still dial.
 | Who | Can | Can't |
 |---|---|---|
 | **The broker, honest** | Finish the request it is serving. Its `send` to the browser fails, and it exits at its next `recv` | — |
-| **The broker, compromised** | Open new TCP connections to `phase4.test:4433` only. Read from and write to sockets it already has, which go to the same endpoint | Reach any other host or port. Listen (its scope isn't the root pattern). Pass its dial capability or a socket to anyone, since neither carries `GRANT` (A1, K1). Widen its scope, since derive only narrows. Reach the browser, whose channel is closed |
-| **The browser** (crashed, or compromised before it ended) | Nothing: it has ended | It never held network authority (C2, §3.5). Before it ended, it could only ask the broker for fetches inside the scope, which is ordinary operation |
+| **The broker, compromised** | Ignore EOF, its URL policy and TLS. Open any number of new TCP connections to `phase4.test:4433`, and send or receive anything on them, plaintext or TLS, at any rate: the kernel binds host and port, not path, method, rate or HTTPS (772). Use the sockets it already has, which go to the same endpoint. Relay to any peer it still has a channel to | Reach any other host or port. Listen (its scope isn't the root pattern). Pass its dial capability or a socket to anyone, since neither carries `GRANT` (A1, K1). Widen its scope, since derive only narrows. Reach the browser, whose channel is closed |
+| **The browser, crashed or exited** | Nothing more after its teardown. Its earlier requests, queued bytes and the broker's connections can go on until the revoke (772) | It never held network authority (C2, §3.5) |
+| **The browser, compromised and still running** | Not a window case: L1 starts at death. While alive it can ask the broker for any number of fetches the protocol allows, use its budget, stop receiving, or keep its channels (772) | Get a dial capability, a socket or a delegable runtime: A1, the runtime bootstrap and K1 close those paths |
 | **A child the broker spawned** | Nothing network-facing: it holds no dial capability and no socket (§3.2) | — |
 
 After the window, the broker holds no network object. `reap_dying` kills it after `EXIT_NS` if it hasn't exited.
 
+**The fixture-only bound assumes the scenario's DNS injection resolves `phase4.test` only to the in-guest fixture**
+(772). A hostname scope is not an address pin.
+
 **What L1 doesn't cover:**
-- **The WM's own death.** Closing `D0` re-parents the broker's capabilities instead of revoking them (`process.rs`
-  3514-3539), so the broker keeps its scope until it exits. The browser loses the WM at the same moment, and the
-  broker exits when its channel closes. Under N2 that is bounded only by the broker's own deadlines (§4.4).
+- **The WM's own death** (772: a stated exception, not a one-turn window). When init's teardown closes `D0`, the
+  broker's capabilities are re-parented, not revoked (`process.rs` 3514-3539). A compromised broker that ignores its
+  closed channel keeps its scope and its K1 sockets, and there is no next WM turn to revoke them. **The scenario
+  contract treats the WM's death as an aborted run:**
+  - the checker fails the run on init's exit line;
+  - the run's verdict is FAIL whatever follows;
+  - the kernel harness ends the guest.
+
+  No claim is made about the broker after it.
 - **The product scope.** With a wildcard scope, the same window would allow connections to any public HTTPS host.
 
 That is why L1 must not ship, and why K2 is the precondition for the first slice that ships networking in an image
-(§8).
+(§8). **K2's own THINK must also close the spawn-to-tie race** (772). Under §4.2 the broker has its capability before
+the browser is spawned, so a browser that dies before the tie leaves an interval that a later revoke can't undo. K2
+must gate activation on a successful live tie, or make the relationship atomic.
 
 **A finding for the record.** Nothing in the kernel today ties two processes' authority together. Both the browser
 and the broker are children of the WM, and the browser's exit-group cleanup (`process.rs` 5840-5867) covers only its
@@ -340,10 +354,10 @@ Reaps never block: they use the existing `WNOHANG` `dying` list (5923-5948), nev
 | 2 | Derive `D0` (§3.3) | Close whatever handle the derive produced. Launch fails (`step=derive`) |
 | 3 | Create the broker channel (A, B) and the broker's bootstrap channel (P, Q) | Close what was created. Revoke `D0`, then close it. Launch fails |
 | 4 | Spawn the broker with `[A, Q]`, then close the WM's copies of A and Q | Close A, B, P, Q. Revoke `D0`, then close it. Launch fails (`step=broker-spawn`) |
-| 5 | Grant `D0` over P, without GRANT (`SYS_TRY_GRANT`, retried until 2 s). Then close P | Revoke `D0`. Kill the broker, which puts it on the `dying` list. Close B. Launch fails (`step=grant`) |
-| 6 | Create the browser's bootstrap channel (P2, Q2). Spawn the browser with `[session_client, B, Q2]`, budgeted. Then close the WM's copies of B and Q2 | Revoke `D0`. Kill the broker. Close B, P2, Q2. Launch fails (`step=browser-spawn`) |
-| 7 | Grant the runtime over P2 (§3.1.2), retried with `SYS_TRY_GRANT` until 2 s. Then close P2 | Revoke `D0`. Kill the browser and the broker, both onto `dying`. Launch fails (`step=runtime`) |
-| 8 | The desktop handshake, as today | As today: the browser goes onto `dying`, and the next turn's check revokes `D0` (§4.1) |
+| 5 | Grant `D0` over P, without GRANT (`SYS_TRY_GRANT`, retried until 2 s). Then close P | Revoke `D0`, then close `D0` and P. Kill the broker, which puts it on the `dying` list. Close B. Launch fails (`step=grant`) |
+| 6 | Create the browser's bootstrap channel (P2, Q2). Spawn the browser with `[session_client, B, Q2]`, budgeted. Then close the WM's copies of B and Q2 | Revoke `D0`, then close it. Kill the broker, onto `dying`. Close B, P2, Q2. Launch fails (`step=browser-spawn`) |
+| 7 | Grant the runtime over P2 (§3.1.2), retried with `SYS_TRY_GRANT` until 2 s. Then close P2 | Revoke `D0`, then close it, and close P2 (772). Kill the browser and the broker, and track both on `dying`, reaped without blocking. Launch fails (`step=runtime`) |
+| 8 | The desktop handshake, as today | Revoke `D0` at once, in that same path, without waiting for a turn (772). Then as today: the browser goes onto `dying`, the broker with it |
 
 **Two properties of the unwind:**
 - **Revoke comes first on every failure path.** A failed revoke is logged. The broker is then killed anyway: a kill
@@ -360,9 +374,9 @@ The WM records the broker with its browser: the client record gains `broker: Opt
 | End | What happens |
 |---|---|
 | The browser exits, faults, or is killed from outside | The WM's next turn finds it gone (`WNOHANG`) and revokes `D0`, which reaches every descendant, sockets included (K1). That closes the window (§4.1). The broker's `recv` on A has already failed, so it exits. The WM reaps the browser and puts the broker on `dying`, with a kill after `EXIT_NS` |
-| The WM ends the browser (its own decision) | As today: the session channel closes and the browser goes onto `dying`. Then as above |
+| The WM ends the browser (its own decision) | The WM revokes `D0` first, in that path (772). Then as today: the session channel closes, and the browser and the broker go onto `dying` |
 | The session ends (`end_all`, 6000-6042) | `end_all` revokes every `D0` first, then puts each browser and broker onto `dying`, so its bounded loop reaps and kills both. Brokers left unreaped after it are logged by name, and their authority is already gone |
-| The WM (init) dies | Not covered by L1 (§4.1): the broker's capabilities are re-parented, not revoked, and it holds them until its own deadline or channel close ends it. K2 closes this |
+| The WM (init) dies | Not covered by L1. The run is aborted and fails (§4.1, 772). K2 closes this |
 | Partial launch | §4.2's table |
 
 ### 4.4 The broker's own bounds
@@ -602,7 +616,7 @@ N1's negative legs, the cookie (N-3) and history (N-4), carry over in the page's
 |---|---|---|
 | **C1. The stylesheet** (`browser-net-control-css`, test-only) | The fixture serves `/n2/b.css` with `#a` green | The frame assertion, at the first differing pixel (40, 40). The fetch oracle still passes, which shows the frame check is what catches it |
 | **C2. No forwarding** (`browser-net-control-no-shim`) | The browser doesn't attach the shim | The fetch oracle (0 records) and the frame. The page can't load, because the browser has no other network path |
-| **C3. The browser dies mid-fetch: the L1 window, measured** (`browser-net-control-kill`) | The fixture's `/n2/slow` never finishes its body, and the scenario's script kills the browser from Arthur's side. Under this control the broker, once its `recv` fails, keeps dialling `phase4.test:4433` and reading its open socket until either fails | The broker logs `window_ns`: the time from its channel closing (the browser's teardown) to its first `EACCES`/`EBADF`. It also logs `dials=` and `bytes=`, what it did inside the window. The check requires the WM's `broker revoked` line, the broker's socket I/O failing with `EBADF` (K1's cascade), and the broker reaped. It reports the window, and fails only above a 2 s ceiling, which catches a WM that never revokes. A copy of the run with the WM's per-turn check disabled (test-only) must exceed the ceiling, so the measurement is shown to discriminate |
+| **C3. The browser dies mid-fetch: the L1 window, measured** (`browser-net-control-kill`) | The fixture's `/n2/slow` never finishes its body, and the scenario's script kills the browser from Arthur's side. Under this control the broker, once its `recv` fails, keeps dialling `phase4.test:4433` and reading its open socket until either fails | The broker logs `window_ns`: the time from its channel closing (the browser's teardown) to its first `EACCES`/`EBADF`. It also logs `dials=` and `bytes=`, what it did inside the window. The check requires the WM's `broker revoked` line, the broker's socket I/O failing with `EBADF` (K1's cascade), and the broker reaped. It reports the window, and fails only above a 2 s ceiling, which catches a WM that never revokes. A copy of the run with the WM's revoke disabled (test-only) must fail the same assertion: there the broker's socket stays usable and no `EBADF` arrives within the ceiling. That shows the check discriminates (772). This is a measurement of the window, not a zero-window test |
 | **C4. A stuck broker** (`browser-net-control-stall`) | The broker never answers (a test-only hold) | The shim's per-fetch deadline line, the app's named exit, the WM's `broker revoked` line, and the broker's kill by `reap_dying` |
 | **C5. The second spawn fails** (`browser-net-control-browser-spawn`) | The browser's spawn is given an impossible budget | `step=browser-spawn`, then the revoke and the broker's kill and reap lines, and no browser |
 | **C6. Product contamination** | Host test (§6.2) | The guard fails on the synthetic edge |
