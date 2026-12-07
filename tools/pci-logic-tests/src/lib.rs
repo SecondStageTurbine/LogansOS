@@ -528,4 +528,127 @@ mod tests {
         assert_eq!(dev.selected, 0x60);
         assert_eq!(dev.link_control, 0x0040);
     }
+
+    impl Config {
+        fn read16(&self, off: u8) -> u16 {
+            u16::from_le_bytes([self.0[off as usize], self.0[off as usize + 1]])
+        }
+    }
+
+    /// Silence through the shared procedure, with the space as the device.
+    fn quiet(c: &mut Config, id: u8, cap: u8) -> Quiet {
+        let cell = core::cell::RefCell::new(c);
+        let read = |o: u8| cell.borrow().read16(o);
+        let write = |o: u8, v: u16| cell.borrow_mut().set16(o as usize, v);
+        if id == MSI {
+            quiet_msi(read, write, cap)
+        } else {
+            quiet_msix(read, write, cap)
+        }
+    }
+
+    #[test]
+    fn a_refused_msi_at_0xfc_ends_with_enable_clear() {
+        // Relay 759 item 6's input: MSI at 0xfc, control 0x0081 (Enable,
+        // 64-bit). Setup refuses it (14 bytes don't fit), and the control
+        // word (0xfe) is still in range, so it is silenced first.
+        let mut c = Config::chain(&[(0xfc, MSI)]);
+        c.set16(0xfe, 0x0081);
+        let cap = find(&c, MSI, extent::HEADER_AND_CONTROL).ptr().unwrap();
+        assert!(
+            !fits(cap, msi_extent(c.read16(cap + 2))),
+            "setup refuses it"
+        );
+        let q = quiet(&mut c, MSI, cap);
+        assert_eq!(
+            q,
+            Quiet {
+                was_on: true,
+                quiet: true
+            }
+        );
+        assert_eq!(c.read16(0xfe), 0x0080, "only MSI Enable changed");
+        // The header beside it is untouched.
+        assert_eq!((c.read8(0xfc), c.read8(0xfd)), (MSI, 0));
+    }
+
+    #[test]
+    fn a_refused_msix_at_0xfc_ends_masked() {
+        // MSI-X at 0xfc, Enable set, Function Mask clear: the table dword at
+        // +4 doesn't fit, so setup refuses it and masks the function.
+        let mut c = Config::chain(&[(0xfc, MSIX)]);
+        c.set16(0xfe, MSIX_ENABLE | 0x0007);
+        let cap = find(&c, MSIX, extent::HEADER_AND_CONTROL).ptr().unwrap();
+        assert!(!fits(cap, extent::MSIX_TABLE), "setup refuses it");
+        let q = quiet(&mut c, MSIX, cap);
+        assert_eq!(
+            q,
+            Quiet {
+                was_on: true,
+                quiet: true
+            }
+        );
+        assert_eq!(
+            c.read16(0xfe),
+            MSIX_ENABLE | MSIX_FUNCTION_MASK | 0x0007,
+            "masked; Enable and the table size kept"
+        );
+    }
+
+    #[test]
+    fn a_source_that_was_off_is_left_alone() {
+        let mut c = Config::chain(&[(0xfc, MSI)]);
+        c.set16(0xfe, 0x0080);
+        assert_eq!(
+            quiet(&mut c, MSI, 0xfc),
+            Quiet {
+                was_on: false,
+                quiet: true
+            }
+        );
+        assert_eq!(c.read16(0xfe), 0x0080);
+        let mut c = Config::chain(&[(0xfc, MSIX)]);
+        c.set16(0xfe, 0x0003);
+        assert_eq!(
+            quiet(&mut c, MSIX, 0xfc),
+            Quiet {
+                was_on: false,
+                quiet: true
+            }
+        );
+        assert_eq!(c.read16(0xfe), 0x0003);
+    }
+
+    #[test]
+    fn a_source_that_wont_go_quiet_is_reported() {
+        // A function whose Enable bit doesn't clear: the read-back says so,
+        // and the log line prints silenced=NO.
+        let mut c = Config::chain(&[(0xfc, MSI)]);
+        c.set16(0xfe, 0x0001);
+        let q = quiet_msi(|o| c.read16(o), |_, _| {}, 0xfc);
+        assert_eq!(
+            q,
+            Quiet {
+                was_on: true,
+                quiet: false
+            }
+        );
+        let q = quiet_msix(|_| MSIX_ENABLE, |_, _| {}, 0xfc);
+        assert_eq!(
+            q,
+            Quiet {
+                was_on: true,
+                quiet: false
+            }
+        );
+    }
+
+    #[test]
+    fn the_control_bits_are_the_specifications() {
+        // PCI 3.0 §6.8.1.3 (MSI Enable, bit 0); §6.8.2.3 (MSI-X Enable, bit
+        // 15; Function Mask, bit 14).
+        assert_eq!(MSI_ENABLE, 0x0001);
+        assert_eq!(MSIX_ENABLE, 0x8000);
+        assert_eq!(MSIX_FUNCTION_MASK, 0x4000);
+    }
 }
