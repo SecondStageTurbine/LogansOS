@@ -113,6 +113,11 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   `claude/wm-park-latch-scope` (checks move to the session loop's deadline; latches cleared on exit; a test that
   fails on `0ebaa11aa`). It opens and lands as a fix under landing mode, after a cross-family re-check. H2 to H6
   (missed service while Home shows, an unwatched Lens exit, and others) go in `claude/wm-park-pending-work`.
+- *Docs can redden CI (PM error, 12-07):* `scripts/check-monolithic-identity.sh` runs in the Build Checks job over
+  `docs/` and `Plans/`, and fails on a line that has the word for the other kernel design next to one of our own
+  names. A banked reviewer RETURN (relay 698, quoting the GuC's status names) tripped it, and #158's landing run
+  went red on it. Run that script, with the publish scan, before every docs push; reword a reviewer's line if it
+  trips (two lines of that RETURN were reworded, meaning unchanged).
 - *An hourly check runs in the PM session (J.c., 2026-12-06):* board, idle seats, landing-mode lift condition.
 
 

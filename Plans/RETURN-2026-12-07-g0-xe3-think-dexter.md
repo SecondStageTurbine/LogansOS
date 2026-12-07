@@ -229,10 +229,10 @@ a future test import does not slip through.
 **The 15 rows are present and their status codes are right.** `X1`-`X15` are the 15 rows. The GuC load/bootrom
 codes match `drivers/gpu/drm/xe/abi/guc_errors_abi.h`:
 
-- `X1` microkernel `0x02` device-ID build mismatch / `0x04` invalid GuC type: `:60-62`;
+- `X1` GuC firmware-kernel status `0x02` device-ID build mismatch / `0x04` invalid GuC type: `:60-62`;
 - `X2` boot ROM `0x50` RSA failed: `:90`;
 - `X3` boot ROM `0x74` WOPCM failed / `0x75` load-location failed: `:92-93`;
-- `X6` microkernel `0x05` hwconfig start, `0x10`-`0x50` init stages, `0x60`/`0x70` errors: `:63-73`;
+- `X6` GuC firmware-kernel status `0x05` hwconfig start, `0x10`-`0x50` init stages, `0x60`/`0x70` errors: `:63-73`;
 - `GUC_STATUS` carries both fields: `xe_guc.c:1099-1100`.
 
 **No-serial observability.** The Zenbook's evidence channel is the framebuffer console and a photo; the runbook
