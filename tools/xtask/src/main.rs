@@ -7182,6 +7182,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Relay 757: the by-kind refusals, one list for every transfer path.
+        // Kernel-only legs: the decision and complete_grant, per kind, with
+        // GRANT-bearing caps, and a NetDial control that installs.
+        name: "by_kind_refusals",
+        feature: "neo-test-by-kind-refusals",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
         // §6): neo-init, the session root, lays out Arthur's tree, two homes'
         // trees and an attic tree with its every-tree cap; the mint is refused
@@ -35256,6 +35266,52 @@ mod tests {
     /// held). The statement holding each call, read back to its start, must
     /// name `without_interrupts`. Falsified by unwrapping any one of them:
     /// the failure names its line.
+    /// Relay 757: the by-kind refusals are one list, `process::refused_by_kind`.
+    /// `SYS_GRANT`, `SYS_TRY_GRANT`, spawn inheritance and `complete_grant`
+    /// must each call it and keep no per-kind list of their own, so the paths
+    /// can't drift apart again (they had: `SYS_TRY_GRANT` and `complete_grant`
+    /// let the mount authority and the power cap through on their kind). The
+    /// kernel scenario `by_kind_refusals` proves the list itself refuses each
+    /// kind. Falsified by re-adding a kind's own arm to any one path, or by a
+    /// path that stops calling the shared list.
+    #[test]
+    fn by_kind_refusal_paths_share_one_list() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| fs::read_to_string(root.join(p)).expect(p);
+        let syscall = read("kernel/src/arch/x86_64/syscall.rs");
+        let process = read("kernel/src/sched/process.rs");
+        // A function's body: from its signature to the next top-level `}`.
+        let body = |src: &str, sig: &str| -> String {
+            let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+            let end = src[start..].find("\n}\n").expect("function end") + start;
+            src[start..end].to_string()
+        };
+        let kinds = ["Installer", "SystemStore", "ArthurStore", "MountAuthority", "PowerControl"];
+        let paths = [
+            ("sys_grant_impl", body(&syscall, "fn sys_grant_impl(")),
+            ("sys_try_grant_impl", body(&syscall, "fn sys_try_grant_impl(")),
+            ("sys_spawn_impl", body(&syscall, "fn sys_spawn_impl(")),
+            ("complete_grant", body(&process, "pub fn complete_grant(")),
+        ];
+        for (name, text) in &paths {
+            assert!(
+                text.contains("refused_by_kind("),
+                "{name} must ask process::refused_by_kind"
+            );
+            for kind in kinds {
+                assert!(
+                    !text.contains(&format!("Handle::{kind} {{")),
+                    "{name} keeps its own arm for {kind}: put it in refused_by_kind"
+                );
+            }
+        }
+        // And the shared list names every kind.
+        let list = body(&process, "pub fn refused_by_kind(");
+        for kind in kinds {
+            assert!(list.contains(&format!("Handle::{kind} {{")), "refused_by_kind lacks {kind}");
+        }
+    }
+
     #[test]
     fn store_cap_table_reads_run_with_interrupts_off() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

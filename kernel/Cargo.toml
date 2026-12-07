@@ -915,6 +915,17 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 # Dexter #187 item 3a: a process without the mount authority can neither
 # unmount nor mount; the holder (neo-init) can. NeoFS is mounted at boot.
 neo-test-mount-authority = ["neo-test", "mount-authority"]
+# Relay 757: the by-kind refusals, one list for every transfer path. Kernel-only
+# legs, one per kind: the decision and complete_grant, with GRANT-bearing caps.
+neo-test-by-kind-refusals = [
+    "neo-test",
+    "installer",
+    "system-store",
+    "arthur-store",
+    "mount-authority",
+    "power-cap",
+    "net-dial-cap",
+]
 # Revert-check: every process passes the authority check, as before.
 neo-test-mount-authority-control = ["neo-test-mount-authority"]
 # The `.arthur` gate's revert-check (THINK §4): a caller holding no
