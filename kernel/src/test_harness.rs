@@ -1364,6 +1364,12 @@ const SCENARIO: &str = "vtd_unbound_usb_blocked";
 const SCENARIO: &str = "vtd_late_repoint";
 #[cfg(feature = "neo-test-vtd-late-repoint-product")]
 const SCENARIO: &str = "vtd_late_repoint_product";
+#[cfg(feature = "neo-test-vtd-rtl8125-fence-fail")]
+const SCENARIO: &str = "vtd_rtl8125_fence_fail";
+#[cfg(feature = "neo-test-vtd-off-firmware-te")]
+const SCENARIO: &str = "vtd_off_firmware_te";
+#[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+const SCENARIO: &str = "vtd_dmar_unparsable";
 #[cfg(feature = "neo-test-vtd-stale-iotlb")]
 const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
@@ -2065,6 +2071,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-unbound-usb-blocked",
     feature = "neo-test-vtd-late-repoint",
     feature = "neo-test-vtd-late-repoint-product",
+    feature = "neo-test-vtd-rtl8125-fence-fail",
+    feature = "neo-test-vtd-off-firmware-te",
+    feature = "neo-test-vtd-dmar-unparsable",
     feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -6348,6 +6357,15 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-vtd-late-repoint-product")]
     ot132::run_late_repoint_product();
+
+    #[cfg(feature = "neo-test-vtd-rtl8125-fence-fail")]
+    ot132::run_rtl8125_fence_fail();
+
+    #[cfg(feature = "neo-test-vtd-off-firmware-te")]
+    ot132::run_off_firmware_te();
+
+    #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+    ot132::run_dmar_unparsable();
 
     #[cfg(feature = "neo-test-vtd-stale-iotlb")]
     ot132::run_stale_iotlb();
@@ -31410,7 +31428,11 @@ fn run_usb_hotplug() -> ! {
 /// untranslated: the keyboard's set 2 is read as set 1 and the decode fails.
 /// The QEMU stand-in for the RTL8125 containment legs: QEMU's own rtl8139
 /// (10ec:8139). Only its PCI COMMAND register is exercised.
-#[cfg(any(feature = "neo-test-rtl8125-absent", feature = "neo-test-rtl8125-vtd"))]
+#[cfg(any(
+    feature = "neo-test-rtl8125-absent",
+    feature = "neo-test-rtl8125-vtd",
+    feature = "neo-test-vtd-rtl8125-fence-fail"
+))]
 fn rtl8125_stand_in() -> crate::drivers::pci::Device {
     let Some(dev) = crate::drivers::pci::enumerate_all()
         .into_iter()
@@ -51725,7 +51747,10 @@ fn run_vtd_usb_fence() -> ! {
 /// with a root table of its own (every entry not present: all DMA blocked),
 /// as firmware's pre-boot DMA protection would. The kernel must never touch
 /// it: the DMAR reads as damaged, so the units are never read.
-#[cfg(feature = "neo-test-vtd-unreadable-active-storage")]
+#[cfg(any(
+    feature = "neo-test-vtd-unreadable-active-storage",
+    feature = "neo-test-vtd-off-firmware-te"
+))]
 pub fn ot132_seam_firmware_translation() {
     use x86_64::PhysAddr;
     let Some(root) = crate::mm::with_frame_alloc(|fa| fa.allocate_blocks(0)) else {
@@ -51774,7 +51799,10 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-unbound-usb-blocked",
     feature = "neo-test-vtd-late-repoint",
     feature = "neo-test-vtd-late-repoint-product",
-    feature = "neo-test-vtd-stale-iotlb"
+    feature = "neo-test-vtd-stale-iotlb",
+    feature = "neo-test-vtd-rtl8125-fence-fail",
+    feature = "neo-test-vtd-off-firmware-te",
+    feature = "neo-test-vtd-dmar-unparsable"
 ))]
 #[allow(dead_code)]
 mod ot132 {
@@ -52008,6 +52036,88 @@ mod ot132 {
             fail("reason=vtd_late_repoint_product_not_refused");
         }
         pass("vtd_late_repoint_product=ok refused=true entry=unchanged armed=never");
+    }
+
+    /// Relay 706 F1, `vtd_rtl8125_fence_fail`: with the no-IOMMU opt-in on,
+    /// a fence that fails on a driven IOMMU refuses (no arena-only
+    /// fallback), with the cleanup round confirmed and with it failing (the
+    /// requester then unconfirmed); bus mastering stays off either way.
+    #[cfg(feature = "neo-test-vtd-rtl8125-fence-fail")]
+    pub fn run_rtl8125_fence_fail() -> ! {
+        use crate::drivers::iommu;
+        use crate::drivers::net::rtl8125;
+        use core::sync::atomic::Ordering;
+        let dev = super::rtl8125_stand_in();
+        for (rounds, label) in [(1u8 << 1, "refused"), ((1 << 1) | (1 << 3), "unconfirmed")] {
+            iommu::INJECT_UNIT.store(0, Ordering::Release);
+            iommu::INJECT_KIND.store(1, Ordering::Release);
+            iommu::INJECT_ROUND.store(rounds, Ordering::Release);
+            let mode = rtl8125::bind_containment(dev, true);
+            iommu::INJECT_ROUND.store(0, Ordering::Release);
+            let granted = rtl8125::grant_bus_master(dev, mode);
+            let bme = rtl8125::bus_master_set(dev);
+            serial_println!(
+                "OT132 rtl8125 {} mode={:?} granted={} bme={} grant_allowed={}",
+                label,
+                mode,
+                granted,
+                bme,
+                iommu::grant_allowed(sid(dev))
+            );
+            if granted || bme {
+                fail("reason=vtd_rtl8125_granted_after_failed_fence");
+            }
+        }
+        if iommu::grant_allowed(sid(dev)) {
+            fail("reason=vtd_rtl8125_not_unconfirmed");
+        }
+        pass("vtd_rtl8125_fence_fail=ok refused=true unconfirmed=true bme=0");
+    }
+
+    /// Relay 706 F2, `vtd_off_firmware_te`: firmware left translation on;
+    /// the boot entry says `vtd=off` (forced by the seam). VT-d must turn the
+    /// unit off and prove it before declaring not-driven.
+    #[cfg(feature = "neo-test-vtd-off-firmware-te")]
+    pub fn run_off_firmware_te() -> ! {
+        use crate::drivers::iommu::{self, vtd_state_logic as st};
+        let base = crate::mm::map_kernel_mmio_page(x86_64::PhysAddr::new(0xfed9_0000)).as_u64();
+        // SAFETY: QEMU's remapping unit's register page; GSTS is read-only.
+        let gsts = unsafe { core::ptr::read_volatile((base + 0x1c) as *const u32) };
+        let outcome = iommu::outcome();
+        serial_println!("OT132 vtd_off outcome={:?} gsts={:#x}", outcome, gsts);
+        if outcome
+            != Some((
+                st::State::NotDriven,
+                st::Reason::Skipped(st::Skip::Disabled),
+            ))
+            || gsts & (1 << 31) != 0
+            || crate::drivers::dma_isolation::state() != Isolation::NotDriven
+        {
+            fail("reason=vtd_off_not_proven_off");
+        }
+        pass("vtd_off_firmware_te=ok tes=0 state=not-driven");
+    }
+
+    /// Relay 706 F3, `vtd_dmar_unparsable`: the DMAR is intact but the
+    /// detailed parse finds no unit (forced): tables-unreadable, and no
+    /// storage binds.
+    #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+    pub fn run_dmar_unparsable() -> ! {
+        let state = crate::drivers::dma_isolation::state();
+        let devices = crate::drivers::block::device_count();
+        let (controllers, bme) = storage_bme();
+        serial_println!(
+            "OT132 dmar_unparsable state={} block_devices={} storage_bme={}/{} before_block={}",
+            state.name(),
+            devices,
+            bme,
+            controllers,
+            before_block()
+        );
+        if state != Isolation::Unreadable || devices != 0 || bme != before_block() {
+            fail("reason=vtd_dmar_unparsable_not_refused");
+        }
+        pass("vtd_dmar_unparsable=ok state=tables-unreadable storage=refused");
     }
 
     /// `vtd_late_repoint`: after AP bring-up, an armed refusal.

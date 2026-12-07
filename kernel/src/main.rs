@@ -773,7 +773,10 @@ extern "C" fn _kernel_start() -> ! {
     // don't drive), and print the no-IOMMU notice once. Before any DMA-capable
     // driver starts. Gated by `dma-isolation` (the kill-switch).
     // OT-132 gate seam: firmware left translation on (vtd_unreadable_active_storage).
-    #[cfg(feature = "neo-test-vtd-unreadable-active-storage")]
+    #[cfg(any(
+        feature = "neo-test-vtd-unreadable-active-storage",
+        feature = "neo-test-vtd-off-firmware-te"
+    ))]
     test_harness::ot132_seam_firmware_translation();
     #[cfg(feature = "dma-isolation")]
     drivers::dma_isolation::init(

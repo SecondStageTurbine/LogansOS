@@ -8571,6 +8571,28 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 706: F1, F2, F3.
+    TestScenario {
+        name: "vtd_rtl8125_fence_fail",
+        feature: "neo-test-vtd-rtl8125-fence-fail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_off_firmware_te",
+        feature: "neo-test-vtd-off-firmware-te",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_dmar_unparsable",
+        feature: "neo-test-vtd-dmar-unparsable",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "vtd_stale_iotlb",
         feature: "neo-test-vtd-stale-iotlb",
@@ -9073,6 +9095,9 @@ const OT132_CELLS: &[&str] = &[
     "vtd_late_repoint",
     "vtd_late_repoint_product",
     "vtd_stale_iotlb",
+    "vtd_rtl8125_fence_fail",
+    "vtd_off_firmware_te",
+    "vtd_dmar_unparsable",
 ];
 
 /// The OT-132 cells with two xHCIs (04.0 with a stick, 05.0 empty).
@@ -18998,6 +19023,7 @@ fn run_qemu_test_invocation(
 
     if scenario.name == "rtl8125_absent"
         || scenario.name == "rtl8125_vtd"
+        || scenario.name == "vtd_rtl8125_fence_fail"
         || scenario.name == "iwl_be211_absent"
     {
         // The RTL8125 containment stand-in: QEMU's rtl8139 (10ec:8139), no

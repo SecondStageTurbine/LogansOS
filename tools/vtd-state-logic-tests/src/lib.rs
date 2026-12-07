@@ -23,6 +23,14 @@ mod dmar_scope_logic;
 mod scopes;
 
 #[cfg(test)]
+#[path = "../../../kernel/src/drivers/usb/quiesce_logic.rs"]
+#[allow(dead_code)]
+mod quiesce_logic;
+
+#[cfg(test)]
+mod quiesce;
+
+#[cfg(test)]
 mod tests {
     use super::vtd_state_logic::*;
 

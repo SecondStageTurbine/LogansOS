@@ -394,28 +394,49 @@ fn ensure_arena() -> bool {
     dma_arena::bounds().is_some()
 }
 
-/// Whether the device's requester is now confined to the VT-d fence domain.
+/// OT-132 §6 (relay 706 F1): what VT-d says about this requester.
 #[cfg(feature = "vtd")]
-fn vtd_fence(dev: Device) -> bool {
-    use crate::drivers::iommu;
-    // OT-132 §6: the isolation state, not "some unit translates": a machine
-    // where one unit failed is never `Remapping`.
-    #[cfg(feature = "dma-isolation")]
-    if crate::drivers::dma_isolation::state()
-        != crate::drivers::dma_isolation_logic::Isolation::Remapping
-    {
-        return false;
-    }
-    if !iommu::enabled() {
-        return false;
-    }
-    let sid = ((dev.bus as u16) << 8) | ((dev.device as u16) << 3) | dev.function as u16;
-    iommu::fence_source_id(sid)
+enum Fence {
+    /// In the fence domain, by a checked re-point.
+    Fenced,
+    /// No IOMMU this kernel drives: physical, arena-only with the opt-in.
+    Physical,
+    /// A driven IOMMU that couldn't fence it, or a state that refuses DMA:
+    /// no bus mastering, opt-in or not.
+    Refuse(&'static str),
 }
 
-#[cfg(not(feature = "vtd"))]
-fn vtd_fence(_dev: Device) -> bool {
-    false
+#[cfg(feature = "vtd")]
+fn sid(dev: Device) -> u16 {
+    ((dev.bus as u16) << 8) | ((dev.device as u16) << 3) | dev.function as u16
+}
+
+/// The fence decision. Physical fallback is allowed only where the machine
+/// state allows it (no IOMMU, or one not driven); on `Remapping` a failed
+/// fence refuses.
+#[cfg(feature = "vtd")]
+fn vtd_fence(dev: Device) -> Fence {
+    use crate::drivers::iommu;
+    #[cfg(feature = "dma-isolation")]
+    {
+        use crate::drivers::dma_isolation_logic::Isolation;
+        match crate::drivers::dma_isolation::state() {
+            Isolation::Remapping => {}
+            Isolation::NoIommu | Isolation::NotDriven => return Fence::Physical,
+            Isolation::Unreadable => return Fence::Refuse("tables-unreadable"),
+            Isolation::RemapFailed => return Fence::Refuse("remap-failed"),
+            Isolation::Unknown => return Fence::Refuse("isolation unknown"),
+        }
+    }
+    #[cfg(not(feature = "dma-isolation"))]
+    if !iommu::enabled() {
+        return Fence::Physical;
+    }
+    if iommu::fence_source_id(sid(dev)) {
+        Fence::Fenced
+    } else {
+        Fence::Refuse("fence failed")
+    }
 }
 
 /// Bind-time PCI command and the containment decision. Writes COMMAND with
@@ -426,15 +447,39 @@ pub fn bind_containment(dev: Device, opt_in: bool) -> DmaMode {
     let command = pci::config_read16(dev, PCI_COMMAND);
     pci::config_write16(dev, PCI_COMMAND, logic::bind_command(command));
     let arena = ensure_arena();
-    // Fence the requester only when the arena exists to fence it to.
-    let fenced = arena && vtd_fence(dev);
-    logic::containment(arena, fenced, opt_in)
+    #[cfg(not(feature = "vtd"))]
+    {
+        // No VT-d driver: nothing can fence it.
+        logic::containment(arena, false, opt_in)
+    }
+    #[cfg(feature = "vtd")]
+    {
+        // Fence the requester only when the arena exists to fence it to.
+        if !arena {
+            return logic::containment(false, false, opt_in);
+        }
+        match vtd_fence(dev) {
+            Fence::Fenced => logic::containment(true, true, opt_in),
+            Fence::Physical => logic::containment(true, false, opt_in),
+            Fence::Refuse(why) => {
+                crate::serial_println!("rtl8125: dma refused ({})", why);
+                DmaMode::Blocked(logic::BlockReason::NoIommu)
+            }
+        }
+    }
 }
 
 /// The single place this driver sets Bus Master Enable, and only for a mode
 /// the decision table allows. Called after both rings are programmed.
 pub fn grant_bus_master(dev: Device, mode: DmaMode) -> bool {
     if !logic::bus_master_allowed(mode) {
+        return false;
+    }
+    // OT-132 §4.3 (relay 706 F1): never after a re-point whose cleanup round
+    // didn't complete, whatever the mode.
+    #[cfg(feature = "vtd")]
+    if !crate::drivers::iommu::grant_allowed_or_untranslated(sid(dev)) {
+        crate::serial_println!("rtl8125: dma refused (vtd-unconfirmed)");
         return false;
     }
     pci::enable_bus_mastering(dev);

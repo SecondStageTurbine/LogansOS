@@ -255,7 +255,16 @@ fn q1_to_q4(dev: Device, handoff: &mut Handoff) -> Result<(), Step> {
 
     // Q2 and Q3: the legacy-support capability, if there is one.
     let caps = xlogic::walk_ext_caps(&mut |o| mmio_read32(base, o), hcc1, XHCI_BAR_WINDOW);
-    if let Some(ecp) = caps.legacy {
+    if let Some(stop) = caps.stop {
+        crate::serial_println!(
+            "[ kernel ] quiesce: xhci capability walk stopped early: {:?}",
+            stop
+        );
+    }
+    if let Some(ecp) = logic::legacy_evidence(caps.stop.is_none(), caps.legacy)? {
+        if logic::unreadable(mmio_read32(base, ecp)) {
+            return Err(Step::Handoff);
+        }
         let released =
             |v: u32| logic::handoff_released(v, xlogic::LEGSUP_BIOS_OWNED, xlogic::LEGSUP_OS_OWNED);
         mmio_write32(base, ecp, xlogic::legsup_request(mmio_read32(base, ecp)));
@@ -283,7 +292,9 @@ fn q1_to_q4(dev: Device, handoff: &mut Handoff) -> Result<(), Step> {
     let op = base + caplength;
     let cmd = mmio_read32(op, OP_USBCMD);
     mmio_write32(op, OP_USBCMD, cmd & !(USBCMD_RS | USBCMD_INTE));
-    if !wait_ms(50, || mmio_read32(op, OP_USBSTS) & USBSTS_HCH != 0) {
+    if !wait_ms(50, || {
+        logic::halted(mmio_read32(op, OP_USBSTS)) == Some(true)
+    }) {
         return Err(Step::Halt);
     }
     Ok(())

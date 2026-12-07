@@ -138,3 +138,33 @@ pub const fn kind(prog_if: u8) -> Kind {
         other => Kind::Other(other),
     }
 }
+
+/// Q2/Q3's evidence (relay 706 F7): the extended-capability walk must have
+/// finished for "no legacy capability" to mean absence. A walk that stopped
+/// early (left the BAR window, too many entries) proves nothing: the handoff
+/// step fails, and Q5 still runs.
+pub const fn legacy_evidence(
+    walk_complete: bool,
+    legacy: Option<u64>,
+) -> Result<Option<u64>, Step> {
+    if !walk_complete {
+        return Err(Step::Handoff);
+    }
+    Ok(legacy)
+}
+
+/// A register read that came back all ones: the function stopped answering
+/// (removed, powered down, or its BAR is gone). Never evidence of a state.
+pub const fn unreadable(value: u32) -> bool {
+    value == u32::MAX
+}
+
+/// Q4's read (relay 706 F7): `Some(halted)` from USBSTS, or `None` when the
+/// read came back all ones, which is no proof of HCHalted.
+pub const fn halted(usbsts: u32) -> Option<bool> {
+    if unreadable(usbsts) {
+        None
+    } else {
+        Some(usbsts & 1 != 0)
+    }
+}

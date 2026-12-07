@@ -830,31 +830,41 @@ pub fn init() -> bool {
         }
     }
 
-    let skip = boot_skip();
-    if skip == Some(st::Skip::Disabled) {
-        crate::serial_println!("[ kernel ] vtd: vtd=off on the boot entry: not started");
-        let (state, reason) = st::outcome(
-            st::TableClass::Dmar,
-            st::Init::Skipped(st::Skip::Disabled),
-            &[],
+    // The boot entry's mode (§8). Gate seam: `vtd_off_firmware_te` boots as
+    // if the entry said `vtd=off`.
+    let skip = if cfg!(feature = "neo-test-vtd-off-firmware-te") {
+        Some(st::Skip::Disabled)
+    } else {
+        boot_skip()
+    };
+
+    // V1: the DMAR must exist (else "enable VT-d in BIOS"). Relay 706 F3: a
+    // DMAR the table walk found intact but the detailed parse rejects (no
+    // usable DRHD) is not "no IOMMU": the tables and the parse disagree, so
+    // the state becomes tables-unreadable, which refuses every DMA driver.
+    let parsed =
+        crate::acpi::with_dmar(|info| (info.drhd_bases.clone(), info.host_addr_width, info.flags))
+            .filter(|(bases, _, _)| !bases.is_empty());
+    #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+    let parsed: Option<(Vec<u64>, u8, u8)> = {
+        let _ = parsed;
+        None
+    };
+    let Some((drhd_bases, host_aw, dmar_flags)) = parsed else {
+        crate::serial_println!(
+            "[ kernel ] vtd: DMAR present but unusable (no DRHD the parse accepts)"
+        );
+        let (state, reason) = st::outcome(st::TableClass::Unreadable, st::Init::Enabled, &[]);
+        crate::serial_println!(
+            "[ kernel ] vtd: state={:?} reason={}",
+            state,
+            reason_text(reason)
         );
         *OUTCOME.lock() = Some((state, reason));
         #[cfg(feature = "dma-isolation")]
         crate::drivers::dma_isolation::record_vtd(state);
         return false;
-    }
-
-    // V1: the DMAR must exist (else "enable VT-d in BIOS").
-    let Some((drhd_bases, host_aw, dmar_flags)) =
-        crate::acpi::with_dmar(|info| (info.drhd_bases.clone(), info.host_addr_width, info.flags))
-    else {
-        crate::serial_println!("[ kernel ] vtd: no DMAR — VT-d not available, DMA stays physical");
-        return false;
     };
-    if drhd_bases.is_empty() {
-        crate::serial_println!("[ kernel ] vtd: DMAR has no DRHD units");
-        return false;
-    }
     crate::serial_println!(
         "[ kernel ] vtd: dmar flags={:#x} platform-opt-in={}",
         dmar_flags,
@@ -936,6 +946,14 @@ pub fn init() -> bool {
             failed = Some(st::Init::StartupFailed(st::Step::Qi));
             break;
         }
+    }
+
+    // `vtd=off` (relay 706 F2): translation stays off, but only after the
+    // units are read, firmware's translation turned off, and every unit
+    // proven off (the failure path below); a unit that won't is RemapFailed.
+    if failed.is_none() && skip == Some(st::Skip::Disabled) {
+        crate::serial_println!("[ kernel ] vtd: vtd=off on the boot entry: proving every unit off");
+        failed = Some(st::Init::Skipped(st::Skip::Disabled));
     }
 
     // §3.1: every unit's capabilities, before any TE write.
@@ -1148,6 +1166,16 @@ pub fn grant_allowed(sid: u16) -> bool {
         .lock()
         .as_ref()
         .is_some_and(|s| !s.unconfirmed.contains(&sid))
+}
+
+/// Bus mastering may be granted to `sid` as far as VT-d is concerned: no
+/// translation is on (nothing to be stale), or it's on and `sid` isn't marked
+/// `vtd-unconfirmed` (relay 706 F1).
+pub fn grant_allowed_or_untranslated(sid: u16) -> bool {
+    STATE
+        .lock()
+        .as_ref()
+        .is_none_or(|s| !s.unconfirmed.contains(&sid))
 }
 
 /// Set where AP bring-up begins: every context-entry writer runs on the BSP
