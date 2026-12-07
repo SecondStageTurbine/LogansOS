@@ -94,6 +94,14 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   change confined to feature-gated code (atrium, the g1 compositor) can pass it and not compile. Seats build a
   scenario kernel (`cargo xtask neo-test --build-only <scenario>`) before reporting a kernel change. Seat P is adding
   CI's feature-clippy list to the close-gate.
+- *A second load flake on main (Seat L, 12-07):* `desktop_pointer_boot` orders the WM's `DESKTOP pointer forward ...
+  local=X,Y` before Arthur's `DESKTOP arthur pointer ... local=X,Y`, but the two lines come from different processes
+  and can print in either order under host load. Every pointer event present with only that order wrong is the
+  flake: re-run the job once. Seat L is fixing the check (`claude/desktop-pointer-order-check`).
+- *The stall, so far (Seat L):* a 14 s gap in guest TSC with one timer tick, seen only while the host was building;
+  three traced runs without that load caught nothing. Working hypothesis: host load stalls QEMU (vCPU not scheduled,
+  or the main loop blocked on disk). Runs under CPU-only and disk-only load are in progress.
+- *Refusal codes claimed:* 12 REFUSED_BUSY and 13 REFUSED_OUT_OF_TURN are Seat L's (10 and 11 are taken on main).
 - *An hourly check runs in the PM session (J.c., 2026-12-06):* board, idle seats, landing-mode lift condition.
 
 
