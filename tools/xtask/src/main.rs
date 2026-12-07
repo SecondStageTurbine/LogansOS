@@ -89,6 +89,8 @@ mod keymap_layout_tests;
 #[cfg(test)]
 mod keymap_tests;
 #[cfg(test)]
+mod n1_fetch_tests;
+#[cfg(test)]
 mod ot61_c05_tests;
 mod ot61_tls_gate;
 #[cfg(test)]
@@ -3448,6 +3450,10 @@ fn scenario_timeout(name: &str) -> Duration {
         // CI: blob not in git); a slower box that times out should re-run.
         "arthur_real_brain_boot_3b" => Duration::from_secs(3600),
         "arthur_real_brain_boot_qwen35" => Duration::from_secs(3600),
+        // OT-61 N1: Servo's start (as the script scenarios), then three TLS
+        // handshakes in the broker under TCG before the page's frame; the
+        // probe bounds its load at 180 s on its own.
+        "fetch_page_smoke" => Duration::from_secs(420),
         _ => TEST_TIMEOUT,
     }
 }
@@ -3673,6 +3679,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "script_click_smoke",
         feature: "neo-test-script-click-smoke",
         user_feature: Some("script-click-wm"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-61 N1: a page with script, fetched over HTTPS through the fetch
+        // broker. The kernel spawns the HTTPS fixture (neo-worker's
+        // `fetch-pages-fixture` role: a redirect, the page, its stylesheet),
+        // the broker with the root dial cap, and the probe with the browser
+        // runtime and its broker channel only. The probe's shim answers
+        // Servo's resource channel through the broker, and the frame drawn
+        // after the page's script is checked pixel by pixel.
+        name: "fetch_page_smoke",
+        feature: "neo-test-fetch-page-smoke",
+        user_feature: Some("fetch-pages-fixture"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9775,6 +9795,7 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "script_layout_smoke" => &[SCRIPT_LAYOUT_BIN],
         "script_render_smoke" => &[SCRIPT_RENDER_BIN],
         "script_click_smoke" => &[SCRIPT_CLICK_BIN],
+        "fetch_page_smoke" => &[FETCH_PAGE_BIN],
         "mozjs_smoke_single" => &[MOZJS_SINGLE_BIN],
         "mozjs_smoke_oom" => &[MOZJS_OOM_BIN, MOZJS_SINGLE_BIN],
         "mozjs_smoke_crash" => &[MOZJS_CRASH_BIN, MOZJS_SINGLE_BIN],
@@ -9827,6 +9848,8 @@ const LOGIN_CUT_MODULE: &[u8] = b"LOGINCUT step=0000\n";
 static STAGE_FETCH_BROKER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 const FETCH_BROKER_SCENARIO: &str = "fetch_broker";
+/// OT-61 N1: the same broker, serving the fetch-page probe.
+const FETCH_PAGE_SCENARIO: &str = "fetch_page_smoke";
 const FETCH_BROKER_DIR: &str = "userland/fetch-broker";
 
 fn stage_fetch_broker() -> bool {
@@ -10091,7 +10114,7 @@ fn build_user_for_scenario(scenario: TestScenario) -> Result<(), String> {
     set_stage_std_real_smoke(std_real_bins_for(scenario.name));
     set_fault_probe_stage(fault_probe_for(scenario.name));
     STAGE_FETCH_BROKER.store(
-        scenario.name == FETCH_BROKER_SCENARIO,
+        scenario.name == FETCH_BROKER_SCENARIO || scenario.name == FETCH_PAGE_SCENARIO,
         std::sync::atomic::Ordering::SeqCst,
     );
     STAGE_LOGIN_CUT.store(
@@ -10329,6 +10352,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("arthur-multistep-agentic") => vec!["arthur-act"],
         // OT-61 S3b: a neo-worker role only; neo-init is not run.
         Some("script-click-wm") => Vec::new(),
+        // OT-61 N1: likewise (the fixture is a neo-worker role).
+        Some("fetch-pages-fixture") => Vec::new(),
         Some(f) => vec![f],
         None => Vec::new(),
     };
@@ -11482,6 +11507,10 @@ fn build_user_members(
         if std_real_staged_bins().contains(&BROWSER_SCRIPT_BIN) {
             build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[BROWSER_SCRIPT_BIN], SCRIPT_PROBE_DIR)?;
         }
+        // OT-61 N1: its seventh.
+        if std_real_staged_bins().contains(&FETCH_PAGE_BIN) {
+            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[FETCH_PAGE_BIN], SCRIPT_PROBE_DIR)?;
+        }
         if std_real_staged_bins().contains(&WEBRENDER_BIN) {
             build_standalone_std_smoke(WEBRENDER_BIN, &[WEBRENDER_BIN], WEBRENDER_DIR)?;
         }
@@ -11553,6 +11582,9 @@ const SCRIPT_CLICK_BIN: &str = "script-click-probe";
 /// as `/modules/neo-browser`, the WM's browser module, in place of L5's
 /// ([`std_real_module_name`]).
 const BROWSER_SCRIPT_BIN: &str = "browser-script";
+/// OT-61 N1: a page fetched over HTTPS through the fetch broker (the same
+/// crate).
+const FETCH_PAGE_BIN: &str = "fetch-page-probe";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -11599,7 +11631,7 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
             Some(MOZJS_DIR)
         }
         SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN | SCRIPT_RENDER_BIN
-        | SCRIPT_CLICK_BIN | BROWSER_SCRIPT_BIN => Some(SCRIPT_PROBE_DIR),
+        | SCRIPT_CLICK_BIN | BROWSER_SCRIPT_BIN | FETCH_PAGE_BIN => Some(SCRIPT_PROBE_DIR),
         _ => None,
     }
 }
@@ -11942,6 +11974,7 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
                 SCRIPT_RENDER_BIN,
                 SCRIPT_CLICK_BIN,
                 BROWSER_SCRIPT_BIN,
+                FETCH_PAGE_BIN,
             ],
             SCRIPT_PROBE_DIR,
         ),
@@ -18626,6 +18659,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "script_render_smoke"
             // OT-61 S3b: and a click through the input path.
             | "script_click_smoke"
+            // OT-61 N1: and a page fetched through the broker.
+            | "fetch_page_smoke"
     )
     // Desktop S1 onwards composes the same Arthur substrate (xsave-fpu, AVX2).
     || is_desktop_kernel_scenario(scenario_name)
@@ -19272,7 +19307,7 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // OT-61 S1: Servo's script + SpiderMonkey image as a boot module, its
         // copy in the process, and the process's 512 MiB budget.
         "script_page_smoke" | "script_layout_smoke" | "script_render_smoke"
-        | "script_click_smoke" => "2048M",
+        | "script_click_smoke" | "fetch_page_smoke" => "2048M",
         _ => "512M",
     }
 }
@@ -23842,6 +23877,40 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "a real usb-mouse click must reach the page's script through the kernel's pointer route, and the frame after it must be the hand-derived one",
+            )?;
+        }
+    }
+    if scenario.name == FETCH_PAGE_SCENARIO {
+        // OT-61 N1 (docs/THINK-2026-12-06-ot61-net-pages.md §4): the probe's
+        // checks, in order, the fixture's three served paths, the broker's
+        // refusal of the cleartext URL, and the kernel's verdict.
+        for needle in [
+            "[ fetch-page ] ok(1) the probe holds the browser runtime and two channels (the broker, the fixture's ready), and no dial capability",
+            "[ fetch-page ] ok(2) a direct connection from the probe fails (std has no network path; N-1)",
+            "[ fetch-page ] ok(3) the HTTPS fixture said ready",
+            "[ fetch-page ] ok(4) ScriptThread::create returned, with the fetch shim on its resource channel",
+            "[ fetch-page ] ok(5) SpawnPipeline with https://phase4.test:4433/ was sent",
+            "[ fetch-page ] ok(6) the page's script ran (console.log \"ready\")",
+            "[ fetch-page ] ok(7) the load completed (LoadStatus::Complete)",
+            "[ fetch-page ] ok(8) exactly three fetches reached the broker: the document (the redirect followed by the broker; final URL /page.html, text/html), /a.css (text/css), and http://phase4.test:4433/refused, refused by policy",
+            "[ fetch-page ] ok(9) the page printed its five lines in order: ready, its URL (/page.html), an empty cookie string (N-3), history-state-returned {\"probe\":1} 1 (N-4), http-refused TypeError (N-2)",
+            "[ fetch-page ] ok(10) the shim answered the cookie call and stored the history state",
+            "[ fetch-page ] ok(11) F0, the first display list after ready, is drawn by WebRender on SWGL",
+            "[ fetch-page ] ok(12) every pixel of F0 == the hand-derived frame (#a red, 100 x 100 at the origin, placed and coloured only by the fetched stylesheet; outside white), and its hash == the recorded value",
+            "[ fetch-page ] ok(13) F0's WebRender instance shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
+            "[ fetch-page ] ok(14) ExitScriptThread: the script thread joined, then the font service exited",
+            "[ fetch-page ] done",
+            "[ neo-worker ] fixture served n=1 path=/ ",
+            "[ neo-worker ] fixture served n=2 path=/page.html ",
+            "[ neo-worker ] fixture served n=3 path=/a.css ",
+            "[ fetch-broker ] request scope revoked",
+            "fetch_page_smoke=ran exit=0 broker_exit=0 fixture_exit=0 frames_returned=1",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "a page with script must load over HTTPS through the fetch broker, with its stylesheet, and the probe must hold no dial capability",
             )?;
         }
     }
