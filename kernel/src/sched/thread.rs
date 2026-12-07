@@ -197,7 +197,7 @@ pub struct Thread {
     /// scheduled is making progress, however long the kill has waited.
     pub(super) kill_deferred_since: u64,
     /// The stalled-kill report for the current park was printed. Cleared
-    /// with the clock, so the rule is once per stalled park.
+    /// with the clock, on wake (`stalled_kill_logic`).
     pub(super) kill_stall_reported: bool,
     /// OT-93 (CP-95): the thread is inside a syscall, from `syscall_dispatch`'s
     /// entry to its return decision. A Ready thread with this set resumes in

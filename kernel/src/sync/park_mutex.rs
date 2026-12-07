@@ -45,9 +45,9 @@
 //! the lock and the killed process (virtio-blk's completion wait has no
 //! timeout, and the block interface has no cancellation). A park that
 //! outlasts `sched::STALLED_KILL_TICKS` without the thread being woken is
-//! reported, once per such park, naming the thread and its last hold
-//! (`sched::check_stalled_kills`); the thread is still not reaped, because
-//! that would strand the lock for good. A thread
+//! reported, naming the thread and its last hold, at most four reports per
+//! bound with the rest counted (`sched::check_stalled_kills`); the thread
+//! is still not reaped, because that would strand the lock for good. A thread
 //! that must not park (OT-93: its process is being killed) does not park for
 //! the lock; it yields and retries.
 //!

@@ -29,6 +29,7 @@ pub mod kthread;
 pub mod net_dial_cap_logic;
 pub mod process;
 pub mod scheduler;
+pub mod stalled_kill_logic;
 pub mod thread;
 #[cfg(feature = "tick-sleep")]
 pub mod tick_sleep;
