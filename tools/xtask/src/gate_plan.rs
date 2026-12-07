@@ -97,6 +97,8 @@ const GATE_PATHS: &[&str] = &[
     ".cargo/",
     "kernel/.cargo/",
     "kernel/build.rs",
+    // The feature-gated clippy list CI and the close-gate both read.
+    "kernel/clippy-feature-configs.txt",
     "kernel/linker.ld",
     "kernel/x86_64-neoplutarch.json",
 ];

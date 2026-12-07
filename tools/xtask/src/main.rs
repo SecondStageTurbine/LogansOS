@@ -86,6 +86,8 @@ mod build_id_tests;
 #[cfg(test)]
 mod ci_memory_floor_tests;
 #[cfg(test)]
+mod close_gate_tests;
+#[cfg(test)]
 mod i8042_tests;
 #[cfg(test)]
 mod keymap_layout_tests;
