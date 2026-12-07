@@ -145,42 +145,73 @@ pub fn pointer_leak_expected(
     vendor == VENDOR_AMD && !(max_ext_leaf >= 0x8000_0008 && ebx_8000_0008 & XSAVEERPTR != 0)
 }
 
-/// What the context switch does to the x87 error pointers before it restores
-/// the incoming thread's image. With `fpu-pointer-scrub` it always does one:
-/// QEMU can't stand in for silicon, so no self-test result is trusted to
-/// switch the scrub off (fail closed).
+/// What the restore shim runs before every restore, to overwrite the x87
+/// error pointers the restore may leave behind. Both are verified on the boot
+/// CPU through the real shim before one is chosen ([`choose_scrub`]).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum Scrub {
-    /// FNINIT, which leaves both pointers 0, so no address shows. Chosen only
-    /// when the boot self-test saw it do that on this CPU.
+    /// FNCLEX; FNINIT, which sets FIP, FDP and FOP to 0. Preferred: it reads
+    /// no memory, and it resets the whole 64-bit pointers.
     Fninit,
-    /// FNCLEX; EMMS; FILD from a fixed word read through its direct-map
-    /// (HHDM) alias, so the pointers name that word. The HHDM base is fixed
-    /// and not secret (ADR-008); a kernel-image address would reveal the
-    /// executable slide.
-    Fild,
+    /// FNCLEX; FLDENV from a constant all-empty environment whose pointer
+    /// fields are 0. FLDENV is a control instruction: it loads FIP, FDP and
+    /// FOP from that image instead of setting them to its own address or
+    /// operand, so no kernel address shows. The 32-bit image carries only the
+    /// low 32 bits of each pointer, which is why FNINIT comes first.
+    Fldenv,
 }
 
-/// The scrub for this CPU: FNINIT only when the self-test verified it, which
-/// needs FNSTENV to work at all (`fnstenv_ok`: after a load, FDP named the
-/// loaded word) and FNINIT to have zeroed FIP and FDP. Anything less, or
-/// anything inconclusive, takes the dummy load.
+/// The decision: which scrub to publish, and whether the boot self-test saw
+/// it clear the pointers on this CPU.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
-pub fn choose_scrub(fnstenv_ok: bool, fninit_zeroed: bool) -> Scrub {
-    if fnstenv_ok && fninit_zeroed {
-        Scrub::Fninit
-    } else {
-        Scrub::Fild
+pub struct Decision {
+    /// `None`: no scrub, because neither CPUID nor the self-test says this CPU
+    /// leaks. The restore then costs what it did without the feature.
+    pub scrub: Option<Scrub>,
+    /// The published scrub cleared FIP, FOP and FDP in the boot self-test
+    /// (always true when nothing is published).
+    pub verified: bool,
+}
+
+/// Choose the scrub. `needed`: CPUID expects the leak or the self-test saw
+/// it. `fninit_clears` / `fldenv_clears`: that scrub, run by the restore shim
+/// before restoring an image whose pointer fields are 0, left FIP, FOP and FDP
+/// at 0 (which needs FNSTENV to work, so both are false when it doesn't).
+///
+/// A part that needs a scrub always gets one (fail closed). When neither was
+/// verified it gets FNINIT, the one both vendors' manuals say clears the
+/// pointers, and the boot line says UNVERIFIED.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
+pub fn choose_scrub(needed: bool, fninit_clears: bool, fldenv_clears: bool) -> Decision {
+    match (needed, fninit_clears, fldenv_clears) {
+        (false, _, _) => Decision {
+            scrub: None,
+            verified: true,
+        },
+        (true, true, _) => Decision {
+            scrub: Some(Scrub::Fninit),
+            verified: true,
+        },
+        (true, false, true) => Decision {
+            scrub: Some(Scrub::Fldenv),
+            verified: true,
+        },
+        (true, false, false) => Decision {
+            scrub: Some(Scrub::Fninit),
+            verified: false,
+        },
     }
 }
 
-/// The byte [`Scrub`] is published as, for the restore shim: 0 means not
-/// decided yet (no thread has been switched), 1 FNINIT, 2 the dummy load.
+/// The byte a scrub is published as, for the restore shim: 0 none, 1 FNINIT,
+/// 2 FLDENV.
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
-pub const fn scrub_code(s: Scrub) -> u8 {
+pub const fn scrub_code(s: Option<Scrub>) -> u8 {
     match s {
-        Scrub::Fninit => 1,
-        Scrub::Fild => 2,
+        None => 0,
+        Some(Scrub::Fninit) => 1,
+        Some(Scrub::Fldenv) => 2,
     }
 }
 
@@ -191,42 +222,77 @@ pub struct ScrubReport {
     /// CPUID predicts the leak (AMD without XSaveErPtr).
     pub expected: bool,
     /// The self-test saw the previous pointers survive a restore. Under QEMU
-    /// this says what QEMU does, not what the silicon does.
+    /// this says what QEMU does, not what the silicon does. Always 0 when
+    /// FNSTENV is unusable (nothing was measured).
     pub observed: bool,
-    /// After a load, FNSTENV's FDP named the loaded word.
+    /// After a load, FNSTENV read a non-zero FIP and an FDP naming the loaded
+    /// word, so the measurements below mean something.
     pub fnstenv_ok: bool,
-    /// FNINIT set FIP and FDP to 0.
-    pub fninit_zeroed: bool,
-    pub scrub: Scrub,
+    /// FNINIT, through the restore shim, left FIP, FOP and FDP at 0.
+    pub fninit_clears: bool,
+    /// FLDENV of the zeroed environment, through the shim, did the same.
+    pub fldenv_clears: bool,
+    pub decision: Decision,
 }
 
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 impl core::fmt::Display for ScrubReport {
-    /// `cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fninit_zeroes=1 scrub=fninit`
+    /// `cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fninit_clears=1 fldenv_clears=1 scrub=fninit`,
+    /// with ` UNVERIFIED: ...` appended when the published scrub wasn't seen
+    /// to work.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "cpu: x87 pointers leak_expected={} leak_seen={} fnstenv={} fninit_zeroes={} scrub={}",
+            "cpu: x87 pointers leak_expected={} leak_seen={} fnstenv={} fninit_clears={} fldenv_clears={} scrub={}",
             u8::from(self.expected),
             u8::from(self.observed),
             if self.fnstenv_ok { "ok" } else { "unusable" },
-            u8::from(self.fninit_zeroed),
-            match self.scrub {
-                Scrub::Fninit => "fninit",
-                Scrub::Fild => "fild-hhdm",
+            u8::from(self.fninit_clears),
+            u8::from(self.fldenv_clears),
+            match self.decision.scrub {
+                None => "none",
+                Some(Scrub::Fninit) => "fninit",
+                Some(Scrub::Fldenv) => "fldenv",
             }
-        )
+        )?;
+        if !self.decision.verified {
+            write!(
+                f,
+                " UNVERIFIED: the self-test did not see this scrub clear the pointers; another thread's x87 pointers may be visible"
+            )?;
+        }
+        Ok(())
     }
 }
 
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub const FNSTENV_LEN: usize = 28;
 
-/// The low 32 bits of (FIP, FDP) from an FNSTENV image: the FPU instruction
-/// pointer offset at byte 12 and the data pointer offset at byte 20, both
-/// little-endian dwords.
+/// The x87 pointers in a 32-bit FNSTENV image, as (FIP, FOP, FDP): the
+/// instruction pointer offset at byte 12, the opcode in bits 16..27 of the
+/// dword at byte 16 (bits 0..16 are FCS), and the data pointer offset at
+/// byte 20; little-endian.
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
-pub fn env_pointers(env: &[u8; FNSTENV_LEN]) -> (u32, u32) {
+pub fn env_pointers(env: &[u8; FNSTENV_LEN]) -> (u32, u16, u32) {
     let dword = |at: usize| u32::from_le_bytes([env[at], env[at + 1], env[at + 2], env[at + 3]]);
-    (dword(12), dword(20))
+    (dword(12), ((dword(16) >> 16) & 0x7ff) as u16, dword(20))
 }
+
+/// The environment the FLDENV scrub loads (the 32-bit FNSTENV layout): the
+/// default control word 0x037F, a clear status word, every register tagged
+/// empty (0xFFFF), and FIP, FCS/FOP, FDP and FDS all 0.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
+pub const SCRUB_ENV: [u8; FNSTENV_LEN] = [
+    0x7f, 0x03, 0, 0, // FCW
+    0, 0, 0, 0, // FSW
+    0xff, 0xff, 0, 0, // FTW
+    0, 0, 0, 0, // FIP
+    0, 0, 0, 0, // FCS, FOP
+    0, 0, 0, 0, // FDP
+    0, 0, 0, 0, // FDS
+];
+
+/// FXSAVE legacy-area offsets (64-bit layout) of FOP (2 bytes), FIP (8) and
+/// FDP (8): the fields the self-test's clean image zeroes, bytes 6..24.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
+pub const FXSAVE_POINTERS: core::ops::Range<usize> = 6..24;

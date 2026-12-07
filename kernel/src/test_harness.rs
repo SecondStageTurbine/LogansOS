@@ -297,11 +297,11 @@ const SCENARIO: &str = "irq_xmm_preserve";
 /// OT-123: the x87 pointer scrub, and its control without it.
 #[cfg(all(
     feature = "neo-test-fpu-pointer-scrub",
-    not(feature = "neo-test-fpu-pointer-scrub-fild")
+    not(feature = "neo-test-fpu-pointer-scrub-fldenv")
 ))]
 const SCENARIO: &str = "fpu_pointer_scrub";
-#[cfg(feature = "neo-test-fpu-pointer-scrub-fild")]
-const SCENARIO: &str = "fpu_pointer_scrub_fild";
+#[cfg(feature = "neo-test-fpu-pointer-scrub-fldenv")]
+const SCENARIO: &str = "fpu_pointer_scrub_fldenv";
 #[cfg(feature = "neo-test-fpu-pointer-scrub-off")]
 const SCENARIO: &str = "fpu_pointer_scrub_off";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
@@ -51410,21 +51410,35 @@ fn run_dma_isolation() -> ! {
 
 /// OT-123: the x87 pointer scrub's plumbing across a context switch. QEMU
 /// can't stand in for AMD silicon, so this is no verdict on the leak itself
-/// (the 80E3's boot line gives that); it checks that the scrub is always
-/// published, and that it runs on the switch path.
+/// (the 80E3's boot line gives that); it checks that the scrub is published
+/// and runs on the switch path, and that it leaves no pointer of the previous
+/// thread (FIP, FOP or FDP) behind.
 ///
 /// QEMU TCG happens not to restore FIP/FDP from a saved image either, which
 /// gives the check something to catch: without the scrub
 /// (`fpu_pointer_scrub_off`, the control) the incoming thread sees the
-/// outgoing thread's data pointer, and must, or the check has lost its power.
+/// outgoing thread's FIP and FDP, and must, or the check has lost its power.
 ///
-/// A reader thread first loads its own word (so its saved image is not the
-/// init image), then waits. The main thread loads its mark, so FDP names it,
-/// and switches to the reader, which reads FDP through FNSTENV first thing.
-/// - `fpu_pointer_scrub`: the scrub is published (never 0), and the reader
-///   doesn't see the main thread's mark.
-/// - `fpu_pointer_scrub_fild`: the dummy load is forced; the reader's FDP must
-///   name the word's direct-map alias, not its kernel-image address.
+/// The reader thread loads its own word with FLD and records its pointers
+/// (so its saved image is not the init image), then waits. The main thread
+/// loads its mark with FILD, a different instruction and opcode, records its
+/// pointers and switches to the reader, which reads its pointers through
+/// FNSTENV first thing.
+/// - `fpu_pointer_scrub`: the scrub is published and verified, and the reader
+///   sees either all three 0 (the scrub's, where the restore skips them) or
+///   exactly its own (where the restore loads them): nothing of the main
+///   thread's.
+/// - `fpu_pointer_scrub_fldenv`: FLDENV is forced. It must run on the switch
+///   path, and the boot self-test's verdict must predict what the switch
+///   does: verified means the reader is clean, as above; unverified means the
+///   reader still sees the main thread's pointers. QEMU v10.2's FLDENV loads
+///   only FCW, FSW and the tags (`target/i386/tcg/fpu_helper.c`,
+///   `do_fldenv`), so under TCG it is the unverified case; on silicon it
+///   should be the verified one.
+///
+/// QEMU never records FOP (its FNSTENV stores only FCS in that dword), so the
+/// FOP comparisons have no power here; the boot self-test checks FOP on
+/// silicon.
 #[cfg(any(
     feature = "neo-test-fpu-pointer-scrub",
     feature = "neo-test-fpu-pointer-scrub-off"
@@ -51433,31 +51447,63 @@ mod fpu_pointer_scrub {
     use super::{EXIT_FAILURE, SCENARIO, debug_exit};
     use crate::serial_println;
     use core::arch::asm;
-    use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
     static MARK_MAIN: u32 = 0x3f80_0000;
     static MARK_READER: u32 = 0x4000_0000;
     static READY: AtomicU8 = AtomicU8::new(0);
     static GO: AtomicU8 = AtomicU8::new(0);
     static DONE: AtomicU8 = AtomicU8::new(0);
-    static SEEN_FDP: AtomicU32 = AtomicU32::new(0);
+    static READER_OWN: AtomicU64 = AtomicU64::new(0);
+    static READER_OWN_FOP: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static SEEN_FOP: AtomicU64 = AtomicU64::new(0);
     const WAIT_YIELDS: u32 = 100_000;
 
-    fn load_from(word: &'static u32) {
+    /// (FIP, FOP, FDP), low 32 bits of the pointers.
+    type Pointers = (u32, u16, u32);
+
+    fn pack(p: Pointers) -> (u64, u64) {
+        ((u64::from(p.0) << 32) | u64::from(p.2), u64::from(p.1))
+    }
+
+    fn unpack(ptrs: u64, fop: u64) -> Pointers {
+        ((ptrs >> 32) as u32, fop as u16, ptrs as u32)
+    }
+
+    /// The reader's load: FNINIT, then FLD (D9 /0).
+    #[inline(never)]
+    fn reader_load() {
         // SAFETY: FNINIT resets the x87 unit, which kernel code never uses;
         // FLD reads four bytes of a static word.
         unsafe {
             asm!(
                 "fninit",
                 "fld dword ptr [{w}]",
-                w = in(reg) word as *const u32,
+                w = in(reg) core::ptr::addr_of!(MARK_READER),
                 options(nostack, readonly),
             );
         }
     }
 
-    /// The low 32 bits of FDP, through FNSTENV (byte 20 of the 32-bit image).
-    fn live_fdp() -> u32 {
+    /// The main thread's load: FNINIT, then FILD (DB /0), so its FIP and FOP
+    /// differ from the reader's.
+    #[inline(never)]
+    fn main_load() {
+        // SAFETY: as `reader_load`.
+        unsafe {
+            asm!(
+                "fninit",
+                "fild dword ptr [{w}]",
+                w = in(reg) core::ptr::addr_of!(MARK_MAIN),
+                options(nostack, readonly),
+            );
+        }
+    }
+
+    /// FIP, FOP and FDP through FNSTENV (control instructions only, so the
+    /// read changes no pointer).
+    fn live_pointers() -> Pointers {
         let mut env = [0u8; 28];
         // SAFETY: `env` is the 28-byte FNSTENV image; FLDCW reads its first
         // word back (FNSTENV masks every exception).
@@ -51469,17 +51515,24 @@ mod fpu_pointer_scrub {
                 options(nostack),
             );
         }
-        u32::from_le_bytes([env[20], env[21], env[22], env[23]])
+        let dword =
+            |at: usize| u32::from_le_bytes([env[at], env[at + 1], env[at + 2], env[at + 3]]);
+        (dword(12), ((dword(16) >> 16) & 0x7ff) as u16, dword(20))
     }
 
     extern "C" fn reader() -> ! {
-        load_from(&MARK_READER);
+        reader_load();
+        let (p, f) = pack(live_pointers());
+        READER_OWN.store(p, Ordering::Release);
+        READER_OWN_FOP.store(f, Ordering::Release);
         READY.store(1, Ordering::Release);
         while GO.load(Ordering::Acquire) == 0 {
             crate::sched::yield_now();
         }
         // The first thing after the switch from the main thread.
-        SEEN_FDP.store(live_fdp(), Ordering::Release);
+        let (p, f) = pack(live_pointers());
+        SEEN.store(p, Ordering::Release);
+        SEEN_FOP.store(f, Ordering::Release);
         DONE.store(1, Ordering::Release);
         crate::sched::exit();
     }
@@ -51499,66 +51552,99 @@ mod fpu_pointer_scrub {
         debug_exit(EXIT_FAILURE);
     }
 
-    fn fail(reason: &str, seen: u32, mark: u32) -> ! {
-        serial_println!(
-            "NEO_TEST/1 event=FAIL name={} reason={} reader_fdp={:#x} main_mark={:#x}",
-            SCENARIO,
-            reason,
-            seen,
-            mark
-        );
+    fn fail(reason: &str) -> ! {
+        serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
         debug_exit(EXIT_FAILURE);
     }
 
     pub fn run() -> ! {
         crate::sched::spawn("fpu-ptr-reader", reader);
         wait_for(&READY, "reader");
-        load_from(&MARK_MAIN);
+        main_load();
+        let main = live_pointers();
         GO.store(1, Ordering::Release);
         crate::sched::yield_now();
         wait_for(&DONE, "read");
 
+        let own = unpack(
+            READER_OWN.load(Ordering::Acquire),
+            READER_OWN_FOP.load(Ordering::Acquire),
+        );
+        let seen = unpack(
+            SEEN.load(Ordering::Acquire),
+            SEEN_FOP.load(Ordering::Acquire),
+        );
         let mark = core::ptr::addr_of!(MARK_MAIN) as usize as u32;
-        let seen = SEEN_FDP.load(Ordering::Acquire);
-        let leaked = seen == mark;
+        let leaked_fip = seen.0 == main.0;
+        let leaked_fop = seen.1 == main.1 && main.1 != own.1;
+        let leaked_fdp = seen.2 == main.2;
         #[cfg(feature = "neo-test-fpu-pointer-scrub")]
-        let (scrub, alias) = (
+        let (scrub, verified) = (
             crate::arch::x86_64::fpu::FPU_PTR_SCRUB.load(Ordering::Acquire),
-            crate::arch::x86_64::fpu::FPU_SCRUB_ALIAS.load(Ordering::Acquire),
+            crate::arch::x86_64::fpu::pointer_scrub_verified(),
         );
         #[cfg(not(feature = "neo-test-fpu-pointer-scrub"))]
-        let (scrub, alias) = (0u8, 0u64);
+        let (scrub, verified) = (0u8, false);
         serial_println!(
-            "[ test ] fpu_pointer_scrub: reader_fdp={:#x} main_mark={:#x} leaked={} scrub={} alias={:#x}",
-            seen,
+            "[ test ] fpu_pointer_scrub: main fip={:#x} fop={:#x} fdp={:#x} (mark {:#x}); reader own fip={:#x} fop={:#x} fdp={:#x}; reader saw fip={:#x} fop={:#x} fdp={:#x}; leaked fip={} fop={} fdp={} scrub={} verified={}",
+            main.0,
+            main.1,
+            main.2,
             mark,
-            u8::from(leaked),
+            own.0,
+            own.1,
+            own.2,
+            seen.0,
+            seen.1,
+            seen.2,
+            u8::from(leaked_fip),
+            u8::from(leaked_fop),
+            u8::from(leaked_fdp),
             scrub,
-            alias
+            u8::from(verified)
         );
 
+        let leaked = leaked_fip || leaked_fop || leaked_fdp;
+        let clean = !leaked && (seen == (0, 0, 0) || seen == own);
+        if main.0 == 0 || main.2 != mark || main.0 == own.0 {
+            fail("main_pointers_not_distinct_check_has_no_power");
+        }
         if cfg!(feature = "neo-test-fpu-pointer-scrub-off") {
-            if !leaked {
-                fail("control_saw_no_leak_check_has_no_power", seen, mark);
+            if !(leaked_fip && leaked_fdp) {
+                fail("control_saw_no_leak_check_has_no_power");
+            }
+        } else if cfg!(feature = "neo-test-fpu-pointer-scrub-fldenv") {
+            if scrub != 2 {
+                fail("fldenv_scrub_not_published");
+            }
+            if verified != clean {
+                fail("self_test_verdict_disagrees_with_the_switch");
+            }
+            if !verified && !(leaked_fip && leaked_fdp) {
+                fail("unverified_but_no_leak_check_has_no_power");
             }
         } else {
             if scrub == 0 {
-                fail("scrub_not_published", seen, mark);
+                fail("scrub_not_published");
+            }
+            if !verified {
+                fail("scrub_not_verified");
             }
             if leaked {
-                fail("reader_saw_previous_threads_fdp", seen, mark);
+                fail("reader_saw_previous_threads_pointers");
             }
-            if cfg!(feature = "neo-test-fpu-pointer-scrub-fild") {
-                if scrub != 2 || alias == 0 || seen != alias as u32 {
-                    fail("dummy_load_did_not_name_the_hhdm_alias", seen, mark);
-                }
+            if !clean {
+                fail("reader_pointers_neither_zero_nor_its_own");
             }
         }
         serial_println!(
-            "NEO_TEST/1 event=PASS name={} leaked={} scrub={}",
+            "NEO_TEST/1 event=PASS name={} leaked_fip={} leaked_fop={} leaked_fdp={} scrub={} verified={}",
             SCENARIO,
-            u8::from(leaked),
-            scrub
+            u8::from(leaked_fip),
+            u8::from(leaked_fop),
+            u8::from(leaked_fdp),
+            scrub,
+            u8::from(verified)
         );
         super::debug_exit(super::EXIT_SUCCESS);
     }

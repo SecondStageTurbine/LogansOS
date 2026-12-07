@@ -219,9 +219,10 @@ pub unsafe fn enable_sse() -> bool {
     // `FpuState::new_initial` instead (CP-45).
     //
     // The x87 pointer scrub (AMD without XSaveErPtr): the boot CPU tests the
-    // leak and FNINIT here, before any thread is switched, and publishes the
-    // scrub the restore shim runs. Its self-test leaves the x87 unit reset,
-    // so it goes before the control words are loaded.
+    // leak and both scrubs here, before any scheduler or thread exists (each
+    // scheduler asserts it), and publishes the scrub the restore shim runs.
+    // Its self-test leaves the x87 unit reset rather than preserving it, so
+    // it goes right before the control words are loaded.
     #[cfg(feature = "fpu-pointer-scrub")]
     if let Some(r) = fpu::decide_pointer_scrub() {
         crate::serial_println!("[ kernel ] {}", r);

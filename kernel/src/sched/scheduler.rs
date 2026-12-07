@@ -569,6 +569,14 @@ fn init_cpu_scheduler(
 ) -> &'static PerCpuScheduler {
     let idx = cpu_id as usize;
     assert!(idx < per_cpu::MAX_CPUS, "sched: cpu_id exceeds MAX_CPUS");
+    // OT-123: the boot CPU's x87 pointer self-test resets the x87 unit and
+    // borrows the published scrub, so it must finish before any thread (and
+    // any thread's FPU image) exists.
+    #[cfg(feature = "fpu-pointer-scrub")]
+    assert!(
+        crate::arch::x86_64::fpu::pointer_scrub_decided(),
+        "sched: scheduler before the x87 pointer scrub was decided"
+    );
     let current = Thread::adopt_current(bootstrap_name);
     let current_thread_id = current.id.0;
 

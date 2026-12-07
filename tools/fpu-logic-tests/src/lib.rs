@@ -202,8 +202,8 @@ mod tests {
 
     mod pointer_leak {
         use super::super::fpu_logic::{
-            FNSTENV_LEN, Scrub, ScrubReport, VENDOR_AMD, XSAVEERPTR, choose_scrub, env_pointers,
-            pointer_leak_expected, scrub_code,
+            Decision, FNSTENV_LEN, FXSAVE_POINTERS, SCRUB_ENV, Scrub, ScrubReport, VENDOR_AMD,
+            XSAVEERPTR, choose_scrub, env_pointers, pointer_leak_expected, scrub_code,
         };
 
         // "GenuineIntel" in (EBX, EDX, ECX), and "AuthenticAMD", spelled out
@@ -240,22 +240,52 @@ mod tests {
             assert!(!pointer_leak_expected((0, 0, 0), 0, 0));
         }
 
+        const NONE: Decision = Decision {
+            scrub: None,
+            verified: true,
+        };
+        const FNINIT: Decision = Decision {
+            scrub: Some(Scrub::Fninit),
+            verified: true,
+        };
+        const FLDENV: Decision = Decision {
+            scrub: Some(Scrub::Fldenv),
+            verified: true,
+        };
+        const UNVERIFIED: Decision = Decision {
+            scrub: Some(Scrub::Fninit),
+            verified: false,
+        };
+
         #[test]
-        fn fninit_only_when_verified_else_the_dummy_load() {
-            assert_eq!(choose_scrub(true, true), Scrub::Fninit);
-            // FNINIT left a pointer, or FNSTENV gave nothing usable: fail
-            // closed to the dummy load, never to no scrub.
-            assert_eq!(choose_scrub(true, false), Scrub::Fild);
-            assert_eq!(choose_scrub(false, true), Scrub::Fild);
-            assert_eq!(choose_scrub(false, false), Scrub::Fild);
+        fn no_scrub_when_nothing_says_the_part_leaks() {
+            // Intel, or AMD with XSaveErPtr, and the self-test saw no leak:
+            // the restore costs what it did without the feature.
+            for (i, f) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(choose_scrub(false, i, f), NONE);
+            }
+        }
+
+        #[test]
+        fn a_leaking_part_gets_the_first_verified_scrub() {
+            assert_eq!(choose_scrub(true, true, true), FNINIT);
+            assert_eq!(choose_scrub(true, true, false), FNINIT);
+            assert_eq!(choose_scrub(true, false, true), FLDENV);
+        }
+
+        #[test]
+        fn a_leaking_part_with_nothing_verified_still_gets_a_scrub() {
+            // Fail closed: never no scrub, and the line says UNVERIFIED.
+            assert_eq!(choose_scrub(true, false, false), UNVERIFIED);
         }
 
         #[test]
         fn scrub_codes_match_the_shim() {
-            // The restore shim skips on 0 (not decided), runs FNINIT on 1, and
-            // the dummy load on anything else.
-            assert_eq!(scrub_code(Scrub::Fninit), 1);
-            assert_eq!(scrub_code(Scrub::Fild), 2);
+            // The restore shim skips on 0, runs FNINIT on 1, and FLDENV on
+            // anything else.
+            assert_eq!(scrub_code(None), 0);
+            assert_eq!(scrub_code(Some(Scrub::Fninit)), 1);
+            assert_eq!(scrub_code(Some(Scrub::Fldenv)), 2);
         }
 
         #[test]
@@ -264,41 +294,90 @@ mod tests {
                 expected: true,
                 observed: true,
                 fnstenv_ok: true,
-                fninit_zeroed: true,
-                scrub: Scrub::Fninit,
+                fninit_clears: true,
+                fldenv_clears: true,
+                decision: FNINIT,
             };
             assert_eq!(
                 r.to_string(),
-                "cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fninit_zeroes=1 scrub=fninit"
+                "cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fninit_clears=1 fldenv_clears=1 scrub=fninit"
+            );
+            let r = ScrubReport {
+                expected: true,
+                observed: false,
+                fnstenv_ok: true,
+                fninit_clears: false,
+                fldenv_clears: true,
+                decision: FLDENV,
+            };
+            assert_eq!(
+                r.to_string(),
+                "cpu: x87 pointers leak_expected=1 leak_seen=0 fnstenv=ok fninit_clears=0 fldenv_clears=1 scrub=fldenv"
             );
             let r = ScrubReport {
                 expected: false,
                 observed: false,
-                fnstenv_ok: false,
-                fninit_zeroed: false,
-                scrub: Scrub::Fild,
+                fnstenv_ok: true,
+                fninit_clears: true,
+                fldenv_clears: true,
+                decision: NONE,
             };
             assert_eq!(
                 r.to_string(),
-                "cpu: x87 pointers leak_expected=0 leak_seen=0 fnstenv=unusable fninit_zeroes=0 scrub=fild-hhdm"
+                "cpu: x87 pointers leak_expected=0 leak_seen=0 fnstenv=ok fninit_clears=1 fldenv_clears=1 scrub=none"
+            );
+            let r = ScrubReport {
+                expected: true,
+                observed: false,
+                fnstenv_ok: false,
+                fninit_clears: false,
+                fldenv_clears: false,
+                decision: UNVERIFIED,
+            };
+            assert_eq!(
+                r.to_string(),
+                "cpu: x87 pointers leak_expected=1 leak_seen=0 fnstenv=unusable fninit_clears=0 fldenv_clears=0 scrub=fninit UNVERIFIED: the self-test did not see this scrub clear the pointers; another thread's x87 pointers may be visible"
             );
         }
 
         #[test]
-        fn env_pointers_reads_fip_at_12_and_fdp_at_20() {
+        fn env_pointers_reads_fip_fop_and_fdp() {
             // A 32-bit protected-mode FNSTENV image laid out by hand (FCW,
             // FSW, FTW, FIP offset, FCS and opcode, FDP offset, FDS), as
-            // QEMU v10.2.0's `do_fstenv` (data32) stores it.
+            // QEMU v10.2.0's `do_fstenv` (data32) stores it: the opcode is
+            // bits 16..27 of the dword at byte 16.
             let mut env = [0u8; FNSTENV_LEN];
             env[0..4].copy_from_slice(&0x0000_037fu32.to_le_bytes());
             env[4..8].copy_from_slice(&0x0000_3800u32.to_le_bytes());
             env[8..12].copy_from_slice(&0x0000_ffffu32.to_le_bytes());
             env[12..16].copy_from_slice(&[0x78, 0x56, 0x34, 0x12]);
-            env[16..20].copy_from_slice(&0x0123_0008u32.to_le_bytes());
+            env[16..20].copy_from_slice(&[0x08, 0x00, 0x23, 0x01]);
             env[20..24].copy_from_slice(&[0xef, 0xcd, 0xab, 0x89]);
             env[24..28].copy_from_slice(&0x0000_0010u32.to_le_bytes());
-            assert_eq!(env_pointers(&env), (0x1234_5678, 0x89ab_cdef));
-            assert_eq!(env_pointers(&[0u8; FNSTENV_LEN]), (0, 0));
+            assert_eq!(env_pointers(&env), (0x1234_5678, 0x123, 0x89ab_cdef));
+            // Bits 27..32 of that dword are not part of the opcode.
+            env[16..20].copy_from_slice(&[0x08, 0x00, 0xff, 0xff]);
+            assert_eq!(env_pointers(&env).1, 0x7ff);
+            assert_eq!(env_pointers(&[0u8; FNSTENV_LEN]), (0, 0, 0));
+        }
+
+        #[test]
+        fn the_fldenv_image_is_all_empty_with_zero_pointers() {
+            // Laid out by hand: FCW 0x037F, FSW 0, FTW 0xFFFF, then FIP,
+            // FCS/FOP, FDP and FDS all 0.
+            let want: [u8; FNSTENV_LEN] = [
+                0x7f, 0x03, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ];
+            assert_eq!(SCRUB_ENV, want);
+            assert_eq!(env_pointers(&SCRUB_ENV), (0, 0, 0));
+        }
+
+        #[test]
+        fn the_clean_image_zeroes_fop_fip_and_fdp() {
+            // FXSAVE legacy area, 64-bit layout: FCW 0..2, FSW 2..4, FTW 4,
+            // reserved 5, FOP 6..8, FIP 8..16, FDP 16..24, MXCSR 24..28.
+            assert_eq!(FXSAVE_POINTERS, 6..24);
         }
     }
 }

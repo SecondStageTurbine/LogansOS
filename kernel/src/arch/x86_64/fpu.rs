@@ -36,32 +36,26 @@ pub static FPU_XSTATE_MASK_LO: AtomicU32 = AtomicU32::new((XSTATE_X87 | XSTATE_S
 pub static FPU_XSTATE_MASK_HI: AtomicU32 = AtomicU32::new(0);
 
 /// The x87 pointer scrub the restore shim runs before every restore
-/// (`fpu_logic::scrub_code`): 0 not decided yet, 1 FNINIT, 2 the dummy load.
-/// The boot CPU decides it once ([`decide_pointer_scrub`]) before any thread
-/// is switched.
+/// (`fpu_logic::scrub_code`): 0 none, 1 FNINIT, 2 FLDENV. The boot CPU
+/// decides it once ([`decide_pointer_scrub`]), before any scheduler or thread
+/// exists, and it is never republished.
 #[cfg(feature = "fpu-pointer-scrub")]
 #[unsafe(no_mangle)]
 pub static FPU_PTR_SCRUB: AtomicU8 = AtomicU8::new(0);
 
-/// The word the dummy load reads. Never read through its own (kernel image)
-/// address, which would put the executable slide in FDP; only through
-/// [`FPU_SCRUB_ALIAS`].
+/// The environment the FLDENV scrub loads: every pointer field 0
+/// (`fpu_logic::SCRUB_ENV`).
 #[cfg(feature = "fpu-pointer-scrub")]
 #[unsafe(no_mangle)]
-pub static FPU_SCRUB_WORD: u32 = 0x5c0b_5c0b;
-
-/// [`FPU_SCRUB_WORD`]'s direct-map (HHDM) alias, set by
-/// [`set_scrub_alias`] once the HHDM offset is known (before the scheduler
-/// starts). 0 until then: the dummy-load scrub then runs FNINIT instead.
-#[cfg(feature = "fpu-pointer-scrub")]
-#[unsafe(no_mangle)]
-pub static FPU_SCRUB_ALIAS: AtomicU64 = AtomicU64::new(0);
+pub static FPU_SCRUB_ENV: [u8; super::fpu_logic::FNSTENV_LEN] = super::fpu_logic::SCRUB_ENV;
 
 // On AMD parts without XSaveErPtr a restore leaves the live x87 FIP/FDP/FOP
 // alone unless the image's ES bit is set, so the previous thread's pointers
 // would show through (`fpu_logic`, "the x87 error-pointer leak"). Overwrite
-// them first. The dummy load borrows RAX and puts it back, so only RFLAGS
-// changes: a caller's RAX (a syscall return value) survives the restore.
+// them first. FNCLEX drops a pending exception the outgoing thread left, which
+// FLDENV (a waiting instruction) would otherwise raise here. Neither scrub
+// sets a pointer to a kernel address: FNINIT zeroes them and FLDENV loads
+// them, both control instructions. Only the x87 state and RFLAGS change.
 #[cfg(feature = "fpu-pointer-scrub")]
 macro_rules! restore_pointer_scrub {
     () => {
@@ -70,17 +64,11 @@ macro_rules! restore_pointer_scrub {
     je 6f
     fnclex
     cmp byte ptr [rip + FPU_PTR_SCRUB], 1
-    je 4f
-    cmp qword ptr [rip + FPU_SCRUB_ALIAS], 0
-    je 4f
-    push rax
-    mov rax, qword ptr [rip + FPU_SCRUB_ALIAS]
-    emms
-    fild dword ptr [rax]
-    pop rax
+    jne 4f
+    fninit
     jmp 6f
 4:
-    fninit
+    fldenv [rip + FPU_SCRUB_ENV]
 6:
 "#
     };
@@ -525,8 +513,32 @@ unsafe fn write_xcr0(value: u64) {
 
 // ── The x87 pointer scrub: the boot CPU's self-test and decision ────────────
 
+/// Set by the first caller of [`decide_pointer_scrub`], so the test runs once.
+#[cfg(feature = "fpu-pointer-scrub")]
+static SCRUB_CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Set once the scrub is published.
 #[cfg(feature = "fpu-pointer-scrub")]
 static SCRUB_DECIDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the boot self-test saw the published scrub clear the pointers
+/// (`fpu_logic::Decision::verified`), for the scenarios.
+#[cfg(feature = "fpu-pointer-scrub")]
+static SCRUB_VERIFIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// [`SCRUB_VERIFIED`], once [`pointer_scrub_decided`].
+#[cfg(feature = "neo-test-fpu-pointer-scrub")]
+pub fn pointer_scrub_verified() -> bool {
+    SCRUB_VERIFIED.load(Ordering::Acquire)
+}
+
+/// Whether the boot CPU has decided the scrub. Every per-CPU scheduler
+/// asserts it before it exists (`sched::init_cpu_scheduler`), because the
+/// self-test resets the x87 unit and borrows [`FPU_PTR_SCRUB`].
+#[cfg(feature = "fpu-pointer-scrub")]
+pub fn pointer_scrub_decided() -> bool {
+    SCRUB_DECIDED.load(Ordering::Acquire)
+}
 
 /// Two words the self-test loads, so the data pointer names one or the other.
 #[cfg(feature = "fpu-pointer-scrub")]
@@ -544,10 +556,12 @@ struct SelftestArea([u8; 4096]);
 #[cfg(feature = "fpu-pointer-scrub")]
 static mut SELFTEST_AREA: SelftestArea = SelftestArea([0; 4096]);
 
-/// The low 32 bits of FIP and FDP, through FNSTENV (which stores them
-/// whatever ES says), then the control word FNSTENV masked put back.
+/// The low 32 bits of FIP, then FOP, then the low 32 bits of FDP, through
+/// FNSTENV (which stores them whatever ES says); then the control word
+/// FNSTENV masked is put back. FNSTENV and FLDCW are control instructions, so
+/// reading changes no pointer.
 #[cfg(feature = "fpu-pointer-scrub")]
-fn live_pointers() -> (u32, u32) {
+fn live_pointers() -> (u32, u16, u32) {
     let mut env = [0u8; super::fpu_logic::FNSTENV_LEN];
     // SAFETY: `env` is 28 writable bytes, the 32-bit FNSTENV image; FLDCW
     // reads its first word back. Neither touches anything else.
@@ -562,7 +576,7 @@ fn live_pointers() -> (u32, u32) {
     super::fpu_logic::env_pointers(&env)
 }
 
-/// Load `word` onto a reset x87 stack, so FDP names it.
+/// Load `word` onto a reset x87 stack, so FIP names the FLD and FDP `word`.
 #[cfg(feature = "fpu-pointer-scrub")]
 fn load_from(word: &u32) {
     // SAFETY: FNINIT resets the x87 unit, which kernel code never uses; FLD
@@ -582,22 +596,52 @@ fn low32(word: &u32) -> u32 {
     word as *const u32 as usize as u32
 }
 
+/// Load mark A, then run the real restore shim with scrub `code` on `area`,
+/// and report whether FIP, FOP and FDP all read 0 afterwards.
+///
+/// # Safety
+/// The boot CPU only, before any thread exists: it publishes `code` into
+/// [`FPU_PTR_SCRUB`] for the call. `area` is a valid save image for the
+/// current policy, with its pointer fields zeroed.
+#[cfg(feature = "fpu-pointer-scrub")]
+unsafe fn scrub_clears(area: *mut u8, code: u8) -> bool {
+    load_from(&SELFTEST_MARK_A);
+    FPU_PTR_SCRUB.store(code, Ordering::Release);
+    // SAFETY: per this function's contract.
+    unsafe { fpu_restore_area_asm(area) };
+    FPU_PTR_SCRUB.store(0, Ordering::Release);
+    live_pointers() == (0, 0, 0)
+}
+
 /// The boot CPU's half of the pointer scrub, once, after the FPU save policy
 /// is published and before any thread is switched: measure, decide, publish.
 /// Later CPUs return `None` (the same part; the published scrub applies, and
 /// is never republished: CP-108).
 ///
-/// It always publishes a scrub (fail closed); the measurements only choose
-/// which one. Under QEMU they describe QEMU, not the silicon:
-/// - FNSTENV works: after loading mark A, FDP names A.
-/// - FNINIT zeroes: load A, FNINIT, and FIP and FDP read 0.
-/// - The leak (reported, not acted on): save an image whose FDP names mark B,
-///   load A, restore the image, and FDP still names A.
+/// **Contract (F3 of relay 689):** it runs on the boot CPU, from
+/// `enable_sse`, before any scheduler or thread exists (every scheduler
+/// asserts [`pointer_scrub_decided`]) and right before
+/// `load_kernel_fp_control`. It does not preserve the x87 state it finds: it
+/// leaves the unit reset, and the caller loads the kernel's control words
+/// next.
+///
+/// The measurements, all through the restore shim a context switch uses
+/// (under QEMU they describe QEMU, not the silicon):
+/// - FNSTENV works: after loading mark A, FIP is not 0 and FDP names A.
+/// - The leak: save an image whose FDP names mark B, load A, restore it with
+///   no scrub, and FDP still names A.
+/// - Each scrub clears: zero the image's pointer fields, load A, restore with
+///   that scrub, and FIP, FOP and FDP read 0.
+///
+/// It publishes a scrub when CPUID expects the leak or the test saw it, and
+/// none otherwise ([`super::fpu_logic::choose_scrub`]).
 #[cfg(feature = "fpu-pointer-scrub")]
 pub fn decide_pointer_scrub() -> Option<super::fpu_logic::ScrubReport> {
-    use super::fpu_logic::{ScrubReport, choose_scrub, pointer_leak_expected, scrub_code};
+    use super::fpu_logic::{
+        FXSAVE_POINTERS, ScrubReport, choose_scrub, pointer_leak_expected, scrub_code,
+    };
 
-    if SCRUB_DECIDED.swap(true, Ordering::AcqRel) {
+    if SCRUB_CLAIMED.swap(true, Ordering::AcqRel) {
         return None;
     }
 
@@ -611,76 +655,60 @@ pub fn decide_pointer_scrub() -> Option<super::fpu_logic::ScrubReport> {
     let expected = pointer_leak_expected((leaf0.ebx, leaf0.edx, leaf0.ecx), max_ext, ext8);
 
     load_from(&SELFTEST_MARK_A);
-    let fnstenv_ok = live_pointers().1 == low32(&SELFTEST_MARK_A);
-
-    load_from(&SELFTEST_MARK_A);
-    // SAFETY: FNINIT only resets the x87 unit.
-    unsafe { asm!("fninit", options(nomem, nostack)) };
-    let fninit_zeroed = live_pointers() == (0, 0);
+    let (fip, _, fdp) = live_pointers();
+    let fnstenv_ok = fip != 0 && fdp == low32(&SELFTEST_MARK_A);
 
     let area = core::ptr::addr_of_mut!(SELFTEST_AREA).cast::<u8>();
-    let observed = fnstenv_ok && save_area_size() <= core::mem::size_of::<SelftestArea>() && {
-        // SAFETY: only the boot CPU gets here, once (`SCRUB_DECIDED`), so
-        // the static area is not shared; it is 64-byte aligned and at
-        // least `save_area_size()` bytes, as the shims require. The scrub
-        // is still 0, so the restore is the plain one under test.
+    let testable = fnstenv_ok && save_area_size() <= core::mem::size_of::<SelftestArea>();
+    let (mut observed, mut fninit_clears, mut fldenv_clears) = (false, false, false);
+    if testable {
+        // SAFETY: only the boot CPU gets here, once (`SCRUB_CLAIMED`),
+        // before any scheduler exists (every scheduler asserts
+        // `SCRUB_DECIDED`, set below), so the static area and the borrowed `FPU_PTR_SCRUB` are not
+        // shared; the area is 64-byte aligned and at least
+        // `save_area_size()` bytes, as the shims require. A register holds
+        // mark B when the image is saved, so its x87 component is not in
+        // its init state and XRSTOR loads it rather than resetting it.
         unsafe {
             core::ptr::write_bytes(area, 0, core::mem::size_of::<SelftestArea>());
             load_from(&SELFTEST_MARK_B);
             fpu_save_area_asm(area);
             load_from(&SELFTEST_MARK_A);
             fpu_restore_area_asm(area);
+            observed = live_pointers().2 == low32(&SELFTEST_MARK_A);
+
+            core::ptr::write_bytes(area.add(FXSAVE_POINTERS.start), 0, FXSAVE_POINTERS.len());
+            fninit_clears = scrub_clears(area, scrub_code(Some(super::fpu_logic::Scrub::Fninit)));
+            fldenv_clears = scrub_clears(area, scrub_code(Some(super::fpu_logic::Scrub::Fldenv)));
         }
-        live_pointers().1 == low32(&SELFTEST_MARK_A)
-    };
+    }
 
     // Leave the unit reset; the caller loads the kernel's control words next.
     // SAFETY: FNINIT only resets the x87 unit.
     unsafe { asm!("fninit", options(nomem, nostack)) };
 
-    #[cfg(not(feature = "test-fpu-scrub-fild"))]
-    let scrub = choose_scrub(fnstenv_ok, fninit_zeroed);
-    // `fpu_pointer_scrub_fild`: QEMU verifies FNINIT, so force the dummy load
-    // to run its path.
-    #[cfg(feature = "test-fpu-scrub-fild")]
-    let scrub = {
-        let _ = choose_scrub(fnstenv_ok, fninit_zeroed);
-        super::fpu_logic::Scrub::Fild
+    #[cfg(not(feature = "test-fpu-scrub-fldenv"))]
+    let decision = choose_scrub(expected || observed, fninit_clears, fldenv_clears);
+    // `fpu_pointer_scrub_fldenv`: QEMU verifies FNINIT, so force FLDENV to
+    // run its path, verified only if the self-test saw it clear (QEMU v10.2's
+    // FLDENV doesn't load the pointers, so there it is UNVERIFIED).
+    #[cfg(feature = "test-fpu-scrub-fldenv")]
+    let decision = {
+        let _ = choose_scrub(expected || observed, fninit_clears, fldenv_clears);
+        super::fpu_logic::Decision {
+            scrub: Some(super::fpu_logic::Scrub::Fldenv),
+            verified: fldenv_clears,
+        }
     };
-    FPU_PTR_SCRUB.store(scrub_code(scrub), Ordering::Release);
+    FPU_PTR_SCRUB.store(scrub_code(decision.scrub), Ordering::Release);
+    SCRUB_VERIFIED.store(decision.verified, Ordering::Release);
+    SCRUB_DECIDED.store(true, Ordering::Release);
     Some(ScrubReport {
         expected,
         observed,
         fnstenv_ok,
-        fninit_zeroed,
-        scrub,
+        fninit_clears,
+        fldenv_clears,
+        decision,
     })
-}
-
-/// Point the dummy-load scrub at [`FPU_SCRUB_WORD`]'s direct-map alias:
-/// `hhdm_offset + (physical_base + (word - virtual_base))`, from Limine's
-/// executable address response. Read back through the alias first; on a
-/// mismatch the alias stays 0 and the shim keeps using FNINIT. Called once,
-/// before the scheduler starts.
-#[cfg(feature = "fpu-pointer-scrub")]
-pub fn set_scrub_alias(hhdm_offset: u64, executable: Option<(u64, u64)>) -> bool {
-    let Some((phys_base, virt_base)) = executable else {
-        return false;
-    };
-    let word = core::ptr::addr_of!(FPU_SCRUB_WORD) as u64;
-    let Some(alias) = word
-        .checked_sub(virt_base)
-        .and_then(|off| phys_base.checked_add(off))
-        .and_then(|phys| hhdm_offset.checked_add(phys))
-    else {
-        return false;
-    };
-    // SAFETY: the kernel image is HHDM-mapped (the boot HHDM check covers the
-    // executable's range), and `alias` names the four bytes of a static.
-    let seen = unsafe { core::ptr::read_volatile(alias as *const u32) };
-    if seen != FPU_SCRUB_WORD {
-        return false;
-    }
-    FPU_SCRUB_ALIAS.store(alias, Ordering::Release);
-    true
 }

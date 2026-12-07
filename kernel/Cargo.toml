@@ -391,8 +391,9 @@ ot16-graph-walker = []
 xsave-fpu = []
 # OT-123: on AMD parts without XSaveErPtr (CPUID 8000_0008h EBX bit 2), a
 # restore leaves the previous thread's x87 FIP/FDP/FOP live, so they leak to
-# the next thread. The boot CPU tests the leak and FNINIT, and the restore shim
-# overwrites the pointers first (FNINIT, or Linux's dummy load). OFF => the
+# the next thread. The boot CPU tests the leak and both scrubs through the
+# restore shim, and the shim overwrites the pointers first (FNINIT, or FLDENV of
+# a zeroed environment) on parts that need it. OFF => the
 # restore shim and boot are bit-for-bit as before (the kill-switch).
 fpu-pointer-scrub = ["xsave-fpu"]
 # Phase 7.5 BUILD-V: Intel VT-d / IOMMU (the I-14(c2) hardware DMA fence). When
@@ -816,10 +817,10 @@ neo-test-irq-xmm-preserve = ["neo-test"]
 # (no scrub: the reader must see the previous thread's FDP under TCG).
 neo-test-fpu-pointer-scrub = ["neo-test", "fpu-pointer-scrub"]
 neo-test-fpu-pointer-scrub-off = ["neo-test", "xsave-fpu"]
-# The same with the dummy-load scrub forced (QEMU verifies FNINIT, so that
-# path would otherwise never run): the reader's FDP must name the HHDM alias.
-neo-test-fpu-pointer-scrub-fild = ["neo-test-fpu-pointer-scrub", "test-fpu-scrub-fild"]
-test-fpu-scrub-fild = ["fpu-pointer-scrub"]
+# The same with the FLDENV scrub forced (QEMU verifies FNINIT, so that path
+# would otherwise never run): the reader's FIP, FOP and FDP must still be 0.
+neo-test-fpu-pointer-scrub-fldenv = ["neo-test-fpu-pointer-scrub", "test-fpu-scrub-fldenv"]
+test-fpu-scrub-fldenv = ["fpu-pointer-scrub"]
 # Same scenario on qemu64 (no XSAVE): covers the FXSAVE fallback inside the
 # xsave-fpu stub, where the DF leg is the only cld on the path.
 neo-test-irq-xmm-preserve-fxsave = ["neo-test-irq-xmm-preserve"]

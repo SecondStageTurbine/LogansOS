@@ -932,16 +932,6 @@ extern "C" fn _kernel_start() -> ! {
             .map(|r| r.address as u64)
             .unwrap_or(0),
     );
-    // OT-123: the x87 pointer scrub's dummy load reads its word through the
-    // direct map, never through the kernel image's (KASLR) address.
-    #[cfg(feature = "fpu-pointer-scrub")]
-    {
-        let ok = arch::x86_64::fpu::set_scrub_alias(mm::hhdm_offset(), executable_address());
-        serial_println!(
-            "[ kernel ] cpu: x87 pointer scrub alias={}",
-            if ok { "hhdm" } else { "none" }
-        );
-    }
     sched::init_bsp();
     sched::smoke_test();
 

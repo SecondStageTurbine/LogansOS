@@ -4958,21 +4958,36 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **Where it bit.** Found in the OT-123 audit for the Lenovo 80E3 (AMD A8-6410, 8000_0008h EBX = 0). The
   `xsave-fpu` switch path (`fpu_restore_area_asm`, which the product kernel builds) restored straight through.
   QEMU TCG doesn't restore the pointers either, so the leak reproduces on every runner.
-- **Guard.** `fpu-pointer-scrub` (in the product set). The boot CPU, once and before any switch, publishes a scrub
-  the restore shim runs first (CP-108: one global policy, never republished by an AP). It always scrubs (fail
-  closed): QEMU can't stand in for silicon, so no self-test result turns it off. It checks that FNSTENV reads a
-  pointer back, then that FNINIT zeroes both; only then is the scrub FNINIT (no address left). Otherwise, or if
-  either check is inconclusive, it is Linux's FNCLEX; EMMS; FILD, from a fixed word read through its direct-map
-  (HHDM) alias. The HHDM base is fixed and not secret (ADR-008); the word's kernel-image address would put the
-  executable slide in FDP. Only RFLAGS changes (the dummy load borrows RAX and puts it back). The boot log
-  (mirrored to the fb console) reports the CPUID prediction, the self-test and the choice:
-  `cpu: x87 pointers leak_expected= leak_seen= fnstenv= fninit_zeroes= scrub=`, then `cpu: x87 pointer scrub
-  alias=`. The 80E3 photo of that line is the evidence about the silicon.
-- **Discriminator.** `fpu_pointer_scrub`: a reader thread with a non-init image waits; the main thread loads its
-  mark and switches to it. The scrub must be published, and the reader's FDP must not name the mark (it reads 0).
-  `fpu_pointer_scrub_fild` forces the dummy load: the reader's FDP must be the HHDM alias. Control
-  `fpu_pointer_scrub_off` (no scrub) must see the mark, or the check has lost its power. These check the plumbing
-  under QEMU, which doesn't restore the pointers either; they are no verdict on AMD silicon.
+- **Guard.** `fpu-pointer-scrub` (in the product set). The boot CPU, once, before any scheduler or thread exists
+  (each scheduler asserts it), publishes a scrub the restore shim runs first (CP-108: one global policy, never
+  republished by an AP). It measures through the real restore shim:
+  - FNSTENV is usable: after a load, FIP is non-zero and FDP names the loaded word.
+  - The leak: restore an image with no scrub, and see whether the previous FDP survives.
+  - Each candidate scrub: load a word, restore an image whose FOP/FIP/FDP fields are 0, and FIP, FOP and FDP
+    must all read 0 afterwards.
+
+  A scrub is published when CPUID predicts the leak **or** the self-test sees it; otherwise none, so Intel and
+  AMD-with-XSaveErPtr pay nothing. The candidates, first verified wins: FNCLEX; FNINIT (zeroes the full 64-bit
+  pointers), then FNCLEX; FLDENV of a constant all-empty environment whose pointer fields are 0. Both are control
+  instructions, so neither leaves a kernel address behind. A part that needs a scrub and verifies neither still
+  gets FNINIT, and the boot line says UNVERIFIED. Only the x87 state and RFLAGS change. The boot log (mirrored to
+  the fb console) reports it: `cpu: x87 pointers leak_expected= leak_seen= fnstenv= fninit_clears= fldenv_clears=
+  scrub=`. The 80E3 photo of that line is the evidence about the silicon.
+- **The trap inside the trap: a dummy load names itself.** The first version fell back to Linux's FNCLEX; EMMS;
+  FILD from a fixed word, read through its direct-map (HHDM) alias so FDP named a non-secret address. But FIP
+  then names the **FILD instruction**, inside the KASLR-slid kernel image: the executable slide, handed to every
+  thread (relays 689 and 690, both FAIL). Any non-control x87 instruction sets FIP to its own address and FDP to
+  its operand; only control instructions (FNINIT, FLDENV, FRSTOR) can set the pointers to something chosen. The
+  check for a scrub is every pointer it leaves, not the one it was written for.
+- **Discriminator.** `fpu_pointer_scrub`: a reader thread loads its word with FLD and records its pointers; the
+  main thread loads its mark with FILD (another instruction and opcode) and switches to it. The scrub must be
+  published and verified, and the reader must see FIP, FOP and FDP all 0, or exactly its own: none of the main
+  thread's. `fpu_pointer_scrub_fldenv` forces FLDENV: it must run on the switch path, and the self-test's verdict
+  must predict the switch (verified means a clean reader; unverified means the reader sees the main thread's
+  pointers). QEMU v10.2's FLDENV loads only FCW, FSW and the tags (`target/i386/tcg/fpu_helper.c`, `do_fldenv`),
+  so under TCG it is the unverified case. Control `fpu_pointer_scrub_off` (no scrub) must see the main thread's
+  FIP and FDP, or the check has lost its power. QEMU never records FOP, so the FOP checks have power only on
+  silicon. These check the plumbing under QEMU; they are no verdict on AMD silicon.
 - **Source.** Linux v6.12 `arch/x86/kernel/cpu/amd.c` (`X86_BUG_FXSAVE_LEAK` on AMD without `XSAVEERPTR`) and
   `arch/x86/kernel/fpu/core.c` (`restore_fpregs_from_fpstate`), read for the principle only; FreeBSD
   `sys/amd64/amd64/fpu.c` `fpu_clean_state` (BSD-2, main `ba5f4f4a9ee3`).
