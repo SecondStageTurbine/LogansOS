@@ -32410,6 +32410,8 @@ fn park_latch_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<
         &[
             "DESKTOP arthur answer composited round=1",
             "DESKTOP park test latched chip=terminal",
+            // The fix: the session loop drops its latches as Arthur yields.
+            "DESKTOP apps latched dropped why=yield",
             "DESKTOP home hold client=arthur",
             "DESKTOP park test home parks=",
             "DESKTOP arthur line=again\n",
