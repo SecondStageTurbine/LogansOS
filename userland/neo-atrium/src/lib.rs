@@ -207,16 +207,50 @@ pub mod pointer_grab;
 pub mod power;
 pub mod scene;
 pub mod shape;
+// OT-127 I4: the interruptible spring. Also in the test build, so its KATs
+// run in the default workspace run.
+#[cfg(any(test, feature = "spring"))]
+pub mod spring;
 pub mod wide;
 // OT-127 I0: also in the test build, so the default workspace run carries
 // its KATs (a feature-only test step would put the PR on the full tier).
 #[cfg(any(test, feature = "workfield"))]
 pub mod workfield;
+// OT-127 I1c: the confirm for a consequential act, drawn as a trusted panel.
+// Also in the test build, for the same reason.
+#[cfg(any(test, feature = "confirm-glass"))]
+pub mod confirm_panel;
 
+// OT-127 I3: Arthur's presence as the room's light, from a measured channel.
+// Also in the test build.
+#[cfg(any(test, feature = "presence"))]
+pub mod presence;
+
+// OT-127 I2a: the undo trail you drag back along, as a model. Also in the
+// test build, for the same reason.
+#[cfg(any(test, feature = "undo-trail"))]
+pub mod undo_trail;
+
+#[cfg(test)]
+mod confirm_panel_tests;
+
+// OT-127 I1a: What Arthur holds, the grants view docked beside the Spine.
+// Also in the test build, for the same reason.
+#[cfg(any(test, feature = "grants-panel"))]
+pub mod grants_panel;
+
+#[cfg(test)]
+mod grants_panel_tests;
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
 #[cfg(test)]
+mod presence_tests;
+#[cfg(test)]
+mod spring_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_trail_tests;
 #[cfg(test)]
 mod workfield_tests;
 
