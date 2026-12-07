@@ -24,7 +24,14 @@ line with `git show origin/main:Plans/RELAY-QUEUE.md | grep '^RELAY <number> '`.
 5. **Write the RETURN to the path the line names, on the branch the line names**, starting from `origin/main`,
    with only that file changed, and push it. Docs only: no close-gate run, no disk reclaim, no change to the
    branch under review.
-6. **Semantic code search** is at `http://127.0.0.1:8404/health`. If it is down, note it in one line and use
+6. **Clean up before you finish (J.c., 2026-12-07).** The review box filled its disk with leftovers from reviews.
+   After the RETURN is pushed, and before you report done: remove every throwaway checkout or worktree you made for
+   this relay (`git worktree remove <path>`, then `git worktree prune`), delete any build output you created outside
+   your worker folder, and run `cargo clean` in your worker folder if you built there. Check first that nothing you
+   are removing holds uncommitted or unpushed work. Leave your worker folder itself, and anything you did not
+   create, alone. Say in the RETURN's last line what you removed. If the disk is too full to work, say so in the
+   RETURN and stop; do not delete anything else to make room.
+7. **Semantic code search** is at `http://127.0.0.1:8404/health`. If it is down, note it in one line and use
    direct file reads; it is never a blocker.
 
 ## What a relay line contains
