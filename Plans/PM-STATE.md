@@ -37,14 +37,15 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **685**. Outstanding: 683 (re-queue of 637, never run), 684 (#193).
+**Relays:** next number is **685** (683 was withdrawn unused). Outstanding: 684 (#193). Relay 637 had in fact returned
+(PASS; the net THINK is cleared), into relay 634's file name, the same miss as 659.
 
 **Lessons from 12-06 (standing):**
 - *Every relay names a RETURN file that doesn't exist on main.* Relay 659 reused relay 564's file name, so
   `unbanked.sh` (which only checks the name is on main) never flagged it and #158 sat 15 h on an unread FAIL.
   `unbanked.sh` now also flags a RETURN whose content differs from main's.
-- *A relay with no return branch after a few hours didn't run:* re-queue it under a new id (the runner runs each id
-  once).
+- *Before calling a relay unrun, look for its return under an older name or branch:* both 637 and 659 had returned
+  into earlier relays' files. Only re-queue (new id; the runner runs each id once) when nothing turns up.
 - *Track the queue from the board, not memory:* `scratchpad/board.sh` lists every open PR against its last
   review-log line; branches with cleared reviews and no PR are listed by the branch audit (cleared, part C).
 - *Hold docs pushes to main while a stacked run is pending*; a push voids the stack.
