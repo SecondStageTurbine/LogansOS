@@ -23,7 +23,7 @@ fn headset() -> Vec<u8> {
         0x24, // bDescriptorType CS_INTERFACE (fbsd:48)
         0x01, // bDescriptorSubtype HEADER (fbsd:51)
         0x00, 0x01, // bcdADC 1.00 (fbsd:38)
-        0x48, 0x00, // wTotalLength (not checked by the parser)
+        0x57, 0x00, // wTotalLength: these 10 + the seven entities below (87)
         0x02, // bInCollection
         0x01, 0x02, // baInterfaceNr: 1, 2
     ]);
@@ -256,10 +256,12 @@ fn u1_alt_zero_is_never_the_stream() {
     );
     let c = choose(&f, s16(Direction::Out, 48_000, 2)).unwrap();
     assert_eq!((c.interface, c.alt), (1, 1));
-    // A function whose streaming interface has only alt 0: no stream.
+    // A function whose playback interface has only alt 0: no stream.
     let mut only0 = headset();
-    let cut = find(&only0, &[0x09, 0x04, 0x01, 0x01]).unwrap();
-    only0.truncate(cut);
+    let from = find(&only0, &[0x09, 0x04, 0x01, 0x01]).unwrap();
+    let to = find(&only0, &[0x09, 0x04, 0x02, 0x00]).unwrap();
+    only0.drain(from..to);
+    retotal(&mut only0);
     let f = parse(&only0).unwrap();
     assert_eq!(choose(&f, s16(Direction::Out, 48_000, 2)), None);
 }
@@ -276,6 +278,7 @@ fn u2_the_audio_endpoint_is_seven_or_nine_bytes() {
     let at = find(&seven, &[0x09, 0x05, 0x83, 0x05]).unwrap();
     seven[at] = 0x07;
     seven.drain(at + 7..at + 9);
+    retotal(&mut seven);
     let f = parse(&seven).unwrap();
     let ep = f.streams[4].endpoint.as_ref().unwrap();
     assert_eq!(
@@ -306,6 +309,7 @@ fn u3_rates_are_triplets_discrete_or_a_range() {
         0x00, 0x77, 0x01, // 96,000
     ];
     d.splice(at..at + 11, range);
+    retotal(&mut d);
     let f = parse(&d).unwrap();
     let r = &f.streams[1].format.as_ref().unwrap().rates;
     assert_eq!(
@@ -316,11 +320,16 @@ fn u3_rates_are_triplets_discrete_or_a_range() {
         }
     );
     assert!(r.supports(44_100) && !r.supports(192_000));
-    // A discrete count past the descriptor: no format, never a short read.
+    // A discrete count that doesn't match the length: refused.
     let mut short = headset();
     let at = find(&short, &[0x0b, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x01]).unwrap();
     short[at + 7] = 5;
-    assert_eq!(parse(&short).unwrap().streams[1].format, None);
+    assert!(refused(&short));
+    // A range whose minimum is above its maximum: refused.
+    let mut inv = d.clone();
+    let at = find(&inv, &[0x0e, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x00]).unwrap();
+    inv[at + 8..at + 14].copy_from_slice(&[0x00, 0x77, 0x01, 0x40, 0x1f, 0x00]);
+    assert!(refused(&inv));
 }
 
 #[test]
@@ -482,35 +491,41 @@ fn u9_feature_controls_of_one_or_two_bytes() {
             controls: vec![0x0003, 0x0002, 0x0002]
         }
     );
-    // bControlSize 0 or 3: not a unit we read (skipped, never a panic).
+    // bControlSize 0 or 3: refused.
     for size in [0u8, 3] {
         let mut d = headset();
         let at = find(&d, &[0x0d, 0x24, 0x06, 0x05, 0x04, 0x02]).unwrap();
         d[at + 5] = size;
-        assert!(parse(&d).unwrap().units.iter().all(|u| u.id != 5));
+        assert!(refused(&d), "{size}");
     }
 }
 
 #[test]
-fn u10_every_truncation_and_bad_length_is_total() {
+fn u10_every_truncation_and_bad_length_is_refused() {
     let d = headset();
-    for n in 0..=d.len() {
-        let _ = parse(&d[..n]);
+    assert!(parse(&d).is_ok());
+    // Every strict prefix: refused (never read as a shorter function).
+    for n in 0..d.len() {
+        assert!(parse(&d[..n]).is_err(), "prefix {n}");
     }
-    // bLength 0 and 1 end the walk where they are.
+    // bLength 0 and 1: refused where they are.
     for bad in [0u8, 1] {
         let mut e = d.clone();
         let at = find(&e, &[0x09, 0x04, 0x01, 0x00]).unwrap();
         e[at] = bad;
-        let f = parse(&e).unwrap();
-        assert!(f.streams.is_empty());
+        assert!(refused(&e), "{bad}");
     }
-    // A bLength past the end: the walk stops, nothing read past it.
+    // A bLength past the end: refused (Atlas, relay 764, item 1).
     let mut e = d.clone();
     let last = e.len() - 7;
     e[last] = 0x40;
-    assert!(parse(&e).is_ok());
-    // Every single-byte change of every byte: no panic.
+    assert!(refused(&e));
+    // Trailing bytes after the last descriptor: refused.
+    let mut e = d.clone();
+    e.push(0x00);
+    retotal(&mut e);
+    assert!(refused(&e));
+    // Every single-byte change of every byte: no panic, whatever the answer.
     for i in 0..d.len() {
         for v in [0x00u8, 0x01, 0x02, 0x07, 0x24, 0x25, 0x7f, 0xff] {
             let mut e = d.clone();
@@ -520,17 +535,168 @@ fn u10_every_truncation_and_bad_length_is_total() {
     }
 }
 
+/// Atlas (relay 764, item 1): each of the reviewer's inputs, refused.
+#[test]
+fn atlas_malformed_inputs_are_refused() {
+    // Configuration wTotalLength 9, the rest of the bytes kept.
+    let mut d = headset();
+    d[2] = 9;
+    d[3] = 0;
+    assert_eq!(
+        parse(&d),
+        Err(UacError::Malformed(
+            "configuration wTotalLength is not the set's length"
+        ))
+    );
+    let h = find(&headset(), &[0x0a, 0x24, 0x01]).unwrap();
+    // AudioControl header wTotalLength 0, its descriptors in place.
+    let mut d = headset();
+    d[h + 5] = 0;
+    d[h + 6] = 0;
+    assert_eq!(
+        parse(&d),
+        Err(UacError::Malformed(
+            "AudioControl wTotalLength is not the class descriptors' length"
+        ))
+    );
+    // bInCollection 0.
+    let mut d = headset();
+    d[h + 7] = 0;
+    assert_eq!(
+        parse(&d),
+        Err(UacError::Malformed(
+            "an AudioControl header whose length is not 8 + bInCollection"
+        ))
+    );
+    // Input terminal 1 with 255 channels, its feature unit still two
+    // one-byte bitmaps.
+    let mut d = headset();
+    let it = find(&d, &[0x0c, 0x24, 0x02, 0x01]).unwrap();
+    d[it + 7] = 255;
+    assert_eq!(
+        parse(&d),
+        Err(UacError::Malformed(
+            "a feature unit's controls do not match its source's channels"
+        ))
+    );
+}
+
+#[test]
+fn structural_inconsistencies_are_refused() {
+    let base = headset();
+    let edit = |f: &dyn Fn(&mut Vec<u8>)| {
+        let mut d = base.clone();
+        f(&mut d);
+        d
+    };
+    let at = |pat: &[u8]| find(&base, pat).unwrap();
+    // A unit id of 0, and two units with one id.
+    assert!(refused(
+        &edit(&|d| d[at(&[0x09, 0x24, 0x06, 0x02]) + 3] = 0)
+    ));
+    assert!(refused(
+        &edit(&|d| d[at(&[0x09, 0x24, 0x06, 0x02]) + 3] = 1)
+    ));
+    // A source that names no unit.
+    assert!(refused(
+        &edit(&|d| d[at(&[0x09, 0x24, 0x03, 0x03]) + 7] = 9)
+    ));
+    // An unknown AudioControl subtype.
+    assert!(refused(&edit(
+        &|d| d[at(&[0x09, 0x24, 0x03, 0x03]) + 2] = 0x0b
+    )));
+    // An output terminal of the wrong length (its trailing byte cut).
+    let mut d = base.clone();
+    let o = at(&[0x09, 0x24, 0x03, 0x03]);
+    d[o] = 8;
+    d.remove(o + 8);
+    retotal(&mut d);
+    assert!(refused(&d));
+    // An interface whose endpoint count isn't bNumEndpoints.
+    assert!(refused(
+        &edit(&|d| d[at(&[0x09, 0x04, 0x02, 0x01]) + 4] = 2)
+    ));
+    // A configuration whose interface count isn't bNumInterfaces.
+    assert!(refused(&edit(&|d| d[4] = 3)));
+    // A version other than 1.00.
+    assert!(refused(&edit(&|d| d[at(&[0x0a, 0x24, 0x01]) + 4] = 0x02)));
+    // A collection that doesn't name the streaming interfaces.
+    assert!(refused(&edit(&|d| d[at(&[0x0a, 0x24, 0x01]) + 9] = 3)));
+    // A streaming setting linked to no terminal.
+    assert!(refused(&edit(&|d| d
+        [at(&[0x07, 0x24, 0x01, 0x04, 0x01]) + 3] =
+        9)));
+    // An impossible sample width: 24 bits in 2 bytes.
+    assert!(refused(&edit(&|d| d
+        [at(&[0x0b, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10]) + 6] =
+        24)));
+    // A non-isochronous data endpoint (bulk).
+    assert!(refused(&edit(
+        &|d| d[at(&[0x09, 0x05, 0x01, 0x09]) + 3] = 0x02
+    )));
+    // A class endpoint of the wrong length.
+    assert!(refused(&edit(
+        &|d| d[at(&[0x07, 0x25, 0x01, 0x01]) + 2] = 0x02
+    )));
+}
+
+/// Atlas (relay 764, item 2): endpoint roles come from the class fields.
+#[test]
+fn endpoint_roles_follow_the_class_fields() {
+    let base = headset();
+    let fb = find(&base, &[0x09, 0x05, 0x82, 0x11]).unwrap();
+    // The reviewer's input: the second endpoint becomes OUT 0x02 while the
+    // data endpoint still names 0x82.
+    let mut d = base.clone();
+    d[fb + 2] = 0x02;
+    assert_eq!(
+        parse(&d),
+        Err(UacError::Malformed(
+            "a second endpoint that is not the data endpoint's feedback endpoint"
+        ))
+    );
+    // An IN endpoint the data endpoint doesn't name.
+    let mut d = base.clone();
+    d[fb + 2] = 0x85;
+    assert!(refused(&d));
+    // The named endpoint, but with a synchronisation type of its own.
+    let mut d = base.clone();
+    d[fb + 3] = 0x05;
+    assert!(refused(&d));
+    // The named endpoint, but not isochronous.
+    let mut d = base.clone();
+    d[fb + 3] = 0x03;
+    assert!(refused(&d));
+    // A data endpoint that isn't asynchronous OUT has no feedback endpoint.
+    let mut d = base.clone();
+    let data = find(&d, &[0x09, 0x05, 0x01, 0x05]).unwrap();
+    d[data + 3] = 0x09; // adaptive
+    assert!(refused(&d));
+    // The fixture as laid out: the feedback endpoint is recorded.
+    assert_eq!(parse(&base).unwrap().streams[2].feedback, Some(0x82));
+}
+
 #[test]
 fn u11_uac2_is_declined_by_name() {
     let mut d = headset();
     let at = find(&d, &[0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00]).unwrap();
     d[at + 7] = PROTOCOL_UAC2;
     assert_eq!(parse(&d), Err(UacError::Uac2));
-    // No audio control at all; or one with no header.
-    assert_eq!(parse(&d[..9]), Err(UacError::NoAudio));
+    // No audio control at all: a configuration with only the HID interface.
+    let mut hid = headset();
+    let at = find(&hid, &[0x09, 0x04, 0x03, 0x00]).unwrap();
+    hid.drain(9..at);
+    hid[4] = 1;
+    retotal(&mut hid);
+    assert_eq!(parse(&hid), Err(UacError::NoAudio));
+    // An AudioControl interface with no header: its class descriptors
+    // removed (the streaming settings still link to terminals that are now
+    // gone, but the missing header is named first).
     let mut nohead = headset();
-    let at = find(&nohead, &[0x0a, 0x24, 0x01]).unwrap();
-    nohead[at + 2] = 0x09; // an unknown subtype
+    let from = find(&nohead, &[0x0a, 0x24, 0x01]).unwrap();
+    let to = find(&nohead, &[0x09, 0x04, 0x01, 0x00]).unwrap();
+    nohead.drain(from..to);
+    retotal(&mut nohead);
     assert_eq!(parse(&nohead), Err(UacError::NoHeader));
 }
 
@@ -572,12 +738,39 @@ fn the_input_terminal_is_read_at_eleven_or_twelve_bytes() {
     let at = find(&d, &[0x0c, 0x24, 0x02, 0x01]).unwrap();
     d[at] = 0x0b;
     d.remove(at + 11);
+    retotal(&mut d);
     let f = parse(&d).unwrap();
     assert_eq!(f.units[0], parse(&headset()).unwrap().units[0]);
-    // Ten bytes: too short, skipped.
+    // Ten bytes: too short, refused.
     d[at] = 0x0a;
     d.remove(at + 10);
-    assert!(parse(&d).unwrap().units.iter().all(|u| u.id != 1));
+    retotal(&mut d);
+    assert!(refused(&d));
+}
+
+/// After a test edits lengths: the configuration's wTotalLength and the
+/// AudioControl header's, recomputed by this test's own walk (never by the
+/// code under test). The header is the first `0a 24 01`; its total runs to
+/// the next interface descriptor.
+fn retotal(v: &mut [u8]) {
+    let total = (v.len() as u16).to_le_bytes();
+    v[2] = total[0];
+    v[3] = total[1];
+    if let Some(h) = find(v, &[0x0a, 0x24, 0x01]) {
+        let mut off = h;
+        let mut sum = 0usize;
+        while off < v.len() && v[off + 1] != 0x04 {
+            sum += v[off] as usize;
+            off += v[off] as usize;
+        }
+        let t = (sum as u16).to_le_bytes();
+        v[h + 5] = t[0];
+        v[h + 6] = t[1];
+    }
+}
+
+fn refused(d: &[u8]) -> bool {
+    matches!(parse(d), Err(UacError::Malformed(_)))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
