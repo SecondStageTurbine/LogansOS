@@ -40,9 +40,10 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
   COMMAND, BAR 2 and `Q_MASK_REG`. **No configuration writes at all**: we never enable decode or bus mastering. If
   the firmware left memory decode off, the source is skipped and the line says `decode-off`.
 - **Map 16 bytes** of BAR 2 (`map_bar_region`, which does not size the BAR, so no scratch writes either).
-- **Start-up test** (SP 800-90B §4.4): 1024 words through the health tests, then discarded.
-- **Reads:** a 0 is "not ready": retried, never used, and more than 10 in a row ends the draw (`not-ready`), as Linux
-  does. `0xFFFF_FFFF` ends it at once (`all-ones`: the function stopped decoding or is powered down).
+- **Start-up test** (SP 800-90B §4.4): 1024 words through the health tests, then discarded. Any failure here,
+  intermittent or not, keeps the source out for the boot.
+- **Reads:** a 0 is "not ready": retried, never used, and the twelfth 0 in a row ends the draw (`not-ready`), as
+  Linux does (it returns `-EIO` once more than 10 retries have failed). `0xFFFF_FFFF` ends it at once (`all-ones`: the function stopped decoding or is powered down).
 - **Health tests on the 32-bit words**, persistent for the life of the source (continuous testing), assumed
   min-entropy **H = 8 bits per 32-bit word** (a quarter bit per bit; jitterentropy's own assumption is a third):
   - RCT (§4.4.1), `C = 1 + ⌈−log2 α / H⌉`: intermittent at α = 2⁻³⁰ → **5**, permanent at α = 2⁻⁶⁰ → **9** identical
@@ -58,8 +59,11 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 - **Mixing:** the CCP words go into the same SHA-256 seed hash, under their own domain tag.
 - **Lock order:** `KERNEL_RNG` → the CCP state lock. The probe takes only the CCP lock, publishes, drops it, then
   reseeds.
-- **Boot line:** `rng: ccp=<ok|absent|decode-off|no-bar|queues-disabled|not-ready|all-ones|FAIL <test> count=n>
-  qmr=… startup=1024 credited=…`, on the progress console like every `rng:` line.
+- **Boot lines**, on the progress console like every `rng:` line:
+  `rng: ccp startup qmr=… words=… rct_max=… apt_max=… -> <verdict>` (when the function was found and mapped),
+  `rng: ccp=<ok|absent|decode-off cmd=…|no-bar|queues-disabled qmr=…|not-ready zeros=…|all-ones|FAIL <test> count=n>`,
+  and on success `rng: ccp joined the seed (reseeds crediting it: 1)`. A later change of state prints
+  `rng: ccp=<verdict> (at reseed)`.
 
 ## 4. Trap bank (failure modes and their discriminators)
 
@@ -72,7 +76,7 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 | CC5 | BAR 2 missing or I/O | `rng: ccp=no-bar` | not credited |
 | CC6 | Stuck or biased output | `rng: ccp=FAIL rct[-permanent]` or `apt[-permanent] count=n` | the counts; permanent retires it |
 | CC7 | The CCP hides behind the PSP on other AMD generations (`1022:1456` CCP-5a etc.) | `ccp=absent` | matched on `1537` only: the one ID with this register layout here |
-| CC8 | A reseed's MMIO reads stall (device gone mid-boot) | the reseed takes longer, never hangs | every draw is bounded: 41 words plus at most 11 zeros each, then `not-ready` |
+| CC8 | A reseed's MMIO reads stall (device gone mid-boot) | the reseed takes longer, never hangs | every draw is bounded: 41 words plus at most 11 zeros before each, then `not-ready` (the twelfth zero), which retires the source |
 
 ## 5. I-14 (fault containment)
 

@@ -51,6 +51,10 @@ struct Ccp {
 /// Lock order: `KERNEL_RNG` → this. The probe takes only this one.
 static CCP: Mutex<Option<Ccp>> = Mutex::new(None);
 
+/// The probe's verdict (for the scenarios).
+#[cfg(feature = "neo-test")]
+static PROBED: Mutex<CcpStatus> = Mutex::new(CcpStatus::Disabled);
+
 /// Reseeds that credited the CCP (for the scenarios and the boot line).
 static CREDITED_RESEEDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -61,6 +65,10 @@ pub fn probe() {
         Err(s) => s,
     };
     crate::serial_println!("[ kernel ] rng: ccp={}", status);
+    #[cfg(feature = "neo-test")]
+    {
+        *PROBED.lock() = status;
+    }
     if status == CcpStatus::Ok {
         super::reseed_now();
         crate::serial_println!(
@@ -129,12 +137,13 @@ pub fn draw_for_seed(out: &mut [u32; ccp_logic::WORDS_PER_SEED]) -> CcpStatus {
     status
 }
 
-/// The CCP's state and how many reseeds credited it, for the scenarios.
+/// For the scenarios: the probe's verdict, the live source's last verdict
+/// (`None` when nothing was published), and how many reseeds credited it.
 #[cfg(feature = "neo-test")]
-pub fn state_for_test() -> (CcpStatus, u32) {
-    let status = CCP.lock().as_ref().map_or(CcpStatus::Absent, |c| c.status);
+pub fn state_for_test() -> (CcpStatus, Option<CcpStatus>, u32) {
     (
-        status,
+        *PROBED.lock(),
+        CCP.lock().as_ref().map(|c| c.status),
         CREDITED_RESEEDS.load(core::sync::atomic::Ordering::Acquire),
     )
 }

@@ -294,6 +294,13 @@ const SCENARIO: &str = "xsave_ebx_understated";
     not(feature = "neo-test-irq-xmm-preserve-fxsave")
 ))]
 const SCENARIO: &str = "irq_xmm_preserve";
+/// OT-123: the CCP v3 TRNG seed source.
+#[cfg(feature = "neo-test-rng-ccp-absent")]
+const SCENARIO: &str = "rng_ccp_absent";
+#[cfg(feature = "neo-test-rng-ccp-sim")]
+const SCENARIO: &str = "rng_ccp_sim";
+#[cfg(feature = "neo-test-rng-ccp-sim-stuck")]
+const SCENARIO: &str = "rng_ccp_sim_stuck";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(feature = "neo-test-exception-entry-flags")]
@@ -2060,7 +2067,10 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
-    feature = "neo-test-usb-ehci-iommu"
+    feature = "neo-test-usb-ehci-iommu",
+    feature = "neo-test-rng-ccp-absent",
+    feature = "neo-test-rng-ccp-sim",
+    feature = "neo-test-rng-ccp-sim-stuck"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6822,6 +6832,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-irq-xmm-preserve")]
     run_irq_xmm_preserve();
+
+    #[cfg(any(
+        feature = "neo-test-rng-ccp-absent",
+        feature = "neo-test-rng-ccp-sim",
+        feature = "neo-test-rng-ccp-sim-stuck"
+    ))]
+    rng_ccp::run();
 
     #[cfg(feature = "neo-test-exception-entry-flags")]
     run_exception_entry_flags();
@@ -51428,4 +51445,82 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-123: the AMD CCP v3 TRNG as a seed source. QEMU has no CCP, so:
+/// - `rng_ccp_absent`: the real probe finds no `1022:1537` and says so; the
+///   DRBG reseeds and serves as before, with nothing credited to the CCP.
+/// - `rng_ccp_sim`: a simulated register (good words) stands in for the
+///   function; the start-up test passes, the source is published, the
+///   probe's forced reseed credits it, and a second reseed credits it again.
+/// - `rng_ccp_sim_stuck`: the register returns one constant; the RCT fails
+///   the start-up test at 5 identical words, nothing is published or
+///   credited, and a reseed still succeeds on the jitter source.
+#[cfg(any(
+    feature = "neo-test-rng-ccp-absent",
+    feature = "neo-test-rng-ccp-sim",
+    feature = "neo-test-rng-ccp-sim-stuck"
+))]
+mod rng_ccp {
+    use super::{EXIT_FAILURE, EXIT_SUCCESS, SCENARIO, debug_exit};
+    use crate::rng::ccp;
+    use crate::serial_println;
+    use alloc::string::ToString;
+
+    fn fail(reason: &str) -> ! {
+        serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
+        debug_exit(EXIT_FAILURE);
+    }
+
+    pub fn run() -> ! {
+        let (probed, live, credited) = ccp::state_for_test();
+        serial_println!(
+            "[ test ] rng_ccp: probed={} live={:?} credited_reseeds={}",
+            probed,
+            live,
+            credited
+        );
+        // A reseed now: it must succeed in every case (jitter, or the CCP).
+        crate::rng::reseed_now();
+        let mut buf = [0u8; 32];
+        if crate::rng::fill_random(&mut buf).is_err() || buf.iter().all(|&b| b == 0) {
+            fail("drbg_does_not_serve_after_reseed");
+        }
+        let (_, live_after, credited_after) = ccp::state_for_test();
+        serial_println!(
+            "[ test ] rng_ccp: after a reseed live={:?} credited_reseeds={}",
+            live_after,
+            credited_after
+        );
+
+        if cfg!(feature = "neo-test-rng-ccp-absent") {
+            if probed.to_string() != "absent" || live.is_some() || credited_after != 0 {
+                fail("absent_ccp_not_reported_or_credited");
+            }
+        } else if cfg!(feature = "neo-test-rng-ccp-sim-stuck") {
+            if probed.to_string() != "FAIL rct count=5" {
+                fail("stuck_register_not_failed_by_the_rct");
+            }
+            if live.is_some() || credited_after != 0 {
+                fail("stuck_register_published_or_credited");
+            }
+        } else {
+            if probed.to_string() != "ok" || live.map(|s| s.to_string()).as_deref() != Some("ok") {
+                fail("simulated_ccp_not_published");
+            }
+            if credited < 1 {
+                fail("probe_reseed_did_not_credit_the_ccp");
+            }
+            if credited_after != credited + 1 {
+                fail("second_reseed_did_not_credit_the_ccp");
+            }
+        }
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} probed={} credited_reseeds={}",
+            SCENARIO,
+            probed,
+            credited_after
+        );
+        debug_exit(EXIT_SUCCESS);
+    }
 }

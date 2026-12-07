@@ -119,6 +119,9 @@ of the area around the blank row if the text is small.
    - `cpu: vendor=AuthenticAMD family=0x16 model=0x30 stepping=1 … x2apic=0 tsc-deadline=0 rdrand=1 …`
    - `fb: 1366x768 pitch=5632 (1408 px) bpp=32 … layout=xrgb8888` (or `1024x768`, or whatever GOP gave)
    - `rng: cpu=amd family=0x16 rdrand=ok credited=false jitter=ok … attempts=1`
+   - `rng: ccp startup qmr=… words=1024 … -> ok`, `rng: ccp=ok` and `rng: ccp joined the seed …` (the PSP's TRNG
+     at `00:08.0`, with `rng-ccp-trng`; THINK-2026-12-07). QEMU has no CCP, so this photo is the only evidence of
+     what the A8-6410's TRNG does.
 3. **The corner overlay** (bottom left, from the freeze watchdog). It's redrawn once a second from a second CPU.
    - If the progress console seems stuck on one line, photograph the corner **twice, about 10 s apart**.
    - `t=` and the weight index moving between the two photos means **slow, not hung** (trap T12, typically the
@@ -138,6 +141,7 @@ of the area around the blank row if the text is small.
 | `limine:` lines, then nothing | Kernel lines follow at once | A hang here is before the kernel's first line: photograph it | R1 (QEMU only so far) |
 | `cpu:` / `fb:` | As above | `layout=OTHER` (wrong colours, boot goes on); a smaller mode than 1366×768 (fine) | T4, T6 |
 | `rng:` | `jitter=ok … credited=false` | **`rng: FAIL-CLOSED at init: … jitter=FAIL <test> count=<n>`**, then the panic screen. By design the laptop doesn't boot. The photo of those two lines is the whole diagnosis | T5, T16 |
+| `rng: ccp…` | `ccp startup qmr=0x… words=1024 rct_max=… apt_max=… -> ok`, `ccp=ok`, `ccp joined the seed (reseeds crediting it: 1)` | Boot goes on whatever it says; record the lines. `queues-disabled qmr=0x0`: the firmware disabled the CCP (Linux then uses no RNG from it either). `not-ready zeros=12`: the TRNG never produced a value. `all-ones`: the function isn't decoding or is powered down. `decode-off`: the firmware left its memory decode off (we don't turn it on). `FAIL rct`/`apt … count=n`: its words failed a health test; it is not used. `absent`: no `1022:1537` (not this laptop, or hidden by firmware) | — |
 | `apic: mode=xAPIC`, `smp: AP cpu_id=1..3 ready`, `AP ready-barrier cleared (3/3)` | Four CPUs | An AP missing or a hang after `starting AP n` | T8 |
 | `timer: hpet at 0xfed00000 hz=14318179 counter=32-bit`, `tsc rate=… source=hpet checked=acpi-pm … (within 5%)`, `LAPIC tick mode=periodic` | | `implausible period`, `rate MISMATCH`, `demoting`, `NO TICK SOURCE` | T7 |
 | `pci: AHCI controller …` or `pci: storage controller … IDE (legacy) mode - not driven; set SATA mode to AHCI` | AHCI | The IDE line means: set AHCI in setup before the installer run | T9 |

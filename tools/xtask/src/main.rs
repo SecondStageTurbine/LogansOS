@@ -4532,6 +4532,30 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     // The same rounds also go through the timer stub; both bodies must see DF=0,
     // AC=0 and the default MXCSR whatever the caller had (CP-39/CP-40/CP-41).
     TestScenario {
+        // OT-123: the CCP v3 TRNG seed source, absent (QEMU has no CCP).
+        name: "rng_ccp_absent",
+        feature: "neo-test-rng-ccp-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-123: a simulated CCP register joins the seed and is credited.
+        name: "rng_ccp_sim",
+        feature: "neo-test-rng-ccp-sim",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-123: a stuck simulated register fails the RCT; never credited.
+        name: "rng_ccp_sim_stuck",
+        feature: "neo-test-rng-ccp-sim-stuck",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "irq_xmm_preserve",
         feature: "neo-test-irq-xmm-preserve",
         user_feature: None,
