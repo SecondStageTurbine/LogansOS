@@ -7197,6 +7197,13 @@ mod permission_lend {
     // cap; the grant step decides after it (`Decision`).
     impl DecidedGrantIo for Chan {
         fn may(&mut self) -> bool {
+            // Super+L moves the kernel's route at the key, before the WM's
+            // next `service` takes the latch and engages the lock. Taken here,
+            // at the decision, a Super+L pressed before it always makes it
+            // `N` (its transition revokes this cap), never a grant the lock
+            // then takes back.
+            #[cfg(feature = "login")]
+            super::lock::guard_input();
             super::permission::may_grant(self.cap)
         }
         fn try_send(&mut self, byte: u8) -> Try {

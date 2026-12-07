@@ -1317,17 +1317,27 @@ impl ArthurSurface {
         let picked = core::str::from_utf8(&picked[..n as usize])
             .map(alloc::string::String::from)
             .map_err(|_| 47)?;
+        // #138 re-check 2 (Dexter D3), boot test: Arthur holds the lend
+        // until the lock takes the input route from him (Super+L), so his `R`
+        // reaches the WM only after its lock is engaged. A fixed hold raced
+        // the WM's 5 s lend bound (landing run 47735067681 lost it three times
+        // running). The cap is a bound, never the cue.
         #[cfg(feature = "desktop-actions-probe")]
         {
             let hold = HOLD_LEND_NS.swap(0, core::sync::atomic::Ordering::Relaxed);
             if hold != 0 {
-                crate::stage_b_log_bytes(b"DESKTOP arthur lend delay armed");
+                let routed = libneo::sys_input_focus_poll(self.focus) == 0;
+                crate::stage_b_log_bytes(if routed {
+                    b"DESKTOP arthur lend delay armed"
+                } else {
+                    b"DESKTOP arthur lend delay unrouted"
+                });
                 crate::stage_b_log_newline();
-            }
-            let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
-            let until = now().saturating_add(hold);
-            while hold != 0 && now() < until {
-                libneo::sys_sched_yield();
+                let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
+                let until = now().saturating_add(hold);
+                while routed && libneo::sys_input_focus_poll(self.focus) == 0 && now() < until {
+                    libneo::sys_sched_yield();
+                }
             }
         }
         let mut offer = [0u8; 1];
