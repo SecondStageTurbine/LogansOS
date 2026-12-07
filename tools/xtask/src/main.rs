@@ -18528,7 +18528,10 @@ fn run_qemu_test_invocation(
     // DIAG (diag/tick-stall, not for merge): extra QEMU arguments, split on
     // whitespace, for tracing a run against host time.
     if let Ok(extra) = std::env::var("NEO_QEMU_EXTRA_ARGS") {
-        qemu.args(extra.split_whitespace());
+        // `{n}` becomes this launch's number, so each boot traces to its own file.
+        static LAUNCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = LAUNCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        qemu.args(extra.replace("{n}", &n.to_string()).split_whitespace());
     }
     // Scenarios whose guest consumes RDRAND need QEMU's full RDRAND emulation.
     // `-cpu max` enables all TCG features including a *working* RDRAND in
