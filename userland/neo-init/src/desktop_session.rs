@@ -2877,9 +2877,13 @@ fn arthur_session_turns(
                 };
                 // OT-127 I1a: Super+G, once its latch is taken, is served on
                 // the next turn; nothing else wakes the park for it. With a
-                // reply owed it waits on the tick above.
+                // reply owed it waits on the tick above. And SAK bits carried
+                // from an unlock wait for the next take, the latch already
+                // empty: no sleep on them either.
                 #[cfg(feature = "sak-grants")]
-                let deadline = if grants_request::pending() && !arthur_reply::owed() {
+                let deadline = if (grants_request::pending() && !arthur_reply::owed())
+                    || grants_request::carried()
+                {
                     0
                 } else {
                     deadline
@@ -7993,6 +7997,13 @@ mod grants_request {
     /// not sleep on it (nothing else wakes the loop once the latch is taken).
     pub fn pending() -> bool {
         REQUESTED.load(Ordering::Acquire)
+    }
+
+    /// Whether SAK bits taken at an unlock wait in [`CARRY`] for the next
+    /// take: the kernel's latch is already empty, so the park must not sleep
+    /// on them either.
+    pub fn carried() -> bool {
+        CARRY.load(Ordering::Acquire) != 0
     }
 
     /// The session loop's turn, called only with nothing owed to Arthur
