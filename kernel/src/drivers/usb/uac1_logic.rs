@@ -41,6 +41,16 @@
 //! - endpoint roles, from the class fields, never position (trap U6): see
 //!   [`streaming_endpoint`].
 //!
+//! **Lengths: standard descriptors at least, class-specific exactly** (PM
+//! ruling, relay 773). A standard descriptor (configuration, interface,
+//! endpoint) longer than the size this file knows is accepted and its extra
+//! bytes ignored, as a host must for forward compatibility: FreeBSD's
+//! parser takes an interface descriptor at `bLength >= sizeof`
+//! (`sys/dev/usb/usb_parse.c:141-142` at `de89d4ab0773`) and calls an
+//! endpoint invalid only below its size (`:210`). Shorter refuses. Every
+//! class-specific (AudioControl, AudioStreaming, class endpoint) length is
+//! exact, as listed above.
+//!
 //! Not structural, so read as given: descriptors of other classes
 //! (only their lengths are checked), format types II and III, and values a
 //! device may legitimately choose (rates, packet sizes, terminal types).
@@ -818,16 +828,18 @@ fn streaming_entity(d: &[u8], s: &mut StreamAlt) -> Result<(), UacError> {
 /// other second endpoint, and any third, refuses.
 fn streaming_endpoint(d: &[u8], s: &mut StreamAlt) -> Result<(), UacError> {
     let len = d.len();
-    if len != 7 && len != 9 {
-        return Err(Bad("an audio endpoint that is not 7 or 9 bytes"));
+    // A standard descriptor: at least 7 bytes; bRefresh from 8 and
+    // bSynchAddress from 9 (`UEP_HAS_*`, `uaudioreg.h:69-71`); more ignored.
+    if len < 7 {
+        return Err(Bad("an endpoint descriptor shorter than 7 bytes"));
     }
     let ep = AudioEndpoint {
         address: d[2],
         attributes: d[3],
         max_packet: u16::from_le_bytes([d[4], d[5]]),
         interval: d[6],
-        refresh: (len == 9).then(|| d[7]),
-        synch_address: (len == 9).then(|| d[8]),
+        refresh: (len >= 8).then(|| d[7]),
+        synch_address: (len >= 9).then(|| d[8]),
         freq_control: false,
         max_packets_only: false,
     };
