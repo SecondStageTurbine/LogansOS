@@ -38284,13 +38284,16 @@ fn boot_time_copyout_legs(record: &[u8]) -> &'static str {
 fn run_machine_report() -> ! {
     use crate::machine_report_logic::{FEATURES_ALL, MACHINE_REPORT_V1_LEN, decode, encode};
     let r = crate::machine_report::snapshot();
-    let online = crate::arch::x86_64::smp::reported_cpu_count() as u32;
+    // The CPUs up are a snapshot of the ready bits, so the check is a range,
+    // not a recount: at least this CPU, never more than Limine reported.
+    let reported = crate::arch::x86_64::smp::reported_cpu_count() as u32;
     serial_println!(
-        "machine_report features={:#x} ram_usable={} free={} cores={} bandwidth_mbps={} gpu={}",
+        "machine_report features={:#x} ram_usable={} free={} cores={} reported={} bandwidth_mbps={} gpu={}",
         r.features,
         r.ram_usable_bytes,
         r.free_bytes,
         r.cores_online,
+        reported,
         r.bandwidth_mbps,
         r.usable_gpu_bytes
     );
@@ -38300,7 +38303,7 @@ fn run_machine_report() -> ! {
     if r.free_bytes == 0 || r.free_bytes > r.ram_usable_bytes {
         fail("reason=machine_report_free_out_of_range");
     }
-    if r.cores_online != online || online == 0 {
+    if r.cores_online == 0 || r.cores_online > reported {
         fail("reason=machine_report_cores");
     }
     if r.features & !FEATURES_ALL != 0 {
