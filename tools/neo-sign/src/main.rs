@@ -10,7 +10,8 @@
 //!                  --release-key-version N --min-release-key-version N
 //!                  [--previous-seed FILE]
 //! neo-sign release --seed FILE --out FILE --release-key-version N
-//!                  --policy-epoch N --sequence N --applies-over N
+//!                  --policy-epoch N --kernel-root-version N
+//!                  --sequence N --applies-over N
 //!                  --product TEXT --platform TEXT --version A.B.C.BUILD
 //!                  --created SECONDS [--expires SECONDS]
 //!                  --artifact KIND:NAME:FILE ... [--hedged [--entropy FILE]]
@@ -388,6 +389,7 @@ fn release(options: &Options<'_>, stack: StackBounds) -> Outcome<()> {
         "--out",
         "--release-key-version",
         "--policy-epoch",
+        "--kernel-root-version",
         "--sequence",
         "--applies-over",
         "--product",
@@ -417,6 +419,10 @@ fn release(options: &Options<'_>, stack: StackBounds) -> Outcome<()> {
         release_pair_id: pair.public().pair_id(),
         release_key_version: options.number("--release-key-version")?,
         policy_epoch: options.number("--policy-epoch")?,
+        // The root metadata version the kernel in this release was built
+        // against. Required: there is no safe default, and a wrong one
+        // makes the release unbootable on a device (rung 2b).
+        kernel_root_version: options.number("--kernel-root-version")?,
         sequence: options.number("--sequence")?,
         min_installed_sequence: options.number("--applies-over")?,
         product: device_label(options, "--product")?,
