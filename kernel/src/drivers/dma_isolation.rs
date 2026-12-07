@@ -96,6 +96,8 @@ pub fn init(rsdp_phys: u64) {
         }
         #[cfg(not(feature = "fb-progress-console"))]
         crate::serial_println!("[ kernel ] NOTICE: {}", logic::NOTICE);
+        #[cfg(feature = "vtd")]
+        arena_scope_line();
     }
 }
 
@@ -122,7 +124,7 @@ pub fn notice_raised() -> bool {
 /// relabelled. A refinement to `NotDriven` raises the notice, as #171's own
 /// `NotDriven` does (J.c., 2026-12-05).
 #[cfg(feature = "vtd")]
-pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State) {
+pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State, reason: &str) {
     use crate::drivers::iommu::vtd_state_logic::State;
     if state() != Isolation::Remapping {
         return;
@@ -136,8 +138,9 @@ pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State) {
     };
     STATE.store(refined.code(), Ordering::Release);
     crate::serial_println!(
-        "[ kernel ] dma: isolation={} (after vtd init) notice={}",
+        "[ kernel ] dma: isolation={} reason={} (after vtd init) notice={}",
         refined.name(),
+        reason,
         refined.needs_notice()
     );
     if refined.needs_notice() && !NOTICE_RAISED.swap(true, Ordering::AcqRel) {
@@ -150,6 +153,8 @@ pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State) {
         }
         #[cfg(not(feature = "fb-progress-console"))]
         crate::serial_println!("[ kernel ] NOTICE: {}", logic::NOTICE);
+        #[cfg(feature = "vtd")]
+        arena_scope_line();
     }
 }
 
@@ -166,29 +171,52 @@ pub fn refuses_all_dma() -> Option<&'static str> {
     }
 }
 
-/// OT-132 §6: before block init, print why storage won't run and, on an
-/// image with `boot-evidence-holds`, hold it on screen 30 s (the screen is
-/// the GOP framebuffer; it needs no storage).
+/// Relay 707 F5: what "the fenced arena" covers on this boot.
+#[cfg(feature = "vtd")]
+fn arena_scope_line() {
+    crate::serial_println!(
+        "[ kernel ] dma: arena-only covers USB, network and audio DMA; storage and graphics DMA are not isolated"
+    );
+}
+
+/// OT-132 §6: before block init, on a state that refuses every DMA driver,
+/// clear firmware's bus mastering on every function a DMA driver would own,
+/// say what was done and, on an image with `boot-evidence-holds`, hold it on
+/// screen 30 s (the screen is the GOP framebuffer; it needs no storage).
 #[cfg(feature = "vtd")]
 pub fn hold_if_refusing() {
+    // Gate seam (the refusing cells): firmware leaves bus mastering on every
+    // storage function, so the sweep has something to clear.
+    #[cfg(any(
+        feature = "neo-test-vtd-unreadable-active-storage",
+        feature = "neo-test-vtd-unreadable-units-off",
+        feature = "neo-test-vtd-remap-failed",
+        feature = "neo-test-vtd-dmar-unparsable"
+    ))]
+    for d in crate::drivers::pci::enumerate_all() {
+        if d.class_code == 0x01 && (d.subclass == 0x06 || d.subclass == 0x08) {
+            let c = crate::drivers::pci::command(d);
+            crate::drivers::pci::write_command_dword(d, c | 0x6);
+        }
+    }
     #[cfg(feature = "neo-test")]
     STORAGE_BME_BEFORE_BLOCK.store(storage_bme_now(), Ordering::Release);
     let Some(why) = refuses_all_dma() else {
         return;
     };
-    #[cfg(feature = "vtd")]
-    if let Some((_, reason)) = crate::drivers::iommu::outcome() {
-        crate::serial_println!(
-            "[ kernel ] dma: isolation={} reason={}: storage and every other DMA driver refused",
-            why,
-            crate::drivers::iommu::reason_text(reason)
-        );
-    } else {
-        crate::serial_println!(
-            "[ kernel ] dma: isolation={}: storage and every other DMA driver refused",
-            why
-        );
-    }
+    let reason = match crate::drivers::iommu::outcome() {
+        Some((_, reason)) => crate::drivers::iommu::reason_text(reason),
+        None => alloc::string::String::from("-"),
+    };
+    let swept = strip_bus_mastering();
+    crate::serial_println!(
+        "[ kernel ] dma: isolation={} reason={}: storage, network, USB and audio refused; bus mastering cleared on {}, already off on {}, UNCONTAINED on {}; display left as firmware set it (scanout)",
+        why,
+        reason,
+        swept.cleared,
+        swept.already_off,
+        swept.stuck
+    );
     #[cfg(feature = "boot-evidence-holds")]
     {
         let start = unsafe { core::arch::x86_64::_rdtsc() };
@@ -197,6 +225,58 @@ pub fn hold_if_refusing() {
             core::hint::spin_loop();
         }
     }
+}
+
+/// What the refusal sweep did.
+#[cfg(feature = "vtd")]
+struct Swept {
+    cleared: usize,
+    already_off: usize,
+    stuck: usize,
+}
+
+/// Relay 707 F2/F3: on a refusing state nothing will bind, but firmware may
+/// have left bus mastering on. Clear it on every function a DMA driver would
+/// own ([`logic::sweeps_class`]), COMMAND written as a dword with the STATUS
+/// half 0 (trap R14), and read it back; a bit that won't clear is
+/// UNCONTAINED.
+#[cfg(feature = "vtd")]
+fn strip_bus_mastering() -> Swept {
+    use crate::drivers::pci;
+    let mut out = Swept {
+        cleared: 0,
+        already_off: 0,
+        stuck: 0,
+    };
+    for d in pci::enumerate_all() {
+        if !logic::sweeps_class(d.class_code, d.subclass) {
+            continue;
+        }
+        let command = pci::command(d);
+        if command & 0x4 == 0 {
+            out.already_off += 1;
+            continue;
+        }
+        pci::write_command_dword(d, command & !0x4);
+        let now = pci::command(d);
+        let word = if now == 0xffff || now & 0x4 != 0 {
+            out.stuck += 1;
+            "UNCONTAINED (bus mastering won't clear)"
+        } else {
+            out.cleared += 1;
+            "refused: bus mastering 1 -> 0"
+        };
+        crate::serial_println!(
+            "[ kernel ] dma: {:02x}:{:02x}.{} class={:02x}{:02x} {}",
+            d.bus,
+            d.device,
+            d.function,
+            d.class_code,
+            d.subclass,
+            word
+        );
+    }
+    out
 }
 
 /// Gate read-back (OT-132): how many AHCI/NVMe functions had bus mastering

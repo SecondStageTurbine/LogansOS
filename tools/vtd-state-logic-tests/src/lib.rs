@@ -420,4 +420,27 @@ mod tests {
         // An empty round is not a completed round.
         assert_eq!(repoint_result(&[], &[], &ok3), Repoint::Refused(Round::One));
     }
+
+    /// Relay 707 F6: a unit on any segment but 0 (or one whose segment
+    /// couldn't be read) aborts before TE; the old init enabled it.
+    #[test]
+    fn every_unit_must_be_on_segment_zero() {
+        use super::vtd_state_logic::segments_supported;
+        assert_eq!(segments_supported(&[Some(0)]), Ok(()));
+        assert_eq!(segments_supported(&[Some(0), Some(0)]), Ok(()));
+        assert_eq!(segments_supported(&[Some(0), Some(1)]), Err(1));
+        assert_eq!(segments_supported(&[None, Some(0)]), Err(0));
+        assert_eq!(segments_supported(&[]), Ok(()));
+    }
+
+    /// Relay 707 F9: PRS clear with EPM still set is not "PMRs off" (the old
+    /// `clear_pmr` returned true on it).
+    #[test]
+    fn pmrs_off_needs_both_bits_clear() {
+        use super::vtd_state_logic::{PMEN_EPM, PMEN_PRS, pmr_off};
+        assert!(pmr_off(0));
+        assert!(!pmr_off(PMEN_EPM));
+        assert!(!pmr_off(PMEN_PRS));
+        assert!(!pmr_off(PMEN_EPM | PMEN_PRS));
+    }
 }

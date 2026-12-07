@@ -374,6 +374,52 @@ fn keep(ctrl: usize, page: &Arc<DmaBuffer>) {
     CONTROLLERS.lock()[ctrl].keep.push(page.clone());
 }
 
+/// Every EHCI on the bus, up to the cap.
+fn find_all() -> Vec<PciDeviceId> {
+    pci::enumerate_all()
+        .into_iter()
+        .filter(|d| {
+            d.class_code == CLASS_SERIAL_BUS
+                && d.subclass == SUBCLASS_USB
+                && d.prog_if == PROGIF_EHCI
+        })
+        .take(MAX_CONTROLLERS)
+        .collect()
+}
+
+/// Relay 706 F6: E11's bus-mastering-first quiesce, run in OT-132's early
+/// phase (`quiesce::quiesce_all`, before `iommu::init`), so no EHCI or
+/// companion can DMA while VT-d turns firmware's translation off and its
+/// own on. Only on a row VT-d will drive; elsewhere E1's path is unchanged
+/// and runs from `init`.
+#[cfg(feature = "vtd")]
+pub fn defer_early() {
+    let plan = logic::isolation_plan(crate::drivers::dma_isolation::state(), true);
+    if !matches!(plan, logic::IsolationPlan::Defer) {
+        return;
+    }
+    let found = find_all();
+    if found.is_empty() {
+        return;
+    }
+    EARLY.store(true, Ordering::Release);
+    defer(found);
+}
+
+/// The early phase ran E11 for every EHCI found (relay 706 F6).
+#[cfg(feature = "vtd")]
+static EARLY: AtomicBool = AtomicBool::new(false);
+
+/// Gate read-back (relay 706 F6): E11's defer ran before VT-d init.
+#[cfg(feature = "vtd")]
+static DEFERRED_BEFORE_VTD: AtomicBool = AtomicBool::new(false);
+
+/// Whether E11's defer ran before VT-d init (gate read-back).
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub fn deferred_before_vtd() -> bool {
+    DEFERRED_BEFORE_VTD.load(Ordering::Acquire)
+}
+
 /// Bring up every EHCI controller. Called from `usb::init`.
 pub fn init() {
     let found: Vec<PciDeviceId> = pci::enumerate_all()
@@ -405,16 +451,28 @@ pub fn init() {
     match logic::isolation_plan(state, true) {
         logic::IsolationPlan::Run => {}
         logic::IsolationPlan::Refuse(why) => {
+            // Relay 707 F3: a controller the early phase deferred has bus
+            // mastering read back 0 already (or was reported UNCONTAINED);
+            // any other is cleared by the refusal sweep before this runs.
+            let early = EARLY.load(Ordering::Acquire);
+            DEFERRED.lock().clear();
             crate::serial_println!(
-                "ehci: {} controller(s) found - not driven: {}",
+                "ehci: {} controller(s) found - not driven: {} (bus mastering cleared {})",
                 found.len(),
-                why
+                why,
+                if early {
+                    "before VT-d"
+                } else {
+                    "by the refusal sweep"
+                }
             );
             REFUSED.store(found.len(), Ordering::SeqCst);
             return;
         }
         logic::IsolationPlan::Defer => {
-            defer(found);
+            if !EARLY.load(Ordering::Acquire) {
+                defer(found);
+            }
             return;
         }
     }
@@ -477,6 +535,10 @@ fn source_id(dev: PciDeviceId) -> u16 {
 /// register write, no handoff, no reset, no DMA structure.
 #[cfg(feature = "vtd")]
 fn defer(found: Vec<PciDeviceId>) {
+    DEFERRED_BEFORE_VTD.store(
+        crate::drivers::iommu::outcome().is_none(),
+        Ordering::Release,
+    );
     let bdfs: Vec<(u8, u8, u8)> = found.iter().map(|d| d.bdf()).collect();
     logic::defer_all(&mut PciConfig, &bdfs, |(b, d, f), outcome| {
         let Some(&dev) = found.iter().find(|x| x.bdf() == (b, d, f)) else {
@@ -507,8 +569,9 @@ fn defer(found: Vec<PciDeviceId>) {
                     logic::QuiesceRefusal::EhciBmeStuck => "bme=stuck",
                     logic::QuiesceRefusal::CompanionBmeStuck(_) => "companion bme=stuck",
                 };
+                // Relay 707 F3: a bit that won't clear is the uncontained row.
                 crate::serial_println!(
-                    "ehci: {:02x}:{:02x}.{} not driven: isolation=remapping {} ({:?}) sid={:#06x}",
+                    "ehci: {:02x}:{:02x}.{} UNCONTAINED (bus mastering won't clear): isolation=remapping {} ({:?}) sid={:#06x}",
                     b,
                     d,
                     f,

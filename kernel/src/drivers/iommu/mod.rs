@@ -132,9 +132,6 @@ struct VtdState {
     /// OT-63 Slice 5: the iGPU's translated domain over the graphics arena,
     /// built on first use by `fence_graphics_source_id`.
     graphics: Option<Domain>,
-    /// Source-ids classified connectivity (USB controllers, NICs) — the set
-    /// `fence_connectivity()` narrows to the fence domain (ISC-4).
-    connectivity_sids: Vec<u16>,
     /// Source-ids classified display/graphics (the iGPU) — the set
     /// `narrow_graphics()` moves to the graphics domain (Slice 5).
     graphics_sids: Vec<u16>,
@@ -392,7 +389,8 @@ fn clear_pmr(unit: &Unit) -> bool {
         return true;
     }
     unit.regs.write32(REG_PMEN, pmen & !st::PMEN_EPM);
-    wait_status(unit, REG_PMEN, st::PMEN_PRS, false)
+    // Relay 707 F9: PRS clear is not enough; EPM itself must read back 0.
+    wait_status(unit, REG_PMEN, st::PMEN_PRS, false) && st::pmr_off(unit.regs.read32(REG_PMEN))
 }
 
 /// Register-based global context-cache invalidation, checked (§4.4).
@@ -906,15 +904,33 @@ pub fn init() -> bool {
     // DMAR the table walk found intact but the detailed parse rejects (no
     // usable DRHD) is not "no IOMMU": the tables and the parse disagree, so
     // the state becomes tables-unreadable, which refuses every DMA driver.
-    let parsed =
-        crate::acpi::with_dmar(|info| (info.drhd_bases.clone(), info.host_addr_width, info.flags))
-            .filter(|(bases, _, _)| !bases.is_empty());
+    let parsed = crate::acpi::with_dmar(|info| {
+        // Relay 707 F6: each unit's segment, from its own DRHD bytes
+        // (index-parallel with `drhd_bases`).
+        let segments: Vec<Option<u16>> = info
+            .drhd_structs
+            .iter()
+            .map(|bytes| {
+                crate::acpi::dmar_logic::drhd_segment(&crate::acpi::dmar_logic::RemapStruct {
+                    kind: crate::acpi::dmar_logic::DMAR_TYPE_DRHD,
+                    bytes,
+                })
+            })
+            .collect();
+        (
+            info.drhd_bases.clone(),
+            segments,
+            info.host_addr_width,
+            info.flags,
+        )
+    })
+    .filter(|(bases, _, _, _)| !bases.is_empty());
     #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
-    let parsed: Option<(Vec<u64>, u8, u8)> = {
+    let parsed: Option<(Vec<u64>, Vec<Option<u16>>, u8, u8)> = {
         let _ = parsed;
         None
     };
-    let Some((drhd_bases, host_aw, dmar_flags)) = parsed else {
+    let Some((drhd_bases, drhd_segments, host_aw, dmar_flags)) = parsed else {
         crate::serial_println!(
             "[ kernel ] vtd: DMAR present but unusable (no DRHD the parse accepts)"
         );
@@ -926,7 +942,7 @@ pub fn init() -> bool {
         );
         *OUTCOME.lock() = Some((state, reason));
         #[cfg(feature = "dma-isolation")]
-        crate::drivers::dma_isolation::record_vtd(state);
+        crate::drivers::dma_isolation::record_vtd(state, &reason_text(reason));
         return false;
     };
     crate::serial_println!(
@@ -997,6 +1013,14 @@ pub fn init() -> bool {
             st::Unsupported::TooManyUnits,
             units.len(),
         ));
+    }
+    // Relay 707 F6 (§5): every unit must be on segment 0, the only one this
+    // kernel enumerates; a unit elsewhere would get a root table built from
+    // segment 0's functions.
+    if failed.is_none()
+        && let Err(i) = st::segments_supported(&drhd_segments)
+    {
+        failed = Some(st::Init::Unsupported(st::Unsupported::Segment, i));
     }
 
     // §3.2: translation firmware left on is turned off first; a queue it left
@@ -1083,7 +1107,7 @@ pub fn init() -> bool {
     }
 
     // After this point every failure runs the failure path.
-    if let (None, Some((_, root_table_phys, _, _))) = (failed, built.as_ref()) {
+    if let (None, Some((_, root_table_phys, _))) = (failed, built.as_ref()) {
         failed = enable_all(&mut units, *root_table_phys).err();
         // OT-132 gate seam (vtd_remap_failed): a late step fails, and the
         // failure path below can't turn unit 0 off.
@@ -1107,7 +1131,7 @@ pub fn init() -> bool {
     );
     *OUTCOME.lock() = Some((state, reason));
     #[cfg(feature = "dma-isolation")]
-    crate::drivers::dma_isolation::record_vtd(state);
+    crate::drivers::dma_isolation::record_vtd(state, &reason_text(reason));
     #[cfg(feature = "boot-evidence-holds")]
     if skip == Some(st::Skip::Preflight) {
         wait_ms(30_000);
@@ -1119,7 +1143,7 @@ pub fn init() -> bool {
         // `RemapFailed` they aren't.
         return false;
     }
-    let (identity, root_table_phys, connectivity_sids, graphics_sids) =
+    let (identity, root_table_phys, graphics_sids) =
         built.expect("Enabled implies the identity domain was built");
     *STATE.lock() = Some(VtdState {
         units,
@@ -1129,7 +1153,6 @@ pub fn init() -> bool {
         identity,
         fence: None,
         graphics: None,
-        connectivity_sids,
         graphics_sids,
         blocked: None,
         uncovered: coverage_gaps(),
@@ -1141,15 +1164,12 @@ pub fn init() -> bool {
 
 /// The identity domain, the root table, and every enumerated function placed
 /// in identity. Returns the domain, the root table and the class lists.
-fn build_identity(
-    agaw: logic::AgawChoice,
-    coherent: bool,
-) -> Option<(Domain, u64, Vec<u16>, Vec<u16>)> {
+fn build_identity(agaw: logic::AgawChoice, coherent: bool) -> Option<(Domain, u64, Vec<u16>)> {
     let identity = build_identity_domain(agaw, coherent)?;
     let root_table_phys = alloc_zeroed_frame()?;
     let devices = pci::enumerate_all();
     let mut bus_ctx: Vec<(u8, u64)> = Vec::new();
-    let mut connectivity_sids: Vec<u16> = Vec::new();
+    let mut connectivity = 0usize;
     let mut graphics_sids: Vec<u16> = Vec::new();
     for dev in &devices {
         let sid = logic::source_id(dev.bus, dev.device, dev.function);
@@ -1162,7 +1182,7 @@ fn build_identity(
             coherent,
         )?;
         match pci::iommu_class(*dev) {
-            IommuClass::Connectivity => connectivity_sids.push(sid),
+            IommuClass::Connectivity => connectivity += 1,
             IommuClass::Display => graphics_sids.push(sid),
             IommuClass::Substrate => {}
         }
@@ -1171,12 +1191,12 @@ fn build_identity(
         "[ kernel ] vtd: identity-domained {} devices across {} buses ({} connectivity, {} graphics)",
         devices.len(),
         bus_ctx.len(),
-        connectivity_sids.len(),
+        connectivity,
         graphics_sids.len()
     );
     // The table edits are globally visible before any unit is pointed at them.
     core::sync::atomic::fence(Ordering::SeqCst);
-    Some((identity, root_table_phys, connectivity_sids, graphics_sids))
+    Some((identity, root_table_phys, graphics_sids))
 }
 
 /// Root pointer, queue, a checked invalidation round, translation, then the
@@ -1280,6 +1300,48 @@ fn coverage_gaps() -> Vec<u16> {
         );
     }
     gaps
+}
+
+/// Relay 707 F4: what a function's DMA reaches when this kernel holds no
+/// translation state. Physical only where every unit was proven off (or
+/// none exists); on `Unreadable`/`RemapFailed` a unit may still translate
+/// with tables this kernel didn't build, so it is unknown.
+fn untranslated_domain() -> &'static str {
+    match outcome() {
+        Some((st::State::Unreadable | st::State::RemapFailed, _)) => {
+            "unknown (a unit may translate with tables this kernel didn't build)"
+        }
+        #[cfg(feature = "dma-isolation")]
+        None if crate::drivers::dma_isolation::refuses_all_dma().is_some() => {
+            "unknown (the tables couldn't be read)"
+        }
+        _ => "physical (translation off)",
+    }
+}
+
+/// The census when translation isn't on: every function, the domain that
+/// state implies, and bus mastering as read now (V4's next-boot
+/// discriminator on a `vtd=preflight` boot).
+fn census_untranslated() {
+    let domain = untranslated_domain();
+    let devices = pci::enumerate_all();
+    crate::serial_println!(
+        "[ kernel ] vtd: census functions={} translation=off domain={}",
+        devices.len(),
+        domain
+    );
+    for dev in &devices {
+        let command = pci::command(*dev);
+        crate::serial_println!(
+            "[ kernel ] vtd: census {:02x}:{:02x}.{} class={:02x}{:02x} bme={}",
+            dev.bus,
+            dev.device,
+            dev.function,
+            dev.class_code,
+            dev.subclass,
+            (command >> 2) & 1
+        );
+    }
 }
 
 /// Whether translation is on on **every** unit (OT-132 §3; it used to be
@@ -1416,27 +1478,6 @@ fn ensure_graphics_domain() -> Option<Domain> {
     Some(*state.graphics.get_or_insert(built))
 }
 
-/// Narrow every connectivity-class device (USB host controllers, NICs) to the
-/// fence domain (ISC-4 — the production path; the classifier decides). Requires
-/// the DMA arena to be initialized. Returns the count fenced. The scenario also
-/// uses `fence_source_id` to fence a specific controllable device for the (c2)
-/// proof.
-pub fn fence_connectivity() -> usize {
-    // Snapshot the sids and drop the lock before re-locking in fence_source_id
-    // (SwitchMutex is not reentrant).
-    let sids: Vec<u16> = match STATE.lock().as_ref() {
-        Some(s) => s.connectivity_sids.clone(),
-        None => return 0,
-    };
-    let mut count = 0;
-    for sid in sids {
-        if fence_source_id(sid) {
-            count += 1;
-        }
-    }
-    count
-}
-
 /// OT-63 Slice 5: move a device (the iGPU, by source-id) into the GRAPHICS
 /// domain — its own translated domain over the named graphics arena (all
 /// GPU-reachable allocations, and nothing else), and invalidate the context
@@ -1457,7 +1498,7 @@ pub fn fence_graphics_source_id(sid: u16) -> bool {
 }
 
 /// OT-63 Slice 5 production path: narrow every display/graphics-class device
-/// (the iGPU) to the graphics domain — the analogue of `fence_connectivity`.
+/// (the iGPU) to the graphics domain.
 /// Gated by the Slice-5 narrowing kill-switch (default OFF ⇒ this is a no-op
 /// and the iGPU stays identity-domained, bit-for-bit Slice-4). Requires the
 /// graphics arena to be initialized (enforced by `set_narrowing`). Returns the
@@ -1665,9 +1706,8 @@ pub fn context_domain(sid: u16) -> Option<u16> {
 pub fn census() {
     let guard = STATE.lock();
     let Some(state) = guard.as_ref() else {
-        crate::serial_println!(
-            "[ kernel ] vtd: census: translation not on, every function physical"
-        );
+        drop(guard);
+        census_untranslated();
         return;
     };
     let devices = pci::enumerate_all();
@@ -1847,6 +1887,22 @@ pub fn poll_faults() -> u32 {
 #[cfg(feature = "boot-evidence-holds")]
 pub fn fault_hold() {
     const POLLS: u32 = 300;
+    // Relay 707 F4: with no unit under this kernel's control there is no
+    // fault log to read; say so instead of counting zero.
+    if STATE.lock().is_none() {
+        let why = untranslated_domain();
+        for poll in 1..=POLLS {
+            wait_ms(100);
+            if poll % 10 == 0 || poll == POLLS {
+                crate::serial_println!(
+                    "[ kernel ] vtd: faults=unknown (no unit under this kernel's control: {}) polls={}",
+                    why,
+                    poll
+                );
+            }
+        }
+        return;
+    }
     for poll in 1..=POLLS {
         poll_faults();
         wait_ms(100);

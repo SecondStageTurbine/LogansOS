@@ -8601,6 +8601,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 706 F8.
+    TestScenario {
+        name: "vtd_xhci_bind_fail",
+        feature: "neo-test-vtd-xhci-bind-fail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "vtd_stale_iotlb",
         feature: "neo-test-vtd-stale-iotlb",
@@ -9107,6 +9115,7 @@ const OT132_CELLS: &[&str] = &[
     "vtd_off_firmware_te",
     "vtd_dmar_unparsable",
     "vtd_uncovered",
+    "vtd_xhci_bind_fail",
 ];
 
 /// The OT-132 cells with two xHCIs (04.0 with a stick, 05.0 empty).
@@ -19207,6 +19216,7 @@ fn run_qemu_test_invocation(
         || scenario.name == "usb_storage_off"
         || scenario.name == "vtd_usb_fence"
         || scenario.name == "vtd_uncovered"
+        || scenario.name == "vtd_xhci_bind_fail"
         || scenario.name == "vtd_not_driven"
         || scenario.name == "vtd_remap_failed"
     {

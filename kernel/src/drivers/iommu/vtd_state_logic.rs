@@ -529,3 +529,19 @@ pub const fn worse(a: Completion, b: Completion) -> Completion {
         _ => Completion::Timeout,
     }
 }
+
+/// Relay 707 F6 (§5): every unit on segment 0, the only segment the kernel
+/// enumerates. `Err(i)` names the first unit elsewhere, or whose segment
+/// couldn't be read.
+pub fn segments_supported(segments: &[Option<u16>]) -> Result<(), usize> {
+    match segments.iter().position(|s| *s != Some(0)) {
+        Some(i) => Err(i),
+        None => Ok(()),
+    }
+}
+
+/// Relay 707 F9: the protected-memory regions are off only when both EPM
+/// (enable) and PRS (status) read 0.
+pub const fn pmr_off(pmen: u32) -> bool {
+    pmen & (PMEN_EPM | PMEN_PRS) == 0
+}

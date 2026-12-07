@@ -131,7 +131,7 @@ pub fn quiesce_all() {
             }
             Kind::Ehci => {
                 crate::serial_println!(
-                    "[ kernel ] quiesce: ehci {:02x}:{:02x}.{} by its own path (OT-123 E11: bus mastering first)",
+                    "[ kernel ] quiesce: ehci {:02x}:{:02x}.{} by OT-123 E11 (bus mastering first), below",
                     bdf.0,
                     bdf.1,
                     bdf.2
@@ -156,6 +156,10 @@ pub fn quiesce_all() {
             }
         }
     }
+    // Relay 706 F6: EHCI's E11 quiesce runs here, before VT-d, not from
+    // `usb::init` after it.
+    #[cfg(feature = "usb-ehci")]
+    super::ehci::defer_early();
     let partial: Vec<_> = OUTCOMES
         .lock()
         .iter()

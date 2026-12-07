@@ -146,14 +146,7 @@ mod tests {
 
     #[test]
     fn no_iommu_and_not_driven_allow_the_arena_alone_and_raise_the_notice() {
-        let all = [
-            Isolation::Unknown,
-            Isolation::Remapping,
-            Isolation::NoIommu,
-            Isolation::NotDriven,
-            Isolation::Unreadable,
-        ];
-        for s in all {
+        for &s in ALL {
             // J.c., 2026-12-05: an IOMMU this kernel does not drive runs
             // like no IOMMU. Remapping, unreadable and unknown never do.
             let arena = matches!(s, Isolation::NoIommu | Isolation::NotDriven);
@@ -162,19 +155,60 @@ mod tests {
         }
     }
 
+    /// Every state this build has (relay 706 F11: `RemapFailed` on a VT-d
+    /// build).
+    const ALL: &[Isolation] = &[
+        Isolation::Unknown,
+        Isolation::Remapping,
+        Isolation::NoIommu,
+        Isolation::NotDriven,
+        Isolation::Unreadable,
+        #[cfg(feature = "vtd")]
+        Isolation::RemapFailed,
+    ];
+
+    /// Relay 707 F2/F3: the refusal sweep takes storage, network, audio,
+    /// USB and wireless; never a bridge or display.
+    #[cfg(feature = "vtd")]
+    #[test]
+    fn the_refusal_sweep_classes() {
+        use super::dma_isolation_logic::sweeps_class;
+        let taken = [
+            (0x01, 0x06),
+            (0x01, 0x08),
+            (0x02, 0x00),
+            (0x02, 0x80),
+            (0x04, 0x03),
+            (0x0c, 0x03),
+            (0x0d, 0x11),
+        ];
+        for (class, sub) in taken {
+            assert!(sweeps_class(class, sub), "{class:#x}/{sub:#x}");
+        }
+        for (class, sub) in [
+            (0x03, 0x00),
+            (0x06, 0x04),
+            (0x06, 0x00),
+            (0x0c, 0x05),
+            (0x08, 0x80),
+        ] {
+            assert!(!sweeps_class(class, sub), "{class:#x}/{sub:#x}");
+        }
+    }
+
     #[test]
     fn codes_round_trip_and_unknown_bytes_are_unknown() {
-        for s in [
-            Isolation::Unknown,
-            Isolation::Remapping,
-            Isolation::NoIommu,
-            Isolation::NotDriven,
-            Isolation::Unreadable,
-        ] {
+        for &s in ALL {
             assert_eq!(Isolation::from_code(s.code()), s);
         }
         assert_eq!(Isolation::from_code(0), Isolation::Unknown);
+        // Relay 706 F11: code 5 is `RemapFailed` on a VT-d build, unknown
+        // otherwise.
+        #[cfg(feature = "vtd")]
+        assert_eq!(Isolation::from_code(5), Isolation::RemapFailed);
+        #[cfg(not(feature = "vtd"))]
         assert_eq!(Isolation::from_code(5), Isolation::Unknown);
+        assert_eq!(Isolation::from_code(6), Isolation::Unknown);
         assert_eq!(Isolation::from_code(0xff), Isolation::Unknown);
         assert_eq!(Isolation::NoIommu.name(), "no-iommu");
         assert_eq!(Isolation::NotDriven.name(), "iommu-not-driven");

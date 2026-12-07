@@ -202,6 +202,16 @@ impl Isolation {
     }
 }
 
+/// Relay 707 F2/F3: the classes a refusing VT-d boot strips of bus
+/// mastering: storage (01), network (02), multimedia/audio (04), USB
+/// (0c03) and wireless (0d). Bridges (06) are left alone (a bridge's bit
+/// gates its whole subtree) and so is display (03: the GOP scanout is the
+/// only screen the boot has).
+#[cfg(feature = "vtd")]
+pub const fn sweeps_class(class: u8, subclass: u8) -> bool {
+    matches!(class, 0x01 | 0x02 | 0x04 | 0x0d) || (class == 0x0c && subclass == 0x03)
+}
+
 /// The notice, as J.c. worded the Settings text, for the boot log.
 pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU that \
 this system drives): device DMA runs in the fenced arena only";

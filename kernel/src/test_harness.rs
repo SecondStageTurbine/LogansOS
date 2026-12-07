@@ -1372,6 +1372,8 @@ const SCENARIO: &str = "vtd_off_firmware_te";
 const SCENARIO: &str = "vtd_dmar_unparsable";
 #[cfg(feature = "neo-test-vtd-uncovered")]
 const SCENARIO: &str = "vtd_uncovered";
+#[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
+const SCENARIO: &str = "vtd_xhci_bind_fail";
 #[cfg(feature = "neo-test-vtd-stale-iotlb")]
 const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
@@ -2077,6 +2079,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-off-firmware-te",
     feature = "neo-test-vtd-dmar-unparsable",
     feature = "neo-test-vtd-uncovered",
+    feature = "neo-test-vtd-xhci-bind-fail",
     feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -6372,6 +6375,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-vtd-uncovered")]
     ot132::run_uncovered();
+
+    #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
+    ot132::run_xhci_bind_fail();
 
     #[cfg(feature = "neo-test-vtd-stale-iotlb")]
     ot132::run_stale_iotlb();
@@ -51470,6 +51476,12 @@ fn run_usb_ehci_vtd() -> ! {
     };
     let (b, d, f) = dev.bdf();
     let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
+    // Relay 706 F6: E11's bus-mastering-first defer ran before VT-d init.
+    let early = ehci::deferred_before_vtd();
+    serial_println!("USB_EHCI_VTD deferred_before_vtd={}", early);
+    if !early {
+        fail("reason=ehci_vtd_deferred_after_vtd");
+    }
 
     // Bus mastering: the EHCI's granted, every companion's 0.
     let ehci_bme = pci::config_read16_bdf(b, d, f, 0x04) & 0x4 != 0;
@@ -51809,7 +51821,8 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-rtl8125-fence-fail",
     feature = "neo-test-vtd-off-firmware-te",
     feature = "neo-test-vtd-dmar-unparsable",
-    feature = "neo-test-vtd-uncovered"
+    feature = "neo-test-vtd-uncovered",
+    feature = "neo-test-vtd-xhci-bind-fail"
 ))]
 #[allow(dead_code)]
 mod ot132 {
@@ -51841,8 +51854,8 @@ mod ot132 {
         })
     }
 
-    /// Storage bus mastering as firmware left it, just before block init:
-    /// a refusing boot must not add to it.
+    /// Storage bus mastering just before the refusal sweep (the refusing
+    /// cells' seam sets it on every storage function, as firmware may).
     fn before_block() -> usize {
         crate::drivers::dma_isolation::STORAGE_BME_BEFORE_BLOCK
             .load(core::sync::atomic::Ordering::Acquire)
@@ -51887,7 +51900,8 @@ mod ot132 {
             || init_ran
             || devices != 0
             || controllers == 0
-            || bme != before_block()
+            || before_block() == 0
+            || bme != 0
         {
             fail("reason=vtd_unreadable_storage_not_refused");
         }
@@ -51955,7 +51969,8 @@ mod ot132 {
             ))
         ) || state != Isolation::RemapFailed
             || devices != 0
-            || bme != before_block()
+            || before_block() == 0
+            || bme != 0
             || xhci_bme
             || usb != 0
         {
@@ -52121,7 +52136,7 @@ mod ot132 {
             controllers,
             before_block()
         );
-        if state != Isolation::Unreadable || devices != 0 || bme != before_block() {
+        if state != Isolation::Unreadable || devices != 0 || before_block() == 0 || bme != 0 {
             fail("reason=vtd_dmar_unparsable_not_refused");
         }
         pass("vtd_dmar_unparsable=ok state=tables-unreadable storage=refused");
@@ -52149,6 +52164,30 @@ mod ot132 {
             fail("reason=vtd_uncovered_fenced_anyway");
         }
         pass("vtd_uncovered=ok refused=true bme=0");
+    }
+
+    /// Relay 706 F8, `vtd_xhci_bind_fail`: the chosen xHCI fails after its
+    /// fence and grant, with rings handed over: the cleanup clears bus
+    /// mastering (read back) and moves it to the blocked domain.
+    #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
+    pub fn run_xhci_bind_fail() -> ! {
+        use crate::drivers::iommu;
+        let Some(xhci) = find(0x0c, 0x03, Some(0x30)) else {
+            fail("reason=vtd_xhci_bind_fail_no_xhci");
+        };
+        let bme = pci::command(xhci) & 0x4 != 0;
+        let domain = iommu::context_domain(sid(xhci));
+        let usb = crate::drivers::usb::devices().len();
+        serial_println!(
+            "OT132 xhci_bind_fail bme={} domain={:?} usb_devices={}",
+            bme,
+            domain,
+            usb
+        );
+        if bme || domain != Some(4) || usb != 0 {
+            fail("reason=vtd_xhci_bind_fail_not_cleaned_up");
+        }
+        pass("vtd_xhci_bind_fail=ok bme=0 domain=blocked");
     }
 
     /// `vtd_late_repoint`: after AP bring-up, an armed refusal.

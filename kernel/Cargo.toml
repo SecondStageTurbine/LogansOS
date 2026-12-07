@@ -2565,6 +2565,8 @@ neo-test-vtd-off-firmware-te = ["neo-test", "vtd", "dma-isolation"]
 neo-test-vtd-dmar-unparsable = ["neo-test", "vtd", "dma-isolation"]
 # Relay 706 F4: a function no unit covers can't be fenced.
 neo-test-vtd-uncovered = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 706 F8: the chosen xHCI fails after its grant; the cleanup runs.
+neo-test-vtd-xhci-bind-fail = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 neo-test-vtd-stale-iotlb = ["neo-test", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
