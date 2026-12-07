@@ -941,7 +941,10 @@ pub fn init() -> bool {
         )
     })
     .filter(|(bases, _, _, _)| !bases.is_empty());
-    #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+    #[cfg(any(
+        feature = "neo-test-vtd-dmar-unparsable",
+        feature = "neo-test-vtd-sweep-unnamed"
+    ))]
     let parsed: Option<(Vec<u64>, Vec<Option<u16>>, u8, u8)> = {
         let _ = parsed;
         None
@@ -1335,13 +1338,14 @@ fn untranslated_domain() -> &'static str {
     }
 }
 
-/// The census's `policy=`: what the §6 table lets this function's driver
-/// do on the current state (`-` for a function no DMA driver owns). A USB
-/// controller in the blocked domain is the unbound row.
-fn policy(dev: &pci::Device, blocked: bool) -> &'static str {
+/// The census's `policy=` (relay 725 N2): what actually holds for the
+/// function, from `vtd_policy_logic::census_policy`, the §6 table refined by
+/// whether its driver is built, a failed quiesce, the domain the hardware
+/// walks and bus mastering read now.
+fn policy(dev: &pci::Device, seen: PolicySeen, bme: bool) -> &'static str {
     #[cfg(feature = "dma-isolation")]
     {
-        use crate::drivers::vtd_policy_logic::{Class, action, classify};
+        use crate::drivers::vtd_policy_logic::{Class, Observed, census_policy, classify};
         let class = classify(
             dev.class_code,
             dev.subclass,
@@ -1350,20 +1354,73 @@ fn policy(dev: &pci::Device, blocked: bool) -> &'static str {
             dev.device_id,
             cfg!(feature = "rtl8125-dma-without-iommu"),
         );
-        match class {
-            Some(Class::UsbBound) if blocked => {
-                action(crate::drivers::dma_isolation::state(), Class::UsbUnbound).line()
+        let driver_built = match class {
+            Some(Class::UsbBound | Class::UsbUnbound | Class::UsbQuiesceFailed) => {
+                cfg!(feature = "usb-host")
             }
-            Some(c) => action(crate::drivers::dma_isolation::state(), c).line(),
+            Some(Class::Rtl8125 { .. }) => cfg!(feature = "rtl8125"),
+            Some(Class::Audio) => cfg!(feature = "audio-hda"),
+            // No BE211 driver binds yet (the probe binds nothing).
+            Some(Class::Wifi) => false,
+            _ => true,
+        };
+        #[cfg(feature = "usb-host")]
+        let quiesce_failed = matches!(
+            crate::drivers::usb::quiesce::outcome((dev.bus, dev.device, dev.function)),
+            Some(o) if !o.quiesced()
+        );
+        #[cfg(not(feature = "usb-host"))]
+        let quiesce_failed = false;
+        let observed = Observed {
+            class,
+            driver_built,
+            quiesce_failed,
+            seen,
+            bme,
+        };
+        match census_policy(crate::drivers::dma_isolation::state(), observed) {
+            Some(a) => a.line(),
             None => "-",
         }
     }
     #[cfg(not(feature = "dma-isolation"))]
     {
-        let _ = (dev, blocked);
+        let _ = (dev, seen, bme);
         "-"
     }
 }
+
+/// The domain id the context entry names, as the census policy reads it.
+#[cfg(feature = "dma-isolation")]
+fn seen_of(did: Option<u16>) -> PolicySeen {
+    use crate::drivers::vtd_policy_logic::Seen;
+    match did {
+        Some(DID_IDENTITY) => Seen::Identity,
+        Some(DID_FENCE) => Seen::Fence,
+        Some(DID_GRAPHICS) => Seen::Graphics,
+        Some(DID_BLOCKED) => Seen::Blocked,
+        _ => Seen::Other,
+    }
+}
+#[cfg(not(feature = "dma-isolation"))]
+fn seen_of(did: Option<u16>) -> PolicySeen {
+    did
+}
+
+#[cfg(feature = "dma-isolation")]
+fn seen_untranslated() -> PolicySeen {
+    crate::drivers::vtd_policy_logic::Seen::Untranslated
+}
+#[cfg(not(feature = "dma-isolation"))]
+fn seen_untranslated() -> PolicySeen {
+    None
+}
+
+/// The census's domain, for [`policy`].
+#[cfg(feature = "dma-isolation")]
+type PolicySeen = crate::drivers::vtd_policy_logic::Seen;
+#[cfg(not(feature = "dma-isolation"))]
+type PolicySeen = Option<u16>;
 
 /// The census when translation isn't on: every function, the domain that
 /// state implies, and bus mastering as read now (V4's next-boot
@@ -1386,7 +1443,7 @@ fn census_untranslated() {
             dev.class_code,
             dev.subclass,
             (command >> 2) & 1,
-            policy(dev, false)
+            policy(dev, seen_untranslated(), command & 0x4 != 0)
         );
     }
 }
@@ -1792,7 +1849,7 @@ pub fn census() {
             dev.prog_if,
             domain,
             command & 0x4 != 0,
-            policy(dev, did == Some(DID_BLOCKED)),
+            policy(dev, seen_of(did), command & 0x4 != 0),
             if state.unconfirmed.contains(&sid) {
                 " vtd-unconfirmed"
             } else {
@@ -1834,30 +1891,18 @@ fn repoint(state: &mut VtdState, sid: u16, domain: &Domain) -> bool {
     let bus = logic::source_id_bus(sid);
     let devfn = logic::source_id_devfn(sid) as usize;
     let re_low = read_slot(state.root_table_phys, (bus as usize) * 2);
-    let ctx_phys = if re_low & logic::ROOT_PRESENT == 0 {
-        // The bus had no context table (the requester was never placed): a
-        // fresh, zeroed one, published before the root entry names it.
-        let Some(ctx) = alloc_zeroed_frame() else {
-            return false;
-        };
-        core::sync::atomic::fence(Ordering::SeqCst);
-        let re = logic::root_entry(ctx, true);
-        write_slot(
-            state.root_table_phys,
-            (bus as usize) * 2 + 1,
-            re[1],
-            state.coherent,
+    // Relay 706 F9 (§4.3, nothing allocated under the state lock): every
+    // enumerated bus got its context table in `build_identity`; a bus without
+    // one was never placed, so it is refused rather than given a frame here.
+    if re_low & logic::ROOT_PRESENT == 0 {
+        crate::serial_println!(
+            "[ kernel ] vtd: repoint sid={:#06x} refused (bus {:#04x} has no context table)",
+            sid,
+            bus
         );
-        write_slot(
-            state.root_table_phys,
-            (bus as usize) * 2,
-            re[0],
-            state.coherent,
-        );
-        ctx
-    } else {
-        re_low & logic::ADDR_4K_MASK
-    };
+        return false;
+    }
+    let ctx_phys = re_low & logic::ADDR_4K_MASK;
 
     // 1. Not present.
     write_slot(ctx_phys, devfn * 2, 0, state.coherent);

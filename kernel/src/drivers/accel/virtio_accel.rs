@@ -299,6 +299,22 @@ pub fn probe_pci(dev: PciDevice) -> Result<(), ProbeError> {
     let isr = regions.isr.ok_or(ProbeError::MissingIsrConfig)?;
     let device_config = regions.device.ok_or(ProbeError::MissingDeviceConfig)?;
 
+    // Relay 725 N4: a virtio device is the paravirtual row of the §6 table;
+    // on a state it refuses, no bus mastering.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    {
+        use crate::drivers::vtd_policy_logic::{Class, action};
+        let state = crate::drivers::dma_isolation::state();
+        let a = action(state, Class::Paravirtual);
+        if !a.grants_bus_mastering() {
+            crate::serial_println!(
+                "[ kernel ] virtio-accel: {} (isolation={})",
+                a.line(),
+                state.name()
+            );
+            return Err(ProbeError::Dma);
+        }
+    }
     pci::enable_memory_and_bus_mastering(dev);
     let msix = pci::configure_msix_fixed_vector(dev, VIRTIO_ACCEL_MSI_VECTOR, 0);
     let msi = if msix {

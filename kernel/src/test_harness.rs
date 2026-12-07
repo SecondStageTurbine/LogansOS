@@ -1376,6 +1376,8 @@ const SCENARIO: &str = "vtd_uncovered";
 const SCENARIO: &str = "vtd_xhci_bind_fail";
 #[cfg(feature = "neo-test-vtd-fb-unknown")]
 const SCENARIO: &str = "vtd_fb_unknown";
+#[cfg(feature = "neo-test-vtd-sweep-unnamed")]
+const SCENARIO: &str = "vtd_sweep_unnamed";
 #[cfg(feature = "neo-test-vtd-stale-iotlb")]
 const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
@@ -2083,6 +2085,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-uncovered",
     feature = "neo-test-vtd-xhci-bind-fail",
     feature = "neo-test-vtd-fb-unknown",
+    feature = "neo-test-vtd-sweep-unnamed",
     feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -6384,6 +6387,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-vtd-fb-unknown")]
     ot132::run_fb_unknown();
+
+    #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
+    ot132::run_sweep_unnamed();
 
     #[cfg(feature = "neo-test-vtd-stale-iotlb")]
     ot132::run_stale_iotlb();
@@ -51829,7 +51835,8 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-dmar-unparsable",
     feature = "neo-test-vtd-uncovered",
     feature = "neo-test-vtd-xhci-bind-fail",
-    feature = "neo-test-vtd-fb-unknown"
+    feature = "neo-test-vtd-fb-unknown",
+    feature = "neo-test-vtd-sweep-unnamed"
 ))]
 #[allow(dead_code)]
 mod ot132 {
@@ -52224,6 +52231,34 @@ mod ot132 {
             fail("reason=vtd_fb_unknown");
         }
         pass("vtd_fb_unknown=ok state=not-driven notice=raised");
+    }
+
+    /// Relay 725 N1, `vtd_sweep_unnamed`: tables-unreadable (the DMAR parse
+    /// is forced to fail); a class-0x07 function (QEMU pci-serial, standing
+    /// in for ISH/HECI, a class the table doesn't name) had bus mastering on
+    /// before the sweep and reads it off after.
+    #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
+    pub fn run_sweep_unnamed() -> ! {
+        let state = crate::drivers::dma_isolation::state();
+        let Some(serial) = pci::enumerate_all()
+            .into_iter()
+            .find(|d| d.class_code == 0x07)
+        else {
+            fail("reason=vtd_sweep_unnamed_no_class_07");
+        };
+        let bme = pci::command(serial) & 0x4 != 0;
+        serial_println!(
+            "OT132 sweep_unnamed state={} class={:02x}{:02x} bme={} before_block={}",
+            state.name(),
+            serial.class_code,
+            serial.subclass,
+            bme,
+            before_block()
+        );
+        if state != Isolation::Unreadable || bme || before_block() == 0 {
+            fail("reason=vtd_sweep_unnamed_bme_left_on");
+        }
+        pass("vtd_sweep_unnamed=ok class=0700 bme=0");
     }
 
     /// `vtd_late_repoint`: after AP bring-up, an armed refusal.

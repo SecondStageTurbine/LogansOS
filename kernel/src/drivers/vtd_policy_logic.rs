@@ -20,6 +20,10 @@ pub enum Class {
     UsbBound,
     /// A USB host controller the early quiesce halted and nothing binds.
     UsbUnbound,
+    /// A USB host controller whose early quiesce failed (§4.1): identity,
+    /// bus mastering off (or uncontained), never counted as contained
+    /// (relay 725 N3).
+    UsbQuiesceFailed,
     /// A USB4 router (`0x0c0340`): not quiesced, not driven.
     Usb4,
     /// The RTL8125; `opt_in` is the `rtl8125-dma-without-iommu` build.
@@ -34,8 +38,9 @@ pub enum Class {
     Audio,
     /// The iGPU's GOP scanout.
     Display,
-    /// A DMA-capable function no driver here binds (another NIC, another
-    /// storage or multimedia class).
+    /// A function no driver here binds: every class but the few
+    /// [`classify`] names or knows to be non-DMA (an NPU, ISH/HECI,
+    /// Thunderbolt, another NIC or storage class; relay 725 N1).
     Unclaimed,
 }
 
@@ -59,6 +64,14 @@ pub enum Action {
     Refuse,
     /// Left as firmware set it (we neither start nor stop it).
     AsFirmware,
+    /// Identity, bus mastering off (or uncontained), not counted as
+    /// contained: a USB controller whose quiesce failed.
+    QuiesceFailed,
+    /// The narrowed graphics domain (census only: the iGPU when narrowing
+    /// is on).
+    Graphics,
+    /// The census saw bus mastering on where the table says it is off.
+    Uncontained,
 }
 
 impl Action {
@@ -81,19 +94,37 @@ impl Action {
             Action::Halted => "dma=halted (bus mastering off, no domain)",
             Action::Refuse => "dma=refused (bus mastering off)",
             Action::AsFirmware => "dma=as-firmware-left (not started or stopped)",
+            Action::QuiesceFailed => {
+                "dma=quiesce-failed (identity, bus mastering off, not counted as contained)"
+            }
+            Action::Graphics => "dma=graphics (narrowed graphics domain)",
+            Action::Uncontained => "dma=UNCONTAINED (bus mastering on where it must be off)",
         }
+    }
+
+    /// Whether the refusal sweep clears this function's bus mastering:
+    /// every action that says it is off.
+    pub const fn sweeps(self) -> bool {
+        matches!(
+            self,
+            Action::Refuse | Action::Halted | Action::Blocked | Action::QuiesceFailed
+        )
     }
 }
 
 /// §6: the action for `class` on `state`. `Unknown` (not yet decided) is
 /// treated as the refusing column.
 pub const fn action(state: Isolation, class: Class) -> Action {
+    if let Class::UsbQuiesceFailed = class {
+        return Action::QuiesceFailed;
+    }
     match state {
         Isolation::Remapping => match class {
             Class::UsbBound | Class::Rtl8125 { .. } | Class::Wifi | Class::Audio => Action::Fence,
             Class::UsbUnbound => Action::Blocked,
             Class::Paravirtual | Class::Storage | Class::Display => Action::Identity,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,
+            Class::UsbQuiesceFailed => Action::QuiesceFailed,
         },
         Isolation::NoIommu | Isolation::NotDriven => match class {
             Class::UsbBound | Class::Wifi | Class::Audio => Action::ArenaOnly,
@@ -102,6 +133,7 @@ pub const fn action(state: Isolation, class: Class) -> Action {
             Class::UsbUnbound => Action::Halted,
             Class::Paravirtual | Class::Storage | Class::Display => Action::Physical,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,
+            Class::UsbQuiesceFailed => Action::QuiesceFailed,
         },
         _ => refusing(class),
     }
@@ -111,15 +143,20 @@ pub const fn action(state: Isolation, class: Class) -> Action {
 const fn refusing(class: Class) -> Action {
     match class {
         Class::UsbUnbound => Action::Halted,
+        Class::UsbQuiesceFailed => Action::QuiesceFailed,
         Class::Display | Class::Usb4 => Action::AsFirmware,
         _ => Action::Refuse,
     }
 }
 
-/// The class of a PCI function, from its class code and IDs; `None` for a
-/// function that isn't a DMA driver's (bridges, host bridges, SMBus, ...).
-/// A USB host controller classifies as [`Class::UsbBound`]; the xHCI path
-/// knows which one it binds.
+/// The class of a PCI function, from its class code and IDs. `None` only
+/// for the design's deny-list of functions that are not a DMA driver's:
+/// bridges (`0x06`), memory controllers (`0x05`), SMBus (`0x0c05`) and an
+/// IOMMU function (`0x0806`). Every other class is a DMA requester this
+/// table decides for, named or [`Class::Unclaimed`] (relay 725 N1: an NPU
+/// `0x12`, ISH/HECI `0x07`, Thunderbolt `0x0880` were skipped by the old
+/// allow-list). A USB host controller classifies as [`Class::UsbBound`];
+/// the census refines it from what actually happened.
 pub const fn classify(
     class: u8,
     subclass: u8,
@@ -130,20 +167,75 @@ pub const fn classify(
 ) -> Option<Class> {
     const VIRTIO: u16 = 0x1af4;
     match (class, subclass) {
+        (0x05, _) | (0x06, _) | (0x0c, 0x05) | (0x08, 0x06) => None,
         (0x01, _) if vendor == VIRTIO => Some(Class::Paravirtual),
         (0x01, 0x06) | (0x01, 0x08) => Some(Class::Storage),
-        (0x01, _) => Some(Class::Unclaimed),
         (0x02, _) if vendor == VIRTIO => Some(Class::Paravirtual),
         (0x02, _) if vendor == 0x10ec && device == 0x8125 => Some(Class::Rtl8125 {
             opt_in: rtl8125_opt_in,
         }),
         (0x02, 0x80) if vendor == 0x8086 => Some(Class::Wifi),
-        (0x02, _) | (0x0d, _) => Some(Class::Unclaimed),
         (0x03, _) => Some(Class::Display),
         (0x04, 0x03) => Some(Class::Audio),
-        (0x04, _) => Some(Class::Unclaimed),
         (0x0c, 0x03) if prog_if == 0x40 => Some(Class::Usb4),
         (0x0c, 0x03) => Some(Class::UsbBound),
-        _ => None,
+        _ => Some(Class::Unclaimed),
     }
+}
+
+/// The domain the census read from the context entry the hardware walks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// No unit translates (or this kernel holds no tables).
+    Untranslated,
+    Identity,
+    Fence,
+    Graphics,
+    Blocked,
+    /// Not present, or a domain id this table doesn't name.
+    Other,
+}
+
+/// What the census knows about one function (relay 725 N2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Observed {
+    pub class: Option<Class>,
+    /// A driver for this class is built into this kernel.
+    pub driver_built: bool,
+    /// Its early quiesce (USB) recorded a failure or UNCONTAINED.
+    pub quiesce_failed: bool,
+    pub seen: Seen,
+    /// Bus Master Enable, read now.
+    pub bme: bool,
+}
+
+/// The census's `policy=`: what actually holds for the function, from the
+/// table refined by what the kernel saw, never what the class alone would
+/// get (relay 725 N2). A function with no driver built is `Unclaimed`; a
+/// failed quiesce is its own row; a USB controller in the blocked domain is
+/// the unbound row; the graphics domain is reported as such; a fenced row
+/// whose entry isn't the fence domain was refused; and bus mastering on
+/// where the row says off is UNCONTAINED.
+pub const fn census_policy(state: Isolation, o: Observed) -> Option<Action> {
+    let Some(mut class) = o.class else {
+        return None;
+    };
+    if o.quiesce_failed {
+        class = Class::UsbQuiesceFailed;
+    } else if !o.driver_built {
+        class = Class::Unclaimed;
+    } else if matches!(class, Class::UsbBound) && matches!(o.seen, Seen::Blocked) {
+        class = Class::UsbUnbound;
+    }
+    if matches!(o.seen, Seen::Graphics) {
+        return Some(Action::Graphics);
+    }
+    let mut a = action(state, class);
+    if matches!(a, Action::Fence) && !matches!(o.seen, Seen::Fence) {
+        a = Action::Refuse;
+    }
+    if o.bme && !a.grants_bus_mastering() && !matches!(a, Action::AsFirmware) {
+        return Some(Action::Uncontained);
+    }
+    Some(a)
 }

@@ -203,5 +203,12 @@ impl Isolation {
 }
 
 /// The notice, as J.c. worded the Settings text, for the boot log.
+#[cfg(not(feature = "vtd"))]
 pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU that \
 this system drives): device DMA runs in the fenced arena only";
+/// On a VT-d image the notice says what the arena covers, exactly (relay
+/// 725 residual): J.c.'s first clause, then the drivers' actual scope.
+#[cfg(feature = "vtd")]
+pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU that \
+this system drives): USB, network and audio DMA run in the fenced arena only; storage and \
+graphics DMA are not isolated";

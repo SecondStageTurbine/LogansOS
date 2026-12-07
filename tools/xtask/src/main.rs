@@ -8617,6 +8617,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 725 N1.
+    TestScenario {
+        name: "vtd_sweep_unnamed",
+        feature: "neo-test-vtd-sweep-unnamed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "vtd_stale_iotlb",
         feature: "neo-test-vtd-stale-iotlb",
@@ -9125,6 +9133,7 @@ const OT132_CELLS: &[&str] = &[
     "vtd_uncovered",
     "vtd_xhci_bind_fail",
     "vtd_fb_unknown",
+    "vtd_sweep_unnamed",
 ];
 
 /// The OT-132 cells with two xHCIs (04.0 with a stick, 05.0 empty).
@@ -18951,6 +18960,11 @@ fn run_qemu_test_invocation(
     }
     if scenario.name == "dma_isolation_ivrs" || scenario.name == "audio_hda_amd_iommu" {
         qemu.arg("-device").arg("amd-iommu,intremap=off");
+    }
+    // Relay 725 N1: a function of a class the §6 table doesn't name (a PCI
+    // 16550, class 0x0700, standing in for ISH/HECI).
+    if scenario.name == "vtd_sweep_unnamed" {
+        qemu.arg("-device").arg("pci-serial");
     }
 
     if virtio_accel_scenario {

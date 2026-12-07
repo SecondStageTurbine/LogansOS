@@ -444,7 +444,7 @@ any row below).
 already in image A. **Two extra boot menu entries**, built into this run's image only:
 - `vtd=preflight`: does everything up to, but not including, the first `TE` write, prints the
   preflight (§8.1), holds, and boots on with `NotDriven` (`preflight-only`).
-- `vtd=off`: skips `iommu::init` (`NotDriven`, `disabled-at-boot`), for comparison.
+- `vtd=off`: runs `iommu::init` only as far as reading every unit, turning firmware's `TE`/`QIE` off and proving every unit off, then stops (`NotDriven`, `disabled-at-boot`), for comparison (relay 706 F2). Only a kernel built with `vtd-boot-menu` (the `--vtd-menu` image) honours the token (relay 707 F11).
 
 **Holds** (each 30 s, `boot-evidence-holds`, before the compositor takes the screen): after the
 preflight, after the state line, after the census, and the fault hold (§8.2).

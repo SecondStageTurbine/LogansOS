@@ -2572,6 +2572,9 @@ neo-test-vtd-uncovered = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 neo-test-vtd-xhci-bind-fail = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 # Relay 707 F12: no framebuffer response: VT-d isn't enabled over it.
 neo-test-vtd-fb-unknown = ["neo-test", "vtd", "dma-isolation"]
+# Relay 725 N1: a class the table doesn't name (QEMU pci-serial, 0x0700)
+# has bus mastering cleared by the refusal sweep.
+neo-test-vtd-sweep-unnamed = ["neo-test", "vtd", "dma-isolation"]
 neo-test-vtd-stale-iotlb = ["neo-test", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
