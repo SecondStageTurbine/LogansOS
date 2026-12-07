@@ -52,6 +52,15 @@ path = "src/script_click.rs"
 test = false
 bench = false
 
+# OT-61 N1: a page fetched over HTTPS through the fetch broker
+# (src/fetch_page.rs, the shim in src/fetch_shim.rs;
+# docs/THINK-2026-12-06-ot61-net-pages.md §4).
+[[bin]]
+name = "fetch-page-probe"
+path = "src/fetch_page.rs"
+test = false
+bench = false
+
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
@@ -86,6 +95,10 @@ background_hang_monitor_api = { package = "servo-background-hang-monitor-api", v
 fonts = { package = "servo-fonts", version = "=0.8.0" }
 media = { package = "servo-media-thread", version = "=0.8.0" }
 crossbeam-channel = "=0.5.17"
+# N1: the fetch broker's wire format (no_std, no dependencies), and the MIME
+# type a response's metadata carries (the version net-traits takes).
+fetch-proto = { path = "../fetch-proto" }
+mime = "=0.3.18"
 # S3a: L3's renderer, at the webrender Servo 0.8.0's graph has (0.70.1, patched
 # for the frame timestamp, third_party/ot61-browser/patched/webrender-0.70.1).
 webrender = { version = "=0.70.1", default-features = false, features = ["sw_compositor"] }

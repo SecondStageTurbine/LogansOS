@@ -2430,10 +2430,15 @@ mod phase4_https_worker {
             let _ = sys_tcp_close(socket);
             match result {
                 Ok(path) => {
-                    let msg = b"[ neo-worker ] fixture served ";
+                    // `n=<k> path=<p> ` then the end of line, so each path's
+                    // line is matched whole.
+                    let msg = b"[ neo-worker ] fixture served n=";
                     let _ = sys_write(1, msg.as_ptr(), msg.len());
+                    let k = [b'1' + n as u8];
+                    let _ = sys_write(1, k.as_ptr(), 1);
+                    let _ = sys_write(1, b" path=".as_ptr(), 6);
                     let _ = sys_write(1, path.as_ptr(), path.len());
-                    let _ = sys_write(1, b"\n".as_ptr(), 1);
+                    let _ = sys_write(1, b" \n".as_ptr(), 2);
                 }
                 Err(err) => {
                     let msg = b"[ neo-worker ] fixture page server error=";

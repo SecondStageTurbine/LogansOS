@@ -587,6 +587,18 @@ neo-test-script-click-smoke = [
     "atrium-pointer-forward",
     "neo-test-atrium-runtime",
 ]
+# OT-61 N1: a page with script, fetched over HTTPS through the fetch broker.
+# The kernel spawns the HTTPS fixture (neo-worker's fetch-pages-fixture role),
+# the broker with the root dial cap, and the probe with the browser runtime
+# and its broker channel only. net-dial-public-only: the broker's
+# configuration as `fetch_broker` runs it.
+neo-test-fetch-page-smoke = [
+    "neo-test",
+    "browser-runtime",
+    "mem-quota",
+    "kernel-rng",
+    "net-dial-public-only",
+]
 # OT-61 C3c-2: the same smoke with SpiderMonkey's helper threads off (the
 # kill-switch, patch 0006).
 neo-test-mozjs-smoke-single = ["neo-test", "browser-runtime", "mem-quota", "kernel-rng"]

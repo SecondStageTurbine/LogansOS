@@ -617,6 +617,10 @@ name = "fearless_simd"
 version = "0.4.1"
 
 [[package]]
+name = "fetch-proto"
+version = "0.0.1"
+
+[[package]]
 name = "fft-convolver"
 version = "0.4.0"
 dependencies = [
@@ -2288,12 +2292,14 @@ version = "0.0.1"
 dependencies = [
  "crossbeam-channel",
  "euclid",
+ "fetch-proto",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "gleam",
  "ipc-channel",
  "keyboard-types",
  "libz-sys",
+ "mime",
  "neo-crt",
  "neo-font-store",
  "neo-std-pal",

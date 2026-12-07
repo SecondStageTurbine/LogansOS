@@ -359,6 +359,16 @@ fn paint_api(log: Arc<Mutex<PaintLog>>) -> CrossProcessPaintApi {
 
 // ── The host ────────────────────────────────────────────────────────────────
 
+/// OT-61 N1: something that answers the resource channel in place of the
+/// refusing stub (the fetch shim, `fetch_shim.rs`). Without one, the host
+/// logs each request and answers nothing, as S1-S3's always has.
+pub trait ResourceHook {
+    /// One message from the script thread's resource channel.
+    fn request(&mut self, msg: CoreResourceMsg);
+    /// One pass of the hook's own work (the broker's replies), on the pump.
+    fn poll(&mut self);
+}
+
 /// What the host has seen from the script thread so far.
 #[derive(Default)]
 pub struct Observed {
@@ -398,6 +408,9 @@ pub struct Host {
     embedder_taken: usize,
     pub paint: Arc<Mutex<PaintLog>>,
     pub seen: Observed,
+    /// N1: answers the resource channel, and with it the host answers
+    /// `JointSessionHistoryLength` (one entry: N1 never navigates twice).
+    hook: Option<Box<dyn ResourceHook>>,
 }
 
 impl Host {
@@ -472,7 +485,47 @@ impl Host {
             embedder_taken: 0,
             paint,
             seen: Observed::default(),
+            hook: None,
         }
+    }
+
+    /// OT-61 N1: hand the resource channel to `hook` from now on.
+    pub fn attach(&mut self, hook: Box<dyn ResourceHook>) {
+        self.hook = Some(hook);
+    }
+
+    /// OT-61 N1: `SpawnPipeline` with a top-level load of `url`, which the
+    /// script thread fetches itself (`pre_page_load`), in the same 800 × 600
+    /// viewport as [`Host::spawn`]. Whether the message was sent.
+    pub fn spawn_url(&self, url: &str) -> bool {
+        let Ok(url) = ServoUrl::parse(url) else {
+            return false;
+        };
+        let load_data = LoadData::new_for_new_unrelated_webview(url);
+        let viewport = ViewportDetails {
+            size: Size2D::new(800.0, 600.0),
+            hidpi_scale_factor: Scale::new(1.0),
+            device_size: Size2D::new(800.0, 600.0),
+        };
+        let info = NewPipelineInfo {
+            webview_state: WebViewState {
+                id: TEST_WEBVIEW_ID,
+                theme: std::cell::Cell::new(Theme::Light),
+                has_system_focus: std::cell::Cell::new(true),
+            },
+            parent_info: None,
+            new_pipeline_id: TEST_PIPELINE_ID,
+            browsing_context_id: TEST_BROWSING_CONTEXT_ID,
+            opener: None,
+            load_data,
+            viewport_details: viewport,
+            user_content_manager_id: None,
+            target_snapshot_params: TargetSnapshotParams::default(),
+            frame_name: None,
+        };
+        self.to_script
+            .send(ScriptThreadMessage::SpawnPipeline(info))
+            .is_ok()
     }
 
     /// Send `SpawnPipeline` with `page` as `about:srcdoc`, in an 800 × 600
@@ -531,6 +584,17 @@ impl Host {
             while let Ok(msg) = self.constellation_port.try_recv() {
                 let (_webview, pipeline, msg) = msg;
                 println!("{tag} script->constellation: {msg:?}");
+                // N1: `history.length` waits on this answer
+                // (`history.rs:353-372`). One entry: the probe's one load.
+                if self.hook.is_some()
+                    && let ScriptToConstellationMessage::JointSessionHistoryLength(reply) = &msg
+                {
+                    let sent = reply.send(1).is_ok();
+                    println!(
+                        "{tag} constellation->script: JointSessionHistoryLength = 1 (sent: {sent})"
+                    );
+                    continue;
+                }
                 // The constellation's answer to ActivateDocument: the document
                 // becomes the active one and is told it is fully active
                 // (`change_session_history` -> `update_activity` ->
@@ -554,6 +618,12 @@ impl Host {
                 m.truncate(240);
                 println!("{tag} resource request: {m}");
                 self.seen.requests.push(m);
+                if let Some(hook) = self.hook.as_mut() {
+                    hook.request(msg);
+                }
+            }
+            if let Some(hook) = self.hook.as_mut() {
+                hook.poll();
             }
             while let Ok(msg) = self.namespace_port.try_recv() {
                 println!("{tag} namespace request: {msg:?}");

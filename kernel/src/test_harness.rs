@@ -179,6 +179,8 @@ const SCENARIO: &str = "script_page_smoke";
 const SCENARIO: &str = "script_layout_smoke";
 #[cfg(feature = "neo-test-script-render-smoke")]
 const SCENARIO: &str = "script_render_smoke";
+#[cfg(feature = "neo-test-fetch-page-smoke")]
+const SCENARIO: &str = "fetch_page_smoke";
 #[cfg(feature = "neo-test-script-click-smoke")]
 const SCENARIO: &str = "script_click_smoke";
 #[cfg(feature = "neo-test-mozjs-smoke-single")]
@@ -1589,6 +1591,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-script-layout-smoke",
     feature = "neo-test-script-render-smoke",
     feature = "neo-test-script-click-smoke",
+    feature = "neo-test-fetch-page-smoke",
     feature = "neo-test-swgl-smoke",
     feature = "neo-test-layout-smoke",
     feature = "neo-test-webrender-smoke",
@@ -4106,6 +4109,116 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         pass(
             "script_click_smoke=ran exit=0 no_grant=eperm wm=exit0 servo_script=0.8.0 webrender=0.70.1 swgl=0.70.0 f2=probed,exact frames_returned=1",
         );
+    }
+
+    // OT-61 N1 (docs/THINK-2026-12-06-ot61-net-pages.md §4): a page with
+    // script, fetched over HTTPS through the fetch broker. The HTTPS fixture
+    // (neo-worker's `fetch-pages-fixture` role) gets its ready channel and the
+    // root dial cap to listen with; the broker its channel to the probe and the
+    // root dial cap, as neo-init hands them in `fetch_broker`; the probe the
+    // browser runtime, the broker channel's other end and the fixture's ready
+    // channel, and no dial cap. DNS answers `phase4.test` with loopback, as for
+    // `fetch_broker`. All three exit 0, and every frame comes back.
+    #[cfg(feature = "neo-test-fetch-page-smoke")]
+    {
+        use crate::ipc::EndpointSide;
+        use crate::sched::{self, process};
+        const PROBE: &str = "fetch-page-probe";
+        const PAGE_FRAMES: u64 = 512 * 256; // 512 MiB
+        let fail_with = |why: &str, a: i64, b: i64| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=fetch_page_{} a={} b={}",
+                SCENARIO,
+                why,
+                a,
+                b
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        for (rr_type, rdata) in [
+            (
+                crate::net::dns::TYPE_AAAA,
+                &[0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..],
+            ),
+            (crate::net::dns::TYPE_A, &[127u8, 0, 0, 1][..]),
+        ] {
+            if crate::net::dns::inject(&phase4_dns_phase4_test_response(rr_type, rdata)).is_err() {
+                fail_with("dns_inject", rr_type as i64, 0);
+            }
+        }
+        let root = process::root_mem_account();
+        let baseline = root.used();
+        let end =
+            |channel: &alloc::sync::Arc<crate::ipc::Channel>, side| process::InheritedHandle {
+                handle: process::Handle::Channel {
+                    channel: channel.clone(),
+                    side,
+                    cap_id: process::alloc_cap_id(),
+                    rights: process::full_channel_rights(),
+                },
+                parent: None,
+            };
+        let dial = || process::InheritedHandle {
+            handle: process::root_net_dial_cap(),
+            parent: None,
+        };
+        let ready = crate::ipc::Channel::new();
+        let fetch = crate::ipc::Channel::new();
+        let fixture =
+            process::spawn_user_by_name("worker", &[end(&ready, EndpointSide::A), dial()])
+                .unwrap_or_else(|_| fail_with("fixture_spawn", 0, 0));
+        let broker =
+            process::spawn_user_by_name("fetch-broker", &[end(&fetch, EndpointSide::A), dial()])
+                .unwrap_or_else(|_| fail_with("broker_spawn", 0, 0));
+        let probe_handles = [
+            process::InheritedHandle {
+                handle: process::root_browser_runtime_cap(),
+                parent: None,
+            },
+            end(&fetch, EndpointSide::B),
+            end(&ready, EndpointSide::B),
+        ];
+        let page = process::spawn_user_by_name_budgeted(PROBE, &probe_handles, PAGE_FRAMES)
+            .unwrap_or_else(|_| fail_with("spawn", 0, 0));
+        serial_println!(
+            "[ kernel ] proc: worker (the HTTPS fixture) pid={}, fetch-broker pid={}, {} pid={} (512 MiB)",
+            fixture.0,
+            broker.0,
+            PROBE,
+            page.0
+        );
+        drop(ready);
+        drop(fetch);
+        while process::any_user_process() {
+            sched::yield_now();
+            sched::reap();
+        }
+        let code = process::take_spawned_exit_code(page).unwrap_or(255);
+        let broker_code = process::take_spawned_exit_code(broker).unwrap_or(255);
+        let fixture_code = process::take_spawned_exit_code(fixture).unwrap_or(255);
+        let (used, underflows) = (root.used(), root.underflows());
+        serial_println!(
+            "[ kernel ] proc: {} exit {}, fetch-broker exit {}, worker exit {}, root used {} (baseline {})",
+            PROBE,
+            code,
+            broker_code,
+            fixture_code,
+            used,
+            baseline
+        );
+        if code != 0 {
+            fail_with("exit", code as i64, 0);
+        }
+        if broker_code != 0 {
+            fail_with("broker_exit", broker_code as i64, 0);
+        }
+        if fixture_code != 0 {
+            fail_with("fixture_exit", fixture_code as i64, 0);
+        }
+        if used != baseline || underflows != 0 {
+            fail_with("frames_not_returned", used as i64, baseline as i64);
+        }
+        pass("fetch_page_smoke=ran exit=0 broker_exit=0 fixture_exit=0 frames_returned=1");
     }
 
     // OT-83: a ring-3 exception kills only its process. Spawn the probe for
@@ -44108,6 +44221,7 @@ fn run_phase4_dhcpv4_ipv4_udp() -> ! {
     feature = "neo-test-phase4-https-fetch",
     feature = "neo-test-net-dial-public-only",
     feature = "neo-test-fetch-broker",
+    feature = "neo-test-fetch-page-smoke",
     feature = "neo-test-net-dial-cap-kill-switch"
 ))]
 fn phase4_dns_phase4_test_response(rr_type: u16, rdata: &[u8]) -> alloc::vec::Vec<u8> {
@@ -44125,6 +44239,7 @@ fn phase4_dns_phase4_test_response(rr_type: u16, rdata: &[u8]) -> alloc::vec::Ve
     feature = "neo-test-phase4-https-fetch",
     feature = "neo-test-net-dial-public-only",
     feature = "neo-test-fetch-broker",
+    feature = "neo-test-fetch-page-smoke",
     feature = "neo-test-net-dial-cap-kill-switch"
 ))]
 fn phase4_dns_response(qname: &[u8], rr_type: u16, rdata: &[u8]) -> alloc::vec::Vec<u8> {

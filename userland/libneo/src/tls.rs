@@ -227,7 +227,8 @@ pub struct FixturePage {
 /// `#a` (red, 100 x 100 at the origin), so a frame with `#a` drawn proves the
 /// stylesheet came through. The script logs what the scenario requires:
 /// `ready`, the page's URL, the cookie string (none: the broker keeps no
-/// jar), and the history state and length after a `replaceState`.
+/// jar), the history state and length after a `replaceState`, and how a
+/// `fetch` of an `http://` URL ended (the broker refuses cleartext).
 #[cfg(feature = "fixture-pages")]
 pub const FIXTURE_PAGES: &[FixturePage] = &[
     FixturePage {
@@ -240,7 +241,7 @@ pub const FIXTURE_PAGES: &[FixturePage] = &[
         path: "/page.html",
         status: "200 OK",
         headers: "Content-Type: text/html; charset=utf-8\r\n",
-        body: b"<!doctype html><html><head><link rel=stylesheet href=/a.css></head><body><div id=a></div><script>console.log(\"ready\");console.log(\"href \"+location.href);console.log(\"cookie [\"+document.cookie+\"]\");history.replaceState({probe:1},\"\",\"#probe\");const state=history.state;const n=history.length;console.log(\"history-state-returned \"+JSON.stringify(state)+\" \"+n)</script></body></html>",
+        body: b"<!doctype html><html><head><link rel=stylesheet href=/a.css></head><body><div id=a></div><script>console.log(\"ready\");console.log(\"href \"+location.href);console.log(\"cookie [\"+document.cookie+\"]\");history.replaceState({probe:1},\"\",\"#probe\");const state=history.state;const n=history.length;console.log(\"history-state-returned \"+JSON.stringify(state)+\" \"+n);fetch(\"http://phase4.test:4433/refused\").then(()=>console.log(\"http-fetched\"),e=>console.log(\"http-refused \"+e.name))</script></body></html>",
     },
     FixturePage {
         path: "/a.css",
