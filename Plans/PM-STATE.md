@@ -108,9 +108,13 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   desktop_home_boot, desktop_icons_boot, desktop_pointer_boot and desktop_resize_boot, and the Lens block has the
   same shape. Two (desktop_apps_arthur_yield_hang_boot, desktop_windows_arthur_hang_boot) type a key on an early
   line and can lose it. Seat D is fixing them on Seat L's pattern (one sequence per process, tied by content).
-- *The stall, so far (Seat L):* a 14 s gap in guest TSC with one timer tick, seen only while the host was building;
-  three traced runs without that load caught nothing. Working hypothesis: host load stalls QEMU (vCPU not scheduled,
-  or the main loop blocked on disk). Runs under CPU-only and disk-only load are in progress.
+- *The stall is the guest's (Seat L, 12-07 02:30):* a traced run under build load caught it. QEMU kept raising IRQ0
+  at the normal rate and the vCPU thread ran for the whole gap (5.54 s of a 5.55 s gap) without taking it: the
+  kernel ran for seconds with interrupts off. Not the host; the "report slots exhausted" check stays. Working
+  hypothesis: syscall paths that run with IF=0 (SYSCALL masks IF; only some bodies opt into IF-on) and scale with
+  load under TCG. Seat L is naming the path (a direct longest-IF=0 measurement, design note first), then listing
+  every long-running syscall and whether it runs IF-on. The fix is SMP-core: a THINK and a cross-family review
+  before code. This likely explains the week's timing reds (tick_preempt_ring3, the lost keys, #197's timeout).
 - *Refusal codes claimed:* 12 REFUSED_BUSY and 13 REFUSED_OUT_OF_TURN are Seat L's (10 and 11 are taken on main).
 - *A defect on main from #197 (Seat J's own audit, 12-07):* `e7dc39ec7` put the click-latch checks inside the shared
   `Scene::park`, and nothing clears the latches when the session loop exits. A chip or window click latched in the
