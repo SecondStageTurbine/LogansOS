@@ -3,7 +3,9 @@
 //! the extent checks that keep every `cap + N` inside the 256-byte
 //! configuration space (relay 745's finding), and the 16-bit configuration
 //! write that must not echo a write-one-to-clear neighbour (relay 747 item 1a),
-//! and the PMCSR write that must not clear its own PME_Status.
+//! the PMCSR write that must not clear its own PME_Status, the alignment rule
+//! for configuration writes, and the MSI/MSI-X setup whose every refusal
+//! silences the source (relay 780).
 //!
 //! The real module is mounted through `#[path]`, so these tests exercise the
 //! exact code the kernel runs, against an in-memory configuration space. The
@@ -493,11 +495,11 @@ mod tests {
         );
         // The fix: a halfword write to COMMAND never touches STATUS.
         let mut dev = W1cDevice::new();
-        write_u16(&mut dev, 0x04, 0x0004);
+        write_u16(&mut dev, 0x04, 0x0004).unwrap();
         assert_eq!(dev.command, 0x0004);
         assert_eq!(dev.status, 0x8010, "STATUS kept what it recorded");
         // BAR sizing's pair (decode off, then restore) keeps it too.
-        write_u16(&mut dev, 0x04, 0x0006);
+        write_u16(&mut dev, 0x04, 0x0006).unwrap();
         assert_eq!((dev.command, dev.status), (0x0006, 0x8010));
     }
 
@@ -512,7 +514,7 @@ mod tests {
             "the old write cleared it (the defect)"
         );
         let mut dev = W1cDevice::new();
-        write_u16(&mut dev, LINK_DWORD, 0x0040 & !0x3);
+        write_u16(&mut dev, LINK_DWORD, 0x0040 & !0x3).unwrap();
         assert_eq!((dev.link_control, dev.link_status), (0x0040, 0x8011));
     }
 
@@ -521,11 +523,11 @@ mod tests {
         // A STATUS-clearing write (an explicit W1C, as a driver would issue)
         // reaches STATUS alone, and COMMAND is untouched.
         let mut dev = W1cDevice::new();
-        write_u16(&mut dev, 0x06, 0x8000);
+        write_u16(&mut dev, 0x06, 0x8000).unwrap();
         assert_eq!((dev.command, dev.status), (0x0006, 0x0010));
         // The address port always gets the dword, the data port the half.
         let mut dev = W1cDevice::new();
-        write_u16(&mut dev, 0x62, 0x4000);
+        write_u16(&mut dev, 0x62, 0x4000).unwrap();
         assert_eq!(dev.selected, 0x60);
         assert_eq!(dev.link_control, 0x0040);
     }
@@ -675,5 +677,249 @@ mod tests {
             assert_eq!(pmcsr_write_value(v), v & 0x7fff);
         }
         assert_eq!(PMCSR_PME_STATUS, 0x8000); // PCI PM 1.2 §3.2.4
+    }
+
+    // --- Alignment (relay 780 item 1) ------------------------------------
+
+    /// Ports that record every access.
+    #[derive(Default)]
+    struct Recorder(Vec<(char, u8, u16)>);
+
+    impl ConfigPorts for Recorder {
+        fn select(&mut self, dword_offset: u8) {
+            self.0.push(('s', dword_offset, 0));
+        }
+        fn write16(&mut self, byte: u8, value: u16) {
+            self.0.push(('w', byte, value));
+        }
+    }
+
+    #[test]
+    fn an_odd_16_bit_write_is_refused_before_any_port() {
+        // Relay 780's input: 0x05 would select dword 0x04 and write COMMAND.
+        for off in [0x01u8, 0x03, 0x05, 0x07, 0x41, 0xff] {
+            let mut p = Recorder::default();
+            assert_eq!(
+                write_u16(&mut p, off, 0x0004),
+                Err(Misaligned {
+                    offset: off,
+                    width: 2
+                })
+            );
+            assert!(p.0.is_empty(), "nothing selected or written at {off:#04x}");
+        }
+        // Every even offset goes through, to its own half.
+        for off in (0u8..=0xfe).step_by(2) {
+            let mut p = Recorder::default();
+            assert_eq!(write_u16(&mut p, off, 0xabcd), Ok(()));
+            assert_eq!(p.0, vec![('s', off & 0xfc, 0), ('w', off & 2, 0xabcd)]);
+        }
+    }
+
+    #[test]
+    fn a_32_bit_write_needs_a_multiple_of_four_and_a_byte_any_offset() {
+        for off in 0u8..=0xff {
+            assert_eq!(check_aligned(off, 4).is_ok(), off % 4 == 0, "{off:#04x}");
+            assert_eq!(check_aligned(off, 2).is_ok(), off % 2 == 0, "{off:#04x}");
+            assert_eq!(check_aligned(off, 1), Ok(()), "{off:#04x}");
+        }
+        assert_eq!(
+            check_aligned(0x06, 4),
+            Err(Misaligned {
+                offset: 0x06,
+                width: 4
+            })
+        );
+    }
+
+    // --- Setup refusals (relay 780 item 2) --------------------------------
+
+    /// A function for the setup: its configuration space, whether its MSI-X
+    /// table BAR maps, and what was mapped and written there.
+    struct Fake {
+        c: Config,
+        maps: bool,
+        mapped: Option<(u8, u32, u32)>,
+        table: Vec<(usize, u32)>,
+        writes: usize,
+    }
+
+    impl Fake {
+        fn new(c: Config) -> Self {
+            Fake {
+                c,
+                maps: true,
+                mapped: None,
+                table: Vec::new(),
+                writes: 0,
+            }
+        }
+    }
+
+    impl MsiConfig for Fake {
+        fn read16(&self, o: u8) -> u16 {
+            self.c.read16(o)
+        }
+        fn write16(&mut self, o: u8, v: u16) {
+            self.writes += 1;
+            self.c.set16(o as usize, v);
+        }
+        fn read32(&self, o: u8) -> u32 {
+            u32::from(self.c.read16(o)) | u32::from(self.c.read16(o + 2)) << 16
+        }
+        fn write32(&mut self, o: u8, v: u32) {
+            self.writes += 1;
+            self.c.set16(o as usize, v as u16);
+            self.c.set16(o as usize + 2, (v >> 16) as u16);
+        }
+    }
+
+    impl MsixTable for Fake {
+        fn map_table(&mut self, bir: u8, offset: u32, len: u32) -> bool {
+            self.mapped = Some((bir, offset, len));
+            self.maps
+        }
+        fn table_write32(&mut self, at: usize, v: u32) {
+            self.table.push((at, v));
+        }
+    }
+
+    const ADDR: Option<u32> = Some(0xfee0_0000);
+    const SILENCED: Quiet = Quiet {
+        was_on: true,
+        quiet: true,
+    };
+
+    /// Each refusal writes only the control word (the silencing), once.
+    fn assert_only_silenced(f: &Fake) {
+        assert_eq!(f.writes, 1, "one write: the control word");
+        assert!(f.table.is_empty(), "the table is untouched");
+    }
+
+    #[test]
+    fn msi_refused_out_of_range_is_silenced() {
+        // 64-bit with mask bits at 0xf0: 20 bytes, to 0x104.
+        let mut f = Fake::new(Config::chain(&[(0xf0, MSI)]));
+        f.c.set16(0xf2, 0x0181);
+        let r = setup_msi(&mut f, 0xf0, 0x40, ADDR);
+        assert_eq!(
+            r,
+            Err(Refused {
+                why: Refusal::OutOfRange { extent: 20 },
+                quiet: SILENCED
+            })
+        );
+        assert_eq!(f.c.read16(0xf2), 0x0180);
+        assert_only_silenced(&f);
+    }
+
+    #[test]
+    fn msi_refused_for_no_address_is_silenced() {
+        let mut f = Fake::new(Config::chain(&[(0x50, MSI)]));
+        f.c.set16(0x52, 0x0081);
+        let r = setup_msi(&mut f, 0x50, 0x40, None);
+        assert_eq!(
+            r,
+            Err(Refused {
+                why: Refusal::NoAddress,
+                quiet: SILENCED
+            })
+        );
+        assert_eq!(f.c.read16(0x52), 0x0080);
+        assert_eq!(f.c.read16(0x54), 0, "no address written");
+        assert_only_silenced(&f);
+        // A source that was off: left alone, reported quiet, nothing written.
+        let mut f = Fake::new(Config::chain(&[(0x50, MSI)]));
+        let r = setup_msi(&mut f, 0x50, 0x40, None);
+        assert_eq!(
+            r.unwrap_err().quiet,
+            Quiet {
+                was_on: false,
+                quiet: true
+            }
+        );
+        assert_eq!(f.writes, 0);
+    }
+
+    #[test]
+    fn msi_setup_programs_and_enables() {
+        // 64-bit, no mask bits, Multiple Message Enable left at 0b010 by
+        // firmware: cleared to one message.
+        let mut f = Fake::new(Config::chain(&[(0x50, MSI)]));
+        f.c.set16(0x52, 0x00a0);
+        assert_eq!(setup_msi(&mut f, 0x50, 0x41, ADDR), Ok(()));
+        assert_eq!(f.read32(0x54), 0xfee0_0000);
+        assert_eq!(f.read32(0x58), 0);
+        assert_eq!(f.c.read16(0x5c), 0x0041);
+        assert_eq!(f.c.read16(0x52), 0x0081);
+    }
+
+    /// An MSI-X function at `cap`, enabled and unmasked by firmware, with a
+    /// two-entry table in BAR 2 at 0x2000.
+    fn msix_fn(cap: u8) -> Fake {
+        let mut f = Fake::new(Config::chain(&[(cap, MSIX)]));
+        f.c.set16(cap as usize + 2, 0x8001);
+        if cap <= 0xf8 {
+            f.c.set16(cap as usize + 4, 0x2002);
+        }
+        f
+    }
+
+    fn assert_msix_refused(f: &Fake, cap: u8, r: Result<(), Refused>, why: Refusal) {
+        assert_eq!(
+            r,
+            Err(Refused {
+                why,
+                quiet: SILENCED
+            })
+        );
+        assert_eq!(f.c.read16(cap + 2), 0xc001, "masked; Enable and size kept");
+        assert_only_silenced(f);
+    }
+
+    #[test]
+    fn msix_refused_out_of_range_is_masked() {
+        let mut f = msix_fn(0xfc);
+        let r = setup_msix(&mut f, 0xfc, 0x40, 0, ADDR);
+        assert_msix_refused(&f, 0xfc, r, Refusal::OutOfRange { extent: 8 });
+        assert_eq!(f.mapped, None);
+    }
+
+    #[test]
+    fn msix_refused_for_a_bad_entry_is_masked() {
+        let mut f = msix_fn(0x50);
+        let r = setup_msix(&mut f, 0x50, 0x40, 2, ADDR);
+        assert_msix_refused(&f, 0x50, r, Refusal::BadEntry { entry: 2, size: 2 });
+        assert_eq!(f.mapped, None);
+    }
+
+    #[test]
+    fn msix_refused_for_no_address_is_masked() {
+        let mut f = msix_fn(0x50);
+        let r = setup_msix(&mut f, 0x50, 0x40, 1, None);
+        assert_msix_refused(&f, 0x50, r, Refusal::NoAddress);
+        assert_eq!(f.mapped, None, "refused before mapping anything");
+    }
+
+    #[test]
+    fn msix_refused_when_the_table_does_not_map_is_masked() {
+        let mut f = msix_fn(0x50);
+        f.maps = false;
+        let r = setup_msix(&mut f, 0x50, 0x40, 1, ADDR);
+        assert_msix_refused(&f, 0x50, r, Refusal::TableUnmapped);
+        assert_eq!(f.mapped, Some((2, 0x2000, 32)));
+    }
+
+    #[test]
+    fn msix_setup_programs_the_entry_and_enables_unmasked() {
+        let mut f = msix_fn(0x50);
+        f.c.set16(0x52, 0x4001); // masked, not enabled: as after a reset
+        assert_eq!(setup_msix(&mut f, 0x50, 0x41, 1, ADDR), Ok(()));
+        assert_eq!(f.mapped, Some((2, 0x2000, 32)));
+        assert_eq!(
+            f.table,
+            vec![(28, 1), (16, 0xfee0_0000), (20, 0), (24, 0x41), (28, 0)]
+        );
+        assert_eq!(f.c.read16(0x52), 0x8001);
     }
 }

@@ -792,41 +792,16 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
         return false;
     };
     // CP-68: the BSP's APIC ID, not a hard-coded 0; refused if it needs more
-    // than the 8-bit MSI destination.
-    let Some(message_address) = crate::arch::x86_64::apic::msi_address_for_bsp() else {
-        return false;
-    };
-    let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
-    // Every field the setup below writes must lie inside configuration space.
-    // If they don't, the control word still does: silence the source first,
-    // so a firmware-enabled MSI can't keep signalling a vector we don't
-    // handle (relay 759 item 6).
-    let span = cap_logic::msi_extent(control);
-    if !cap_logic::fits(cap, span) {
-        let q = quiet_msi_at(dev.bus, dev.device, dev.function, cap);
-        log_refused_source(dev, PCI_CAP_ID_MSI, cap, span, q);
-        return false;
-    }
-    let is_64_bit = control & (1 << 7) != 0;
-    let has_mask_bits = control & (1 << 8) != 0;
-
-    config_write_u32(dev.bus, dev.device, dev.function, cap + 4, message_address);
-    if is_64_bit {
-        config_write_u32(dev.bus, dev.device, dev.function, cap + 8, 0);
-        config_write_u16(dev.bus, dev.device, dev.function, cap + 12, vector as u16);
-        if has_mask_bits {
-            config_write_u32(dev.bus, dev.device, dev.function, cap + 16, 0);
-        }
-    } else {
-        config_write_u16(dev.bus, dev.device, dev.function, cap + 8, vector as u16);
-        if has_mask_bits {
-            config_write_u32(dev.bus, dev.device, dev.function, cap + 12, 0);
+    // than the 8-bit MSI destination. Every refusal, this one included,
+    // silences a source firmware may have left on (`cap_logic::setup_msi`).
+    let address = crate::arch::x86_64::apic::msi_address_for_bsp();
+    match cap_logic::setup_msi(&mut FnConfig::new(dev), cap, vector, address) {
+        Ok(()) => true,
+        Err(r) => {
+            log_refused_setup(dev, PCI_CAP_ID_MSI, cap, r);
+            false
         }
     }
-
-    let enabled = (control & !(0x7 << 4)) | 1;
-    config_write_u16(dev.bus, dev.device, dev.function, cap + 2, enabled);
-    true
 }
 
 /// Turn a function's MSI off (clear MSI Enable in its capability), so it can
@@ -855,43 +830,82 @@ pub fn configure_msix_fixed_vector(dev: Device, vector: u8, table_entry: u16) ->
     let Some(cap) = find_capability(dev, PCI_CAP_ID_MSIX, extent::HEADER_AND_CONTROL) else {
         return false;
     };
-    // The table dword at +4 must fit too; if it doesn't, the control word
-    // still does: mask the function before refusing it (relay 759 item 6).
-    if !cap_logic::fits(cap, extent::MSIX_TABLE) {
-        let q = quiet_msix_at(dev.bus, dev.device, dev.function, cap);
-        log_refused_source(dev, PCI_CAP_ID_MSIX, cap, extent::MSIX_TABLE, q);
-        return false;
+    // CP-68: as in `configure_msi_fixed_vector`. Every refusal masks the
+    // function on its way out (`cap_logic::setup_msix`).
+    let address = crate::arch::x86_64::apic::msi_address_for_bsp();
+    let mut f = FnConfig::new(dev);
+    match cap_logic::setup_msix(&mut f, cap, vector, table_entry, address) {
+        Ok(()) => true,
+        Err(r) => {
+            log_refused_setup(dev, PCI_CAP_ID_MSIX, cap, r);
+            false
+        }
     }
-    let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
-    let table_size = ((control & 0x07ff) as u32) + 1;
-    if table_entry as u32 >= table_size {
-        return false;
-    }
-    let table = config_read_u32(dev.bus, dev.device, dev.function, cap + 4);
-    let bir = (table & 0x7) as u8;
-    let table_offset = table & !0x7;
-    let Some(table_virt) = map_bar_region(dev, bir, table_offset, table_size * 16) else {
-        return false;
-    };
-    // CP-68: as in `configure_msi_fixed_vector`.
-    let Some(message_address) = crate::arch::x86_64::apic::msi_address_for_bsp() else {
-        return false;
-    };
+}
 
-    let entry_offset = table_entry as usize * 16;
-    // SAFETY: the MSI-X table BAR was mapped above. The selected entry is
-    // within the table size reported by PCI config space.
-    unsafe {
-        mmio_write32(table_virt, entry_offset + 12, 1);
-        mmio_write32(table_virt, entry_offset, message_address);
-        mmio_write32(table_virt, entry_offset + 4, 0);
-        mmio_write32(table_virt, entry_offset + 8, vector as u32);
-        mmio_write32(table_virt, entry_offset + 12, 0);
-    }
+/// One function's configuration registers and its mapped MSI-X table, as
+/// the pure setup (`cap_logic::setup_msi` / `setup_msix`) drives them.
+struct FnConfig {
+    dev: Device,
+    table: Option<VirtAddr>,
+    table_len: u32,
+}
 
-    let enabled = (control | (1 << 15)) & !(1 << 14);
-    config_write_u16(dev.bus, dev.device, dev.function, cap + 2, enabled);
-    true
+impl FnConfig {
+    fn new(dev: Device) -> Self {
+        FnConfig {
+            dev,
+            table: None,
+            table_len: 0,
+        }
+    }
+}
+
+impl cap_logic::MsiConfig for FnConfig {
+    fn read16(&self, offset: u8) -> u16 {
+        config_read_u16(self.dev.bus, self.dev.device, self.dev.function, offset)
+    }
+    fn write16(&mut self, offset: u8, value: u16) {
+        config_write_u16(
+            self.dev.bus,
+            self.dev.device,
+            self.dev.function,
+            offset,
+            value,
+        );
+    }
+    fn read32(&self, offset: u8) -> u32 {
+        config_read_u32(self.dev.bus, self.dev.device, self.dev.function, offset)
+    }
+    fn write32(&mut self, offset: u8, value: u32) {
+        config_write_u32(
+            self.dev.bus,
+            self.dev.device,
+            self.dev.function,
+            offset,
+            value,
+        );
+    }
+}
+
+impl cap_logic::MsixTable for FnConfig {
+    fn map_table(&mut self, bir: u8, offset: u32, len: u32) -> bool {
+        self.table = map_bar_region(self.dev, bir, offset, len);
+        self.table_len = len;
+        self.table.is_some()
+    }
+    fn table_write32(&mut self, at: usize, value: u32) {
+        let Some(base) = self.table else {
+            return;
+        };
+        if at + 4 > self.table_len as usize {
+            return;
+        }
+        // SAFETY: the MSI-X table BAR region was mapped by `map_table`, and
+        // `at` is inside the `len` bytes it mapped (checked above; the setup
+        // only writes the entry its table size admits).
+        unsafe { mmio_write32(base, at, value) };
+    }
 }
 
 fn map_mmio_range(phys: u64, len: u64) {
@@ -1109,7 +1123,8 @@ fn lookup_capability(dev: Device, cap_id: u8, extent: u8) -> Lookup {
 }
 
 /// Clear MSI Enable through the control word (`cap_logic::quiet_msi`): the
-/// one procedure for the power-off path and a refused setup. Takes no lock.
+/// one procedure for the power-off path and (inside `cap_logic::setup_msi`)
+/// a refused setup. Takes no lock.
 fn quiet_msi_at(bus: u8, device: u8, function: u8, cap: u8) -> cap_logic::Quiet {
     cap_logic::quiet_msi(
         |o| config_read_u16(bus, device, function, o),
@@ -1119,7 +1134,8 @@ fn quiet_msi_at(bus: u8, device: u8, function: u8, cap: u8) -> cap_logic::Quiet 
 }
 
 /// Set the MSI-X Function Mask (`cap_logic::quiet_msix`): the one procedure
-/// for the power-off path and a refused setup. Takes no lock.
+/// for the power-off path and (inside `cap_logic::setup_msix`) a refused
+/// setup. Takes no lock.
 fn quiet_msix_at(bus: u8, device: u8, function: u8, cap: u8) -> cap_logic::Quiet {
     cap_logic::quiet_msix(
         |o| config_read_u16(bus, device, function, o),
@@ -1128,18 +1144,39 @@ fn quiet_msix_at(bus: u8, device: u8, function: u8, cap: u8) -> cap_logic::Quiet
     )
 }
 
-/// A refused MSI or MSI-X capability, and whether it was silenced.
-fn log_refused_source(dev: Device, cap_id: u8, ptr: u8, extent: u8, q: cap_logic::Quiet) {
+/// A refused MSI or MSI-X setup, and whether the source was silenced.
+fn log_refused_setup(dev: Device, cap_id: u8, ptr: u8, r: cap_logic::Refused) {
+    struct Why(cap_logic::Refusal);
+    impl core::fmt::Display for Why {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self.0 {
+                cap_logic::Refusal::OutOfRange { extent } => write!(
+                    f,
+                    "needs {extent} bytes past the end of config space; treated as absent"
+                ),
+                cap_logic::Refusal::NoAddress => {
+                    f.write_str("setup refused: no MSI address for the BSP")
+                }
+                cap_logic::Refusal::BadEntry { entry, size } => write!(
+                    f,
+                    "setup refused: table entry {entry} past a table of {size}"
+                ),
+                cap_logic::Refusal::TableUnmapped => {
+                    f.write_str("setup refused: the table's BAR region could not be mapped")
+                }
+            }
+        }
+    }
     crate::serial_println!(
-        "[ kernel ] pci: {:02x}:{:02x}.{} capability {:#04x} at {:#04x} needs {} bytes past the end of config space; treated as absent; was_on={} silenced={}",
+        "[ kernel ] pci: {:02x}:{:02x}.{} capability {:#04x} at {:#04x} {}; was_on={} silenced={}",
         dev.bus,
         dev.device,
         dev.function,
         cap_id,
         ptr,
-        extent,
-        u8::from(q.was_on),
-        if q.quiet { "yes" } else { "NO" }
+        Why(r.why),
+        u8::from(r.quiet.was_on),
+        if r.quiet.quiet { "yes" } else { "NO" }
     );
 }
 
@@ -1398,7 +1435,7 @@ fn config_write_u16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
             unsafe { Port::<u16>::new(CONFIG_DATA + byte as u16).write(value) };
         }
     }
-    cap_logic::write_u16(
+    if let Err(m) = cap_logic::write_u16(
         &mut Mech1 {
             bus,
             device,
@@ -1406,10 +1443,39 @@ fn config_write_u16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
         },
         offset,
         value,
-    );
+    ) {
+        log_misaligned(bus, device, function, m);
+    }
+}
+
+/// A refused misaligned configuration write (relay 780 item 1). Builds with
+/// the power-off path (which writes configuration space with other CPUs
+/// stopped) log through the lock-free serial path; the others have no such
+/// caller and use the ordinary one.
+fn log_misaligned(bus: u8, device: u8, function: u8, m: cap_logic::Misaligned) {
+    macro_rules! line {
+        ($mac:ident) => {
+            crate::$mac!(
+                "[ kernel ] pci: {:02x}:{:02x}.{} {}-byte config write at {:#04x} refused: offset not a multiple of its width",
+                bus,
+                device,
+                function,
+                m.width,
+                m.offset
+            )
+        };
+    }
+    #[cfg(any(feature = "neo-test", feature = "power-control"))]
+    line!(serial_println_isr);
+    #[cfg(not(any(feature = "neo-test", feature = "power-control")))]
+    line!(serial_println);
 }
 
 fn config_write_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    if let Err(m) = cap_logic::check_aligned(offset, 4) {
+        log_misaligned(bus, device, function, m);
+        return;
+    }
     let address = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((device as u32) << 11)

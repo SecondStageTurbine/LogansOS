@@ -169,15 +169,42 @@ pub trait ConfigPorts {
     fn write16(&mut self, byte: u8, value: u16);
 }
 
+/// A configuration write whose offset isn't a multiple of its width. It
+/// would alias: mechanism #1 drops the low address bits, so a 16-bit write at
+/// 0x05 would land on COMMAND (0x04). Refused, never written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Misaligned {
+    pub offset: u8,
+    pub width: u8,
+}
+
+/// Whether `offset` is a multiple of `width` (1, 2 or 4 bytes). Every byte
+/// offset is aligned for a byte access.
+pub const fn aligned(offset: u8, width: u8) -> bool {
+    offset & (width - 1) == 0
+}
+
+/// Refuse a `width`-byte access at an `offset` it doesn't divide.
+pub const fn check_aligned(offset: u8, width: u8) -> Result<(), Misaligned> {
+    if aligned(offset, width) {
+        Ok(())
+    } else {
+        Err(Misaligned { offset, width })
+    }
+}
+
 /// Write the 16-bit register at `offset` with a true halfword access, so the
 /// other half of its dword is never written (relay 747 item 1a). A
 /// read-modify-write of the whole dword would echo the neighbour back, and a
 /// neighbour with write-one-to-clear bits (STATUS beside COMMAND, Link Status
 /// beside Link Control, Device Status beside Device Control) would lose every
-/// bit it had recorded.
-pub fn write_u16(ports: &mut impl ConfigPorts, offset: u8, value: u16) {
+/// bit it had recorded. An odd offset is refused before any port is touched
+/// (relay 780 item 1).
+pub fn write_u16(ports: &mut impl ConfigPorts, offset: u8, value: u16) -> Result<(), Misaligned> {
+    check_aligned(offset, 2)?;
     ports.select(offset & 0xfc);
     ports.write16(offset & 0x2, value);
+    Ok(())
 }
 
 /// PMCSR PME_Status (bit 15): write-one-to-clear (PCI PM 1.2 §3.2.4).
@@ -246,4 +273,149 @@ pub fn quiet_msix(
         was_on,
         quiet: after & MSIX_ENABLE == 0 || after & MSIX_FUNCTION_MASK != 0,
     }
+}
+
+/// Why an MSI or MSI-X setup was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The fields the setup writes would run `extent` bytes from the header,
+    /// past 0x100 (relay 759 item 6).
+    OutOfRange { extent: u8 },
+    /// No message address for the boot CPU (CP-68: its APIC ID needs more
+    /// than the 8-bit MSI destination).
+    NoAddress,
+    /// The MSI-X table entry asked for is past the table's size.
+    BadEntry { entry: u16, size: u32 },
+    /// The MSI-X table's BAR region couldn't be mapped.
+    TableUnmapped,
+}
+
+/// A refused setup: why, and what silencing the source did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub why: Refusal,
+    pub quiet: Quiet,
+}
+
+/// A function's configuration registers, as the MSI setup uses them.
+pub trait MsiConfig {
+    fn read16(&self, offset: u8) -> u16;
+    fn write16(&mut self, offset: u8, value: u16);
+    fn read32(&self, offset: u8) -> u32;
+    fn write32(&mut self, offset: u8, value: u32);
+}
+
+/// The MSI-X table, beside the configuration registers.
+pub trait MsixTable: MsiConfig {
+    /// Map `len` bytes at `offset` in BAR `bir`; `false` if it can't be.
+    fn map_table(&mut self, bir: u8, offset: u32, len: u32) -> bool;
+    /// Write the dword at byte `at` of the mapped table.
+    fn table_write32(&mut self, at: usize, value: u32);
+}
+
+/// Program MSI at `cap` (found with [`extent::HEADER_AND_CONTROL`]) for
+/// `vector` and enable it. Every refusal goes through one exit, which
+/// silences the source ([`quiet_msi`]) before returning, so "refused" always
+/// means "silenced, or reported as not silenced" (relay 780 item 2).
+pub fn setup_msi(
+    d: &mut impl MsiConfig,
+    cap: u8,
+    vector: u8,
+    address: Option<u32>,
+) -> Result<(), Refused> {
+    program_msi(d, cap, vector, address).map_err(|why| {
+        let cell = core::cell::RefCell::new(d);
+        let quiet = quiet_msi(
+            |o| cell.borrow().read16(o),
+            |o, v| cell.borrow_mut().write16(o, v),
+            cap,
+        );
+        Refused { why, quiet }
+    })
+}
+
+fn program_msi(
+    d: &mut impl MsiConfig,
+    cap: u8,
+    vector: u8,
+    address: Option<u32>,
+) -> Result<(), Refusal> {
+    let control = d.read16(cap + 2);
+    let span = msi_extent(control);
+    if !fits(cap, span) {
+        return Err(Refusal::OutOfRange { extent: span });
+    }
+    let address = address.ok_or(Refusal::NoAddress)?;
+    let is_64_bit = control & (1 << 7) != 0;
+    let has_mask_bits = control & (1 << 8) != 0;
+    d.write32(cap + 4, address);
+    if is_64_bit {
+        d.write32(cap + 8, 0);
+        d.write16(cap + 12, vector as u16);
+        if has_mask_bits {
+            d.write32(cap + 16, 0);
+        }
+    } else {
+        d.write16(cap + 8, vector as u16);
+        if has_mask_bits {
+            d.write32(cap + 12, 0);
+        }
+    }
+    // One message (Multiple Message Enable, bits 6:4, = 0), then Enable.
+    d.write16(cap + 2, (control & !(0x7 << 4)) | MSI_ENABLE);
+    Ok(())
+}
+
+/// Program MSI-X table entry `entry` at `cap` (found with
+/// [`extent::HEADER_AND_CONTROL`]) for `vector` and enable the function,
+/// unmasked. As [`setup_msi`], every refusal silences the source
+/// ([`quiet_msix`]) on its way out.
+pub fn setup_msix(
+    d: &mut impl MsixTable,
+    cap: u8,
+    vector: u8,
+    entry: u16,
+    address: Option<u32>,
+) -> Result<(), Refused> {
+    program_msix(d, cap, vector, entry, address).map_err(|why| {
+        let cell = core::cell::RefCell::new(d);
+        let quiet = quiet_msix(
+            |o| cell.borrow().read16(o),
+            |o, v| cell.borrow_mut().write16(o, v),
+            cap,
+        );
+        Refused { why, quiet }
+    })
+}
+
+fn program_msix(
+    d: &mut impl MsixTable,
+    cap: u8,
+    vector: u8,
+    entry: u16,
+    address: Option<u32>,
+) -> Result<(), Refusal> {
+    if !fits(cap, extent::MSIX_TABLE) {
+        return Err(Refusal::OutOfRange {
+            extent: extent::MSIX_TABLE,
+        });
+    }
+    let control = d.read16(cap + 2);
+    let size = u32::from(control & 0x07ff) + 1;
+    if u32::from(entry) >= size {
+        return Err(Refusal::BadEntry { entry, size });
+    }
+    let address = address.ok_or(Refusal::NoAddress)?;
+    let table = d.read32(cap + 4);
+    if !d.map_table((table & 0x7) as u8, table & !0x7, size * 16) {
+        return Err(Refusal::TableUnmapped);
+    }
+    let at = usize::from(entry) * 16;
+    d.table_write32(at + 12, 1); // vector control: masked while written
+    d.table_write32(at, address);
+    d.table_write32(at + 4, 0);
+    d.table_write32(at + 8, u32::from(vector));
+    d.table_write32(at + 12, 0);
+    d.write16(cap + 2, (control | MSIX_ENABLE) & !MSIX_FUNCTION_MASK);
+    Ok(())
 }
