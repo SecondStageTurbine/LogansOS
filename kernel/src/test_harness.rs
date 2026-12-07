@@ -1138,11 +1138,6 @@ const SCENARIO: &str = "net_socket_lineage";
 #[cfg(feature = "neo-test-net-socket-lineage-off")]
 const SCENARIO: &str = "net_socket_lineage_off";
 
-/// K1's T7 seam: a dial to this port has its dial capability revoked between
-/// the network work and the install (the fixture listens here too). The same
-/// number is `NET_SOCKET_LINEAGE_SEAM_PORT` in neo-init's lineage legs.
-#[cfg(feature = "neo-test-net-socket-lineage")]
-pub const NET_SOCKET_LINEAGE_SEAM_PORT: u16 = 4436;
 #[cfg(feature = "neo-test-tensor-create-query-drop")]
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]

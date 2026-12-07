@@ -8973,7 +8973,7 @@ mod socket_lineage_tests {
     /// to it has its capability revoked between the network work and the
     /// install. The peer listens here too.
     const SEAM_PORT: u16 = 4436;
-    /// Whether the kernel has K1 (`net-dial-socket-lineage`).
+    /// Whether the kernel has K1 (`net-socket-lineage`).
     const K1: bool = !cfg!(feature = "net-socket-lineage-control");
     /// The kernel's `socket_rights::READ | WRITE`.
     const SOCKET_READ_WRITE: u8 = (1 << 4) | (1 << 5);

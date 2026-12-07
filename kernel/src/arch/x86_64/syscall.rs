@@ -2886,6 +2886,8 @@ fn tcp_errno(e: TcpError) -> i64 {
         TcpError::Busy => EBUSY,
         TcpError::WouldBlock => EAGAIN,
         TcpError::BufferTooSmall | TcpError::Checksum => EINVAL,
+        #[cfg(feature = "net-socket-lineage")]
+        TcpError::Closed => ENOTCONN,
     }
 }
 
@@ -5844,6 +5846,7 @@ fn socket_lookup(h: u32, required_semantic: u8) -> Result<alloc::sync::Arc<Socke
     })
 }
 
+#[cfg(not(feature = "net-socket-lineage"))]
 fn tcp_listener_lookup(
     h: u32,
     required_semantic: u8,
@@ -5959,22 +5962,110 @@ fn sys_net_listen_tcp_impl(local: *const u8, local_len: usize, backlog: usize, c
         Some(proc) => proc,
         None => return EINVAL,
     };
-    let authorized = crate::arch::x86_64::without_interrupts(|| {
-        matches!(
-            proc.handles.lock().get(cap_h),
-            Some(Handle::NetDial { host, port, rights, .. })
-                if host.as_ref() == crate::sched::net_dial_cap_logic::ROOT_HOST_PATTERN
-                    && port == crate::sched::net_dial_cap_logic::ROOT_PORT
-                    && rights.has_meta(meta_rights::USE)
-                    && rights.has_semantic(process::net_dial_rights::DIAL)
-        )
-    });
-    if !authorized {
+    // K1: the authorising cap's id and rights are snapshotted together; the
+    // listener is installed against that id (§2 R2), and listening needs
+    // `LISTEN` besides the root pattern (R4).
+    let authority =
+        crate::arch::x86_64::without_interrupts(|| match proc.handles.lock().get(cap_h) {
+            Some(Handle::NetDial {
+                host,
+                port,
+                rights,
+                cap_id,
+            }) if host.as_ref() == crate::sched::net_dial_cap_logic::ROOT_HOST_PATTERN
+                && port == crate::sched::net_dial_cap_logic::ROOT_PORT
+                && rights.has_meta(meta_rights::USE)
+                && rights.has_semantic(process::net_dial_rights::DIAL)
+                && lineage_may_listen(rights) =>
+            {
+                Some((cap_id, rights))
+            }
+            _ => None,
+        });
+    let Some(authority) = authority else {
         return EACCES;
-    }
-    sys_net_listen_tcp_common(local, local_len, backlog)
+    };
+    #[cfg(not(feature = "net-socket-lineage"))]
+    let _ = authority;
+    #[cfg(not(feature = "net-socket-lineage"))]
+    return sys_net_listen_tcp_common(local, local_len, backlog);
+    #[cfg(feature = "net-socket-lineage")]
+    sys_net_listen_tcp_lineage(local, local_len, backlog, authority)
 }
 
+/// K1 (R4): with `net-socket-lineage`, listening also needs `LISTEN`.
+#[cfg(feature = "net-dial-cap")]
+fn lineage_may_listen(rights: CapRights) -> bool {
+    #[cfg(feature = "net-socket-lineage")]
+    {
+        rights.has_semantic(process::net_dial_rights::LISTEN)
+    }
+    #[cfg(not(feature = "net-socket-lineage"))]
+    {
+        let _ = rights;
+        true
+    }
+}
+
+/// K1 (R2): the listener is a derived child of the `NetDial` that authorised
+/// it, and keeps `GRANT` only if that cap has it. Every install refusal
+/// closes the listener; `ParentGone` (a revoke won the race) is `EACCES`.
+#[cfg(feature = "net-socket-lineage")]
+fn sys_net_listen_tcp_lineage(
+    local: *const u8,
+    local_len: usize,
+    backlog: usize,
+    (parent, authoriser): (process::CapId, CapRights),
+) -> i64 {
+    if backlog == 0 || backlog > TCP_MAX_BACKLOG {
+        return EINVAL;
+    }
+    let local = match copy_user_socket_addr(local, local_len) {
+        Ok(addr) => addr,
+        Err(e) => return e,
+    };
+    if local.port == 0 {
+        return EINVAL;
+    }
+    let proc = match process::get(crate::sched::current_pid()) {
+        Some(proc) => proc,
+        None => return EINVAL,
+    };
+    let listener = match TcpListener::new(proc.pid, local, backlog) {
+        Ok(listener) => alloc::sync::Arc::new(listener),
+        Err(e) => return tcp_errno(e),
+    };
+    if let Err(e) = tcp::insert_listener(listener.clone()) {
+        return tcp_errno(e);
+    }
+    let full = process::full_tcp_listener_rights();
+    let rights = CapRights::new(
+        crate::sched::net_dial_cap_logic::dialled_socket_meta(
+            full.meta,
+            authoriser.meta,
+            meta_rights::GRANT,
+        ),
+        full.semantic,
+    );
+    let handle = Handle::TcpListener {
+        listener: listener.clone(),
+        cap_id: process::alloc_cap_id(),
+        rights,
+    };
+    match process::install_cap(&proc, handle, Some(parent)) {
+        Ok(idx) => idx as i64,
+        Err(e) => {
+            tcp::close_listener(&listener);
+            if e == process::InstallCapError::ParentGone {
+                EACCES
+            } else {
+                EINVAL
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
 fn sys_net_listen_tcp_common(local: *const u8, local_len: usize, backlog: usize) -> i64 {
     if backlog == 0 || backlog > TCP_MAX_BACKLOG {
         return EINVAL;
@@ -6011,11 +6102,98 @@ fn sys_net_listen_tcp_common(local: *const u8, local_len: usize, backlog: usize)
     }
 }
 
+#[cfg(feature = "net-socket-lineage")]
+fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
+    // K1 (§2 R3, §3a): the accepted socket is the listener's child and keeps
+    // GRANT only if the listener has it. A closed, empty listener is
+    // ENOTCONN; every install refusal resets the dequeued connection, and a
+    // revoke that won the race (ParentGone) is EACCES.
+    let (listener, parent_cap_id, listener_meta) =
+        match crate::arch::x86_64::without_interrupts(|| {
+            let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+            let handle = proc.handles.lock().get(listener_h).ok_or(EBADF)?;
+            match handle {
+                Handle::TcpListener {
+                    listener,
+                    cap_id,
+                    rights,
+                } if rights.has_meta(meta_rights::USE)
+                    && rights.has_semantic(socket_rights::READ) =>
+                {
+                    Ok((listener, cap_id, rights.meta))
+                }
+                Handle::TcpListener { .. } => Err(EPERM),
+                _ => Err(EBADF),
+            }
+        }) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    let socket = match listener.dequeue_accept() {
+        Ok(socket) => socket,
+        Err(e) => return tcp_errno(e),
+    };
+    let proc = match process::get(crate::sched::current_pid()) {
+        Some(proc) => proc,
+        None => return EINVAL,
+    };
+    // K1 T11a (both scenario kernels): the accept revokes its own listener
+    // between the dequeue and the install.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_PORT {
+        let revoked = process::revoke_handle(proc.pid, listener_h);
+        serial_println!(
+            "[ kernel ] lineage seam accept revoked_own_listener ok={}",
+            revoked.is_ok()
+        );
+    }
+    let full = process::full_tcp_socket_rights();
+    let handle = Handle::TcpSocket {
+        socket: socket.clone(),
+        cap_id: process::alloc_cap_id(),
+        rights: CapRights::new(
+            crate::sched::net_dial_cap_logic::dialled_socket_meta(
+                full.meta,
+                listener_meta,
+                meta_rights::GRANT,
+            ),
+            full.semantic,
+        ),
+    };
+    match process::install_cap(&proc, handle, Some(parent_cap_id)) {
+        Ok(idx) => idx as i64,
+        Err(e) => {
+            tcp::reset_close(&socket);
+            if e == process::InstallCapError::ParentGone {
+                serial_println!("[ kernel ] net_accept lineage parent_gone: connection reset");
+                EACCES
+            } else {
+                EINVAL
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
 fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
     let (listener, parent_cap_id) = match tcp_listener_lookup(listener_h, socket_rights::READ) {
         Ok(listener) => listener,
         Err(e) => return e,
     };
+    // K1 T11a's control: the same seam, without lineage.
+    #[cfg(feature = "neo-test-net-socket-lineage-off")]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_PORT {
+        if let Some(proc) = process::get(crate::sched::current_pid()) {
+            let revoked = process::revoke_handle(proc.pid, listener_h);
+            serial_println!(
+                "[ kernel ] lineage seam accept revoked_own_listener ok={}",
+                revoked.is_ok()
+            );
+        }
+    }
     let socket = match listener.dequeue_accept() {
         Ok(socket) => socket,
         Err(e) => return tcp_errno(e),
@@ -6249,7 +6427,14 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
         }
     };
     tcp::pump_loopback_egress();
-    #[cfg(not(feature = "net-dial-socket-lineage"))]
+    // K1 T7/T7b: the seam revokes this dial's own cap here, after the network
+    // work and before the install, in both scenario kernels.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    lineage_dial_seam(&proc, cap_h, port);
+    #[cfg(not(feature = "net-socket-lineage"))]
     {
         let _ = scope_cap_id;
         let tuple = socket.tuple();
@@ -6260,7 +6445,7 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
         };
         // Without K1 the socket is a new lineage root: revoking the dial
         // capability leaves it connected, and it carries GRANT whatever the
-        // dial capability had (`net-dial-socket-lineage` changes both).
+        // dial capability had (`net-socket-lineage` changes both).
         match process::install_cap(&proc, handle, None) {
             Ok(idx) => idx as i64,
             Err(_) => {
@@ -6274,7 +6459,7 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
     // GRANT only if that capability has it. So a GRANT-less dial capability's
     // sockets can't be granted or inherited, and revoking the capability (or
     // an ancestor) closes them.
-    #[cfg(feature = "net-dial-socket-lineage")]
+    #[cfg(feature = "net-socket-lineage")]
     {
         let full = process::full_tcp_socket_rights();
         let rights = CapRights::new(
@@ -6285,16 +6470,6 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
             ),
             full.semantic,
         );
-        // T7's seam: the revoke lands between the network work and the
-        // install, deterministically.
-        #[cfg(feature = "neo-test-net-socket-lineage")]
-        if port == crate::test_harness::NET_SOCKET_LINEAGE_SEAM_PORT {
-            let revoked = process::revoke_handle(proc.pid, cap_h);
-            serial_println!(
-                "[ kernel ] net_dial lineage seam: revoked the dial cap before install ok={}",
-                revoked.is_ok()
-            );
-        }
         let handle = Handle::TcpSocket {
             socket: socket.clone(),
             cap_id: process::alloc_cap_id(),
@@ -6306,9 +6481,9 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
         match process::install_cap(&proc, handle, Some(scope_cap_id)) {
             Ok(idx) => idx as i64,
             Err(e) => {
-                // Close the connection the way a refused accept does: mark it
-                // closed and take it out of the table.
-                crate::arch::x86_64::without_interrupts(|| tcp::close_connection(&socket));
+                // Every refusal disposes of the connection, with a RST, so
+                // its peer learns (§3); the refused handle was never counted.
+                tcp::reset_close(&socket);
                 if e == process::InstallCapError::ParentGone {
                     serial_println!(
                         "[ kernel ] net_dial lineage parent_gone pid={} host={} port={}: connection closed",
@@ -6320,6 +6495,47 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
                 } else {
                     EINVAL
                 }
+            }
+        }
+    }
+}
+
+/// K1 T7/T7b (both scenario kernels): a dial to `DIAL_PORT` revokes its own
+/// cap between the network work and the install; one to `DIAL_REUSE_PORT`
+/// also installs a fresh cap, which takes the freed slot, and says whether it
+/// did. The install must then refuse against the old cap's id (on), or
+/// install as a root (off).
+#[cfg(any(
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
+fn lineage_dial_seam(proc: &alloc::sync::Arc<process::Process>, cap_h: u32, port: u16) {
+    use crate::sched::process::lineage_seam::{DIAL_PORT, DIAL_REUSE_PORT};
+    if port != DIAL_PORT && port != DIAL_REUSE_PORT {
+        return;
+    }
+    let old_id = crate::arch::x86_64::without_interrupts(|| {
+        proc.handles.lock().get(cap_h).map(|h| h.cap_id())
+    });
+    let revoked = process::revoke_handle(proc.pid, cap_h);
+    serial_println!(
+        "[ kernel ] lineage seam dial revoked_own_cap ok={}",
+        revoked.is_ok()
+    );
+    if port == DIAL_REUSE_PORT {
+        let fresh = process::root_net_dial_cap();
+        let new_id = fresh.cap_id();
+        match process::install_cap(proc, fresh, None) {
+            Ok(idx) => {
+                serial_println!(
+                    "[ kernel ] lineage seam dial slot_reused={} old_id={:?} new_id={:?}",
+                    idx == cap_h && old_id != Some(new_id),
+                    old_id,
+                    new_id
+                );
+            }
+            Err(_) => {
+                serial_println!("[ kernel ] lineage seam dial slot_reused=false install_failed");
             }
         }
     }

@@ -129,7 +129,7 @@ pub const fn candidate_allowed(non_public_right: bool, public: bool) -> bool {
     non_public_right || public
 }
 
-/// K1 (`net-dial-socket-lineage`): the meta rights of a socket minted by
+/// K1 (`net-socket-lineage`): the meta rights of a socket minted by
 /// `SYS_NET_DIAL`. A socket starts from the full TCP meta rights
 /// (`full_socket_meta`), and keeps `grant` only if the dial capability that
 /// authorised it (`dial_meta`) has it. Only the delegation right follows the

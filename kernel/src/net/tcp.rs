@@ -153,6 +153,10 @@ pub enum TcpError {
     WouldBlock,
     BufferTooSmall,
     Checksum,
+    /// K1 (`net-socket-lineage`): the connection was closed (by its owner, or
+    /// by a revoke of the capability it descends from). `ENOTCONN`.
+    #[cfg(feature = "net-socket-lineage")]
+    Closed,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -283,6 +287,13 @@ pub struct TcpSocket {
     owner: ProcessId,
     tuple: FourTuple,
     inner: Mutex<TcpSocketInner>,
+    /// K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §3a): serialises
+    /// everything that puts this socket's bytes on the wire (a send's
+    /// prepare-and-queue, a revoke's RST), so a send is wholly before or
+    /// wholly after a close. Order: `tx`, then `inner`; `tx`, then `OUTBOUND`.
+    /// Never taken under `inner`, `CAP_GRAPH` or by the egress pump.
+    #[cfg(feature = "net-socket-lineage")]
+    tx: Mutex<()>,
     pub handles: crate::net::HandleCount,
 }
 
@@ -387,6 +398,8 @@ impl TcpSocket {
                 challenge_acks: 0,
                 tls: None,
             }),
+            #[cfg(feature = "net-socket-lineage")]
+            tx: Mutex::new(()),
             handles: crate::net::HandleCount::default(),
         }
     }
@@ -410,8 +423,48 @@ impl TcpSocket {
         Ok(next)
     }
 
+    #[cfg(not(feature = "net-socket-lineage"))]
     pub fn close(&self) {
         self.inner.lock().state = TcpState::Closed;
+    }
+
+    /// K1: close under `tx`, taking out the receive queue, the unacknowledged
+    /// data and the kernel TLS state, dropped after both locks (CP-111). A
+    /// read or send that takes `inner` after this sees `Closed`.
+    #[cfg(feature = "net-socket-lineage")]
+    pub fn close(&self) {
+        let _tx = self.lock_tx();
+        let taken = self.close_locked();
+        drop(_tx);
+        drop(taken);
+    }
+
+    /// K1: `tx`, taken with a yield between attempts. Syscall bodies run
+    /// with interrupts off, so a plain spin here could wait forever on one
+    /// CPU for a holder that can't run.
+    #[cfg(feature = "net-socket-lineage")]
+    fn lock_tx(&self) -> spin::MutexGuard<'_, ()> {
+        loop {
+            if let Some(guard) = self.tx.try_lock() {
+                return guard;
+            }
+            crate::sched::yield_now();
+        }
+    }
+
+    /// Under `inner`: set `Closed`, sample the sequence numbers a RST needs,
+    /// and take out what the close drops. The caller holds `tx`.
+    #[cfg(feature = "net-socket-lineage")]
+    fn close_locked(&self) -> ClosedParts {
+        let mut inner = self.inner.lock();
+        inner.state = TcpState::Closed;
+        ClosedParts {
+            seq: inner.snd_nxt,
+            ack: inner.rcv_nxt,
+            _rx: core::mem::take(&mut inner.rx_queue),
+            _unacked: core::mem::take(&mut inner.unacked),
+            _tls: inner.tls.take(),
+        }
     }
 
     pub fn start_active_open(&self) -> Result<(), TcpError> {
@@ -440,8 +493,26 @@ impl TcpSocket {
         if data.is_empty() {
             return Err(TcpError::Invalid);
         }
+        // K1 T14's seam: parked before `tx`, until a revoke's release has run.
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        if self.tuple.remote.port == crate::sched::process::lineage_seam::PREPARE_PORT {
+            crate::sched::process::lineage_seam::park(
+                "send_before_prepare",
+                crate::sched::process::lineage_seam::Until::Release,
+            );
+        }
+        // K1 (§3a): the whole prepare-and-queue is under `tx`.
+        #[cfg(feature = "net-socket-lineage")]
+        let _tx = self.lock_tx();
         let (seq, ack, wire_payload) = {
             let mut inner = self.inner.lock();
+            #[cfg(feature = "net-socket-lineage")]
+            if inner.state == TcpState::Closed {
+                return Err(TcpError::Closed);
+            }
             if inner.state != TcpState::Established {
                 return Err(TcpError::WouldBlock);
             }
@@ -478,6 +549,19 @@ impl TcpSocket {
             });
             (seq, ack, wire_payload)
         };
+        // K1 T13's seam: prepared, holding `tx`, not yet queued; parked until
+        // a revoke's walk has removed the handles. The revoke's release, which
+        // queues the RST, then waits for `tx`: data first, then the RST.
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        if self.tuple.remote.port == crate::sched::process::lineage_seam::WRITE_PORT {
+            crate::sched::process::lineage_seam::park(
+                "send_prepared",
+                crate::sched::process::lineage_seam::Until::Walk,
+            );
+        }
         enqueue_tcp_segment(
             self.tuple,
             TcpFlags::PSH.union(TcpFlags::ACK),
@@ -513,6 +597,12 @@ impl TcpSocket {
             return Err(TcpError::Invalid);
         }
         let mut inner = self.inner.lock();
+        // K1 (§3a): after a close, nothing more is copied out, even bytes that
+        // were queued (the close took them).
+        #[cfg(feature = "net-socket-lineage")]
+        if inner.state == TcpState::Closed {
+            return Err(TcpError::Closed);
+        }
         if inner.rx_queue.is_empty() {
             return Err(TcpError::WouldBlock);
         }
@@ -620,10 +710,14 @@ impl TcpListener {
     }
 
     pub fn dequeue_accept(&self) -> Result<Arc<TcpSocket>, TcpError> {
-        self.accept_queue
-            .lock()
-            .pop_front()
-            .ok_or(TcpError::WouldBlock)
+        let mut queue = self.accept_queue.lock();
+        // K1 (§3a): a retired (closed) listener with nothing queued answers
+        // `ENOTCONN`, not `EAGAIN`; it will never queue again.
+        #[cfg(feature = "net-socket-lineage")]
+        if queue.is_empty() && self.is_retired() {
+            return Err(TcpError::Closed);
+        }
+        queue.pop_front().ok_or(TcpError::WouldBlock)
     }
 
     /// Whether `close_listener` has begun: no queue admits any more.
@@ -692,6 +786,39 @@ fn reap_half_open(listener: &TcpListener, now: u64) {
     for socket in listener.take_expired_half_open(now) {
         reset_and_close(&socket);
     }
+}
+
+/// What a K1 close takes out of a socket, dropped by the caller after its locks.
+#[cfg(feature = "net-socket-lineage")]
+struct ClosedParts {
+    seq: u32,
+    ack: u32,
+    _rx: VecDeque<u8>,
+    _unacked: VecDeque<UnackedSegment>,
+    _tls: Option<TlsSocketState>,
+}
+
+/// K1: close `socket` and send its peer a RST, for a connection whose
+/// authority went: a revoke of the capability it descends from, or a refused
+/// install (a dial or accept that lost its parent). Under `tx`, so a send is
+/// wholly before it (its data, then this RST, whose sequence includes it) or
+/// wholly after (`ENOTCONN`). The RST is queued, not promised: the egress
+/// queue is capped.
+#[cfg(feature = "net-socket-lineage")]
+pub fn reset_close(socket: &Arc<TcpSocket>) {
+    let tx = socket.lock_tx();
+    let parts = socket.close_locked();
+    let _ = enqueue_tcp_segment(socket.tuple, TcpFlags::RST, parts.seq, parts.ack, &[]);
+    drop(tx);
+    let removed = {
+        let mut table = CONNECTIONS.lock();
+        match table.get(&socket.tuple) {
+            Some(entry) if Arc::ptr_eq(entry, socket) => table.remove(&socket.tuple),
+            _ => None,
+        }
+    };
+    drop(removed);
+    drop(parts);
 }
 
 /// Send `socket`'s peer a RST and close it. For connections no process has a
@@ -788,6 +915,11 @@ pub fn close_listener(listener: &Arc<TcpListener>) {
     };
     drop(removed);
     while let Ok(queued) = listener.dequeue_accept() {
+        // K1 (§3a): a queued connection whose listener closes is reset, as a
+        // half-open one is, so its peer learns.
+        #[cfg(feature = "net-socket-lineage")]
+        reset_close(&queued);
+        #[cfg(not(feature = "net-socket-lineage"))]
         close_connection(&queued);
     }
     for socket in listener.take_all_half_open() {
