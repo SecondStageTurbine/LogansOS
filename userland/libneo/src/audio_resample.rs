@@ -222,9 +222,9 @@ mod tests {
 
     #[test]
     fn chunking_never_changes_the_output() {
-        let x: alloc::vec::Vec<(i16, i16)> = (0..997)
+        let x: alloc::vec::Vec<(i16, i16)> = (0..997i32)
             .map(|n| {
-                let v = ((n * 7919) % 65_536) as i32 - 32_768;
+                let v = (n * 7919) % 65_536 - 32_768;
                 (v as i16, (v / 3) as i16)
             })
             .collect();
