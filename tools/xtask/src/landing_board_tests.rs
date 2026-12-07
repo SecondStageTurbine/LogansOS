@@ -37,7 +37,7 @@ case "$url" in
   graphql*) echo "fake gh: GraphQL" >&2; exit 1 ;;
   repos/o/r/pulls\?state=open\&per_page=100\&page=*) f="pulls-${url##*page=}" ;;
   repos/o/r/actions/runs\?head_sha=*) s="${url#*head_sha=}"; f="runs-${s%%&*}" ;;
-  repos/o/r/actions/runs/*/jobs*) s="${url#*/actions/runs/}"; f="jobs-${s%%/*}" ;;
+  repos/o/r/actions/runs/*/jobs\?filter=latest\&per_page=100) s="${url#*/actions/runs/}"; f="jobs-${s%%/*}" ;;
   *) echo "fake gh: $url" >&2; exit 1 ;;
 esac
 [[ -e "$FIXTURES/$f" ]] || exit 0
@@ -138,7 +138,7 @@ fn canned(tag: &str) -> Board {
          RELAY 1 | chad | GPT | high | Plans/D.md | `seat/a` range `0123abc..aaaaaaa1111` **RETURNED 2026-12-06:** PASS\n\
          RELAY 2 | janus | GPT | high | Plans/D.md | `seat/a` at `aaaaaaa` (re-check of 1)\n\
          RELAY 3 | chad | GPT | high | Plans/D.md | `seat/a` old head `aaaaaaa9999` **RETURNED:** PASS\n\
-         RELAY 4 | chad | GPT | high | Plans/D.md | {B} RETURNED 2026-12-07**: FAIL on one\n\
+         RELAY 4 | chad | GPT | high | Plans/D.md | `{B}` RETURNED 2026-12-07**: FAIL on one\n\
          RELAY 5 | chad | GPT | high | Plans/D.md | text that says RETURNED, head `ccccccc3`\n\
          RELAY 6 | chad | GPT | high | Plans/D.md | too short `dddddd`, inside a word xddddddd444, run 4444444\n\
          NOTE 7 | prometheus | local | **RETURNED 2026-12-05:** banked | Plans/D.md | `bbbbbbb2222`\n\
@@ -146,7 +146,7 @@ fn canned(tag: &str) -> Board {
          RELAY 9 | chad | GPT | high | Plans/D.md | branch `seat/ddddddd444` and `fix-ddddddd444-x`, file `ddddddd444.md`, `ddddddd444_old`\n\
          RELAY 10 | chad | GPT | high | Plans/D.md | branch `eeeeeee` named alone, and `seat/eeeeeee5`\n\
          RELAY 11 | chad | GPT | high | Plans/D.md | range `0123abc...ddddddd4444`. **RETURNED:** PASS\n\
-         RELAY 12 | chad | GPT | high | Plans/D.md | ends a sentence at ccccccc333. Then more\n\
+         RELAY 12 | chad | GPT | high | Plans/D.md | ends a sentence at ccccccc333. Then tip `ddddddd44`, and a bare ccccccc3333 in text, and `see ccccccc3333`\n\
          not a relay line: `eeeeeee5555` **RETURNED:**\n"
     ));
     b
@@ -161,7 +161,7 @@ fn the_board_shows_each_open_pr() {
     let want = "#10\taaaaaaa11\tgreen 101\treturned: 1,8\topen: 2\tseat/a\n\
                 #20\tbbbbbbb22\trunning 202\treturned: 4,7\topen: -\tseat/b\n\
                 #30\tccccccc33\tquick 301\treturned: -\topen: 5,12\tseat/c\n\
-                #40\tddddddd44\tred 402\treturned: 11\topen: -\tseat/d\n\
+                #40\tddddddd44\tred 402\treturned: 11\topen: 12\tseat/d\n\
                 #50\teeeeeee55\tnone\treturned: -\topen: -\teeeeeee\n";
     assert_eq!(out, want, "{err}");
 
