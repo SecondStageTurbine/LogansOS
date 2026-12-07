@@ -27,7 +27,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::par_matmul::{PROBE_OUT_WORDS, ProbeError, ProbeKernel, run_probe_targeted};
 use crate::serial_println;
@@ -45,7 +45,7 @@ const BW_THREADS: [usize; 4] = [1, 4, 8, 16];
 /// `vpdpbusd` rounds per VNNI run (8 independent chains each).
 pub const VNNI_ITERS: u64 = 20_000_000;
 /// The most CPUs the probe addresses.
-const MAX_CPUS: usize = 64;
+pub const MAX_CPUS: usize = 64;
 
 /// [`identity`]'s flags word.
 pub const IDENT_LEAF_1A: u32 = 1 << 0;
@@ -77,7 +77,11 @@ fn status_name(s: u32) -> &'static str {
 }
 
 static DONE: AtomicBool = AtomicBool::new(false);
+/// How many CPUs the start snapshot admitted, and which ([`ADMITTED`]).
 static ONLINE: AtomicUsize = AtomicUsize::new(0);
+/// The start snapshot's CPU ids, in ascending order; the first [`ONLINE`]
+/// entries are meaningful. Written once, before `DONE`'s `Release`.
+static ADMITTED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static IDENTIFIED: AtomicUsize = AtomicUsize::new(0);
 static IDS: AtomicUsize = AtomicUsize::new(0);
 static BW_ROWS: AtomicUsize = AtomicUsize::new(0);
@@ -87,7 +91,10 @@ static ERRORS: AtomicUsize = AtomicUsize::new(0);
 /// What the boot probe covered, for the QEMU scenario.
 pub struct Summary {
     pub done: bool,
+    /// The CPUs admitted at the probe's start (relay 749 1b): a snapshot, not
+    /// a final census. `admitted[..online]`, ascending.
     pub online: usize,
+    pub admitted: [u32; MAX_CPUS],
     /// CPUs whose identity unit ran on that CPU.
     pub identified: usize,
     /// Distinct identities among them.
@@ -104,6 +111,7 @@ pub fn summary() -> Summary {
     Summary {
         done: DONE.load(Ordering::Acquire),
         online: ONLINE.load(Ordering::Relaxed),
+        admitted: core::array::from_fn(|i| ADMITTED[i].load(Ordering::Relaxed)),
         identified: IDENTIFIED.load(Ordering::Relaxed),
         ids: IDS.load(Ordering::Relaxed),
         bw_rows: BW_ROWS.load(Ordering::Relaxed),
@@ -326,6 +334,12 @@ static RUN_ID: AtomicUsize = AtomicUsize::new(0);
 /// CPU ids as `0,1,2`: one token, so the format check can split on spaces.
 struct CpuList<'a>(&'a [u32]);
 
+/// [`CpuList`] for the scenario's own lines.
+#[cfg(feature = "neo-test-perf-probe")]
+pub fn cpu_list(cpus: &[u32]) -> impl core::fmt::Display + '_ {
+    CpuList(cpus)
+}
+
 impl core::fmt::Display for CpuList<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         for (i, cpu) in self.0.iter().enumerate() {
@@ -425,13 +439,26 @@ fn type_name(leaf1a: u32) -> &'static str {
 /// The probe, once, at boot (after the APs poll and the TSC is calibrated).
 pub fn run_at_boot() {
     let reported = crate::arch::x86_64::smp::online_cpu_count().clamp(1, MAX_CPUS);
-    // The admitted CPUs (relay 732 1b): this CPU, and every CPU that finished
-    // per-CPU init and entered its poll loop. A CPU Limine reported but
-    // bring-up rejected isn't one.
+    // The admitted CPUs (relay 732 1b, relay 749 1b): one pass over the
+    // reported ids, taken once here and recorded. This CPU, and every CPU whose
+    // `tlb_shootdown_ready` bit reads true now: it finished scheduler init and
+    // is about to enter its poll loop. A CPU bring-up rejected never sets the
+    // bit. The set is a snapshot, not a census: an AP that counted itself
+    // ready but hasn't stored its bit yet (the degraded bring-up timeout
+    // doesn't wait for every AP) is left out, and shootdown quiesce can
+    // withdraw a bit for a while. Every later pass, and the scenario, uses this
+    // recorded set rather than reading the bits again. No waiting.
     let me = crate::arch::x86_64::per_cpu::current_cpu_id();
     let mut all = [0u32; MAX_CPUS];
     let mut online = 0;
     for cpu in 0..reported as u32 {
+        // Test only: leave CPU 1 out of the snapshot, as a late AP (bit
+        // stored after this read) or a rejected one would be. The scenario
+        // must then pass on the recorded set alone (relay 749 1b).
+        #[cfg(feature = "neo-test-perf-probe-sparse")]
+        if cpu == 1 && cpu != me {
+            continue;
+        }
         if cpu == me || crate::arch::x86_64::per_cpu::tlb_shootdown_ready(cpu) {
             all[online] = cpu;
             online += 1;
@@ -444,11 +471,15 @@ pub fn run_at_boot() {
     // non-invariant TSC may change rate after calibration, so its cycles are
     // printed raw and every rate is `na`.
     let rate_hz = if invariant { hz } else { 0 };
+    for (slot, &cpu) in ADMITTED.iter().zip(&all[..online]) {
+        slot.store(cpu, Ordering::Relaxed);
+    }
     ONLINE.store(online, Ordering::Relaxed);
     serial_println!(
-        "perf_probe start reported={} admitted={} tsc_hz={} tsc_invariant={} tsc_rate={}",
+        "perf_probe start reported={} admitted_at_start={} admitted_cpus={} tsc_hz={} tsc_invariant={} tsc_rate={}",
         reported,
         online,
+        CpuList(&all[..online]),
         hz,
         u8::from(invariant),
         if hz == 0 {
