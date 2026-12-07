@@ -1572,6 +1572,9 @@ fn address_and_describe(
             data_addr,
         )?;
         let raw = read_dma_bytes(&data, total_len as usize);
+        // OT-126 R4A: an audio function is parsed and recorded, nothing more.
+        #[cfg(feature = "uac1-parse")]
+        super::uac1::note(vendor_id, product_id, &raw);
         configurations.push(super::usb_parse::parse_configuration_set(&raw));
     }
 
