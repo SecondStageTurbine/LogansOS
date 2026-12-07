@@ -1092,6 +1092,17 @@ feature new to this codebase**: an app (editor, file manager, terminal), a forma
      decompile them (the licence forbids it); load them only behind the Wi-Fi driver's feature. The licence's patent
      grant covers use with an operating system under an OSI-approved licence; ours is MPL-2.0, which is (relay 492's
      reading of the text, not legal advice).
+   - **Intel GPU firmware (GuC) may be shipped (PL, 2026-12-07):** J.c. approved shipping Intel's GuC firmware for the
+     Zenbook's Xe3 GPU (OT-128), `xe/ptl_guc_70.bin` from `linux-firmware` under `LICENSES/LICENSE.xe`, under the same
+     rule as AMD's and the Wi-Fi firmware: pin the commit and the file's SHA-256 and fetch with `git`/`curl`; store it
+     under `third_party/firmware/intel/`; keep and ship the full licence text with it; never modify, disassemble or
+     decompile it (the licence forbids it); load it only behind the GPU driver's feature. The approval covers the GuC
+     file only: the HuC and GSC files (media, content protection) are not approved and not needed for a compute driver
+     that brings up the primary GT. The licence is binary-only, all rights reserved, grants a patent licence for use
+     with an operating system under an OSI-approved licence (ours is MPL-2.0), and licenses no hardware (relays 698 and
+     704's reading of the text, not legal advice). `xe`'s MIT files may be borrowed under the vendoring rule above, per
+     file; its GPL files (`xe_pt_walk`, `xe_trace*`, `xe_amc`, `xe_vsec` and everything under `tests/`) are never
+     copied.
    - **Build-time Python is allowed (PL, 2026-10-31):** a vendored crate's `build.rs` may run the host's `python3`
      (Stylo's property generator is the case). It must not fetch anything over the network.
    - **GPL, LGPL and AGPL code is never copied.** Read it for the principle only (same as the concurrency rule).
