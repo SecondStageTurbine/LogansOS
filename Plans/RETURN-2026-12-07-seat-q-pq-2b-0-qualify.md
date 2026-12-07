@@ -230,12 +230,31 @@ stops that.
 `"neoplutarch"` without the cfg. Host builds are exempt and the comment says so. The crate's `Cargo.toml` declares
 the two cfg values so the host lint stays quiet.
 
-**Guard 2, a host test.** `tools/xtask/src/serial_pin_tests.rs` (runs in `cargo test --workspace`):
-- `every_image_pins_the_serial_backend` reads `kernel/.cargo/config.toml` and every `userland/*/.cargo/config.toml`
-  and fails, naming the file and section, for any `[target.*]` section without the exact line. It also fails if it
-  finds fewer than 20 configs, or a config with no `[target.*]` section.
-- `a_config_without_the_pin_is_reported` is its control: an unpinned section, a pin in a different section, a
-  commented-out pin and `"simd"` are each reported; a pinned section is not.
+**Guard 2, a host test.** `tools/xtask/src/serial_pin_tests.rs` (runs in `cargo test --workspace`). *Rewritten
+after relay 775 (Jarvis), which failed the first version on two points; both are fixed and each has a control.*
+- `every_image_pins_the_serial_backend` walks the kernel and **every userland crate that links a binary or has a
+  cargo config of its own**, not the configs that happen to exist. For each it requires a `.cargo/config.toml`,
+  at least one `[target.*]` section, and the pin **inside the `rustflags` array** of every such section (the two
+  elements, adjacent, in order). It names the crate and the section. A crate with a binary and no config is
+  reported, not skipped.
+- `the_pin_under_another_key_is_not_the_pin`: the reviewer's case (the pin's text under `rustdocflags`, with
+  `rustflags` empty), the same spread over lines, with no `rustflags` key, after the array has closed, the two
+  elements apart or swapped, and a key that only starts with `rustflags`. Each is reported.
+- `an_image_without_a_config_is_reported_not_skipped`: the reviewer's other case, on the rule and on a scratch
+  crate on disk (`src/main.rs`, and a `[[bin]]` manifest).
+- `a_config_without_the_pin_is_reported`: the first version's controls, kept.
+- **On the real tree, by hand, then reverted:** with neo-shell's pin moved under `rustdocflags`, and a new
+  `userland/zz-new-image` with a `src/main.rs` and no config, the walk fails and names both.
+
+**What neither guard covers (relay 775, item 1).** A build started outside the image's directory, for example
+`cargo build --manifest-path userland/fetch-broker/Cargo.toml --target …` from the repository root, does not read
+the image's cargo config, so it gets no pin and can select the vector backend. No checked-in CI, xtask or product
+build does that. For a crate that links the verifier, guard 1 stops such a build. For one that links curve25519
+only through TLS, nothing does.
+
+**`tools/pq-probe/measure.sh` now fails on a wrong verdict** (relay 775, item 5). It used `|| true` on both harness
+runs. Now the fixture must exit 0 and the tampered release must not. Control, by hand: with the tampering step
+removed, the script prints "the tampered release was ACCEPTED" and exits 1.
 
 **What I ran.**
 
