@@ -78,6 +78,11 @@ pub fn clock(policy) -> Arc<dyn TimeProvider>                   // the seam for 
 pub fn describe(negotiated) -> Negotiated { group, hybrid: bool, version, suite }
 ```
 
+*This table is for a build with `tls-hybrid` on. With it off, Strict builds nothing
+(`PolicyError::StrictUnavailable`, before any connection object exists) and Browsing offers the provider's
+classical groups only. With it on, Browsing also sends a standalone X25519 key share beside the hybrid one.
+Section 13.3 has the full table and is the specification.*
+
 | | `Browsing` | `Strict` |
 |---|---|---|
 | Groups, in order | X25519MLKEM768, X25519, P-256, P-384 | X25519MLKEM768 only |
@@ -88,8 +93,9 @@ pub fn describe(negotiated) -> Negotiated { group, hybrid: bool, version, suite 
 - `libneo::tls::client_config` and `fetch-broker`'s `config` both become: build from `tls_policy`, then add what is
   theirs alone (secret extraction for the kernel offload; the broker's 1.2 record layer). Neither names a group, a
   suite or a version itself. **A source guard fails the build's tests if either file names one.**
-- `libneo`'s single suite (ChaCha20-Poly1305) stays: the kernel's record layer carries only that. The suite list is
-  a parameter of the policy function, set by the caller's record layer, not a second place where policy is made.
+- `libneo`'s single suite (ChaCha20-Poly1305) stays: the kernel's record layer carries only that. ~~The suite list is
+  a parameter of the policy function, set by the caller's record layer~~ *Superseded by 13.4: a caller passes only
+  its record-layer capability; `tls_policy` maps that to suites and versions, and a caller cannot pass a suite.*
 - The duplicated `FIXED_TIME_2026_05_30` and `FixedTime` move behind `tls_policy::clock`, unchanged in value. The
   next rung replaces the body of that one function and of `verifier`; nothing in this rung changes what time or
   which roots a certificate is checked against.
@@ -100,7 +106,9 @@ One `SupportedKxGroup` in `libneo`, behind a new `libneo` feature (working name 
 `pq-core/pq`:
 
 - **Client start:** draw an ML-KEM seed and an X25519 key from the same random source; the share is the
-  encapsulation key then the X25519 public key.
+  encapsulation key then the X25519 public key. *Per 13.2 the X25519 key is drawn by the group itself through the
+  fallible source, not by the provider's X25519 `start`, which panics when the source fails. The same holds for
+  the server's X25519 key. There are four draws, and each can fail alone.*
 - **Client complete:** split the server's share at 1088; decapsulate; X25519; the secret is the two secrets in
   order. A share of any other length is refused. ML-KEM decapsulation never fails on a well-sized ciphertext (it
   returns the rejection secret), so a tampered ciphertext shows up as a failed handshake MAC, which is the
@@ -111,9 +119,11 @@ One `SupportedKxGroup` in `libneo`, behind a new `libneo` feature (working name 
 - **Usable for TLS 1.3 only** (`usable_for_version`), as the specification requires.
 - **The classical share alongside.** rustls can send an X25519 share in the same ClientHello, reusing the hybrid's
   X25519 key (`hybrid_component`). That saves a round trip with a classical-only server in `Browsing`. In `Strict`
-  it is off: nothing classical is offered.
+  it is off: nothing classical is offered. *This is with `tls-hybrid` on. With it off, Strict offers nothing at all
+  (13.3).*
 - **Random-source failure is an error, never a fallback.** The `pq-core` `Entropy` adapter over `getrandom` returns
-  the failure; the handshake fails. (The RDRAND fallback in `libneo` when the kernel has no generator is existing
+  the failure; the handshake fails. *That is true of the whole handshake only with 13.2's fallible X25519 draws as
+  well. The provider's own X25519 draw panics; 13.2 keeps that only for builds with the feature off.* (The RDRAND fallback in `libneo` when the kernel has no generator is existing
   behaviour and is OT-122's, not changed here.)
 - **Secrets:** the ML-KEM seed is a `pq-core::Secret`, wiped on drop; the combined secret goes straight into
   rustls's `SharedSecret`, which wipes its own.
@@ -153,8 +163,8 @@ decided. The second puts it in an image and waits on the stack number and on dec
 | Rung | What | Depends on | Gate | Cycles, risk |
 |---|---|---|---|---|
 | **1.0 Read and measure** | Read `rustls-rustcrypto` 0.1.0-pre.0 for a hybrid group. Fetch the group's specification raw and check section 3's layout. Measure a full handshake's stack on the user target with a spike that is thrown away. | #162 landed (or stacked on it) | None; a short RETURN | 1; decides the shape of the rest |
-| **1.1 The policy seam, no hybrid yet** | `tls_policy` with both profiles' classical behaviour; both configurations call it; the clock and verifier behind it, unchanged; the source guard. **Kill-switch proof: the ClientHello each configuration sends says the same before and after.** (As built: rustls shuffles extension order and draws the random, session id and key share itself, so the test compares every chosen field, not raw bytes. See the rung's RETURN.) | 1.0 | `libneo` is in images, so the quick tier with the existing TLS scenarios (`phase4_https_fetch` and the broker's) | 1 to 2; mechanical |
-| **1.2 The hybrid group, host only** | The group behind `tls-hybrid`; a hand-laid byte oracle for both shares and the secret, built from the ACVP ML-KEM vectors already in `third_party/acvp-vectors` and RFC 7748's X25519 vectors (fetched raw); negatives (wrong lengths, an encapsulation key that fails its check, random-source failure); handshakes against the test server: hybrid, classical-only in both profiles, HelloRetryRequest, resumption. Inventory: the algorithms `libneo` links with the feature on, declared and checked, as rung 0b does for `pq-core`. | 1.1 | Host only, feature off in every image | 2 to 3 |
+| **1.1 The policy seam, no hybrid yet** | `tls_policy` with ~~both profiles' classical behaviour~~ *Browsing's classical behaviour; Strict refuses with the feature off (13.3)*; both configurations call it; the clock and verifier behind it, unchanged; the source guard. **Kill-switch proof: the ClientHello each configuration sends says the same before and after** *(Browsing with `tls-hybrid` off only; 13.5 makes it a byte comparison)*. (As built: rustls shuffles extension order and draws the random, session id and key share itself, so the test compares every chosen field, not raw bytes. See the rung's RETURN.) | 1.0 | `libneo` is in images, so the quick tier with the existing TLS scenarios (`phase4_https_fetch` and the broker's) | 1 to 2; mechanical |
+| **1.2 The hybrid group, host only** | The group behind `tls-hybrid`; a hand-laid byte oracle for both shares and the secret, built from the ACVP ML-KEM vectors already in `third_party/acvp-vectors` and RFC 7748's X25519 vectors (fetched raw); negatives (wrong lengths, an encapsulation key that fails its check, random-source failure); handshakes against the test server: hybrid, ~~classical-only in both profiles~~ *a classical-only server (accepted in Browsing, refused in Strict)*, HelloRetryRequest, resumption. *Section 13 adds to this rung: the zero-X25519 negatives (13.1); the four isolated random-source failures (13.2); the offer matrix, one attempt after each induced failure, a retry request and a TLS 1.2-only server under Strict, early data off, resumption (13.3).* Inventory: the algorithms `libneo` links with the feature on, declared and checked, as rung 0b does for `pq-core`. | 1.1 | Host only, feature off in every image | 2 to 3 |
 | **1.3 An independent peer** | A handshake against an implementation that shares no code with ours. See below. | 1.2 | Host only | 1 to 2; the tooling is the unknown |
 | **1.4 Into the images** | Turn the feature on for the images that do TLS; the stack fix if 1.0 needs one; QEMU scenarios: hybrid fetch, classical server labelled classical, strict refusal, a fragmented ClientHello; the size delta per image | 1.3; the stack number; decision 3; rung 0a | Kernel untouched unless the stack fix needs it, so quick tier per PR and a shared full batch; `full-alone` if the process stack changes | 2 to 4 |
 
@@ -169,13 +179,16 @@ machine yet:
 - A captured handshake from a public server that offers the group, replayed from a file. Hermetic once captured,
   but it tests only our side's parsing of one transcript.
 
-Recommendation: the OpenSSL server in a host test that is skipped with a visible notice when the binary is absent,
-plus one captured transcript committed as a fixture so the gate stays hermetic. A live connection to a public server
+~~Recommendation: the OpenSSL server in a host test that is skipped with a visible notice when the binary is absent,
+plus one captured transcript committed as a fixture so the gate stays hermetic.~~ *Superseded by 13.6: rung 1.3 is
+cleared only by two recorded exchanges with a pinned OpenSSL 3.5 build, one as our client and one as our server,
+replayed in the gate. A missing binary skips only the live test; it cannot clear the rung.* A live connection to a public server
 is an acceptance check for the RETURN, never a gate scenario (the hermeticity rule).
 
 **Kill-switch (I-2).** Two levels:
 - **Build:** with `tls-hybrid` off, `libneo` and the broker resolve the same dependencies and features as before
-  (the rung 0b tripwire, extended to `libneo`), and both ClientHellos are byte-identical to today's.
+  (the rung 0b tripwire, extended to `libneo`), and both ClientHellos are byte-identical to today's *(the
+  feature-off Browsing baseline only: 13.3 and 13.5)*.
 - **Policy:** there is no setting that turns hybrid off for a strict endpoint. For browsing, the switch is the
   feature; a runtime "classical only" toggle is not built, because it would be the downgrade lever decision 2
   forbids.
@@ -223,7 +236,8 @@ This rung does **not** change the fixed 2026-05-30 date, the roots, or revocatio
    Moving a two-year-old alpha provider to a pre-release in the same rung changes every TLS primitive at once, which
    is a re-qualification of its own.
 2. **The independent peer:** OpenSSL 3.5+ on the host plus a committed transcript (recommended), or the AWS-LC
-   provider as a dev-dependency.
+   provider as a dev-dependency. *Decided and then tightened: see section 12 item 2 and 13.6 (both replay fixtures
+   are required).*
 3. **The backend's unwiped temporaries and constant-time evidence, for key exchange.** Recommend: timing evidence
    on our hardware is required before 1.4; the unwiped temporaries are accepted as a named residual for
    per-connection key-exchange secrets, and a patched vendored backend is required before any *long-lived* ML-KEM
