@@ -596,8 +596,14 @@ const SCENARIO: &str = "login_grants_owed";
 ))]
 const SCENARIO: &str = "login_grants_view";
 /// OT-125 A0b-2 check 4: the same kernel; the owner revokes a grant there.
-#[cfg(feature = "neo-test-grants-revoke")]
+#[cfg(all(
+    feature = "neo-test-grants-revoke",
+    not(feature = "neo-test-grants-revoke-crash")
+))]
 const SCENARIO: &str = "login_grants_revoke";
+/// Depak 721 F1: a revoke cut short by a crash, and the boot after it.
+#[cfg(feature = "neo-test-grants-revoke-crash")]
+const SCENARIO: &str = "login_grants_revoke_crash";
 /// A9-D: DS-1's session answered by a real generation, the WM turning the
 /// busy emblem meanwhile (the same Home end view).
 #[cfg(feature = "neo-test-desktop-busy-boot")]

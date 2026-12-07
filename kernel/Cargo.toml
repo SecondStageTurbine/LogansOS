@@ -1333,8 +1333,12 @@ neo-test-grants-owed = ["neo-test-arthur-permission", "sak-grants"]
 # OT-127 I1a (`login_grants_view`): the same kernel; the WM opens the view.
 neo-test-grants-view = ["neo-test-grants-owed"]
 # OT-125 A0b-2 check 4 (`login_grants_revoke`): the same kernel; the owner
-# revokes a standing grant in the view.
-neo-test-grants-revoke = ["neo-test-grants-view"]
+# revokes a standing grant in the view. `neofs-dir-ops` (unlink, rename): the
+# record's crash-safe replace (Depak 721 F1). Without it a revoke fails closed.
+neo-test-grants-revoke = ["neo-test-grants-view", "neofs-dir-ops"]
+# Depak 721 F1 (`login_grants_revoke_crash`): the same kernel; the WM stops
+# mid-revoke in boot 1, and boot 2 must not lend from the record.
+neo-test-grants-revoke-crash = ["neo-test-grants-revoke"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial

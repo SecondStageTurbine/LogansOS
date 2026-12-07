@@ -265,6 +265,10 @@ grants-revoke-test = ["grants-view-test", "arthur-actions-standing", "arthur-act
 # Control (test only, `login_grants_revoke` must FAIL): a hand revoke takes
 # the lent cap but leaves the record, so the next request is lent from it.
 arthur-actions-revoke-record-control = ["grants-revoke-test"]
+# Boot test (`login_grants_revoke_crash`, Depak 721 F1): the WM stops, as a
+# crash would, between the record's unlink and its replacement's rename; the
+# next boot must complete the replace and not lend from the record.
+grants-revoke-crash-test = ["grants-revoke-test"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]
@@ -376,7 +380,7 @@ arthur-actions-write = ["arthur-actions"]
 # consulted, and a grant can be revoked by hand (A0b-2: `grants::revoke`,
 # called from the grants view). Off in image A until it ships check 4, so
 # nothing granted there lasts past its action. On in the boot test.
-arthur-actions-standing = ["arthur-actions", "libneo/arthur-grant-revoke", "dep:arthur-view-core"]
+arthur-actions-standing = ["arthur-actions", "libneo/arthur-grant-revoke", "dep:arthur-view-core", "dep:action-log-core"]
 # Control (test only): the lent cap is not revoked at OP_PERMISSION_DONE.
 arthur-actions-revoke-control = ["arthur-actions"]
 # L2.1 (THINK-2026-10-30-l2): every request, answer, lend, refusal and done

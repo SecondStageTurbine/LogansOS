@@ -66,6 +66,53 @@ take it back. Image A turns that feature on only in the PR that ships check 4 (t
 nothing writes the record and no view offers a revoke, which is exactly image A after #138. The pairing test in xtask
 keeps asserting that.
 
+### 1a. Amendment (2026-12-07, after Janus 720 and Depak 721): the order, and a crash
+
+The first build revoked the lent cap first and rewrote the record in place after it. Two reviews found three faults:
+- the cap revoke's result was discarded (Janus 720 item 1);
+- a crash between the cap revoke and the in-place rewrite left the old, valid record, and the next boot lent from it
+  with no prompt and no log: the person's revoke silently undone (Depak 721 F1);
+- the `GrantRevoked` record named the lent cap's action, not the revoked grant's (Depak 721 F2).
+
+**The order is now:**
+1. **The record without the grant's entry, made durable.** neofs's rename never replaces an existing name, so the
+   replace is three steps: `arthur-grants.json.new` written whole and fsynced, `arthur-grants.json` unlinked,
+   `.new` renamed into place (`login::replace_whole`). Every reader of the record first completes a replace a crash
+   cut between the unlink and the rename (`login::finish_replace`): the record absent and `.new` present. The
+   record's state on disk, read back, decides whether step 1 held.
+2. **The lent cap, through the cap graph, its result checked.**
+3. **The log:** `GrantRevoked`, naming the revoked grant's own action (`revoke::grant_action` of its rights; a
+   this-request grant is the cap lent now, so its action is that cap's). An append that fails is logged as
+   `grant revoked unlogged`, since a revoke can't be refused once its cap is gone.
+
+| Stops at | On disk | The cap | What the person sees, then |
+|---|---|---|---|
+| step 1 fails | the old record | still lent | `Failed` ("couldn't be taken back; try again"); nothing changed |
+| crash before step 1's unlink | the old record (and maybe a stale `.new`) | dies with the WM | the revoke never happened, and was never reported |
+| crash between the unlink and the rename | `.new` only | dies with the WM | the next reader completes the rename: the grant is gone |
+| crash after step 1 | the new record | dies with the WM | the grant is gone; no `GrantRevoked` in the log (a stated gap) |
+| step 2 refused | the new record | kept lent, marked pending | `Failed`; the retry revokes the pending cap though the record no longer names the grant |
+| done | the new record | revoked | `Revoked`, logged with the grant's action |
+
+No state re-arms a revoked grant. The pending marker holds only while that cap is still the one lent now: if
+Arthur's DONE revokes it first, nothing is left to do, and the record already has no entry.
+
+**Evidence:**
+- `login_grants_revoke`, on a record with a standing read and a standing write of todo.txt: the write row's revoke,
+  tried three times (the record write fails, injected; then the cap is refused, injected, after the record lost the
+  entry; then the pending cap goes), logs `GrantRevoked action=3` (the write grant, not the read cap lent); the read
+  grant still lends; then its own revoke, and the picker.
+- `login_grants_revoke_crash`: boot 1 stops between the unlink and the rename (the `grants-revoke-crash-test` seam);
+  boot 2 completes the replace and opens the picker, never lending from the record.
+- Host tests: `revoke::grant_action`, and the F2 history case (`a_revoke_names_the_grant_not_the_cap_lent`).
+- action-log-core's hand-laid oracle for `GrantRevoked` and `Done` with `DONE_REVOKED`.
+
+**Stated gaps** (Depak 721 item 6, still not exercised): a child's copy, a derived cap or a duplicate; a real power
+cut (the crash leg stops the WM, it doesn't cut the disk); a hostile second client; a log append failure; write and
+list rows beyond the write grant above; a real person on real hardware. `DONE_REVOKED`'s value is shared with
+`REFUSED_TRUNCATED` by kind-scoped reuse, as `DONE_LOCKED`'s is with `REFUSED_ROTATED`; a reader reads a detail
+with its kind.
+
 ## 2. What Seat M needs for the grants view
 
 - **The rows.** One `arthur_view_core::Entry` per grant: kind `Grant`, outcome `GRANT_ACTIVE`, scope `Standing` or

@@ -47,6 +47,26 @@ use picker_core::refusal::Refusal;
 
 /// The grant record (D2).
 pub const RECORD: &str = "/neofs/.system/arthur-grants.json";
+/// The record's directory and name, for its crash-safe replace (A0b-2).
+#[cfg(feature = "arthur-actions-standing")]
+const RECORD_DIR: &str = "/neofs/.system";
+#[cfg(feature = "arthur-actions-standing")]
+const RECORD_NAME: &str = "arthur-grants.json";
+
+/// The record, read with the checked read, after completing a revoke's
+/// replace that a crash cut short (Depak 721 F1): every reader of the
+/// record reads through here.
+fn read_record_checked() -> Result<Option<Vec<u8>>, ()> {
+    #[cfg(feature = "arthur-actions-standing")]
+    if login::finish_replace(RECORD_DIR, RECORD_NAME) {
+        Line::new()
+            .s(b"PERMISSION record replace finished path=")
+            .s(RECORD.as_bytes())
+            .s(b"\n")
+            .emit();
+    }
+    read_checked(RECORD, RECORD_MAX)
+}
 /// The largest record the WM reads or writes: one kernel file I/O (a record
 /// that would outgrow it isn't written, and the grant lasts the session).
 const RECORD_MAX: usize = 4096;
@@ -113,12 +133,12 @@ const UNDONE: u8 = 9;
 /// or the session's end).
 const DONE_UNREPORTED: u32 = 0xFFFF_FFFF;
 /// A0b-2: a `Done` the WM made itself when the owner revoked the cap's grant
-/// by hand (action-log-core's `DONE_REVOKED`).
+/// by hand, and the record of the revoke (taken from action-log-core, which
+/// owns them; Depak 721).
 #[cfg(feature = "arthur-actions-standing")]
-const DONE_REVOKED: u32 = 0xFFFF_FFFD;
-/// A0b-2: a grant the owner revoked by hand.
+const DONE_REVOKED: u32 = action_log_core::DONE_REVOKED;
 #[cfg(feature = "arthur-actions-standing")]
-const GRANT_REVOKED: u8 = 8;
+const GRANT_REVOKED: u8 = action_log_core::Kind::GrantRevoked as u8;
 
 /// One Arthur session's permission state.
 #[derive(Default)]
@@ -455,7 +475,7 @@ const STANDING: bool = cfg!(feature = "arthur-actions-standing");
 
 /// The record's bytes (`None`: absent or unreadable).
 fn read_record() -> Option<Vec<u8>> {
-    read_checked(RECORD, RECORD_MAX).ok().flatten()
+    read_record_checked().ok().flatten()
 }
 
 /// Whether the record grants `action` on `path`.
@@ -483,7 +503,7 @@ fn recorded(action: u16, path: &str) -> bool {
 fn record(action: u16, path: &str) -> bool {
     // #138 review O8: a record that couldn't be read is never overwritten
     // (that would drop its grants); this grant then lasts this action only.
-    let Ok(existing) = read_checked(RECORD, RECORD_MAX) else {
+    let Ok(existing) = read_record_checked() else {
         return false;
     };
     let existing = existing.unwrap_or_default();
@@ -1309,11 +1329,14 @@ pub(super) mod hand {
     }
 
     /// The cap graph's revoke of `cap`: `true` once the kernel confirms it.
-    /// Boot test (`login_grants_revoke`): the first hand revoke is reported
+    /// Boot test (`login_grants_revoke`): the first cap revoke is reported
     /// refused, as a kernel refusal would be, without calling the kernel; the
-    /// cap stays live, and the second goes through.
+    /// cap stays live, and the retry goes through.
     fn revoke_cap(cap: Handle) -> bool {
-        #[cfg(feature = "grants-revoke-test")]
+        #[cfg(all(
+            feature = "grants-revoke-test",
+            not(feature = "grants-revoke-crash-test")
+        ))]
         {
             static REFUSED_ONCE: core::sync::atomic::AtomicBool =
                 core::sync::atomic::AtomicBool::new(false);
@@ -1324,17 +1347,132 @@ pub(super) mod hand {
         sys_revoke(cap) == 0
     }
 
-    /// A hand revoke (THINK-2026-12-04-arthur-acts-A0b2 §1): the lent cap
-    /// from the grant goes first, through the cap graph (the enforcement),
-    /// then the record is rewritten without the entry. Fails closed: a
-    /// record that can't be read or rewritten is `Failed`, never `NotFound`.
+    /// The record without the grant's entry, made durable (Depak 721 F1):
+    /// written through [`login::replace_whole`], so a crash leaves the old
+    /// record or the new one. `true` once the record has no entry for the
+    /// grant, read back from disk. Boot test (`login_grants_revoke`): the
+    /// first removal fails without touching the record.
+    fn remove_durably(bytes: Option<&[u8]>, scope: ScopeKind, path: &str) -> bool {
+        #[cfg(all(
+            feature = "grants-revoke-test",
+            not(feature = "grants-revoke-crash-test")
+        ))]
+        {
+            static FAILED_ONCE: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !FAILED_ONCE.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+        }
+        // Control: the record is left as it was, and reported removed (the
+        // next request is then lent from it).
+        if cfg!(feature = "arthur-actions-revoke-record-control") {
+            return true;
+        }
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        let mut out = alloc::vec![0u8; RECORD_MAX];
+        let Ok(o) = grant_store::revoke_grant(bytes, scope, path, &mut out) else {
+            return false;
+        };
+        let _ = login::replace_whole(RECORD_DIR, RECORD_NAME, &out[..o.bytes_written]);
+        // Whatever the steps returned, the record on disk decides.
+        match read_record_checked() {
+            Ok(after) => matches!(find(&after, scope, path), Record::Absent | Record::NoMatch),
+            Err(()) => false,
+        }
+    }
+
+    /// A revoke whose record entry is gone but whose cap the kernel refused
+    /// (Depak 721, the order's second step): the cap stays lent, and a retry
+    /// must still revoke it though the record no longer names the grant. It
+    /// holds while the cap is still the one lent now. The WM is one thread;
+    /// atomics only so a static can hold it.
+    mod pending {
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        const NONE: u64 = u64::MAX;
+        static CAP: AtomicU64 = AtomicU64::new(NONE);
+        static RIGHTS: AtomicU32 = AtomicU32::new(0);
+
+        pub fn set(cap: libneo::Handle, rights: u16) {
+            RIGHTS.store(u32::from(rights), Ordering::Relaxed);
+            CAP.store(u64::from(cap.0), Ordering::Release);
+        }
+
+        pub fn clear() {
+            CAP.store(NONE, Ordering::Release);
+        }
+
+        /// Whether a standing grant with `rights` is pending on `cap`.
+        pub fn holds(cap: libneo::Handle, rights: u16) -> bool {
+            CAP.load(Ordering::Acquire) == u64::from(cap.0)
+                && RIGHTS.load(Ordering::Relaxed) == u32::from(rights)
+        }
+    }
+
+    /// Boot test (`login_grants_revoke_crash`): the WM stops here, as a
+    /// crash or power cut would stop it, after `what` (its line is the last
+    /// it prints). The boot that follows must not lend from the record.
+    #[cfg(feature = "grants-revoke-crash-test")]
+    pub fn crash_seam(what: &[u8]) {
+        Line::new()
+            .s(b"PERMISSION revoke crash seam after=")
+            .s(what)
+            .s(b"\n")
+            .emit();
+        libneo::sys_exit(0);
+    }
+
+    fn failed(why: &[u8], action: u16, path: &str) -> RevokeResult {
+        Line::new()
+            .s(b"PERMISSION grant revoke failed reason=")
+            .s(why)
+            .s(b" action=")
+            .s(verb(action).as_bytes())
+            .s(b" path=")
+            .s(path.as_bytes())
+            .s(b"\n")
+            .emit();
+        let _ = note(REFUSED, action, REASON_OPEN, path, "");
+        RevokeResult::Failed
+    }
+
+    /// A hand revoke (THINK-2026-12-04-arthur-acts-A0b2 §1, amended
+    /// 2026-12-07 after Depak 721): in this order,
+    /// 1. the record without the grant's entry, made durable;
+    /// 2. the lent cap from the grant, through the cap graph, its result
+    ///    checked;
+    /// 3. `GrantRevoked`, naming the revoked grant's own action.
+    ///
+    /// A crash after step 1 leaves a cap that dies with the WM and no grant;
+    /// before it, nothing changed. Step 1 failing changes nothing: `Failed`.
+    /// Step 2 failing after step 1: `Failed`, the cap kept lent and marked
+    /// pending, so the retry revokes it; the record no longer re-arms it.
+    /// Fails closed: an unreadable record still has its lent cap revoked,
+    /// and is `Failed`, never `NotFound`.
     pub fn revoke(id: &GrantId) -> RevokeResult {
         let scope = scope_of(id.rights);
-        // A this-request grant is never in the record, so it isn't read.
-        let (bytes, record) = if !id.standing {
+        let lent = lent_now::peek();
+        // Depak 721 F2: the log names the grant revoked, by its own action;
+        // a this-request grant is the cap lent now, so its action is that.
+        let action = match (&lent, id.standing) {
+            (Some((_, lent_action, _)), false) => *lent_action,
+            _ => revoke::grant_action(id.rights),
+        };
+        let pending = id.standing
+            && lent
+                .as_ref()
+                .is_some_and(|(cap, _, path)| *path == id.path && pending::holds(*cap, id.rights));
+        // A this-request grant is never in the record, so it isn't read; a
+        // pending one's entry is already gone.
+        let (bytes, record) = if pending {
+            (None, Record::Match)
+        } else if !id.standing {
             (None, Record::Absent)
         } else {
-            match read_checked(RECORD, RECORD_MAX) {
+            match read_record_checked() {
                 Err(()) => (None, Record::Unreadable),
                 Ok(bytes) => {
                     let record = find(&bytes, scope, &id.path);
@@ -1342,19 +1480,19 @@ pub(super) mod hand {
                 }
             }
         };
-        let lent = lent_now::peek();
         let lent_view = lent.as_ref().map(|(_, action, path)| Lent {
             path,
             rights: scope_rights(*action).1.bits() as u16,
         });
         let plan = revoke::plan(id, record, lent_view);
-        let action = lent.as_ref().map_or_else(
-            || {
-                let rights = FileRights(u32::from(id.rights));
-                entry_action(scope, rights)
-            },
-            |(_, action, _)| *action,
-        );
+        // 1. The record, made durable first.
+        if plan.rewrite && !pending {
+            if !remove_durably(bytes.as_deref(), scope, &id.path) {
+                return failed(b"record", action, &id.path);
+            }
+            log(b"grant removed from record", action, &id.path);
+        }
+        // 2. The lent cap, confirmed by the kernel.
         if plan.revoke_lent
             && let Some((cap, lent_action, path)) = lent
             // Still the same cap (the WM is one thread; this is belt and
@@ -1364,40 +1502,33 @@ pub(super) mod hand {
             if !revoke_cap(cap) {
                 // Janus 720: the kernel refused, so Arthur can still use the
                 // cap. Nothing is reported gone: the cap goes back where the
-                // lock and the session find it, the record is left as it is,
-                // the refusal is logged, and the view says "try again".
+                // lock and the session find it, and the view says "try again".
+                // The record's entry, if step 1 removed it, stays removed, and
+                // the cap is marked pending for the retry.
                 lent_now::set(cap, lent_action, &path);
+                if plan.rewrite {
+                    pending::set(cap, id.rights);
+                }
                 log(b"lent revoke failed reason=hand", lent_action, &path);
-                log(b"grant revoke failed", action, &id.path);
-                let _ = note(REFUSED, action, REASON_OPEN, &id.path, "");
-                return RevokeResult::Failed;
+                return failed(b"cap", action, &id.path);
             }
+            pending::clear();
             lent_now::REVOKED.store(DONE_REVOKED, Ordering::Release);
             log(b"lent revoked reason=hand", lent_action, &path);
         }
-        let result = match plan.result {
-            Some(result) => result,
-            None => {
-                let mut out = alloc::vec![0u8; RECORD_MAX];
-                // Control: the record is left as it was, and the revoke
-                // reported done (the next request is then lent from it).
-                let written = cfg!(feature = "arthur-actions-revoke-record-control")
-                    || bytes.as_deref().is_some_and(|bytes| {
-                        grant_store::revoke_grant(bytes, scope, &id.path, &mut out)
-                            .ok()
-                            .is_some_and(|o| login::write_whole(RECORD, &out[..o.bytes_written]))
-                    });
-                revoke::after_rewrite(written)
-            }
-        };
+        // 3. The log.
+        let result = plan.result.unwrap_or(RevokeResult::Revoked);
         match result {
             RevokeResult::Revoked => {
                 log(b"grant revoked", action, &id.path);
-                let _ = note(GRANT_REVOKED, action, 0, &id.path, "");
+                // Depak 721: a revoke can't be refused once its cap is gone,
+                // so an append that fails is said, not hidden.
+                if !note(GRANT_REVOKED, action, 0, &id.path, "") {
+                    log(b"grant revoked unlogged", action, &id.path);
+                }
             }
             RevokeResult::Failed => {
-                log(b"grant revoke failed", action, &id.path);
-                let _ = note(REFUSED, action, REASON_OPEN, &id.path, "");
+                let _ = failed(b"record", action, &id.path);
             }
             RevokeResult::NotFound => log(b"grant revoke not-found", action, &id.path),
         }
@@ -1405,24 +1536,33 @@ pub(super) mod hand {
     }
 }
 
-/// Boot test (`login_grants_revoke`): todo.txt, and a record whose one
-/// entry is a standing read of it, as a "whenever" pick writes it (that pick
-/// is `login_arthur_permission`'s).
+/// Boot test (`login_grants_revoke`): todo.txt, and a record with a
+/// standing read of it and a standing write (Depak 721 F2: a revoke of one
+/// must name that one), as "whenever" picks write them (those picks are
+/// `login_arthur_permission`'s). The crash leg seeds the read only.
 #[cfg(feature = "grants-revoke-test")]
 pub fn seed_revoke() {
     let path = "/neofs/todo.txt";
     let mut ok =
         login::read_small_up_to(path, 64).is_some() || login::write_whole(path, b"call ada");
     if read_record().is_none() {
-        let (scope, rights) = scope_rights(PERMISSION_READ);
-        let entry = GrantEntry {
-            scope,
-            resource: path,
-            rights,
-            granted_by: "picker",
+        let entry = |action| {
+            let (scope, rights) = scope_rights(action);
+            GrantEntry {
+                scope,
+                resource: path,
+                rights,
+                granted_by: "picker",
+            }
+        };
+        let entries = [entry(PERMISSION_READ), entry(PERMISSION_WRITE)];
+        let n = if cfg!(feature = "grants-revoke-crash-test") {
+            1
+        } else {
+            2
         };
         let mut out = alloc::vec![0u8; RECORD_MAX];
-        ok &= grant_store::serialize_grants(&[entry], &mut out)
+        ok &= grant_store::serialize_grants(&entries[..n], &mut out)
             .is_some_and(|len| login::write_whole(RECORD, &out[..len]));
     }
     if !ok {

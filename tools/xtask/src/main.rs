@@ -3305,6 +3305,7 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_grants_owed"
         | "login_grants_view"
         | "login_grants_revoke"
+        | "login_grants_revoke_crash"
         | "login_lock_park"
         | "login_terminal_lock"
         | "login_switch_lock"
@@ -4926,6 +4927,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_GRANTS_REVOKE_SCENARIO,
         feature: "neo-test-grants-revoke",
         user_feature: Some("grants-revoke-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Depak 721 F1: boot 1 revokes todo.txt's standing read, and the WM
+        // stops (as a crash would) between the record's unlink and its
+        // replacement's rename. Boot 2 must complete the replace and open
+        // the picker for todo.txt, never lend from the record.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_SCENARIO,
+        feature: "neo-test-grants-revoke-crash",
+        user_feature: Some("grants-revoke-crash-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10162,6 +10174,13 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-pointer",
             "cap-rooted-open",
         ],
+        Some("grants-revoke-crash-test") => vec![
+            "grants-revoke-crash-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
         Some("grants-revoke-test") => vec![
             "grants-revoke-test",
             "desktop-busy",
@@ -10400,6 +10419,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-owed-test")
         | Some("grants-view-test")
         | Some("grants-revoke-test")
+        | Some("grants-revoke-crash-test")
         | Some("arthur-actions-revoke-record-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
@@ -10755,6 +10775,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-owed-test")
         | Some("grants-view-test")
         | Some("grants-revoke-test")
+        | Some("grants-revoke-crash-test")
         | Some("arthur-actions-revoke-record-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control") => vec![

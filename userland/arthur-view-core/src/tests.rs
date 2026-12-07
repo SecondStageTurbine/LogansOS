@@ -196,13 +196,21 @@ fn the_vault_state_is_plain_data() {
 }
 
 mod revoke_plan {
-    use super::super::revoke::{Lent, Plan, Record, after_rewrite, plan};
+    use super::super::revoke::{Lent, Plan, Record, after_rewrite, grant_action, plan};
     use super::super::{GrantId, RevokeResult};
     use alloc::string::String;
 
     // FileRights bits, as the WM lends them: read 0x1, write 0x2.
     const READ: u16 = 0x1;
     const READ_WRITE: u16 = 0x3;
+
+    #[test]
+    fn a_grant_names_its_own_action() {
+        assert_eq!(grant_action(READ), 1);
+        assert_eq!(grant_action(READ_WRITE), 3);
+        // A list: lookup 0x4 and readdir 0x8.
+        assert_eq!(grant_action(0x4 | 0x8), 2);
+    }
 
     fn standing(path: &str, rights: u16) -> GrantId {
         GrantId {
@@ -543,6 +551,34 @@ mod history {
             e.encode(&mut bytes).expect("encodes");
             assert_eq!(decode(&bytes).expect("decodes"), e);
         }
+    }
+
+    /// Depak 721 F2: a record with a read and a write grant on one path, a
+    /// write cap lent from the write grant, and the owner revokes the read
+    /// row. The log must name the read grant (its own action), so the
+    /// history shows the read revoked and the write still standing; naming
+    /// the lent cap's action showed the inverse.
+    #[test]
+    fn a_revoke_names_the_grant_not_the_cap_lent() {
+        use super::super::revoke::grant_action;
+        let todo = "/neofs/todo.txt";
+        let revoked_read = grant_action(0x1) as u8;
+        assert_eq!(revoked_read, READ as u8);
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::AllowedAlways, 3, 0, todo),
+            rec(2, LogKind::LentFromRecord, 3, 0, todo),
+            rec(3, LogKind::GrantRevoked, revoked_read, 0, todo),
+        ];
+        let grants: Vec<_> = entries(log, turn_of, rights_of)
+            .into_iter()
+            .filter(|e| e.kind == Kind::Grant)
+            .map(|e| (e.log_seq, e.outcome))
+            .collect();
+        assert_eq!(
+            grants,
+            [(0, outcome::GRANT_REVOKED), (1, outcome::GRANT_ACTIVE)]
+        );
     }
 
     #[test]

@@ -114,6 +114,11 @@ pub const DONE_UNREPORTED: u32 = 0xFFFF_FFFF;
 pub const DONE_LOCKED: u32 = 0xFFFF_FFFE;
 /// A0b-2: a `Done` whose cap the WM revoked because the owner revoked its
 /// grant by hand, in the grants view.
+///
+/// Detail values are scoped by kind: a `Done`'s and a `Refused`'s share one
+/// number space only by coincidence of value (`DONE_LOCKED` is
+/// `REFUSED_ROTATED`'s value, and this is `REFUSED_TRUNCATED`'s). A reader
+/// always reads a detail with its kind (Depak 721).
 pub const DONE_REVOKED: u32 = 0xFFFF_FFFD;
 /// Where a repair keeps the bytes it cut off the log.
 pub const BROKEN_PATH: &str = "/neofs/.system/actions.broken";

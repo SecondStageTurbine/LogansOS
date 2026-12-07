@@ -98,6 +98,21 @@ pub fn plan(id: &GrantId, record: Record, lent: Option<Lent<'_>>) -> Plan {
     }
 }
 
+/// The `OP_PERMISSION` action the log names for a revoke of a grant with
+/// these file rights (`FileRights` bits: read 0x1, write 0x2, readdir 0x8):
+/// the grant's own action, never the cap lent now's (Depak 721 F2). A grant
+/// that can write is a write (3), one that can list a folder a list (2),
+/// any other a read (1).
+pub const fn grant_action(rights: u16) -> u16 {
+    if rights & 0x2 != 0 {
+        3
+    } else if rights & 0x8 != 0 {
+        2
+    } else {
+        1
+    }
+}
+
 /// The answer once the record's rewrite was tried: `Failed` leaves the entry
 /// in the record (the next request is still lent from it), and says so.
 pub const fn after_rewrite(written: bool) -> RevokeResult {
