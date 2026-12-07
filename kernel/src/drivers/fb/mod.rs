@@ -415,7 +415,28 @@ fn draw_mic(s: &FbState, on: bool) -> bool {
             }
         }
     }
-    true
+    // Read it back (Depak, check 1): "shown" means these pixels are in the
+    // framebuffer, not only that a draw was asked for.
+    mic_strip_reads(s, on)
+}
+
+/// Whether every pixel of the strip reads back as drawn `on` (or off).
+#[cfg(feature = "audio-capture")]
+fn mic_strip_reads(s: &FbState, on: bool) -> bool {
+    use crate::drivers::audio::indicator_logic as lamp;
+    let Some((x, y, w, h)) = lamp::strip(s.width, s.height) else {
+        return false;
+    };
+    (0..h).all(|dy| {
+        // SAFETY: as `draw_mic`.
+        let row =
+            unsafe { (s.base.as_ptr() as *const u8).add((y + dy) * s.pitch_bytes) as *const u32 };
+        (0..w).all(|dx| {
+            let want = if on { lamp::pixel(dx, dy) } else { lamp::OFF };
+            // SAFETY: inside the strip, inside the framebuffer.
+            unsafe { core::ptr::read_volatile(row.add(x + dx)) == want }
+        })
+    })
 }
 
 /// Fill the entire framebuffer with a single color.

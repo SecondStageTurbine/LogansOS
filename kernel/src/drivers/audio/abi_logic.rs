@@ -565,6 +565,20 @@ impl<const N: usize> ByteRing<N> {
         n
     }
 
+    /// [`pop_into`](Self::pop_into), then erase the bytes taken from the
+    /// ring (volatile stores), so a sample handed to its reader is no longer
+    /// held here (Depak, check 4).
+    pub fn pop_scrub_into(&mut self, out: &mut [u8]) -> usize {
+        let start = self.head;
+        let n = self.pop_into(out);
+        for k in 0..n {
+            // SAFETY: an in-bounds write to a byte this ring owns.
+            unsafe { core::ptr::write_volatile(&mut self.buf[(start + k) % N.max(1)], 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        n
+    }
+
     /// Discard everything and zero the storage (private PCM is cleared at
     /// STOP and teardown).
     pub fn clear(&mut self) {

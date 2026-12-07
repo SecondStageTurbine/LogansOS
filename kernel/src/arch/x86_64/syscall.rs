@@ -2204,6 +2204,10 @@ fn sys_spawn_impl(
                         });
                     }
                     Some(Handle::File { .. }) => return Err(EPERM),
+                    // OT-126 rung 3 (Depak F5): microphone authority is
+                    // never passed at spawn, by its kind.
+                    #[cfg(feature = "audio-capture")]
+                    Some(h) if process::is_capture_authority(&h) => return Err(EPERM),
                     Some(h) if h.rights().has_meta(meta_rights::GRANT) => {
                         let parent = h.cap_id();
                         let child = h.clone().with_cap(process::alloc_cap_id(), h.rights());
@@ -9483,6 +9487,12 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         Err(e) => return e,
     };
     if !source.rights().has_meta(meta_rights::GRANT) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
+    // OT-126 rung 3 (Depak F5): nor microphone authority, by its kind.
+    #[cfg(feature = "audio-capture")]
+    if process::is_capture_authority(&source) {
         channel.fail_recv_grant(side);
         return EPERM;
     }

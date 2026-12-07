@@ -51939,7 +51939,8 @@ fn audio_capture_open(
 #[cfg(any(
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
-    feature = "neo-test-audio-hda-capture-scrub-kill"
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-console"
 ))]
 fn audio_capture_await_staged(
     obj: &crate::drivers::audio::stream::AudioStream,
@@ -52042,7 +52043,7 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
             report();
             return Err("console_strip_erased_before_capture");
         }
-        let (_proc, _root, _idx, obj) = audio_capture_open("cap-console")?;
+        let (proc, _root, _idx, obj) = audio_capture_open("cap-console")?;
         hda::control(&obj, abi::ACTION_START).map_err(|_| "console_start")?;
         spam();
         let ok = audio_mic_strip_intact();
@@ -52054,8 +52055,45 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         if indicator::is_on() || ordering().is_err() {
             return Err("console_ordering");
         }
+        // Depak check 4: a second reader after the first holder dies never
+        // sees the first holder's samples. Non-zero samples staged, the
+        // holder killed with them unread, then a fresh open.
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "second_start")?;
+        audio_capture_await_staged(&obj)?;
+        drop(obj);
+        if crate::sched::process::terminate(proc.pid) != 0 {
+            return Err("second_kill");
+        }
+        drop(proc);
+        for _ in 0..100 {
+            if !hda::capture_report().open {
+                break;
+            }
+            sleep(1);
+        }
+        let (_drops, _held, dirty) = hda::debug_scrub_counts();
+        if hda::capture_report().open || dirty != 0 {
+            report();
+            return Err("first_holder_not_scrubbed");
+        }
+        let (proc2, _root2, _idx2, obj2) = audio_capture_open("cap-second")?;
+        let mut buf = [0u8; 1920];
+        let got = hda::read(&obj2, 480, &mut buf);
+        let r = report();
+        if hda::debug_staging_is_zero() != Some(true)
+            || !r.ring_zero
+            || matches!(got, Ok(n) if n > 0)
+            || buf.iter().any(|&b| b != 0)
+        {
+            return Err("second_reader_saw_previous_samples");
+        }
+        drop(obj2);
+        let _ = crate::sched::process::terminate(proc2.pid);
+        drop(proc2);
+        hda::debug_fill(false);
         Ok(
-            "audio_capture_console=ran strip=intact_before_and_during_capture writers=console,progress,fill,plot,blit",
+            "audio_capture_console=ran strip=intact_before_and_during_capture writers=console,progress,fill,plot,blit second_reader=clean",
         )
     }
 

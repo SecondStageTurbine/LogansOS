@@ -517,6 +517,12 @@ fn stage_period(ctrl: &Controller, slot: &mut CaptureSlot, p: usize) {
     }
     let pushed = slot.staging.push(&period);
     debug_assert_eq!(pushed, period.len());
+    // The stack copy held the period's samples too (Depak, check 4).
+    for b in period.iter_mut() {
+        // SAFETY: an in-bounds write to a local byte.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 // --- the public calls ------------------------------------------------------------------------
@@ -602,7 +608,7 @@ pub(super) fn read(obj: &AudioStream, frames: u64, out: &mut [u8]) -> Result<u32
         let len = len as usize;
         let CaptureSlot { queue, staging, .. } = slot;
         obj.publish(|| {
-            let got = staging.pop_into(&mut out[..len]);
+            let got = staging.pop_scrub_into(&mut out[..len]);
             debug_assert_eq!(got, len);
             queue.commit_read(n);
         })

@@ -444,6 +444,64 @@ fn no_capture_dma_before_the_indicator_and_no_indicator_off_before_stop() {
 }
 
 #[test]
+fn the_canary_is_laid_before_run_and_read_before_the_zero() {
+    // Depak F4: the canary means something only if it is in the ring at
+    // START and a period is copied out before its slot is zeroed. A removed
+    // fill or a reversed copy and zero fails here.
+    let capture = code(CAPTURE_RS);
+    let locked = body(&capture, "fn control_locked(");
+    let fill = locked
+        .find("write_bytes(pcm.as_mut_ptr(), CANARY, PCM_BYTES)")
+        .expect("canary fill");
+    assert!(locked[..fill].contains("DEBUG_CANARY.load("));
+    assert!(fill < locked.find("bit::SD_CTL_RUN | bit::SD_CTL_DEIE").unwrap());
+    let stage = body(&capture, "fn stage_period(");
+    let copy = stage.find("copy_nonoverlapping(").expect("copy");
+    let zero = stage
+        .find("write_bytes(pcm.as_mut_ptr().add(off), 0")
+        .expect("zero");
+    let check = stage.find("period.contains(&CANARY)").expect("check");
+    let push = stage.find("staging.push(&period)").expect("push");
+    assert!(copy < zero && zero < check && check < push);
+    // ... and the stack copy is erased after it was staged.
+    assert!(push < stage.rfind("write_volatile(b, 0)").expect("scrub"));
+    // A reader's bytes leave the ring as they are read.
+    assert!(capture.contains("staging.pop_scrub_into("));
+    assert!(!capture.contains("staging.pop_into("));
+}
+
+#[test]
+fn microphone_authority_stays_with_the_process_it_was_installed_in() {
+    // Depak F5: the capture root carries no GRANT or DERIVE, and spawn,
+    // grant and derive each refuse the cap and its streams by kind.
+    let process = code(include_str!("../../../kernel/src/sched/process.rs"));
+    let root = body(&process, "pub fn root_audio_capture_cap(");
+    assert!(root.contains("meta_rights::USE | meta_rights::REVOKE,"));
+    assert!(!root.contains("meta_rights::GRANT") && !root.contains("meta_rights::DERIVE"));
+    let kind = body(&process, "pub fn is_capture_authority(");
+    assert!(kind.contains("Handle::AudioCapture { .. } => true"));
+    assert!(kind.contains("stream.is_capture()"));
+    let derive = body(&process, "pub fn derive_handle(");
+    let refused = derive
+        .find("if is_capture_authority(&parent)")
+        .expect("derive refusal");
+    assert!(refused < derive.find("has_meta(meta_rights::DERIVE)").unwrap());
+    let syscall = code(include_str!("../../../kernel/src/arch/x86_64/syscall.rs"));
+    let spawn = body(&syscall, "fn sys_spawn_impl(");
+    let refused = spawn
+        .find("Some(h) if process::is_capture_authority(&h) => return Err(EPERM)")
+        .expect("spawn refusal");
+    assert!(
+        refused
+            < spawn
+                .find("Some(h) if h.rights().has_meta(meta_rights::GRANT)")
+                .unwrap()
+    );
+    let grant = body(&syscall, "fn sys_grant_impl(");
+    assert!(grant.contains("if process::is_capture_authority(&source)"));
+}
+
+#[test]
 fn every_framebuffer_writer_keeps_the_microphone_strip() {
     // Janus F3: while the indicator is on, no framebuffer writer covers its
     // strip. Every function in `fb` that writes pixels through the base

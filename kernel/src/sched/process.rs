@@ -1635,16 +1635,31 @@ pub fn root_audio_playback_cap() -> Handle {
 
 /// OT-126 rung 3: the capture root. Installed only into a neo-test capture
 /// fixture or the bring-up step; never into the product image (main.rs
-/// `compile_error!`).
+/// `compile_error!`). It stays with the process the kernel installed it in
+/// (Depak F5): no GRANT and no DERIVE, so it is never passed at spawn or
+/// over a channel and never duplicated, and its streams inherit the same
+/// meta rights. The kind refusals in spawn, grant and derive hold this
+/// even if the rights here change.
 #[cfg(feature = "audio-capture")]
 pub fn root_audio_capture_cap() -> Handle {
     use crate::drivers::audio::abi_logic::capture_rights;
     Handle::AudioCapture {
         cap_id: alloc_cap_id(),
         rights: CapRights::new(
-            meta_rights::USE | meta_rights::DERIVE | meta_rights::GRANT | meta_rights::REVOKE,
+            meta_rights::USE | meta_rights::REVOKE,
             capture_rights::READ | capture_rights::CONTROL | capture_rights::QUERY,
         ),
+    }
+}
+
+/// OT-126 rung 3 (Depak F5): the capture cap, or a stream opened from it.
+/// Neither is derived, granted or passed at spawn by a process.
+#[cfg(feature = "audio-capture")]
+pub fn is_capture_authority(h: &Handle) -> bool {
+    match h {
+        Handle::AudioCapture { .. } => true,
+        Handle::AudioStream { stream, .. } => stream.is_capture(),
+        _ => false,
     }
 }
 
@@ -3848,6 +3863,12 @@ pub fn derive_handle(pid: ProcessId, h: u32, child_rights: CapRights) -> Result<
         // by its kind, whatever its rights.
         #[cfg(feature = "arthur-store")]
         if matches!(parent, Handle::ArthurStore { .. }) {
+            return Err(EPERM);
+        }
+        // OT-126 rung 3 (Depak F5): microphone authority is never derived
+        // by a process, by its kind, whatever its rights.
+        #[cfg(feature = "audio-capture")]
+        if is_capture_authority(&parent) {
             return Err(EPERM);
         }
         let parent_rights = parent.rights();
