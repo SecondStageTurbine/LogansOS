@@ -393,24 +393,125 @@ fn no_capture_dma_before_the_indicator_and_no_indicator_off_before_stop() {
         .expect("check");
     let run = locked.find(run_write).expect("run");
     assert!(check < run);
-    // Every indicator-off follows a proven stop or happens with no capture
-    // running: in the stop path after RUN read back clear, in the controller
-    // stop only when every engine read back stopped, in the refusal (before
-    // any RUN), in a failed START's program step (stopped), and in
-    // `settle_indicator` (not running).
-    let stop = body(&capture, "fn stop_and_hide(");
-    assert!(stop.find("hw_stop(ctrl, cap)").unwrap() < stop.find("indicator::hide()").unwrap());
+    // The microphone is proven quiet only by hardware (Janus F1): the flag
+    // drops just before the RUN write and rises only after RUN read back
+    // clear and the ring was zeroed. The indicator goes off in exactly one
+    // place, `hide_if_quiet`, which checks that flag; no path hides on a
+    // queue state ("not running" is not "quiet").
+    assert_eq!(capture.matches("indicator::hide()").count(), 1);
+    assert!(body(&capture, "fn hide_if_quiet(").contains("indicator::hide()"));
+    assert!(body(&capture, "fn hide_if_quiet(").contains("if MIC_QUIET.load("));
+    assert_eq!(capture.matches("mark_live();").count(), 1);
+    assert!(locked.find("mark_live()").unwrap() < run);
+    // `mark_quiet` is called only right after a ring zero that followed a
+    // stop read back clear: in `hw_stop`, `hw_stop_keep_staging` and the
+    // controller stop when every engine read back stopped.
+    assert_eq!(capture.matches("mark_quiet();").count(), 3);
+    for f in ["fn hw_stop(", "fn hw_stop_keep_staging("] {
+        let b = body(&capture, f);
+        let ok = b.find("if stopped {").expect(f);
+        assert!(ok < b.find("zero_ring(ctrl);").unwrap(), "{f}");
+        assert!(
+            b.find("zero_ring(ctrl);").unwrap() < b.find("mark_quiet();").unwrap(),
+            "{f}"
+        );
+    }
     let stopped = body(&capture, "pub(super) fn controller_stopped(");
-    assert!(stopped.contains("if engines_stopped {"));
-    assert!(stopped.find("zero_ring(ctrl)").unwrap() < stopped.find("indicator::hide()").unwrap());
+    let ok = stopped
+        .find("if engines_stopped {")
+        .expect("engines_stopped");
+    assert!(ok < stopped.find("zero_ring(ctrl);").unwrap());
+    assert!(stopped.find("zero_ring(ctrl);").unwrap() < stopped.find("mark_quiet();").unwrap());
+    assert!(stopped.find("mark_quiet();").unwrap() < stopped.find("hide_if_quiet()").unwrap());
+    // Staging is scrubbed in the controller stop whatever the engines did
+    // (Janus F2), before the quiet check.
+    assert!(stopped.find("staging.scrub()").unwrap() < ok);
+    // The stop path and the START failure paths hide only through the check.
+    let stop = body(&capture, "fn stop_and_hide(");
+    assert!(stop.find("hw_stop(ctrl, cap)").unwrap() < stop.find("hide_if_quiet()").unwrap());
     let settle = body(&capture, "fn settle_indicator(");
-    assert!(settle.contains("if !running && indicator::is_on()"));
-    assert_eq!(capture.matches("indicator::hide()").count(), 5);
+    assert!(settle.contains("hide_if_quiet()"));
+    assert!(!settle.contains("running"));
     // `hw_stop` clears staging and zeroes the ring only once RUN read back
     // clear.
     let hw = body(&capture, "fn hw_stop(");
-    assert!(hw.find("logic::stream_stop").unwrap() < hw.find("if stopped {").unwrap());
+    assert!(hw.find("capture_stream_stop(").unwrap() < hw.find("if stopped {").unwrap());
     assert!(hw.find("if stopped {").unwrap() < hw.find("zero_ring(ctrl)").unwrap());
+    // ... while staging (private CPU memory) is scrubbed whatever the stop
+    // did, and only with the volatile scrub.
+    assert!(hw.find("staging.scrub()").unwrap() < hw.find("if stopped {").unwrap());
+    assert!(body(&capture, "fn capture_stream_stop(").contains("logic::stream_stop"));
+}
+
+#[test]
+fn every_framebuffer_writer_keeps_the_microphone_strip() {
+    // Janus F3: while the indicator is on, no framebuffer writer covers its
+    // strip. Every function in `fb` that writes pixels through the base
+    // pointer is listed here; a new writer fails this test until it is
+    // classed. The pixel primitives skip the strip; `draw_mic` is the strip
+    // itself; `init` and `show_refusal` run at boot before any capture; the
+    // compositor's `copy_row_px` runs inside `with_present`, whose overlay
+    // redraws the strip after the copy.
+    let fb = code(include_str!("../../../kernel/src/drivers/fb/mod.rs"));
+    let keeps = [
+        "fn fill(&self,",
+        "fn clear_screen(",
+        "pub fn plot(",
+        "pub fn fill_rect(",
+        "fn scroll_up_pixels(",
+        "pub fn blit_rgba(",
+    ];
+    let exempt = [
+        "unsafe fn init(",
+        "unsafe fn show_refusal(",
+        "fn draw_mic(",
+        "unsafe fn fill_row_keep(",
+        "pub fn copy_row_px(",
+    ];
+    let mut writers = Vec::new();
+    let mut current = "";
+    for line in fb.lines() {
+        let t = line.trim_start();
+        if (t.starts_with("fn ")
+            || t.starts_with("pub fn ")
+            || t.starts_with("unsafe fn ")
+            || t.starts_with("pub unsafe fn "))
+            && t.contains('(')
+        {
+            current = t;
+        }
+        let writes = line.contains("as *mut u32") || line.contains("write_volatile");
+        if writes && !writers.contains(&current) {
+            writers.push(current);
+        }
+    }
+    for w in &writers {
+        assert!(
+            keeps.iter().chain(exempt.iter()).any(|k| w.contains(k)),
+            "unclassified framebuffer writer: {w}"
+        );
+    }
+    for k in keeps {
+        let b = body(&fb, k);
+        assert!(
+            b.contains("fill_row_keep(") || b.contains("in_mic_keep(") || b.contains("mic_keep(s)"),
+            "{k} does not keep the strip"
+        );
+        // Every write site in a keeping primitive is the clipped one under
+        // `audio-capture`; the unclipped write is the other build only.
+        let raw = b.matches(".fill(color.0)").count();
+        let off = b
+            .matches("#[cfg(not(feature = \"audio-capture\"))]")
+            .count();
+        assert!(
+            raw <= off,
+            "{k}: an unclipped fill outside the capture-off build"
+        );
+    }
+    let keep = body(&fb, "fn mic_keep(");
+    assert!(keep.contains("indicator::is_on()"));
+    let present = body(&fb, "pub fn with_present<");
+    assert!(present.find("let r = f(").unwrap() < present.find("draw_mic(s, true)").unwrap());
 }
 
 #[test]

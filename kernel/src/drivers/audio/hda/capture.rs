@@ -10,6 +10,17 @@
 //! - quarantine: the indicator goes off only if every engine read back
 //!   stopped (buffers zeroed first); otherwise it stays on.
 //!
+//! **"The microphone is quiet" is a hardware fact with its own proof**
+//! (Janus F1, relay 712): [`MIC_QUIET`] is cleared before RUN is set and set
+//! again only once RUN has read back clear *and* the DMA ring has been
+//! zeroed. It is held apart from the queue's software state (a Failed queue
+//! after a stop timeout is "not running" but not proven quiet). The
+//! indicator goes off only through [`hide_if_quiet`], which reads it.
+//!
+//! **Private staging is scrubbed before every slot is destroyed** (Janus
+//! F2), whatever the hardware stop did: `CaptureSlot`'s `Drop` erases it
+//! with stores the optimiser can't remove ([`abi::ByteRing::scrub`]).
+//!
 //! The device writes the capture ring; the service copies each period the
 //! device has finished (the link position held back by the FIFO size) into
 //! a private staging ring and zeroes it in the DMA ring; `audio_read` copies
@@ -40,6 +51,57 @@ struct CaptureSlot {
     last_tick: u64,
 }
 
+impl Drop for CaptureSlot {
+    /// Private microphone samples never reach the allocator: scrubbed here,
+    /// on every path that destroys a slot (Janus F2).
+    fn drop(&mut self) {
+        #[cfg(feature = "neo-test")]
+        let held = !self.staging.storage_is_zero();
+        self.staging.scrub();
+        #[cfg(feature = "neo-test")]
+        {
+            SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
+            if held {
+                SLOT_DROPS_HELD_DATA.fetch_add(1, Ordering::Relaxed);
+            }
+            if !self.staging.storage_is_zero() {
+                SLOT_DROPS_DIRTY.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// True while the capture engine is proven stopped: RUN read back clear and
+/// the DMA ring zeroed since it last ran. False from just before RUN is set
+/// until that proof. Only this lets the indicator go off.
+static MIC_QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether the capture engine is proven quiet (gate-read).
+#[allow(dead_code)]
+pub fn mic_quiet() -> bool {
+    MIC_QUIET.load(Ordering::Acquire)
+}
+
+/// RUN is about to be set: the microphone is no longer proven quiet.
+fn mark_live() {
+    MIC_QUIET.store(false, Ordering::Release);
+}
+
+/// RUN read back clear and the ring was zeroed just now: quiet is proven.
+fn mark_quiet() {
+    MIC_QUIET.store(true, Ordering::Release);
+}
+
+/// The indicator goes off only on the quiet proof. Without it the indicator
+/// stays on: an unresolved warning, never a guess.
+fn hide_if_quiet() {
+    if MIC_QUIET.load(Ordering::Acquire) {
+        indicator::hide();
+    } else if indicator::is_on() {
+        serial_println!("audio-hda: mic indicator stays on (capture stop not proven)");
+    }
+}
+
 static CAPTURE_STARTS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_PERIODS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_TEARDOWNS: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +117,25 @@ static DEBUG_HIDE_INDICATOR: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "neo-test")]
 static CANARY_LEFT: AtomicU64 = AtomicU64::new(0);
+/// Test seams for the failure-path cells (Janus F1/F2): capture stops that
+/// report failure without touching the hardware, a controller-wide engine
+/// stop that reports failure, and staged periods filled with a non-zero
+/// pattern (QEMU's input is silence). Scrub checks at slot destruction.
+#[cfg(feature = "neo-test")]
+static DEBUG_STOP_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test")]
+static DEBUG_ENGINES_STUCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test")]
+static DEBUG_FILL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test")]
+static FILLED_PERIODS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static SLOT_DROPS_DIRTY: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static SLOT_DROPS_HELD_DATA: AtomicU64 = AtomicU64::new(0);
 
 /// The canary byte a test START writes over the whole ring: a period staged
 /// with it still in place was never written by the device.
@@ -181,26 +262,43 @@ fn program(ctrl: &mut Controller, sd: usize) -> Result<(), Stage> {
 /// read back clear. The indicator is the caller's: off only after this
 /// returned true.
 fn hw_stop(ctrl: &mut Controller, cap: &mut Capture) -> bool {
-    let stopped = logic::stream_stop(&mut RegsOnly(ctrl.regs), cap.sd);
+    let stopped = capture_stream_stop(ctrl, cap.sd);
     ctrl.intctl &= !(1 << cap.sd_index);
     if let Some(words) = codec::amp_verbs(cap.cad, &cap.amps, true) {
         let _ = ctrl.send_all(&words);
     }
+    // Staging is private CPU memory, not a DMA target: it is scrubbed
+    // whatever the stop did (Janus F2).
+    if let Some(slot) = cap.slot.as_mut() {
+        slot.staging.scrub();
+    }
     if stopped {
         indicator::note(event::RUN_CLEAR);
-        if let Some(slot) = cap.slot.as_mut() {
-            slot.staging.clear();
-        }
         zero_ring(ctrl);
+        mark_quiet();
     }
     stopped
+}
+
+/// `stream_stop` for the capture descriptor (RUN cleared and read back),
+/// with the failure-path cells' injected timeouts.
+fn capture_stream_stop(ctrl: &Controller, sd: usize) -> bool {
+    #[cfg(feature = "neo-test")]
+    if DEBUG_STOP_FAILS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        serial_println!("audio-hda: capture stop timeout (injected)");
+        return false;
+    }
+    logic::stream_stop(&mut RegsOnly(ctrl.regs), sd)
 }
 
 /// Stop for good: RUN cleared, muted, zeroed, then the indicator off; a
 /// stream that won't stop quarantines (the indicator stays on).
 fn stop_and_hide(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     if hw_stop(ctrl, cap) {
-        indicator::hide();
+        hide_if_quiet();
         true
     } else {
         if let Some(slot) = cap.slot.as_mut() {
@@ -215,21 +313,30 @@ fn stop_and_hide(ctrl: &mut Controller, cap: &mut Capture) -> bool {
 /// fails; if every engine read back stopped, the buffers are zeroed and the
 /// indicator goes off; otherwise it stays on.
 pub(super) fn controller_stopped(ctrl: &mut Controller, engines_stopped: bool) {
+    // The slot may be detached (`with_cap` holds it while a step runs); then
+    // `with_cap` scrubs it when the step returns.
     if let Some(slot) = ctrl.cap.as_mut().and_then(|c| c.slot.as_mut()) {
         slot.queue.fail();
-        if engines_stopped {
-            slot.staging.clear();
-        }
+        slot.staging.scrub();
     }
     if engines_stopped {
         indicator::note(event::RUN_CLEAR);
         zero_ring(ctrl);
-        if indicator::is_on() {
-            indicator::hide();
-        }
-    } else if indicator::is_on() {
-        serial_println!("audio-hda: mic indicator stays on (capture stop not proven)");
+        mark_quiet();
     }
+    if indicator::is_on() {
+        hide_if_quiet();
+    }
+}
+
+/// The controller-wide engine stop, with the failure-path cells' injected
+/// "an engine would not stop".
+pub(super) fn engines_stuck() -> bool {
+    #[cfg(feature = "neo-test")]
+    if DEBUG_ENGINES_STUCK.load(Ordering::Acquire) {
+        return true;
+    }
+    false
 }
 
 /// Take the capture slot out, run `f`, put it back (failed if the
@@ -244,7 +351,7 @@ fn with_cap<R>(
         && let Some(slot) = cap.slot.as_mut()
     {
         slot.queue.fail();
-        slot.staging.clear();
+        slot.staging.scrub();
     }
     if ctrl.cap.is_none() {
         ctrl.cap = Some(cap);
@@ -259,6 +366,7 @@ fn teardown(ctrl: &mut Controller, cap: &mut Capture) {
         return;
     }
     let stopped = stop_and_hide(ctrl, cap);
+    // Dropping the slot scrubs its staging (`Drop for CaptureSlot`).
     let slot = cap.slot.take();
     CAPTURE_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
     serial_println!(
@@ -360,7 +468,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
 /// the DMA ring; staging (already captured, the reader's) stays readable.
 /// The indicator stays on while the stream is open.
 fn hw_stop_keep_staging(ctrl: &mut Controller, cap: &mut Capture) -> bool {
-    let stopped = logic::stream_stop(&mut RegsOnly(ctrl.regs), cap.sd);
+    let stopped = capture_stream_stop(ctrl, cap.sd);
     ctrl.intctl &= !(1 << cap.sd_index);
     if let Some(words) = codec::amp_verbs(cap.cad, &cap.amps, true) {
         let _ = ctrl.send_all(&words);
@@ -368,6 +476,7 @@ fn hw_stop_keep_staging(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     if stopped {
         indicator::note(event::RUN_CLEAR);
         zero_ring(ctrl);
+        mark_quiet();
     } else if let Some(slot) = cap.slot.as_mut() {
         slot.queue.fail();
     }
@@ -399,6 +508,12 @@ fn stage_period(ctrl: &Controller, slot: &mut CaptureSlot, p: usize) {
     #[cfg(feature = "neo-test")]
     if period.contains(&CANARY) {
         CANARY_LEFT.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "neo-test")]
+    if DEBUG_FILL.load(Ordering::Acquire) {
+        // Stand-in microphone content (QEMU's input is silence).
+        period.fill(0x5a);
+        FILLED_PERIODS.fetch_add(1, Ordering::Relaxed);
     }
     let pushed = slot.staging.push(&period);
     debug_assert_eq!(pushed, period.len());
@@ -515,16 +630,13 @@ pub(super) fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     r
 }
 
-/// A START that failed: the indicator stays on only while capture runs.
+/// A START that failed: the indicator goes off only on the hardware quiet
+/// proof, never because the queue says "not running" (a Failed queue after
+/// a stop timeout is not running and not proven quiet: Janus F1).
 fn settle_indicator() {
-    let guard = CTRL.lock();
-    let running = guard
-        .as_ref()
-        .and_then(|c| c.cap.as_ref())
-        .and_then(|c| c.slot.as_ref())
-        .is_some_and(|s| s.queue.hardware_running());
-    if !running && indicator::is_on() {
-        indicator::hide();
+    let _guard = CTRL.lock();
+    if indicator::is_on() {
+        hide_if_quiet();
     }
 }
 
@@ -546,7 +658,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 INDICATOR_REFUSALS.fetch_add(1, Ordering::Relaxed);
                 indicator::note(event::REFUSED);
                 serial_println!("audio-hda: capture refused: indicator not shown");
-                indicator::hide();
+                hide_if_quiet();
                 return Err(CallError::NoDevice);
             }
             slot.queue.start().map_err(CallError::Abi)?;
@@ -555,7 +667,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 if let Some(slot) = cap.slot.as_mut() {
                     slot.queue.fail();
                 }
-                indicator::hide();
+                hide_if_quiet();
                 return Err(CallError::NoDevice);
             }
             #[cfg(feature = "neo-test")]
@@ -582,6 +694,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 return Err(CallError::NoDevice);
             }
             indicator::note(event::RUN);
+            mark_live();
             regs.w8(cap.sd + reg::SD_CTL0, bit::SD_CTL_RUN | bit::SD_CTL_DEIE);
             CAPTURE_STARTS.fetch_add(1, Ordering::Relaxed);
             serial_println!("audio-hda: capture gen={} running", slot_generation(cap));
@@ -681,4 +794,54 @@ pub fn debug_hide_indicator() {
 #[allow(dead_code)]
 pub fn debug_canary_left() -> u64 {
     CANARY_LEFT.load(Ordering::Relaxed)
+}
+
+/// Failure-path seams (neo-test): the next `n` capture stops report a
+/// timeout without touching the hardware; the controller-wide engine stop
+/// reports an engine that would not stop; staged periods carry a non-zero
+/// pattern.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_stop_fails(n: u32) {
+    DEBUG_STOP_FAILS.store(n, Ordering::Release);
+}
+
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_engines_stuck(on: bool) {
+    DEBUG_ENGINES_STUCK.store(on, Ordering::Release);
+}
+
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_fill(on: bool) {
+    DEBUG_FILL.store(on, Ordering::Release);
+}
+
+/// `(slots dropped, of which held non-zero staging before the scrub, of
+/// which still non-zero after it)`: the backing storage, read volatile.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_scrub_counts() -> (u64, u64, u64) {
+    (
+        SLOT_DROPS.load(Ordering::Relaxed),
+        SLOT_DROPS_HELD_DATA.load(Ordering::Relaxed),
+        SLOT_DROPS_DIRTY.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_filled_periods() -> u64 {
+    FILLED_PERIODS.load(Ordering::Relaxed)
+}
+
+/// The open slot's private staging, read volatile: `Some(true)` when every
+/// byte is zero, `None` with no slot.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_staging_is_zero() -> Option<bool> {
+    let guard = CTRL.lock();
+    let slot = guard.as_ref()?.cap.as_ref()?.slot.as_ref()?;
+    Some(slot.staging.storage_is_zero())
 }

@@ -145,7 +145,10 @@ static IRQ_SDSTS: AtomicU8 = AtomicU8::new(0);
 mod capture;
 #[cfg(all(feature = "audio-capture", feature = "neo-test"))]
 #[allow(unused_imports)]
-pub use capture::{CANARY, debug_canary, debug_canary_left, debug_hide_indicator};
+pub use capture::{
+    CANARY, debug_canary, debug_canary_left, debug_engines_stuck, debug_fill, debug_filled_periods,
+    debug_hide_indicator, debug_scrub_counts, debug_staging_is_zero, debug_stop_fails, mic_quiet,
+};
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed
 pub use capture::{CaptureReport, report as capture_report};
@@ -716,7 +719,17 @@ impl Controller {
         }
         let mut hw = RegsOnly(regs);
         let mut stopped = msi_off;
+        // The capture failure-path cell's engine that will not stop: the
+        // stop is not even attempted, so RUN really stays set.
+        #[cfg(feature = "audio-capture")]
+        let stuck = capture::engines_stuck();
+        #[cfg(not(feature = "audio-capture"))]
+        let stuck = false;
         for index in 0..self.gcap.streams() {
+            if stuck {
+                stopped = false;
+                break;
+            }
             if let Some(sd) = self.gcap.stream_offset(index) {
                 stopped &= logic::stream_stop(&mut hw, sd);
             }
