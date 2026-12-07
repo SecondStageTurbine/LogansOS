@@ -4907,6 +4907,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   - Every mutation entry point and `fsync` load the code with `Acquire` through `is_writable()`. That makes them
     refuse early; it isn't what makes the guarantee hold.
   - The line `persist: volume lost (...)` is printed by the one thread that won the `compare_exchange`, so exactly once.
+- **Source guard (added with OT-101, 2026-12-07).** `tools/neofs-commit-logic-tests`,
+  `every_drain_pass_goes_through_pass_locked`: `drain_pass` has one caller in `cache.rs`, `pass_locked`. OT-101's
+  throttle drain was written before this entry's guard existed and called `drain_pass` directly; its commits applied
+  cleanly on top of R3 and skipped the loss check, with nothing to flag it. **The scenarios below don't cover a
+  throttling writer across a flip**: they build without `neofs-cache-evict`, so dirty throttling is off in them.
 - **Discriminator.** Run on a healthy stick with controlled scheduling, not an unplug, since a removal hides the writes
   the software still attempts. Two scenarios run on 4 CPUs: `usb_persist_flip_race_user` and
   `usb_persist_flip_race_failure`.
