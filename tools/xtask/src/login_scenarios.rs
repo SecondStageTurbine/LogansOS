@@ -67,6 +67,7 @@ pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
 /// OT-133's second half: the mailbox leg five times, Home's resume, his exit.
 pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
 pub const LOGIN_GRANTS_OWED_SCENARIO: &str = "login_grants_owed";
+pub const LOGIN_GRANTS_VIEW_SCENARIO: &str = "login_grants_view";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
@@ -113,6 +114,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | ARTHUR_CONTAINED_SCENARIO
             | ARTHUR_CONTAINED_MAILBOX_SCENARIO
             | LOGIN_GRANTS_OWED_SCENARIO
+            | LOGIN_GRANTS_VIEW_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -588,6 +590,32 @@ const GRANTS_OWED: &[SerialScriptStep] = &[
     ),
 ];
 
+/// `login_grants_view` (OT-127 I1a, the WM half): Arthur, launched from Home.
+/// Super+G opens *What Arthur holds*: empty (Seat L's A0b-2 fills it), the
+/// vault not set up. Down and Backspace act on no row. Esc closes it, and
+/// `ok` typed next reaches Arthur (the route is his again). Super+G opens it
+/// again and Super+L closes it and locks; the password unlocks.
+const GRANTS_VIEW: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=0 whenever=0 vault=not-set-up",
+        &[PAUSE, HMP_DOWN, PAUSE, 0x08],
+    ),
+    step(b"GRANTS revoke none-selected", &[PAUSE, 0x1b]),
+    step(b"GRANTS view closed by=esc", typed!(b'o', b'k')),
+    step(b"DESKTOP arthur line=ok", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=0 whenever=0 vault=not-set-up",
+        &[PAUSE, HMP_SUPER_L],
+    ),
+    step(b"LOCK prompt=password", P1),
+];
+
 /// `login_lock_park` (L2b): Arthur, launched from Home, takes `p`, then
 /// sends a commit whose reply it doesn't receive for 12 s, so the WM is
 /// parked in that send. Super+L, then `x`, both during the park; the lock
@@ -1048,7 +1076,8 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
         | LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO
         | LOGIN_SWITCH_LOCK_SCENARIO
-        | LOGIN_GRANTS_OWED_SCENARIO => {
+        | LOGIN_GRANTS_OWED_SCENARIO
+        | LOGIN_GRANTS_VIEW_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
         SETTINGS_STORE_SCENARIO => {
@@ -1546,6 +1575,7 @@ fn lock(
     let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
     let grants = scenario.name == LOGIN_GRANTS_OWED_SCENARIO;
+    let view = scenario.name == LOGIN_GRANTS_VIEW_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1571,6 +1601,8 @@ fn lock(
             OPEN_WITH_YIELD
         } else if grants {
             GRANTS_OWED
+        } else if view {
+            GRANTS_VIEW
         } else {
             LOCK_IDLE
         }),
@@ -1596,6 +1628,8 @@ fn lock(
         open_with_yield_checks(scenario, &observed)
     } else if grants {
         grants_owed_checks(scenario, &observed)
+    } else if view {
+        grants_view_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2534,6 +2568,45 @@ fn grants_owed_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
     {
         return Err(format!(
             "`{}`: the held Super+G was served before the owed reply began",
+            scenario.name
+        ));
+    }
+    Ok(())
+}
+
+fn grants_view_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "DESKTOP arthur line=hi",
+            "GRANTS served view=pending waited=0",
+            "GRANTS view open lent=0 whenever=0 vault=not-set-up",
+            "GRANTS revoke none-selected",
+            "GRANTS view closed by=esc",
+            "DESKTOP arthur line=ok",
+            "GRANTS view open lent=0 whenever=0 vault=not-set-up",
+            "LOCK locked reason=sak",
+            "GRANTS view closed by=lock",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "Super+G must open the view in the WM's focus, Esc give the route back to Arthur, \
+         and the lock close it",
+    )?;
+    let serial = read_serial(observed)?;
+    // The view is the WM's: nothing typed while it was up reached Arthur.
+    let open = serial
+        .find("GRANTS view open")
+        .ok_or_else(|| format!("`{}`: the view never opened", scenario.name))?;
+    let closed = serial[open..]
+        .find("GRANTS view closed by=esc")
+        .map(|at| open + at)
+        .ok_or_else(|| format!("`{}`: the view never closed by Esc", scenario.name))?;
+    if serial[open..closed].contains("DESKTOP arthur keystroke") {
+        return Err(format!(
+            "`{}`: a key typed with the view up reached Arthur",
             scenario.name
         ));
     }
