@@ -37,7 +37,7 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **692** (683 was withdrawn unused). Outstanding: 686 (#197 park fix, Janus), 687 (#166, Chad),
+**Relays:** next number is **693** (683 was withdrawn unused). Outstanding: 686 (#197 park fix, Janus), 687 (#166, Chad),
 688 (#115, Jarvis, cross-family), 689 + 690 (Seat K's x87 pointer scrub: Atlas on the switch path, Depak on the
 information flow). Returned with a FAIL and sent to the seat: 659 (#158), 684 (#193), 685 (sparse KV).
 
@@ -71,6 +71,12 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
 - *Publish-scan false positive:* USB/spec section numbers (four-part § references) read as IPv4. Check each hit, then land by
   hand: ancestor check, push, comment (GitHub marks the PR merged).
 - *Full-alone PRs need a green full run on their own head before the batch.*
+- *A stall red, not a lost key (Seat L, 12-07):* `login_arthur_permission` failing on `hid-keyboard: report slots
+  exhausted` is the host/guest stall only if all three hold in the failing boot's serial: that failure reason; a
+  `report slots exhausted count=N gap_ticks=G gap_mcycles=M` line with G small and M in the thousands; and the end
+  lines `hid-keyboard: key presses=K`, `input: keys evicted=0`, `XTASK hmp keys_sent=K` with both K equal. Then re-run
+  the failed job once and record it. Sent != decoded or evicted > 0 is a real loss. The check is not weakened while
+  the stall is being diagnosed (Seat L, `diag/tick-stall`).
 - *An hourly check runs in the PM session (J.c., 2026-12-06):* board, idle seats, landing-mode lift condition.
 
 
