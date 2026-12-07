@@ -11,14 +11,22 @@
 #   2. a relay whose RETURN file is on main but whose line has no RETURNED note;
 #   3. a relay number used on more than one line;
 #   4. a RETURNED note whose RETURN file is not on main.
+#   5. for relays numbered 786 or higher: a dispatch path that is neither
+#      the standing file (Plans/DISPATCH-standing-review-relay.md) nor a
+#      dispatch file whose text mentions the relay's number. Relay lines
+#      used to be pointed at an older, unrelated dispatch file; the standing
+#      file replaced that practice at relay 786, and older relays are not
+#      checked. "Mentions" is the number as a whole number anywhere in the
+#      file, so a number inside a longer one (a date, a SHA) does not count.
 #
 # A relay line is one that starts `RELAY <id> |`, `NOTE <id> |` or
 # `WITHDRAWN ... RELAY <id> |`. Its dispatch path is the first `|` field that
 # is a bare `.md` path. Its RETURN file is the path its text names as
 # RETURN `<path>.md` (the word RETURN, then the path in backticks); a RETURN
 # path the line only cites elsewhere, such as an earlier relay's, is not its
-# own. A line with a RETURNED note that names no RETURN file can't be checked
-# for 4 and is not reported.
+# own. A RETURNED note is `**RETURNED` (bold) or `RETURNED <yyyy-mm-dd>`; the
+# bare word in a relay's task text is not one. A line with a RETURNED note
+# that names no RETURN file can't be checked for 4 and is not reported.
 #
 # Read-only, no network: it reads the queue and the list of files from a git
 # ref that is already here. Fetch first if you want it current.
@@ -77,8 +85,34 @@ elif ! git show "${ref}:Plans/RELAY-QUEUE.md" >"$tmp/queue" 2>/dev/null; then
   exit 2
 fi
 
+# 5. Which dispatch files mention which relay numbers, for relays from
+# STANDING_FROM on. awk can't read a file out of a ref, so list here the
+# `id<TAB>path` pairs whose dispatch file (on main) does not mention the id.
+STANDING="Plans/DISPATCH-standing-review-relay.md"
+STANDING_FROM=786
+: >"$tmp/unrelated"
+while IFS=$'\t' read -r id path; do
+  [[ "$path" == "$STANDING" ]] && continue
+  grep -Fxq "$path" "$tmp/files" || continue # not on main: check 1 reports it
+  if ! git show "${ref}:${path}" 2>/dev/null | grep -Eq "(^|[^0-9])${id}([^0-9]|\$)"; then
+    printf '%s\t%s\n' "$id" "$path" >>"$tmp/unrelated"
+  fi
+done < <(awk -v first="$STANDING_FROM" '
+  /^(WITHDRAWN[^|]* )?(RELAY|NOTE) [0-9]+ \|/ {
+    head = $0; sub(/ \|.*/, "", head); id = head; sub(/.* /, "", id)
+    if (id + 0 < first + 0) next
+    fields = split($0, f, /[ \t]*\|[ \t]*/)
+    for (i = 2; i <= fields && i <= 6; i++)
+      if (f[i] ~ /^[A-Za-z0-9_.\/-]+\.md$/) { print id "\t" f[i]; break }
+  }' "$tmp/queue")
+
 status=0
-awk -v from="$from" '
+awk -v from="$from" -v unrelated_file="$tmp/unrelated" '
+  BEGIN {
+    while ((getline line < unrelated_file) > 0) {
+      split(line, u, "\t"); unrelated[u[1] "\t" u[2]] = 1
+    }
+  }
   FNR == NR { on_main[$0] = 1; next }
   !/^(WITHDRAWN[^|]* )?(RELAY|NOTE) [0-9]+ \|/ { next }
   {
@@ -100,6 +134,9 @@ awk -v from="$from" '
       found[id] = found[id] "relay " id ": no dispatch path on its line\n"
     } else if (!(dispatch in on_main)) {
       found[id] = found[id] "relay " id ": dispatch path is not on main: " dispatch "\n"
+    } else if ((id "\t" dispatch) in unrelated) {
+      # 5. Not the standing file, and it does not mention this relay.
+      found[id] = found[id] "relay " id ": dispatch file is not the standing file and does not mention relay " id ": " dispatch "\n"
     }
 
     # Its own RETURN files: RETURN `<path>.md`.
@@ -114,7 +151,7 @@ awk -v from="$from" '
       if (path in on_main) { present++; have = have (have == "" ? "" : ", ") path }
       else missing = missing (missing == "" ? "" : ", ") path
     }
-    returned = ($0 ~ /RETURNED/)
+    returned = ($0 ~ /\*\*RETURNED|RETURNED 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)
     # 2. Banked, but the line does not say so.
     if (present > 0 && !returned)
       found[id] = found[id] "relay " id ": RETURN file is on main but the line has no RETURNED note: " have "\n"
