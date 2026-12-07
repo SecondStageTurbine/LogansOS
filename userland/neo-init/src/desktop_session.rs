@@ -494,23 +494,11 @@ impl Scene {
         // 500 ms (`apps::tick_others`).
         #[cfg(feature = "windows-tick-test")]
         let deadline_ns = deadline_ns.min(monotonic_ns().saturating_add(500_000_000));
-        // A3p: Super+Tab latched this turn queues the next client for the
-        // next turn's `apps::turns`; don't sleep on it. #197 batch red: nor
-        // on a Spine chip click (A2) or a window click (A1b), latched the
-        // same way by the pointer tick just before this park: with the press
-        // and release both read, nothing else would wake the loop to run it.
-        #[cfg(feature = "atrium-apps")]
-        let deadline_ns = if self.next_client.is_some() || self.chip_click.is_some() {
-            0
-        } else {
-            deadline_ns
-        };
-        #[cfg(feature = "atrium-windows")]
-        let deadline_ns = if self.window_click.is_some() {
-            0
-        } else {
-            deadline_ns
-        };
+        // Work the session loop has latched for its next turn (Super+Tab, a
+        // chip or window click) is checked by that loop, before its own park
+        // (`apps::latched`): this park is shared with Home, the Lens view and
+        // the launch-proof wait, which must not spin on a latch it left
+        // (audit H1).
         let rc = libneo::sys_wait_any(&items[..n], deadline_ns);
         // Test only: every park is counted, so `park-latch-test` can show
         // whether Home's loop sleeps or spins.
@@ -2971,6 +2959,13 @@ fn arthur_session_turns(
                 } else {
                     deadline
                 };
+                // A3p, #197: Super+Tab, a Spine chip click (A2) or a window
+                // click (A1b), latched by the pointer tick just before this
+                // park for the next turn's `apps::turns`: don't sleep on it.
+                // With the press and release both read, nothing else would
+                // wake the loop to run it.
+                #[cfg(feature = "atrium-apps")]
+                let deadline = if apps::latched(scene) { 0 } else { deadline };
                 #[cfg(feature = "desktop-park-witness")]
                 let parked_at = {
                     apps::witness_set(&apps);
@@ -3450,6 +3445,8 @@ fn arthur_session_turns(
                 // this Yield (the race the scenario can't time by keys).
                 #[cfg(feature = "park-latch-test")]
                 park_latch_test::latch(scene);
+                #[cfg(feature = "atrium-apps")]
+                apps::drop_latched(scene, b"yield");
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
@@ -3576,6 +3573,8 @@ fn arthur_session_turns(
     // OT-88 A1a: the other clients end with Arthur's session in A1a.
     #[cfg(feature = "atrium-apps")]
     apps::end_all(&mut apps);
+    #[cfg(feature = "atrium-apps")]
+    apps::drop_latched(scene, b"session-end");
     // A1b (review item 5): the session's windows leave the set with it; their
     // places are repainted when Home returns.
     #[cfg(feature = "atrium-windows")]
@@ -4467,6 +4466,31 @@ mod apps {
         arthur_owed()
             || apps.pending.iter().any(Option::is_some)
             || apps.dying.iter().any(Option::is_some)
+    }
+
+    /// Whether the pointer tick has latched work for the next turn: Super+Tab
+    /// (A3p), a Spine chip click (A2) or a window click (A1b).
+    pub fn latched(scene: &Scene) -> bool {
+        let latched = scene.next_client.is_some() || scene.chip_click.is_some();
+        #[cfg(feature = "atrium-windows")]
+        let latched = latched || scene.window_click.is_some();
+        latched
+    }
+
+    /// Audit H1: the session loop hands the screen to Home (Arthur yielded)
+    /// or ends, so the work its pointer tick latched for a next turn is
+    /// dropped. Left set, it would spin Home's park and run on resume.
+    pub fn drop_latched(scene: &mut Scene, why: &[u8]) {
+        let dropped = scene.next_client.take().is_some() | scene.chip_click.take().is_some();
+        #[cfg(feature = "atrium-windows")]
+        let dropped = dropped | scene.window_click.take().is_some();
+        if dropped {
+            Line::new()
+                .s(b"DESKTOP apps latched dropped why=")
+                .s(why)
+                .s(b"\n")
+                .emit();
+        }
     }
 
     /// Whether a reply to Arthur is still owed (his next request waits).
