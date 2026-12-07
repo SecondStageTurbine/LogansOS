@@ -6461,6 +6461,38 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-126 R3, relay 712: Janus F1: every stop fails; the indicator stays on, START again refused.
+        name: "audio_hda_capture_stopfail",
+        feature: "neo-test-audio-hda-capture-stopfail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R3, relay 712: Janus F2: ancestor revoke with non-zero staging and a failed first stop.
+        name: "audio_hda_capture_scrub_revoke",
+        feature: "neo-test-audio-hda-capture-scrub-revoke",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R3, relay 712: Janus F2: killed holder with non-zero staging and a failed first stop.
+        name: "audio_hda_capture_scrub_kill",
+        feature: "neo-test-audio-hda-capture-scrub-kill",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R3, relay 712: Janus F3: every framebuffer writer leaves the mic strip intact.
+        name: "audio_hda_capture_console",
+        feature: "neo-test-audio-hda-capture-console",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-126 rung 3 (plan §7): the bring-up step with its capture legs
         // (tone, quiet) on QEMU: the path only; content is the Lenovo's.
         name: "audio_hda_bringup_capture",
@@ -21273,6 +21305,10 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_capture"
             | "audio_hda_capture_privacy"
             | "audio_hda_bringup_capture"
+            | "audio_hda_capture_stopfail"
+            | "audio_hda_capture_scrub_revoke"
+            | "audio_hda_capture_scrub_kill"
+            | "audio_hda_capture_console"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"

@@ -1120,6 +1120,21 @@ neo-test-audio-hda-capture = ["neo-test", "audio-hda", "vtd", "audio-capture-roo
 # The capture cap alone: START refused while the indicator isn't shown,
 # STOP's discard, and a revoke of the cap above a running stream.
 neo-test-audio-hda-capture-privacy = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+# OT-126 R3, Janus relay 712: the failure paths, kernel-side through the
+# real cap graph. stopfail (F1, and F2 at quarantine): every capture stop
+# and the controller-wide engine stop fail; the indicator must stay on and
+# red, RUN stays set, START again changes nothing, staging is scrubbed.
+neo-test-audio-hda-capture-stopfail = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+# F2: non-zero staging, the first capture stop fails (quarantine's retry
+# succeeds); the cap above the stream is revoked / the holder is killed.
+# The slot must reach destruction with its staging scrubbed (backing storage
+# read volatile).
+neo-test-audio-hda-capture-scrub-revoke = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+neo-test-audio-hda-capture-scrub-kill = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+# F3: with both consoles, console, progress-console, fill and scroll writes
+# while the indicator is on (before any capture, then during capture) must
+# leave every pixel of the strip intact.
+neo-test-audio-hda-capture-console = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "framebuffer-console", "fb-progress-console"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail

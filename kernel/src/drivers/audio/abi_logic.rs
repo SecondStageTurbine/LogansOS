@@ -572,6 +572,28 @@ impl<const N: usize> ByteRing<N> {
         self.head = 0;
         self.len = 0;
     }
+
+    /// [`clear`](Self::clear) with stores the optimiser can't remove, even
+    /// when the ring is freed straight after (OT-126 R3, Janus F2: private
+    /// microphone samples are erased before every staging ring is dropped).
+    pub fn scrub(&mut self) {
+        for b in self.buf.iter_mut() {
+            // SAFETY: an in-bounds write to a byte this ring owns.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.head = 0;
+        self.len = 0;
+    }
+
+    /// Whether every stored byte is zero (read volatile: the gate's look at
+    /// the backing storage itself, not the length).
+    pub fn storage_is_zero(&self) -> bool {
+        self.buf
+            .iter()
+            // SAFETY: an in-bounds read of a byte this ring owns.
+            .all(|b| unsafe { core::ptr::read_volatile(b) } == 0)
+    }
 }
 
 /// Bytes of staging for the supported configuration (four periods).

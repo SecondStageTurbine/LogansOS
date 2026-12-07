@@ -215,6 +215,58 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
     clear_screen(Color::BLACK);
 }
 
+/// OT-126 R3 (Janus F3, relay 712): while the microphone indicator is on, the
+/// kernel owns its strip against every framebuffer writer, not only the
+/// compositor's present. Each pixel primitive below skips the strip's pixels
+/// (`mic_keep`), so no writer — the kernel console, the progress console,
+/// a fill, a scroll, a blit — can cover it. Off, or without `audio-capture`,
+/// nothing is skipped.
+#[cfg(feature = "audio-capture")]
+#[inline]
+fn mic_keep(s: &FbState) -> Option<(usize, usize, usize, usize)> {
+    if crate::drivers::audio::indicator::is_on() {
+        crate::drivers::audio::indicator_logic::strip(s.width, s.height)
+    } else {
+        None
+    }
+}
+
+/// Fill row `yy`, columns `x..x_end` (inside the framebuffer), skipping the
+/// microphone strip's columns on the rows it occupies.
+///
+/// # Safety
+/// `yy < s.height` and `x <= x_end <= s.width`.
+#[cfg(feature = "audio-capture")]
+unsafe fn fill_row_keep(s: &FbState, yy: usize, x: usize, x_end: usize, color: Color) {
+    // SAFETY: the caller keeps the row and columns inside the framebuffer.
+    unsafe {
+        let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
+        if let Some((mx, my, mw, mh)) = mic_keep(s)
+            && yy >= my
+            && yy < my + mh
+            && x < mx + mw
+            && x_end > mx
+        {
+            if x < mx {
+                slice::from_raw_parts_mut(row_ptr.add(x), mx - x).fill(color.0);
+            }
+            let after = mx + mw;
+            if x_end > after {
+                slice::from_raw_parts_mut(row_ptr.add(after), x_end - after).fill(color.0);
+            }
+            return;
+        }
+        slice::from_raw_parts_mut(row_ptr.add(x), x_end - x).fill(color.0);
+    }
+}
+
+/// Whether pixel `(x, y)` is in the microphone strip while it is on.
+#[cfg(feature = "audio-capture")]
+#[inline]
+fn in_mic_keep(keep: Option<(usize, usize, usize, usize)>, x: usize, y: usize) -> bool {
+    keep.is_some_and(|(mx, my, mw, mh)| x >= mx && x < mx + mw && y >= my && y < my + mh)
+}
+
 #[cfg(feature = "fb-progress-console")]
 impl FbState {
     /// Fill a rectangle, clipped to the framebuffer.
@@ -227,9 +279,14 @@ impl FbState {
         // SAFETY: bounds clamped to the framebuffer above.
         unsafe {
             for yy in y..y_end {
-                let row_ptr =
-                    (self.base.as_ptr() as *mut u8).add(yy * self.pitch_bytes) as *mut u32;
-                slice::from_raw_parts_mut(row_ptr.add(x), x_end - x).fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(self, yy, x, x_end, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr =
+                        (self.base.as_ptr() as *mut u8).add(yy * self.pitch_bytes) as *mut u32;
+                    slice::from_raw_parts_mut(row_ptr.add(x), x_end - x).fill(color.0);
+                }
             }
         }
     }
@@ -374,9 +431,14 @@ fn clear_screen(color: Color) {
         // which is at least `s.height * s.width` u32s.
         unsafe {
             for y in 0..s.height {
-                let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
-                let row = slice::from_raw_parts_mut(row_ptr, s.width);
-                row.fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(s, y, 0, s.width, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                    let row = slice::from_raw_parts_mut(row_ptr, s.width);
+                    row.fill(color.0);
+                }
             }
         }
     }
@@ -387,6 +449,10 @@ pub fn plot(x: usize, y: usize, color: Color) {
     take_screen();
     if let Some(s) = FB.lock().as_ref() {
         if x >= s.width || y >= s.height {
+            return;
+        }
+        #[cfg(feature = "audio-capture")]
+        if in_mic_keep(mic_keep(s), x, y) {
             return;
         }
         // SAFETY: bounds checked above.
@@ -409,9 +475,14 @@ pub fn fill_rect(x: usize, y: usize, w: usize, h: usize, color: Color) {
         // SAFETY: bounds clamped above.
         unsafe {
             for yy in y..y_end {
-                let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
-                let row = slice::from_raw_parts_mut(row_ptr.add(x), x_end - x);
-                row.fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(s, yy, x, x_end, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr = (s.base.as_ptr() as *mut u8).add(yy * s.pitch_bytes) as *mut u32;
+                    let row = slice::from_raw_parts_mut(row_ptr.add(x), x_end - x);
+                    row.fill(color.0);
+                }
             }
         }
     }
@@ -427,17 +498,35 @@ fn scroll_up_pixels(rows: usize, color: Color) {
         // SAFETY: both source and destination rows are clamped inside the
         // Limine-provided framebuffer. `copy` handles the overlapping row
         // ranges while scrolling toward lower addresses.
+        #[cfg(feature = "audio-capture")]
+        let keep = mic_keep(s);
         unsafe {
             for y in 0..s.height.saturating_sub(rows) {
                 let dst = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
                 let src =
                     (s.base.as_ptr() as *mut u8).add((y + rows) * s.pitch_bytes) as *const u32;
+                // The microphone strip's rows keep the strip's columns.
+                #[cfg(feature = "audio-capture")]
+                if let Some((mx, my, mw, mh)) = keep
+                    && y >= my
+                    && y < my + mh
+                {
+                    core::ptr::copy(src, dst, mx);
+                    let after = (mx + mw).min(s.width);
+                    core::ptr::copy(src.add(after), dst.add(after), s.width - after);
+                    continue;
+                }
                 core::ptr::copy(src, dst, s.width);
             }
             for y in s.height.saturating_sub(rows)..s.height {
-                let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
-                let row = slice::from_raw_parts_mut(row_ptr, s.width);
-                row.fill(color.0);
+                #[cfg(feature = "audio-capture")]
+                fill_row_keep(s, y, 0, s.width, color);
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    let row_ptr = (s.base.as_ptr() as *mut u8).add(y * s.pitch_bytes) as *mut u32;
+                    let row = slice::from_raw_parts_mut(row_ptr, s.width);
+                    row.fill(color.0);
+                }
             }
         }
     }
@@ -456,6 +545,8 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
     }
 
     if let Some(s) = FB.lock().as_ref() {
+        #[cfg(feature = "audio-capture")]
+        let keep = mic_keep(s);
         // SAFETY: destination coordinates are bounds-checked before every
         // write, and each row pointer is derived from Limine's valid
         // framebuffer base and pitch.
@@ -475,6 +566,10 @@ pub fn blit_rgba(x: usize, y: usize, w: usize, h: usize, rgba: &[u8]) {
                         continue;
                     };
                     if dst_x >= s.width {
+                        continue;
+                    }
+                    #[cfg(feature = "audio-capture")]
+                    if in_mic_keep(keep, dst_x, dst_y) {
                         continue;
                     }
 
