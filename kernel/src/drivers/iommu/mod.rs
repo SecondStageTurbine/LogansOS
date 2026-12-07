@@ -464,9 +464,10 @@ fn invalidate_queued(unit: &mut Unit) -> st::Completion {
     done
 }
 
-/// Test seam (OT-132 `vtd_invalidate_timeout`): fail the next invalidation
-/// on unit `INJECT_UNIT` in round `INJECT_ROUND` (1, 2, or 3 = cleanup) with
-/// `INJECT_KIND` (1 = timeout, 2 = error). Zero disarms.
+/// Test seam (OT-132 `vtd_invalidate_timeout`): fail the invalidations on
+/// unit `INJECT_UNIT` in the rounds whose bit is set in `INJECT_ROUND`
+/// (bit 1, 2, or 3 = cleanup) with `INJECT_KIND` (1 = timeout, 2 = error).
+/// Zero disarms.
 #[cfg(feature = "neo-test")]
 pub static INJECT_ROUND: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 #[cfg(feature = "neo-test")]
@@ -489,7 +490,7 @@ fn invalidate_round(units: &mut [Unit], round: u8) -> Vec<st::Completion> {
             st::Interface::Queued => invalidate_queued(unit),
         };
         #[cfg(feature = "neo-test")]
-        if INJECT_ROUND.load(Ordering::Acquire) == round
+        if INJECT_ROUND.load(Ordering::Acquire) & (1 << round) != 0
             && INJECT_UNIT.load(Ordering::Acquire) as usize == _i
         {
             c = match INJECT_KIND.load(Ordering::Acquire) {
@@ -525,7 +526,13 @@ fn enable_qi(unit: &mut Unit) -> bool {
 /// The failure path (§3): turn translation off on every unit, clear every
 /// protected region, and read each unit back for "proven off".
 fn failure_path(units: &mut [Unit]) -> Vec<st::UnitReadback> {
-    for unit in units.iter_mut() {
+    #[allow(clippy::unused_enumerate_index)]
+    for (_i, unit) in units.iter_mut().enumerate() {
+        // OT-132 gate seam (vtd_remap_failed): unit 0 stays translating.
+        #[cfg(feature = "neo-test-vtd-remap-failed")]
+        if _i == 0 {
+            continue;
+        }
         if unit.gcmd & regs::GCMD_TE != 0 || unit.regs.read32(regs::REG_GSTS) & regs::GSTS_TES != 0
         {
             gcmd_set(unit, regs::GCMD_TE, false);
@@ -771,8 +778,24 @@ pub fn init() -> bool {
         let ecap = unit.read64(regs::REG_ECAP);
         let gsts = unit.read32(regs::REG_GSTS);
         let pmen = unit.read32(REG_PMEN);
+        // OT-132 gate seam (vtd_not_driven): unit 0 loses the 39-bit walk,
+        // so §3.1 aborts before any TE write.
+        #[cfg(feature = "neo-test-vtd-not-driven")]
+        let cap = if i == 0 {
+            cap & !((st::SAGAW_39BIT as u64) << 8)
+        } else {
+            cap
+        };
         let caps = st::UnitCaps { ver, cap, ecap };
         let iface = st::interface(caps).unwrap_or(st::Interface::Register);
+        // OT-132 gate seam: the queued interface on a unit that offers it
+        // (QEMU's reports VER 1.0, so registers would be chosen).
+        #[cfg(feature = "neo-test-vtd-invalidate-timeout-qi")]
+        let iface = if st::ecap_qi(ecap) {
+            st::Interface::Queued
+        } else {
+            iface
+        };
         crate::serial_println!(
             "[ kernel ] vtd: unit {} base={:#x} ver={}.{} cap={:#x} ecap={:#x} gsts={:#x} pmen={:#x} sagaw={:#x} mgaw={} coherent={} qi={} iface={:?}",
             i,
@@ -868,6 +891,12 @@ pub fn init() -> bool {
     // After this point every failure runs the failure path.
     if let (None, Some((_, root_table_phys, _, _))) = (failed, built.as_ref()) {
         failed = enable_all(&mut units, *root_table_phys).err();
+        // OT-132 gate seam (vtd_remap_failed): a late step fails, and the
+        // failure path below can't turn unit 0 off.
+        #[cfg(feature = "neo-test-vtd-remap-failed")]
+        if failed.is_none() {
+            failed = Some(st::Init::StartupFailed(st::Step::Pmr));
+        }
     }
 
     let init = failed.unwrap_or(st::Init::Enabled);

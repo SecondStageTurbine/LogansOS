@@ -8487,6 +8487,89 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-132 §10, the rest of the VT-d-in-images cells: injected
+    // invalidation failures (register and queued), an abort before TE, a unit
+    // left translating, a damaged DMAR (with and without firmware translation
+    // on), a failed USB quiesce (Q4, Q1), an unbound xHCI blocked, a late
+    // re-point refused, and a primed IOTLB entry that must not outlive a
+    // re-point.
+    TestScenario {
+        name: "vtd_invalidate_timeout",
+        feature: "neo-test-vtd-invalidate-timeout",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_invalidate_timeout_qi",
+        feature: "neo-test-vtd-invalidate-timeout-qi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_not_driven",
+        feature: "neo-test-vtd-not-driven",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_remap_failed",
+        feature: "neo-test-vtd-remap-failed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_unreadable_active_storage",
+        feature: "neo-test-vtd-unreadable-active-storage",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_unreadable_units_off",
+        feature: "neo-test-vtd-unreadable-units-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_quiesce_fail_bme",
+        feature: "neo-test-vtd-quiesce-fail-bme",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_quiesce_fail_bar",
+        feature: "neo-test-vtd-quiesce-fail-bar",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_unbound_usb_blocked",
+        feature: "neo-test-vtd-unbound-usb-blocked",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_late_repoint",
+        feature: "neo-test-vtd-late-repoint",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_stale_iotlb",
+        feature: "neo-test-vtd-stale-iotlb",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -8968,6 +9051,28 @@ fn build_kernel_default(options: &BuildOptions) -> Result<(), String> {
 
 /// The product image's kernel features (`iso --with-model`). One list, so
 /// the image and CI's `image-kernel-build` compile the same kernel.
+/// OT-132 §10's gate cells, all on q35 + intel-iommu.
+const OT132_CELLS: &[&str] = &[
+    "vtd_invalidate_timeout",
+    "vtd_invalidate_timeout_qi",
+    "vtd_not_driven",
+    "vtd_remap_failed",
+    "vtd_unreadable_active_storage",
+    "vtd_unreadable_units_off",
+    "vtd_quiesce_fail_bme",
+    "vtd_quiesce_fail_bar",
+    "vtd_unbound_usb_blocked",
+    "vtd_late_repoint",
+    "vtd_stale_iotlb",
+];
+
+/// The OT-132 cells with two xHCIs (04.0 with a stick, 05.0 empty).
+const OT132_TWO_XHCI: &[&str] = &[
+    "vtd_quiesce_fail_bme",
+    "vtd_quiesce_fail_bar",
+    "vtd_unbound_usb_blocked",
+];
+
 const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     "desktop",
     // `atrium-pointer-forward`: the intro's desktop takes the pointer.
@@ -18684,6 +18789,7 @@ fn run_qemu_test_invocation(
         || scenario.name == "usb_ehci_vtd"
         || scenario.name == "usb_ehci_vtd_nofence"
         || scenario.name == "vtd_usb_fence"
+        || OT132_CELLS.contains(&scenario.name)
     {
         qemu.arg("-device")
             .arg("intel-iommu,intremap=off,caching-mode=on");
@@ -18984,6 +19090,8 @@ fn run_qemu_test_invocation(
     if scenario.name == "usb_storage_read"
         || scenario.name == "usb_storage_off"
         || scenario.name == "vtd_usb_fence"
+        || scenario.name == "vtd_not_driven"
+        || scenario.name == "vtd_remap_failed"
     {
         // L3u-2: QEMU's Bulk-Only usb-storage (46f4:0001) on qemu-xhci,
         // holding the FAT32 fixture volume (the same image the phase3_fat32_*
@@ -18993,6 +19101,23 @@ fn run_qemu_test_invocation(
             .join(format!("{}-usbstick.raw", scenario.name));
         let stick = prepare_fat32_storage_disk(&stick)?;
         qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+        qemu.arg("-drive").arg(format!(
+            "if=none,id=usbstick,format=raw,file={}",
+            stick.display()
+        ));
+        qemu.arg("-device")
+            .arg("usb-storage,drive=usbstick,bus=xhci0.0");
+    }
+
+    if OT132_TWO_XHCI.contains(&scenario.name) {
+        // OT-132: two xHCIs at fixed slots: 04.0 with a stick (the one bound)
+        // and 05.0 empty (failed quiesce, or blocked).
+        let stick = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}-usbstick.raw", scenario.name));
+        let stick = prepare_fat32_storage_disk(&stick)?;
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0,addr=04.0");
+        qemu.arg("-device").arg("qemu-xhci,id=xhci1,addr=05.0");
         qemu.arg("-drive").arg(format!(
             "if=none,id=usbstick,format=raw,file={}",
             stick.display()
@@ -20334,6 +20459,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "install_claim_identity"
         || scenario.name == "virtio_blk_io_gate_contention"
         || scenario.name == "vtd_fence"
+        || scenario.name == "vtd_stale_iotlb"
         || scenario.name == "ot90_quiesce"
         || scenario.name == "ot90_quiesce_heap_held"
         || scenario.name == "graphics_vtd_domain"
@@ -20446,7 +20572,7 @@ fn prepare_bare_metal_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>,
         // test fences the NVMe (device4), the AHCI disk (device3) is the
         // evidence log-sink. The NVMe disk is a plain raw (the scenario only
         // reads LBA 0 to provoke the fenced out-of-arena DMA).
-        "vtd_fence" => {
+        "vtd_fence" | "vtd_stale_iotlb" => {
             let device0 =
                 prepare_raw_storage_disk(&output_dir.join(format!("{scenario_name}.device0.raw")))?;
             let device1 =
@@ -21208,6 +21334,7 @@ fn scenario_uses_nvme_disk(scenario_name: &str) -> bool {
     // GRAPHICS domain (the real Gen9 iGPU is bare-metal-only).
     scenario_name.starts_with("phase3_nvme_")
         || scenario_name == "vtd_fence"
+        || scenario_name == "vtd_stale_iotlb"
         || scenario_name == "graphics_vtd_domain"
 }
 

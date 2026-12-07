@@ -171,6 +171,8 @@ pub fn refuses_all_dma() -> Option<&'static str> {
 /// the GOP framebuffer; it needs no storage).
 #[cfg(feature = "vtd")]
 pub fn hold_if_refusing() {
+    #[cfg(feature = "neo-test")]
+    STORAGE_BME_BEFORE_BLOCK.store(storage_bme_now(), Ordering::Release);
     let Some(why) = refuses_all_dma() else {
         return;
     };
@@ -195,4 +197,21 @@ pub fn hold_if_refusing() {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Gate read-back (OT-132): how many AHCI/NVMe functions had bus mastering
+/// on just before block init (firmware may have left it on; a refusing
+/// boot must not add to it).
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub static STORAGE_BME_BEFORE_BLOCK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// AHCI and NVMe functions with bus mastering on, now.
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub fn storage_bme_now() -> usize {
+    crate::drivers::pci::enumerate_all()
+        .into_iter()
+        .filter(|d| d.class_code == 0x01 && (d.subclass == 0x06 || d.subclass == 0x08))
+        .filter(|d| crate::drivers::pci::command(*d) & 0x4 != 0)
+        .count()
 }

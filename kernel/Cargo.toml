@@ -2546,6 +2546,18 @@ neo-test-usb-ehci-vtd-nofence = ["neo-test", "usb-storage", "usb-ehci", "vtd"]
 # OT-132: the xHCI behind an IOMMU we drive: quiesced before VT-d, fenced at
 # bind, a stick read through it; an out-of-arena DMA from it faults.
 neo-test-vtd-usb-fence = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# OT-132 §10: the VT-d-in-images gate cells (design note §10).
+neo-test-vtd-invalidate-timeout = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-invalidate-timeout-qi = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-not-driven = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-remap-failed = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-unreadable-active-storage = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-unreadable-units-off = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-quiesce-fail-bme = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-quiesce-fail-bar = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-unbound-usb-blocked = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-late-repoint = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-stale-iotlb = ["neo-test", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
 neo-test-ot90-s5-exits-qemu = ["neo-test", "power-control"]

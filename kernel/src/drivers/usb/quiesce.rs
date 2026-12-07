@@ -95,6 +95,29 @@ pub fn quiesce_all() {
     if DONE.swap(true, Ordering::AcqRel) {
         return;
     }
+    // OT-132 gate seam (vtd_quiesce_fail_*): the second xHCI (device 5) has
+    // bus mastering on, and its halt (Q4) or its BAR (Q1) fails.
+    #[cfg(any(
+        feature = "neo-test-vtd-quiesce-fail-bme",
+        feature = "neo-test-vtd-quiesce-fail-bar"
+    ))]
+    {
+        INJECT_DEVICE.store(5, Ordering::Release);
+        INJECT_STEP.store(
+            if cfg!(feature = "neo-test-vtd-quiesce-fail-bar") {
+                1
+            } else {
+                4
+            },
+            Ordering::Release,
+        );
+        if let Some(d) = pci::enumerate_all().into_iter().find(|d| d.device == 5) {
+            pci::write_command_dword(
+                d,
+                pci::command(d) | logic::CMD_MEMORY | logic::CMD_BUS_MASTER,
+            );
+        }
+    }
     for dev in pci::enumerate_all() {
         if dev.class_code != CLASS_SERIAL_BUS || dev.subclass != SUBCLASS_USB {
             continue;
