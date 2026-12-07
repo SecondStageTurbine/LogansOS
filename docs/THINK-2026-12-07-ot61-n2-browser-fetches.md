@@ -93,6 +93,75 @@ The browser still holds no dial capability (C2). N2 is the step from "a probe ca
 
   N1's negative legs, the cookie (N-3) and history (N-4), carry over in the page's script.
 
+## 4a. Containment, point by point (added for relay 757; §1-§4 are as reviewed at `01d90f9b`)
+
+**The browser never holds a dial capability.**
+- `spawn_browser` hands the browser exactly three handles:
+  - the session channel's client end;
+  - the derived browser-runtime cap;
+  - the broker channel's browser end.
+- The WM's root `NetDial` is never in a spawn list or a grant call for the browser.
+- The app checks its own handle table before it fetches anything (T2: runtime, two channels, no `NetDial`), and exits
+  with a named code otherwise. The scenario requires that check's `ok` line.
+
+**The broker's capability can't be passed on, on any of the four paths that move a handle.**
+- Each of the four refuses a source without the `GRANT` meta right:
+  - `SYS_GRANT` (`syscall.rs` 9431);
+  - `SYS_TRY_GRANT` (7014);
+  - spawn inheritance, shared by every spawn syscall through `sys_spawn_impl` (2191);
+  - the install every grant ends in (`process.rs` `grant_install`, 4248).
+- The WM derives the broker's cap without `GRANT` (D2 a). The broker then derives its request root without `GRANT`
+  and closes the cap it was given (`fetch-broker/src/main.rs`, `request_root`), and every per-request scope inherits
+  that.
+- None of the four paths refuses `NetDial` *by kind*, as they do the installer, the system store, ArthurStore and so
+  on. So the containment rests on the rights, the general rule. **Question for the reviewer and the PM:** should
+  `NetDial` get by-kind refusals too (a kernel change of its own, outside N2), so a future `GRANT`-bearing dial cap
+  can't leak by mistake? N2 doesn't need it, but it would make the rights mistake impossible rather than unlikely.
+
+**The broker never outlives its browser with a live capability.** `spawn_browser` with `browser-net` works in this
+order:
+1. Derive the broker's dial cap (`D`, no `GRANT`).
+2. Create the broker channel, keeping the WM's copies of both ends. A channel end is closed per handle, so the WM's
+   copies keep the peers' ends open; it never reads or writes them.
+3. Spawn the broker with (`A`, `D`).
+4. Spawn the browser with its three handles.
+
+Each failure has its unwind:
+- **Step 3 fails:** revoke `D`, close both ends, and the launch fails as a spawn error today does (logged `DESKTOP apps
+  browser broker-spawn errno=`). No browser runs without its broker.
+- **Step 4 fails:**
+  - revoke `D` (the broker's scopes go with it, since revoke reaches derived children);
+  - close the WM's channel copies, so the broker's `recv` fails and it exits;
+  - reap the broker, bounded, with a `sys_kill` after the bound;
+  - log each step.
+- **The browser ends** (the client-ended path), with the same three steps as step 4's failure: revoke `D` first, so a
+  broker stuck in a request can dial nothing more, then close the copies, then a bounded reap with a kill after it.
+  The scenario requires the broker's reap line after the browser's.
+
+`D` is revoked before anything else on every path out, so no window exists in which a broker without a browser holds
+a live dial cap.
+
+**The WM stays out of the data path.**
+- The WM creates the broker channel and keeps its copies only for lifetime, as above. It has no code that receives
+  on or sends to them: they live in a `BrokerLink { channel_copies, dial, process }` with no read path, so the claim
+  can be checked by reading that one type.
+- Every FETCH, HEAD, BODY and END goes browser ↔ broker.
+
+**Each test-only part has a guard that keeps it out of a shipped image.**
+- **`browser-net-fixture`, the neo-init feature** that starts the fixture and fixes the URL:
+  - its name ends in `-fixture`, so the product-features guard (`backup/product-userland-feature-guard`) fails any
+    product build that reaches it;
+  - it also gets a `compile_error!` against `product-integration`, like the `lock-switch-test` belt, so any build of
+    neo-init that names both fails.
+- **The fixture start:** code under `browser-net-fixture` only.
+- **The kernel's DNS injection for `phase4.test`:** in `test_harness.rs`, under the scenario's `neo-test-*` feature.
+  `test_harness` compiles only with `neo-test` (`kernel/src/main.rs`), and `product_features_tests` proves no
+  product root reaches a `neo-test*` feature.
+- **The broker's `fixture-loopback` allowance**, which keeps `NON_PUBLIC` for `phase4.test`:
+  - the fetch-broker crate builds it only for the scenarios that stage it;
+  - the product-features guard names it (`TEST_ONLY_BY_NAME`);
+  - image A doesn't build the broker at all.
+
 ## 5. Traps
 
 | Trap | Discriminator |
