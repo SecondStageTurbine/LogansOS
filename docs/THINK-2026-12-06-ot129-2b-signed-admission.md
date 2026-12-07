@@ -184,7 +184,8 @@ the installer's own compiled anchor: it has that one root object and no rotation
 
 #### The cap
 
-A ninth rotation above the base is refused at admission, whichever way the chain got that long:
+A ninth rotation above the base is refused at admission, counting the rotations on the chain and the pending
+ones together, whichever way that number was reached:
 - one update carries more than eight rotations above the base; or
 - rotations accumulate under a slot that is never retired. If a device keeps running slot A and every update
   goes into slot B, A's anchor holds the base while each update may add a rotation; the ninth is refused although
@@ -381,7 +382,10 @@ Three consequences:
 - **An update whose kernel was built against a newer root must carry the rotations that lead to it.** They arrive
   as pending (4.5), so the new kernel finds its anchor on the chain at its first, trial boot. The release tooling
   checks this before it signs: a release whose kernel anchor isn't reached from the previous release's anchor by
-  the rotations it ships is refused on the build host, so a mistake there can't strand devices.
+  the rotations it ships is refused on the build host, so a mistake there is caught before it is signed. That
+  check is a convenience for whoever cuts the release, and "the previous release" is its assumption about what
+  devices run. No device relies on it: admission makes its own check against the device's own chain and base
+  (4.1), and the base rule holds whatever the build host assumed.
 - **A newer kernel never lowers a floor.** The floors are read from the record in every row above where the record
   is readable.
 - **What this rule does not do, stated plainly.** Whoever holds the release key can sign a kernel that doesn't run
@@ -719,6 +723,13 @@ reviewer's sequence as a test (`base_does_not_rise_above_the_slot_being_placed`)
 write's check that the anchor equals the one recorded at `placing`. 2b.3: the first record's fields, a boot of a
 fresh install with the hash present, a negative with the hash changed, and a power cut before the first record
 that must not boot the installed kernel.
+
+**Two more edits, from reading 4.2 to 4.6 in full after the commit above.** I had told the PM I had read the
+section end to end when I had only searched it for leftover phrases; I then read it, and changed two sentences:
+the cap counts chain and pending rotations together (it did not say), and 4.6's note on the build host's forward
+check now says the device does not rely on it (the reviewer had pointed out that it could be read against the
+wrong release; with the base rule in 4.1 it no longer carries any weight on the device). I found nothing else that
+disagrees with 4.1.
 
 **Not established.** Whether the installer's present write order already makes the target bootable last. Whether
 eight rotations is enough.
