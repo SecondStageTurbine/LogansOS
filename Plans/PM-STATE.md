@@ -37,8 +37,27 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **689** (683 was withdrawn unused). Outstanding: 686 (#197 park fix, Janus), 687 (#166, Chad),
-688 (#115, Jarvis, cross-family). Returned with a FAIL and sent to the seat: 659 (#158), 684 (#193), 685 (sparse KV).
+**Relays:** next number is **691** (683 was withdrawn unused). Outstanding: 686 (#197 park fix, Janus), 687 (#166, Chad),
+688 (#115, Jarvis, cross-family), 689 + 690 (Seat K's x87 pointer scrub: Atlas on the switch path, Depak on the
+information flow). Returned with a FAIL and sent to the seat: 659 (#158), 684 (#193), 685 (sparse KV).
+
+**Audit 2026-12-07 00:30 UTC (J.c. asked for a full one). Checked: every relay line, every open PR's last comment and
+checks, every claude/* branch against main, the ten seats, the scheduled tasks, 24 h of CI runs, this file.**
+- Landed since the snapshot: #173 (`73331d651`, docs). #197's fix `e7dc39ec7` is green (run 47714887162); it lands
+  when relay 686 passes. #158 has a new head `d664cb976` (Seat P's item-3 fix; PR run going).
+- #193's Test-weakening guard is red (2 unexplained): Seat P adds a `Weakened:` heading with its relay-684 fix.
+- #115: read `claude/ot101-entries-lock-rebased` @ `bc20a33d8`, not the PR's stale head (its old run is red). The
+  full-alone run goes after relay 688 clears. Seat Q is adding the missing throttle-across-a-flip scenario.
+- Seat Q opened #198/#199 on the PM's wrong message and closed them on the correction; nothing ran to completion.
+- Pushing to `claude/ot61-**` starts the 8-job closure build: Seat D holds work on `backup/ot61-*` names instead.
+- 56 `claude/*` branches older than 11-29 carry commits not on main with no PR (the seats that stopped 11-13).
+  Seat D is triaging them into `Plans/AUDIT-2026-12-07-old-branches.md` (branch `backup/audit-old-branches`).
+- The repo has 763 branches. For J.c. to delete when convenient (seats and the PM get 403): the five ot61 ones
+  already listed, `claude/seatd-n1-fetch-backup`, `claude/seatd-s3b-r2-backup`, `claude/seatd-s4a-r2-backup`, the
+  audio `-onmain` and `-d99720b` copies once Seat O confirms, and whatever the triage marks SCRATCH.
+- No scheduled full CI exists on this repo (only the daily preview image). Full tier runs at every landing, so main
+  is exercised at each landing but not between them.
+- Relay annotations before 414 were never written (old convention); only 414 onward are meaningful to grep.
 
 **Lessons from 12-06 (standing):**
 - *Every relay names a RETURN file that doesn't exist on main.* Relay 659 reused relay 564's file name, so
