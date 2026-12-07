@@ -817,6 +817,11 @@ extern "C" fn _kernel_start() -> ! {
     // itself at bind. Gated by `vtd` (off: today's order, none of this).
     #[cfg(all(feature = "vtd", feature = "usb-host"))]
     drivers::usb::quiesce::quiesce_all();
+    // Design §4.1 (relay 760 F6): EHCI and its companions are never driven
+    // on a boot where VT-d is being enabled; bus mastering off before VT-d's
+    // first write, whether or not the EHCI driver is built.
+    #[cfg(feature = "vtd")]
+    drivers::iommu::withhold_ehci();
     #[cfg(feature = "vtd")]
     {
         drivers::iommu::set_usable_memory(
@@ -835,6 +840,7 @@ extern "C" fn _kernel_start() -> ! {
             drivers::iommu::set_framebuffer(start, start + fb.pitch * fb.height);
         }
         drivers::iommu::init();
+        drivers::iommu::block_withheld_ehci();
     }
 
     // Real AHCI/NVMe controllers can raise MSI/MSI-X as soon as the block
@@ -894,11 +900,6 @@ extern "C" fn _kernel_start() -> ! {
             .map(|r| r.address as u64)
             .unwrap_or(0),
     );
-
-    // Trap E11: EHCI controllers deferred by `usb::init` on a remapping
-    // machine are fenced and brought up here, once VT-d is up.
-    #[cfg(all(feature = "vtd", feature = "usb-ehci"))]
-    drivers::usb::ehci::init_after_iommu();
 
     // The RTL8125 (rung 1): after VT-d, so its DMA-containment decision sees
     // whether the device can be fenced; with no supported IOMMU it binds,

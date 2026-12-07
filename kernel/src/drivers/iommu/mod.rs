@@ -1091,7 +1091,10 @@ pub fn init() -> bool {
         let pmen = unit.read32(REG_PMEN);
         // OT-132 gate seam (vtd_not_driven): unit 0 loses the 39-bit walk,
         // so §3.1 aborts before any TE write.
-        #[cfg(feature = "neo-test-vtd-not-driven")]
+        #[cfg(any(
+            feature = "neo-test-vtd-not-driven",
+            feature = "neo-test-usb-ehci-vtd-fallback"
+        ))]
         let cap = if i == 0 {
             cap & !((st::SAGAW_39BIT as u64) << 8)
         } else {
@@ -1485,10 +1488,12 @@ fn policy(dev: &pci::Device, seen: PolicySeen, bme: bool) -> &'static str {
         );
         #[cfg(not(feature = "usb-host"))]
         let quiesce_failed = false;
+        let withheld = withheld((dev.bus, dev.device, dev.function));
         let observed = Observed {
             class,
             driver_built,
             quiesce_failed,
+            withheld,
             seen,
             bme,
         };
@@ -1579,8 +1584,7 @@ pub fn enabled() -> bool {
 /// Whether bus mastering may be granted to `sid` (OT-132 §4.3): not after a
 /// re-point whose cleanup round didn't complete.
 pub fn grant_allowed(sid: u16) -> bool {
-    STATE
-        .lock()
+    lock_state()
         .as_ref()
         .is_some_and(|s| !s.unconfirmed.contains(sid))
 }
@@ -1589,8 +1593,7 @@ pub fn grant_allowed(sid: u16) -> bool {
 /// translation is on (nothing to be stale), or it's on and `sid` isn't marked
 /// `vtd-unconfirmed` (relay 706 F1).
 pub fn grant_allowed_or_untranslated(sid: u16) -> bool {
-    STATE
-        .lock()
+    lock_state()
         .as_ref()
         .is_none_or(|s| !s.unconfirmed.contains(sid))
 }
@@ -2154,11 +2157,18 @@ pub fn fault_hold() {
 /// K4 (`STATE` is a lock a parked CPU could hold).
 #[cfg(feature = "power-quiesce")]
 pub fn shutdown_plan() -> alloc::vec::Vec<(regs::RemapRegs, u32)> {
-    STATE
-        .lock()
-        .as_ref()
-        .map(|state| state.units.iter().map(|u| (u.regs, u.gcmd)).collect())
-        .unwrap_or_default()
+    // Relay 760 F9: copied into a fixed array under the lock, the Vec built
+    // after it (init refuses more than MAX_UNITS units).
+    let mut fixed: [Option<(regs::RemapRegs, u32)>; MAX_UNITS] = core::array::from_fn(|_| None);
+    {
+        let guard = lock_state();
+        if let Some(state) = guard.as_ref() {
+            for (slot, u) in fixed.iter_mut().zip(state.units.iter()) {
+                *slot = Some((u.regs, u.gcmd));
+            }
+        }
+    }
+    fixed.into_iter().flatten().collect()
 }
 
 /// OT-90 P3b-2 (K6), last: clear Translation Enable on each unit of the
@@ -2219,4 +2229,115 @@ pub fn reset_fault_counters() {
 /// Whether a DMAR table was found (VT-d exposed by the platform).
 pub fn available() -> bool {
     crate::acpi::dmar_available()
+}
+
+// --- EHCI and its companions on a VT-d boot (design §4.1, relay 760 F6) ----------
+
+/// A function's bus, device and function numbers.
+pub type Bdf = (u8, u8, u8);
+
+/// The functions withheld: (bdf, bus mastering read back off, recorded
+/// before VT-d's first write).
+static WITHHELD: spin::Mutex<Vec<(Bdf, bool, bool)>> = spin::Mutex::new(Vec::new());
+/// VT-d is being enabled on this boot, so EHCI is never driven.
+static EHCI_WITHHELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// EHCI (0x20) and the UHCI/OHCI companions (0x00/0x10) we never drive
+/// behind VT-d.
+const fn withheld_prog_if(prog_if: u8) -> bool {
+    matches!(prog_if, 0x00 | 0x10 | 0x20)
+}
+
+/// Design §4.1 (relay 760 F6): on a boot where VT-d is being enabled, every
+/// EHCI and UHCI/OHCI function gets bus mastering cleared, as a COMMAND
+/// dword with a zero STATUS half (trap R14), and read back, before VT-d's
+/// first write. Config space only: no BAR, no handoff, no halt. It doesn't
+/// depend on the EHCI driver being built. The driver then never binds on
+/// this boot, on any policy branch ([`ehci_withheld`]).
+pub fn withhold_ehci() {
+    #[cfg(feature = "dma-isolation")]
+    let attempting = crate::drivers::dma_isolation::state()
+        == crate::drivers::dma_isolation_logic::Isolation::Remapping;
+    #[cfg(not(feature = "dma-isolation"))]
+    let attempting = true;
+    if !attempting {
+        return;
+    }
+    EHCI_WITHHELD.store(true, Ordering::Release);
+    // Gate seam (the EHCI cells): firmware left bus mastering on.
+    #[cfg(any(
+        feature = "neo-test-usb-ehci-vtd",
+        feature = "neo-test-usb-ehci-vtd-five",
+        feature = "neo-test-usb-ehci-vtd-fallback",
+        feature = "neo-test-vtd-ehci-no-driver"
+    ))]
+    for d in pci::enumerate_all() {
+        if d.class_code == 0x0c && d.subclass == 0x03 && withheld_prog_if(d.prog_if) {
+            pci::write_command_dword(d, pci::command(d) | 0x2 | 0x4);
+        }
+    }
+    let before_vtd = outcome().is_none();
+    for d in pci::enumerate_all() {
+        if d.class_code != 0x0c || d.subclass != 0x03 || !withheld_prog_if(d.prog_if) {
+            continue;
+        }
+        let command = pci::command(d);
+        if command & 0x4 != 0 {
+            pci::write_command_dword(d, command & !0x4);
+        }
+        let now = pci::command(d);
+        let off = now != 0xffff && now & 0x4 == 0;
+        WITHHELD
+            .lock()
+            .push(((d.bus, d.device, d.function), off, before_vtd));
+    }
+}
+
+/// After `iommu::init`: each withheld function goes into the blocked domain
+/// where the §6 table blocks an unbound USB controller (on `Remapping`),
+/// and the boot prints one line per function.
+pub fn block_withheld_ehci() {
+    let withheld: Vec<(Bdf, bool, bool)> = WITHHELD.lock().clone();
+    #[cfg(feature = "dma-isolation")]
+    let blocking = {
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        action(crate::drivers::dma_isolation::state(), Class::UsbWithheld) == Action::Blocked
+    };
+    #[cfg(not(feature = "dma-isolation"))]
+    let blocking = enabled();
+    for ((b, d, f), off, _) in withheld {
+        let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
+        let blocked = blocking && block_source_id(sid);
+        crate::serial_println!(
+            "[ kernel ] usb: {:02x}:{:02x}.{} not driven while VT-d is enabled: bme={} domain={}{}",
+            b,
+            d,
+            f,
+            if off { "0" } else { "UNCONTAINED" },
+            domain_name(context_domain(sid)),
+            if blocking && !blocked {
+                " isolation: partial (not blocked)"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+/// Whether this boot withheld EHCI (VT-d is being enabled): the EHCI driver
+/// never binds.
+pub fn ehci_withheld() -> bool {
+    EHCI_WITHHELD.load(Ordering::Acquire)
+}
+
+/// Whether `bdf` is a withheld EHCI/UHCI/OHCI function (the census).
+pub fn withheld(bdf: Bdf) -> bool {
+    WITHHELD.lock().iter().any(|(b, _, _)| *b == bdf)
+}
+
+/// Gate read-back: every withheld function (bdf, bus mastering read back
+/// off, before VT-d's first write).
+#[cfg(feature = "neo-test")]
+pub fn withheld_list() -> Vec<(Bdf, bool, bool)> {
+    WITHHELD.lock().clone()
 }

@@ -9,9 +9,10 @@
 //! identity domain for it.
 //!
 //! - **xHCI** (prog-if 0x30): Q1-Q5 here.
-//! - **EHCI** (0x20): Seat K's OT-123 E11 path already clears its bus
-//!   mastering (and its companions') before VT-d and brings it up behind
-//!   the fence afterwards; it is not quiesced twice.
+//! - **EHCI** (0x20) and **UHCI/OHCI** (0x00/0x10): on a boot where VT-d is
+//!   being enabled they are never driven (`iommu::withhold_ehci`, design
+//!   §4.1, relay 760 F6): bus mastering cleared in config space before
+//!   VT-d's first write, the blocked domain after it.
 //! - **USB4** (0x40) and anything else: skipped, with a line.
 //!
 //! A step that fails still runs Q5 (config space only). The outcome of
@@ -131,7 +132,7 @@ pub fn quiesce_all() {
             }
             Kind::Ehci => {
                 crate::serial_println!(
-                    "[ kernel ] quiesce: ehci {:02x}:{:02x}.{} by OT-123 E11 (bus mastering first), below",
+                    "[ kernel ] quiesce: ehci {:02x}:{:02x}.{} withheld while VT-d is enabled (bus mastering cleared by withhold_ehci)",
                     bdf.0,
                     bdf.1,
                     bdf.2
@@ -156,20 +157,6 @@ pub fn quiesce_all() {
             }
         }
     }
-    // Relay 706 F6: EHCI's E11 quiesce runs here, before VT-d, not from
-    // `usb::init` after it. Gate seam (usb_ehci_vtd_five): firmware left
-    // bus mastering on every EHCI.
-    #[cfg(feature = "neo-test-usb-ehci-vtd-five")]
-    for d in pci::enumerate_all() {
-        if d.class_code == CLASS_SERIAL_BUS && d.subclass == SUBCLASS_USB && d.prog_if == 0x20 {
-            pci::write_command_dword(
-                d,
-                pci::command(d) | logic::CMD_MEMORY | logic::CMD_BUS_MASTER,
-            );
-        }
-    }
-    #[cfg(feature = "usb-ehci")]
-    super::ehci::defer_early();
     let partial: Vec<_> = OUTCOMES
         .lock()
         .iter()

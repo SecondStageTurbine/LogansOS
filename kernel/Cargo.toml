@@ -2539,17 +2539,20 @@ neo-test-dma-isolation-ivrs = ["neo-test", "dma-isolation", "fb-progress-console
 # IOMMU this kernel doesn't drive (QEMU's intel-iommu, vtd not built) runs in
 # the fenced arena under the plain notice.
 neo-test-usb-ehci-iommu = ["neo-test", "usb-ehci"]
-# OT-123 E11 (docs/THINK-2026-12-06-ehci-e11-remapping.md): EHCI on a machine
-# whose IOMMU we drive. Deferred at usb::init with bus mastering cleared, its
-# companions quiesced, fenced after VT-d, then brought up; the (c2) leg points
-# its async schedule outside the arena and expects a fault from its sid. The
-# _nofence twin skips the fence call and expects no fault (negative control).
+# OT-132 §4.1 (relay 760 F6; it retires OT-123 E11's deferred bind behind
+# VT-d): EHCI and its UHCI companions on a machine whose IOMMU we drive are
+# never driven; bus mastering off before VT-d, the blocked domain after it.
 neo-test-usb-ehci-vtd = ["neo-test", "usb-storage", "usb-ehci", "vtd"]
-neo-test-usb-ehci-vtd-nofence = ["neo-test", "usb-storage", "usb-ehci", "vtd"]
 # Relay 724 F6: five EHCIs (one past the driver's cap), bus mastering on:
 # every one quiesced (bus mastering off, halted) before VT-d, the fifth
 # blocked after it.
 neo-test-usb-ehci-vtd-five = ["neo-test", "usb-ehci", "vtd"]
+# Relay 760 F6: VT-d attempted but not driven (the not-driven seam): EHCI
+# is still never driven, bus mastering stays 0.
+neo-test-usb-ehci-vtd-fallback = ["neo-test", "usb-ehci", "vtd", "dma-isolation"]
+# Relay 760 F6: an EHCI on a vtd kernel without the EHCI driver: bus
+# mastering cleared before VT-d and blocked after, all the same.
+neo-test-vtd-ehci-no-driver = ["neo-test", "vtd", "dma-isolation", "usb-host"]
 # OT-132: the xHCI behind an IOMMU we drive: quiesced before VT-d, fenced at
 # bind, a stick read through it; an out-of-arena DMA from it faults.
 neo-test-vtd-usb-fence = ["neo-test", "usb-storage", "vtd", "dma-isolation"]

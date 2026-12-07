@@ -104,9 +104,13 @@ def elf(path):
                     relocs[r_off] = r_add & 0xffffffffffffffff
     return secs, relocs
 
-def location_only(da, db, vma, rodata, rodata_vma, relocs):
+def location_only(da, db, vma, rodata, rodata_vma, relocs, relocs_b=None):
     """Every differing 4-byte word of .data is a panic Location's line or
-    column; returns (ok, records, first bad offset)."""
+    column, with each side's file pointer resolved through its own
+    relocations and equal (relay 760 F10); returns (ok, records, first bad
+    offset)."""
+    if relocs_b is None:
+        relocs_b = relocs
     if len(da) != len(db):
         return False, 0, -1
     words = sorted({o & ~3 for o in range(len(da)) if da[o] != db[o]})
@@ -117,6 +121,9 @@ def location_only(da, db, vma, rodata, rodata_vma, relocs):
             if r < 0 or r % 8 or r + 24 > len(da):
                 continue
             ptr = struct.unpack_from('<Q', da, r)[0] or relocs.get(vma + r, 0)
+            ptr_b = struct.unpack_from('<Q', db, r)[0] or relocs_b.get(vma + r, 0)
+            if ptr != ptr_b:
+                continue
             ln = struct.unpack_from('<Q', da, r + 8)[0]
             if not (rodata_vma <= ptr and ptr + ln <= rodata_vma + len(rodata) and 0 < ln < 1024):
                 continue
@@ -147,6 +154,13 @@ assert not location_only(struct.pack('<I', 1), struct.pack('<I', 2), 0x2000, _ro
 _hi = 0xffffffff80001000
 assert location_only(struct.pack('<QQII', 0, len(_ro), 10, 5), struct.pack('<QQII', 0, len(_ro), 11, 5),
                      0xffffffff80002000, _ro, _hi, {0xffffffff80002000: _hi})[0]
+# Relay 760 F10: a relocated file pointer retargeted (a.rs -> b.rs) along
+# with a line change is not a line move.
+_ro2 = b'src/a.rssrc/b.rs'
+_z10 = struct.pack('<QQII', 0, 8, 10, 5)
+_z12 = struct.pack('<QQII', 0, 8, 12, 5)
+assert not location_only(_z10, _z12, 0xffffffff80002000, _ro2, _hi,
+                         {0xffffffff80002000: _hi}, {0xffffffff80002000: _hi + 8})[0]
 # A changed file pointer is not a line move.
 assert not location_only(_loc, struct.pack('<QQII', 0x1001, 7, 10, 5), 0x2000, _ro, 0x1000, {})[0]
 
@@ -159,11 +173,15 @@ for name in ['.text', '.rodata', '.requests']:
     print(f'{name}: base={len(a)} head={len(b)} sha256={hashlib.sha256(b).hexdigest()} '
           + ('identical' if same else 'DIFFERS'))
 sa, ra = elf(base)
-sb, _ = elf(head)
+sb, rb = elf(head)
+# Relay 760 F10: the relocations themselves must be the same.
+same_relocs = ra == rb
+print('relocations: base={} head={} {}'.format(len(ra), len(rb), 'identical' if same_relocs else 'DIFFER'))
+ok &= same_relocs
 dvma, da = sa['.data']
 _, db = sb['.data']
 rvma, rodata = sa['.rodata']
-loc_ok, records, bad = location_only(da, db, dvma, rodata, rvma, ra)
+loc_ok, records, bad = location_only(da, db, dvma, rodata, rvma, ra, rb)
 diff = sum(x != y for x, y in zip(da, db)) + abs(len(da) - len(db))
 if loc_ok:
     print(f'.data: base={len(da)} head={len(db)} differing bytes={diff}, all inside {records} panic Location line/column fields')

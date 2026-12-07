@@ -8459,10 +8459,10 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
-    // OT-123 E11: EHCI behind an IOMMU this kernel drives (vtd): deferred
-    // with bus mastering cleared, companions quiesced, fenced after VT-d,
-    // then driven; out-of-arena DMA from it faults. The _nofence twin skips
-    // the fence call and must see no fault (the negative control).
+    // OT-132 §4.1 (relay 760 F6): EHCI and its companions behind an IOMMU
+    // this kernel drives are never driven: bus mastering off before VT-d,
+    // blocked after. (OT-123 E11's deferred bind and its _nofence negative
+    // control are retired with it.)
     TestScenario {
         name: "usb_ehci_vtd",
         feature: "neo-test-usb-ehci-vtd",
@@ -8471,16 +8471,22 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
-        name: "usb_ehci_vtd_nofence",
-        feature: "neo-test-usb-ehci-vtd-nofence",
+        name: "usb_ehci_vtd_five",
+        feature: "neo-test-usb-ehci-vtd-five",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
     },
-    // Relay 724 F6: five EHCIs, every one quiesced before VT-d.
     TestScenario {
-        name: "usb_ehci_vtd_five",
-        feature: "neo-test-usb-ehci-vtd-five",
+        name: "usb_ehci_vtd_fallback",
+        feature: "neo-test-usb-ehci-vtd-fallback",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_ehci_no_driver",
+        feature: "neo-test-vtd-ehci-no-driver",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -18978,8 +18984,9 @@ fn run_qemu_test_invocation(
         || scenario.name == "rtl8125_vtd"
         || audio_hda_scenario_uses_iommu(scenario.name)
         || scenario.name == "usb_ehci_vtd"
-        || scenario.name == "usb_ehci_vtd_nofence"
         || scenario.name == "usb_ehci_vtd_five"
+        || scenario.name == "usb_ehci_vtd_fallback"
+        || scenario.name == "vtd_ehci_no_driver"
         || scenario.name == "vtd_usb_fence"
         || OT132_CELLS.contains(&scenario.name)
     {
@@ -19336,13 +19343,16 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
+    if scenario.name == "vtd_ehci_no_driver" {
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+    }
     if scenario.name == "usb_ehci_vtd_five" {
         // Relay 724 F6: one past the EHCI driver's cap of four.
         for i in 0..5 {
             qemu.arg("-device").arg(format!("usb-ehci,id=ehcif{i}"));
         }
     }
-    if scenario.name == "usb_ehci_vtd" || scenario.name == "usb_ehci_vtd_nofence" {
+    if scenario.name == "usb_ehci_vtd" || scenario.name == "usb_ehci_vtd_fallback" {
         // OT-123 E11: the ich9 shape, an EHCI at 00:1d.7 with three UHCI
         // companions at 00:1d.0-2 (trap E13), the stick on the EHCI.
         let stick = workspace_root()

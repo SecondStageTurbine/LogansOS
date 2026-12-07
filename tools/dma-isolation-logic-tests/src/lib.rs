@@ -38,6 +38,8 @@ mod policy {
             Class::UsbQuiesceFailed,
             [QuiesceFailed, QuiesceFailed, QuiesceFailed],
         ),
+        // Relay 760 F6: EHCI/UHCI/OHCI on a boot where VT-d is enabled.
+        (Class::UsbWithheld, [Blocked, BmeOff, BmeOff]),
         (Class::Usb4, [AsFirmware, AsFirmware, AsFirmware]),
         (Class::Rtl8125 { opt_in: false }, [Fence, Refuse, Refuse]),
         (Class::Rtl8125 { opt_in: true }, [Fence, ArenaOnly, Refuse]),
@@ -116,6 +118,7 @@ mod policy {
             QuiesceFailed,
             Graphics,
             Uncontained,
+            BmeOff,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(a.line().starts_with("dma="), "{a:?}");
@@ -181,6 +184,7 @@ mod policy {
             class,
             driver_built,
             quiesce_failed: false,
+            withheld: false,
             seen,
             bme,
         }
@@ -234,6 +238,32 @@ mod policy {
             let display = seen(Some(Class::Display), true, Seen::Untranslated, true);
             assert_eq!(census_policy(state, display), Some(AsFirmware));
         }
+        // Relay 760 F6: a withheld EHCI blocked on Remapping; where the
+        // re-point didn't hold, or no unit translates, only "bus mastering
+        // off"; with it stuck on, UNCONTAINED.
+        let ehci = Observed {
+            withheld: true,
+            ..seen(Some(Class::UsbBound), true, Seen::Blocked, false)
+        };
+        assert_eq!(census_policy(r, ehci), Some(Blocked));
+        let ehci_identity = Observed {
+            seen: Seen::Identity,
+            ..ehci
+        };
+        assert_eq!(census_policy(r, ehci_identity), Some(BmeOff));
+        let ehci_nd = Observed {
+            seen: Seen::Untranslated,
+            ..ehci
+        };
+        assert_eq!(census_policy(Isolation::NotDriven, ehci_nd), Some(BmeOff));
+        let ehci_on = Observed {
+            bme: true,
+            ..ehci_nd
+        };
+        assert_eq!(
+            census_policy(Isolation::NotDriven, ehci_on),
+            Some(Uncontained)
+        );
         // No IOMMU we drive: storage physical, USB arena-only.
         let storage = seen(Some(Class::Storage), true, Seen::Untranslated, true);
         assert_eq!(census_policy(Isolation::NotDriven, storage), Some(Physical));

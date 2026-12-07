@@ -26,6 +26,10 @@ pub enum Class {
     UsbQuiesceFailed,
     /// A USB4 router (`0x0c0340`): not quiesced, not driven.
     Usb4,
+    /// EHCI or a UHCI/OHCI companion on a boot where VT-d is being enabled:
+    /// never driven, bus mastering cleared before VT-d (design §4.1, relay
+    /// 760 F6).
+    UsbWithheld,
     /// The RTL8125; `opt_in` is the `rtl8125-dma-without-iommu` build.
     Rtl8125 { opt_in: bool },
     /// The BE211 Wi-Fi (#176).
@@ -76,6 +80,9 @@ pub enum Action {
     Graphics,
     /// The census saw bus mastering on where the table says it is off.
     Uncontained,
+    /// Not driven, bus mastering off, no domain claimed (a withheld EHCI
+    /// where no unit translates, or whose blocked re-point didn't hold).
+    BmeOff,
 }
 
 impl Action {
@@ -103,6 +110,7 @@ impl Action {
             }
             Action::Graphics => "dma=graphics (narrowed graphics domain)",
             Action::Uncontained => "dma=UNCONTAINED (bus mastering on where it must be off)",
+            Action::BmeOff => "dma=not-driven (bus mastering off)",
         }
     }
 
@@ -111,7 +119,11 @@ impl Action {
     pub const fn sweeps(self) -> bool {
         matches!(
             self,
-            Action::Refuse | Action::Halted | Action::Blocked | Action::QuiesceFailed
+            Action::Refuse
+                | Action::Halted
+                | Action::Blocked
+                | Action::QuiesceFailed
+                | Action::BmeOff
         )
     }
 }
@@ -127,7 +139,7 @@ pub const fn action(state: Isolation, class: Class) -> Action {
             Class::UsbBound | Class::Rtl8125 { .. } | Class::Wifi | Class::Audio | Class::Gpu => {
                 Action::Fence
             }
-            Class::UsbUnbound => Action::Blocked,
+            Class::UsbUnbound | Class::UsbWithheld => Action::Blocked,
             Class::Paravirtual | Class::Storage | Class::Display => Action::Identity,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,
             Class::UsbQuiesceFailed => Action::QuiesceFailed,
@@ -137,6 +149,7 @@ pub const fn action(state: Isolation, class: Class) -> Action {
             Class::Rtl8125 { opt_in: true } => Action::ArenaOnly,
             Class::Rtl8125 { opt_in: false } | Class::Gpu => Action::Refuse,
             Class::UsbUnbound => Action::Halted,
+            Class::UsbWithheld => Action::BmeOff,
             Class::Paravirtual | Class::Storage | Class::Display => Action::Physical,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,
             Class::UsbQuiesceFailed => Action::QuiesceFailed,
@@ -150,6 +163,7 @@ const fn refusing(class: Class) -> Action {
     match class {
         Class::UsbUnbound => Action::Halted,
         Class::UsbQuiesceFailed => Action::QuiesceFailed,
+        Class::UsbWithheld => Action::BmeOff,
         Class::Display | Class::Usb4 => Action::AsFirmware,
         _ => Action::Refuse,
     }
@@ -210,6 +224,8 @@ pub struct Observed {
     pub driver_built: bool,
     /// Its early quiesce (USB) recorded a failure or UNCONTAINED.
     pub quiesce_failed: bool,
+    /// An EHCI/UHCI/OHCI function withheld on a VT-d boot.
+    pub withheld: bool,
     pub seen: Seen,
     /// Bus Master Enable, read now.
     pub bme: bool,
@@ -226,7 +242,9 @@ pub const fn census_policy(state: Isolation, o: Observed) -> Option<Action> {
     let Some(mut class) = o.class else {
         return None;
     };
-    if o.quiesce_failed {
+    if o.withheld {
+        class = Class::UsbWithheld;
+    } else if o.quiesce_failed {
         class = Class::UsbQuiesceFailed;
     } else if !o.driver_built {
         class = Class::Unclaimed;
@@ -239,6 +257,9 @@ pub const fn census_policy(state: Isolation, o: Observed) -> Option<Action> {
     let mut a = action(state, class);
     if matches!(a, Action::Fence) && !matches!(o.seen, Seen::Fence) {
         a = Action::Refuse;
+    }
+    if matches!(a, Action::Blocked) && !matches!(o.seen, Seen::Blocked) {
+        a = Action::BmeOff;
     }
     if o.bme && !a.grants_bus_mastering() && !matches!(a, Action::AsFirmware) {
         return Some(Action::Uncontained);

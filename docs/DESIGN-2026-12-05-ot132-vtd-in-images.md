@@ -144,10 +144,12 @@ Before programming anything, for each unit (Linux and FreeBSD do the same; §11)
 
 For every function with class `0x0C`, subclass `0x03` and a **programming interface we quiesce**,
 bound later or not:
-- `0x30` xHCI and `0x20` EHCI: quiesced (the table below);
+- `0x30` xHCI: quiesced (the table below);
+- `0x20` EHCI, and `0x00` UHCI / `0x10` OHCI: **withheld**, never driven on this boot (below,
+  "EHCI on a VT-d boot");
 - `0x40` USB4 host router: **skipped**, with a line (`quiesce: skip 0x40 usb4 <bdf>`). It isn't an
   xHCI operational-register interface, and §7 keeps it identity until its own design;
-- `0x00` UHCI, `0x10` OHCI, `0x80`, `0xFE`, anything else: skipped with a line. None is present on a
+- `0x80`, `0xFE`, anything else: skipped with a line. None is present on a
   target.
 
 | Step | Action | Pass condition, read back | On failure |
@@ -158,8 +160,45 @@ bound later or not:
 | Q4 | halt: clear `USBCMD.RS` and interrupt enables | `USBSTS.HCH = 1` within the spec's 16 ms (we wait 50 ms) | `quiesce: halt` |
 | Q5 | clear bus mastering, MSI enable and MSI-X enable; INTx off (COMMAND dword with a zero STATUS half, the R14 helper) | COMMAND `BME = 0`, MSI/MSI-X enable = 0 | `quiesce: bme` |
 
-EHCI follows the same shape with its own registers (USBLEGSUP in config space, `USBCMD.RS`,
-`USBSTS.HCHalted`).
+**EHCI on a VT-d boot (design change, relay 760 F6, PM-proposed 2026-12-07).** On a boot where
+VT-d is being enabled (the machine-wide state is `Remapping` before `iommu::init`), EHCI and its
+UHCI/OHCI companions are **never driven**, on any policy branch, the not-driven fallback included:
+- **Before VT-d's first write:** `iommu::withhold_ehci` clears bus mastering on every such function,
+  as a COMMAND dword with a zero STATUS half, and reads it back. That is all: config space only, no
+  BAR, no handoff, no halt.
+- **Independent of the EHCI driver:** `withhold_ehci` lives with VT-d (`cfg(vtd)`), so it runs
+  whether or not `usb-ehci` or `usb-host` is built.
+- **After `iommu::init`:** each function goes into the blocked domain where the §6 table says so
+  (`UsbWithheld`: blocked on `Remapping`, otherwise bus mastering off with no domain claimed). The
+  boot prints one line per function: `usb: <bdf> not driven while VT-d is enabled: bme=<0|UNCONTAINED>
+  domain=<read back>`.
+- **The EHCI driver never binds on that boot** (`iommu::ehci_withheld`), whatever VT-d's outcome.
+
+*What it rests on.* Between power-on and VT-d's first write, the controller is as firmware left it
+minus bus mastering. With bus mastering off it issues no new DMA, so this interval is no worse than
+any boot today. Nothing here claims the controller is halted, handed off or SMI-free. Firmware's SMI
+handler may still touch its registers, but without bus mastering it cannot DMA through it, and after
+VT-d it is in the blocked domain.
+
+*What it gives up.* USB 2.0 ports behind an EHCI on a machine that has both an EHCI and an IOMMU
+this kernel drives. No target has both:
+- the Zenbook has VT-d and no EHCI;
+- the Lenovo 80E3 and the AMD laptop have EHCI and no IOMMU we drive, so they never attempt VT-d,
+  and EHCI runs E1's arena-only path there, unchanged.
+
+It retires OT-123 E11/E12's deferred bind behind VT-d (relays 647/654/665), and with it the
+`usb_ehci_vtd_nofence` negative control, whose fence no longer exists. The pure E11 logic and its
+host tests stay in `ehci_logic`.
+
+*When to revisit.* Revisit when a target with both an EHCI and a driven IOMMU is named. The work
+then is §4.1's full Q1–Q5 for EHCI, with handoff and SMI-off required, before the deferred bind
+comes back.
+
+Cells (all assert bus mastering read 0 before VT-d, the domain read back, and nothing bound):
+- `usb_ehci_vtd`: ich9 EHCI and three UHCI companions;
+- `usb_ehci_vtd_five`;
+- `usb_ehci_vtd_fallback`: VT-d attempted, `NotDriven`, still never driven;
+- `vtd_ehci_no_driver`: no EHCI driver built.
 
 **Why this order.** The xHCI 1.2 specification (§4.22.1 handoff, §4.23.1 and §5.4.1 reset scope,
 §4.21.2 HCHalted before clearing bus mastering) has the controller halted before bus mastering is
@@ -331,7 +370,7 @@ the sid unconfirmed) can only refuse on top of it, never grant.
 | `block::init` → AHCI `ahci.rs`, NVMe `nvme.rs`, virtio-blk `virtio_blk.rs` | `Storage` (virtio-blk: `Paravirtual`, same column) | table, before any probe | no probe; the sweep cleared BME |
 | `net::init` → virtio-net `virtio_net.rs` | `Paravirtual` | table, before any probe | no probe |
 | xHCI `vtd_bind::grant` | `UsbBound` | table (`vtd_bind::fence`: `Fence` = checked re-point, `ArenaOnly`, else refuse); then refuses an unconfirmed sid | refused (A8) |
-| EHCI `bring_up` (E1 path and deferred) | `UsbBound` (EHCI is "as xHCI") | table (`ehci::plan`: `ArenaOnly` = E1's path, `Fence` = defer until fenced, else refuse); the deferred grant also needs `fence_verdict` | refused; the early E11 quiesce already cleared BME |
+| EHCI `bring_up` (E1 path only) | `UsbWithheld` on a boot where VT-d is being enabled, else `UsbBound` | never on a VT-d boot (`iommu::ehci_withheld`, §4.1); otherwise the table (`ArenaOnly` = E1's path, else refuse) | refused; `withhold_ehci` cleared BME before VT-d |
 | RTL8125 `grant_bus_master` | `Rtl8125 { opt_in }` | table (`vtd_fence`), then the unconfirmed check | refused |
 | HD Audio `hda.rs` admission | `Audio` | table: `Fence` = remapped admission, `ArenaOnly` = arena mode, else the refusal named by state | refused |
 | Intel accel `accel_intel.rs` | `Gpu` (new row: new GPU work, separate from GOP scanout) | table: only `Fence` may grant, and only once `containment_armed` proves the graphics domain | refused |
@@ -346,18 +385,10 @@ the sid unconfirmed) can only refuse on top of it, never grant.
 function whose action says bus mastering off. It leaves alone only display, USB4 and the non-DMA
 deny-list (bridges, memory controllers, SMBus, an IOMMU function), and it names each of those.
 
-**D. EHCI's early phase (relay 724 F6).** `quiesce_all` runs EHCI's Q1–Q5 before the first VT-d
-write, as §4.1 says, for **every** EHCI on the bus, not only the four the driver binds:
-- bus mastering off first (E11), companions too;
-- then the BAR mapped;
-- the confirmed handoff: BIOS released, SMIs off, read back;
-- `USBCMD.RS` and `USBINTR` cleared, then `HCHalted` read back as readable and set.
-
-A controller whose bus mastering won't clear (UNCONTAINED) or whose halt isn't read back from a
-readable `USBSTS` is quiesce-failed: never driven, and kept in identity. The handoff result is read
-back and printed. Whether an unconfirmed handoff refuses the controller is still E12's rule: refused
-when an RMRR is scoped to it, taken anyway otherwise. A controller beyond the driver's cap of four is
-quiesced and, on `Remapping`, blocked after VT-d. Cell: `usb_ehci_vtd_five`.
+**D. EHCI on a VT-d boot (relay 760 F6; replaces relay 724's early Q1–Q5).** See §4.1, "EHCI on a
+VT-d boot". Every EHCI/UHCI/OHCI function has its bus mastering cleared and read back before VT-d's
+first write, by `iommu::withhold_ehci` (no driver dependency, no cap). It is blocked after VT-d where
+the table says so, and never driven on that boot. There is no handoff, halt or register work.
 
 **E. Allocation under the VT-d state lock (relay 706 F9).** Nothing allocates while `STATE` is held:
 - the census enumerates PCI before it takes the lock;
@@ -366,8 +397,30 @@ quiesced and, on `Remapping`, blocked after VT-d. Cell: `usb_ehci_vtd_five`.
 - graphics sids are copied out of a fixed array;
 - `repoint` refuses a bus with no context table instead of allocating one.
 
-On a `neo-test` kernel the frame and heap allocators panic if `STATE` is held, so every cell checks
-this on success and failure paths alike.
+Every acquisition of `STATE` goes through `lock_state()` (relay 760 F9: `grant_allowed*` and
+`shutdown_plan`, whose unit list is copied into a fixed array under the lock and made a `Vec` after
+it).
+
+**What the `neo-test` guard sees, and what it doesn't.** `lock_state()` records the CPU holding
+`STATE`. On a `neo-test` `vtd` kernel two hooks count, rather than panic, when that CPU allocates.
+Every success exit (`debug_exit(EXIT_SUCCESS)`, which every cell reaches) fails on a nonzero count.
+
+It sees:
+- every global-heap allocation (`GlobalAlloc::alloc`) made by the holding CPU while it holds the
+  lock;
+- every **entry** into `mm::with_frame_alloc` made under the lock.
+
+It does not see:
+- several frame allocations inside one `with_frame_alloc` closure (counted once), or a frame
+  allocation from a closure entered before the lock was taken;
+- allocations served from a slab magazine already filled (`Box::from_raw` without the heap);
+- `dma_arena`/`graphics_arena` span allocations;
+- allocations by another CPU while one CPU holds the lock, which is deliberate: the rule is about
+  the holder;
+- an acquisition that bypasses `lock_state()`; there are none now, and the guard can't detect one.
+
+It is a detector for the code paths the cells exercise, not a proof that no path allocates. The
+sites named above are fixed in code, and the review keeps the rest.
 
 ## 5. RMRRs
 
@@ -415,7 +468,7 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 | xHCI, unbound, quiesced | blocked domain, bus mastering off | halted, bus mastering off (no domain) | halted, bus mastering off |
 | any USB controller whose quiesce failed (§4.1) | identity; bus mastering off, or **uncontained**; not counted as contained | same, no domain | same |
 | USB4 router (`0x40`) | identity (not quiesced, §4.1) | as firmware left it | as firmware left it |
-| EHCI (OT-123) | as xHCI | as xHCI | as xHCI |
+| EHCI and UHCI/OHCI companions (OT-123) | **never driven** on a VT-d boot (§4.1): bus mastering off before VT-d, blocked domain | never driven if VT-d was attempted (bus mastering off, no domain); E1's arena-only path when no IOMMU we drive was found | never driven if VT-d was attempted; otherwise refused |
 | RTL8125 | `DID_FENCE` at bind | today's table: arena-only only with the `rtl8125-dma-without-iommu` opt-in, else refused | refused |
 | BE211 (#176) | `DID_WIFI` | arena-only + notice (arena note §5 step 3), under J.c.'s rule; the device is not hardware-contained on this path | refused |
 | virtio-net, virtio-blk | identity (paravirtual exception, below) | physical | **refused** (below) |

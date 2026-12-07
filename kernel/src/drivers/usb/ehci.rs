@@ -374,126 +374,6 @@ fn keep(ctrl: usize, page: &Arc<DmaBuffer>) {
     CONTROLLERS.lock()[ctrl].keep.push(page.clone());
 }
 
-/// Every EHCI on the bus. No cap: the driver binds at most
-/// `MAX_CONTROLLERS`, but the early safety quiesce covers them all (relay
-/// 724 F6).
-#[cfg(feature = "vtd")]
-fn find_all() -> Vec<PciDeviceId> {
-    pci::enumerate_all()
-        .into_iter()
-        .filter(|d| {
-            d.class_code == CLASS_SERIAL_BUS
-                && d.subclass == SUBCLASS_USB
-                && d.prog_if == PROGIF_EHCI
-        })
-        .collect()
-}
-
-/// One EHCI's early quiesce (design §4.5 D), recorded before VT-d's first
-/// write: bus mastering read back off, the halt read back (`None`:
-/// unreadable), and the confirmed handoff `(released, smi_off)`.
-#[cfg(feature = "vtd")]
-#[derive(Clone, Copy, Debug)]
-pub struct EarlyQuiesce {
-    pub bdf: (u8, u8, u8),
-    pub bme_off: bool,
-    pub halted: Option<bool>,
-    pub handoff: Option<(bool, bool)>,
-    pub before_vtd: bool,
-}
-
-#[cfg(feature = "vtd")]
-static EARLY_QUIESCE: Mutex<Vec<EarlyQuiesce>> = Mutex::new(Vec::new());
-
-/// Gate read-back: every EHCI's early quiesce.
-#[cfg(all(feature = "vtd", feature = "neo-test"))]
-pub fn early_quiesce() -> Vec<EarlyQuiesce> {
-    EARLY_QUIESCE.lock().clone()
-}
-
-/// Q1–Q4 for an EHCI whose bus mastering E11 already cleared (§4.1: EHCI
-/// "follows the same shape"): map the BAR, the confirmed BIOS handoff with
-/// the SMI enables read back, interrupts off, then the schedules stopped and
-/// HCHalted read back from a readable USBSTS. Returns the halt evidence and
-/// the handoff.
-#[cfg(feature = "vtd")]
-fn quiesce_registers(dev: PciDeviceId) -> (Option<bool>, Option<(bool, bool)>) {
-    let Some(base) = pci::map_bar_region(dev, 0, 0, BAR_WINDOW) else {
-        return (None, None);
-    };
-    pci::enable_memory_decode(dev);
-    let cap = mmio_read32(base, logic::CAP_CAPLENGTH);
-    if cap == u32::MAX {
-        return (None, None);
-    }
-    let caplength = (cap & 0xff) as usize;
-    let hcc = logic::hcc_params(mmio_read32(base, logic::CAP_HCCPARAMS));
-    let h = legacy_handoff_confirmed(dev, hcc.eecp);
-    let op = base + caplength as u64;
-    mmio_write32(op, logic::OP_USBINTR, 0);
-    let mut regs = Mmio(op);
-    let _ = logic::stop(&mut regs);
-    let sts = mmio_read32(op, logic::OP_USBSTS);
-    let halted = if sts == u32::MAX {
-        None
-    } else {
-        Some(sts & logic::STS_HCH != 0)
-    };
-    (halted, Some((h.released, h.smi_off)))
-}
-
-/// Relay 706 F6: E11's bus-mastering-first quiesce, run in OT-132's early
-/// phase (`quiesce::quiesce_all`, before `iommu::init`), so no EHCI or
-/// companion can DMA while VT-d turns firmware's translation off and its
-/// own on. Only on a row VT-d will drive; elsewhere E1's path is unchanged
-/// and runs from `init`.
-#[cfg(feature = "vtd")]
-pub fn defer_early() {
-    if !matches!(plan(crate::drivers::dma_isolation::state()), Plan::Defer) {
-        return;
-    }
-    let found = find_all();
-    if found.is_empty() {
-        return;
-    }
-    EARLY.store(true, Ordering::Release);
-    defer(found);
-}
-
-/// What `usb::init` does with the controllers, read from the §6 table
-/// (EHCI is "as xHCI"): fenced means deferred until VT-d has fenced it
-/// (trap E11), arena-only runs now, anything else is refused.
-#[cfg(feature = "vtd")]
-enum Plan {
-    Run,
-    Defer,
-    Refuse(&'static str),
-}
-
-#[cfg(feature = "vtd")]
-fn plan(state: crate::drivers::dma_isolation_logic::Isolation) -> Plan {
-    use crate::drivers::vtd_policy_logic::{Action, Class, action};
-    match action(state, Class::UsbBound) {
-        Action::Fence => Plan::Defer,
-        Action::ArenaOnly => Plan::Run,
-        a => Plan::Refuse(a.line()),
-    }
-}
-
-/// The early phase ran E11 for every EHCI found (relay 706 F6).
-#[cfg(feature = "vtd")]
-static EARLY: AtomicBool = AtomicBool::new(false);
-
-/// Gate read-back (relay 706 F6): E11's defer ran before VT-d init.
-#[cfg(feature = "vtd")]
-static DEFERRED_BEFORE_VTD: AtomicBool = AtomicBool::new(false);
-
-/// Whether E11's defer ran before VT-d init (gate read-back).
-#[cfg(all(feature = "vtd", feature = "neo-test"))]
-pub fn deferred_before_vtd() -> bool {
-    DEFERRED_BEFORE_VTD.load(Ordering::Acquire)
-}
-
 /// Bring up every EHCI controller. Called from `usb::init`.
 pub fn init() {
     let found: Vec<PciDeviceId> = pci::enumerate_all()
@@ -521,32 +401,30 @@ pub fn init() {
         REFUSED.store(found.len(), Ordering::SeqCst);
         return;
     }
+    // OT-132 §4.1 (relay 760 F6): on a boot where VT-d is being enabled,
+    // EHCI is never driven, on any policy branch; `iommu::withhold_ehci`
+    // cleared its bus mastering before VT-d's first write and blocked it
+    // after. Otherwise the §6 table decides (arena-only runs E1's path).
     #[cfg(feature = "vtd")]
-    match plan(state) {
-        Plan::Run => {}
-        Plan::Refuse(why) => {
-            // Relay 707 F3: a controller the early phase deferred has bus
-            // mastering read back 0 already (or was reported UNCONTAINED);
-            // any other is cleared by the refusal sweep before this runs.
-            let early = EARLY.load(Ordering::Acquire);
-            DEFERRED.lock().clear();
+    {
+        if crate::drivers::iommu::ehci_withheld() {
             crate::serial_println!(
-                "ehci: {} controller(s) found - not driven: {} (bus mastering cleared {})",
-                found.len(),
-                why,
-                if early {
-                    "before VT-d"
-                } else {
-                    "by the refusal sweep"
-                }
+                "ehci: {} controller(s) not driven: VT-d is enabled on this boot (design §4.1)",
+                found.len()
             );
             REFUSED.store(found.len(), Ordering::SeqCst);
             return;
         }
-        Plan::Defer => {
-            if !EARLY.load(Ordering::Acquire) {
-                defer(found);
-            }
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let a = action(state, Class::UsbBound);
+        if a != Action::ArenaOnly {
+            crate::serial_println!(
+                "ehci: {} controller(s) found - not driven: {} (isolation={})",
+                found.len(),
+                a.line(),
+                state.name()
+            );
+            REFUSED.store(found.len(), Ordering::SeqCst);
             return;
         }
     }
@@ -561,239 +439,10 @@ pub fn init() {
     };
     for dev in found {
         let (b, d, f) = dev.bdf();
-        #[cfg(not(feature = "vtd"))]
-        let brought = bring_up(dev, base, len);
-        #[cfg(feature = "vtd")]
-        let brought = bring_up(dev, base, len, None);
-        match brought {
+        match bring_up(dev, base, len) {
             Ok(index) => port_scan(index),
             Err(reason) => {
                 crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
-            }
-        }
-        crate::log::flush();
-    }
-}
-
-/// PCI configuration space through the kernel's config mechanism: the
-/// deferred path's only access before the fence (trap E11).
-#[cfg(feature = "vtd")]
-struct PciConfig;
-
-#[cfg(feature = "vtd")]
-impl logic::ConfigSpace for PciConfig {
-    fn read16(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u16 {
-        pci::config_read16_bdf(bus, device, function, offset)
-    }
-    fn write16(&mut self, bus: u8, device: u8, function: u8, offset: u8, value: u16) {
-        pci::config_write16_bdf(bus, device, function, offset, value)
-    }
-    fn read32(&mut self, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
-        pci::config_read32_bdf(bus, device, function, offset)
-    }
-}
-
-/// Controllers waiting for VT-d (trap E11), bus mastering already cleared.
-#[cfg(feature = "vtd")]
-static DEFERRED: Mutex<Vec<PciDeviceId>> = Mutex::new(Vec::new());
-
-/// A requester's source-id: `bus << 8 | device << 3 | function`.
-#[cfg(feature = "vtd")]
-fn source_id(dev: PciDeviceId) -> u16 {
-    let (b, d, f) = dev.bdf();
-    ((b as u16) << 8) | ((d as u16) << 3) | f as u16
-}
-
-/// Trap E11, before VT-d: per controller, clear bus mastering and read it
-/// back first, then quiesce its companions (E13). Config space only: no
-/// register write, no handoff, no reset, no DMA structure.
-#[cfg(feature = "vtd")]
-fn defer(found: Vec<PciDeviceId>) {
-    DEFERRED_BEFORE_VTD.store(
-        crate::drivers::iommu::outcome().is_none(),
-        Ordering::Release,
-    );
-    let bdfs: Vec<(u8, u8, u8)> = found.iter().map(|d| d.bdf()).collect();
-    logic::defer_all(&mut PciConfig, &bdfs, |(b, d, f), outcome| {
-        let Some(&dev) = found.iter().find(|x| x.bdf() == (b, d, f)) else {
-            return;
-        };
-        match outcome {
-            Ok((companions, n)) => {
-                for (cf, kind) in &companions[..n] {
-                    crate::serial_println!(
-                        "ehci: companion {:02x}:{:02x}.{} {} bme=0 (unclaimed)",
-                        b,
-                        d,
-                        cf,
-                        kind.name()
-                    );
-                }
-                // Relay 724 F6: Q1-Q4 too, before VT-d's first write.
-                let (halted, handoff) = quiesce_registers(dev);
-                EARLY_QUIESCE.lock().push(EarlyQuiesce {
-                    bdf: (b, d, f),
-                    bme_off: true,
-                    halted,
-                    handoff,
-                    before_vtd: crate::drivers::iommu::outcome().is_none(),
-                });
-                if halted != Some(true) {
-                    crate::serial_println!(
-                        "ehci: {:02x}:{:02x}.{} quiesce-failed:halt (halted={:?} handoff={:?}): never driven, identity, bme=0 sid={:#06x}",
-                        b,
-                        d,
-                        f,
-                        halted,
-                        handoff,
-                        source_id(dev)
-                    );
-                    REFUSED.fetch_add(1, Ordering::SeqCst);
-                    return;
-                }
-                crate::serial_println!(
-                    "ehci: {:02x}:{:02x}.{} deferred until VT-d: isolation=remapping bme=0 halted=yes handoff={:?} sid={:#06x}",
-                    b,
-                    d,
-                    f,
-                    handoff,
-                    source_id(dev)
-                );
-                DEFERRED.lock().push(dev);
-            }
-            Err(refusal) => {
-                EARLY_QUIESCE.lock().push(EarlyQuiesce {
-                    bdf: (b, d, f),
-                    bme_off: false,
-                    halted: None,
-                    handoff: None,
-                    before_vtd: crate::drivers::iommu::outcome().is_none(),
-                });
-                let what = match refusal {
-                    logic::QuiesceRefusal::EhciBmeStuck => "bme=stuck",
-                    logic::QuiesceRefusal::CompanionBmeStuck(_) => "companion bme=stuck",
-                };
-                // Relay 707 F3: a bit that won't clear is the uncontained row.
-                crate::serial_println!(
-                    "ehci: {:02x}:{:02x}.{} UNCONTAINED (bus mastering won't clear): isolation=remapping {} ({:?}) sid={:#06x}",
-                    b,
-                    d,
-                    f,
-                    what,
-                    refusal,
-                    source_id(dev)
-                );
-                REFUSED.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    });
-}
-
-/// Trap E11, after `iommu::init`: each deferred controller runs only once
-/// translation is on and its own requester is in the fence domain; with an
-/// RMRR scoped to it (E12, never mapped), only after a confirmed handoff.
-/// Bus mastering is granted after the reset, inside `bring_up`.
-#[cfg(feature = "vtd")]
-pub fn init_after_iommu() {
-    use crate::drivers::iommu;
-    let mut deferred: Vec<PciDeviceId> = core::mem::take(&mut *DEFERRED.lock());
-    if deferred.is_empty() {
-        return;
-    }
-    // Relay 724 F6: past the driver's cap, a quiesced controller is not
-    // driven; where the table blocks an unbound USB controller, it is
-    // blocked.
-    if deferred.len() > MAX_CONTROLLERS {
-        use crate::drivers::vtd_policy_logic::{Action, Class, action};
-        let blocking =
-            action(crate::drivers::dma_isolation::state(), Class::UsbUnbound) == Action::Blocked;
-        for dev in deferred.split_off(MAX_CONTROLLERS) {
-            let (b, d, f) = dev.bdf();
-            let blocked = blocking && iommu::block_source_id(source_id(dev));
-            crate::serial_println!(
-                "ehci: {:02x}:{:02x}.{} beyond the driver's {} controllers: quiesced, not driven, blocked={} domain={}",
-                b,
-                d,
-                f,
-                MAX_CONTROLLERS,
-                blocked,
-                iommu::domain_name(iommu::context_domain(source_id(dev)))
-            );
-        }
-    }
-    let _ = dma_arena::init(ARENA_PAGES);
-    let Some((base, len)) = dma_arena::bounds() else {
-        crate::serial_println!("ehci: dma arena unavailable - deferred controllers refused");
-        REFUSED.fetch_add(deferred.len(), Ordering::SeqCst);
-        return;
-    };
-    for dev in deferred {
-        let (b, d, f) = dev.bdf();
-        let sid = source_id(dev);
-        let rmrrs = crate::acpi::with_dmar(|info| {
-            info.rmrrs_for_source_id(sid, |bus, device, function| {
-                crate::acpi::dmar_logic::pci_bridge_secondary_bus(|offset| {
-                    pci::config_read32_bdf(bus, device, function, offset)
-                })
-            })
-        })
-        .flatten();
-        // An RMRR whose scopes can't be resolved might be reserved for this
-        // controller (trap E12), so it is refused: bus mastering stays 0, as
-        // the deferred quiesce left it.
-        let Some(rmrrs) = rmrrs else {
-            crate::serial_println!(
-                "ehci: {:02x}:{:02x}.{} not driven: rmrr=unresolved (a scope list cut short or a bridge unread) sid={:#06x}",
-                b,
-                d,
-                f,
-                sid
-            );
-            REFUSED.fetch_add(1, Ordering::SeqCst);
-            continue;
-        };
-        for (rb, rl) in &rmrrs {
-            crate::serial_println!(
-                "ehci: rmrr [{:#x},{:#x}] scoped to sid={:#06x} - not mapped (trap E12)",
-                rb,
-                rl,
-                sid
-            );
-        }
-        let enabled = iommu::enabled();
-        // The `usb_ehci_vtd_nofence` negative control skips the fence call, so
-        // its (c2) leg must see no fault; nothing else ever builds this.
-        #[cfg(feature = "neo-test-usb-ehci-vtd-nofence")]
-        let fenced = enabled;
-        #[cfg(not(feature = "neo-test-usb-ehci-vtd-nofence"))]
-        let fenced = enabled && iommu::fence_source_id(sid);
-        if let Err(why) = logic::fence_verdict(enabled, fenced) {
-            crate::serial_println!(
-                "ehci: {:02x}:{:02x}.{} not driven: isolation=remapping {} sid={:#06x}",
-                b,
-                d,
-                f,
-                why,
-                sid
-            );
-            REFUSED.fetch_add(1, Ordering::SeqCst);
-            continue;
-        }
-        crate::serial_println!(
-            "ehci: {:02x}:{:02x}.{} fenced sid={:#06x} rmrr={}",
-            b,
-            d,
-            f,
-            sid,
-            rmrrs.len()
-        );
-        #[cfg(feature = "neo-test")]
-        FENCED.fetch_add(1, Ordering::SeqCst);
-        match bring_up(dev, base, len, Some(!rmrrs.is_empty())) {
-            Ok(index) => port_scan(index),
-            Err(reason) => {
-                crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
-                REFUSED.fetch_add(1, Ordering::SeqCst);
             }
         }
         crate::log::flush();
@@ -842,27 +491,13 @@ pub fn controllers() -> usize {
     (0..n).filter(|&i| !DEAD[i].load(Ordering::SeqCst)).count()
 }
 
-/// Bring one controller up. `deferred` is `None` on E1's path (no IOMMU, or one
-/// we don't drive), which is unchanged: bus mastering first. On the deferred
-/// path (trap E11) it is `Some(rmrr_scoped)`: the requester is already in the
-/// fence domain, bus mastering is still 0, the handoff must pass
-/// `handoff_verdict`, and bus mastering is granted only after the reset.
-fn bring_up(
-    dev: PciDeviceId,
-    arena_base: u64,
-    arena_len: u64,
-    #[cfg(feature = "vtd")] deferred: Option<bool>,
-) -> Result<usize, &'static str> {
+/// Bring one controller up (E1's path: no IOMMU, or one we don't drive; bus
+/// mastering first). Under `vtd` it is reached only on a boot where VT-d is
+/// not being enabled (design §4.1, relay 760 F6).
+fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, &'static str> {
     let (bus, device, function) = dev.bdf();
     let base = pci::map_bar_region(dev, 0, 0, BAR_WINDOW).ok_or("bar0 map failed")?;
-    #[cfg(not(feature = "vtd"))]
     pci::enable_memory_and_bus_mastering(dev);
-    #[cfg(feature = "vtd")]
-    if deferred.is_none() {
-        pci::enable_memory_and_bus_mastering(dev);
-    } else {
-        pci::enable_memory_decode(dev);
-    }
     let caplength = (mmio_read32(base, logic::CAP_CAPLENGTH) & 0xff) as usize;
     let hcs = logic::hcs_params(mmio_read32(base, logic::CAP_HCSPARAMS));
     let hcc = logic::hcc_params(mmio_read32(base, logic::CAP_HCCPARAMS));
@@ -894,34 +529,13 @@ fn bring_up(
         arena_base,
         hi(seg),
     );
-    #[cfg(not(feature = "vtd"))]
     legacy_handoff(dev, hcc.eecp);
-    #[cfg(feature = "vtd")]
-    match deferred {
-        None => legacy_handoff(dev, hcc.eecp),
-        Some(rmrr_scoped) => {
-            let h = legacy_handoff_confirmed(dev, hcc.eecp);
-            logic::handoff_verdict(rmrr_scoped, h.released, h.smi_off)?;
-        }
-    }
 
     let op = base + caplength as u64;
     let mut regs = Mmio(op);
     // Halt, then reset; a reset leaves the controller halted, so the `?`
     // refusals below (arena pages) never leave it running.
     logic::halt_and_reset(&mut regs).map_err(|f| refusal(&mut regs, f))?;
-    #[cfg(feature = "vtd")]
-    if deferred.is_some() {
-        // Trap E11: bus mastering only now, on a halted, reset controller
-        // whose requester is in the fence domain.
-        pci::enable_memory_and_bus_mastering(dev);
-        crate::serial_println!(
-            "ehci: {:02x}:{:02x}.{} bus mastering granted after the fence and the reset",
-            bus,
-            device,
-            function
-        );
-    }
 
     // The periodic schedule: 1024 entries, every one at the dummy QH (E1).
     let (dummy, dummy_addr) = arena_page()?;
@@ -1074,39 +688,6 @@ fn legacy_handoff(dev: PciDeviceId, eecp: u8) {
         offset = ((cap >> 8) & 0xff) as u8;
         hops += 1;
     }
-}
-
-/// The confirmed BIOS handoff, for the deferred path only (trap E12): the same
-/// steps as [`legacy_handoff`], over `logic::confirmed_handoff`, which also
-/// reads back the SMI enables and tells a clean end of the capability chain
-/// from a malformed one (relay 654). E1's own path keeps `legacy_handoff`
-/// unchanged.
-#[cfg(feature = "vtd")]
-fn legacy_handoff_confirmed(dev: PciDeviceId, eecp: u8) -> logic::HandoffResult {
-    struct Regs(PciDeviceId);
-    impl logic::LegacyRegs for Regs {
-        fn read32(&mut self, offset: u8) -> u32 {
-            pci::config_read32(self.0, offset)
-        }
-        fn write32(&mut self, offset: u8, value: u32) {
-            pci::config_write32(self.0, offset, value)
-        }
-        fn wait_released(&mut self, offset: u8, timeout_ms: u64) -> bool {
-            let dev = self.0;
-            wait_ms(timeout_ms, || {
-                pci::config_read32(dev, offset) & logic::LEGSUP_BIOS_OWNED == 0
-            })
-        }
-    }
-    let h = logic::confirmed_handoff(&mut Regs(dev), eecp);
-    crate::serial_println!(
-        "ehci: handoff cap={:?} bios_owned_before={} released={} smi_off={}",
-        h.cap,
-        h.bios_before,
-        h.released,
-        h.smi_off
-    );
-    h
 }
 
 // --- Endpoint queues --------------------------------------------------------------

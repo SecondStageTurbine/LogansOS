@@ -1338,10 +1338,12 @@ const SCENARIO: &str = "dma_isolation_ivrs";
 const SCENARIO: &str = "usb_ehci_iommu";
 #[cfg(feature = "neo-test-usb-ehci-vtd")]
 const SCENARIO: &str = "usb_ehci_vtd";
-#[cfg(feature = "neo-test-usb-ehci-vtd-nofence")]
-const SCENARIO: &str = "usb_ehci_vtd_nofence";
 #[cfg(feature = "neo-test-usb-ehci-vtd-five")]
 const SCENARIO: &str = "usb_ehci_vtd_five";
+#[cfg(feature = "neo-test-usb-ehci-vtd-fallback")]
+const SCENARIO: &str = "usb_ehci_vtd_fallback";
+#[cfg(feature = "neo-test-vtd-ehci-no-driver")]
+const SCENARIO: &str = "vtd_ehci_no_driver";
 #[cfg(feature = "neo-test-vtd-usb-fence")]
 const SCENARIO: &str = "vtd_usb_fence";
 #[cfg(feature = "neo-test-vtd-invalidate-timeout")]
@@ -2074,8 +2076,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-ivrs",
     feature = "neo-test-usb-ehci-iommu",
     feature = "neo-test-usb-ehci-vtd",
-    feature = "neo-test-usb-ehci-vtd-nofence",
     feature = "neo-test-usb-ehci-vtd-five",
+    feature = "neo-test-usb-ehci-vtd-fallback",
+    feature = "neo-test-vtd-ehci-no-driver",
     feature = "neo-test-vtd-usb-fence",
     feature = "neo-test-vtd-invalidate-timeout",
     feature = "neo-test-vtd-invalidate-timeout-qi",
@@ -6342,12 +6345,11 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(any(
         feature = "neo-test-usb-ehci-vtd",
-        feature = "neo-test-usb-ehci-vtd-nofence"
+        feature = "neo-test-usb-ehci-vtd-five",
+        feature = "neo-test-usb-ehci-vtd-fallback",
+        feature = "neo-test-vtd-ehci-no-driver"
     ))]
-    run_usb_ehci_vtd();
-
-    #[cfg(feature = "neo-test-usb-ehci-vtd-five")]
-    run_usb_ehci_vtd_five();
+    run_ehci_withheld();
 
     #[cfg(feature = "neo-test-vtd-usb-fence")]
     run_vtd_usb_fence();
@@ -15305,16 +15307,6 @@ pub fn ring0_fault_reached_halt(vector: crate::user_fault_logic::Vector) {
 }
 
 fn pass(extra: &str) -> ! {
-    // Relay 724 F9: every vtd cell also proves nothing allocated under the
-    // VT-d state lock, on whatever path it took.
-    #[cfg(feature = "vtd")]
-    {
-        let n = crate::drivers::iommu::allocations_under_state();
-        if n != 0 {
-            serial_println!("OT132 allocations under the vtd state lock: {}", n);
-            fail("reason=vtd_alloc_under_state");
-        }
-    }
     crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     frame("PASS", extra);
     debug_exit(EXIT_SUCCESS);
@@ -45589,6 +45581,24 @@ pub(crate) fn login_cut_fired(step: u64, op: &[u8], lba: u64) -> ! {
 }
 
 fn debug_exit(code: u32) -> ! {
+    // Relay 724/760 F9: every vtd cell's success exit (all of them come
+    // through here) also proves the lock holder made no counted allocation
+    // under the VT-d state lock, on whatever path it took.
+    #[cfg(feature = "vtd")]
+    if code == EXIT_SUCCESS {
+        let n = crate::drivers::iommu::allocations_under_state();
+        if n != 0 {
+            serial_println!("OT132 allocations under the vtd state lock: {}", n);
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=vtd_alloc_under_state",
+                SCENARIO
+            );
+            crate::scenario::phase(crate::scenario::ScenarioPhase::Fail("FAIL"));
+            crate::log::flush();
+            write_debug_exit_port(EXIT_FAILURE);
+            crate::arch::halt_forever();
+        }
+    }
     if code == EXIT_SUCCESS {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     } else if code == EXIT_FAILURE {
@@ -51495,185 +51505,90 @@ fn run_usb_ehci_iommu() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
-/// OT-123 E11 (`docs/THINK-2026-12-06-ehci-e11-remapping.md`): EHCI behind an
-/// IOMMU this kernel drives. QEMU: `intel-iommu` and an ich9 EHCI at 00:1d.7
-/// with UHCI companions at 00:1d.0-2, the FAT32 stick on the EHCI.
-/// - the controller was deferred, fenced and brought up, and reads the stick;
-/// - each companion's bus mastering reads 0 (E13);
-/// - (c2): its async schedule pointed outside the arena faults, from its own
-///   sid, at an out-of-arena address. The `_nofence` twin skips the fence
-///   call and must see no fault: the negative control.
-/// Relay 724 F6, `usb_ehci_vtd_five`: five EHCIs with bus mastering on
-/// (the seam). Every one has bus mastering read back off and HCHalted read
-/// back, before VT-d's first write; the fifth, past the driver's cap, ends
-/// in the blocked domain with bus mastering 0.
-#[cfg(feature = "neo-test-usb-ehci-vtd-five")]
-fn run_usb_ehci_vtd_five() -> ! {
-    use crate::drivers::{iommu, pci, usb::ehci};
-    let early = ehci::early_quiesce();
-    for q in &early {
-        serial_println!("USB_EHCI_FIVE early {:?}", q);
-    }
-    let all_ok = early.len() == 5
-        && early
-            .iter()
-            .all(|q| q.bme_off && q.halted == Some(true) && q.before_vtd);
-    let ehcis: alloc::vec::Vec<_> = pci::enumerate_all()
-        .into_iter()
-        .filter(|d| d.class_code == 0x0c && d.subclass == 0x03 && d.prog_if == 0x20)
-        .collect();
-    let Some(fifth) = ehcis.get(4).copied() else {
-        fail("reason=ehci_five_missing");
-    };
-    let (b, d, f) = fifth.bdf();
-    let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
-    let domain = iommu::context_domain(sid);
-    let bme = pci::command(fifth) & 0x4 != 0;
-    serial_println!(
-        "USB_EHCI_FIVE controllers={} early_ok={} fifth={:02x}:{:02x}.{} domain={:?} bme={}",
-        ehcis.len(),
-        all_ok,
-        b,
-        d,
-        f,
-        domain,
-        bme
-    );
-    if !all_ok || ehcis.len() != 5 || domain != Some(4) || bme {
-        fail("reason=ehci_five_not_quiesced_early");
-    }
-    pass("usb_ehci_vtd_five=ok early=5 halted=5 fifth=blocked");
-}
-
+/// Design §4.1 (relay 760 F6): on a boot where VT-d is being enabled, EHCI
+/// and its UHCI/OHCI companions are never driven. Each cell's seam leaves
+/// their bus mastering on; every one must have been withheld with bus
+/// mastering read back 0 before VT-d's first write, still read 0, and (where
+/// translation is on) sit in the blocked domain; the EHCI driver binds
+/// nothing.
+/// - `usb_ehci_vtd`: ich9's EHCI and three UHCI companions, a stick on it.
+/// - `usb_ehci_vtd_five`: five EHCIs (one past the driver's cap).
+/// - `usb_ehci_vtd_fallback`: VT-d attempted but not driven (NotDriven):
+///   still never driven, no domain claimed.
+/// - `vtd_ehci_no_driver`: an EHCI on a kernel without the EHCI driver.
 #[cfg(any(
     feature = "neo-test-usb-ehci-vtd",
-    feature = "neo-test-usb-ehci-vtd-nofence"
+    feature = "neo-test-usb-ehci-vtd-five",
+    feature = "neo-test-usb-ehci-vtd-fallback",
+    feature = "neo-test-vtd-ehci-no-driver"
 ))]
-fn run_usb_ehci_vtd() -> ! {
-    use crate::drivers::block::DmaBuffer;
-    use crate::drivers::{dma_arena, iommu, pci, usb::ehci};
-
-    let nofence = cfg!(feature = "neo-test-usb-ehci-vtd-nofence");
-    let Some(dev) = pci::enumerate_all()
-        .into_iter()
-        .find(|d| d.class_code == 0x0c && d.subclass == 0x03 && d.prog_if == 0x20)
-    else {
-        fail("reason=ehci_vtd_no_controller");
-    };
-    let (b, d, f) = dev.bdf();
-    let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
-    // Relay 706 F6: E11's bus-mastering-first defer ran before VT-d init.
-    let early = ehci::deferred_before_vtd();
-    serial_println!("USB_EHCI_VTD deferred_before_vtd={}", early);
-    if !early {
-        fail("reason=ehci_vtd_deferred_after_vtd");
-    }
-
-    // Bus mastering: the EHCI's granted, every companion's 0.
-    let ehci_bme = pci::config_read16_bdf(b, d, f, 0x04) & 0x4 != 0;
-    let (mut companions, mut companion_bme) = (0, 0);
-    for cf in 0..8u8 {
-        if cf == f || pci::config_read16_bdf(b, d, cf, 0x00) == 0xffff {
-            continue;
-        }
-        let class = pci::config_read32_bdf(b, d, cf, 0x08) >> 8;
-        if class == 0x0c_03_00 || class == 0x0c_03_10 {
-            companions += 1;
-            if pci::config_read16_bdf(b, d, cf, 0x04) & 0x4 != 0 {
-                companion_bme += 1;
-            }
-        }
-    }
-    let (running, refused, fenced) = (ehci::controllers(), ehci::refused(), ehci::fenced());
-
-    // The stick, through EHCI (slot ids 0x81 and up), and one block read.
-    let stick = crate::drivers::usb::devices()
-        .into_iter()
-        .any(|u| u.vendor_id == 0x46f4 && u.product_id == 0x0001 && u.slot_id >= 0x81);
-    let read_ok = match crate::drivers::block::find_device_by_driver("usb-storage") {
-        Some((_, device)) => {
-            let one = DmaBuffer::alloc_in_arena(512).unwrap_or_else(|_| fail("reason=alloc"));
-            // SAFETY: freshly allocated, exclusively ours.
-            device.read_block(0, core::slice::from_ref(&one)).is_ok()
-                && unsafe { one.as_slice()[510] == 0x55 && one.as_slice()[511] == 0xaa }
-        }
-        None => false,
-    };
-    serial_println!(
-        "USB_EHCI_VTD sid={:#06x} running={} refused={} fenced={} ehci_bme={} companions={} companion_bme={} stick={} read={}",
-        sid,
-        running,
-        refused,
-        fenced,
-        ehci_bme,
-        companions,
-        companion_bme,
-        stick,
-        read_ok
-    );
-    if running != 1
-        || refused != 0
-        || fenced != 1
-        || !ehci_bme
-        || companions != 3
-        || companion_bme != 0
-        || !stick
-        || !read_ok
-    {
-        fail("reason=ehci_vtd_bring_up");
-    }
-
-    // (c2): out-of-arena DMA from the controller. Last: it ends the controller.
-    let Some((arena_base, arena_len)) = dma_arena::bounds() else {
-        fail("reason=ehci_vtd_no_arena");
-    };
-    let poke = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=alloc"));
-    let phys = poke.physical_addr().as_u64();
-    if phys >= 1 << 32 || (phys >= arena_base && phys < arena_base + arena_len) {
-        fail_with_hex("reason=ehci_vtd_poke_page_unusable phys", phys);
-    }
-    iommu::reset_fault_counters();
-    if !ehci::point_async_at(0, phys) {
-        fail("reason=ehci_vtd_poke_not_applied");
-    }
-    let mut seen = false;
-    for _ in 0..2_000_000u64 {
-        iommu::poll_faults();
-        if iommu::faults_recorded() > 0 {
-            seen = true;
-            break;
-        }
-        crate::sched::yield_now();
-    }
-    let fault_sid = iommu::last_fault_source_id();
-    let fault_addr = iommu::last_fault_addr();
-    serial_println!(
-        "USB_EHCI_VTD c2 nofence={} fault={} fault_sid={:#06x} fault_addr={:#x} poke={:#x} arena=[{:#x},{:#x})",
-        nofence,
-        seen,
-        fault_sid,
-        fault_addr,
-        phys,
-        arena_base,
-        arena_base + arena_len
-    );
-    if nofence {
-        if seen {
-            fail("reason=ehci_vtd_nofence_faulted");
-        }
+fn run_ehci_withheld() -> ! {
+    use crate::drivers::{iommu, pci};
+    let fallback = cfg!(feature = "neo-test-usb-ehci-vtd-fallback");
+    // ich9's EHCI and three UHCI companions (usb_ehci_vtd, the fallback),
+    // five plain EHCIs, or one.
+    let want = if cfg!(feature = "neo-test-usb-ehci-vtd") || fallback {
+        4
+    } else if cfg!(feature = "neo-test-usb-ehci-vtd-five") {
+        5
     } else {
-        if !seen {
-            fail("reason=ehci_vtd_no_fault_on_out_of_arena_dma");
-        }
-        if fault_sid != sid {
-            fail_with_hex("reason=ehci_vtd_fault_wrong_sid got", fault_sid as u64);
-        }
-        if fault_addr >= arena_base && fault_addr < arena_base + arena_len {
-            fail_with_hex("reason=ehci_vtd_fault_addr_in_arena addr", fault_addr);
-        }
+        1
+    };
+    let list = iommu::withheld_list();
+    let functions: alloc::vec::Vec<_> = pci::enumerate_all()
+        .into_iter()
+        .filter(|d| {
+            d.class_code == 0x0c && d.subclass == 0x03 && matches!(d.prog_if, 0x00 | 0x10 | 0x20)
+        })
+        .collect();
+    let mut ok = list.len() == want && functions.len() == want;
+    for ((b, d, f), off, before) in &list {
+        let dev = functions.iter().find(|x| x.bdf() == (*b, *d, *f));
+        let bme = dev.is_some_and(|x| pci::command(*x) & 0x4 != 0);
+        let sid = ((*b as u16) << 8) | ((*d as u16) << 3) | *f as u16;
+        let domain = iommu::context_domain(sid);
+        let want_domain = if fallback { None } else { Some(4) };
+        serial_println!(
+            "USB_EHCI_WITHHELD {:02x}:{:02x}.{} off_before_vtd={} before={} bme_now={} domain={:?}",
+            b,
+            d,
+            f,
+            off,
+            before,
+            bme,
+            domain
+        );
+        ok &= *off && *before && !bme && domain == want_domain;
     }
-    serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
-    debug_exit(EXIT_SUCCESS);
+    #[cfg(feature = "usb-ehci")]
+    let bound = crate::drivers::usb::ehci::controllers();
+    #[cfg(not(feature = "usb-ehci"))]
+    let bound = 0;
+    let state = {
+        #[cfg(feature = "dma-isolation")]
+        {
+            crate::drivers::dma_isolation::state().name()
+        }
+        #[cfg(not(feature = "dma-isolation"))]
+        {
+            "-"
+        }
+    };
+    serial_println!(
+        "USB_EHCI_WITHHELD functions={} withheld={} bound={} state={} fallback={}",
+        functions.len(),
+        list.len(),
+        bound,
+        state,
+        fallback
+    );
+    if !ok || bound != 0 || iommu::ehci_withheld() != true {
+        fail("reason=ehci_not_withheld");
+    }
+    if fallback && iommu::enabled() {
+        fail("reason=ehci_fallback_translation_on");
+    }
+    pass("usb_ehci_withheld=ok bme=0 never_driven");
 }
 
 /// OT-123: the machine-wide device-isolation state, decided once at boot from
