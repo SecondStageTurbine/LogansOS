@@ -1573,7 +1573,8 @@ jobs:
     #                    forward-perf, ot16-graph-walker, phase9-data-driven-config
     #   misc:         browser-runtime,net-dial-cap,virtio-accel,framebuffer-console,kernel-rng,model-boot-module
     #                 -> browser-runtime, net-dial-cap, virtio-accel, framebuffer-console, kernel-rng,
-    #                    model-boot-module (B1a: boot-module registry + second allocator zone), net-info (F11 S4)
+    #                    model-boot-module (B1a: boot-module registry + second allocator zone), net-info (F11 S4),
+    #                    net-dial-socket-lineage (K1: dialled sockets as children of their dial cap)
     #   rng-seed:     rng-jitter-seed                   -> OT-122/OT-123: the jitter seed path
     #                 (misc keeps kernel-rng alone, the kill-switch path)
     #   rng-witness:  rng-fail-closed-witness           -> the CI fail-closed witness
@@ -1611,7 +1612,7 @@ jobs:
             "audio|audio-hda,vtd"
             "audio-no-vtd|audio-hda"
             "atrium-ai|atrium-compositor-g1,threaded-matmul,forward-perf,ot16-graph-walker,phase9-data-driven-config"
-            "misc|browser-runtime,net-dial-cap,net-dial-public-only,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info"
+            "misc|browser-runtime,net-dial-cap,net-dial-public-only,net-dial-socket-lineage,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info"
             "rng-seed|rng-jitter-seed"
             "rng-witness|rng-fail-closed-witness"
             "boot-eth0|boot-eth0,net-info"
