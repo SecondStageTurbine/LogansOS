@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Host KATs for `kernel/src/drivers/pci_cap_logic.rs`: the capability walk and
+//! the extent checks that keep every `cap + N` inside the 256-byte
+//! configuration space (relay 745's finding).
+//!
+//! The real module is mounted through `#[path]`, so these tests exercise the
+//! exact code the kernel runs, against an in-memory configuration space. The
+//! oracle for "well-formed devices are unchanged" is the previous walk,
+//! restated below exactly as it stood in `pci.rs` before the fix.
+
+#![allow(dead_code)]
+
+#[path = "../../../kernel/src/drivers/pci_cap_logic.rs"]
+mod pci_cap_logic;
+
+#[cfg(test)]
+mod tests {
+    use super::pci_cap_logic::*;
+
+    const PM: u8 = 0x01;
+    const MSI: u8 = 0x05;
+    const VENDOR: u8 = 0x09;
+    const PCIE: u8 = 0x10;
+    const MSIX: u8 = 0x11;
+    const STATUS: u16 = STATUS_CAPABILITIES_LIST;
+
+    /// A function's 256-byte configuration space.
+    struct Config([u8; 256]);
+
+    impl Config {
+        fn new() -> Self {
+            Config([0; 256])
+        }
+        fn read8(&self, off: u8) -> u8 {
+            self.0[off as usize]
+        }
+        /// Point the list at `first`, then chain `(offset, id)` in order.
+        fn chain(caps: &[(u8, u8)]) -> Self {
+            let mut c = Config::new();
+            c.0[CAP_POINTER as usize] = caps.first().map_or(0, |&(o, _)| o);
+            for (i, &(off, id)) in caps.iter().enumerate() {
+                c.0[off as usize] = id;
+                c.0[off as usize + 1] = caps.get(i + 1).map_or(0, |&(o, _)| o);
+            }
+            c
+        }
+        fn set16(&mut self, off: usize, v: u16) {
+            self.0[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn find(c: &Config, id: u8, extent: u8) -> Lookup {
+        find_capability(STATUS, |o| c.read8(o), id, extent)
+    }
+
+    /// The walk as it stood in `pci.rs` before the fix (the oracle).
+    fn old_find(status: u16, read8: impl Fn(u8) -> u8, cap_id: u8) -> Option<u8> {
+        if status & (1 << 4) == 0 {
+            return None;
+        }
+        let mut ptr = read8(0x34) & !0x03;
+        let mut guard = 0u8;
+        while ptr >= 0x40 && guard < 48 {
+            let current = read8(ptr);
+            let next = read8(ptr + 1) & !0x03;
+            if current == cap_id {
+                return Some(ptr);
+            }
+            if next == 0 || next == ptr {
+                break;
+            }
+            ptr = next;
+            guard += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn fits_is_the_256_byte_boundary() {
+        assert!(fits(0xfc, 4));
+        assert!(!fits(0xfc, 5));
+        assert!(fits(0xf8, 8));
+        assert!(!fits(0xf9, 8));
+        assert!(fits(0x40, 0xc0));
+        assert!(!fits(0x40, 0xc1));
+        assert!(fits(0xff, 1));
+        assert!(!fits(0xff, 2));
+    }
+
+    #[test]
+    fn extents_cover_every_byte_each_caller_touches() {
+        // PM: PMCSR, 16 bits at +4 -> to +6.
+        assert_eq!(extent::PM_PMCSR, 6);
+        // MSI/MSI-X control, 16 bits at +2 -> to +4.
+        assert_eq!(extent::HEADER_AND_CONTROL, 4);
+        // MSI-X: the table dword at +4 -> to +8.
+        assert_eq!(extent::MSIX_TABLE, 8);
+        // PCIe Link Control, 16 bits at +0x10 -> to +0x12.
+        assert_eq!(extent::PCIE_LINK_CONTROL, 0x12);
+        // MSI (PCI 3.0 §6.8.1): 32-bit data at +8 (2 bytes), mask at +12 (4);
+        // 64-bit data at +12 (2), mask at +16 (4).
+        let ctl = |is64: bool, mask: bool| (u16::from(is64) << 7) | (u16::from(mask) << 8);
+        assert_eq!(msi_extent(ctl(false, false)), 8 + 2);
+        assert_eq!(msi_extent(ctl(false, true)), 12 + 4);
+        assert_eq!(msi_extent(ctl(true, false)), 12 + 2);
+        assert_eq!(msi_extent(ctl(true, true)), 16 + 4);
+        // Other control bits (enable, multiple-message fields) don't matter.
+        assert_eq!(msi_extent(0x0071), 10);
+        // Virtio vendor capability: fields to +16, the multiplier to +20.
+        assert_eq!(virtio_cap_extent(15), None);
+        assert_eq!(virtio_cap_extent(16), Some(16));
+        assert_eq!(virtio_cap_extent(19), Some(16));
+        assert_eq!(virtio_cap_extent(20), Some(20));
+        assert_eq!(virtio_cap_extent(0xff), Some(20));
+    }
+
+    #[test]
+    fn a_pm_header_at_0xfc_is_refused() {
+        // PMCSR would be 0xfc + 4 = 0x100: past the end (a panic in a checked
+        // build, offset 0 -- the vendor ID -- in an unchecked one).
+        let c = Config::chain(&[(0x40, MSI), (0xfc, PM)]);
+        assert_eq!(
+            find(&c, PM, extent::PM_PMCSR),
+            Lookup::OutOfRange {
+                ptr: 0xfc,
+                extent: 6
+            }
+        );
+        assert_eq!(find(&c, PM, extent::PM_PMCSR).ptr(), None);
+        // The previous walk returned it.
+        assert_eq!(old_find(STATUS, |o| c.read8(o), PM), Some(0xfc));
+        // 0xf8 fits exactly (PMCSR is 0xfc..0xfe).
+        let c = Config::chain(&[(0xf8, PM)]);
+        assert_eq!(find(&c, PM, extent::PM_PMCSR), Lookup::Found(0xf8));
+    }
+
+    /// What `configure_msi_fixed_vector` does: the header and control first,
+    /// then every field its control word says it will write.
+    fn msi_setup_target(c: &Config) -> Option<u8> {
+        let cap = find(c, MSI, extent::HEADER_AND_CONTROL).ptr()?;
+        let control = u16::from_le_bytes([c.read8(cap + 2), c.read8(cap + 3)]);
+        fits(cap, msi_extent(control)).then_some(cap)
+    }
+
+    #[test]
+    fn an_msi_capability_near_the_top_is_refused_for_setup() {
+        for (at, is64, mask, ok) in [
+            // 32-bit: data at +8..+10.
+            (0xfc, false, false, false),
+            (0xf8, false, false, false),
+            (0xf4, false, false, true),
+            // 32-bit with mask bits: to +16.
+            (0xf4, false, true, false),
+            (0xf0, false, true, true),
+            // 64-bit: data to +14.
+            (0xfc, true, false, false),
+            (0xf4, true, false, false),
+            (0xf0, true, false, true),
+            // 64-bit with mask bits: to +20 (0xfc + 8 is COMMAND if it wrapped).
+            (0xf0, true, true, false),
+            (0xec, true, true, true),
+        ] {
+            let mut c = Config::chain(&[(at, MSI)]);
+            c.set16(
+                at as usize + 2,
+                (u16::from(is64) << 7) | (u16::from(mask) << 8),
+            );
+            assert_eq!(
+                msi_setup_target(&c).is_some(),
+                ok,
+                "MSI at {at:#x} 64-bit={is64} mask={mask}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_msi_enable_bit_stays_reachable_at_0xfc() {
+        // Disabling MSI only touches the control word (+2..+4), which fits at
+        // 0xfc: a function there can still be silenced.
+        let c = Config::chain(&[(0xfc, MSI)]);
+        assert_eq!(
+            find(&c, MSI, extent::HEADER_AND_CONTROL),
+            Lookup::Found(0xfc)
+        );
+    }
+
+    #[test]
+    fn an_msix_capability_at_0xfc_is_refused() {
+        let c = Config::chain(&[(0xfc, MSIX)]);
+        assert_eq!(
+            find(&c, MSIX, extent::MSIX_TABLE),
+            Lookup::OutOfRange {
+                ptr: 0xfc,
+                extent: 8
+            }
+        );
+        let c = Config::chain(&[(0xf8, MSIX)]);
+        assert_eq!(find(&c, MSIX, extent::MSIX_TABLE), Lookup::Found(0xf8));
+    }
+
+    #[test]
+    fn a_pcie_capability_whose_link_control_would_wrap_is_refused() {
+        let c = Config::chain(&[(0xf0, PCIE)]);
+        assert_eq!(
+            find(&c, PCIE, extent::PCIE_LINK_CONTROL),
+            Lookup::OutOfRange {
+                ptr: 0xf0,
+                extent: 0x12
+            }
+        );
+        let c = Config::chain(&[(0xec, PCIE)]);
+        assert_eq!(
+            find(&c, PCIE, extent::PCIE_LINK_CONTROL),
+            Lookup::Found(0xec)
+        );
+    }
+
+    #[test]
+    fn loops_and_self_pointers_end_the_walk() {
+        // 0x40 -> 0x50 -> 0x40 -> ... : the guard ends it.
+        let mut c = Config::chain(&[(0x40, PM), (0x50, MSI)]);
+        c.0[0x51] = 0x40;
+        let mut reads = 0;
+        let r = find_capability(
+            STATUS,
+            |o| {
+                reads += 1;
+                c.read8(o)
+            },
+            MSIX,
+            4,
+        );
+        assert_eq!(r, Lookup::Absent);
+        assert!(reads <= 1 + 2 * MAX_CAPS as usize, "{reads} reads");
+        // A capability that points at itself.
+        let mut c = Config::chain(&[(0x60, PM)]);
+        c.0[0x61] = 0x60;
+        assert_eq!(find(&c, MSI, 4), Lookup::Absent);
+        assert_eq!(find(&c, PM, 6), Lookup::Found(0x60));
+    }
+
+    #[test]
+    fn pointers_below_0x40_and_a_missing_list_find_nothing() {
+        // The list pointer itself below the header's end.
+        let mut c = Config::new();
+        c.0[CAP_POINTER as usize] = 0x30;
+        c.0[0x30] = PM;
+        assert_eq!(find(&c, PM, 6), Lookup::Absent);
+        // A next pointer below 0x40 ends the walk.
+        let mut c = Config::chain(&[(0x40, MSI)]);
+        c.0[0x41] = 0x3c;
+        c.0[0x3c] = PM;
+        assert_eq!(find(&c, PM, 6), Lookup::Absent);
+        // No capability list in Status.
+        let c = Config::chain(&[(0x40, PM)]);
+        assert_eq!(find_capability(0, |o| c.read8(o), PM, 6), Lookup::Absent);
+        // The low two bits of every pointer are masked, as before.
+        let mut c = Config::chain(&[(0x40, MSI), (0x50, PM)]);
+        c.0[0x41] = 0x53;
+        assert_eq!(find(&c, PM, 6), Lookup::Found(0x50));
+    }
+
+    #[test]
+    fn the_vendor_walk_visits_every_match_and_skips_none() {
+        let c = Config::chain(&[(0x40, VENDOR), (0x50, PM), (0x60, VENDOR), (0xfc, VENDOR)]);
+        let mut seen = Vec::new();
+        for_each_capability(STATUS, |o| c.read8(o), VENDOR, |p| seen.push(p));
+        assert_eq!(seen, [0x40, 0x60, 0xfc]);
+        // The caller then checks each one's announced length: 0xfc can't hold
+        // even the 16-byte common fields.
+        assert!(!fits(0xfc, virtio_cap_extent(16).unwrap()));
+        assert!(fits(0x60, virtio_cap_extent(20).unwrap()));
+    }
+
+    /// A deterministic generator (SplitMix64) for the equivalence sweep.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A well-formed function: non-overlapping capabilities, each laid out
+    /// whole inside configuration space at its real size, chained in a
+    /// random order. Returns the space and the MSI control word used.
+    fn well_formed(rng: &mut Rng) -> (Config, Vec<(u8, u8)>) {
+        // (id, size in bytes): PM 8, PCIe 0x3c, MSI-X 12, vendor 20, MSI by
+        // its control word (filled below).
+        let mut kinds: Vec<(u8, u8)> = vec![(PM, 8), (PCIE, 0x3c), (MSIX, 12), (VENDOR, 20)];
+        let msi_ctl = (rng.below(2) as u16) << 7 | (rng.below(2) as u16) << 8;
+        kinds.push((MSI, msi_extent(msi_ctl).next_multiple_of(4)));
+        kinds.retain(|_| rng.below(4) != 0);
+        // Place them at random aligned offsets without overlap.
+        let mut used = [false; 256];
+        let mut placed = Vec::new();
+        for (id, size) in kinds {
+            for _ in 0..64 {
+                let at = 0x40 + (rng.below((0x100 - 0x40) / 4) as usize) * 4;
+                if at + size as usize > 0x100 || used[at..at + size as usize].iter().any(|&u| u) {
+                    continue;
+                }
+                used[at..at + size as usize]
+                    .iter_mut()
+                    .for_each(|u| *u = true);
+                placed.push((at as u8, id));
+                break;
+            }
+        }
+        // Random chain order.
+        for i in (1..placed.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            placed.swap(i, j);
+        }
+        let mut c = Config::chain(&placed);
+        if let Some(&(at, _)) = placed.iter().find(|&&(_, id)| id == MSI) {
+            c.set16(at as usize + 2, msi_ctl);
+        }
+        if let Some(&(at, _)) = placed.iter().find(|&&(_, id)| id == VENDOR) {
+            c.0[at as usize + 2] = 20;
+        }
+        (c, placed)
+    }
+
+    #[test]
+    fn well_formed_functions_get_exactly_the_old_answers() {
+        // 20,000 well-formed configuration spaces: for every capability and
+        // every extent a caller uses, the new lookup equals the old walk, and
+        // the MSI setup's own extent check never refuses.
+        let mut rng = Rng(0x5eed_0745);
+        let lookups = [
+            (PM, extent::PM_PMCSR),
+            (MSI, extent::HEADER_AND_CONTROL),
+            (MSIX, extent::MSIX_TABLE),
+            (MSIX, extent::HEADER_AND_CONTROL),
+            (PCIE, extent::PCIE_LINK_CONTROL),
+            (VENDOR, 4),
+        ];
+        let mut found = 0u32;
+        for _ in 0..20_000 {
+            let (c, _) = well_formed(&mut rng);
+            for (id, ext) in lookups {
+                let old = old_find(STATUS, |o| c.read8(o), id);
+                let new = find(&c, id, ext).ptr();
+                assert_eq!(new, old, "id {id:#x} extent {ext}");
+                found += u32::from(new.is_some());
+            }
+            if let Some(at) = old_find(STATUS, |o| c.read8(o), MSI) {
+                assert_eq!(msi_setup_target(&c), Some(at), "well-formed MSI refused");
+            }
+            let mut old_vendor = Vec::new();
+            let mut new_vendor = Vec::new();
+            // The old vendor walk visited every match in list order too.
+            let mut ptr = c.read8(0x34) & !3;
+            let mut guard = 0;
+            while ptr >= 0x40 && guard < 48 {
+                if c.read8(ptr) == VENDOR {
+                    old_vendor.push(ptr);
+                }
+                let next = c.read8(ptr + 1) & !3;
+                if next == 0 || next == ptr {
+                    break;
+                }
+                ptr = next;
+                guard += 1;
+            }
+            for_each_capability(STATUS, |o| c.read8(o), VENDOR, |p| new_vendor.push(p));
+            assert_eq!(new_vendor, old_vendor);
+            for p in new_vendor {
+                assert!(fits(p, virtio_cap_extent(c.read8(p + 2)).unwrap()));
+            }
+        }
+        assert!(
+            found > 50_000,
+            "the sweep found too few capabilities ({found})"
+        );
+    }
+
+    #[test]
+    fn arbitrary_spaces_differ_from_the_old_walk_only_by_refusals() {
+        // Random bytes everywhere: the new lookup is the old walk's answer
+        // when it fits, and a refusal (never a different offset) when not.
+        let mut rng = Rng(0x0bad_cafe);
+        for _ in 0..50_000 {
+            let mut c = Config::new();
+            for b in c.0.iter_mut() {
+                *b = rng.next() as u8;
+            }
+            for (id, ext) in [(PM, 6u8), (MSI, 4), (MSIX, 8), (PCIE, 0x12)] {
+                let old = old_find(STATUS, |o| c.read8(o), id);
+                match find(&c, id, ext) {
+                    Lookup::Found(p) => assert_eq!(Some(p), old),
+                    Lookup::Absent => assert_eq!(old, None),
+                    Lookup::OutOfRange { ptr, extent } => {
+                        assert_eq!(Some(ptr), old);
+                        assert!(!fits(ptr, extent));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -31,7 +31,7 @@ const CONFIG_DATA: u16 = 0x0cfc;
 
 const VENDOR_ID_NONE: u16 = 0xffff;
 const HEADER_TYPE_MULTI_FUNCTION: u8 = 0x80;
-const STATUS_CAPABILITIES_LIST: u16 = 1 << 4;
+use super::pci_cap_logic::{self as cap_logic, Lookup, extent};
 
 const PCI_CAP_ID_VENDOR_SPECIFIC: u8 = 0x09;
 const PCI_CAP_ID_MSI: u8 = 0x05;
@@ -522,42 +522,39 @@ where
     F: FnMut(VirtioPciCap),
 {
     let status = config_read_u16(dev.bus, dev.device, dev.function, 0x06);
-    if status & STATUS_CAPABILITIES_LIST == 0 {
-        return;
-    }
-
-    let mut ptr = config_read_u8(dev.bus, dev.device, dev.function, 0x34) & !0x03;
-    let mut guard = 0u8;
-    while ptr >= 0x40 && guard < 48 {
-        let cap_id = config_read_u8(dev.bus, dev.device, dev.function, ptr);
-        let next = config_read_u8(dev.bus, dev.device, dev.function, ptr + 1) & !0x03;
-        if cap_id == PCI_CAP_ID_VENDOR_SPECIFIC {
+    cap_logic::for_each_capability(
+        status,
+        |off| config_read_u8(dev.bus, dev.device, dev.function, off),
+        PCI_CAP_ID_VENDOR_SPECIFIC,
+        |ptr| {
+            // `ptr <= 0xfc`, so the length byte at +2 is inside configuration
+            // space; the fields it announces are checked before they are read.
             let cap_len = config_read_u8(dev.bus, dev.device, dev.function, ptr + 2);
-            if cap_len >= 16 {
-                let cfg_type = config_read_u8(dev.bus, dev.device, dev.function, ptr + 3);
-                let bar = config_read_u8(dev.bus, dev.device, dev.function, ptr + 4);
-                let offset = config_read_u32(dev.bus, dev.device, dev.function, ptr + 8);
-                let length = config_read_u32(dev.bus, dev.device, dev.function, ptr + 12);
-                let notify_off_multiplier = if cap_len >= 20 {
-                    config_read_u32(dev.bus, dev.device, dev.function, ptr + 16)
-                } else {
-                    0
-                };
-                f(VirtioPciCap {
-                    cfg_type,
-                    bar,
-                    offset,
-                    length,
-                    notify_off_multiplier,
-                });
+            let Some(span) = cap_logic::virtio_cap_extent(cap_len) else {
+                return;
+            };
+            if !cap_logic::fits(ptr, span) {
+                log_out_of_range(dev, PCI_CAP_ID_VENDOR_SPECIFIC, ptr, span);
+                return;
             }
-        }
-        if next == 0 || next == ptr {
-            break;
-        }
-        ptr = next;
-        guard += 1;
-    }
+            let cfg_type = config_read_u8(dev.bus, dev.device, dev.function, ptr + 3);
+            let bar = config_read_u8(dev.bus, dev.device, dev.function, ptr + 4);
+            let offset = config_read_u32(dev.bus, dev.device, dev.function, ptr + 8);
+            let length = config_read_u32(dev.bus, dev.device, dev.function, ptr + 12);
+            let notify_off_multiplier = if span >= 20 {
+                config_read_u32(dev.bus, dev.device, dev.function, ptr + 16)
+            } else {
+                0
+            };
+            f(VirtioPciCap {
+                cfg_type,
+                bar,
+                offset,
+                length,
+                notify_off_multiplier,
+            });
+        },
+    );
 }
 
 pub fn bar(dev: Device, index: u8) -> Option<PciBar> {
@@ -791,7 +788,7 @@ pub fn enable_bus_mastering(dev: Device) {
 }
 
 pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
-    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI) else {
+    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI, extent::HEADER_AND_CONTROL) else {
         return false;
     };
     // CP-68: the BSP's APIC ID, not a hard-coded 0; refused if it needs more
@@ -800,6 +797,12 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
         return false;
     };
     let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
+    // Every field the setup below writes must lie inside configuration space.
+    let span = cap_logic::msi_extent(control);
+    if !cap_logic::fits(cap, span) {
+        log_out_of_range(dev, PCI_CAP_ID_MSI, cap, span);
+        return false;
+    }
     let is_64_bit = control & (1 << 7) != 0;
     let has_mask_bits = control & (1 << 8) != 0;
 
@@ -828,7 +831,7 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
 /// driver's stop and quarantine.
 #[cfg(feature = "audio-hda")]
 pub fn disable_msi(dev: Device) -> bool {
-    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI) else {
+    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI, extent::HEADER_AND_CONTROL) else {
         return true;
     };
     let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
@@ -840,12 +843,12 @@ pub fn disable_msi(dev: Device) -> bool {
 #[cfg(feature = "audio-hda")]
 #[allow(dead_code)] // gate-consumed
 pub fn msi_enabled(dev: Device) -> bool {
-    find_capability(dev, PCI_CAP_ID_MSI)
+    find_capability(dev, PCI_CAP_ID_MSI, extent::HEADER_AND_CONTROL)
         .is_some_and(|cap| config_read_u16(dev.bus, dev.device, dev.function, cap + 2) & 1 != 0)
 }
 
 pub fn configure_msix_fixed_vector(dev: Device, vector: u8, table_entry: u16) -> bool {
-    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSIX) else {
+    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSIX, extent::MSIX_TABLE) else {
         return false;
     };
     let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
@@ -912,7 +915,7 @@ const PCI_CAP_ID_PM: u8 = 0x01;
     feature = "iwl-be211-probe"
 ))]
 pub fn power_management_csr(dev: Device) -> Option<u16> {
-    let cap = find_capability(dev, PCI_CAP_ID_PM)?;
+    let cap = find_capability(dev, PCI_CAP_ID_PM, extent::PM_PMCSR)?;
     Some(config_read_u16(dev.bus, dev.device, dev.function, cap + 4))
 }
 
@@ -920,13 +923,13 @@ pub fn power_management_csr(dev: Device) -> Option<u16> {
 /// MSI-X columns). Zenbook USB input lane.
 #[cfg(feature = "xhci-silicon")]
 pub fn has_capability(dev: Device, cap_id: u8) -> bool {
-    find_capability(dev, cap_id).is_some()
+    find_capability(dev, cap_id, extent::HEADER_AND_CONTROL).is_some()
 }
 
 /// Write the function's PMCSR (no-op without a PM capability).
 #[cfg(any(feature = "xhci-silicon", feature = "i2c-hid-touchpad"))]
 pub fn write_power_management_csr(dev: Device, value: u16) {
-    if let Some(cap) = find_capability(dev, PCI_CAP_ID_PM) {
+    if let Some(cap) = find_capability(dev, PCI_CAP_ID_PM, extent::PM_PMCSR) {
         config_write_u16(dev.bus, dev.device, dev.function, cap + 4, value);
     }
 }
@@ -956,10 +959,12 @@ pub fn config_write16(dev: Device, offset: u8, value: u16) {
     config_write_u16(dev.bus, dev.device, dev.function, offset, value)
 }
 
-/// The config-space offset of `dev`'s capability `cap_id`, if listed.
+/// The config-space offset of `dev`'s capability `cap_id`, if listed and the
+/// `extent` bytes from it the caller will touch lie inside configuration
+/// space (`pci_cap_logic::extent`); otherwise absent, with one log line.
 #[cfg(any(feature = "rtl8125", feature = "neo-test-audio-hda-off"))]
-pub fn capability(dev: Device, cap_id: u8) -> Option<u8> {
-    find_capability(dev, cap_id)
+pub fn capability(dev: Device, cap_id: u8, extent: u8) -> Option<u8> {
+    find_capability(dev, cap_id, extent)
 }
 
 /// Read a 32-bit config register of `dev` (the I2C-HID touchpad's raw BAR
@@ -1053,27 +1058,42 @@ pub fn device_at(bus: u8, device: u8, function: u8) -> Option<Device> {
     read_device(bus, device, function)
 }
 
-fn find_capability(dev: Device, cap_id: u8) -> Option<u8> {
-    let status = config_read_u16(dev.bus, dev.device, dev.function, 0x06);
-    if status & STATUS_CAPABILITIES_LIST == 0 {
-        return None;
+/// The offset of `dev`'s capability `cap_id`, when `extent` bytes from it
+/// (all the caller touches) lie inside configuration space. A capability that
+/// doesn't fit is treated as absent, with one log line naming the function
+/// and the offset.
+fn find_capability(dev: Device, cap_id: u8, extent: u8) -> Option<u8> {
+    match lookup_capability(dev, cap_id, extent) {
+        Lookup::Found(ptr) => Some(ptr),
+        Lookup::Absent => None,
+        Lookup::OutOfRange { ptr, extent } => {
+            log_out_of_range(dev, cap_id, ptr, extent);
+            None
+        }
     }
+}
 
-    let mut ptr = config_read_u8(dev.bus, dev.device, dev.function, 0x34) & !0x03;
-    let mut guard = 0u8;
-    while ptr >= 0x40 && guard < 48 {
-        let current = config_read_u8(dev.bus, dev.device, dev.function, ptr);
-        let next = config_read_u8(dev.bus, dev.device, dev.function, ptr + 1) & !0x03;
-        if current == cap_id {
-            return Some(ptr);
-        }
-        if next == 0 || next == ptr {
-            break;
-        }
-        ptr = next;
-        guard += 1;
-    }
-    None
+/// The lookup, without logging (the power-off path, which takes no lock).
+fn lookup_capability(dev: Device, cap_id: u8, extent: u8) -> Lookup {
+    let status = config_read_u16(dev.bus, dev.device, dev.function, 0x06);
+    cap_logic::find_capability(
+        status,
+        |off| config_read_u8(dev.bus, dev.device, dev.function, off),
+        cap_id,
+        extent,
+    )
+}
+
+fn log_out_of_range(dev: Device, cap_id: u8, ptr: u8, extent: u8) {
+    crate::serial_println!(
+        "[ kernel ] pci: {:02x}:{:02x}.{} capability {:#04x} at {:#04x} needs {} bytes past the end of config space; treated as absent",
+        dev.bus,
+        dev.device,
+        dev.function,
+        cap_id,
+        ptr,
+        extent
+    );
 }
 
 fn read_device(bus: u8, device: u8, function: u8) -> Option<Device> {
@@ -1244,7 +1264,9 @@ pub fn mask_interrupts_for_stop() -> StopMask {
                 out.functions += 1;
                 let command = config_read_u16(bus, device, function, 0x04);
                 config_write_u16(bus, device, function, 0x04, command | COMMAND_INTX_DISABLE);
-                let msi = find_capability(dev, PCI_CAP_ID_MSI);
+                // No logging here (no lock may be taken); a capability that
+                // doesn't fit is left alone, as if absent.
+                let msi = lookup_capability(dev, PCI_CAP_ID_MSI, extent::HEADER_AND_CONTROL).ptr();
                 if let Some(cap) = msi {
                     let control = config_read_u16(bus, device, function, cap + 2);
                     if control & MSI_ENABLE != 0 {
@@ -1252,7 +1274,8 @@ pub fn mask_interrupts_for_stop() -> StopMask {
                         out.msi_disabled += 1;
                     }
                 }
-                let msix = find_capability(dev, PCI_CAP_ID_MSIX);
+                let msix =
+                    lookup_capability(dev, PCI_CAP_ID_MSIX, extent::HEADER_AND_CONTROL).ptr();
                 if let Some(cap) = msix {
                     let control = config_read_u16(bus, device, function, cap + 2);
                     if control & MSIX_ENABLE != 0 {
