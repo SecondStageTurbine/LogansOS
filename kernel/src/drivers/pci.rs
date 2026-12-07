@@ -667,8 +667,11 @@ fn bar_size(dev: Device, bar_index: u8) -> Option<u64> {
 }
 
 /// A memory BAR's size, by the standard sizing write-and-restore (decode off
-/// around it, then the BAR and the COMMAND register put back): no
-/// configuration change persists. For the OT-123 CCP probe's extent check.
+/// around it, then the BAR and the COMMAND register put back). Each COMMAND
+/// write here goes through `config_write_u16`, which on this branch still
+/// echoes STATUS (clearing its write-one-to-clear bits) until the halfword fix
+/// on `claude/pci-cap-extent-check` lands. For the OT-123 CCP probe's extent
+/// check.
 #[cfg(feature = "rng-ccp-trng")]
 pub fn memory_bar_size(dev: Device, bar_index: u8) -> Option<u64> {
     bar_size(dev, bar_index)

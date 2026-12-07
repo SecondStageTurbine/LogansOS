@@ -9554,8 +9554,8 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // OT-122/OT-123: seed it from the credited sources (the jitter source
     // with SP 800-90B health tests; RDRAND per `rng::seed_logic`'s policy).
     "rng-jitter-seed",
-    // OT-123: the AMD CCP v3 TRNG credited at reseeds, where the machine has
-    // one (the Lenovo 80E3's 00:08.0); absent elsewhere.
+    // OT-123: the AMD CCP v3 TRNG mixed into reseeds (never the seed on its
+    // own), where the machine has one (the Lenovo 80E3's 00:08.0).
     "rng-ccp-trng",
     // OT-123 item 2(c): the i8042 AUX port as a standard PS/2 mouse (the
     // Lenovo 80E3's touchpad, which has no I2C-HID). Image only: the desktop

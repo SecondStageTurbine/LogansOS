@@ -45,9 +45,9 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
   2. COMMAND must already decode memory (`decode-off`; we never turn it on);
   3. PMCSR (a configuration *read*) must say D0 (`not-d0 state=…`; we never wake it);
   4. BAR 2 must be a memory BAR (`no-bar`) of at least 16 bytes (`bar-too-small size=…`). It is sized with the
-     standard write-and-restore (`pci::memory_bar_size`: decode off around it, the BAR and COMMAND put back), so the
-     claim is **no persistent configuration change**, not "no configuration write" (relay 729 item 1, the PM's
-     option (a): a check beats an argument);
+     standard write-and-restore (`pci::memory_bar_size`: decode off around it, the BAR and COMMAND put back), not "no
+     configuration write" (relay 729 item 1, the PM's option (a): a check beats an argument). What it leaves behind
+     is in §3.3: nothing, once the halfword configuration write on `claude/pci-cap-extent-check` (`f2e5daba9`) lands, which this depends on;
   5. map 16 bytes, print `rng: ccp reading <bdf> bar2=… cmd=…`, then read `Q_MASK_REG` (`all-ones`, or
      `queues-disabled qmr=0x0`);
   6. a calibrated TSC rate must exist (`no-clock`): the not-ready retry waits time, and with no rate it couldn't, so
@@ -111,7 +111,18 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 
 - **Bounds:** BAR 2 is sized and must be at least 16 bytes; one 16-byte mapping at offset 0; reads at `0x000`
   (once) and `0x00c` only, 32-bit aligned. No MMIO write. The only configuration writes are the sizing
-  write-and-restore; no configuration change persists.
+  write-and-restore.
+- **What the sizing leaves behind, and its dependency (relay 747 item 1a).** On every returning path the BAR and
+  COMMAND are put back. STATUS is kept only with a true 16-bit configuration write: `main`'s `config_write_u16`
+  reads, modifies and writes the whole COMMAND/STATUS dword, so each COMMAND write echoes STATUS and clears its
+  write-one-to-clear bits (a recorded Detected Parity Error, for one). That is a shared defect on `main` (every
+  COMMAND write in the tree has it), fixed on its own branch: the halfword configuration write on `claude/pci-cap-extent-check` (`f2e5daba9`), with KATs that keep STATUS `0x8000`
+  across a COMMAND write. **The claim "no persistent configuration change" depends on that fix**; until it lands,
+  the claim is "the BAR and COMMAND are restored; STATUS's W1C bits may be cleared, as by every COMMAND write today".
+- **The boundary of restoration (relay 747 item 1b).** Restoration holds on every path that returns. If execution
+  is lost for good in the middle of the sizing (a fatal exception or a machine check between the decode-off write
+  and the restore), decode stays off and the BAR holds its sizing value; that is the end of the boot anyway, and
+  nothing in software can promise more. No mechanism is added for it.
 - **Power and clock:** we don't change the function's power state (Linux's `pcim_enable_device` brings it to D0;
   we don't). PMCSR is read before mapping: D1, D2 or D3hot is reported as `rng: ccp=not-d0 state=D3hot` and the
   source stays off. A function whose clock the PSP has gated while it claims D0 answers MMIO with all-ones or never
@@ -174,16 +185,21 @@ The change adds one spin lock (the CCP state) and a bounded wait under `KERNEL_R
 
 ## 7. Kill-switch and tests
 
-**Kill-switch evidence** (relay 729 item 6). Feature off, branch at its final head against `origin/main` `6232d2fcf`
-(the branch's code base is `e270bd8d9`; main gained only docs since), `rustc 1.97.0-nightly (e8e4541ff 2026-04-15)`.
-Each side built in its own worktree with one shared target directory:
+**Kill-switch evidence** (relay 729 item 6). **The claim is equality between the two sides, built in one
+environment**, not particular hash values: section hashes depend on the build path and environment (the reviewer's
+rebuild confirmed the equality and the `.data` classification, with different values). Feature off, branch at its
+head against `origin/main` `6232d2fcf` (the branch's code base is `e270bd8d9`; main gained only docs since),
+`rustc 1.97.0-nightly (e8e4541ff 2026-04-15)`. Each side built in its own worktree with one shared target directory:
 
 ```
 cd kernel && NEO_BUILD_ID=fixed CARGO_TARGET_DIR=<shared> cargo build -Zjson-target-spec --bin kernel [--features <set>]
 objcopy -O binary --only-section=<sec> <shared>/x86_64-neoplutarch/debug/kernel <sec>.bin && sha256sum <sec>.bin
 ```
 
-| Features | Section | Bytes | SHA-256 (first 16 hex), branch = main |
+The values below are one environment's (Seat K's container), recorded only to show that the two sides agreed
+there; another environment gives other values and must compare its own two builds:
+
+| Features | Section | Bytes | SHA-256 (first 16 hex), branch = main, in that environment |
 |---|---|---:|---|
 | default | `.text` | 3,043,780 | `a8e120fe258aa4d9` |
 | default | `.rodata` | 191,065 | `81ed775267f0f107` |

@@ -11,8 +11,8 @@
 //! - **Probe** ([`check_function`], [`check_power`], [`check_bar_size`],
 //!   [`check_queues`]): the function is `1022:1537`, class 10:80; memory
 //!   decode must already be on, it must be in D0, BAR 2 must be at least
-//!   [`MAP_LEN`] bytes (sized with the standard write-and-restore, so no
-//!   configuration change persists), and the firmware must have made at least
+//!   [`MAP_LEN`] bytes (sized with the standard write-and-restore; THINK §3
+//!   says what it leaves behind), and the firmware must have made at least
 //!   one command queue available, which is Linux's precondition for
 //!   registering this RNG.
 //! - **Policy** ([`seed_with_ccp_ok`], [`ccp_words_mixed`]): the CCP's words

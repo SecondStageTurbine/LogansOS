@@ -13,7 +13,10 @@
 //! Containment (I-14): no interrupt handler, no AI-governance lock, and no
 //! DMA. Bus mastering and decode are never enabled. The only configuration
 //! writes are BAR 2's standard sizing write-and-restore (decode off around
-//! it, everything put back), so no configuration change persists. Two
+//! it, the BAR and COMMAND put back). That leaves no configuration change
+//! once the 16-bit configuration write is a true halfword access (the PCI
+//! fix on `claude/pci-cap-extent-check`); until then, each COMMAND write
+//! echoes STATUS and clears its write-one-to-clear bits (relay 747). Two
 //! registers are read through a 16-byte mapping, after BAR 2 is shown to hold
 //! them. Every draw is bounded (`ccp_logic::draw`); a single MMIO load that
 //! never completes cannot be bounded by any kernel (THINK §6).
@@ -247,7 +250,8 @@ fn find_and_map() -> Result<(Reg, u32), CcpStatus> {
         _ => return Err(CcpStatus::NoBar),
     };
     // The extent check (relay 729): the standard sizing write-and-restore,
-    // with decode off around it; nothing persists.
+    // with decode off around it (STATUS kept only with the halfword
+    // configuration write; THINK §3).
     ccp_logic::check_bar_size(pci::memory_bar_size(dev, ccp_logic::BAR_INDEX))?;
     let base = pci::map_bar_region(dev, ccp_logic::BAR_INDEX, 0, ccp_logic::MAP_LEN)
         .ok_or(CcpStatus::NoBar)?;

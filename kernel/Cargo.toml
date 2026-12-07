@@ -464,9 +464,10 @@ rng-jitter-seed = ["kernel-rng"]
 # Never in an image (`rng/mod.rs` refuses it beside `product`).
 rng-fail-closed-witness = ["rng-jitter-seed"]
 # OT-123 (docs/THINK-2026-12-07-ccp-trng.md): the AMD CCP v3 TRNG (1022:1537)
-# as a credited source at reseeds, behind SP 800-90B health tests on its words.
-# Read-only MMIO, no DMA, no configuration writes. OFF => no probe and the seed
-# is exactly `rng-jitter-seed`'s (the kill-switch).
+# mixed into reseeds (never the seed on its own), behind SP 800-90B health
+# tests on its words. Read-only MMIO, no DMA; the only configuration writes are
+# BAR 2's sizing write-and-restore. OFF => no probe and the seed is exactly
+# `rng-jitter-seed`'s (the kill-switch).
 rng-ccp-trng = ["rng-jitter-seed"]
 # OT-90 (THINK docs/THINK-2026-10-27-ot90-shutdown-restart.md): power-off and
 # restart. P2: `acpi::power` decodes \_S5 at boot, caches the plan, and runs the
