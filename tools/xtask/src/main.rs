@@ -1163,8 +1163,8 @@ const DESKTOP_LAUNCH_HOME_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// Arthur, then Esc. Arthur (`yield-delay-test`) reads it and sends his Yield
 /// 2 s later; Super+Tab in that gap puts the terminal in front before the WM
 /// reads the Yield. Home holds; `zz` resumes Arthur, and his second answer
-/// (`yy`) ends the session. The checks read the Spine: once Arthur is
-/// resumed, the terminal's chip must no longer be lit as the front.
+/// (`yy`) ends the session. The checks read the Spine: from Arthur's Yield
+/// on, the terminal's chip must no longer be lit as the front.
 const DESKTOP_YIELD_FRONT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"DESKTOP home ready", b"terminal"),
     step(b"DESKTOP home keystroke ascii=108\n", b"\n"),
@@ -28759,8 +28759,9 @@ fn launch_home_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
 }
 
 /// Arthur's Yield read after the front moved to the terminal: the WM makes
-/// him the front at the Yield (`via=yield`), so after Home's resume the Spine
-/// shows the terminal in the background. Without that, the WM still took the
+/// him the front at the Yield (`via=yield`), so from then on (before Home
+/// holds, and after its resume) the Spine shows the terminal in the
+/// background. Without that, the WM still took the
 /// terminal for the front while Arthur had the keyboard: its chip stayed lit
 /// as the front, the title band named it, and Super+Tab "switched" to Arthur.
 fn yield_front_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
@@ -28781,19 +28782,20 @@ fn yield_front_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
         ],
         "Arthur's Yield after the front moved to the terminal",
     )?;
-    // What the user sees: once Arthur is resumed, the terminal's chip is no
-    // longer lit as the front.
+    // What the user sees: from Arthur's Yield on (before Home holds, and so
+    // after the resume), the terminal's chip is no longer lit as the front.
     require_serial_sequence(
         scenario,
         observed,
         &[
             "DESKTOP apps front client=3 via=sak-tab",
             "DESKTOP arthur yield focus=home held=true",
-            "DESKTOP home resume client=arthur",
             "DESKTOP apps chip look app=terminal look=background",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP home resume client=arthur",
             "DESKTOP session end client=arthur exit=0",
         ],
-        "after Arthur's resume the terminal's chip is still lit as the front: the WM took the terminal for the front while Arthur had the keyboard",
+        "at Arthur's Yield the terminal's chip is still lit as the front: the WM takes the terminal for the front while Arthur is held, and still after his resume, when he has the keyboard",
     )?;
     // Why: the front became Arthur's at his Yield, before Home held.
     require_serial_sequence(
@@ -28802,6 +28804,7 @@ fn yield_front_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
         &[
             "DESKTOP apps front client=3 via=sak-tab",
             "DESKTOP apps front client=0 via=yield",
+            "DESKTOP apps chip look app=terminal look=background",
             "DESKTOP home hold client=arthur",
         ],
         "the front is made Arthur's at his Yield, before Home holds",

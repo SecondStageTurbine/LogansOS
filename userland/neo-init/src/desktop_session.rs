@@ -6185,7 +6185,9 @@ mod apps {
     /// Home's resume gives the keyboard to Arthur, so the front becomes his
     /// now, without a handoff (Home takes the route next): his window is
     /// raised (the resume's view shows the set as it stands), the front is
-    /// recorded and the title band names him. The other client stays alive
+    /// recorded, the title band names him and the Spine's chips show the
+    /// other client in the background (relay 779 item 2: `refresh_chips`
+    /// otherwise runs only at the end of a later `turns`). The other client stays alive
     /// behind, unfocused, as after any switch away from it. Otherwise the
     /// resumed Arthur would take the keys while the WM still treated the
     /// other client as shown: his commits not presented, the pointer and
@@ -6200,7 +6202,8 @@ mod apps {
         Line::new()
             .s(b"DESKTOP apps front client=0 via=yield\n")
             .emit();
-        retitle(scene, apps, ARTHUR)
+        retitle(scene, apps, ARTHUR)?;
+        refresh_chips(scene, apps).map_err(|c| 100 + c)
     }
 
     /// Bring client `index` to the front by the ordered handoff (swap the
