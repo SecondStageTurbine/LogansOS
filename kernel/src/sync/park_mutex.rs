@@ -42,7 +42,10 @@
 //! what it holds the lock for, releases, and exits at its syscall boundary,
 //! which reads the kill. So a holder finishes unless the thing it waits for
 //! never arrives: a device that never completes a request keeps the holder,
-//! the lock and the killed process (there is no I/O timeout yet). A thread
+//! the lock and the killed process (there is no I/O timeout yet). That case
+//! is reported once, after `sched::STALLED_KILL_TICKS`, naming the thread
+//! and what it holds (`sched::check_stalled_kills`); the thread is still not
+//! reaped, because that would strand the lock for good. A thread
 //! that must not park (OT-93: its process is being killed) does not park for
 //! the lock; it yields and retries.
 //!
@@ -67,6 +70,8 @@ use crate::sched::{self, ParkHold, ThreadWakeToken, WakeTokenResult};
 pub struct ParkMutex<T> {
     locked: AtomicBool,
     waiters: IrqSafeMutex<VecDeque<ThreadWakeToken>>,
+    /// What the lock is, for the stalled-kill report.
+    name: &'static str,
     /// The scenario's counters and its runtime revert (`ParkProbe`).
     #[cfg(feature = "neo-test")]
     probe: Option<&'static ParkProbe>,
@@ -116,10 +121,12 @@ impl ParkProbe {
 }
 
 impl<T> ParkMutex<T> {
-    pub const fn new(value: T) -> Self {
+    /// `name` says what the lock is, for the stalled-kill report.
+    pub const fn new_named(value: T, name: &'static str) -> Self {
         Self {
             locked: AtomicBool::new(false),
             waiters: IrqSafeMutex::new(VecDeque::new()),
+            name,
             #[cfg(feature = "neo-test")]
             probe: None,
             inner: UnsafeCell::new(value),
@@ -128,10 +135,11 @@ impl<T> ParkMutex<T> {
 
     /// As `new`, reporting to `probe` (test builds).
     #[cfg(feature = "neo-test")]
-    pub const fn new_probed(value: T, probe: &'static ParkProbe) -> Self {
+    pub const fn new_probed(value: T, name: &'static str, probe: &'static ParkProbe) -> Self {
         Self {
             locked: AtomicBool::new(false),
             waiters: IrqSafeMutex::new(VecDeque::new()),
+            name,
             probe: Some(probe),
             inner: UnsafeCell::new(value),
         }
@@ -140,7 +148,7 @@ impl<T> ParkMutex<T> {
     pub fn lock(&self) -> ParkMutexGuard<'_, T> {
         // Opened before the acquire: there is no instant where the thread
         // holds the lock and a kill scan may still reap it.
-        let hold = ParkHold::enter();
+        let hold = ParkHold::enter(self.name);
         #[cfg(feature = "neo-test")]
         if let Some(probe) = self.probe
             && probe.spin_instead.load(Ordering::SeqCst)
@@ -158,7 +166,7 @@ impl<T> ParkMutex<T> {
     }
 
     pub fn try_lock(&self) -> Option<ParkMutexGuard<'_, T>> {
-        let hold = ParkHold::enter();
+        let hold = ParkHold::enter(self.name);
         self.try_acquire().then(|| self.acquired(hold))
     }
 

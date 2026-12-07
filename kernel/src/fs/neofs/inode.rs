@@ -205,11 +205,11 @@ pub(super) static THROTTLE_DRAINS: core::sync::atomic::AtomicU64 =
 fn entries_lock(entries: Vec<DirEntry>) -> ParkMutex<Vec<DirEntry>> {
     #[cfg(feature = "neo-test")]
     {
-        ParkMutex::new_probed(entries, &ENTRIES_PROBE)
+        ParkMutex::new_probed(entries, "the NeoFS namespace lock", &ENTRIES_PROBE)
     }
     #[cfg(not(feature = "neo-test"))]
     {
-        ParkMutex::new(entries)
+        ParkMutex::new_named(entries, "the NeoFS namespace lock")
     }
 }
 

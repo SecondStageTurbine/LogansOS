@@ -183,6 +183,14 @@ pub struct Thread {
     /// good. The thread finishes, releases, and exits at its syscall boundary.
     /// Written by the thread itself under its CPU's scheduler lock.
     pub(super) park_holds: u32,
+    /// What the most recently opened hold is for (a lock's name, a device
+    /// gate), for the stalled-kill report. Empty when `park_holds` is zero.
+    pub(super) park_hold_what: &'static str,
+    /// The tick at which a force-kill was first seen deferred by this
+    /// thread's holds (0: none). Cleared when the last hold closes.
+    pub(super) kill_deferred_since: u64,
+    /// The stalled-kill report for this deferral was printed (once).
+    pub(super) kill_stall_reported: bool,
     /// OT-93 (CP-95): the thread is inside a syscall, from `syscall_dispatch`'s
     /// entry to its return decision. A Ready thread with this set resumes in
     /// kernel mode with a live syscall frame, which may own `Arc`s and `Vec`s
@@ -373,6 +381,9 @@ impl Thread {
             admission_section: false,
             park_owns_state: false,
             park_holds: 0,
+            park_hold_what: "",
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -439,6 +450,9 @@ impl Thread {
             admission_section: false,
             park_owns_state: false,
             park_holds: 0,
+            park_hold_what: "",
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -568,6 +582,9 @@ impl Thread {
             admission_section: false,
             park_owns_state: false,
             park_holds: 0,
+            park_hold_what: "",
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -650,6 +667,9 @@ impl Thread {
             admission_section: false,
             park_owns_state: false,
             park_holds: 0,
+            park_hold_what: "",
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,

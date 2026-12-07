@@ -1924,8 +1924,9 @@ pub struct ParkHold {
 }
 
 impl ParkHold {
-    pub fn enter() -> Self {
-        adjust_current_park_holds(true);
+    /// `what` names the lock or gate, for the stalled-kill report.
+    pub fn enter(what: &'static str) -> Self {
+        adjust_current_park_holds(Some(what));
         Self {
             _not_send: core::marker::PhantomData,
         }
@@ -1934,24 +1935,196 @@ impl ParkHold {
 
 impl Drop for ParkHold {
     fn drop(&mut self) {
-        adjust_current_park_holds(false);
+        adjust_current_park_holds(None);
     }
 }
 
-fn adjust_current_park_holds(open: bool) {
+fn adjust_current_park_holds(open: Option<&'static str>) {
     without_interrupts(|| {
         let Some(sched) = scheduler_for_cpu(per_cpu::current_cpu_id()) else {
             return;
         };
         let mut s = sched.inner.lock();
-        let holds = &mut s.current.park_holds;
-        *holds = if open {
-            holds.checked_add(1).expect("park_holds overflow")
-        } else {
-            // A hold opened before the scheduler existed closes at zero.
-            holds.saturating_sub(1)
-        };
+        let current = &mut s.current;
+        match open {
+            Some(what) => {
+                current.park_holds = current
+                    .park_holds
+                    .checked_add(1)
+                    .expect("park_holds overflow");
+                current.park_hold_what = what;
+            }
+            None => {
+                // A hold opened before the scheduler existed closes at zero.
+                current.park_holds = current.park_holds.saturating_sub(1);
+                if current.park_holds == 0 {
+                    current.park_hold_what = "";
+                    if current.kill_deferred_since != 0 {
+                        KILLS_DEFERRED.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    current.kill_deferred_since = 0;
+                    current.kill_stall_reported = false;
+                }
+            }
+        }
     });
+}
+
+/// How long a kill may wait on a thread's holds before it is reported as
+/// stalled, in timer ticks.
+pub const STALLED_KILL_TICKS: u64 = 1000;
+
+/// A scenario's shorter bound (0: use [`STALLED_KILL_TICKS`]).
+#[cfg(feature = "neo-test")]
+pub static STALLED_KILL_TICKS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+
+static STALLED_KILL_NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
+/// Threads whose stalled-kill clock is running (`kill_deferred_since != 0`).
+static KILLS_DEFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// Start `thread`'s stalled-kill clock. Under its queue's scheduler lock.
+fn start_kill_deferred_clock(thread: &mut Thread, now: u64) {
+    // `max(1)` keeps 0 as "none".
+    thread.kill_deferred_since = now.max(1);
+    KILLS_DEFERRED.fetch_add(1, Ordering::AcqRel);
+}
+static STALLED_KILLS_REPORTED: AtomicU64 = AtomicU64::new(0);
+
+/// How many stalled kills have been reported since boot.
+pub fn stalled_kills_reported() -> u64 {
+    STALLED_KILLS_REPORTED.load(Ordering::Acquire)
+}
+
+fn stalled_kill_bound() -> u64 {
+    #[cfg(feature = "neo-test")]
+    {
+        let test = STALLED_KILL_TICKS_FOR_TEST.load(Ordering::Acquire);
+        if test != 0 {
+            return test;
+        }
+    }
+    STALLED_KILL_TICKS
+}
+
+#[derive(Clone, Copy)]
+struct StalledKill {
+    tid: u64,
+    pid: u32,
+    holds: u32,
+    what: &'static str,
+    ticks: u64,
+}
+
+/// OT-101 F3 (CP-114): a kill deferred by a thread's holds has no deadline of
+/// its own: the thread ends when it releases. If the thing it waits for
+/// never arrives (a device that stops completing requests), the killed
+/// process never finishes and the lock stays held. Nothing can safely be
+/// done about that from here (reaping the thread would strand the lock for
+/// good), but it must not be silent. Called from `reap` (thread context, the
+/// BSP's housekeeping); it reports each stalled deferral once, naming the
+/// thread, what it holds and for how long.
+///
+/// Cost when no kill is deferred and no force-killed process exists: two loads. Otherwise one pass
+/// over the token tables per tick at most. Under each scheduler lock it only
+/// stamps and copies fixed-size rows; it prints after the lock is released.
+pub fn check_stalled_kills() {
+    // A clock is running, or a force-killed process still has threads (one
+    // of them may have parked under a hold after the kill's scans).
+    if KILLS_DEFERRED.load(Ordering::Acquire) == 0 && !process::forced_kill_in_flight() {
+        return;
+    }
+    let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    // At most one pass per tick. Only the BSP's `reap` calls this.
+    if now < STALLED_KILL_NEXT_CHECK.load(Ordering::Acquire) {
+        return;
+    }
+    STALLED_KILL_NEXT_CHECK.store(now + 1, Ordering::Release);
+    let bound = stalled_kill_bound();
+    for cpu_id in 0..per_cpu::MAX_CPUS as u32 {
+        let Some(sched) = scheduler_for_cpu(cpu_id) else {
+            continue;
+        };
+        let mut found: [Option<StalledKill>; 4] = [None; 4];
+        without_interrupts(|| {
+            let mut s = sched.inner.lock();
+            let mut next = 0;
+            for thread in s
+                .token_parked
+                .iter_mut()
+                .filter_map(|slot| slot.thread.as_mut())
+            {
+                if thread.park_holds == 0 {
+                    continue;
+                }
+                let killed = thread.kill_deferred_since != 0
+                    || thread
+                        .process
+                        .as_ref()
+                        .is_some_and(|proc| proc.is_force_killed());
+                if !killed {
+                    continue;
+                }
+                if thread.kill_deferred_since == 0 {
+                    // First seen deferred now.
+                    start_kill_deferred_clock(thread, now);
+                    continue;
+                }
+                let ticks = now.saturating_sub(thread.kill_deferred_since);
+                if ticks < bound || thread.kill_stall_reported || next == found.len() {
+                    continue;
+                }
+                thread.kill_stall_reported = true;
+                found[next] = Some(StalledKill {
+                    tid: thread.id.0,
+                    pid: thread.pid.0,
+                    holds: thread.park_holds,
+                    what: thread.park_hold_what,
+                    ticks,
+                });
+                next += 1;
+            }
+        });
+        for stalled in found.into_iter().flatten() {
+            STALLED_KILLS_REPORTED.fetch_add(1, Ordering::AcqRel);
+            serial_println!(
+                "[ kernel ] proc: kill of pid={} is stalled: thread {} has been parked for {} ticks holding {} lock(s) (last taken: {}). It cannot be reaped until it releases; the process stays unfinished and the lock stays held",
+                stalled.pid,
+                stalled.tid,
+                stalled.ticks,
+                stalled.holds,
+                stalled.what
+            );
+        }
+    }
+}
+
+/// OT-101 F3: `terminate` found threads of `pid` it must leave parked
+/// because of their holds. Starts the stalled-kill clock on each and returns
+/// how many there are. (A thread that parks for its device after the scans
+/// is picked up by [`check_stalled_kills`] through its process.)
+pub fn mark_park_deferred(pid: ProcessId) -> usize {
+    let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    without_interrupts(|| {
+        (0..per_cpu::MAX_CPUS as u32)
+            .filter_map(scheduler_for_cpu)
+            .map(|sched| {
+                let mut s = sched.inner.lock();
+                let mut count = 0;
+                for thread in s
+                    .token_parked
+                    .iter_mut()
+                    .filter_map(|slot| slot.thread.as_mut())
+                    .filter(|thread| thread.pid == pid && park_protected(thread))
+                {
+                    if thread.park_holds > 0 && thread.kill_deferred_since == 0 {
+                        start_kill_deferred_clock(thread, now);
+                    }
+                    count += 1;
+                }
+                count
+            })
+            .sum()
+    })
 }
 
 /// OT-101 F3: the threads of `pid` a force-kill left parked because they hold
@@ -3174,6 +3347,7 @@ pub fn reap() {
     if per_cpu::current_cpu_id() != 0 {
         return;
     }
+    check_stalled_kills();
 
     for pc in PER_CPU.iter() {
         let ptr = pc

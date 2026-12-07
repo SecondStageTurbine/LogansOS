@@ -6511,7 +6511,7 @@ pub fn terminate(target_pid: ProcessId) -> i64 {
         if !(found_blocked
             || survivors > 0
             || late > 0
-            || scheduler::park_deferred_count(target_pid) > 0
+            || scheduler::mark_park_deferred(target_pid) > 0
             || killed_thread_left_kernel(target_pid, &proc_arc))
         {
             note_kill_unlocated(target_pid);
@@ -6553,7 +6553,7 @@ pub fn terminate(target_pid: ProcessId) -> i64 {
             || in_admission != 0
             || survivors > 0
             || late > 0
-            || scheduler::park_deferred_count(target_pid) > 0
+            || scheduler::mark_park_deferred(target_pid) > 0
             || killed_thread_left_kernel(target_pid, &proc_arc))
         {
             note_kill_unlocated(target_pid);

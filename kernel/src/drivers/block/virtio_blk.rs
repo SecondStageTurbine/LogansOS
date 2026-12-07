@@ -805,7 +805,7 @@ impl VirtioBlkDevice {
         // gate for good. The hold defers the kill until the request is done
         // and the gate released; declared first, so it closes last.
         #[cfg(not(feature = "virtio-blk-io-gate-off"))]
-        let _kill_deferred = sched::ParkHold::enter();
+        let _kill_deferred = sched::ParkHold::enter("the virtio-blk I/O gate");
         #[cfg(not(feature = "virtio-blk-io-gate-off"))]
         let _io_gate = crate::arch::x86_64::with_interrupts_enabled(|| {
             loop {
