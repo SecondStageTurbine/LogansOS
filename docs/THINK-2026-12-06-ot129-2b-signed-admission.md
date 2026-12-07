@@ -182,6 +182,22 @@ object at that anchor version**. The installer refuses a bundle whose manifest n
 the installer's own compiled anchor: it has that one root object and no rotations, so it can't supply any other.
 (An installer and the system it installs come from one build.) The invariant holds from the first write.
 
+#### A record always has a good slot
+
+*Added 2026-12-07 (the PM's ruling after relay 783; it is rule 6 of the record's own rules in
+`docs/THINK-2026-12-07-ot129-2b1-trust-record.md`).*
+
+**The `placing` write for slot X is refused unless the other slot is `good`.** So no write clears the only slot
+the device can boot, and every record has at least one `good` slot: the first record has one (below), and no
+change takes the last one away. An update that arrives while the other slot is still `placing`, `placed` or on
+`trial` waits until that slot is good or is placed again.
+
+#### What the record keeps of a slot's epoch: nothing
+
+The record has no per-slot policy epoch. When a slot is marked good, the writer passes the epoch of that slot's
+manifest, read from the signed object (4.4), and the floor rises to it. The record can check only two lower
+bounds on that value, and does: it is not below the old floor, and not below the new chain tip's own epoch.
+
 #### The cap
 
 A ninth rotation above the base is refused at admission, counting the rotations on the chain and the pending
@@ -316,7 +332,11 @@ write, by the base rule in 4.1.**
   not bootable: that is the revocation doing its job, after there is something else to boot. If it changed only
   the root pair, the old slot's manifest still verifies and **fallback to it still works**. In neither case is
   the old root trusted again.
-- **A rotation with no release** is stored as pending and has no effect until a release under it is marked good.
+- **A rotation with no release is refused**, and the device stays as it was. A rotation is accepted only together
+  with a release admitted under the root it leads to. *(Changed 2026-12-07, the PM's ruling after relay 783. The
+  earlier text stored such a rotation as pending. That was a state nothing needs: whoever can sign a rotation can
+  sign a release under it, and with two slots the pending rotations belong to the one update in flight. The record
+  has no way to store one: `Record::stage_rotations` always refuses, with `RotationWithoutRelease`.)*
 
 **The cost, stated:** revocation takes effect on a device only when a newer release is marked good there. A release
 key known to be compromised stays trusted on a device until then, and if the newer release can't boot, the device
@@ -413,19 +433,26 @@ AVX-512 when the CPU has them. Size, stack and timing then depend on the machine
 
 **The pin.** Every image build sets `--cfg curve25519_dalek_backend="serial"`.
 
-- The kernel gets it in `kernel/.cargo/config.toml` (`[target.x86_64-neoplutarch] rustflags`).
-- Each userland image has its own `.cargo/config.toml` with `[target.x86_64-neoplutarch-user] rustflags`; there are
-  about two dozen. Writing the flag into each by hand would drift. xtask already appends flags for the kernel
-  through `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (`tools/xtask/src/main.rs:11500-11510`); the plan is one place in xtask
-  that does the same for every image build, plus the check below for builds that don't go through xtask.
+- **It lives in each image's own `.cargo/config.toml`**, in the `rustflags` array of every `[target.*]` section:
+  the kernel's and the 19 userland images', for all three image targets. *(Changed in rung 2b.0, accepted by the
+  PM after relay 775. The earlier text put it in one place in xtask.)*
+- **Why not xtask.** `ci.yml` builds and lints images directly (`cd kernel && cargo clippy`, the product build,
+  about forty neo-init and neo-arthur lines). An xtask-only pin would leave those builds without the flag, and
+  check 1 below would stop them the day the kernel links the verifier. A cargo config is read by every build
+  started in the image's directory.
+- **What keeps twenty copies from drifting** is check 2 below.
+- **What the pin does not reach:** a build started outside the image's directory (`--manifest-path` from the
+  repository root) reads no image config. No checked-in build does that.
 
 **The guard, so the pin can't silently fall off.** Two checks, both mechanical:
 
 1. A compile-time check in `signed-manifest-core`: when built for an image target without the cfg, it is a
    `compile_error!`. The cfg comes in through the compiler flags, so the first-party crate sees the same value the
    dependency does. Host builds are exempt and say so.
-2. A test that reads every image's build configuration and fails if one lacks the flag, for the images that link
-   curve25519 without linking our crate.
+2. A host test (`tools/xtask/src/serial_pin_tests.rs`) that walks the kernel and every userland crate that links
+   a binary or has a cargo config, and fails if one has no config, or a `[target.*]` section without the pin
+   inside its `rustflags` array. It is for the images that link curve25519 without linking our crate, and for
+   images added later.
 
 **A side effect that isn't mine to decide.** curve25519-dalek is already in images today through
 `rustls-rustcrypto` in `libneo` (TLS, X25519). A global pin changes that code path too: it moves TLS key exchange
@@ -683,7 +710,10 @@ sub-points. 2b.0 is not blocked. Changed here, before the 2b.1a format freeze:
 | Section 12 row 1d still gave the old rule; 4.2 cited the write guard at its old path; 4.5 said "the base has not moved" | Row 1d marked superseded; the path is `kernel/src/drivers/block/`; 4.5 says the base is never above the slot's anchor. |
 
 **What this adds to the build.** 2b.1: the `placing` step's three parts as one tested function, with
-`base_stays_when_no_live_slot_remains` and `cap_refuses_ninth_rotation_under_a_pinned_base`. 2b.2:
+`base_stays_when_no_live_slot_remains` and `cap_refuses_ninth_rotation_under_a_pinned_base`. *(The first name is
+retired: section 17 put the slot being placed into the minimum, and section 18 requires the other slot to be good,
+so there is no "no live slot" case. Its place is taken by `base_does_not_rise_above_the_slot_being_placed` and by
+the refusal's own test.)* 2b.2:
 `verify_bootable` with the two new inputs; negatives `manifest_hash_mismatch_refused` (a validly signed older
 manifest with the same kernel root) and `kernel_root_not_the_compiled_anchor_refused`.
 
@@ -733,3 +763,21 @@ disagrees with 4.1.
 
 **Not established.** Whether the installer's present write order already makes the target bootable last. Whether
 eight rotations is enough.
+
+## 18. Changes after rungs 2b.0 and 2b.1 were built and read (relays 775, 783, 784; 2026-12-07)
+
+| What the reviews and the PM's rulings said | Where it is now |
+|---|---|
+| The serial pin belongs in the images' cargo configs, not in xtask (rung 2b.0; accepted after relay 775) | Section 5 |
+| A rotation with no release is refused, not stored (relay 783, choice 2; the PM kept the code) | 4.5 |
+| A record always has a good slot; `placing` is refused unless the other slot is good (relay 783, choice 1) | 4.1, "A record always has a good slot" |
+| The epoch is an argument from the signed manifest, not a record field (relay 783, choice 3) | 4.1, "What the record keeps of a slot's epoch" |
+| Section 16's test name `base_stays_when_no_live_slot_remains` is stale (relay 783) | Section 16, retired there |
+| The power-cut model's limits are obligations on the store (relays 783 and 784) | The layout note, section 5, on `claude/ot129-pq-2b-1`; rung 2b.1a carries them |
+
+**Open, for the PM, before the format is frozen.** The prior-art read (the layout note, section 6) found that
+`good_sequence` has no recovery from fast-forward: a holder of the release key can raise it so far that no honest
+release is ever newer, and rotating that key out does not lower it. The recommendation there is that `good`
+resets `good_sequence` to the newly good release's sequence when the chain moves to a root with a higher
+`release_key_version`. If accepted, 4.5's "the floors only rise" gains that one exception. It is not in 4.5 yet.
+
