@@ -116,6 +116,12 @@ pub fn debug_dir_op_reads() -> (u64, u64, u64, u64) {
     inode::dir_ops_probe::take()
 }
 
+/// `usb_persist_flip_race_throttle`: throttling drains started so far.
+#[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+pub fn debug_throttle_drains() -> u64 {
+    inode::THROTTLE_DRAINS.load(core::sync::atomic::Ordering::SeqCst)
+}
+
 /// OT-101's scenario (`fs::debug_neofs_entries_waits`).
 #[cfg(feature = "neo-test-phase3-neofs-entries-park")]
 pub fn debug_entries_waits() -> (u64, u64) {
