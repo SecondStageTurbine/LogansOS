@@ -8,6 +8,130 @@
 #[path = "../../../kernel/src/drivers/dma_isolation_logic.rs"]
 mod dma_isolation_logic;
 
+/// OT-132 §6 as one table (relays 706/707); VT-d builds only.
+#[cfg(all(test, feature = "vtd"))]
+#[path = "../../../kernel/src/drivers/vtd_policy_logic.rs"]
+mod vtd_policy_logic;
+
+/// The design's §6 table, cell by cell, against the one function every
+/// VT-d driver path reads.
+#[cfg(all(test, feature = "vtd"))]
+mod policy {
+    use super::dma_isolation_logic::Isolation;
+    use super::vtd_policy_logic::{Action, Action::*, Class, action, classify};
+
+    /// `docs/DESIGN-2026-12-05-ot132-vtd-in-images.md` §6, one row per
+    /// class: `[Remapping, NotDriven/NoIommu, Unreadable/RemapFailed]`.
+    /// The design lists the USB4 router as "identity" under Remapping: it
+    /// sits in the identity domain with bus mastering as firmware left it,
+    /// which is `AsFirmware` here (the census shows its domain). Audio is
+    /// OT-126's rule (proven remapping, the arena alone, else refused).
+    /// EHCI is "as xHCI", so the old `isolation_plan` rows are the `UsbBound`
+    /// row (Remapping defers until fenced).
+    const DESIGN: &[(Class, [Action; 3])] = &[
+        (Class::UsbBound, [Fence, ArenaOnly, Refuse]),
+        (Class::UsbUnbound, [Blocked, Halted, Halted]),
+        (Class::Usb4, [AsFirmware, AsFirmware, AsFirmware]),
+        (Class::Rtl8125 { opt_in: false }, [Fence, Refuse, Refuse]),
+        (Class::Rtl8125 { opt_in: true }, [Fence, ArenaOnly, Refuse]),
+        (Class::Wifi, [Fence, ArenaOnly, Refuse]),
+        (Class::Paravirtual, [Identity, Physical, Refuse]),
+        (Class::Storage, [Identity, Physical, Refuse]),
+        (Class::Display, [Identity, Physical, AsFirmware]),
+        (Class::Audio, [Fence, ArenaOnly, Refuse]),
+        (Class::Unclaimed, [AsFirmware, AsFirmware, Refuse]),
+    ];
+
+    /// Each state and its column; `Unknown` (not decided) is the refusing
+    /// column.
+    const STATES: &[(Isolation, usize)] = &[
+        (Isolation::Remapping, 0),
+        (Isolation::NotDriven, 1),
+        (Isolation::NoIommu, 1),
+        (Isolation::Unreadable, 2),
+        (Isolation::RemapFailed, 2),
+        (Isolation::Unknown, 2),
+    ];
+
+    #[test]
+    fn the_design_table_cell_by_cell() {
+        for &(class, row) in DESIGN {
+            for &(state, column) in STATES {
+                assert_eq!(action(state, class), row[column], "{state:?} x {class:?}");
+            }
+        }
+    }
+
+    /// The rule both reviews state: off a proven `Remapping`, nothing gets
+    /// bus mastering except under J.c.'s arena rule or physically where no
+    /// unit translates; on the refusing states, nothing at all.
+    #[test]
+    fn nothing_is_granted_on_a_refusing_state() {
+        for &(class, _) in DESIGN {
+            for state in [
+                Isolation::Unreadable,
+                Isolation::RemapFailed,
+                Isolation::Unknown,
+            ] {
+                assert!(
+                    !action(state, class).grants_bus_mastering(),
+                    "{state:?} x {class:?}"
+                );
+            }
+            for state in [Isolation::NotDriven, Isolation::NoIommu] {
+                assert!(
+                    !matches!(action(state, class), Fence | Identity | Blocked),
+                    "{state:?} x {class:?} claims a domain no unit walks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_action_has_its_own_line() {
+        let all = [
+            Fence, Identity, Physical, ArenaOnly, Blocked, Halted, Refuse, AsFirmware,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert!(a.line().starts_with("dma="), "{a:?}");
+            for b in &all[i + 1..] {
+                assert_ne!(a.line(), b.line());
+            }
+        }
+        assert!(ArenaOnly.line().contains("not hardware-contained"));
+        assert!(Refuse.line().contains("bus mastering off"));
+    }
+
+    /// Relay 707 F2/F3: the sweep's classes (it clears what the refusing
+    /// column says `Refuse`): storage, network, audio, USB host and
+    /// unclaimed DMA classes; never a bridge, display or USB4 router.
+    #[test]
+    fn classify_feeds_the_sweep() {
+        let refused = |c: u8, s: u8, p: u8, v: u16, d: u16| {
+            classify(c, s, p, v, d, false)
+                .is_some_and(|k| action(Isolation::RemapFailed, k) == Refuse)
+        };
+        assert!(refused(0x01, 0x06, 0x01, 0x8086, 0x2922)); // AHCI
+        assert!(refused(0x01, 0x08, 0x02, 0x1b36, 0x0010)); // NVMe
+        assert!(refused(0x01, 0x00, 0x00, 0x1af4, 0x1001)); // virtio-blk
+        assert!(refused(0x02, 0x00, 0x00, 0x10ec, 0x8125)); // RTL8125
+        assert!(refused(0x02, 0x80, 0x00, 0x8086, 0x272b)); // BE211
+        assert!(refused(0x04, 0x03, 0x00, 0x8086, 0x2668)); // HD Audio
+        assert!(refused(0x0c, 0x03, 0x30, 0x1b36, 0x000d)); // xHCI
+        assert!(refused(0x0c, 0x03, 0x20, 0x8086, 0x24cd)); // EHCI
+        assert!(refused(0x0d, 0x11, 0x00, 0x8087, 0x0aaa)); // wireless
+        assert!(!refused(0x03, 0x00, 0x00, 0x8086, 0x7d51)); // display
+        assert!(!refused(0x0c, 0x03, 0x40, 0x8086, 0x7ec4)); // USB4
+        assert!(!refused(0x06, 0x04, 0x00, 0x8086, 0x7ecc)); // bridge
+        assert!(!refused(0x06, 0x00, 0x00, 0x8086, 0x29c0)); // host bridge
+        assert!(!refused(0x0c, 0x05, 0x00, 0x8086, 0x7e22)); // SMBus
+        assert_eq!(
+            classify(0x02, 0x00, 0x00, 0x10ec, 0x8125, true),
+            Some(Class::Rtl8125 { opt_in: true })
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::dma_isolation_logic::{
@@ -166,35 +290,6 @@ mod tests {
         #[cfg(feature = "vtd")]
         Isolation::RemapFailed,
     ];
-
-    /// Relay 707 F2/F3: the refusal sweep takes storage, network, audio,
-    /// USB and wireless; never a bridge or display.
-    #[cfg(feature = "vtd")]
-    #[test]
-    fn the_refusal_sweep_classes() {
-        use super::dma_isolation_logic::sweeps_class;
-        let taken = [
-            (0x01, 0x06),
-            (0x01, 0x08),
-            (0x02, 0x00),
-            (0x02, 0x80),
-            (0x04, 0x03),
-            (0x0c, 0x03),
-            (0x0d, 0x11),
-        ];
-        for (class, sub) in taken {
-            assert!(sweeps_class(class, sub), "{class:#x}/{sub:#x}");
-        }
-        for (class, sub) in [
-            (0x03, 0x00),
-            (0x06, 0x04),
-            (0x06, 0x00),
-            (0x0c, 0x05),
-            (0x08, 0x80),
-        ] {
-            assert!(!sweeps_class(class, sub), "{class:#x}/{sub:#x}");
-        }
-    }
 
     #[test]
     fn codes_round_trip_and_unknown_bytes_are_unknown() {

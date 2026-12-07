@@ -415,19 +415,21 @@ fn sid(dev: Device) -> u16 {
 /// state allows it (no IOMMU, or one not driven); on `Remapping` a failed
 /// fence refuses.
 #[cfg(feature = "vtd")]
-fn vtd_fence(dev: Device) -> Fence {
+fn vtd_fence(dev: Device, opt_in: bool) -> Fence {
     use crate::drivers::iommu;
+    // OT-132 §6, from the table.
     #[cfg(feature = "dma-isolation")]
     {
-        use crate::drivers::dma_isolation_logic::Isolation;
-        match crate::drivers::dma_isolation::state() {
-            Isolation::Remapping => {}
-            Isolation::NoIommu | Isolation::NotDriven => return Fence::Physical,
-            Isolation::Unreadable => return Fence::Refuse("tables-unreadable"),
-            Isolation::RemapFailed => return Fence::Refuse("remap-failed"),
-            Isolation::Unknown => return Fence::Refuse("isolation unknown"),
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let state = crate::drivers::dma_isolation::state();
+        match action(state, Class::Rtl8125 { opt_in }) {
+            Action::Fence => {}
+            Action::ArenaOnly => return Fence::Physical,
+            _ => return Fence::Refuse(state.name()),
         }
     }
+    #[cfg(not(feature = "dma-isolation"))]
+    let _ = opt_in;
     #[cfg(not(feature = "dma-isolation"))]
     if !iommu::enabled() {
         return Fence::Physical;
@@ -458,7 +460,7 @@ pub fn bind_containment(dev: Device, opt_in: bool) -> DmaMode {
         if !arena {
             return logic::containment(false, false, opt_in);
         }
-        match vtd_fence(dev) {
+        match vtd_fence(dev, opt_in) {
             Fence::Fenced => logic::containment(true, true, opt_in),
             Fence::Physical => logic::containment(true, false, opt_in),
             Fence::Refuse(why) => {

@@ -379,6 +379,20 @@ fn admit_remapped(_dev: Device) -> Result<Admitted, Refusal> {
 /// unreadable tables, or a state not yet decided, refuse.
 fn admit(dev: Device) -> Result<Admitted, Refusal> {
     use crate::drivers::dma_isolation_logic::Isolation;
+    // OT-132 §6, from the table: the refusal comes from it; the reason
+    // names the state.
+    #[cfg(feature = "vtd")]
+    {
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let state = crate::drivers::dma_isolation::state();
+        if action(state, Class::Audio) == Action::Refuse {
+            return Err(match state {
+                Isolation::Unreadable => Refusal::FirmwareTablesUnreadable,
+                Isolation::Unknown => Refusal::IsolationUnknown,
+                _ => Refusal::NotInitialised,
+            });
+        }
+    }
     let mode = match crate::drivers::dma_isolation::state() {
         Isolation::Unreadable => return Err(Refusal::FirmwareTablesUnreadable),
         Isolation::Unknown => return Err(Refusal::IsolationUnknown),

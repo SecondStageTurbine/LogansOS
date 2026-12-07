@@ -165,10 +165,9 @@ pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State, reason
 /// when DMA may run.
 #[cfg(feature = "vtd")]
 pub fn refuses_all_dma() -> Option<&'static str> {
-    match state() {
-        s @ (Isolation::Unreadable | Isolation::RemapFailed) => Some(s.name()),
-        _ => None,
-    }
+    use crate::drivers::vtd_policy_logic::{Action, Class, action};
+    let s = state();
+    (s != Isolation::Unknown && action(s, Class::Storage) == Action::Refuse).then(|| s.name())
 }
 
 /// Relay 707 F5: what "the fenced arena" covers on this boot.
@@ -210,7 +209,7 @@ pub fn hold_if_refusing() {
     };
     let swept = strip_bus_mastering();
     crate::serial_println!(
-        "[ kernel ] dma: isolation={} reason={}: storage, network, USB and audio refused; bus mastering cleared on {}, already off on {}, UNCONTAINED on {}; display left as firmware set it (scanout)",
+        "[ kernel ] dma: isolation={} reason={}: every class the table refuses has bus mastering cleared on {}, already off on {}, UNCONTAINED on {}; display and USB4 left as firmware set them",
         why,
         reason,
         swept.cleared,
@@ -236,10 +235,11 @@ struct Swept {
 }
 
 /// Relay 707 F2/F3: on a refusing state nothing will bind, but firmware may
-/// have left bus mastering on. Clear it on every function a DMA driver would
-/// own ([`logic::sweeps_class`]), COMMAND written as a dword with the STATUS
-/// half 0 (trap R14), and read it back; a bit that won't clear is
-/// UNCONTAINED.
+/// have left bus mastering on. Clear it on every function whose class the
+/// §6 table refuses on this state (`vtd_policy_logic::action`), COMMAND
+/// written as a dword with the STATUS half 0 (trap R14), and read it back; a
+/// bit that won't clear is UNCONTAINED. Display and USB4 are left as
+/// firmware set them, as the table says; the census shows their bit.
 #[cfg(feature = "vtd")]
 fn strip_bus_mastering() -> Swept {
     use crate::drivers::pci;
@@ -248,8 +248,18 @@ fn strip_bus_mastering() -> Swept {
         already_off: 0,
         stuck: 0,
     };
+    use crate::drivers::vtd_policy_logic::{Action, action, classify};
+    let state = state();
     for d in pci::enumerate_all() {
-        if !logic::sweeps_class(d.class_code, d.subclass) {
+        let class = classify(
+            d.class_code,
+            d.subclass,
+            d.prog_if,
+            d.vendor_id,
+            d.device_id,
+            cfg!(feature = "rtl8125-dma-without-iommu"),
+        );
+        if class.is_none_or(|c| action(state, c) != Action::Refuse) {
             continue;
         }
         let command = pci::command(d);

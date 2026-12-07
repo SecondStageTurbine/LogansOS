@@ -702,32 +702,18 @@ mod bring_up {
         assert!(!failed(0x0000_c02f));
     }
 
+    /// Without `vtd`, E1's verdict: remapping, unreadable and unknown
+    /// refuse; no IOMMU or one not driven run. The `vtd` rows (remapping
+    /// defers until fenced) are the §6 table's, tested with it
+    /// (`dma-isolation-logic-tests`, `the_design_table_cell_by_cell`).
     #[test]
-    fn remapping_defers_only_when_vtd_is_built() {
+    fn remapping_refuses_without_vtd() {
         use crate::dma_isolation_logic::Isolation;
-        assert_eq!(
-            isolation_plan(Isolation::Remapping, true),
-            IsolationPlan::Defer
-        );
-        assert!(matches!(
-            isolation_plan(Isolation::Remapping, false),
-            IsolationPlan::Refuse(_)
-        ));
-        for vtd in [false, true] {
-            assert_eq!(isolation_plan(Isolation::NoIommu, vtd), IsolationPlan::Run);
-            assert_eq!(
-                isolation_plan(Isolation::NotDriven, vtd),
-                IsolationPlan::Run
-            );
-            assert!(matches!(
-                isolation_plan(Isolation::Unreadable, vtd),
-                IsolationPlan::Refuse(_)
-            ));
-            assert!(matches!(
-                isolation_plan(Isolation::Unknown, vtd),
-                IsolationPlan::Refuse(_)
-            ));
-        }
+        assert!(isolation_verdict(Isolation::Remapping).is_err());
+        assert!(isolation_verdict(Isolation::NoIommu).is_ok());
+        assert!(isolation_verdict(Isolation::NotDriven).is_ok());
+        assert!(isolation_verdict(Isolation::Unreadable).is_err());
+        assert!(isolation_verdict(Isolation::Unknown).is_err());
     }
 
     #[test]

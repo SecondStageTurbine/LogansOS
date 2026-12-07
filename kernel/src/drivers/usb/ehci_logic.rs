@@ -931,30 +931,6 @@ pub const fn isolation_verdict(state: Isolation) -> Result<(), &'static str> {
 // cleared first; companions are quiesced; it runs only once its requester is in
 // the fence domain and the BIOS handoff is confirmed.
 
-/// What `usb::init` does with the controllers, from the isolation state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IsolationPlan {
-    /// Bring them up now (no IOMMU, or one we don't drive: the fenced arena
-    /// alone, under the notice).
-    Run,
-    /// Clear bus mastering now, and bring them up after VT-d has fenced them.
-    Defer,
-    /// Never drive them.
-    Refuse(&'static str),
-}
-
-/// The plan for the isolation state. `Remapping` defers only when the kernel
-/// can fence a requester (`vtd` built); otherwise it refuses as E1 does.
-pub const fn isolation_plan(state: Isolation, vtd_built: bool) -> IsolationPlan {
-    match (state, vtd_built) {
-        (Isolation::Remapping, true) => IsolationPlan::Defer,
-        _ => match isolation_verdict(state) {
-            Ok(()) => IsolationPlan::Run,
-            Err(why) => IsolationPlan::Refuse(why),
-        },
-    }
-}
-
 /// After VT-d init: a deferred controller may continue only if translation is
 /// on and its own requester was moved into the fence domain.
 pub const fn fence_verdict(vtd_enabled: bool, fenced: bool) -> Result<(), &'static str> {

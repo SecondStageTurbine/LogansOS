@@ -395,8 +395,7 @@ fn find_all() -> Vec<PciDeviceId> {
 /// and runs from `init`.
 #[cfg(feature = "vtd")]
 pub fn defer_early() {
-    let plan = logic::isolation_plan(crate::drivers::dma_isolation::state(), true);
-    if !matches!(plan, logic::IsolationPlan::Defer) {
+    if !matches!(plan(crate::drivers::dma_isolation::state()), Plan::Defer) {
         return;
     }
     let found = find_all();
@@ -405,6 +404,26 @@ pub fn defer_early() {
     }
     EARLY.store(true, Ordering::Release);
     defer(found);
+}
+
+/// What `usb::init` does with the controllers, read from the §6 table
+/// (EHCI is "as xHCI"): fenced means deferred until VT-d has fenced it
+/// (trap E11), arena-only runs now, anything else is refused.
+#[cfg(feature = "vtd")]
+enum Plan {
+    Run,
+    Defer,
+    Refuse(&'static str),
+}
+
+#[cfg(feature = "vtd")]
+fn plan(state: crate::drivers::dma_isolation_logic::Isolation) -> Plan {
+    use crate::drivers::vtd_policy_logic::{Action, Class, action};
+    match action(state, Class::UsbBound) {
+        Action::Fence => Plan::Defer,
+        Action::ArenaOnly => Plan::Run,
+        a => Plan::Refuse(a.line()),
+    }
 }
 
 /// The early phase ran E11 for every EHCI found (relay 706 F6).
@@ -449,9 +468,9 @@ pub fn init() {
         return;
     }
     #[cfg(feature = "vtd")]
-    match logic::isolation_plan(state, true) {
-        logic::IsolationPlan::Run => {}
-        logic::IsolationPlan::Refuse(why) => {
+    match plan(state) {
+        Plan::Run => {}
+        Plan::Refuse(why) => {
             // Relay 707 F3: a controller the early phase deferred has bus
             // mastering read back 0 already (or was reported UNCONTAINED);
             // any other is cleared by the refusal sweep before this runs.
@@ -470,7 +489,7 @@ pub fn init() {
             REFUSED.store(found.len(), Ordering::SeqCst);
             return;
         }
-        logic::IsolationPlan::Defer => {
+        Plan::Defer => {
             if !EARLY.load(Ordering::Acquire) {
                 defer(found);
             }

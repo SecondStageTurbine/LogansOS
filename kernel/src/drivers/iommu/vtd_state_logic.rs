@@ -132,6 +132,9 @@ pub enum Unsupported {
     /// The boot framebuffer reaches above the identity's 512 GiB (§8.4 V8):
     /// translation would cut off the iGPU's scanout.
     FbAboveIdentity,
+    /// No framebuffer response, so the preflight can't check the scanout's
+    /// coverage (relay 707 F12): fail closed.
+    FbUnknown,
 }
 
 impl Unsupported {
@@ -146,6 +149,7 @@ impl Unsupported {
             Unsupported::RmrrAboveIdentity => "rmrr-above-identity",
             Unsupported::Segment => "segment",
             Unsupported::FbAboveIdentity => "fb-above-identity",
+            Unsupported::FbUnknown => "fb-unknown",
             Unsupported::TooManyUnits => "too-many-units",
         }
     }

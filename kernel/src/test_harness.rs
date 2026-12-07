@@ -1374,6 +1374,8 @@ const SCENARIO: &str = "vtd_dmar_unparsable";
 const SCENARIO: &str = "vtd_uncovered";
 #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
 const SCENARIO: &str = "vtd_xhci_bind_fail";
+#[cfg(feature = "neo-test-vtd-fb-unknown")]
+const SCENARIO: &str = "vtd_fb_unknown";
 #[cfg(feature = "neo-test-vtd-stale-iotlb")]
 const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
@@ -2080,6 +2082,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-dmar-unparsable",
     feature = "neo-test-vtd-uncovered",
     feature = "neo-test-vtd-xhci-bind-fail",
+    feature = "neo-test-vtd-fb-unknown",
     feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -6378,6 +6381,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
     ot132::run_xhci_bind_fail();
+
+    #[cfg(feature = "neo-test-vtd-fb-unknown")]
+    ot132::run_fb_unknown();
 
     #[cfg(feature = "neo-test-vtd-stale-iotlb")]
     ot132::run_stale_iotlb();
@@ -51822,7 +51828,8 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-off-firmware-te",
     feature = "neo-test-vtd-dmar-unparsable",
     feature = "neo-test-vtd-uncovered",
-    feature = "neo-test-vtd-xhci-bind-fail"
+    feature = "neo-test-vtd-xhci-bind-fail",
+    feature = "neo-test-vtd-fb-unknown"
 ))]
 #[allow(dead_code)]
 mod ot132 {
@@ -52188,6 +52195,35 @@ mod ot132 {
             fail("reason=vtd_xhci_bind_fail_not_cleaned_up");
         }
         pass("vtd_xhci_bind_fail=ok bme=0 domain=blocked");
+    }
+
+    /// Relay 707 F12, `vtd_fb_unknown`: no framebuffer response (forced):
+    /// the preflight refuses before any TE write; NotDriven, the notice.
+    #[cfg(feature = "neo-test-vtd-fb-unknown")]
+    pub fn run_fb_unknown() -> ! {
+        use crate::drivers::iommu::{self, vtd_state_logic as st};
+        let outcome = iommu::outcome();
+        let state = crate::drivers::dma_isolation::state();
+        let notice = crate::drivers::dma_isolation::notice_raised();
+        serial_println!(
+            "OT132 fb_unknown outcome={:?} state={} notice={} enabled={}",
+            outcome,
+            state.name(),
+            notice,
+            iommu::enabled()
+        );
+        if outcome
+            != Some((
+                st::State::NotDriven,
+                st::Reason::Unsupported(st::Unsupported::FbUnknown, 0),
+            ))
+            || state != Isolation::NotDriven
+            || !notice
+            || iommu::enabled()
+        {
+            fail("reason=vtd_fb_unknown");
+        }
+        pass("vtd_fb_unknown=ok state=not-driven notice=raised");
     }
 
     /// `vtd_late_repoint`: after AP bring-up, an armed refusal.

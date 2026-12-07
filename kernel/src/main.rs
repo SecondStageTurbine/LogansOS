@@ -826,10 +826,11 @@ extern "C" fn _kernel_start() -> ! {
                 .map(|e| (e.base, e.base + e.length))
                 .collect(),
         );
-        if let Some(fb) = FRAMEBUFFER_REQUEST
-            .response()
-            .and_then(|r| r.framebuffers().iter().next())
-        {
+        // Gate seam (vtd_fb_unknown): no framebuffer response.
+        let fb_response = FRAMEBUFFER_REQUEST.response();
+        #[cfg(feature = "neo-test-vtd-fb-unknown")]
+        let fb_response = fb_response.filter(|_| false);
+        if let Some(fb) = fb_response.and_then(|r| r.framebuffers().iter().next()) {
             let start = (fb.address() as u64).wrapping_sub(hhdm_offset);
             drivers::iommu::set_framebuffer(start, start + fb.pitch * fb.height);
         }

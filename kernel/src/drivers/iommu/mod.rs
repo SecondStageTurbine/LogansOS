@@ -709,7 +709,11 @@ fn rmrr_preflight() -> Result<(), st::Init> {
             }
         }
         None => {
-            crate::serial_println!("[ kernel ] vtd: framebuffer unknown (no Limine framebuffer)");
+            // Relay 707 F12: an unchecked scanout is not enabled over.
+            crate::serial_println!(
+                "[ kernel ] vtd: framebuffer unknown (no Limine framebuffer): coverage unchecked, not enabling"
+            );
+            return Err(st::Init::Unsupported(st::Unsupported::FbUnknown, 0));
         }
     }
     let usable = USABLE.lock().clone();
@@ -861,11 +865,23 @@ pub fn reason_text(reason: st::Reason) -> alloc::string::String {
 /// command line, else normal.
 fn boot_skip() -> Option<st::Skip> {
     let line = crate::boot_medium::cmdline()?;
-    line.split(|b| *b == b' ').find_map(|w| match w {
+    let skip = line.split(|b| *b == b' ').find_map(|w| match w {
         b"vtd=preflight" => Some(st::Skip::Preflight),
         b"vtd=off" => Some(st::Skip::Disabled),
         _ => None,
-    })
+    })?;
+    // Relay 707 F11: only the run image's kernel (`iso --vtd-menu` builds
+    // it with `vtd-boot-menu`) honours the token; any other kernel says it
+    // saw one and starts VT-d anyway.
+    if cfg!(feature = "vtd-boot-menu") {
+        Some(skip)
+    } else {
+        crate::serial_println!(
+            "[ kernel ] vtd: boot entry asks {}: ignored (only the run image's kernel honours it)",
+            skip.name()
+        );
+        None
+    }
 }
 
 /// Bring up VT-d (OT-132 §3): read every unit before writing anything, turn
@@ -1319,6 +1335,36 @@ fn untranslated_domain() -> &'static str {
     }
 }
 
+/// The census's `policy=`: what the §6 table lets this function's driver
+/// do on the current state (`-` for a function no DMA driver owns). A USB
+/// controller in the blocked domain is the unbound row.
+fn policy(dev: &pci::Device, blocked: bool) -> &'static str {
+    #[cfg(feature = "dma-isolation")]
+    {
+        use crate::drivers::vtd_policy_logic::{Class, action, classify};
+        let class = classify(
+            dev.class_code,
+            dev.subclass,
+            dev.prog_if,
+            dev.vendor_id,
+            dev.device_id,
+            cfg!(feature = "rtl8125-dma-without-iommu"),
+        );
+        match class {
+            Some(Class::UsbBound) if blocked => {
+                action(crate::drivers::dma_isolation::state(), Class::UsbUnbound).line()
+            }
+            Some(c) => action(crate::drivers::dma_isolation::state(), c).line(),
+            None => "-",
+        }
+    }
+    #[cfg(not(feature = "dma-isolation"))]
+    {
+        let _ = (dev, blocked);
+        "-"
+    }
+}
+
 /// The census when translation isn't on: every function, the domain that
 /// state implies, and bus mastering as read now (V4's next-boot
 /// discriminator on a `vtd=preflight` boot).
@@ -1333,13 +1379,14 @@ fn census_untranslated() {
     for dev in &devices {
         let command = pci::command(*dev);
         crate::serial_println!(
-            "[ kernel ] vtd: census {:02x}:{:02x}.{} class={:02x}{:02x} bme={}",
+            "[ kernel ] vtd: census {:02x}:{:02x}.{} class={:02x}{:02x} bme={} policy={}",
             dev.bus,
             dev.device,
             dev.function,
             dev.class_code,
             dev.subclass,
-            (command >> 2) & 1
+            (command >> 2) & 1,
+            policy(dev, false)
         );
     }
 }
@@ -1734,7 +1781,7 @@ pub fn census() {
         };
         let command = pci::command(*dev);
         crate::serial_println!(
-            "[ kernel ] vtd: census {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} domain={} bme={}{}",
+            "[ kernel ] vtd: census {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} domain={} bme={} policy={}{}",
             dev.bus,
             dev.device,
             dev.function,
@@ -1745,6 +1792,7 @@ pub fn census() {
             dev.prog_if,
             domain,
             command & 0x4 != 0,
+            policy(dev, did == Some(DID_BLOCKED)),
             if state.unconfirmed.contains(&sid) {
                 " vtd-unconfirmed"
             } else {

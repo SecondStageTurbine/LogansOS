@@ -8609,6 +8609,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 707 F12.
+    TestScenario {
+        name: "vtd_fb_unknown",
+        feature: "neo-test-vtd-fb-unknown",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "vtd_stale_iotlb",
         feature: "neo-test-vtd-stale-iotlb",
@@ -9116,6 +9124,7 @@ const OT132_CELLS: &[&str] = &[
     "vtd_dmar_unparsable",
     "vtd_uncovered",
     "vtd_xhci_bind_fail",
+    "vtd_fb_unknown",
 ];
 
 /// The OT-132 cells with two xHCIs (04.0 with a stick, 05.0 empty).
@@ -9288,6 +9297,10 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     }
     if usb_ehci_image() {
         kernel_features.push("usb-ehci".to_string());
+    }
+    // Relay 707 F11: only the run image's kernel honours `vtd=` tokens.
+    if ISO_VTD_MENU.load(std::sync::atomic::Ordering::SeqCst) {
+        kernel_features.push("vtd-boot-menu".to_string());
     }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
@@ -12695,6 +12708,16 @@ fn cmd_iso(args: &[String]) -> Result<(), String> {
         args.iter().cloned().partition(|a| a == "--vtd-menu");
     if !vtd_menu.is_empty() {
         ISO_VTD_MENU.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Relay 707 F11: the menu is for the product kernel, built with the
+        // token parser (`vtd-boot-menu`) only here.
+        if !args.iter().any(|a| {
+            a == "--product-kernel" || a == "--with-model" || a.starts_with("--with-model=")
+        }) {
+            return Err(
+                "--vtd-menu needs the product kernel (--with-model or --product-kernel)"
+                    .to_string(),
+            );
+        }
     }
     let (persist_mib, args) = split_persist_mib(&args)?;
     if let Some(mib) = persist_mib {

@@ -340,6 +340,15 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 | AHCI, NVMe (incl. behind VMD) | identity | physical | **refused** (below) |
 | iGPU (GOP scanout) | identity, or `DID_GRAPHICS` when narrowing is on (default off) | physical | as firmware left it (we don't start or stop scanout) |
 | PS/2, I2C touchpad (PIO) | unaffected | unaffected | unaffected |
+| HD Audio (OT-126) | its own translated domain over the arena | arena-only + notice | refused |
+| any other DMA-capable function no driver binds | identity, bus mastering as firmware left it | as firmware left it | **bus mastering cleared** (refusal sweep) |
+
+**One table in code (relays 706/707).** This table is `kernel/src/drivers/vtd_policy_logic.rs`
+(`action(state, class)` and the line each action prints). Storage, network, the RTL8125, xHCI, EHCI,
+HD Audio, the refusal sweep and the census all read it, and
+`tools/dma-isolation-logic-tests` holds this section's rows cell by cell, so the two can't disagree.
+On `Unreadable`/`RemapFailed` (and an undecided state), a sweep before block init clears and reads back
+bus mastering on every function the table refuses; one whose bit won't clear prints `UNCONTAINED`.
 
 - **The RTL8125's consumer.** `vtd_fence` reads `dma_isolation::state() == Remapping` instead of
   `iommu::enabled()`, and takes `fence_source_id`'s `Result`. A machine where one unit failed is never

@@ -391,6 +391,9 @@ xsave-fpu = []
 # OFF (the default), the ACPI/DMAR parse and the `iommu` driver are not compiled
 # at all — the kernel is bit-for-bit pre-VT-d (the Rule-1 kill-switch, ISC-6).
 vtd = []
+# Relay 707 F11: honour the `vtd=preflight` / `vtd=off` boot-entry tokens.
+# Only `iso --vtd-menu` (the Zenbook run image) builds it in.
+vtd-boot-menu = ["vtd"]
 # Phase 7.5 BUILD-W0/W1: the MT7601U WiFi arc. W0 = the host-tier WPA2/3
 # supplicant crypto library (PBKDF2/PRF/PTK-GTK, EAPOL-Key MIC, AES-CCMP,
 # PMKID, SAE). OFF by default ⇒ the crypto deps aren't pulled and the kernel is
@@ -2567,6 +2570,8 @@ neo-test-vtd-dmar-unparsable = ["neo-test", "vtd", "dma-isolation"]
 neo-test-vtd-uncovered = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 # Relay 706 F8: the chosen xHCI fails after its grant; the cleanup runs.
 neo-test-vtd-xhci-bind-fail = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 707 F12: no framebuffer response: VT-d isn't enabled over it.
+neo-test-vtd-fb-unknown = ["neo-test", "vtd", "dma-isolation"]
 neo-test-vtd-stale-iotlb = ["neo-test", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.

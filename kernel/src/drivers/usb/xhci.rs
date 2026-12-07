@@ -2854,18 +2854,18 @@ mod vtd_bind {
     /// Without `dma-isolation` (test kernels), the fence follows whether
     /// translation is on.
     pub(super) fn fence(dev: Device) -> Result<(), &'static str> {
+        // OT-132 §6, from the table.
         #[cfg(feature = "dma-isolation")]
         {
-            use crate::drivers::dma_isolation_logic::Isolation;
-            match crate::drivers::dma_isolation::state() {
-                Isolation::Remapping => {}
-                Isolation::NoIommu | Isolation::NotDriven => {
-                    crate::serial_println!("xhci: fence: arena-only (no IOMMU we drive)");
+            use crate::drivers::vtd_policy_logic::{Action, Class, action};
+            let state = crate::drivers::dma_isolation::state();
+            match action(state, Class::UsbBound) {
+                Action::Fence => {}
+                a @ Action::ArenaOnly => {
+                    crate::serial_println!("xhci: fence: {}", a.line());
                     return Ok(());
                 }
-                Isolation::Unreadable => return Err(refuse("tables-unreadable")),
-                Isolation::RemapFailed => return Err(refuse("remap-failed")),
-                Isolation::Unknown => return Err(refuse("isolation unknown")),
+                _ => return Err(refuse(state.name())),
             }
         }
         #[cfg(not(feature = "dma-isolation"))]
