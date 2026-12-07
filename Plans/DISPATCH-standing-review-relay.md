@@ -31,6 +31,8 @@ line with `git show origin/main:Plans/RELAY-QUEUE.md | grep '^RELAY <number> '`.
    are removing holds uncommitted or unpushed work. Leave your worker folder itself, and anything you did not
    create, alone. Say in the RETURN's last line what you removed. If the disk is too full to work, say so in the
    RETURN and stop; do not delete anything else to make room.
+   Make any throwaway checkout with `git worktree add` from your own worker folder, never as a separate clone or a
+   copied tree, so that it is registered to your folder and the runner's automatic cleanup can find it.
 7. **Semantic code search** is at `http://127.0.0.1:8404/health`. If it is down, note it in one line and use
    direct file reads; it is never a blocker.
 
