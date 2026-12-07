@@ -8487,6 +8487,16 @@ mod sak_latch {
         let _ = bits;
     }
 
+    /// Home's last take, as it leaves the front: Super+G is dropped, the
+    /// other bits carried to the next [`take`].
+    #[cfg(feature = "sak-grants")]
+    pub fn drain_leaving_home() {
+        let bits = libneo::sys_input_sak_take();
+        if bits > 0 {
+            super::grants_request::defer_leaving_home(bits as u8);
+        }
+    }
+
     /// The unlock's take, while the lock is still up: Super+G is dropped,
     /// the other bits carried to the next [`take`].
     #[cfg(all(feature = "login", feature = "sak-grants"))]
@@ -8519,6 +8529,37 @@ mod grants_request {
     /// SAK bits taken at an unlock, other than Super+G, handed to the next
     /// take unchanged.
     static CARRY: AtomicU8 = AtomicU8::new(0);
+    /// Home is in front (inside [`HomeFront`]): Super+G is dropped.
+    static HOME: AtomicBool = AtomicBool::new(false);
+
+    /// Home is in front while this lives ([`super::home::read_intent`]).
+    /// Leaving it, the latch is drained while Home still counts as in front:
+    /// a Super+G typed over Home but not yet taken is dropped, the other
+    /// bits carried to the next take, which notes them as they were.
+    pub struct HomeFront(());
+
+    impl HomeFront {
+        pub fn enter() -> Self {
+            HOME.store(true, Ordering::Release);
+            HomeFront(())
+        }
+    }
+
+    impl Drop for HomeFront {
+        fn drop(&mut self) {
+            super::sak_latch::drain_leaving_home();
+            HOME.store(false, Ordering::Release);
+        }
+    }
+
+    /// [`super::sak_latch::drain_leaving_home`]'s bits: Super+G dropped,
+    /// the rest carried.
+    pub fn defer_leaving_home(bits: u8) {
+        if bits & libneo::SAK_GRANTS != 0 {
+            log(b"GRANTS request dropped reason=home\n");
+        }
+        CARRY.fetch_or(bits & !libneo::SAK_GRANTS, Ordering::AcqRel);
+    }
 
     /// The lock is asked for or up.
     fn locking() -> bool {
@@ -8540,6 +8581,13 @@ mod grants_request {
         }
         if locking() {
             log(b"GRANTS request dropped reason=lock\n");
+            return;
+        }
+        // Home in front: nothing the user sees or grants is queued behind
+        // Home, so a view never opens on Arthur's next turn for a key typed
+        // over another screen.
+        if HOME.load(Ordering::Acquire) {
+            log(b"GRANTS request dropped reason=home\n");
             return;
         }
         if !REQUESTED.swap(true, Ordering::AcqRel) {
@@ -8831,6 +8879,9 @@ mod home {
     /// returns it to the field). Returns the intent; empty means "the chip":
     /// resume the held Arthur, or launch one with no intent.
     pub fn read_intent(scene: &mut Scene, focus: &HomeFocus) -> Result<Line<MAX_INTENT>, i32> {
+        // OT-127 I1a: Super+G over Home is dropped, never served later.
+        #[cfg(feature = "sak-grants")]
+        let _front = super::grants_request::HomeFront::enter();
         let field = rect(scene.chrome.layout.field);
         let field_glow = rect(scene.chrome.layout.field_glow);
         let spine = rect(scene.chrome.layout.spine);
