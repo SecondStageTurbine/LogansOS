@@ -266,7 +266,7 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
         // picker), keep the cap without sending DONE for 25 s (time for the
         // script's Super+L and unlock), then read through it: the WM must
         // have revoked it when the lock engaged.
-        "lockhold" => match hold_read(surface, "lockhold", b"lock") {
+        "lockhold" => match hold_read(surface, "lockhold", b"lock", 25_000_000_000) {
             Ok(()) => {
                 reply.extend_from_slice(b"(lock hold probe answered)");
                 Some(0)
@@ -276,7 +276,7 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
         // A0b-2 check 4: the same hold, for the owner's hand revoke of
         // todo.txt's standing grant in the grants view (Super+G): the read
         // through the kept cap must fail.
-        "revokehold" => match hold_read(surface, "revokehold", b"revoke") {
+        "revokehold" => match hold_read(surface, "revokehold", b"revoke", 40_000_000_000) {
             Ok(()) => {
                 reply.extend_from_slice(b"(revoke hold probe answered)");
                 Some(0)
@@ -371,11 +371,17 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
 }
 
 /// Read todo.txt (lent from the record), keep the cap without sending DONE
-/// for 25 s, then read through it again: `DESKTOP arthur <what> hold armed`,
+/// for `hold_ns` (25 s for the lock's leg, 40 s for the revoke's, which has
+/// more keys to type), then read through it again: `DESKTOP arthur <what> hold armed`,
 /// then `... hold read=N` (negative: the WM revoked it meanwhile; `lock` for
 /// the lock's revoke, #138 Chad 5; `revoke` for the owner's, A0b-2 check 4).
 #[cfg(feature = "desktop-actions-probe")]
-fn hold_read(surface: &mut ArthurSurface, intent: &str, what: &[u8]) -> Result<(), i32> {
+fn hold_read(
+    surface: &mut ArthurSurface,
+    intent: &str,
+    what: &[u8],
+    hold_ns: u64,
+) -> Result<(), i32> {
     let path = "/neofs/todo.txt";
     let (status, lent) = surface.permission(READ, path, intent, rights(READ))?;
     let line = |rest: &[u8]| {
@@ -393,7 +399,7 @@ fn hold_read(surface: &mut ArthurSurface, intent: &str, what: &[u8]) -> Result<(
     line(b"armed");
     crate::stage_b_log_newline();
     let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
-    let until = now().saturating_add(25_000_000_000);
+    let until = now().saturating_add(hold_ns);
     while now() < until {
         libneo::sys_sched_yield();
     }

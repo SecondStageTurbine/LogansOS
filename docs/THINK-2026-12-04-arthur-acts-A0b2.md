@@ -77,9 +77,19 @@ The first build revoked the lent cap first and rewrote the record in place after
 **The order is now:**
 1. **The record without the grant's entry, made durable.** neofs's rename never replaces an existing name, so the
    replace is three steps: `arthur-grants.json.new` written whole and fsynced, `arthur-grants.json` unlinked,
-   `.new` renamed into place (`login::replace_whole`). Every reader of the record first completes a replace a crash
-   cut between the unlink and the rename (`login::finish_replace`): the record absent and `.new` present. The
-   record's state on disk, read back, decides whether step 1 held.
+   `.new` renamed into place, then the record is fsynced (`login::replace_whole`). Every reader of the record first
+   completes a replace a crash cut between the unlink and the rename (`login::finish_replace`): the record absent and
+   `.new` present. The record's state on disk, read back, decides whether step 1 held.
+
+   **Durability, from the code (Janus 735 item 2).** neofs keeps namespace changes in its write-back cache: a rename
+   or unlink writes new directory versions and publishes a new superblock through the block cache
+   (`fs/neofs/inode/dir_ops.rs`, `commit_dir_tree` → `commit_root_entries`, `fs/neofs/inode.rs:1693`; the superblock
+   copies through `NeoFsBlockCache::write_bytes_at`, `inode.rs:3605`), and the `neofs-writeback` worker drains it
+   later. A regular file's fsync drains the whole mount and flushes the device: "mount-wide drain, not per-file dirty
+   attribution", `fsync_regular`, `inode.rs:1049–1054` (`cache.drain_all()`, under the namespace lock). So the unlink
+   and the rename are durable only once a later fsync on the volume returns. `replace_whole` therefore fsyncs the
+   record after the rename, and step 1 holds only when that returns 0 (`FS replace failed step=fsync` otherwise).
+   Before that fsync, every state a power cut can leave on disk is one of the table's first three rows.
 2. **The lent cap, through the cap graph, its result checked.**
 3. **The log:** `GrantRevoked`, naming the revoked grant's own action (`revoke::grant_action` of its rights; a
    this-request grant is the cap lent now, so its action is that cap's). An append that fails is logged as
@@ -91,27 +101,74 @@ The first build revoked the lent cap first and rewrote the record in place after
 | crash before step 1's unlink | the old record (and maybe a stale `.new`) | dies with the WM | the revoke never happened, and was never reported |
 | crash between the unlink and the rename | `.new` only | dies with the WM | the next reader completes the rename: the grant is gone |
 | crash after step 1 | the new record | dies with the WM | the grant is gone; no `GrantRevoked` in the log (a stated gap) |
-| step 2 refused | the new record | kept lent, marked pending | `Failed`; the retry revokes the pending cap though the record no longer names the grant |
+| step 2 refused | the new record | kept lent, marked pending (per cap and grant) | `Failed`; the retry revokes the pending cap though the record no longer names the grant |
 | done | the new record | revoked | `Revoked`, logged with the grant's action |
 
-No state re-arms a revoked grant. The pending marker holds only while that cap is still the one lent now: if
+No state re-arms a revoked grant. The pending marks hold only while their cap is still the one lent now: if
 Arthur's DONE revokes it first, nothing is left to do, and the record already has no entry.
+
+**Pending is per cap and grant (Janus 735 item 4).** One cap can be lent from two grants' entries (a read cap within
+both a read and a write entry). A single pending slot let a second refused revoke overwrite the first, so the first's
+retry found neither an entry nor a mark and the cap stayed lent untracked. The marks are now a table of (cap, grant
+rights), eight entries. A revoke finding the table full refuses before touching the record. When the cap's revoke
+finally succeeds, every mark on that cap is cleared, and each other grant is logged `GrantRevoked` with its own
+action (`grant revoked pending`).
 
 **Evidence:**
 - `login_grants_revoke`, on a record with a standing read and a standing write of todo.txt: the write row's revoke,
   tried three times (the record write fails, injected; then the cap is refused, injected, after the record lost the
   entry; then the pending cap goes), logs `GrantRevoked action=3` (the write grant, not the read cap lent); the read
   grant still lends; then its own revoke, and the picker.
-- `login_grants_revoke_crash`: boot 1 stops between the unlink and the rename (the `grants-revoke-crash-test` seam);
-  boot 2 completes the replace and opens the picker, never lending from the record.
+- `login_grants_revoke`, again: Janus 735's sequence. The write revoke is refused at the cap (pending), then the read
+  revoke is refused at the cap too (a second mark on the same cap); retrying the write takes the cap and logs both
+  grants revoked; the read row then finds nothing.
+- `login_grants_revoke_crash_{new,unlinked,undrained,renamed,revoked}` are **power cuts**, not process stops. The test
+  kernel holds NeoFS's write-back worker for the whole boot (`debug_neofs_set_writeback_hold`), so only an fsync's
+  mount-wide drain reaches the disk, and the boot ends at the seam without a drain. Boot 1 stops at each step:
+  - `new`: the replacement written and fsynced;
+  - `unlinked`: the old record unlinked, and that drained;
+  - `undrained`: the replacement renamed in, not yet drained (Depak 736's case);
+  - `renamed`: renamed and drained;
+  - `revoked`: the cap revoked, the log not yet written.
+
+  The record also holds a sibling grant (a read of notes.txt). In boot 2:
+  - the sibling is lent from the record after every cut;
+  - todo.txt's grant is asked for again after `unlinked` (the replace is completed), `renamed` and `revoked`;
+  - todo.txt is still lent after `new` and `undrained`: the old record is what's on disk, and the revoke was never
+    reported (it's reported only after the post-rename drain returns).
+- A failed revoke is logged with its own detail, `REFUSED_REVOKE_FAILED` (14; 12 and 13 stay reserved for the turns),
+  with a hand-laid oracle record (R6). The history view shows no refused action for it: the grant stays active until
+  a revoke that takes, which matches the panel's "Couldn't be taken back. Try again."
 - Host tests: `revoke::grant_action`, and the F2 history case (`a_revoke_names_the_grant_not_the_cap_lent`).
 - action-log-core's hand-laid oracle for `GrantRevoked` and `Done` with `DONE_REVOKED`.
 
-**Stated gaps** (Depak 721 item 6, still not exercised): a child's copy, a derived cap or a duplicate; a real power
-cut (the crash leg stops the WM, it doesn't cut the disk); a hostile second client; a log append failure; write and
-list rows beyond the write grant above; a real person on real hardware. `DONE_REVOKED`'s value is shared with
-`REFUSED_TRUNCATED` by kind-scoped reuse, as `DONE_LOCKED`'s is with `REFUSED_ROTATED`; a reader reads a detail
-with its kind.
+**Stated gaps.** Only things that can't keep a revoked grant lending (Depak 736 item 5):
+- A child's copy, a derived cap or a duplicate. The kernel's revoke walks every derivation edge across processes
+  (Depak 721 item 1), and Arthur's copy carries no GRANT or DERIVE, so none can outlive the revoke. The scenario
+  just doesn't exercise them.
+- A hostile second client. Nothing but the WM's view calls `revoke`, and no client can type into the view
+  (Depak 721 item 2); not exercised.
+- A log append failure. It's logged as `grant revoked unlogged`, while the record and the cap are already gone;
+  the history may then show the grant as active while it isn't, the safe direction. Not exercised.
+- List rows, and more than two standing rows. The same code path as the read and write rows.
+- A real person on real hardware. The keys are HMP-injected.
+
+`DONE_REVOKED`'s value is shared with `REFUSED_TRUNCATED` by kind-scoped reuse, as `DONE_LOCKED`'s is with
+`REFUSED_ROTATED`; a reader reads a detail with its kind.
+
+### 1b. Image A's kernel needs `neofs-dir-ops` (PM decision (a), 2026-12-07)
+
+The crash-safe replace needs unlink and rename. Image A's kernel doesn't have them, so in image A today a revoke
+fails closed ("couldn't be taken back"), and image A keeps standing grants off. Before check 4 turns them on, image
+A's kernel gains `neofs-dir-ops`, in its own full-alone PR, with a size-budget check and an AAG on the added
+syscalls. Measured locally with `cargo xtask size-budget` on main 8b1430c22:
+
+| Image A | kernel `.text` | ISO (less kernel debug) |
+|---|---|---|
+| as on main | 1,612,101 B (ceiling 1,633,221, headroom 21,120) | 124,433,761 B (ceiling 126,308,781) |
+| + `neofs-dir-ops` | 1,642,549 B: **+30,448 B, over the ceiling by 9,328 B** | 124,474,625 B: +40,864 B, within its headroom |
+
+So that PR also raises the `.text` ceiling by at least 9,328 B; 32 KiB more keeps the usual noise margin.
 
 ## 2. What Seat M needs for the grants view
 

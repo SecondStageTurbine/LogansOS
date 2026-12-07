@@ -68,7 +68,11 @@ pub fn entries<'a>(
                 out.push(entry(Kind::Action, outcome::ACTION_DENIED, Scope::None, 0))
             }
             LogKind::Refused => {
-                if !action_log_core::is_rotation(&r) {
+                // A revoke that didn't take (Depak 736) is no refused
+                // action: its grant simply stays active.
+                if !action_log_core::is_rotation(&r)
+                    && r.detail != action_log_core::REFUSED_REVOKE_FAILED
+                {
                     out.push(entry(Kind::Action, outcome::ACTION_REFUSED, Scope::None, 0));
                 }
             }

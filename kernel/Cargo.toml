@@ -1339,6 +1339,11 @@ neo-test-grants-revoke = ["neo-test-grants-view", "neofs-dir-ops"]
 # Depak 721 F1 (`login_grants_revoke_crash`): the same kernel; the WM stops
 # mid-revoke in boot 1, and boot 2 must not lend from the record.
 neo-test-grants-revoke-crash = ["neo-test-grants-revoke"]
+neo-test-grants-revoke-crash-new = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-unlinked = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-renamed = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-undrained = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-revoked = ["neo-test-grants-revoke-crash"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial

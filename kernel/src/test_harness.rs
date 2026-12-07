@@ -601,9 +601,18 @@ const SCENARIO: &str = "login_grants_view";
     not(feature = "neo-test-grants-revoke-crash")
 ))]
 const SCENARIO: &str = "login_grants_revoke";
-/// Depak 721 F1: a revoke cut short by a crash, and the boot after it.
-#[cfg(feature = "neo-test-grants-revoke-crash")]
-const SCENARIO: &str = "login_grants_revoke_crash";
+/// Depak 721 F1, Janus 735: a revoke cut short by a crash at each step, and
+/// the boot after it.
+#[cfg(feature = "neo-test-grants-revoke-crash-new")]
+const SCENARIO: &str = "login_grants_revoke_crash_new";
+#[cfg(feature = "neo-test-grants-revoke-crash-unlinked")]
+const SCENARIO: &str = "login_grants_revoke_crash_unlinked";
+#[cfg(feature = "neo-test-grants-revoke-crash-renamed")]
+const SCENARIO: &str = "login_grants_revoke_crash_renamed";
+#[cfg(feature = "neo-test-grants-revoke-crash-undrained")]
+const SCENARIO: &str = "login_grants_revoke_crash_undrained";
+#[cfg(feature = "neo-test-grants-revoke-crash-revoked")]
+const SCENARIO: &str = "login_grants_revoke_crash_revoked";
 /// A9-D: DS-1's session answered by a real generation, the WM turning the
 /// busy emblem meanwhile (the same Home end view).
 #[cfg(feature = "neo-test-desktop-busy-boot")]
@@ -5225,6 +5234,19 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         serial_println!(
             "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init"
         );
+        // Janus 735 / Depak 736: the revoke crash legs are power cuts. NeoFS's
+        // write-back worker is held for the whole boot, so only an fsync's
+        // mount-wide drain reaches the disk; when the WM stops at its seam
+        // the boot ends without a drain, and what wasn't drained is lost.
+        #[cfg(feature = "neo-test-grants-revoke-crash")]
+        match crate::fs::debug_neofs_set_writeback_hold(true) {
+            Ok(()) => {
+                serial_println!("NEOFS writeback held (revoke crash leg)");
+            }
+            Err(_) => {
+                serial_println!("NEOFS writeback hold failed");
+            }
+        }
         let exit_code = _ipc_smoke();
         // Lost keys (2026-12-06): every key press the USB keyboard decoded,
         // for the oracle to compare with the keys xtask sent.

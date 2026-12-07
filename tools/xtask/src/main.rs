@@ -3305,7 +3305,11 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_grants_owed"
         | "login_grants_view"
         | "login_grants_revoke"
-        | "login_grants_revoke_crash"
+        | "login_grants_revoke_crash_new"
+        | "login_grants_revoke_crash_unlinked"
+        | "login_grants_revoke_crash_renamed"
+        | "login_grants_revoke_crash_undrained"
+        | "login_grants_revoke_crash_revoked"
         | "login_lock_park"
         | "login_terminal_lock"
         | "login_switch_lock"
@@ -4931,13 +4935,57 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
-        // Depak 721 F1: boot 1 revokes todo.txt's standing read, and the WM
-        // stops (as a crash would) between the record's unlink and its
-        // replacement's rename. Boot 2 must complete the replace and open
-        // the picker for todo.txt, never lend from the record.
-        name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_SCENARIO,
-        feature: "neo-test-grants-revoke-crash",
-        user_feature: Some("grants-revoke-crash-test"),
+        // Depak 721 F1, Janus 735 item 2: boot 1 revokes todo.txt's standing
+        // read and the WM stops after the replacement is written; boot 2 keeps the
+        // sibling grant (notes.txt) and never lends a revoke reported or past
+        // the unlink.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_NEW_SCENARIO,
+        feature: "neo-test-grants-revoke-crash-new",
+        user_feature: Some("grants-revoke-crash-new"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Depak 721 F1, Janus 735 item 2: boot 1 revokes todo.txt's standing
+        // read and the WM stops after the old record's unlink; boot 2 keeps the
+        // sibling grant (notes.txt) and never lends a revoke reported or past
+        // the unlink.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_UNLINKED_SCENARIO,
+        feature: "neo-test-grants-revoke-crash-unlinked",
+        user_feature: Some("grants-revoke-crash-unlinked"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Depak 736: boot 1 revokes todo.txt's standing read and the WM stops
+        // after the rename, before its drain (write-back held: a power cut);
+        // boot 2 keeps the sibling grant, and the unreported revoke's old
+        // record still lends.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_UNDRAINED_SCENARIO,
+        feature: "neo-test-grants-revoke-crash-undrained",
+        user_feature: Some("grants-revoke-crash-undrained"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Depak 721 F1, Janus 735 item 2: boot 1 revokes todo.txt's standing
+        // read and the WM stops after the rename and the drain; boot 2 keeps the
+        // sibling grant (notes.txt) and never lends a revoke reported or past
+        // the unlink.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_RENAMED_SCENARIO,
+        feature: "neo-test-grants-revoke-crash-renamed",
+        user_feature: Some("grants-revoke-crash-renamed"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Depak 721 F1, Janus 735 item 2: boot 1 revokes todo.txt's standing
+        // read and the WM stops after the cap revoke, before the log; boot 2 keeps the
+        // sibling grant (notes.txt) and never lends a revoke reported or past
+        // the unlink.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_CRASH_REVOKED_SCENARIO,
+        feature: "neo-test-grants-revoke-crash-revoked",
+        user_feature: Some("grants-revoke-crash-revoked"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10174,8 +10222,36 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-pointer",
             "cap-rooted-open",
         ],
-        Some("grants-revoke-crash-test") => vec![
-            "grants-revoke-crash-test",
+        Some("grants-revoke-crash-new") => vec![
+            "grants-revoke-crash-new",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
+        Some("grants-revoke-crash-unlinked") => vec![
+            "grants-revoke-crash-unlinked",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
+        Some("grants-revoke-crash-undrained") => vec![
+            "grants-revoke-crash-undrained",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
+        Some("grants-revoke-crash-renamed") => vec![
+            "grants-revoke-crash-renamed",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
+        Some("grants-revoke-crash-revoked") => vec![
+            "grants-revoke-crash-revoked",
             "desktop-busy",
             "desktop-pointer",
             "cap-rooted-open",
@@ -10419,7 +10495,11 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-owed-test")
         | Some("grants-view-test")
         | Some("grants-revoke-test")
-        | Some("grants-revoke-crash-test")
+        | Some("grants-revoke-crash-new")
+        | Some("grants-revoke-crash-unlinked")
+        | Some("grants-revoke-crash-renamed")
+        | Some("grants-revoke-crash-undrained")
+        | Some("grants-revoke-crash-revoked")
         | Some("arthur-actions-revoke-record-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
@@ -10775,7 +10855,11 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-owed-test")
         | Some("grants-view-test")
         | Some("grants-revoke-test")
-        | Some("grants-revoke-crash-test")
+        | Some("grants-revoke-crash-new")
+        | Some("grants-revoke-crash-unlinked")
+        | Some("grants-revoke-crash-renamed")
+        | Some("grants-revoke-crash-undrained")
+        | Some("grants-revoke-crash-revoked")
         | Some("arthur-actions-revoke-record-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control") => vec![

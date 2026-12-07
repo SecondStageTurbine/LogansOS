@@ -269,6 +269,15 @@ arthur-actions-revoke-record-control = ["grants-revoke-test"]
 # crash would, between the record's unlink and its replacement's rename; the
 # next boot must complete the replace and not lend from the record.
 grants-revoke-crash-test = ["grants-revoke-test"]
+# Where it stops (one per build), with NeoFS's write-back held (a power cut):
+# after the replacement is written; after the old record's unlink (drained);
+# after the rename, undrained; after the rename and the drain; after the cap
+# revoke.
+grants-revoke-crash-new = ["grants-revoke-crash-test"]
+grants-revoke-crash-unlinked = ["grants-revoke-crash-test"]
+grants-revoke-crash-renamed = ["grants-revoke-crash-test"]
+grants-revoke-crash-undrained = ["grants-revoke-crash-test"]
+grants-revoke-crash-revoked = ["grants-revoke-crash-test"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]

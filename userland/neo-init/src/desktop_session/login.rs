@@ -304,6 +304,8 @@ pub(super) fn replace_whole(dir: &str, name: &str, bytes: &[u8]) -> bool {
     if !write_whole(&tmp, bytes) {
         return fail(b"write", 0);
     }
+    #[cfg(feature = "grants-revoke-crash-test")]
+    super::permission::hand::crash_seam(b"new");
     let rights = FileRights::LOOKUP.union(FileRights::WRITE);
     let d = match sys_open(dir, libneo::OPEN_SCOPE_DIR, rights) {
         Ok(d) => d,
@@ -314,6 +316,13 @@ pub(super) fn replace_whole(dir: &str, name: &str, bytes: &[u8]) -> bool {
     let ok = if unlinked != 0 && unlinked != libneo::ENOENT {
         fail(b"unlink", unlinked)
     } else {
+        // The `unlinked` cut is one after the unlink reached the disk: drain
+        // first (any fsync drains the mount), then stop.
+        #[cfg(feature = "grants-revoke-crash-unlinked")]
+        if let Ok(h) = sys_open(&tmp, OPEN_ROOT_TEMPORARY, FileRights::READ) {
+            let _ = sys_fsync(h);
+            let _ = sys_close(h);
+        }
         #[cfg(feature = "grants-revoke-crash-test")]
         super::permission::hand::crash_seam(b"unlinked");
         match libneo::sys_rename_at(d, tmp_name.as_bytes(), d, name.as_bytes()) {
@@ -322,7 +331,27 @@ pub(super) fn replace_whole(dir: &str, name: &str, bytes: &[u8]) -> bool {
         }
     };
     let _ = libneo::sys_close(d);
-    ok
+    #[cfg(feature = "grants-revoke-crash-test")]
+    if ok {
+        super::permission::hand::crash_seam(b"undrained");
+    }
+    // Janus 735 item 2: neofs keeps namespace changes (the unlink, the
+    // rename, each superblock publish) in its write-back cache; a regular
+    // file's fsync drains the whole mount and flushes the device
+    // (`fs/neofs/inode.rs`, `fsync_regular`). Until this fsync returns, a
+    // power cut can bring the old record back, so the replace holds only
+    // once it does.
+    ok && {
+        let path = alloc::format!("{dir}/{name}");
+        match sys_open(&path, OPEN_ROOT_TEMPORARY, FileRights::READ) {
+            Ok(h) => {
+                let r = sys_fsync(h);
+                let _ = sys_close(h);
+                r == 0 || fail(b"fsync", r)
+            }
+            Err(e) => fail(b"fsync-open", e),
+        }
+    }
 }
 
 /// Complete a [`replace_whole`] that a crash cut between its unlink and its

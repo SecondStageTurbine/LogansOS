@@ -1329,18 +1329,18 @@ pub(super) mod hand {
     }
 
     /// The cap graph's revoke of `cap`: `true` once the kernel confirms it.
-    /// Boot test (`login_grants_revoke`): the first cap revoke is reported
-    /// refused, as a kernel refusal would be, without calling the kernel; the
-    /// cap stays live, and the retry goes through.
+    /// Boot test (`login_grants_revoke`): the first two cap revokes are
+    /// reported refused, as a kernel refusal would be, without calling the
+    /// kernel; the cap stays live, and a retry goes through.
     fn revoke_cap(cap: Handle) -> bool {
         #[cfg(all(
             feature = "grants-revoke-test",
             not(feature = "grants-revoke-crash-test")
         ))]
         {
-            static REFUSED_ONCE: core::sync::atomic::AtomicBool =
-                core::sync::atomic::AtomicBool::new(false);
-            if !REFUSED_ONCE.swap(true, Ordering::AcqRel) {
+            // The first two: one per grant in Janus 735's sequence.
+            static REFUSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if REFUSED.fetch_add(1, Ordering::AcqRel) < 2 {
                 return false;
             }
         }
@@ -1384,42 +1384,87 @@ pub(super) mod hand {
         }
     }
 
-    /// A revoke whose record entry is gone but whose cap the kernel refused
-    /// (Depak 721, the order's second step): the cap stays lent, and a retry
-    /// must still revoke it though the record no longer names the grant. It
-    /// holds while the cap is still the one lent now. The WM is one thread;
-    /// atomics only so a static can hold it.
+    /// Revokes whose record entries are gone but whose cap the kernel
+    /// refused (the order's second step): the cap stays lent, and a retry
+    /// must still revoke it though the record no longer names the grant. One
+    /// entry per cap and grant (Janus 735 item 4: a second refused revoke on
+    /// the same cap must not overwrite the first). An entry holds while its
+    /// cap is still the one lent now. The WM is one thread; atomics only so
+    /// a static can hold them.
     mod pending {
-        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use core::sync::atomic::{AtomicU64, Ordering};
 
+        pub const SLOTS: usize = 8;
         const NONE: u64 = u64::MAX;
-        static CAP: AtomicU64 = AtomicU64::new(NONE);
-        static RIGHTS: AtomicU32 = AtomicU32::new(0);
+        /// The cap's handle in the low 32 bits, the grant's rights above.
+        static ENTRY: [AtomicU64; SLOTS] = [const { AtomicU64::new(NONE) }; SLOTS];
 
-        pub fn set(cap: libneo::Handle, rights: u16) {
-            RIGHTS.store(u32::from(rights), Ordering::Relaxed);
-            CAP.store(u64::from(cap.0), Ordering::Release);
+        const fn pack(cap: libneo::Handle, rights: u16) -> u64 {
+            cap.0 as u64 | (rights as u64) << 32
         }
 
-        pub fn clear() {
-            CAP.store(NONE, Ordering::Release);
+        /// Add (`cap`, `rights`); `false` when every slot is taken.
+        pub fn add(cap: libneo::Handle, rights: u16) -> bool {
+            let v = pack(cap, rights);
+            if holds(cap, rights) {
+                return true;
+            }
+            ENTRY.iter().any(|e| {
+                e.compare_exchange(NONE, v, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            })
         }
 
-        /// Whether a standing grant with `rights` is pending on `cap`.
         pub fn holds(cap: libneo::Handle, rights: u16) -> bool {
-            CAP.load(Ordering::Acquire) == u64::from(cap.0)
-                && RIGHTS.load(Ordering::Relaxed) == u32::from(rights)
+            let v = pack(cap, rights);
+            ENTRY.iter().any(|e| e.load(Ordering::Acquire) == v)
+        }
+
+        pub fn full() -> bool {
+            ENTRY.iter().all(|e| e.load(Ordering::Acquire) != NONE)
+        }
+
+        /// Clear every entry for `cap`; `f` gets each one's rights.
+        pub fn clear_cap(cap: libneo::Handle, mut f: impl FnMut(u16)) {
+            for e in &ENTRY {
+                let v = e.load(Ordering::Acquire);
+                if v != NONE && v as u32 == cap.0 {
+                    e.store(NONE, Ordering::Release);
+                    f((v >> 32) as u16);
+                }
+            }
         }
     }
 
-    /// Boot test (`login_grants_revoke_crash`): the WM stops here, as a
-    /// crash or power cut would stop it, after `what` (its line is the last
-    /// it prints). The boot that follows must not lend from the record.
+    /// Boot test (`login_grants_revoke_crash_*`): the step this build stops
+    /// after, as a crash or power cut would stop the WM there.
     #[cfg(feature = "grants-revoke-crash-test")]
-    pub fn crash_seam(what: &[u8]) {
+    const CRASH_AT: &[u8] = if cfg!(feature = "grants-revoke-crash-new") {
+        b"new"
+    } else if cfg!(feature = "grants-revoke-crash-unlinked") {
+        b"unlinked"
+    } else if cfg!(feature = "grants-revoke-crash-renamed") {
+        b"renamed"
+    } else if cfg!(feature = "grants-revoke-crash-undrained") {
+        b"undrained"
+    } else {
+        b"revoked"
+    };
+
+    /// Boot test: the WM stops here if `step` is this build's, after its
+    /// line (the last it prints). Steps: `new` (the replacement written and
+    /// fsynced), `unlinked` (the old record unlinked, and drained),
+    /// `undrained` (the replacement renamed in, not yet drained), `renamed`
+    /// (renamed in and drained), `revoked` (the cap revoked, the log not yet
+    /// written).
+    #[cfg(feature = "grants-revoke-crash-test")]
+    pub fn crash_seam(step: &[u8]) {
+        if step != CRASH_AT {
+            return;
+        }
         Line::new()
             .s(b"PERMISSION revoke crash seam after=")
-            .s(what)
+            .s(step)
             .s(b"\n")
             .emit();
         libneo::sys_exit(0);
@@ -1435,7 +1480,13 @@ pub(super) mod hand {
             .s(path.as_bytes())
             .s(b"\n")
             .emit();
-        let _ = note(REFUSED, action, REASON_OPEN, path, "");
+        let _ = note(
+            REFUSED,
+            action,
+            action_log_core::REFUSED_REVOKE_FAILED,
+            path,
+            "",
+        );
         RevokeResult::Failed
     }
 
@@ -1465,6 +1516,11 @@ pub(super) mod hand {
             && lent
                 .as_ref()
                 .is_some_and(|(cap, _, path)| *path == id.path && pending::holds(*cap, id.rights));
+        // A refused cap revoke must find a slot to remember it in; with none
+        // free, nothing is changed (Janus 735 item 4).
+        if id.standing && !pending && pending::full() {
+            return failed(b"pending-full", action, &id.path);
+        }
         // A this-request grant is never in the record, so it isn't read; a
         // pending one's entry is already gone.
         let (bytes, record) = if pending {
@@ -1491,6 +1547,8 @@ pub(super) mod hand {
                 return failed(b"record", action, &id.path);
             }
             log(b"grant removed from record", action, &id.path);
+            #[cfg(feature = "grants-revoke-crash-test")]
+            crash_seam(b"renamed");
         }
         // 2. The lent cap, confirmed by the kernel.
         if plan.revoke_lent
@@ -1507,14 +1565,27 @@ pub(super) mod hand {
                 // the cap is marked pending for the retry.
                 lent_now::set(cap, lent_action, &path);
                 if plan.rewrite {
-                    pending::set(cap, id.rights);
+                    // A slot was checked free above.
+                    let _ = pending::add(cap, id.rights);
                 }
                 log(b"lent revoke failed reason=hand", lent_action, &path);
                 return failed(b"cap", action, &id.path);
             }
-            pending::clear();
             lent_now::REVOKED.store(DONE_REVOKED, Ordering::Release);
             log(b"lent revoked reason=hand", lent_action, &path);
+            // Every other grant whose record entry went while this cap was
+            // refused is revoked now too: logged as such (its own action).
+            pending::clear_cap(cap, |rights| {
+                if rights != id.rights {
+                    let other = revoke::grant_action(rights);
+                    log(b"grant revoked pending", other, &path);
+                    if !note(GRANT_REVOKED, other, 0, &path, "") {
+                        log(b"grant revoked unlogged", other, &path);
+                    }
+                }
+            });
+            #[cfg(feature = "grants-revoke-crash-test")]
+            crash_seam(b"revoked");
         }
         // 3. The log.
         let result = plan.result.unwrap_or(RevokeResult::Revoked);
@@ -1555,15 +1626,28 @@ pub fn seed_revoke() {
                 granted_by: "picker",
             }
         };
-        let entries = [entry(PERMISSION_READ), entry(PERMISSION_WRITE)];
-        let n = if cfg!(feature = "grants-revoke-crash-test") {
-            1
+        // The crash legs: todo.txt's read, and a sibling grant (a read of
+        // notes.txt) that every cut must leave standing (Janus 735 item 2).
+        let crash = cfg!(feature = "grants-revoke-crash-test");
+        let (scope, rights) = scope_rights(PERMISSION_READ);
+        let sibling = GrantEntry {
+            scope,
+            resource: "/neofs/notes.txt",
+            rights,
+            granted_by: "picker",
+        };
+        let entries = if crash {
+            [entry(PERMISSION_READ), sibling]
         } else {
-            2
+            [entry(PERMISSION_READ), entry(PERMISSION_WRITE)]
         };
         let mut out = alloc::vec![0u8; RECORD_MAX];
-        ok &= grant_store::serialize_grants(&entries[..n], &mut out)
+        ok &= grant_store::serialize_grants(&entries, &mut out)
             .is_some_and(|len| login::write_whole(RECORD, &out[..len]));
+        if crash {
+            ok &= login::read_small_up_to("/neofs/notes.txt", 64).is_some()
+                || login::write_whole("/neofs/notes.txt", b"buy milk");
+        }
     }
     if !ok {
         Line::new()

@@ -581,6 +581,31 @@ mod history {
         );
     }
 
+    /// Depak 736: a revoke that didn't take is recorded with its own detail,
+    /// and the history shows no refused action for it: the grant stays
+    /// active until a revoke that takes.
+    #[test]
+    fn a_failed_revoke_leaves_the_grant_active() {
+        let todo = "/neofs/todo.txt";
+        let failed = action_log_core::REFUSED_REVOKE_FAILED;
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::Refused, 1, failed, todo),
+        ];
+        let out = entries(log, turn_of, rights_of);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, Kind::Grant);
+        assert_eq!(out[0].outcome, outcome::GRANT_ACTIVE);
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::Refused, 1, failed, todo),
+            rec(2, LogKind::GrantRevoked, 1, 0, todo),
+        ];
+        let out = entries(log, turn_of, rights_of);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, outcome::GRANT_REVOKED);
+    }
+
     #[test]
     fn a_revoke_takes_back_only_its_own_grant() {
         let todo = "/neofs/todo.txt";
