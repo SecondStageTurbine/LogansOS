@@ -37,7 +37,7 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **710**. Outstanding: 709 (#115 fixes, Jarvis). With the seat: 706 + 707 (OT-132, R), 700 + 701 (x87 scrub round 3, K), 699 (C0 design, N). Seats also report on their PRs: Seat Q's #115 fix range came as a PR comment, not a message; sweep PR comments every hour.
+**Relays:** next number is **712**. Outstanding: 709 (#115 fixes, Jarvis), 710 + 711 (x87 scrub round 3: Atlas on GPT-6-Astra, Depak). With the seat: 706 + 707 (OT-132, R), 699 (C0 design, N). Seats also report on their PRs: sweep PR comments every hour.
 689 + 690 (x87 scrub, Seat K), 692 (FB present, Seat L).
 
 **Landing queue 00:50 UTC 12-07, in order (each chained in the PM's scratchpad):** #197 (run 47722780188), #166, #158
