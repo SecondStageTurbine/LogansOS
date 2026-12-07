@@ -225,10 +225,11 @@ pub const SYS_SPAWN_BUDGETED2: u64 = 0x54;
 #[cfg(feature = "boot-time")]
 pub const SYS_BOOT_TIMES: u64 = 0x55;
 /// OT-128 T0b: `SYS_MACHINE_REPORT(out, 40)` writes the machine record
-/// (`machine_report_logic`, version 1): the CPU features every CPU up can
-/// use, usable RAM, free memory, the CPUs up, bandwidth and usable GPU memory,
-/// for the model tier picker. Reads only; any process may ask (sizes and feature bits, which
-/// CPUID shows ring 3 anyway).
+/// (`machine_report_logic`, version 1): the CPU features every admitted CPU
+/// can use (the caller's own and every ever-admitted CPU's record), usable
+/// RAM, free memory, the CPUs up (a separate ready snapshot), bandwidth and
+/// usable GPU memory, for the model tier picker. Reads only; any process may
+/// ask (sizes and feature bits, which CPUID shows ring 3 anyway).
 #[cfg(feature = "machine-report")]
 pub const SYS_MACHINE_REPORT: u64 = 0x56;
 // C1.1 test-only: queue-length probe (borrows 0x4E from C1.2 reserved slot).
