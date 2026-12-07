@@ -341,6 +341,7 @@ const DESKTOP_APPS_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_APPS_GRAB_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_grab_boot.ppm";
 const DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_hang_boot.ppm";
+const DESKTOP_PARK_LATCH_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_park_latch_boot.ppm";
 const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_windows_drag_death_boot.ppm";
 const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
@@ -607,6 +608,32 @@ const DESKTOP_WHEEL_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOLD_TAB,
     CHIP1_TAB,
     CHIP0_AGAIN,
+    AGAIN_ENTER,
+];
+
+/// Audit H1 (`desktop_park_latch_boot`): Arthur answers, Esc yields to Home,
+/// and the WM (`park-latch-test`) latches a Terminal chip click in that same
+/// pass, as a click read with Arthur's Yield would be. Home holds Arthur for
+/// three seconds; then `again` resumes him, and his answer ends the session.
+/// Home's park must sleep (its parks are counted), and the stale click must
+/// not launch the terminal on resume.
+const DESKTOP_PARK_LATCH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP arthur answer composited round=1", b"\x1b"),
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            b'a',
+            b'g',
+            b'a',
+            b'i',
+            b'n',
+        ],
+    ),
     AGAIN_ENTER,
 ];
 
@@ -1746,7 +1773,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1796,6 +1823,14 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
             b"\n",
         )
     },
+    // Audit H1: a chip click latched at Arthur's Yield; Home sleeps, and the
+    // click is dropped, not run on resume.
+    desktop(
+        "desktop_park_latch_boot",
+        DESKTOP_PARK_LATCH_BOOT_HID_STEPS,
+        DESKTOP_PARK_LATCH_BOOT_CAPTURE_REL,
+        b"\n",
+    ),
     // OT-66 K1b: Home's script, Arthur holding only his scopes.
     DesktopScenario {
         band: Some(true),
@@ -5494,6 +5529,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_launch_chip_boot",
         feature: "neo-test-desktop-launch-chip-boot",
         user_feature: Some("desktop-launch-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Audit H1: a chip click latched at Arthur's Yield neither spins
+        // Home's park nor runs on resume.
+        name: "desktop_park_latch_boot",
+        feature: "neo-test-desktop-park-latch-boot",
+        user_feature: Some("desktop-park-latch-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10722,6 +10766,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-launch-boot-test") => {
             vec!["atrium-terminal", "desktop-home-boot-test"]
         }
+        // Audit H1: and the latch at Yield, and Home's parks counted.
+        Some("desktop-park-latch-boot-test") => {
+            vec![
+                "atrium-terminal",
+                "desktop-home-boot-test",
+                "park-latch-test",
+            ]
+        }
         // OT-67 E2: Home's WM with the editor in its client table, and the
         // scenario's launch table (`editor_launch`).
         Some("desktop-editor-boot-test") => vec!["editor-boot-test"],
@@ -10899,6 +10951,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // its test child).
         Some("desktop-terminal-shell-boot-test")
         | Some("desktop-launch-boot-test")
+        | Some("desktop-park-latch-boot-test")
         | Some("desktop-windows-minimise-boot-test") => vec!["terminal-app"],
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
@@ -11143,7 +11196,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "atrium-files",
         ],
         // A2: and Files' and Settings' "not available yet".
-        Some("desktop-launch-boot-test") | Some("desktop-windows-minimise-boot-test") => vec![
+        Some("desktop-launch-boot-test")
+        | Some("desktop-park-latch-boot-test")
+        | Some("desktop-windows-minimise-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-terminal",
@@ -25213,6 +25268,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         )?;
     }
     // PR #15 review item 4: a grab follows the front, not its press.
+    if scenario.name == "desktop_park_latch_boot" {
+        park_latch_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_windows_drag_death_boot" {
         require_serial_sequence(
             scenario,
@@ -32335,6 +32393,63 @@ fn windows_two_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
     if shown != last {
         return fail(format!(
             "the probe app's window shows FNV {shown:016x}, its last frame is {last:016x}"
+        ));
+    }
+    Ok(())
+}
+
+/// Audit H1: Home's parks while it held Arthur (about four seconds, keys
+/// typed) are a few dozen when it sleeps; a park at deadline 0 on a stale
+/// latch counts thousands.
+const PARK_LATCH_HOME_PARKS_MAX: u64 = 200;
+
+fn park_latch_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP arthur answer composited round=1",
+            "DESKTOP park test latched chip=terminal",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP park test home parks=",
+            "DESKTOP arthur line=again\n",
+            // Not run on resume, and not left set to run on a later one.
+            "DESKTOP park test latch at end=clear",
+        ],
+        "audit H1: a chip click latched at Arthur's Yield; Home holds him, and the session ends on his answer",
+    )?;
+    let serial = read_serial(observed)?;
+    let fail = |why: String| {
+        Err(format!(
+            "`{}`: {why}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let Some(parks) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("DESKTOP park test home parks="))
+        .and_then(|n| n.trim().parse::<u64>().ok())
+    else {
+        return fail("no `DESKTOP park test home parks=` count".into());
+    };
+    eprintln!(
+        "[xtask] {}: Home parked {parks} times while it held Arthur",
+        scenario.name
+    );
+    if parks > PARK_LATCH_HOME_PARKS_MAX {
+        return fail(format!(
+            "Home's park ran {parks} times while it held Arthur (at most {PARK_LATCH_HOME_PARKS_MAX}): it spun on the latched click"
+        ));
+    }
+    let after = serial
+        .find("DESKTOP park test latched chip=terminal")
+        .map_or("", |at| &serial[at..]);
+    if let Some(line) = after.lines().find(|l| {
+        l.contains("DESKTOP apps chip app=terminal") || l.contains("DESKTOP apps front client=3")
+    }) {
+        return fail(format!(
+            "the click latched before Home ran after it: `{line}`"
         ));
     }
     Ok(())
