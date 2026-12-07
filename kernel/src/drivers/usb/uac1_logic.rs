@@ -12,12 +12,39 @@
 //! `uaudioreg.h` at `3c2d7e390edc` and against the descriptor bytes QEMU's
 //! `hw/usb/dev-audio.c` (`f210851c088e`) sends. Each offset below names the
 //! FreeBSD line. **To be checked against the USB Audio 1.0 specification**
-//! (`audio10.pdf`, sections 4.3 to 4.6) when it can be fetched here; until
+//! (`audio10.pdf`) when it can be fetched here; until
 //! then those three sources are the oracle. No code is copied from any of
 //! them.
 //!
-//! Every walk is total: a descriptor whose bLength is under 2 or runs past
-//! the buffer ends the walk (trap U10), and no index leaves its slice.
+//! **The rule: refuse, never salvage** (Atlas, relay 764). These bytes come
+//! from the device. Any structural inconsistency refuses the whole function
+//! with [`UacError::Malformed`]; nothing is read from a valid prefix.
+//! Structural means:
+//! - the walk: a descriptor under 2 bytes or past the end, a set not
+//!   consumed exactly, a set not starting with a configuration descriptor
+//!   whose `wTotalLength` is the set's length (trap U10);
+//! - counts: an interface whose endpoint count isn't `bNumEndpoints`, a
+//!   configuration whose interface count isn't `bNumInterfaces`;
+//! - the AudioControl header: not first, not alone, not version 1.00, its
+//!   length not 8 + `bInCollection` (at least 1), its `wTotalLength` not the
+//!   length of the class descriptors it heads, its collection not exactly
+//!   the streaming interfaces;
+//! - units: an unknown subtype, a known one with the wrong length, an id of 0
+//!   or used twice, a source naming no unit, a feature unit whose bitmaps
+//!   don't match its source's channels (where the source's channels are
+//!   known: terminals, mixers, and what features and selectors pass on);
+//! - streaming: an AS_GENERAL or Format Type I with the wrong length or
+//!   repeated, a rate count that doesn't match the length, an impossible
+//!   sample width, a range whose minimum is above its maximum, a setting
+//!   linked to no terminal, a non-isochronous data endpoint, a PCM setting
+//!   with an endpoint and no format, a class endpoint out of place;
+//! - endpoint roles, from the class fields, never position (trap U6): see
+//!   [`streaming_endpoint`].
+//!
+//! Not structural, so read as given: descriptors of other classes
+//! (only their lengths are checked), format types II and III, and values a
+//! device may legitimately choose (rates, packet sizes, terminal types).
+//! No index leaves its slice on any input.
 
 extern crate alloc;
 
@@ -128,6 +155,8 @@ pub enum UnitKind {
     },
     Mixer {
         sources: Vec<u8>,
+        /// bNrChannels of its output cluster.
+        channels: u8,
     },
     Selector {
         sources: Vec<u8>,
@@ -161,7 +190,7 @@ impl Unit {
             UnitKind::OutputTerminal { source, .. } | UnitKind::Feature { source, .. } => {
                 core::slice::from_ref(source)
             }
-            UnitKind::Mixer { sources }
+            UnitKind::Mixer { sources, .. }
             | UnitKind::Selector { sources }
             | UnitKind::Other { sources, .. } => sources,
         }
@@ -266,19 +295,63 @@ pub enum UacError {
     Uac2,
     /// An AudioControl interface without a class header.
     NoHeader,
+    /// A structural inconsistency (see the rule at the top of this file);
+    /// the whole function is refused. The text names the first one found.
+    Malformed(&'static str),
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Where {
-    Nowhere,
-    Control,
-    Streaming,
-    Other,
+use UacError::Malformed as Bad;
+
+/// One descriptor of the walk, with the interface it belongs to.
+#[derive(Copy, Clone)]
+struct Desc<'a> {
+    d: &'a [u8],
+}
+
+/// The set as a list of descriptors, or a refusal: every descriptor at
+/// least 2 bytes, none past the end, the set consumed exactly, and the
+/// configuration descriptor first with `wTotalLength` equal to the set's
+/// length (USB 2.0 §9.6.3).
+fn walk(bytes: &[u8]) -> Result<Vec<Desc<'_>>, UacError> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < bytes.len() {
+        if off + 2 > bytes.len() {
+            return Err(Bad("a descriptor header runs past the set"));
+        }
+        let len = bytes[off] as usize;
+        if len < 2 {
+            return Err(Bad("a descriptor shorter than 2 bytes"));
+        }
+        if off + len > bytes.len() {
+            return Err(Bad("a descriptor runs past the set"));
+        }
+        out.push(Desc {
+            d: &bytes[off..off + len],
+        });
+        off += len;
+    }
+    match out.first() {
+        Some(c) if c.d[1] == 0x02 && c.d.len() >= 9 => {
+            if u16::from_le_bytes([c.d[2], c.d[3]]) as usize != bytes.len() {
+                return Err(Bad("configuration wTotalLength is not the set's length"));
+            }
+        }
+        _ => {
+            return Err(Bad(
+                "the set does not start with a configuration descriptor",
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Read the audio function from one configuration set (the
-/// GET_DESCRIPTOR(CONFIGURATION) blob).
+/// GET_DESCRIPTOR(CONFIGURATION) blob). Refuses the whole function on any
+/// structural inconsistency.
 pub fn parse(bytes: &[u8]) -> Result<AudioFunction, UacError> {
+    let descs = walk(bytes)?;
+    let config_interfaces = descs[0].d[4];
     let mut f = AudioFunction {
         control_interface: 0,
         bcd_adc: 0,
@@ -288,18 +361,32 @@ pub fn parse(bytes: &[u8]) -> Result<AudioFunction, UacError> {
         others: Vec::new(),
     };
     let mut seen_control = false;
-    let mut seen_header = false;
+    let mut header_total: Option<(usize, usize)> = None; // (declared, counted)
     let mut place = Where::Nowhere;
-    let mut off = 0usize;
-    while off + 2 <= bytes.len() {
-        let len = bytes[off] as usize;
-        if len < 2 || off + len > bytes.len() {
-            break;
+    let mut interface_numbers: Vec<u8> = Vec::new();
+    // The interface being read: its declared endpoint count and the count
+    // seen so far.
+    let mut endpoints: Option<(u8, u8)> = None;
+    let close_interface = |e: Option<(u8, u8)>| match e {
+        Some((want, got)) if want != got => {
+            Err(Bad("an interface's endpoint count is not bNumEndpoints"))
         }
-        let d = &bytes[off..off + len];
+        _ => Ok(()),
+    };
+    for desc in descs.iter().skip(1) {
+        let d = desc.d;
+        let len = d.len();
         match d[1] {
-            DT_INTERFACE if len >= 9 => {
+            DT_INTERFACE => {
+                if len < 9 {
+                    return Err(Bad("an interface descriptor shorter than 9 bytes"));
+                }
+                close_interface(endpoints)?;
+                endpoints = Some((d[4], 0));
                 let (number, alt, class, sub, proto) = (d[2], d[3], d[5], d[6], d[7]);
+                if !interface_numbers.contains(&number) {
+                    interface_numbers.push(number);
+                }
                 place = if class != CLASS_AUDIO {
                     if !f.others.iter().any(|o| o.number == number) {
                         f.others.push(OtherInterface { number, class });
@@ -308,6 +395,9 @@ pub fn parse(bytes: &[u8]) -> Result<AudioFunction, UacError> {
                 } else if proto == PROTOCOL_UAC2 {
                     return Err(UacError::Uac2);
                 } else if sub == SUBCLASS_CONTROL {
+                    if seen_control {
+                        return Err(Bad("two AudioControl interfaces"));
+                    }
                     seen_control = true;
                     f.control_interface = number;
                     Where::Control
@@ -323,133 +413,283 @@ pub fn parse(bytes: &[u8]) -> Result<AudioFunction, UacError> {
                     });
                     Where::Streaming
                 } else {
+                    // MIDI streaming and other audio subclasses: not read.
                     Where::Other
                 };
             }
-            CS_INTERFACE if place == Where::Control && len >= 3 => {
-                if let Some(u) = control_entity(d, &mut f, &mut seen_header) {
-                    f.units.push(u);
+            CS_INTERFACE if place == Where::Control => {
+                if len < 3 {
+                    return Err(Bad("an AudioControl descriptor shorter than 3 bytes"));
                 }
-            }
-            CS_INTERFACE if place == Where::Streaming && len >= 3 => {
-                if let Some(s) = f.streams.last_mut() {
-                    streaming_entity(d, s);
-                }
-            }
-            DT_ENDPOINT if place == Where::Streaming && len >= 7 => {
-                if let Some(s) = f.streams.last_mut() {
-                    if s.endpoint.is_some() {
-                        // Not a second data endpoint: the feedback one.
-                        s.feedback.get_or_insert(d[2]);
-                        off += len;
-                        continue;
+                match &mut header_total {
+                    None if d[2] == ac::HEADER => {}
+                    None => return Err(Bad("an AudioControl descriptor before the header")),
+                    Some(_) if d[2] == ac::HEADER => {
+                        return Err(Bad("a second AudioControl header"));
                     }
-                    // `usb_endpoint_descriptor_audio_t` (`uaudioreg.h:74-90`):
-                    // the standard 7, then bRefresh (8th) and bSynchAddress
-                    // (9th) when bLength says so (`UEP_HAS_*`, `:69-71`).
-                    s.endpoint = Some(AudioEndpoint {
-                        address: d[2],
-                        attributes: d[3],
-                        max_packet: u16::from_le_bytes([d[4], d[5]]),
-                        interval: d[6],
-                        refresh: (len >= 8).then(|| d[7]),
-                        synch_address: (len >= 9).then(|| d[8]),
-                        freq_control: false,
-                        max_packets_only: false,
-                    });
+                    Some((_, counted)) => *counted += len,
+                }
+                control_entity(d, &mut f, &mut header_total)?;
+            }
+            CS_INTERFACE if place == Where::Streaming => {
+                let s = f.streams.last_mut().ok_or(Bad("no streaming interface"))?;
+                streaming_entity(d, s)?;
+            }
+            DT_ENDPOINT => {
+                if let Some((_, got)) = endpoints.as_mut() {
+                    *got = got.saturating_add(1);
+                }
+                if place == Where::Streaming {
+                    let s = f.streams.last_mut().ok_or(Bad("no streaming interface"))?;
+                    streaming_endpoint(d, s)?;
                 }
             }
-            // The class endpoint (`uaudioreg.h:111-121`): bmAttributes at 3.
-            // It follows the data endpoint, before any feedback endpoint.
-            CS_ENDPOINT if place == Where::Streaming && len >= 7 && d[2] == asd::EP_GENERAL => {
-                if let Some(ep) = f
-                    .streams
-                    .last_mut()
-                    .filter(|s| s.feedback.is_none())
-                    .and_then(|s| s.endpoint.as_mut())
-                {
-                    ep.freq_control = d[3] & 0x01 != 0;
-                    ep.max_packets_only = d[3] & 0x80 != 0;
+            // The class endpoint (`uaudioreg.h:111-121`): exactly 7 bytes,
+            // right after the data endpoint.
+            CS_ENDPOINT if place == Where::Streaming => {
+                let s = f.streams.last_mut().ok_or(Bad("no streaming interface"))?;
+                if len != 7 || d[2] != asd::EP_GENERAL {
+                    return Err(Bad(
+                        "a class endpoint descriptor that is not a 7-byte EP_GENERAL",
+                    ));
                 }
+                let ep = match (&mut s.endpoint, s.feedback) {
+                    (Some(ep), None) => ep,
+                    _ => return Err(Bad("a class endpoint not right after the data endpoint")),
+                };
+                ep.freq_control = d[3] & 0x01 != 0;
+                ep.max_packets_only = d[3] & 0x80 != 0;
             }
             _ => {}
         }
-        off += len;
+    }
+    close_interface(endpoints)?;
+    if interface_numbers.len() != config_interfaces as usize {
+        return Err(Bad("the interface count is not bNumInterfaces"));
     }
     if !seen_control {
         return Err(UacError::NoAudio);
     }
-    if !seen_header {
+    let Some((declared, counted)) = header_total else {
         return Err(UacError::NoHeader);
+    };
+    if declared != counted {
+        return Err(Bad(
+            "AudioControl wTotalLength is not the class descriptors' length",
+        ));
     }
+    check_function(&f)?;
     Ok(f)
 }
 
-/// One AudioControl class descriptor. The header fills `f`; every other
-/// known subtype becomes a [`Unit`]. Short descriptors are skipped.
-fn control_entity(d: &[u8], f: &mut AudioFunction, seen_header: &mut bool) -> Option<Unit> {
+/// The cross-descriptor rules: the collection names exactly the streaming
+/// interfaces; unit ids are unique and non-zero and every source names a
+/// unit; a feature unit's channel bitmaps match its source's channels; a
+/// streaming setting links to a terminal; an alternate setting other than
+/// 0 that carries an endpoint carries a format, and its data endpoint is
+/// isochronous.
+fn check_function(f: &AudioFunction) -> Result<(), UacError> {
+    let mut streaming: Vec<u8> = f.streams.iter().map(|s| s.interface).collect();
+    streaming.dedup();
+    let mut named = f.collection.clone();
+    named.sort_unstable();
+    streaming.sort_unstable();
+    if named != streaming {
+        return Err(Bad(
+            "the AudioControl collection does not name the streaming interfaces",
+        ));
+    }
+    for (i, u) in f.units.iter().enumerate() {
+        if u.id == 0 {
+            return Err(Bad("a unit id of 0"));
+        }
+        if f.units[..i].iter().any(|o| o.id == u.id) {
+            return Err(Bad("two units with one id"));
+        }
+    }
+    for u in &f.units {
+        if u.sources()
+            .iter()
+            .any(|s| !f.units.iter().any(|o| o.id == *s))
+        {
+            return Err(Bad("a source that names no unit"));
+        }
+        if let UnitKind::Feature {
+            source, controls, ..
+        } = &u.kind
+            && let Some(ch) = channels_of(f, *source, 0)
+            && controls.len() != ch as usize + 1
+        {
+            return Err(Bad(
+                "a feature unit's controls do not match its source's channels",
+            ));
+        }
+    }
+    for s in &f.streams {
+        if s.alt != 0 || s.endpoint.is_some() || s.format.is_some() {
+            let linked = f.units.iter().any(|u| {
+                u.id == s.terminal_link
+                    && matches!(
+                        u.kind,
+                        UnitKind::InputTerminal { .. } | UnitKind::OutputTerminal { .. }
+                    )
+            });
+            if !linked {
+                return Err(Bad("a streaming setting that links to no terminal"));
+            }
+        }
+        if let Some(ep) = &s.endpoint {
+            if !ep.is_isochronous() {
+                return Err(Bad("a streaming data endpoint that is not isochronous"));
+            }
+            if s.format_tag == asd::FORMAT_PCM && s.format.is_none() {
+                return Err(Bad("a PCM setting with an endpoint and no Format Type I"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The channel count arriving at unit `id`: an input terminal's or a
+/// mixer's own; a feature unit or a selector passes its (first) source's
+/// through. `None` where UAC1 needs more than this file reads (processing
+/// and extension units): those aren't checked.
+fn channels_of(f: &AudioFunction, id: u8, depth: usize) -> Option<u8> {
+    if depth > f.units.len() {
+        return None;
+    }
+    match &f.units.iter().find(|u| u.id == id)?.kind {
+        UnitKind::InputTerminal { channels, .. } => Some(*channels),
+        UnitKind::Mixer { channels, .. } => Some(*channels),
+        UnitKind::Feature { source, .. } => channels_of(f, *source, depth + 1),
+        UnitKind::Selector { sources } => channels_of(f, *sources.first()?, depth + 1),
+        _ => None,
+    }
+}
+
+/// One AudioControl class descriptor (the header, or a terminal or unit).
+/// A known subtype with the wrong length, or an unknown subtype, refuses.
+fn control_entity(
+    d: &[u8],
+    f: &mut AudioFunction,
+    header: &mut Option<(usize, usize)>,
+) -> Result<(), UacError> {
     let len = d.len();
-    match d[2] {
+    let unit = match d[2] {
         // `usb_audio_control_descriptor` (`uaudioreg.h:92-100`): bcdADC 3-4,
-        // wTotalLength 5-6, bInCollection 7, baInterfaceNr 8..
-        ac::HEADER if len >= 8 => {
-            *seen_header = true;
+        // wTotalLength 5-6, bInCollection 7, baInterfaceNr 8..; bLength is
+        // exactly 8 + bInCollection, and bInCollection is at least 1.
+        ac::HEADER => {
+            if len < 8 || d[7] == 0 || len != 8 + d[7] as usize {
+                return Err(Bad(
+                    "an AudioControl header whose length is not 8 + bInCollection",
+                ));
+            }
             f.bcd_adc = u16::from_le_bytes([d[3], d[4]]);
-            let n = d[7] as usize;
-            f.collection = d[8..len.min(8 + n)].to_vec();
-            None
+            if f.bcd_adc != 0x0100 {
+                return Err(Bad("an AudioControl header that is not version 1.00"));
+            }
+            f.collection = d[8..].to_vec();
+            *header = Some((u16::from_le_bytes([d[5], d[6]]) as usize, len));
+            return Ok(());
         }
         // `usb_audio_input_terminal` (`uaudioreg.h:175-186`): id 3, type 4-5,
         // assoc 6, channels 7, config 8-9, names 10; iTerminal 11 (left out
         // of FreeBSD's struct, `:185`; NetBSD `:239` and QEMU's 12-byte
-        // descriptor carry it).
-        ac::INPUT_TERMINAL if len >= 11 => Some(Unit {
-            id: d[3],
-            kind: UnitKind::InputTerminal {
-                terminal_type: u16::from_le_bytes([d[4], d[5]]),
-                channels: d[7],
-            },
-        }),
-        // `usb_audio_output_terminal` (`uaudioreg.h:189-198`): id 3, type
-        // 4-5, assoc 6, source 7, iTerminal 8.
-        ac::OUTPUT_TERMINAL if len >= 9 => Some(Unit {
-            id: d[3],
-            kind: UnitKind::OutputTerminal {
-                terminal_type: u16::from_le_bytes([d[4], d[5]]),
-                source: d[7],
-            },
-        }),
-        // Mixer (`uaudioreg.h:201-216`) and selector (`:219-227`): id 3,
-        // bNrInPins 4, baSourceId 5.. Processing (`:242-251`) has its
-        // process type at 4-5 and pins at 6; extension (`:268-277`) its
-        // code at 4-5 and pins at 6.
-        ac::MIXER | ac::SELECTOR if len >= 5 => {
-            let sources = pins(d, 4)?;
-            Some(Unit {
+        // descriptor carry it). 11 or 12 bytes.
+        ac::INPUT_TERMINAL => {
+            if len != 11 && len != 12 {
+                return Err(Bad("an input terminal that is not 11 or 12 bytes"));
+            }
+            if d[7] == 0 {
+                return Err(Bad("an input terminal with no channels"));
+            }
+            Unit {
                 id: d[3],
-                kind: if d[2] == ac::MIXER {
-                    UnitKind::Mixer { sources }
-                } else {
-                    UnitKind::Selector { sources }
+                kind: UnitKind::InputTerminal {
+                    terminal_type: u16::from_le_bytes([d[4], d[5]]),
+                    channels: d[7],
                 },
-            })
+            }
         }
-        ac::PROCESSING | ac::EXTENSION if len >= 7 => Some(Unit {
-            id: d[3],
-            kind: UnitKind::Other {
-                subtype: d[2],
-                sources: pins(d, 6)?,
-            },
-        }),
+        // `usb_audio_output_terminal` (`uaudioreg.h:189-198`): id 3, type
+        // 4-5, assoc 6, source 7, iTerminal 8. Exactly 9 bytes.
+        ac::OUTPUT_TERMINAL => {
+            if len != 9 {
+                return Err(Bad("an output terminal that is not 9 bytes"));
+            }
+            Unit {
+                id: d[3],
+                kind: UnitKind::OutputTerminal {
+                    terminal_type: u16::from_le_bytes([d[4], d[5]]),
+                    source: d[7],
+                },
+            }
+        }
+        // Mixer (`uaudioreg.h:201-216`): id 3, bNrInPins 4, baSourceId 5..,
+        // then bNrChannels, wChannelConfig, iChannelNames, bmControls and
+        // iMixer: at least 10 + pins bytes.
+        ac::MIXER => {
+            let p = pin_count(d, 4)?;
+            if len < 10 + p {
+                return Err(Bad(
+                    "a mixer unit shorter than its pins and channel cluster",
+                ));
+            }
+            Unit {
+                id: d[3],
+                kind: UnitKind::Mixer {
+                    sources: d[5..5 + p].to_vec(),
+                    channels: d[5 + p],
+                },
+            }
+        }
+        // Selector (`uaudioreg.h:219-227`): id 3, bNrInPins 4, baSourceId
+        // 5.., iSelector: exactly 6 + pins bytes.
+        ac::SELECTOR => {
+            let p = pin_count(d, 4)?;
+            if len != 6 + p {
+                return Err(Bad("a selector unit that is not 6 + pins bytes"));
+            }
+            Unit {
+                id: d[3],
+                kind: UnitKind::Selector {
+                    sources: d[5..5 + p].to_vec(),
+                },
+            }
+        }
+        // Processing (`uaudioreg.h:242-251`) and extension (`:268-277`):
+        // id 3, a 2-byte type or code at 4-5, bNrInPins 6, sources 7..:
+        // the pins must fit.
+        ac::PROCESSING | ac::EXTENSION => {
+            let p = pin_count(d, 6)?;
+            if len < 7 + p {
+                return Err(Bad("a processing or extension unit shorter than its pins"));
+            }
+            Unit {
+                id: d[3],
+                kind: UnitKind::Other {
+                    subtype: d[2],
+                    sources: d[7..7 + p].to_vec(),
+                },
+            }
+        }
         // `usb_audio_feature_unit` (`uaudioreg.h:230-239`): id 3, source 4,
-        // bControlSize 5, bmaControls 6.. (one bitmap per channel, master
-        // first), iFeature last. bLength = 7 + (channels + 1) * size.
-        ac::FEATURE if len >= 7 => {
+        // bControlSize 5 (1 or 2 here, trap U9), bmaControls 6.. (master
+        // first), iFeature last: bLength = 7 + (channels + 1) * size.
+        ac::FEATURE => {
+            if len < 7 {
+                return Err(Bad("a feature unit shorter than 7 bytes"));
+            }
             let size = d[5] as usize;
             if size == 0 || size > 2 {
-                return None;
+                return Err(Bad("a feature unit with bControlSize other than 1 or 2"));
             }
-            let controls = d[6..len - 1]
+            let maps = &d[6..len - 1];
+            if maps.is_empty() || !maps.len().is_multiple_of(size) {
+                return Err(Bad("a feature unit whose controls are not whole bitmaps"));
+            }
+            let controls = maps
                 .chunks_exact(size)
                 .map(|c| {
                     if size == 1 {
@@ -459,34 +699,47 @@ fn control_entity(d: &[u8], f: &mut AudioFunction, seen_header: &mut bool) -> Op
                     }
                 })
                 .collect();
-            Some(Unit {
+            Unit {
                 id: d[3],
                 kind: UnitKind::Feature {
                     source: d[4],
                     control_size: d[5],
                     controls,
                 },
-            })
+            }
         }
-        _ => None,
-    }
+        _ => return Err(Bad("an unknown AudioControl descriptor subtype")),
+    };
+    f.units.push(unit);
+    Ok(())
 }
 
-/// `bNrInPins` at `at`, then that many source ids (None if they run past
-/// the descriptor).
-fn pins(d: &[u8], at: usize) -> Option<Vec<u8>> {
-    let n = *d.get(at)? as usize;
-    d.get(at + 1..at + 1 + n).map(|s| s.to_vec())
+/// `bNrInPins` at `at`, refusing a count that runs past the descriptor.
+fn pin_count(d: &[u8], at: usize) -> Result<usize, UacError> {
+    let p = *d.get(at).ok_or(Bad("a unit too short for its pin count"))? as usize;
+    if at + 1 + p > d.len() {
+        return Err(Bad("a unit whose pins run past it"));
+    }
+    Ok(p)
 }
 
 /// One AudioStreaming class descriptor into the alternate setting it
 /// follows.
-fn streaming_entity(d: &[u8], s: &mut StreamAlt) {
+fn streaming_entity(d: &[u8], s: &mut StreamAlt) -> Result<(), UacError> {
     let len = d.len();
+    if len < 3 {
+        return Err(Bad("an AudioStreaming descriptor shorter than 3 bytes"));
+    }
     match d[2] {
         // `usb_audio_streaming_interface_descriptor` (`uaudioreg.h:102-109`):
-        // bTerminalLink 3, bDelay 4, wFormatTag 5-6.
-        asd::GENERAL if len >= 7 => {
+        // bTerminalLink 3, bDelay 4, wFormatTag 5-6. Exactly 7 bytes, once.
+        asd::GENERAL => {
+            if len != 7 {
+                return Err(Bad("an AS_GENERAL descriptor that is not 7 bytes"));
+            }
+            if s.format_tag != 0 || s.terminal_link != 0 {
+                return Err(Bad("a second AS_GENERAL in one setting"));
+            }
             s.terminal_link = d[3];
             s.format_tag = u16::from_le_bytes([d[5], d[6]]);
         }
@@ -494,35 +747,118 @@ fn streaming_entity(d: &[u8], s: &mut StreamAlt) {
         // bFormatType 3, bNrChannels 4, bSubFrameSize 5, bBitResolution 6,
         // bSamFreqType 7, tSamFreq 8.. in 3-byte little-endian triplets
         // (`UA_GETSAMP`, `:140`); type 0 is a (min, max) range (`:139`).
-        asd::FORMAT_TYPE if len >= 8 && d[3] == asd::FORMAT_TYPE_I => {
+        asd::FORMAT_TYPE => {
+            if len < 4 {
+                return Err(Bad("a FORMAT_TYPE descriptor shorter than 4 bytes"));
+            }
+            if d[3] != asd::FORMAT_TYPE_I {
+                // Types II and III (non-PCM): not read.
+                return Ok(());
+            }
+            if s.format.is_some() {
+                return Err(Bad("a second Format Type I in one setting"));
+            }
+            if len < 8 {
+                return Err(Bad("a Format Type I shorter than 8 bytes"));
+            }
             let kind = d[7] as usize;
+            let want = if kind == 0 { 8 + 6 } else { 8 + 3 * kind };
+            if len != want {
+                return Err(Bad(
+                    "a Format Type I whose length does not match its rate count",
+                ));
+            }
+            let (channels, subframe, bits) = (d[4], d[5], d[6]);
+            if channels == 0
+                || !(1..=4).contains(&subframe)
+                || bits == 0
+                || bits as usize > 8 * subframe as usize
+            {
+                return Err(Bad(
+                    "a Format Type I with an impossible sample width or channel count",
+                ));
+            }
             let triplets: Vec<u32> = d[8..]
                 .chunks_exact(3)
                 .map(|t| t[0] as u32 | (t[1] as u32) << 8 | (t[2] as u32) << 16)
                 .collect();
             let rates = if kind == 0 {
-                match triplets.as_slice() {
-                    [min, max, ..] => Rates::Continuous {
-                        min: *min,
-                        max: *max,
-                    },
-                    _ => return,
+                if triplets[0] > triplets[1] {
+                    return Err(Bad(
+                        "a continuous rate range whose minimum is above its maximum",
+                    ));
+                }
+                Rates::Continuous {
+                    min: triplets[0],
+                    max: triplets[1],
                 }
             } else {
-                if triplets.len() < kind {
-                    return;
-                }
-                Rates::Discrete(triplets[..kind].to_vec())
+                Rates::Discrete(triplets)
             };
             s.format = Some(Format {
-                channels: d[4],
-                subframe_size: d[5],
-                bit_resolution: d[6],
+                channels,
+                subframe_size: subframe,
+                bit_resolution: bits,
                 rates,
             });
         }
+        // FORMAT_SPECIFIC and others: not read.
         _ => {}
     }
+    Ok(())
+}
+
+/// A standard endpoint in a streaming setting. The first is the data
+/// endpoint (`usb_endpoint_descriptor_audio_t`, `uaudioreg.h:74-90`: the
+/// standard 7, then bRefresh and bSynchAddress when bLength is 9,
+/// `UEP_HAS_*` `:69-71`). A second is accepted only as the data endpoint's
+/// synch (feedback) endpoint, by the class fields (trap U6): the data
+/// endpoint is an asynchronous OUT whose bSynchAddress names it, and it is
+/// an isochronous IN endpoint with no synchronisation type of its own. Any
+/// other second endpoint, and any third, refuses.
+fn streaming_endpoint(d: &[u8], s: &mut StreamAlt) -> Result<(), UacError> {
+    let len = d.len();
+    if len != 7 && len != 9 {
+        return Err(Bad("an audio endpoint that is not 7 or 9 bytes"));
+    }
+    let ep = AudioEndpoint {
+        address: d[2],
+        attributes: d[3],
+        max_packet: u16::from_le_bytes([d[4], d[5]]),
+        interval: d[6],
+        refresh: (len == 9).then(|| d[7]),
+        synch_address: (len == 9).then(|| d[8]),
+        freq_control: false,
+        max_packets_only: false,
+    };
+    let Some(data) = &s.endpoint else {
+        s.endpoint = Some(ep);
+        return Ok(());
+    };
+    let names_it = data
+        .synch_address
+        .is_some_and(|a| a != 0 && a == ep.address);
+    let is_feedback = ep.is_in() && ep.is_isochronous() && ep.sync() == Sync::None;
+    if s.feedback.is_some()
+        || !names_it
+        || !is_feedback
+        || data.is_in()
+        || data.sync() != Sync::Async
+    {
+        return Err(Bad(
+            "a second endpoint that is not the data endpoint's feedback endpoint",
+        ));
+    }
+    s.feedback = Some(ep.address);
+    Ok(())
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Where {
+    Nowhere,
+    Control,
+    Streaming,
+    Other,
 }
 
 // --- paths ---------------------------------------------------------------------------------------
@@ -691,7 +1027,7 @@ pub fn choose(f: &AudioFunction, want: Want) -> Option<Choice> {
             packet_bytes_needed: need.min(u16::MAX as u32) as u16,
             packet_too_small: ((ep.max_packet & 0x7ff) as u32) < need,
             needs_feedback,
-            feedback: ep.synch_address.filter(|&a| a != 0).or(s.feedback),
+            feedback: s.feedback,
             set_rate: ep.freq_control,
         };
         // Lower is better: a fitting packet first, then no feedback needed.
