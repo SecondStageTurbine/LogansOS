@@ -604,9 +604,11 @@ const GRANTS_VIEW: &[SerialScriptStep] = &[
 /// reads todo.txt, lent from its seeded standing grant, and keeps the cap
 /// without sending DONE for 25 s. Meanwhile Super+G opens the grants view:
 /// the cap lent now, then the standing grant. Down, Down selects the
-/// standing grant, Backspace revokes it, Esc closes the view. Arthur's read
-/// through the kept cap then fails, and the next read of todo.txt opens the
-/// picker (Esc: denied). Super+L and the password end the boot.
+/// standing grant, Backspace revokes it, and the first revoke's cap revoke
+/// is made to fail (Janus 720): the view says failed, the grant and the
+/// record stay. Backspace again revokes it; Esc closes the view. Arthur's
+/// read through the kept cap then fails, and the next read of todo.txt
+/// opens the picker (Esc: denied). Super+L and the password end the boot.
 const GRANTS_REVOKE: &[SerialScriptStep] = &[
     step(b"LOGIN prompt=name", b"ada\n"),
     step(b"LOGIN prompt=choose", P1),
@@ -619,6 +621,7 @@ const GRANTS_REVOKE: &[SerialScriptStep] = &[
         b"GRANTS view open lent=1 whenever=1 vault=not-set-up",
         &[PAUSE, HMP_DOWN, PAUSE, HMP_DOWN, PAUSE, 0x08],
     ),
+    step(b"GRANTS revoke result=failed", &[PAUSE, 0x08]),
     step(b"GRANTS revoke result=revoked", &[PAUSE, 0x1b]),
     step(b"DESKTOP arthur revoke hold read=", READ_TODO),
     step(
@@ -2565,11 +2568,18 @@ fn grants_revoke_checks(scenario: TestScenario, observed: &ObservedTest) -> Resu
             "DESKTOP arthur revoke hold armed",
             "GRANTS fill rows=2 standing=1 lent=1",
             "GRANTS view open lent=1 whenever=1 vault=not-set-up",
+            // The first revoke: the kernel's refusal (injected) is reported,
+            // and nothing is taken.
+            "PERMISSION lent revoke failed reason=hand action=read path=/neofs/todo.txt",
+            "PERMISSION grant revoke failed action=read path=/neofs/todo.txt",
+            "GRANTS revoke result=failed",
+            // The second: the record still had the grant.
             "PERMISSION lent revoked reason=hand action=read path=/neofs/todo.txt",
             "PERMISSION grant revoked action=read path=/neofs/todo.txt",
             "GRANTS revoke result=revoked",
             "GRANTS view closed by=esc",
-            "DESKTOP arthur revoke hold read=-",
+            // EBADF: the revoked cap is no handle any more.
+            "DESKTOP arthur revoke hold read=-9\n",
             "PERMISSION done outcome=0 revoked=none",
             "PERMISSION picker action=read path=/neofs/todo.txt",
             "PERMISSION answer=deny",
@@ -2579,6 +2589,8 @@ fn grants_revoke_checks(scenario: TestScenario, observed: &ObservedTest) -> Resu
             // held cap's `Done` as the revoke's (DONE_REVOKED, 0xFFFF_FFFD),
             // then the next request, asked and denied.
             "ACTIONLOG record kind=5 action=1 detail=0 path=/neofs/todo.txt",
+            // The refused revoke (REFUSED_OPEN), then the one that held.
+            "ACTIONLOG record kind=6 action=1 detail=5 path=/neofs/todo.txt",
             "ACTIONLOG record kind=8 action=1 detail=0 path=/neofs/todo.txt",
             "ACTIONLOG record kind=7 action=1 detail=4294967293 path=/neofs/todo.txt",
             "ACTIONLOG record kind=1 action=1 detail=0 path=/neofs/todo.txt",
@@ -2588,7 +2600,13 @@ fn grants_revoke_checks(scenario: TestScenario, observed: &ObservedTest) -> Resu
          standing grant, so the next request asks again",
     )?;
     let serial = read_serial(observed)?;
-    for absent in ["GRANTS revoke result=failed", "PERMISSION seed failed"] {
+    if serial.matches("GRANTS revoke result=failed").count() != 1 {
+        return Err(format!(
+            "`{}`: exactly one revoke (the injected refusal) must fail",
+            scenario.name
+        ));
+    }
+    for absent in ["PERMISSION seed failed"] {
         if serial.contains(absent) {
             return Err(format!("`{}`: serial has `{absent}`", scenario.name));
         }

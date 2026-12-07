@@ -1308,6 +1308,22 @@ pub(super) mod hand {
         }
     }
 
+    /// The cap graph's revoke of `cap`: `true` once the kernel confirms it.
+    /// Boot test (`login_grants_revoke`): the first hand revoke is reported
+    /// refused, as a kernel refusal would be, without calling the kernel; the
+    /// cap stays live, and the second goes through.
+    fn revoke_cap(cap: Handle) -> bool {
+        #[cfg(feature = "grants-revoke-test")]
+        {
+            static REFUSED_ONCE: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !REFUSED_ONCE.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+        }
+        sys_revoke(cap) == 0
+    }
+
     /// A hand revoke (THINK-2026-12-04-arthur-acts-A0b2 §1): the lent cap
     /// from the grant goes first, through the cap graph (the enforcement),
     /// then the record is rewritten without the entry. Fails closed: a
@@ -1345,7 +1361,17 @@ pub(super) mod hand {
             // braces): it goes now, and the session logs its `Done`.
             && lent_now::take_if(cap, lent_action)
         {
-            let _ = sys_revoke(cap);
+            if !revoke_cap(cap) {
+                // Janus 720: the kernel refused, so Arthur can still use the
+                // cap. Nothing is reported gone: the cap goes back where the
+                // lock and the session find it, the record is left as it is,
+                // the refusal is logged, and the view says "try again".
+                lent_now::set(cap, lent_action, &path);
+                log(b"lent revoke failed reason=hand", lent_action, &path);
+                log(b"grant revoke failed", action, &id.path);
+                let _ = note(REFUSED, action, REASON_OPEN, &id.path, "");
+                return RevokeResult::Failed;
+            }
             lent_now::REVOKED.store(DONE_REVOKED, Ordering::Release);
             log(b"lent revoked reason=hand", lent_action, &path);
         }
