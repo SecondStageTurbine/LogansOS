@@ -301,6 +301,8 @@ const SCENARIO: &str = "rng_ccp_absent";
 const SCENARIO: &str = "rng_ccp_sim";
 #[cfg(feature = "neo-test-rng-ccp-sim-stuck")]
 const SCENARIO: &str = "rng_ccp_sim_stuck";
+#[cfg(feature = "neo-test-rng-ccp-sim-late-fail")]
+const SCENARIO: &str = "rng_ccp_sim_late_fail";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(feature = "neo-test-exception-entry-flags")]
@@ -2070,7 +2072,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-ehci-iommu",
     feature = "neo-test-rng-ccp-absent",
     feature = "neo-test-rng-ccp-sim",
-    feature = "neo-test-rng-ccp-sim-stuck"
+    feature = "neo-test-rng-ccp-sim-stuck",
+    feature = "neo-test-rng-ccp-sim-late-fail"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6836,7 +6839,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(any(
         feature = "neo-test-rng-ccp-absent",
         feature = "neo-test-rng-ccp-sim",
-        feature = "neo-test-rng-ccp-sim-stuck"
+        feature = "neo-test-rng-ccp-sim-stuck",
+        feature = "neo-test-rng-ccp-sim-late-fail"
     ))]
     rng_ccp::run();
 
@@ -51447,19 +51451,26 @@ fn run_dma_isolation() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
-/// OT-123: the AMD CCP v3 TRNG as a seed source. QEMU has no CCP, so:
+/// OT-123: the AMD CCP v3 TRNG as an additional seed source (mixed into
+/// reseeds, never the seed on its own). QEMU has no CCP, so:
 /// - `rng_ccp_absent`: the real probe finds no `1022:1537` and says so; the
-///   DRBG reseeds and serves as before, with nothing credited to the CCP.
-/// - `rng_ccp_sim`: a simulated register (good words) stands in for the
-///   function; the start-up test passes, the source is published, the
-///   probe's forced reseed credits it, and a second reseed credits it again.
+///   DRBG reseeds and serves as before, with nothing mixed in.
+/// - `rng_ccp_sim`: a simulated register (good words, "not ready" on every
+///   fourth read) stands in for the function; with the LAPIC timer's rate the
+///   timed retry wait runs, the start-up test passes, the source is
+///   published, the probe's forced reseed mixes it in (and says so), and a
+///   second reseed mixes it in again.
 /// - `rng_ccp_sim_stuck`: the register returns one constant; the RCT fails
-///   the start-up test at 5 identical words, nothing is published or
-///   credited, and a reseed still succeeds on the jitter source.
+///   the start-up test at 5 identical words, and nothing is published.
+/// - `rng_ccp_sim_late_fail`: the register passes the start-up test, then is
+///   never ready; the probe's forced reseed goes ahead on jitter alone, the
+///   source is retired, and the probe must NOT report it mixed (relay 730
+///   item 4).
 #[cfg(any(
     feature = "neo-test-rng-ccp-absent",
     feature = "neo-test-rng-ccp-sim",
-    feature = "neo-test-rng-ccp-sim-stuck"
+    feature = "neo-test-rng-ccp-sim-stuck",
+    feature = "neo-test-rng-ccp-sim-late-fail"
 ))]
 mod rng_ccp {
     use super::{EXIT_FAILURE, EXIT_SUCCESS, SCENARIO, debug_exit};
@@ -51473,63 +51484,82 @@ mod rng_ccp {
     }
 
     pub fn run() -> ! {
-        let (probed, live, credited) = ccp::state_for_test();
+        let (probed, live, mixed, reported) = ccp::state_for_test();
+        let hz = crate::arch::x86_64::lapic_timer::tsc_hz();
         serial_println!(
-            "[ test ] rng_ccp: probed={} live={:?} credited_reseeds={}",
+            "[ test ] rng_ccp: probed={} live={:?} mixed_reseeds={} reported_mixed={} tsc_hz={}",
             probed,
             live,
-            credited
+            mixed,
+            reported,
+            hz
         );
-        // A reseed now: it must succeed in every case (jitter, or the CCP).
+        // A reseed now: it must succeed in every case, on the base sources.
         crate::rng::reseed_now();
         let mut buf = [0u8; 32];
         if crate::rng::fill_random(&mut buf).is_err() || buf.iter().all(|&b| b == 0) {
             fail("drbg_does_not_serve_after_reseed");
         }
-        let (_, live_after, credited_after) = ccp::state_for_test();
+        let (_, live_after, mixed_after, _) = ccp::state_for_test();
         serial_println!(
-            "[ test ] rng_ccp: after a reseed live={:?} credited_reseeds={}",
+            "[ test ] rng_ccp: after a reseed live={:?} mixed_reseeds={}",
             live_after,
-            credited_after
+            mixed_after
         );
 
         if cfg!(feature = "neo-test-rng-ccp-absent") {
-            if probed.to_string() != "absent" || live.is_some() || credited_after != 0 {
-                fail("absent_ccp_not_reported_or_credited");
+            if probed.to_string() != "absent" || live.is_some() || mixed_after != 0 || reported {
+                fail("absent_ccp_not_reported_or_mixed");
             }
         } else if cfg!(feature = "neo-test-rng-ccp-sim-stuck") {
             if probed.to_string() != "FAIL rct count=5" {
                 fail("stuck_register_not_failed_by_the_rct");
             }
-            if live.is_some() || credited_after != 0 {
-                fail("stuck_register_published_or_credited");
+            if live.is_some() || mixed_after != 0 || reported {
+                fail("stuck_register_published_or_mixed");
+            }
+        } else if cfg!(feature = "neo-test-rng-ccp-sim-late-fail") {
+            if probed.to_string() != "ok" {
+                fail("late_fail_register_did_not_pass_startup");
+            }
+            if live.map(|s| s.to_string()).as_deref() != Some("not-ready zeros=12") {
+                fail("late_fail_register_not_retired_at_first_reseed");
+            }
+            if mixed_after != 0 {
+                fail("late_fail_register_was_mixed_in");
+            }
+            if reported {
+                fail("probe_reported_a_failed_ccp_as_mixed");
             }
         } else {
+            if hz == 0 {
+                fail("no_calibrated_tsc_rate_the_wait_was_not_timed");
+            }
             if probed.to_string() != "ok" || live.map(|s| s.to_string()).as_deref() != Some("ok") {
                 fail("simulated_ccp_not_published");
             }
-            if credited < 1 {
-                fail("probe_reseed_did_not_credit_the_ccp");
+            if mixed < 1 || !reported {
+                fail("probe_reseed_did_not_mix_the_ccp_or_say_so");
             }
-            if credited_after != credited + 1 {
-                fail("second_reseed_did_not_credit_the_ccp");
+            if mixed_after != mixed + 1 {
+                fail("second_reseed_did_not_mix_the_ccp");
             }
             // Every fourth simulated read was "not ready": the timed retry
             // wait ran for each (start-up 1024 words + two draws of 41).
             #[cfg(feature = "neo-test-rng-ccp-sim")]
             {
                 let waits = ccp::RETRY_WAITS_FOR_TEST.load(core::sync::atomic::Ordering::Relaxed);
-                serial_println!("[ test ] rng_ccp: retry waits={}", waits);
+                serial_println!("[ test ] rng_ccp: timed retry waits={}", waits);
                 if waits < (1024 + 2 * 41) / 3 {
                     fail("timed_retry_wait_not_exercised");
                 }
             }
         }
         serial_println!(
-            "NEO_TEST/1 event=PASS name={} probed={} credited_reseeds={}",
+            "NEO_TEST/1 event=PASS name={} probed={} mixed_reseeds={}",
             SCENARIO,
             probed,
-            credited_after
+            mixed_after
         );
         debug_exit(EXIT_SUCCESS);
     }

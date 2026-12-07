@@ -97,7 +97,11 @@ fn closure(features: &BTreeMap<String, Vec<String>>, roots: &[&str]) -> BTreeSet
 }
 
 fn test_features(set: &BTreeSet<String>) -> Vec<&String> {
-    set.iter().filter(|f| f.starts_with("neo-test")).collect()
+    // `test-*` too: a test-only feature outside the neo-test family must not
+    // reach an image either (relay 730 item 5).
+    set.iter()
+        .filter(|f| f.starts_with("neo-test") || f.starts_with("test-"))
+        .collect()
 }
 
 #[test]

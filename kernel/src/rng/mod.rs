@@ -9,7 +9,7 @@
 //! Architecture:
 //!   entropy.rs  — RDRAND (CPUID-checked, self-tested) + the jitter source (D1)
 //!   seed_logic.rs — credit policy, health tests, fail-closed verdict (D6); host-tested
-//!   ccp.rs / ccp_logic.rs — the AMD CCP v3 TRNG, credited at reseeds (`rng-ccp-trng`)
+//!   ccp.rs / ccp_logic.rs — the AMD CCP v3 TRNG, mixed into reseeds (`rng-ccp-trng`)
 //!   drbg.rs     — ChaCha20 DRBG with SHA-256 seed-mix (D2+D3), reseed guards
 //!   kat.rs      — Known-answer tests: ChaCha20 RFC 8439, SHA-256 NIST, golden composition (D7)
 
@@ -27,9 +27,12 @@ compile_error!(
     "`rng-fail-closed-witness` disables every entropy source; it is a CI witness, never an image feature"
 );
 
-#[cfg(all(feature = "test-rng-ccp-sim", feature = "product"))]
+// Keyed on `neo-test`, not `product`: no shipped image has `neo-test` (the
+// product-root walk in xtask proves it for `product`, `default` and image A),
+// so this fires for every image's feature set (relay 730 item 5).
+#[cfg(all(feature = "neo-test-rng-ccp-register-sim", not(feature = "neo-test")))]
 compile_error!(
-    "`test-rng-ccp-sim` replaces the CCP TRNG with a simulated register; it is a test build, never an image feature"
+    "`neo-test-rng-ccp-register-sim` replaces the CCP TRNG with a simulated register; it builds only with `neo-test`, never in an image"
 );
 
 use spin::Mutex;

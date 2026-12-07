@@ -139,22 +139,18 @@ fn seeded(cpu: CpuInfo) -> Result<[u8; 32], FailClosed> {
         stats.apt_max,
         stats.attempts,
     );
-    #[cfg(not(feature = "rng-ccp-trng"))]
     seed_logic::seed_decision(inputs)?;
 
     // OT-123: the CCP TRNG, once its probe passed (never at the boot seed,
-    // which runs before PCI). Credited on its own: a reseed goes ahead when
-    // the base sources or the CCP delivered, and fails closed when neither.
+    // which runs before PCI). Additive only: the reseed has already passed
+    // the base decision above, exactly as without the CCP; an `Ok` draw's
+    // words are mixed in, and the CCP never makes a failed base proceed
+    // (`ccp_logic::seed_with_ccp_ok`).
     #[cfg(feature = "rng-ccp-trng")]
     let ccp_words = {
         let mut words = [0u32; super::ccp_logic::WORDS_PER_SEED];
         let ccp = super::ccp::draw_for_seed(&mut words);
-        let base = seed_logic::seed_decision(inputs);
-        if !super::ccp_logic::seed_with_ccp_ok(base.is_ok(), ccp) {
-            crate::serial_println!("[ kernel ] rng: ccp={} (not credited)", ccp);
-            base?;
-        }
-        (ccp == super::ccp_logic::CcpStatus::Ok).then_some(words)
+        super::ccp_logic::ccp_words_mixed(ccp).then_some(words)
     };
 
     // Every source goes into the hash; only credited ones were counted.
@@ -170,6 +166,7 @@ fn seeded(cpu: CpuInfo) -> Result<[u8; 32], FailClosed> {
         for w in words {
             h.update(w.to_le_bytes());
         }
+        super::ccp::note_mixed();
     }
     Ok(h.finalize().into())
 }

@@ -852,7 +852,7 @@ mod ccp {
         );
         assert_eq!(
             kept, 4,
-            "words before the failure were kept; the draw is not credited"
+            "words before the failure were kept; the draw is not mixed in"
         );
         let mut h = WordHealth::new();
         assert_eq!(
@@ -895,6 +895,8 @@ mod ccp {
             CcpStatus::Absent,
             CcpStatus::Disabled,
             CcpStatus::NoBar,
+            CcpStatus::BarTooSmall { size: 8 },
+            CcpStatus::NoClock,
             CcpStatus::DecodeOff { command: 0 },
             CcpStatus::QueuesDisabled { qmr: 0 },
         ] {
@@ -902,19 +904,67 @@ mod ccp {
         }
     }
 
-    #[test]
-    fn a_reseed_needs_the_base_sources_or_the_ccp() {
-        assert!(seed_with_ccp_ok(true, CcpStatus::Disabled));
-        assert!(seed_with_ccp_ok(true, CcpStatus::AllOnes));
-        assert!(seed_with_ccp_ok(false, CcpStatus::Ok));
-        assert!(!seed_with_ccp_ok(false, CcpStatus::Disabled));
-        assert!(!seed_with_ccp_ok(
-            false,
+    /// Every status the CCP can report, for the policy tables.
+    fn every_status() -> Vec<CcpStatus> {
+        vec![
+            CcpStatus::Ok,
+            CcpStatus::Disabled,
+            CcpStatus::Absent,
+            CcpStatus::DecodeOff { command: 0 },
+            CcpStatus::NoBar,
+            CcpStatus::BarTooSmall { size: 8 },
+            CcpStatus::NoClock,
+            CcpStatus::NotD0 { state: 3 },
+            CcpStatus::QueuesDisabled { qmr: 0 },
+            CcpStatus::AllOnes,
+            CcpStatus::NotReady { zeros: 12 },
             CcpStatus::Failed(HealthFailure::Rct {
                 permanent: false,
-                count: 5
-            })
-        ));
+                count: 5,
+            }),
+            CcpStatus::Failed(HealthFailure::Apt {
+                permanent: true,
+                count: 25,
+            }),
+        ]
+    }
+
+    #[test]
+    fn the_ccp_never_makes_a_failed_base_proceed() {
+        // Relay 730 F1 and the PM's ruling: additive only. A reseed goes
+        // ahead exactly when the base sources delivered, whatever the CCP did.
+        assert!(!seed_with_ccp_ok(false, CcpStatus::Ok));
+        for s in every_status() {
+            assert!(!seed_with_ccp_ok(false, s), "{s:?} rescued a failed base");
+            assert!(seed_with_ccp_ok(true, s), "{s:?} blocked a good base");
+        }
+    }
+
+    #[test]
+    fn only_an_ok_draw_is_mixed_in() {
+        for s in every_status() {
+            assert_eq!(ccp_words_mixed(s), s == CcpStatus::Ok, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn an_undersized_bar_is_refused() {
+        // Relay 729 item 1: BAR 2 must hold both registers (MAP_LEN bytes).
+        assert_eq!(check_bar_size(None), Err(CcpStatus::NoBar));
+        assert_eq!(
+            check_bar_size(Some(8)),
+            Err(CcpStatus::BarTooSmall { size: 8 })
+        );
+        assert_eq!(
+            check_bar_size(Some(MAP_LEN as u64 - 1)),
+            Err(CcpStatus::BarTooSmall { size: 15 })
+        );
+        assert_eq!(check_bar_size(Some(MAP_LEN as u64)), Ok(()));
+        assert_eq!(check_bar_size(Some(0x2000)), Ok(()));
+        assert_eq!(
+            CcpStatus::BarTooSmall { size: 8 }.to_string(),
+            "bar-too-small size=0x8"
+        );
     }
 
     #[test]
@@ -924,6 +974,7 @@ mod ccp {
         assert_eq!(line(CcpStatus::Absent), "absent");
         assert_eq!(line(CcpStatus::Disabled), "disabled");
         assert_eq!(line(CcpStatus::NoBar), "no-bar");
+        assert_eq!(line(CcpStatus::NoClock), "no-clock");
         assert_eq!(line(CcpStatus::AllOnes), "all-ones");
         assert_eq!(
             line(CcpStatus::DecodeOff { command: 0x0004 }),

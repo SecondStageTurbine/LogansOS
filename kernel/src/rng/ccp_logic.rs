@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! OT-123: the AMD CCP v3 TRNG as a credited seed source, minus the hardware.
+//! OT-123: the AMD CCP v3 TRNG as an additional seed source (mixed in, never
+//! the seed on its own), minus the hardware.
 //! Pure logic (no asm, no MMIO); host-tested by `tools/rng-logic-tests`.
 //!
 //! Design: `docs/THINK-2026-12-07-ccp-trng.md`. The register offsets and the
@@ -7,11 +8,17 @@
 //! (`ccp-dev.h`, `ccp-dev.c`, `sp-pci.c` at v6.12, `adc218676eef`), read for the
 //! principle only: GPL, no code copied.
 //!
-//! - **Probe** ([`check_function`], [`check_queues`]): the function is
-//!   `1022:1537`, class 10:80; memory decode must already be on (we never
-//!   write the device's configuration) and the firmware must have made at
-//!   least one command queue available, which is Linux's precondition for
+//! - **Probe** ([`check_function`], [`check_power`], [`check_bar_size`],
+//!   [`check_queues`]): the function is `1022:1537`, class 10:80; memory
+//!   decode must already be on, it must be in D0, BAR 2 must be at least
+//!   [`MAP_LEN`] bytes (sized with the standard write-and-restore, so no
+//!   configuration change persists), and the firmware must have made at least
+//!   one command queue available, which is Linux's precondition for
 //!   registering this RNG.
+//! - **Policy** ([`seed_with_ccp_ok`], [`ccp_words_mixed`]): the CCP's words
+//!   are mixed into a reseed only on an `Ok` draw, and a reseed goes ahead
+//!   only when the base sources (jitter, credited RDRAND) delivered. The CCP
+//!   never turns a failed base into a seed: today's fail-closed rule, exactly.
 //! - **Reads** ([`draw`]): `TRNG_OUT` returns 0 when no value is ready (or on
 //!   a bad-entropy error): retried, never used, and a run of
 //!   [`MAX_ZERO_RUN`] ends the draw. All-ones means the function stopped
@@ -22,7 +29,7 @@
 //!   source's whole life (continuous testing).
 
 // The simulated-register test builds don't compile the PCI probe.
-#![cfg_attr(feature = "test-rng-ccp-sim", allow(dead_code))]
+#![cfg_attr(feature = "neo-test-rng-ccp-register-sim", allow(dead_code))]
 
 use super::seed_logic::HealthFailure;
 
@@ -56,14 +63,11 @@ pub const MAX_ZERO_RUN: u32 = 12;
 /// its retries out in time too (it sleeps between failed reads).
 pub const ZERO_RETRY_US: u64 = 100;
 
-/// The backstop when the TSC rate is unknown: this many `PAUSE`s per wait.
-/// Nothing depends on its length (CP-80).
-pub const ZERO_RETRY_BACKSTOP_SPINS: u32 = 20_000;
-
 /// TSC cycles in `us` microseconds at `tsc_hz`: multiplied first in u128,
 /// rounded up and saturated, so neither a sub-MHz rate nor a non-integral
 /// MHz rate truncates the wait (CP-80's two traps). `None` when the rate is
-/// unknown (0): the caller uses the spin backstop.
+/// unknown (0): the source is then refused ([`CcpStatus::NoClock`]), since
+/// a wait that isn't time isn't a bound (relay 729).
 pub fn retry_wait_cycles(tsc_hz: u64, us: u64) -> Option<u64> {
     if tsc_hz == 0 {
         return None;
@@ -73,8 +77,9 @@ pub fn retry_wait_cycles(tsc_hz: u64, us: u64) -> Option<u64> {
 }
 
 /// The assumed min-entropy of one 32-bit word, in bits: a quarter bit per bit.
-/// AMD publishes no figure for this TRNG; Linux credits it fully. A design
-/// parameter, not a measurement (THINK §8). The cutoffs below follow from it.
+/// AMD publishes no figure for this TRNG. A design parameter, not a
+/// measurement (THINK §8); it sizes the health tests and the words drawn, and
+/// it credits nothing, since the CCP is never the seed on its own.
 #[allow(dead_code)] // the cutoffs' basis; the host KATs restate them from it
 pub const H_BITS_PER_WORD: u32 = 8;
 
@@ -84,9 +89,11 @@ pub const H_BITS_PER_WORD: u32 = 8;
 pub const RCT_CUTOFF: u32 = 5;
 pub const RCT_CUTOFF_PERMANENT: u32 = 9;
 
-/// APT, SP 800-90B 4.4.2, window 512 (non-binary),
+/// APT, SP 800-90B 4.4.2, window 512 (non-binary), by NIST's formula
 /// `C = 1 + CRITBINOM(512, 2^-H, 1 - alpha)`, computed exactly with rational
-/// arithmetic: 16 at alpha = 2^-30, 25 at alpha = 2^-60.
+/// arithmetic: 16 at alpha = 2^-30, 25 at alpha = 2^-60. (The test as run
+/// counts the base plus 511 words, whose exact cutoffs would be 17 and 26;
+/// 16/25 trip one word earlier, the conservative side. Relay 730, note 1a.)
 pub const APT_WINDOW: u32 = 512;
 pub const APT_CUTOFF: u32 = 16;
 pub const APT_CUTOFF_PERMANENT: u32 = 25;
@@ -94,7 +101,7 @@ pub const APT_CUTOFF_PERMANENT: u32 = 25;
 /// SP 800-90B start-up test: words tested, then discarded, before any use.
 pub const STARTUP_WORDS: u32 = 1024;
 
-/// Good words credited per seed: `ceil((256 + 65) / H)`, with
+/// Good words mixed into each reseed: `ceil((256 + 65) / H)`, with
 /// jitterentropy's 65-bit safety margin.
 pub const WORDS_PER_SEED: usize = 41;
 
@@ -109,6 +116,10 @@ pub enum CcpStatus {
     DecodeOff { command: u16 },
     /// BAR 2 missing, or an I/O BAR.
     NoBar,
+    /// BAR 2 is smaller than the registers we read ([`MAP_LEN`]).
+    BarTooSmall { size: u64 },
+    /// No calibrated TSC rate, so a retry wait couldn't be a time bound.
+    NoClock,
     /// The PM capability says the function is not in D0 (`state` is PMCSR's
     /// PowerState field, 1..=3). We don't wake it.
     NotD0 { state: u8 },
@@ -120,7 +131,7 @@ pub enum CcpStatus {
     NotReady { zeros: u32 },
     /// A health test failed (a permanent one retires the source).
     Failed(HealthFailure),
-    /// Delivered; credited.
+    /// Delivered; mixed in.
     Ok,
 }
 
@@ -139,6 +150,8 @@ impl core::fmt::Display for CcpStatus {
             CcpStatus::Absent => write!(f, "absent"),
             CcpStatus::DecodeOff { command } => write!(f, "decode-off cmd={:#06x}", command),
             CcpStatus::NoBar => write!(f, "no-bar"),
+            CcpStatus::BarTooSmall { size } => write!(f, "bar-too-small size={:#x}", size),
+            CcpStatus::NoClock => write!(f, "no-clock"),
             CcpStatus::NotD0 { state } => write!(f, "not-d0 state={}", power_state_name(state)),
             CcpStatus::QueuesDisabled { qmr } => write!(f, "queues-disabled qmr={:#x}", qmr),
             CcpStatus::AllOnes => write!(f, "all-ones"),
@@ -208,6 +221,16 @@ impl core::fmt::Display for ReadingLine {
             "rng: ccp reading {:02x}:{:02x}.{} bar2={:#x} cmd={:#06x}",
             self.bus, self.device, self.function, self.bar2, self.command
         )
+    }
+}
+
+/// BAR 2's size, from the standard sizing write-and-restore (`None`: not a
+/// memory BAR, or unimplemented). It must hold every register we read.
+pub fn check_bar_size(size: Option<u64>) -> Result<(), CcpStatus> {
+    match size {
+        None => Err(CcpStatus::NoBar),
+        Some(size) if size < MAP_LEN as u64 => Err(CcpStatus::BarTooSmall { size }),
+        Some(_) => Ok(()),
     }
 }
 
@@ -352,9 +375,19 @@ pub fn draw(
     CcpStatus::Ok
 }
 
-/// The reseed decision with the CCP: the base sources (jitter, credited
-/// RDRAND) or the CCP must have delivered. `base_ok` is
-/// `seed_logic::seed_decision(..).is_ok()`.
-pub const fn seed_with_ccp_ok(base_ok: bool, ccp: CcpStatus) -> bool {
-    base_ok || matches!(ccp, CcpStatus::Ok)
+/// Whether a reseed may go ahead: only when the base sources (jitter,
+/// credited RDRAND) delivered, whatever the CCP did. `base_ok` is
+/// `seed_logic::seed_decision(..).is_ok()`. The CCP is additive: its words
+/// never turn a failed base into a seed (the PM's ruling on relay 730: a CCP
+/// that may seed alone is a seed-policy change only J.c. can accept).
+/// The seed path applies it by running `seed_decision(..)?` first, as without
+/// the CCP; this states the rule for the KATs.
+#[allow(dead_code)]
+pub const fn seed_with_ccp_ok(base_ok: bool, _ccp: CcpStatus) -> bool {
+    base_ok
+}
+
+/// Whether this draw's words go into the seed hash: only an `Ok` draw.
+pub const fn ccp_words_mixed(ccp: CcpStatus) -> bool {
+    matches!(ccp, CcpStatus::Ok)
 }

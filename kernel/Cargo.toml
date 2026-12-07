@@ -468,10 +468,6 @@ rng-fail-closed-witness = ["rng-jitter-seed"]
 # Read-only MMIO, no DMA, no configuration writes. OFF => no probe and the seed
 # is exactly `rng-jitter-seed`'s (the kill-switch).
 rng-ccp-trng = ["rng-jitter-seed"]
-# Test builds: a simulated CCP register in place of the PCI function (QEMU has
-# no CCP), good or stuck. Never in an image.
-test-rng-ccp-sim = ["rng-ccp-trng"]
-test-rng-ccp-sim-stuck = ["test-rng-ccp-sim"]
 # OT-90 (THINK docs/THINK-2026-10-27-ot90-shutdown-restart.md): power-off and
 # restart. P2: `acpi::power` decodes \_S5 at boot, caches the plan, and runs the
 # S5 write and the reset chain, entered from the ot90_* scenarios only. OFF by
@@ -815,9 +811,19 @@ neo-test-xsave-ap-policy-late-sample = ["neo-test-xsave-ap-policy"]
 neo-test-irq-xmm-preserve = ["neo-test"]
 # OT-123: the CCP TRNG seed source. Absent (QEMU has no CCP), and simulated:
 # a good register that must join the seed, a stuck one the RCT must retire.
-neo-test-rng-ccp-absent = ["neo-test", "rng-ccp-trng"]
-neo-test-rng-ccp-sim = ["neo-test", "test-rng-ccp-sim"]
-neo-test-rng-ccp-sim-stuck = ["neo-test", "test-rng-ccp-sim-stuck"]
+# All with the LAPIC timer, so the CCP has the calibrated TSC rate it needs
+# (no rate: the source is refused) and the timed retry wait really runs.
+neo-test-rng-ccp-absent = ["neo-test", "rng-ccp-trng", "lapic-timer"]
+neo-test-rng-ccp-sim = ["neo-test", "neo-test-rng-ccp-register-sim", "lapic-timer"]
+neo-test-rng-ccp-sim-stuck = ["neo-test", "neo-test-rng-ccp-register-sim-stuck", "lapic-timer"]
+neo-test-rng-ccp-sim-late-fail = ["neo-test", "neo-test-rng-ccp-register-sim-late-fail", "lapic-timer"]
+# The simulated CCP register (QEMU has no CCP) in place of the PCI function:
+# good (not ready on every 4th read), stuck, or good for the start-up test and
+# then never ready. In the neo-test family so the product-root walk covers it,
+# and refused without `neo-test` (rng/mod.rs), so no image can build it.
+neo-test-rng-ccp-register-sim = ["rng-ccp-trng"]
+neo-test-rng-ccp-register-sim-stuck = ["neo-test-rng-ccp-register-sim"]
+neo-test-rng-ccp-register-sim-late-fail = ["neo-test-rng-ccp-register-sim"]
 # Same scenario on qemu64 (no XSAVE): covers the FXSAVE fallback inside the
 # xsave-fpu stub, where the DF leg is the only cld on the path.
 neo-test-irq-xmm-preserve-fxsave = ["neo-test-irq-xmm-preserve"]

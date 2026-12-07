@@ -4540,7 +4540,7 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
-        // OT-123: a simulated CCP register joins the seed and is credited.
+        // OT-123: a simulated CCP register is mixed into the seed.
         name: "rng_ccp_sim",
         feature: "neo-test-rng-ccp-sim",
         user_feature: None,
@@ -4548,9 +4548,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
-        // OT-123: a stuck simulated register fails the RCT; never credited.
+        // OT-123: a stuck simulated register fails the RCT; never mixed in.
         name: "rng_ccp_sim_stuck",
         feature: "neo-test-rng-ccp-sim-stuck",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-123: passes start-up, then never ready: retired at the probe's
+        // reseed, never mixed in, and never reported as mixed.
+        name: "rng_ccp_sim_late_fail",
+        feature: "neo-test-rng-ccp-sim-late-fail",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,

@@ -6,6 +6,6 @@ edition = "2024"
 license = "MPL-2.0"
 
 [features]
-# Declared (never enabled here) so the `test-rng-ccp-sim` gate in the
+# Declared (never enabled here) so the `neo-test-rng-ccp-register-sim` gate in the
 # path-`mod`'d `ccp_logic.rs` is a known cfg under check-cfg.
-test-rng-ccp-sim = []
+neo-test-rng-ccp-register-sim = []

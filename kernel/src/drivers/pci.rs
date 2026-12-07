@@ -666,6 +666,14 @@ fn bar_size(dev: Device, bar_index: u8) -> Option<u64> {
     Some((!mask).wrapping_add(1))
 }
 
+/// A memory BAR's size, by the standard sizing write-and-restore (decode off
+/// around it, then the BAR and the COMMAND register put back): no
+/// configuration change persists. For the OT-123 CCP probe's extent check.
+#[cfg(feature = "rng-ccp-trng")]
+pub fn memory_bar_size(dev: Device, bar_index: u8) -> Option<u64> {
+    bar_size(dev, bar_index)
+}
+
 /// Map a sub-range of a memory BAR.
 ///
 /// UNCHANGED behaviour, deliberately: six drivers (xhci, ahci, nvme,
