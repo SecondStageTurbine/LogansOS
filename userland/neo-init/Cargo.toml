@@ -158,6 +158,10 @@ desktop-workfield-boot-test = ["desktop-workfield", "desktop-lens-boot-test"]
 # Lens killed once shown: the WM notices the death (the Lens leaves its
 # Workfield) and then contains Arthur (he leaves his at once).
 desktop-workfield-death-test = ["desktop-workfield-boot-test", "atrium-apps"]
+# OT-127 I5a: Home's keystrokes timed from the WM's receive to the completion
+# of the present that shows them; logged per key and summarised. Off: no code.
+desktop-latency = ["desktop-home"]
+desktop-latency-boot-test = ["desktop-latency", "desktop-home-boot-test"]
 # Chad DS-1c F1 discriminator (boot test): the first two Lens blooms fail
 # late (after the Lens committed); the WM's handles and mappings must be back
 # at their baseline before the third, which shows the Lens.

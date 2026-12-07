@@ -229,6 +229,8 @@ const DESKTOP_LENS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_boot.p
 const DESKTOP_WORKFIELD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_workfield_boot.ppm";
 const DESKTOP_WORKFIELD_DEATH_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_workfield_death_boot.ppm";
+/// OT-127 I5a: desktop_latency_boot's end capture (Home).
+const DESKTOP_LATENCY_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_latency_boot.ppm";
 const DESKTOP_LENS_POINTER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_pointer_boot.ppm";
 const DESKTOP_LENS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_fault_boot.ppm";
 const DESKTOP_FULL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_full_boot.ppm";
@@ -1412,7 +1414,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 64] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1437,6 +1439,16 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
             "desktop_glass_rt_boot",
             DESKTOP_SESSION_BOOT_HID_STEPS,
             DESKTOP_GLASS_RT_BOOT_CAPTURE_REL,
+            b"\n",
+        )
+    },
+    // OT-127 I5a: desktop_home_boot's first script, Home's keystrokes timed.
+    DesktopScenario {
+        band: Some(true),
+        ..desktop(
+            "desktop_latency_boot",
+            DESKTOP_HOME_BOOT_HID_STEPS,
+            DESKTOP_LATENCY_BOOT_CAPTURE_REL,
             b"\n",
         )
     },
@@ -4539,6 +4551,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_glass_rt_boot",
         feature: "neo-test-desktop-glass-rt-boot",
         user_feature: Some("desktop-glass-rt-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I5a: desktop_home_boot's session with `desktop-latency`:
+        // every Home keystroke is timed from the WM's receive to the
+        // completion of the present that shows it; the summary's p99 must
+        // be under LATENCY_P99_BUDGET_US (the baseline, not the target).
+        name: "desktop_latency_boot",
+        feature: "neo-test-desktop-latency-boot",
+        user_feature: Some("desktop-latency-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10297,6 +10320,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-home")
         | Some("desktop-home-rt")
         | Some("desktop-home-boot-test")
+        | Some("desktop-latency-boot-test")
         | Some("desktop-home-cycle-test")
         | Some("desktop-arthur-scope-test")
         | Some("desktop-arthur-store-test")
@@ -10533,7 +10557,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-home") | Some("desktop-home-rt") | Some("desktop-pointer") => {
             vec!["desktop-session", "desktop-home"]
         }
-        Some("desktop-home-boot-test") | Some("atrium-app-icons-boot-test") => {
+        Some("desktop-home-boot-test")
+        | Some("desktop-latency-boot-test")
+        | Some("atrium-app-icons-boot-test") => {
             vec!["desktop-session-boot-test", "desktop-home"]
         }
         Some("desktop-home-cycle-test") => vec!["desktop-home-cycle-test"],
@@ -24809,7 +24835,11 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "K1b: Arthur's root-form opens reach only his scopes",
         )?;
     }
+    if scenario.name == "desktop_latency_boot" {
+        require_latency(scenario, observed)?;
+    }
     if scenario.name == "desktop_home_boot"
+        || scenario.name == "desktop_latency_boot"
         || scenario.name == "desktop_icons_boot"
         || scenario.name == "desktop_pointer_boot"
         || scenario.name == "desktop_resize_boot"
@@ -27942,6 +27972,79 @@ fn require_workfield(scenario: TestScenario, observed: &ObservedTest) -> Result<
             ));
         }
     }
+    Ok(())
+}
+
+/// OT-127 I5a: the p99 budget for Home's keystroke, WM receive to present
+/// completion, under the gate's QEMU/TCG. A baseline guard (it catches a
+/// regression of an order of magnitude), not the frame-time target, which
+/// is measured on hardware. Measured 2026-12-04 under local TCG: p50 81 ms,
+/// p99 97 ms (TCG repaints the glass field slowly); 1 s leaves room for a
+/// slower runner.
+const LATENCY_P99_BUDGET_US: u64 = 1_000_000;
+
+fn require_latency(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let serial = fs::read_to_string(&observed.serial_log)
+        .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
+    let kv = |line: &str, name: &str| -> Option<u64> {
+        line.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(name))
+            .and_then(|v| v.parse().ok())
+    };
+    // Each line: `key_to_present_us=U cycles=C`.
+    let keys: Vec<(u64, u64)> = serial
+        .lines()
+        .filter(|l| l.starts_with("DESKTOP latency key_to_present_us="))
+        .filter_map(|l| Some((kv(l, "key_to_present_us=")?, kv(l, "cycles=")?)))
+        .collect();
+    // "hello desktop": 13 keystrokes, each edits the field.
+    if keys.len() < 13 || keys[..13].iter().any(|&(_, c)| c == 0) {
+        return Err(format!(
+            "`{}`: expected 13 timed keystrokes with nonzero cycles (\"hello desktop\"), got {:?}",
+            scenario.name,
+            &keys[..keys.len().min(13)]
+        ));
+    }
+    let summary = serial
+        .lines()
+        .find(|l| l.starts_with("DESKTOP latency summary keys=13 "))
+        .ok_or_else(|| {
+            format!(
+                "`{}`: no latency summary over the first intent's 13 keystrokes",
+                scenario.name
+            )
+        })?;
+    let field = |name: &str| -> Result<u64, String> {
+        kv(summary, name)
+            .ok_or_else(|| format!("`{}`: summary has no {name}: {summary}", scenario.name))
+    };
+    let (p50c, p99c) = (field("p50_cycles=")?, field("p99_cycles=")?);
+    let (p50, p99, max) = (field("p50_us=")?, field("p99_us=")?, field("max_us=")?);
+    let mut cycles: Vec<u64> = keys[..13].iter().map(|&(_, c)| c).collect();
+    cycles.sort_unstable();
+    // The summary is the per-key lines' nearest rank (13 samples: p50 is the
+    // 7th smallest, p99 the 13th), exact in cycles.
+    if (p50c, p99c) != (cycles[6], cycles[12]) {
+        return Err(format!(
+            "`{}`: summary p50={p50c} p99={p99c} cycles disagrees with the per-key lines {cycles:?}",
+            scenario.name
+        ));
+    }
+    if p50 == 0 || p99 < p50 || max < p99 {
+        return Err(format!(
+            "`{}`: summary microseconds are not ordered or not calibrated: p50={p50} p99={p99} max={max}",
+            scenario.name
+        ));
+    }
+    if p99 > LATENCY_P99_BUDGET_US {
+        return Err(format!(
+            "`{}`: Home keystroke p99 {p99} us is over the {LATENCY_P99_BUDGET_US} us budget",
+            scenario.name
+        ));
+    }
+    println!(
+        "[xtask] desktop_latency_boot: Home keystroke WM-receive to present: p50={p50}us p99={p99}us max={max}us (budget p99 <= {LATENCY_P99_BUDGET_US}us)"
+    );
     Ok(())
 }
 

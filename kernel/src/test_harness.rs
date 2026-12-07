@@ -531,6 +531,9 @@ const SCENARIO: &str = "desktop_glass_boot";
 const SCENARIO: &str = "desktop_glass_rt_boot";
 #[cfg(feature = "neo-test-desktop-home-boot")]
 const SCENARIO: &str = "desktop_home_boot";
+/// OT-127 I5a: desktop_home_boot's session, Home's keystrokes timed.
+#[cfg(feature = "neo-test-desktop-latency-boot")]
+const SCENARIO: &str = "desktop_latency_boot";
 /// `atrium-app-icons`: DS-1's session, the Spine chips drawing their icons.
 #[cfg(feature = "neo-test-desktop-icons-boot")]
 const SCENARIO: &str = "desktop_icons_boot";
@@ -706,6 +709,8 @@ const DESKTOP_PASS: &str = "desktop_busy_boot=ok view=home scene=independent_ora
 const DESKTOP_PASS: &str = "desktop_wheel_boot=ok view=home scene=independent_oracle_digest labels=ink transcript=wheel_hover_forward_follow";
 #[cfg(feature = "neo-test-desktop-scroll-boot")]
 const DESKTOP_PASS: &str = "desktop_scroll_boot=ok view=home scene=independent_oracle_digest labels=ink transcript=scrolled_pgup_up_pgdn_follow";
+#[cfg(feature = "neo-test-desktop-latency-boot")]
+const DESKTOP_PASS: &str = "desktop_latency_boot=ok view=home scene=independent_oracle_digest latency=wm_recv_to_present_fence";
 #[cfg(feature = "neo-test-desktop-home-boot")]
 const DESKTOP_PASS: &str = "desktop_home_boot=ok view=home scene=independent_oracle_digest labels=ink input=wm_own_focus_then_arthur intent_to_arthur=ok return_home=ok";
 #[cfg(feature = "neo-test-desktop-icons-boot")]
