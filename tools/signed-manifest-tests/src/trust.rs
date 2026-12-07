@@ -329,7 +329,13 @@ fn a_record_that_breaks_a_rule_is_not_read() {
         assert_eq!(Record::decode(&bytes), Err(Refusal::Inconsistent), "{what}");
     };
     inconsistent("generation 0", with(&bytes, 16, &[0]));
-    inconsistent("no good slot", with(&bytes, SLOT_A, &[3]));
+    // Rule 6 alone: slot A placed, with a sequence above good_sequence, so
+    // that rule 5 holds of both slots and only "no slot is good" is left.
+    let no_good = with(&with(&bytes, SLOT_A, &[2]), SLOT_A + 16, &[6]);
+    inconsistent("no good slot", no_good.clone());
+    // The same bytes with slot A good again, and good_sequence at its 6,
+    // are a record: nothing else in them was wrong.
+    assert!(Record::decode(&with(&with(&no_good, SLOT_A, &[4]), 24, &[6])).is_ok());
     inconsistent("a good slot above good_sequence", with(&bytes, 24, &[4]));
     inconsistent("a placed slot not above it", with(&bytes, 24, &[7]));
     inconsistent(
@@ -345,6 +351,10 @@ fn a_record_that_breaks_a_rule_is_not_read() {
         with(&bytes, SLOT_B + 8, &[3]),
     );
     inconsistent("sequence 0", with(&bytes, SLOT_B + 16, &[0]));
+    inconsistent(
+        "a manifest hash of zeros",
+        with(&bytes, SLOT_B + 24, &[0; 64]),
+    );
 
     // Pending rotations with no slot they belong to: make slot B empty.
     let mut no_candidate = bytes.clone();
@@ -615,6 +625,48 @@ fn placed_refuses_an_anchor_above_the_root_it_was_admitted_under() {
 }
 
 #[test]
+fn a_rotation_without_a_release_is_refused() {
+    // Both slots good, A running. A rotation arrives with no release.
+    let start = a5_b3();
+    for rotations in [rots(5, 6), rots(5, 8), Vec::new(), vec![rot(9)]] {
+        assert_eq!(
+            start.stage_rotations(&rotations),
+            Err(Refusal::RotationWithoutRelease)
+        );
+    }
+    // The same with an update in flight, and on a fresh install.
+    let placing = step(&start, start.placing(B, 5));
+    assert_eq!(
+        placing.stage_rotations(&rots(5, 6)),
+        Err(Refusal::RotationWithoutRelease)
+    );
+    let first = Record::first(root_object(1), A, 1, hash(1), 1).expect("first");
+    assert_eq!(
+        first.stage_rotations(&rots(1, 2)),
+        Err(Refusal::RotationWithoutRelease)
+    );
+    // The only way a rotation gets into a record: with its release.
+    let placed = step(&placing, placing.placed(B, release(5, 6, 3), &rots(5, 6)));
+    assert_eq!(placed.pending().collect::<Vec<_>>(), rots(5, 6));
+}
+
+#[test]
+fn a_manifest_hash_of_zeros_is_refused() {
+    let zero = [0u8; 64];
+    assert_eq!(
+        Record::first(root_object(1), A, 1, zero, 1),
+        Err(Refusal::ManifestHash)
+    );
+    let start = a5_b3();
+    let placing = step(&start, start.placing(B, 5));
+    let admitted = Admitted {
+        manifest_sha512: zero,
+        ..release(5, 5, 3)
+    };
+    assert_eq!(placing.placed(B, admitted, &[]), Err(Refusal::ManifestHash));
+}
+
+#[test]
 fn trial_and_good_follow_in_order() {
     let start = a5_b3();
     let placing = step(&start, start.placing(B, 5));
@@ -834,9 +886,51 @@ impl Lcg {
     }
 }
 
-/// Write `new` after `old`, cutting the power in every way the model has,
-/// and check that what is read back is the old record or the new one,
-/// never anything else. Then finish the write.
+/// The blocks of an image in the groups the model enumerates in full.
+///
+/// A reader takes three things from a copy before the checksum has passed:
+/// the magic and the format version, and the two rotation counts that give
+/// the record's length. All are in block 0, with the rest of the header and
+/// both slots (bytes 0 to 215). The checksum is the last 64 bytes. Every
+/// other block is body (root objects), and reaches the reader only through
+/// the checksum. So the groups are: block 0; each block that holds part of
+/// the checksum; one body block taken alone; the rest of the body together.
+fn block_groups(image_len: usize) -> Vec<Vec<usize>> {
+    let blocks = image_len.div_ceil(BLOCK);
+    let checksum: Vec<usize> = ((image_len - 64) / BLOCK..blocks).collect();
+    let body: Vec<usize> = (1..blocks)
+        .filter(|block| !checksum.contains(block))
+        .collect();
+    let alone = body[body.len() / 2];
+    let rest: Vec<usize> = body
+        .iter()
+        .copied()
+        .filter(|&block| block != alone)
+        .collect();
+    let mut groups = vec![vec![0]];
+    groups.extend(checksum.iter().map(|&block| vec![block]));
+    groups.push(vec![alone]);
+    groups.push(rest);
+    // Every block is in exactly one group.
+    let mut all: Vec<usize> = groups.concat();
+    all.sort_unstable();
+    assert_eq!(all, (0..blocks).collect::<Vec<_>>());
+    groups
+}
+
+/// Write `new` after `old`, cutting the power in each way the model has
+/// (listed in the body), and check that what is read back is the old record
+/// or the new one, never anything else. Then finish the write.
+///
+/// **What the model is.** A copy is a run of 512-byte blocks; a cut leaves
+/// some subset of the new image's blocks written and the rest as they were;
+/// a block is written whole or not at all. The image is `Record::encode`'s
+/// bytes, so **no real writer's block order is exercised here**: that is an
+/// obligation on the rung that writes the store.
+///
+/// **What it does not cover:** a block that is itself half written, a sync
+/// that reports success without writing, an earlier write landing after a
+/// later one, and anything outside the two regions.
 fn write_with_cuts(store: &mut Store, old: Option<&Record>, new: &Record, rng: &mut Lcg) -> usize {
     let before = store.select();
     assert_eq!(before.current.as_ref().map(|(_, record)| record), old);
@@ -868,19 +962,30 @@ fn write_with_cuts(store: &mut Store, old: Option<&Record>, new: &Record, rng: &
         cuts += usize::from(!whole);
     };
 
-    // The first n blocks landed, in order.
+    // In full: every subset of the block groups (see `block_groups`).
+    let groups = block_groups(image.len());
+    for subset in 0u32..1 << groups.len() {
+        let landed: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter(|(group, _)| subset & (1 << group) != 0)
+            .flat_map(|(_, members)| members.iter().copied())
+            .collect();
+        check(store.cut(target, &image, |index| landed.contains(&index)));
+    }
+    // In full: every block but one, for each block. This is what shows a
+    // single body block is not interchangeable with stale bytes.
+    for missing in 0..blocks {
+        check(store.cut(target, &image, |index| index != missing));
+    }
+    // In full: the first n blocks landed, in order, and the last n.
     for n in 0..=blocks {
         check(store.cut(target, &image, |index| index < n));
     }
-    // The last n blocks landed (a disk may write them in any order).
     for n in 1..blocks {
         check(store.cut(target, &image, |index| index >= blocks - n));
     }
-    // Every block but one.
-    for missing in (0..blocks).step_by(blocks.div_ceil(40).max(1)) {
-        check(store.cut(target, &image, |index| index != missing));
-    }
-    // Random subsets that are not the whole image.
+    // A sample, not an enumeration: 60 seeded random subsets of the blocks.
     for _ in 0..60 {
         let mask: Vec<bool> = (0..blocks).map(|_| rng.next().is_multiple_of(2)).collect();
         check(store.cut(target, &image, |index| mask[index]));
@@ -892,10 +997,10 @@ fn write_with_cuts(store: &mut Store, old: Option<&Record>, new: &Record, rng: &
     cuts
 }
 
-#[test]
-fn a_power_cut_at_any_write_leaves_the_old_record_or_the_new_one() {
-    // A fresh install, three updates that alternate slots and bring
-    // rotations, an abandoned update, and the base rising twice.
+/// The fourteen writes the cut tests use: a fresh install, three updates
+/// that alternate slots and bring rotations, an abandoned update, and the
+/// base rising twice.
+fn history() -> Vec<Record> {
     let mut records = vec![Record::first(root_object(1), A, 1, hash(1), 1).expect("first")];
     fn push(records: &mut Vec<Record>, change: impl FnOnce(&Record) -> Result<Record, Refusal>) {
         let last = records.last().expect("a record");
@@ -926,7 +1031,12 @@ fn a_power_cut_at_any_write_leaves_the_old_record_or_the_new_one() {
     push(&mut records, |last| last.good(B, 1));
     let bases: Vec<u32> = records.iter().map(Record::base_version).collect();
     assert_eq!(bases, [1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3]);
+    records
+}
 
+#[test]
+fn a_power_cut_in_the_model_leaves_the_old_record_or_the_new_one() {
+    let records = history();
     let mut store = Store::new();
     let mut rng = Lcg(0x4E45_4F54_5255_5354);
     let mut old: Option<&Record> = None;
@@ -937,7 +1047,47 @@ fn a_power_cut_at_any_write_leaves_the_old_record_or_the_new_one() {
     }
     // The model ran: a floor on the number of cuts, so an empty loop
     // cannot pass.
-    assert!(cuts > 2_000, "only {cuts} cuts were tried");
+    assert!(cuts > 3_000, "only {cuts} cuts were tried");
+}
+
+#[test]
+fn a_reader_takes_nothing_from_the_body_before_the_checksum() {
+    // Why one body block can stand for all of them in `block_groups`: with
+    // any one block of the body altered, and nothing else, the copy is
+    // refused as torn. Every body block of every record in the history,
+    // and of the largest record there can be.
+    let first = Record::first(root_object(1), A, 1, hash(1), 1).expect("first");
+    let placing = step(&first, first.placing(B, 1));
+    let largest = step(&placing, placing.placed(B, release(1, 9, 2), &rots(1, 9)));
+    assert_eq!(largest.encode().len(), MAX_LEN);
+    let mut records = history();
+    records.push(largest);
+    let mut altered_blocks = 0;
+    for record in &records {
+        let image = record.encode();
+        let body_end = (image.len() - 64) / BLOCK;
+        for block in 1..body_end {
+            let mut altered = image.clone();
+            altered[block * BLOCK + 7] ^= 0x10;
+            assert_eq!(
+                Record::decode(&altered),
+                Err(Refusal::Torn),
+                "block {block}"
+            );
+            // The same block as a stale one: all zeros, all ones.
+            for stale in [0x00, 0xFF] {
+                let mut altered = image.clone();
+                altered[block * BLOCK..(block + 1) * BLOCK].fill(stale);
+                assert_eq!(
+                    Record::decode(&altered),
+                    Err(Refusal::Torn),
+                    "block {block}"
+                );
+            }
+            altered_blocks += 1;
+        }
+    }
+    assert!(altered_blocks > 1_000, "only {altered_blocks} blocks");
 }
 
 #[test]
