@@ -9,9 +9,14 @@
 //! Architecture:
 //!   entropy.rs  — RDRAND (CPUID-checked, self-tested) + the jitter source (D1)
 //!   seed_logic.rs — credit policy, health tests, fail-closed verdict (D6); host-tested
+//!   ccp.rs / ccp_logic.rs — the AMD CCP v3 TRNG, credited at reseeds (`rng-ccp-trng`)
 //!   drbg.rs     — ChaCha20 DRBG with SHA-256 seed-mix (D2+D3), reseed guards
 //!   kat.rs      — Known-answer tests: ChaCha20 RFC 8439, SHA-256 NIST, golden composition (D7)
 
+#[cfg(feature = "rng-ccp-trng")]
+pub mod ccp;
+#[cfg(feature = "rng-ccp-trng")]
+mod ccp_logic;
 mod drbg;
 mod entropy;
 mod kat;
@@ -20,6 +25,11 @@ mod seed_logic;
 #[cfg(all(feature = "rng-fail-closed-witness", feature = "product"))]
 compile_error!(
     "`rng-fail-closed-witness` disables every entropy source; it is a CI witness, never an image feature"
+);
+
+#[cfg(all(feature = "test-rng-ccp-sim", feature = "product"))]
+compile_error!(
+    "`test-rng-ccp-sim` replaces the CCP TRNG with a simulated register; it is a test build, never an image feature"
 );
 
 use spin::Mutex;
@@ -83,4 +93,14 @@ pub fn fill_random(dest: &mut [u8]) -> Result<(), i64> {
     };
     rng.fill_bytes(dest);
     Ok(())
+}
+
+/// Reseed the global DRBG now (OT-123: once the CCP TRNG has passed its
+/// start-up test, so it joins the seed without waiting for the next
+/// threshold). Fails closed like any reseed when no credited source delivers.
+#[cfg(feature = "rng-ccp-trng")]
+pub fn reseed_now() {
+    if let Some(rng) = KERNEL_RNG.lock().as_mut() {
+        rng.reseed();
+    }
 }

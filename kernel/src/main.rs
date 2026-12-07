@@ -812,6 +812,11 @@ extern "C" fn _kernel_start() -> ! {
     // kernel page-table mutation, the frame allocator from mm::init, and a
     // BSP local APIC ready for any real-device MSI/MSI-X acknowledgement.
     // Keeping AP startup later still avoids cross-CPU scheduler ordering here.
+    // OT-123: the AMD CCP v3 TRNG joins the seed (a forced reseed) if the
+    // machine has one and it passes its start-up test. After mm::init (BAR
+    // mapping) and rng::init. Gated by `rng-ccp-trng` (the kill-switch).
+    #[cfg(feature = "rng-ccp-trng")]
+    rng::ccp::probe();
     drivers::block::init();
     // The MT7601U bare-metal evidence sink must be durable before either
     // network stack or USB initialization can touch the dongle. This is a

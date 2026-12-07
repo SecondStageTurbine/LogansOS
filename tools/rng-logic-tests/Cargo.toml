@@ -4,3 +4,8 @@ name = "rng-logic-tests"
 version = "0.0.1"
 edition = "2024"
 license = "MPL-2.0"
+
+[features]
+# Declared (never enabled here) so the `test-rng-ccp-sim` gate in the
+# path-`mod`'d `ccp_logic.rs` is a known cfg under check-cfg.
+test-rng-ccp-sim = []

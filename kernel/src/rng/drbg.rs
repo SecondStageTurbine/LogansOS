@@ -78,7 +78,7 @@ impl Csprng {
     }
 
     /// Force a reseed from fresh entropy.
-    fn reseed(&mut self) {
+    pub(super) fn reseed(&mut self) {
         let entropy_bytes =
             entropy::collect_entropy_32().unwrap_or_else(|f| fail_closed("reseed", f));
 

@@ -23,6 +23,9 @@
 #[path = "../../../kernel/src/rng/seed_logic.rs"]
 mod seed_logic;
 
+#[path = "../../../kernel/src/rng/ccp_logic.rs"]
+mod ccp_logic;
+
 #[cfg(test)]
 mod tests {
     use super::seed_logic::*;
@@ -545,5 +548,340 @@ mod tests {
         assert_eq!((stats.attempts, begins), (1, 1));
         assert_eq!(raws, stats.samples);
         assert_eq!(stats.gcd, 1);
+    }
+}
+
+/// OT-123: the AMD CCP v3 TRNG source (`kernel/src/rng/ccp_logic.rs`).
+/// Oracles written out by hand: the register offsets and IDs from Linux's raw
+/// `drivers/crypto/ccp/` (v6.12, `adc218676eef`; `ccp-dev.h:41-42`,
+/// `sp-pci.c:460,524`), read for the values only; the cutoffs recomputed here
+/// from the SP 800-90B formulas, independently of the constants.
+#[cfg(test)]
+mod ccp {
+    use super::ccp_logic::*;
+    use super::seed_logic::HealthFailure;
+
+    #[test]
+    fn ids_and_offsets() {
+        assert_eq!((VENDOR_AMD, DEVICE_CCP_V3), (0x1022, 0x1537));
+        assert_eq!((CLASS, SUBCLASS), (0x10, 0x80));
+        assert_eq!(BAR_INDEX, 2);
+        assert_eq!((Q_MASK_REG, TRNG_OUT_REG), (0x000, 0x00c));
+        assert!(MAP_LEN >= TRNG_OUT_REG + 4);
+        assert_eq!(COMMAND_MEMORY, 0x0002);
+    }
+
+    #[test]
+    fn rct_cutoffs_follow_the_formula() {
+        // C = 1 + ceil(a / H) for alpha = 2^-a.
+        let c = |a: u32| 1 + a.div_ceil(H_BITS_PER_WORD);
+        assert_eq!(H_BITS_PER_WORD, 8);
+        assert_eq!((RCT_CUTOFF, RCT_CUTOFF_PERMANENT), (c(30), c(60)));
+        assert_eq!((RCT_CUTOFF, RCT_CUTOFF_PERMANENT), (5, 9));
+    }
+
+    /// ln P(X >= c) for X ~ Bin(n, p), summed term by term in log space.
+    fn ln_tail(n: u32, p: f64, c: u32) -> f64 {
+        let ln_fact = |k: u32| (1..=k).map(|i| (i as f64).ln()).sum::<f64>();
+        let terms: Vec<f64> = (c..=n)
+            .map(|k| {
+                ln_fact(n) - ln_fact(k) - ln_fact(n - k)
+                    + k as f64 * p.ln()
+                    + (n - k) as f64 * (1.0 - p).ln()
+            })
+            .collect();
+        let m = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        m + terms.iter().map(|t| (t - m).exp()).sum::<f64>().ln()
+    }
+
+    #[test]
+    fn apt_cutoffs_follow_the_formula() {
+        // C = 1 + CRITBINOM(W, 2^-H, 1 - alpha): the smallest C with
+        // P(X >= C) <= alpha, and C - 1 must not qualify.
+        let p = (2.0f64).powi(-(H_BITS_PER_WORD as i32));
+        for (c, a) in [(APT_CUTOFF, 30.0f64), (APT_CUTOFF_PERMANENT, 60.0)] {
+            let ln_alpha = -a * 2.0f64.ln();
+            assert!(ln_tail(APT_WINDOW, p, c) <= ln_alpha, "C={c} alpha=2^-{a}");
+            assert!(
+                ln_tail(APT_WINDOW, p, c - 1) > ln_alpha,
+                "C-1={} alpha=2^-{a}",
+                c - 1
+            );
+        }
+        assert_eq!(
+            (APT_WINDOW, APT_CUTOFF, APT_CUTOFF_PERMANENT),
+            (512, 16, 25)
+        );
+    }
+
+    #[test]
+    fn words_per_seed_cover_256_bits_plus_the_margin() {
+        assert_eq!(WORDS_PER_SEED, 41);
+        assert!(WORDS_PER_SEED as u32 * H_BITS_PER_WORD >= 256 + 65);
+        assert!((WORDS_PER_SEED as u32 - 1) * H_BITS_PER_WORD < 256 + 65);
+        assert_eq!(STARTUP_WORDS, 1024);
+    }
+
+    #[test]
+    fn the_probe_takes_only_a_decoding_ccp_v3() {
+        assert_eq!(check_function(0x1022, 0x1537, 0x10, 0x80, 0x0006), Ok(()));
+        assert_eq!(check_function(0x1022, 0x1537, 0x10, 0x80, 0x0002), Ok(()));
+        // Decode off: reported, never turned on.
+        assert_eq!(
+            check_function(0x1022, 0x1537, 0x10, 0x80, 0x0004),
+            Err(CcpStatus::DecodeOff { command: 0x0004 })
+        );
+        // CCP-5a, another class, another vendor: not ours.
+        assert_eq!(
+            check_function(0x1022, 0x1456, 0x10, 0x80, 2),
+            Err(CcpStatus::Absent)
+        );
+        assert_eq!(
+            check_function(0x1022, 0x1537, 0x10, 0x00, 2),
+            Err(CcpStatus::Absent)
+        );
+        assert_eq!(
+            check_function(0x8086, 0x1537, 0x10, 0x80, 2),
+            Err(CcpStatus::Absent)
+        );
+    }
+
+    #[test]
+    fn the_queue_mask_must_show_a_queue() {
+        assert_eq!(check_queues(0), Err(CcpStatus::QueuesDisabled { qmr: 0 }));
+        assert_eq!(check_queues(u32::MAX), Err(CcpStatus::AllOnes));
+        assert_eq!(check_queues(0x1f), Ok(()));
+        assert_eq!(check_queues(0x1), Ok(()));
+    }
+
+    /// A word stream with no repeats: a 32-bit LCG (Numerical Recipes).
+    fn lcg(seed: u32) -> impl FnMut() -> u32 {
+        let mut x = seed;
+        move || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x | 1 // never 0
+        }
+    }
+
+    #[test]
+    fn distinct_words_pass() {
+        let mut h = WordHealth::new();
+        let mut next = lcg(7);
+        for _ in 0..100_000 {
+            assert_eq!(h.insert(next()), Ok(()));
+        }
+        assert_eq!(h.rct_max, 1);
+        assert!(h.apt_max <= 2);
+    }
+
+    #[test]
+    fn rct_trips_at_5_and_9() {
+        let mut h = WordHealth::new();
+        for _ in 0..4 {
+            assert_eq!(h.insert(0xabcd), Ok(()));
+        }
+        assert_eq!(h.insert(0x1234), Ok(()), "a different word resets the run");
+        let mut h = WordHealth::new();
+        for _ in 0..4 {
+            h.insert(0xabcd).unwrap();
+        }
+        assert_eq!(
+            h.insert(0xabcd),
+            Err(HealthFailure::Rct {
+                permanent: false,
+                count: 5
+            })
+        );
+        for n in 6..=8 {
+            assert_eq!(
+                h.insert(0xabcd),
+                Err(HealthFailure::Rct {
+                    permanent: false,
+                    count: n
+                })
+            );
+        }
+        assert_eq!(
+            h.insert(0xabcd),
+            Err(HealthFailure::Rct {
+                permanent: true,
+                count: 9
+            })
+        );
+    }
+
+    #[test]
+    fn apt_trips_at_16_and_25() {
+        // The base word every other word (never twice in a row, so the RCT
+        // stays quiet): the base's count reaches 16 at word 31.
+        let mut h = WordHealth::new();
+        let mut other = lcg(3);
+        let mut out = Ok(());
+        let mut n = 0;
+        while out.is_ok() {
+            n += 1;
+            out = h.insert(if n % 2 == 1 { 0x5555 } else { other() });
+        }
+        assert_eq!(
+            (n, out),
+            (
+                31,
+                Err(HealthFailure::Apt {
+                    permanent: false,
+                    count: 16
+                })
+            )
+        );
+        // The same state goes on to the permanent cutoff (continuous testing).
+        loop {
+            n += 1;
+            let r = h.insert(if n % 2 == 1 { 0x5555 } else { other() });
+            if let Err(HealthFailure::Apt {
+                permanent: true,
+                count,
+            }) = r
+            {
+                assert_eq!((n, count), (49, 25));
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn the_apt_window_restarts_after_512() {
+        // 14 bases spread over a window (one every 37 words) never trip; the
+        // next window starts its own count.
+        let mut h = WordHealth::new();
+        let mut other = lcg(11);
+        for round in 0..4 {
+            for i in 0..APT_WINDOW {
+                let w = if i % 37 == 0 { 0x7777 } else { other() };
+                assert_eq!(h.insert(w), Ok(()), "round {round} word {i}");
+            }
+        }
+        assert!(h.apt_max < APT_CUTOFF);
+    }
+
+    #[test]
+    fn draw_skips_up_to_11_zeros_and_stops_at_12() {
+        let mut h = WordHealth::new();
+        let mut words = lcg(5);
+        let mut i = 0;
+        // Eleven zeros before each word: still a full draw.
+        let read = || {
+            i += 1;
+            if i % 12 == 0 { words() } else { 0 }
+        };
+        let mut kept = Vec::new();
+        assert_eq!(draw(read, &mut h, 10, |w| kept.push(w)), CcpStatus::Ok);
+        assert_eq!(kept.len(), 10);
+        assert!(kept.iter().all(|&w| w != 0));
+        // Twelve in a row: not ready, nothing more kept.
+        let mut h = WordHealth::new();
+        let mut kept = 0;
+        assert_eq!(
+            draw(|| 0, &mut h, 10, |_| kept += 1),
+            CcpStatus::NotReady { zeros: 12 }
+        );
+        assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn draw_stops_on_all_ones_and_on_a_health_failure() {
+        let mut h = WordHealth::new();
+        assert_eq!(draw(|| u32::MAX, &mut h, 4, |_| {}), CcpStatus::AllOnes);
+        let mut h = WordHealth::new();
+        let mut kept = 0;
+        assert_eq!(
+            draw(|| 0x5eed_5eed, &mut h, STARTUP_WORDS, |_| kept += 1),
+            CcpStatus::Failed(HealthFailure::Rct {
+                permanent: false,
+                count: 5
+            })
+        );
+        assert_eq!(
+            kept, 4,
+            "words before the failure were kept; the draw is not credited"
+        );
+        let mut h = WordHealth::new();
+        assert_eq!(draw(lcg(9), &mut h, STARTUP_WORDS, |_| {}), CcpStatus::Ok);
+        assert_eq!(h.words, STARTUP_WORDS as u64);
+    }
+
+    #[test]
+    fn only_ok_and_intermittent_failures_stay_in_service() {
+        let intermittent = CcpStatus::Failed(HealthFailure::Apt {
+            permanent: false,
+            count: 16,
+        });
+        let permanent = CcpStatus::Failed(HealthFailure::Rct {
+            permanent: true,
+            count: 9,
+        });
+        assert!(!CcpStatus::Ok.retired());
+        assert!(!intermittent.retired());
+        for s in [
+            permanent,
+            CcpStatus::NotReady { zeros: 12 },
+            CcpStatus::AllOnes,
+            CcpStatus::Absent,
+            CcpStatus::Disabled,
+            CcpStatus::NoBar,
+            CcpStatus::DecodeOff { command: 0 },
+            CcpStatus::QueuesDisabled { qmr: 0 },
+        ] {
+            assert!(s.retired(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_reseed_needs_the_base_sources_or_the_ccp() {
+        assert!(seed_with_ccp_ok(true, CcpStatus::Disabled));
+        assert!(seed_with_ccp_ok(true, CcpStatus::AllOnes));
+        assert!(seed_with_ccp_ok(false, CcpStatus::Ok));
+        assert!(!seed_with_ccp_ok(false, CcpStatus::Disabled));
+        assert!(!seed_with_ccp_ok(
+            false,
+            CcpStatus::Failed(HealthFailure::Rct {
+                permanent: false,
+                count: 5
+            })
+        ));
+    }
+
+    #[test]
+    fn the_boot_line_words() {
+        let line = |s: CcpStatus| s.to_string();
+        assert_eq!(line(CcpStatus::Ok), "ok");
+        assert_eq!(line(CcpStatus::Absent), "absent");
+        assert_eq!(line(CcpStatus::Disabled), "disabled");
+        assert_eq!(line(CcpStatus::NoBar), "no-bar");
+        assert_eq!(line(CcpStatus::AllOnes), "all-ones");
+        assert_eq!(
+            line(CcpStatus::DecodeOff { command: 0x0004 }),
+            "decode-off cmd=0x0004"
+        );
+        assert_eq!(
+            line(CcpStatus::QueuesDisabled { qmr: 0 }),
+            "queues-disabled qmr=0x0"
+        );
+        assert_eq!(
+            line(CcpStatus::NotReady { zeros: 12 }),
+            "not-ready zeros=12"
+        );
+        assert_eq!(
+            line(CcpStatus::Failed(HealthFailure::Rct {
+                permanent: true,
+                count: 9
+            })),
+            "FAIL rct-permanent count=9"
+        );
+        assert_eq!(
+            line(CcpStatus::Failed(HealthFailure::Apt {
+                permanent: false,
+                count: 16
+            })),
+            "FAIL apt count=16"
+        );
     }
 }
