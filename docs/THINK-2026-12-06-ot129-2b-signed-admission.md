@@ -88,11 +88,11 @@ One record, **`NEOTRUST1`**. It holds what the verifier takes on trust from its 
 
 | Part | Meaning | What protects it |
 |---|---|---|
-| **The root chain**: the signed root object the device was installed with (the base), then every rotation object up to the current root, as signed (two envelopes each) | Which root the device has advanced to | **Signatures.** At every boot the kernel finds its compiled anchor on this chain (4.6) and re-verifies every rotation above it with `TrustedRoot::advance_all`. Whoever wrote the bytes, a root the chain doesn't prove is not trusted. |
+| **The root chain**: one signed root object (the base: at install, the root the device was installed with; later, see "Size" below), then every rotation object from it up to the current root, as signed (two envelopes each) | Which root the device has advanced to | **Signatures.** At every boot the kernel finds its compiled anchor on this chain (4.6) and re-verifies every rotation above it with `TrustedRoot::advance_all`. Whoever wrote the bytes, a root the chain doesn't prove is not trusted. |
 | **Pending rotations**: rotation objects that arrived with an update not yet marked good | The root a candidate slot is checked against | Signatures, the same way |
 | `policy_epoch` floor | The highest epoch the device has accepted | **Provenance only** (4.2). It has one signed lower bound: the current root's own `policy_epoch`. |
 | `good_sequence` | The highest release sequence marked good | **Provenance only.** No signed bound. |
-| Per slot: release sequence, manifest SHA-512, the root version it was admitted under, state (empty, placing, placed, trial, good) | What each slot holds | Provenance for the state; the slot's content is re-checked against its signed manifest (4.4) |
+| Per slot: release sequence, manifest SHA-512, the root version it was admitted under, **the version of its kernel's compiled anchor** (written by that kernel at its first boot check; unknown until then), state (empty, placing, placed, trial, good) | What each slot holds | Provenance for the state; the slot's content is re-checked against its signed manifest (4.4) |
 | Format version, generation, checksum | Which layout, which copy is newer, a torn copy | Not a security boundary |
 
 So the earlier draft's "the stored root body" is gone. A stored 5,264-byte body has no signature and proves
@@ -100,10 +100,22 @@ nothing; a forged one with a higher version would have replaced the root keys. T
 is checked every time.
 
 **Size.** A root object is 10,043 bytes and a rotation object 20,086 (two envelopes of a 5,264-byte body). The
-record keeps at most **8** rotations above its base, about 170 KiB with the base; a ninth is refused. The chain is
-shortened only at mark good: when a release whose kernel anchor is above the base is marked good, that anchor
-becomes the record's base and the rotations at or below it are dropped. Eight is a first figure, chosen so a boot
-re-verifies at most sixteen signature pairs; the cost of that on a slow machine is not measured (section 10).
+record keeps at most **8** rotations above its base, about 170 KiB with the base; a ninth is refused.
+
+**When the base advances** (revised after relay 715; the earlier text advanced it at mark good, which dropped the
+rotations an older slot's kernel needs). The base is never above the anchor of a kernel the device may still boot:
+
+- the base may rise only to **the lowest anchor version among the slots in state `placed`, `trial` or `good`**;
+- a slot whose anchor version is still unknown (placed, not yet booted) holds the base where it is;
+- so the base moves when a slot is **retired** (set to `placing`, its old content given up) or when a slot's
+  kernel records its anchor, and it moves in that same record write. Marking a release good does not move it
+  while the other slot still holds an older kernel.
+
+In an A/B update the slot being overwritten is the old one, so the write that sets it `placing` is normally the
+one that lets the base rise to the running kernel's anchor. The cap therefore binds only when one update carries
+more than eight rotations above the running kernel's anchor; that update is refused at admission with that
+reason. Eight is a first figure, chosen so a boot re-verifies at most sixteen signature pairs; the cost of that
+on a slow machine is not measured (section 10).
 
 ### 4.2 Who can write it
 
@@ -195,8 +207,13 @@ loop.
   running slot no longer verifies, and a power cut before the new release is good would leave nothing bootable.
   So rotations that arrive with an update are stored as **pending**, the candidate slot is checked against the
   root they lead to, and the old slot keeps verifying under the current root until the new one is good. Then the
-  pending rotations join the chain and the old slot stops verifying, which is the revocation doing its job, after
-  there is something else to boot.
+  pending rotations join the chain.
+- **What happens to the old slot then depends on what the rotation changed.** Its kernel still finds its anchor on
+  the chain (the base has not moved, 4.1) and verifies forward to the new root. If the rotation changed the
+  release pair or raised the epoch, the old slot's manifest no longer verifies under that root and the slot is
+  not bootable: that is the revocation doing its job, after there is something else to boot. If it changed only
+  the root pair, the old slot's manifest still verifies and **fallback to it still works**. In neither case is
+  the old root trusted again.
 - **A rotation with no release** is stored as pending and has no effect until a release under it is marked good.
 
 **The cost, stated:** revocation takes effect on a device only when a newer release is marked good there. A release
@@ -232,8 +249,18 @@ rotations):
 | The anchor is on the chain, byte for byte the root at its version | The usual case, including a new kernel whose anchor is a root the device already rotated to, or one its own update's pending rotations lead to. The rotations above the anchor are re-verified from it. The trusted root is the chain's tip (or, for a `placed` or `trial` slot, the tip the pending rotations lead to). |
 | The anchor's version is beyond everything the chain and the pending rotations reach | **Refused.** This kernel's root was not reached by rotation on this device. The slot fails its boot check, and is not marked good. What boots instead is S13's. |
 | The anchor's version is on the chain but its bytes differ from the root there | **Refused**, the same way. It is a fork. |
-| The chain's own rotations above the anchor don't verify | The trusted root is the anchor, the floors are kept if the record is readable, and admission of updates is off until a recovery path repairs the chain. |
+| **The anchor's version is below the record's base** | **Refused.** The device has given up every slot built against a root that old (4.1), so this kernel is content the record retired: a stale slot, or a disk image put back. The anchor is **not** trusted: doing so would accept a root the device rotated away from. The slot fails its boot check. Recovery is below. |
+| The chain's own rotations above the anchor don't all verify | The trusted root is **the highest root the rotations verifiably reach from the anchor**, in order, stopping at the first that fails. That is never below the anchor, and the anchor is never below the base (the row above). The floors are kept, admission of updates is off, and it is reported, until a recovery path repairs the chain. This is a root below the tip the record names, but no signature supports the part above it; someone who can write the record's bytes can already delete the record (the last row). |
 | No readable record (both copies missing or torn) | The anchor, floors unknown, **admission of updates off**, the running deployment kept. With the store kernel-private (4.2), userland can't cause this; someone with the disk can, and that is the limit decision 3(e) accepts. |
+
+**Recovery when a slot is refused.** What boots instead is S13's choice: the other slot, if it is `good` and
+passes its own check. If no slot passes, the device does not boot a system; the way back is the installer, from
+signed media, which verifies its bundle against its own anchor and writes a new record (2b.3). That replaces the
+record's history, and it needs someone at the machine: the same limit as the missing-record row.
+
+**Rollback is preserved, within the chain.** A slot that the record still lists as `placed`, `trial` or `good`
+never has an anchor below the base, by the rule in 4.1, so the "below the base" row cannot refuse a slot the
+device still counts on. It refuses only content the record has already retired.
 
 Three consequences:
 
@@ -327,11 +354,12 @@ Scope is given in dependencies, cycles and gate cost, not in time.
 | **2b.1 The trust state, host only** | `NEOTRUST1`: format, byte oracle, two-copy selection, the monotonic rules, a power-cut model that cuts at every write | 2b.0's API | Host only | 1 to 2; mechanical |
 | **2b.1a The kernel-private store** | The mechanism that refuses every userland operation on the record's object, at the resolved object and even to `SystemStore` (4.2); one negative QEMU test per syscall, as `SystemStore`'s holder and as an ordinary process; the record's format is frozen when this passes | 2b.1's pure rule | Kernel-touching (the filesystem and syscall paths): the PR's gate tier as `gate-plan` gives it, and an AAG. Not SMP-core unless the mechanism needs a lock. | 1 to 3; whether NeoFS can refuse at the object is the unknown |
 | **2b.2 The admission decision, host only** | A pure function: anchor, trust state, manifest object, rotations, artifact digests, device identity, clock → admit with the next trust state, or refuse with a reason. `verify_bootable`. One negative test per gate in the research's list. The kill-switch regression. | 2b.1a (the frozen format) | Host only | 1 to 2 |
-| **2b.3 Fresh-install admission, in the kernel** | The verification worker and its stack; the installer verifies the bundle's manifest against the compiled anchor before it writes anything, checks each part's SHA-512 as it copies, and writes the first `NEOTRUST1`. The BLAKE3 pin stays as a second check. | 2b.2; section 3 decided | Kernel-touching and SMP-core: `full-alone`, AAG with a cross-family lens, pitfall bank. New QEMU scenarios: unsigned, one signature, wrong root, wrong platform, damaged part, power cut. VM only, as the installer is. | 2 to 4; the worker hand-off is where the risk is |
+| **2b.3 Fresh-install admission, in the kernel** | The verification worker and its stack; the installer verifies the bundle's manifest against the compiled anchor before it writes anything, checks each part's SHA-512 as it copies, and asks the worker (the record's only writer, 4.2) to write the first `NEOTRUST1`. The BLAKE3 pin stays as a second check. | 2b.2; section 3 decided | Kernel-touching and SMP-core: `full-alone`, AAG with a cross-family lens, pitfall bank. New QEMU scenarios: unsigned, one signature, wrong root, wrong platform, damaged part, power cut. VM only, as the installer is. | 2 to 4; the worker hand-off is where the risk is |
 | **2b.4 Update and boot admission** | Admit an update into the other slot; re-check at select and at boot; mark good raises the floors; recovery | **Not startable:** needs OT-51 slice 1 (slot B and the flip), S13 (tries and "boot good"), the UEFI variable writer, and S14's design | Kernel-touching, and a Zenbook run for the loader half | Unknown until S13 and S14 exist |
 
-2b.0 to 2b.2 are no-QEMU-design work for most of their length and don't conflict with other lanes. 2b.3 is the
-first kernel gate of this lane.
+2b.0, 2b.1 and 2b.2 are no-QEMU-design work for most of their length and don't conflict with other lanes. **2b.1a
+is the first kernel gate of this lane** (the kernel-private store); 2b.3 is the second, and the first that is
+SMP-core.
 
 **Two things 2b.3's dispatch must settle (relay 597, integration notes).**
 - *How the signed manifest reaches the installer.* The installer's bundle has its own part table, `NEOINST1`
@@ -459,3 +487,26 @@ remained; both are changed here.
 | The kernel-private store's per-syscall tests had no kernel rung; 2b.1 is host only | A new rung, **2b.1a**, kernel-touching: the mechanism and the per-syscall negative tests under QEMU. The format is frozen there. 2b.2 depends on it. |
 | The installer's first record write and "one writer" disagreed | 4.2 and section 7: the installer asks the worker to write it. |
 | The `.system` guard's citation was stale | 4.2 cites `private_tree_check`, `store_check` and `root_system_store_cap` as Dexter found them on `main` at `a7fc92167`. I did not re-read those lines myself; they are his citations. |
+
+## 14. Changes after the second re-check (relay 715, Dexter, 2026-12-07)
+
+The kernel rung (2b.1a) closed and 2b.0 is not blocked. One item was open, and two lines of section 7 still
+contradicted section 13.
+
+| Finding | Change |
+|---|---|
+| "The base advances at mark good" dropped the rotations below the new base, and 4.6 had no row for a kernel whose anchor is below the base (an older slot booted after a rotation was marked good). As written it either refused the old slot or trusted the pre-rotation root again. | **Decided: refuse, and keep rollback by not advancing the base under a live slot.** 4.6 has the row: an anchor below the base is refused and never trusted. 4.1's rule for the base is replaced: it may rise only to the lowest anchor among the slots still `placed`, `trial` or `good`, so it moves when a slot is retired, not when a release is marked good. Each slot's entry gains its kernel's anchor version, written by that kernel at its first boot check. 4.5 now says what happens to the old slot after a rotation: its kernel verifies forward from its anchor; whether its manifest still verifies depends on whether the release pair or epoch changed. 4.6 states the recovery path when a slot is refused. |
+| The same class, milder: the damaged-chain row fell back to the anchor | It now trusts the highest root the rotations verifiably reach from the anchor, never the bare anchor when more is proven, and never anything below the base. |
+| Section 7's 2b.3 row said the installer "writes the first `NEOTRUST1`" | It asks the worker to write it. |
+| Section 7 called 2b.3 the first kernel gate | 2b.1a is the first kernel gate; 2b.3 is the first SMP-core one. |
+
+**What this adds to the build, for 2b.1 and 2b.2.** The record's per-slot entry has one more field (the anchor
+version, with "unknown"), which is part of the format 2b.1 lays out and 2b.1a freezes. 2b.1's monotonic rules gain
+one: the base never rises above the lowest live slot's anchor, and never falls. 2b.2's negative tests gain: an
+anchor below the base is refused; a slot with an unknown anchor holds the base; an update with more than eight
+rotations above the running anchor is refused; a damaged chain trusts exactly the proven prefix.
+
+**Not established.** That eight rotations is enough in practice, and whether a slot's anchor version should come
+from the signed manifest instead of from the kernel's own report at first boot. The manifest would let the base
+rule be applied before the slot has ever booted; it would also be a change to rung 2a's signed format, so it is
+not proposed here.
