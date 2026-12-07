@@ -187,6 +187,9 @@ dependencies = [
 [[package]]
 name = "arthur-view-core"
 version = "0.0.1"
+dependencies = [
+ "action-log-core",
+]
 
 [[package]]
 name = "atrium-logic-tests"
@@ -1392,6 +1395,7 @@ dependencies = [
 name = "neo-atrium"
 version = "0.0.1"
 dependencies = [
+ "arthur-view-core",
  "i18n-core",
  "libm",
  "neo-text",
@@ -1449,6 +1453,7 @@ name = "neo-init"
 version = "0.0.1"
 dependencies = [
  "action-log-core",
+ "arthur-view-core",
  "fetch-proto",
  "i18n-core",
  "libneo",

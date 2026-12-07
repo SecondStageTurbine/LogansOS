@@ -1333,6 +1333,20 @@ neo-test-arthur-contained-mailbox = ["neo-test-login", "sak-lock-route", "file-c
 # OT-127 I1a (`login_grants_owed`): the same kernel with Super+G in the SAK
 # table (`sak-grants`).
 neo-test-grants-owed = ["neo-test-arthur-permission", "sak-grants"]
+# OT-127 I1a (`login_grants_view`): the same kernel; the WM opens the view.
+neo-test-grants-view = ["neo-test-grants-owed"]
+# OT-125 A0b-2 check 4 (`login_grants_revoke`): the same kernel; the owner
+# revokes a standing grant in the view. `neofs-dir-ops` (unlink, rename): the
+# record's crash-safe replace (Depak 721 F1). Without it a revoke fails closed.
+neo-test-grants-revoke = ["neo-test-grants-view", "neofs-dir-ops"]
+# Depak 721 F1 (`login_grants_revoke_crash`): the same kernel; the WM stops
+# mid-revoke in boot 1, and boot 2 must not lend from the record.
+neo-test-grants-revoke-crash = ["neo-test-grants-revoke"]
+neo-test-grants-revoke-crash-new = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-unlinked = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-renamed = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-undrained = ["neo-test-grants-revoke-crash"]
+neo-test-grants-revoke-crash-revoked = ["neo-test-grants-revoke-crash"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial

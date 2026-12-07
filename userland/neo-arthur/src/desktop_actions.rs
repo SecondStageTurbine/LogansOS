@@ -266,9 +266,19 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
         // picker), keep the cap without sending DONE for 25 s (time for the
         // script's Super+L and unlock), then read through it: the WM must
         // have revoked it when the lock engaged.
-        "lockhold" => match lock_hold(surface) {
+        "lockhold" => match hold_read(surface, "lockhold", b"lock", 25_000_000_000) {
             Ok(()) => {
                 reply.extend_from_slice(b"(lock hold probe answered)");
+                Some(0)
+            }
+            Err(code) => Some(code),
+        },
+        // A0b-2 check 4: the same hold, for the owner's hand revoke of
+        // todo.txt's standing grant in the grants view (Super+G): the read
+        // through the kept cap must fail.
+        "revokehold" => match hold_read(surface, "revokehold", b"revoke", 40_000_000_000) {
+            Ok(()) => {
+                reply.extend_from_slice(b"(revoke hold probe answered)");
                 Some(0)
             }
             Err(code) => Some(code),
@@ -360,27 +370,43 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
     }
 }
 
+/// Read todo.txt (lent from the record), keep the cap without sending DONE
+/// for `hold_ns` (25 s for the lock's leg, 40 s for the revoke's, which has
+/// more keys to type), then read through it again: `DESKTOP arthur <what> hold armed`,
+/// then `... hold read=N` (negative: the WM revoked it meanwhile; `lock` for
+/// the lock's revoke, #138 Chad 5; `revoke` for the owner's, A0b-2 check 4).
 #[cfg(feature = "desktop-actions-probe")]
-fn lock_hold(surface: &mut ArthurSurface) -> Result<(), i32> {
+fn hold_read(
+    surface: &mut ArthurSurface,
+    intent: &str,
+    what: &[u8],
+    hold_ns: u64,
+) -> Result<(), i32> {
     let path = "/neofs/todo.txt";
-    let (status, lent) = surface.permission(READ, path, "lockhold", rights(READ))?;
+    let (status, lent) = surface.permission(READ, path, intent, rights(READ))?;
+    let line = |rest: &[u8]| {
+        crate::stage_b_log_bytes(b"DESKTOP arthur ");
+        crate::stage_b_log_bytes(what);
+        crate::stage_b_log_bytes(b" hold ");
+        crate::stage_b_log_bytes(rest);
+    };
     let Some((cap, _)) = lent else {
-        crate::stage_b_log_bytes(b"DESKTOP arthur lock hold status=");
+        line(b"status=");
         crate::stage_b_log_u64(u64::from(status));
         crate::stage_b_log_newline();
         return Ok(());
     };
-    crate::stage_b_log_bytes(b"DESKTOP arthur lock hold armed");
+    line(b"armed");
     crate::stage_b_log_newline();
     let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
-    let until = now().saturating_add(25_000_000_000);
+    let until = now().saturating_add(hold_ns);
     while now() < until {
         libneo::sys_sched_yield();
     }
     let file = FileHandle(cap.0);
     let mut byte = [0u8; 1];
     let read = libneo::sys_read(file, &mut byte);
-    crate::stage_b_log_bytes(b"DESKTOP arthur lock hold read=");
+    line(b"read=");
     crate::stage_b_log_i64(read);
     crate::stage_b_log_newline();
     let _ = surface.permission_done(0)?;

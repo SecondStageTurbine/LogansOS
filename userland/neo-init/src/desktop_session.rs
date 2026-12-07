@@ -1401,6 +1401,8 @@ pub fn run() -> i32 {
     }
     #[cfg(feature = "arthur-actions-test")]
     permission::seed();
+    #[cfg(feature = "grants-revoke-test")]
+    permission::seed_revoke();
     #[cfg(feature = "desktop-intro")]
     intro::start(&mut scene);
     // OT-87 R4.4b: the Install chip, where this boot shows it.
@@ -2886,6 +2888,22 @@ fn arthur_session_turns(
                 grants_request::hold_for_owed();
             } else if grants_request::take() {
                 grants_request::report_served();
+                // I1a: the view itself, modal in the WM's focus; the route
+                // goes back to whoever had it.
+                #[cfg(feature = "desktop-caps")]
+                {
+                    #[cfg(feature = "desktop-pointer")]
+                    let owner = if escaped {
+                        home_focus.activator
+                    } else {
+                        activator
+                    };
+                    #[cfg(not(feature = "desktop-pointer"))]
+                    let owner = activator;
+                    if let Err(code) = grants_view::open(scene, home_focus, owner) {
+                        return code;
+                    }
+                }
             }
             if arthur_turn {
                 match try_recv_request(surface) {
@@ -7603,7 +7621,7 @@ mod glass {
     /// from any automatic (GPU/perf) degrade (ADR-024 Amendment 2026-07-19 §3).
     pub const RT_PREFERENCE: &str = "/neofs/atrium-reduce-transparency";
 
-    fn material() -> (Mode, &'static [u8]) {
+    pub(super) fn material() -> (Mode, &'static [u8]) {
         if cfg!(feature = "reduce-transparency") {
             return (Mode::ReduceTransparency, b"build-feature");
         }
@@ -8759,8 +8777,14 @@ mod grants_request {
     }
 }
 
+/// A0b-2: the grants view's rows and its hand revoke.
+#[cfg(feature = "arthur-actions-standing")]
+pub mod grants;
 /// L1.3a: Arthur's actions behind the WM's permission prompt.
 #[cfg(feature = "arthur-actions")]
+// OT-127 I1a: *What Arthur holds*, opened by Super+G.
+#[cfg(feature = "desktop-caps")]
+mod grants_view;
 mod permission;
 /// OT-88 S1: the settings store, the WM its only writer.
 #[cfg(feature = "atrium-settings-store")]

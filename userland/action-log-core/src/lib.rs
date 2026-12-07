@@ -94,6 +94,12 @@ pub const REFUSED_UNLOGGED: u32 = 10;
 /// (it stalled or closed): the cap is revoked and nothing is lent (#138
 /// re-check 2).
 pub const REFUSED_UNDELIVERED: u32 = 11;
+// 12 and 13 are reserved for A0b-2's turns (REFUSED_BUSY, REFUSED_OUT_OF_TURN).
+/// A0b-2 (Depak 736): the owner's revoke of a grant didn't take: its
+/// record entry couldn't be removed durably, or the kernel refused its cap.
+/// The grant (or its cap) may still stand; the view says "couldn't be taken
+/// back, try again". Logged with the grant's own action.
+pub const REFUSED_REVOKE_FAILED: u32 = 14;
 /// The log's chain was broken at the record whose index this record's
 /// sequence names; the chain carries on from the last good one (the bytes
 /// cut off are kept beside the log, [`BROKEN_PATH`]).
@@ -112,6 +118,14 @@ pub const DONE_UNREPORTED: u32 = 0xFFFF_FFFF;
 /// #138 review (Chad 5): a `Done` whose cap the WM revoked because the lock
 /// engaged while it was still lent.
 pub const DONE_LOCKED: u32 = 0xFFFF_FFFE;
+/// A0b-2: a `Done` whose cap the WM revoked because the owner revoked its
+/// grant by hand, in the grants view.
+///
+/// Detail values are scoped by kind: a `Done`'s and a `Refused`'s share one
+/// number space only by coincidence of value (`DONE_LOCKED` is
+/// `REFUSED_ROTATED`'s value, and this is `REFUSED_TRUNCATED`'s). A reader
+/// always reads a detail with its kind (Depak 721).
+pub const DONE_REVOKED: u32 = 0xFFFF_FFFD;
 /// Where a repair keeps the bytes it cut off the log.
 pub const BROKEN_PATH: &str = "/neofs/.system/actions.broken";
 

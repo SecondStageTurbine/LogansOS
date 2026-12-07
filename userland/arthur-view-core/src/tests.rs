@@ -194,3 +194,482 @@ fn the_vault_state_is_plain_data() {
     );
     assert_ne!(VaultState::Locked, VaultState::Unlocked { since_s: 0 });
 }
+
+mod revoke_plan {
+    use super::super::revoke::{Lent, Plan, Record, after_rewrite, grant_action, plan};
+    use super::super::{GrantId, RevokeResult};
+    use alloc::string::String;
+
+    // FileRights bits, as the WM lends them: read 0x1, write 0x2.
+    const READ: u16 = 0x1;
+    const READ_WRITE: u16 = 0x3;
+
+    #[test]
+    fn a_grant_names_its_own_action() {
+        assert_eq!(grant_action(READ), 1);
+        assert_eq!(grant_action(READ_WRITE), 3);
+        // A list: lookup 0x4 and readdir 0x8.
+        assert_eq!(grant_action(0x4 | 0x8), 2);
+    }
+
+    fn standing(path: &str, rights: u16) -> GrantId {
+        GrantId {
+            path: String::from(path),
+            rights,
+            standing: true,
+        }
+    }
+
+    fn now(path: &str, rights: u16) -> GrantId {
+        GrantId {
+            path: String::from(path),
+            rights,
+            standing: false,
+        }
+    }
+
+    const TODO: Lent<'static> = Lent {
+        path: "/neofs/todo.txt",
+        rights: READ,
+    };
+
+    #[test]
+    fn a_standing_match_revokes_the_lent_cap_then_rewrites() {
+        let p = plan(
+            &standing("/neofs/todo.txt", READ),
+            Record::Match,
+            Some(TODO),
+        );
+        assert_eq!(
+            p,
+            Plan {
+                revoke_lent: true,
+                rewrite: true,
+                result: None
+            }
+        );
+        assert_eq!(after_rewrite(true), RevokeResult::Revoked);
+        // The rewrite failing leaves the entry, and the view is told so.
+        assert_eq!(after_rewrite(false), RevokeResult::Failed);
+    }
+
+    #[test]
+    fn a_write_entry_takes_a_read_lent_from_it_with_it() {
+        let p = plan(
+            &standing("/neofs/todo.txt", READ_WRITE),
+            Record::Match,
+            Some(TODO),
+        );
+        assert!(p.revoke_lent && p.rewrite);
+        // A read entry doesn't cover a write cap: that cap is another grant.
+        let write = Lent {
+            path: "/neofs/todo.txt",
+            rights: READ_WRITE,
+        };
+        assert!(
+            !plan(
+                &standing("/neofs/todo.txt", READ),
+                Record::Match,
+                Some(write)
+            )
+            .revoke_lent
+        );
+    }
+
+    #[test]
+    fn an_unreadable_record_fails_closed() {
+        // The cap still goes; nothing is rewritten; never `NotFound`.
+        let p = plan(
+            &standing("/neofs/todo.txt", READ),
+            Record::Unreadable,
+            Some(TODO),
+        );
+        assert_eq!(
+            p,
+            Plan {
+                revoke_lent: true,
+                rewrite: false,
+                result: Some(RevokeResult::Failed)
+            }
+        );
+        let p = plan(&standing("/neofs/todo.txt", READ), Record::Unreadable, None);
+        assert_eq!(p.result, Some(RevokeResult::Failed));
+    }
+
+    #[test]
+    fn nothing_standing_is_not_found_and_touches_nothing() {
+        for record in [Record::Absent, Record::NoMatch] {
+            let p = plan(&standing("/neofs/todo.txt", READ), record, Some(TODO));
+            assert_eq!(
+                p,
+                Plan {
+                    revoke_lent: false,
+                    rewrite: false,
+                    result: Some(RevokeResult::NotFound)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn another_path_keeps_its_cap() {
+        let other = Lent {
+            path: "/neofs/notes.txt",
+            rights: READ,
+        };
+        assert!(
+            !plan(
+                &standing("/neofs/todo.txt", READ),
+                Record::Match,
+                Some(other)
+            )
+            .revoke_lent
+        );
+        // A path that only shares a prefix is another path.
+        let longer = Lent {
+            path: "/neofs/todo.txt.bak",
+            rights: READ,
+        };
+        assert!(
+            !plan(
+                &standing("/neofs/todo.txt", READ),
+                Record::Match,
+                Some(longer)
+            )
+            .revoke_lent
+        );
+    }
+
+    #[test]
+    fn a_this_request_grant_is_the_lent_cap_only() {
+        // The record is never read or rewritten for it.
+        for record in [
+            Record::Unreadable,
+            Record::Absent,
+            Record::NoMatch,
+            Record::Match,
+        ] {
+            let p = plan(&now("/neofs/todo.txt", READ), record, Some(TODO));
+            assert_eq!(
+                p,
+                Plan {
+                    revoke_lent: true,
+                    rewrite: false,
+                    result: Some(RevokeResult::Revoked)
+                }
+            );
+            let p = plan(&now("/neofs/todo.txt", READ), record, None);
+            assert_eq!(p.result, Some(RevokeResult::NotFound));
+            assert!(!p.rewrite && !p.revoke_lent);
+        }
+        // Rights must match exactly: a write grant isn't a read cap.
+        assert!(
+            !plan(
+                &now("/neofs/todo.txt", READ_WRITE),
+                Record::Match,
+                Some(TODO)
+            )
+            .revoke_lent
+        );
+    }
+}
+
+mod history {
+    use super::super::from_log::{ACTION_UNDO, entries};
+    use super::super::{Entry, Kind, Scope, decode, outcome};
+    use action_log_core::{Kind as LogKind, PREV_LEN, REFUSED_ROTATED, Record};
+    use alloc::vec::Vec;
+
+    const READ: u16 = 1;
+    const LIST: u16 = 2;
+    const WRITE: u16 = 3;
+
+    fn rec(
+        seq: u64,
+        kind: LogKind,
+        action: u8,
+        detail: u32,
+        path: &'static str,
+    ) -> Record<'static> {
+        Record {
+            kind,
+            action,
+            seq,
+            time_s: 1_796_356_800 + seq,
+            detail,
+            path,
+            intent: "",
+            prev: [0; PREV_LEN],
+            flags: 0,
+        }
+    }
+
+    // FileRights bits as the WM lends them: read 0x1; list 0x30 (lookup,
+    // readdir); write 0x3 (read, write).
+    fn rights_of(action: u16) -> u16 {
+        match action {
+            READ => 0x1,
+            LIST => 0x30,
+            _ => 0x3,
+        }
+    }
+
+    // Records 0..=2 are turn 1, 3..=5 turn 2, 6..=8 turn 3; the rest none.
+    fn turn_of(seq: u64) -> u64 {
+        match seq {
+            0..=8 => seq / 3 + 1,
+            _ => 0,
+        }
+    }
+
+    /// A day of Arthur's: a standing read, a read lent from the record that
+    /// the lock ended, a write once and its undo, a denial, a refusal, the
+    /// owner's revoke, and records the view doesn't show.
+    fn day() -> Vec<Record<'static>> {
+        let todo = "/neofs/todo.txt";
+        let notes = "/neofs/notes.txt";
+        Vec::from([
+            rec(0, LogKind::Asked, 1, 0, todo),
+            rec(1, LogKind::AllowedAlways, 1, 0, todo),
+            rec(2, LogKind::Done, 1, 0, todo),
+            rec(3, LogKind::Asked, 1, 0, todo),
+            rec(4, LogKind::LentFromRecord, 1, 0, todo),
+            rec(5, LogKind::Done, 1, 0xFFFF_FFFE, todo),
+            rec(6, LogKind::Asked, 3, 0, notes),
+            rec(7, LogKind::AllowedOnce, 3, 0, notes),
+            rec(8, LogKind::Done, 3, 0, notes),
+            rec(9, LogKind::Undone, 3, 0, notes),
+            rec(10, LogKind::Denied, 2, 0, "/neofs/docs/"),
+            rec(11, LogKind::Refused, 1, 1, "/neofs/.system/x"),
+            rec(12, LogKind::GrantRevoked, 1, 0, todo),
+            rec(13, LogKind::Setup, 0, 0, "welcome"),
+        ])
+    }
+
+    fn summary(e: &Entry) -> (Kind, u8, u64, u64, u16, u16, Scope, &str) {
+        (
+            e.kind,
+            e.outcome,
+            e.turn,
+            e.log_seq,
+            e.action,
+            e.rights,
+            e.scope,
+            e.path.as_str(),
+        )
+    }
+
+    #[test]
+    fn a_day_maps_record_by_record() {
+        let got = entries(day(), turn_of, rights_of);
+        let got: Vec<_> = got.iter().map(summary).collect();
+        let todo = "/neofs/todo.txt";
+        let notes = "/neofs/notes.txt";
+        assert_eq!(
+            got,
+            [
+                // The standing grant, taken back by the owner (record 12).
+                (
+                    Kind::Grant,
+                    outcome::GRANT_REVOKED,
+                    1,
+                    1,
+                    READ,
+                    0x1,
+                    Scope::Standing,
+                    todo
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DONE,
+                    1,
+                    2,
+                    READ,
+                    0x1,
+                    Scope::Standing,
+                    todo
+                ),
+                // Lent from the record; the lock ended it, so it isn't "done".
+                (
+                    Kind::Action,
+                    outcome::ACTION_FAILED,
+                    2,
+                    5,
+                    READ,
+                    0x1,
+                    Scope::Standing,
+                    todo
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DONE,
+                    3,
+                    8,
+                    WRITE,
+                    0x3,
+                    Scope::ThisRequest,
+                    notes
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DONE,
+                    0,
+                    9,
+                    ACTION_UNDO,
+                    0,
+                    Scope::None,
+                    notes
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_DENIED,
+                    0,
+                    10,
+                    LIST,
+                    0,
+                    Scope::None,
+                    "/neofs/docs/"
+                ),
+                (
+                    Kind::Action,
+                    outcome::ACTION_REFUSED,
+                    0,
+                    11,
+                    READ,
+                    0,
+                    Scope::None,
+                    "/neofs/.system/x"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_entry_is_valid_avm2() {
+        for e in entries(day(), turn_of, rights_of) {
+            let mut bytes = Vec::new();
+            e.encode(&mut bytes).expect("encodes");
+            assert_eq!(decode(&bytes).expect("decodes"), e);
+        }
+    }
+
+    /// Depak 721 F2: a record with a read and a write grant on one path, a
+    /// write cap lent from the write grant, and the owner revokes the read
+    /// row. The log must name the read grant (its own action), so the
+    /// history shows the read revoked and the write still standing; naming
+    /// the lent cap's action showed the inverse.
+    #[test]
+    fn a_revoke_names_the_grant_not_the_cap_lent() {
+        use super::super::revoke::grant_action;
+        let todo = "/neofs/todo.txt";
+        let revoked_read = grant_action(0x1) as u8;
+        assert_eq!(revoked_read, READ as u8);
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::AllowedAlways, 3, 0, todo),
+            rec(2, LogKind::LentFromRecord, 3, 0, todo),
+            rec(3, LogKind::GrantRevoked, revoked_read, 0, todo),
+        ];
+        let grants: Vec<_> = entries(log, turn_of, rights_of)
+            .into_iter()
+            .filter(|e| e.kind == Kind::Grant)
+            .map(|e| (e.log_seq, e.outcome))
+            .collect();
+        assert_eq!(
+            grants,
+            [(0, outcome::GRANT_REVOKED), (1, outcome::GRANT_ACTIVE)]
+        );
+    }
+
+    /// Depak 736: a revoke that didn't take is recorded with its own detail,
+    /// and the history shows no refused action for it: the grant stays
+    /// active until a revoke that takes.
+    #[test]
+    fn a_failed_revoke_leaves_the_grant_active() {
+        let todo = "/neofs/todo.txt";
+        let failed = action_log_core::REFUSED_REVOKE_FAILED;
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::Refused, 1, failed, todo),
+        ];
+        let out = entries(log, turn_of, rights_of);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, Kind::Grant);
+        assert_eq!(out[0].outcome, outcome::GRANT_ACTIVE);
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::Refused, 1, failed, todo),
+            rec(2, LogKind::GrantRevoked, 1, 0, todo),
+        ];
+        let out = entries(log, turn_of, rights_of);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, outcome::GRANT_REVOKED);
+    }
+
+    #[test]
+    fn a_revoke_takes_back_only_its_own_grant() {
+        let todo = "/neofs/todo.txt";
+        let log = [
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::Done, 1, 0, todo),
+            rec(2, LogKind::AllowedAlways, 3, 0, todo),
+            rec(3, LogKind::Done, 3, 0, todo),
+            rec(4, LogKind::AllowedAlways, 1, 0, "/neofs/notes.txt"),
+            rec(5, LogKind::Done, 1, 0, "/neofs/notes.txt"),
+            // The write grant on todo.txt is revoked: the read stays.
+            rec(6, LogKind::GrantRevoked, 3, 0, todo),
+        ];
+        let grants: Vec<_> = entries(log, turn_of, rights_of)
+            .into_iter()
+            .filter(|e| e.kind == Kind::Grant)
+            .map(|e| (e.log_seq, e.outcome))
+            .collect();
+        assert_eq!(
+            grants,
+            [
+                (0, outcome::GRANT_ACTIVE),
+                (2, outcome::GRANT_REVOKED),
+                (4, outcome::GRANT_ACTIVE),
+            ]
+        );
+        // A revoke the log has no grant for changes nothing.
+        let lone = [rec(0, LogKind::GrantRevoked, 1, 0, todo)];
+        assert!(entries(lone, turn_of, rights_of).is_empty());
+    }
+
+    #[test]
+    fn a_done_whose_lend_was_rotated_out_lends_nothing_it_can_name() {
+        let log = [
+            rec(40, LogKind::Refused, 0, REFUSED_ROTATED, ""),
+            rec(41, LogKind::Done, 1, 0, "/neofs/todo.txt"),
+        ];
+        let all = entries(log, turn_of, rights_of);
+        let got: Vec<_> = all.iter().map(summary).collect();
+        // The rotation marker isn't shown; the done has no scope or rights.
+        assert_eq!(
+            got,
+            [(
+                Kind::Action,
+                outcome::ACTION_DONE,
+                0,
+                41,
+                READ,
+                0,
+                Scope::None,
+                "/neofs/todo.txt"
+            )]
+        );
+    }
+
+    #[test]
+    fn every_end_the_wm_made_is_failed_not_done() {
+        for detail in [1, 0xFFFF_FFFD, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+            let log = [
+                rec(0, LogKind::AllowedOnce, 1, 0, "/neofs/a.txt"),
+                rec(1, LogKind::Done, 1, detail, "/neofs/a.txt"),
+            ];
+            let e = entries(log, turn_of, rights_of);
+            assert_eq!(e[0].outcome, outcome::ACTION_FAILED, "detail {detail:#x}");
+        }
+    }
+}

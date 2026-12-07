@@ -276,6 +276,111 @@ pub(super) fn write_whole(path: &str, bytes: &[u8]) -> bool {
     ok
 }
 
+/// Replace `dir/name` with `bytes` so that a crash at any point leaves
+/// either the old file or the new one (A0b-2, Depak 721 F1). neofs's rename
+/// never replaces an existing name, so: `name.new` is written whole and
+/// fsynced, `name` is unlinked, and `name.new` is renamed to `name`. A crash
+/// between the unlink and the rename leaves only `name.new`, which
+/// [`finish_replace`] completes; whoever reads the file calls it first.
+/// `false`: the old file may still stand (the caller treats it as
+/// unchanged, then reads it back after [`finish_replace`] to be sure).
+#[cfg(feature = "arthur-actions-standing")]
+pub(super) fn replace_whole(dir: &str, name: &str, bytes: &[u8]) -> bool {
+    let fail = |step: &[u8], ret: i64| {
+        Line::new()
+            .s(b"FS replace failed step=")
+            .s(step)
+            .s(b" ret=")
+            .i(ret)
+            .s(b" path=")
+            .s(dir.as_bytes())
+            .s(b"/")
+            .s(name.as_bytes())
+            .s(b"\n")
+            .emit();
+        false
+    };
+    let tmp = alloc::format!("{dir}/{name}.new");
+    if !write_whole(&tmp, bytes) {
+        return fail(b"write", 0);
+    }
+    #[cfg(feature = "grants-revoke-crash-test")]
+    super::permission::hand::crash_seam(b"new");
+    let rights = FileRights::LOOKUP.union(FileRights::WRITE);
+    let d = match sys_open(dir, libneo::OPEN_SCOPE_DIR, rights) {
+        Ok(d) => d,
+        Err(e) => return fail(b"open-dir", e),
+    };
+    let tmp_name = alloc::format!("{name}.new");
+    let unlinked = libneo::sys_unlink_at(d, name.as_bytes());
+    let ok = if unlinked != 0 && unlinked != libneo::ENOENT {
+        fail(b"unlink", unlinked)
+    } else {
+        // The `unlinked` cut is one after the unlink reached the disk: drain
+        // first (any fsync drains the mount), then stop.
+        #[cfg(feature = "grants-revoke-crash-unlinked")]
+        if let Ok(h) = sys_open(&tmp, OPEN_ROOT_TEMPORARY, FileRights::READ) {
+            let _ = sys_fsync(h);
+            let _ = sys_close(h);
+        }
+        #[cfg(feature = "grants-revoke-crash-test")]
+        super::permission::hand::crash_seam(b"unlinked");
+        match libneo::sys_rename_at(d, tmp_name.as_bytes(), d, name.as_bytes()) {
+            0 => true,
+            e => fail(b"rename", e),
+        }
+    };
+    let _ = libneo::sys_close(d);
+    #[cfg(feature = "grants-revoke-crash-test")]
+    if ok {
+        super::permission::hand::crash_seam(b"undrained");
+    }
+    // Janus 735 item 2: neofs keeps namespace changes (the unlink, the
+    // rename, each superblock publish) in its write-back cache; a regular
+    // file's fsync drains the whole mount and flushes the device
+    // (`fs/neofs/inode.rs`, `fsync_regular`). Until this fsync returns, a
+    // power cut can bring the old record back, so the replace holds only
+    // once it does.
+    ok && {
+        let path = alloc::format!("{dir}/{name}");
+        match sys_open(&path, OPEN_ROOT_TEMPORARY, FileRights::READ) {
+            Ok(h) => {
+                let r = sys_fsync(h);
+                let _ = sys_close(h);
+                r == 0 || fail(b"fsync", r)
+            }
+            Err(e) => fail(b"fsync-open", e),
+        }
+    }
+}
+
+/// Complete a [`replace_whole`] that a crash cut between its unlink and its
+/// rename: `name` absent and `name.new` present. `true` when it did.
+#[cfg(feature = "arthur-actions-standing")]
+pub(super) fn finish_replace(dir: &str, name: &str) -> bool {
+    let path = alloc::format!("{dir}/{name}");
+    let tmp = alloc::format!("{dir}/{name}.new");
+    let exists = |p: &str| match sys_open(p, OPEN_ROOT_TEMPORARY, FileRights::READ) {
+        Ok(h) => {
+            let _ = libneo::sys_close(h);
+            Some(true)
+        }
+        Err(libneo::ENOENT) => Some(false),
+        Err(_) => None,
+    };
+    if exists(&path) != Some(false) || exists(&tmp) != Some(true) {
+        return false;
+    }
+    let rights = FileRights::LOOKUP.union(FileRights::WRITE);
+    let Ok(d) = sys_open(dir, libneo::OPEN_SCOPE_DIR, rights) else {
+        return false;
+    };
+    let tmp_name = alloc::format!("{name}.new");
+    let ok = libneo::sys_rename_at(d, tmp_name.as_bytes(), d, name.as_bytes()) == 0;
+    let _ = libneo::sys_close(d);
+    ok
+}
+
 /// Dexter #186 item 2 (J.c., 2026-10-30): the wrong-attempt count, as the
 /// `NEOFAIL1` copies hold it for `account` (login-core `attempts`).
 pub(super) struct Attempts {

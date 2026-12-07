@@ -26,6 +26,7 @@ setup-core = { path = "../setup-core", optional = true }
 # L2.1 (feature `arthur-action-log`): the NAL1 action-log record and chain.
 action-log-core = { path = "../action-log-core", optional = true }
 picker-core = { path = "../picker-core", optional = true }
+arthur-view-core = { path = "../arthur-view-core", optional = true }
 # Desktop S3 (feature `desktop-glass`): the glass chrome scene.
 neo-atrium = { path = "../neo-atrium", optional = true }
 # F11 S6b: the catalog (setup, Home's clock verbs and readout).
@@ -255,10 +256,36 @@ login = ["desktop-intro", "dep:login-core"]
 # bits, drops it under the lock, and serves it at the session loop's next turn
 # with nothing owed to Arthur. Off = today's WM exactly.
 sak-grants = ["desktop-home"]
+# OT-127 I1a, the WM half: Super+G opens *What Arthur holds*
+# (`desktop_session/grants_view.rs`, `neo-atrium/grants-panel`), modal in the
+# WM's focus. Off: Super+G is taken and reported only, as `sak-grants` does.
+desktop-caps = ["sak-grants", "neo-atrium/grants-panel", "arthur-actions-standing"]
 # Boot test (`login_grants_owed`): Arthur's actions and the lock's boot test
 # (one unlock), with Super+G: served at once with nothing owed, held while a
 # reply to Arthur is owed, and dropped when typed at the lock screen.
 grants-owed-test = ["arthur-actions", "lock-boot-test", "sak-grants"]
+# Boot test (`login_grants_view`): the same, with Super+G opening the view.
+grants-view-test = ["grants-owed-test", "desktop-caps"]
+# Boot test (`login_grants_revoke`, OT-125 A0b-2 check 4): the same, over a
+# standing grant for todo.txt (seeded) that Arthur holds a cap from; the
+# owner revokes it in the view. The log's records are listed at the end.
+grants-revoke-test = ["grants-view-test", "arthur-actions-standing", "arthur-action-log"]
+# Control (test only, `login_grants_revoke` must FAIL): a hand revoke takes
+# the lent cap but leaves the record, so the next request is lent from it.
+arthur-actions-revoke-record-control = ["grants-revoke-test"]
+# Boot test (`login_grants_revoke_crash`, Depak 721 F1): the WM stops, as a
+# crash would, between the record's unlink and its replacement's rename; the
+# next boot must complete the replace and not lend from the record.
+grants-revoke-crash-test = ["grants-revoke-test"]
+# Where it stops (one per build), with NeoFS's write-back held (a power cut):
+# after the replacement is written; after the old record's unlink (drained);
+# after the rename, undrained; after the rename and the drain; after the cap
+# revoke.
+grants-revoke-crash-new = ["grants-revoke-crash-test"]
+grants-revoke-crash-unlinked = ["grants-revoke-crash-test"]
+grants-revoke-crash-renamed = ["grants-revoke-crash-test"]
+grants-revoke-crash-undrained = ["grants-revoke-crash-test"]
+grants-revoke-crash-revoked = ["grants-revoke-crash-test"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]
@@ -367,9 +394,10 @@ arthur-actions = ["login", "desktop-home", "libneo/atrium-permission", "libneo/a
 # L1.3b: writes go through the same prompt (J.c.'s decision 4 is open; off).
 arthur-actions-write = ["arthur-actions"]
 # A0a (#138 review F4): the picker offers "whenever" and the record is
-# consulted. Off in image A until A0b brings revoke and the grants view, so
+# consulted, and a grant can be revoked by hand (A0b-2: `grants::revoke`,
+# called from the grants view). Off in image A until it ships check 4, so
 # nothing granted there lasts past its action. On in the boot test.
-arthur-actions-standing = ["arthur-actions"]
+arthur-actions-standing = ["arthur-actions", "libneo/arthur-grant-revoke", "dep:arthur-view-core", "dep:action-log-core"]
 # Control (test only): the lent cap is not revoked at OP_PERMISSION_DONE.
 arthur-actions-revoke-control = ["arthur-actions"]
 # L2.1 (THINK-2026-10-30-l2): every request, answer, lend, refusal and done

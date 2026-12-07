@@ -67,6 +67,14 @@ pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
 /// OT-133's second half: the mailbox leg five times, Home's resume, his exit.
 pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
 pub const LOGIN_GRANTS_OWED_SCENARIO: &str = "login_grants_owed";
+pub const LOGIN_GRANTS_VIEW_SCENARIO: &str = "login_grants_view";
+pub const LOGIN_GRANTS_REVOKE_SCENARIO: &str = "login_grants_revoke";
+pub const LOGIN_GRANTS_REVOKE_CRASH_NEW_SCENARIO: &str = "login_grants_revoke_crash_new";
+pub const LOGIN_GRANTS_REVOKE_CRASH_UNLINKED_SCENARIO: &str = "login_grants_revoke_crash_unlinked";
+pub const LOGIN_GRANTS_REVOKE_CRASH_RENAMED_SCENARIO: &str = "login_grants_revoke_crash_renamed";
+pub const LOGIN_GRANTS_REVOKE_CRASH_UNDRAINED_SCENARIO: &str =
+    "login_grants_revoke_crash_undrained";
+pub const LOGIN_GRANTS_REVOKE_CRASH_REVOKED_SCENARIO: &str = "login_grants_revoke_crash_revoked";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
@@ -113,6 +121,13 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | ARTHUR_CONTAINED_SCENARIO
             | ARTHUR_CONTAINED_MAILBOX_SCENARIO
             | LOGIN_GRANTS_OWED_SCENARIO
+            | LOGIN_GRANTS_VIEW_SCENARIO
+            | LOGIN_GRANTS_REVOKE_SCENARIO
+            | LOGIN_GRANTS_REVOKE_CRASH_NEW_SCENARIO
+            | LOGIN_GRANTS_REVOKE_CRASH_UNLINKED_SCENARIO
+            | LOGIN_GRANTS_REVOKE_CRASH_RENAMED_SCENARIO
+            | LOGIN_GRANTS_REVOKE_CRASH_UNDRAINED_SCENARIO
+            | LOGIN_GRANTS_REVOKE_CRASH_REVOKED_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -588,6 +603,125 @@ const GRANTS_OWED: &[SerialScriptStep] = &[
     ),
 ];
 
+/// `login_grants_view` (OT-127 I1a, the WM half): Arthur, launched from Home.
+/// Super+G opens *What Arthur holds*: empty (Seat L's A0b-2 fills it), the
+/// vault not set up. Down and Backspace act on no row. Esc closes it, and
+/// `ok` typed next reaches Arthur (the route is his again). Super+G opens it
+/// again and Super+L closes it and locks; the password unlocks.
+const GRANTS_VIEW: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=0 whenever=0 vault=not-set-up",
+        &[PAUSE, HMP_DOWN, PAUSE, 0x08],
+    ),
+    step(b"GRANTS revoke none-selected", &[PAUSE, 0x1b]),
+    step(b"GRANTS view closed by=esc", typed!(b'o', b'k')),
+    step(b"DESKTOP arthur line=ok", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=0 whenever=0 vault=not-set-up",
+        &[PAUSE, HMP_SUPER_L],
+    ),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// `login_grants_revoke` (OT-125 A0b-2 check 4): the record has a standing
+/// read and a standing write of todo.txt. Arthur, launched from Home, reads
+/// todo.txt, lent from the record, and keeps the cap without sending DONE
+/// for 40 s. Meanwhile Super+G opens the grants view: the cap lent now, then
+/// the two standing grants. Down three times selects the write grant:
+/// - Backspace: the record write is made to fail; nothing changes;
+/// - Backspace: the record loses the write entry; the cap revoke is made to
+///   be refused, and the cap is kept, pending;
+/// - Up, Backspace: the read grant; its entry goes, and its cap revoke is
+///   refused too (Janus 735's sequence: a second pending entry on the cap);
+/// - Down, Backspace: the write grant again; the cap goes, and both pending
+///   grants are logged revoked;
+/// - Down, Down, Backspace: the read row; nothing is left of it.
+///
+/// Esc closes the view. Arthur's read through the kept cap fails, and a read
+/// of todo.txt opens the picker (Esc: denied). Super+L, the password.
+const GRANTS_REVOKE: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", b"\x80revokehold\n"),
+    step(b"DESKTOP arthur revoke hold armed", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=1 whenever=2 vault=not-set-up",
+        &[
+            PAUSE, HMP_DOWN, PAUSE, HMP_DOWN, PAUSE, HMP_DOWN, PAUSE, 0x08,
+        ],
+    ),
+    step(b"GRANTS revoke result=failed", &[PAUSE, 0x08]),
+    step(b"reason=cap action=change", &[PAUSE, HMP_UP, PAUSE, 0x08]),
+    step(b"reason=cap action=read", &[PAUSE, HMP_DOWN, PAUSE, 0x08]),
+    step(
+        b"GRANTS revoke result=revoked",
+        &[PAUSE, HMP_DOWN, PAUSE, HMP_DOWN, PAUSE, 0x08],
+    ),
+    step(b"GRANTS revoke result=not-found", &[PAUSE, 0x1b]),
+    step(b"DESKTOP arthur revoke hold read=", READ_TODO),
+    step(
+        b"PERMISSION picker action=read path=/neofs/todo.txt",
+        PICK_CANCEL,
+    ),
+    step(b"PERMISSION answer=deny", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// `login_grants_revoke_crash_*` (Depak 721 F1, Janus 735 item 2), boot 1:
+/// the record holds a standing read of todo.txt and a sibling (a read of
+/// notes.txt). Arthur holds a cap lent from todo.txt's; Super+G, Down, Down
+/// selects todo.txt's grant, and Backspace revokes it. The WM stops at the
+/// build's step.
+const GRANTS_REVOKE_CRASH1: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", b"\x80revokehold\n"),
+    step(b"DESKTOP arthur revoke hold armed", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=1 whenever=2 vault=not-set-up",
+        &[PAUSE, HMP_DOWN, PAUSE, HMP_DOWN, PAUSE, 0x08],
+    ),
+];
+
+/// Boot 2, every cut: sign in; a read of notes.txt is lent from the record
+/// (the sibling survived); then a read of todo.txt, which opens the picker
+/// (Esc: denied), except after the `new` and `undrained` cuts (the old record
+/// stands on disk: the revoke was never reported), where it is lent from the
+/// record.
+const GRANTS_REVOKE_CRASH2_ASKS: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=password", P1),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", READ_NOTES),
+    step(b"PERMISSION done", READ_TODO),
+    step(
+        b"PERMISSION picker action=read path=/neofs/todo.txt",
+        PICK_CANCEL,
+    ),
+    step(b"PERMISSION answer=deny", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
+const GRANTS_REVOKE_CRASH2_LENDS: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=password", P1),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", READ_NOTES),
+    step(b"PERMISSION done", READ_TODO),
+    step(b"PERMISSION done", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
 /// `login_lock_park` (L2b): Arthur, launched from Home, takes `p`, then
 /// sends a commit whose reply it doesn't receive for 12 s, so the WM is
 /// parked in that send. Super+L, then `x`, both during the park; the lock
@@ -1048,7 +1182,9 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
         | LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO
         | LOGIN_SWITCH_LOCK_SCENARIO
-        | LOGIN_GRANTS_OWED_SCENARIO => {
+        | LOGIN_GRANTS_OWED_SCENARIO
+        | LOGIN_GRANTS_VIEW_SCENARIO
+        | LOGIN_GRANTS_REVOKE_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
         SETTINGS_STORE_SCENARIO => {
@@ -1060,6 +1196,13 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         }
         ARTHUR_PERMISSION_SCENARIO => {
             arthur_permission(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
+        }
+        LOGIN_GRANTS_REVOKE_CRASH_NEW_SCENARIO
+        | LOGIN_GRANTS_REVOKE_CRASH_UNLINKED_SCENARIO
+        | LOGIN_GRANTS_REVOKE_CRASH_RENAMED_SCENARIO
+        | LOGIN_GRANTS_REVOKE_CRASH_UNDRAINED_SCENARIO
+        | LOGIN_GRANTS_REVOKE_CRASH_REVOKED_SCENARIO => {
+            grants_revoke_crash(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
         ARTHUR_CONTAINED_SCENARIO | ARTHUR_CONTAINED_MAILBOX_SCENARIO => {
             arthur_contained(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
@@ -1546,6 +1689,8 @@ fn lock(
     let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
     let grants = scenario.name == LOGIN_GRANTS_OWED_SCENARIO;
+    let view = scenario.name == LOGIN_GRANTS_VIEW_SCENARIO;
+    let revoke = scenario.name == LOGIN_GRANTS_REVOKE_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1571,6 +1716,10 @@ fn lock(
             OPEN_WITH_YIELD
         } else if grants {
             GRANTS_OWED
+        } else if view {
+            GRANTS_VIEW
+        } else if revoke {
+            GRANTS_REVOKE
         } else {
             LOCK_IDLE
         }),
@@ -1596,6 +1745,10 @@ fn lock(
         open_with_yield_checks(scenario, &observed)
     } else if grants {
         grants_owed_checks(scenario, &observed)
+    } else if view {
+        grants_view_checks(scenario, &observed)
+    } else if revoke {
+        grants_revoke_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2534,6 +2687,240 @@ fn grants_owed_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
     {
         return Err(format!(
             "`{}`: the held Super+G was served before the owed reply began",
+            scenario.name
+        ));
+    }
+    Ok(())
+}
+
+fn grants_view_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "DESKTOP arthur line=hi",
+            "GRANTS served view=pending waited=0",
+            "GRANTS view open lent=0 whenever=0 vault=not-set-up",
+            "GRANTS revoke none-selected",
+            "GRANTS view closed by=esc",
+            "DESKTOP arthur line=ok",
+            "GRANTS view open lent=0 whenever=0 vault=not-set-up",
+            "LOCK locked reason=sak",
+            "GRANTS view closed by=lock",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "Super+G must open the view in the WM's focus, Esc give the route back to Arthur, \
+         and the lock close it",
+    )?;
+    let serial = read_serial(observed)?;
+    // The view is the WM's: nothing typed while it was up reached Arthur.
+    let open = serial
+        .find("GRANTS view open")
+        .ok_or_else(|| format!("`{}`: the view never opened", scenario.name))?;
+    let closed = serial[open..]
+        .find("GRANTS view closed by=esc")
+        .map(|at| open + at)
+        .ok_or_else(|| format!("`{}`: the view never closed by Esc", scenario.name))?;
+    if serial[open..closed].contains("DESKTOP arthur keystroke") {
+        return Err(format!(
+            "`{}`: a key typed with the view up reached Arthur",
+            scenario.name
+        ));
+    }
+    Ok(())
+}
+
+fn grants_revoke_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    const READ: &str = "action=read path=/neofs/todo.txt";
+    const WRITE: &str = "action=change path=/neofs/todo.txt";
+    let read = |what: &str| format!("{what} {READ}");
+    let write = |what: &str| format!("{what} {WRITE}");
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            &read("PERMISSION lent from record"),
+            "DESKTOP arthur revoke hold armed",
+            "GRANTS fill rows=3 standing=2 lent=1",
+            "GRANTS view open lent=1 whenever=2 vault=not-set-up",
+            // The write grant, first try: the record write fails (injected);
+            // nothing changes.
+            &write("PERMISSION grant revoke failed reason=record"),
+            "GRANTS revoke result=failed",
+            // Second try: the record loses the write entry, durably, and the
+            // kernel's refusal of the cap (injected) keeps it lent, pending.
+            &write("PERMISSION grant removed from record"),
+            &read("PERMISSION lent revoke failed reason=hand"),
+            &write("PERMISSION grant revoke failed reason=cap"),
+            "GRANTS revoke result=failed",
+            // The read grant: its entry goes, and its cap revoke is refused
+            // too; a second pending entry on the same cap (Janus 735 item 4).
+            &read("PERMISSION grant removed from record"),
+            &read("PERMISSION lent revoke failed reason=hand"),
+            &read("PERMISSION grant revoke failed reason=cap"),
+            "GRANTS revoke result=failed",
+            // The write grant again: the cap goes, and the pending read is
+            // revoked with it, each logged with its own action.
+            &read("PERMISSION lent revoked reason=hand"),
+            &read("PERMISSION grant revoked pending"),
+            &write("PERMISSION grant revoked"),
+            "GRANTS revoke result=revoked",
+            // The read row: nothing is left of it.
+            &read("PERMISSION grant revoke not-found"),
+            "GRANTS revoke result=not-found",
+            "GRANTS view closed by=esc",
+            // EBADF: the revoked cap is no handle any more.
+            "DESKTOP arthur revoke hold read=-9\n",
+            "PERMISSION done outcome=0 revoked=none",
+            &read("PERMISSION picker"),
+            "PERMISSION answer=deny",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+            // NAL1, listed as the boot ends.
+            "ACTIONLOG record kind=5 action=1 detail=0 path=/neofs/todo.txt",
+            // The three refused tries (REFUSED_REVOKE_FAILED), each naming
+            // its grant.
+            "ACTIONLOG record kind=6 action=3 detail=14 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=6 action=3 detail=14 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=6 action=1 detail=14 path=/neofs/todo.txt",
+            // Depak 721 F2: each revoke names its grant, not the read cap.
+            "ACTIONLOG record kind=8 action=1 detail=0 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=8 action=3 detail=0 path=/neofs/todo.txt",
+            // The held cap's Done, as the revoke's (DONE_REVOKED).
+            "ACTIONLOG record kind=7 action=1 detail=4294967293 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=1 action=1 detail=0 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=4 action=1 detail=0 path=/neofs/todo.txt",
+        ],
+        "the owner's revoke in the grants view must remove the grant durably, then take \
+         the cap Arthur holds, say so only when both held, and log each grant revoked",
+    )?;
+    let serial = read_serial(observed)?;
+    if serial.matches("GRANTS revoke result=failed").count() != 3 {
+        return Err(format!(
+            "`{}`: exactly three revokes (one injected record failure, two injected cap refusals) must fail",
+            scenario.name
+        ));
+    }
+    for absent in [
+        "PERMISSION seed failed",
+        "grant revoked unlogged",
+        "FS replace failed",
+    ] {
+        if serial.contains(absent) {
+            return Err(format!("`{}`: serial has `{absent}`", scenario.name));
+        }
+    }
+    Ok(())
+}
+
+/// `login_grants_revoke_crash_*` (Depak 721 F1, Janus 735 item 2): boot 1
+/// stops mid-revoke at the build's step (`at`); boot 2 must find the sibling
+/// grant lent from the record, and todo.txt's revoked grant asked for again,
+/// never lent, unless the cut came before the old record was unlinked (the
+/// revoke was then never reported, and the old record stands).
+fn grants_revoke_crash(
+    scenario: TestScenario,
+    attempt: usize,
+    ovmf: &vm_image::Ovmf,
+    vars: &Path,
+    boot_disk: &Path,
+    data: &Path,
+) -> Result<(), String> {
+    let at = scenario
+        .name
+        .strip_prefix("login_grants_revoke_crash_")
+        .ok_or_else(|| format!("`{}`: no crash step in the name", scenario.name))?;
+    const TODO: &str = "action=read path=/neofs/todo.txt";
+    const NOTES: &str = "action=read path=/neofs/notes.txt";
+    let todo = |what: &str| format!("{what} {TODO}");
+    let notes = |what: &str| format!("{what} {NOTES}");
+    let first = boot(
+        scenario,
+        attempt,
+        "boot1",
+        ovmf,
+        vars,
+        boot_disk,
+        data,
+        Some(GRANTS_REVOKE_CRASH1),
+    )?;
+    let seam = format!("PERMISSION revoke crash seam after={at}");
+    require_serial_sequence(
+        scenario,
+        &first,
+        &[
+            "NEOFS writeback held (revoke crash leg)",
+            "LOGIN session started view=home",
+            &todo("PERMISSION lent from record"),
+            "DESKTOP arthur revoke hold armed",
+            "GRANTS view open lent=1 whenever=2 vault=not-set-up",
+            &seam,
+        ],
+        "boot 1 must stop at the build's step of the revoke",
+    )?;
+    let serial = read_serial(&first)?;
+    if serial.contains("GRANTS revoke result=") {
+        return Err(format!(
+            "`{}` boot 1: the revoke answered before the crash seam",
+            scenario.name
+        ));
+    }
+    // With write-back held, a cut before the post-rename drain leaves the old
+    // record (and `.new`): the revoke was never reported, so it lends. Every
+    // later cut, and the drained unlink, must ask.
+    let asks = !matches!(at, "new" | "undrained");
+    let second = boot(
+        scenario,
+        attempt,
+        "boot2",
+        ovmf,
+        vars,
+        boot_disk,
+        data,
+        Some(if asks {
+            GRANTS_REVOKE_CRASH2_ASKS
+        } else {
+            GRANTS_REVOKE_CRASH2_LENDS
+        }),
+    )?;
+    let mut want: Vec<String> = vec!["LOGIN signed in".into()];
+    if at == "unlinked" {
+        want.push(
+            "PERMISSION record replace finished path=/neofs/.system/arthur-grants.json".into(),
+        );
+    }
+    want.push("DESKTOP arthur line=hi".into());
+    // The sibling grant survives every cut.
+    want.push(notes("PERMISSION lent from record"));
+    if asks {
+        want.push(todo("PERMISSION picker"));
+        want.push("PERMISSION answer=deny".into());
+    } else {
+        want.push(todo("PERMISSION lent from record"));
+    }
+    want.push("LOCK unlocked failures=0".into());
+    want.push("LOCK boot test done".into());
+    let want: Vec<&str> = want.iter().map(String::as_str).collect();
+    require_serial_sequence(
+        scenario,
+        &second,
+        &want,
+        "after a crash mid-revoke, the next boot must keep the sibling grant and never lend \
+         from a revoke that had passed the old record's unlink",
+    )?;
+    let serial = read_serial(&second)?;
+    if asks && serial.contains(&todo("PERMISSION lent from record")) {
+        return Err(format!(
+            "`{}` boot 2: the revoked grant was lent from the record after the crash",
+            scenario.name
+        ));
+    }
+    if serial.contains(&notes("PERMISSION picker")) {
+        return Err(format!(
+            "`{}` boot 2: the sibling grant was lost in the crash",
             scenario.name
         ));
     }
