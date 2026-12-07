@@ -58,6 +58,10 @@ pub mod quiesce;
 /// (the kill-switch); `usb-host` turns it on.
 #[cfg(feature = "usb-host")]
 pub mod usb;
+/// OT-132 §4.1: taking a withheld USB host controller from firmware in
+/// config space (pure, host-tested).
+#[cfg(feature = "vtd")]
+pub mod usb_firmware_logic;
 /// OT-132 §6 as one table: state x driver class -> action and printed line.
 #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
 pub mod vtd_policy_logic;

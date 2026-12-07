@@ -840,7 +840,7 @@ extern "C" fn _kernel_start() -> ! {
             drivers::iommu::set_framebuffer(start, start + fb.pitch * fb.height);
         }
         drivers::iommu::init();
-        drivers::iommu::block_withheld_ehci();
+        drivers::iommu::withheld_after_init();
     }
 
     // Real AHCI/NVMe controllers can raise MSI/MSI-X as soon as the block

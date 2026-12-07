@@ -132,7 +132,7 @@ pub fn quiesce_all() {
             }
             Kind::Ehci => {
                 crate::serial_println!(
-                    "[ kernel ] quiesce: ehci {:02x}:{:02x}.{} withheld while VT-d is enabled (bus mastering cleared by withhold_ehci)",
+                    "[ kernel ] quiesce: ehci {:02x}:{:02x}.{} not quiesced here: withheld (taken from firmware and bus mastering cleared by withhold_ehci)",
                     bdf.0,
                     bdf.1,
                     bdf.2

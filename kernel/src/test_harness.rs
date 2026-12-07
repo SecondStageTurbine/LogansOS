@@ -51505,16 +51505,22 @@ fn run_usb_ehci_iommu() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
-/// Design §4.1 (relay 760 F6): on a boot where VT-d is being enabled, EHCI
-/// and its UHCI/OHCI companions are never driven. Each cell's seam leaves
-/// their bus mastering on; every one must have been withheld with bus
-/// mastering read back 0 before VT-d's first write, still read 0, and (where
-/// translation is on) sit in the blocked domain; the EHCI driver binds
-/// nothing.
-/// - `usb_ehci_vtd`: ich9's EHCI and three UHCI companions, a stick on it.
+/// Design §4.1 (relays 760/788 F6): on a boot where VT-d is attempted, EHCI
+/// and its UHCI/OHCI companions are taken from firmware in config space and
+/// get bus mastering cleared before VT-d's first write. Each cell's seam
+/// leaves their bus mastering on; every one must have been withheld with bus
+/// mastering read back 0 before VT-d's first write, its take complete (QEMU's
+/// EHCI has a legacy capability firmware doesn't own; its UHCIs' LEGSUP
+/// enables read back 0), still read 0, and (where translation is on) sit in
+/// the blocked domain. The EHCI driver binds nothing, except on a boot that
+/// ended without translation, where each EHCI is released to it.
+/// - `usb_ehci_vtd`: ich9's EHCI and three UHCI companions, a stick on it;
+///   firmware (the seam) sets bus mastering on 1d.2 again after the first
+///   read: it must be reported UNCONTAINED, not withheld.
 /// - `usb_ehci_vtd_five`: five EHCIs (one past the driver's cap).
-/// - `usb_ehci_vtd_fallback`: VT-d attempted but not driven (NotDriven):
-///   still never driven, no domain claimed.
+/// - `usb_ehci_vtd_fallback`: VT-d attempted but not driven (NotDriven): the
+///   EHCI is released to its driver (bound 1), the UHCIs stay withheld, no
+///   domain claimed; the seam sets bus mastering on 1d.1 again: UNCONTAINED.
 /// - `vtd_ehci_no_driver`: an EHCI on a kernel without the EHCI driver.
 #[cfg(any(
     feature = "neo-test-usb-ehci-vtd",
@@ -51523,16 +51529,26 @@ fn run_usb_ehci_iommu() -> ! {
     feature = "neo-test-vtd-ehci-no-driver"
 ))]
 fn run_ehci_withheld() -> ! {
+    use crate::drivers::usb_firmware_logic::{Kind, Verdict, verdict};
     use crate::drivers::{iommu, pci};
     let fallback = cfg!(feature = "neo-test-usb-ehci-vtd-fallback");
     // ich9's EHCI and three UHCI companions (usb_ehci_vtd, the fallback),
     // five plain EHCIs, or one.
-    let want = if cfg!(feature = "neo-test-usb-ehci-vtd") || fallback {
+    let ich9 = cfg!(feature = "neo-test-usb-ehci-vtd") || fallback;
+    let want = if ich9 {
         4
     } else if cfg!(feature = "neo-test-usb-ehci-vtd-five") {
         5
     } else {
         1
+    };
+    // The function the seam turned back on (iommu::withheld_after_init).
+    let reenabled = if !ich9 {
+        None
+    } else if fallback {
+        Some((0u8, 0x1du8, 1u8))
+    } else {
+        Some((0, 0x1d, 2))
     };
     let list = iommu::withheld_list();
     let functions: alloc::vec::Vec<_> = pci::enumerate_all()
@@ -51542,23 +51558,39 @@ fn run_ehci_withheld() -> ! {
         })
         .collect();
     let mut ok = list.len() == want && functions.len() == want;
-    for ((b, d, f), off, before) in &list {
-        let dev = functions.iter().find(|x| x.bdf() == (*b, *d, *f));
+    let mut released = 0usize;
+    for w in &list {
+        let (b, d, f) = w.bdf;
+        let dev = functions.iter().find(|x| x.bdf() == w.bdf);
         let bme = dev.is_some_and(|x| pci::command(*x) & 0x4 != 0);
-        let sid = ((*b as u16) << 8) | ((*d as u16) << 3) | *f as u16;
+        let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
         let domain = iommu::context_domain(sid);
-        let want_domain = if fallback { None } else { Some(4) };
+        let v = verdict(*w, bme, fallback || domain == Some(4));
         serial_println!(
-            "USB_EHCI_WITHHELD {:02x}:{:02x}.{} off_before_vtd={} before={} bme_now={} domain={:?}",
+            "USB_EHCI_WITHHELD {:02x}:{:02x}.{} {} take={:?} off_before_vtd={} before={} bme_now={} domain={:?} released={} verdict={}",
             b,
             d,
             f,
-            off,
-            before,
+            w.kind.name(),
+            w.take,
+            w.off_early,
+            w.before_vtd,
             bme,
-            domain
+            domain,
+            w.released,
+            v.name()
         );
-        ok &= *off && *before && !bme && domain == want_domain;
+        ok &= w.off_early && w.before_vtd && w.take.taken();
+        if fallback && w.kind == Kind::Ehci {
+            // Released to its driver: E1's path, arena-only, no domain.
+            released += 1;
+            ok &= w.released && domain.is_none() && v == Verdict::Released;
+        } else if Some(w.bdf) == reenabled {
+            ok &= !w.released && bme && v == Verdict::Uncontained;
+        } else {
+            let want_domain = if fallback { None } else { Some(4) };
+            ok &= !w.released && !bme && domain == want_domain && v == Verdict::Contained;
+        }
     }
     #[cfg(feature = "usb-ehci")]
     let bound = crate::drivers::usb::ehci::controllers();
@@ -51575,20 +51607,22 @@ fn run_ehci_withheld() -> ! {
         }
     };
     serial_println!(
-        "USB_EHCI_WITHHELD functions={} withheld={} bound={} state={} fallback={}",
+        "USB_EHCI_WITHHELD functions={} withheld={} bound={} released={} state={} fallback={}",
         functions.len(),
         list.len(),
         bound,
+        released,
         state,
         fallback
     );
-    if !ok || bound != 0 || iommu::ehci_withheld() != true {
+    let want_bound = if fallback { 1 } else { 0 };
+    if !ok || bound != want_bound || iommu::ehci_withheld() == fallback {
         fail("reason=ehci_not_withheld");
     }
     if fallback && iommu::enabled() {
         fail("reason=ehci_fallback_translation_on");
     }
-    pass("usb_ehci_withheld=ok bme=0 never_driven");
+    pass("usb_ehci_withheld=ok taken bme=0 reenable=UNCONTAINED");
 }
 
 /// OT-123: the machine-wide device-isolation state, decided once at boot from

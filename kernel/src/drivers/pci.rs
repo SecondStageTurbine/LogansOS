@@ -937,7 +937,8 @@ pub fn write_power_management_csr(dev: Device, value: u16) {
 #[cfg(any(
     feature = "rtl8125",
     feature = "audio-hda",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_read16(dev: Device, offset: u8) -> u16 {
     config_read_u16(dev.bus, dev.device, dev.function, offset)
@@ -950,24 +951,18 @@ pub fn config_read16(dev: Device, offset: u8) -> u16 {
     feature = "rtl8125",
     feature = "i2c-hid-touchpad",
     feature = "audio-hda",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_write16(dev: Device, offset: u8, value: u16) {
     config_write_u16(dev.bus, dev.device, dev.function, offset, value)
 }
 
-/// Raw config access by bus, device and function, for EHCI's deferred path
-/// (trap E11): it clears bus mastering on companion functions it never claims
-/// (E13) and walks a DMAR scope's bridges (E12).
-#[cfg(all(feature = "usb-ehci", feature = "vtd"))]
+/// Raw config access by bus, device and function: OT-132's second read of a
+/// withheld USB controller's COMMAND (design §4.1).
+#[cfg(feature = "vtd")]
 pub fn config_read16_bdf(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
     config_read_u16(bus, device, function, offset)
-}
-
-/// See [`config_read16_bdf`].
-#[cfg(all(feature = "usb-ehci", feature = "vtd"))]
-pub fn config_write16_bdf(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
-    config_write_u16(bus, device, function, offset, value)
 }
 
 /// See [`config_read16_bdf`]. Also OT-132's RMRR preflight (bridge buses
@@ -990,7 +985,8 @@ pub fn capability(dev: Device, cap_id: u8) -> Option<u8> {
     feature = "i2c-hid-touchpad",
     feature = "neo-test-audio-hda-off",
     feature = "usb-ehci",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_read32(dev: Device, offset: u8) -> u32 {
     config_read_u32(dev.bus, dev.device, dev.function, offset)
@@ -1001,7 +997,8 @@ pub fn config_read32(dev: Device, offset: u8) -> u32 {
 #[cfg(any(
     feature = "i2c-hid-touchpad",
     feature = "usb-ehci",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_write32(dev: Device, offset: u8, value: u32) {
     config_write_u32(dev.bus, dev.device, dev.function, offset, value)
@@ -1348,6 +1345,27 @@ fn config_write_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
     unsafe {
         let mut address_port = Port::<u32>::new(CONFIG_ADDRESS);
         let mut data_port = Port::<u32>::new(CONFIG_DATA);
+        address_port.write(address);
+        data_port.write(value);
+    }
+}
+
+/// Write one byte of `dev`'s config space and nothing else (OT-132 §4.1,
+/// relay 788 F6): EHCI's HC OS Owned Semaphore is byte 3 of USBLEGSUP, and a
+/// dword write there would also write back the HC BIOS Owned Semaphore in
+/// byte 2.
+#[cfg(feature = "vtd")]
+pub fn config_write8(dev: Device, offset: u8, value: u8) {
+    let address = 0x8000_0000u32
+        | ((dev.bus as u32) << 16)
+        | ((dev.device as u32) << 11)
+        | ((dev.function as u32) << 8)
+        | ((offset as u32) & 0xfc);
+    // SAFETY: as `config_write_u32`: boot-time configuration access before
+    // concurrent PCI users exist. The byte lane is CONFIG_DATA + (offset & 3).
+    unsafe {
+        let mut address_port = Port::<u32>::new(CONFIG_ADDRESS);
+        let mut data_port = Port::<u8>::new(CONFIG_DATA + (offset & 0x3) as u16);
         address_port.write(address);
         data_port.write(value);
     }

@@ -40,6 +40,11 @@ mod policy {
         ),
         // Relay 760 F6: EHCI/UHCI/OHCI on a boot where VT-d is enabled.
         (Class::UsbWithheld, [Blocked, BmeOff, BmeOff]),
+        // Relay 788 F6: a withheld controller firmware may still own.
+        (
+            Class::UsbFirmwareKept,
+            [FirmwareKept, FirmwareKept, FirmwareKept],
+        ),
         (Class::Usb4, [AsFirmware, AsFirmware, AsFirmware]),
         (Class::Rtl8125 { opt_in: false }, [Fence, Refuse, Refuse]),
         (Class::Rtl8125 { opt_in: true }, [Fence, ArenaOnly, Refuse]),
@@ -185,6 +190,7 @@ mod policy {
             driver_built,
             quiesce_failed: false,
             withheld: false,
+            firmware_kept: false,
             seen,
             bme,
         }
@@ -275,11 +281,272 @@ mod policy {
             census_policy(Isolation::NotDriven, ehci_on),
             Some(Uncontained)
         );
+        // Relay 788 F6: a withheld controller whose take from firmware
+        // didn't complete is never counted as contained, even blocked; with
+        // its bit back on, UNCONTAINED.
+        let kept = Observed {
+            firmware_kept: true,
+            ..ehci
+        };
+        assert_eq!(census_policy(r, kept), Some(FirmwareKept));
+        assert!(FirmwareKept.sweeps() && !FirmwareKept.grants_bus_mastering());
+        assert!(FirmwareKept.line().contains("not counted as contained"));
+        let kept_on = Observed { bme: true, ..kept };
+        assert_eq!(census_policy(r, kept_on), Some(Uncontained));
+        // `firmware_kept` alone (not withheld) changes nothing.
+        let not_withheld = Observed {
+            withheld: false,
+            ..kept
+        };
+        assert_eq!(census_policy(r, not_withheld), Some(Blocked));
         // No IOMMU we drive: storage physical, USB arena-only.
         let storage = seen(Some(Class::Storage), true, Seen::Untranslated, true);
         assert_eq!(census_policy(Isolation::NotDriven, storage), Some(Physical));
         let arena = seen(Some(Class::UsbBound), true, Seen::Untranslated, true);
         assert_eq!(census_policy(Isolation::NoIommu, arena), Some(ArenaOnly));
+    }
+}
+
+/// OT-132 §4.1 (relay 788 F6): the config-space take from firmware.
+#[cfg(all(test, feature = "vtd"))]
+#[path = "../../../kernel/src/drivers/usb_firmware_logic.rs"]
+mod usb_firmware_logic;
+
+#[cfg(all(test, feature = "vtd"))]
+mod firmware_take {
+    use super::usb_firmware_logic::*;
+
+    /// 256 bytes of config space, a log of every write, and firmware that
+    /// releases the BIOS semaphore after `release_after` reads of it (never,
+    /// if `None`) and SMI enables that stay set if `smi_stuck`.
+    struct Fake {
+        space: [u8; 256],
+        writes: Vec<(u8, u8, u32)>,
+        release_after: Option<u32>,
+        reads_of_legsup: u32,
+        legsup: u8,
+        smi_stuck: bool,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Fake {
+                space: [0; 256],
+                writes: Vec::new(),
+                release_after: Some(2),
+                reads_of_legsup: 0,
+                legsup: 0,
+                smi_stuck: false,
+            }
+        }
+        fn put32(&mut self, o: u8, v: u32) {
+            self.space[o as usize..o as usize + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn get32(&self, o: u8) -> u32 {
+            u32::from_le_bytes(self.space[o as usize..o as usize + 4].try_into().unwrap())
+        }
+    }
+
+    impl ConfigRegs for Fake {
+        fn read16(&mut self, o: u8) -> u16 {
+            u16::from_le_bytes([self.space[o as usize], self.space[o as usize + 1]])
+        }
+        fn write16(&mut self, o: u8, v: u16) {
+            self.writes.push((o, 2, v as u32));
+            // UHCI LEGSUP: the status bits clear on 1, the enables take the
+            // value (unless stuck).
+            let old = self.read16(o);
+            let mut new = (old & !(v & UHCI_LEGSUP_RWC)) & UHCI_LEGSUP_RWC;
+            new |= v & !UHCI_LEGSUP_RWC;
+            if self.smi_stuck {
+                new |= old & UHCI_LEGSUP_ENABLES;
+            }
+            self.space[o as usize..o as usize + 2].copy_from_slice(&new.to_le_bytes());
+        }
+        fn read32(&mut self, o: u8) -> u32 {
+            if o == self.legsup && self.legsup != 0 {
+                self.reads_of_legsup += 1;
+                let os = self.space[o as usize + 3] & 1 != 0;
+                if os && self.release_after.is_some_and(|n| self.reads_of_legsup > n) {
+                    self.space[o as usize + 2] &= !1;
+                }
+            }
+            self.get32(o)
+        }
+        fn write32(&mut self, o: u8, v: u32) {
+            self.writes.push((o, 4, v));
+            if o == self.legsup + LEGCTLSTS_OFFSET && self.smi_stuck {
+                let keep = self.get32(o) & LEGCTLSTS_ENABLES;
+                self.put32(o, (v & !LEGCTLSTS_CHANGE_RWC) | keep);
+            } else {
+                self.put32(o, v & !LEGCTLSTS_CHANGE_RWC);
+            }
+        }
+        fn write8(&mut self, o: u8, v: u8) {
+            self.writes.push((o, 1, v as u32));
+            self.space[o as usize] = v;
+        }
+        fn wait_until(&mut self, _ms: u64, done: &mut dyn FnMut(&mut Self) -> bool) -> bool {
+            for _ in 0..8 {
+                if done(self) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// An EHCI with one capability before the legacy one: EECP 0x60 (id
+    /// 0x0a, next 0x68), USBLEGSUP at 0x68 with the BIOS semaphore set and
+    /// SMI enables 0x003f in USBLEGCTLSTS.
+    fn ehci() -> Fake {
+        let mut f = Fake::new();
+        f.put32(0x60, 0x0000_680a);
+        f.put32(0x68, 0x0001_0001);
+        f.put32(0x6c, 0x0000_003f);
+        f.legsup = 0x68;
+        f
+    }
+
+    #[test]
+    fn ehci_handoff_writes_only_the_os_byte_and_clears_the_smis() {
+        let mut f = ehci();
+        let t = take_ehci(&mut f, 0x60);
+        assert_eq!(
+            t,
+            Take::Ehci {
+                at: 0x68,
+                bios_before: true,
+                released: true,
+                smi_off: true
+            }
+        );
+        assert!(t.taken());
+        // The semaphore request is one byte at USBLEGSUP + 3, nothing wider
+        // touches USBLEGSUP itself; the only dword write is USBLEGCTLSTS.
+        assert_eq!(f.writes[0], (0x6b, 1, 1));
+        assert!(f.writes.iter().all(|&(o, w, _)| !(o == 0x68 && w != 1)));
+        assert_eq!(f.writes[1], (0x6c, 4, 0xe000_0000));
+        assert_eq!(f.writes.len(), 2);
+        assert_eq!(f.get32(0x68), 0x0100_0001);
+    }
+
+    #[test]
+    fn ehci_firmware_that_keeps_it_is_reported_not_overridden() {
+        let mut f = ehci();
+        f.release_after = None;
+        let t = take_ehci(&mut f, 0x60);
+        assert!(matches!(
+            t,
+            Take::Ehci {
+                released: false,
+                smi_off: true,
+                ..
+            }
+        ));
+        assert!(!t.taken());
+        // The BIOS semaphore is never written: still set.
+        assert_eq!(f.get32(0x68) & LEGSUP_BIOS_OWNED, LEGSUP_BIOS_OWNED);
+        assert!(t.line().contains("KEPT"));
+    }
+
+    #[test]
+    fn ehci_smi_enables_that_stay_on_are_not_taken() {
+        let mut f = ehci();
+        f.smi_stuck = true;
+        let t = take_ehci(&mut f, 0x60);
+        assert!(matches!(
+            t,
+            Take::Ehci {
+                released: true,
+                smi_off: false,
+                ..
+            }
+        ));
+        assert!(!t.taken());
+        assert!(t.line().contains("STILL-ON"));
+    }
+
+    #[test]
+    fn ehci_chain_without_legacy_or_malformed() {
+        let mut f = Fake::new();
+        f.put32(0x60, 0x0000_000a);
+        assert_eq!(take_ehci(&mut f, 0x60), Take::EhciNoLegacy);
+        assert!(Take::EhciNoLegacy.taken());
+        assert_eq!(take_ehci(&mut f, 0), Take::EhciNoLegacy);
+        // A pointer back to itself, and one below 0x40: nothing written.
+        let mut g = Fake::new();
+        g.put32(0x60, 0x0000_600a);
+        assert_eq!(take_ehci(&mut g, 0x60), Take::EhciUnknown);
+        assert_eq!(take_ehci(&mut g, 0x20), Take::EhciUnknown);
+        assert!(g.writes.is_empty());
+        assert!(!Take::EhciUnknown.taken());
+    }
+
+    #[test]
+    fn uhci_legsup_enables_cleared_and_read_back() {
+        let mut f = Fake::new();
+        // PIRQ enable, the USB SMI enable and all four trap enables, and a
+        // trap status bit pending.
+        f.space[0xc0..0xc2].copy_from_slice(&(0x201fu16 | 0x0100).to_le_bytes());
+        let t = take_uhci(&mut f);
+        assert_eq!(t, Take::Uhci { smi_off: true });
+        assert_eq!(f.writes, vec![(0xc0, 2, 0x8f00)]);
+        assert_eq!(f.read16(0xc0) & (UHCI_LEGSUP_ENABLES | UHCI_LEGSUP_RWC), 0);
+        let mut g = Fake::new();
+        g.smi_stuck = true;
+        g.space[0xc0..0xc2].copy_from_slice(&0x0010u16.to_le_bytes());
+        assert_eq!(take_uhci(&mut g), Take::Uhci { smi_off: false });
+    }
+
+    #[test]
+    fn ohci_is_never_taken_in_config_space() {
+        assert!(!Take::Ohci.taken());
+        assert!(Take::Ohci.line().contains("not in config space"));
+        assert_eq!(Kind::from_prog_if(0x10), Some(Kind::Ohci));
+        assert_eq!(Kind::from_prog_if(0x30), None);
+        assert_eq!(Kind::from_prog_if(0x40), None);
+    }
+
+    #[test]
+    fn the_verdict_counts_only_what_holds() {
+        let w = Withheld {
+            bdf: (0, 0x1d, 7),
+            kind: Kind::Ehci,
+            take: Take::EhciNoLegacy,
+            off_early: true,
+            before_vtd: true,
+            released: false,
+        };
+        assert_eq!(verdict(w, false, true), Verdict::Contained);
+        // The second read finds bus mastering back on.
+        assert_eq!(verdict(w, true, true), Verdict::Uncontained);
+        // The first clear didn't hold.
+        let stuck = Withheld {
+            off_early: false,
+            ..w
+        };
+        assert_eq!(verdict(stuck, false, true), Verdict::Uncontained);
+        // Not in the blocked domain on a translating boot.
+        assert_eq!(verdict(w, false, false), Verdict::FirmwareKept);
+        // Firmware kept it.
+        let ohci = Withheld {
+            kind: Kind::Ohci,
+            take: Take::Ohci,
+            ..w
+        };
+        assert_eq!(verdict(ohci, false, true), Verdict::FirmwareKept);
+        let released = Withheld {
+            released: true,
+            ..w
+        };
+        assert_eq!(verdict(released, true, false), Verdict::Released);
+        assert_eq!(Verdict::Uncontained.name(), "UNCONTAINED");
+        assert_eq!(Verdict::FirmwareKept.name(), "not counted as contained");
+        assert_eq!(
+            [Kind::Uhci.name(), Kind::Ohci.name(), Kind::Ehci.name()],
+            ["uhci", "ohci", "ehci"]
+        );
     }
 }
 
