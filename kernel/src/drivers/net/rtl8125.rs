@@ -886,7 +886,7 @@ fn pci_prepare(dev: Device) {
     ) {
         let pmcsr = pci::config_read16(dev, pm + 4);
         if pmcsr & 0x3 != 0 {
-            pci::config_write16(dev, pm + 4, pmcsr & !0x3);
+            pci::write_power_management_csr(dev, pmcsr & !0x3);
             udelay(D0_SETTLE_US);
         }
     }

@@ -2,7 +2,8 @@
 //! Host KATs for `kernel/src/drivers/pci_cap_logic.rs`: the capability walk and
 //! the extent checks that keep every `cap + N` inside the 256-byte
 //! configuration space (relay 745's finding), and the 16-bit configuration
-//! write that must not echo a write-one-to-clear neighbour (relay 747 item 1a).
+//! write that must not echo a write-one-to-clear neighbour (relay 747 item 1a),
+//! and the PMCSR write that must not clear its own PME_Status.
 //!
 //! The real module is mounted through `#[path]`, so these tests exercise the
 //! exact code the kernel runs, against an in-memory configuration space. The
@@ -650,5 +651,29 @@ mod tests {
         assert_eq!(MSI_ENABLE, 0x0001);
         assert_eq!(MSIX_ENABLE, 0x8000);
         assert_eq!(MSIX_FUNCTION_MASK, 0x4000);
+    }
+
+    #[test]
+    fn a_pmcsr_write_back_keeps_pme_status() {
+        // A function in D3hot with a wake pending: PME_En (bit 8) and
+        // PME_Status (bit 15, W1C) set. Every caller writes back what it read
+        // with the power state cleared (rtl8125, the touchpad, xHCI).
+        let read: u16 = 0x8103;
+        let mut pmcsr = read;
+        let w1c = |reg: &mut u16, v: u16| {
+            *reg = (*reg & PMCSR_PME_STATUS & !v) | (v & !PMCSR_PME_STATUS);
+        };
+        // The defect: writing back the read value clears the pending wake.
+        w1c(&mut pmcsr, read & !0x3);
+        assert_eq!(pmcsr, 0x0100, "the plain write-back cleared it");
+        // The fix: the helper sends PME_Status as 0.
+        let mut pmcsr = read;
+        w1c(&mut pmcsr, pmcsr_write_value(read & !0x3));
+        assert_eq!(pmcsr, 0x8100, "D0, PME_En kept, the wake still pending");
+        // Every other bit passes through unchanged.
+        for v in [0x0000u16, 0x0003, 0x0108, 0x7fff, 0xffff] {
+            assert_eq!(pmcsr_write_value(v), v & 0x7fff);
+        }
+        assert_eq!(PMCSR_PME_STATUS, 0x8000); // PCI PM 1.2 §3.2.4
     }
 }

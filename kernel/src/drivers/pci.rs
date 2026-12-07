@@ -914,7 +914,8 @@ unsafe fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
 #[cfg(any(
     feature = "xhci-silicon",
     feature = "i2c-hid-touchpad",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "rtl8125"
 ))]
 const PCI_CAP_ID_PM: u8 = 0x01;
 
@@ -937,11 +938,23 @@ pub fn has_capability(dev: Device, cap_id: u8) -> bool {
     find_capability(dev, cap_id, extent::HEADER_AND_CONTROL).is_some()
 }
 
-/// Write the function's PMCSR (no-op without a PM capability).
-#[cfg(any(feature = "xhci-silicon", feature = "i2c-hid-touchpad"))]
+/// Write the function's PMCSR (no-op without a PM capability). PME_Status
+/// is always written 0 ([`cap_logic::pmcsr_write_value`]), so a caller
+/// writing back what it read can't clear a pending wake.
+#[cfg(any(
+    feature = "xhci-silicon",
+    feature = "i2c-hid-touchpad",
+    feature = "rtl8125"
+))]
 pub fn write_power_management_csr(dev: Device, value: u16) {
     if let Some(cap) = find_capability(dev, PCI_CAP_ID_PM, extent::PM_PMCSR) {
-        config_write_u16(dev.bus, dev.device, dev.function, cap + 4, value);
+        config_write_u16(
+            dev.bus,
+            dev.device,
+            dev.function,
+            cap + 4,
+            cap_logic::pmcsr_write_value(value),
+        );
     }
 }
 
