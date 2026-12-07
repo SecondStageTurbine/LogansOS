@@ -417,6 +417,9 @@ login-attempts-per-boot-control = ["login-backoff-test"]
 lock-spawn-test = ["lock-boot-test"]
 # `lock_idle`: the idle time is 6 s instead of 10 min.
 lock-idle-test = ["lock-boot-test"]
+# Test only (`login_lock_no_pointer`, park audit H6): the pointer claim fails
+# (as after a WM restart), and Super+L must still wake the parked WM.
+lock-no-pointer-test = ["lock-boot-test"]
 # `lock_stall` (AAG F3): Arthur stalls in its handshake; Super+L must lock.
 lock-stall-test = ["lock-boot-test"]
 # `lock_park` (L2b): Arthur never receives the WM's reply; Super+L must lock.

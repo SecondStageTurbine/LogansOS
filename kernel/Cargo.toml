@@ -1296,6 +1296,8 @@ neo-test-login-cut = ["neo-test-login"]
 neo-test-lock-session = ["neo-test-login", "sak-lock-route"]
 # The idle lock (6 s idle in the boot test's WM).
 neo-test-lock-idle = ["neo-test-login", "sak-lock-route"]
+# Park audit H6: the pointer claim fails; Super+L must wake the parked WM.
+neo-test-lock-no-pointer = ["neo-test-login", "sak-lock-route"]
 # Arthur stalls in its handshake; Super+L still locks (AAG F3).
 neo-test-lock-stall = ["neo-test-login", "sak-lock-route"]
 # Arthur never receives the WM's reply, so the WM parks in its send; Super+L

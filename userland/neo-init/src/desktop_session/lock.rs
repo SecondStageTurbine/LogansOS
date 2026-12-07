@@ -388,6 +388,14 @@ fn lock_input(reason: &[u8], idle_ns: u64) -> Result<(), i32> {
         .n(idle_ns / 1_000_000)
         .s(b"\n")
         .emit();
+    // Test only (`lock-no-pointer-test`, park audit H6): when, for the gap
+    // from the key typed before Super+L.
+    #[cfg(feature = "lock-no-pointer-test")]
+    Line::new()
+        .s(b"LOCK locked at_ms=")
+        .n(super::monotonic_ns() / 1_000_000)
+        .s(b"\n")
+        .emit();
     Ok(())
 }
 
@@ -741,6 +749,7 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-no-pointer-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test",
         feature = "arthur-actions-test",
@@ -774,6 +783,7 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-no-pointer-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test"
     ))]
