@@ -138,6 +138,7 @@ mod tests {
         assert_eq!(Unsupported::RmrrAboveIdentity.name(), "rmrr-above-identity");
         assert_eq!(Unsupported::Segment.name(), "segment");
         assert_eq!(Unsupported::FbAboveIdentity.name(), "fb-above-identity");
+        assert_eq!(Unsupported::TooManyUnits.name(), "too-many-units");
     }
 
     const OFF: UnitReadback = UnitReadback {

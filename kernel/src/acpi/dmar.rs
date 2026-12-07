@@ -46,7 +46,7 @@ pub struct DmarInfo {
     /// Each DRHD structure's bytes, header included, index-parallel with
     /// `drhd_bases`: the audio admission check reads its segment and device
     /// scopes.
-    #[cfg(feature = "audio-hda")]
+    #[cfg(any(feature = "audio-hda", feature = "vtd"))]
     pub drhd_structs: Vec<Vec<u8>>,
     /// Each RMRR structure's bytes, header included, so the audio admission
     /// check can read its device scopes.
@@ -75,7 +75,7 @@ impl DmarInfo {
         let mut drhd_bases = Vec::new();
         let mut drhd_include_all = Vec::new();
         let mut rmrrs = Vec::new();
-        #[cfg(feature = "audio-hda")]
+        #[cfg(any(feature = "audio-hda", feature = "vtd"))]
         let mut drhd_structs = Vec::new();
         #[cfg(feature = "audio-hda")]
         let mut rmrr_structs = Vec::new();
@@ -90,7 +90,7 @@ impl DmarInfo {
                     if let Some(base) = drhd_register_base(&s) {
                         drhd_bases.push(base);
                         drhd_include_all.push(drhd_include_pci_all(&s).unwrap_or(false));
-                        #[cfg(feature = "audio-hda")]
+                        #[cfg(any(feature = "audio-hda", feature = "vtd"))]
                         drhd_structs.push(s.bytes.to_vec());
                     }
                 }
@@ -129,7 +129,7 @@ impl DmarInfo {
             drhd_bases,
             drhd_include_all,
             rmrrs,
-            #[cfg(feature = "audio-hda")]
+            #[cfg(any(feature = "audio-hda", feature = "vtd"))]
             drhd_structs,
             #[cfg(feature = "audio-hda")]
             rmrr_structs,

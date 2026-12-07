@@ -140,6 +140,11 @@ struct VtdState {
     graphics_sids: Vec<u16>,
     /// OT-132 §4.1: the blocked domain, built on first use.
     blocked: Option<Domain>,
+    /// Relay 706 F4: functions no translating unit is proven to cover (no
+    /// DRHD scope names them and no INCLUDE_PCI_ALL unit on segment 0, or a
+    /// scope list that couldn't be resolved). A re-point for one refuses:
+    /// writing its context entry proves nothing if no unit walks it.
+    uncovered: Vec<u16>,
     /// OT-132 §4.3: requesters whose re-point failed with a cleanup round
     /// that didn't complete. Bus mastering is never granted to them again.
     unconfirmed: Vec<u16>,
@@ -157,8 +162,37 @@ fn alloc_zeroed_frame() -> Option<u64> {
     unsafe {
         let virt = mm::phys_to_virt(PhysAddr::new(phys));
         core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 4096);
+        // Relay 706 F5: when some unit's walks don't snoop the CPU caches,
+        // the zeros are written back to RAM, every line, before any pointer
+        // to this frame is published: a slot never written later must not
+        // leave a stale entry for a non-coherent walk to find.
+        if FLUSH_NEW_FRAMES.load(Ordering::Acquire) {
+            let base = virt.as_u64();
+            for line in (0..4096u64).step_by(64) {
+                core::arch::x86_64::_mm_clflush((base + line) as *const u8);
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            FRAMES_FLUSHED.fetch_add(1, Ordering::Relaxed);
+        }
     }
+    FRAMES_ZEROED.fetch_add(1, Ordering::Relaxed);
     Some(phys)
+}
+
+/// Set by `init` once the units are known: some unit's walks don't snoop.
+static FLUSH_NEW_FRAMES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Table frames zeroed, and those flushed whole (gate read-back, F5).
+static FRAMES_ZEROED: AtomicU64 = AtomicU64::new(0);
+static FRAMES_FLUSHED: AtomicU64 = AtomicU64::new(0);
+
+/// `(zeroed, flushed)` table frames since boot (gate read-back).
+#[cfg(feature = "neo-test")]
+pub fn frame_flush_counts() -> (u64, u64) {
+    (
+        FRAMES_ZEROED.load(Ordering::Relaxed),
+        FRAMES_FLUSHED.load(Ordering::Relaxed),
+    )
 }
 
 /// Write a 64-bit table slot (`index` in u64 units) and, on a non-coherent
@@ -482,8 +516,38 @@ pub static INJECT_KIND: core::sync::atomic::AtomicU8 = core::sync::atomic::Atomi
 
 /// One invalidation round (context cache, then IOTLB) on every unit, each
 /// checked. `round` names it for the test seam.
-fn invalidate_round(units: &mut [Unit], round: u8) -> Vec<st::Completion> {
-    let mut out = Vec::with_capacity(units.len());
+/// The most units init accepts: a round's results fit a fixed array, so an
+/// invalidation round allocates nothing (relay 706 F9: no allocation under
+/// the state lock).
+const MAX_UNITS: usize = 8;
+
+/// One round's per-unit results, without a heap allocation.
+struct RoundResult {
+    c: [st::Completion; MAX_UNITS],
+    n: usize,
+}
+
+impl RoundResult {
+    fn push(&mut self, c: st::Completion) {
+        if self.n < MAX_UNITS {
+            self.c[self.n] = c;
+            self.n += 1;
+        }
+    }
+    fn as_slice(&self) -> &[st::Completion] {
+        &self.c[..self.n]
+    }
+    fn iter(&self) -> core::slice::Iter<'_, st::Completion> {
+        self.as_slice().iter()
+    }
+    const EMPTY: RoundResult = RoundResult {
+        c: [st::Completion::Done; MAX_UNITS],
+        n: 0,
+    };
+}
+
+fn invalidate_round(units: &mut [Unit], round: u8) -> RoundResult {
+    let mut out = RoundResult::EMPTY;
     #[allow(clippy::unused_enumerate_index)]
     for (_i, unit) in units.iter_mut().enumerate() {
         #[allow(unused_mut)]
@@ -928,6 +992,12 @@ pub fn init() -> bool {
     }
 
     let mut failed: Option<st::Init> = None;
+    if units.len() > MAX_UNITS {
+        failed = Some(st::Init::Unsupported(
+            st::Unsupported::TooManyUnits,
+            units.len(),
+        ));
+    }
 
     // §3.2: translation firmware left on is turned off first; a queue it left
     // enabled is turned off so ours can be programmed.
@@ -977,6 +1047,9 @@ pub fn init() -> bool {
         failed = Some(st::Init::Unsupported(st::Unsupported::Sagaw, 0));
     }
     let coherent = common.is_some_and(|c| !c.flush_tables);
+    // F5: from here every table frame is flushed whole on a non-coherent unit.
+    FLUSH_NEW_FRAMES.store(common.is_some_and(|c| c.flush_tables), Ordering::Release);
+    FRAMES_ZEROED.store(0, Ordering::Relaxed);
 
     // §5: the RMRR preflight, still before any TE write.
     if failed.is_none() {
@@ -1059,6 +1132,7 @@ pub fn init() -> bool {
         connectivity_sids,
         graphics_sids,
         blocked: None,
+        uncovered: coverage_gaps(),
         unconfirmed: Vec::new(),
     });
     crate::serial_println!("[ kernel ] vtd: translation ENABLED on every unit (identity)");
@@ -1145,6 +1219,69 @@ fn enable_all(units: &mut [Unit], root_table_phys: u64) -> Result<(), st::Init> 
     Ok(())
 }
 
+/// Relay 706 F4: every enumerated function that no remapping unit is proven
+/// to cover, from Seat K's scope walk over each DRHD (`covering_unit`).
+fn coverage_gaps() -> Vec<u16> {
+    use crate::acpi::dmar_logic::{
+        DMAR_TYPE_DRHD, RemapStruct, device_scopes, drhd_include_pci_all, drhd_segment, scope_match,
+    };
+    use crate::acpi::dmar_scope_logic::{UnitScope, covering_unit};
+    let read_bridge = |bus: u8, device: u8, function: u8| {
+        crate::acpi::dmar_logic::pci_bridge_secondary_bus(|off| {
+            pci::config_read32_bdf(bus, device, function, off)
+        })
+    };
+    let devices = pci::enumerate_all();
+    let gaps = crate::acpi::with_dmar(|info| {
+        let mut gaps = Vec::new();
+        for dev in &devices {
+            let sid = logic::source_id(dev.bus, dev.device, dev.function);
+            let units: Vec<UnitScope> = info
+                .drhd_structs
+                .iter()
+                .map(|bytes| {
+                    let s = RemapStruct {
+                        kind: DMAR_TYPE_DRHD,
+                        bytes,
+                    };
+                    let mut scopes = device_scopes(&s);
+                    let names = scope_match(scopes.by_ref(), sid, read_bridge);
+                    UnitScope {
+                        segment: drhd_segment(&s).unwrap_or(u16::MAX),
+                        include_all: drhd_include_pci_all(&s).unwrap_or(false),
+                        names: names.cut_short(scopes.malformed()),
+                    }
+                })
+                .collect();
+            if !matches!(covering_unit(&units), Ok(Some(_))) {
+                gaps.push(sid);
+            }
+        }
+        gaps
+    })
+    .unwrap_or_default();
+    // Gate seam (vtd_uncovered): the xHCI's scope is dropped from its unit.
+    #[cfg(feature = "neo-test-vtd-uncovered")]
+    let gaps = {
+        let mut gaps = gaps;
+        for dev in &devices {
+            if dev.class_code == 0x0c && dev.subclass == 0x03 && dev.prog_if == 0x30 {
+                gaps.push(logic::source_id(dev.bus, dev.device, dev.function));
+            }
+        }
+        gaps
+    };
+    for sid in &gaps {
+        crate::serial_println!(
+            "[ kernel ] vtd: {:02x}:{:02x}.{} not covered by any unit: it can't be fenced",
+            sid >> 8,
+            (sid >> 3) & 0x1f,
+            sid & 7
+        );
+    }
+    gaps
+}
+
 /// Whether translation is on on **every** unit (OT-132 §3; it used to be
 /// any unit).
 pub fn enabled() -> bool {
@@ -1215,30 +1352,68 @@ fn late_repoint_refused() -> bool {
 /// VT-d is not up. The (c2) test hook: after this, the device's DMA outside the
 /// arena faults.
 pub fn fence_source_id(sid: u16) -> bool {
+    let Some(fence) = ensure_fence_domain() else {
+        return false;
+    };
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    // Ensure the fence domain exists (needs the arena initialized).
-    if state.fence.is_none() {
-        let Some((base, len)) = crate::drivers::dma_arena::bounds() else {
-            crate::serial_println!("[ kernel ] vtd: fence requested but arena unset");
-            return false;
-        };
-        match build_translated_domain(base, len, DID_FENCE, state.agaw, state.coherent) {
-            Some(d) => {
-                crate::serial_println!(
-                    "[ kernel ] vtd: fence domain built over arena [{:#x},{:#x})",
-                    base,
-                    base + len
-                );
-                state.fence = Some(d);
-            }
-            None => return false,
-        }
-    }
-    let fence = state.fence.unwrap();
     repoint(state, sid, &fence)
+}
+
+/// The fence domain over the DMA arena, built on first use **outside** the
+/// state lock (design §4.3, relay 706 F9), then published under it. If
+/// another caller published one first, theirs is kept and this one stays
+/// allocated, unused.
+fn ensure_fence_domain() -> Option<Domain> {
+    let (existing, agaw, coherent) = {
+        let guard = STATE.lock();
+        let state = guard.as_ref()?;
+        (state.fence, state.agaw, state.coherent)
+    };
+    if existing.is_some() {
+        return existing;
+    }
+    let Some((base, len)) = crate::drivers::dma_arena::bounds() else {
+        crate::serial_println!("[ kernel ] vtd: fence requested but arena unset");
+        return None;
+    };
+    let built = build_translated_domain(base, len, DID_FENCE, agaw, coherent)?;
+    crate::serial_println!(
+        "[ kernel ] vtd: fence domain built over arena [{:#x},{:#x})",
+        base,
+        base + len
+    );
+    let mut guard = STATE.lock();
+    let state = guard.as_mut()?;
+    Some(*state.fence.get_or_insert(built))
+}
+
+/// The graphics domain over the graphics arena, built outside the state lock
+/// (as [`ensure_fence_domain`]).
+fn ensure_graphics_domain() -> Option<Domain> {
+    let (existing, agaw, coherent) = {
+        let guard = STATE.lock();
+        let state = guard.as_ref()?;
+        (state.graphics, state.agaw, state.coherent)
+    };
+    if existing.is_some() {
+        return existing;
+    }
+    let Some((base, len)) = crate::drivers::graphics_arena::bounds() else {
+        crate::serial_println!("[ kernel ] vtd: graphics fence requested but graphics arena unset");
+        return None;
+    };
+    let built = build_translated_domain(base, len, DID_GRAPHICS, agaw, coherent)?;
+    crate::serial_println!(
+        "[ kernel ] vtd: graphics domain built over graphics arena [{:#x},{:#x})",
+        base,
+        base + len
+    );
+    let mut guard = STATE.lock();
+    let state = guard.as_mut()?;
+    Some(*state.graphics.get_or_insert(built))
 }
 
 /// Narrow every connectivity-class device (USB host controllers, NICs) to the
@@ -1271,31 +1446,13 @@ pub fn fence_connectivity() -> usize {
 /// faults — the I-14(c2) hardware guard for the iGPU (the falsifiable negative
 /// control). Mirrors `fence_source_id`, over the graphics arena + `DID_GRAPHICS`.
 pub fn fence_graphics_source_id(sid: u16) -> bool {
+    let Some(graphics) = ensure_graphics_domain() else {
+        return false;
+    };
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    // Ensure the graphics domain exists (needs the graphics arena initialized).
-    if state.graphics.is_none() {
-        let Some((base, len)) = crate::drivers::graphics_arena::bounds() else {
-            crate::serial_println!(
-                "[ kernel ] vtd: graphics fence requested but graphics arena unset"
-            );
-            return false;
-        };
-        match build_translated_domain(base, len, DID_GRAPHICS, state.agaw, state.coherent) {
-            Some(d) => {
-                crate::serial_println!(
-                    "[ kernel ] vtd: graphics domain built over graphics arena [{:#x},{:#x})",
-                    base,
-                    base + len
-                );
-                state.graphics = Some(d);
-            }
-            None => return false,
-        }
-    }
-    let graphics = state.graphics.unwrap();
     repoint(state, sid, &graphics)
 }
 
@@ -1386,6 +1543,10 @@ pub fn admit_audio_requester(
         return Err(Refusal::NotInitialised);
     };
 
+    // The fence domain, built outside the state lock (relay 706 F9). `None`
+    // here (no arena yet) is refused by `precheck` below as before.
+    let prebuilt_fence = ensure_fence_domain();
+
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else {
         return Err(Refusal::NotInitialised);
@@ -1415,24 +1576,10 @@ pub fn admit_audio_requester(
         return Err(Refusal::ArenaUnset);
     };
 
-    // The fence domain over the arena (built on first use, as
-    // `fence_source_id` does).
-    let fence = match state.fence {
-        Some(d) => d,
-        None => {
-            let Some(d) =
-                build_translated_domain(arena.0, arena.1, DID_FENCE, state.agaw, state.coherent)
-            else {
-                return Err(Refusal::DomainUnavailable);
-            };
-            crate::serial_println!(
-                "[ kernel ] vtd: fence domain built over arena [{:#x},{:#x})",
-                arena.0,
-                arena.0 + arena.1
-            );
-            state.fence = Some(d);
-            d
-        }
+    // The fence domain over the arena, built above, outside the lock.
+    let _ = arena;
+    let Some(fence) = state.fence.or(prebuilt_fence) else {
+        return Err(Refusal::DomainUnavailable);
     };
 
     // The requester's bus must have a context table from `init`; then the
@@ -1589,6 +1736,13 @@ fn repoint(state: &mut VtdState, sid: u16, domain: &Domain) -> bool {
         crate::serial_println!("[ kernel ] vtd: late repoint sid={:#06x} refused", sid);
         return false;
     }
+    if state.uncovered.contains(&sid) {
+        crate::serial_println!(
+            "[ kernel ] vtd: repoint sid={:#06x} refused (no unit covers it)",
+            sid
+        );
+        return false;
+    }
     let bus = logic::source_id_bus(sid);
     let devfn = logic::source_id_devfn(sid) as usize;
     let re_low = read_slot(state.root_table_phys, (bus as usize) * 2);
@@ -1622,7 +1776,7 @@ fn repoint(state: &mut VtdState, sid: u16, domain: &Domain) -> bool {
     core::sync::atomic::fence(Ordering::SeqCst);
     // 2. Round 1.
     let round1 = invalidate_round(&mut state.units, 1);
-    let mut round2 = Vec::new();
+    let mut round2 = RoundResult::EMPTY;
     if round1.iter().all(|c| *c == st::Completion::Done) {
         // 3. The high word, then the low word with P = 1.
         let ce = logic::context_entry(domain.root_phys, domain.id, state.agaw.aw_field, true);
@@ -1637,14 +1791,14 @@ fn repoint(state: &mut VtdState, sid: u16, domain: &Domain) -> bool {
         .iter()
         .chain(round2.iter())
         .any(|c| *c != st::Completion::Done)
-        || round2.is_empty();
-    let mut cleanup = Vec::new();
+        || round2.n == 0;
+    let mut cleanup = RoundResult::EMPTY;
     if failed {
         write_slot(ctx_phys, devfn * 2, 0, state.coherent);
         core::sync::atomic::fence(Ordering::SeqCst);
         cleanup = invalidate_round(&mut state.units, 3);
     }
-    match st::repoint_result(&round1, &round2, &cleanup) {
+    match st::repoint_result(round1.as_slice(), round2.as_slice(), cleanup.as_slice()) {
         st::Repoint::Ok => true,
         st::Repoint::Refused(round) => {
             crate::serial_println!(

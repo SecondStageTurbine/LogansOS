@@ -1370,6 +1370,8 @@ const SCENARIO: &str = "vtd_rtl8125_fence_fail";
 const SCENARIO: &str = "vtd_off_firmware_te";
 #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
 const SCENARIO: &str = "vtd_dmar_unparsable";
+#[cfg(feature = "neo-test-vtd-uncovered")]
+const SCENARIO: &str = "vtd_uncovered";
 #[cfg(feature = "neo-test-vtd-stale-iotlb")]
 const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
@@ -2074,6 +2076,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-rtl8125-fence-fail",
     feature = "neo-test-vtd-off-firmware-te",
     feature = "neo-test-vtd-dmar-unparsable",
+    feature = "neo-test-vtd-uncovered",
     feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -6366,6 +6369,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
     ot132::run_dmar_unparsable();
+
+    #[cfg(feature = "neo-test-vtd-uncovered")]
+    ot132::run_uncovered();
 
     #[cfg(feature = "neo-test-vtd-stale-iotlb")]
     ot132::run_stale_iotlb();
@@ -51802,7 +51808,8 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-stale-iotlb",
     feature = "neo-test-vtd-rtl8125-fence-fail",
     feature = "neo-test-vtd-off-firmware-te",
-    feature = "neo-test-vtd-dmar-unparsable"
+    feature = "neo-test-vtd-dmar-unparsable",
+    feature = "neo-test-vtd-uncovered"
 ))]
 #[allow(dead_code)]
 mod ot132 {
@@ -52120,6 +52127,30 @@ mod ot132 {
         pass("vtd_dmar_unparsable=ok state=tables-unreadable storage=refused");
     }
 
+    /// Relay 706 F4, `vtd_uncovered`: no unit covers the xHCI (its scope is
+    /// dropped by the seam): its fence refuses, so it is never granted bus
+    /// mastering and stays identity.
+    #[cfg(feature = "neo-test-vtd-uncovered")]
+    pub fn run_uncovered() -> ! {
+        use crate::drivers::iommu;
+        let Some(xhci) = find(0x0c, 0x03, Some(0x30)) else {
+            fail("reason=vtd_uncovered_no_xhci");
+        };
+        let bme = pci::command(xhci) & 0x4 != 0;
+        let domain = iommu::context_domain(sid(xhci));
+        let usb = crate::drivers::usb::devices().len();
+        serial_println!(
+            "OT132 uncovered bme={} domain={:?} usb_devices={}",
+            bme,
+            domain,
+            usb
+        );
+        if bme || domain != Some(1) || usb != 0 {
+            fail("reason=vtd_uncovered_fenced_anyway");
+        }
+        pass("vtd_uncovered=ok refused=true bme=0");
+    }
+
     /// `vtd_late_repoint`: after AP bring-up, an armed refusal.
     #[cfg(feature = "neo-test-vtd-late-repoint")]
     pub fn run_late_repoint() -> ! {
@@ -52200,6 +52231,14 @@ mod ot132 {
         serial_println!("OT132 unbound domain={:?}", domain);
         if domain != Some(4) {
             fail("reason=vtd_ub_not_blocked");
+        }
+        // Relay 706 F5: QEMU's unit doesn't snoop (ECAP.C = 0), so every
+        // table frame, the blocked domain's empty root included, was flushed
+        // whole before anything pointed at it.
+        let (zeroed, flushed) = iommu::frame_flush_counts();
+        serial_println!("OT132 unbound frames zeroed={} flushed={}", zeroed, flushed);
+        if zeroed == 0 || flushed != zeroed {
+            fail("reason=vtd_ub_frames_not_flushed");
         }
         let target = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=alloc"));
         let phys = target.physical_addr().as_u64();
