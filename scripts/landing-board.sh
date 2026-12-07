@@ -35,10 +35,11 @@
 #
 # <relays> are relay numbers, or `-`. A relay names the head when its queue
 # line holds a hex string of 7 or more characters that the head SHA starts
-# with (so `a1b2c3d..e4f5a6b` names the head e4f5a6b...). Only a commit
-# reference counts: a hex string that is part of a branch name or a path
-# (next to `/`, `-`, `_` or a file's dot), or that is the PR's own branch
-# name, names no commit and is not matched. A relay is
+# with (so `a1b2c3d..e4f5a6b` names the head e4f5a6b...). Only a commit or
+# range reference counts: a backtick span that is exactly a SHA or a range
+# `a..b`, or a SHA straight after the word at, tip, head or commit. A hex
+# string anywhere else on the line (part of a branch name, a path, plain
+# text), or one that is the PR's own branch name, is not matched. A relay is
 # "returned" when its line has a RETURNED note (`**RETURNED` or
 # `RETURNED <yyyy-mm-dd>`), and "open" otherwise.
 #
@@ -80,28 +81,33 @@ fi
 
 # Every relay line's hex strings, one `id<TAB>returned|open<TAB>hex` per line.
 awk '
+  function is_sha(t) { return length(t) >= 7 && length(t) <= 40 && t ~ /^[0-9a-f]+$/ }
   !/^(WITHDRAWN[^|]* )?(RELAY|NOTE) [0-9]+ \|/ { next }
   {
     head = $0; sub(/ \|.*/, "", head); id = head; sub(/.* /, "", id)
     state = ($0 ~ /\*\*RETURNED|RETURNED 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/) ? "returned" : "open"
+    # Commit and range references only (Atlas, relay 793, item 3), never
+    # any hex word on the line:
+    #   - a backtick span that is exactly a SHA, or a range `a..b` / `a...b`;
+    #   - a SHA straight after the word at, tip, head or commit.
     rest = $0
-    while (match(rest, /[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]+/)) {
-      hex = substr(rest, RSTART, RLENGTH)
-      before = (RSTART > 1) ? substr(rest, RSTART - 1, 1) : ""
-      after = substr(rest, RSTART + RLENGTH, 1)
-      before2 = (RSTART > 2) ? substr(rest, RSTART - 2, 2) : before
-      after2 = substr(rest, RSTART + RLENGTH, 2)
-      after3 = substr(rest, RSTART + RLENGTH + 1, 1)
+    while (match(rest, /`[^`]*`/)) {
+      span = substr(rest, RSTART + 1, RLENGTH - 2)
       rest = substr(rest, RSTART + RLENGTH)
-      # A commit reference only: a whole token, not the tail of a word or a
-      # longer number, and not a piece of a branch name or a path
-      # (`seat/deadbeef`, `fix-deadbeef-x`, `deadbeef.md`).
-      if (before ~ /[A-Za-z0-9_\/-]/ || after ~ /[A-Za-z0-9_\/-]/) continue
-      # A dot beside it is the `..` of a range or the end of a sentence,
-      # never the dot of a file name.
-      if (before == "." && before2 != "..") continue
-      if (after == "." && after2 != ".." && after3 ~ /[A-Za-z0-9_]/) continue
-      if (length(hex) <= 40) print id "\t" state "\t" hex
+      parts = split(span, part, /\.\.\.?/)
+      if (parts > 2) continue
+      ok = 1
+      for (i = 1; i <= parts; i++) if (!is_sha(part[i])) ok = 0
+      if (ok) for (i = 1; i <= parts; i++) print id "\t" state "\t" part[i]
+    }
+    rest = " " $0
+    while (match(rest, /[^A-Za-z0-9_](at|tip|head|commit) `?[0-9a-f]+/)) {
+      hex = substr(rest, RSTART, RLENGTH)
+      after = substr(rest, RSTART + RLENGTH, 1)
+      rest = substr(rest, RSTART + RLENGTH)
+      sub(/.*[ `]/, "", hex)
+      if (after ~ /[A-Za-z0-9_\/-]/) continue
+      if (is_sha(hex)) print id "\t" state "\t" hex
     }
   }' "$tmp/queue" >"$tmp/relay-shas"
 
@@ -136,7 +142,7 @@ full_tier() {
       [[ -n "$verdict" ]] || verdict="red ${id}"
       continue
     fi
-    if ! passed="$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" \
+    if ! passed="$(gh api "repos/${REPO}/actions/runs/${id}/jobs?filter=latest&per_page=100" \
         --jq '.jobs[] | select(.conclusion == "success") | .name')"; then
       echo "landing-board: can't list the jobs of run ${id}" >&2
       return 1
