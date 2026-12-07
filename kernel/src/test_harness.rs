@@ -52129,6 +52129,11 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         if !indicator::is_on() || !audio_mic_strip_intact() || hda::mic_quiet() {
             return Err("indicator_off_after_failed_start");
         }
+        // The record ends with capture unproven-stopped and the indicator
+        // on: the checker must call that unfinished, never clean.
+        if ordering().is_ok() {
+            return Err("ordering_called_a_live_mic_clean");
+        }
         Ok(
             "audio_capture_stopfail=ran indicator=stays_on run=still_set start_again=refused staging=scrubbed",
         )
