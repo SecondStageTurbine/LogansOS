@@ -6,6 +6,37 @@ FAIL, revise). G1 is from `docs/THINK-2026-12-04-arthur-on-the-gpu.md` §6 and t
 `docs/THINK-2026-12-07-ot128-g0-xe3.md` §2. Branch `claude/ot128-g1-xe3-probe`; the code implements this revision.
 The run follows `docs/runbook-baremetal-zenbook-s14.md`: photos are the evidence, since there is no serial port.
 
+## Relay 752 (Atlas's third read): the two remaining points
+
+Atlas closed the PM extent and the product guard, and confirmed the ordinary path is read-only and config-only.
+
+- **2, the subsystem IDs were read before the type check.** Revision 2 read `0x2C`/`0x2E` and printed them as
+  `subsys=` before checking the header type, so a type-1 header (a bridge) had two of its own fields labelled as
+  subsystem IDs. The reads are now behind the check:
+  - **One ordered function:** `probe_logic::read_header` makes every header read through a small `ConfigRead` trait:
+    COMMAND and STATUS, which every header type shares, then, for a type-0 header only, the subsystem IDs and BAR0/BAR2
+    (with their upper dwords when 64-bit). The kernel backs the trait with `config_read16`/`config_read32`.
+  - **The subsystem IDs** are printed on their own `xe: subsys=` line after the type check. The `xe: pci` line no
+    longer carries them.
+  - **The test:** the host KATs back the trait with a stub config space, laid out by hand, that records every offset
+    read. Two new tests (13 in all):
+    - header types `0x01`, `0x81`, `0x02` and `0x7F`: exactly `[0x04, 0x06]` is read, and no type-0 fields come back;
+    - header types `0x00` and `0x80`: `[0x04, 0x06, 0x2C, 0x2E, 0x10, 0x14, 0x18]` is read (BAR0 is 64-bit, BAR2
+      isn't), and the values match the stub.
+  - **The tests catch the old order.** With the subsystem reads moved back before the check, both tests fail.
+- **4, the counter's claim, narrowed.** What it covers, and the stated limit:
+  - **Covered:** both PCI-addressed configuration writers, `config_write_u32` (`drivers/pci.rs`) and the ACPI power
+    path's `SPACE_PCI_CONFIG` byte write (`acpi/power.rs`).
+  - **What the scenario shows:** the probe's own path makes zero counted writes and zero BAR mappings, in the boot run
+    and in the re-runs.
+  - **The stated limit:** a generic port write whose address happens to be the config-data port, `0xCFC`-`0xCFF` (an
+    ACPI `SystemIO` register at that address, written through `outb`), isn't counted.
+    - That path isn't on G1's call path, and isn't instrumented for this.
+    - Whether firmware may name a register there is a separate hardening question, which the PM has recorded. It
+      isn't part of G1.
+  - The relay 745 answer below said the counter covered "every CFC write in the kernel". That was too broad, and this
+    replaces it.
+
 ## Relay 745 (Atlas's re-read of revision 2): the three blockers, answered by number
 
 Atlas confirmed the ordinary path is config-only and the MMIO code is gone (items 1, 3, 5 and 7 pass). The three
@@ -20,10 +51,10 @@ blockers, with what the code does now:
     space; that means at most `0xF8`.
   - Only then does it read PMCSR. A header outside that prints `pm=malformed cap=0x.. state=unknown`, and nothing past
     the header is read.
-  - The header type is validated too: only a type-0 header (`header_type & 0x7F == 0`) has its BARs, subsystem IDs and
-    capabilities interpreted. Any other type prints `header_type=… type0=0`, ends the header step, and ends with
-    `done outcome=unsupported_header`.
-  - **Fixtures** (`tools/xe3-probe-logic-tests`, now 11):
+  - The header type is validated too: only a type-0 header (`header_type & 0x7F == 0`) has its BARs and capabilities
+    interpreted (and, after relay 752, its subsystem IDs read). Any other type prints `header_type=… type0=0`, ends
+    the header step, and ends with `done outcome=unsupported_header`.
+  - **Fixtures** (`tools/xe3-probe-logic-tests`, 11 then, 13 after relay 752):
     - `0xFC` gives `None`, `0xF8` gives `0xFC`, and `0x40` gives `0x44`;
     - below `0x40`, or unaligned, gives `None`;
     - for all 256 header values, every accepted offset keeps the capability inside `0x00..=0xFF`;
@@ -32,7 +63,8 @@ blockers, with what the code does now:
 - **4, the write counter's coverage, and the boot counts.**
   - The kernel has two raw configuration data-port writers: `drivers/pci.rs`'s `config_write_u32`, and the ACPI power
     path's `SPACE_PCI_CONFIG` byte write in `acpi/power.rs` (found by grepping every `0xCFC` port use). Both now
-    increment the counter while the window is open, so "zero config writes" covers every CFC write in the kernel.
+    increment the counter while the window is open. (Relay 752 narrowed this claim: a generic `SystemIO` port write that
+    aliases `0xCFC` isn't counted. See above.)
   - **The boot counts** are now checked before anything resets the window. A write during the boot run FAILs
     `boot_config_write`.
   - **The step lines are all required:** `begin` and `end` for discovery, header and capabilities. For the stand-in,
@@ -142,8 +174,9 @@ feature, and it reports `ptl=0`, `outcome=identified_other`.
 
 **The independent check, at the access boundary.** Under the test feature only, `drivers/pci.rs` counts two things
 while the probe's window is open:
-- every configuration write, at both raw data-port writers in the kernel (`config_write_u32`, and the ACPI power
-  path's `SPACE_PCI_CONFIG` byte write);
+- every configuration write through either PCI-addressed writer (`config_write_u32`, and the ACPI power path's
+  `SPACE_PCI_CONFIG` byte write). A generic port write that aliases the config-data port (`0xCFC`-`0xCFF`, through
+  `outb`) is outside the counter: it is a stated limit, and isn't on the probe's path;
 - every BAR mapping, in both `map_bar_region` functions.
 
 The window is open from the probe's first step to its `done` line.
@@ -167,8 +200,8 @@ The scenario checks four things:
   before/after compare alone couldn't see.
 - `neo-test-xe3-probe-control-boot` rewrites COMMAND during the boot run only: FAILs `boot_config_write`.
 
-**What QEMU proves and doesn't.** It proves the probe's access discipline: reads only, no write, no mapping, every
-step, a terminal line. It can't prove anything about Panther Lake's power or registers, and G1 now claims nothing that
+**What QEMU proves and doesn't.** It proves the probe's access discipline: reads only, no counted write, no mapping,
+every step, a terminal line. It can't prove anything about Panther Lake's power or registers, and G1 now claims nothing that
 needs it.
 
 ## Failure modes on the Zenbook run (relay 733 item 6)

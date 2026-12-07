@@ -70,6 +70,75 @@ pub const fn power_state(pmcsr: u16) -> &'static str {
 /// or I/O, 64-bit or not, prefetchable, and the programmed base. The extent
 /// is never inferred (sizing writes the BAR, and alignment gives no lower
 /// bound), so there is no size field.
+/// Config-space reads, as the probe makes them (relay 752 item 2). The kernel
+/// backs this with `pci::config_read16`/`config_read32`; the host KATs back it
+/// with a stub that records every offset read, so the read order is tested,
+/// not just the predicates.
+pub trait ConfigRead {
+    fn read16(&mut self, off: u8) -> u16;
+    fn read32(&mut self, off: u8) -> u32;
+}
+
+/// The fields only a type-0 header defines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Type0 {
+    /// `0x2C`: subsystem vendor ID.
+    pub subsys_vendor: u16,
+    /// `0x2E`: subsystem ID.
+    pub subsys_id: u16,
+    /// BAR0 (`0x10`) and BAR2 (`0x18`): (index, low dword, high dword; 0
+    /// unless the low dword says 64-bit).
+    pub bars: [(u8, u32, u32); 2],
+}
+
+/// What the header step read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub command: u16,
+    pub status: u16,
+    /// `None` for any header that isn't type 0: nothing past the common
+    /// fields was read.
+    pub type0: Option<Type0>,
+}
+
+/// The header step's reads, in order: COMMAND (`0x04`) and STATUS (`0x06`),
+/// which every header type shares; then, only for a type-0 header, the
+/// subsystem IDs (`0x2C`, `0x2E`) and BAR0/BAR2 with their upper dwords when
+/// 64-bit. A type-1 or type-2 header lays out `0x10`-`0x3F` differently, so
+/// none of those offsets is read for it.
+pub fn read_header<C: ConfigRead>(c: &mut C, header_type: u8) -> Header {
+    let command = c.read16(0x04);
+    let status = c.read16(0x06);
+    if !is_type0(header_type) {
+        return Header {
+            command,
+            status,
+            type0: None,
+        };
+    }
+    let subsys_vendor = c.read16(0x2C);
+    let subsys_id = c.read16(0x2E);
+    let mut bars = [(0u8, 0u32, 0u32); 2];
+    for (slot, (idx, off)) in bars.iter_mut().zip([(0u8, 0x10u8), (2, 0x18)]) {
+        let lo = c.read32(off);
+        let hi = if bar(lo, 0).is64 {
+            c.read32(off + 4)
+        } else {
+            0
+        };
+        *slot = (idx, lo, hi);
+    }
+    Header {
+        command,
+        status,
+        type0: Some(Type0 {
+            subsys_vendor,
+            subsys_id,
+            bars,
+        }),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bar {
     pub is_io: bool,
