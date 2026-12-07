@@ -26,6 +26,7 @@ setup-core = { path = "../setup-core", optional = true }
 # L2.1 (feature `arthur-action-log`): the NAL1 action-log record and chain.
 action-log-core = { path = "../action-log-core", optional = true }
 picker-core = { path = "../picker-core", optional = true }
+arthur-view-core = { path = "../arthur-view-core", optional = true }
 # Desktop S3 (feature `desktop-glass`): the glass chrome scene.
 neo-atrium = { path = "../neo-atrium", optional = true }
 # F11 S6b: the catalog (setup, Home's clock verbs and readout).
@@ -350,9 +351,10 @@ arthur-actions = ["login", "desktop-home", "libneo/atrium-permission", "libneo/a
 # L1.3b: writes go through the same prompt (J.c.'s decision 4 is open; off).
 arthur-actions-write = ["arthur-actions"]
 # A0a (#138 review F4): the picker offers "whenever" and the record is
-# consulted. Off in image A until A0b brings revoke and the grants view, so
+# consulted, and a grant can be revoked by hand (A0b-2: `grants::revoke`,
+# called from the grants view). Off in image A until it ships check 4, so
 # nothing granted there lasts past its action. On in the boot test.
-arthur-actions-standing = ["arthur-actions"]
+arthur-actions-standing = ["arthur-actions", "libneo/arthur-grant-revoke", "dep:arthur-view-core"]
 # Control (test only): the lent cap is not revoked at OP_PERMISSION_DONE.
 arthur-actions-revoke-control = ["arthur-actions"]
 # L2.1 (THINK-2026-10-30-l2): every request, answer, lend, refusal and done

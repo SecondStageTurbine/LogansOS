@@ -7856,6 +7856,9 @@ fn setup_menu_due() -> bool {
 #[cfg(feature = "login")]
 mod lock;
 
+/// A0b-2: the grants view's rows and its hand revoke.
+#[cfg(feature = "arthur-actions-standing")]
+pub mod grants;
 /// L1.3a: Arthur's actions behind the WM's permission prompt.
 #[cfg(feature = "arthur-actions")]
 mod permission;

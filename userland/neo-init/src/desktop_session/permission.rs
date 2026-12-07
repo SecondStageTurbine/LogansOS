@@ -112,6 +112,13 @@ const UNDONE: u8 = 9;
 /// A `Done` the client never reported (its cap revoked at its next request
 /// or the session's end).
 const DONE_UNREPORTED: u32 = 0xFFFF_FFFF;
+/// A0b-2: a `Done` the WM made itself when the owner revoked the cap's grant
+/// by hand (action-log-core's `DONE_REVOKED`).
+#[cfg(feature = "arthur-actions-standing")]
+const DONE_REVOKED: u32 = 0xFFFF_FFFD;
+/// A0b-2: a grant the owner revoked by hand.
+#[cfg(feature = "arthur-actions-standing")]
+const GRANT_REVOKED: u8 = 8;
 
 /// One Arthur session's permission state.
 #[derive(Default)]
@@ -137,16 +144,18 @@ impl Session {
         self.lent_for = Some((action, String::from(path), String::from(intent)));
     }
 
-    /// The lock revoked the cap lent (it engaged since): the session lets it
-    /// go, and its action is logged as done by the lock.
+    /// The lock, or the owner's hand revoke, revoked the cap lent since: the
+    /// session lets it go, and its action is logged as done by whichever did
+    /// (`DONE_LOCKED` or `DONE_REVOKED`).
     fn settle(&mut self) {
-        if !lent_now::REVOKED_BY_LOCK.swap(false, Ordering::AcqRel) {
+        let detail = lent_now::REVOKED.swap(0, Ordering::AcqRel);
+        if detail == 0 {
             return;
         }
-        // Already revoked, through the cap graph, by `on_lock`.
+        // Already revoked, through the cap graph, by `on_lock` or `revoke`.
         self.lent = None;
         if let Some((action, path, intent)) = self.lent_for.take() {
-            note(DONE, action, DONE_LOCKED, &path, &intent);
+            note(DONE, action, detail, &path, &intent);
         }
     }
 
@@ -170,7 +179,7 @@ impl Session {
 /// end of the lend clears it. The WM is one thread; these are atomics only so
 /// that a static can hold them without `unsafe`.
 mod lent_now {
-    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use libneo::Handle;
     use libneo::atrium_protocol::PERMISSION_PATH_MAX;
 
@@ -180,8 +189,9 @@ mod lent_now {
     static PATH: [AtomicU8; PERMISSION_PATH_MAX] =
         [const { AtomicU8::new(0) }; PERMISSION_PATH_MAX];
     static PATH_LEN: AtomicUsize = AtomicUsize::new(0);
-    /// Set when the lock revoked it, until the session settles.
-    pub static REVOKED_BY_LOCK: AtomicBool = AtomicBool::new(false);
+    /// The `Done` detail of whatever revoked it (`DONE_LOCKED`, or
+    /// `DONE_REVOKED` for a hand revoke), until the session settles; 0: none.
+    pub static REVOKED: AtomicU32 = AtomicU32::new(0);
 
     pub fn set(cap: Handle, action: u16, path: &str) {
         let bytes = &path.as_bytes()[..path.len().min(PERMISSION_PATH_MAX)];
@@ -202,15 +212,30 @@ mod lent_now {
     /// The cap lent now, taken: its handle, action and path.
     pub fn take() -> Option<(Handle, u16, alloc::string::String)> {
         let v = CAP.swap(NONE, Ordering::AcqRel);
-        if v == NONE {
-            return None;
-        }
+        (v != NONE).then(|| (Handle(v as u32), (v >> 32) as u16, path()))
+    }
+
+    /// The cap lent now, left where it is: its handle, action and path.
+    #[cfg(feature = "arthur-actions-standing")]
+    pub fn peek() -> Option<(Handle, u16, alloc::string::String)> {
+        let v = CAP.load(Ordering::Acquire);
+        (v != NONE).then(|| (Handle(v as u32), (v >> 32) as u16, path()))
+    }
+
+    /// Take the cap lent now only if it is still `cap` (what [`peek`] saw).
+    #[cfg(feature = "arthur-actions-standing")]
+    pub fn take_if(cap: Handle, action: u16) -> bool {
+        let v = u64::from(cap.0) | (u64::from(action) << 32);
+        CAP.compare_exchange(v, NONE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn path() -> alloc::string::String {
         let len = PATH_LEN.load(Ordering::Relaxed);
-        let path = PATH[..len]
+        PATH[..len]
             .iter()
             .map(|b| char::from(b.load(Ordering::Relaxed)))
-            .collect();
-        Some((Handle(v as u32), (v >> 32) as u16, path))
+            .collect()
     }
 
     /// Whether `cap` is still the cap lent now (the lock hasn't revoked it).
@@ -229,7 +254,7 @@ pub fn on_lock() {
         return;
     };
     let _ = sys_revoke(cap);
-    lent_now::REVOKED_BY_LOCK.store(true, Ordering::Release);
+    lent_now::REVOKED.store(DONE_LOCKED, Ordering::Release);
     log(b"lent revoked reason=lock", action, &path);
 }
 
@@ -1184,4 +1209,170 @@ fn ask(
         log(b"answer=deny reason=locked", action, path);
     }
     Ok((choice, pick))
+}
+
+/// A0b-2: the grants view's rows, behind [`super::grants::grants_list`].
+#[cfg(feature = "arthur-actions-standing")]
+pub(super) mod hand {
+    use super::*;
+    use arthur_view_core::revoke::{self, Lent, Record};
+    use arthur_view_core::{Entry, GrantId, Kind, RevokeResult, Scope, outcome};
+
+    /// The action a record entry grants: a write entry is a write, and a
+    /// `file_read` entry with `READDIR` is a list (a folder), else a read.
+    fn entry_action(scope: ScopeKind, rights: FileRights) -> u16 {
+        match scope {
+            ScopeKind::FileWrite => PERMISSION_WRITE,
+            _ if rights.bits() & FileRights::READDIR.bits() != 0 => PERMISSION_LIST,
+            _ => PERMISSION_READ,
+        }
+    }
+
+    fn row(action: u16, rights: u16, scope: Scope, path: &str) -> Entry {
+        Entry {
+            kind: Kind::Grant,
+            outcome: outcome::GRANT_ACTIVE,
+            turn: 0,
+            log_seq: 0,
+            time_s: 0,
+            action,
+            rights,
+            scope,
+            path: String::from(path),
+            intent: String::new(),
+        }
+    }
+
+    /// One row per standing entry in the record (none if it is absent,
+    /// unreadable or malformed: the WM lends nothing from such a record),
+    /// then the cap lent now, if any, as a this-request row.
+    pub fn rows() -> Vec<Entry> {
+        let mut rows = Vec::new();
+        if let Some(bytes) = read_record() {
+            let mut entries = [GrantEntry::EMPTY; grant_store::MAX_GRANTS];
+            if let Ok(n) = grant_store::parse_grants(&bytes, &mut entries) {
+                for e in &entries[..n] {
+                    rows.push(row(
+                        entry_action(e.scope, e.rights),
+                        e.rights.bits() as u16,
+                        Scope::Standing,
+                        e.resource,
+                    ));
+                }
+            }
+        }
+        let standing = rows.len();
+        if let Some((_, action, path)) = lent_now::peek() {
+            let (_, rights) = scope_rights(action);
+            rows.push(row(action, rights.bits() as u16, Scope::ThisRequest, &path));
+        }
+        Line::new()
+            .s(b"GRANTS fill rows=")
+            .n(rows.len() as u64)
+            .s(b" standing=")
+            .n(standing as u64)
+            .s(b" lent=")
+            .n((rows.len() - standing) as u64)
+            .s(b"\n")
+            .emit();
+        rows
+    }
+
+    /// The record's scope for a grant with `rights`: a grant that can write
+    /// is a `file_write` entry, any other a `file_read` one.
+    fn scope_of(rights: u16) -> ScopeKind {
+        if u32::from(rights) & FileRights::WRITE.bits() != 0 {
+            ScopeKind::FileWrite
+        } else {
+            ScopeKind::FileRead
+        }
+    }
+
+    /// What the record holds for `id`, matched the way `revoke_grant`
+    /// matches: by scope and path.
+    fn find(bytes: &Option<Vec<u8>>, scope: ScopeKind, path: &str) -> Record {
+        let Some(bytes) = bytes else {
+            return Record::Absent;
+        };
+        let mut entries = [GrantEntry::EMPTY; grant_store::MAX_GRANTS];
+        match grant_store::parse_grants(bytes, &mut entries) {
+            Err(_) => Record::Absent,
+            Ok(n)
+                if entries[..n]
+                    .iter()
+                    .any(|e| e.scope == scope && e.resource == path) =>
+            {
+                Record::Match
+            }
+            Ok(_) => Record::NoMatch,
+        }
+    }
+
+    /// A hand revoke (THINK-2026-12-04-arthur-acts-A0b2 §1): the lent cap
+    /// from the grant goes first, through the cap graph (the enforcement),
+    /// then the record is rewritten without the entry. Fails closed: a
+    /// record that can't be read or rewritten is `Failed`, never `NotFound`.
+    pub fn revoke(id: &GrantId) -> RevokeResult {
+        let scope = scope_of(id.rights);
+        // A this-request grant is never in the record, so it isn't read.
+        let (bytes, record) = if !id.standing {
+            (None, Record::Absent)
+        } else {
+            match read_checked(RECORD, RECORD_MAX) {
+                Err(()) => (None, Record::Unreadable),
+                Ok(bytes) => {
+                    let record = find(&bytes, scope, &id.path);
+                    (bytes, record)
+                }
+            }
+        };
+        let lent = lent_now::peek();
+        let lent_view = lent.as_ref().map(|(_, action, path)| Lent {
+            path,
+            rights: scope_rights(*action).1.bits() as u16,
+        });
+        let plan = revoke::plan(id, record, lent_view);
+        let action = lent.as_ref().map_or_else(
+            || {
+                let rights = FileRights(u32::from(id.rights));
+                entry_action(scope, rights)
+            },
+            |(_, action, _)| *action,
+        );
+        if plan.revoke_lent {
+            if let Some((cap, lent_action, path)) = lent {
+                // Still the same cap (the WM is one thread; this is belt and
+                // braces): it goes now, and the session logs its `Done`.
+                if lent_now::take_if(cap, lent_action) {
+                    let _ = sys_revoke(cap);
+                    lent_now::REVOKED.store(DONE_REVOKED, Ordering::Release);
+                    log(b"lent revoked reason=hand", lent_action, &path);
+                }
+            }
+        }
+        let result = match plan.result {
+            Some(result) => result,
+            None => {
+                let mut out = alloc::vec![0u8; RECORD_MAX];
+                let written = bytes.as_deref().is_some_and(|bytes| {
+                    grant_store::revoke_grant(bytes, scope, &id.path, &mut out)
+                        .ok()
+                        .is_some_and(|o| login::write_whole(RECORD, &out[..o.bytes_written]))
+                });
+                revoke::after_rewrite(written)
+            }
+        };
+        match result {
+            RevokeResult::Revoked => {
+                log(b"grant revoked", action, &id.path);
+                let _ = note(GRANT_REVOKED, action, 0, &id.path, "");
+            }
+            RevokeResult::Failed => {
+                log(b"grant revoke failed", action, &id.path);
+                let _ = note(REFUSED, action, REASON_OPEN, &id.path, "");
+            }
+            RevokeResult::NotFound => log(b"grant revoke not-found", action, &id.path),
+        }
+        result
+    }
 }
