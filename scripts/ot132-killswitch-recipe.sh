@@ -7,13 +7,15 @@
 # opt-level 3, one codegen unit, -Zub-checks=no), the same toolchain and the
 # same NEO_BUILD_ID, and compare them.
 #
-# Passes when .text, .rodata and .requests are byte-identical. .data is
-# compared and reported, but a difference there does not fail the recipe:
-# it holds panic source locations (file, line, column), which move whenever
-# a shared file gains vtd-only lines. If .text differs, the per-function
-# diagnostic lists which functions differ; it normalises only symbol
-# references and branch/call targets, never immediates (relay 706 F10: the
-# old recipe erased every 0x... and called `mov $1` equal to `mov $2`).
+# Passes when .text, .rodata and .requests are byte-identical and every
+# .data difference is the line or column of a panic Location record
+# (relay 724 F10): a 24-byte {file: &str, line: u32, col: u32} whose file
+# pointer (stored, or a RELATIVE relocation's addend) names a `.rs` path in
+# .rodata, with every other byte of the record identical. Those move when a
+# shared file gains vtd-only lines; any other initialized-data difference
+# fails. If .text differs, the per-function diagnostic lists which
+# functions differ; it normalises only symbol references and branch/call
+# targets, never immediates (relay 706 F10).
 #
 # Usage: scripts/ot132-killswitch-recipe.sh <base-commit> [work-dir]
 set -euo pipefail
@@ -75,6 +77,72 @@ def functions(path):
         body[cur].append(normalise(line))
     return {k: hashlib.sha256('\n'.join(v).encode()).hexdigest() for k, v in body.items()}
 
+import struct
+
+def elf(path):
+    """Sections {name: (vma, file bytes)} and RELATIVE relocations {vma: addend}."""
+    raw = open(path, 'rb').read()
+    assert raw[:4] == b'\x7fELF' and raw[4] == 2, 'ELF64 only'
+    shoff, = struct.unpack_from('<Q', raw, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', raw, 0x3a)
+    heads = [struct.unpack_from('<IIQQQQIIQQ', raw, shoff + i * shentsize) for i in range(shnum)]
+    strtab = heads[shstrndx]
+    def name(off):
+        start = strtab[4] + off
+        return raw[start:raw.index(b'\0', start)].decode()
+    secs, relocs = {}, {}
+    for h in heads:
+        n = name(h[0])
+        data = b'' if h[1] == 8 else raw[h[4]:h[4] + h[5]]  # SHT_NOBITS
+        secs[n] = (h[3], data)
+        if h[1] == 4:  # SHT_RELA
+            for o in range(0, len(data), 24):
+                r_off, r_info, r_add = struct.unpack_from('<QQq', data, o)
+                if r_info & 0xffffffff == 8:  # R_X86_64_RELATIVE
+                    relocs[r_off] = r_add
+    return secs, relocs
+
+def location_only(da, db, vma, rodata, rodata_vma, relocs):
+    """Every differing 4-byte word of .data is a panic Location's line or
+    column; returns (ok, records, first bad offset)."""
+    if len(da) != len(db):
+        return False, 0, -1
+    words = sorted({o & ~3 for o in range(len(da)) if da[o] != db[o]})
+    records = set()
+    for w in words:
+        good = None
+        for r in (w - 16, w - 20):
+            if r < 0 or r % 8 or r + 24 > len(da):
+                continue
+            ptr = struct.unpack_from('<Q', da, r)[0] or relocs.get(vma + r, 0)
+            ln = struct.unpack_from('<Q', da, r + 8)[0]
+            if not (rodata_vma <= ptr and ptr + ln <= rodata_vma + len(rodata) and 0 < ln < 1024):
+                continue
+            path = rodata[ptr - rodata_vma:ptr - rodata_vma + ln]
+            if not path.endswith(b'.rs') or not all(32 <= c < 127 for c in path):
+                continue
+            if da[r:r + 16] != db[r:r + 16]:
+                continue
+            lines = [struct.unpack_from('<II', d, r + 16) for d in (da, db)]
+            if all(l > 0 and c > 0 for l, c in lines):
+                good = r
+                break
+        if good is None:
+            return False, len(records), w
+        records.add(good)
+    return True, len(records), None
+
+# The classifier's own checks (relay 724 F10's counterexample): a changed
+# application value fails; a changed Location line passes.
+_ro = b'src/x.rs'
+_loc = struct.pack('<QQII', 0x1000, len(_ro), 10, 5)
+_loc2 = struct.pack('<QQII', 0x1000, len(_ro), 12, 5)
+assert location_only(_loc, _loc2, 0x2000, _ro, 0x1000, {})[0]
+assert not location_only(_loc + struct.pack('<Q', 1), _loc + struct.pack('<Q', 2), 0x2000, _ro, 0x1000, {})[0]
+assert not location_only(struct.pack('<I', 1), struct.pack('<I', 2), 0x2000, _ro, 0x1000, {})[0]
+# A changed file pointer is not a line move.
+assert not location_only(_loc, struct.pack('<QQII', 0x1001, 7, 10, 5), 0x2000, _ro, 0x1000, {})[0]
+
 base, head = sys.argv[1], sys.argv[2]
 ok = True
 for name in ['.text', '.rodata', '.requests']:
@@ -83,9 +151,18 @@ for name in ['.text', '.rodata', '.requests']:
     ok &= same
     print(f'{name}: base={len(a)} head={len(b)} sha256={hashlib.sha256(b).hexdigest()} '
           + ('identical' if same else 'DIFFERS'))
-a, b = section(base, '.data'), section(head, '.data')
-diff = sum(x != y for x, y in zip(a, b)) + abs(len(a) - len(b))
-print(f'.data: base={len(a)} head={len(b)} differing bytes={diff} (reported, not a failure: source locations)')
+sa, ra = elf(base)
+sb, _ = elf(head)
+dvma, da = sa['.data']
+_, db = sb['.data']
+rvma, rodata = sa['.rodata']
+loc_ok, records, bad = location_only(da, db, dvma, rodata, rvma, ra)
+diff = sum(x != y for x, y in zip(da, db)) + abs(len(da) - len(db))
+if loc_ok:
+    print(f'.data: base={len(da)} head={len(db)} differing bytes={diff}, all inside {records} panic Location line/column fields')
+else:
+    print(f'.data: base={len(da)} head={len(db)} differing bytes={diff}: NOT only panic locations (first at offset {bad})')
+ok &= loc_ok
 if not ok:
     fa, fb = functions(base), functions(head)
     differ = sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
