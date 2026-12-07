@@ -198,6 +198,10 @@ arthur-action-surface = []
 phase4-socket-udp-loopback = []
 phase4-slaac-udp-ipv6-loopback = []
 phase4-https-fetch = []
+# K1 (scenarios net_socket_lineage, net_socket_lineage_off): with a NetDial at
+# handle 1, the TCP peer the lineage legs dial; without one, the receiver
+# parked in SYS_RECV_GRANT that the grant legs offer a socket to.
+socket-lineage-peer = []
 # OT-61 rung 5: the HTTPS fixture as the fetch broker's peer (libneo's
 # pipelined-request TLS server; #29 review item 5 keeps it off elsewhere).
 fetch-broker-fixture = ["phase4-https-fetch", "libneo/tls-pipelined-peer"]

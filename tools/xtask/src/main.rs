@@ -7168,6 +7168,25 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6): a socket
+        // dialled with a GRANT-less dial cap can't be granted or inherited,
+        // and revoking the cap (or an ancestor, or during the dial) removes it.
+        name: "net_socket_lineage",
+        feature: "neo-test-net-socket-lineage",
+        user_feature: Some("net-socket-lineage-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // K1's control: the same legs on a kernel without K1, where every
+        // transfer succeeds and the socket survives the revokes.
+        name: "net_socket_lineage_off",
+        feature: "neo-test-net-socket-lineage-off",
+        user_feature: Some("net-socket-lineage-control"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "tensor_create_query_drop",
         feature: "neo-test-tensor-create-query-drop",
         user_feature: Some("tensor-create-query-drop"),
@@ -10970,6 +10989,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-66 L1 (Dexter #186 item 4): the no-cap record probe.
         Some("login-record-guard-test") => vec!["record-guard-probe"],
         Some("net-dial-cap-kill-switch") => vec!["phase4-https-fetch"],
+        // K1: the TCP peer and the grant receiver (one role, by handle 1).
+        Some("net-socket-lineage-test") | Some("net-socket-lineage-control") => {
+            vec!["socket-lineage-peer"]
+        }
         // OT-61 rung 5b/5c: the same HTTPS fixture server.
         Some("net-dial-public-only") => vec!["phase4-https-fetch"],
         // #29 review item 5: only this scenario's worker gets libneo's
@@ -19006,6 +19029,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "net_dial_public_only"
             | "fetch_broker"
             | "net_dial_cap_kill_switch"
+            | "net_socket_lineage"
+            | "net_socket_lineage_off"
             | "arthur_memory_encrypted"
             | "arthur_memory_delegation"
             | "arthur_memory_forgetting"
@@ -27794,6 +27819,35 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             observed,
             "revoke of a request scope failed",
             "every request scope revoke must succeed (REVOKE kept on the request root)",
+        )?;
+    }
+    // K1: every leg's result, exactly, and the mid-dial leg's kernel line.
+    if scenario.name == "net_socket_lineage" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "[ neo-init ] net_socket_lineage rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed ancestor_revoke=closed mid_dial=parent_gone",
+            "with K1, a GRANT-less dial cap's socket must carry no GRANT, be refused by all three transfer paths, and go with any revoke above it",
+        )?;
+        require_serial_contains(
+            scenario,
+            observed,
+            "[ kernel ] net_dial lineage parent_gone",
+            "a revoke between the dial's network work and its install must refuse the install",
+        )?;
+    }
+    if scenario.name == "net_socket_lineage_off" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "[ neo-init ] net_socket_lineage rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open ancestor_revoke=open mid_dial=installed",
+            "without K1 every transfer succeeds and the socket survives the revokes (the control)",
+        )?;
+        require_serial_absent(
+            scenario,
+            observed,
+            "net_dial lineage",
+            "the control kernel has no K1 code: no lineage line may appear",
         )?;
     }
     if scenario.name == "net_dial_cap_kill_switch" {

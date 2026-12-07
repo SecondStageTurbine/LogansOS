@@ -1133,6 +1133,16 @@ const SCENARIO: &str = "net_dial_public_only";
 const SCENARIO: &str = "fetch_broker";
 #[cfg(feature = "neo-test-net-dial-cap-kill-switch")]
 const SCENARIO: &str = "net_dial_cap_kill_switch";
+#[cfg(feature = "neo-test-net-socket-lineage")]
+const SCENARIO: &str = "net_socket_lineage";
+#[cfg(feature = "neo-test-net-socket-lineage-off")]
+const SCENARIO: &str = "net_socket_lineage_off";
+
+/// K1's T7 seam: a dial to this port has its dial capability revoked between
+/// the network work and the install (the fixture listens here too). The same
+/// number is `NET_SOCKET_LINEAGE_SEAM_PORT` in neo-init's lineage legs.
+#[cfg(feature = "neo-test-net-socket-lineage")]
+pub const NET_SOCKET_LINEAGE_SEAM_PORT: u16 = 4436;
 #[cfg(feature = "neo-test-tensor-create-query-drop")]
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]
@@ -1955,6 +1965,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-net-dial-public-only",
     feature = "neo-test-fetch-broker",
     feature = "neo-test-net-dial-cap-kill-switch",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off",
     feature = "neo-test-tensor-create-query-drop",
     feature = "neo-test-model-load-cascade",
     feature = "neo-test-infer-mlp-forward",
@@ -2341,6 +2353,8 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-net-dial-public-only",
         feature = "neo-test-fetch-broker",
         feature = "neo-test-net-dial-cap-kill-switch",
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off",
         feature = "neo-test-model-load-cascade",
         feature = "neo-test-infer-mlp-forward",
         feature = "neo-test-infer-transformer-forward",
@@ -6355,7 +6369,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-phase4-https-fetch",
         feature = "neo-test-net-dial-public-only",
         feature = "neo-test-fetch-broker",
-        feature = "neo-test-net-dial-cap-kill-switch"
+        feature = "neo-test-net-dial-cap-kill-switch",
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
     ))]
     {
         if crate::net::dns::inject(&phase4_dns_phase4_test_response(
@@ -6393,7 +6409,37 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
                 }
             }
         }
+        // K1: every socket the lineage legs made (revoked, refused at the
+        // install, or closed) has left the TCP tables once init and its
+        // workers are done, as `socket_teardown` checks for its legs.
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        let tables_before = (
+            crate::net::tcp::listener_count(),
+            crate::net::tcp::connection_count(),
+        );
         let exit_code = _ipc_smoke();
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        {
+            let tables_after = (
+                crate::net::tcp::listener_count(),
+                crate::net::tcp::connection_count(),
+            );
+            if exit_code == 0 && tables_after != tables_before {
+                serial_println!(
+                    "NEO_TEST/1 event=FAIL name={} reason=lineage_tables_not_baseline before={:?} after={:?}",
+                    SCENARIO,
+                    tables_before,
+                    tables_after
+                );
+                debug_exit(EXIT_FAILURE);
+            }
+        }
         if exit_code == 0 {
             #[cfg(feature = "neo-test-fetch-broker")]
             pass(
@@ -6405,6 +6451,14 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             );
             #[cfg(feature = "neo-test-net-dial-cap-kill-switch")]
             pass("netdialcap_kill_switch=ok enforcement=off ambient_dial=ok equality=pre_feature");
+            #[cfg(feature = "neo-test-net-socket-lineage")]
+            pass(
+                "net_socket_lineage=ok rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed ancestor_revoke=closed mid_dial=parent_gone tables=baseline",
+            );
+            #[cfg(feature = "neo-test-net-socket-lineage-off")]
+            pass(
+                "net_socket_lineage_off=ok rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open ancestor_revoke=open mid_dial=installed tables=baseline",
+            );
             #[cfg(feature = "neo-test-net-dial-public-only")]
             pass(
                 "net_dial_public_only=ok https_fetch=ok root_cap=loopback_ok narrowed_cap=loopback_denied",
@@ -44094,7 +44148,9 @@ fn run_phase4_dhcpv4_ipv4_udp() -> ! {
     feature = "neo-test-phase4-https-fetch",
     feature = "neo-test-net-dial-public-only",
     feature = "neo-test-fetch-broker",
-    feature = "neo-test-net-dial-cap-kill-switch"
+    feature = "neo-test-net-dial-cap-kill-switch",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 fn phase4_dns_phase4_test_response(rr_type: u16, rdata: &[u8]) -> alloc::vec::Vec<u8> {
     phase4_dns_response(
@@ -44111,7 +44167,9 @@ fn phase4_dns_phase4_test_response(rr_type: u16, rdata: &[u8]) -> alloc::vec::Ve
     feature = "neo-test-phase4-https-fetch",
     feature = "neo-test-net-dial-public-only",
     feature = "neo-test-fetch-broker",
-    feature = "neo-test-net-dial-cap-kill-switch"
+    feature = "neo-test-net-dial-cap-kill-switch",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 fn phase4_dns_response(qname: &[u8], rr_type: u16, rdata: &[u8]) -> alloc::vec::Vec<u8> {
     let mut packet = alloc::vec::Vec::new();

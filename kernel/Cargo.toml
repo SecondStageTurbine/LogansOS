@@ -298,6 +298,10 @@ net-dial-cap = []
 # addresses (checked after the kernel's own resolution). Root caps carry the
 # right, so every existing holder dials as with plain net-dial-cap.
 net-dial-public-only = ["net-dial-cap"]
+# K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md): a socket from
+# SYS_NET_DIAL is a derived child of the dial cap that authorised it, and
+# keeps GRANT only if that cap has it. Off: today's full-rights lineage roots.
+net-dial-socket-lineage = ["net-dial-cap"]
 ai-generate = []
 # OT-40: re-enable interrupts around long in-kernel inference compute windows.
 # OFF restores the previous syscall-body IF=0 behavior for the kill switch.
@@ -2337,6 +2341,11 @@ neo-test-fetch-broker = ["neo-test", "net-dial-public-only", "browser-runtime"]
 # Equality gate: deliberately does NOT enable net-dial-cap and proves the
 # original ambient HTTPS path still succeeds.
 neo-test-net-dial-cap-kill-switch = ["neo-test"]
+# K1: the lineage legs (rights, the three transfer paths, revoke cascades and
+# a revoke during the dial), with K1 on, and its control with K1 off.
+# ipc-try-send: the T3 leg uses SYS_TRY_GRANT, and the peer SYS_TRY_RECV.
+neo-test-net-socket-lineage = ["neo-test", "net-dial-socket-lineage", "ipc-try-send"]
+neo-test-net-socket-lineage-off = ["neo-test", "net-dial-cap", "ipc-try-send"]
 neo-test-tensor-create-query-drop = ["neo-test"]
 neo-test-model-load-cascade = ["neo-test"]
 neo-test-infer-mlp-forward = ["neo-test"]

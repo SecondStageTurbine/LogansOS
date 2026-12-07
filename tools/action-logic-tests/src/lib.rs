@@ -781,6 +781,37 @@ mod tests {
         ));
     }
 
+    /// K1: a dialled socket keeps `GRANT` exactly when its dial capability
+    /// has it, for every combination of the dial capability's meta bits, and
+    /// never gains or loses any other meta right.
+    #[test]
+    fn dialled_socket_meta_follows_the_dial_caps_grant() {
+        const USE: u8 = 1 << 0;
+        const DERIVE: u8 = 1 << 1;
+        const GRANT: u8 = 1 << 2;
+        const REVOKE: u8 = 1 << 3;
+        const FULL: u8 = USE | DERIVE | GRANT | REVOKE;
+        for dial_meta in 0u8..16 {
+            let got = super::net_dial_cap_logic::dialled_socket_meta(FULL, dial_meta, GRANT);
+            let want = if dial_meta & GRANT != 0 {
+                FULL
+            } else {
+                USE | DERIVE | REVOKE
+            };
+            assert_eq!(got, want, "dial meta {dial_meta:#06b}");
+        }
+        // The broker's request root and Arthur's grants: no GRANT.
+        assert_eq!(
+            super::net_dial_cap_logic::dialled_socket_meta(FULL, USE | DERIVE | REVOKE, GRANT),
+            USE | DERIVE | REVOKE
+        );
+        // Init's root and the shell's copy: GRANT, so today's full rights.
+        assert_eq!(
+            super::net_dial_cap_logic::dialled_socket_meta(FULL, FULL, GRANT),
+            FULL
+        );
+    }
+
     #[test]
     fn net_dial_cap_kill_switch_is_ambient_equality() {
         for matching_cap_held in [false, true] {

@@ -6185,16 +6185,19 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
     // Snapshot the immutable scope under the established per-process handle
     // lock, then drop it before DNS/TCP work (CP-1: no new nested lock order).
     let scope = crate::arch::x86_64::without_interrupts(|| proc.handles.lock().get(cap_h));
-    let (scope_host, scope_port, scope_rights) = match scope {
+    // K1: the cap id is snapshotted with the rights. After the network work
+    // the socket is installed against this id, never against the numeric
+    // slot, which may hold another handle by then.
+    let (scope_host, scope_port, scope_rights, scope_cap_id) = match scope {
         Some(Handle::NetDial {
             host,
             port: scope_port,
             rights,
-            ..
+            cap_id,
         }) if rights.has_meta(meta_rights::USE)
             && rights.has_semantic(process::net_dial_rights::DIAL) =>
         {
-            (host, scope_port, rights)
+            (host, scope_port, rights, cap_id)
         }
         _ => {
             serial_println!(
@@ -6246,20 +6249,78 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
         }
     };
     tcp::pump_loopback_egress();
-    let tuple = socket.tuple();
-    let handle = Handle::TcpSocket {
-        socket,
-        cap_id: process::alloc_cap_id(),
-        rights: process::full_tcp_socket_rights(),
-    };
-    // Revocation does not cascade to live sockets by design: the dial authority
-    // authorizes connection creation, while the socket is installed as a new
-    // lineage root. See OT-61 if cascade-on-revoke is later required.
-    match process::install_cap(&proc, handle, None) {
-        Ok(idx) => idx as i64,
-        Err(_) => {
-            tcp::remove_connection(tuple);
-            EINVAL
+    #[cfg(not(feature = "net-dial-socket-lineage"))]
+    {
+        let _ = scope_cap_id;
+        let tuple = socket.tuple();
+        let handle = Handle::TcpSocket {
+            socket,
+            cap_id: process::alloc_cap_id(),
+            rights: process::full_tcp_socket_rights(),
+        };
+        // Without K1 the socket is a new lineage root: revoking the dial
+        // capability leaves it connected, and it carries GRANT whatever the
+        // dial capability had (`net-dial-socket-lineage` changes both).
+        match process::install_cap(&proc, handle, None) {
+            Ok(idx) => idx as i64,
+            Err(_) => {
+                tcp::remove_connection(tuple);
+                EINVAL
+            }
+        }
+    }
+    // K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md): the socket is a
+    // derived child of the dial capability that authorised it, and keeps
+    // GRANT only if that capability has it. So a GRANT-less dial capability's
+    // sockets can't be granted or inherited, and revoking the capability (or
+    // an ancestor) closes them.
+    #[cfg(feature = "net-dial-socket-lineage")]
+    {
+        let full = process::full_tcp_socket_rights();
+        let rights = CapRights::new(
+            crate::sched::net_dial_cap_logic::dialled_socket_meta(
+                full.meta,
+                scope_rights.meta,
+                meta_rights::GRANT,
+            ),
+            full.semantic,
+        );
+        // T7's seam: the revoke lands between the network work and the
+        // install, deterministically.
+        #[cfg(feature = "neo-test-net-socket-lineage")]
+        if port == crate::test_harness::NET_SOCKET_LINEAGE_SEAM_PORT {
+            let revoked = process::revoke_handle(proc.pid, cap_h);
+            serial_println!(
+                "[ kernel ] net_dial lineage seam: revoked the dial cap before install ok={}",
+                revoked.is_ok()
+            );
+        }
+        let handle = Handle::TcpSocket {
+            socket: socket.clone(),
+            cap_id: process::alloc_cap_id(),
+            rights,
+        };
+        // CP-87: the install re-checks, under CAP_GRAPH, that the dial
+        // capability is still live. A revoke that won the race refuses the
+        // install; the refused handle drops after CAP_GRAPH (CP-91).
+        match process::install_cap(&proc, handle, Some(scope_cap_id)) {
+            Ok(idx) => idx as i64,
+            Err(e) => {
+                // Close the connection the way a refused accept does: mark it
+                // closed and take it out of the table.
+                crate::arch::x86_64::without_interrupts(|| tcp::close_connection(&socket));
+                if e == process::InstallCapError::ParentGone {
+                    serial_println!(
+                        "[ kernel ] net_dial lineage parent_gone pid={} host={} port={}: connection closed",
+                        proc.pid.0,
+                        name,
+                        port
+                    );
+                    EACCES
+                } else {
+                    EINVAL
+                }
+            }
         }
     }
 }

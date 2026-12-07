@@ -632,6 +632,11 @@ pub extern "C" fn _start() -> ! {
         sys_exit(phase4_https_worker::run());
     }
 
+    #[cfg(feature = "socket-lineage-peer")]
+    {
+        sys_exit(socket_lineage::run());
+    }
+
     #[cfg(feature = "vault-phase-b")]
     {
         sys_exit(vault_worker::run());
@@ -2346,6 +2351,99 @@ fn default_worker_main() -> ! {
     // ready-queue scan. We never reach sys_exit; the reaper does.
     loop {
         core::hint::spin_loop();
+    }
+}
+
+#[cfg(feature = "socket-lineage-peer")]
+mod socket_lineage {
+    //! K1's two helpers (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6),
+    //! told apart by handle 1. A `NetDial` there (the root, from neo-init)
+    //! makes this the TCP peer: it listens on the fixture port and the seam
+    //! port and accepts until neo-init says `done`. Otherwise it is the
+    //! receiver: parked in SYS_RECV_GRANT on handle 0, for the grant legs.
+    use libneo::handle_info::HandleKind;
+    use libneo::{
+        CapRights, EAGAIN, EBADF, Handle, NetDialCap, SockAddr, SockAddrIn6, TcpSocketHandle,
+        meta_rights, sys_handle_info, sys_net_accept_tcp, sys_net_listen_tcp_with_cap,
+        sys_recv_grant, sys_sched_yield, sys_send, sys_try_recv, sys_write,
+    };
+
+    const CONTROL: Handle = Handle(0);
+    const LISTEN_CAP: NetDialCap = NetDialCap(Handle(1));
+    /// neo-init's `SEAM_PORT` and the kernel's `NET_SOCKET_LINEAGE_SEAM_PORT`.
+    const SEAM_PORT: u16 = 4436;
+    /// The kernel's `socket_rights::READ | WRITE`.
+    const SOCKET_READ_WRITE: u8 = (1 << 4) | (1 << 5);
+
+    pub fn run() -> i32 {
+        match sys_handle_info(LISTEN_CAP.0.0) {
+            Ok(info) if info.kind == HandleKind::NetDial => peer(),
+            _ => receiver(),
+        }
+    }
+
+    fn say(msg: &[u8]) {
+        let _ = sys_write(1, msg.as_ptr(), msg.len());
+    }
+
+    fn peer() -> i32 {
+        let mut listeners = [None; 2];
+        for (slot, port) in listeners
+            .iter_mut()
+            .zip([libneo::tls::PHASE4_TEST_PORT, SEAM_PORT])
+        {
+            let addr = SockAddr::Inet6(SockAddrIn6::new_loopback(port));
+            match sys_net_listen_tcp_with_cap(LISTEN_CAP, &addr, 4) {
+                Ok(listener) => *slot = Some(listener),
+                Err(_) => return 61,
+            }
+        }
+        if sys_send(CONTROL, b"ready") != 5 {
+            return 62;
+        }
+        // Accepted connections are held, not served: the legs only need the
+        // dial to complete. They drain with this table when it exits.
+        let mut held: [Option<TcpSocketHandle>; 16] = [None; 16];
+        let mut count = 0usize;
+        let mut buf = [0u8; 8];
+        loop {
+            for listener in listeners.iter().flatten() {
+                match sys_net_accept_tcp(*listener) {
+                    Ok(socket) => {
+                        if count == held.len() {
+                            return 63;
+                        }
+                        held[count] = Some(socket);
+                        count += 1;
+                    }
+                    Err(EAGAIN) => {}
+                    Err(_) => return 64,
+                }
+            }
+            match sys_try_recv(CONTROL, &mut buf) {
+                4 if &buf[..4] == b"done" => {
+                    say(b"[ neo-worker ] socket lineage peer done\n");
+                    return 0;
+                }
+                EAGAIN => sys_sched_yield(),
+                _ => return 65,
+            }
+        }
+    }
+
+    fn receiver() -> i32 {
+        let max = CapRights::new(meta_rights::USE, SOCKET_READ_WRITE);
+        // A grant refused at the donor wakes this receive with an error
+        // (with K1 on, both grant legs are), so park again, a bounded number
+        // of times; neo-init kills this process when its legs are done.
+        for _ in 0..1024 {
+            match sys_recv_grant(CONTROL, max) {
+                Ok(_) => say(b"[ neo-worker ] socket lineage receiver got a socket\n"),
+                Err(EBADF) => return 66,
+                Err(_) => sys_sched_yield(),
+            }
+        }
+        0
     }
 }
 

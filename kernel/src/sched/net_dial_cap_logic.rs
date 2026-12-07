@@ -128,3 +128,20 @@ pub const fn v6_public(a: [u8; 16]) -> bool {
 pub const fn candidate_allowed(non_public_right: bool, public: bool) -> bool {
     non_public_right || public
 }
+
+/// K1 (`net-dial-socket-lineage`): the meta rights of a socket minted by
+/// `SYS_NET_DIAL`. A socket starts from the full TCP meta rights
+/// (`full_socket_meta`), and keeps `grant` only if the dial capability that
+/// authorised it (`dial_meta`) has it. Only the delegation right follows the
+/// dial capability; the socket's other rights are its own
+/// (`docs/THINK-2026-12-07-k1-dial-socket-lineage.md` §2).
+///
+/// Taking `grant` as an argument keeps this file free of kernel types: the
+/// fetch broker includes it too.
+pub const fn dialled_socket_meta(full_socket_meta: u8, dial_meta: u8, grant: u8) -> u8 {
+    if dial_meta & grant != 0 {
+        full_socket_meta
+    } else {
+        full_socket_meta & !grant
+    }
+}
