@@ -398,6 +398,17 @@ pub fn mic_sync(want: impl FnOnce() -> bool) -> Option<bool> {
     draw_mic(s, on).then_some(on)
 }
 
+/// [`mic_sync`], then read the strip back under the same lock (Depak,
+/// check 1): `Some(true)` only if every pixel of the drawn strip is in the
+/// framebuffer. For the START acknowledgement, not every service pass.
+#[cfg(feature = "audio-capture")]
+pub fn mic_sync_checked(want: impl FnOnce() -> bool) -> Option<bool> {
+    let guard = FB.lock();
+    let s = guard.as_ref()?;
+    let on = want();
+    (draw_mic(s, on) && mic_strip_reads(s, on)).then_some(on)
+}
+
 #[cfg(feature = "audio-capture")]
 fn draw_mic(s: &FbState, on: bool) -> bool {
     use crate::drivers::audio::indicator_logic as lamp;
@@ -415,9 +426,7 @@ fn draw_mic(s: &FbState, on: bool) -> bool {
             }
         }
     }
-    // Read it back (Depak, check 1): "shown" means these pixels are in the
-    // framebuffer, not only that a draw was asked for.
-    mic_strip_reads(s, on)
+    true
 }
 
 /// Whether every pixel of the strip reads back as drawn `on` (or off).

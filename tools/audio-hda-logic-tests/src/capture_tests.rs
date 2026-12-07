@@ -360,8 +360,10 @@ fn the_framebuffer_lock_is_never_taken_under_the_driver_lock() {
     assert!(!code(HDA_RS).contains("fb::"));
     assert!(!code(CAPTURE_RS).contains("fb::"));
     let indicator = code(INDICATOR_RS);
-    assert_eq!(indicator.matches("fb::").count(), 1);
+    // Two: `sync` and `show`, both run with interrupts on and no driver lock.
+    assert_eq!(indicator.matches("fb::").count(), 2);
     assert!(body(&indicator, "pub fn sync()").contains("fb::mic_sync"));
+    assert!(body(&indicator, "pub fn show()").contains("fb::mic_sync_checked"));
     assert!(!body(&indicator, "pub fn hide()").contains("sync()"));
     // The capture module shows and syncs only with interrupts on, outside
     // the lock: in `control`, before and after `control_locked`.
@@ -464,7 +466,8 @@ fn the_canary_is_laid_before_run_and_read_before_the_zero() {
     let push = stage.find("staging.push(&period)").expect("push");
     assert!(copy < zero && zero < check && check < push);
     // ... and the stack copy is erased after it was staged.
-    assert!(push < stage.rfind("write_volatile(b, 0)").expect("scrub"));
+    let scrub = stage.rfind("period.fill(0);").expect("scrub");
+    assert!(push < scrub && scrub < stage.rfind("black_box(&period)").expect("kept"));
     // A reader's bytes leave the ring as they are read.
     assert!(capture.contains("staging.pop_scrub_into("));
     assert!(!capture.contains("staging.pop_into("));

@@ -571,11 +571,11 @@ impl<const N: usize> ByteRing<N> {
     pub fn pop_scrub_into(&mut self, out: &mut [u8]) -> usize {
         let start = self.head;
         let n = self.pop_into(out);
-        for k in 0..n {
-            // SAFETY: an in-bounds write to a byte this ring owns.
-            unsafe { core::ptr::write_volatile(&mut self.buf[(start + k) % N.max(1)], 0) };
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let first = n.min(N - start.min(N));
+        self.buf[start..start + first].fill(0);
+        self.buf[..n - first].fill(0);
+        // Keeps the stores: the ring is observed after them.
+        core::hint::black_box(&self.buf);
         n
     }
 
@@ -591,11 +591,10 @@ impl<const N: usize> ByteRing<N> {
     /// when the ring is freed straight after (OT-126 R3, Janus F2: private
     /// microphone samples are erased before every staging ring is dropped).
     pub fn scrub(&mut self) {
-        for b in self.buf.iter_mut() {
-            // SAFETY: an in-bounds write to a byte this ring owns.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.buf.fill(0);
+        // `black_box` counts as a read of the zeroed storage, so the stores
+        // stay even when the ring is freed straight after.
+        core::hint::black_box(&self.buf);
         self.head = 0;
         self.len = 0;
     }
