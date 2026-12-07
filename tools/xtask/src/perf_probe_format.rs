@@ -32,7 +32,8 @@ const SHAPES: &[(&str, &[(&str, V)])] = &[
     (
         "start",
         &[
-            ("online", V::Num),
+            ("reported", V::Num),
+            ("admitted", V::Num),
             ("tsc_hz", V::Num),
             ("tsc_invariant", V::Bit),
             ("tsc_rate", V::Word),
@@ -122,6 +123,15 @@ const SHAPES: &[(&str, &[(&str, V)])] = &[
     ("", &[("error", V::Word)]),
     ("done", &[("errors", V::Num)]),
     ("legs", &[("steal", V::Word), ("busy", V::Word)]),
+    (
+        "grace",
+        &[
+            ("grace_cycles", V::Num),
+            ("steal_decided_at", V::Num),
+            ("spins", V::Num),
+            ("spin_grace", V::Num),
+        ],
+    ),
     (
         "summary",
         &[

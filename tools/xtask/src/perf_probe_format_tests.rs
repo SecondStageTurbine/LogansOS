@@ -5,7 +5,7 @@ use crate::perf_probe_format::check;
 
 const GOOD: &str = "\
 [ kernel ] boot
-perf_probe start online=4 tsc_hz=2400000000 tsc_invariant=1 tsc_rate=pit_calibrated
+perf_probe start reported=4 admitted=4 tsc_hz=2400000000 tsc_invariant=1 tsc_rate=pit_calibrated
 perf_probe run=0 begin kernel=identify targets=0,1,2,3 size=0
 perf_probe run=0 cpu=0 type=P native=0x1 leaf1a=1 l3=1 hybrid=1 ran_on=0
 perf_probe run=0 cpu=1 type=E native=0x2 leaf1a=1 l3=0 hybrid=1 ran_on=1
@@ -21,6 +21,7 @@ perf_probe run=6 vnni type=E native=0x2 cpu=1 status=no_avx_vnni iters=20000000 
 perf_probe run=7 vnni type=P native=0x1 cpu=0 status=ok iters=20000000 cycles=66 mmacs=5120 ran_on=0 moved=0 steals=0
 perf_probe done errors=0
 perf_probe legs steal=stolen_unit_on_caller busy=refused_no_inline
+perf_probe grace grace_cycles=1000000 steal_decided_at=1000312 spins=4120 spin_grace=2000000
 perf_probe summary done=true online=4 identified=3 ids=2 bw_rows=6 vnni_rows=2 errors=0
 ";
 
@@ -129,8 +130,8 @@ fn needs_begin_lines() {
 #[test]
 fn needs_start_first() {
     let serial = GOOD.replace(
-        "perf_probe start online=4 tsc_hz=2400000000 tsc_invariant=1 tsc_rate=pit_calibrated\n",
+        "perf_probe start reported=4 admitted=4 tsc_hz=2400000000 tsc_invariant=1 tsc_rate=pit_calibrated\n",
         "",
-    ) + "perf_probe start online=4 tsc_hz=1 tsc_invariant=0 tsc_rate=none\n";
+    ) + "perf_probe start reported=4 admitted=3 tsc_hz=1 tsc_invariant=0 tsc_rate=not_invariant\n";
     assert!(check(&serial).is_err());
 }

@@ -26,7 +26,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
+use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::par_matmul::{PROBE_OUT_WORDS, ProbeError, ProbeKernel, run_probe_targeted};
@@ -151,10 +151,34 @@ pub fn identity() -> (u32, u32) {
     (leaf1a, flags)
 }
 
+/// A timing boundary (relay 732 5b): `MFENCE; LFENCE; RDTSC; LFENCE`.
+///
+/// Intel SDM vol. 2B, RDTSC: RDTSC isn't serializing. `MFENCE; LFENCE`
+/// before it make it wait until every earlier instruction has completed and
+/// every earlier load and store is globally visible, so an end stamp can't
+/// be read while the measured loads are still outstanding. `LFENCE` after it
+/// keeps later instructions from starting before the stamp, so a start stamp
+/// can't be overtaken by the measured work. The same pair serves both ends.
+/// The `asm!` block has no `nomem`/`pure`, so the compiler can't move
+/// memory accesses across it either; the VNNI loop is a separate
+/// `target_feature` function, called between the two stamps.
 #[inline]
 fn tsc() -> u64 {
-    // SAFETY: RDTSC is unprivileged and has no memory effect.
-    unsafe { _rdtsc() }
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: fences and RDTSC only; reads the TSC into EDX:EAX, no stack.
+    unsafe {
+        core::arch::asm!(
+            "mfence",
+            "lfence",
+            "rdtsc",
+            "lfence",
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
 }
 
 /// The AVX-VNNI guard sequence on this CPU (relay 699 item 3; the order of
@@ -400,24 +424,44 @@ fn type_name(leaf1a: u32) -> &'static str {
 
 /// The probe, once, at boot (after the APs poll and the TSC is calibrated).
 pub fn run_at_boot() {
-    let online = crate::arch::x86_64::smp::online_cpu_count().clamp(1, MAX_CPUS);
+    let reported = crate::arch::x86_64::smp::online_cpu_count().clamp(1, MAX_CPUS);
+    // The admitted CPUs (relay 732 1b): this CPU, and every CPU that finished
+    // per-CPU init and entered its poll loop. A CPU Limine reported but
+    // bring-up rejected isn't one.
+    let me = crate::arch::x86_64::per_cpu::current_cpu_id();
+    let mut all = [0u32; MAX_CPUS];
+    let mut online = 0;
+    for cpu in 0..reported as u32 {
+        if cpu == me || crate::arch::x86_64::per_cpu::tlb_shootdown_ready(cpu) {
+            all[online] = cpu;
+            online += 1;
+        }
+    }
     let hz = crate::ai::forward_perf::tsc_hz();
     let invariant =
         __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 8) != 0;
+    // Rates only from an invariant, calibrated TSC (relay 732 5a). A
+    // non-invariant TSC may change rate after calibration, so its cycles are
+    // printed raw and every rate is `na`.
+    let rate_hz = if invariant { hz } else { 0 };
     ONLINE.store(online, Ordering::Relaxed);
     serial_println!(
-        "perf_probe start online={} tsc_hz={} tsc_invariant={} tsc_rate={}",
+        "perf_probe start reported={} admitted={} tsc_hz={} tsc_invariant={} tsc_rate={}",
+        reported,
         online,
         hz,
         u8::from(invariant),
-        if hz == 0 { "none" } else { "pit_calibrated" }
+        if hz == 0 {
+            "none"
+        } else if !invariant {
+            "not_invariant"
+        } else {
+            "pit_calibrated"
+        }
     );
+    let hz = rate_hz;
 
-    // Identify: each CPU's identity, read on that CPU.
-    let mut all = [0u32; MAX_CPUS];
-    for (i, c) in all.iter_mut().enumerate() {
-        *c = i as u32;
-    }
+    // Identify: each admitted CPU's identity, read on that CPU.
     let targets = &all[..online];
     let Some((id, run)) = submit(ProbeKernel::Identify, "identify", targets, 0) else {
         serial_println!("perf_probe done errors={}", ERRORS.load(Ordering::Relaxed));
@@ -428,11 +472,12 @@ pub fn run_at_boot() {
     // stolen unit never lends the stealing CPU's identity to another CPU.
     let mut ids: [Option<(u32, u32)>; MAX_CPUS] = [None; MAX_CPUS];
     let mut identified = 0;
-    for (cpu, u) in run.units.iter().enumerate() {
-        let own = u.cpu_start == cpu as u32 && u.cpu_end == cpu as u32;
+    for (pos, u) in run.units.iter().enumerate() {
+        let cpu = targets[pos];
+        let own = u.cpu_start == cpu && u.cpu_end == cpu;
         if own {
             identified += 1;
-            ids[cpu] = Some((u.leaf1a, u.ident));
+            ids[pos] = Some((u.leaf1a, u.ident));
         }
         serial_println!(
             "perf_probe run={} cpu={} type={} native={:#x} leaf1a={} l3={} hybrid={} ran_on={}",
@@ -457,11 +502,11 @@ pub fn run_at_boot() {
         DONE.store(true, Ordering::Release);
         return;
     }
-    for (cpu, slot) in ids.iter().enumerate().take(online) {
+    for (pos, slot) in ids.iter().enumerate().take(online) {
         if let Some((leaf1a, ident)) = *slot
             && !reps.iter().any(|&(l, f, _)| l == leaf1a && f == ident)
         {
-            reps.push((leaf1a, ident, cpu as u32));
+            reps.push((leaf1a, ident, targets[pos]));
         }
     }
     IDENTIFIED.store(identified, Ordering::Relaxed);
