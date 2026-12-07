@@ -14,4 +14,4 @@ Reviewed `backup/relay-runner-cleanup` at the requested tip `3993811d3` (`eb9b07
 
 6. **CLOSED — no regression found in relay 817's passing behavior.** The diff changes cleanup state/path/target handling and makes pruning obey the cleanup switch; the prior passes for cleanup failure isolation, free-space floor order, and finished-output pruning remain present at `scripts/relay-runner.sh:196-222` and `:230-287`. The focused relay-runner test set passed 10/10, including the existing folder-boundary, worktree, floor, and pruning cases. No broader integration run was performed.
 
-Removed: the temporary review worktree and its Cargo target directory; the RETURN worktree is retained for this commit.
+Removed: the temporary review worktree, the RETURN worktree, and the Cargo target directory created for the focused tests.
