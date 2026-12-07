@@ -7182,6 +7182,22 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-129 rung 2b.1a: the trust record's store is the kernel's
+        // alone. The kernel writes copy A; neo-init (SystemStore's holder)
+        // and a worker holding nothing each get EPERM from every path
+        // operation on both names; the kernel finds its copy untouched,
+        // replaces both, and a second mount reads them from the disk.
+        // Control (run by hand):
+        // NEO_TEST_EXTRA_FEATURES=neo-test-trust-store-control, under which
+        // NeoFS refuses nothing as kernel-private and neo-init's first leg
+        // fails.
+        name: "trust_store_private",
+        feature: "neo-test-trust-store",
+        user_feature: Some("trust-store-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
         // §6): neo-init, the session root, lays out Arthur's tree, two homes'
         // trees and an attic tree with its every-tree cap; the mint is refused
@@ -14679,6 +14695,8 @@ fn run_test_scenario_with_retries(
             .and_then(|()| {
                 if scenario.name == "neofs_large_write" {
                     host_check_neofs_large_write()
+                } else if scenario.name == "trust_store_private" {
+                    host_check_trust_store()
                 } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
                     host_check_neofs_grow_write()
                 } else {
@@ -20872,6 +20890,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
+        || scenario.name == "trust_store_private"
         || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "desktop_arthur_store"
@@ -21859,6 +21878,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
+        "trust_store_private" => Some("normal"),
         "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
@@ -23073,6 +23093,134 @@ fn host_check_neofs_large_write() -> Result<(), String> {
     }
     eprintln!(
         "[xtask] neo-test: `neofs_large_write` host check PASS (neofs-inspect.py CONTENT OK, extracted bytes equal, neofs-mkfs verify ok)"
+    );
+    Ok(())
+}
+
+/// `trust_store_private`'s bytes for a copy: the kernel's `pattern` in
+/// `test_harness.rs`, written out again here.
+fn trust_store_pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 8) as u8)
+        .collect()
+}
+
+/// `trust_store_private`: two host readers that share no code with the
+/// kernel take the disk it wrote. They must find both copies of the trust
+/// record under the kernel-private kind (on-disk value 4, in the directory
+/// entry and in the inode), with the scenario's bytes, on a volume that is
+/// otherwise sound. `neofs-inspect.py` is Python; `neofs-mkfs verify` is the
+/// image builder's own reader.
+fn host_check_trust_store() -> Result<(), String> {
+    let dir = workspace_root().join(TEST_OUTPUT_REL);
+    let disk = dir.join("trust_store_private.raw");
+    let copies = [
+        (".neotrust.a", trust_store_pattern(10_323, 0x17)),
+        (".neotrust.b", trust_store_pattern(171_011, 0xc3)),
+    ];
+    let fail = |what: &str, detail: &str| {
+        Err(format!(
+            "trust_store_private host check failed: {what}\n{detail}"
+        ))
+    };
+    // The inspector extracts one file per run.
+    for (name, bytes) in &copies {
+        let out = dir.join(format!("trust_store_private{name}.bin"));
+        let _ = fs::remove_file(&out);
+        let inspect = Command::new("python3")
+            .arg("-I")
+            .arg(workspace_root().join("tools/neofs-inspect.py"))
+            .arg(&disk)
+            .args(["--verify", "--force-slow", "--extract"])
+            .arg(format!("{name}={}", out.display()))
+            .output()
+            .map_err(|e| format!("run neofs-inspect.py: {e}"))?;
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&inspect.stdout),
+            String::from_utf8_lossy(&inspect.stderr)
+        );
+        if !inspect.status.success() {
+            return fail("neofs-inspect.py exits 0", &report);
+        }
+        for needle in [
+            "free_map            = MATCHES",
+            "root_inode_hash     = MATCHES",
+        ] {
+            if !report.contains(needle) {
+                return fail(needle, &report);
+            }
+        }
+        if report.contains("MISMATCH") || report.contains("ERROR") {
+            return fail("no mismatch or error anywhere", &report);
+        }
+        for (listed, listed_bytes) in &copies {
+            let row = report
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("/{listed} ")))
+                .unwrap_or("");
+            if !(row.contains("KernelPrivate")
+                && row.contains(&format!("size={} ", listed_bytes.len()))
+                && row.contains("inode ok")
+                && row.contains("CONTENT OK"))
+            {
+                return fail(
+                    &format!("/{listed}: KernelPrivate, its size, inode ok, CONTENT OK"),
+                    &report,
+                );
+            }
+        }
+        let extracted = fs::read(&out).map_err(|e| format!("read {}: {e}", out.display()))?;
+        if &extracted != bytes {
+            return fail(&format!("{name}'s bytes are the scenario's"), "");
+        }
+    }
+    let verify = Command::new("cargo")
+        .current_dir(workspace_root())
+        .args(["run", "-q", "-p", "neofs-mkfs", "--", "verify"])
+        .arg(&disk)
+        .output()
+        .map_err(|e| format!("run neofs-mkfs verify: {e}"))?;
+    let verified = format!(
+        "{}{}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    if !verify.status.success()
+        || !verified.contains("status=ok")
+        || !verified.contains(".neotrust.a:KernelPrivate")
+        || !verified.contains(".neotrust.b:KernelPrivate")
+    {
+        return fail(
+            "neofs-mkfs verify: status=ok, both copies KernelPrivate",
+            &verified,
+        );
+    }
+    // The bytes themselves: every directory entry on the disk with one of
+    // the two names (old root versions included) carries kind 4 at offset
+    // 56, and there is at least one of each.
+    let raw = fs::read(&disk).map_err(|e| format!("read {}: {e}", disk.display()))?;
+    for (name, _) in &copies {
+        let mut entry = [0u8; 48];
+        entry[..name.len()].copy_from_slice(name.as_bytes());
+        let mut found = 0usize;
+        for at in (0..raw.len().saturating_sub(64)).step_by(64) {
+            if raw[at..at + 48] == entry && raw[at + 48..at + 56] != [0; 8] {
+                if raw[at + 56] != 4 {
+                    return fail(
+                        &format!("{name}: directory entry at {at} has kind 4"),
+                        &format!("kind byte {}", raw[at + 56]),
+                    );
+                }
+                found += 1;
+            }
+        }
+        if found == 0 {
+            return fail(&format!("{name}: a directory entry on the disk"), "");
+        }
+    }
+    eprintln!(
+        "[xtask] neo-test: `trust_store_private` host check PASS (neofs-inspect.py: both copies KernelPrivate, CONTENT OK, bytes equal; neofs-mkfs verify ok; directory entries carry kind 4)"
     );
     Ok(())
 }

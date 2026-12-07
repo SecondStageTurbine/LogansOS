@@ -253,6 +253,37 @@ impl MountedFs for NeoFs {
 }
 
 impl NeoFs {
+    /// OT-129 rung 2b.1a: one copy (0 or 1) of the trust record, for the
+    /// kernel. `None` when it has never been written. No userland path
+    /// reaches the object (`dir_ops_logic::refused_to_userland`).
+    #[cfg(feature = "trust-store")]
+    pub fn trust_read(&self, copy: usize) -> Result<Option<alloc::vec::Vec<u8>>, NeoFsError> {
+        self.state.trust_read(copy)
+    }
+
+    /// OT-129 rung 2b.1a: replace one copy of the trust record and wait
+    /// until it is on the disk. The caller is the record's only writer.
+    #[cfg(feature = "trust-store")]
+    pub fn trust_replace(&self, copy: usize, bytes: &[u8]) -> Result<(), NeoFsError> {
+        self.state.trust_replace(copy, bytes)
+    }
+
+    #[cfg(feature = "neo-test-trust-store")]
+    pub fn debug_create_private(&self, name: &str, bytes: &[u8]) -> Result<(), NeoFsError> {
+        self.state.debug_create_private(name, bytes)
+    }
+
+    /// `trust_store_private`: a new folder at the root.
+    #[cfg(feature = "neo-test-trust-store")]
+    pub fn debug_mkdir_at_root(&self, name: &str) -> Result<(), NeoFsError> {
+        self.state.mkdir_at(None, name)
+    }
+
+    #[cfg(feature = "neo-test-trust-store")]
+    pub fn debug_read_private(&self, name: &str) -> Result<alloc::vec::Vec<u8>, NeoFsError> {
+        self.state.debug_read_private(name)
+    }
+
     #[cfg(feature = "neo-test")]
     pub fn debug_generation(&self) -> u64 {
         self.state.generation()
@@ -601,6 +632,8 @@ fn neofs_to_vfs(error: NeoFsError) -> VfsError {
         NeoFsError::NotFound => VfsError::NotFound,
         NeoFsError::ReadOnly => VfsError::InsufficientRights,
         NeoFsError::NoDurableFlush => VfsError::Unsupported,
+        #[cfg(feature = "trust-store")]
+        NeoFsError::KernelPrivate => VfsError::KernelPrivate,
         _ => VfsError::Invalid,
     }
 }

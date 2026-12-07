@@ -171,7 +171,9 @@ INO_MAGIC = b"NEOFSINO"
 INO_SIZE = 256
 DIRENT_SIZE = 64
 PTRS_PER_BLOCK = BLK // 8
-KINDS = {0: "Regular", 1: "Directory", 2: "Symlink", 3: "Model"}
+# 4: OT-129 rung 2b.1a, the trust record's copies (kernel only; laid out as a
+# regular file).
+KINDS = {0: "Regular", 1: "Directory", 2: "Symlink", 3: "Model", 4: "KernelPrivate"}
 
 
 def u16(b, o):

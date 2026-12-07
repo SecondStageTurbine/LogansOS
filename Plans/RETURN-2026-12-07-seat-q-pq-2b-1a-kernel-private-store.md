@@ -1,0 +1,164 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN: OT-129 rung 2b.1a, the kernel-private store for the trust record (Seat Q)
+
+Branch `claude/ot129-pq-2b-1a`, stacked on PR #115's head `361d08921` (which is on `main` at `8ee15d4b2`).
+Branch-only under landing mode: no PR, no CI run. The plan is section 4.2 of
+`docs/THINK-2026-12-06-ot129-2b-signed-admission.md` on `claude/ot129-pq-2b-think`.
+
+**Why this base.** The mechanism does not depend on the record's bytes, so it needs none of the OT-129 stack. It
+changes `kernel/src/fs/neofs/inode.rs`, which #115 also changes, so it sits on #115's head. When #115 lands it
+re-stacks onto `main`.
+
+## The finding: NeoFS can refuse at the resolved object
+
+The plan's open question was whether NeoFS can refuse userland at the object and not only at the path. It can, so
+the fallback (a sealed region outside the filesystem) is not needed and decision 3(e) stands as worded.
+
+What was already there, below the syscall layer (read on `main` at `adeebf470`):
+- every directory entry and every inode carries a **kind** (`format.rs`); NeoFS has no hard links and no symlinks,
+  so an object has one name;
+- an inode's rights come from the inode, by kind, and the VFS open refuses what they don't cover; no capability is
+  consulted there;
+- `unlink_at` already refuses any kind but a regular file and a directory;
+- NeoFS already pins two root names against unlink and rename, inside its own directory operations.
+
+## What is built, behind the new kernel feature `trust-store`
+
+| Piece | Where |
+|---|---|
+| A new inode kind, `KernelPrivate`, on-disk value 4. Laid out as a regular file; its inode's rights are 0 | `fs/neofs/format.rs`, `docs/specs/neofs-format.md` |
+| The pure rule: the two names `.neotrust.a` and `.neotrust.b` at the root, and any object of the kind under any name, are refused to userland. No capability is an argument | `fs/neofs/dir_ops_logic.rs` (`is_kernel_private`, `refused_to_userland`, `path_refused_to_userland`); host test in `tools/neofs-dir-ops-logic-tests` |
+| The refusal, in NeoFS, at every way in: `resolve_path` (open in any mode, a model load, anything by path; checked on the name before the lookup and on each entry's kind during it), the three create paths, `mkdir_at`, `unlink_at`, `rename_at` (both names, and the moved entry's kind), `stat_at`, a walk through one as if it were a folder. `readdir` passes over it | `fs/neofs/inode.rs`, `fs/neofs/inode/dir_ops.rs` |
+| `EPERM` for all of them | `NeoFsError::KernelPrivate` → `VfsError::KernelPrivate` → `EPERM` |
+| The kernel's own access: `NeoFs::trust_read(copy)` and `NeoFs::trust_replace(copy, bytes)`. The replace is one copy-on-write commit (the existing `commit_regular_replace`) and then the mount's fsync; the copy is created on its first write | `fs/neofs/inode.rs`, `fs/neofs/mount.rs` |
+
+No VFS inode is ever made for a kernel-private object: the lookup refuses before one is built. So write, read,
+truncate and fsync, which need a handle, have nothing to act on.
+
+**No new lock, and no change to the lock order.** The checks are inside the read phases the operations already
+have. `trust_replace` calls three existing functions in turn, each taking `entries` as it already does.
+
+## The scenario: `trust_store_private`
+
+Kernel feature `neo-test-trust-store` (which turns on `trust-store` and `system-store`), userland feature
+`trust-store-test`. Local runs: 5 of 5 on the first attempt, about 8 s each.
+
+1. Both copies read as absent.
+2. The kernel writes copy A (30,409 bytes) and reads it back. A test hook also makes two kernel-private objects
+   under **ordinary** names: `/neofs/disguised` and `/neofs/deep/disguised`.
+3. neo-init first checks that it holds `SystemStore`, then runs the legs. A worker that holds nothing (it inherits
+   a `/neofs` scope, as Files does) runs the same legs. The legs are one function, `libneo::trust_store_test::run`.
+4. The kernel finds copy A byte for byte as written, copy B still absent, and the disguised objects unchanged.
+5. The kernel writes copy B at the largest record's size (171,011) and replaces copy A with the smallest
+   (10,323); each reads back.
+6. A second, read-only mount of the same device (its validation of the volume included) reads both from the disk.
+7. **Host cross-check, by two readers that share no code with the kernel:** `tools/neofs-inspect.py` and
+   `neofs-mkfs verify` take the disk. Both copies are `KernelPrivate`, sizes and content hashes right, the
+   extracted bytes equal the scenario's, the free map and root hash match. xtask then reads the raw disk and
+   requires byte 56 to be `04` in every directory entry that has either name.
+
+**The legs, each expecting `EPERM`, for each of the two callers:**
+
+| Legs | Operation |
+|---|---|
+| 10 to 17 | `open` of copy A for read, for write, with create, as a directory scope; of copy B (absent) for read and with create; of a path written beneath each |
+| 18, 19 | a model load of each |
+| 20 to 25 | `stat_at`, `mkdir_at`, `unlink_at` of each |
+| 26 to 28 | `rename_at` out of each name: within the root, into a folder |
+| 29 to 31 | `rename_at` into each name: from the root, and from a folder's file that has the same name |
+| 40 to 43 | the root's listing names neither copy and still names `hello.txt` and the caller's own file |
+| 60 to 72 | the same operations on the two disguised objects: thirteen refusals that can only be the kind's, since no name there is reserved |
+| 74, 75 | neither listing names a disguised object |
+| 76 to 79 | the folder holding one can't be removed (not empty); it can be renamed, and the object is then refused under the new path |
+
+Positive controls in the same run: an ordinary file and folder are created, stat'd, renamed and removed, and
+`.neotrust.a` **beneath a folder** is an ordinary name that is created and removed.
+
+**Copy B does not exist while the legs run**, and both names answer the same, so a refusal says nothing about
+what exists.
+
+**Revert-check, run by hand:** `NEO_TEST_EXTRA_FEATURES=neo-test-trust-store-control` makes NeoFS refuse nothing
+as kernel-private. neo-init then exits at leg 10 (the first refusal is not `EPERM`). The run also ends in the
+frame audit's panic, because neo-init left without draining; the leg is the result.
+
+## Two things the scenario found
+
+1. **Create over a disguised object answered `EINVAL`, not `EPERM`** (leg 62; and leg 63, a path beneath one).
+   The open-with-create path goes straight to NeoFS's create, which reported "name taken" or "not a directory".
+   Nothing was reachable, but the answer was not the rule's. Fixed: the create path and the walk through a
+   directory chain refuse by kind too.
+2. **The frame audit after neo-init exits found one or two frames still in use** in three runs, when the callers
+   exited straight after their file operations. With a drain (`sys_fsync`) before neo-init exits it finds none
+   (five runs). A drain can't return leaked frames, so they were held by writes not yet on the disk. **I have not
+   traced which frames.** If you want that run down, it is a question about the audit and pending writeback, not
+   about this rung; `mount_authority` and `arthur_store_gate` don't see it.
+
+## Kill-switch
+
+With `trust-store` off: the kind does not exist in the enum, `from_disk(4)` is `UnsupportedType` as before, no
+name is reserved, no check is compiled, and the kernel's two functions are absent. `create_regular` became a thin
+call to a function that takes the kind and the rights; `commit_regular_replace` now passes the record's own kind
+to the directory entry instead of the literal `Regular` (its only caller checks the inode is regular first).
+
+Evidence that the feature-off kernel behaves as before: `neofs_dir_ops`, `arthur_store_gate` and `mount_authority`
+pass locally on this branch (none turns the feature on), and kernel clippy is clean with the feature off and on.
+No image turns `trust-store` on; rung 2b.3 does. **Not shown:** bit-for-bit equality of a feature-off kernel with
+the previous one. Source lines moved, so panic locations differ, and I did not attempt it.
+
+## Format compatibility
+
+- A kernel without `trust-store` cannot read a directory that holds a kind-4 entry. The record is in the volume
+  root, so such a kernel cannot use that volume. This is acceptable only because the first record is written by a
+  fresh install (2b.3), after which every kernel on the device knows the kind.
+- Host readers of NeoFS images that had to learn the kind: `tools/neofs-mkfs` (its `verify`) and
+  `tools/neofs-inspect.py`. The image builder never writes one. I found no other reader.
+
+## Prior-art rules
+
+- **Concurrency pitfall bank** (`docs/concurrency-pitfalls.md`). The change adds no lock, no cross-CPU path, no
+  atomic and no wake.
+
+  | Class | This change | How it is shown |
+  |---|---|---|
+  | CP-56, CP-37 (IF discipline around `entries` and `MOUNTS`) | leaves as is: the new checks run where the operations already read; `trust_replace` uses the existing create, replace and fsync | the scenario's kernel legs run them; the existing NeoFS scenarios pass |
+  | CP-114 (a park that owns kernel state, and kill deferral) | N/A here: the callers are the kernel's boot thread in the test. **For 2b.3:** the verification worker will park on `entries` and on the drain inside `trust_replace`; it is a kernel thread, not a killable user thread, and the dispatch must say so | named for 2b.3 |
+  | CP-74 (a long computation in a syscall at IF=0 on a 32 KiB stack) | N/A: no syscall calls the new functions | |
+  | CP-14, CP-33, CP-67, CP-98 (wake, kill and teardown ordering) | N/A: no wait queue or teardown path is touched | |
+
+- **Unfamiliar-feature survey.** Nothing is borrowed. The design is this repo's own kinds, rights and pinned
+  names. Other systems' ways of keeping a file from userland (immutable or system attributes, a reserved inode
+  range) were not read at source and none is claimed.
+- **Byte oracle.** The on-disk change is one value in two existing one-byte fields. The spec has the worked
+  directory entry, and the scenario's host check reads the byte from a kernel-written disk with independent
+  readers.
+
+## Gate tier
+
+`cargo xtask gate-plan --base 361d08921 --head HEAD`: **`full-alone`** (the kernel's `Cargo.toml` beyond adding
+`neo-test-*` features, `syscall.rs`, `test_harness.rs`, xtask). `shard-coverage 8` passes with the new scenario.
+It is kernel-touching, so it needs an AAG. It is not SMP-core by the list in CLAUDE.md (no scheduler, lifecycle,
+wait-queue, migration, accounting, lock-order or kill path).
+
+## Run
+
+| Check | Result |
+|---|---|
+| `cargo neo-test trust_store_private` | pass, 5 of 5 first attempt; host check PASS each time |
+| The control | fails at leg 10 |
+| `neofs_dir_ops`, `arthur_store_gate`, `mount_authority` | pass |
+| Kernel clippy `-D warnings`: default, `trust-store` | clean |
+| Kernel clippy with `neo-test-trust-store` | the same 14 errors as with `neo-test-mount-authority` on this base, none in a file's lines this rung adds (scenario kernels are not clippy-clean) |
+| `neo-init` and `neo-worker` clippy with `trust-store-test` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check` | clean |
+| `cargo test -p xtask` 274, `neofs-dir-ops-logic-tests` 16, `neofs-commit-logic-tests` 12, `neofs-mkfs` 10 | pass |
+
+**Not run:** the close-gate script (the base is not `main`'s tip until #115 lands), the full workspace tests, the
+full QEMU suite.
+
+## What 2b.3 must settle, from here
+
+- How the verification worker reaches the system volume. Today only the test's accessor names the mounted NeoFS.
+- Where the two copies' 171,011-byte regions meet NeoFS's file model: here each copy is one file whose whole
+  content is replaced, so the store never holds a longer record's tail. `Record::decode` (exact length) is the
+  reader to use, not `decode_region`.
+- The record's format can now be frozen, as the plan says, once this rung is reviewed.

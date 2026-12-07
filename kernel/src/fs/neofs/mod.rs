@@ -102,6 +102,10 @@ pub enum NeoFsError {
     /// private tree (THINK §1.4).
     #[cfg(feature = "arthur-store")]
     PrivateTree,
+    /// OT-129 rung 2b.1a: the name or the object is the kernel's
+    /// (`dir_ops_logic::refused_to_userland`). `EPERM`, for every caller.
+    #[cfg(feature = "trust-store")]
+    KernelPrivate,
     /// F0: commits kept landing between an operation's reads and its lock
     /// (`EAGAIN`; the caller retries).
     #[cfg(feature = "neofs-dir-ops")]

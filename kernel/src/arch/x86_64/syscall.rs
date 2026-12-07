@@ -8447,6 +8447,8 @@ pub(crate) fn vfs_errno(e: VfsError) -> i64 {
         VfsError::Again => EAGAIN,
         #[cfg(feature = "arthur-store")]
         VfsError::PrivateTree => EPERM,
+        #[cfg(feature = "trust-store")]
+        VfsError::KernelPrivate => EPERM,
     }
 }
 

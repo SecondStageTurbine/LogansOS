@@ -67,6 +67,14 @@ pub enum NeoFsKind {
     Directory = 1,
     Symlink = 2,
     Model = 3,
+    /// OT-129 rung 2b.1a: an object only the kernel reads and writes (the
+    /// trust record's copies). Its bytes are laid out as a regular file's.
+    /// No userland operation resolves, lists, opens, removes or renames
+    /// one (`dir_ops_logic::refused_to_userland`), and its inode carries no
+    /// rights. A kernel built without `trust-store` does not know the kind
+    /// and refuses a directory that holds one.
+    #[cfg(feature = "trust-store")]
+    KernelPrivate = 4,
 }
 
 impl NeoFsKind {
@@ -76,6 +84,8 @@ impl NeoFsKind {
             1 => Ok(Self::Directory),
             2 => Err(NeoFsError::UnsupportedType),
             3 => Ok(Self::Model),
+            #[cfg(feature = "trust-store")]
+            4 => Ok(Self::KernelPrivate),
             _ => Err(NeoFsError::UnsupportedType),
         }
     }
@@ -86,6 +96,11 @@ impl NeoFsKind {
             Self::Directory => crate::fs::InodeKind::Directory,
             Self::Symlink => crate::fs::InodeKind::Symlink,
             Self::Model => crate::fs::InodeKind::Model,
+            // Only for reading its blocks: no VFS inode is ever made for
+            // one (`resolve_path` refuses it), so this is never a file a
+            // handle names.
+            #[cfg(feature = "trust-store")]
+            Self::KernelPrivate => crate::fs::InodeKind::Regular,
         }
     }
 }

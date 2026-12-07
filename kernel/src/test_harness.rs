@@ -1137,8 +1137,118 @@ const SCENARIO: &str = "net_dial_cap_kill_switch";
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]
 const SCENARIO: &str = "mount_authority";
+#[cfg(feature = "neo-test-trust-store")]
+const SCENARIO: &str = "trust_store_private";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
+
+/// OT-129 rung 2b.1a, `trust_store_private`: no userland operation reaches
+/// the trust record's store, and the kernel's own read and replace work.
+///
+/// 1. Before anything is written, both copies read as absent.
+/// 2. The kernel writes copy A (the size of a record with one rotation).
+/// 3. neo-init, which holds `SystemStore`, and then a worker that holds
+///    nothing, run every path operation on both names: all `EPERM`
+///    (`libneo::trust_store_test`). Copy A exists and copy B does not, and
+///    both names answer the same.
+///    They also run every operation on two kernel-private objects that a
+///    test hook put under ordinary names (one at the root, one in a
+///    folder): `EPERM` again, so the refusal is the object's, and it holds
+///    after the folder is renamed.
+/// 4. Copy A is byte for byte what the kernel wrote, copy B is still
+///    absent, and the two disguised objects are unchanged: nothing
+///    userland did reached any of them.
+/// 5. The kernel writes copy B at the largest record's size and replaces
+///    copy A with a shorter one; each reads back.
+/// 6. A second, read-only mount of the device (its validation included)
+///    reads both copies from the disk.
+#[cfg(feature = "neo-test-trust-store")]
+fn trust_store_private(userland: fn() -> i32) -> ! {
+    use crate::fs::{debug_trust_read, debug_trust_read_from_disk, debug_trust_replace};
+    // The sizes of a record with one rotation, with eight, and with none
+    // (`signed-manifest-core::trust`): the store holds any of them.
+    const ONE_ROTATION: usize = 30_409;
+    const LARGEST: usize = 171_011;
+    const SMALLEST: usize = 10_323;
+    let pattern = |len: usize, seed: u8| -> alloc::vec::Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 8) as u8)
+            .collect()
+    };
+    let stop = |reason: &str| -> ! {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=trust_store_{}",
+            SCENARIO,
+            reason
+        );
+        debug_exit(EXIT_FAILURE)
+    };
+
+    if crate::fs::mount_neofs_from_device0_readwrite().is_err() {
+        stop("mount_failed");
+    }
+    if !matches!(
+        (debug_trust_read(0), debug_trust_read(1)),
+        (Ok(None), Ok(None))
+    ) {
+        stop("not_absent_at_start");
+    }
+    let first = pattern(ONE_ROTATION, 0x5a);
+    if debug_trust_replace(0, &first).is_err() {
+        stop("first_write_failed");
+    }
+    if debug_trust_read(0).ok().flatten().as_deref() != Some(&first[..]) {
+        stop("first_readback_mismatch");
+    }
+    serial_println!(
+        "[ trust-store ] the kernel wrote copy A ({} bytes) and read it back",
+        first.len()
+    );
+    // Two kernel-private objects under ordinary names (only a test hook
+    // can make one): the refusal must follow the object, not the name.
+    let disguised = pattern(5_000, 0x99);
+    if crate::fs::debug_trust_disguise(&disguised).is_err() {
+        stop("disguise_failed");
+    }
+
+    let exit_code = userland();
+    if exit_code != 0 {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=trust_store_userland code={}",
+            SCENARIO,
+            exit_code
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
+    if debug_trust_read(0).ok().flatten().as_deref() != Some(&first[..]) {
+        stop("copy_a_changed_by_userland");
+    }
+    if !matches!(debug_trust_read(1), Ok(None)) {
+        stop("copy_b_appeared");
+    }
+    if !crate::fs::debug_trust_disguised_intact(&disguised) {
+        stop("disguised_object_changed_by_userland");
+    }
+    let largest = pattern(LARGEST, 0xc3);
+    let smallest = pattern(SMALLEST, 0x17);
+    if debug_trust_replace(1, &largest).is_err() || debug_trust_replace(0, &smallest).is_err() {
+        stop("replace_failed");
+    }
+    if debug_trust_read(0).ok().flatten().as_deref() != Some(&smallest[..])
+        || debug_trust_read(1).ok().flatten().as_deref() != Some(&largest[..])
+    {
+        stop("replace_readback_mismatch");
+    }
+    match (debug_trust_read_from_disk(0), debug_trust_read_from_disk(1)) {
+        (Ok(Some(a)), Ok(Some(b))) if a == smallest && b == largest => {}
+        (Err(_), _) | (_, Err(_)) => stop("second_mount_failed"),
+        _ => stop("disk_readback_mismatch"),
+    }
+    pass(
+        "trust_store_private=ok absent_at_start=yes holder=eperm:22+13 capless=eperm:22+13 listing=hidden object_under_other_names=eperm parent_rename=still_eperm copy_a=untouched copy_b=absent replace=ok:10323,171011 disk=ok",
+    );
+}
 
 /// The `.arthur` gate's `complete_grant` arm (THINK §1.7 item 6), reached
 /// directly: every grant path installs through `complete_grant`, so its
@@ -1722,6 +1832,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-tcp-listen-bounds",
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
+    feature = "neo-test-trust-store",
     feature = "neo-test-arthur-store-gate",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
@@ -5973,6 +6084,12 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             exit_code
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // OT-129 rung 2b.1a: the trust record's store is the kernel's alone.
+    #[cfg(feature = "neo-test-trust-store")]
+    {
+        trust_store_private(_ipc_smoke);
     }
 
     // The `.arthur` gate (THINK §6): neo-init's legs and four workers.

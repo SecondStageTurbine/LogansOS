@@ -917,6 +917,15 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 neo-test-mount-authority = ["neo-test", "mount-authority"]
 # Revert-check: every process passes the authority check, as before.
 neo-test-mount-authority-control = ["neo-test-mount-authority"]
+# OT-129 rung 2b.1a (`trust_store_private`): the kernel writes the trust
+# record's copy A; neo-init (SystemStore's holder) and a worker holding
+# nothing each run every path operation on both names and get EPERM; the
+# kernel then finds copy A untouched and copy B absent, replaces both, and a
+# second mount reads them back from the disk.
+neo-test-trust-store = ["neo-test", "trust-store", "system-store"]
+# Revert-check: NeoFS refuses nothing as kernel-private. The scenario fails
+# at neo-init's first leg.
+neo-test-trust-store-control = ["neo-test-trust-store"]
 # The `.arthur` gate's revert-check (THINK §4): a caller holding no
 # `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
 # still checked against its tree, so the cross-account leg reads the same.
@@ -2210,6 +2219,13 @@ neo-test-neofs-file-replace = [
 # right a mutation needs lives on a scope handle (OT-66 K1b), so it needs
 # `cap-rooted-open`.
 neofs-dir-ops = ["cap-rooted-open"]
+# OT-129 rung 2b.1a: the kernel-private store for the trust record
+# (`NEOTRUST1`). NeoFS gains an inode kind that no userland operation can
+# resolve, list, open, remove or rename, the record's two names at the volume
+# root are refused to every caller, and the kernel gets a read and a replace
+# of its own. Off: NeoFS is what it was (kind 4 is an unknown type, no name is
+# reserved). No image turns it on yet; rung 2b.3 does.
+trust-store = ["neofs-dir-ops", "neofs-file-replace"]
 # F0's scenario: the byte oracle, the rights, the refusals, and a rename
 # across directories cut before its publish (two boots).
 neo-test-neofs-dir-ops = ["neo-test", "neofs-dir-ops", "neo-test-phase3-neofs-2e"]

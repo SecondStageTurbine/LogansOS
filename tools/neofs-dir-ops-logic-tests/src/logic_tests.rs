@@ -45,6 +45,43 @@ fn only_the_roots_required_entries_are_pinned() {
 }
 
 #[test]
+fn the_trust_records_names_and_objects_are_the_kernels() {
+    // The two names, at the root only, compared as bytes.
+    for name in [".neotrust.a", ".neotrust.b"] {
+        assert!(logic::is_kernel_private(&[], name));
+        assert!(!logic::is_kernel_private(&["a"], name));
+        // Refused whether or not anything has the name yet.
+        assert!(logic::refused_to_userland(&[], name, false));
+        assert!(logic::refused_to_userland(&[], name, true));
+        // Beneath a directory the name is an ordinary one.
+        assert!(!logic::refused_to_userland(&["a"], name, false));
+    }
+    for name in [
+        ".NEOTRUST.A",
+        ".neotrust.c",
+        ".neotrust",
+        ".neotrust.a ",
+        "neotrust.a",
+    ] {
+        assert!(!logic::is_kernel_private(&[], name), "{name}");
+        assert!(!logic::refused_to_userland(&[], name, false), "{name}");
+    }
+    // The object is refused under any name and at any depth.
+    assert!(logic::refused_to_userland(&[], "renamed", true));
+    assert!(logic::refused_to_userland(&["a", "b"], "renamed", true));
+    assert!(!logic::refused_to_userland(&["a", "b"], "renamed", false));
+    // The pinned names are another rule: they can be opened and read.
+    assert!(!logic::refused_to_userland(&[], "hello.txt", false));
+
+    // A whole path: the name itself, and anything written beneath it.
+    assert!(logic::path_refused_to_userland(&[".neotrust.a"]));
+    assert!(logic::path_refused_to_userland(&[".neotrust.b", "x"]));
+    assert!(!logic::path_refused_to_userland(&["a", ".neotrust.a"]));
+    assert!(!logic::path_refused_to_userland(&["hello.txt"]));
+    assert!(!logic::path_refused_to_userland(&[]));
+}
+
+#[test]
 fn depth_leaves_room_for_the_entries_below() {
     let fifteen = ["d"; 15];
     let fourteen = ["d"; 14];

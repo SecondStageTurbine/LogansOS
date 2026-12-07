@@ -47,6 +47,7 @@
         feature = "socket-teardown-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "trust-store-test",
         feature = "arthur-store-test",
         feature = "user-copy-fault-test",
         feature = "interface-cap-derive-revoke",
@@ -260,6 +261,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "mount-authority-test")]
 fn run_selected_scenario() -> i32 {
     mount_authority_tests::run()
+}
+
+#[cfg(feature = "trust-store-test")]
+fn run_selected_scenario() -> i32 {
+    trust_store_tests::run()
 }
 
 #[cfg(feature = "arthur-store-test")]
@@ -2186,6 +2192,7 @@ mod gpu_glass_slice6_tests {
     feature = "socket-teardown-test",
     feature = "exit-codes-test",
     feature = "mount-authority-test",
+    feature = "trust-store-test",
     feature = "arthur-store-test",
     feature = "user-copy-fault-test",
     feature = "interface-cap-derive-revoke",
@@ -10247,6 +10254,91 @@ mod exit_codes_tests {
             }
             Err(code) => {
                 say(b"[ exit-codes ] FAIL\n");
+                code
+            }
+        }
+    }
+}
+
+/// OT-129 rung 2b.1a, the `trust_store_private` scenario. neo-init is the
+/// session root and holds `SystemStore`; it runs every path operation on the
+/// trust record's two names and expects `EPERM` from each
+/// (`libneo::trust_store_test`). Then a worker that holds nothing runs the
+/// same legs. Returns 0, or the first failed step (a worker's leg is 1000
+/// plus its number).
+#[cfg(feature = "trust-store-test")]
+mod trust_store_tests {
+    use super::*;
+    use libneo::handle_info::HandleKind;
+    use libneo::{sys_chan_create, sys_handle_info, sys_spawn, sys_wait};
+
+    fn say(line: &[u8]) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    fn steps() -> Result<(), i32> {
+        // The point of running here: this caller holds `SystemStore`.
+        if !(0..64)
+            .any(|i| matches!(sys_handle_info(i), Ok(info) if info.kind == HandleKind::SystemStore))
+        {
+            return Err(900);
+        }
+        match libneo::trust_store_test::run(b'i') {
+            0 => {}
+            leg => return Err(leg),
+        }
+        say(b"[ trust-store ] SystemStore's holder: every operation on both names EPERM\n");
+        // The worker holds no capability; it inherits a `/neofs` scope, as
+        // Files does, so that it can name paths there at all. Index 1 is a
+        // spare channel (the kernel reserves it for stdout).
+        let scope = libneo::sys_open(
+            "/neofs",
+            libneo::OPEN_SCOPE_DIR,
+            libneo::FileRights::LOOKUP
+                .union(libneo::FileRights::READDIR)
+                .union(libneo::FileRights::WRITE)
+                .union(libneo::FileRights::READ),
+        )
+        .map_err(|_| 905)?;
+        let (mine, theirs) = sys_chan_create().map_err(|_| 901)?;
+        let (_spare_mine, spare) = sys_chan_create().map_err(|_| 901)?;
+        let (_, worker) =
+            sys_spawn("worker", &[theirs, spare, libneo::Handle(scope.0)]).map_err(|_| 902)?;
+        if sys_send(mine, b"T") < 0 {
+            return Err(903);
+        }
+        match sys_wait(worker, 0) {
+            Ok(0) => {}
+            Ok(code) => return Err(1000 + code),
+            Err(_) => return Err(904),
+        }
+        say(b"[ trust-store ] a process holding nothing: every operation on both names EPERM\n");
+        // Drain what the two callers' own files left dirty before exiting.
+        // The kernel counts frames in use once this process is gone and
+        // requires the count it started with. Without this drain it found
+        // one or two more (three runs); with it, none. A drain can't return
+        // leaked frames, so they were held by writes not yet on the disk.
+        let file = libneo::sys_open(
+            "/neofs/hello.txt",
+            libneo::OPEN_ROOT_TEMPORARY,
+            libneo::FileRights::READ,
+        )
+        .map_err(|_| 906)?;
+        if libneo::sys_fsync(file) != 0 {
+            return Err(907);
+        }
+        let _ = libneo::sys_close(file);
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        match steps() {
+            Ok(()) => {
+                say(b"[ trust-store ] PASS\n");
+                0
+            }
+            Err(code) => {
+                say(b"[ trust-store ] FAIL\n");
                 code
             }
         }
