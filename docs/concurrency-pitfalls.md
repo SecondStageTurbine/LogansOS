@@ -156,7 +156,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-111 | **A last reference dropped under a global lock, when its `Drop` waits, locks or does I/O** (standing rule, 2026-11-08, from J.c.'s architecture read). The general form of CP-91 and CP-92, and CP-56's `Drop` blind spot at a global lock: cleanup that waits on another CPU (a shootdown), takes another lock, or does I/O, run inside the locked (often IF-off) section, can wait on what a CPU spinning for that lock must provide | Any global lock (`CAP_GRAPH` today; the tensor and model object paths next) | **Guard: the last reference is detached and released at a deferral point outside the locked section (the reaper, a post-unlock tail in the caller, or a work queue). A `Drop` that only decrements a count and returns is fine anywhere** | **Yes for its instances (CP-91, CP-92, CP-98 discriminators); every new object with drop-time teardown adds its own** |
 | CP-112 | **Per-process state a child must see from its first instruction, published after it can run** (L1a.1 step 2b, 2026-11-08). A field set on a `Process` after `spawn_user` returns (or after `try_push_ready`) races the child's first syscall: the child can act on the old value (stdio on the console instead of its pipe) | Spawn (`spawn_user_body!`): `Process.stdio` today; any future spawn-time attribute (a cwd, an environment, a budget the child reads) | **Guard: store it on the `Process` before `register` and `try_push_ready`, inside the spawn transaction (not afterwards, as `obj_spawn`'s parent-side charge may be)** | **Yes: `pipe_stdio` leg 1 plus `neo-test-pipe-stdio-late-control` (must fail: `pipe_stdio_prompt_not_in_pipe`, or `pipe_stdio_late_window_not_hit`)** |
 | CP-113 | **A mount's writable state flipped by one thread while mutations run on others** (OT-100 R3, 2026-11-12; tightened by #110's review). The drain worker, a foreground `fsync`, or the user's switch finds the volume lost while mutations on other CPUs are past their writable check: an Acquire/Release flag alone still lets an admitted mutation, a drain already waiting for its lock, or a direct large write reach the device after the flip | NeoFS (`NeoFsBlockCache::lost`, `pass_locked`, `with_io`, `lose_locked`, `NeoFsState::is_writable`), the persistence volume's read-only flip (THINK-2026-11-10 §4.2) | **Guard: the loss is decided only while holding the cache's `drain` lock, and every device write of the mount (each drain pass: worker, foreground, shutdown; each large-write chunk and flush) holds that lock and checks the loss after taking it. A failed pass or chunk latches the loss under the same hold. Guarantee: once a flip has returned, zero writes or flushes of that mount reach the device, a superblock included; a mutation admitted before it may stage blocks in the cache, which no pass writes; `fsync` then refuses** | **Yes: `usb_persist_flip_race_user` and `usb_persist_flip_race_failure` (4 CPUs, a healthy stick, a small create and a 128 KiB large write held past admission, then the user switch or a failing foreground `fsync`; a partition-side counter shows `writes_after_flip=0`), `usb_persist_unplug_midwrite` (lost exactly once, boot 2 mounts the last commit), `persist-logic-tests` `the_classifier`** |
-| CP-114 | **A park whose frames own kernel state, taken raw by a force-kill scan** (OT-101, 2026-11-13). The kill scans zombify a token-parked thread and free its stack without running its `Drop`s, on the premise that a park site owns nothing (CP-30). A thread parked inside a file operation owns its locks, the writeback pause, a write count and `Arc`s; freed raw, a held lock is never released | Scheduler kill scans (`zombify_parked_thread_by_pid`); every park site inside an operation that holds state: `ParkMutex` waits (guarded); **the virtio-blk completion wait (EXPOSED, open: it is zombified by design, `phase3_virtio_blk_abandoned_io_no_leak`, but its `io_gate` guard is on the freed stack)** | **Guard: `Thread::park_owns_state`, set around a `ParkMutex` park; `kill_protected` leaves the thread, which wakes when the lock is released and exits at its boundary** | **Partly: `phase3_neofs_entries_park` checks a parked `entries` waiter is kill-protected. No scenario yet kills a process parked in a NeoFS read, or issues I/O after an abandoned one** |
+| CP-114 | **A park whose frames own kernel state, taken raw by a force-kill scan** (OT-101, 2026-11-13; holders added 2026-12-07). The kill scans zombify a token-parked thread and free its stack without running its `Drop`s, on the premise that a park site owns nothing (CP-30). A thread parked inside a file operation owns its locks, the writeback pause, a write count and `Arc`s; freed raw, a held lock is never released | Scheduler kill scans (`zombify_parked_thread_by_pid`); every park site inside an operation that holds state: `ParkMutex` waiters, `ParkMutex` holders parked for the device, and the virtio-blk submitter, which holds `io_gate` across its completion wait | **Guard: `Thread::park_owns_state` (waiters) and `Thread::park_holds` (holders: every `ParkMutexGuard` and the virtio gate open a `sched::ParkHold`); `kill_protected` leaves the thread, which finishes, releases and exits at its boundary. Cost: a holder whose device never completes is never killed (no I/O timeout)** | **`phase3_virtio_blk_abandoned_io_no_leak`: kills a holder parked for I/O, then a second thread takes the lock and completes a request; its control leg reaps the holder and shows the lock stranded. `phase3_neofs_entries_park` checks a waiter. Open: killing a user process parked in a NeoFS read** |
 | CP-115 | **A lock on another CPU taken from an interrupt handler, then held for slow work** (OT-tick-1, #102 review, 2026-12-04). An ISR that `try_lock`s another CPU's scheduler lock cannot deadlock, but if it then prints (serial is slow), formats or allocates while holding it, that CPU spins for its own lock for milliseconds behind the ISR: the latency it adds can be the very gap being measured | Test diagnostics run from the timer tick (`scheduler::tick_diag_dump`, `neo-test-tick-diag`); any ISR-side reader of per-CPU scheduler state | **Guard: try, never wait (a busy lock is reported, not waited on); under the lock, only copy fixed-size values into a stack buffer (bounded rows, a count of the rest); release the lock, then print. Accepted from the tick only for test-only diagnostics** | **Review item (the copy-then-print shape is checkable by reading: no print, format or allocation between `try_lock` and the guard's drop); `tick_preempt_ring3` runs it at SMP=4** |
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 
@@ -4935,22 +4935,40 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   nothing (CP-30). A thread parked inside a NeoFS operation owns that operation's state: the namespace lock (if it
   holds it), the writeback pause (`foreground_writers`), a power-clean write count, `Arc`s and `Vec`s. Freed raw,
   a lock it holds is never released, and every later writer on the volume waits for ever.
-- **Where it applies.** Every park inside an operation that holds state. A `ParkMutex` wait (OT-101) is guarded.
-  **Open: the virtio-blk completion wait.** It is zombified by design, and the driver keeps the DMA buffers and
-  takes the late completion as gone (`phase3_virtio_blk_abandoned_io_no_leak`). But the submitter holds the
-  device's `io_gate` guard across that park (`submit_pending_and_wait`), so the guard is freed with the stack and
-  never dropped. Every later request on the device then yields for ever at the gate. The scenario issues no I/O
-  after the kill, so it can't see this. Under a NeoFS cache miss the same thread can also hold `entries`.
-- **Guard.** `Thread::park_owns_state`, set by the thread itself around a `ParkMutex` park
-  (`sched::set_current_park_owns_state`); `kill_protected` leaves a marked thread in place. The wait always ends
-  (the lock's holder finishes), and the thread then exits at its syscall boundary (OT-93). The same shape as CP-65
-  and CP-66. The virtio wait needs its own fix: release the gate on the abandon path, or mark that park too and
-  change the abandoned-I/O design. That is a separate lane.
-- **Discriminator.** `phase3_neofs_entries_park`: while the second writer is parked on `entries`, an observer
-  kthread finds it in a token slot and checks that a kill scan would leave it. Open: issue a request after the
-  abandoned one in `phase3_virtio_blk_abandoned_io_no_leak` (the predicted failure is a hang at `io_gate`), and a
-  scenario that kills a user process parked in a NeoFS read.
-- **Source.** OT-101's design read of the kill path (`scheduler.rs` `kill_protected`, `process.rs` kill scans).
+- **Where it applies.** Every park inside an operation that holds state. Two kinds of thread are exposed:
+  - **A waiter** parked for a `ParkMutex`: its caller's frames own state.
+  - **A holder** parked while it holds one. It parks for the device (a cache miss under `entries`, a drain under
+    `drain`), or for another parking lock. The virtio-blk submitter is a holder too: it keeps the device's
+    `io_gate` guard on its stack across the completion wait (`submit_pending_and_wait`). Reaped there, the guard
+    never drops and every later request on the device yields for ever at the gate. This part was inherited and
+    open until review relay 688 (F3); making `entries` and `drain` parking locks had widened it.
+- **Guard.** Two marks on the thread, both honoured by `kill_protected`, so the scans leave the thread parked:
+  - `Thread::park_owns_state`, set by a waiter around its `ParkMutex` park.
+  - `Thread::park_holds`, a count of open `sched::ParkHold`s. Every `ParkMutexGuard` carries one, opened before
+    the acquire and closed after the unlock. The virtio-blk submitter opens one around its gate.
+  The kill is not lost: the thread finishes what it holds the lock for, releases, and exits at its syscall
+  boundary, which reads `force_killed` (OT-93). `terminate` counts it as located (`park_deferred_count`). The same
+  shape as CP-65 and CP-66.
+- **What the guard costs.** A holder is unkillable until it releases. If the device never completes its request,
+  the holder, its locks and the killed process all stay: there is no I/O timeout. Before the guard the same case
+  lost the lock for every other thread instead. A timeout on the device wait is the fix for both, and is not built.
+- **Not covered.** AHCI, NVMe and USB mass storage were not read for a guard held across their completion waits.
+  A thread parked for one of them under `entries` or `drain` is covered by the lock's own hold.
+- **Discriminator.** `phase3_virtio_blk_abandoned_io_no_leak`, two legs. Fix leg: a thread holding a parking lock
+  and the I/O gate is killed while it waits for a withheld completion; the scan leaves it
+  (`park_deferred_count == 1`, no zombie); once completions flow it finishes and ends, and a second thread takes
+  the same lock and completes its own device request. Control leg (`PARK_HOLDER_KILL_CONTROL`, a run-time switch
+  in test builds): the holder is reaped as before, the scenario's original checks hold (late completion wakes
+  nobody, DMA returned), and the second thread never gets the lock. With the switch on from boot the scenario
+  fails with `reason=virtio_blk_holder_kill_reaped_a_holder`. `phase3_neofs_entries_park` still checks a parked
+  `entries` waiter is kill-protected. Open: a scenario that kills a user process parked in a NeoFS read (the
+  holder mark is the same code, reached through `entries`).
+- **Context check that goes with it.** `ParkMutex`'s slow path asserts, in debug and test builds, that interrupts
+  are on and no ordered spinning lock is held. Relay 688 found two callers that broke the rule unseen: a test
+  helper that drained under the `metadata` spin lock (F1), and `SYS_INSTALL_RUN`, which ran the whole install with
+  interrupts off (F2). Unordered spinning locks are not tracked, so F1's exact shape would still pass the assert.
+- **Source.** OT-101's design read of the kill path (`scheduler.rs` `kill_protected`, `process.rs` kill scans);
+  Jarvis's review, `Plans/RETURN-2026-12-07-pr115-review-jarvis.md`.
 
 ### CP-116 — A driver that starts its service thread from its boot probe, before the scheduler exists
 

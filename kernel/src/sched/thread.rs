@@ -175,6 +175,14 @@ pub struct Thread {
     /// exits at its syscall boundary. Written by the thread itself under its
     /// CPU's scheduler lock, around the park.
     pub(super) park_owns_state: bool,
+    /// OT-101 F3 (CP-114): how many kill-deferring holds the thread has open:
+    /// one per `ParkMutex` it holds or is acquiring, and one while it owns a
+    /// block device's I/O gate (`sched::ParkHold`). While it is non-zero a
+    /// force-kill scan leaves the thread wherever it is parked: reaping it raw
+    /// would discard the guards on its stack and leave those locks held for
+    /// good. The thread finishes, releases, and exits at its syscall boundary.
+    /// Written by the thread itself under its CPU's scheduler lock.
+    pub(super) park_holds: u32,
     /// OT-93 (CP-95): the thread is inside a syscall, from `syscall_dispatch`'s
     /// entry to its return decision. A Ready thread with this set resumes in
     /// kernel mode with a live syscall frame, which may own `Arc`s and `Vec`s
@@ -364,6 +372,7 @@ impl Thread {
             inference_lifecycle: false,
             admission_section: false,
             park_owns_state: false,
+            park_holds: 0,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -429,6 +438,7 @@ impl Thread {
             inference_lifecycle: false,
             admission_section: false,
             park_owns_state: false,
+            park_holds: 0,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -557,6 +567,7 @@ impl Thread {
             inference_lifecycle: false,
             admission_section: false,
             park_owns_state: false,
+            park_holds: 0,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -638,6 +649,7 @@ impl Thread {
             inference_lifecycle: false,
             admission_section: false,
             park_owns_state: false,
+            park_holds: 0,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
