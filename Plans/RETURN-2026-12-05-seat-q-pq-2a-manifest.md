@@ -138,3 +138,36 @@ that signing is behind a feature that is off by default, is unchanged.
   conditions the two reviews set.
 - The source guard's last check was rewritten in the same commit: it now asserts a seed file is opened only in
   `seed_file`. The earlier form matched option-parsing lines by text and broke on this fix's refactor.
+
+## Addendum, 2026-12-07: the kernel root version field (for rung 2b)
+
+Rung 2b's plan (relays 723 and 738, Dexter) needs the release manifest to say which root its kernel was built
+against. Nothing has shipped in this format, so the layout changes in place.
+
+| What | Change | Where |
+|---|---|---|
+| Body layout | A 4-byte "kernel root version" at offset 40, after the policy epoch. Every later fixed offset moves by 4. | `release.rs` layout table, `encode`, `decode` |
+| `RELEASE_FIXED_LEN` | 120 → 124 | `release.rs`; asserted in `tests.rs` |
+| Self-rule | zero is malformed | `ReleaseManifest::check` |
+| Verifier rule | above the trusted root's version is refused, `Error::KernelRoot` (new) | `verify_release` |
+| The hand-laid oracle | laid out again from the layout table: the new line at 40 and the offset comments from 44 to 124 | `oracle.rs` `release_body` |
+| Literal offset probes | `b[40]` (sequence) → `b[44]`; `b[64]`, `b[71]` → `b[68]`, `b[75]`; `b[114]`, `b[117]` → `b[118]`, `b[121]`; `b[118]` → `b[122]`; `b[120]` → `b[124]`; `b[122]` → `b[126]`. New probes at `b[40]` and `b[43]`. | `tests.rs`, `manifest_rules` |
+| Fixtures | `make-fixtures.sh` re-run with OpenSSL 3.0.13: one line of `ed25519.txt` changed, the release's Ed25519 signature. The three root signatures are unchanged, as they must be. | `fixtures/ed25519.txt` |
+| Signer | `neo-sign release --kernel-root-version N`, required, no default | `tools/neo-sign/src/main.rs` |
+| CLI reproduction | `neo-sign` still writes the hand-laid fixture byte for byte, with the new argument | `tests/cli.rs`, the existing reproduction test |
+| Negative tests | Contract: accepted at and below the trusted root, under root 1 and a rotated root 2; refused above; zero can't be encoded; the field is under both signatures. CLI: the argument missing, zero, not a number; a release for root 2 refused by `verify` under root 1. | `the_kernels_root_is_not_newer_than_the_trusted_root`; `the_kernel_root_version_is_required_and_checked`, `bad_command_lines_are_refused` |
+| The plan | section 3.4's table and rules | `docs/THINK-2026-12-05-ot129-2a-signed-manifest.md` |
+
+**How the oracle was re-laid.** By hand from the layout table: I inserted the one line and re-numbered the offset
+comments by adding up the sizes above each. The encoder was changed separately. The test that compares the two
+(`hand_laid_bodies_match_the_encoder_and_the_decoder`) passed on the first run, and the OpenSSL signature over the
+hand-laid bytes verifies in our verifier. One person wrote both in one sitting, which is the limit of that
+independence; the reviewer should check the table, the oracle and the encoder against each other.
+
+**What the verifier's rule does not cover.** It holds one root, so it can't tell whether the kernel's root is on a
+device's chain or below its base. Those are rung 2b.2's checks.
+
+Run: `signed-manifest-tests` 22 passed (was 21); `neo-sign` 9 passed (was 8).
+
+SHA mapping: `claude/ot129-pq-2a-manifest` `46633e86d` → the commit that adds the field, on top of it (no
+rewrite); `claude/ot129-pq-2a-signer` was `f68911c1a` and is re-stacked on that commit, with this change on top.

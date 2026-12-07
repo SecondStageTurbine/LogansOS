@@ -109,7 +109,7 @@ const ROOT_V1: [&str; 15] = [
     "1",
 ];
 
-const RELEASE: [&str; 27] = [
+const RELEASE: [&str; 29] = [
     "release",
     "--seed",
     "release_1.seed",
@@ -118,6 +118,8 @@ const RELEASE: [&str; 27] = [
     "--release-key-version",
     "1",
     "--policy-epoch",
+    "1",
+    "--kernel-root-version",
     "1",
     "--sequence",
     "7",
@@ -227,6 +229,43 @@ fn it_reproduces_the_hand_laid_fixture() {
     fails(&d, &rotated, "UntrustedReleaseKey");
 }
 
+/// The release names the root its kernel was built against. The argument is
+/// required, and a release whose kernel was built against a newer root than
+/// the device trusts is refused by `verify`.
+#[test]
+fn the_kernel_root_version_is_required_and_checked() {
+    let d = fixture("kernel-root");
+    ok(&d, &ROOT_V1);
+
+    let without: Vec<&str> = RELEASE
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(i, arg)| {
+            *arg != "--kernel-root-version"
+                && RELEASE[i.saturating_sub(1)] != "--kernel-root-version"
+        })
+        .map(|(_, arg)| arg)
+        .collect();
+    assert_eq!(without.len(), RELEASE.len() - 2);
+    fails(&d, &without, "--kernel-root-version");
+    assert!(!d.join("release.bin").exists(), "nothing was written");
+
+    // Signed for a kernel built against root 2; the device trusts root 1.
+    let mut newer: Vec<&str> = RELEASE.to_vec();
+    let at = newer
+        .iter()
+        .position(|a| *a == "--kernel-root-version")
+        .unwrap();
+    newer[at + 1] = "2";
+    ok(&d, &newer);
+    fails(&d, &VERIFY, "KernelRoot");
+
+    // The fixture's value, 1, verifies.
+    ok(&d, &RELEASE);
+    ok(&d, &VERIFY);
+}
+
 #[test]
 fn verify_refuses_what_the_contract_refuses() {
     let d = fixture("refuse");
@@ -255,7 +294,7 @@ fn verify_refuses_what_the_contract_refuses() {
 
     // One changed byte in the manifest; a manifest offered as the root.
     let mut bytes = std::fs::read(d.join("release.bin")).unwrap();
-    bytes[60] ^= 1;
+    bytes[64] ^= 1;
     std::fs::write(d.join("tampered.bin"), bytes).unwrap();
     refused(&[("--manifest", "tampered.bin")], "refused");
     refused(&[("--root", "release.bin")], "WrongRole");
@@ -399,6 +438,8 @@ fn bad_command_lines_are_refused() {
     for (name, value, expected) in [
         ("--sequence", "seven", "not a valid number"),
         ("--sequence", "0", "breaks a rule"),
+        ("--kernel-root-version", "0", "breaks a rule"),
+        ("--kernel-root-version", "one", "not a valid number"),
         ("--applies-over", "7", "breaks a rule"),
         ("--product", "LogansOS", "1 to 16 characters"),
         ("--version", "1.2.3", "MAJOR.MINOR.PATCH.BUILD"),
