@@ -221,6 +221,17 @@ mod policy {
             ..failed
         };
         assert_eq!(census_policy(r, failed_on), Some(Uncontained));
+        // Relay 761: on boots with no identity domain the failed row makes
+        // no domain claim (the census's domain= field says what holds).
+        let failed_nd = Observed {
+            seen: Seen::Untranslated,
+            ..failed
+        };
+        assert_eq!(
+            census_policy(Isolation::NotDriven, failed_nd),
+            Some(QuiesceFailed)
+        );
+        assert!(!QuiesceFailed.line().contains("identity"));
         // A USB controller whose fence was refused (identity, bus mastering
         // off) is refused, not fenced.
         let refused = seen(Some(Class::UsbBound), true, Seen::Identity, false);

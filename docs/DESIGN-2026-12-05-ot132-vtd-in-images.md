@@ -382,8 +382,24 @@ the sid unconfirmed) can only refuse on top of it, never grant.
 
 **C. The refusal sweep, completely.** On `Unreadable`, `RemapFailed` and an undecided state
 (`Unknown`), the sweep runs before block init. It clears bus mastering, and reads it back, on every
-function whose action says bus mastering off. It leaves alone only display, USB4 and the non-DMA
-deny-list (bridges, memory controllers, SMBus, an IOMMU function), and it names each of those.
+function whose action says bus mastering off. It leaves alone, naming each:
+- display and USB4 (the §6 exceptions);
+- functions that are not DMA requesters: memory controllers, SMBus, an IOMMU function;
+- **bridges** (relay 761 N1).
+
+A bridge is not a requester, but it is not "non-DMA" either: its Bus Master Enable gates whether it
+forwards memory requests from functions below it. It is left as firmware set it for two reasons:
+- clearing every bridge would also cut the display and USB4 paths the design keeps;
+- every function below a bridge is enumerated at boot and swept on its own, so an unbound
+  downstream requester has its own bit cleared.
+
+What that doesn't cover:
+- **A function behind a bridge whose own bit won't clear.** It prints UNCONTAINED. The sweep doesn't
+  try to contain it at the bridge.
+- **A function that appears behind a bridge after the sweep.** This kernel has no PCI hotplug, so
+  none is enumerated on this boot. When hotplug arrives it must run the same sweep on each new
+  function before anything else does.
+- **Tunnels behind a USB4 router.** They are left as firmware set them, with the router.
 
 **D. EHCI on a VT-d boot (relay 760 F6; replaces relay 724's early Q1–Q5).** See §4.1, "EHCI on a
 VT-d boot". Every EHCI/UHCI/OHCI function has its bus mastering cleared and read back before VT-d's
@@ -527,7 +543,7 @@ bus mastering on every function the table refuses; one whose bit won't clear pri
 | xHCI, the other one | blocked | off (quiesced) | §4.1 |
 | USB4 routers `E333`/`E334` | identity | as firmware left it | no driver; class `0x0C`/`0x03`/progif `0x40`, see below |
 | iGPU Xe3 `8086:B0A0` | identity (or `DID_GRAPHICS`) | firmware (GOP) | OT-63 |
-| VMD `8086:B06F` (NVMe behind it) | identity | firmware | substrate; never written (the Zenbook rule) |
+| VMD `8086:B06F` (NVMe behind it) | identity | firmware | substrate. "Never written" means its disks: no block write reaches the internal NVMe (the Zenbook rule). On a refusing state the sweep does clear the VMD function's bus mastering in config space, as for every storage function (relay 761); that is not a disk write |
 | Wi-Fi BE211 `8086:E340` | identity until its bind, then `DID_WIFI` | off until its bind | OT-131 |
 | Bluetooth `8086:E376` | identity | as firmware left it | no driver |
 | Serial-IO I2C `E350`/`E351` | identity | never set by us (PIO) | touchpad |
@@ -617,7 +633,7 @@ unpolled zero can't pass.
 
 | # | Screen shows | Meaning | Discriminator, and next |
 |---|---|---|---|
-| V1 | `isolation=no-iommu reason=no-iommu-table` | no DMAR: VT-d off in setup (or absent) | the ACPI table list line shows no DMAR; J.c. turns VT-d on in setup. A *damaged* DMAR reads `isolation=unreadable` instead, a different line, and that boot refuses storage and holds the reason on screen (§6) |
+| V1 | `dma: isolation=no-iommu notice=true dmar=false …` then `vtd: not started (isolation=no-iommu)` (relay 761: VT-d init stops at the isolation gate, so no `reason=` is recorded) | no DMAR: VT-d off in setup (or absent) | the ACPI table list line shows no DMAR; J.c. turns VT-d on in setup. A *damaged* DMAR reads `isolation=unreadable` instead, a different line, and that boot refuses storage and holds the reason on screen (§6) |
 | V2 | `reason=unsupported:<field>:<unit>` | the units lack, or disagree on, what identity needs | the per-unit cap line names the field; design change (4 KiB identity, or per-unit AGAW). USB runs arena-only + notice meanwhile (J.c.'s rule) |
 | V3 | `TES=0` on a unit after enabling | translation didn't start there | the line's `gsts`/`fsts` and the unit index; the run ends `startup-failed:te` or `remap-failed` |
 | V4 | the screen stops at a unit's `enabling` line | a device's DMA hung or the unit wedged when translation turned on | the last line names the unit. J.c. reboots into `vtd=preflight`: its framebuffer and RMRR lines (and the census, which it also prints) show what that unit covers. A bounded wait (`SPIN_MAX`) on every status bit turns a slow unit into `startup-failed:te` rather than a hang, so a true hang means the CPU itself stalled (a DMA write to something live); the preflight boot is the next-boot discriminator |

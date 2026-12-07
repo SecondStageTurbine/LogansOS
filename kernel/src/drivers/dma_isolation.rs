@@ -212,7 +212,7 @@ pub fn hold_if_refusing() {
     };
     let swept = strip_bus_mastering();
     crate::serial_println!(
-        "[ kernel ] dma: isolation={} reason={}: bus mastering cleared on {}, already off on {}, UNCONTAINED on {}; left as firmware set them {} (bus mastering on {}: display, USB4, non-DMA functions, each named above)",
+        "[ kernel ] dma: isolation={} reason={}: bus mastering cleared on {}, already off on {}, UNCONTAINED on {}; left as firmware set them {} (bus mastering on {}: display, USB4, bridges whose downstream functions are each swept, and non-requesters, each named above)",
         why,
         reason,
         swept.cleared,
@@ -288,7 +288,12 @@ fn strip_bus_mastering() -> Swept {
                 d.subclass,
                 match class {
                     Some(c) => action(state, c).line(),
-                    None => "not a DMA driver's function",
+                    // Relay 761: a bridge forwards for the functions below
+                    // it; each of those was swept on its own.
+                    None if d.class_code == 0x06 => {
+                        "a bridge: forwards for the functions below it, each swept on its own"
+                    }
+                    None => "not a DMA requester",
                 },
                 u8::from(on)
             );

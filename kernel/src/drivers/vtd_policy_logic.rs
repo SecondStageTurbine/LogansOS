@@ -106,7 +106,9 @@ impl Action {
             Action::Refuse => "dma=refused (bus mastering off)",
             Action::AsFirmware => "dma=as-firmware-left (not started or stopped)",
             Action::QuiesceFailed => {
-                "dma=quiesce-failed (identity, bus mastering off, not counted as contained)"
+                // Relay 761: no domain claimed here; the census's `domain=`
+                // says what holds (identity, physical or unknown).
+                "dma=quiesce-failed (not driven, bus mastering off, not counted as contained)"
             }
             Action::Graphics => "dma=graphics (narrowed graphics domain)",
             Action::Uncontained => "dma=UNCONTAINED (bus mastering on where it must be off)",
