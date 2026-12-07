@@ -20,7 +20,8 @@ The first form chooses between Q and **one** larger file.
 | Piece | Where | Sub-rung |
 |---|---|---|
 | The rule: propose a tier, settle it against the owner's choice | `userland/tier-core`, pure `no_std`, host KAT | **T0a** (this branch) |
-| The measurements: RAM, the memory models may use, CPU features, cores, bandwidth, usable GPUs | a kernel record behind a new syscall, with a byte oracle | T0b |
+| The measurements: RAM, free memory, CPU features, cores, bandwidth, usable GPUs | a kernel record behind a new syscall, with a byte oracle | **T0b** (this branch) |
+| Free space on the model volume | a NeoFS query (today only a test-only path reads the free map) | T0b2 |
 | The owner's choice and the machine's fingerprint | two `settings-core` keys behind a feature | T0c |
 | Applying it: Q stays kernel-preloaded as today; userland loads the larger file through `SYS_MODEL_LOAD`, after the measurement confirms it | `neo-init` / Arthur | T0c |
 | Showing it: proposed tier, measured speed, size; pick up or down | Settings and setup | T0c |
@@ -67,6 +68,36 @@ fingerprint, and says what runs this boot and whether to show the owner the prop
 **The fingerprint** covers the facts that don't move between boots of the same machine: RAM in whole GiB, the CPU
 feature bits, the core count, usable GPU memory in whole GiB. It leaves out free memory, free space and bandwidth,
 which vary from boot to boot. It is FNV-1a over a fixed byte layout, never 0 (0 means "no fingerprint stored").
+
+## T0b, as built
+
+`SYS_MACHINE_REPORT` (`0x56`, feature `machine-report`) writes a 40-byte record, version 1. The layout table is in
+`kernel/src/machine_report_logic.rs`; `tools/machine-report-logic-tests` checks it against hand-laid bytes. Its
+fields come from:
+- **CPU features usable now:** CPUID leaves 1, 7.0 and 7.1, AND'd with XCR0, so a feature whose register state the
+  kernel hasn't enabled doesn't count. Today that rules out AVX-512 and AMX on every machine. The host KAT checks the
+  bit positions against the SDM, including QEMU `-cpu max`'s logged registers.
+- **Usable RAM:** the sum of Limine's usable memory-map entries. The frame allocator manages only the largest usable
+  region (plus admitted boot-module zones), so this is the machine's figure, not the allocator's.
+- **Free now:** free pages in every frame-allocator zone, read when the call is made.
+- **Online CPUs:** what Limine reported (`reported_cpu_count`, as `SYS_SYSSTAT` uses).
+- **Bandwidth and usable GPU memory:** 0 (T0d and G6 fill them).
+
+The rule's **model budget** is then userland's to work out: free now, plus what the already-loaded Q holds. The
+kernel reports facts and doesn't fold Q in.
+
+The QEMU scenario `machine_report` runs on `-cpu max`. It checks:
+- AVX2 is reported;
+- free memory drops while a block is allocated, so the figure is measured live;
+- the CPU count matches;
+- no undefined feature bit is set;
+- the syscall refuses a wrong length and a kernel address with nothing written.
+
+The bad-user-buffer legs of the copy-out belong to `Pmap::write_user_bytes`, which `boot_time` already checks. This
+syscall uses the same function.
+
+**The number.** `0x56` was the next free number on `main` when this was written (2026-12-07). Another in-flight
+branch could take it first. If one does, renumber at the rebase.
 
 ## Kill-switch
 

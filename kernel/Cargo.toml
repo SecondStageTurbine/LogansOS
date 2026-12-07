@@ -234,6 +234,10 @@ fb-progress-console = []
 # through `SYS_BOOT_TIMES` (0x55). The rate comes from the LAPIC timer's
 # calibration. Off: none of it is compiled, `SYS_BOOT_TIMES` is ENOSYS.
 boot-time = ["lapic-timer"]
+# OT-128 T0b: SYS_MACHINE_REPORT (0x56), the measurements the model tier
+# picker reads (`docs/NOTE-2026-12-07-ot128-t0-tier-picker.md`). Off: the
+# number is unknown (ENOSYS) and the module doesn't exist.
+machine-report = []
 # Zenbook bring-up evidence holds (kill-switch): before the desktop takes the
 # framebuffer, wait 5 s for a USB keyboard or mouse to bind and hold the USB
 # summary up to 30 s (or run a 6 s input check), and run the touchpad's 6 s
@@ -2029,6 +2033,9 @@ neo-test-neofs-cache-index-off = ["neo-test-phase3-neofs-cache-evict"]
 neo-test-phase3-neofs-cache-evict-off = ["neo-test", "neofs-large-write"]
 # L7.1: the kernel half of the boot-time numbers (`boot_time`).
 neo-test-boot-time = ["neo-test", "boot-time"]
+# OT-128 T0b: the machine record's syscall checks and copy-out legs, and the
+# measurements' sanity on the gate's QEMU machine.
+neo-test-machine-report = ["neo-test", "machine-report"]
 neo-test-phase3-neofs-allocator-reuse-guard = ["neo-test"]
 neo-test-phase3-neofs-reboot-persistence-small-file = ["neo-test"]
 # Phase 3 BUILD-2 sub-commit 2D: NeoFS CoW/recovery/fsync scenarios.

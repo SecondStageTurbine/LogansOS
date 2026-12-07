@@ -252,7 +252,7 @@ pub(crate) enum PmapLockSite {
     ProtectUser,
     MapBorrowedRegion,
     UnmapBorrowedRegion,
-    #[cfg(feature = "boot-time")]
+    #[cfg(any(feature = "boot-time", feature = "machine-report"))]
     WriteUserBytes,
     WithUserFrame,
 }
@@ -270,7 +270,7 @@ impl PmapLockSite {
             PmapLockSite::ProtectUser => "protect_user",
             PmapLockSite::MapBorrowedRegion => "map_borrowed_region",
             PmapLockSite::UnmapBorrowedRegion => "unmap_borrowed_region",
-            #[cfg(feature = "boot-time")]
+            #[cfg(any(feature = "boot-time", feature = "machine-report"))]
             PmapLockSite::WriteUserBytes => "write_user_bytes",
             PmapLockSite::WithUserFrame => "with_user_frame",
         }
@@ -1103,7 +1103,7 @@ impl Pmap {
     /// frames while the lock is still held, so no other thread can unmap or
     /// downgrade a page between the check and the write. The caller has
     /// checked `[va, va + len)` lies in the user half.
-    #[cfg(feature = "boot-time")]
+    #[cfg(any(feature = "boot-time", feature = "machine-report"))]
     pub fn write_user_bytes(&self, va: u64, src: &[u8]) -> Result<(), PmapError> {
         let len = src.len() as u64;
         if len == 0 {
@@ -1152,7 +1152,7 @@ impl Pmap {
     /// Lock-held walk for [`Pmap::write_user_bytes`]: the 4 KiB frame behind
     /// `va` when every level is PRESENT + USER_ACCESSIBLE and the leaf is
     /// also WRITABLE; `None` for any unmapped level or a huge page.
-    #[cfg(feature = "boot-time")]
+    #[cfg(any(feature = "boot-time", feature = "machine-report"))]
     fn user_writable_frame_locked(
         &self,
         _g: &IrqSafeGuard<'_, PmapState>,

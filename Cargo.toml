@@ -88,6 +88,8 @@ members = [
     "tools/audio-hda-logic-tests",
     "tools/rtc-logic-tests",
     "tools/boot-time-logic-tests",
+    # OT-128 T0b: the SYS_MACHINE_REPORT record and the CPU-feature decode.
+    "tools/machine-report-logic-tests",
     "tools/tz-logic-tests",
     "tools/ntls-logic-tests",
     "tools/handle-info-logic-tests",

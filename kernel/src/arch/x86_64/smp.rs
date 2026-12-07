@@ -104,6 +104,7 @@ pub fn online_cpu_count() -> usize {
 
 #[cfg(any(
     feature = "kernel-sysstat",
+    feature = "machine-report",
     feature = "neo-test-irqsafe-mutex-bench",
     feature = "neo-test-phase2-perf-proxy-baseline",
     feature = "neo-test-ai-latency-oracle",

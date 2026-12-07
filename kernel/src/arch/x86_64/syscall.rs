@@ -224,6 +224,13 @@ pub const SYS_SPAWN_BUDGETED2: u64 = 0x54;
 /// readable from ring 3 anyway).
 #[cfg(feature = "boot-time")]
 pub const SYS_BOOT_TIMES: u64 = 0x55;
+/// OT-128 T0b: `SYS_MACHINE_REPORT(out, 40)` writes the machine record
+/// (`machine_report_logic`, version 1): usable CPU features, usable RAM, free
+/// memory, online CPUs, bandwidth and usable GPU memory, for the model tier
+/// picker. Reads only; any process may ask (sizes and feature bits, which
+/// CPUID shows ring 3 anyway).
+#[cfg(feature = "machine-report")]
+pub const SYS_MACHINE_REPORT: u64 = 0x56;
 // C1.1 test-only: queue-length probe (borrows 0x4E from C1.2 reserved slot).
 // Must NOT ship in production — test-only discriminator for the threads_futex barrier.
 #[cfg(all(feature = "browser-runtime", feature = "neo-test"))]
@@ -1236,6 +1243,8 @@ extern "C" fn syscall_dispatch(
         SYS_MEM_INFO => sys_mem_info_impl(a0, a1 as usize),
         #[cfg(feature = "boot-time")]
         SYS_BOOT_TIMES => sys_boot_times_impl(a0, a1 as usize),
+        #[cfg(feature = "machine-report")]
+        SYS_MACHINE_REPORT => sys_machine_report_impl(a0, a1 as usize),
         #[cfg(all(feature = "browser-runtime", feature = "neo-test"))]
         SYS_FUTEX_QUEUE_LEN => sys_futex_queue_len_impl(a0),
         #[cfg(feature = "neo-test-syscall-mxcsr-entry")]
@@ -8964,6 +8973,38 @@ fn sys_boot_times_impl(out: u64, len: usize) -> i64 {
         Ok(()) => 0,
         Err(_) => EFAULT,
     }
+}
+
+/// OT-128 T0b: SYS_MACHINE_REPORT(out, 40) → 0 | errno. The copy goes
+/// through the caller's page tables, as `SYS_BOOT_TIMES`' does: a bad buffer
+/// is EFAULT with nothing written.
+#[cfg(feature = "machine-report")]
+fn sys_machine_report_impl(out: u64, len: usize) -> i64 {
+    use crate::machine_report_logic::{MACHINE_REPORT_V1_LEN, encode};
+    if len != MACHINE_REPORT_V1_LEN {
+        return EINVAL;
+    }
+    if let Err(e) = validate_user_buf(out, MACHINE_REPORT_V1_LEN) {
+        return e;
+    }
+    let record = encode(&crate::machine_report::snapshot());
+    let proc = match current_process_for_syscall() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let Some(pmap) = proc.pmap.as_ref() else {
+        return EFAULT;
+    };
+    match pmap.write_user_bytes(out, &record) {
+        Ok(()) => 0,
+        Err(_) => EFAULT,
+    }
+}
+
+/// The test harness's view of `SYS_MACHINE_REPORT`, through its own checks.
+#[cfg(all(feature = "machine-report", feature = "neo-test"))]
+pub fn debug_sys_machine_report_for_test(out: u64, len: usize) -> i64 {
+    sys_machine_report_impl(out, len)
 }
 
 /// The test harness's view of `SYS_BOOT_TIMES`, through its own checks.

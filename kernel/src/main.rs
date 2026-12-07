@@ -66,6 +66,13 @@ mod boot_modules;
 #[cfg(feature = "boot-time")]
 #[allow(dead_code)]
 mod boot_time_logic;
+// OT-128 T0b: the machine measurements (`SYS_MACHINE_REPORT`).
+#[cfg(feature = "machine-report")]
+mod machine_report;
+// Its decoder is libneo's.
+#[cfg(feature = "machine-report")]
+#[allow(dead_code)]
+mod machine_report_logic;
 // One of its two pin tables is live per build (test or product).
 #[cfg(feature = "model-boot-module")]
 #[allow(dead_code)]

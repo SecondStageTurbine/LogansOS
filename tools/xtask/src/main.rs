@@ -8555,6 +8555,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-128 T0b: SYS_MACHINE_REPORT's checks, and the measurements' sanity
+    // (free memory measured live, CPUs, no undefined feature bit). The
+    // record's bytes are checked on the host.
+    TestScenario {
+        name: "machine_report",
+        feature: "neo-test-machine-report",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "phase3_neofs_allocator_reuse_guard",
         feature: "neo-test-phase3-neofs-allocator-reuse-guard",
@@ -19010,6 +19020,9 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "arthur_memory_delegation"
             | "arthur_memory_forgetting"
             | "xsave_ymm_context_switch"
+            // OT-128 T0b: AVX2 with its XCR0 state, so the feature decode is
+            // checked end to end (the scenario requires AVX2).
+            | "machine_report"
             | "xsave_ebx_understated"
             | "xsave_ap_policy"
             // CP-38: without AVX/XSAVE (qemu64) the xsave-fpu stub silently takes
