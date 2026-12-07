@@ -71,15 +71,24 @@ pub fn is_on() -> bool {
     ON.load(Ordering::Acquire)
 }
 
-/// On, and its latest request reached the screen.
+/// On, and its latest request reached the screen: the strip's pixels were
+/// written and then read back from the framebuffer under its lock
+/// (`fb::mic_sync`). While it is on, every kernel framebuffer writer skips
+/// the strip, so nothing in the kernel takes those pixels away again.
 pub fn visible() -> bool {
     LAMP.lock().visible()
 }
 
 fn screen_is_the_kernels() -> bool {
+    // Either switch can put a client buffer on scanout instead of the
+    // kernel's copy (Depak, F3 display-mode note): then the strip can't be
+    // guaranteed.
     #[cfg(feature = "atrium-compositor-g1")]
-    if crate::atrium::present_backend::scanout_fence_enabled() {
-        return false;
+    {
+        use crate::atrium::present_backend as pb;
+        if pb::scanout_fence_enabled() || pb::mode() == pb::PresentMode::HardwareFlip {
+            return false;
+        }
     }
     true
 }

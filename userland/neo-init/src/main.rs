@@ -11936,6 +11936,37 @@ mod audio_capture_tests {
         Ok(())
     }
 
+    /// Depak F5: microphone authority (the cap, or a stream opened from it)
+    /// stays with this process: it can't be derived, passed to a child at
+    /// spawn, or granted over a channel. Each refusal is EPERM, and the
+    /// handle still works afterwards.
+    fn stays_here(h: u32, code: i32) -> Result<(), i32> {
+        use libneo::{CapRights, meta_rights, sys_chan_create, sys_derive, sys_grant, sys_spawn};
+        let rights = CapRights {
+            meta: meta_rights::USE,
+            semantic: 0,
+        };
+        expect(
+            code,
+            sys_derive(Handle(h), rights).err().unwrap_or(0),
+            EPERM,
+        )?;
+        let spawned = sys_spawn("worker", &[Handle(h)]);
+        expect(code + 1, spawned.err().unwrap_or(0), EPERM)?;
+        let (a, b) = sys_chan_create().map_err(|_| code + 2)?;
+        expect(code + 3, sys_grant(a, Handle(h), rights), EPERM)?;
+        let _ = libneo::sys_channel_close(a);
+        let _ = libneo::sys_channel_close(b);
+        if code == 60 {
+            // The cap: still opens (a malformed config is EINVAL, not EBADF).
+            let mut bad = config(abi::DIRECTION_CAPTURE);
+            bad[0] = 0;
+            expect(code + 4, sys_audio_open(h, &bad), EINVAL)
+        } else {
+            expect(code + 4, state(h), abi::State::Stopped as i64)
+        }
+    }
+
     /// The privacy cell: the capture cap only.
     fn privacy_legs(caps: &[u32]) -> Result<(), i32> {
         check(1, caps.len() == 1)?;
@@ -11949,6 +11980,8 @@ mod audio_capture_tests {
         check(2, s >= 0)?;
         let s = s as u32;
         refusals(s)?;
+        stays_here(cap, 60)?;
+        stays_here(s, 70)?;
         // The kernel made the indicator count as not shown: no capture.
         expect(20, sys_audio_control(s, abi::ACTION_START), ENODEV)?;
         expect(21, state(s), abi::State::Stopped as i64)?;
@@ -11983,7 +12016,7 @@ mod audio_capture_tests {
         match r {
             Ok(()) => {
                 say(if privacy {
-                    "audio-capture-fixture: privacy refused=ok stop=ok revoke=ok\n"
+                    "audio-capture-fixture: privacy refused=ok stays_here=ok stop=ok revoke=ok\n"
                 } else {
                     "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok\n"
                 });
