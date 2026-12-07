@@ -298,6 +298,23 @@ mod tests {
             outcome(TableClass::Dmar, Init::Enabled, &[on, on]),
             (State::Remapping, Reason::None)
         );
+        // The run image's comparison entries: NotDriven when every unit is
+        // off, RemapFailed when one isn't (a skip never hides a live unit).
+        for skip in [Skip::Preflight, Skip::Disabled] {
+            assert_eq!(
+                outcome(TableClass::Dmar, Init::Skipped(skip), &[OFF]),
+                (State::NotDriven, Reason::Skipped(skip))
+            );
+            assert_eq!(
+                outcome(TableClass::Dmar, Init::Skipped(skip), &[on]),
+                (
+                    State::RemapFailed,
+                    Reason::RemapFailed(0, LeftOn::Translation)
+                )
+            );
+        }
+        assert_eq!(Skip::Preflight.name(), "preflight-only");
+        assert_eq!(Skip::Disabled.name(), "disabled-at-boot");
         assert_eq!(Step::Pmr.name(), "pmr");
         assert_eq!(LeftOn::Command.name(), "command");
     }

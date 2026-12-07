@@ -12638,7 +12638,13 @@ fn cmd_vendor_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_iso(args: &[String]) -> Result<(), String> {
-    let (persist_mib, args) = split_persist_mib(args)?;
+    // OT-132 §8: the Zenbook VT-d run image's comparison entries.
+    let (vtd_menu, args): (Vec<String>, Vec<String>) =
+        args.iter().cloned().partition(|a| a == "--vtd-menu");
+    if !vtd_menu.is_empty() {
+        ISO_VTD_MENU.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let (persist_mib, args) = split_persist_mib(&args)?;
     if let Some(mib) = persist_mib {
         ISO_PERSIST_MIB.store(mib, std::sync::atomic::Ordering::SeqCst);
     }
@@ -13415,6 +13421,72 @@ fn xorriso_iso_args(epoch: &str, persist: Option<&Path>) -> Vec<std::ffi::OsStri
         args.push("-appended_part_as_gpt".into());
     }
     args
+}
+
+/// `iso --vtd-menu` (OT-132 §8): three boot entries.
+static ISO_VTD_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// OT-132 §8, the VT-d run image's boot menu: the source entry as is, then
+/// the same entry with `cmdline: vtd=preflight` (everything up to the first
+/// TE write, held, then boots on with VT-d off) and with `cmdline: vtd=off`
+/// (VT-d init skipped), for comparison. `timeout: 5` so the menu shows.
+fn vtd_menu_limine_conf(conf: &str) -> Result<String, String> {
+    let lines: Vec<&str> = conf.lines().collect();
+    let entries: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with('/'))
+        .map(|(i, _)| i)
+        .collect();
+    let [entry] = entries[..] else {
+        return Err(format!(
+            "limine.conf has {} entries; the VT-d menu is built from exactly one",
+            entries.len()
+        ));
+    };
+    if lines.iter().any(|l| {
+        l.trim_start().starts_with("cmdline:") || l.trim_start().starts_with("kernel_cmdline:")
+    }) {
+        return Err("limine.conf already passes a command line".to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut timeout_seen = false;
+    for line in &lines[..entry] {
+        if line.starts_with("timeout:") {
+            out.push("timeout: 5".to_string());
+            timeout_seen = true;
+        } else {
+            out.push((*line).to_string());
+        }
+    }
+    if !timeout_seen {
+        return Err("limine.conf has no top-level timeout: line".to_string());
+    }
+    let name = lines[entry];
+    let body = &lines[entry + 1..];
+    let protocol = body
+        .iter()
+        .position(|l| l.trim_start().starts_with("protocol:"))
+        .ok_or("limine.conf's entry has no protocol: line")?;
+    let indent: String = body[protocol]
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .collect();
+    out.push(name.to_string());
+    out.extend(body.iter().map(|l| (*l).to_string()));
+    for mode in ["vtd=preflight", "vtd=off"] {
+        out.push(String::new());
+        out.push(format!("{name} - {mode}"));
+        for (i, line) in body.iter().enumerate() {
+            out.push((*line).to_string());
+            if i == protocol {
+                out.push(format!("{indent}cmdline: {mode}"));
+            }
+        }
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    Ok(text)
 }
 
 /// OT-100 R3 (THINK §2.3): the persistent image's boot menu. The source
@@ -30303,6 +30375,13 @@ fn write_limine_conf(
     if let Some((width, height)) = desktop_resolution() {
         conf = inject_limine_resolution(&conf, width, height)?;
     }
+    // OT-132 §8: likewise last; it can't share a menu with persistence.
+    if ISO_VTD_MENU.load(std::sync::atomic::Ordering::SeqCst) {
+        if iso_persist_mib().is_some() {
+            return Err("--vtd-menu and --persist-mib both write the boot menu".to_string());
+        }
+        conf = vtd_menu_limine_conf(&conf)?;
+    }
     // OT-100 R3: last, so the "try" entry copies every module line above.
     if iso_persist_mib().is_some() {
         conf = persist_limine_conf(&conf)?;
@@ -32783,6 +32862,24 @@ mod tests {
         assert!(err.contains("669799936"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         assert!(check_product_model_files(&dir.join("absent.neom"), &vocab).is_err());
+    }
+
+    /// OT-132 §8: the VT-d run image's menu: the entry, then the same entry
+    /// with `cmdline: vtd=preflight` and with `cmdline: vtd=off`.
+    #[test]
+    fn vtd_menu_adds_two_entries() {
+        let conf = "timeout: 0\n\n/LogansOS\n    protocol: limine\n    path: boot():/boot/kernel\n    module_path: boot():/m\n";
+        let out = vtd_menu_limine_conf(conf).expect("menu");
+        assert!(out.starts_with("timeout: 5\n"));
+        assert_eq!(out.matches("\n/LogansOS").count(), 3);
+        assert!(out.contains(
+            "/LogansOS - vtd=preflight\n    protocol: limine\n    cmdline: vtd=preflight\n"
+        ));
+        assert!(out.contains("/LogansOS - vtd=off\n    protocol: limine\n    cmdline: vtd=off\n"));
+        assert_eq!(out.matches("module_path: boot():/m").count(), 3);
+        assert!(
+            vtd_menu_limine_conf("timeout: 0\n/A\n  protocol: limine\n  cmdline: x\n").is_err()
+        );
     }
 
     /// OT-132 §9: image A builds VT-d and the isolation state; Cargo's

@@ -99,11 +99,11 @@ mod install_ui_logic;
 mod installer;
 #[cfg(feature = "installer")]
 mod installer_ui;
-#[cfg(any(feature = "installer", feature = "usb-persistence"))]
+#[cfg(any(feature = "installer", feature = "usb-persistence", feature = "vtd"))]
 mod limine_file_logic;
 // The boot medium: the kernel file, its disk's GPT GUID and (OT-100 R3) the
 // entry's command line. Shared by the installer and the persistence mount.
-#[cfg(any(feature = "installer", feature = "usb-persistence"))]
+#[cfg(any(feature = "installer", feature = "usb-persistence", feature = "vtd"))]
 #[allow(dead_code)] // each feature uses part of it
 mod boot_medium;
 // OT-100 R3: the persistence area's pure decisions (host-tested).
@@ -189,7 +189,7 @@ static EXECUTABLE_ADDRESS_REQUEST: ExecutableAddressRequest = ExecutableAddressR
 // (THINK §4.3 item 3, §2a). OT-100 R3 identifies the boot stick by that GUID.
 // Gated by `installer` / `usb-persistence`, so the request vanishes without
 // them.
-#[cfg(any(feature = "installer", feature = "usb-persistence"))]
+#[cfg(any(feature = "installer", feature = "usb-persistence", feature = "vtd"))]
 #[used]
 #[unsafe(link_section = ".requests")]
 static EXECUTABLE_FILE_REQUEST: limine::request::ExecutableFileRequest =

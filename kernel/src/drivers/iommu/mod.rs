@@ -791,7 +791,19 @@ pub fn reason_text(reason: st::Reason) -> alloc::string::String {
         st::Reason::RmrrConflict => "rmrr-conflict".into(),
         st::Reason::StartupFailed(step) => format!("startup-failed:{}", step.name()),
         st::Reason::RemapFailed(unit, what) => format!("remap-failed:{}:{}", unit, what.name()),
+        st::Reason::Skipped(skip) => skip.name().into(),
     }
+}
+
+/// The boot entry's VT-d mode (§8): `vtd=preflight` or `vtd=off` on the
+/// command line, else normal.
+fn boot_skip() -> Option<st::Skip> {
+    let line = crate::boot_medium::cmdline()?;
+    line.split(|b| *b == b' ').find_map(|w| match w {
+        b"vtd=preflight" => Some(st::Skip::Preflight),
+        b"vtd=off" => Some(st::Skip::Disabled),
+        _ => None,
+    })
 }
 
 /// Bring up VT-d (OT-132 §3): read every unit before writing anything, turn
@@ -816,6 +828,20 @@ pub fn init() -> bool {
             crate::serial_println!("[ kernel ] vtd: not started (isolation={})", class.name());
             return false;
         }
+    }
+
+    let skip = boot_skip();
+    if skip == Some(st::Skip::Disabled) {
+        crate::serial_println!("[ kernel ] vtd: vtd=off on the boot entry: not started");
+        let (state, reason) = st::outcome(
+            st::TableClass::Dmar,
+            st::Init::Skipped(st::Skip::Disabled),
+            &[],
+        );
+        *OUTCOME.lock() = Some((state, reason));
+        #[cfg(feature = "dma-isolation")]
+        crate::drivers::dma_isolation::record_vtd(state);
+        return false;
     }
 
     // V1: the DMAR must exist (else "enable VT-d in BIOS").
@@ -956,6 +982,15 @@ pub fn init() -> bool {
         }
     }
 
+    // `vtd=preflight`: everything up to the first TE write, then stop and
+    // hold it on screen.
+    if failed.is_none() && skip == Some(st::Skip::Preflight) {
+        crate::serial_println!(
+            "[ kernel ] vtd: vtd=preflight on the boot entry: stopping before TE"
+        );
+        failed = Some(st::Init::Skipped(st::Skip::Preflight));
+    }
+
     // After this point every failure runs the failure path.
     if let (None, Some((_, root_table_phys, _, _))) = (failed, built.as_ref()) {
         failed = enable_all(&mut units, *root_table_phys).err();
@@ -982,6 +1017,10 @@ pub fn init() -> bool {
     *OUTCOME.lock() = Some((state, reason));
     #[cfg(feature = "dma-isolation")]
     crate::drivers::dma_isolation::record_vtd(state);
+    #[cfg(feature = "boot-evidence-holds")]
+    if skip == Some(st::Skip::Preflight) {
+        wait_ms(30_000);
+    }
 
     if state != st::State::Remapping {
         // Nothing is armed. Whatever was allocated stays allocated: a cache

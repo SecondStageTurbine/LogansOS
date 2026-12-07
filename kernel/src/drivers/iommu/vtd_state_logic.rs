@@ -282,6 +282,27 @@ pub enum Init {
     /// Every unit enabled: `TES = 1`, every invalidation completed, PMRs off,
     /// preflight passed.
     Enabled,
+    /// The boot entry asked VT-d not to enable (§8: the run image's
+    /// comparison entries).
+    Skipped(Skip),
+}
+
+/// Why a boot left translation off on purpose (§8).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// `vtd=preflight`: everything up to the first `TE` write, then stop.
+    Preflight,
+    /// `vtd=off`: VT-d init not run.
+    Disabled,
+}
+
+impl Skip {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Skip::Preflight => "preflight-only",
+            Skip::Disabled => "disabled-at-boot",
+        }
+    }
 }
 
 /// The state, OT-132's refinement of #171's.
@@ -309,6 +330,8 @@ pub enum Reason {
     StartupFailed(Step),
     /// The first unit not proven off, and what was left on.
     RemapFailed(usize, LeftOn),
+    /// Translation left off on purpose by the boot entry.
+    Skipped(Skip),
 }
 
 /// What a unit that isn't proven off still has on.
@@ -376,6 +399,7 @@ pub fn outcome(tables: TableClass, init: Init, readback: &[UnitReadback]) -> (St
         ),
         Init::RmrrConflict => (State::Unreadable, Reason::RmrrConflict),
         Init::StartupFailed(step) => (State::NotDriven, Reason::StartupFailed(step)),
+        Init::Skipped(skip) => (State::NotDriven, Reason::Skipped(skip)),
         Init::Enabled => (State::Remapping, Reason::None),
     }
 }

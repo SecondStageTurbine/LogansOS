@@ -31,7 +31,7 @@ pub fn boot_disk_guid() -> Option<[u8; 16]> {
 }
 
 // OT-100 R3: the boot entry's command line (`persist=on` / `persist=off`).
-#[cfg(feature = "usb-persistence")]
+#[cfg(any(feature = "usb-persistence", feature = "vtd"))]
 #[used]
 #[unsafe(link_section = ".requests")]
 static CMDLINE_REQUEST: limine::request::ExecutableCmdlineRequest =
@@ -40,7 +40,7 @@ static CMDLINE_REQUEST: limine::request::ExecutableCmdlineRequest =
 /// Where this boot's command line came from: the command-line request, the
 /// executable file's `cmdline` field (Limine v8.6.0 answers only this one),
 /// or neither.
-#[cfg(feature = "usb-persistence")]
+#[cfg(any(feature = "usb-persistence", feature = "vtd"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CmdlineSource {
     Request,
@@ -48,7 +48,7 @@ pub enum CmdlineSource {
     None,
 }
 
-#[cfg(feature = "usb-persistence")]
+#[cfg(any(feature = "usb-persistence", feature = "vtd"))]
 impl CmdlineSource {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -59,11 +59,15 @@ impl CmdlineSource {
     }
 }
 
+/// The longest command line read (the same bound `persist_logic` uses).
+#[cfg(any(feature = "usb-persistence", feature = "vtd"))]
+const CMDLINE_MAX: usize = 4096;
+
 /// The NUL-terminated string at `ptr`, without its NUL, or `None` for a null
-/// pointer or no NUL within `persist_logic::CMDLINE_MAX` bytes.
+/// pointer or no NUL within `CMDLINE_MAX` bytes.
 ///
 /// SAFETY: `ptr` is null or a Limine string, mapped for the kernel's life.
-#[cfg(feature = "usb-persistence")]
+#[cfg(any(feature = "usb-persistence", feature = "vtd"))]
 unsafe fn limine_string(ptr: *const u8) -> Option<&'static [u8]> {
     if ptr.is_null() {
         return None;
@@ -71,7 +75,7 @@ unsafe fn limine_string(ptr: *const u8) -> Option<&'static [u8]> {
     // Find the NUL a byte at a time, never past CMDLINE_MAX, and nothing
     // past it is read.
     let mut len = 0;
-    while len < persist_logic::CMDLINE_MAX {
+    while len < CMDLINE_MAX {
         // SAFETY: bytes up to and including the NUL are Limine's string.
         if unsafe { ptr.add(len).read() } == 0 {
             // SAFETY: `len` bytes before the NUL, all of the string.
@@ -87,7 +91,7 @@ unsafe fn limine_string(ptr: *const u8) -> Option<&'static [u8]> {
 /// `cmdline` (`limine_file_logic::CMDLINE_OFFSET`), which Limine v8.6.0
 /// fills; else `None`. Read as bytes (the `limine` crate's accessors panic
 /// on non-UTF-8).
-#[cfg(feature = "usb-persistence")]
+#[cfg(any(feature = "usb-persistence", feature = "vtd"))]
 pub fn cmdline_with_source() -> (Option<&'static [u8]>, CmdlineSource) {
     if let Some(response) = CMDLINE_REQUEST.response() {
         let data: &limine::request::ExecutableCmdlineRespData = response;
@@ -120,7 +124,7 @@ pub fn cmdline_with_source() -> (Option<&'static [u8]>, CmdlineSource) {
 }
 
 /// The entry's command line (see `cmdline_with_source`).
-#[cfg(feature = "usb-persistence")]
+#[cfg(any(feature = "usb-persistence", feature = "vtd"))]
 pub fn cmdline() -> Option<&'static [u8]> {
     cmdline_with_source().0
 }
