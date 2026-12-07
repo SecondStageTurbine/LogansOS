@@ -879,14 +879,22 @@ pub fn init() {
 
 /// Power the function to D0 and turn ASPM off (trap 7).
 fn pci_prepare(dev: Device) {
-    if let Some(pm) = pci::capability(dev, PCI_CAP_PM) {
+    if let Some(pm) = pci::capability(
+        dev,
+        PCI_CAP_PM,
+        crate::drivers::pci_cap_logic::extent::PM_PMCSR,
+    ) {
         let pmcsr = pci::config_read16(dev, pm + 4);
         if pmcsr & 0x3 != 0 {
             pci::config_write16(dev, pm + 4, pmcsr & !0x3);
             udelay(D0_SETTLE_US);
         }
     }
-    if let Some(exp) = pci::capability(dev, PCI_CAP_EXP) {
+    if let Some(exp) = pci::capability(
+        dev,
+        PCI_CAP_EXP,
+        crate::drivers::pci_cap_logic::extent::PCIE_LINK_CONTROL,
+    ) {
         let lc = pci::config_read16(dev, exp + PCIE_LINK_CONTROL);
         pci::config_write16(
             dev,

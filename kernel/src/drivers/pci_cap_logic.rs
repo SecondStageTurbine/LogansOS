@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MPL-2.0
+//! PCI capability-list walk and extent checks, minus the hardware. Pure logic
+//! over a configuration-space reader; host-tested by `tools/pci-logic-tests`.
+//!
+//! A capability's fields are reached as `cap + N` in the 8-bit configuration
+//! offset space. The walk accepts any dword-aligned pointer from 0x40 to 0xfc,
+//! so a function whose capability header sits near the top (0xfc, faulty or
+//! hostile, reachable over Thunderbolt) would make `cap + N` overflow: a panic
+//! in an overflow-checked build, or an offset that wraps into the header
+//! (0xfc + 8 is COMMAND) in an unchecked one. Every caller therefore states
+//! how many bytes from the header it touches (its extent), and a capability
+//! that doesn't fit below 0x100 is refused and treated as absent.
+//!
+//! For a well-formed function, whose capabilities lie inside configuration
+//! space by construction, the walk and its result are exactly the previous
+//! code's (same start, mask, floor, loop guard and stop rules); the host KATs
+//! hold the two against each other.
+
+/// Status register bit 4: the function has a capability list.
+pub const STATUS_CAPABILITIES_LIST: u16 = 1 << 4;
+/// The capability-list pointer's offset in the header.
+pub const CAP_POINTER: u8 = 0x34;
+/// The lowest offset a capability may start at (the end of the header).
+pub const CAP_FLOOR: u8 = 0x40;
+/// Configuration space is 256 bytes: every field must end at or below this.
+pub const CONFIG_END: u16 = 0x100;
+/// The most capabilities the walk visits (a loop guard).
+pub const MAX_CAPS: u8 = 48;
+
+/// Bytes each caller touches, counted from the capability header.
+pub mod extent {
+    /// The header plus the 16-bit control word at +2 (MSI, MSI-X).
+    pub const HEADER_AND_CONTROL: u8 = 4;
+    /// PMCSR, the 16-bit register at +4 of the PM capability.
+    pub const PM_PMCSR: u8 = 6;
+    /// MSI-X control (+2) and the table offset/BIR dword (+4).
+    pub const MSIX_TABLE: u8 = 8;
+    /// The PCIe capability's Link Control, the 16-bit register at +0x10.
+    pub const PCIE_LINK_CONTROL: u8 = 0x12;
+}
+
+/// Whether `extent` bytes from `ptr` lie inside configuration space.
+pub const fn fits(ptr: u8, extent: u8) -> bool {
+    ptr as u16 + extent as u16 <= CONFIG_END
+}
+
+/// The bytes the MSI setup touches, from its control word: the 32-bit form
+/// writes the data at +8 (to +10), the 64-bit form at +12 (to +14); per-vector
+/// masking adds the mask dword after the data (+12 or +16, four bytes).
+pub const fn msi_extent(control: u16) -> u8 {
+    let is_64_bit = control & (1 << 7) != 0;
+    let has_mask_bits = control & (1 << 8) != 0;
+    match (is_64_bit, has_mask_bits) {
+        (false, false) => 10,
+        (false, true) => 16,
+        (true, false) => 14,
+        (true, true) => 20,
+    }
+}
+
+/// What a capability lookup found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The capability's header offset; `extent` bytes from it fit.
+    Found(u8),
+    /// The function has no such capability (or no capability list).
+    Absent,
+    /// The capability is listed at `ptr`, but `extent` bytes from it would run
+    /// past 0x100. Treated as absent.
+    OutOfRange { ptr: u8, extent: u8 },
+}
+
+impl Lookup {
+    /// The offset, when found and in range.
+    pub fn ptr(self) -> Option<u8> {
+        match self {
+            Lookup::Found(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// Walk the capability list for `cap_id`. `status` is the Status register;
+/// `read8` reads one configuration byte. The walk is the previous code's:
+/// start at the pointer at 0x34, mask the low two bits, stop below 0x40, after
+/// [`MAX_CAPS`] steps, at a 0 next pointer or one that points at itself.
+/// Reading a header at `ptr` touches `ptr` and `ptr + 1` only, which the
+/// 0xfc ceiling of a masked pointer keeps inside configuration space.
+pub fn find_capability(
+    status: u16,
+    mut read8: impl FnMut(u8) -> u8,
+    cap_id: u8,
+    extent: u8,
+) -> Lookup {
+    if status & STATUS_CAPABILITIES_LIST == 0 {
+        return Lookup::Absent;
+    }
+    let mut ptr = read8(CAP_POINTER) & !0x03;
+    let mut guard = 0u8;
+    while ptr >= CAP_FLOOR && guard < MAX_CAPS {
+        let current = read8(ptr);
+        let next = read8(ptr + 1) & !0x03;
+        if current == cap_id {
+            return if fits(ptr, extent) {
+                Lookup::Found(ptr)
+            } else {
+                Lookup::OutOfRange { ptr, extent }
+            };
+        }
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+        guard += 1;
+    }
+    Lookup::Absent
+}
+
+/// Every capability with `cap_id` (the virtio vendor-specific walk), in list
+/// order, each with its header offset; the caller checks each one's extent
+/// with [`fits`] before reading its fields. Same walk rules as
+/// [`find_capability`].
+pub fn for_each_capability(
+    status: u16,
+    mut read8: impl FnMut(u8) -> u8,
+    cap_id: u8,
+    mut f: impl FnMut(u8),
+) {
+    if status & STATUS_CAPABILITIES_LIST == 0 {
+        return;
+    }
+    let mut ptr = read8(CAP_POINTER) & !0x03;
+    let mut guard = 0u8;
+    while ptr >= CAP_FLOOR && guard < MAX_CAPS {
+        let current = read8(ptr);
+        let next = read8(ptr + 1) & !0x03;
+        if current == cap_id {
+            f(ptr);
+        }
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+        guard += 1;
+    }
+}
+
+/// The bytes a virtio vendor-specific capability's fields span, from its
+/// length byte: the common fields to +16, and the notify multiplier dword at
+/// +16 when the capability is at least 20 bytes. `None` when it is too short
+/// to carry the common fields (the walk skips it, as before).
+pub const fn virtio_cap_extent(cap_len: u8) -> Option<u8> {
+    if cap_len >= 20 {
+        Some(20)
+    } else if cap_len >= 16 {
+        Some(16)
+    } else {
+        None
+    }
+}

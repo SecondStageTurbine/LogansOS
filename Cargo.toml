@@ -65,6 +65,7 @@ members = [
     "tools/apic-logic-tests",
     "tools/fpu-logic-tests",
     "tools/rng-logic-tests",
+    "tools/pci-logic-tests",
     "tools/boot-identity-logic-tests",
     "tools/ehci-logic-tests",
     "tools/neo-crt-logic-tests",
