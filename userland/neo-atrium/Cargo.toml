@@ -30,6 +30,13 @@ keyboard-layouts = []
 # OT-127 I0: the Workfield (`src/workfield.rs`, `BaseScene::set_workfield`).
 # Off: no code for it, the scene bit for bit. neo-init's `desktop-workfield`.
 workfield = []
+# OT-127 I1c: the confirm for a consequential act drawn as a trusted panel
+# (`src/confirm_panel.rs`). Off: no code; Seat L's plain confirm stays.
+confirm-glass = ["dep:arthur-view-core"]
+# OT-127 I1a: What Arthur holds, the grants view docked beside the Spine
+# (`src/grants_panel.rs`). Off: no code; the scene bit for bit. The WM rung
+# that opens it (Super+G, a chip click) and calls Seat L's revoke comes later.
+grants-panel = ["dep:arthur-view-core"]
 
 [dependencies]
 # Exact-area corner coverage (sqrt/asin) and the focus-light distance field.
@@ -39,6 +46,9 @@ libm = "0.2"
 i18n-core = { path = "../i18n-core" }
 # Plex labels on the chrome (Desktop S2 engine).
 neo-text = { path = "../neo-text", features = ["inter"] }
+# OT-127 I1c/I1a: Seat L's view model, drawn by `confirm-glass` and read by
+# `grants-panel`.
+arthur-view-core = { path = "../arthur-view-core", optional = true }
 
 [build-dependencies]
 # A9-D: the busy emblem's frames are rotated in build.rs; libm keeps the
@@ -46,5 +56,8 @@ neo-text = { path = "../neo-text", features = ["inter"] }
 libm = "0.2"
 
 [dev-dependencies]
+# The confirm and grants panels' KATs read Seat L's view model (the modules are
+# in the test build).
+arthur-view-core = { path = "../arthur-view-core" }
 # examples/interface_mock.rs (OT-127): the Plex face for the `neo>` lines.
 neo-text = { path = "../neo-text", features = ["inter", "plex-mono"] }
