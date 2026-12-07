@@ -25,8 +25,10 @@
 # is a bare `.md` path. Its RETURN file is the path its text names as
 # RETURN `<path>.md` (the word RETURN, then the path in backticks); a RETURN
 # path the line only cites elsewhere, such as an earlier relay's, is not its
-# own. A RETURNED note is `**RETURNED` (bold) or `RETURNED <yyyy-mm-dd>`; the
-# bare word in a relay's task text is not one. A line with a RETURNED note
+# own. A RETURNED note is the bold marker and a date, `**RETURNED <yyyy-mm-dd>`,
+# or the undated form eleven older lines use, `**RETURNED:**`. The word, or
+# the bare marker, in a relay's task text is not one (relay 804's line
+# describes this lint and holds both). A line with a RETURNED note
 # that names no RETURN file can't be checked for 4 and is not reported.
 #
 # Read-only, no network: it reads the queue and the list of files from a git
@@ -154,7 +156,7 @@ awk -v from="$from" -v unrelated_file="$tmp/unrelated" '
       if (path in on_main) { present++; have = have (have == "" ? "" : ", ") path }
       else missing = missing (missing == "" ? "" : ", ") path
     }
-    returned = ($0 ~ /\*\*RETURNED|RETURNED 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)
+    returned = ($0 ~ /\*\*RETURNED( 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]|:\*\*)/)
     # 2. Banked, but the line does not say so.
     if (present > 0 && !returned)
       found[id] = found[id] "relay " id ": RETURN file is on main but the line has no RETURNED note: " have "\n"
