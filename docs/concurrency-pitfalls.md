@@ -4945,3 +4945,49 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **The general rule.** A boot probe publishes; threads start from the post-scheduler section of `_kernel_start`.
   Between the two, an interrupt source must be either off or self-masking.
 - **Source.** Ours. The touchpad (`touchpad::start_service`) and the USB port service already follow it.
+
+### CP-117 — A VT-d context entry rewritten in place while a unit may cache the old one
+
+- **Shape.** A context entry is two 64-bit words. Rewriting a present entry (low word, then high) leaves a window
+  where the unit's walk sees half old, half new, and a unit that already cached the old entry keeps translating with
+  it until its context cache and IOTLB are invalidated. Writing the new entry and then invalidating is not enough if
+  the invalidation isn't confirmed: the device can keep DMAing through the stale translation (identity, say) after
+  the code believes it is fenced.
+- **Guard (OT-132 §4.3, `iommu::repoint`).** Never rewrite a present entry: write the low word with `P = 0`, run a
+  checked invalidation round on every unit, write the high word, then the low word with `P = 1`, and run a second
+  checked round. `clflush` after each write when any unit is non-coherent, and a `SeqCst` fence before each round.
+  The requester is quiesced first (a CPU lock orders CPU writers, not a device mid-DMA).
+- **Discriminator.** `vtd_stale_iotlb`: the NVMe reads through identity (priming the unit's caches), is re-pointed
+  to the fence domain, and its next read must fault on a primed page. `vtd_fence` and `vtd_usb_fence` fault on
+  out-of-arena DMA after the re-point.
+- **Source.** The Linux shape (`domain_context_mapping_one`, context teardown: never rewrite a present entry), read
+  for the principle; `docs/DESIGN-2026-12-05-ot132-vtd-in-images.md` §4.3.
+
+### CP-118 — An invalidation counted as complete because its busy bit cleared
+
+- **Shape.** `CCMD.ICC` or the IOTLB register's `IVT` clearing means the unit finished processing the request, not
+  that it did what was asked: the actual-granularity field (`CAIG`, `IAIG`) says what it did, and `IAIG = 0` means
+  the request was not performed. On units at `VER` 6 or later the register interface is rejected outright and only
+  the invalidation queue works, whose completion is a wait descriptor's status write plus clean `FSTS` error bits
+  (`IQE`, `ICE`, `ITE`). A driver that spins on the busy bit and returns success can leave stale translations live
+  while reporting the domain armed.
+- **Guard (OT-132 §4.4).** `vtd_state_logic::register_context_done` / `register_iotlb_done` require the busy bit
+  clear within the bound **and** global actual granularity; `queued_done` requires the status write and no error
+  bit. Every round is checked on every unit; any failure takes the §4.3 rollback (entry not present, a cleanup
+  round, `vtd-unconfirmed` if that fails too: bus mastering never granted again).
+- **Discriminator.** Host KATs (`tools/vtd-state-logic-tests`): each `FSTS` error bit, `IAIG = 0`, the wrong
+  granularity, timeouts; the rollback decision on every unit position. QEMU: `vtd_invalidate_timeout` and
+  `vtd_invalidate_timeout_qi` inject failures into round 1, round 2 and the cleanup round, on both interfaces.
+- **Source.** VT-d specification revision 4.0 §§11.4.6.1, 11.4.6.3 (as relay 529 checked them); ours.
+
+### CP-119 — A context-entry writer that runs after APs start
+
+- **Shape.** Every VT-d context-entry writer (VT-d init, the xHCI and RTL8125 binds, the graphics arm, the future
+  Wi-Fi bind, the blocked domain) runs on the BSP before AP bring-up, under the VT-d state lock. A writer added later,
+  from a path that can run on any CPU after boot, would race a device's bind on another CPU in ways the lock alone
+  doesn't order (the requester's quiescence is per device, not per lock).
+- **Guard (OT-132 §10).** `iommu::note_aps_starting()` is called where AP bring-up begins; `repoint` refuses after
+  it (`vtd: late repoint sid=… refused`). A `neo-test` kernel enforces it only once a scenario arms it, because the
+  gate's VT-d scenarios re-point from the harness, which runs after AP start.
+- **Discriminator.** `vtd_late_repoint`: an armed re-point after AP start is refused and the entry is unchanged.
+- **Source.** Ours (`docs/DESIGN-2026-12-05-ot132-vtd-in-images.md` §10).
