@@ -51946,15 +51946,17 @@ fn audio_capture_await_staged(
     obj: &crate::drivers::audio::stream::AudioStream,
 ) -> Result<(), &'static str> {
     use crate::drivers::audio::{abi_logic as abi, hda};
+    // The counter is cumulative across legs: wait for this run's own period.
+    let before = hda::debug_filled_periods();
     for _ in 0..200 {
-        if hda::debug_filled_periods() >= 1 {
+        if hda::debug_filled_periods() > before {
             break;
         }
         core::hint::spin_loop();
         crate::sched::tick_sleep::sleep_ticks(1);
     }
     let running = hda::query(obj, abi::QUERY_STATE) == Ok(abi::State::Running as u64);
-    if hda::debug_filled_periods() == 0
+    if hda::debug_filled_periods() == before
         || hda::debug_staging_is_zero() != Some(false)
         || !running
         || !hda::capture_report().running
@@ -52055,6 +52057,62 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         if indicator::is_on() || ordering().is_err() {
             return Err("console_ordering");
         }
+        // Janus relay 741: a compositor frame copied over the strip while the
+        // indicator is on never lands on it, not even before the overlay
+        // that follows the batch.
+        #[cfg(feature = "atrium-compositor-g1")]
+        {
+            hda::control(&obj, abi::ACTION_START).map_err(|_| "present_start")?;
+            let (w, _h) = crate::drivers::fb::dimensions();
+            let black = alloc::vec![0u8; w * 4];
+            let inside = crate::drivers::fb::with_present(|t| {
+                let Some(t) = t else { return false };
+                for y in 0..40 {
+                    t.copy_row_px(0, y, &black);
+                }
+                // Read under the lock this batch holds, before the overlay.
+                t.mic_strip_shows_on()
+            });
+            hda::control(&obj, abi::ACTION_STOP).map_err(|_| "present_stop")?;
+            if !inside {
+                report();
+                return Err("present_copy_covered_the_strip");
+            }
+        }
+        // Depak relay 742, item 3: an XRUN keeps staged samples readable;
+        // a START whose acknowledgement then fails must not turn the
+        // indicator off while they still are.
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "xrun_start")?;
+        let mut xrun = false;
+        for _ in 0..200 {
+            if hda::query(&obj, abi::QUERY_STATE) == Ok(abi::State::Xrun as u64) {
+                xrun = true;
+                break;
+            }
+            sleep(1);
+        }
+        if !xrun || hda::debug_staging_is_zero() != Some(false) {
+            report();
+            return Err("no_xrun_with_staged_data");
+        }
+        hda::debug_hide_indicator();
+        if hda::control(&obj, abi::ACTION_START).is_ok() {
+            return Err("start_should_be_refused");
+        }
+        let mut buf = [0u8; 1920];
+        let got = hda::read(&obj, 480, &mut buf);
+        if matches!(got, Ok(n) if n > 0) || buf.iter().any(|&b| b != 0) {
+            if !indicator::is_on() {
+                report();
+                return Err("staged_samples_readable_with_the_indicator_off");
+            }
+        }
+        if hda::debug_staging_is_zero() != Some(true) {
+            report();
+            return Err("refused_start_left_staged_samples");
+        }
+        hda::debug_fill(false);
         // Depak check 4: a second reader after the first holder dies never
         // sees the first holder's samples. Non-zero samples staged, the
         // holder killed with them unread, then a fresh open.
@@ -52093,7 +52151,7 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         drop(proc2);
         hda::debug_fill(false);
         Ok(
-            "audio_capture_console=ran strip=intact_before_and_during_capture writers=console,progress,fill,plot,blit second_reader=clean",
+            "audio_capture_console=ran strip=intact_before_and_during_capture writers=console,progress,fill,plot,blit,present_copy refused_start=staged_discarded second_reader=clean",
         )
     }
 
