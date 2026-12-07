@@ -1912,6 +1912,19 @@ pub fn debug_trust_replace(copy: usize, bytes: &[u8]) -> Result<(), neofs::NeoFs
         .trust_replace(copy, bytes)
 }
 
+/// `trust_store_private`: what a kernel that does not know kind 4 gets when
+/// it mounts this device. Kind 4 is read through the "unknown type" arm for
+/// the length of one read-only mount attempt; the rest is this kernel, so it
+/// shows what the format's reader does, not everything an older build does.
+#[cfg(feature = "neo-test-trust-store")]
+pub fn debug_mount_as_older_kernel() -> Result<neofs::MountReport, neofs::NeoFsError> {
+    let (_index, device) = find_neofs_block_device()?;
+    neofs::FORGET_KERNEL_PRIVATE.store(true, Ordering::SeqCst);
+    let mounted = neofs::NeoFs::mount_readonly(device).map(|fs| fs.report());
+    neofs::FORGET_KERNEL_PRIVATE.store(false, Ordering::SeqCst);
+    mounted
+}
+
 /// `trust_store_private`: the two disguised objects' names, mount-relative.
 #[cfg(feature = "neo-test-trust-store")]
 pub const DEBUG_TRUST_DISGUISED: [&str; 2] = ["disguised", "deep/disguised"];

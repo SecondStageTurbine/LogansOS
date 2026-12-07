@@ -60,6 +60,12 @@ const _: () = {
 };
 const INODE_MAGIC: &[u8; 8] = b"NEOFSINO";
 
+/// `trust_store_private`: read kind 4 as a kernel without `trust-store`
+/// does, to see what such a kernel makes of a volume that holds a record.
+#[cfg(feature = "neo-test-trust-store")]
+pub static FORGET_KERNEL_PRIVATE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
 pub enum NeoFsKind {
@@ -84,6 +90,13 @@ impl NeoFsKind {
             1 => Ok(Self::Directory),
             2 => Err(NeoFsError::UnsupportedType),
             3 => Ok(Self::Model),
+            // The scenario's "older kernel" switch: with it set, kind 4 takes
+            // the arm below, as it does in a kernel built without the
+            // feature.
+            #[cfg(feature = "neo-test-trust-store")]
+            4 if FORGET_KERNEL_PRIVATE.load(core::sync::atomic::Ordering::SeqCst) => {
+                Err(NeoFsError::UnsupportedType)
+            }
             #[cfg(feature = "trust-store")]
             4 => Ok(Self::KernelPrivate),
             _ => Err(NeoFsError::UnsupportedType),
