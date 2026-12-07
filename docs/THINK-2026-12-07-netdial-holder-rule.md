@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: K0, who may hold a dial capability (the holder rule)
 
-Status: design note, nothing built. By Seat D. On 2026-12-07 the PM accepted K0 in principle, both as the by-kind rule
+Status: design note, revision 2, nothing built. By Seat D. r2 folds in relay 787's two fails (Atlas,
+`Plans/RETURN-2026-12-07-netdial-by-kind-think-atlas.md`, items 3 and 6), as the PM asked. On 2026-12-07 the PM accepted K0 in principle, both as the by-kind rule
 for `NetDial` and as D2's answer for N2. The kernel installs a GRANT-less child in the broker at spawn, in place of
 A1's grant over a bootstrap channel. Because it is a new kind of kernel policy, a table keyed by module, it gets this
 THINK of its own, a cross-family design read before code, and a code review plus a separate-family security read
@@ -34,13 +35,41 @@ come from the image's boot configuration (`boot/limine.conf`: `boot():/modules/n
 `neo-arthur`; xtask stages scenario modules such as `neo-fetch-broker` into the same list). They are `'static` for the
 kernel's life.
 
-**So K0's first step is to record, at spawn, the matched module's path as the process's module identity:** a new
-field, `Process::module: &'static str`. A process chooses which shipped module to start. It can't choose what that
-module is called, or make a module that isn't in the image.
+**So K0's first step is a trusted module identity (787 item 3).** A new field, `Process::module: &'static str`:
+- **What it holds.** The path of the boot-module entry the kernel actually loaded the process's ELF from. That is the
+  Limine module's `path()` for that entry, or `boot_modules::find`'s entry under `model-boot-module`. It is not the
+  caller's string.
+  - The lookup changes from `find_module_by_path_suffix(suffix) -> bytes` to a form that returns the entry, path and
+    bytes together, so the identity and the code can't come from two lookups.
+  - `kernel/src/main.rs` 295 and the `boot_modules` twin.
+- **When it is set.** Once, in `spawn_user_by_name*`, before the process is registered. Nothing writes it after.
+  - `Process::new_user` takes it.
+  - `init` and kernel threads get their fixed names (`/modules/neo-init`, or empty for kernel threads).
+- **Why a process can't choose it.** A process chooses which shipped module to start. It can't choose what that module
+  is called, or make a module that isn't in the image: the paths come from the boot configuration and xtask's
+  staging.
+- **Exact match.** The lookup is by suffix today. So for any module a policy names, the match must be exact
+  (`/modules/neo-<name>`), and a host test checks that no two staged module paths share a policy row's suffix.
+- **Where it's used.** Every place on main that decides by a module name today switches to `Process::module`, or to
+  the resolved entry at spawn:
+  - `installer_inheritable_by(name)` (`syscall.rs` 10371): spawn compares the resolved entry's path, not the
+    caller's string;
+  - K0's table, at spawn and in `complete_grant`.
 
-The lookup is by suffix, so the build also:
-- requires an exact path match for any module the table names (`/modules/neo-<name>`), not only a suffix;
-- adds a host test that no two shipped module paths share the suffix of a table row.
+## 1a. What on main decides by a name today (the PM's question)
+
+Read across `kernel/src` for every comparison of a process name or spawn string:
+
+| Where | What it compares | A trust decision? | Wrong in the same way? |
+|---|---|---|---|
+| `installer_inheritable_by(name)`, `syscall.rs` 10371-10373, called at 2148 | The **spawn string** `"shell"`, before resolution | Yes: who may inherit the installer | **Not wrong today.** The string resolves deterministically to the module whose path ends in `/neo-shell`, and only an `Installer` holder (init) reaches the check. It is **fragile**: it trusts that suffix lookup to be unique, which nothing checks. K0 moves it to the resolved path, with the exact-match test |
+| `note_arthur_spawned`, `syscall.rs` 2290 (`freeze-watchdog`) | The spawn string `"arthur"` | No: a watchdog liveness note | No authority follows from it. Any process that can spawn the `arthur` module triggers it, which can only affect the watchdog's timing, not grant anything. I'd still move it to the resolved path, in the same change |
+| `kill_hold_waiting_worker` / `kill_hold_take`, `process.rs` 5923-5930 | `Process::name == "worker"` | Test-only (`neo-test-kill-ready-in-kernel`) | No: a test seam |
+| `deferred_named_for_test`, `process.rs` 3044 | `Process::name` | Test-only | No |
+
+**So no production trust decision on main reads `Process::name`.** The one real decision, the installer, reads the
+spawn string, which is correct but rests on an unchecked uniqueness. That is a fragility to fix with K0, not a defect
+on main to record separately. If the PM would rather record it anyway, it is the installer row above.
 
 ## 2. The rule
 
@@ -123,8 +152,13 @@ feature off:
 | A non-row spawn: init spawns `worker` with its root (row 4 not compiled in this scenario's feature) | `EPERM` | ok |
 | A non-row grant: init grants to a receiver | `EPERM` at the donor | ok |
 | The wrong donor: the broker grants its copy on | `EPERM` | `EPERM` by rights (it has no `GRANT` on): the control shows the by-kind refusal is the first check, not the only one |
-| `complete_grant`'s check, reached through a test seam that skips the donor check for one marked call | `EPERM`, at the install | ok |
+| `complete_grant`'s check, **once per refused case** (787 item 6): through a test seam that skips the donor check for one marked call, a GRANT-bearing `NetDial` is offered to each recipient the table refuses (a browser-shaped module, a plain worker, the broker by grant) and from each donor it refuses (Arthur, the broker) | `EPERM` at the install, for each, named per case | each installs |
 | The identity can't be chosen: a process spawns a module by a name that suffix-matches no row | refused | ok |
+| The identity is the loaded entry: the scenario stages a module whose path differs from its spawn string only in a suffix collision, and spawns it | its `Process::module` is the exact staged path, and no row matches it | n/a |
+
+**The by-kind kinds (the installer, the stores, the mount authority, the power cap)** already get one `complete_grant`
+call per kind, with a GRANT-bearing source, in the separate fix's scenario `by_kind_refusals`
+(`backup/by-kind-refusals`). That is 787 item 6 for them. K0's scenario adds the `NetDial` cases above.
 
 ## 6. Concurrency, I-14, gate, review
 
