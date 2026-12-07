@@ -449,7 +449,10 @@ iwl-be211-probe = []
 # process gets audio authority in this rung.
 audio-playback-root = ["audio-hda"]
 # OT-126 rung 3: capture (the microphone) and its kernel-drawn indicator.
-# Default off; with it off the kernel is byte-identical to rung 2's.
+# Default off. With it off no capture code is compiled; the default kernel
+# (no audio features) is byte-identical to rung 2's, and an `audio-hda`
+# kernel differs only by the CP-37 driver-lock fix and the stream's
+# direction field.
 audio-capture = ["audio-hda"]
 # OT-126 rung 3: install the capture root into neo-init. Only neo-test
 # capture fixtures and `audio-bringup-capture` pull it; forbidden alongside
