@@ -35,7 +35,10 @@
 #
 # <relays> are relay numbers, or `-`. A relay names the head when its queue
 # line holds a hex string of 7 or more characters that the head SHA starts
-# with (so `a1b2c3d..e4f5a6b` names the head e4f5a6b...). A relay is
+# with (so `a1b2c3d..e4f5a6b` names the head e4f5a6b...). Only a commit
+# reference counts: a hex string that is part of a branch name or a path
+# (next to `/`, `-`, `_` or a file's dot), or that is the PR's own branch
+# name, names no commit and is not matched. A relay is
 # "returned" when its line has a RETURNED note (`**RETURNED` or
 # `RETURNED <yyyy-mm-dd>`), and "open" otherwise.
 #
@@ -86,16 +89,29 @@ awk '
       hex = substr(rest, RSTART, RLENGTH)
       before = (RSTART > 1) ? substr(rest, RSTART - 1, 1) : ""
       after = substr(rest, RSTART + RLENGTH, 1)
+      before2 = (RSTART > 2) ? substr(rest, RSTART - 2, 2) : before
+      after2 = substr(rest, RSTART + RLENGTH, 2)
+      after3 = substr(rest, RSTART + RLENGTH + 1, 1)
       rest = substr(rest, RSTART + RLENGTH)
-      # A whole token only: not the tail of a word or a longer number.
-      if (before ~ /[A-Za-z0-9]/ || after ~ /[A-Za-z0-9]/) continue
+      # A commit reference only: a whole token, not the tail of a word or a
+      # longer number, and not a piece of a branch name or a path
+      # (`seat/deadbeef`, `fix-deadbeef-x`, `deadbeef.md`).
+      if (before ~ /[A-Za-z0-9_\/-]/ || after ~ /[A-Za-z0-9_\/-]/) continue
+      # A dot beside it is the `..` of a range or the end of a sentence,
+      # never the dot of a file name.
+      if (before == "." && before2 != "..") continue
+      if (after == "." && after2 != ".." && after3 ~ /[A-Za-z0-9_]/) continue
       if (length(hex) <= 40) print id "\t" state "\t" hex
     }
   }' "$tmp/queue" >"$tmp/relay-shas"
 
-# relays_on STATE HEAD_SHA: the relays in that state that name the head.
+# relays_on STATE HEAD_SHA BRANCH: the relays in that state that name the
+# head. A hex string that is the PR's own branch name (or its last part)
+# names the branch, not a commit, even if the head happens to start with it.
 relays_on() {
-  awk -F'\t' -v state="$1" -v head="$2" '
+  awk -F'\t' -v state="$1" -v head="$2" -v branch="$3" '
+    BEGIN { leaf = branch; sub(/.*\//, "", leaf) }
+    $3 == branch || $3 == leaf { next }
     $2 == state && index(head, $3) == 1 && !seen[$1]++ { out = out (out == "" ? "" : ",") $1 }
     END { print (out == "" ? "-" : out) }' "$tmp/relay-shas"
 }
@@ -170,6 +186,6 @@ while IFS=$'\t' read -r pr sha branch; do
   fi
   tier="$(full_tier "$sha")" || exit 2
   printf '#%s\t%s\t%s\treturned: %s\topen: %s\t%s\n' \
-    "$pr" "${sha:0:9}" "$tier" "$(relays_on returned "$sha")" "$(relays_on open "$sha")" "$branch" >>"$tmp/board"
+    "$pr" "${sha:0:9}" "$tier" "$(relays_on returned "$sha" "$branch")" "$(relays_on open "$sha" "$branch")" "$branch" >>"$tmp/board"
 done <"$tmp/sorted"
 cat "$tmp/board"

@@ -98,13 +98,16 @@ cat "$FIXTURES/$f"
     }
 }
 
+/// The queue's relays 9 and 10 are Atlas's relay 793 item 3: a hex string
+/// that is part of a branch name or a path, or is the PR's branch name, names
+/// no commit, even when the head SHA starts with it.
 fn canned(tag: &str) -> Board {
     let b = Board::new(tag);
     // Listed out of order: the board sorts by number.
     b.file(
         "pulls-1",
         &format!(
-            "30\t{C}\tseat/c\n10\t{A}\tseat/a\n20\t{B}\tseat/b\n40\t{D}\tseat/d\n50\t{E}\tseat/e\n"
+            "30\t{C}\tseat/c\n10\t{A}\tseat/a\n20\t{B}\tseat/b\n40\t{D}\tseat/d\n50\t{E}\teeeeeee\n"
         ),
     );
     // #10: an older green full tier and a newer quick run. Green wins.
@@ -140,6 +143,10 @@ fn canned(tag: &str) -> Board {
          RELAY 6 | chad | GPT | high | Plans/D.md | too short `dddddd`, inside a word xddddddd444, run 4444444\n\
          NOTE 7 | prometheus | local | **RETURNED 2026-12-05:** banked | Plans/D.md | `bbbbbbb2222`\n\
          RELAY 8 | chad | GPT | high | Plans/D.md | `aaaaaaa1` and again `aaaaaaa11` **RETURNED:** PASS\n\
+         RELAY 9 | chad | GPT | high | Plans/D.md | branch `seat/ddddddd444` and `fix-ddddddd444-x`, file `ddddddd444.md`, `ddddddd444_old`\n\
+         RELAY 10 | chad | GPT | high | Plans/D.md | branch `eeeeeee` named alone, and `seat/eeeeeee5`\n\
+         RELAY 11 | chad | GPT | high | Plans/D.md | range `0123abc...ddddddd4444`. **RETURNED:** PASS\n\
+         RELAY 12 | chad | GPT | high | Plans/D.md | ends a sentence at ccccccc333. Then more\n\
          not a relay line: `eeeeeee5555` **RETURNED:**\n"
     ));
     b
@@ -153,9 +160,9 @@ fn the_board_shows_each_open_pr() {
     assert_eq!(code, 0, "{err}");
     let want = "#10\taaaaaaa11\tgreen 101\treturned: 1,8\topen: 2\tseat/a\n\
                 #20\tbbbbbbb22\trunning 202\treturned: 4,7\topen: -\tseat/b\n\
-                #30\tccccccc33\tquick 301\treturned: -\topen: 5\tseat/c\n\
-                #40\tddddddd44\tred 402\treturned: -\topen: -\tseat/d\n\
-                #50\teeeeeee55\tnone\treturned: -\topen: -\tseat/e\n";
+                #30\tccccccc33\tquick 301\treturned: -\topen: 5,12\tseat/c\n\
+                #40\tddddddd44\tred 402\treturned: 11\topen: -\tseat/d\n\
+                #50\teeeeeee55\tnone\treturned: -\topen: -\teeeeeee\n";
     assert_eq!(out, want, "{err}");
 
     // --pr limits the board; a PR that is not open is an error, not a blank.
@@ -164,7 +171,7 @@ fn the_board_shows_each_open_pr() {
     assert_eq!(
         out,
         "#10\taaaaaaa11\tgreen 101\treturned: 1,8\topen: 2\tseat/a\n\
-         #30\tccccccc33\tquick 301\treturned: -\topen: 5\tseat/c\n"
+         #30\tccccccc33\tquick 301\treturned: -\topen: 5,12\tseat/c\n"
     );
     let (code, out, err) = b.run(&["--pr", "99"]);
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
