@@ -606,3 +606,70 @@ fn no_image_a_user_runs_holds_the_capture_root() {
     let product = &product[..product.find(']').expect("product list end")];
     assert!(!product.contains("audio-capture") && !product.contains("audio-bringup"));
 }
+
+// --- R3B: the decimator's measured response -----------------------------------------------------
+
+/// Amplitude of `freq` in 16 kHz `y`, by a floating-point DFT over whole
+/// samples (an oracle independent of the integer code under test).
+fn amplitude_16k(y: &[i16], freq: f64) -> f64 {
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (n, &v) in y.iter().enumerate() {
+        let a = 2.0 * core::f64::consts::PI * freq * n as f64 / 16_000.0;
+        re += v as f64 * a.cos();
+        im += v as f64 * a.sin();
+    }
+    2.0 * (re * re + im * im).sqrt() / y.len() as f64
+}
+
+/// A 48 kHz stereo tone (both channels), amplitude `amp`, as S16LE bytes.
+fn tone_48k(freq: f64, amp: f64, frames: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(frames * 4);
+    for n in 0..frames {
+        let v =
+            (amp * (2.0 * core::f64::consts::PI * freq * n as f64 / 48_000.0).sin()).round() as i16;
+        b.extend_from_slice(&v.to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+fn decimate(pcm: &[u8]) -> Vec<i16> {
+    let mut d = super::audio_resample::Decimator::new();
+    let mut out = vec![0i16; pcm.len() / 12 + 1];
+    let (n, dropped) = d.process(pcm, &mut out);
+    assert_eq!(dropped, 0);
+    out.truncate(n);
+    // Drop the filter's start-up (63 taps = 21 outputs).
+    out.split_off(32)
+}
+
+#[test]
+fn decimator_passband_keeps_level_to_6khz() {
+    // 0.5 dB = a factor of 0.944..1.059. Each tone is a whole number of
+    // cycles over the 16 kHz window, so the DFT bin is exact.
+    for f in [500.0, 1000.0, 3000.0, 6000.0] {
+        let y = decimate(&tone_48k(f, 16_000.0, 48_096));
+        let y = &y[..15_936];
+        let a = amplitude_16k(y, f);
+        assert!(
+            (16_000.0 * 0.944..=16_000.0 * 1.059).contains(&a),
+            "{f} Hz: {a}"
+        );
+    }
+}
+
+#[test]
+fn decimator_removes_what_would_fold_into_the_passband() {
+    // 10, 12 and 15 kHz fold to 6, 4 and 1 kHz at 16 kHz: each must come
+    // out at least 60 dB (a factor of 1,000) below its input level.
+    for (f, alias) in [
+        (10_000.0, 6_000.0),
+        (12_000.0, 4_000.0),
+        (15_000.0, 1_000.0),
+    ] {
+        let y = decimate(&tone_48k(f, 30_000.0, 48_096));
+        let y = &y[..15_936];
+        let a = amplitude_16k(y, alias);
+        assert!(a <= 30.0, "{f} Hz folds to {alias} Hz at {a}");
+    }
+}
