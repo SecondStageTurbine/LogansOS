@@ -596,30 +596,40 @@ fn spin_until_budget(mut check: impl FnMut() -> bool, budget: u64) -> bool {
 
 pub fn init() {
     #[cfg(not(feature = "xhci-silicon"))]
-    let Some(dev) = find_xhci() else {
-        crate::serial_println!("xhci: no controller (class 0x0C0330) — usb inactive");
-        return;
-    };
+    let chosen = find_xhci();
     #[cfg(feature = "xhci-silicon")]
-    let Some(dev) = silicon::census_and_choose() else {
+    let chosen = silicon::census_and_choose();
+    // OT-132 §4.1, design §4.5 A2/A3: every other xHCI the quiesce left
+    // halted goes into the blocked domain, so its DMA faults if anything
+    // turns bus mastering back on, whether or not one was chosen and before
+    // any exit below. One that failed its quiesce keeps identity (and its
+    // RMRRs).
+    #[cfg(feature = "vtd")]
+    block_unbound(chosen);
+    let Some(dev) = chosen else {
         crate::serial_println!("xhci: no controller (class 0x0C0330) — usb inactive");
         return;
     };
-    // OT-132 §4.1: every other xHCI the quiesce left halted goes into the
-    // blocked domain, so its DMA faults if anything turns bus mastering
-    // back on. One that failed its quiesce keeps identity (and its RMRRs).
-    // Before the arena check (relay 707 F7), so a missing arena doesn't
-    // leave them in identity.
+    // Design §4.5 A: the failure guard is armed before any exit, so the
+    // arena and BAR exits run it too (relay 724 F8).
     #[cfg(feature = "vtd")]
-    block_unbound(dev);
+    let Some(mut guard) = vtd_bind::arm(dev) else {
+        return;
+    };
     // The fence precedes the feature (ADR-045): the arena must exist before
     // any USB DMA structure does. A previously initialized arena is fine.
     let _ = dma_arena::init(ARENA_PAGES);
-    if dma_arena::bounds().is_none() {
+    // Gate seam (vtd_xhci_arena_fail): the arena is unavailable.
+    let arena = dma_arena::bounds().filter(|_| !cfg!(feature = "neo-test-vtd-xhci-arena-fail"));
+    if arena.is_none() {
         crate::serial_println!("xhci: dma arena unavailable — refusing unfenced bring-up");
         return;
     }
-    match bring_up(dev) {
+    #[cfg(not(feature = "vtd"))]
+    let brought = bring_up(dev);
+    #[cfg(feature = "vtd")]
+    let brought = bring_up(dev, &mut guard);
+    match brought {
         Ok(()) => {}
         Err(reason) => {
             crate::serial_println!("xhci: bring-up failed: {}", reason);
@@ -633,7 +643,10 @@ fn find_xhci() -> Option<PciDeviceId> {
     pci::find_by_class(CLASS_SERIAL_BUS, SUBCLASS_USB, PROGIF_XHCI)
 }
 
-fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
+fn bring_up(
+    dev: PciDeviceId,
+    #[cfg(feature = "vtd")] guard: &mut vtd_bind::FailGuard,
+) -> Result<(), &'static str> {
     let (bus, device, function) = dev.bdf();
     let base = pci::map_bar_region(dev, 0, 0, XHCI_BAR_WINDOW as u32).ok_or("bar0 map failed")?;
     #[cfg(not(feature = "vtd"))]
@@ -642,9 +655,6 @@ fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
     // mastering off is bound; memory decode now, bus mastering last.
     #[cfg(feature = "vtd")]
     let handoff = vtd_bind::check_quiesced(dev)?;
-    // Relay 706 F8: from here every failure return runs the cleanup.
-    #[cfg(feature = "vtd")]
-    let mut guard = vtd_bind::FailGuard::new(dev);
 
     let caplength = (mmio_read32(base, CAP_CAPLENGTH) & 0xFF) as u64;
     let hciversion = mmio_read32(base, CAP_CAPLENGTH) >> 16;
@@ -807,7 +817,7 @@ fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
     silicon::note_msi(msi);
 
     // Gate seam (vtd_xhci_bind_fail): a failure after the grant, with the
-    // rings handed to the controller.
+    // rings handed to the controller, still halted.
     if cfg!(feature = "neo-test-vtd-xhci-bind-fail") {
         return Err("injected failure after the grant");
     }
@@ -817,6 +827,11 @@ fn bring_up(dev: PciDeviceId) -> Result<(), &'static str> {
     if !spin_until(|| mmio_read32(op, OP_USBSTS) & USBSTS_HCH == 0) {
         dump_halt_state(op, "run-timeout");
         return Err("controller did not run");
+    }
+    // Gate seam (vtd_xhci_bind_fail_running): a failure with the controller
+    // running; the guard must halt it.
+    if cfg!(feature = "neo-test-vtd-xhci-bind-fail-running") {
+        return Err("injected failure with the controller running");
     }
 
     OP_BASE.store(op.as_u64(), Ordering::Release);
@@ -2771,30 +2786,40 @@ pub fn test_point_erst_at(phys: u64) -> bool {
     true
 }
 
-/// Put every quiesced xHCI but `chosen` in the blocked domain.
+/// Gate read-back: the last xHCI bind failure's guard result (design §4.5
+/// A): (halt evidence, bus mastering off, domain id).
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub fn last_bind_failure() -> Option<(u8, bool, Option<u16>)> {
+    vtd_bind::last_failure()
+}
+
+/// Put every quiesced xHCI but `chosen` in the blocked domain, where the
+/// §6 table says an unbound controller is blocked (relay 724 (a)).
 #[cfg(feature = "vtd")]
-fn block_unbound(chosen: PciDeviceId) {
-    if !crate::drivers::iommu::enabled() {
+fn block_unbound(chosen: Option<PciDeviceId>) {
+    if !vtd_bind::blocked_row() {
         return;
     }
     for ((b, d, f), o) in super::quiesce::outcomes() {
-        if (b, d, f) == chosen.bdf() || !o.quiesced() {
+        if chosen.is_some_and(|c| (b, d, f) == c.bdf()) || !o.quiesced() {
             continue;
         }
         let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
         let ok = crate::drivers::iommu::block_source_id(sid);
+        let domain = crate::drivers::iommu::domain_name(crate::drivers::iommu::context_domain(sid));
         crate::serial_println!(
-            "xhci: unbound {:02x}:{:02x}.{} blocked={}{}",
+            "xhci: unbound {:02x}:{:02x}.{} blocked={} domain={}{}",
             b,
             d,
             f,
             ok,
+            domain,
             // Relay 707 F7: bus mastering stays off (the quiesce read it
             // back), but the blocked-domain guarantee is missing.
             if ok {
                 ""
             } else {
-                " isolation: partial (bus mastering off, still identity)"
+                " isolation: partial (bus mastering off, not blocked)"
             }
         );
     }
@@ -2805,11 +2830,10 @@ fn block_unbound(chosen: PciDeviceId) {
 mod vtd_bind {
     use super::super::quiesce::{self, Bdf};
     use super::super::quiesce_logic::{
-        CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEMORY, Handoff, Outcome,
+        CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEMORY, Handoff, Outcome, halted,
     };
     use super::{
-        OP_USBCMD, OP_USBSTS, USBCMD_INTE, USBCMD_RS, USBSTS_HCH, mmio_read32, mmio_write32,
-        spin_until,
+        OP_USBCMD, OP_USBSTS, USBCMD_INTE, USBCMD_RS, mmio_read32, mmio_write32, spin_until,
     };
     use crate::drivers::block::DmaBuffer;
     use crate::drivers::iommu;
@@ -2884,12 +2908,66 @@ mod vtd_bind {
     /// for the kernel's life, so nothing reuses memory it can still write.
     static RETAINED: spin::Mutex<Vec<Arc<DmaBuffer>>> = spin::Mutex::new(Vec::new());
 
-    /// Relay 706 F8 / 707 F7: the chosen controller's bind-failure cleanup.
-    /// Armed after the quiesce check; on any failure return it halts the
-    /// controller (once its operational registers are known), turns bus
-    /// mastering, MSI/MSI-X and INTx off and reads bus mastering back, then
-    /// on a translating boot moves it to the blocked domain. If bus
-    /// mastering won't clear it is UNCONTAINED and every buffer it was
+    /// Whether the §6 table puts an unbound USB controller in the blocked
+    /// domain on this state (relay 724 (a)); without `dma-isolation` (test
+    /// kernels), whether translation is on.
+    pub(super) fn blocked_row() -> bool {
+        #[cfg(feature = "dma-isolation")]
+        {
+            use crate::drivers::vtd_policy_logic::{Action, Class, action};
+            action(crate::drivers::dma_isolation::state(), Class::UsbUnbound) == Action::Blocked
+        }
+        #[cfg(not(feature = "dma-isolation"))]
+        iommu::enabled()
+    }
+
+    /// Design §4.5 A: arm the guard for the chosen controller. A controller
+    /// that didn't quiesce isn't bound and isn't touched (it keeps identity
+    /// and its RMRRs, §4.1); `None`.
+    pub(super) fn arm(dev: Device) -> Option<FailGuard> {
+        match quiesce::outcome(bdf(dev)) {
+            Some(o) if o.quiesced() => Some(FailGuard {
+                dev,
+                op: None,
+                held: Vec::new(),
+                armed: true,
+            }),
+            other => {
+                let (b, d, f) = bdf(dev);
+                crate::serial_println!(
+                    "xhci: {:02x}:{:02x}.{} not bound: quiesce {:?} (identity, as the quiesce left it)",
+                    b,
+                    d,
+                    f,
+                    other
+                );
+                None
+            }
+        }
+    }
+
+    /// Gate read-back: the last bind failure's (halt evidence, bus mastering
+    /// off, domain id). Halt evidence: 1 halted, 2 not halted, 3 unreadable,
+    /// 4 never started (the early Q4's halt stands).
+    #[cfg(feature = "neo-test")]
+    static LAST_FAILURE: spin::Mutex<Option<(u8, bool, Option<u16>)>> = spin::Mutex::new(None);
+
+    #[cfg(feature = "neo-test")]
+    pub fn last_failure() -> Option<(u8, bool, Option<u16>)> {
+        *LAST_FAILURE.lock()
+    }
+
+    /// Relay 706 F8 / 724 F8, design §4.5 A: the chosen controller's
+    /// bind-failure cleanup, armed in `xhci::init` before any exit. On any
+    /// exit it:
+    /// 1. halts the controller, counted as halted only if USBSTS is
+    ///    readable and HCH is set (the early Q4's predicate);
+    /// 2. turns bus mastering, MSI/MSI-X and INTx off and reads COMMAND back;
+    /// 3. moves it to the blocked domain where the table says so, even with
+    ///    bus mastering stuck;
+    /// 4. reads the context entry back and prints what it reads.
+    ///
+    /// With bus mastering stuck it is UNCONTAINED and every buffer it was
     /// given is retained.
     pub(super) struct FailGuard {
         dev: Device,
@@ -2899,15 +2977,6 @@ mod vtd_bind {
     }
 
     impl FailGuard {
-        pub(super) fn new(dev: Device) -> Self {
-            FailGuard {
-                dev,
-                op: None,
-                held: Vec::new(),
-                armed: true,
-            }
-        }
-
         pub(super) fn set_op(&mut self, op: VirtAddr) {
             self.op = Some(op);
         }
@@ -2929,41 +2998,70 @@ mod vtd_bind {
             }
             let dev = self.dev;
             let (b, d, f) = bdf(dev);
-            let halted = self.op.map(|op| {
-                let cmd = mmio_read32(op, OP_USBCMD);
-                mmio_write32(op, OP_USBCMD, cmd & !(USBCMD_RS | USBCMD_INTE));
-                spin_until(|| mmio_read32(op, OP_USBSTS) & USBSTS_HCH != 0)
-            });
+            let halt = match self.op {
+                // Never started: the early quiesce's Q4 read it halted and
+                // nothing has run it since.
+                None => 4u8,
+                Some(op) => {
+                    let cmd = mmio_read32(op, OP_USBCMD);
+                    mmio_write32(op, OP_USBCMD, cmd & !(USBCMD_RS | USBCMD_INTE));
+                    let _ = spin_until(|| halted(mmio_read32(op, OP_USBSTS)) == Some(true));
+                    match halted(mmio_read32(op, OP_USBSTS)) {
+                        Some(true) => 1,
+                        Some(false) => 2,
+                        None => 3,
+                    }
+                }
+            };
             let command = pci::command(dev);
             pci::write_command_dword(dev, (command & !CMD_BUS_MASTER) | CMD_INTX_DISABLE);
             let (msi_off, msix_off) = pci::msi_and_msix_off(dev);
             let now = pci::command(dev);
-            if now == 0xffff || now & CMD_BUS_MASTER != 0 {
+            let bme_off = now != 0xffff && now & CMD_BUS_MASTER == 0;
+            let blocking = blocked_row();
+            let blocked = blocking && iommu::block_source_id(sid(dev));
+            let did = iommu::context_domain(sid(dev));
+            #[cfg(feature = "neo-test")]
+            {
+                *LAST_FAILURE.lock() = Some((halt, bme_off, did));
+            }
+            let halt_word = match halt {
+                1 => "yes",
+                2 => "no",
+                3 => "unreadable",
+                _ => "q4",
+            };
+            let kept = if bme_off {
+                0
+            } else {
                 let kept = self.held.len();
                 RETAINED.lock().append(&mut self.held);
-                crate::serial_println!(
-                    "xhci: {:02x}:{:02x}.{} bind failed: UNCONTAINED (bus mastering won't clear) halted={:?} buffers retained={}",
-                    b,
-                    d,
-                    f,
-                    halted,
-                    kept
-                );
-                return;
-            }
-            let translating = iommu::enabled();
-            let blocked = translating && iommu::block_source_id(sid(dev));
+                kept
+            };
             crate::serial_println!(
-                "xhci: {:02x}:{:02x}.{} bind failed: halted={:?} bme=0 msi_off={} msix_off={} blocked={}{}",
+                "xhci: {:02x}:{:02x}.{} bind failed: halted={} bme={} msi_off={} msix_off={} blocked={} domain={}{}{}",
                 b,
                 d,
                 f,
-                halted,
+                halt_word,
+                if bme_off { "0" } else { "stuck" },
                 msi_off,
                 msix_off,
-                blocked,
-                if translating && !blocked {
-                    " isolation: partial (bus mastering off, still identity)"
+                if blocking {
+                    if blocked { "yes" } else { "no" }
+                } else {
+                    "n/a"
+                },
+                iommu::domain_name(did),
+                if bme_off {
+                    alloc::string::String::new()
+                } else {
+                    alloc::format!(
+                        " UNCONTAINED (bus mastering won't clear) buffers retained={kept}"
+                    )
+                },
+                if blocking && !blocked {
+                    " isolation: partial (not blocked)"
                 } else {
                     ""
                 }

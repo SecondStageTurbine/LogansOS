@@ -1374,6 +1374,10 @@ const SCENARIO: &str = "vtd_dmar_unparsable";
 const SCENARIO: &str = "vtd_uncovered";
 #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
 const SCENARIO: &str = "vtd_xhci_bind_fail";
+#[cfg(feature = "neo-test-vtd-xhci-bind-fail-running")]
+const SCENARIO: &str = "vtd_xhci_bind_fail_running";
+#[cfg(feature = "neo-test-vtd-xhci-arena-fail")]
+const SCENARIO: &str = "vtd_xhci_arena_fail";
 #[cfg(feature = "neo-test-vtd-fb-unknown")]
 const SCENARIO: &str = "vtd_fb_unknown";
 #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
@@ -2084,6 +2088,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-dmar-unparsable",
     feature = "neo-test-vtd-uncovered",
     feature = "neo-test-vtd-xhci-bind-fail",
+    feature = "neo-test-vtd-xhci-bind-fail-running",
+    feature = "neo-test-vtd-xhci-arena-fail",
     feature = "neo-test-vtd-fb-unknown",
     feature = "neo-test-vtd-sweep-unnamed",
     feature = "neo-test-vtd-stale-iotlb"
@@ -6382,7 +6388,11 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-vtd-uncovered")]
     ot132::run_uncovered();
 
-    #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
+    #[cfg(any(
+        feature = "neo-test-vtd-xhci-bind-fail",
+        feature = "neo-test-vtd-xhci-bind-fail-running",
+        feature = "neo-test-vtd-xhci-arena-fail"
+    ))]
     ot132::run_xhci_bind_fail();
 
     #[cfg(feature = "neo-test-vtd-fb-unknown")]
@@ -51845,6 +51855,8 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-dmar-unparsable",
     feature = "neo-test-vtd-uncovered",
     feature = "neo-test-vtd-xhci-bind-fail",
+    feature = "neo-test-vtd-xhci-bind-fail-running",
+    feature = "neo-test-vtd-xhci-arena-fail",
     feature = "neo-test-vtd-fb-unknown",
     feature = "neo-test-vtd-sweep-unnamed"
 ))]
@@ -52190,10 +52202,21 @@ mod ot132 {
         pass("vtd_uncovered=ok refused=true bme=0");
     }
 
-    /// Relay 706 F8, `vtd_xhci_bind_fail`: the chosen xHCI fails after its
-    /// fence and grant, with rings handed over: the cleanup clears bus
-    /// mastering (read back) and moves it to the blocked domain.
-    #[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
+    /// Relay 706/724 F8 (design §4.5 A4, A10, A11): the chosen xHCI's bind
+    /// fails, and the guard runs.
+    /// - `vtd_xhci_bind_fail`: after the grant, rings handed over, still
+    ///   halted;
+    /// - `vtd_xhci_bind_fail_running`: with the controller running;
+    /// - `vtd_xhci_arena_fail`: the arena is unavailable before the bind.
+    ///
+    /// Each requires bus mastering read back 0, the blocked domain read
+    /// back, and the halt evidence the exit implies: HCH read readable and
+    /// set (or, before the controller was ever started, the early Q4's).
+    #[cfg(any(
+        feature = "neo-test-vtd-xhci-bind-fail",
+        feature = "neo-test-vtd-xhci-bind-fail-running",
+        feature = "neo-test-vtd-xhci-arena-fail"
+    ))]
     pub fn run_xhci_bind_fail() -> ! {
         use crate::drivers::iommu;
         let Some(xhci) = find(0x0c, 0x03, Some(0x30)) else {
@@ -52202,16 +52225,24 @@ mod ot132 {
         let bme = pci::command(xhci) & 0x4 != 0;
         let domain = iommu::context_domain(sid(xhci));
         let usb = crate::drivers::usb::devices().len();
+        let last = crate::drivers::usb::xhci::last_bind_failure();
+        let want_halt = if cfg!(feature = "neo-test-vtd-xhci-arena-fail") {
+            4
+        } else {
+            1
+        };
         serial_println!(
-            "OT132 xhci_bind_fail bme={} domain={:?} usb_devices={}",
+            "OT132 xhci_bind_fail bme={} domain={:?} usb_devices={} guard={:?} want_halt={}",
             bme,
             domain,
-            usb
+            usb,
+            last,
+            want_halt
         );
-        if bme || domain != Some(4) || usb != 0 {
+        if bme || domain != Some(4) || usb != 0 || last != Some((want_halt, true, Some(4))) {
             fail("reason=vtd_xhci_bind_fail_not_cleaned_up");
         }
-        pass("vtd_xhci_bind_fail=ok bme=0 domain=blocked");
+        pass("vtd_xhci_bind_fail=ok halted bme=0 domain=blocked");
     }
 
     /// Relay 707 F12, `vtd_fb_unknown`: no framebuffer response (forced):

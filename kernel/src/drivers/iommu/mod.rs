@@ -1900,8 +1900,8 @@ pub fn block_source_id(sid: u16) -> bool {
 }
 
 /// The domain id the context entry for `sid` names, read from the table the
-/// hardware walks, or `None` if the entry isn't present (gate read-back).
-#[cfg(feature = "neo-test")]
+/// hardware walks, or `None` if the entry isn't present (or translation
+/// isn't on).
 pub fn context_domain(sid: u16) -> Option<u16> {
     let guard = lock_state();
     let state = guard.as_ref()?;
@@ -1974,6 +1974,18 @@ pub fn census() {
             policy(dev, seen_of(did), command & 0x4 != 0),
             if unconfirmed { " vtd-unconfirmed" } else { "" }
         );
+    }
+}
+
+/// A context entry's domain, as the boot prints it.
+pub fn domain_name(did: Option<u16>) -> &'static str {
+    match did {
+        None => "none",
+        Some(DID_IDENTITY) => "identity",
+        Some(DID_FENCE) => "fence",
+        Some(DID_GRAPHICS) => "graphics",
+        Some(DID_BLOCKED) => "blocked",
+        Some(_) => "other",
     }
 }
 

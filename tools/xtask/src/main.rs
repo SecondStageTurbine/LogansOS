@@ -8609,6 +8609,21 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 724 F8.
+    TestScenario {
+        name: "vtd_xhci_bind_fail_running",
+        feature: "neo-test-vtd-xhci-bind-fail-running",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_xhci_arena_fail",
+        feature: "neo-test-vtd-xhci-arena-fail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Relay 707 F12.
     TestScenario {
         name: "vtd_fb_unknown",
@@ -9132,6 +9147,8 @@ const OT132_CELLS: &[&str] = &[
     "vtd_dmar_unparsable",
     "vtd_uncovered",
     "vtd_xhci_bind_fail",
+    "vtd_xhci_bind_fail_running",
+    "vtd_xhci_arena_fail",
     "vtd_fb_unknown",
     "vtd_sweep_unnamed",
 ];
@@ -19254,6 +19271,8 @@ fn run_qemu_test_invocation(
         || scenario.name == "vtd_usb_fence"
         || scenario.name == "vtd_uncovered"
         || scenario.name == "vtd_xhci_bind_fail"
+        || scenario.name == "vtd_xhci_bind_fail_running"
+        || scenario.name == "vtd_xhci_arena_fail"
         || scenario.name == "vtd_not_driven"
         || scenario.name == "vtd_remap_failed"
     {

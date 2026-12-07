@@ -2570,6 +2570,12 @@ neo-test-vtd-dmar-unparsable = ["neo-test", "vtd", "dma-isolation"]
 neo-test-vtd-uncovered = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 # Relay 706 F8: the chosen xHCI fails after its grant; the cleanup runs.
 neo-test-vtd-xhci-bind-fail = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 724 F8: the bind fails with the controller running; the guard
+# halts it (readable HCH), clears bus mastering and blocks it.
+neo-test-vtd-xhci-bind-fail-running = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 724 F8: the arena is unavailable before the bind; the guard,
+# armed first, still blocks the chosen controller.
+neo-test-vtd-xhci-arena-fail = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 # Relay 707 F12: no framebuffer response: VT-d isn't enabled over it.
 neo-test-vtd-fb-unknown = ["neo-test", "vtd", "dma-isolation"]
 # Relay 725 N1: a class the table doesn't name (QEMU pci-serial, 0x0700)
