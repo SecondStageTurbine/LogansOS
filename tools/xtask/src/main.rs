@@ -89,6 +89,8 @@ mod keymap_layout_tests;
 #[cfg(test)]
 mod keymap_tests;
 #[cfg(test)]
+mod ordered_checks_tests;
+#[cfg(test)]
 mod ot61_c05_tests;
 mod ot61_tls_gate;
 #[cfg(test)]
@@ -1586,6 +1588,22 @@ const DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     ),
     step(b"DESKTOP apps arthur failed code=24", b"a"),
 ];
+/// A1b review item 5 (`desktop_windows_arthur_hang_boot`): the same, but the
+/// `a` waits for Arthur's window to leave the set. The WM prints `arthur
+/// failed` before `win_remove(ARTHUR)` logs `removed` (neo-init
+/// `desktop_session.rs` 4655-4671), and the probe app, already in front,
+/// would print its key between the two (ordered-checks audit R7).
+const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(WINDOWS_ARTHUR_REMOVED, b"a"),
+];
+/// The line R7's key waits for, and its sequence requires.
+const WINDOWS_ARTHUR_REMOVED: &[u8] = b"DESKTOP windows removed client=0 n=0";
 /// PR #15 re-check 2: while the WM settles a reply Arthur never takes (his
 /// Yield, `atrium-apps-arthur-yield-hang`), its own input is still served: a
 /// Super+Tab typed then switches the front before the reply's deadline ends
@@ -1601,8 +1619,15 @@ const DESKTOP_APPS_ARTHUR_YIELD_HANG_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         b"DESKTOP arthur hanging yield=never-received",
         &[HMP_SUPER_TAB],
     ),
-    step(b"DESKTOP apps arthur failed code=24", b"a"),
+    // Ordered-checks audit R6: not on `arthur failed`. After that line the WM
+    // moves the route to the probe app, which discards what it held, and only
+    // then prints its `front` line (neo-init `desktop_session.rs` 6238); an
+    // `a` typed before could reach Arthur's route or the discard and be lost,
+    // or reach the probe before the `front` line.
+    step(YIELD_HANG_PROBE_FRONT, b"a"),
 ];
+/// The line R6's key waits for, and its sequence requires.
+const YIELD_HANG_PROBE_FRONT: &[u8] = b"DESKTOP apps front client=1 via=arthur-failed";
 /// DI-1b resize: desktop_pointer_boot's script, then (after the clamped
 /// grab, the cursor at 332,462) to the moved frame's bottom-right corner
 /// handle: 7 × `mouse_move 124 0`, 3 × `mouse_move 0 124`, `mouse_move 6 0`
@@ -2146,7 +2171,7 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
     // A1b review item 5: the same, every shown window on screen.
     desktop(
         "desktop_windows_arthur_hang_boot",
-        DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_HID_STEPS,
         DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL,
         b"a",
     ),
@@ -25120,6 +25145,10 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "PROBEAPP key code=5 count=2",
                 // Served while he still floods.
                 "DESKTOP apps front client=0 via=sak-tab",
+                // Ordered by a timer, not a call (ordered-checks audit): Arthur
+                // floods for 10 s from his launch reply (neo-arthur `main.rs`
+                // 1759-1790), and the probe's key and the Super+Tab must land
+                // inside it. The margin is those 10 s against two HID steps.
                 "DESKTOP arthur flood done commits=",
                 "DESKTOP arthur line=again\n",
             ],
@@ -25151,19 +25180,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_serial_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP windows open client=0 frame=",
-                "DESKTOP windows open client=1 frame=706,369,656,442",
-                "DESKTOP apps front client=1 via=launch",
-                "DESKTOP apps client hung client=0",
-                "DESKTOP apps arthur failed code=24 wait=",
-                "DESKTOP windows removed client=0 n=0",
-                "PROBEAPP key code=4 count=1",
-                "DESKTOP windows removed client=1 n=0",
-                "DESKTOP apps client ended client=1 value=7",
-                "DESKTOP session end client=arthur contained=24",
-                "DESKTOP home return client=arthur exit=0",
-            ],
+            WINDOWS_ARTHUR_HANG_LINES,
             "A1b review item 5: a hung Arthur's window leaves the set; the probe app's goes when it ends",
         )?;
     }
@@ -25176,6 +25193,11 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "DESKTOP apps front client=1 via=launch",
                 "DESKTOP arthur hanging reply=never-received",
                 // His owed reply untaken past the deadline: he alone ends.
+                // Ordered by a timer (ordered-checks audit): Arthur prints
+                // `hanging` after the send that starts the WM's reply clock,
+                // and the WM declares him hung REPLY_NS (5 s) later (neo-init
+                // `desktop_session.rs` 4281). The margin is those 5 s against
+                // one serial write.
                 "DESKTOP apps client hung client=0",
                 // Killed, then the WM's line with its wait's result. (The
                 // kernel's "terminated ... via sys_kill" is printed inside
@@ -25212,23 +25234,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_serial_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP apps client connected client=1 value=1",
-                "DESKTOP apps front client=1 via=launch",
-                "DESKTOP arthur hanging yield=never-received",
-                // Taken during the settle (without the WM's input service
-                // there, the chord would wait until after he is ended).
-                "DESKTOP apps front client=0 via=sak-tab",
-                "DESKTOP apps client hung client=0",
-                " via sys_kill",
-                "DESKTOP apps arthur failed code=24 wait=",
-                "DESKTOP apps front client=1 via=arthur-failed",
-                "PROBEAPP key code=4 count=1",
-                "DESKTOP apps released client=1 closed=6 failed=0",
-                "DESKTOP apps client ended client=1 value=7",
-                "DESKTOP session end client=arthur contained=24",
-                "DESKTOP home return client=arthur exit=0",
-            ],
+            YIELD_HANG_LINES,
             "PR #15 re-check 2: the WM's input is served while Arthur's reply is settled",
         )?;
     }
@@ -25483,66 +25489,18 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         || scenario.name == "desktop_idle_parks"
         || scenario.name == "desktop_idle_spins"
     {
-        require_serial_sequence(
+        // Ordered-checks audit R1: Arthur's yield is printed after the call
+        // the WM's hold answers, so it is checked in Arthur's order, and tied
+        // to the WM's holds by count (`yields_answered`).
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "DESKTOP session boot compositor=neo-init policy=userland-wm",
-                "DESKTOP material=glass cause=default",
-                // Home's intent field plus the four glass boxes: five blurs, once.
-                "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=5 owner=wm stale_pixels=0",
-                "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-                // The WM reads only its OWN focus's keys while Home is shown.
-                "DESKTOP home keystroke ascii=104",
-                "DESKTOP home keystroke ascii=112",
-                "DESKTOP home intent submitted target=arthur",
-                // Chad DS-1ab F1: the launch is one `HANDOFF` — Arthur takes
-                // the route and the intent (logging it before its discard
-                // ack), and only then is the window view presented. Every
-                // view switch presents everything it repainted.
-                "DESKTOP arthur intent bytes=13",
-                "DESKTOP view switch=window stale_pixels=0",
-                "DESKTOP view switch=window residue_pixels=0",
-                // DS-1b: the broker's LaunchCap — granted, refused, and the
-                // pinned ADVISORY status (a direct spawn still succeeds).
-                "DESKTOP launchcap minted client=arthur allow=probe advisory=true",
-                "DESKTOP launchcap granted module=2 value=1",
-                "DESKTOP arthur launch module=probe granted=true",
-                "DESKTOP launchcap refused module=1 value=10",
-                "DESKTOP arthur launch module=arthur refused=not-permitted",
-                "DESKTOP launchcap refused module=2 value=7",
-                "DESKTOP arthur launch module=probe refused=cap-required",
-                "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
-                "DESKTOP arthur line=hello desktop",
-                "DESKTOP arthur answer composited round=1",
-                // Esc: OP_YIELD_FOCUS. Home holds the live Arthur.
-                "DESKTOP arthur yield focus=home held=true",
-                "DESKTOP view switch=hold stale_pixels=0",
-                "DESKTOP view switch=hold residue_pixels=0",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home chip selected=1",
-                "DESKTOP home chip selected=0",
-                "DESKTOP home keystroke ascii=97",
-                "DESKTOP home intent submitted target=arthur",
-                // The same Arthur resumes with the new intent (no respawn):
-                // the route, then the intent, then the view (Chad F1). (The
-                // resume's residue line and Arthur's line come from two
-                // processes; checked below.)
-                "DESKTOP home resume client=arthur intent_bytes=005",
-                "DESKTOP arthur line=again",
-                "DESKTOP answer composited surface=arthur full_scene=wm_owned",
-                " reblurs_during_typing=0",
-                "DESKTOP session end client=arthur exit=0",
-                "DESKTOP view switch=home stale_pixels=0",
-                "DESKTOP view switch=home residue_pixels=0",
-                "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=",
-                // Codex DS-1a F2: the empty field's placeholder and caret, exact.
-                "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
-                "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
-            ],
+            HOME_ROUND_LINES,
+            &[ARTHUR_YIELD],
             "DS-1 must boot into Home, take the intent on the WM's own focus, launch Arthur with it, return the keyboard to Home on exit, never re-blur, and read back the Home view against the independent oracle",
         )?;
+        yields_answered(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}", scenario.name))?;
         // Five blurs at build; DI-1b's one window move adds exactly one, and
         // each of its two resizes one more.
         require_serial_contains(
@@ -25698,122 +25656,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "desktop_motion_rm_boot" => Some(MotionProfile::Reduced),
             _ => None,
         };
-        // The Lens's own surface: its frame blurred once more at build.
-        let mut lines: Vec<&str> = vec![
-            "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-            "DESKTOP session boot compositor=neo-init policy=userland-wm",
-            "DESKTOP material=glass cause=default",
-            // The four glass boxes, Home's intent field and the Lens frame:
-            // six blurs, once.
-            "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
-            "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-            "DESKTOP home intent submitted target=arthur",
-            // Chad DS-1ab F1: the launch's window view after Arthur's intent.
-            "DESKTOP arthur intent bytes=13",
-            "DESKTOP view switch=window stale_pixels=0",
-            "DESKTOP view switch=window residue_pixels=0",
-            // DS-1c widens Arthur's LaunchCap to the Lens; DS-1b's probes and
-            // the pinned ADVISORY spawn are unchanged.
-            "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
-            "DESKTOP launchcap granted module=2 value=1",
-            "DESKTOP launchcap refused module=1 value=10",
-            "DESKTOP launchcap refused module=2 value=7",
-            "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
-            "DESKTOP arthur answer composited round=1",
-            "DESKTOP arthur yield focus=home held=true",
-            "DESKTOP home hold client=arthur focus=wm-home",
-            "DESKTOP home keystroke ascii=108",
-            "DESKTOP home intent submitted target=arthur",
-            // #47: the route, then the intent (Arthur discards and acks),
-            // then the view: the resume's residue line follows.
-            "DESKTOP home resume client=arthur intent_bytes=006",
-            "DESKTOP arthur line=list /",
-            // Arthur's read-only action blooms the Lens through its LaunchCap;
-            // the broker lends it `/` (LOOKUP|READDIR) only.
-            "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
-            "DESKTOP launchcap granted module=3 value=0",
-            "DESKTOP arthur lens opened path=/",
-            "DESKTOP answer composited surface=arthur full_scene=wm_owned",
-        ];
-        if pointer {
-            lines.extend([
-                // A click on the Lens's chip switches to it; one on Arthur's
-                // chip switches back (both consumed by the WM).
-                "DESKTOP pointer press at=42,156",
-                "DESKTOP pointer select target=lens via=click at=42,156",
-                "DESKTOP pointer press at=42,78",
-                "DESKTOP pointer focus client=arthur via=click",
-            ]);
-        } else {
-            lines.extend([
-                // The keyboard: Esc holds Arthur, Tab Tab reaches the Lens's
-                // chip, Enter switches to the Lens, Tab back to Arthur.
-                "DESKTOP arthur yield focus=home held=true",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home chip selected=1",
-                "DESKTOP home chip selected=2",
-                "DESKTOP view switch=lens stale_pixels=0",
-                "DESKTOP view switch=lens residue_pixels=0",
-                "DESKTOP lens view shown selected=lens via=chip focus=wm-home",
-                "DESKTOP lens view left to=arthur via=tab",
-                "DESKTOP home resume client=arthur intent_bytes=000",
-                "DESKTOP view switch=resume residue_pixels=0",
-            ]);
-        }
-        lines.extend([
-            " reblurs_during_typing=0",
-            // The Lens ends with the session's intent.
-            "DESKTOP lens ended exit=0",
-            "DESKTOP session end client=arthur exit=0",
-            "DESKTOP view switch=home stale_pixels=0",
-            "DESKTOP view switch=home residue_pixels=0",
-            "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6",
-            "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
-        ]);
-        if pointer {
-            // Claimed right after the material, before the first frame.
-            lines.insert(
-                3,
-                "DESKTOP pointer route claimed authority=input-system policy=wm",
-            );
-        }
-        if let Some(profile) = motion {
-            // Read once at boot, with the scene; the first hold stops at its
-            // mid frame (the capture) until the harness's key.
-            lines.insert(3, profile.boot_line());
-            let at = lines
-                .iter()
-                .position(|l| l.starts_with("DESKTOP home hold client=arthur"))
-                .ok_or("no hold line")?;
-            lines.insert(at, profile.hold_line());
-        }
-        if fault {
-            // Chad DS-1c F1: two blooms fail after the Lens committed (each
-            // Lens killed and reaped, its handles released); before the
-            // third, nothing the WM held for them is left.
-            let at = lines
-                .iter()
-                .position(|l| l.starts_with("DESKTOP lens bloomed"))
-                .ok_or("no bloom line")?;
-            lines.splice(
-                at..at,
-                [
-                    "DESKTOP lens failed stage=130",
-                    "DESKTOP launchcap spawn-failed module=3 value=130",
-                    "DESKTOP arthur lens refused path=/",
-                    "DESKTOP lens failed stage=130",
-                    "DESKTOP launchcap spawn-failed module=3 value=130",
-                    "DESKTOP arthur lens refused path=/",
-                    "DESKTOP lens leak-check failed_blooms=2 handles_leaked=0 maps_leaked=0\n",
-                ],
-            );
-        }
-        require_serial_sequence(
+        let lines = lens_round_lines(pointer, fault, motion)?;
+        // Ordered-checks audit: Arthur's yields race the WM's holds (as R1).
+        require_split_sequence(
             scenario,
             observed,
             &lines,
+            &[ARTHUR_YIELD],
             "DS-1c must bloom the read-only Lens from Arthur's `list /`, switch to it and back (Spine chip: keyboard, or a click), end it with the session, never re-blur, and return Home",
         )?;
+        yields_answered(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}", scenario.name))?;
         require_serial_contains(
             scenario,
             observed,
@@ -25853,57 +25706,19 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
     }
     if scenario.name == "desktop_full_boot" {
-        require_serial_sequence(
+        // Ordered-checks audit R3 (as R1) and R4: the WM logs a forward after
+        // `sys_input_pointer_forward` returns, so Arthur's press is checked in
+        // Arthur's order and tied to the forward by `forwards_paired`.
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "DESKTOP session boot compositor=neo-init policy=userland-wm",
-                "DESKTOP material=glass cause=default",
-                "DESKTOP pointer route claimed authority=input-system policy=wm",
-                // The four glass boxes, Home's field and the Lens frame.
-                "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
-                "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-                "DESKTOP home intent submitted target=arthur",
-                "DESKTOP arthur intent bytes=13",
-                "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
-                "DESKTOP arthur answer composited round=1",
-                // No Lens yet: the frame alone moves (one blur), its Lens
-                // geometry left for the next bloom.
-                "DESKTOP pointer move from=674,337 to=974,397 client_at=982,431 blur_regions_total=7 residue_pixels=0\n",
-                "DESKTOP arthur yield focus=home held=true",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home resume client=arthur intent_bytes=006",
-                "DESKTOP arthur line=list /",
-                // No room beside the moved window: the bloom slides it first
-                // (one move, one blur) to the group clamp's origin ...
-                "DESKTOP pointer move from=974,397 to=826,397 client_at=834,431 blur_regions_total=8 residue_pixels=0\n",
-                "DESKTOP lens slide from=974,397 to=826,397 lens_at=1514,397",
-                // ... and the Lens, shown there, re-blurs its glass once.
-                "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
-                "DESKTOP launchcap granted module=3 value=0",
-                "DESKTOP arthur lens opened path=/",
-                // Docked: the title band still drags the window; the Lens
-                // follows (frame + Lens blurs), its picture intact.
-                "DESKTOP pointer move from=826,397 to=626,357 client_at=634,391 blur_regions_total=11 residue_pixels=0 lens_at=1314,357 lens_mismatch=0",
-                // A corner resize: the Lens follows the right edge, its own
-                // size fixed (frame + Lens blurs).
-                "DESKTOP pointer resize request edges=RB size=760x460 serial=1 published=mailbox",
-                "DESKTOP pointer resize from=640x400 to=760x460 frame_at=626,357 serial=1 blur_regions_total=13 residue_pixels=0 client_mismatch=0 footer_rule=yes lens_at=1434,357 lens_mismatch=0",
-                "DESKTOP arthur configure size=760x460 serial=1",
-                "DESKTOP pointer forward client=arthur phase=down local=564,264",
-                "DESKTOP arthur pointer buttons=1 phase=1 local=564,264",
-                "DESKTOP arthur pointer buttons=0 phase=3 local=564,264",
-                " reblurs_during_typing=0",
-                "DESKTOP lens ended exit=0",
-                "DESKTOP session end client=arthur exit=0",
-                "DESKTOP view switch=home stale_pixels=0",
-                "DESKTOP view switch=home residue_pixels=0",
-                "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=13\n",
-                "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
-            ],
+            FULL_ROUND_LINES,
+            &[ARTHUR_YIELD, FULL_ROUND_PRESS],
             "DL-1: with every desktop feature on, a bloom must slide a moved window so the Lens fits, and the docked Lens must move with a title-band drag and follow a corner resize, its picture intact, no residue, blurs only for the frame changes",
         )?;
+        let serial = read_serial(observed)?;
+        yields_answered(&serial).map_err(|e| format!("`{}`: {e}", scenario.name))?;
+        forwards_paired(&serial).map_err(|e| format!("`{}`: {e}", scenario.name))?;
         require_serial_contains(
             scenario,
             observed,
@@ -26378,50 +26193,16 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_framebuffer_capture(scenario, SETUP_MENU_SKIP_CAPTURE_REL)?;
     }
     if scenario.name == "desktop_intro_boot" {
-        require_serial_sequence(
+        // Ordered-checks audit R2: as R1.
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "DESKTOP session boot compositor=neo-init policy=userland-wm",
-                "DESKTOP material=glass cause=default",
-                "DESKTOP pointer route claimed authority=input-system policy=wm",
-                // The cards are opaque: no blur beyond the Lens build's six.
-                "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
-                "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-                // QEMU has no NeoFS: the USB-only variant, every session.
-                "DESKTOP intro shown variant=ready usb=1 rows=7 persistent=0",
-                // The first key ends the intro, then types.
-                "DESKTOP intro closed via=key",
-                "DESKTOP home keystroke ascii=104",
-                "DESKTOP home keystroke ascii=112",
-                // `help` + Enter: the WM's card, not an intent.
-                "DESKTOP help shown via=typed rows=6",
-                "DESKTOP help closed via=esc",
-                "DESKTOP help shown via=click rows=6",
-                "DESKTOP help closed via=key",
-                "DESKTOP home intent submitted target=arthur",
-                "DESKTOP arthur intent bytes=13",
-                "DESKTOP arthur line=hello desktop",
-                "DESKTOP arthur answer composited round=1",
-                "DESKTOP arthur yield focus=home held=true",
-                // The held Home shows the hint: residue holds with it masked.
-                "DESKTOP view switch=hold residue_pixels=0",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home chip selected=1",
-                "DESKTOP home chip selected=0",
-                "DESKTOP home resume client=arthur intent_bytes=005",
-                "DESKTOP arthur line=again",
-                "DESKTOP session end client=arthur exit=0",
-                "DESKTOP view switch=home stale_pixels=0",
-                "DESKTOP view switch=home residue_pixels=0",
-                "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6\n",
-                "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
-                "DESKTOP intro hint exact=column_pattern rows=1 masked=hint_box",
-                "DESKTOP readback full_screen=1920x1080 material=glass_home_hint oracle=scene_oracle.py",
-            ],
+            INTRO_ROUND_LINES,
+            &[ARTHUR_YIELD],
             "the intro must show at session start and end at the first key; `help` (typed) and the hint (clicked) must show the help card without reaching Arthur; DS-1's round must follow and Home end with the hint",
         )?;
+        yields_answered(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}", scenario.name))?;
         // `help` is the WM's: Arthur is spawned once, for `hello desktop`,
         // after both help cards, and never receives the word.
         let serial = read_serial(observed)?;
@@ -26553,33 +26334,15 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_clock_capture(scenario, DESKTOP_CLOCK_BOOT_CAPTURE_REL, false)?;
     }
     if scenario.name == "arthur_compositor" {
-        require_serial_sequence(
+        // Ordered-checks audit R5: the compositor's greeting line and Arthur's
+        // `surface_resident` both follow the same `G` rendezvous, so neither is
+        // ordered against the other: the greeting is checked in the
+        // compositor's order (neo-init `arthur_compositor.rs`).
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "SHOWCASE neofs mount=readwrite model_blob=out_of_band",
-                "SHOWCASE scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "SHOWCASE boot framebuffer=ready owner=g1-compositor",
-                "SHOWCASE compositor up protocol=ADR-073 input=ADR-074",
-                "SHOWCASE surface created role=TEXT client=arthur cap=dedicated-channel",
-                "SHOWCASE bypass client_present=EPERM buffer=self-created-fresh authority=gpu-submit client_cap=absent",
-                "SHOWCASE seam buffer=client-rw compositor-ro-nx attach=accepted",
-                "SHOWCASE scanout compositor_present=allowed authority=gpu-submit compositor_cap=held backend=software",
-                "SHOWCASE greeting composited surface=arthur compositor_event_bytes=0",
-                "SHOWCASE memory stage=surface_resident used_bytes=",
-                "vocab_load tokens=151936",
-                "model_load start path=/neofs/model-qwen2.5-0.5b.neom",
-                "SHOWCASE memory stage=model_resident used_bytes=",
-                // The footer names the model from the path it was loaded from.
-                "ARTHUR footer model=\"Qwen2.5 0.5B\"",
-                "SHOWCASE footprint discriminator=model-plus-compositor source=qwen2.5-0.5b",
-                "SHOWCASE model resident with_compositor=true source=neofs",
-                "SHOWCASE slice=A greeting=composited qemu_gate=ready",
-                "SHOWCASE surface destroyed client=arthur registry_alive=false",
-                "SHOWCASE slice=A pass render_seam=proven input=not_exercised",
-                "SHOWCASE bypass_oracle client_present=EPERM framebuffer_unchanged=true poison=0x00d123e4 destination=0,0",
-                "SHOWCASE pixel_oracle text=Arthur font=Inter px=22 window=28x20 within_bounds=560/560 coverage_slack=2/255 destination=64,64 source=shared-pixel-buffer",
-            ],
+            COMPOSITOR_SLICE_A_LINES,
+            &[COMPOSITOR_GREETING],
             "Arthur compositor Slice A must prove the ordered boot, client-owned surface, backend-independent scanout authority, denied fresh-buffer bypass with unchanged framebuffer, authorized compositor present, model footprint discriminator, model residency, and composited-pixel seam",
         )?;
         require_serial_absent(
@@ -28132,6 +27895,451 @@ fn require_serial_sequence(
     }
     Ok(())
 }
+
+/// Arthur's line when he yields the keyboard to Home (`OP_YIELD_FOCUS`). He
+/// prints it after the call returns, and the WM's hold lines follow its reply
+/// (neo-arthur `main.rs` 1614-1617; neo-init `desktop_session.rs` 3408, then
+/// `home::hold`), so it is never ordered against them.
+const ARTHUR_YIELD: &str = "DESKTOP arthur yield focus=home held=true";
+/// The WM's hold of Arthur, printed at the end of `home::hold`.
+const WM_HOLD: &str = "DESKTOP home hold client=arthur focus=wm-home";
+/// `desktop_full_boot`'s forwarded press, as Arthur prints it (R4).
+const FULL_ROUND_PRESS: &str = "DESKTOP arthur pointer buttons=1 phase=1 local=564,264";
+/// The compositor's line after Arthur's `G` (R5).
+const COMPOSITOR_GREETING: &str =
+    "SHOWCASE greeting composited surface=arthur compositor_event_bytes=0";
+
+/// The first of `needles` missing from `serial` in order (each after the
+/// end of the one before), or `Ok`. `require_serial_sequence`'s order, on a
+/// string, for the host tests.
+fn sequence_in<'a>(serial: &str, needles: &[&'a str]) -> Result<(), &'a str> {
+    let mut from = 0usize;
+    for needle in needles {
+        match serial[from..].find(needle) {
+            Some(at) => from += at + needle.len(),
+            None => return Err(needle),
+        }
+    }
+    Ok(())
+}
+
+/// Ordered-checks audit (2026-12-07, R1-R5): `lines` is one sequence that
+/// mixes processes, and each line of `racing` is printed after the call that
+/// lets another process print a line next to it. A racing line leaves the
+/// mixed order and is checked in its own process's order instead: with the
+/// lines of `lines` that share its prefix (`DESKTOP arthur ` or `SHOWCASE `),
+/// less those another process prints. Every line is still required; only the
+/// racing boundaries are not ordered.
+fn split_sequence(serial: &str, lines: &[&str], racing: &[&str]) -> Result<(), String> {
+    for r in racing {
+        if !lines.contains(r) {
+            return Err(format!("racing line `{r}` is not in the sequence"));
+        }
+    }
+    let mixed: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !racing.contains(l))
+        .collect();
+    sequence_in(serial, &mixed).map_err(|l| format!("did not contain ordered `{l}`"))?;
+    for r in racing {
+        let own: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| same_process(l, r))
+            .collect();
+        sequence_in(serial, &own).map_err(|l| {
+            format!("did not contain `{l}` in its own process's order (with `{r}`)")
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether `line` is printed by the same process as `racing`: Arthur's lines
+/// start `DESKTOP arthur `; the compositor's `SHOWCASE` lines are all but
+/// Arthur's own (`SHOWCASE memory`, `SHOWCASE footprint`) and the kernel's
+/// (the oracles, the gate, the NeoFS mount).
+fn same_process(line: &str, racing: &str) -> bool {
+    if racing.starts_with("DESKTOP arthur ") {
+        return line.starts_with("DESKTOP arthur ");
+    }
+    if racing.starts_with("SHOWCASE ") {
+        const NOT_COMPOSITOR: &[&str] = &[
+            "SHOWCASE memory ",
+            "SHOWCASE footprint ",
+            "SHOWCASE neofs ",
+            "SHOWCASE scanout gate=",
+            "SHOWCASE bypass_oracle ",
+            "SHOWCASE pixel_oracle ",
+        ];
+        return line.starts_with("SHOWCASE ")
+            && !NOT_COMPOSITOR.iter().any(|p| line.starts_with(p));
+    }
+    false
+}
+
+fn require_split_sequence(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+    lines: &[&str],
+    racing: &[&str],
+    detail: &str,
+) -> Result<(), String> {
+    split_sequence(&read_serial(observed)?, lines, racing).map_err(|e| {
+        format!(
+            "`{}` serial {e} ({detail}); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        )
+    })
+}
+
+/// Arthur's yields and the WM's holds, tied by count (no line carries a token
+/// both print): at least one yield, and a hold for each. The WM may hold more
+/// often than Arthur yields (Home's own `hold` when a chip is chosen,
+/// `desktop_session.rs` 11019), never less.
+fn yields_answered(serial: &str) -> Result<(), String> {
+    let yields = serial.matches(ARTHUR_YIELD).count();
+    let holds = serial.matches(WM_HOLD).count();
+    if yields == 0 {
+        return Err("Arthur never yielded the keyboard".into());
+    }
+    if holds < yields {
+        return Err(format!(
+            "Arthur yielded {yields} times and the WM held him {holds} times"
+        ));
+    }
+    Ok(())
+}
+
+/// DS-1's round, shared by the Home, icons, pointer, resize and idle
+/// scenarios (`require_observed_pass`).
+const HOME_ROUND_LINES: &[&str] = &[
+    "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "DESKTOP session boot compositor=neo-init policy=userland-wm",
+    "DESKTOP material=glass cause=default",
+    // Home's intent field plus the four glass boxes: five blurs, once.
+    "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=5 owner=wm stale_pixels=0",
+    "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+    // The WM reads only its OWN focus's keys while Home is shown.
+    "DESKTOP home keystroke ascii=104",
+    "DESKTOP home keystroke ascii=112",
+    "DESKTOP home intent submitted target=arthur",
+    // Chad DS-1ab F1: the launch is one `HANDOFF` — Arthur takes
+    // the route and the intent (logging it before its discard
+    // ack), and only then is the window view presented. Every
+    // view switch presents everything it repainted.
+    "DESKTOP arthur intent bytes=13",
+    "DESKTOP view switch=window stale_pixels=0",
+    "DESKTOP view switch=window residue_pixels=0",
+    // DS-1b: the broker's LaunchCap — granted, refused, and the
+    // pinned ADVISORY status (a direct spawn still succeeds).
+    "DESKTOP launchcap minted client=arthur allow=probe advisory=true",
+    "DESKTOP launchcap granted module=2 value=1",
+    "DESKTOP arthur launch module=probe granted=true",
+    "DESKTOP launchcap refused module=1 value=10",
+    "DESKTOP arthur launch module=arthur refused=not-permitted",
+    "DESKTOP launchcap refused module=2 value=7",
+    "DESKTOP arthur launch module=probe refused=cap-required",
+    "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
+    "DESKTOP arthur line=hello desktop",
+    "DESKTOP arthur answer composited round=1",
+    // Esc: OP_YIELD_FOCUS. Home holds the live Arthur.
+    "DESKTOP arthur yield focus=home held=true",
+    "DESKTOP view switch=hold stale_pixels=0",
+    "DESKTOP view switch=hold residue_pixels=0",
+    "DESKTOP home hold client=arthur focus=wm-home",
+    "DESKTOP home chip selected=1",
+    "DESKTOP home chip selected=0",
+    "DESKTOP home keystroke ascii=97",
+    "DESKTOP home intent submitted target=arthur",
+    // The same Arthur resumes with the new intent (no respawn):
+    // the route, then the intent, then the view (Chad F1). (The
+    // resume's residue line and Arthur's line come from two
+    // processes; checked below.)
+    "DESKTOP home resume client=arthur intent_bytes=005",
+    "DESKTOP arthur line=again",
+    "DESKTOP answer composited surface=arthur full_scene=wm_owned",
+    " reblurs_during_typing=0",
+    "DESKTOP session end client=arthur exit=0",
+    "DESKTOP view switch=home stale_pixels=0",
+    "DESKTOP view switch=home residue_pixels=0",
+    "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=",
+    // Codex DS-1a F2: the empty field's placeholder and caret, exact.
+    "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
+    "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
+];
+
+/// The intro session's round (`desktop_intro_boot`).
+const INTRO_ROUND_LINES: &[&str] = &[
+    "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "DESKTOP session boot compositor=neo-init policy=userland-wm",
+    "DESKTOP material=glass cause=default",
+    "DESKTOP pointer route claimed authority=input-system policy=wm",
+    // The cards are opaque: no blur beyond the Lens build's six.
+    "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
+    "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+    // QEMU has no NeoFS: the USB-only variant, every session.
+    "DESKTOP intro shown variant=ready usb=1 rows=7 persistent=0",
+    // The first key ends the intro, then types.
+    "DESKTOP intro closed via=key",
+    "DESKTOP home keystroke ascii=104",
+    "DESKTOP home keystroke ascii=112",
+    // `help` + Enter: the WM's card, not an intent.
+    "DESKTOP help shown via=typed rows=6",
+    "DESKTOP help closed via=esc",
+    "DESKTOP help shown via=click rows=6",
+    "DESKTOP help closed via=key",
+    "DESKTOP home intent submitted target=arthur",
+    "DESKTOP arthur intent bytes=13",
+    "DESKTOP arthur line=hello desktop",
+    "DESKTOP arthur answer composited round=1",
+    "DESKTOP arthur yield focus=home held=true",
+    // The held Home shows the hint: residue holds with it masked.
+    "DESKTOP view switch=hold residue_pixels=0",
+    "DESKTOP home hold client=arthur focus=wm-home",
+    "DESKTOP home chip selected=1",
+    "DESKTOP home chip selected=0",
+    "DESKTOP home resume client=arthur intent_bytes=005",
+    "DESKTOP arthur line=again",
+    "DESKTOP session end client=arthur exit=0",
+    "DESKTOP view switch=home stale_pixels=0",
+    "DESKTOP view switch=home residue_pixels=0",
+    "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6\n",
+    "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
+    "DESKTOP intro hint exact=column_pattern rows=1 masked=hint_box",
+    "DESKTOP readback full_screen=1920x1080 material=glass_home_hint oracle=scene_oracle.py",
+];
+
+/// DL-1's round with every desktop feature on (`desktop_full_boot`).
+const FULL_ROUND_LINES: &[&str] = &[
+    "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "DESKTOP session boot compositor=neo-init policy=userland-wm",
+    "DESKTOP material=glass cause=default",
+    "DESKTOP pointer route claimed authority=input-system policy=wm",
+    // The four glass boxes, Home's field and the Lens frame.
+    "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
+    "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+    "DESKTOP home intent submitted target=arthur",
+    "DESKTOP arthur intent bytes=13",
+    "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
+    "DESKTOP arthur answer composited round=1",
+    // No Lens yet: the frame alone moves (one blur), its Lens
+    // geometry left for the next bloom.
+    "DESKTOP pointer move from=674,337 to=974,397 client_at=982,431 blur_regions_total=7 residue_pixels=0\n",
+    "DESKTOP arthur yield focus=home held=true",
+    "DESKTOP home hold client=arthur focus=wm-home",
+    "DESKTOP home resume client=arthur intent_bytes=006",
+    "DESKTOP arthur line=list /",
+    // No room beside the moved window: the bloom slides it first
+    // (one move, one blur) to the group clamp's origin ...
+    "DESKTOP pointer move from=974,397 to=826,397 client_at=834,431 blur_regions_total=8 residue_pixels=0\n",
+    "DESKTOP lens slide from=974,397 to=826,397 lens_at=1514,397",
+    // ... and the Lens, shown there, re-blurs its glass once.
+    "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
+    "DESKTOP launchcap granted module=3 value=0",
+    "DESKTOP arthur lens opened path=/",
+    // Docked: the title band still drags the window; the Lens
+    // follows (frame + Lens blurs), its picture intact.
+    "DESKTOP pointer move from=826,397 to=626,357 client_at=634,391 blur_regions_total=11 residue_pixels=0 lens_at=1314,357 lens_mismatch=0",
+    // A corner resize: the Lens follows the right edge, its own
+    // size fixed (frame + Lens blurs).
+    "DESKTOP pointer resize request edges=RB size=760x460 serial=1 published=mailbox",
+    "DESKTOP pointer resize from=640x400 to=760x460 frame_at=626,357 serial=1 blur_regions_total=13 residue_pixels=0 client_mismatch=0 footer_rule=yes lens_at=1434,357 lens_mismatch=0",
+    "DESKTOP arthur configure size=760x460 serial=1",
+    "DESKTOP pointer forward client=arthur phase=down local=564,264",
+    "DESKTOP arthur pointer buttons=1 phase=1 local=564,264",
+    "DESKTOP arthur pointer buttons=0 phase=3 local=564,264",
+    " reblurs_during_typing=0",
+    "DESKTOP lens ended exit=0",
+    "DESKTOP session end client=arthur exit=0",
+    "DESKTOP view switch=home stale_pixels=0",
+    "DESKTOP view switch=home residue_pixels=0",
+    "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=13\n",
+    "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
+];
+
+/// Arthur compositor Slice A (`arthur_compositor`).
+const COMPOSITOR_SLICE_A_LINES: &[&str] = &[
+    "SHOWCASE neofs mount=readwrite model_blob=out_of_band",
+    "SHOWCASE scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "SHOWCASE boot framebuffer=ready owner=g1-compositor",
+    "SHOWCASE compositor up protocol=ADR-073 input=ADR-074",
+    "SHOWCASE surface created role=TEXT client=arthur cap=dedicated-channel",
+    "SHOWCASE bypass client_present=EPERM buffer=self-created-fresh authority=gpu-submit client_cap=absent",
+    "SHOWCASE seam buffer=client-rw compositor-ro-nx attach=accepted",
+    "SHOWCASE scanout compositor_present=allowed authority=gpu-submit compositor_cap=held backend=software",
+    "SHOWCASE greeting composited surface=arthur compositor_event_bytes=0",
+    "SHOWCASE memory stage=surface_resident used_bytes=",
+    "vocab_load tokens=151936",
+    "model_load start path=/neofs/model-qwen2.5-0.5b.neom",
+    "SHOWCASE memory stage=model_resident used_bytes=",
+    // The footer names the model from the path it was loaded from.
+    "ARTHUR footer model=\"Qwen2.5 0.5B\"",
+    "SHOWCASE footprint discriminator=model-plus-compositor source=qwen2.5-0.5b",
+    "SHOWCASE model resident with_compositor=true source=neofs",
+    "SHOWCASE slice=A greeting=composited qemu_gate=ready",
+    "SHOWCASE surface destroyed client=arthur registry_alive=false",
+    "SHOWCASE slice=A pass render_seam=proven input=not_exercised",
+    "SHOWCASE bypass_oracle client_present=EPERM framebuffer_unchanged=true poison=0x00d123e4 destination=0,0",
+    "SHOWCASE pixel_oracle text=Arthur font=Inter px=22 window=28x20 within_bounds=560/560 coverage_slack=2/255 destination=64,64 source=shared-pixel-buffer",
+];
+
+/// DS-1c's Lens round (`desktop_lens_boot` and its pointer, fault and motion
+/// variants).
+fn lens_round_lines(
+    pointer: bool,
+    fault: bool,
+    motion: Option<MotionProfile>,
+) -> Result<Vec<&'static str>, String> {
+    // The Lens's own surface: its frame blurred once more at build.
+    let mut lines: Vec<&'static str> = vec![
+        "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+        "DESKTOP session boot compositor=neo-init policy=userland-wm",
+        "DESKTOP material=glass cause=default",
+        // The four glass boxes, Home's intent field and the Lens frame:
+        // six blurs, once.
+        "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
+        "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+        "DESKTOP home intent submitted target=arthur",
+        // Chad DS-1ab F1: the launch's window view after Arthur's intent.
+        "DESKTOP arthur intent bytes=13",
+        "DESKTOP view switch=window stale_pixels=0",
+        "DESKTOP view switch=window residue_pixels=0",
+        // DS-1c widens Arthur's LaunchCap to the Lens; DS-1b's probes and
+        // the pinned ADVISORY spawn are unchanged.
+        "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
+        "DESKTOP launchcap granted module=2 value=1",
+        "DESKTOP launchcap refused module=1 value=10",
+        "DESKTOP launchcap refused module=2 value=7",
+        "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
+        "DESKTOP arthur answer composited round=1",
+        "DESKTOP arthur yield focus=home held=true",
+        "DESKTOP home hold client=arthur focus=wm-home",
+        "DESKTOP home keystroke ascii=108",
+        "DESKTOP home intent submitted target=arthur",
+        // #47: the route, then the intent (Arthur discards and acks),
+        // then the view: the resume's residue line follows.
+        "DESKTOP home resume client=arthur intent_bytes=006",
+        "DESKTOP arthur line=list /",
+        // Arthur's read-only action blooms the Lens through its LaunchCap;
+        // the broker lends it `/` (LOOKUP|READDIR) only.
+        "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
+        "DESKTOP launchcap granted module=3 value=0",
+        "DESKTOP arthur lens opened path=/",
+        "DESKTOP answer composited surface=arthur full_scene=wm_owned",
+    ];
+    if pointer {
+        lines.extend([
+            // A click on the Lens's chip switches to it; one on Arthur's
+            // chip switches back (both consumed by the WM).
+            "DESKTOP pointer press at=42,156",
+            "DESKTOP pointer select target=lens via=click at=42,156",
+            "DESKTOP pointer press at=42,78",
+            "DESKTOP pointer focus client=arthur via=click",
+        ]);
+    } else {
+        lines.extend([
+            // The keyboard: Esc holds Arthur, Tab Tab reaches the Lens's
+            // chip, Enter switches to the Lens, Tab back to Arthur.
+            "DESKTOP arthur yield focus=home held=true",
+            "DESKTOP home hold client=arthur focus=wm-home",
+            "DESKTOP home chip selected=1",
+            "DESKTOP home chip selected=2",
+            "DESKTOP view switch=lens stale_pixels=0",
+            "DESKTOP view switch=lens residue_pixels=0",
+            "DESKTOP lens view shown selected=lens via=chip focus=wm-home",
+            "DESKTOP lens view left to=arthur via=tab",
+            "DESKTOP home resume client=arthur intent_bytes=000",
+            "DESKTOP view switch=resume residue_pixels=0",
+        ]);
+    }
+    lines.extend([
+        " reblurs_during_typing=0",
+        // The Lens ends with the session's intent.
+        "DESKTOP lens ended exit=0",
+        "DESKTOP session end client=arthur exit=0",
+        "DESKTOP view switch=home stale_pixels=0",
+        "DESKTOP view switch=home residue_pixels=0",
+        "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6",
+        "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
+    ]);
+    if pointer {
+        // Claimed right after the material, before the first frame.
+        lines.insert(
+            3,
+            "DESKTOP pointer route claimed authority=input-system policy=wm",
+        );
+    }
+    if let Some(profile) = motion {
+        // Read once at boot, with the scene; the first hold stops at its
+        // mid frame (the capture) until the harness's key.
+        lines.insert(3, profile.boot_line());
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("DESKTOP home hold client=arthur"))
+            .ok_or("no hold line")?;
+        lines.insert(at, profile.hold_line());
+    }
+    if fault {
+        // Chad DS-1c F1: two blooms fail after the Lens committed (each
+        // Lens killed and reaped, its handles released); before the
+        // third, nothing the WM held for them is left.
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("DESKTOP lens bloomed"))
+            .ok_or("no bloom line")?;
+        lines.splice(
+            at..at,
+            [
+                "DESKTOP lens failed stage=130",
+                "DESKTOP launchcap spawn-failed module=3 value=130",
+                "DESKTOP arthur lens refused path=/",
+                "DESKTOP lens failed stage=130",
+                "DESKTOP launchcap spawn-failed module=3 value=130",
+                "DESKTOP arthur lens refused path=/",
+                "DESKTOP lens leak-check failed_blooms=2 handles_leaked=0 maps_leaked=0\n",
+            ],
+        );
+    }
+    Ok(lines)
+}
+
+/// A1b review item 5 (`desktop_windows_arthur_hang_boot`).
+const WINDOWS_ARTHUR_HANG_LINES: &[&str] = &[
+    "DESKTOP windows open client=0 frame=",
+    "DESKTOP windows open client=1 frame=706,369,656,442",
+    "DESKTOP apps front client=1 via=launch",
+    "DESKTOP apps client hung client=0",
+    "DESKTOP apps arthur failed code=24 wait=",
+    "DESKTOP windows removed client=0 n=0",
+    "PROBEAPP key code=4 count=1",
+    "DESKTOP windows removed client=1 n=0",
+    "DESKTOP apps client ended client=1 value=7",
+    "DESKTOP session end client=arthur contained=24",
+    "DESKTOP home return client=arthur exit=0",
+];
+
+/// PR #15 re-check 2 (`desktop_apps_arthur_yield_hang_boot`).
+const YIELD_HANG_LINES: &[&str] = &[
+    "DESKTOP apps client connected client=1 value=1",
+    "DESKTOP apps front client=1 via=launch",
+    "DESKTOP arthur hanging yield=never-received",
+    // Taken during the settle (without the WM's input service
+    // there, the chord would wait until after he is ended).
+    "DESKTOP apps front client=0 via=sak-tab",
+    // Held after Arthur's `hanging yield` by the WM's 5 s reply deadline
+    // (REPLY_NS), as in `desktop_apps_arthur_hang_boot` (ordered-checks audit).
+    "DESKTOP apps client hung client=0",
+    " via sys_kill",
+    "DESKTOP apps arthur failed code=24 wait=",
+    "DESKTOP apps front client=1 via=arthur-failed",
+    "PROBEAPP key code=4 count=1",
+    "DESKTOP apps released client=1 closed=6 failed=0",
+    "DESKTOP apps client ended client=1 value=7",
+    "DESKTOP session end client=arthur contained=24",
+    "DESKTOP home return client=arthur exit=0",
+];
 
 /// The WM's forwarded presses and the client's received presses, tied by
 /// content rather than by serial position (the two are printed by different
