@@ -21,6 +21,9 @@ line with `git show origin/main:Plans/RELAY-QUEUE.md | grep '^RELAY <number> '`.
 4. **The prior-art item.** Where the change is a driver, concurrency or SMP code, or a feature new to the tree,
    check that the required section (trap bank, pitfall table, or prior-art survey with licences and dates) is
    present and that its claims hold. A missing section is a fail of that item.
+   **Nothing about the machine goes in a RETURN.** This repository is public. Write paths relative to the repository
+   root or to your worker folder; never an absolute path from the machine, a user or account name, a machine name,
+   or a network address. Check the file for these before you commit it.
 5. **Write the RETURN to the path the line names, on the branch the line names**, starting from `origin/main`,
    with only that file changed, and push it. Docs only: no close-gate run, no disk reclaim, no change to the
    branch under review.
