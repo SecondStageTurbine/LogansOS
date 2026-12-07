@@ -538,6 +538,18 @@ pub const SYS_TEST_CAP_GRAPH_RACE: u64 = 0xF08;
 /// only; never ships.
 #[cfg(feature = "neo-test-pipe-stdio")]
 pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
+/// K1 test-only, `net_socket_lineage` kernels (both) only; never ships.
+/// - `SYS_TEST_LINEAGE_SEAM(0, _)` → how many lineage seams are parked now.
+///   The in-flight legs (T12-T14) wait for 1 before init revokes, so the
+///   revoke lands inside the parked operation.
+/// - `SYS_TEST_LINEAGE_SEAM(1, h)` → the caller's TCP socket `h`:
+///   `closed << 32 | unread bytes`. The peer's view of a RST, in both
+///   kernels.
+#[cfg(any(
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
+pub const SYS_TEST_LINEAGE_SEAM: u64 = 0xF0C;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1503,6 +1515,22 @@ extern "C" fn syscall_dispatch(
         SYS_STDIO_INFO => sys_stdio_info_impl(a0, a1 as usize),
         #[cfg(feature = "pipe")]
         SYS_STDIO_TERM_MAP => sys_stdio_term_map_impl(a0),
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        SYS_TEST_LINEAGE_SEAM => match a0 {
+            0 => crate::sched::process::lineage_seam::PARKED
+                .load(core::sync::atomic::Ordering::SeqCst) as i64,
+            1 => match tcp_socket_lookup(a1 as u32, 0) {
+                Ok(socket) => {
+                    let (closed, unread) = socket.probe_for_test();
+                    (i64::from(closed) << 32) | unread as i64
+                }
+                Err(e) => e,
+            },
+            _ => EINVAL,
+        },
         #[cfg(feature = "neo-test-pipe-stdio")]
         SYS_TEST_PIPE_PARKED => match pipe_lookup(a0 as u32, None, None) {
             Ok((pipe, _end, _cap)) => {
@@ -6486,7 +6514,7 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
                 tcp::reset_close(&socket);
                 if e == process::InstallCapError::ParentGone {
                     serial_println!(
-                        "[ kernel ] net_dial lineage parent_gone pid={} host={} port={}: connection closed",
+                        "[ kernel ] net_dial lineage parent_gone pid={} host={} port={}: connection reset",
                         proc.pid.0,
                         name,
                         port
@@ -6523,21 +6551,27 @@ fn lineage_dial_seam(proc: &alloc::sync::Arc<process::Process>, cap_h: u32, port
         revoked.is_ok()
     );
     if port == DIAL_REUSE_PORT {
-        let fresh = process::root_net_dial_cap();
-        let new_id = fresh.cap_id();
-        match process::install_cap(proc, fresh, None) {
-            Ok(idx) => {
-                serial_println!(
-                    "[ kernel ] lineage seam dial slot_reused={} old_id={:?} new_id={:?}",
-                    idx == cap_h && old_id != Some(new_id),
-                    old_id,
-                    new_id
-                );
-            }
-            Err(_) => {
-                serial_println!("[ kernel ] lineage seam dial slot_reused=false install_failed");
+        // Fresh root caps fill the table's lowest free slots until one lands
+        // in the slot just freed (the lower ones stay: test kernels only).
+        let mut reused = None;
+        for _ in 0..256 {
+            let fresh = process::root_net_dial_cap();
+            let new_id = fresh.cap_id();
+            match process::install_cap(proc, fresh, None) {
+                Ok(idx) if idx == cap_h => {
+                    reused = Some(new_id);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
             }
         }
+        serial_println!(
+            "[ kernel ] lineage seam dial slot_reused={} old_id={:?} new_id={:?}",
+            reused.is_some() && old_id != reused,
+            old_id,
+            reused
+        );
     }
 }
 

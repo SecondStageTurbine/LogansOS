@@ -27821,34 +27821,68 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "every request scope revoke must succeed (REVOKE kept on the request root)",
         )?;
     }
-    // K1: every leg's result, exactly, and the mid-dial leg's kernel line.
-    if scenario.name == "net_socket_lineage" {
-        require_serial_contains(
+    // K1: every leg's result, exactly; the kernel's refusal lines (on only);
+    // and every seam's lines (both kernels).
+    if scenario.name == "net_socket_lineage" || scenario.name == "net_socket_lineage_off" {
+        let on = scenario.name == "net_socket_lineage";
+        let (line, why) = if on {
+            (
+                NET_SOCKET_LINEAGE_ON,
+                "with K1, a GRANT-less cap's sockets and listeners carry no GRANT, every transfer of one is refused, and a revoke above one removes it and resets its connection, also with a read or send in flight",
+            )
+        } else {
+            (
+                NET_SOCKET_LINEAGE_OFF,
+                "without K1 every transfer succeeds and the sockets survive the revokes (the control)",
+            )
+        };
+        require_serial_contains(scenario, observed, line, why)?;
+        for seam in NET_SOCKET_LINEAGE_SEAM_LINES {
+            require_serial_contains(
+                scenario,
+                observed,
+                seam,
+                "each K1 seam must be reached and released, in both kernels",
+            )?;
+        }
+        require_serial_absent(
             scenario,
             observed,
-            "[ neo-init ] net_socket_lineage rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed ancestor_revoke=closed mid_dial=parent_gone",
-            "with K1, a GRANT-less dial cap's socket must carry no GRANT, be refused by all three transfer paths, and go with any revoke above it",
-        )?;
-        require_serial_contains(
-            scenario,
-            observed,
-            "[ kernel ] net_dial lineage parent_gone",
-            "a revoke between the dial's network work and its install must refuse the install",
-        )?;
-    }
-    if scenario.name == "net_socket_lineage_off" {
-        require_serial_contains(
-            scenario,
-            observed,
-            "[ neo-init ] net_socket_lineage rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open ancestor_revoke=open mid_dial=installed",
-            "without K1 every transfer succeeds and the socket survives the revokes (the control)",
+            "lineage seam read TIMEOUT",
+            "no K1 seam may time out",
         )?;
         require_serial_absent(
             scenario,
             observed,
-            "net_dial lineage",
-            "the control kernel has no K1 code: no lineage line may appear",
+            "lineage seam send_prepared TIMEOUT",
+            "no K1 seam may time out",
         )?;
+        require_serial_absent(
+            scenario,
+            observed,
+            "lineage seam send_before_prepare TIMEOUT",
+            "no K1 seam may time out",
+        )?;
+        if on {
+            for refusal in [
+                "[ kernel ] net_dial lineage parent_gone",
+                "[ kernel ] net_accept lineage parent_gone: connection reset",
+            ] {
+                require_serial_contains(
+                    scenario,
+                    observed,
+                    refusal,
+                    "a revoke between the network work and the install must refuse the install",
+                )?;
+            }
+        } else {
+            require_serial_absent(
+                scenario,
+                observed,
+                "lineage parent_gone",
+                "the control kernel has no K1 code: no refusal line may appear",
+            )?;
+        }
     }
     if scenario.name == "net_dial_cap_kill_switch" {
         require_serial_contains(
@@ -28033,6 +28067,23 @@ fn require_observed_terminal_pass(
         )),
     }
 }
+
+/// K1's summary line, K1 on (neo-init's `socket_lineage_tests::WANT_ON`).
+const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM accepted=no_grant/EPERM accept_lineage=closed/closed mid_accept=parent_gone/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
+/// K1's summary line, K1 off (the control; neo-init's `WANT_OFF`).
+const NET_SOCKET_LINEAGE_OFF: &str = "[ neo-init ] net_socket_lineage rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok accepted=grant/ok accept_lineage=open/open mid_accept=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
+/// K1's seam lines, required in both kernels (THINK §6).
+const NET_SOCKET_LINEAGE_SEAM_LINES: [&str; 9] = [
+    "[ kernel ] lineage seam dial revoked_own_cap ok=true",
+    "[ kernel ] lineage seam dial slot_reused=true",
+    "[ kernel ] lineage seam accept revoked_own_listener ok=true",
+    "[ kernel ] lineage seam read reached",
+    "[ kernel ] lineage seam read released",
+    "[ kernel ] lineage seam send_prepared reached",
+    "[ kernel ] lineage seam send_prepared released",
+    "[ kernel ] lineage seam send_before_prepare reached",
+    "[ kernel ] lineage seam send_before_prepare released",
+];
 
 fn require_serial_contains(
     scenario: TestScenario,
@@ -35613,5 +35664,32 @@ PROBEAPP idling before exit ms=2000
             "docs/SDK-ABI.md rows name syscall(s) the kernel does not define: {}",
             stale.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod net_socket_lineage_line_tests {
+    /// xtask's required K1 lines are neo-init's own expected lines, so the
+    /// two can't drift apart.
+    #[test]
+    fn net_socket_lineage_lines_match_neo_init() {
+        let init = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../userland/neo-init/src/main.rs"
+        ))
+        .expect("neo-init source");
+        for (line, name) in [
+            (super::NET_SOCKET_LINEAGE_ON, "WANT_ON"),
+            (super::NET_SOCKET_LINEAGE_OFF, "WANT_OFF"),
+        ] {
+            let body = line
+                .strip_prefix("[ neo-init ] net_socket_lineage ")
+                .expect("prefix");
+            let want = format!("const {name}: &str = \"{body}\";");
+            assert!(
+                init.contains(&want),
+                "neo-init's {name} differs from xtask's line"
+            );
+        }
     }
 }

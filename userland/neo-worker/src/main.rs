@@ -2358,29 +2358,48 @@ fn default_worker_main() -> ! {
 
 #[cfg(feature = "socket-lineage-peer")]
 mod socket_lineage {
-    //! K1's two helpers (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6),
-    //! told apart by handle 1. A `NetDial` there (the root, from neo-init)
-    //! makes this the TCP peer: it listens on the fixture port and the seam
-    //! port and accepts until neo-init says `done`. Otherwise it is the
-    //! receiver: parked in SYS_RECV_GRANT on handle 0, for the grant legs.
+    //! K1's helpers (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6).
+    //! With a `NetDial` at handle 1 (the root, from neo-init) this is the TCP
+    //! peer. Otherwise neo-init's first message on handle 0 names the role:
+    //! `g` the grant receiver, `r` the in-flight reader (T12), `w` the
+    //! in-flight writer (T13, T14), each with its port.
     use libneo::handle_info::HandleKind;
     use libneo::{
-        CapRights, EAGAIN, EBADF, Handle, NetDialCap, SockAddr, SockAddrIn6, TcpSocketHandle,
-        meta_rights, sys_handle_info, sys_net_accept_tcp, sys_net_listen_tcp_with_cap,
-        sys_recv_grant, sys_sched_yield, sys_send, sys_try_recv, sys_write,
+        CapRights, EAGAIN, EBADF, ENOTCONN, Handle, NetDialCap, SockAddr, SockAddrIn6,
+        TcpListenerHandle, TcpSocketHandle, meta_rights, net_dial_rights, sys_handle_info,
+        sys_net_accept_tcp, sys_net_dial, sys_net_listen_tcp_with_cap, sys_recv, sys_recv_grant,
+        sys_sched_yield, sys_send, sys_tcp_recv, sys_tcp_send, sys_try_recv, sys_write,
     };
 
     const CONTROL: Handle = Handle(0);
-    const LISTEN_CAP: NetDialCap = NetDialCap(Handle(1));
-    /// neo-init's `SEAM_PORT` and the kernel's `NET_SOCKET_LINEAGE_SEAM_PORT`.
-    const SEAM_PORT: u16 = 4436;
+    const ROOT: NetDialCap = NetDialCap(Handle(1));
+    const HOST: &str = libneo::tls::PHASE4_TEST_HOST;
+    /// The ports the peer listens on: the fixture, then the kernel's
+    /// `lineage_seam` ports for T7, T7b, T12, T13 and T14.
+    const LISTEN_PORTS: [u16; 6] = [libneo::tls::PHASE4_TEST_PORT, 4436, 4437, 4438, 4439, 4440];
     /// The kernel's `socket_rights::READ | WRITE`.
     const SOCKET_READ_WRITE: u8 = (1 << 4) | (1 << 5);
+    /// `SYS_TEST_LINEAGE_SEAM` (0xF0C, both `net_socket_lineage` kernels).
+    const SYS_TEST_LINEAGE_SEAM: u64 = 0xF0C;
+    /// How long the peer waits for a RST before it answers `open`.
+    const RST_WAIT: usize = 4096;
 
     pub fn run() -> i32 {
-        match sys_handle_info(LISTEN_CAP.0.0) {
-            Ok(info) if info.kind == HandleKind::NetDial => peer(),
-            _ => receiver(),
+        if let Ok(info) = sys_handle_info(ROOT.0.0)
+            && info.kind == HandleKind::NetDial
+        {
+            return peer();
+        }
+        let mut role = [0u8; 3];
+        if sys_recv(CONTROL, &mut role) != 3 {
+            return 70;
+        }
+        let port = u16::from_le_bytes([role[1], role[2]]);
+        match role[0] {
+            b'g' => receiver(),
+            b'r' => reader(port),
+            b'w' => writer(port),
+            _ => 71,
         }
     }
 
@@ -2388,64 +2407,248 @@ mod socket_lineage {
         let _ = sys_write(1, msg.as_ptr(), msg.len());
     }
 
+    /// `SYS_TEST_LINEAGE_SEAM(1, h)`: whether socket `h` is closed, and its
+    /// unread bytes.
+    fn probe(socket: TcpSocketHandle) -> Option<(bool, u64)> {
+        // SAFETY: a test syscall taking two integers.
+        let r = unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 1, u64::from(socket.0), 0) };
+        if r < 0 {
+            None
+        } else {
+            Some(((r >> 32) != 0, (r as u64) & 0xffff_ffff))
+        }
+    }
+
+    struct Conn {
+        port: u16,
+        socket: TcpSocketHandle,
+    }
+
+    /// The TCP peer. Every connection it makes or accepts gets one byte (so
+    /// a read has data to find) and is held. neo-init asks:
+    /// - `q` port n: the n-th connection on `port` (1-based, in order):
+    ///   `rst:<unread>` once it is closed, else, after a bounded wait,
+    ///   `open:<unread>`; `none:0` if there is no such connection. It never
+    ///   reads, so data that arrived before a RST still counts;
+    /// - `d` port: dial neo-init's listener on `port`; answers `ok` or `err`;
+    /// - `done`: exit.
     fn peer() -> i32 {
-        let mut listeners = [None; 2];
-        for (slot, port) in listeners
-            .iter_mut()
-            .zip([libneo::tls::PHASE4_TEST_PORT, SEAM_PORT])
-        {
+        let mut listeners: [Option<(u16, TcpListenerHandle)>; 6] = [None; 6];
+        for (slot, port) in listeners.iter_mut().zip(LISTEN_PORTS) {
             let addr = SockAddr::Inet6(SockAddrIn6::new_loopback(port));
-            match sys_net_listen_tcp_with_cap(LISTEN_CAP, &addr, 4) {
-                Ok(listener) => *slot = Some(listener),
+            match sys_net_listen_tcp_with_cap(ROOT, &addr, 4) {
+                Ok(listener) => *slot = Some((port, listener)),
                 Err(_) => return 61,
             }
         }
         if sys_send(CONTROL, b"ready") != 5 {
             return 62;
         }
-        // Accepted connections are held, not served: the legs only need the
-        // dial to complete. They drain with this table when it exits.
-        let mut held: [Option<TcpSocketHandle>; 16] = [None; 16];
-        let mut count = 0usize;
+        let mut conns: alloc::vec::Vec<Conn> = alloc::vec::Vec::new();
         let mut buf = [0u8; 8];
         loop {
-            for listener in listeners.iter().flatten() {
-                match sys_net_accept_tcp(*listener) {
-                    Ok(socket) => {
-                        if count == held.len() {
-                            return 63;
-                        }
-                        held[count] = Some(socket);
-                        count += 1;
-                    }
-                    Err(EAGAIN) => {}
-                    Err(_) => return 64,
-                }
+            if let Err(code) = accept_all(&listeners, &mut conns) {
+                return code;
             }
-            match sys_try_recv(CONTROL, &mut buf) {
-                4 if &buf[..4] == b"done" => {
+            let n = sys_try_recv(CONTROL, &mut buf);
+            if n == EAGAIN {
+                sys_sched_yield();
+                continue;
+            }
+            match (n, buf[0]) {
+                (4, b'd') if &buf[..4] == b"done" => {
                     say(b"[ neo-worker ] socket lineage peer done\n");
                     return 0;
                 }
-                EAGAIN => sys_sched_yield(),
+                (4, b'q') => {
+                    let port = u16::from_le_bytes([buf[1], buf[2]]);
+                    let nth = usize::from(buf[3]);
+                    let answer = match query(&listeners, &mut conns, port, nth) {
+                        Ok(answer) => answer,
+                        Err(code) => return code,
+                    };
+                    if sys_send(CONTROL, answer.as_bytes()) != answer.len() as i64 {
+                        return 66;
+                    }
+                }
+                (3, b'd') => {
+                    let port = u16::from_le_bytes([buf[1], buf[2]]);
+                    let answer: &[u8] = match dial(port) {
+                        Some(socket) => {
+                            let _ = sys_tcp_send(socket, b"s");
+                            conns.push(Conn { port, socket });
+                            b"ok"
+                        }
+                        None => b"err",
+                    };
+                    if sys_send(CONTROL, answer) != answer.len() as i64 {
+                        return 67;
+                    }
+                }
                 _ => return 65,
             }
         }
     }
 
+    fn accept_all(
+        listeners: &[Option<(u16, TcpListenerHandle)>],
+        conns: &mut alloc::vec::Vec<Conn>,
+    ) -> Result<(), i32> {
+        for (port, listener) in listeners.iter().flatten() {
+            loop {
+                match sys_net_accept_tcp(*listener) {
+                    Ok(socket) => {
+                        let _ = sys_tcp_send(socket, b"s");
+                        conns.push(Conn {
+                            port: *port,
+                            socket,
+                        });
+                    }
+                    Err(EAGAIN) => break,
+                    Err(_) => return Err(64),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn query(
+        listeners: &[Option<(u16, TcpListenerHandle)>],
+        conns: &mut alloc::vec::Vec<Conn>,
+        port: u16,
+        nth: usize,
+    ) -> Result<alloc::string::String, i32> {
+        let mut last = None;
+        for _ in 0..RST_WAIT {
+            accept_all(listeners, conns)?;
+            let conn = conns
+                .iter()
+                .filter(|c| c.port == port)
+                .nth(nth.wrapping_sub(1));
+            if let Some(conn) = conn {
+                let (closed, unread) = probe(conn.socket).ok_or(68)?;
+                if closed {
+                    return Ok(alloc::format!("rst:{unread}"));
+                }
+                last = Some(unread);
+            }
+            sys_sched_yield();
+        }
+        Ok(match last {
+            Some(unread) => alloc::format!("open:{unread}"),
+            None => alloc::string::String::from("none:0"),
+        })
+    }
+
+    fn dial(port: u16) -> Option<TcpSocketHandle> {
+        for _ in 0..4096 {
+            match sys_net_dial(ROOT, HOST, port) {
+                Ok(socket) => return Some(socket),
+                Err(EAGAIN) => sys_sched_yield(),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Parked in SYS_RECV_GRANT for the grant legs. A grant refused at the
+    /// donor can wake this receive with an error (with K1 on, the grant legs
+    /// are refused), so it parks again, a bounded number of times; neo-init
+    /// kills this process when its legs are done.
     fn receiver() -> i32 {
         let max = CapRights::new(meta_rights::USE, SOCKET_READ_WRITE);
-        // A grant refused at the donor wakes this receive with an error
-        // (with K1 on, both grant legs are), so park again, a bounded number
-        // of times; neo-init kills this process when its legs are done.
         for _ in 0..1024 {
             match sys_recv_grant(CONTROL, max) {
-                Ok(_) => say(b"[ neo-worker ] socket lineage receiver got a socket\n"),
+                Ok(_) => say(b"[ neo-worker ] socket lineage receiver got a handle\n"),
                 Err(EBADF) => return 66,
                 Err(_) => sys_sched_yield(),
             }
         }
         0
+    }
+
+    /// The GRANT-less dial capability neo-init grants an in-flight worker.
+    fn granted_dial_cap() -> Option<NetDialCap> {
+        let max = CapRights::new(
+            meta_rights::USE | meta_rights::DERIVE | meta_rights::REVOKE,
+            net_dial_rights::DIAL | net_dial_rights::NON_PUBLIC,
+        );
+        sys_recv_grant(CONTROL, max).ok().map(NetDialCap)
+    }
+
+    fn dial_with(cap: NetDialCap, port: u16) -> Option<TcpSocketHandle> {
+        for _ in 0..4096 {
+            match sys_net_dial(cap, HOST, port) {
+                Ok(socket) => return Some(socket),
+                Err(EAGAIN) => sys_sched_yield(),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn report(word: &[u8]) -> i32 {
+        if sys_send(CONTROL, word) == word.len() as i64 {
+            0
+        } else {
+            79
+        }
+    }
+
+    /// T12: dial `port`, wait for the peer's byte, then read once. The
+    /// kernel's read seam parks the read before the socket lock until
+    /// neo-init's revoke has released its handles. Reports `byte`,
+    /// `ENOTCONN` or `other`.
+    fn reader(port: u16) -> i32 {
+        let Some(cap) = granted_dial_cap() else {
+            return 72;
+        };
+        let Some(socket) = dial_with(cap, port) else {
+            return 73;
+        };
+        let mut arrived = false;
+        for _ in 0..4096 {
+            if matches!(probe(socket), Some((_, unread)) if unread >= 1) {
+                arrived = true;
+                break;
+            }
+            sys_sched_yield();
+        }
+        if !arrived {
+            return 74;
+        }
+        let mut buf = [0u8; 1];
+        match sys_tcp_recv(socket, &mut buf) {
+            1 => report(b"byte"),
+            ENOTCONN => report(b"ENOTCONN"),
+            _ => report(b"other"),
+        }
+    }
+
+    /// T13 (port 4439) and T14 (4440): dial `port` and send 4 bytes. The
+    /// kernel's send seams park the send (T13 holding `tx`, prepared; T14
+    /// before `tx`) until neo-init's revoke reaches their point. Reports
+    /// `4`, `ENOTCONN` or `other`.
+    fn writer(port: u16) -> i32 {
+        let Some(cap) = granted_dial_cap() else {
+            return 75;
+        };
+        let Some(socket) = dial_with(cap, port) else {
+            return 76;
+        };
+        let mut r = EAGAIN;
+        for _ in 0..4096 {
+            r = sys_tcp_send(socket, b"data");
+            if r != EAGAIN {
+                break;
+            }
+            sys_sched_yield();
+        }
+        match r {
+            4 => report(b"4"),
+            ENOTCONN => report(b"ENOTCONN"),
+            _ => report(b"other"),
+        }
     }
 }
 

@@ -1002,6 +1002,10 @@ pub mod net_dial_rights {
     /// it on a `net-dial-public-only` kernel; a cap derived without it dials
     /// only public addresses).
     pub const NON_PUBLIC: u8 = 1 << 1;
+    /// K1 (`net-socket-lineage` kernels): the cap may listen. Root caps carry
+    /// it; listening also needs the root pattern. A kernel without K1 has no
+    /// such right, and a derive asking for it is refused.
+    pub const LISTEN: u8 = 1 << 2;
 }
 
 /// GPU P1 Slice 6 semantic rights.  These mirror the kernel's typed

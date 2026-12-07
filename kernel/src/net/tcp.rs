@@ -572,6 +572,19 @@ impl TcpSocket {
         Ok(data.len())
     }
 
+    /// K1 test-only (`SYS_TEST_LINEAGE_SEAM` op 1): whether this connection
+    /// is closed (a RST arrived, or it was closed here), and how many bytes
+    /// wait unread. The scenario's peer reads its connections through this,
+    /// never `recv`, so a RST after data shows as both.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    pub fn probe_for_test(&self) -> (bool, usize) {
+        let inner = self.inner.lock();
+        (inner.state == TcpState::Closed, inner.rx_queue.len())
+    }
+
     pub fn enable_tls(&self, key_material: &mut [u8]) -> Result<(), TcpError> {
         let tls = TlsSocketState::from_key_material(key_material).map_err(|_| TcpError::Invalid)?;
         let mut inner = self.inner.lock();
@@ -595,6 +608,18 @@ impl TcpSocket {
     ) -> Result<Result<usize, E>, TcpError> {
         if max == 0 {
             return Err(TcpError::Invalid);
+        }
+        // K1 T12's seam: the read has its socket and parks before `inner`,
+        // until a revoke's release has run.
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        if self.tuple.remote.port == crate::sched::process::lineage_seam::READ_PORT {
+            crate::sched::process::lineage_seam::park(
+                "read",
+                crate::sched::process::lineage_seam::Until::Release,
+            );
         }
         let mut inner = self.inner.lock();
         // K1 (§3a): after a close, nothing more is copied out, even bytes that
