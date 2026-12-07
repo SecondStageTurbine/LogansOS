@@ -14,7 +14,7 @@
 //! | 4 | 4 | CPU features usable now ([`FEATURE_AVX2`] …) |
 //! | 8 | 8 | usable RAM: the bytes Limine's memory map calls usable |
 //! | 16 | 8 | free now: the frame allocator's free bytes, every zone |
-//! | 24 | 4 | online CPUs |
+//! | 24 | 4 | CPUs up: the caller and every CPU whose ready bit is set, read once |
 //! | 28 | 4 | streaming-read bandwidth, MB/s; 0 = not measured |
 //! | 32 | 8 | memory of GPUs whose driver passed its logit oracle here; 0 = none |
 //!

@@ -226,7 +226,7 @@ pub const SYS_SPAWN_BUDGETED2: u64 = 0x54;
 pub const SYS_BOOT_TIMES: u64 = 0x55;
 /// OT-128 T0b: `SYS_MACHINE_REPORT(out, 40)` writes the machine record
 /// (`machine_report_logic`, version 1): usable CPU features, usable RAM, free
-/// memory, online CPUs, bandwidth and usable GPU memory, for the model tier
+/// memory, the CPUs up, bandwidth and usable GPU memory, for the model tier
 /// picker. Reads only; any process may ask (sizes and feature bits, which
 /// CPUID shows ring 3 anyway).
 #[cfg(feature = "machine-report")]

@@ -63,13 +63,28 @@ fn free_bytes() -> u64 {
         .saturating_mul(4096)
 }
 
+/// The CPUs that came up, read once now: this CPU, and every reported CPU
+/// whose `tlb_shootdown_ready` bit reads true (it finished scheduler init and
+/// is entering its poll loop). An AP that bring-up rejected never sets the
+/// bit, so it isn't counted, unlike Limine's reported count. The bit can lag
+/// bring-up and shootdown quiesce withdraws it for a while, so this is a
+/// snapshot (the lesson of OT-128 C0's relay 749), never more than reported.
+fn cores_up() -> u32 {
+    use crate::arch::x86_64::per_cpu::{MAX_CPUS, current_cpu_id, tlb_shootdown_ready};
+    let reported = crate::arch::x86_64::smp::reported_cpu_count().min(MAX_CPUS) as u32;
+    let me = current_cpu_id();
+    (0..reported)
+        .filter(|&c| c == me || tlb_shootdown_ready(c))
+        .count() as u32
+}
+
 /// Measure now.
 pub fn snapshot() -> MachineReport {
     MachineReport {
         features: usable_features(&cpuid_regs()),
         ram_usable_bytes: ram_usable_bytes(),
         free_bytes: free_bytes(),
-        cores_online: crate::arch::x86_64::smp::reported_cpu_count() as u32,
+        cores_online: cores_up(),
         // No bandwidth probe in this kernel (T0d adds one).
         bandwidth_mbps: 0,
         // No GPU driver has a logit oracle yet (OT-128 G6).

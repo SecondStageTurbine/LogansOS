@@ -80,7 +80,11 @@ fields come from:
 - **Usable RAM:** the sum of Limine's usable memory-map entries. The frame allocator manages only the largest usable
   region (plus admitted boot-module zones), so this is the machine's figure, not the allocator's.
 - **Free now:** free pages in every frame-allocator zone, read when the call is made.
-- **Online CPUs:** what Limine reported (`reported_cpu_count`, as `SYS_SYSSTAT` uses).
+- **CPUs up:** the caller and every reported CPU whose `tlb_shootdown_ready` bit is set, read once per call. An AP
+  bring-up rejected isn't counted (Limine's reported count would include it). The bit can lag bring-up and quiesce
+  withdraws it for a while, so the count is a snapshot, at least 1 and never more than reported; the scenario checks
+  that range, not a recount. (Changed before review: the first cut used `reported_cpu_count`, the gap OT-128 C0's
+  relay 749 found.)
 - **Bandwidth and usable GPU memory:** 0 (T0d and G6 fill them).
 
 The rule's **model budget** is then userland's to work out: free now, plus what the already-loaded Q holds. The
