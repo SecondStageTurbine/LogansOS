@@ -531,6 +531,9 @@ fn gas_write8(reg: Gas, value: u8) {
                 Port::<u32>::new(0xCF8).write(address);
                 Port::<u8>::new(0xCFC + (offset as u16 & 3)).write(value);
             }
+            // OT-128 G1 test: every CFC write is counted (relay 745 item 4).
+            #[cfg(feature = "neo-test-xe3-probe")]
+            crate::drivers::pci::xe3_count_config_write();
         }
         _ => {}
     }

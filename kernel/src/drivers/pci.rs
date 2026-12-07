@@ -904,18 +904,24 @@ unsafe fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
 #[cfg(any(
     feature = "xhci-silicon",
     feature = "i2c-hid-touchpad",
-    feature = "iwl-be211-probe",
-    feature = "xe3-probe"
+    feature = "iwl-be211-probe"
 ))]
 const PCI_CAP_ID_PM: u8 = 0x01;
+
+/// OT-128 G1: the configuration offset of capability `cap_id`, through the
+/// bounded walk, for a caller that checks the capability's own extent before
+/// reading its body (relay 745 item 2).
+#[cfg(feature = "xe3-probe")]
+pub fn capability_offset(dev: Device, cap_id: u8) -> Option<u8> {
+    find_capability(dev, cap_id)
+}
 
 /// The function's PMCSR (Power Management Control/Status, PM capability +
 /// 4), or `None` when it has no PM capability. Zenbook USB input lane.
 #[cfg(any(
     feature = "xhci-silicon",
     feature = "i2c-hid-touchpad",
-    feature = "iwl-be211-probe",
-    feature = "xe3-probe"
+    feature = "iwl-be211-probe"
 ))]
 pub fn power_management_csr(dev: Device) -> Option<u16> {
     let cap = find_capability(dev, PCI_CAP_ID_PM)?;
@@ -1354,6 +1360,14 @@ pub fn xe3_probe_counts() -> (u32, u32) {
         XE3_WRITES.load(Ordering::SeqCst),
         XE3_MAPS.load(Ordering::SeqCst),
     )
+}
+
+/// Count a configuration write made outside this module's writer (the ACPI
+/// power path's raw `0xCFC` byte write), so the window sees every CFC write
+/// in the kernel (relay 745 item 4).
+#[cfg(feature = "neo-test-xe3-probe")]
+pub fn xe3_count_config_write() {
+    xe3_count(&XE3_WRITES);
 }
 
 #[cfg(feature = "neo-test-xe3-probe")]

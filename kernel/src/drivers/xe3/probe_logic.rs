@@ -31,6 +31,30 @@ pub const CAP_MSI: u8 = 0x05;
 pub const CAP_PCIE: u8 = 0x10;
 pub const CAP_MSIX: u8 = 0x11;
 
+/// The PM capability's PMCSR offset, if the whole capability fits in the
+/// 256-byte configuration space (relay 745 item 2). The PM capability is 8
+/// bytes (ID, next, PMC, PMCSR, bridge extension, data; PCI PM 1.2 §3.2), so
+/// its header must sit at or below `0xF8`, dword-aligned, in the
+/// capability area (`>= 0x40`). `None` is the `pm=malformed` outcome: no
+/// field past the header is read. Checked arithmetic throughout.
+pub const PM_CAP_LEN: u8 = 8;
+
+pub fn pm_csr_offset(cap: u8) -> Option<u8> {
+    if cap < 0x40 || cap & 0x3 != 0 {
+        return None;
+    }
+    // The capability's last byte must exist; then PMCSR (at +4) does too.
+    cap.checked_add(PM_CAP_LEN - 1)?;
+    cap.checked_add(4)
+}
+
+/// PCI header type 0 (a general device): its layout (BARs at `0x10`-`0x24`,
+/// subsystem IDs at `0x2C`/`0x2E`) is what the probe interprets. Bit 7 is the
+/// multi-function flag.
+pub const fn is_type0(header_type: u8) -> bool {
+    header_type & 0x7F == 0
+}
+
 /// The PMCSR power state (bits 1:0) as `D0`…`D3hot`. A readable PMCSR can't
 /// report D3cold: in D3cold, config space itself doesn't answer.
 pub const fn power_state(pmcsr: u16) -> &'static str {
@@ -80,6 +104,10 @@ pub const fn outcome(found: bool, ptl: bool) -> &'static str {
         (true, false) => "identified_other",
     }
 }
+
+/// The outcome for a found function whose header isn't type 0: its fields
+/// past the common header aren't interpreted.
+pub const OUTCOME_UNSUPPORTED_HEADER: &str = "unsupported_header";
 
 /// A short line buffer for `xe:` lines (no allocation to format).
 pub struct Line {

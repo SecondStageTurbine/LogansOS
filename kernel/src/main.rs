@@ -30,6 +30,10 @@
     feature = "framebuffer-console"
 ))]
 compile_error!("integrated Arthur must render through its G1 surface, not framebuffer-console");
+// OT-128 G1 (relay 745 item 6): the Xe3 identity probe rides the
+// non-product measurement image only, never a product image.
+#[cfg(all(feature = "xe3-probe", feature = "product"))]
+compile_error!("xe3-probe is a measurement build and can't be part of a product image");
 
 extern crate alloc;
 

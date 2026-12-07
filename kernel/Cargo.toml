@@ -1028,12 +1028,15 @@ neo-test-iwl-be211-absent = ["neo-test", "iwl-be211-probe"]
 # (xtask), counted at the PCI boundary: zero config writes and zero BAR
 # mappings, COMMAND unchanged, a decode-off leg.
 neo-test-xe3-probe = ["neo-test", "xe3-probe"]
-# Control: flips bus mastering and leaves it until after the check;
-# `xe3_probe` must FAIL `command_changed`.
+# Control: flips bus mastering on the scenario's re-run and leaves it until
+# after the check; `xe3_probe` must FAIL `command_changed`.
 neo-test-xe3-probe-control = ["neo-test-xe3-probe"]
-# Control: rewrites COMMAND with its own value; `xe3_probe` must FAIL
-# `config_write` (a same-value write leaves no trace in the final state).
+# Control: rewrites COMMAND with its own value on the re-run; `xe3_probe` must
+# FAIL `config_write` (a same-value write leaves no trace in the final state).
 neo-test-xe3-probe-control-same = ["neo-test-xe3-probe"]
+# Control: one same-value COMMAND write during the boot run only; `xe3_probe`
+# must FAIL `boot_config_write` (relay 745 item 4: the boot counts are checked).
+neo-test-xe3-probe-control-boot = ["neo-test-xe3-probe"]
 neo-test-iwl-be211-absent-control = ["neo-test-iwl-be211-absent"]
 # The VT-d leg on QEMU's intel-iommu: the stand-in is fenced, mode `iommu`,
 # Bus Master Enable clear after bind and set only by the grant.

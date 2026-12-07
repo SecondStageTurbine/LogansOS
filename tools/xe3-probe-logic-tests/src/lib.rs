@@ -103,12 +103,46 @@ mod tests {
         );
     }
 
+    /// Relay 745 item 2: the PM capability is 8 bytes (PCI PM 1.2 §3.2), so its
+    /// header must sit at or below 0xF8. A header at 0xFC (the last aligned
+    /// capability slot) would put PMCSR at 0x100, past configuration space;
+    /// unchecked `u8` addition wraps it to 0x00, the vendor ID.
+    #[test]
+    fn pm_capability_extent() {
+        assert_eq!(pm_csr_offset(0xFC), None);
+        assert_eq!(pm_csr_offset(0xF8), Some(0xFC));
+        assert_eq!(pm_csr_offset(0x40), Some(0x44));
+        assert_eq!(pm_csr_offset(0xD0), Some(0xD4));
+        // Below the capability area, or not dword-aligned: malformed.
+        assert_eq!(pm_csr_offset(0x3C), None);
+        assert_eq!(pm_csr_offset(0x00), None);
+        assert_eq!(pm_csr_offset(0x42), None);
+        assert_eq!(pm_csr_offset(0xFF), None);
+        // Every accepted offset keeps the whole capability inside 0x00..=0xFF.
+        for cap in 0u8..=255 {
+            if let Some(off) = pm_csr_offset(cap) {
+                assert_eq!(off, cap + 4);
+                assert!(u16::from(cap) + u16::from(PM_CAP_LEN) <= 0x100);
+            }
+        }
+    }
+
+    #[test]
+    fn header_type_zero_only() {
+        assert!(is_type0(0x00));
+        assert!(is_type0(0x80)); // multi-function, type 0
+        assert!(!is_type0(0x01)); // PCI-to-PCI bridge
+        assert!(!is_type0(0x81));
+        assert!(!is_type0(0x02)); // CardBus
+    }
+
     #[test]
     fn outcomes() {
         assert_eq!(outcome(false, false), "absent");
         assert_eq!(outcome(false, true), "absent");
         assert_eq!(outcome(true, true), "identified_ptl");
         assert_eq!(outcome(true, false), "identified_other");
+        assert_eq!(OUTCOME_UNSUPPORTED_HEADER, "unsupported_header");
     }
 
     #[test]
