@@ -45,6 +45,7 @@ pub mod wake_trace;
 // Gated on its one consumer (the preemptible-liveness probe in syscall.rs),
 // not on `neo-test-instrumentation`: any other instrumented scenario left the
 // re-export unused.
+pub use scheduler::ParkHold;
 #[cfg(feature = "neo-test-inference-preemptible-liveness")]
 pub use scheduler::context_switch_count_for_test;
 #[cfg(feature = "neo-test-phase3-neofs-entries-park")]

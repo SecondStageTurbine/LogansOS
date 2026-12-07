@@ -34710,42 +34710,91 @@ fn run_phase3_virtio_blk_flush_negotiated_gate() -> ! {
 ))]
 compile_error!("phase3_virtio_blk_abandoned_io_no_leak is QEMU-only: not in a bare-metal build");
 
+// OT-101 F3 (CP-114): the scenario is now the holder-kill discriminator. Its
+// worker holds a parking lock and the device's I/O gate while it waits for a
+// completion the scenario withholds, and is force-killed there.
+//
+// Leg 1 (the fix): the kill leaves the worker parked. Once completions flow
+// it finishes, releases and ends; a second thread then takes the same lock
+// and its own device request completes.
+// Leg 2 (the control, `PARK_HOLDER_KILL_CONTROL`): the kill reaps the worker
+// raw, as before F3. The checks this scenario always made hold (the late
+// completion wakes nobody, its DMA is returned), and the lock is stranded:
+// the second thread never gets it.
 #[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
-extern "C" fn virtio_blk_abandoned_io_worker() -> ! {
-    match crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5) {
-        Ok(()) => fail("reason=virtio_blk_abandoned_io_resumed_ok"),
-        Err(err) => fail_block_error("virtio_blk_abandoned_io_submit_failed_or_resumed", err),
+mod holder_kill {
+    use crate::sync::ParkMutex;
+    use core::sync::atomic::{AtomicBool, AtomicU32};
+
+    pub static LOCK_FIX: ParkMutex<()> = ParkMutex::new(());
+    pub static LOCK_CONTROL: ParkMutex<()> = ParkMutex::new(());
+    pub static CONTROL_LEG: AtomicBool = AtomicBool::new(false);
+    /// Set once `terminate` has returned for the worker's process.
+    pub static KILLED: AtomicBool = AtomicBool::new(false);
+    pub static WORKER_RESUMED: AtomicU32 = AtomicU32::new(0);
+    pub static SECOND_STARTED: AtomicU32 = AtomicU32::new(0);
+    pub static SECOND_DONE: AtomicU32 = AtomicU32::new(0);
+
+    pub fn lock() -> &'static ParkMutex<()> {
+        if CONTROL_LEG.load(core::sync::atomic::Ordering::Acquire) {
+            &LOCK_CONTROL
+        } else {
+            &LOCK_FIX
+        }
     }
 }
 
 #[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
-fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
+extern "C" fn virtio_blk_abandoned_io_worker() -> ! {
+    let result = {
+        let _held = holder_kill::lock().lock();
+        crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5)
+    };
+    holder_kill::WORKER_RESUMED.fetch_add(1, Ordering::AcqRel);
+    // A user thread reads the kill at its syscall return. This thread has no
+    // syscall frame, so it reads the scenario's flag here, after its guards
+    // have dropped.
+    if holder_kill::KILLED.load(Ordering::Acquire) {
+        if let Err(err) = result {
+            fail_block_error("virtio_blk_holder_kill_write_failed", err);
+        }
+        crate::sched::exit();
+    }
+    fail("reason=virtio_blk_abandoned_io_resumed_unkilled");
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+extern "C" fn virtio_blk_holder_kill_second() -> ! {
+    holder_kill::SECOND_STARTED.fetch_add(1, Ordering::AcqRel);
+    {
+        let _held = holder_kill::lock().lock();
+        if let Err(err) = crate::drivers::block::virtio_blk::debug_submit_abandoned_write(3, 0x3c) {
+            fail_block_error("virtio_blk_holder_kill_second_write_failed", err);
+        }
+    }
+    holder_kill::SECOND_DONE.fetch_add(1, Ordering::AcqRel);
+    crate::sched::exit();
+}
+
+/// Start a process whose one thread takes the leg's lock, submits a write and
+/// parks for its withheld completion. Returns its pid.
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_park_worker(name: &'static str) -> crate::sched::process::ProcessId {
     use crate::sched::process::{self, Process};
 
-    let (probe, _device) = require_phase3_virtio_blk_ready();
-    // The abandoned write asks the write guard (Janus F3). Its first
-    // judgement reads the disk, so it is made here, before completions are
-    // held; the scratch disk must arm the target.
-    if !crate::drivers::block::virtio_blk::debug_abandoned_write_armed(2) {
-        fail("reason=virtio_blk_abandoned_io_target_not_armed");
-    }
+    holder_kill::KILLED.store(false, Ordering::Release);
     crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
-    let live_before = crate::drivers::block::dma::debug_live_buffers();
-    let completions_before = crate::drivers::block::virtio_blk::debug_completion_count();
-
     let pmap = crate::mm::pmap::Pmap::new()
         .unwrap_or_else(|_| fail("reason=virtio_blk_abandon_pmap_new_failed"));
-    let proc = process::register(Process::new_user("virtio-blk-abandon", pmap));
+    let proc = process::register(Process::new_user(name, pmap));
     let pid = proc.pid;
     drop(proc);
-
     let worker = crate::sched::thread::Thread::new_kernel_for_process_test(
-        "virtio-blk-abandon",
+        name,
         pid,
         virtio_blk_abandoned_io_worker,
     );
     crate::sched::scheduler::push_ready(worker);
-
     for _ in 0..100_000 {
         if crate::drivers::block::virtio_blk::debug_in_flight_waiting() {
             break;
@@ -34756,56 +34805,158 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
     if !crate::drivers::block::virtio_blk::debug_in_flight_waiting() {
         fail("reason=virtio_blk_abandoned_io_not_waiting");
     }
-    let in_flight_dma = crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers();
+    pid
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_reap_all(reason: &str) {
+    for _ in 0..100_000 {
+        crate::sched::reap();
+        if crate::sched::scheduler::debug_total_zombies() == 0 {
+            return;
+        }
+        crate::sched::yield_now();
+    }
+    fail(reason);
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
+    use crate::drivers::block::virtio_blk;
+    use crate::sched::process;
+    use crate::sched::scheduler;
+
+    let (probe, _device) = require_phase3_virtio_blk_ready();
+    // The writes ask the write guard (Janus F3). Its first judgement reads
+    // the disk, so it is made here, before completions are held; the scratch
+    // disk must arm both targets.
+    if !virtio_blk::debug_abandoned_write_armed(2) || !virtio_blk::debug_abandoned_write_armed(3) {
+        fail("reason=virtio_blk_abandoned_io_target_not_armed");
+    }
+    let live_before = crate::drivers::block::dma::debug_live_buffers();
+    let unlocated_before = process::kill_unlocated_count();
+
+    // ---- Leg 1: the fix. ----
+    let pid = holder_kill_park_worker("holder-kill-fix");
+    let zombies_before = scheduler::debug_total_zombies();
+    let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
+    if kill_rc != 0 {
+        fail_with_hex("reason=virtio_blk_holder_kill_failed rc", kill_rc as u64);
+    }
+    if scheduler::debug_total_zombies() != zombies_before {
+        fail("reason=virtio_blk_holder_kill_reaped_a_holder");
+    }
+    let deferred = scheduler::park_deferred_count(pid);
+    if deferred != 1 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_not_deferred count",
+            deferred as u64,
+        );
+    }
+    if process::kill_unlocated_count() != unlocated_before {
+        fail("reason=virtio_blk_holder_kill_reported_unlocated");
+    }
+    if !virtio_blk::debug_in_flight_waiting() {
+        fail("reason=virtio_blk_holder_kill_waiter_gone");
+    }
+    // A second thread wants the same lock. It waits behind the killed holder.
+    crate::sched::spawn("holder-kill-second", virtio_blk_holder_kill_second);
+    for _ in 0..2_000 {
+        crate::sched::yield_now();
+    }
+    if holder_kill::SECOND_STARTED.load(Ordering::Acquire) != 1
+        || holder_kill::SECOND_DONE.load(Ordering::Acquire) != 0
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 0
+    {
+        fail("reason=virtio_blk_holder_kill_second_not_waiting");
+    }
+    virtio_blk::debug_set_completion_hold(false);
+    for _ in 0..200_000 {
+        virtio_blk::handle_interrupt();
+        if holder_kill::SECOND_DONE.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 1 {
+        fail("reason=virtio_blk_holder_kill_holder_never_finished");
+    }
+    if holder_kill::SECOND_DONE.load(Ordering::Acquire) != 1 {
+        fail("reason=virtio_blk_holder_kill_lock_stranded");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_zombie_not_reaped");
+    if process::get(pid).is_some() {
+        fail("reason=virtio_blk_holder_kill_process_left_registered");
+    }
+    if scheduler::park_deferred_count(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_still_deferred");
+    }
+    let live_fix = crate::drivers::block::dma::debug_live_buffers();
+    if live_fix != live_before {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=virtio_blk_holder_kill_dma_live_leak before={} after={}",
+            SCENARIO,
+            live_before,
+            live_fix
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!(
+        "HOLDER_KILL fix deferred={} holder_finished=1 second_done=1 live_before={} live_after={}",
+        deferred,
+        live_before,
+        live_fix
+    );
+
+    // ---- Leg 2: the control (holders unprotected, as before F3). ----
+    holder_kill::CONTROL_LEG.store(true, Ordering::Release);
+    scheduler::PARK_HOLDER_KILL_CONTROL.store(true, Ordering::Release);
+    let completions_before = virtio_blk::debug_completion_count();
+    let pid = holder_kill_park_worker("holder-kill-control");
+    let in_flight_dma = virtio_blk::debug_in_flight_dma_buffers();
     if in_flight_dma == 0 {
         fail("reason=virtio_blk_abandoned_io_no_dma_retained");
     }
 
-    let zombies_before = crate::sched::scheduler::debug_total_zombies();
+    let zombies_before = scheduler::debug_total_zombies();
     let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
     if kill_rc != 0 {
         fail_with_hex(
             "reason=virtio_blk_abandoned_io_kill_failed rc",
             kill_rc as u64,
         );
     }
-    if crate::sched::scheduler::debug_total_zombies() <= zombies_before {
+    if scheduler::debug_total_zombies() <= zombies_before {
         fail("reason=virtio_blk_abandoned_io_not_zombified");
     }
 
-    crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+    virtio_blk::debug_set_completion_hold(false);
     for _ in 0..100_000 {
-        crate::drivers::block::virtio_blk::handle_interrupt();
-        if crate::drivers::block::virtio_blk::debug_completion_count() > completions_before
-            && crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers() == 0
+        virtio_blk::handle_interrupt();
+        if virtio_blk::debug_completion_count() > completions_before
+            && virtio_blk::debug_in_flight_dma_buffers() == 0
         {
             break;
         }
         crate::sched::yield_now();
         crate::sched::reap();
     }
-    if crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers() != 0 {
+    if virtio_blk::debug_in_flight_dma_buffers() != 0 {
         fail("reason=virtio_blk_abandoned_io_dma_not_drained");
     }
 
-    let late_wake = crate::drivers::block::virtio_blk::debug_last_wake_result();
-    if !crate::drivers::block::virtio_blk::debug_wake_result_gone_or_stale(late_wake) {
+    let late_wake = virtio_blk::debug_last_wake_result();
+    if !virtio_blk::debug_wake_result_gone_or_stale(late_wake) {
         fail_with_hex(
             "reason=virtio_blk_abandoned_io_late_wake_resurrected result",
             late_wake as u64,
         );
     }
 
-    for _ in 0..100_000 {
-        crate::sched::reap();
-        if crate::sched::scheduler::debug_total_zombies() == 0 {
-            break;
-        }
-        crate::sched::yield_now();
-    }
-    if crate::sched::scheduler::debug_total_zombies() != 0 {
-        fail("reason=virtio_blk_abandoned_io_zombie_not_reaped");
-    }
+    holder_kill_reap_all("reason=virtio_blk_abandoned_io_zombie_not_reaped");
     if process::get(pid).is_some() {
         fail("reason=virtio_blk_abandoned_io_process_left_registered");
     }
@@ -34821,6 +34972,21 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         debug_exit(EXIT_FAILURE);
     }
 
+    // The reaped holder's guard never dropped: nobody can take its lock.
+    crate::sched::spawn("holder-kill-second", virtio_blk_holder_kill_second);
+    for _ in 0..50_000 {
+        crate::sched::yield_now();
+    }
+    if holder_kill::SECOND_STARTED.load(Ordering::Acquire) != 2 {
+        fail("reason=virtio_blk_holder_kill_control_second_not_started");
+    }
+    if holder_kill::SECOND_DONE.load(Ordering::Acquire) != 1
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 1
+    {
+        fail("reason=virtio_blk_holder_kill_control_did_not_strand");
+    }
+    serial_println!("HOLDER_KILL control reaped_holder=1 lock_stranded=1");
+
     serial_println!(
         "NEO_TEST/1 event=PASS name={} bdf=0x{:06x} retained_dma={} live_before={} live_after={} late_wake={} completions_delta={} F_FLUSH_offered={} F_FLUSH_negotiated=true F_CONFIG_WCE_negotiated=false",
         SCENARIO,
@@ -34829,7 +34995,7 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         live_before,
         live_after,
         late_wake,
-        crate::drivers::block::virtio_blk::debug_completion_count() - completions_before,
+        virtio_blk::debug_completion_count() - completions_before,
         probe.flush_offered
     );
     debug_exit(EXIT_SUCCESS);

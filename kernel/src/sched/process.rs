@@ -6506,9 +6506,12 @@ pub fn terminate(target_pid: ProcessId) -> i64 {
         // handoff, the PM's bounce, item 3): the completion doesn't depend on
         // finding it (`finish_kill` counts threads), so that is a diagnostic,
         // not a panic.
+        // OT-101 F3 (CP-114): or it is parked holding a parking lock or an
+        // I/O gate, and exits at its boundary once it has released.
         if !(found_blocked
             || survivors > 0
             || late > 0
+            || scheduler::park_deferred_count(target_pid) > 0
             || killed_thread_left_kernel(target_pid, &proc_arc))
         {
             note_kill_unlocated(target_pid);
@@ -6550,6 +6553,7 @@ pub fn terminate(target_pid: ProcessId) -> i64 {
             || in_admission != 0
             || survivors > 0
             || late > 0
+            || scheduler::park_deferred_count(target_pid) > 0
             || killed_thread_left_kernel(target_pid, &proc_arc))
         {
             note_kill_unlocated(target_pid);

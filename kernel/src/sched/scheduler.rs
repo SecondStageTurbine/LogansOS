@@ -1657,8 +1657,24 @@ fn kill_protected(thread: &Thread) -> bool {
 /// OT-101: a thread parked where its frames own kernel state
 /// (`Thread::park_owns_state`) is left to wake and exit at its boundary.
 fn park_protected(thread: &Thread) -> bool {
-    thread.park_owns_state
+    thread.park_owns_state || holder_protected(thread)
 }
+
+/// OT-101 F3 (CP-114): a thread that holds a parking lock or a device's I/O
+/// gate (`Thread::park_holds`) is left by the scans until it has released.
+fn holder_protected(thread: &Thread) -> bool {
+    #[cfg(feature = "neo-test")]
+    if PARK_HOLDER_KILL_CONTROL.load(Ordering::Acquire) {
+        return false;
+    }
+    thread.park_holds > 0
+}
+
+/// The control for F3's scenario, switched at run time: holders are not
+/// protected, as before F3 (test builds only: it strands the lock).
+#[cfg(feature = "neo-test")]
+pub static PARK_HOLDER_KILL_CONTROL: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// OT-93 (CP-95): whether a force-kill may zombify this Ready thread, freeing
 /// its kernel stack raw. Only when it resumes in ring 3: a thread Ready inside
@@ -1897,6 +1913,64 @@ pub fn set_current_park_owns_state(on: bool) {
     without_interrupts(|| {
         current_scheduler().inner.lock().current.park_owns_state = on;
     });
+}
+
+/// OT-101 F3 (CP-114): a kill-deferring hold, open from `enter` to the drop.
+/// A `ParkMutex` opens one before it tries to acquire and closes it after the
+/// unlock; a block driver opens one around its single-submitter gate. Before
+/// the scheduler exists there is no thread to kill and the hold does nothing.
+pub struct ParkHold {
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl ParkHold {
+    pub fn enter() -> Self {
+        adjust_current_park_holds(true);
+        Self {
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ParkHold {
+    fn drop(&mut self) {
+        adjust_current_park_holds(false);
+    }
+}
+
+fn adjust_current_park_holds(open: bool) {
+    without_interrupts(|| {
+        let Some(sched) = scheduler_for_cpu(per_cpu::current_cpu_id()) else {
+            return;
+        };
+        let mut s = sched.inner.lock();
+        let holds = &mut s.current.park_holds;
+        *holds = if open {
+            holds.checked_add(1).expect("park_holds overflow")
+        } else {
+            // A hold opened before the scheduler existed closes at zero.
+            holds.saturating_sub(1)
+        };
+    });
+}
+
+/// OT-101 F3: the threads of `pid` a force-kill left parked because they hold
+/// a parking lock or an I/O gate. `terminate` counts them as located: each
+/// exits at its syscall boundary once it has released.
+pub fn park_deferred_count(pid: ProcessId) -> usize {
+    without_interrupts(|| {
+        (0..per_cpu::MAX_CPUS as u32)
+            .filter_map(scheduler_for_cpu)
+            .map(|sched| {
+                let s = sched.inner.lock();
+                s.token_parked
+                    .iter()
+                    .filter_map(|slot| slot.thread.as_ref())
+                    .filter(|thread| thread.pid == pid && park_protected(thread))
+                    .count()
+            })
+            .sum()
+    })
 }
 
 /// OT-101's scenario: whether the thread `tid`, parked in a token slot, is

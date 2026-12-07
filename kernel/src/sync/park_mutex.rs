@@ -28,11 +28,28 @@
 //! fast-path acquire); one that loses parks again at the front of the queue,
 //! so the oldest waiter is the next one woken.
 //!
-//! **Kill (CP-30).** A waiter's frames own kernel state (whatever its caller
-//! holds), so it is marked `park_owns_state` while it waits: a force-kill
-//! scan leaves it, it is woken by an unlock (the holder always finishes), and
-//! it exits at its syscall boundary. A thread that must not park (OT-93:
-//! its process is being killed) does not park; it yields and retries.
+//! **Kill (CP-30, CP-114).** A force-kill reaps a parked thread raw: its
+//! stack is discarded and no guard on it drops. So neither a waiter nor a
+//! holder may be reaped while parked:
+//!
+//! - A waiter's frames own kernel state (whatever its caller holds), so it is
+//!   marked `park_owns_state` while it waits.
+//! - A holder parks too (for the device, or for another parking lock). Every
+//!   guard carries a `sched::ParkHold`, opened before the acquire and closed
+//!   after the unlock, which counts in `Thread::park_holds`.
+//!
+//! The kill scans leave a thread with either mark where it is. It finishes
+//! what it holds the lock for, releases, and exits at its syscall boundary,
+//! which reads the kill. So a holder finishes unless the thing it waits for
+//! never arrives: a device that never completes a request keeps the holder,
+//! the lock and the killed process (there is no I/O timeout yet). A thread
+//! that must not park (OT-93: its process is being killed) does not park for
+//! the lock; it yields and retries.
+//!
+//! **Context check.** The slow path asserts (debug and test builds) that
+//! interrupts are on and the thread holds no ordered spinning lock, so a new
+//! caller that breaks the rule above fails at its first contended acquire.
+//! Unordered spinning locks are not tracked, so that half is partial.
 //!
 //! **Token slots.** A full per-CPU token table (16 slots) makes the park
 //! fail; the waiter yields and retries, which still lets the holder run.
@@ -45,7 +62,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::IrqSafeMutex;
 use crate::arch::x86_64::without_interrupts;
-use crate::sched::{self, ThreadWakeToken, WakeTokenResult};
+use crate::sched::{self, ParkHold, ThreadWakeToken, WakeTokenResult};
 
 pub struct ParkMutex<T> {
     locked: AtomicBool,
@@ -58,6 +75,9 @@ pub struct ParkMutex<T> {
 
 pub struct ParkMutexGuard<'a, T> {
     mutex: &'a ParkMutex<T>,
+    /// Closed after `Drop::drop` has unlocked (fields drop afterwards), so
+    /// the thread is kill-deferred for as long as it holds the lock.
+    _hold: ParkHold,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -118,6 +138,9 @@ impl<T> ParkMutex<T> {
     }
 
     pub fn lock(&self) -> ParkMutexGuard<'_, T> {
+        // Opened before the acquire: there is no instant where the thread
+        // holds the lock and a kill scan may still reap it.
+        let hold = ParkHold::enter();
         #[cfg(feature = "neo-test")]
         if let Some(probe) = self.probe
             && probe.spin_instead.load(Ordering::SeqCst)
@@ -126,16 +149,17 @@ impl<T> ParkMutex<T> {
                 probe.spin_rounds.fetch_add(1, Ordering::Relaxed);
                 core::hint::spin_loop();
             }
-            return self.acquired();
+            return self.acquired(hold);
         }
         if !self.try_acquire() {
             self.lock_slow();
         }
-        self.acquired()
+        self.acquired(hold)
     }
 
     pub fn try_lock(&self) -> Option<ParkMutexGuard<'_, T>> {
-        self.try_acquire().then(|| self.acquired())
+        let hold = ParkHold::enter();
+        self.try_acquire().then(|| self.acquired(hold))
     }
 
     fn try_acquire(&self) -> bool {
@@ -144,13 +168,14 @@ impl<T> ParkMutex<T> {
             .is_ok()
     }
 
-    fn acquired(&self) -> ParkMutexGuard<'_, T> {
+    fn acquired(&self, hold: ParkHold) -> ParkMutexGuard<'_, T> {
         #[cfg(feature = "neo-test")]
         if let Some(probe) = self.probe {
             probe.held.store(true, Ordering::SeqCst);
         }
         ParkMutexGuard {
             mutex: self,
+            _hold: hold,
             _not_send: PhantomData,
         }
     }
@@ -162,6 +187,7 @@ impl<T> ParkMutex<T> {
             Woken,
             Retry,
         }
+        Self::assert_may_park();
         sched::set_current_park_owns_state(true);
         let mut woken_before = false;
         loop {
@@ -203,6 +229,27 @@ impl<T> ParkMutex<T> {
             }
         }
         sched::set_current_park_owns_state(false);
+    }
+
+    /// The acquirer is about to wait, possibly for a whole device request:
+    /// it must be a thread with interrupts on (F2) that holds no spinning
+    /// lock (F1). `neo-test-vfs-syscall-if-off-control` is the deliberate
+    /// interrupts-off control.
+    #[inline]
+    fn assert_may_park() {
+        #[cfg(all(
+            any(debug_assertions, feature = "neo-test"),
+            not(feature = "neo-test-vfs-syscall-if-off-control")
+        ))]
+        assert!(
+            crate::arch::x86_64::interrupts_enabled(),
+            "ParkMutex: contended acquire with interrupts off"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            super::switch_mutex::ordered_levels_held() == 0,
+            "ParkMutex: contended acquire while holding an ordered spinning lock"
+        );
     }
 
     fn unlock(&self) {
