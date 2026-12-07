@@ -347,10 +347,12 @@ pub fn step(view: &View<'_>, down: bool) -> Option<RowKey> {
     view.key(i)
 }
 
-/// The row Delete asks to revoke: the selected row, found by its identity in
-/// the current list, unless it is cut. If the selected row has left the
-/// list, nothing: Delete never names a row the owner didn't select. The WM
-/// passes the row to Seat L's `revoke()`; this decides nothing else.
+/// The row Backspace asks to revoke (the key decoder has no Delete): the
+/// selected row, found by its identity in the current list, unless it is
+/// cut. If the selected row has left the list, nothing: Backspace never
+/// names a row the owner didn't select, and the selected row is always laid
+/// out and drawn lit ([`Geometry::slots`]). The WM passes the row to Seat
+/// L's `revoke()`; this decides nothing else.
 pub fn revoke_target(view: &View<'_>) -> Option<RowRef> {
     let r = view.row_ref(view.selected_index()?)?;
     (!view.row(r)?.cut).then_some(r)

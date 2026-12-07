@@ -756,6 +756,56 @@ fn the_lines_are_what_paint_draws() {
     }
 }
 
+/// Backspace revokes (the key decoder has no Delete), so a stray one must
+/// never take anything back unseen: with nothing selected (how the view
+/// opens) it names no row, and whatever row it names is the selected one,
+/// laid out on the panel (never in the "and N more" count) and drawn lit.
+#[test]
+fn backspace_names_only_a_row_drawn_selected() {
+    let g = geometry();
+    for n in [0usize, 1, 5, 15, 16, 30] {
+        let lent = many(n);
+        assert_eq!(revoke_target(&view(&lent, &[BOOK], None)), None, "n={n}");
+        for sel in 0..=n {
+            let v = view(&lent, &[BOOK], Some(sel));
+            let Some(r) = revoke_target(&v) else {
+                panic!("n={n} sel={sel}: a selected row is revocable");
+            };
+            let i = match r.section {
+                Section::Lent => r.index,
+                Section::Whenever => lent.len() + r.index,
+            };
+            assert_eq!(Some(i), v.selected_index(), "n={n} sel={sel}");
+            assert!(
+                g.slots(&v).iter().any(|(s, _)| *s == Slot::Row(i)),
+                "n={n} sel={sel}: the named row is on the panel"
+            );
+        }
+    }
+    // Drawn lit: the last of 30 (scrolled into view) differs from the same
+    // list with nothing selected, inside its own row.
+    let lent = many(30);
+    let room = room();
+    let (on, off) = (view(&lent, &[], Some(29)), view(&lent, &[], None));
+    let row = g
+        .slots(&on)
+        .into_iter()
+        .find_map(|(s, r)| (s == Slot::Row(29)).then_some(r))
+        .expect("laid out");
+    let mut a = vec![0u32; W * H];
+    let mut b = vec![0u32; W * H];
+    paint(&mut a, W, SCREEN, &room, W, &on, &g, SCREEN);
+    paint(&mut b, W, SCREEN, &room, W, &off, &g, SCREEN);
+    let lit = (row.y..row.bottom())
+        .flat_map(|y| (row.x..row.right()).map(move |x| y * W + x))
+        .filter(|&k| a[k] != b[k])
+        .count();
+    assert!(
+        lit > row.w * row.h / 2,
+        "the selected row is drawn lit ({lit})"
+    );
+}
+
 /// A revoke that failed (Seat L's `RevokeResult::Failed`) keeps its row, and
 /// the second line says so, in place of the context, never beside it.
 #[test]
