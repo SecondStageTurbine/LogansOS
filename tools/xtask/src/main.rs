@@ -15463,6 +15463,9 @@ const CORE_PATHS: &[&str] = &[
     "kernel/src/ipc/",
     "kernel/src/watchdog.rs",
     "kernel/src/drivers/block/virtio_blk.rs",
+    // OT-128 T0b (relay 778 F4): reads every CPU's ready bit and recorded
+    // features, and the frame allocator under its lock, on a syscall path.
+    "kernel/src/machine_report.rs",
     // 6. Build configuration (kernel/Cargo.toml is special-cased).
     "Cargo.toml",
     "Cargo.lock",
@@ -15506,9 +15509,8 @@ const NON_CORE_PATHS: &[&str] = &[
     // scheduler or per-CPU state.
     "kernel/src/boot_time.rs",
     "kernel/src/boot_time_logic.rs",
-    // OT-128 T0b: CPUID/XCR0 reads, a memory-map sum and one free-page count
-    // through `with_frame_alloc`; no scheduler or per-CPU state.
-    "kernel/src/machine_report.rs",
+    // OT-128 T0b: the record's layout and the CPUID/XCR0 decode, pure (the
+    // runtime half, `machine_report.rs`, is core: see CORE_PATHS).
     "kernel/src/machine_report_logic.rs",
     "kernel/src/errno.rs",
     "kernel/src/install_bundle_logic.rs",
@@ -32804,6 +32806,13 @@ mod tests {
         );
         assert_eq!(path_is_core("kernel/src/ai/par_matmul.rs"), Some(true));
         assert_eq!(path_is_core("kernel/src/ai/generate.rs"), Some(false));
+        // OT-128 T0b (relay 778 F4): the runtime measurements are core,
+        // their pure record and decode aren't.
+        assert_eq!(path_is_core("kernel/src/machine_report.rs"), Some(true));
+        assert_eq!(
+            path_is_core("kernel/src/machine_report_logic.rs"),
+            Some(false)
+        );
         // Build configuration and test machinery.
         assert_eq!(path_is_core("Cargo.lock"), Some(true));
         assert_eq!(path_is_core("rust-toolchain.toml"), Some(true));

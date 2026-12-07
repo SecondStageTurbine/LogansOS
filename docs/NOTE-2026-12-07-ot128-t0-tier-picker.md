@@ -74,13 +74,41 @@ which vary from boot to boot. It is FNV-1a over a fixed byte layout, never 0 (0 
 `SYS_MACHINE_REPORT` (`0x56`, feature `machine-report`) writes a 40-byte record, version 1. The layout table is in
 `kernel/src/machine_report_logic.rs`; `tools/machine-report-logic-tests` checks it against hand-laid bytes. Its
 fields come from:
-- **CPU features usable now:** CPUID leaves 1, 7.0 and 7.1, AND'd with XCR0, so a feature whose register state the
-  kernel hasn't enabled doesn't count. Today that rules out AVX-512 and AMX on every machine. The host KAT checks the
-  bit positions against the SDM, including QEMU `-cpu max`'s logged registers.
+- **CPU features usable on every CPU up:** CPUID leaves 1, 7.0 and 7.1, AND'd with XCR0, so a feature whose register
+  state the kernel hasn't enabled doesn't count. Today that rules out AVX-512 and AMX on every machine. The host KAT
+  checks the bit positions against the SDM, including QEMU `-cpu max`'s logged registers.
+  - **Per CPU, not assumed uniform** (relay 778 F3). Each CPU reads its own features once, just before it first marks
+    itself ready (`machine_report::record_this_cpu`, called at the BSP's preemption-ready point and in
+    `run_ap_bootstrap`). The ready bit's `AcqRel` swap publishes that store.
+  - **The record is the intersection** of the caller's features, read during the call, and the recorded features of
+    every CPU found up. A feature one core lacks isn't one the machine has, so a thread can't migrate onto a core that
+    lacks a feature the record promised.
+  - **The discriminator:** `neo-test-machine-report-hetero` (test only) makes CPU 1 record no AVX2.
+    - `machine_report` with it reports `features=0x0` on 4 CPUs, while the caller has AVX2.
+    - With the intersection removed (the recorded features read but not AND'd), it FAILs
+      `machine_report_hetero_not_intersected`.
 - **Usable RAM:** the sum of Limine's usable memory-map entries. The frame allocator manages only the largest usable
   region (plus admitted boot-module zones), so this is the machine's figure, not the allocator's.
 - **Free now:** free pages in every frame-allocator zone, read when the call is made.
-- **CPUs up:** the caller and every reported CPU whose `tlb_shootdown_ready` bit is set, read once per call. An AP
+  - **Bounded** (relay 778 F2). The first cut walked every free list under the allocator lock with interrupts off, in
+    time proportional to how many free blocks there are. Now each zone keeps a free-page count (`Zone::free_count`,
+    behind `machine-report`), updated by the three free-list mutators: push adds the block's pages, and pop and the
+    coalesce unlink subtract them.
+  - The syscall reads at most three counts (the primary zone and up to two admitted) in one `with_frame_alloc` hold.
+    That is constant work with interrupts off, whatever the memory size or fragmentation. Waiting for the lock itself
+    is the same as for any frame allocation.
+  - **The discriminator:** the scenario compares the count with a full walk of the lists, in one lock hold:
+    - at the start;
+    - with an order-8 block out, and after it is freed;
+    - after each of 64 single-page allocations, which split blocks, and each of their frees in reverse, which merge
+      them;
+    - and it must end where it started.
+  - Dropping the coalesce decrement FAILs `machine_report_count_not_walk` (79275 against 79274), and dropping the push
+    increment panics on underflow.
+  - The order-8 leg alone didn't split or merge anything, and passed that first mutation. That is why the 64-page leg
+    exists.
+- **CPUs up:** the caller and every reported CPU whose `tlb_shootdown_ready` bit is set, read once per call, in the
+  same pass as the feature intersection. An AP
   bring-up rejected isn't counted (Limine's reported count would include it). The bit can lag bring-up and quiesce
   withdraws it for a while, so the count is a snapshot, at least 1 and never more than reported; the scenario checks
   that range, not a recount. (Changed before review: the first cut used `reported_cpu_count`, the gap OT-128 C0's
@@ -91,19 +119,59 @@ The rule's **model budget** is then userland's to work out: free now, plus what 
 kernel reports facts and doesn't fold Q in.
 
 The QEMU scenario `machine_report` runs on `-cpu max`. It checks:
-- AVX2 is reported;
+- AVX2 is reported (or, with the hetero feature, isn't);
 - free memory drops while a block is allocated, so the figure is measured live;
-- the CPU count matches;
+- the kept free count equals a walk of the free lists (above);
+- the CPU count is at least 1 and at most what Limine reported, a range rather than a recount (the count is a
+  snapshot);
 - no undefined feature bit is set;
-- the syscall refuses a wrong length and a kernel address with nothing written.
+- the syscall refuses a wrong length and a kernel address with nothing written;
+- a read-only ancestor is refused (below).
 
-The bad-user-buffer legs of the copy-out belong to `Pmap::write_user_bytes`, which `boot_time` already checks. This
-syscall uses the same function.
+**The copy-out, and a read-only ancestor** (relay 778 F1).
+- **The bug:** `Pmap::write_user_bytes` checked WRITABLE only on the leaf. The hardware ANDs R/W down the walk, so a
+  page under a read-only PML4E, PDPTE or PDE is read-only to ring 3, but the copy accepted it and wrote through the
+  direct map. The gap predates T0b (`boot_time` added the helper), but this syscall exposes it to any address a
+  program passes.
+- **The fix:** the walk now requires PRESENT, USER and WRITABLE at all four levels.
+- **The legs** are in `machine_report`. A scratch address space maps one writable page. For each ancestor level in
+  turn, a test-only helper (`Pmap::debug_set_ancestor_writable`) clears WRITABLE there. The copy must be refused with
+  the page untouched, and then the bit is restored. A last copy with every level writable must land, so the refusals
+  came from the ancestor alone.
+- **The discriminator:** with the old mask back, the legs FAIL `machine_report_ancestor_ro_written level=0
+  refused=false`.
+- **Other callers.** `write_user_bytes` is called only by `SYS_BOOT_TIMES`, `SYS_MACHINE_REPORT` and `boot_time`'s
+  test legs, all behind `boot-time` or `machine-report`. For a well-formed user mapping nothing changes: the kernel's
+  user mappings create their intermediate tables writable, and `boot_time` still passes its straddle, hole, unmapped,
+  read-only-leaf and past-half legs. Only a page an ancestor makes read-only is now refused, as the hardware would.
+
+**For T0c: the CPU count isn't stable enough for the fingerprint** (relay 778, item 5). The count is a snapshot of
+the ready bits, and a CPU that is quiescing for a shootdown reads as down. `tier-core` hashes `cores` into the
+fingerprint, so a transient undercount would read as "hardware changed" and show the owner the proposal again.
+Before T0c persists a fingerprint, it needs a stable admitted-CPU count, separate from the instantaneous readiness
+this syscall reports. T0b changes nothing in `tier-core`.
 
 **The number.** `0x56` was the next free number on `main` when this was written (2026-12-07). Another in-flight
 branch could take it first. If one does, renumber at the rebase.
 
 ## Kill-switch
+
+**Evidence for T0b** (relay 778 item 7): the product kernel is byte-identical with `machine-report` off.
+- The product `product,real-lm` release kernel at `3c8953bcd` (T0a, before T0b), at `f257f2b18` and with the relay 778
+  fixes all hash to SHA-256 `4bbbb34659f9598b64afaec12da85b9d366ae1c195520fbe8a43de2a68c842a9`.
+- That covers the per-zone count, the scheduler hooks and the pmap mask, all of which are behind `machine-report` or
+  its test features.
+- The command, from `kernel/` in each tree, with `$T` the tree's path:
+
+  ```
+  NEO_BUILD_ID=fixed RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie -C link-arg=-no-dynamic-linker \
+    -C link-arg=-z -C link-arg=max-page-size=0x1000 -Zlocation-detail=none --remap-path-prefix=$T=/src" \
+    cargo build -Zjson-target-spec --release --features product,real-lm
+  sha256sum ../target/x86_64-neoplutarch/release/kernel
+  ```
+
+  The flags are `kernel/.cargo/config.toml`'s own, plus `-Zlocation-detail=none` and the path remap, so line shifts
+  and the checkout path don't count.
 
 T0a is a crate nothing calls, so the product image is unchanged by construction. T0b and T0c each add a default-off
 feature (`machine-report`, `tier-picker`). With `tier-picker` off, the boot model is today's fixed choice, and the

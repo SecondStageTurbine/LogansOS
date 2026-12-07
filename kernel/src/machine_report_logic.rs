@@ -11,7 +11,7 @@
 //! | Offset | Size | Field |
 //! |---|---|---|
 //! | 0 | 4 | version, 1 |
-//! | 4 | 4 | CPU features usable now ([`FEATURE_AVX2`] …) |
+//! | 4 | 4 | CPU features usable now on every CPU up, the intersection ([`FEATURE_AVX2`] …) |
 //! | 8 | 8 | usable RAM: the bytes Limine's memory map calls usable |
 //! | 16 | 8 | free now: the frame allocator's free bytes, every zone |
 //! | 24 | 4 | CPUs up: the caller and every CPU whose ready bit is set, read once |

@@ -397,6 +397,9 @@ pub fn init_bsp() {
         #[cfg(feature = "lapic-timer")]
         verify_pit_fallback();
     }
+    // OT-128 T0b: this CPU's usable features, published by the ready bit.
+    #[cfg(feature = "machine-report")]
+    crate::machine_report::record_this_cpu(0);
     per_cpu::mark_tlb_shootdown_ready();
     serial_println!(
         "[ kernel ] sched: preemption ready (cpu=0, {} @ {} Hz)",
@@ -494,6 +497,9 @@ pub fn run_ap_bootstrap(cpu_id: u32) -> ! {
     // APs need IF=1 once their IDT, LAPIC, slab state, and scheduler are
     // installed so cross-CPU IPIs such as Q7.c TLB shootdowns can be delivered.
     crate::arch::x86_64::enable_interrupts();
+    // OT-128 T0b: this CPU's usable features, published by the ready bit.
+    #[cfg(feature = "machine-report")]
+    crate::machine_report::record_this_cpu(cpu_id);
     per_cpu::mark_tlb_shootdown_ready();
     loop {
         // OT-34: take a forward-matmul partition if the BSP published one for this

@@ -2036,6 +2036,11 @@ neo-test-boot-time = ["neo-test", "boot-time"]
 # OT-128 T0b: the machine record's syscall checks and copy-out legs, and the
 # measurements' sanity on the gate's QEMU machine.
 neo-test-machine-report = ["neo-test", "machine-report"]
+# Test only (relay 778 F3): CPU 1 records its features without AVX2, as a
+# core of a mixed part would. machine_report with
+# NEO_TEST_EXTRA_FEATURES=neo-test-machine-report-hetero must report no AVX2
+# though the caller has it: the record is the intersection over the CPUs up.
+neo-test-machine-report-hetero = ["neo-test-machine-report"]
 neo-test-phase3-neofs-allocator-reuse-guard = ["neo-test"]
 neo-test-phase3-neofs-reboot-persistence-small-file = ["neo-test"]
 # Phase 3 BUILD-2 sub-commit 2D: NeoFS CoW/recovery/fsync scenarios.
