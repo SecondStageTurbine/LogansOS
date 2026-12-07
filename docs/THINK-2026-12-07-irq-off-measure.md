@@ -1,6 +1,18 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Which syscall runs longest with interrupts off (boot tests only) — revision 2
 
+**Status: parked (PM, 2026-12-07, after Atlas 737). Don't restart this from revision 2.** Two design rounds (Atlas
+726, 737) found that an exact recorder of IF=0 windows, even narrowed to syscalls, needs SMP-sensitive machinery of
+its own: nested `with_interrupts_enabled` entered with IF already 1; the TLB-shootdown sender wait and quiesce-resume
+flipping IF inside a syscall with no hook (`mm/tlb_shootdown.rs:49,281,285`); windows switched while open; a resumed
+syscall's identity after a migration; an open over an open losing the long window; and a snapshot protocol that isn't
+sound as written. That's more than the question deserves, and we'd then have to trust the recorder. Two things
+replace it: the delivery-gap witness's samples, labelled as samples, not proof; and the survey
+(`SURVEY-2026-12-07-if-off-syscalls.md`), which names the suspects. Meanwhile the host side is not yet ruled out: a
+vCPU thread stuck in host kernel time (direct compaction under rustc's memory churn) also shows as "ran". The
+sampler of utime and stime per thread, with compaction counters, decides that first. The fix for long IF=0 syscall
+bodies goes in its own THINK, justified on real hardware whatever this stall turns out to be.
+
 **Why.** Under build load, a login boot test goes up to 8.5 s without taking a timer tick. The host-side trace of
 run 6 (2026-12-07) settles which side does it: QEMU raised IRQ0 at its normal rate through every gap, and the vCPU
 thread ran for the whole gap. So the guest kernel ran for seconds with interrupts off (IF=0), or (CP-73) kept them
