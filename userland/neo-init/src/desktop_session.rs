@@ -2969,6 +2969,23 @@ fn arthur_session_turns(
                 #[cfg(not(feature = "atrium-apps"))]
                 let pending = park_rule::pending_work(scene);
                 let deadline = park_rule::deadline(pending, deadline);
+                // Park audit H3: while a Lens is live, its exit is looked
+                // for on a bounded interval (`lens::watch` polls).
+                #[cfg(feature = "desktop-lens")]
+                let deadline = if lens::live(&lens) {
+                    deadline.min(monotonic_ns().saturating_add(lens::WATCH_NS))
+                } else {
+                    deadline
+                };
+                // Park audit H4: a Reduce Motion note owed to the editor is
+                // tried again on its own interval, not at the next unrelated
+                // wake.
+                #[cfg(feature = "atrium-editor")]
+                let deadline = libneo::atrium_launch::motion_retry_deadline(
+                    apps::editor_motion_owed(scene, &apps),
+                    monotonic_ns(),
+                    deadline,
+                );
                 #[cfg(feature = "desktop-park-witness")]
                 let parked_at = {
                     apps::witness_set(&apps);
@@ -5070,6 +5087,24 @@ mod apps {
             .s(b"\n")
             .emit();
         true
+    }
+
+    /// Park audit H4: whether a Reduce Motion note is owed to a running
+    /// editor (its last try met `EAGAIN`, or the setting changed since).
+    #[cfg(feature = "atrium-editor")]
+    pub fn editor_motion_owed(scene: &Scene, apps: &Apps) -> bool {
+        let running = index_of(libneo::atrium_launch::MODULE_EDITOR)
+            .and_then(|index| apps.others.get(index - 1))
+            .is_some_and(Option::is_some);
+        if !running {
+            return false;
+        }
+        let sent = match EDITOR_MOTION_SENT.load(Ordering::Relaxed) {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        libneo::atrium_launch::motion_note_due(sent, reduce_motion_now(scene)).is_some()
     }
 
     /// #121 item 2: a new editor's first note, before the handoff's `K` (in
@@ -11138,6 +11173,17 @@ mod lens {
     /// leaves its Workfield (Arthur keeps his, with his tether), it is
     /// hidden, and what the WM held of it is released, as [`end`] does for
     /// a Lens ended with its session. Returns whether it died.
+    /// Park audit H3: how often the session loop looks for a Lens that
+    /// exited while it was parked. A Lens's exit fires nothing the park
+    /// waits on (the WM keeps the Lens's session end itself, so no channel
+    /// closes), and [`watch`] polls with `WNOHANG`.
+    pub const WATCH_NS: u64 = 250_000_000;
+
+    /// Whether a Lens is live (so its exit must be watched for).
+    pub fn live(slot: &Slot) -> bool {
+        slot.session.is_some()
+    }
+
     pub fn watch(scene: &mut Scene, slot: &mut Slot) -> Result<bool, i32> {
         let Some(live) = slot.session.as_ref() else {
             return Ok(false);
@@ -11147,6 +11193,14 @@ mod lens {
             exit => exit,
         };
         let lens = slot.session.take().expect("checked above");
+        // Test only (`lens-exit-test`): when the WM saw it, for the gap from
+        // the Lens's own exit.
+        #[cfg(feature = "lens-exit-test")]
+        super::Line::new()
+            .s(b"DESKTOP lens exit seen at_ms=")
+            .n(super::monotonic_ns() / 1_000_000)
+            .s(b"\n")
+            .emit();
         let code = reaped(scene, exit);
         #[cfg(feature = "desktop-workfield")]
         super::workfield::released(scene, neo_atrium::workfield::Surface::Lens)?;

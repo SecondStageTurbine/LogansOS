@@ -717,6 +717,8 @@ const SCENARIO: &str = "desktop_resize_boot";
 /// with Arthur's session).
 #[cfg(feature = "neo-test-desktop-lens-boot")]
 const SCENARIO: &str = "desktop_lens_boot";
+#[cfg(feature = "neo-test-desktop-lens-exit-boot")]
+const SCENARIO: &str = "desktop_lens_exit_boot";
 #[cfg(feature = "neo-test-desktop-lens-pointer-boot")]
 const SCENARIO: &str = "desktop_lens_pointer_boot";
 /// OT-127 I0: desktop_lens_boot's session with the Workfield.
@@ -829,6 +831,9 @@ const DESKTOP_PASS: &str = "desktop_lens_fault_boot=ok view=home scene=independe
 const DESKTOP_PASS: &str = "desktop_motion_boot=ok view=home scene=independent_oracle_digest motion=full mid_frame=oracle_digest end_frame=unchanged_present damage=bounded";
 #[cfg(feature = "neo-test-desktop-motion-rm-boot")]
 const DESKTOP_PASS: &str = "desktop_motion_rm_boot=ok view=home scene=independent_oracle_digest motion=reduced mid_frame=oracle_digest end_frame=unchanged_present damage=bounded";
+#[cfg(feature = "neo-test-desktop-lens-exit-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_lens_exit_boot=ok view=home lens=exited_by_itself seen=watch_tick";
 #[cfg(feature = "neo-test-desktop-lens-boot")]
 const DESKTOP_PASS: &str = "desktop_lens_boot=ok view=home scene=independent_oracle_digest lens=bloomed_read_only switch=keyboard_chip lens_end=with_session";
 #[cfg(feature = "neo-test-desktop-workfield-boot")]

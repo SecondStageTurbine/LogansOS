@@ -341,6 +341,7 @@ const DESKTOP_APPS_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_APPS_GRAB_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_grab_boot.ppm";
 const DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_hang_boot.ppm";
+const DESKTOP_LENS_EXIT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_exit_boot.ppm";
 const DESKTOP_PARK_LATCH_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_park_latch_boot.ppm";
 const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_windows_drag_death_boot.ppm";
@@ -1681,6 +1682,23 @@ const DESKTOP_RESIZE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// (Arthur focused). Esc holds Arthur; Tab, Tab puts the keyboard on the
 /// Lens chip; Enter switches to the Lens (the window view, Arthur unfocused,
 /// the Lens chip lit); Tab switches back to Arthur, and `q` ends it.
+/// Park audit H3 (`desktop_lens_exit_boot`): DS-1's round, then `list /`
+/// blooms the Lens and Arthur answers. The Lens (`lens-exit-test`) exits by
+/// itself 2 s later, with no key typed: the WM must see it on its own, within
+/// the watch interval, not at the next key. Three seconds later `q` ends
+/// Arthur.
+const DESKTOP_LENS_EXIT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    ROUND1_ESC,
+    HOLD_LIST,
+    LIST_ENTER,
+    step(
+        b"LENS exiting at_ms=",
+        &[HMP_PAUSE_1S, HMP_PAUSE_1S, HMP_PAUSE_1S, b'q'],
+    ),
+];
+
 const DESKTOP_LENS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1773,7 +1791,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 73] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1823,6 +1841,13 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
             b"\n",
         )
     },
+    // Park audit H3: a Lens that exits by itself is seen on the watch tick.
+    desktop(
+        "desktop_lens_exit_boot",
+        DESKTOP_LENS_EXIT_BOOT_HID_STEPS,
+        DESKTOP_LENS_EXIT_BOOT_CAPTURE_REL,
+        b"q",
+    ),
     // Audit H1: a chip click latched at Arthur's Yield; Home sleeps, and the
     // click is dropped, not run on resume.
     desktop(
@@ -5707,6 +5732,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_apps_arthur_yield_hang_boot",
         feature: "neo-test-desktop-apps-arthur-yield-hang-boot",
         user_feature: Some("desktop-apps-arthur-yield-hang-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Park audit H3: the Lens exits by itself while the session loop is
+        // parked; the WM sees it within the watch interval.
+        name: "desktop_lens_exit_boot",
+        feature: "neo-test-desktop-lens-exit-boot",
+        user_feature: Some("desktop-lens-exit-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -11003,6 +11037,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-arthur-yield-hang-boot-test") => vec!["probe-app-exit-after-key"],
         Some("desktop-apps-flood-boot-test") => vec!["probe-app"],
+        // Park audit H3: the Lens, which exits by itself once shown.
+        Some("desktop-lens-exit-boot-test") => vec!["desktop-lens", "lens-exit-test"],
         // DS-1c: the worker is the Lens (and, with no handles, DS-1b's probe).
         Some("desktop-lens")
         | Some("desktop-lens-pointer")
@@ -11378,6 +11414,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         }
         // DM-1: motion is the WM's alone; Arthur is desktop_lens_boot's.
         Some("desktop-lens-boot-test")
+        | Some("desktop-lens-exit-boot-test")
         | Some("desktop-workfield-boot-test")
         | Some("desktop-workfield-death-test")
         | Some("desktop-motion-boot-test")
@@ -25284,6 +25321,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_park_latch_boot" {
         park_latch_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_lens_exit_boot" {
+        lens_exit_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_windows_drag_death_boot" {
         require_serial_sequence(
             scenario,
@@ -32465,6 +32505,54 @@ fn park_latch_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<
     }) {
         return fail(format!(
             "the click latched before Home ran after it: `{line}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Park audit H3: the WM must see a Lens's exit within its watch interval
+/// (250 ms) plus TCG's slack, not at the next key (three seconds later).
+const LENS_EXIT_SEEN_MAX_MS: u64 = 1_500;
+
+fn lens_exit_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP arthur line=list /",
+            "LENS exiting at_ms=",
+            "DESKTOP lens exit seen at_ms=",
+            "DESKTOP lens died exit=",
+        ],
+        "park audit H3: the Lens exits by itself; the WM sees it",
+    )?;
+    let serial = read_serial(observed)?;
+    let ms = |prefix: &str| {
+        serial
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+    };
+    let (Some(exited), Some(seen)) = (
+        ms("LENS exiting at_ms="),
+        ms("DESKTOP lens exit seen at_ms="),
+    ) else {
+        return Err(format!(
+            "`{}`: missing the Lens's exit or the WM's sighting time; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    };
+    let gap = seen.saturating_sub(exited);
+    eprintln!(
+        "[xtask] {}: the WM saw the Lens's exit {gap} ms after it",
+        scenario.name
+    );
+    if gap > LENS_EXIT_SEEN_MAX_MS {
+        return Err(format!(
+            "`{}`: the WM saw the Lens's exit {gap} ms after it (at most {LENS_EXIT_SEEN_MAX_MS} ms): it waited for an unrelated wake; serial={}",
+            scenario.name,
+            observed.serial_log.display()
         ));
     }
     Ok(())

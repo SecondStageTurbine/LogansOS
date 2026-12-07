@@ -339,6 +339,30 @@ pub const fn motion_note_due(sent: Option<bool>, now: bool) -> Option<u8> {
     }
 }
 
+/// Park audit H4: how soon the WM tries an owed note again. The editor takes
+/// a note only while it is parked in its session `recv`, which it never is
+/// in front, so a note can stay owed for as long as the editor is in front:
+/// a retry slower than the client table's own tick (10 ms), which would wake
+/// the WM a hundred times a second for that whole time.
+#[cfg(feature = "atrium-editor")]
+pub const MOTION_RETRY_NS: u64 = 250_000_000;
+
+/// The WM's park deadline with a note `owed` to the editor: no later than
+/// [`MOTION_RETRY_NS`] after `now_ns`, else `deadline_ns` unchanged. Without
+/// it, a note that missed (`EAGAIN`) waited for an unrelated wake.
+#[cfg(feature = "atrium-editor")]
+pub const fn motion_retry_deadline(owed: bool, now_ns: u64, deadline_ns: u64) -> u64 {
+    if !owed {
+        return deadline_ns;
+    }
+    let retry = now_ns.saturating_add(MOTION_RETRY_NS);
+    if retry < deadline_ns {
+        retry
+    } else {
+        deadline_ns
+    }
+}
+
 // OT-88 F1b: Files and "open with". Off (`atrium-files`, `atrium-open-with`),
 // none of it exists, and it sits last in the file so nothing before it moves.
 
