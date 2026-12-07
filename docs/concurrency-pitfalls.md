@@ -4945,3 +4945,29 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **The general rule.** A boot probe publishes; threads start from the post-scheduler section of `_kernel_start`.
   Between the two, an interrupt source must be either off or self-masking.
 - **Source.** Ours. The touchpad (`touchpad::start_service`) and the USB port service already follow it.
+
+### CP-117 — A restore that doesn't load every register: the AMD x87 error pointers
+
+- **Shape.** The context switch saves the outgoing thread's FPU state and restores the incoming thread's image,
+  trusting the restore to replace everything the save took. On AMD parts without XSaveErPtr (CPUID 8000_0008h
+  EBX bit 2), FXSAVE/XSAVE store, and FXRSTOR/XRSTOR load, the x87 last-instruction pointer, last-data pointer
+  and opcode (FIP, FDP, FOP) only when the status word's exception summary (ES) is set. Otherwise the restore
+  leaves the live values in place, and the incoming thread can read the outgoing thread's pointers with
+  FNSTENV: a code and data address from another process, or from the kernel. CP-45's cousin: there the image was
+  built from the wrong source; here part of the state never leaves the CPU.
+- **Where it bit.** Found in the OT-123 audit for the Lenovo 80E3 (AMD A8-6410, 8000_0008h EBX = 0). The
+  `xsave-fpu` switch path (`fpu_restore_area_asm`, which the product kernel builds) restored straight through.
+  QEMU TCG doesn't restore the pointers either, so the leak reproduces on every runner.
+- **Guard.** `fpu-pointer-scrub` (in the product set). The boot CPU, once and before any switch, predicts the leak
+  from CPUID (`fpu_logic::pointer_leak_expected`), tests it (save an image whose FDP names one word, load another,
+  restore, read FDP) and checks that FNINIT zeroes both pointers; then it publishes the scrub (CP-108: one global
+  policy, never republished by an AP). The restore shim runs it first: FNCLEX, then FNINIT (no address left), or
+  Linux's EMMS; FILD from a fixed word if FNINIT doesn't clear them on that part. Only RFLAGS changes. The boot log
+  (mirrored to the fb console) names what it found: `cpu: x87 pointers leak_expected= leak_seen= fninit_clears=
+  scrub=`.
+- **Discriminator.** `fpu_pointer_scrub`: a reader thread with a non-init image waits; the main thread loads its
+  mark and switches to it; the reader's FDP must not name the mark (it reads 0). Control `fpu_pointer_scrub_off`
+  (no scrub) must see the mark, or the check has lost its power.
+- **Source.** Linux v6.12 `arch/x86/kernel/cpu/amd.c` (`X86_BUG_FXSAVE_LEAK` on AMD without `XSAVEERPTR`) and
+  `arch/x86/kernel/fpu/core.c` (`restore_fpregs_from_fpstate`), read for the principle only; FreeBSD
+  `sys/amd64/amd64/fpu.c` `fpu_clean_state` (BSD-2, main `ba5f4f4a9ee3`).
