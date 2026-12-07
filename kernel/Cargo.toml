@@ -1443,7 +1443,9 @@ neo-test-desktop-apps-arthur-yield-hang-boot = ["neo-test-desktop-pointer", "neo
 # client); kernel-identical to desktop_home_boot / desktop_pointer_boot, only
 # the userland build (`desktop-lens`) and the host-side capture checks differ.
 neo-test-desktop-lens-boot = ["neo-test-desktop-home"]
-neo-test-desktop-lens-exit-boot = ["neo-test-desktop-home"]
+# Park audit H3: the pointer kernel, so the WM runs its park loop (the tick
+# lives there) as the shipped image does.
+neo-test-desktop-lens-exit-boot = ["neo-test-desktop-pointer"]
 # OT-127 I0: desktop_lens_boot's session with the Workfield drawn.
 neo-test-desktop-workfield-boot = ["neo-test-desktop-home"]
 # Jarvis #133 re-check: the Workfield session with the client table; the Lens

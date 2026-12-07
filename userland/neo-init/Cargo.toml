@@ -425,9 +425,11 @@ lock-park-test = ["lock-boot-test"]
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §6).
 lock-terminal-test = ["lock-boot-test", "atrium-terminal"]
 # Test only (`desktop_lens_exit_boot`, park audit H3): the WM logs when it
-# saw the Lens's exit.
+# saw the Lens's exit. With `desktop-park`, as shipped: without it the WM
+# waits on Arthur's next request (no pointer) or polls (pointer, no park), and
+# neither is the park the H3 tick bounds.
 lens-exit-test = ["desktop-lens"]
-desktop-lens-exit-boot-test = ["desktop-lens-boot-test", "lens-exit-test"]
+desktop-lens-exit-boot-test = ["desktop-lens-boot-test", "desktop-park", "lens-exit-test"]
 # Test only (`desktop_park_latch_boot`, audit H1): a Terminal chip click is
 # latched at Arthur's Yield; Home's parks are counted and logged.
 park-latch-test = ["atrium-apps", "desktop-park", "desktop-home-boot-test"]
