@@ -106,7 +106,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-60 | A "kernel" value captured lazily from live CPU state (`Lazy::new(Cr3::read)`) ⇒ captured from whatever context first asks, here a user process's PML4; kernel threads then run on it, and its death frees a live page table | Scheduler / address spaces | **Was EXPOSED on main (found by OT-22's `wait_any_core`) → repaired: `kernel_cr3()` is the boot capture from `mm::init`; `Pmap::drop` asserts no CPU still has the freed PML4 active** | **Yes (`token_park_teardown_churn` + `neo-test-kernel-cr3-lazy-control`)** |
 | CP-61 | A wait names a mutable slot (a numeric handle) but registers on the object the slot held when it was scanned ⇒ a close-and-reuse or a revoke changes what the slot names without firing the registered key, and a wait with no rescuer sleeps forever | Wait multiplex / handle tables | **Was EXPOSED (OT-22 rung 1, Jarvis F1) → repaired: the second scan compares each item's key + handle `CapId` with the registration's; a `HandleTable` removal fires the removed handle's key** | **Yes (`wait_any_core` rebind + revoke legs; `wait-multiplex-no-identity-check`, `wait-multiplex-no-handle-fire`)** |
 | CP-62 | Boot-owned memory handed to an allocator while a `'static` borrow of it can still be minted, or from a memmap type the boot protocol does not align or de-overlap ⇒ a later borrow reads frames now owned by someone else, or the allocator coalesces pages that were never its own | Allocator / boot modules | **Prevented by design in B1a (Chad C2):** consumable modules are only ever `take`n once as a lease and never lent as `'static`; reclaim consumes the lease; pages are planned from the module's exact range, inward-rounded, type-6-only, and disjoint from the executable and every other module; admission makes a separate zone and never calls `free()` | **Yes (`boot_module_reclaim` + `tools/module-reclaim-logic-tests`)** |
-| CP-63 | One shared deep kernel stack (the inference stack) entered by more than one thread at once, code that assumes `rsp` lies in the thread's own stack, or a spin lock held across a seconds-long syscall ⇒ silent frame corruption, a misread stack range, or every waiter spinning (at `IF=0`, with no ticks or IPIs) behind a preempted holder | Inference stack / locking | **Guarded by design in B1c:** a yielding lock with an interrupt window per contended round; `rsp`-outside-own-stack audited safe (no walker or range check; `TSS.rsp0` only on ring-3 entry); mapped once at boot; 64 KiB guard → `#DF` plus a canary; force-kill per CP-65 | **Yes (`inference_stack_overflow`, `real_lm_generate_boot`, host KATs in `tools/module-reclaim-logic-tests`)** |
+| CP-63 | One shared deep kernel stack (the inference stack) entered by more than one thread at once, code that assumes `rsp` lies in the thread's own stack, or a spin lock held across a seconds-long syscall ⇒ silent frame corruption, a misread stack range, or every waiter spinning (at `IF=0`, with no ticks or IPIs) behind a preempted holder | Inference stack / locking | **Guarded by design in B1c:** a yielding lock with an interrupt window per contended round; `rsp`-outside-own-stack audited safe (no walker or range check; `TSS.rsp0` only on ring-3 entry); mapped once at boot; 64 KiB guard → `#DF` plus a canary; force-kill per CP-65. **EXPOSED again on NeoFS (#106 relay 396, Chad F2) → repaired (OT-101):** the namespace lock `entries` and the cache's `drain` lock were spinning `SwitchMutex`es held across device reads, drains and large writes; they are now `ParkMutex`es (waiters park in the token table), and dirty throttling drains without `entries` | **Yes (`inference_stack_overflow`, `real_lm_generate_boot`, host KATs in `tools/module-reclaim-logic-tests`; `phase3_neofs_entries_park`: a held cache-miss read under `entries`, the second writer parks with 0 spin rounds and spins with the lock switched back at runtime; a held throttling drain leaves `entries` free)** |
 | CP-64 | A kernel section that runs masked longer than the TLB-shootdown deadline while its CPU is still in the shootdown-ready mask (a long syscall body that never reopens interrupts after `SFMASK`) ⇒ the next shootdown from another CPU waits on an ACK that cannot come and panics (`tlb_shootdown_timeout`); on the BSP, timekeeping stops too | Interrupts / TLB shootdown | **Was EXPOSED in B1c (Jarvis J1, cross-family) → repaired:** the inference stack's closure runs `with_interrupts_enabled` and restores the caller's `IF`; `inference-stack` implies `xsave-fpu`; locks taken inside are IRQ-safe | **Yes (`inference_stack_shootdown`: 16/16 ACKed while the owner is parked; control `inference_stack_shootdown_control` panics)** |
 | CP-65 | A thread suspended inside the kernel (Ready mid-syscall: yielding for the inference stack, or a preempted holder) is force-killed and zombified ⇒ the reaper frees its stack as raw bytes, so its `Arc<Model>`, prompt `Vec` and tensor `Arc`s are never dropped (CP-30), and a marker cleared before the boundary exit opens a window where terminate finds the thread neither marked nor queued | Teardown / inference stack | **Was EXPOSED in B1c (Jarvis J3, J4) → repaired:** a per-thread lifecycle marker (`Thread::inference_lifecycle`) set at the arm's entry and cleared after the boundary exit decision; the kill path never zombifies a marked thread; cancellation is cooperative (`ECANCELED`, checked in the `BUSY` loop, after winning it, and between tokens); CP-66 composes the same predicate with the admission marker | **Yes (`inference_stack_kill`, incl. the release race; control `neo-test-inference-kill-control` leaks the waiter's model `Arc`)** |
 | CP-66 | A thread force-killed inside a cross-process admission queue (parked behind the holder, or the holder preempted mid-dispatch) is zombified raw ⇒ its stack-owned request `Arc`s leak (CP-30), and the queue later admits the dead principal, which never calls `complete` ⇒ the shared device wedges for every later caller | Teardown / accelerator admission | **Was EXPOSED on main (J3-P, Jarvis, B1c recheck 2) → repaired:** the admission section is marked on the thread and never zombified from a queue; `admission::cancel_pid` withdraws a dying process's requests and wakes them with `ECANCELED`; the caller unwinds and exits at the `SYS_INFER_RUN` boundary; a torn-down process cannot park; `complete` never admits a principal whose wake finds no thread | **Yes (`admission_park_kill`, `admission_park_kill_threaded`; control `neo-test-admission-park-kill-control`)** |
@@ -156,10 +156,11 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-111 | **A last reference dropped under a global lock, when its `Drop` waits, locks or does I/O** (standing rule, 2026-11-08, from J.c.'s architecture read). The general form of CP-91 and CP-92, and CP-56's `Drop` blind spot at a global lock: cleanup that waits on another CPU (a shootdown), takes another lock, or does I/O, run inside the locked (often IF-off) section, can wait on what a CPU spinning for that lock must provide | Any global lock (`CAP_GRAPH` today; the tensor and model object paths next) | **Guard: the last reference is detached and released at a deferral point outside the locked section (the reaper, a post-unlock tail in the caller, or a work queue). A `Drop` that only decrements a count and returns is fine anywhere** | **Yes for its instances (CP-91, CP-92, CP-98 discriminators); every new object with drop-time teardown adds its own** |
 | CP-112 | **Per-process state a child must see from its first instruction, published after it can run** (L1a.1 step 2b, 2026-11-08). A field set on a `Process` after `spawn_user` returns (or after `try_push_ready`) races the child's first syscall: the child can act on the old value (stdio on the console instead of its pipe) | Spawn (`spawn_user_body!`): `Process.stdio` today; any future spawn-time attribute (a cwd, an environment, a budget the child reads) | **Guard: store it on the `Process` before `register` and `try_push_ready`, inside the spawn transaction (not afterwards, as `obj_spawn`'s parent-side charge may be)** | **Yes: `pipe_stdio` leg 1 plus `neo-test-pipe-stdio-late-control` (must fail: `pipe_stdio_prompt_not_in_pipe`, or `pipe_stdio_late_window_not_hit`)** |
 | CP-113 | **A mount's writable state flipped by one thread while mutations run on others** (OT-100 R3, 2026-11-12; tightened by #110's review). The drain worker, a foreground `fsync`, or the user's switch finds the volume lost while mutations on other CPUs are past their writable check: an Acquire/Release flag alone still lets an admitted mutation, a drain already waiting for its lock, or a direct large write reach the device after the flip | NeoFS (`NeoFsBlockCache::lost`, `pass_locked`, `with_io`, `lose_locked`, `NeoFsState::is_writable`), the persistence volume's read-only flip (THINK-2026-11-10 §4.2) | **Guard: the loss is decided only while holding the cache's `drain` lock, and every device write of the mount (each drain pass: worker, foreground, shutdown; each large-write chunk and flush) holds that lock and checks the loss after taking it. A failed pass or chunk latches the loss under the same hold. Guarantee: once a flip has returned, zero writes or flushes of that mount reach the device, a superblock included; a mutation admitted before it may stage blocks in the cache, which no pass writes; `fsync` then refuses** | **Yes: `usb_persist_flip_race_user` and `usb_persist_flip_race_failure` (4 CPUs, a healthy stick, a small create and a 128 KiB large write held past admission, then the user switch or a failing foreground `fsync`; a partition-side counter shows `writes_after_flip=0`), `usb_persist_unplug_midwrite` (lost exactly once, boot 2 mounts the last commit), `persist-logic-tests` `the_classifier`** |
+| CP-114 | **A park whose frames own kernel state, taken raw by a force-kill scan** (OT-101, 2026-11-13; holders added 2026-12-07). The kill scans zombify a token-parked thread and free its stack without running its `Drop`s, on the premise that a park site owns nothing (CP-30). A thread parked inside a file operation owns its locks, the writeback pause, a write count and `Arc`s; freed raw, a held lock is never released | Scheduler kill scans (`zombify_parked_thread_by_pid`); every park site inside an operation that holds state: `ParkMutex` waiters, `ParkMutex` holders parked for the device, and the virtio-blk submitter, which holds `io_gate` across its completion wait | **Guard: `Thread::park_owns_state` (waiters) and `Thread::park_holds` (holders: every `ParkMutexGuard` and the virtio gate open a `sched::ParkHold`); `kill_protected` leaves the thread, which finishes, releases and exits at its boundary. Cost: a holder whose device never completes is never killed (no completion timeout or cancellation in the common block interface or virtio-blk); `check_stalled_kills` reports a park that outlasts `STALLED_KILL_TICKS`, at most four reports per bound, the rest counted** | **`phase3_virtio_blk_abandoned_io_no_leak`: kills a holder parked for I/O, then a second thread takes the lock and completes a request; its stall leg withholds the completion past the bound and checks the one report; its control leg reaps the holder and shows the lock stranded. `phase3_neofs_entries_park` checks a waiter. Open: killing a user process parked in a NeoFS read** |
 | CP-115 | **A lock on another CPU taken from an interrupt handler, then held for slow work** (OT-tick-1, #102 review, 2026-12-04). An ISR that `try_lock`s another CPU's scheduler lock cannot deadlock, but if it then prints (serial is slow), formats or allocates while holding it, that CPU spins for its own lock for milliseconds behind the ISR: the latency it adds can be the very gap being measured | Test diagnostics run from the timer tick (`scheduler::tick_diag_dump`, `neo-test-tick-diag`); any ISR-side reader of per-CPU scheduler state | **Guard: try, never wait (a busy lock is reported, not waited on); under the lock, only copy fixed-size values into a stack buffer (bounded rows, a count of the rest); release the lock, then print. Accepted from the tick only for test-only diagnostics** | **Review item (the copy-then-print shape is checkable by reading: no print, format or allocation between `try_lock` and the guard's drop); `tick_preempt_ring3` runs it at SMP=4** |
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 
-**Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. The bank has entries up to CP-112; #110 adds CP-113 and #115 adds CP-114 when they land.
+**Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
 Legend — **exposure:** *Exposed* = a real reachable defect existed/exists here; *Guarded* = a mechanism
 prevents it and there is (or should be) a discriminator; *N-A* = the construct doesn't exist in our kernel
@@ -4906,6 +4907,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   - Every mutation entry point and `fsync` load the code with `Acquire` through `is_writable()`. That makes them
     refuse early; it isn't what makes the guarantee hold.
   - The line `persist: volume lost (...)` is printed by the one thread that won the `compare_exchange`, so exactly once.
+- **Source guard (added with OT-101, 2026-12-07).** `tools/neofs-commit-logic-tests`,
+  `every_drain_pass_goes_through_pass_locked`: `drain_pass` has one caller in `cache.rs`, `pass_locked`. OT-101's
+  throttle drain was written before this entry's guard existed and called `drain_pass` directly; its commits applied
+  cleanly on top of R3 and skipped the loss check, with nothing to flag it. **The scenarios below don't cover a
+  throttling writer across a flip**: they build without `neofs-cache-evict`, so dirty throttling is off in them.
 - **Discriminator.** Run on a healthy stick with controlled scheduling, not an unplug, since a removal hides the writes
   the software still attempts. Two scenarios run on 4 CPUs: `usb_persist_flip_race_user` and
   `usb_persist_flip_race_failure`.
@@ -4921,6 +4927,83 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `persist-logic-tests` `the_classifier`.
 - **Source.** `docs/THINK-2026-11-10-ot100-usb-persistence.md` §4.2 and §5.1 ("new seam, no CP entry yet"), Dexter's
   relay 385 F2, and Chad's relay 411 on #110 (`Plans/RETURN-2026-11-12-pr110-review-chad.md`, F1 to F3).
+
+### CP-114 — A park whose frames own kernel state, taken raw by a force-kill scan
+
+- **Trap.** A force-kill's scans (`zombify_parked_thread_by_pid`) take a thread from its CPU's token table and reap
+  it with its stack freed raw, so nothing on that stack is dropped. That is safe only where the park site owns
+  nothing (CP-30). A thread parked inside a NeoFS operation owns that operation's state: the namespace lock (if it
+  holds it), the writeback pause (`foreground_writers`), a power-clean write count, `Arc`s and `Vec`s. Freed raw,
+  a lock it holds is never released, and every later writer on the volume waits for ever.
+- **Where it applies.** Every park inside an operation that holds state. Two kinds of thread are exposed:
+  - **A waiter** parked for a `ParkMutex`: its caller's frames own state.
+  - **A holder** parked while it holds one. It parks for the device (a cache miss under `entries`, a drain under
+    `drain`), or for another parking lock. The virtio-blk submitter is a holder too: it keeps the device's
+    `io_gate` guard on its stack across the completion wait (`submit_pending_and_wait`). Reaped there, the guard
+    never drops and every later request on the device yields for ever at the gate. This part was inherited and
+    open until review relay 688 (F3); making `entries` and `drain` parking locks had widened it.
+- **Guard.** Two marks on the thread, both honoured by `kill_protected`, so the scans leave the thread parked:
+  - `Thread::park_owns_state`, set by a waiter around its `ParkMutex` park.
+  - `Thread::park_holds`, a count of open `sched::ParkHold`s. Every `ParkMutexGuard` carries one, opened before
+    the acquire and closed after the unlock. The virtio-blk submitter opens one around its gate.
+  The kill is not lost: the thread finishes what it holds the lock for, releases, and exits at its syscall
+  boundary, which reads `force_killed` (OT-93). `terminate` counts it as located (`park_deferred_count`). The same
+  shape as CP-65 and CP-66.
+- **What the guard costs, and what the system does then.** A holder is unkillable until it releases. If the device
+  never completes its request, nothing ends this wait:
+  - the common block interface (`BlockRequest`, `BlockDevice`) has no deadline and no cancellation, and
+    virtio-blk's completion wait parks with no deadline;
+  - AHCI and NVMe **do** bound their own command waits (`COMMAND_TIMEOUT_SPINS`; an exhausted wait returns
+    `BlockError::Io`). That bounds a wait in those drivers. It is not a way to cancel a request another driver has
+    in flight, and a scheduler-side wake of the parked virtio submitter would not show that the device has stopped
+    using the request's DMA buffers.
+  So a completion timeout with a real cancellation, in the common interface and in virtio-blk, is the open thread;
+  it is the actual fix. Until then, in that state:
+  - the holder stays parked and is **not** reaped (reaping it would strand the lock for good, the bug this entry is
+    about);
+  - the killed process stays unfinished (its waiters do not complete) and the lock stays held, so later callers of
+    that lock or device wait behind it;
+  - everything that does not need that lock or device keeps running;
+  - **it is reported, with a stated limit.** `check_stalled_kills`, run from the BSP's `reap`, times **one park**:
+    the clock starts when it (or `terminate`, `mark_park_deferred`) first sees the thread parked with its kill
+    deferred, and is cleared when the thread is woken. The time is read with the scheduler lock that holds the
+    park already taken, never before it, so a park is never stamped with a time from before it began. A park that
+    outlasts `sched::STALLED_KILL_TICKS` (1000) is owed a report: the pid, the thread, how long since it was woken,
+    how many holds it has open and the name of the last. A killed holder that waits for many requests which each
+    complete is never reported.
+  - **What the limit promises, exactly.** At most four reports per bound, over all threads. A thread that *stays*
+    stalled is reported: each scan starts just after the last thread reported, so threads ahead of it in the
+    tables cannot take every report. A stalled park that *ends* while the limit held its report back gets no
+    line; it is counted, and the next report prints the count ("N stalled park(s) ended without one"). So not
+    every stalled park has a line, and every one without a line is in a printed number. A thread that is woken
+    and stalls again in a later park is owed a report again: that is a new fact. A killed thread that is only
+    *waiting* for a parking lock behind a stalled holder is treated the same way, since its hold is open too; the
+    message says "held or being waited for".
+  - The decisions are pure functions (`sched/stalled_kill_logic.rs`) with host tests
+    (`tools/stalled-kill-logic-tests`): the park clock, the read-under-the-lock interleaving, the limit, the
+    cursor with its control, and the suppressed count.
+- **Not covered.** AHCI, NVMe and USB mass storage were not read for a guard held across their completion waits.
+  A thread parked for one of them under `entries` or `drain` is covered by the lock's own hold.
+- **Discriminator.** `phase3_virtio_blk_abandoned_io_no_leak`, two legs. Fix leg: a thread holding a parking lock
+  and the I/O gate is killed while it waits for a withheld completion; the scan leaves it
+  (`park_deferred_count == 1`, no zombie); once completions flow it finishes and ends, and a second thread takes
+  the same lock and completes its own device request. Stall leg: the same kill with completions withheld past a
+  shortened bound; exactly one stalled-kill report appears, the holder is still parked and unreaped, an unrelated
+  thread runs to its end meanwhile, and the holder ends once completions flow. Progress leg: the killed holder
+  makes eight writes under one hold, each completion withheld for half the bound, four bounds in all; no report.
+  Two-stalls leg: two writes under one hold, each withheld past the bound; two reports. With the reset on wake
+  removed, the progress leg fails (`progress_reported`). Control leg (`PARK_HOLDER_KILL_CONTROL`, a run-time switch
+  in test builds): the holder is reaped as before, the scenario's original checks hold (late completion wakes
+  nobody, DMA returned), and the second thread never gets the lock. With the switch on from boot the scenario
+  fails with `reason=virtio_blk_holder_kill_reaped_a_holder`. `phase3_neofs_entries_park` still checks a parked
+  `entries` waiter is kill-protected. Open: a scenario that kills a user process parked in a NeoFS read (the
+  holder mark is the same code, reached through `entries`).
+- **Context check that goes with it.** `ParkMutex`'s slow path asserts, in debug and test builds, that interrupts
+  are on and no ordered spinning lock is held. Relay 688 found two callers that broke the rule unseen: a test
+  helper that drained under the `metadata` spin lock (F1), and `SYS_INSTALL_RUN`, which ran the whole install with
+  interrupts off (F2). Unordered spinning locks are not tracked, so F1's exact shape would still pass the assert.
+- **Source.** OT-101's design read of the kill path (`scheduler.rs` `kill_protected`, `process.rs` kill scans);
+  Jarvis's review, `Plans/RETURN-2026-12-07-pr115-review-jarvis.md`.
 
 ### CP-116 — A driver that starts its service thread from its boot probe, before the scheduler exists
 

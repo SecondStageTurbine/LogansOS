@@ -799,6 +799,13 @@ impl VirtioBlkDevice {
         // `virtio_blk_io_gate_contention` scenario reds gate-off, greens gate-on).
         // It is TEST-ONLY (a compile_error! below forbids it in a release build):
         // its disabled state is a KNOWN hang, never a safe runtime fallback.
+        // OT-101 F3 (CP-114): the gate's owner parks for the completion with
+        // the guard on its stack. A force-kill that reaped it there would
+        // never drop the guard, and every later submitter would yield at the
+        // gate for good. The hold defers the kill until the request is done
+        // and the gate released; declared first, so it closes last.
+        #[cfg(not(feature = "virtio-blk-io-gate-off"))]
+        let _kill_deferred = sched::ParkHold::enter("the virtio-blk I/O gate");
         #[cfg(not(feature = "virtio-blk-io-gate-off"))]
         let _io_gate = crate::arch::x86_64::with_interrupts_enabled(|| {
             loop {

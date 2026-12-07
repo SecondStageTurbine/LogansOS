@@ -1258,8 +1258,13 @@ const SCENARIO: &str = "usb_persist_second_stick";
 const SCENARIO: &str = "usb_persist_two_sticks";
 #[cfg(feature = "neo-test-usb-persist-flip-user")]
 const SCENARIO: &str = "usb_persist_flip_race_user";
-#[cfg(feature = "neo-test-usb-persist-flip-failure")]
+#[cfg(all(
+    feature = "neo-test-usb-persist-flip-failure",
+    not(feature = "neo-test-usb-persist-flip-throttle")
+))]
 const SCENARIO: &str = "usb_persist_flip_race_failure";
+#[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+const SCENARIO: &str = "usb_persist_flip_race_throttle";
 #[cfg(feature = "neo-test-usb-enumerate")]
 const SCENARIO: &str = "usb_enumerate";
 #[cfg(feature = "neo-test-usb-storm")]
@@ -1574,6 +1579,8 @@ const SCENARIO: &str = "neofs_file_replace";
 const SCENARIO: &str = "neofs_dir_ops";
 #[cfg(feature = "neo-test-neofs-dir-ops-arthur")]
 const SCENARIO: &str = "neofs_dir_ops_arthur";
+#[cfg(feature = "neo-test-phase3-neofs-entries-park")]
+const SCENARIO: &str = "phase3_neofs_entries_park";
 #[cfg(feature = "neo-test-neofs-read-recheck")]
 const SCENARIO: &str = "neofs_read_recheck";
 #[cfg(feature = "neo-test-neofs-truncate")]
@@ -1889,6 +1896,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-neofs-grow-write",
     feature = "neo-test-neofs-file-replace",
     feature = "neo-test-neofs-dir-ops",
+    feature = "neo-test-phase3-neofs-entries-park",
     feature = "neo-test-neofs-read-recheck",
     feature = "neo-test-neofs-truncate",
     // Rule-4 consolidation: the nine per-slice atrium entries collapse to the
@@ -6585,6 +6593,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-neofs-dir-ops")]
     run_neofs_dir_ops();
+
+    #[cfg(feature = "neo-test-phase3-neofs-entries-park")]
+    run_phase3_neofs_entries_park();
 
     #[cfg(feature = "neo-test-neofs-read-recheck")]
     run_neofs_read_recheck();
@@ -18351,6 +18362,10 @@ fn run_usb_persist() -> ! {
     feature = "neo-test-usb-persist-flip-failure"
 ))]
 fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>, failure: bool) {
+    /// NeoFS's dirty-throttle threshold with `neofs-cache-evict`
+    /// (`cache.rs`, `DIRTY_THROTTLE_BLOCKS`); the serial line prints both.
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    const FLIP_THROTTLE_BLOCKS: u64 = 128;
     use crate::drivers::block::partition::flip_race as device;
     use crate::fs::neofs::admission_hold as hold;
     use crate::sched::kthread::{KthreadExitState, KthreadJoinResult};
@@ -18370,6 +18385,57 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
             .is_err()
         {
             fail("reason=usb_persist_flip_trigger");
+        }
+        // `usb_persist_flip_race_throttle`: fill the cache past the dirty
+        // threshold while the volume is still healthy, so the writers held
+        // below throttle when they go on, after the flip. Each mutation
+        // throttles on the blocks dirty before it, so the write that crosses
+        // the threshold is the last one here.
+        #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+        {
+            // One block per write, as the cache scenarios write their
+            // pattern files; stop at the first write that reaches the
+            // threshold, so no later mutation here drains it away.
+            let block = [0x44u8; 4096];
+            let (mut file, mut writes) = (0u32, 0u32);
+            'fill: while f.debug_cache_stats().dirty_blocks < FLIP_THROTTLE_BLOCKS {
+                if file >= 40 {
+                    fail("reason=usb_persist_flip_never_over_throttle");
+                }
+                let name = alloc::format!("ballast-{file:02}");
+                let inode = match f.create_regular(&name) {
+                    Ok(inode) => inode,
+                    Err(error) => {
+                        serial_println!(
+                            "USB_PERSIST flip-race ballast create file={} error={:?}",
+                            file,
+                            error
+                        );
+                        fail("reason=usb_persist_flip_ballast");
+                    }
+                };
+                for index in 0..8usize {
+                    if let Err(error) = inode.write_at(index * 4096, &block) {
+                        serial_println!(
+                            "USB_PERSIST flip-race ballast write file={} block={} error={:?}",
+                            file,
+                            index,
+                            error
+                        );
+                        fail("reason=usb_persist_flip_ballast");
+                    }
+                    writes += 1;
+                    if f.debug_cache_stats().dirty_blocks >= FLIP_THROTTLE_BLOCKS {
+                        break 'fill;
+                    }
+                }
+                file += 1;
+            }
+            serial_println!(
+                "USB_PERSIST flip-race ballast writes={} dirty={}",
+                writes,
+                f.debug_cache_stats().dirty_blocks
+            );
         }
     }
     hold::RELEASE.store(false, SeqCst);
@@ -18426,6 +18492,11 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
         fail("reason=usb_persist_flip_still_writable");
     }
     let at_flip = device::SUBMITTED.load(SeqCst);
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    let (dirty_at_flip, throttles_at_flip) = (
+        f.debug_cache_stats().dirty_blocks,
+        crate::fs::neofs::debug_throttle_drains(),
+    );
     hold::RELEASE.store(true, SeqCst);
     for (name, handle) in [("small", small), ("large", large)] {
         if !matches!(
@@ -18451,6 +18522,24 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
         after - at_flip,
         if later_sync.is_ok() { "ok" } else { "refused" }
     );
+    // The throttle leg is only a test if it was armed and a held writer
+    // really started a throttling drain after the flip.
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    {
+        let throttled = crate::fs::neofs::debug_throttle_drains() - throttles_at_flip;
+        serial_println!(
+            "USB_PERSIST flip-race throttle dirty_at_flip={} threshold={} throttle_drains_after_flip={}",
+            dirty_at_flip,
+            FLIP_THROTTLE_BLOCKS,
+            throttled
+        );
+        if dirty_at_flip < FLIP_THROTTLE_BLOCKS {
+            fail("reason=usb_persist_flip_throttle_not_armed");
+        }
+        if throttled == 0 {
+            fail("reason=usb_persist_flip_no_throttle_after_flip");
+        }
+    }
     if after != at_flip {
         fail("reason=usb_persist_flip_write_after_flip");
     }
@@ -34716,42 +34805,152 @@ fn run_phase3_virtio_blk_flush_negotiated_gate() -> ! {
 ))]
 compile_error!("phase3_virtio_blk_abandoned_io_no_leak is QEMU-only: not in a bare-metal build");
 
+// OT-101 F3 (CP-114): the scenario is now the holder-kill discriminator. Its
+// worker holds a parking lock and the device's I/O gate while it waits for a
+// completion the scenario withholds, and is force-killed there.
+//
+// Leg 1 (the fix): the kill leaves the worker parked. Once completions flow
+// it finishes, releases and ends; a second thread then takes the same lock
+// and its own device request completes.
+// Leg 2 (a device that does not complete): the same kill, with completions
+// withheld past the stalled-kill bound. The kernel reports the stalled kill
+// once, naming the thread and what it holds; it does not reap the holder;
+// an unrelated thread keeps running. Then completions flow and the holder
+// ends as in leg 1.
+// Leg 3 (a holder that makes progress): the killed holder makes eight writes
+// under one hold. Each completion is withheld for less than the bound; all
+// eight together take several bounds. No stalled kill is reported: what is
+// timed is one park, and the holder keeps being woken.
+// Leg 4 (two separate stalls): the killed holder makes two writes under one
+// hold, each withheld past the bound. Two reports, one per stalled park.
+// Leg 5 (the control, `PARK_HOLDER_KILL_CONTROL`): the kill reaps the worker
+// raw, as before F3. The checks this scenario always made hold (the late
+// completion wakes nobody, its DMA is returned), and the lock is stranded:
+// the second thread never gets it.
 #[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
-extern "C" fn virtio_blk_abandoned_io_worker() -> ! {
-    match crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5) {
-        Ok(()) => fail("reason=virtio_blk_abandoned_io_resumed_ok"),
-        Err(err) => fail_block_error("virtio_blk_abandoned_io_submit_failed_or_resumed", err),
+mod holder_kill {
+    use crate::sync::ParkMutex;
+    use core::sync::atomic::{AtomicBool, AtomicU32};
+
+    pub static LOCK_FIX: ParkMutex<()> = ParkMutex::new_named((), "the scenario's lock");
+    pub static LOCK_CONTROL: ParkMutex<()> = ParkMutex::new_named((), "the scenario's lock");
+    pub static CONTROL_LEG: AtomicBool = AtomicBool::new(false);
+    /// Set once `terminate` has returned for the worker's process.
+    pub static KILLED: AtomicBool = AtomicBool::new(false);
+    pub static WORKER_RESUMED: AtomicU32 = AtomicU32::new(0);
+    pub static SECOND_STARTED: AtomicU32 = AtomicU32::new(0);
+    pub static SECOND_DONE: AtomicU32 = AtomicU32::new(0);
+    /// How many writes the worker makes under one hold of the lock, and how
+    /// many it has finished (since the leg reset it).
+    pub static WRITES: AtomicU32 = AtomicU32::new(1);
+    pub static WRITES_DONE: AtomicU32 = AtomicU32::new(0);
+    /// The worker may start write `n` once this is above `n`.
+    pub static GO: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// Leg 2's unrelated thread: how far it has counted.
+    pub static BYSTANDER: AtomicU32 = AtomicU32::new(0);
+    pub const BYSTANDER_ROUNDS: u32 = 500;
+
+    pub fn lock() -> &'static ParkMutex<()> {
+        if CONTROL_LEG.load(core::sync::atomic::Ordering::Acquire) {
+            &LOCK_CONTROL
+        } else {
+            &LOCK_FIX
+        }
     }
 }
 
 #[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
-fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
+extern "C" fn virtio_blk_abandoned_io_worker() -> ! {
+    // One hold of the lock across every write: the holder is woken between
+    // writes but its hold count never reaches zero.
+    let result = {
+        let _held = holder_kill::lock().lock();
+        let mut result = Ok(());
+        for write in 0..holder_kill::WRITES.load(Ordering::Acquire) {
+            // The scenario lets each write start, so it can withhold that
+            // write's completion first. The holder runs while it waits here:
+            // it is not parked.
+            while holder_kill::GO.load(Ordering::Acquire) <= write {
+                crate::sched::yield_now();
+            }
+            result = crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5);
+            if result.is_err() {
+                break;
+            }
+            holder_kill::WRITES_DONE.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    };
+    holder_kill::WORKER_RESUMED.fetch_add(1, Ordering::AcqRel);
+    // A user thread reads the kill at its syscall return. This thread has no
+    // syscall frame, so it reads the scenario's flag here, after its guards
+    // have dropped.
+    if holder_kill::KILLED.load(Ordering::Acquire) {
+        if let Err(err) = result {
+            fail_block_error("virtio_blk_holder_kill_write_failed", err);
+        }
+        crate::sched::exit();
+    }
+    fail("reason=virtio_blk_abandoned_io_resumed_unkilled");
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+extern "C" fn virtio_blk_holder_kill_second() -> ! {
+    holder_kill::SECOND_STARTED.fetch_add(1, Ordering::AcqRel);
+    {
+        let _held = holder_kill::lock().lock();
+        if let Err(err) = crate::drivers::block::virtio_blk::debug_submit_abandoned_write(3, 0x3c) {
+            fail_block_error("virtio_blk_holder_kill_second_write_failed", err);
+        }
+    }
+    holder_kill::SECOND_DONE.fetch_add(1, Ordering::AcqRel);
+    crate::sched::exit();
+}
+
+/// Leg 2: a thread that touches neither the lock nor the device.
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+extern "C" fn virtio_blk_holder_kill_bystander() -> ! {
+    for _ in 0..holder_kill::BYSTANDER_ROUNDS {
+        holder_kill::BYSTANDER.fetch_add(1, Ordering::AcqRel);
+        crate::sched::yield_now();
+    }
+    crate::sched::exit();
+}
+
+/// Yield and reap until `ticks` timer ticks have passed.
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_pass_ticks(ticks: u64) {
+    let ticks_now = || crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    let until = ticks_now() + ticks;
+    for _ in 0..50_000_000u64 {
+        if ticks_now() >= until {
+            return;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    fail("reason=virtio_blk_holder_kill_ticks_do_not_advance");
+}
+
+/// Start a process whose one thread takes the leg's lock, submits a write and
+/// parks for its withheld completion. Returns its pid.
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_park_worker(name: &'static str) -> crate::sched::process::ProcessId {
     use crate::sched::process::{self, Process};
 
-    let (probe, _device) = require_phase3_virtio_blk_ready();
-    // The abandoned write asks the write guard (Janus F3). Its first
-    // judgement reads the disk, so it is made here, before completions are
-    // held; the scratch disk must arm the target.
-    if !crate::drivers::block::virtio_blk::debug_abandoned_write_armed(2) {
-        fail("reason=virtio_blk_abandoned_io_target_not_armed");
-    }
+    holder_kill::KILLED.store(false, Ordering::Release);
     crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
-    let live_before = crate::drivers::block::dma::debug_live_buffers();
-    let completions_before = crate::drivers::block::virtio_blk::debug_completion_count();
-
     let pmap = crate::mm::pmap::Pmap::new()
         .unwrap_or_else(|_| fail("reason=virtio_blk_abandon_pmap_new_failed"));
-    let proc = process::register(Process::new_user("virtio-blk-abandon", pmap));
+    let proc = process::register(Process::new_user(name, pmap));
     let pid = proc.pid;
     drop(proc);
-
     let worker = crate::sched::thread::Thread::new_kernel_for_process_test(
-        "virtio-blk-abandon",
+        name,
         pid,
         virtio_blk_abandoned_io_worker,
     );
     crate::sched::scheduler::push_ready(worker);
-
     for _ in 0..100_000 {
         if crate::drivers::block::virtio_blk::debug_in_flight_waiting() {
             break;
@@ -34762,56 +34961,375 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
     if !crate::drivers::block::virtio_blk::debug_in_flight_waiting() {
         fail("reason=virtio_blk_abandoned_io_not_waiting");
     }
-    let in_flight_dma = crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers();
+    pid
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_reap_all(reason: &str) {
+    for _ in 0..100_000 {
+        crate::sched::reap();
+        if crate::sched::scheduler::debug_total_zombies() == 0 {
+            return;
+        }
+        crate::sched::yield_now();
+    }
+    fail(reason);
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
+    use crate::drivers::block::virtio_blk;
+    use crate::sched::process;
+    use crate::sched::scheduler;
+
+    let (probe, _device) = require_phase3_virtio_blk_ready();
+    // The writes ask the write guard (Janus F3). Its first judgement reads
+    // the disk, so it is made here, before completions are held; the scratch
+    // disk must arm both targets.
+    if !virtio_blk::debug_abandoned_write_armed(2) || !virtio_blk::debug_abandoned_write_armed(3) {
+        fail("reason=virtio_blk_abandoned_io_target_not_armed");
+    }
+    let live_before = crate::drivers::block::dma::debug_live_buffers();
+    let unlocated_before = process::kill_unlocated_count();
+
+    // ---- Leg 1: the fix. ----
+    let pid = holder_kill_park_worker("holder-kill-fix");
+    let zombies_before = scheduler::debug_total_zombies();
+    let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
+    if kill_rc != 0 {
+        fail_with_hex("reason=virtio_blk_holder_kill_failed rc", kill_rc as u64);
+    }
+    if scheduler::debug_total_zombies() != zombies_before {
+        fail("reason=virtio_blk_holder_kill_reaped_a_holder");
+    }
+    let deferred = scheduler::park_deferred_count(pid);
+    if deferred != 1 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_not_deferred count",
+            deferred as u64,
+        );
+    }
+    if process::kill_unlocated_count() != unlocated_before {
+        fail("reason=virtio_blk_holder_kill_reported_unlocated");
+    }
+    if !virtio_blk::debug_in_flight_waiting() {
+        fail("reason=virtio_blk_holder_kill_waiter_gone");
+    }
+    // A second thread wants the same lock. It waits behind the killed holder.
+    crate::sched::spawn("holder-kill-second", virtio_blk_holder_kill_second);
+    for _ in 0..2_000 {
+        crate::sched::yield_now();
+    }
+    if holder_kill::SECOND_STARTED.load(Ordering::Acquire) != 1
+        || holder_kill::SECOND_DONE.load(Ordering::Acquire) != 0
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 0
+    {
+        fail("reason=virtio_blk_holder_kill_second_not_waiting");
+    }
+    virtio_blk::debug_set_completion_hold(false);
+    for _ in 0..200_000 {
+        virtio_blk::handle_interrupt();
+        if holder_kill::SECOND_DONE.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 1 {
+        fail("reason=virtio_blk_holder_kill_holder_never_finished");
+    }
+    if holder_kill::SECOND_DONE.load(Ordering::Acquire) != 1 {
+        fail("reason=virtio_blk_holder_kill_lock_stranded");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_zombie_not_reaped");
+    if process::get(pid).is_some() {
+        fail("reason=virtio_blk_holder_kill_process_left_registered");
+    }
+    if scheduler::park_deferred_count(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_still_deferred");
+    }
+    let live_fix = crate::drivers::block::dma::debug_live_buffers();
+    if live_fix != live_before {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=virtio_blk_holder_kill_dma_live_leak before={} after={}",
+            SCENARIO,
+            live_before,
+            live_fix
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!(
+        "HOLDER_KILL fix deferred={} holder_finished=1 second_done=1 live_before={} live_after={}",
+        deferred,
+        live_before,
+        live_fix
+    );
+
+    // ---- Leg 2: the device does not complete. ----
+    const STALL_BOUND_TICKS: u64 = 40;
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(STALL_BOUND_TICKS, Ordering::Release);
+    if scheduler::stalled_kills_reported() != 0 {
+        fail("reason=virtio_blk_holder_kill_stall_reported_early");
+    }
+    let pid = holder_kill_park_worker("holder-kill-stall");
+    let zombies_before = scheduler::debug_total_zombies();
+    let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
+    if kill_rc != 0 {
+        fail_with_hex("reason=virtio_blk_holder_kill_failed rc", kill_rc as u64);
+    }
+    // Before the bound: deferred, and nothing reported.
+    holder_kill_pass_ticks(STALL_BOUND_TICKS / 4);
+    if scheduler::stalled_kills_reported() != 0 {
+        fail("reason=virtio_blk_holder_kill_stall_reported_before_the_bound");
+    }
+    crate::sched::spawn("holder-kill-bystander", virtio_blk_holder_kill_bystander);
+    // Past the bound, three times over: reported once, and only once.
+    holder_kill_pass_ticks(STALL_BOUND_TICKS * 3);
+    let reports = scheduler::stalled_kills_reported();
+    if reports != 1 {
+        fail_with_hex("reason=virtio_blk_holder_kill_stall_reports count", reports);
+    }
+    // The holder is still there, unreaped, and still waiting.
+    if scheduler::debug_total_zombies() != zombies_before
+        || scheduler::park_deferred_count(pid) != 1
+        || !virtio_blk::debug_in_flight_waiting()
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 1
+    {
+        fail("reason=virtio_blk_holder_kill_stalled_holder_gone");
+    }
+    // Everything else kept running.
+    for _ in 0..200_000 {
+        if holder_kill::BYSTANDER.load(Ordering::Acquire) == holder_kill::BYSTANDER_ROUNDS {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    let bystander = holder_kill::BYSTANDER.load(Ordering::Acquire);
+    if bystander != holder_kill::BYSTANDER_ROUNDS {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_bystander_stopped at",
+            u64::from(bystander),
+        );
+    }
+    // The device recovers: the holder finishes and ends, as in leg 1.
+    virtio_blk::debug_set_completion_hold(false);
+    for _ in 0..200_000 {
+        virtio_blk::handle_interrupt();
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 2 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 2 {
+        fail("reason=virtio_blk_holder_kill_stalled_holder_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_stall_zombie_not_reaped");
+    if scheduler::park_deferred_count(pid) != 0 || scheduler::stalled_kills_reported() != 1 {
+        fail("reason=virtio_blk_holder_kill_stall_not_cleared");
+    }
+    if crate::drivers::block::dma::debug_live_buffers() != live_before {
+        fail("reason=virtio_blk_holder_kill_stall_dma_live_leak");
+    }
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(0, Ordering::Release);
+    serial_println!(
+        "HOLDER_KILL stall bound_ticks={} reports=1 holder_reaped=0 bystander={} then_finished=1",
+        STALL_BOUND_TICKS,
+        bystander
+    );
+
+    // ---- Leg 3: a killed holder that keeps making progress. ----
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(STALL_BOUND_TICKS, Ordering::Release);
+    const PROGRESS_WRITES: u32 = 8;
+    holder_kill::WRITES.store(PROGRESS_WRITES, Ordering::Release);
+    holder_kill::WRITES_DONE.store(0, Ordering::Release);
+    holder_kill::GO.store(1, Ordering::Release);
+    let pid = holder_kill_park_worker("holder-kill-progress");
+    if process::terminate(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_progress_kill_failed");
+    }
+    holder_kill::KILLED.store(true, Ordering::Release);
+    let mut waited_parks = 0u32;
+    for write in 0..PROGRESS_WRITES {
+        // Withhold, then let this write start, and wait for it to park.
+        virtio_blk::debug_set_completion_hold(true);
+        holder_kill::GO.store(write + 1, Ordering::Release);
+        for _ in 0..200_000 {
+            if virtio_blk::debug_in_flight_waiting() {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if !virtio_blk::debug_in_flight_waiting() {
+            fail("reason=virtio_blk_holder_kill_progress_not_waiting");
+        }
+        // Let this park age, for less than the bound, then complete it.
+        holder_kill_pass_ticks(STALL_BOUND_TICKS / 2);
+        waited_parks += 1;
+        virtio_blk::debug_set_completion_hold(false);
+        for _ in 0..200_000 {
+            virtio_blk::handle_interrupt();
+            if holder_kill::WRITES_DONE.load(Ordering::Acquire) > write {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if holder_kill::WRITES_DONE.load(Ordering::Acquire) != write + 1 {
+            fail("reason=virtio_blk_holder_kill_progress_write_stuck");
+        }
+    }
+    virtio_blk::debug_set_completion_hold(false);
+    // The parks together outlasted the bound; no single one did.
+    if u64::from(waited_parks) * (STALL_BOUND_TICKS / 2) < STALL_BOUND_TICKS * 2 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_progress_too_short parks",
+            u64::from(waited_parks),
+        );
+    }
+    let reports = scheduler::stalled_kills_reported();
+    if reports != 1 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_progress_reported count",
+            reports,
+        );
+    }
+    for _ in 0..200_000 {
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 3 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 3 {
+        fail("reason=virtio_blk_holder_kill_progress_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_progress_zombie_not_reaped");
+    serial_println!(
+        "HOLDER_KILL progress writes={} aged_parks={} each_ticks={} bound_ticks={} new_reports=0",
+        PROGRESS_WRITES,
+        waited_parks,
+        STALL_BOUND_TICKS / 2,
+        STALL_BOUND_TICKS
+    );
+
+    // ---- Leg 4: two separate stalls of one holder, under one hold. ----
+    holder_kill::WRITES.store(2, Ordering::Release);
+    holder_kill::WRITES_DONE.store(0, Ordering::Release);
+    holder_kill::GO.store(1, Ordering::Release);
+    let pid = holder_kill_park_worker("holder-kill-two-stalls");
+    if process::terminate(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_two_stalls_kill_failed");
+    }
+    holder_kill::KILLED.store(true, Ordering::Release);
+    for stall in 1..=2u32 {
+        if !virtio_blk::debug_in_flight_waiting() {
+            fail("reason=virtio_blk_holder_kill_two_stalls_not_waiting");
+        }
+        // Past the bound, three times over: this park is reported once.
+        holder_kill_pass_ticks(STALL_BOUND_TICKS * 3);
+        let reports = scheduler::stalled_kills_reported();
+        if reports != 1 + u64::from(stall) {
+            fail_with_hex(
+                "reason=virtio_blk_holder_kill_two_stalls_reports count",
+                reports,
+            );
+        }
+        // Complete this request with the next one's completion withheld.
+        virtio_blk::debug_set_completion_hold(false);
+        for _ in 0..200_000 {
+            virtio_blk::handle_interrupt();
+            if holder_kill::WRITES_DONE.load(Ordering::Acquire) >= stall {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if holder_kill::WRITES_DONE.load(Ordering::Acquire) < stall {
+            fail("reason=virtio_blk_holder_kill_two_stalls_write_stuck");
+        }
+        if stall == 1 {
+            virtio_blk::debug_set_completion_hold(true);
+            holder_kill::GO.store(2, Ordering::Release);
+            for _ in 0..200_000 {
+                if virtio_blk::debug_in_flight_waiting() {
+                    break;
+                }
+                crate::sched::yield_now();
+                crate::sched::reap();
+            }
+        }
+    }
+    for _ in 0..200_000 {
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 4 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 4 {
+        fail("reason=virtio_blk_holder_kill_two_stalls_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_two_stalls_zombie_not_reaped");
+    if crate::drivers::block::dma::debug_live_buffers() != live_before {
+        fail("reason=virtio_blk_holder_kill_two_stalls_dma_live_leak");
+    }
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(0, Ordering::Release);
+    holder_kill::WRITES.store(1, Ordering::Release);
+    holder_kill::GO.store(u32::MAX, Ordering::Release);
+    serial_println!("HOLDER_KILL two_stalls reports=2 one_hold=1");
+
+    // ---- Leg 5: the control (holders unprotected, as before F3). ----
+    holder_kill::CONTROL_LEG.store(true, Ordering::Release);
+    scheduler::PARK_HOLDER_KILL_CONTROL.store(true, Ordering::Release);
+    let completions_before = virtio_blk::debug_completion_count();
+    let pid = holder_kill_park_worker("holder-kill-control");
+    let in_flight_dma = virtio_blk::debug_in_flight_dma_buffers();
     if in_flight_dma == 0 {
         fail("reason=virtio_blk_abandoned_io_no_dma_retained");
     }
 
-    let zombies_before = crate::sched::scheduler::debug_total_zombies();
+    let zombies_before = scheduler::debug_total_zombies();
     let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
     if kill_rc != 0 {
         fail_with_hex(
             "reason=virtio_blk_abandoned_io_kill_failed rc",
             kill_rc as u64,
         );
     }
-    if crate::sched::scheduler::debug_total_zombies() <= zombies_before {
+    if scheduler::debug_total_zombies() <= zombies_before {
         fail("reason=virtio_blk_abandoned_io_not_zombified");
     }
 
-    crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+    virtio_blk::debug_set_completion_hold(false);
     for _ in 0..100_000 {
-        crate::drivers::block::virtio_blk::handle_interrupt();
-        if crate::drivers::block::virtio_blk::debug_completion_count() > completions_before
-            && crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers() == 0
+        virtio_blk::handle_interrupt();
+        if virtio_blk::debug_completion_count() > completions_before
+            && virtio_blk::debug_in_flight_dma_buffers() == 0
         {
             break;
         }
         crate::sched::yield_now();
         crate::sched::reap();
     }
-    if crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers() != 0 {
+    if virtio_blk::debug_in_flight_dma_buffers() != 0 {
         fail("reason=virtio_blk_abandoned_io_dma_not_drained");
     }
 
-    let late_wake = crate::drivers::block::virtio_blk::debug_last_wake_result();
-    if !crate::drivers::block::virtio_blk::debug_wake_result_gone_or_stale(late_wake) {
+    let late_wake = virtio_blk::debug_last_wake_result();
+    if !virtio_blk::debug_wake_result_gone_or_stale(late_wake) {
         fail_with_hex(
             "reason=virtio_blk_abandoned_io_late_wake_resurrected result",
             late_wake as u64,
         );
     }
 
-    for _ in 0..100_000 {
-        crate::sched::reap();
-        if crate::sched::scheduler::debug_total_zombies() == 0 {
-            break;
-        }
-        crate::sched::yield_now();
-    }
-    if crate::sched::scheduler::debug_total_zombies() != 0 {
-        fail("reason=virtio_blk_abandoned_io_zombie_not_reaped");
-    }
+    holder_kill_reap_all("reason=virtio_blk_abandoned_io_zombie_not_reaped");
     if process::get(pid).is_some() {
         fail("reason=virtio_blk_abandoned_io_process_left_registered");
     }
@@ -34827,6 +35345,21 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         debug_exit(EXIT_FAILURE);
     }
 
+    // The reaped holder's guard never dropped: nobody can take its lock.
+    crate::sched::spawn("holder-kill-second", virtio_blk_holder_kill_second);
+    for _ in 0..50_000 {
+        crate::sched::yield_now();
+    }
+    if holder_kill::SECOND_STARTED.load(Ordering::Acquire) != 2 {
+        fail("reason=virtio_blk_holder_kill_control_second_not_started");
+    }
+    if holder_kill::SECOND_DONE.load(Ordering::Acquire) != 1
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 4
+    {
+        fail("reason=virtio_blk_holder_kill_control_did_not_strand");
+    }
+    serial_println!("HOLDER_KILL control reaped_holder=1 lock_stranded=1");
+
     serial_println!(
         "NEO_TEST/1 event=PASS name={} bdf=0x{:06x} retained_dma={} live_before={} live_after={} late_wake={} completions_delta={} F_FLUSH_offered={} F_FLUSH_negotiated=true F_CONFIG_WCE_negotiated=false",
         SCENARIO,
@@ -34835,7 +35368,7 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         live_before,
         live_after,
         late_wake,
-        crate::drivers::block::virtio_blk::debug_completion_count() - completions_before,
+        virtio_blk::debug_completion_count() - completions_before,
         probe.flush_offered
     );
     debug_exit(EXIT_SUCCESS);
@@ -35794,6 +36327,255 @@ fn run_neofs_file_replace() -> ! {
 ///   superblocks.
 ///
 /// Boot 2: the tree is the one before the cut rename, and mounts.
+/// OT-101: the NeoFS namespace lock (`entries`) parks its waiters, and dirty
+/// throttling drains without it.
+///
+/// - **The held read.** A kthread creates `/neofs/p/hN.txt` on a cold cache:
+///   `create_regular` reads `p`'s inode under `entries`, and that device read
+///   is held for `HOLD_TICKS` timer ticks (a slow device). Meanwhile this
+///   thread makes a root folder, which needs `entries`. It parks (the lock's
+///   park count rises, its spin count stays 0); while parked, a force-kill
+///   scan would leave it (`park_owns_state`); and it finishes only after the
+///   held read is released.
+/// - **The fix reverted, at runtime.** The same leg with the lock switched
+///   back to spinning (test builds only): the spin count must rise and no wait
+///   parks. So the counters measure the lock, not the schedule.
+/// - **The held throttle drain.** With the writeback worker held and the cache
+///   over the dirty threshold, a kthread's mkdir throttles: its drain's first
+///   device write is held. Meanwhile a lookup on this thread takes `entries`
+///   and returns before the hold ends, and the drain began with `entries`
+///   free.
+#[cfg(feature = "neo-test-phase3-neofs-entries-park")]
+fn run_phase3_neofs_entries_park() -> ! {
+    use crate::fs::{
+        FileRights, OPEN_CREATE_REGULAR, OPEN_ROOT_TEMPORARY, debug_neofs_hold_next,
+        debug_neofs_hold_state, open_root_temporary,
+    };
+    use crate::sched::kthread::{KthreadExitState, KthreadStopToken, spawn_owned};
+    use alloc::format;
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+    const HOLD_TICKS: u64 = 30;
+    const DIRTY_THROTTLE: u64 = 128;
+    const BLOCKS_PER_FILE: usize = 8;
+    const HOLDING: u8 = 1;
+    const RELEASED: u8 = 2;
+    static HOLDER_OK: AtomicBool = AtomicBool::new(false);
+    static MAIN_TID: AtomicU64 = AtomicU64::new(0);
+    static OBSERVED: AtomicU8 = AtomicU8::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+
+    let tick = || crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    let vfs = |reason: &str, r: Result<(), crate::fs::VfsError>| {
+        if let Err(e) = r {
+            neofs_2c_fail_vfs(reason, e);
+        }
+    };
+    let wait_holding = |reason: &str| {
+        let deadline = tick() + 500;
+        while debug_neofs_hold_state().0 != HOLDING {
+            if tick() > deadline {
+                fail(reason);
+            }
+            crate::sched::yield_now();
+        }
+    };
+
+    let _report = mount_neofs_rw_or_fail();
+    vfs(
+        "reason=entries_park_mkdir_p",
+        crate::fs::debug_neofs_mkdir(None, "p"),
+    );
+
+    // One held-read leg: (parks, spin rounds, held read released before the
+    // second writer finished, kill-protected while parked: 0 unseen, 1 no,
+    // 2 yes).
+    let leg = |n: u32, spin: bool| -> (u64, u64, bool, u8) {
+        vfs(
+            "reason=entries_park_cold_cache",
+            crate::fs::debug_neofs_cold_cache(),
+        );
+        let _ = crate::fs::debug_neofs_entries_waits();
+        crate::fs::debug_neofs_entries_spin_instead(spin);
+        HOLDER_OK.store(false, Ordering::SeqCst);
+        DONE.store(false, Ordering::SeqCst);
+        OBSERVED.store(0, Ordering::SeqCst);
+        MAIN_TID.store(
+            crate::arch::x86_64::per_cpu::current_thread_id(),
+            Ordering::SeqCst,
+        );
+        debug_neofs_hold_next(true, HOLD_TICKS);
+        let holder = spawn_owned("entries-holder", move |_stop: KthreadStopToken| {
+            let path = format!("/neofs/p/h{n}.txt");
+            let rights = FileRights::from_bits(FileRights::READ.bits() | FileRights::WRITE.bits());
+            if open_root_temporary(&path, OPEN_CREATE_REGULAR, rights).is_ok() {
+                HOLDER_OK.store(true, Ordering::SeqCst);
+            }
+            KthreadExitState::Success
+        });
+        wait_holding("reason=entries_park_read_never_held");
+        // Watches for this thread in a token slot, and records whether a
+        // force-kill scan would leave it there.
+        let observer = spawn_owned("park-observer", |_stop: KthreadStopToken| {
+            while !DONE.load(Ordering::SeqCst) {
+                let tid = MAIN_TID.load(Ordering::SeqCst);
+                if let Some(protected) = crate::sched::debug_token_parked_kill_protected(tid) {
+                    let seen = if protected { 2 } else { 1 };
+                    OBSERVED.fetch_max(seen, Ordering::SeqCst);
+                    if !protected {
+                        OBSERVED.store(1, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                crate::sched::yield_now();
+            }
+            KthreadExitState::Success
+        });
+        let name = format!("w{n}");
+        let rc = crate::arch::x86_64::with_interrupts_enabled(|| {
+            crate::fs::debug_neofs_mkdir(None, &name)
+        });
+        let released_first = debug_neofs_hold_state().0 == RELEASED;
+        DONE.store(true, Ordering::SeqCst);
+        let _ = holder.join();
+        let _ = observer.join();
+        let (parks, spins) = crate::fs::debug_neofs_entries_waits();
+        crate::fs::debug_neofs_entries_spin_instead(false);
+        vfs("reason=entries_park_second_writer", rc);
+        if !HOLDER_OK.load(Ordering::SeqCst) {
+            fail("reason=entries_park_holder_create");
+        }
+        vfs(
+            "reason=entries_park_unlink_w",
+            crate::fs::debug_neofs_unlink(None, &name),
+        );
+        vfs(
+            "reason=entries_park_unlink_h",
+            crate::fs::debug_neofs_unlink(Some("p"), &format!("h{n}.txt")),
+        );
+        (
+            parks,
+            spins,
+            released_first,
+            OBSERVED.load(Ordering::SeqCst),
+        )
+    };
+
+    // The fix: the second writer parks, never spins.
+    let (parks, spins, released_first, observed) = leg(0, false);
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} leg=park parks={} spin_rounds={} waited_for_release={} kill_protected={}",
+        SCENARIO,
+        parks,
+        spins,
+        released_first,
+        observed
+    );
+    if parks == 0 {
+        fail("reason=entries_park_second_writer_never_parked");
+    }
+    if spins != 0 {
+        fail_with_hex("reason=entries_park_spun rounds", spins);
+    }
+    if !released_first {
+        fail("reason=entries_park_writer_finished_inside_held_read");
+    }
+    if observed != 2 {
+        fail_with_hex(
+            "reason=entries_park_parked_waiter_not_kill_protected seen",
+            u64::from(observed),
+        );
+    }
+
+    // The fix reverted at runtime: the same leg spins.
+    let (r_parks, r_spins, r_released_first, _) = leg(1, true);
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} leg=spin_control parks={} spin_rounds={} waited_for_release={}",
+        SCENARIO,
+        r_parks,
+        r_spins,
+        r_released_first
+    );
+    if r_spins == 0 {
+        fail("reason=entries_park_control_never_spun");
+    }
+    if r_parks != 0 {
+        fail_with_hex("reason=entries_park_control_parked", r_parks);
+    }
+    if !r_released_first {
+        fail("reason=entries_park_control_writer_finished_inside_held_read");
+    }
+
+    // The held throttle drain.
+    neofs_3d_set_writeback_hold_or_fail(true);
+    let mut file = 0usize;
+    while neofs_3d_cache_stats_or_fail().dirty_blocks < DIRTY_THROTTLE {
+        if file >= 32 {
+            fail("reason=entries_park_never_over_throttle");
+        }
+        neofs_2c_write_pattern_file(
+            &format!("/neofs/t-{file:02}.bin"),
+            BLOCKS_PER_FILE,
+            0x30 + file as u8,
+        );
+        file += 1;
+    }
+    let drains_before = debug_neofs_hold_state().2;
+    HOLDER_OK.store(false, Ordering::SeqCst);
+    debug_neofs_hold_next(false, HOLD_TICKS);
+    let throttler = spawn_owned("throttler", |_stop: KthreadStopToken| {
+        if crate::fs::debug_neofs_mkdir(None, "throttled").is_ok() {
+            HOLDER_OK.store(true, Ordering::SeqCst);
+        }
+        KthreadExitState::Success
+    });
+    wait_holding("reason=entries_park_drain_never_held");
+    let lookup = crate::arch::x86_64::with_interrupts_enabled(|| {
+        open_root_temporary("/neofs/hello.txt", OPEN_ROOT_TEMPORARY, FileRights::READ)
+    });
+    let (gate_after_lookup, entries_held_at_write, drains_after) = debug_neofs_hold_state();
+    let _ = throttler.join();
+    if let Err(e) = lookup {
+        neofs_2c_fail_vfs("reason=entries_park_lookup_during_drain", e);
+    }
+    if !HOLDER_OK.load(Ordering::SeqCst) {
+        fail("reason=entries_park_throttled_mkdir");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} leg=throttle drains={} entries_held_at_drain_write={} lookup_inside_hold={}",
+        SCENARIO,
+        drains_after - drains_before,
+        entries_held_at_write,
+        gate_after_lookup == HOLDING
+    );
+    if drains_after == drains_before {
+        fail("reason=entries_park_mkdir_never_throttled");
+    }
+    if entries_held_at_write {
+        fail("reason=entries_park_throttle_drain_holds_entries");
+    }
+    if gate_after_lookup != HOLDING {
+        fail("reason=entries_park_lookup_waited_for_drain");
+    }
+    neofs_3d_set_writeback_hold_or_fail(false);
+    neofs_3d_wait_clean_or_fail("reason=entries_park_not_clean");
+    for f in 0..file {
+        neofs_2c_verify_pattern_file(
+            &format!("/neofs/t-{f:02}.bin"),
+            BLOCKS_PER_FILE,
+            0x30 + f as u8,
+        );
+    }
+
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} entries=parks:{}+spin_rounds:0+kill_protected spin_control=spin_rounds:{} throttle_drain=entries_free+lookup_inside_hold",
+        SCENARIO,
+        parks,
+        r_spins
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
 #[cfg(feature = "neo-test-neofs-dir-ops")]
 fn run_neofs_dir_ops() -> ! {
     use crate::arch::x86_64::syscall::debug_sys_readdir_kernel_buf_for_test;
@@ -37557,7 +38339,8 @@ fn run_phase3_neofs_mount_rejects_bad_superblock() -> ! {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 const NEOFS_2C_DIRECT_BLOCK_BYTES: usize = 4096;
 
@@ -37853,7 +38636,8 @@ fn neofs_2c_read_literal_or_fail(path: &str, expected: &[u8]) {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 fn neofs_2c_fill_pattern(seed: u8, block_index: usize, buf: &mut [u8]) {
     for (idx, byte) in buf.iter_mut().enumerate() {
@@ -37868,7 +38652,8 @@ fn neofs_2c_fill_pattern(seed: u8, block_index: usize, buf: &mut [u8]) {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 fn neofs_2c_write_pattern_file(path: &str, blocks: usize, seed: u8) {
     let file = neofs_2c_create_or_fail(path);
@@ -37883,7 +38668,8 @@ fn neofs_2c_write_pattern_file(path: &str, blocks: usize, seed: u8) {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 fn neofs_2c_verify_pattern_file(path: &str, blocks: usize, seed: u8) {
     let file = neofs_2c_open_read_or_fail(path);

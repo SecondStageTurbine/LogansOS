@@ -7505,6 +7505,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-101: the failure flip race with dirty throttling on and the cache
+    // past the threshold, so a held writer's throttle drain runs after the
+    // flip; it must write nothing (CP-113).
+    TestScenario {
+        name: "usb_persist_flip_race_throttle",
+        feature: "neo-test-usb-persist-flip-throttle",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // #30: the stick hot-plugged, bound, read, then pulled with a reader
     // running: every read after (and the one in flight) is NoDevice and the
     // block device leaves the registry.
@@ -8910,6 +8920,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // rename EAGAIN with nothing moved, and two make it re-walk and pass.
         name: "neofs_dir_ops_arthur",
         feature: "neo-test-neofs-dir-ops-arthur",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-101: a held cache-miss read under the NeoFS namespace lock; a
+        // second writer parks (and spins with the fix reverted at runtime);
+        // a held throttling drain doesn't hold the lock.
+        name: "phase3_neofs_entries_park",
+        feature: "neo-test-phase3-neofs-entries-park",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -21862,6 +21882,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
         "desktop_files_boot" | "desktop_files_open_with_boot" => Some("normal"),
         "neofs_dir_ops" | "neofs_dir_ops_arthur" => Some("normal"),
+        "phase3_neofs_entries_park" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
         "model_load_cascade" => Some("normal"),
