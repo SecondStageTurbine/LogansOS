@@ -127,6 +127,9 @@ pub enum Unsupported {
     RmrrAboveIdentity,
     /// A unit, scope or RMRR outside segment 0 (§5).
     Segment,
+    /// The boot framebuffer reaches above the identity's 512 GiB (§8.4 V8):
+    /// translation would cut off the iGPU's scanout.
+    FbAboveIdentity,
 }
 
 impl Unsupported {
@@ -140,6 +143,7 @@ impl Unsupported {
             Unsupported::RmrrRange => "rmrr-range",
             Unsupported::RmrrAboveIdentity => "rmrr-above-identity",
             Unsupported::Segment => "segment",
+            Unsupported::FbAboveIdentity => "fb-above-identity",
         }
     }
 }

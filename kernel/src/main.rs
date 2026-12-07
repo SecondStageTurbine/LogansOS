@@ -823,6 +823,13 @@ extern "C" fn _kernel_start() -> ! {
                 .map(|e| (e.base, e.base + e.length))
                 .collect(),
         );
+        if let Some(fb) = FRAMEBUFFER_REQUEST
+            .response()
+            .and_then(|r| r.framebuffers().iter().next())
+        {
+            let start = (fb.address() as u64).wrapping_sub(hhdm_offset);
+            drivers::iommu::set_framebuffer(start, start + fb.pitch * fb.height);
+        }
         drivers::iommu::init();
     }
 
@@ -927,6 +934,9 @@ extern "C" fn _kernel_start() -> ! {
     // DMA drivers have bound.
     #[cfg(feature = "vtd")]
     drivers::iommu::census();
+    // OT-132 §8.2: the run image holds 30 s polling for faults.
+    #[cfg(all(feature = "vtd", feature = "boot-evidence-holds"))]
+    drivers::iommu::fault_hold();
 
     #[cfg(feature = "neo-test")]
     {

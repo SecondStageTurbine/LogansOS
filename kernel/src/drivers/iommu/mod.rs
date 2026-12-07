@@ -81,6 +81,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 static FAULTS_RECORDED: AtomicU64 = AtomicU64::new(0);
 static LAST_FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
 static LAST_FAULT_SID: AtomicU64 = AtomicU64::new(u64::MAX);
+/// OT-132 §8.2: the last fault's reason code and unit, and primary fault
+/// overflows seen.
+static LAST_FAULT_REASON: AtomicU64 = AtomicU64::new(0);
+static LAST_FAULT_UNIT: AtomicU64 = AtomicU64::new(0);
+static FAULT_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
 
 /// A second-level translation domain: the physical address of its page-table
 /// root (PML4 for 4-level, PDPT for 3-level) and its domain id.
@@ -575,12 +580,16 @@ fn process_faults(unit: &Unit) -> u32 {
         FAULTS_RECORDED.fetch_add(1, Ordering::Relaxed);
         LAST_FAULT_ADDR.store(rec.fault_addr, Ordering::Relaxed);
         LAST_FAULT_SID.store(rec.source_id as u64, Ordering::Relaxed);
+        LAST_FAULT_REASON.store(rec.reason as u64, Ordering::Relaxed);
         // RW1C the fault bit to clear the record.
         unit.regs.write64(off + 8, logic::FAULT_RECORD_CLEAR_F);
         handled += 1;
     }
     // Clear the primary fault status bits (RW1C).
     let fsts = unit.regs.read32(regs::REG_FSTS);
+    if fsts & regs::FSTS_PFO != 0 {
+        FAULT_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+    }
     if fsts & (regs::FSTS_PPF | regs::FSTS_PFO) != 0 {
         unit.regs
             .write32(regs::REG_FSTS, fsts & (regs::FSTS_PPF | regs::FSTS_PFO));
@@ -593,6 +602,15 @@ fn process_faults(unit: &Unit) -> u32 {
 /// Usable RAM from the boot memory map, `[start, end)`, for the RMRR
 /// preflight (§5). Set once by `kernel_main` before `init`.
 static USABLE: SwitchMutex<Vec<(u64, u64)>> = SwitchMutex::new(Vec::new());
+
+/// The boot framebuffer's physical `[start, end)`, for the preflight's
+/// scanout check (§8.4 V8). Set once by `kernel_main` before `init`.
+static FRAMEBUFFER: SwitchMutex<Option<(u64, u64)>> = SwitchMutex::new(None);
+
+/// Record where the boot framebuffer is.
+pub fn set_framebuffer(start: u64, end: u64) {
+    *FRAMEBUFFER.lock() = Some((start, end));
+}
 
 /// Record the usable RAM ranges the RMRR preflight checks against.
 pub fn set_usable_memory(ranges: Vec<(u64, u64)>) {
@@ -613,6 +631,25 @@ fn rmrr_preflight() -> Result<(), st::Init> {
     use crate::acpi::dmar_logic::{DMAR_SCOPE_BRIDGE, DMAR_SCOPE_ENDPOINT, DeviceScope};
     use crate::acpi::dmar_scope_logic::{self as sl, Memory, Refusal, RmrrFacts};
 
+    // §8.4 V8: the scanout must stay inside identity, or translation would
+    // blank the screen the run reads.
+    match *FRAMEBUFFER.lock() {
+        Some((start, end)) => {
+            let covered = end <= sl::IDENTITY_END;
+            crate::serial_println!(
+                "[ kernel ] vtd: framebuffer [{:#x},{:#x}) identity-covered={}",
+                start,
+                end,
+                covered
+            );
+            if !covered {
+                return Err(st::Init::Unsupported(st::Unsupported::FbAboveIdentity, 0));
+            }
+        }
+        None => {
+            crate::serial_println!("[ kernel ] vtd: framebuffer unknown (no Limine framebuffer)");
+        }
+    }
     let usable = USABLE.lock().clone();
     let read_bridge = |bus: u8, device: u8, function: u8| {
         crate::acpi::dmar_logic::pci_bridge_secondary_bus(|off| {
@@ -632,6 +669,7 @@ fn rmrr_preflight() -> Result<(), st::Init> {
             .zip(info.rmrr_segments.iter())
             .map(|((((base, limit), scopes), &malformed), &segment)| {
                 let mut usb_only = !malformed;
+                let mut named: Vec<u16> = Vec::new();
                 for o in scopes {
                     if o.entry_type != DMAR_SCOPE_ENDPOINT && o.entry_type != DMAR_SCOPE_BRIDGE {
                         continue;
@@ -641,16 +679,21 @@ fn rmrr_preflight() -> Result<(), st::Init> {
                         start_bus: o.start_bus,
                         path: &o.path,
                     };
-                    usb_only &= o.entry_type == DMAR_SCOPE_ENDPOINT
-                        && crate::acpi::dmar_logic::scope_source_id(&scope, read_bridge)
-                            .is_some_and(is_usb);
+                    let sid = crate::acpi::dmar_logic::scope_source_id(&scope, read_bridge);
+                    if let Some(sid) = sid {
+                        named.push(sid);
+                    }
+                    usb_only &= o.entry_type == DMAR_SCOPE_ENDPOINT && sid.is_some_and(is_usb);
                 }
-                RmrrFacts {
-                    segment,
-                    base: *base,
-                    limit: *limit,
-                    usb_only,
-                }
+                (
+                    RmrrFacts {
+                        segment,
+                        base: *base,
+                        limit: *limit,
+                        usb_only,
+                    },
+                    named,
+                )
             })
             .collect::<Vec<_>>()
     }) else {
@@ -671,16 +714,41 @@ fn rmrr_preflight() -> Result<(), st::Init> {
     if let Some((b, l)) = crate::drivers::graphics_arena::bounds() {
         arenas.push((b, b + l));
     }
-    for (i, r) in facts.iter().enumerate() {
+    for (i, (r, named)) in facts.iter().enumerate() {
         crate::serial_println!(
-            "[ kernel ] vtd: rmrr {} [{:#x},{:#x}] seg={} usb_only={}",
+            "[ kernel ] vtd: rmrr {} [{:#x},{:#x}] seg={} usb_only={} scope={:x?}",
             i,
             r.base,
             r.limit,
             r.segment,
-            r.usb_only
+            r.usb_only,
+            named
         );
+        // §5: a USB RMRR is retired only for controllers that quiesced; it
+        // is never mapped into the fence or blocked domain either way, and
+        // its frames stay reserved. One that failed keeps identity and it.
+        #[cfg(feature = "usb-host")]
+        if r.usb_only {
+            let all_quiesced = named.iter().all(|&sid| {
+                crate::drivers::usb::quiesce::outcome((
+                    (sid >> 8) as u8,
+                    ((sid >> 3) & 0x1f) as u8,
+                    (sid & 7) as u8,
+                ))
+                .is_some_and(|o| o.quiesced())
+            });
+            crate::serial_println!(
+                "[ kernel ] vtd: rmrr {} usb: {}",
+                i,
+                if all_quiesced {
+                    "retired after quiesce"
+                } else {
+                    "kept (a named controller did not quiesce: it stays identity)"
+                }
+            );
+        }
     }
+    let facts: Vec<RmrrFacts> = facts.into_iter().map(|(f, _)| f).collect();
     match sl::preflight(&facts, memory, &arenas) {
         Ok(lines) => {
             for (i, line) in lines.iter().enumerate() {
@@ -1537,10 +1605,43 @@ pub fn poll_faults() -> u32 {
         return 0;
     };
     let mut total = 0u32;
-    for unit in &state.units {
-        total += process_faults(unit);
+    for (i, unit) in state.units.iter().enumerate() {
+        let n = process_faults(unit);
+        if n > 0 {
+            LAST_FAULT_UNIT.store(i as u64, Ordering::Relaxed);
+        }
+        total += n;
     }
     total
+}
+
+/// OT-132 §8.2, the run image's fault hold: poll every 100 ms for 30 s
+/// (process context, no ISR), printing a running line each second and a last
+/// one with the poll count, so an unpolled zero can't pass for a clean hold.
+#[cfg(feature = "boot-evidence-holds")]
+pub fn fault_hold() {
+    const POLLS: u32 = 300;
+    for poll in 1..=POLLS {
+        poll_faults();
+        wait_ms(100);
+        if poll % 10 == 0 || poll == POLLS {
+            let sid = LAST_FAULT_SID.load(Ordering::Relaxed);
+            crate::serial_println!(
+                "[ kernel ] vtd: faults={} overflow={} last sid={} addr={:#x} reason={:#x} unit={} polls={}",
+                FAULTS_RECORDED.load(Ordering::Relaxed),
+                FAULT_OVERFLOWS.load(Ordering::Relaxed),
+                if sid == u64::MAX {
+                    alloc::string::String::from("-")
+                } else {
+                    alloc::format!("{:02x}:{:02x}.{}", sid >> 8, (sid >> 3) & 0x1f, sid & 7)
+                },
+                LAST_FAULT_ADDR.load(Ordering::Relaxed),
+                LAST_FAULT_REASON.load(Ordering::Relaxed),
+                LAST_FAULT_UNIT.load(Ordering::Relaxed),
+                poll
+            );
+        }
+    }
 }
 
 /// OT-90 P3b-2 (K6): each unit's registers and command word, copied before
