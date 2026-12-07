@@ -201,7 +201,7 @@ impl NeoFsBlockCache {
         }
         Self {
             device,
-            drain: ParkMutex::new(()),
+            drain: ParkMutex::new_named((), "the NeoFS drain lock"),
             durable_generation: Arc::new(AtomicU64::new(mounted_generation)),
             #[cfg(feature = "power-clean")]
             shutdown_drained: core::sync::atomic::AtomicBool::new(false),
