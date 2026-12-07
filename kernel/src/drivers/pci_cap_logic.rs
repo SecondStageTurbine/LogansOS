@@ -180,6 +180,17 @@ pub fn write_u16(ports: &mut impl ConfigPorts, offset: u8, value: u16) {
     ports.write16(offset & 0x2, value);
 }
 
+/// PMCSR PME_Status (bit 15): write-one-to-clear (PCI PM 1.2 §3.2.4).
+pub const PMCSR_PME_STATUS: u16 = 1 << 15;
+
+/// The value a PMCSR write sends for `value`: PME_Status written 0. Every
+/// caller writes back what it read with the power state changed, and a 1
+/// read in PME_Status would clear the pending wake it records. Clearing it
+/// on purpose would need its own helper; no caller does.
+pub const fn pmcsr_write_value(value: u16) -> u16 {
+    value & !PMCSR_PME_STATUS
+}
+
 /// MSI Control: MSI Enable (bit 0).
 pub const MSI_ENABLE: u16 = 1 << 0;
 /// MSI-X Control: MSI-X Enable (bit 15) and Function Mask (bit 14).
