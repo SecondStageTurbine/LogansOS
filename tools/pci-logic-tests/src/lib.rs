@@ -742,6 +742,8 @@ mod tests {
         mapped: Option<(u8, u32, u32)>,
         table: Vec<(usize, u32)>,
         writes: usize,
+        /// Every configuration write, in order: (offset, width, value).
+        trace: Vec<(u8, u8, u32)>,
     }
 
     impl Fake {
@@ -752,6 +754,7 @@ mod tests {
                 mapped: None,
                 table: Vec::new(),
                 writes: 0,
+                trace: Vec::new(),
             }
         }
     }
@@ -762,6 +765,7 @@ mod tests {
         }
         fn write16(&mut self, o: u8, v: u16) {
             self.writes += 1;
+            self.trace.push((o, 2, u32::from(v)));
             self.c.set16(o as usize, v);
         }
         fn read32(&self, o: u8) -> u32 {
@@ -769,6 +773,7 @@ mod tests {
         }
         fn write32(&mut self, o: u8, v: u32) {
             self.writes += 1;
+            self.trace.push((o, 4, v));
             self.c.set16(o as usize, v as u16);
             self.c.set16(o as usize + 2, (v >> 16) as u16);
         }
@@ -793,6 +798,8 @@ mod tests {
     /// Each refusal writes only the control word (the silencing), once.
     fn assert_only_silenced(f: &Fake) {
         assert_eq!(f.writes, 1, "one write: the control word");
+        assert_eq!(f.trace.len(), 1);
+        assert_eq!(f.trace[0].1, 2, "a 16-bit write");
         assert!(f.table.is_empty(), "the table is untouched");
     }
 
@@ -852,6 +859,66 @@ mod tests {
         assert_eq!(f.read32(0x58), 0);
         assert_eq!(f.c.read16(0x5c), 0x0041);
         assert_eq!(f.c.read16(0x52), 0x0081);
+        // The exact writes, in the previous code's order (address, upper
+        // address, data, then control), so the move into pci_cap_logic is
+        // pinned, not only read.
+        assert_eq!(
+            f.trace,
+            vec![
+                (0x54, 4, 0xfee0_0000),
+                (0x58, 4, 0),
+                (0x5c, 2, 0x41),
+                (0x52, 2, 0x0081),
+            ]
+        );
+    }
+
+    #[test]
+    fn msi_setup_writes_the_previous_trace_in_every_form() {
+        // The four MSI forms, each against the previous code's sequence:
+        // address at +4; then for 64-bit the upper address at +8 and data at
+        // +12 (mask at +16), else data at +8 (mask at +12); control last.
+        let cases: [(u16, &[(u8, u8, u32)]); 4] = [
+            (
+                0x0000,
+                &[(0x54, 4, 0xfee0_0000), (0x58, 2, 0x41), (0x52, 2, 0x0001)],
+            ),
+            (
+                0x0100,
+                &[
+                    (0x54, 4, 0xfee0_0000),
+                    (0x58, 2, 0x41),
+                    (0x5c, 4, 0),
+                    (0x52, 2, 0x0101),
+                ],
+            ),
+            (
+                0x0080,
+                &[
+                    (0x54, 4, 0xfee0_0000),
+                    (0x58, 4, 0),
+                    (0x5c, 2, 0x41),
+                    (0x52, 2, 0x0081),
+                ],
+            ),
+            (
+                0x0180,
+                &[
+                    (0x54, 4, 0xfee0_0000),
+                    (0x58, 4, 0),
+                    (0x5c, 2, 0x41),
+                    (0x60, 4, 0),
+                    (0x52, 2, 0x0181),
+                ],
+            ),
+        ];
+        for (control, want) in cases {
+            let mut f = Fake::new(Config::chain(&[(0x50, MSI)]));
+            f.c.set16(0x52, control | 0x0030); // MME left at 0b011: cleared
+            assert_eq!(setup_msi(&mut f, 0x50, 0x41, ADDR), Ok(()));
+            assert_eq!(f.trace, want, "control {control:#06x}");
+            assert!(f.table.is_empty());
+        }
     }
 
     /// An MSI-X function at `cap`, enabled and unmasked by firmware, with a
@@ -921,5 +988,7 @@ mod tests {
             vec![(28, 1), (16, 0xfee0_0000), (20, 0), (24, 0x41), (28, 0)]
         );
         assert_eq!(f.c.read16(0x52), 0x8001);
+        // Configuration space: the control word alone, written once, last.
+        assert_eq!(f.trace, vec![(0x52, 2, 0x8001)]);
     }
 }
