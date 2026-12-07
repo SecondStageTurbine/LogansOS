@@ -1611,6 +1611,17 @@ fn run_desktop_session(
                     let _ = surface.destroy();
                     stall::at(b'x');
                 }
+                // Test only (`yield-delay-test`): the Esc is read; the Yield
+                // goes 2 s later.
+                #[cfg(feature = "yield-delay-test")]
+                {
+                    stage_b_log_line(b"DESKTOP arthur yield delayed ms=2000");
+                    let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(0);
+                    let until = now().saturating_add(2_000_000_000);
+                    while now() < until {
+                        libneo::sys_sched_yield();
+                    }
+                }
                 if let Err(code) = surface.yield_focus() {
                     return code;
                 }

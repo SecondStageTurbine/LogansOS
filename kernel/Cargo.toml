@@ -1396,6 +1396,9 @@ neo-test-desktop-terminal-shell-boot = ["neo-test-desktop-pointer", "neo-test-ap
 # A2: launching from the Spine's chips and from Home's `terminal` intent.
 neo-test-desktop-launch-chip-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-launch-home-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
+# Arthur yields after the front moved to the terminal: the resume makes him
+# the front (Super+Tab then goes to the terminal, not to him).
+neo-test-desktop-yield-front-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-terminal-echo-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-terminal-flood-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 # OT-67 E2: the DS-1 session with the editor as a second client

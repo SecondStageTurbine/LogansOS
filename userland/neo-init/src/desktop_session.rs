@@ -3442,6 +3442,15 @@ fn arthur_session_turns(
                     Ok(None) => break 'serve Some(24),
                     Err(code) => return code,
                 };
+                // Arthur's Yield can be read after a turn moved the front to
+                // another client (he read his Esc first). Home's resume gives
+                // the keyboard back to him, so he is made the front here,
+                // after the settle (whose turns can still switch) and before
+                // Home takes the screen.
+                #[cfg(feature = "atrium-apps")]
+                if let Err(code) = apps::arthur_front_at_yield(scene, &mut apps) {
+                    return code;
+                }
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
@@ -3468,6 +3477,13 @@ fn arthur_session_turns(
                     Err(code @ (33 | 36)) => break 'serve Some(code),
                     Err(code) => return code,
                 }
+                // The resume gave Arthur the route; nothing behind Home moves
+                // the front, so it is still his from the Yield.
+                #[cfg(feature = "atrium-apps")]
+                debug_assert!(
+                    apps.front == ARTHUR,
+                    "the front after Home's resume is Arthur"
+                );
                 #[cfg(feature = "desktop-pointer")]
                 {
                     escaped = false;
@@ -6162,6 +6178,29 @@ mod apps {
                 Ok(())
             }
         }
+    }
+
+    /// Arthur yielded to Home while another client was the front: the WM
+    /// switched to it after Arthur read his Esc and before it read his Yield.
+    /// Home's resume gives the keyboard to Arthur, so the front becomes his
+    /// now, without a handoff (Home takes the route next): his window is
+    /// raised (the resume's view shows the set as it stands), the front is
+    /// recorded and the title band names him. The other client stays alive
+    /// behind, unfocused, as after any switch away from it. Otherwise the
+    /// resumed Arthur would take the keys while the WM still treated the
+    /// other client as shown: his commits not presented, the pointer and
+    /// Super+Tab acting for the other client.
+    pub fn arthur_front_at_yield(scene: &mut Scene, apps: &mut Apps) -> Result<(), i32> {
+        if apps.front == ARTHUR {
+            return Ok(());
+        }
+        #[cfg(feature = "atrium-windows")]
+        scene.win_raise(ARTHUR)?;
+        apps.front = ARTHUR;
+        Line::new()
+            .s(b"DESKTOP apps front client=0 via=yield\n")
+            .emit();
+        retitle(scene, apps, ARTHUR)
     }
 
     /// Bring client `index` to the front by the ordered handoff (swap the

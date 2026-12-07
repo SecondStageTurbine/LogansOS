@@ -643,6 +643,8 @@ const SCENARIO: &str = "desktop_terminal_shell_boot";
 const SCENARIO: &str = "desktop_launch_chip_boot";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const SCENARIO: &str = "desktop_launch_home_boot";
+#[cfg(feature = "neo-test-desktop-yield-front-boot")]
+const SCENARIO: &str = "desktop_yield_front_boot";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]
 const SCENARIO: &str = "desktop_terminal_echo_boot";
 #[cfg(feature = "neo-test-desktop-terminal-flood-boot")]
@@ -774,6 +776,9 @@ const DESKTOP_PASS: &str = "desktop_launch_chip_boot=ok view=home clients=arthur
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const DESKTOP_PASS: &str =
     "desktop_launch_home_boot=ok view=home clients=arthur,terminal intent=home_terminal";
+#[cfg(feature = "neo-test-desktop-yield-front-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_yield_front_boot=ok view=home clients=arthur,terminal front=arthur_from_yield";
 #[cfg(feature = "neo-test-desktop-terminal-shell-boot")]
 const DESKTOP_PASS: &str = "desktop_terminal_shell_boot=ok view=home clients=arthur,terminal child=neo-shell stdio=pipes_and_term_page keys=front_client_only terminal_end=with_session";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]

@@ -330,6 +330,7 @@ const DESKTOP_EDITOR_READ_ONLY_REL: &str = "target/neo-test/desktop_editor_read_
 /// numbered captures (`HMP_CAPTURE_0` + n) go.
 const DESKTOP_LAUNCH_CHIP_BOOT_CAPTURE_REL: &str = "target/neo-test/launch_chip_boot.ppm";
 const DESKTOP_LAUNCH_HOME_BOOT_CAPTURE_REL: &str = "target/neo-test/launch_home_boot.ppm";
+const DESKTOP_YIELD_FRONT_BOOT_CAPTURE_REL: &str = "target/neo-test/yield_front_boot.ppm";
 const DESKTOP_LAUNCH_CHIP_CAPTURES_REL: &str = "target/neo-test/launch_chip_boot";
 const DESKTOP_APPS_HANG_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_hang_boot.ppm";
 const DESKTOP_APPS_STALL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_stall_boot.ppm";
@@ -1158,6 +1159,30 @@ const DESKTOP_LAUNCH_HOME_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         &[HMP_PAUSE_1S, b'a', b'g', b'a', b'i', b'n', b'\n'],
     ),
 ];
+/// `desktop_yield_front_boot`: the terminal from Home, Super+Tab back to
+/// Arthur, then Esc. Arthur (`yield-delay-test`) reads it and sends his Yield
+/// 2 s later; Super+Tab in that gap puts the terminal in front before the WM
+/// reads the Yield. Home holds; `zz` resumes Arthur, and his second answer
+/// (`yy`) ends the session. The checks read the Spine: once Arthur is
+/// resumed, the terminal's chip must no longer be lit as the front.
+const DESKTOP_YIELD_FRONT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    step(b"DESKTOP home ready", b"terminal"),
+    step(b"DESKTOP home keystroke ascii=108\n", b"\n"),
+    step(
+        b"DESKTOP apps front client=3 via=launch",
+        &[HMP_PAUSE_1S, HMP_SUPER_TAB],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=sak-tab",
+        &[HMP_PAUSE_1S, 0x1b],
+    ),
+    step(b"DESKTOP arthur yield delayed ms=2000", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP home hold client=arthur", b"zz\n"),
+    step(
+        b"DESKTOP arthur line=zz",
+        &[HMP_PAUSE_1S, HMP_PAUSE_1S, b'y', b'y', b'\n'],
+    ),
+];
 /// OT-88 A1a, per-client faults: the probe app exits 7 after its first key.
 /// The WM ends that client alone and gives the front back to Arthur, whose
 /// next line is exactly `again`.
@@ -1746,7 +1771,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -2008,6 +2033,12 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
         "desktop_launch_home_boot",
         DESKTOP_LAUNCH_HOME_BOOT_HID_STEPS,
         DESKTOP_LAUNCH_HOME_BOOT_CAPTURE_REL,
+        b"again\n",
+    ),
+    desktop(
+        "desktop_yield_front_boot",
+        DESKTOP_YIELD_FRONT_BOOT_HID_STEPS,
+        DESKTOP_YIELD_FRONT_BOOT_CAPTURE_REL,
         b"again\n",
     ),
     // L1a.3: the terminal window.
@@ -5502,6 +5533,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_launch_home_boot",
         feature: "neo-test-desktop-launch-home-boot",
         user_feature: Some("desktop-launch-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Arthur's Yield read after the front moved to the terminal: Home's
+        // resume makes him the front, so Super+Tab then goes to the terminal.
+        name: "desktop_yield_front_boot",
+        feature: "neo-test-desktop-yield-front-boot",
+        user_feature: Some("desktop-yield-front-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10719,7 +10759,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-terminal-shell-boot-test")
         | Some("desktop-terminal-echo-boot-test")
         | Some("desktop-terminal-flood-boot-test")
-        | Some("desktop-launch-boot-test") => {
+        | Some("desktop-launch-boot-test")
+        | Some("desktop-yield-front-boot-test") => {
             vec!["atrium-terminal", "desktop-home-boot-test"]
         }
         // OT-67 E2: Home's WM with the editor in its client table, and the
@@ -10899,6 +10940,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // its test child).
         Some("desktop-terminal-shell-boot-test")
         | Some("desktop-launch-boot-test")
+        | Some("desktop-yield-front-boot-test")
         | Some("desktop-windows-minimise-boot-test") => vec!["terminal-app"],
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
@@ -10997,9 +11039,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("arthur-real-brain-boot-3b") => vec!["arthur-real-brain-boot-3b"],
         Some("arthur-real-brain-boot-qwen35") => vec!["arthur-real-brain-boot-qwen35"],
         // L1a.3: the terminal's shell leaves the echo and the line to it.
-        Some("desktop-terminal-shell-boot-test") | Some("desktop-launch-boot-test") => {
-            vec!["terminal-child"]
-        }
+        Some("desktop-terminal-shell-boot-test")
+        | Some("desktop-launch-boot-test")
+        | Some("desktop-yield-front-boot-test") => vec!["terminal-child"],
         _ => Vec::new(),
     };
     let arthur_features: Vec<&str> = match feature {
@@ -11148,6 +11190,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-home",
             "atrium-terminal",
             "atrium-launcher",
+        ],
+        // And the 2 s between reading his Esc and sending his Yield.
+        Some("desktop-yield-front-boot-test") => vec![
+            "desktop-session-boot-test",
+            "desktop-home",
+            "atrium-terminal",
+            "atrium-launcher",
+            "yield-delay-test",
         ],
         Some("desktop-apps-flood-boot-test") => vec![
             "desktop-session-boot-test",
@@ -25384,6 +25434,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_launch_home_boot" {
         launch_home_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_yield_front_boot" {
+        yield_front_checks(scenario, observed)?;
+    }
     // OT-tick-1 step 1 (relay 381): the scenario is a measurement, so its
     // readings go into the job log whether it passed or not (a cloud seat
     // can't read the run's artifacts).
@@ -28702,6 +28755,56 @@ fn launch_home_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
             "DESKTOP apps client ended client=3 value=0",
         ],
         "A2: Home's `terminal` intent",
+    )
+}
+
+/// Arthur's Yield read after the front moved to the terminal: the WM makes
+/// him the front at the Yield (`via=yield`), so after Home's resume the Spine
+/// shows the terminal in the background. Without that, the WM still took the
+/// terminal for the front while Arthur had the keyboard: its chip stayed lit
+/// as the front, the title band named it, and Super+Tab "switched" to Arthur.
+fn yield_front_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP arthur yield delayed ms=2000",
+            "DESKTOP apps front client=3 via=sak-tab",
+            "DESKTOP arthur yield focus=home held=true",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP home resume client=arthur",
+            "DESKTOP arthur line=zz",
+            "DESKTOP arthur line=yy",
+            "DESKTOP session end client=arthur exit=0",
+        ],
+        "Arthur's Yield after the front moved to the terminal",
+    )?;
+    // What the user sees: once Arthur is resumed, the terminal's chip is no
+    // longer lit as the front.
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=3 via=sak-tab",
+            "DESKTOP arthur yield focus=home held=true",
+            "DESKTOP home resume client=arthur",
+            "DESKTOP apps chip look app=terminal look=background",
+            "DESKTOP session end client=arthur exit=0",
+        ],
+        "after Arthur's resume the terminal's chip is still lit as the front: the WM took the terminal for the front while Arthur had the keyboard",
+    )?;
+    // Why: the front became Arthur's at his Yield, before Home held.
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=3 via=sak-tab",
+            "DESKTOP apps front client=0 via=yield",
+            "DESKTOP home hold client=arthur",
+        ],
+        "the front is made Arthur's at his Yield, before Home holds",
     )
 }
 
