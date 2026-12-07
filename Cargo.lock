@@ -1392,6 +1392,7 @@ dependencies = [
 name = "neo-atrium"
 version = "0.0.1"
 dependencies = [
+ "arthur-view-core",
  "i18n-core",
  "libm",
  "neo-text",

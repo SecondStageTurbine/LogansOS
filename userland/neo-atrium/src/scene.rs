@@ -200,6 +200,9 @@ pub struct BaseScene {
     front: crate::workfield::Surface,
     #[cfg(any(test, feature = "workfield"))]
     workfield_damage: Vec<Rect>,
+    /// OT-127 I2: the trail marks of one turn's Workfield.
+    #[cfg(any(test, feature = "undo-trail"))]
+    trail_marks: Option<(u32, crate::workfield::Marks)>,
 }
 
 /// The title band's name and trust cue when Arthur is in front.
@@ -416,6 +419,8 @@ impl BaseScene {
             front: crate::workfield::Surface::client(0, 0),
             #[cfg(any(test, feature = "workfield"))]
             workfield_damage: Vec::new(),
+            #[cfg(any(test, feature = "undo-trail"))]
+            trail_marks: None,
         })
     }
 
@@ -453,6 +458,25 @@ impl BaseScene {
         self.room.open(wf);
         self.refresh_workfield();
         self.workfield.is_some()
+    }
+
+    /// OT-127 I2: draw turn `turn`'s trail with `marks` (`None`: plain, as
+    /// I0 draws it). The trail's region waits in
+    /// [`Self::take_workfield_damage`] when that turn's Workfield is shown.
+    #[cfg(any(test, feature = "undo-trail"))]
+    pub fn set_trail_marks(&mut self, turn: u32, marks: Option<crate::workfield::Marks>) {
+        let next = marks.map(|m| (turn, m));
+        if next == self.trail_marks {
+            return;
+        }
+        // The shown trail changes if the old marks or the new ones are its.
+        let old_turn = self.trail_marks.as_ref().map(|(t, _)| *t);
+        self.trail_marks = next;
+        if let Some((t, g)) = &self.workfield
+            && (*t == turn || Some(*t) == old_turn)
+        {
+            self.workfield_damage.push(g.trail);
+        }
     }
 
     /// OT-127 I0: the turn's Workfield ends.
@@ -1154,7 +1178,15 @@ impl BaseScene {
         self.paint_labels(dst, stride, focused, r, None);
         #[cfg(any(test, feature = "workfield"))]
         if let (Some(wf), Some(g)) = (self.workfield(), self.workfield_geometry()) {
-            crate::workfield::paint(dst, stride, self.layout.screen, wf, g, r);
+            #[cfg(any(test, feature = "undo-trail"))]
+            let marks = self
+                .trail_marks
+                .as_ref()
+                .filter(|(t, _)| *t == wf.turn)
+                .map(|(_, m)| m);
+            #[cfg(not(any(test, feature = "undo-trail")))]
+            let marks = None;
+            crate::workfield::paint_marked(dst, stride, self.layout.screen, wf, g, r, marks);
         }
     }
 
