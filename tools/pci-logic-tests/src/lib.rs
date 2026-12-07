@@ -734,6 +734,9 @@ mod tests {
 
     // --- Setup refusals (relay 780 item 2) --------------------------------
 
+    /// One recorded configuration write: (offset, width in bytes, value).
+    type Write = (u8, u8, u32);
+
     /// A function for the setup: its configuration space, whether its MSI-X
     /// table BAR maps, and what was mapped and written there.
     struct Fake {
@@ -742,8 +745,8 @@ mod tests {
         mapped: Option<(u8, u32, u32)>,
         table: Vec<(usize, u32)>,
         writes: usize,
-        /// Every configuration write, in order: (offset, width, value).
-        trace: Vec<(u8, u8, u32)>,
+        /// Every configuration write, in order.
+        trace: Vec<Write>,
     }
 
     impl Fake {
@@ -878,7 +881,7 @@ mod tests {
         // The four MSI forms, each against the previous code's sequence:
         // address at +4; then for 64-bit the upper address at +8 and data at
         // +12 (mask at +16), else data at +8 (mask at +12); control last.
-        let cases: [(u16, &[(u8, u8, u32)]); 4] = [
+        let cases: [(u16, &[Write]); 4] = [
             (
                 0x0000,
                 &[(0x54, 4, 0xfee0_0000), (0x58, 2, 0x41), (0x52, 2, 0x0001)],
