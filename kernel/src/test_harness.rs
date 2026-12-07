@@ -1483,6 +1483,8 @@ const SCENARIO: &str = "phase3_neofs_cache_index_crosscheck_noevict";
 const SCENARIO: &str = "phase3_neofs_cache_index_off";
 #[cfg(feature = "neo-test-boot-time")]
 const SCENARIO: &str = "boot_time";
+#[cfg(feature = "neo-test-machine-report")]
+const SCENARIO: &str = "machine_report";
 #[cfg(feature = "neo-test-phase3-neofs-allocator-reuse-guard")]
 const SCENARIO: &str = "phase3_neofs_allocator_reuse_guard";
 #[cfg(feature = "neo-test-phase3-neofs-reboot-persistence-small-file")]
@@ -1846,6 +1848,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
     feature = "neo-test-boot-time",
+    feature = "neo-test-machine-report",
     feature = "neo-test-phase3-neofs-allocator-reuse-guard",
     feature = "neo-test-phase3-neofs-reboot-persistence-small-file",
     feature = "neo-test-phase3-neofs-fsync-noop-write-through",
@@ -6458,6 +6461,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_neofs_cache_evict();
     #[cfg(feature = "neo-test-boot-time")]
     run_boot_time();
+
+    #[cfg(feature = "neo-test-machine-report")]
+    run_machine_report();
 
     #[cfg(feature = "neo-test-phase3-neofs-allocator-reuse-guard")]
     run_phase3_neofs_allocator_reuse_guard();
@@ -38268,6 +38274,88 @@ fn boot_time_copyout_legs(record: &[u8]) -> &'static str {
         debug_exit(EXIT_FAILURE);
     }
     "straddle+hole+unmapped+ro+past-half"
+}
+
+// OT-128 T0b: `SYS_MACHINE_REPORT`. The record's bytes are checked on the
+// host (`tools/machine-report-logic-tests`); here, the syscall's own checks
+// and the measurements' sanity on the gate's QEMU machine. The copy-out goes
+// through `Pmap::write_user_bytes`, whose bad-buffer legs `boot_time` checks.
+#[cfg(feature = "neo-test-machine-report")]
+fn run_machine_report() -> ! {
+    use crate::machine_report_logic::{FEATURES_ALL, MACHINE_REPORT_V1_LEN, decode, encode};
+    let r = crate::machine_report::snapshot();
+    let online = crate::arch::x86_64::smp::reported_cpu_count() as u32;
+    serial_println!(
+        "machine_report features={:#x} ram_usable={} free={} cores={} bandwidth_mbps={} gpu={}",
+        r.features,
+        r.ram_usable_bytes,
+        r.free_bytes,
+        r.cores_online,
+        r.bandwidth_mbps,
+        r.usable_gpu_bytes
+    );
+    if r.ram_usable_bytes == 0 {
+        fail("reason=machine_report_no_ram");
+    }
+    if r.free_bytes == 0 || r.free_bytes > r.ram_usable_bytes {
+        fail("reason=machine_report_free_out_of_range");
+    }
+    if r.cores_online != online || online == 0 {
+        fail("reason=machine_report_cores");
+    }
+    if r.features & !FEATURES_ALL != 0 {
+        fail("reason=machine_report_undefined_feature");
+    }
+    // xtask runs this scenario on `-cpu max`, which has AVX2; the kernel's
+    // XSAVE setup enables its state in XCR0, so it must be reported.
+    if r.features & crate::machine_report_logic::FEATURE_AVX2 == 0 {
+        fail("reason=machine_report_no_avx2_on_cpu_max");
+    }
+    if r.bandwidth_mbps != 0 || r.usable_gpu_bytes != 0 {
+        fail("reason=machine_report_unmeasured_not_zero");
+    }
+    if decode(&encode(&r)) != Some(r) {
+        fail("reason=machine_report_record_roundtrip");
+    }
+    // A second snapshot after an allocation sees less free memory: the field
+    // is measured now, not cached at boot.
+    let frame = crate::mm::with_frame_alloc(|fa| fa.allocate_blocks(8))
+        .unwrap_or_else(|| fail("reason=machine_report_alloc"));
+    let during = crate::machine_report::snapshot().free_bytes;
+    crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(frame, 8));
+    if during >= r.free_bytes {
+        fail("reason=machine_report_free_not_live");
+    }
+    let mut kernel_buf = [0u8; MACHINE_REPORT_V1_LEN];
+    let wrong_len = crate::arch::x86_64::syscall::debug_sys_machine_report_for_test(
+        kernel_buf.as_mut_ptr() as u64,
+        MACHINE_REPORT_V1_LEN - 1,
+    );
+    let kernel_addr = crate::arch::x86_64::syscall::debug_sys_machine_report_for_test(
+        kernel_buf.as_mut_ptr() as u64,
+        MACHINE_REPORT_V1_LEN,
+    );
+    if wrong_len != crate::errno::EINVAL
+        || kernel_addr >= 0
+        || kernel_buf != [0; MACHINE_REPORT_V1_LEN]
+    {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=machine_report_syscall_checks wrong_len={} kernel_addr={}",
+            SCENARIO,
+            wrong_len,
+            kernel_addr
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} machine_report=ok features={:#x} cores={} syscall_wrong_len={} syscall_kernel_addr={} free_live=ok",
+        SCENARIO,
+        r.features,
+        r.cores_online,
+        wrong_len,
+        kernel_addr
+    );
+    debug_exit(EXIT_SUCCESS);
 }
 
 #[cfg(feature = "neo-test-phase3-neofs-allocator-reuse-guard")]

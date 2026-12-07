@@ -67,6 +67,11 @@ pub mod grant_store;
 /// OT-61 C2.1: the `SYS_HANDLE_INFO` record (pure).
 pub mod handle_info;
 pub mod log_escape;
+/// OT-128 T0b: the `SYS_MACHINE_REPORT` record, one source with the
+/// kernel's encoder.
+#[path = "../../../kernel/src/machine_report_logic.rs"]
+#[allow(dead_code)]
+pub mod machine_report_logic;
 /// F0: the `SYS_STAT_AT` reply.
 pub mod stat_at;
 pub mod tz;
@@ -224,6 +229,10 @@ pub const SYS_SPAWN_BUDGETED2: u64 = 0x54;
 /// L7.1: `SYS_BOOT_TIMES(out, 80)` writes the [`boot_time_logic`] record
 /// (`boot-time` kernels; ENOSYS otherwise).
 pub const SYS_BOOT_TIMES: u64 = 0x55;
+/// OT-128 T0b: `SYS_MACHINE_REPORT(out, 40)` writes the
+/// [`machine_report_logic`] record (`machine-report` kernels; ENOSYS
+/// otherwise).
+pub const SYS_MACHINE_REPORT: u64 = 0x56;
 /// C1.2 test-only: `SYS_TEST_TLS(op, out)` — op 0 probes `{cpu, recorded
 /// FS.base, live IA32_FS_BASE}`, op 1 parks the caller, op 2 wakes the parked
 /// thread onto the caller's CPU (`threads_tls` kernels only). Must NOT ship.
@@ -1607,6 +1616,25 @@ pub fn sys_mem_info_v2() -> Result<mem_info::MemInfoV2, i64> {
         return Err(r);
     }
     mem_info::decode_v2(&rec).ok_or(EINVAL)
+}
+
+/// OT-128 T0b: the kernel's machine measurements, for the model tier picker.
+/// A `machine-report` kernel only.
+pub fn sys_machine_report() -> Result<machine_report_logic::MachineReport, i64> {
+    let mut rec = [0u8; machine_report_logic::MACHINE_REPORT_V1_LEN];
+    // SAFETY: `rec` is a writable buffer of exactly the record length.
+    let r = unsafe {
+        raw3(
+            SYS_MACHINE_REPORT,
+            rec.as_mut_ptr() as u64,
+            rec.len() as u64,
+            0,
+        )
+    };
+    if r < 0 {
+        return Err(r);
+    }
+    machine_report_logic::decode(&rec).ok_or(EINVAL)
 }
 
 /// L7.1: the kernel's boot-time record. A `boot-time` kernel only.
