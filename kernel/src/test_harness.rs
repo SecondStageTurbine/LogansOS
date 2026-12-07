@@ -51437,8 +51437,9 @@ fn run_dma_isolation() -> ! {
 ///   should be the verified one.
 ///
 /// QEMU never records FOP (its FNSTENV stores only FCS in that dword), so the
-/// FOP comparisons have no power here; the boot self-test checks FOP on
-/// silicon.
+/// FOP comparisons have no power here (the line says `fop_power=0`); the boot
+/// self-test checks FOP on silicon that records it. Both scrub builds also
+/// require the boot report to have been drawn on the progress console.
 #[cfg(any(
     feature = "neo-test-fpu-pointer-scrub",
     feature = "neo-test-fpu-pointer-scrub-off"
@@ -51604,6 +51605,12 @@ mod fpu_pointer_scrub {
             u8::from(verified)
         );
 
+        // The boot report must have reached the progress console, every
+        // glyph: on the 80E3 the screen is the only place it shows.
+        #[cfg(feature = "neo-test-fpu-pointer-scrub")]
+        if !crate::arch::x86_64::fpu::scrub_report_on_console() {
+            fail("boot_report_not_drawn_on_the_progress_console");
+        }
         let leaked = leaked_fip || leaked_fop || leaked_fdp;
         let clean = !leaked && (seen == (0, 0, 0) || seen == own);
         if main.0 == 0 || main.2 != mark || main.0 == own.0 {
@@ -51620,7 +51627,7 @@ mod fpu_pointer_scrub {
             if verified != clean {
                 fail("self_test_verdict_disagrees_with_the_switch");
             }
-            if !verified && !(leaked_fip && leaked_fdp) {
+            if !(verified || leaked_fip && leaked_fdp) {
                 fail("unverified_but_no_leak_check_has_no_power");
             }
         } else {
@@ -51638,11 +51645,12 @@ mod fpu_pointer_scrub {
             }
         }
         serial_println!(
-            "NEO_TEST/1 event=PASS name={} leaked_fip={} leaked_fop={} leaked_fdp={} scrub={} verified={}",
+            "NEO_TEST/1 event=PASS name={} leaked_fip={} leaked_fop={} leaked_fdp={} fop_power={} scrub={} verified={}",
             SCENARIO,
             u8::from(leaked_fip),
             u8::from(leaked_fop),
             u8::from(leaked_fdp),
+            u8::from(main.1 != own.1),
             scrub,
             u8::from(verified)
         );

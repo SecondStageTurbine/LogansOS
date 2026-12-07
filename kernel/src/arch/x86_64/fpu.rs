@@ -44,18 +44,21 @@ pub static FPU_XSTATE_MASK_HI: AtomicU32 = AtomicU32::new(0);
 pub static FPU_PTR_SCRUB: AtomicU8 = AtomicU8::new(0);
 
 /// The environment the FLDENV scrub loads: every pointer field 0
-/// (`fpu_logic::SCRUB_ENV`).
+/// (`fpu_logic::SCRUB_ENV`). Nothing writes it, but it is a `static mut` so it
+/// lives in writable `.data`: QEMU 10.2's FLDENV asks for write access to its
+/// operand (`helper_fldenv`, `MMU_DATA_STORE`), and a read-only page faults
+/// there. FLDENV only reads it on silicon.
 #[cfg(feature = "fpu-pointer-scrub")]
 #[unsafe(no_mangle)]
-pub static FPU_SCRUB_ENV: [u8; super::fpu_logic::FNSTENV_LEN] = super::fpu_logic::SCRUB_ENV;
+pub static mut FPU_SCRUB_ENV: [u8; super::fpu_logic::FNSTENV_LEN] = super::fpu_logic::SCRUB_ENV;
 
 // On AMD parts without XSaveErPtr a restore leaves the live x87 FIP/FDP/FOP
 // alone unless the image's ES bit is set, so the previous thread's pointers
 // would show through (`fpu_logic`, "the x87 error-pointer leak"). Overwrite
-// them first. FNCLEX drops a pending exception the outgoing thread left, which
-// FLDENV (a waiting instruction) would otherwise raise here. Neither scrub
-// sets a pointer to a kernel address: FNINIT zeroes them and FLDENV loads
-// them, both control instructions. Only the x87 state and RFLAGS change.
+// them first. FNCLEX first drops any exception the outgoing thread left
+// pending, so nothing in the scrub or after it raises one. Neither scrub sets
+// a pointer to a kernel address: FNINIT zeroes them and FLDENV loads them,
+// both control instructions. Only the x87 state and RFLAGS change.
 #[cfg(feature = "fpu-pointer-scrub")]
 macro_rules! restore_pointer_scrub {
     () => {
@@ -540,11 +543,14 @@ pub fn pointer_scrub_decided() -> bool {
     SCRUB_DECIDED.load(Ordering::Acquire)
 }
 
-/// Two words the self-test loads, so the data pointer names one or the other.
+/// The words the self-test loads: A and B (1.0 and 2.0), and THREE (3.0),
+/// which A is divided by so the result is inexact.
 #[cfg(feature = "fpu-pointer-scrub")]
 static SELFTEST_MARK_A: u32 = 0x3f80_0000;
 #[cfg(feature = "fpu-pointer-scrub")]
 static SELFTEST_MARK_B: u32 = 0x4000_0000;
+#[cfg(feature = "fpu-pointer-scrub")]
+static SELFTEST_THREE: u32 = 0x4040_0000;
 
 /// The self-test's save area: 64-byte aligned for XSAVE, and large enough for
 /// any area this kernel enables (the restore half of the test is skipped if it
@@ -576,47 +582,114 @@ fn live_pointers() -> (u32, u16, u32) {
     super::fpu_logic::env_pointers(&env)
 }
 
-/// Load `word` onto a reset x87 stack, so FIP names the FLD and FDP `word`.
+/// FXSAVE64's 512-byte area, 16-byte aligned.
 #[cfg(feature = "fpu-pointer-scrub")]
-fn load_from(word: &u32) {
-    // SAFETY: FNINIT resets the x87 unit, which kernel code never uses; FLD
-    // reads four bytes of `word`.
+#[repr(C, align(16))]
+struct Fxsave64Area([u8; 512]);
+
+/// The full 64-bit FIP, FOP and FDP as ring 3 can read them: unmask every
+/// exception, so a flag already set in FSW makes ES=1 (FLDCW, a control
+/// instruction), and FXSAVE64 then stores the pointers even on an AMD part
+/// without XSaveErPtr; then FNCLEX and the old control word back. It leaves
+/// FSW's flags cleared. Only meaningful when a flag is set (the seed and the
+/// clean image both set PE), and only trusted once validated against the
+/// seed (`wide` in the report).
+#[cfg(feature = "fpu-pointer-scrub")]
+fn wide_pointers() -> (u64, u16, u64) {
+    let mut area = Fxsave64Area([0; 512]);
+    let mut cw = [0u16; 2];
+    // SAFETY: `cw` is two writable words and `area` 512 writable bytes,
+    // 16-byte aligned, as FXSAVE64 requires. FNSTCW/FLDCW/FNCLEX are control
+    // instructions and FXSAVE64 raises no x87 exception, so the unmasked
+    // pending exception is cleared (FNCLEX) before any waiting instruction.
+    unsafe {
+        asm!(
+            "fnstcw word ptr [{cw}]",
+            "mov {t:x}, word ptr [{cw}]",
+            "and {t:x}, 0xffc0",
+            "mov word ptr [{cw} + 2], {t:x}",
+            "fldcw word ptr [{cw} + 2]",
+            "fxsave64 [{a}]",
+            "fnclex",
+            "fldcw word ptr [{cw}]",
+            cw = in(reg) cw.as_mut_ptr(),
+            a = in(reg) area.0.as_mut_ptr(),
+            t = out(reg) _,
+            options(nostack),
+        );
+    }
+    super::fpu_logic::fxsave64_pointers(&area.0)
+}
+
+/// Seed A: FNINIT; FLD [A]; FDIV [THREE]. FIP names the FDIV, FDP names
+/// THREE, FOP is the FDIV's opcode where the part records it, and the
+/// inexact quotient sets PE (masked, so ES stays 0).
+#[cfg(feature = "fpu-pointer-scrub")]
+fn seed_a() {
+    // SAFETY: FNINIT resets the x87 unit, which kernel code never uses; the
+    // loads read four bytes of two statics.
     unsafe {
         asm!(
             "fninit",
-            "fld dword ptr [{w}]",
-            w = in(reg) word as *const u32,
+            "fld dword ptr [rip + {a}]",
+            "fdiv dword ptr [rip + {t}]",
+            a = sym SELFTEST_MARK_A,
+            t = sym SELFTEST_THREE,
+            options(nostack, readonly),
+        );
+    }
+}
+
+/// Seed B: FNINIT; FLD [B]. A different instruction and operand from seed A,
+/// so every pointer differs.
+#[cfg(feature = "fpu-pointer-scrub")]
+fn seed_b() {
+    // SAFETY: as `seed_a`.
+    unsafe {
+        asm!(
+            "fninit",
+            "fld dword ptr [rip + {b}]",
+            b = sym SELFTEST_MARK_B,
             options(nostack, readonly),
         );
     }
 }
 
 #[cfg(feature = "fpu-pointer-scrub")]
-fn low32(word: &u32) -> u32 {
-    word as *const u32 as usize as u32
+fn addr(word: &u32) -> u64 {
+    word as *const u32 as u64
 }
 
-/// Load mark A, then run the real restore shim with scrub `code` on `area`,
-/// and report whether FIP, FOP and FDP all read 0 afterwards.
+/// Seed A, then run the real restore shim with scrub `code` on `area`, and
+/// report whether the pointers all read 0 afterwards: through FNSTENV, and,
+/// when `wide`, the full 64 bits through FXSAVE64 too.
 ///
 /// # Safety
 /// The boot CPU only, before any thread exists: it publishes `code` into
 /// [`FPU_PTR_SCRUB`] for the call. `area` is a valid save image for the
-/// current policy, with its pointer fields zeroed.
+/// current policy, with its pointer fields zeroed and PE set in its FSW.
 #[cfg(feature = "fpu-pointer-scrub")]
-unsafe fn scrub_clears(area: *mut u8, code: u8) -> bool {
-    load_from(&SELFTEST_MARK_A);
+unsafe fn scrub_clears(area: *mut u8, code: u8, wide: bool) -> bool {
+    seed_a();
     FPU_PTR_SCRUB.store(code, Ordering::Release);
     // SAFETY: per this function's contract.
     unsafe { fpu_restore_area_asm(area) };
     FPU_PTR_SCRUB.store(0, Ordering::Release);
-    live_pointers() == (0, 0, 0)
+    let low_clear = live_pointers() == (0, 0, 0);
+    low_clear && (!wide || wide_pointers() == (0, 0, 0))
 }
 
+/// The boot report, kept for the progress console, which starts after this
+/// (`replay_scrub_report`).
+#[cfg(feature = "fpu-pointer-scrub")]
+static SCRUB_REPORT: spin::Mutex<Option<super::fpu_logic::ScrubReport>> = spin::Mutex::new(None);
+
 /// The boot CPU's half of the pointer scrub, once, after the FPU save policy
-/// is published and before any thread is switched: measure, decide, publish.
-/// Later CPUs return `None` (the same part; the published scrub applies, and
-/// is never republished: CP-108).
+/// is published and before any thread is switched: measure, decide, publish,
+/// and print the report to the serial port and the log sink (the progress
+/// console isn't up yet; `replay_scrub_report` draws it there). Later CPUs
+/// do nothing (the same part; the published scrub applies, and is never
+/// republished: CP-108).
 ///
 /// **Contract (F3 of relay 689):** it runs on the boot CPU, from
 /// `enable_sse`, before any scheduler or thread exists (every scheduler
@@ -627,22 +700,28 @@ unsafe fn scrub_clears(area: *mut u8, code: u8) -> bool {
 ///
 /// The measurements, all through the restore shim a context switch uses
 /// (under QEMU they describe QEMU, not the silicon):
-/// - FNSTENV works: after loading mark A, FIP is not 0 and FDP names A.
-/// - The leak: save an image whose FDP names mark B, load A, restore it with
-///   no scrub, and FDP still names A.
-/// - Each scrub clears: zero the image's pointer fields, load A, restore with
-///   that scrub, and FIP, FOP and FDP read 0.
+/// - The seed (FLD; FDIV) sets FIP, FDP and, where the part records it, FOP.
+///   FNSTENV works when FIP is non-zero and FDP names the FDIV's operand.
+/// - The full-width observer works when, right after the seed, it reads the
+///   operand's whole 64-bit address as FDP.
+/// - The leak: save an image after a different seed, seed A, restore it with
+///   no scrub, and any of A's FIP, FOP or FDP is still there.
+/// - Each scrub clears: zero the image's pointer fields (and set PE in it, for
+///   the observer), seed A, restore with that scrub, and FIP, FOP and FDP
+///   read 0, in all 64 bits when the observer works. FLDENV is measured only
+///   when FNINIT didn't verify on a part that needs a scrub.
 ///
 /// It publishes a scrub when CPUID expects the leak or the test saw it, and
 /// none otherwise ([`super::fpu_logic::choose_scrub`]).
 #[cfg(feature = "fpu-pointer-scrub")]
-pub fn decide_pointer_scrub() -> Option<super::fpu_logic::ScrubReport> {
+pub fn decide_pointer_scrub() {
     use super::fpu_logic::{
-        FXSAVE_POINTERS, ScrubReport, choose_scrub, pointer_leak_expected, scrub_code,
+        FSW_PE, FXSAVE_POINTERS, Scrub, ScrubReport, choose_scrub, pointer_leak_expected,
+        scrub_code,
     };
 
     if SCRUB_CLAIMED.swap(true, Ordering::AcqRel) {
-        return None;
+        return;
     }
 
     let leaf0 = cpuid_count(0, 0);
@@ -654,61 +733,124 @@ pub fn decide_pointer_scrub() -> Option<super::fpu_logic::ScrubReport> {
     };
     let expected = pointer_leak_expected((leaf0.ebx, leaf0.edx, leaf0.ecx), max_ext, ext8);
 
-    load_from(&SELFTEST_MARK_A);
-    let (fip, _, fdp) = live_pointers();
-    let fnstenv_ok = fip != 0 && fdp == low32(&SELFTEST_MARK_A);
+    seed_a();
+    let seeded = live_pointers();
+    let wide_seed = wide_pointers();
+    let fnstenv_ok = seeded.0 != 0 && seeded.2 == addr(&SELFTEST_THREE) as u32;
+    let fop_seeded = fnstenv_ok && seeded.1 != 0;
+    let wide = fnstenv_ok
+        && wide_seed.2 == addr(&SELFTEST_THREE)
+        && wide_seed.0 as u32 == seeded.0
+        && wide_seed.0 >> 32 != 0;
 
     let area = core::ptr::addr_of_mut!(SELFTEST_AREA).cast::<u8>();
     let testable = fnstenv_ok && save_area_size() <= core::mem::size_of::<SelftestArea>();
-    let (mut observed, mut fninit_clears, mut fldenv_clears) = (false, false, false);
+    let (mut observed, mut fninit_clears) = (false, false);
     if testable {
         // SAFETY: only the boot CPU gets here, once (`SCRUB_CLAIMED`),
         // before any scheduler exists (every scheduler asserts
-        // `SCRUB_DECIDED`, set below), so the static area and the borrowed `FPU_PTR_SCRUB` are not
-        // shared; the area is 64-byte aligned and at least
-        // `save_area_size()` bytes, as the shims require. A register holds
-        // mark B when the image is saved, so its x87 component is not in
+        // `SCRUB_DECIDED`, set below), so the static area and the borrowed
+        // `FPU_PTR_SCRUB` are not shared; the area is 64-byte aligned and at
+        // least `save_area_size()` bytes, as the shims require. A register
+        // holds B when the image is saved, so its x87 component is not in
         // its init state and XRSTOR loads it rather than resetting it.
         unsafe {
             core::ptr::write_bytes(area, 0, core::mem::size_of::<SelftestArea>());
-            load_from(&SELFTEST_MARK_B);
+            seed_b();
             fpu_save_area_asm(area);
-            load_from(&SELFTEST_MARK_A);
+            seed_a();
             fpu_restore_area_asm(area);
-            observed = live_pointers().2 == low32(&SELFTEST_MARK_A);
+            let after = live_pointers();
+            observed =
+                after.0 == seeded.0 || after.2 == seeded.2 || (fop_seeded && after.1 == seeded.1);
 
             core::ptr::write_bytes(area.add(FXSAVE_POINTERS.start), 0, FXSAVE_POINTERS.len());
-            fninit_clears = scrub_clears(area, scrub_code(Some(super::fpu_logic::Scrub::Fninit)));
-            fldenv_clears = scrub_clears(area, scrub_code(Some(super::fpu_logic::Scrub::Fldenv)));
+            let fsw = u16::from_le_bytes([*area.add(2), *area.add(3)]) | FSW_PE;
+            core::ptr::copy_nonoverlapping(fsw.to_le_bytes().as_ptr(), area.add(2), 2);
+            fninit_clears = scrub_clears(area, scrub_code(Some(Scrub::Fninit)), wide);
         }
     }
+    let needed = expected || observed;
+    // FLDENV only when it would be chosen (or is forced for its scenario).
+    let measure_fldenv =
+        testable && (cfg!(feature = "test-fpu-scrub-fldenv") || (needed && !fninit_clears));
+    // SAFETY: as above; the area still holds the clean image.
+    let fldenv_clears = measure_fldenv
+        .then(|| unsafe { scrub_clears(area, scrub_code(Some(Scrub::Fldenv)), wide) });
 
     // Leave the unit reset; the caller loads the kernel's control words next.
     // SAFETY: FNINIT only resets the x87 unit.
     unsafe { asm!("fninit", options(nomem, nostack)) };
 
     #[cfg(not(feature = "test-fpu-scrub-fldenv"))]
-    let decision = choose_scrub(expected || observed, fninit_clears, fldenv_clears);
+    let decision = choose_scrub(needed, fninit_clears, fldenv_clears.unwrap_or(false));
     // `fpu_pointer_scrub_fldenv`: QEMU verifies FNINIT, so force FLDENV to
     // run its path, verified only if the self-test saw it clear (QEMU v10.2's
     // FLDENV doesn't load the pointers, so there it is UNVERIFIED).
     #[cfg(feature = "test-fpu-scrub-fldenv")]
     let decision = {
-        let _ = choose_scrub(expected || observed, fninit_clears, fldenv_clears);
+        let _ = choose_scrub(needed, fninit_clears, fldenv_clears.unwrap_or(false));
         super::fpu_logic::Decision {
-            scrub: Some(super::fpu_logic::Scrub::Fldenv),
-            verified: fldenv_clears,
+            scrub: Some(Scrub::Fldenv),
+            verified: fldenv_clears.unwrap_or(false),
         }
     };
     FPU_PTR_SCRUB.store(scrub_code(decision.scrub), Ordering::Release);
     SCRUB_VERIFIED.store(decision.verified, Ordering::Release);
     SCRUB_DECIDED.store(true, Ordering::Release);
-    Some(ScrubReport {
+
+    let report = ScrubReport {
         expected,
         observed,
         fnstenv_ok,
+        fop_seeded,
+        wide,
         fninit_clears,
         fldenv_clears,
         decision,
-    })
+    };
+    crate::serial_println!("[ kernel ] {}", report);
+    if let Some(w) = report.warning() {
+        crate::serial_println!("[ kernel ] {}", w);
+    }
+    *SCRUB_REPORT.lock() = Some(report);
+}
+
+/// Whether the report reached the progress console, every glyph
+/// ([`replay_scrub_report`]).
+#[cfg(all(feature = "fpu-pointer-scrub", feature = "fb-progress-console"))]
+static REPORT_ON_CONSOLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Draw the boot report (and its warning line) on the progress console, which
+/// starts after the decision: on a machine with no serial port (the 80E3) the
+/// screen is the only place it shows. Called by `progress::start`, like the
+/// `cpu:`/`fb:` identity lines. Records whether every glyph was drawn; a line
+/// that wasn't says so on the serial port.
+#[cfg(all(feature = "fpu-pointer-scrub", feature = "fb-progress-console"))]
+pub fn replay_scrub_report() {
+    use crate::drivers::fb::progress::write_fmt_drawn;
+    const ATTEMPTS: u32 = 1_000_000;
+    let Some(report) = *SCRUB_REPORT.lock() else {
+        return;
+    };
+    let mut drawn = write_fmt_drawn(format_args!("[ kernel ] {}\n", report), ATTEMPTS);
+    if let Some(w) = report.warning() {
+        drawn &= write_fmt_drawn(format_args!("[ kernel ] {}\n", w), ATTEMPTS);
+    }
+    REPORT_ON_CONSOLE.store(drawn, Ordering::Release);
+    if !drawn {
+        crate::serial_println!(
+            "[ kernel ] cpu: the x87 pointer report was not drawn on the progress console"
+        );
+    }
+}
+
+/// Whether [`replay_scrub_report`] drew every glyph of the report.
+#[cfg(all(
+    feature = "neo-test-fpu-pointer-scrub",
+    feature = "fb-progress-console"
+))]
+pub fn scrub_report_on_console() -> bool {
+    REPORT_ON_CONSOLE.load(Ordering::Acquire)
 }

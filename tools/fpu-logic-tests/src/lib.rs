@@ -202,8 +202,9 @@ mod tests {
 
     mod pointer_leak {
         use super::super::fpu_logic::{
-            Decision, FNSTENV_LEN, FXSAVE_POINTERS, SCRUB_ENV, Scrub, ScrubReport, VENDOR_AMD,
-            XSAVEERPTR, choose_scrub, env_pointers, pointer_leak_expected, scrub_code,
+            Decision, FNSTENV_LEN, FSW_PE, FXSAVE_POINTERS, SCRUB_ENV, Scrub, ScrubReport,
+            VENDOR_AMD, XSAVEERPTR, choose_scrub, env_pointers, fxsave64_pointers,
+            pointer_leak_expected, scrub_code,
         };
 
         // "GenuineIntel" in (EBX, EDX, ECX), and "AuthenticAMD", spelled out
@@ -290,54 +291,96 @@ mod tests {
 
         #[test]
         fn the_boot_line_reads_exactly() {
+            // The 80E3's expected line: FNINIT verified, FLDENV not measured.
             let r = ScrubReport {
                 expected: true,
                 observed: true,
                 fnstenv_ok: true,
+                fop_seeded: true,
+                wide: true,
                 fninit_clears: true,
-                fldenv_clears: true,
+                fldenv_clears: None,
                 decision: FNINIT,
             };
             assert_eq!(
                 r.to_string(),
-                "cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fninit_clears=1 fldenv_clears=1 scrub=fninit"
+                "cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fop=seeded wide=fxsave64 fninit_clears=1 fldenv_clears=- scrub=fninit"
             );
+            assert_eq!(r.warning(), None);
             let r = ScrubReport {
                 expected: true,
                 observed: false,
                 fnstenv_ok: true,
+                fop_seeded: false,
+                wide: false,
                 fninit_clears: false,
-                fldenv_clears: true,
+                fldenv_clears: Some(true),
                 decision: FLDENV,
             };
             assert_eq!(
                 r.to_string(),
-                "cpu: x87 pointers leak_expected=1 leak_seen=0 fnstenv=ok fninit_clears=0 fldenv_clears=1 scrub=fldenv"
+                "cpu: x87 pointers leak_expected=1 leak_seen=0 fnstenv=ok fop=untested wide=unobservable fninit_clears=0 fldenv_clears=1 scrub=fldenv"
             );
             let r = ScrubReport {
                 expected: false,
                 observed: false,
                 fnstenv_ok: true,
+                fop_seeded: true,
+                wide: true,
                 fninit_clears: true,
-                fldenv_clears: true,
+                fldenv_clears: None,
                 decision: NONE,
             };
             assert_eq!(
                 r.to_string(),
-                "cpu: x87 pointers leak_expected=0 leak_seen=0 fnstenv=ok fninit_clears=1 fldenv_clears=1 scrub=none"
+                "cpu: x87 pointers leak_expected=0 leak_seen=0 fnstenv=ok fop=seeded wide=fxsave64 fninit_clears=1 fldenv_clears=- scrub=none"
             );
+        }
+
+        #[test]
+        fn unverified_gets_its_own_warning_line() {
             let r = ScrubReport {
                 expected: true,
                 observed: false,
                 fnstenv_ok: false,
+                fop_seeded: false,
+                wide: false,
                 fninit_clears: false,
-                fldenv_clears: false,
+                fldenv_clears: Some(false),
                 decision: UNVERIFIED,
             };
             assert_eq!(
                 r.to_string(),
-                "cpu: x87 pointers leak_expected=1 leak_seen=0 fnstenv=unusable fninit_clears=0 fldenv_clears=0 scrub=fninit UNVERIFIED: the self-test did not see this scrub clear the pointers; another thread's x87 pointers may be visible"
+                "cpu: x87 pointers leak_expected=1 leak_seen=0 fnstenv=unusable fop=untested wide=unobservable fninit_clears=0 fldenv_clears=0 scrub=fninit UNVERIFIED"
             );
+            assert_eq!(
+                r.warning(),
+                Some(
+                    "WARNING: x87 pointer scrub UNVERIFIED: the self-test did not see it clear the pointers; another thread's x87 pointers may be visible"
+                )
+            );
+        }
+
+        #[test]
+        fn fxsave64_pointers_reads_all_64_bits() {
+            // A 64-bit FXSAVE legacy area laid out by hand: FCW 0..2, FSW
+            // 2..4, FTW 4, reserved 5, FOP 6..8, FIP 8..16, FDP 16..24.
+            let mut area = [0u8; 512];
+            area[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+            area[2..4].copy_from_slice(&0x0020u16.to_le_bytes());
+            area[6..8].copy_from_slice(&[0x35, 0xf8]);
+            area[8..16].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x80, 0xff, 0xff, 0xff]);
+            area[16..24].copy_from_slice(&[0x55, 0x66, 0x77, 0x88, 0x81, 0xff, 0xff, 0xff]);
+            assert_eq!(
+                fxsave64_pointers(&area),
+                (0xffff_ff80_4433_2211, 0x035, 0xffff_ff81_8877_6655)
+            );
+            assert_eq!(fxsave64_pointers(&[0u8; 512]), (0, 0, 0));
+        }
+
+        #[test]
+        fn the_precision_flag_is_fsw_bit_5() {
+            assert_eq!(FSW_PE, 0x0020);
         }
 
         #[test]

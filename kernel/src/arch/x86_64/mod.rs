@@ -224,9 +224,7 @@ pub unsafe fn enable_sse() -> bool {
     // Its self-test leaves the x87 unit reset rather than preserving it, so
     // it goes right before the control words are loaded.
     #[cfg(feature = "fpu-pointer-scrub")]
-    if let Some(r) = fpu::decide_pointer_scrub() {
-        crate::serial_println!("[ kernel ] {}", r);
-    }
+    fpu::decide_pointer_scrub();
     load_kernel_fp_control();
 
     if cr4 & CR4_SMAP != 0 {

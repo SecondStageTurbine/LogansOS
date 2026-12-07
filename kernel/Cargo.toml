@@ -815,7 +815,9 @@ neo-test-xsave-ap-policy-late-sample = ["neo-test-xsave-ap-policy"]
 neo-test-irq-xmm-preserve = ["neo-test"]
 # OT-123: the x87 pointer scrub across a context switch, and its control
 # (no scrub: the reader must see the previous thread's FDP under TCG).
-neo-test-fpu-pointer-scrub = ["neo-test", "fpu-pointer-scrub"]
+# With the progress console, so the scenario can check the boot report is
+# drawn on screen (the 80E3 has no serial port).
+neo-test-fpu-pointer-scrub = ["neo-test", "fpu-pointer-scrub", "fb-progress-console"]
 neo-test-fpu-pointer-scrub-off = ["neo-test", "xsave-fpu"]
 # The same with the FLDENV scrub forced (QEMU verifies FNINIT, so that path
 # would otherwise never run): the reader's FIP, FOP and FDP must still be 0.

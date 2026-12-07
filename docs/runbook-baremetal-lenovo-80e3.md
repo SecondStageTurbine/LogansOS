@@ -119,7 +119,8 @@ of the area around the blank row if the text is small.
    - `cpu: vendor=AuthenticAMD family=0x16 model=0x30 stepping=1 … x2apic=0 tsc-deadline=0 rdrand=1 …`
    - `fb: 1366x768 pitch=5632 (1408 px) bpp=32 … layout=xrgb8888` (or `1024x768`, or whatever GOP gave)
    - `rng: cpu=amd family=0x16 rdrand=ok credited=false jitter=ok … attempts=1`
-   - `cpu: x87 pointers leak_expected=1 leak_seen=… fnstenv=… fninit_clears=… fldenv_clears=… scrub=…` (with the x87 pointer scrub,
+   - `cpu: x87 pointers leak_expected=1 leak_seen=… fnstenv=… fop=… wide=… fninit_clears=… fldenv_clears=… scrub=…`
+     (it is printed before the console starts, and drawn again right after the `cpu:`/`fb:` identity lines; with the x87 pointer scrub,
      CP-117). **Photograph this line on every run until it's recorded once**, whether or not the run stops: QEMU
      can't stand in for the silicon here, so this photo is the only evidence of what the A8-6410 does.
 3. **The corner overlay** (bottom left, from the freeze watchdog). It's redrawn once a second from a second CPU.
@@ -140,7 +141,7 @@ of the area around the blank row if the text is small.
 | Nothing after the boot menu | — | Secure Boot on; stick not a raw image; legacy mode chosen | T2, T3 |
 | `limine:` lines, then nothing | Kernel lines follow at once | A hang here is before the kernel's first line: photograph it | R1 (QEMU only so far) |
 | `cpu:` / `fb:` | As above | `layout=OTHER` (wrong colours, boot goes on); a smaller mode than 1366×768 (fine) | T4, T6 |
-| `cpu: x87 pointers …` | `leak_expected=1 leak_seen=1 fnstenv=ok fninit_clears=1`, then `scrub=fninit`; `scrub=fldenv` is also fine | Boot goes on whatever it says. `UNVERIFIED` at the end: the self-test saw no scrub clear the pointers, so another thread's x87 pointers may be visible; record it and report it. `fnstenv=unusable`: nothing could be measured (`leak_seen=0` then means "not measured", not "no leak"). `leak_expected=1 leak_seen=0`: the part restored the pointers despite the CPUID bit; record it | CP-117 |
+| `cpu: x87 pointers …` | `leak_expected=1 leak_seen=1 fnstenv=ok fninit_clears=1 fldenv_clears=- scrub=fninit` | Boot goes on whatever it says; record the whole line. `fop=untested`: this part didn't record FOP for the seed, so FOP clearing wasn't measured. `wide=unobservable`: the 64-bit view couldn't be read, so only the low 32 bits were checked. `scrub=fldenv`: FNINIT didn't verify; fine only with `wide=fxsave64`, otherwise report it. A `WARNING: x87 pointer scrub UNVERIFIED` line below it: no scrub was seen to clear the pointers, so another thread's x87 pointers may be visible; report it. `fnstenv=unusable`: nothing could be measured (`leak_seen=0` then means "not measured"). `leak_expected=1 leak_seen=0`: the part restored the pointers despite the CPUID bit; record it | CP-117 |
 | `rng:` | `jitter=ok … credited=false` | **`rng: FAIL-CLOSED at init: … jitter=FAIL <test> count=<n>`**, then the panic screen. By design the laptop doesn't boot. The photo of those two lines is the whole diagnosis | T5, T16 |
 | `apic: mode=xAPIC`, `smp: AP cpu_id=1..3 ready`, `AP ready-barrier cleared (3/3)` | Four CPUs | An AP missing or a hang after `starting AP n` | T8 |
 | `timer: hpet at 0xfed00000 hz=14318179 counter=32-bit`, `tsc rate=… source=hpet checked=acpi-pm … (within 5%)`, `LAPIC tick mode=periodic` | | `implausible period`, `rate MISMATCH`, `demoting`, `NO TICK SOURCE` | T7 |

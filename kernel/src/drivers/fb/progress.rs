@@ -62,6 +62,9 @@ pub fn start() {
         rows
     );
     super::log_identity();
+    // OT-123: the x87 pointer report, printed before the console existed.
+    #[cfg(feature = "fpu-pointer-scrub")]
+    crate::arch::x86_64::fpu::replay_scrub_report();
 }
 
 /// Stop mirroring (another drawer, or the desktop session, owns the
@@ -178,7 +181,7 @@ impl Write for NewlineCounter {
 /// `attempts` tries instead of dropping the line; false when the console is
 /// off, a panic owns the screen, the lock stayed busy, or any glyph cell was
 /// not drawn.
-#[cfg(feature = "dma-isolation")]
+#[cfg(any(feature = "dma-isolation", feature = "fpu-pointer-scrub"))]
 pub fn write_fmt_drawn(args: fmt::Arguments, attempts: u32) -> bool {
     if !ACTIVE.load(Ordering::Acquire) || panicking() {
         return false;

@@ -4961,18 +4961,28 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **Guard.** `fpu-pointer-scrub` (in the product set). The boot CPU, once, before any scheduler or thread exists
   (each scheduler asserts it), publishes a scrub the restore shim runs first (CP-108: one global policy, never
   republished by an AP). It measures through the real restore shim:
-  - FNSTENV is usable: after a load, FIP is non-zero and FDP names the loaded word.
-  - The leak: restore an image with no scrub, and see whether the previous FDP survives.
-  - Each candidate scrub: load a word, restore an image whose FOP/FIP/FDP fields are 0, and FIP, FOP and FDP
-    must all read 0 afterwards.
+  - The seed, FLD then FDIV (an inexact quotient), sets FIP, FDP and, where the part records it, FOP, and leaves
+    the precision flag set with ES clear. FNSTENV is usable when FIP is non-zero and FDP names the FDIV's operand;
+    FOP is `seeded` when non-zero, otherwise `untested`.
+  - The full-width observer: unmask every exception (FLDCW), so the pending flag sets ES, then FXSAVE64, which
+    stores the 64-bit pointers even on an AMD part without XSaveErPtr. Ring 3 can do the same, so this is the
+    view to clear. It counts (`wide=fxsave64`) only after it reads the seed's whole 64-bit FDP.
+  - The leak: restore an image saved after a different seed, with no scrub, and see whether any of the seed's FIP,
+    FOP or FDP survives.
+  - Each candidate: seed, restore an image whose FOP/FIP/FDP fields are 0 (and PE set, for the observer), and the
+    pointers must read 0 through FNSTENV and, with the observer, in all 64 bits.
 
   A scrub is published when CPUID predicts the leak **or** the self-test sees it; otherwise none, so Intel and
-  AMD-with-XSaveErPtr pay nothing. The candidates, first verified wins: FNCLEX; FNINIT (zeroes the full 64-bit
-  pointers), then FNCLEX; FLDENV of a constant all-empty environment whose pointer fields are 0. Both are control
-  instructions, so neither leaves a kernel address behind. A part that needs a scrub and verifies neither still
-  gets FNINIT, and the boot line says UNVERIFIED. Only the x87 state and RFLAGS change. The boot log (mirrored to
-  the fb console) reports it: `cpu: x87 pointers leak_expected= leak_seen= fnstenv= fninit_clears= fldenv_clears=
-  scrub=`. The 80E3 photo of that line is the evidence about the silicon.
+  AMD-with-XSaveErPtr only pay a load and a branch. The candidates, first verified wins: FNCLEX; FNINIT (zeroes
+  the full 64-bit pointers), then FNCLEX; FLDENV of an all-empty environment whose pointer fields are 0. FLDENV is
+  measured only when FNINIT didn't verify on a part that needs a scrub. Its environment lives in writable `.data`:
+  QEMU 10.2's FLDENV asks for write access to its operand and faults on a read-only page. Both candidates are
+  control instructions, so neither leaves a kernel address behind. A part that needs a scrub and verifies neither
+  still gets FNINIT, and a separate `WARNING: x87 pointer scrub UNVERIFIED` line follows. The report prints before
+  the progress console exists, so `progress::start` draws it again (and records that every glyph was drawn): on a
+  machine with no serial port the screen is the only place it shows. The line: `cpu: x87 pointers leak_expected=
+  leak_seen= fnstenv= fop= wide= fninit_clears= fldenv_clears= scrub=`. The 80E3 photo of it is the evidence about
+  the silicon.
 - **The trap inside the trap: a dummy load names itself.** The first version fell back to Linux's FNCLEX; EMMS;
   FILD from a fixed word, read through its direct-map (HHDM) alias so FDP named a non-secret address. But FIP
   then names the **FILD instruction**, inside the KASLR-slid kernel image: the executable slide, handed to every
@@ -4986,8 +4996,10 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   must predict the switch (verified means a clean reader; unverified means the reader sees the main thread's
   pointers). QEMU v10.2's FLDENV loads only FCW, FSW and the tags (`target/i386/tcg/fpu_helper.c`, `do_fldenv`),
   so under TCG it is the unverified case. Control `fpu_pointer_scrub_off` (no scrub) must see the main thread's
-  FIP and FDP, or the check has lost its power. QEMU never records FOP, so the FOP checks have power only on
-  silicon. These check the plumbing under QEMU; they are no verdict on AMD silicon.
+  FIP and FDP, or the check has lost its power. Both scrub builds also require the boot report to have been drawn
+  on the progress console. QEMU never records FOP and stores zero pointers in every FXSAVE, so under TCG the report
+  says `fop=untested wide=unobservable`, and the FOP and full-width checks have power only on silicon. These check
+  the plumbing under QEMU (run under 10.2.3, CI's version); they are no verdict on AMD silicon.
 - **Source.** Linux v6.12 `arch/x86/kernel/cpu/amd.c` (`X86_BUG_FXSAVE_LEAK` on AMD without `XSAVEERPTR`) and
   `arch/x86/kernel/fpu/core.c` (`restore_fpregs_from_fpstate`), read for the principle only; FreeBSD
   `sys/amd64/amd64/fpu.c` `fpu_clean_state` (BSD-2, main `ba5f4f4a9ee3`).
