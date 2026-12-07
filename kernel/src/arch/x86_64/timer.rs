@@ -428,15 +428,20 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64, interrupted_rip: u64) {
 ///   clear IF): interrupts were on, so the gap is the host's or QEMU's;
 /// - kernel code that isn't the idle thread: an IF=0 section was ending,
 ///   and `rip` says where.
-/// A gap is "long" at 50 ticks' worth of TSC or more, a tick's worth being
-/// the smallest tick-to-tick TSC delta seen. The ISR only updates atomics;
+/// A gap is "long" at 50 ticks' worth of TSC or more. A tick's worth is the
+/// TSC from tick 100 to tick 200, over 100 (the smallest tick-to-tick delta
+/// would be too small: the backlog after a stall comes as back-to-back
+/// ticks). Gaps before tick 200 aren't counted. The ISR only updates atomics;
 /// [`gap_witness::line`] is printed by the harness (no logging at IF=0).
 #[cfg(feature = "neo-test")]
 pub mod gap_witness {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     static LAST_TSC: AtomicU64 = AtomicU64::new(0);
-    static MIN_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
+    static TICK_N: AtomicU64 = AtomicU64::new(0);
+    static TSC_AT_100: AtomicU64 = AtomicU64::new(0);
+    /// A tick's worth of TSC (0 until tick 200).
+    static PER_TICK: AtomicU64 = AtomicU64::new(0);
     static LONG: AtomicU64 = AtomicU64::new(0);
     /// Long gaps by where they ended: [idle, user, kernel].
     static LANDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -458,8 +463,8 @@ pub mod gap_witness {
         }
     }
 
-    pub const fn is_long(gap: u64, min_tick: u64) -> bool {
-        min_tick != u64::MAX && min_tick != 0 && gap / min_tick >= LONG_TICKS
+    pub const fn is_long(gap: u64, per_tick: u64) -> bool {
+        per_tick != 0 && gap / per_tick >= LONG_TICKS
     }
 
     pub(super) fn note(cs: u64, rip: u64) {
@@ -470,8 +475,15 @@ pub mod gap_witness {
             return;
         }
         let gap = now - last;
-        let min = MIN_TICK.fetch_min(gap, Ordering::Relaxed).min(gap);
-        if !is_long(gap, min) {
+        match TICK_N.fetch_add(1, Ordering::Relaxed) + 1 {
+            100 => TSC_AT_100.store(now, Ordering::Relaxed),
+            200 => PER_TICK.store(
+                (now - TSC_AT_100.load(Ordering::Relaxed)) / 100,
+                Ordering::Relaxed,
+            ),
+            _ => {}
+        }
+        if !is_long(gap, PER_TICK.load(Ordering::Relaxed)) {
             return;
         }
         let at = landing(cs & 3 == 3, crate::sched::scheduler::current_is_idle());
@@ -484,24 +496,25 @@ pub mod gap_witness {
     }
 
     /// `timer: long gaps=N idle=I user=U kernel=K max_mcycles=M
-    /// max_ticks_worth=T max_at=idle|user|kernel max_rip=0x...`
+    /// max_ticks_worth=T max_at=idle|user|kernel max_rip=0x...
+    /// rip_minus_print=0x...` (the last: `max_rip` less this function's
+    /// address, so a KASLR boot's RIP resolves against the kernel ELF:
+    /// `nm` gives `print`'s link address).
     pub fn print() {
-        let min = MIN_TICK.load(Ordering::Relaxed);
+        let per_tick = PER_TICK.load(Ordering::Relaxed);
         let max = MAX_GAP.load(Ordering::Relaxed);
+        let rip = MAX_RIP.load(Ordering::Relaxed);
         crate::serial_println!(
-            "timer: long gaps={} idle={} user={} kernel={} max_mcycles={} max_ticks_worth={} max_at={} max_rip={:#x}",
+            "timer: long gaps={} idle={} user={} kernel={} max_mcycles={} max_ticks_worth={} max_at={} max_rip={:#x} rip_minus_print={:#x}",
             LONG.load(Ordering::Relaxed),
             LANDED[0].load(Ordering::Relaxed),
             LANDED[1].load(Ordering::Relaxed),
             LANDED[2].load(Ordering::Relaxed),
             max / 1_000_000,
-            if min == u64::MAX || min == 0 {
-                0
-            } else {
-                max / min
-            },
+            max.checked_div(per_tick).unwrap_or(0),
             ["idle", "user", "kernel"][MAX_AT.load(Ordering::Relaxed) as usize],
-            MAX_RIP.load(Ordering::Relaxed),
+            rip,
+            rip.wrapping_sub(print as usize as u64),
         );
     }
 }
