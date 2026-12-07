@@ -15,32 +15,79 @@ enum V {
     Cpus,
     /// A core type: `P`, `E`, `?` or `other`.
     Type,
-    /// Core types run together, one per CPU (`PPEE?`), `other` spelled out.
-    Types,
     /// A literal.
     Lit(&'static str),
     /// Lower-case letters, digits and `_`.
     Word,
+    /// `0` or `1`.
+    Bit,
+    /// Decimal digits, or `na` (no TSC rate to compute it from).
+    NumOrNa,
 }
 
 /// The line shapes: the kind words after `perf_probe`, then the keys in order.
+/// A run's lines start `perf_probe run=N`; that prefix is checked first and
+/// the shape is matched on the rest.
 const SHAPES: &[(&str, &[(&str, V)])] = &[
-    ("start", &[("online", V::Num), ("tsc_hz", V::Num)]),
+    (
+        "start",
+        &[
+            ("online", V::Num),
+            ("tsc_hz", V::Num),
+            ("tsc_invariant", V::Bit),
+            ("tsc_rate", V::Word),
+        ],
+    ),
+    (
+        "begin",
+        &[("kernel", V::Word), ("targets", V::Cpus), ("size", V::Num)],
+    ),
+    (
+        "",
+        &[
+            ("cpu", V::Num),
+            ("type", V::Type),
+            ("native", V::Hex),
+            ("leaf1a", V::Bit),
+            ("l3", V::Bit),
+            ("hybrid", V::Bit),
+            ("ran_on", V::Num),
+        ],
+    ),
     (
         "cpus",
-        &[("n", V::Num), ("types", V::Types), ("moved", V::Num)],
+        &[
+            ("n", V::Num),
+            ("identified", V::Num),
+            ("ids", V::Num),
+            ("steals", V::Num),
+        ],
     ),
-    ("cpus", &[("error", V::Lit("identify"))]),
+    (
+        "bw buffer",
+        &[("blocks", V::Num), ("of", V::Num), ("bytes", V::Num)],
+    ),
+    (
+        "bw skip",
+        &[
+            ("reason", V::Word),
+            ("got_blocks", V::Num),
+            ("min_blocks", V::Num),
+            ("block_bytes", V::Num),
+        ],
+    ),
+    ("bw", &[("error", V::Word)]),
     (
         "bw",
         &[
             ("threads", V::Num),
             ("want", V::Num),
-            ("centi_gbps", V::Num),
             ("bytes", V::Num),
             ("cycles", V::Num),
-            ("cpus", V::Cpus),
+            ("centi_gbps", V::NumOrNa),
+            ("ran_on", V::Cpus),
             ("moved", V::Num),
+            ("steals", V::Num),
         ],
     ),
     (
@@ -49,51 +96,39 @@ const SHAPES: &[(&str, &[(&str, V)])] = &[
             ("type", V::Type),
             ("native", V::Hex),
             ("cpu", V::Num),
-            ("centi_gbps", V::Num),
+            ("bytes", V::Num),
             ("cycles", V::Num),
+            ("centi_gbps", V::NumOrNa),
             ("ran_on", V::Cpus),
             ("moved", V::Num),
+            ("steals", V::Num),
         ],
     ),
-    ("bw reduced", &[("blocks", V::Num), ("of", V::Num)]),
-    ("bw", &[("error", V::Lit("nomem"))]),
-    ("bw", &[("error", V::Lit("nomem")), ("order", V::Num)]),
-    ("bw", &[("threads", V::Num), ("error", V::Lit("run"))]),
-    ("bw", &[("type", V::Type), ("error", V::Lit("run"))]),
     (
         "vnni",
         &[
             ("type", V::Type),
             ("native", V::Hex),
             ("cpu", V::Num),
-            ("mmacs", V::Num),
+            ("status", V::Word),
+            ("iters", V::Num),
             ("cycles", V::Num),
+            ("mmacs", V::NumOrNa),
             ("ran_on", V::Num),
             ("moved", V::Num),
+            ("steals", V::Num),
         ],
     ),
-    (
-        "vnni",
-        &[
-            ("type", V::Type),
-            ("native", V::Hex),
-            ("cpu", V::Num),
-            ("vnni", V::Lit("absent")),
-            ("bsp_reason", V::Word),
-            ("bsp_leaf1_ecx", V::Hex),
-            ("bsp_leaf7_1_eax", V::Hex),
-            ("bsp_xcr0", V::Hex),
-        ],
-    ),
-    ("vnni", &[("type", V::Type), ("error", V::Lit("run"))]),
+    ("", &[("error", V::Word)]),
     ("done", &[("errors", V::Num)]),
+    ("legs", &[("steal", V::Word), ("busy", V::Word)]),
     (
         "summary",
         &[
             ("done", V::Lit("true")),
             ("online", V::Num),
             ("identified", V::Num),
-            ("types", V::Num),
+            ("ids", V::Num),
             ("bw_rows", V::Num),
             ("vnni_rows", V::Num),
             ("errors", V::Num),
@@ -110,27 +145,9 @@ fn value_ok(v: V, s: &str) -> bool {
             .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())),
         V::Cpus => s.split(',').all(num),
         V::Type => matches!(s, "P" | "E" | "?" | "other"),
-        V::Types => {
-            let mut rest = s;
-            if rest.is_empty() {
-                return false;
-            }
-            while !rest.is_empty() {
-                if let Some(r) = rest.strip_prefix("other") {
-                    rest = r;
-                } else if let Some(r) = rest
-                    .strip_prefix('P')
-                    .or_else(|| rest.strip_prefix('E'))
-                    .or_else(|| rest.strip_prefix('?'))
-                {
-                    rest = r;
-                } else {
-                    return false;
-                }
-            }
-            true
-        }
         V::Lit(l) => s == l,
+        V::Bit => s == "0" || s == "1",
+        V::NumOrNa => s == "na" || num(s),
         V::Word => {
             !s.is_empty()
                 && s.bytes()
@@ -139,19 +156,41 @@ fn value_ok(v: V, s: &str) -> bool {
     }
 }
 
-/// Whether one line (from `perf_probe` on) matches a shape. Returns its kind.
+/// Whether one line (from `perf_probe` on) matches a shape. Returns its kind
+/// (`run` for a run's own lines with an empty kind).
 fn line_kind(line: &str) -> Option<&'static str> {
-    let rest = line.strip_prefix("perf_probe ")?;
+    let mut rest = line.strip_prefix("perf_probe ")?;
+    let mut in_run = false;
+    if let Some(r) = rest.strip_prefix("run=") {
+        let (n, tail) = r.split_once(' ')?;
+        if !value_ok(V::Num, n) {
+            return None;
+        }
+        rest = tail;
+        in_run = true;
+    }
     'shape: for (kind, keys) in SHAPES {
-        let Some(fields) = rest.strip_prefix(kind) else {
-            continue;
+        let fields = if kind.is_empty() {
+            if !in_run {
+                continue;
+            }
+            rest
+        } else {
+            let Some(f) = rest.strip_prefix(kind) else {
+                continue;
+            };
+            if f.is_empty() {
+                f
+            } else if let Some(f) = f.strip_prefix(' ') {
+                f
+            } else {
+                continue;
+            }
         };
         let fields: Vec<&str> = if fields.is_empty() {
             Vec::new()
-        } else if let Some(f) = fields.strip_prefix(' ') {
-            f.split(' ').collect()
         } else {
-            continue;
+            fields.split(' ').collect()
         };
         if fields.len() != keys.len() {
             continue;
@@ -162,7 +201,7 @@ fn line_kind(line: &str) -> Option<&'static str> {
                 _ => continue 'shape,
             }
         }
-        return Some(kind);
+        return Some(if kind.is_empty() { "run" } else { kind });
     }
     None
 }
@@ -187,7 +226,7 @@ pub fn check(serial: &str) -> Result<(), String> {
             None => return Err(format!("perf_probe line has an unknown format: `{line}`")),
         }
     }
-    for want in ["start", "cpus", "bw", "vnni", "done"] {
+    for want in ["start", "begin", "run", "cpus", "bw", "vnni", "done"] {
         if !kinds.contains(&want) {
             return Err(format!("no `perf_probe {want}` line"));
         }

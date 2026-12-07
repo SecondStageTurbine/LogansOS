@@ -139,13 +139,19 @@ fn rdtsc_after_stores() -> u64 {
 /// (the value `past_steal_grace` saw, recorded before compute, so a long
 /// stolen computation cannot hide an early claim; Chad, relay #53 R6).
 /// `u64::MAX` while no steal has happened since the last reset.
-#[cfg(feature = "neo-test-threaded-matmul-parity-grace-time")]
+#[cfg(any(
+    feature = "neo-test-threaded-matmul-parity-grace-time",
+    feature = "neo-test-perf-probe"
+))]
 static HOLD_SLOT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "neo-test-threaded-matmul-parity-grace-time")]
 static MIN_STEAL_DECISION_CYCLES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
-#[cfg(feature = "neo-test-threaded-matmul-parity-grace-time")]
+#[cfg(any(
+    feature = "neo-test-threaded-matmul-parity-grace-time",
+    feature = "neo-test-perf-probe"
+))]
 pub fn hold_slot_for_test(slot: usize) {
     HOLD_SLOT.store(slot, Ordering::Relaxed);
 }
@@ -292,14 +298,12 @@ enum PartitionJob {
         scratch_ptr: usize,
         scratch_len: usize,
     },
-    /// OT-128 C0: one measurement unit per partition (`cols == parts`), so unit
-    /// `u` is meant for CPU `u`. Units whose `active_mask` bit is clear run
-    /// nothing; every unit records where it ran ([`PROBE_OUT_WORDS`]).
+    /// OT-128 C0: one measurement unit per partition, published only by
+    /// [`run_probe_targeted`] (never by `run_job`). Unit `i` of `units` is
+    /// meant for the `i`-th target CPU; it records where it actually ran
+    /// ([`PROBE_OUT_WORDS`]).
     #[cfg(feature = "arthur-perf-probe")]
-    Probe {
-        kernel: ProbeKernel,
-        active_mask: u64,
-    },
+    Probe { kernel: ProbeKernel, units: usize },
 }
 
 /// OT-128 C0: what a probe unit measures (`super::perf_probe`).
@@ -308,22 +312,61 @@ enum PartitionJob {
 pub enum ProbeKernel {
     /// Record the CPU and its core type only.
     Identify,
-    /// Stream-read `blocks` blocks of `block_bytes`, whose direct-mapped
-    /// addresses are the `usize` table at `table_ptr`; active unit `r` of `n`
-    /// reads blocks `r, r + n, …`.
+    /// Stream-read `blocks` blocks of `block_bytes` once, whose direct-mapped
+    /// addresses are the `usize` table at `table_ptr`; unit `r` of `n` reads
+    /// blocks `r, r + n, …`. Bounded by the bytes, never by time.
     StreamRead {
         table_ptr: usize,
         blocks: usize,
         block_bytes: usize,
     },
-    /// `iters` rounds of `vpdpbusd`, registers only.
+    /// `iters` rounds of `vpdpbusd`, registers only. Bounded by the count,
+    /// never by time.
     Vnni { iters: u64 },
 }
 
-/// OT-128 C0: output words per probe unit, as `f32` bit patterns: start TSC
-/// (lo, hi), end TSC (lo, hi), the CPU that ran it, its core type.
+/// OT-128 C0: output words per probe unit, stored as `f32` bit patterns in
+/// the unit's own exclusive slice of `run_disjoint`'s output (no overlay
+/// struct): start TSC lo, hi; end TSC lo, hi; the CPU at the start; the CPU at
+/// the end; CPUID `0x1A` EAX (0 = not available); the identity flags
+/// (`perf_probe::IDENT_*`); the status (`perf_probe::STATUS_*`).
 #[cfg(feature = "arthur-perf-probe")]
-pub const PROBE_OUT_WORDS: usize = 6;
+pub const PROBE_OUT_WORDS: usize = 9;
+
+/// OT-128 C0: why a targeted probe submission didn't run.
+#[cfg(feature = "arthur-perf-probe")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    /// Another fork-join job holds `PAR_BUSY`. The probe never falls back to
+    /// running inline: the measurement is refused instead.
+    Busy,
+    /// No targets, too many, a repeat, a CPU not online, or `out` the wrong
+    /// length.
+    Targets,
+}
+
+/// OT-128 C0 test: hold `PAR_BUSY` as another job would, so the scenario can
+/// check that a probe submission is refused, not run inline.
+#[cfg(feature = "neo-test-perf-probe")]
+pub fn hold_busy_for_test(held: bool) -> bool {
+    if held {
+        PAR_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    } else {
+        PAR_BUSY.store(false, Ordering::Release);
+        true
+    }
+}
+
+/// OT-128 C0: what a targeted submission observed about its own run.
+#[cfg(feature = "arthur-perf-probe")]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbeRun {
+    /// Units this run's caller stole back (won the claim CAS on an unclaimed
+    /// slot after the grace), counted per run.
+    pub steals: u32,
+}
 
 impl PartitionJob {
     /// Output values per unit.
@@ -486,32 +529,122 @@ pub fn run_matmul_q8_0(
     )
 }
 
-/// OT-128 C0: run `kernel` as `parts` single-unit partitions, unit `u` meant for
-/// CPU `u` (the BSP runs unit 0). `out` holds [`PROBE_OUT_WORDS`] words per
-/// unit. The usual fallbacks apply and are what the probe measures: a unit an
-/// AP doesn't claim in time is stolen by the BSP, and a job that finds
-/// `PAR_BUSY` held runs every unit on the BSP. Refused for more units than
-/// online CPUs or than mask bits.
+/// OT-128 C0: run `kernel` once on each CPU in `targets`, unit `i` on
+/// `targets[i]`. `out` holds [`PROBE_OUT_WORDS`] words per unit.
+///
+/// This is the probe's own submission path; `run_job`, `ap_poll`, the slots'
+/// orderings, `THREAD_COUNT` and the idle hook are unchanged:
+/// - it takes `PAR_BUSY` with the same CAS as `run_job` and returns
+///   [`ProbeError::Busy`] instead of running inline when it's held;
+/// - it publishes exactly the target slots other than the caller's own CPU
+///   (`Release`), runs the caller's own target inline, and joins exactly the
+///   published slots;
+/// - the join is `run_job`'s: the same `barrier_action` policy, the same
+///   claim CAS for a steal after the grace, and the same fail-stop panic for a
+///   claimed slot that never retires (never a return under a live executor);
+/// - it counts its own steals ([`ProbeRun::steals`]) and leaves the lifetime
+///   counters to `ap_poll`, as before.
+///
+/// Every allocation, mapping and print is the caller's, before this call or
+/// after it returns; a partition only reads, computes and writes its slice.
 #[cfg(feature = "arthur-perf-probe")]
-pub fn run_probe(
+pub fn run_probe_targeted(
     kernel: ProbeKernel,
-    parts: usize,
-    active_mask: u64,
+    targets: &[u32],
     out: &mut [f32],
-) -> Result<(), ForwardLayerError> {
+) -> Result<ProbeRun, ProbeError> {
     let online = crate::arch::x86_64::smp::online_cpu_count().clamp(1, MAX_PARTS);
-    if parts == 0 || parts > online || parts > 64 {
-        return Err(ForwardLayerError::Shape);
+    let units = targets.len();
+    if units == 0 || units > MAX_PARTS || out.len() != units * PROBE_OUT_WORDS {
+        return Err(ProbeError::Targets);
     }
-    run_job(
-        PartitionJob::Probe {
-            kernel,
-            active_mask,
-        },
-        parts,
-        parts,
-        out,
-    )
+    for (i, &t) in targets.iter().enumerate() {
+        if t as usize >= online || targets[..i].contains(&t) {
+            return Err(ProbeError::Targets);
+        }
+    }
+    if PAR_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(ProbeError::Busy);
+    }
+    let me = per_cpu::current_cpu_id();
+    let out_ptr = out.as_mut_ptr();
+    let job = PartitionJob::Probe { kernel, units };
+    let mk = |i: usize| PartitionWork {
+        job,
+        out_ptr: out_ptr as usize,
+        part: i,
+        col_start: i,
+        col_end: i + 1,
+    };
+    #[cfg(feature = "freeze-watchdog")]
+    crate::watchdog::note_par_job();
+    // ---- publish: exactly the targets that aren't this CPU ----
+    for (i, &t) in targets.iter().enumerate() {
+        if t == me {
+            continue;
+        }
+        let slot = &AP_SLOTS[t as usize];
+        slot.done.store(false, Ordering::Relaxed);
+        // SAFETY: as in `run_job`: every slot was drained by the previous job
+        // (its join observed `done`), and jobs are serialized by PAR_BUSY.
+        unsafe {
+            *slot.work.get() = mk(i);
+        }
+        slot.pending.store(true, Ordering::Release);
+    }
+    // ---- the caller's own target, inline ----
+    if let Some(i) = targets.iter().position(|&t| t == me) {
+        // SAFETY: unit `i`'s slice is disjoint from every published unit's.
+        let _ = unsafe { run_disjoint(&mk(i), out_ptr) };
+    }
+    // ---- join exactly the published slots (run_job's barrier) ----
+    let mut run = ProbeRun::default();
+    for &t in targets.iter().filter(|&&t| t != me) {
+        let slot = &AP_SLOTS[t as usize];
+        #[cfg(feature = "freeze-watchdog")]
+        crate::watchdog::note_par_wait(t);
+        let mut spins: u64 = 0;
+        loop {
+            let done = slot.done.load(Ordering::Acquire);
+            let pending = slot.pending.load(Ordering::Acquire);
+            let past_grace = spins >= STEAL_GRACE_SPINS;
+            match barrier_action(done, pending, past_grace, spins >= BARRIER_LIMIT) {
+                BarrierAction::Done => break,
+                BarrierAction::Steal => {
+                    if slot
+                        .pending
+                        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        // SAFETY: we won the single claim; `work` is stable and
+                        // only this executor writes the unit's slice. The unit
+                        // records this CPU, so the steal is visible in its result.
+                        let work = unsafe { *slot.work.get() };
+                        let _ = unsafe { run_disjoint(&work, out_ptr) };
+                        run.steals += 1;
+                        slot.done.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                BarrierAction::Halt => {
+                    // F1, as in `run_job`: never return under a live executor.
+                    panic!(
+                        "par_matmul: probe partition on cpu {} wedged past BARRIER_LIMIT \
+                         (claimed but not retired); fail-stop",
+                        t
+                    );
+                }
+                BarrierAction::Spin => {}
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
+    PAR_BUSY.store(false, Ordering::Release);
+    Ok(run)
 }
 
 /// Lever 2: fork-join the SwiGLU element-wise step across cores, split into
@@ -735,34 +868,36 @@ unsafe fn execute(work: &PartitionWork, out_sub: &mut [f32]) -> Result<(), Forwa
             )?)
         }
         #[cfg(feature = "arthur-perf-probe")]
-        PartitionJob::Probe {
-            kernel,
-            active_mask,
-        } => {
-            for (i, u) in (work.col_start..work.col_end).enumerate() {
-                let active = u < 64 && active_mask & (1u64 << u) != 0;
-                let (start, end) = if active {
-                    let below = active_mask & ((1u64 << u) - 1);
-                    super::perf_probe::run_unit(
-                        kernel,
-                        below.count_ones() as usize,
-                        active_mask.count_ones() as usize,
-                    )
-                } else {
-                    (0, 0)
-                };
-                let words = [
+        PartitionJob::Probe { kernel, units } => {
+            // One unit per partition (`col_end == col_start + 1`). Everything
+            // from the identity read to the result capture runs with timer
+            // preemption off on this CPU, so the CPU that identified itself is
+            // the CPU that ran the kernel; the guard is per-CPU, takes no lock
+            // and doesn't touch IF. The end CPU is still recorded.
+            if work.col_end != work.col_start + 1 || out_sub.len() != PROBE_OUT_WORDS {
+                return Err(ForwardLayerError::Shape);
+            }
+            let words = {
+                let _stay = crate::sched::scheduler::disable_preemption();
+                let cpu_start = per_cpu::current_cpu_id();
+                let (leaf1a, ident) = super::perf_probe::identity();
+                let (status, start, end) =
+                    super::perf_probe::run_unit(kernel, work.col_start, units);
+                let cpu_end = per_cpu::current_cpu_id();
+                [
                     start as u32,
                     (start >> 32) as u32,
                     end as u32,
                     (end >> 32) as u32,
-                    per_cpu::current_cpu_id(),
-                    super::perf_probe::core_type(),
-                ];
-                let dst = &mut out_sub[i * PROBE_OUT_WORDS..(i + 1) * PROBE_OUT_WORDS];
-                for (d, w) in dst.iter_mut().zip(words) {
-                    *d = f32::from_bits(w);
-                }
+                    cpu_start,
+                    cpu_end,
+                    leaf1a,
+                    ident,
+                    status,
+                ]
+            };
+            for (d, w) in out_sub.iter_mut().zip(words) {
+                *d = f32::from_bits(w);
             }
             Ok(())
         }
@@ -1003,7 +1138,10 @@ pub fn ap_poll(cpu_id: u32) {
     if t == 0 || t >= MAX_PARTS {
         return;
     }
-    #[cfg(feature = "neo-test-threaded-matmul-parity-grace-time")]
+    #[cfg(any(
+        feature = "neo-test-threaded-matmul-parity-grace-time",
+        feature = "neo-test-perf-probe"
+    ))]
     if HOLD_SLOT.load(Ordering::Relaxed) == t {
         return;
     }

@@ -28327,11 +28327,11 @@ fn run_perf_probe() -> ! {
     let s = crate::ai::perf_probe::summary();
     let online = crate::arch::x86_64::smp::online_cpu_count();
     serial_println!(
-        "perf_probe summary done={} online={} identified={} types={} bw_rows={} vnni_rows={} errors={}",
+        "perf_probe summary done={} online={} identified={} ids={} bw_rows={} vnni_rows={} errors={}",
         s.done,
         s.online,
         s.identified,
-        s.types,
+        s.ids,
         s.bw_rows,
         s.vnni_rows,
         s.errors
@@ -28339,26 +28339,86 @@ fn run_perf_probe() -> ! {
     if !s.done {
         fail("reason=probe_not_done");
     }
-    if s.online != online || s.identified != online {
+    if s.online != online {
         fail("reason=probe_cpu_count");
     }
     if online < 2 {
         fail("reason=probe_needs_smp");
     }
-    if s.types == 0 {
-        fail("reason=probe_no_core_type");
+    // Participation is reported, not gated (a TCG vCPU may be stolen from):
+    // at least the BSP identifies itself.
+    if s.identified == 0 || s.ids == 0 {
+        fail("reason=probe_no_identity");
     }
-    // One row per thread count, then one per core type.
-    if s.bw_rows != 4 + s.types {
+    // One row per thread count, then one per identity.
+    if s.bw_rows != 4 + s.ids {
         fail("reason=probe_bw_rows");
     }
-    if s.vnni_rows != s.types {
+    if s.vnni_rows != s.ids {
         fail("reason=probe_vnni_rows");
     }
     if s.errors != 0 {
         fail("reason=probe_errors");
     }
-    pass("perf_probe=ok");
+    let (steal, busy) = perf_probe_submission_legs(online as u32);
+    serial_println!("perf_probe legs steal={} busy={}", steal, busy);
+    pass("perf_probe=ok steal=ok busy=ok");
+}
+
+/// The targeted submission's two refusal/fallback paths, which a healthy boot
+/// never takes:
+/// - **steal:** with the last CPU's slot held (its AP won't claim), an identify
+///   over every CPU must finish with that unit stolen: it ran on the caller,
+///   the run counts one steal, and every other unit ran on its own CPU;
+/// - **busy:** with `PAR_BUSY` held as another job would hold it, a submission
+///   is refused with `Busy`, and its output stays untouched (no inline run).
+#[cfg(feature = "neo-test-perf-probe")]
+fn perf_probe_submission_legs(online: u32) -> (&'static str, &'static str) {
+    use crate::ai::par_matmul::{
+        PROBE_OUT_WORDS, ProbeError, ProbeKernel, hold_busy_for_test, hold_slot_for_test,
+        run_probe_targeted,
+    };
+    const N: usize = 4;
+    if online < N as u32 {
+        fail("reason=probe_legs_need_4_cpus");
+    }
+    let targets: [u32; N] = [0, 1, 2, 3];
+    let held = N - 1;
+    let me = crate::arch::x86_64::per_cpu::current_cpu_id();
+    let mut out = [0f32; N * PROBE_OUT_WORDS];
+    hold_slot_for_test(held);
+    let run = run_probe_targeted(ProbeKernel::Identify, &targets, &mut out);
+    hold_slot_for_test(0);
+    let Ok(run) = run else {
+        fail("reason=probe_steal_leg_refused");
+    };
+    let ran_on = |u: usize| out[u * PROBE_OUT_WORDS + 4].to_bits();
+    if run.steals != 1 || ran_on(held) != me {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=probe_steal_leg steals={} held_ran_on={} me={}",
+            SCENARIO,
+            run.steals,
+            ran_on(held),
+            me
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    for (u, &t) in targets.iter().enumerate().take(held) {
+        if ran_on(u) != t {
+            fail("reason=probe_steal_leg_other_unit_moved");
+        }
+    }
+
+    let mut busy_out = [f32::from_bits(0xDEAD_BEEF); PROBE_OUT_WORDS];
+    if !hold_busy_for_test(true) {
+        fail("reason=probe_busy_leg_not_idle");
+    }
+    let refused = run_probe_targeted(ProbeKernel::Identify, &[me], &mut busy_out);
+    hold_busy_for_test(false);
+    if refused != Err(ProbeError::Busy) || busy_out.iter().any(|w| w.to_bits() != 0xDEAD_BEEF) {
+        fail("reason=probe_busy_leg");
+    }
+    ("stolen_unit_on_caller", "refused_no_inline")
 }
 
 #[cfg(feature = "neo-test-threaded-matmul-parity")]
