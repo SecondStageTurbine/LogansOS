@@ -37,7 +37,7 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **697**. Outstanding: 696 (EHCI timeout-halt rebase, Atlas). With the seat for fixes: 688 (#115, Seat Q),
+**Relays:** next number is **697**. Outstanding: none (01:00 UTC 12-07). With the seat for fixes: 688 (#115, Seat Q),
 689 + 690 (x87 scrub, Seat K), 692 (FB present, Seat L).
 
 **Landing queue 00:50 UTC 12-07, in order (each chained in the PM's scratchpad):** #197 (run 47722780188), #166, #158
@@ -60,7 +60,7 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   audio `-onmain` and `-d99720b` copies once Seat O confirms, and whatever the triage marks SCRATCH.
 - No scheduled full CI exists on this repo (only the daily preview image). Full tier runs at every landing, so main
   is exercised at each landing but not between them.
-- Seat K's cleared EHCI lane, rebased onto main `9e6182627` (12-07): timeout halt `b7747aac5` (re-check 696), E11 build
+- Seat K's cleared EHCI lane, rebased onto main `9e6182627` (12-07): timeout halt `b7747aac5` (cleared, relay 696), E11 build
   `82a5ce23e`, E11 `d69c476b3`, DMAR converge `0e9223e1d` (all `=`; Seat R's OT-132 stacks on the last).
 - Relay annotations before 414 were never written (old convention); only 414 onward are meaningful to grep.
 
