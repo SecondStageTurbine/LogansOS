@@ -134,6 +134,28 @@ of the area around the blank row if the text is small.
 6. At the desktop: whether **the touchpad moves the pointer** and **the keyboard types**, by eye. A photo of the
    pointer moved off-centre is enough.
 
+### The x87 pointer line: what the photo of it must show
+
+Copied word for word from relay 711's RETURN (`Plans/RETURN-2026-12-07-fxsave-scrub-recheck2-depak.md`, section 4).
+
+The line is one logical line (it may wrap; photograph the whole line, and the line below it):
+
+```
+cpu: x87 pointers leak_expected=<0|1> leak_seen=<0|1> fnstenv=<ok|unusable> fop=<seeded|untested> wide=<fxsave64|unobservable> fninit_clears=<0|1> fldenv_clears=<0|1|-> scrub=<none|fninit|fldenv>[ UNVERIFIED]
+```
+
+When the scrub is unverified, the *next* line is the separate warning:
+
+```
+WARNING: x87 pointer scrub UNVERIFIED: the self-test did not see it clear the pointers; another thread's x87 pointers may be visible
+```
+
+| Case | What the photo must show | Reading |
+|---|---|---|
+| **Clean, no scrub needed** (e.g. Intel, or AMD with XSaveErPtr) | `leak_expected=0 leak_seen=0 fnstenv=ok fop=<seeded\|untested> wide=<fxsave64\|unobservable> … scrub=none`; no `UNVERIFIED`, no WARNING | The CPUID prediction and the self-test agree there is no leak, so no scrub is published. On the A8 this is *not* the expected line (`leak_expected` should be 1); if seen, record it as a surprise. |
+| **Leaking-and-scrubbed** (the 80E3's expected case) | `leak_expected=1 leak_seen=1 fnstenv=ok fop=<seeded\|untested> wide=<fxsave64\|unobservable>` and either `fninit_clears=1 fldenv_clears=- scrub=fninit` (the expected first choice) or `fninit_clears=0 fldenv_clears=1 scrub=fldenv` (FNINIT failed, FLDENV verified). No `UNVERIFIED`, no WARNING. | `leak_seen=1` is the expected leak and proves the test has power. `fninit_clears=1` (or `fldenv_clears=1`) says the chosen scrub left the pointers at zero in the checked view. **For a full-width verdict the photo must also show `wide=fxsave64`.** If `wide=unobservable`, only the low 32 bits were checked; that is a low-32 verdict, not a full 64-bit one, and must be reported. `fop=untested` means FOP clearing was not measured; `fop=seeded` means it was covered. |
+| **UNVERIFIED** | `… fninit_clears=0` and `fldenv_clears=<0\|->`, `scrub=fninit`, the report line ends ` UNVERIFIED`, and the next line is the `WARNING: x87 pointer scrub UNVERIFIED: …` line. | No scrub was seen to clear the pointers. The code still publishes FNINIT (fail closed, per the vendor manuals), but another thread's x87 pointers may be visible; record and report. `fnstenv=unusable` means nothing could be measured, so `leak_seen=0` then means "not measured", not "no leak". |
+
 ## What the screen means (boot order)
 
 | Stage on screen | Normal | If it goes wrong, look for | Trap |
