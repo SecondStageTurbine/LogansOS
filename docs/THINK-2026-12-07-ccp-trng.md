@@ -34,8 +34,8 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 
 ## 3. Design
 
-- **Feature `rng-ccp-trng`** (in `product`). Off: none of this is compiled, and `collect_entropy_32` is unchanged
-  (the kill-switch, checked bit-for-bit on the sections).
+- **Feature `rng-ccp-trng`** (in the image feature list, `PRODUCT_IMAGE_KERNEL_FEATURES`). Off: none of this is
+  compiled, and `collect_entropy_32` is unchanged (the kill-switch, checked bit-for-bit on the sections).
 - **Probe, once, right after `sched::init_bsp()`**, which starts the LAPIC timer and so publishes the calibrated TSC
   rate the retry wait needs (below; CP-80): find `1022:1537` class `10:80`; read
   COMMAND, BAR 2 and `Q_MASK_REG`. **No configuration writes at all**: we never enable decode or bus mastering. If
@@ -69,12 +69,47 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
   and on success `rng: ccp joined the seed (reseeds crediting it: 1)`. A later change of state prints
   `rng: ccp=<verdict> (at reseed)`.
 
+### 3.1 A failing or absent CCP changes nothing about today's seed path
+
+- **Feature off:** `.text` and `.rodata` byte-identical to `main` in the default, `rng-jitter-seed` and
+  `rng-jitter-seed,lapic-timer` builds; `.data` differs only in panic-location line numbers (§7).
+- **Feature on, CCP absent or failed:** the boot seed is untouched (it runs before the probe). At a reseed,
+  `draw_for_seed` returns a non-`Ok` status, no CCP word enters the hash (the words are hashed only on `Ok`), and the
+  decision reduces to today's `seed_decision`: the same inputs give the same seed bytes, and the same fail-closed
+  verdict when jitter fails. The only difference is one `rng: ccp=…` line.
+
+### 3.2 Health-test outcomes, at boot and at a reseed
+
+| When | Result | What happens |
+|---|---|---|
+| Start-up (1024 words, at the probe) | any failure (intermittent or permanent), `not-ready`, `all-ones` | never published; never read again this boot; `rng: ccp startup … -> <verdict>` and `rng: ccp=<verdict>` |
+| A reseed (41 words) | intermittent RCT/APT | this draw is not credited (the reseed then needs jitter, as today); the source stays, with its health state, for the next reseed |
+| A reseed | permanent RCT/APT, `not-ready`, `all-ones` | retired for the rest of the boot; one `rng: ccp=<verdict> (at reseed)` line |
+| A reseed | `Ok` | 41 words credited and hashed |
+
+### 3.3 The MMIO access: bounds, power and clock, exclusivity
+
+- **Bounds:** one 16-byte mapping of BAR 2 at offset 0; reads at `0x000` (once) and `0x00c` only, 32-bit aligned.
+  No write to the device, in MMIO or configuration space.
+- **Power and clock:** we don't change the function's power state (Linux's `pcim_enable_device` brings it to D0;
+  we don't). A function in D3hot, or one whose clock the PSP has gated, answers MMIO with all-ones or never
+  produces a value: `all-ones` or `not-ready`, never credited. **Proposed (not built; for the design read):**
+  read the PCI power-management capability's PMCSR (a configuration *read*) before mapping, and report
+  `rng: ccp=not-d0 state=D3hot` instead of relying on the all-ones symptom. It makes CC3 self-describing.
+- **Exclusivity:** nothing else in the kernel touches the PSP or `1022:1537` (`git grep` of `kernel/src` on `main`:
+  no match outside this module). The PSP's own firmware keeps running; Linux reads `TRNG_OUT` while it does, so a
+  host read of that register alongside the PSP is the normal case, not a new one.
+- **AMD documentation:** the family 16h models 30h–3Fh BKDG (52740) could not be fetched from the container (as for
+  the parent THINK, §6), and AMD does not publicly document the PSP's CCP registers. The offsets and the not-ready
+  semantics therefore rest on the Linux driver alone (§1), read for principle. That is a single-source fact base; the
+  80E3's boot lines are its check.
+
 ## 4. Trap bank (failure modes and their discriminators)
 
 | # | Trap | What the screen shows | Discriminator |
 |---|---|---|---|
 | CC1 | Firmware leaves the CCP disabled (`Q_MASK_REG` = 0; Linux registers no RNG then) | `rng: ccp=queues-disabled qmr=0x0` | `qmr=` printed; not credited |
-| CC2 | TRNG not running, or a bad-entropy error (reads return 0) | `rng: ccp=not-ready zeros=11` | the zero run printed; not credited |
+| CC2 | TRNG not running, or a bad-entropy error (reads return 0) | `rng: ccp=not-ready zeros=12` | the zero run printed; not credited |
 | CC3 | Function powered down or not decoding (reads return all-ones) | `rng: ccp=all-ones` | not credited, boot goes on |
 | CC4 | Memory decode left off by firmware | `rng: ccp=decode-off cmd=0x…` | we never write COMMAND; not credited |
 | CC5 | BAR 2 missing or I/O | `rng: ccp=no-bar` | not credited |
@@ -99,6 +134,19 @@ The change adds one spin lock (the CCP state) and a bounded wait under `KERNEL_R
 - (a) **Lock isolation:** no interrupt handler; no AI-governance lock is taken. The reads run under `KERNEL_RNG` and
   the CCP's own lock only.
 - (b) **Liveness:** every draw is bounded (CC8); a dead CCP costs at most a few hundred MMIO reads once, then is retired.
+  - **An interrupt storm:** we never enable or route the CCP's interrupt. No handler, no MSI/MSI-X programming,
+    and no I/O APIC entry is routed for it (`ioapic.rs` routes only the i8042 pin; the other pins keep firmware's
+    state, masked on every platform we boot; the 8259 is fully masked by `pic::init`). Linux masks the queue
+    interrupts itself (`IRQ_MASK_REG` ← 0, `ccp-dev-v3.c:316`, called at `:442`) before it requests an IRQ; we write
+    nothing, so the device's own mask is whatever firmware left. A storm would need firmware to have left both the
+    device's interrupt and its I/O APIC pin enabled: a platform risk shared by every unclaimed function, not one
+    this change adds.
+  - **A hung read:** a read of a function that has stopped decoding normally completes as all-ones (an unsupported
+    request), which ends the draw. If the SoC fabric never completed the read, the CPU would stall in that one
+    instruction and no software bound can help. **Proposed (not built):** print
+    `rng: ccp reading 00:08.0 bar2=0x… cmd=0x…` *before* the first MMIO read, so a hang there is localized on the
+    photo (the last line on screen). The probe runs after the scheduler and the fb console are up, so that line is
+    visible.
 - (c) **Memory isolation:** **no device-initiated DMA.** Bus mastering is never enabled, the probe writes nothing to
   the device, and the driver only reads two registers. No `dma_arena` buffer is needed.
 
@@ -120,3 +168,21 @@ The change adds one spin lock (the CCP state) and a bounded wait under `KERNEL_R
 
 - The assumed min-entropy, **8 bits per 32-bit word**, is a design parameter, not a measurement: AMD does not publish
   one for this TRNG, and Linux credits it fully. It is one constant, beside `RDRAND_CREDIT_PRE_ZEN_AMD`.
+
+## 9. The 80E3 blind-run table (what the photo of the screen says)
+
+Every row's discriminator is a line on the progress console. The `rng: ccp` lines come after the scheduler's
+lines (`sched:` / smoke test) and before USB.
+
+| # | What happened | On screen | Next step |
+|---|---|---|---|
+| B1 | The CCP works | `rng: ccp startup qmr=0x… words=1024 rct_max=… apt_max=… -> ok`, `rng: ccp=ok`, `rng: ccp joined the seed (reseeds crediting it: 1)` | record `qmr`, `rct_max`, `apt_max`; nothing to fix |
+| B2 | Firmware disabled the CCP | `rng: ccp=queues-disabled qmr=0x0` (no startup line) | none; jitter seeds as today. A firmware setting, if any, would be in the PSP/security menu |
+| B3 | Decode off | `rng: ccp=decode-off cmd=0x…` | none; we don't enable it |
+| B4 | Powered down / gated | `rng: ccp=all-ones` alone (the queue-mask read already returned all-ones, so no startup line), or a startup line ending `-> not-ready zeros=12` | if PMCSR is read (proposed): `not-d0 state=…` names it |
+| B5 | TRNG never ready | `rng: ccp startup … -> not-ready zeros=12` | none; the source stays off. More than 1.1 ms (eleven 100 µs waits) without a value |
+| B6 | Bad output | `rng: ccp startup … rct_max=… apt_max=… -> FAIL rct|apt count=n` | the counts are the evidence; never credited |
+| B7 | Fails later, at a reseed | `rng: ccp=<verdict> (at reseed)` mid-boot or later | retired; jitter carries on as today |
+| B8 | Absent | `rng: ccp=absent` | not this machine, or the function is hidden by firmware |
+| B9 | Hang in the first MMIO read | the last line is the one before the probe (or, with the proposed line, `rng: ccp reading 00:08.0 …`) | the corner overlay frozen confirms a hang; rebuild without `rng-ccp-trng` |
+| B10 | Jitter fails at a later reseed while the CCP is healthy | the jitter `rng: cpu=… jitter=FAIL …` line, and no fail-closed panic | expected: the CCP carried the reseed (the design's one behaviour change) |
