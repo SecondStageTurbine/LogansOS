@@ -72,8 +72,8 @@ CP-1). A revoke can therefore land between the check and the install. K1 must no
   (`process.rs` 3584-3675). That re-checks, under `CAP_GRAPH`, that the parent is still live (CP-87), and refuses with
   `ParentGone` otherwise.
 - **On `ParentGone`**, the syscall closes the new connection the way `accept`'s failed install does
-  (`tcp::close_connection`, 6036), not with today's `remove_connection`, which drops it from the table without telling
-  the peer. It returns `EACCES`: the authority was revoked. The refused handle is dropped after `CAP_GRAPH`, which
+  (`tcp::close_connection`, 6036): it marks the connection closed and takes it out of the table. Today's
+  `remove_connection` only does the second. It returns `EACCES`: the authority was revoked. The refused handle is dropped after `CAP_GRAPH`, which
   `install_cap` already does (CP-91).
 - **`CAP_GRAPH` is never held across networking.** The dial already takes it today, inside `install_cap` with
   `None`, so K1 adds no lock and no new lock order. It adds only the parent check.
@@ -106,35 +106,54 @@ CP-1). A revoke can therefore land between the check and the install. K1 must no
 
 ## 6. The scenario: `net_socket_lineage`
 
+(Revised at build time: the kernel's close marks a connection closed without sending a FIN, so a peer can't see a
+close. Each leg is checked from the dialling side instead, and the harness checks the TCP tables at the end.)
+
 **Setup.**
-- **Kernel feature** `neo-test-net-socket-lineage` = `neo-test` + `net-dial-socket-lineage`.
-  - It reuses the `net-dial-cap-kill-switch` scenario's fixture: neo-worker's `phase4-https-fetch` listener on
-    `phase4.test`.
-  - The DNS injection is in this scenario's own `test_harness.rs` block.
+- **Kernel feature** `neo-test-net-socket-lineage` = `neo-test` + `net-dial-socket-lineage` + `ipc-try-send`.
+  - `ipc-try-send` is needed by T3 (`SYS_TRY_GRANT`) and by the peer's `SYS_TRY_RECV`.
+  - DNS for `phase4.test` (loopback) is injected by the existing phase-4 block, which now names this scenario's two
+    features.
 - **Control feature** `neo-test-net-socket-lineage-off` = the same without `net-dial-socket-lineage`.
-- **The driver** is a neo-init leg, `net_socket_lineage_tests`, under userland feature `net-socket-lineage-test`.
-- **The probe** is a neo-worker role, `socket-lineage-probe`. It receives from init, by `SYS_TRY_GRANT` over a
-  channel, a GRANT-less `NetDial` scoped to `phase4.test:4433`.
+- **The driver** is neo-init's `socket_lineage_tests`, under userland feature `net-socket-lineage-test`.
+  `net-socket-lineage-control` expects K1 off.
+- **The helpers** are one neo-worker role, `socket-lineage-peer`, told apart by handle 1:
+  - **with init's root `NetDial`,** it is the TCP peer. It listens on 4433 and on the seam port 4436, and holds
+    every connection it accepts until init says `done`;
+  - **without one,** it is the receiver, parked in `SYS_RECV_GRANT` for the grant legs.
+- **The dialling side is init itself.** It derives `x` (scoped to `phase4.test:4433`, with `GRANT`) and `y`, a
+  GRANT-less child of `x`: the shape of the broker's request root and of Arthur's grants.
 
-**Legs, each with the line the checker requires:**
+**Legs.** Init prints one line with every leg's result, and xtask requires it exactly.
+- With K1: `rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed ancestor_revoke=closed
+  mid_dial=parent_gone`.
+- In the control: `rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open ancestor_revoke=open
+  mid_dial=installed`.
 
-| Leg | What | Required (feature on) | Control (feature off) |
+| Leg | What | K1 on | Control (K1 off) |
 |---|---|---|---|
-| T1. Rights | The probe dials; `sys_handle_info` on the socket | `rights meta=USE\|DERIVE\|REVOKE` (no `GRANT`) | `meta=USE\|DERIVE\|GRANT\|REVOKE` |
-| T2. `SYS_GRANT` | The probe offers the socket to init, which is parked in `SYS_RECV_GRANT` | `grant=EPERM`, and init's `recv_grant` fails | `grant=0`, and init holds a socket |
-| T3. `SYS_TRY_GRANT` | The same, with try-grant | `try_grant=EPERM` | `try_grant=0` |
-| T4. Spawn inheritance | The probe spawns `worker` with `[socket]` | `spawn=EPERM` | `spawn=ok` |
-| T5. GRANT-bearing holder | Init dials with its root (it has `GRANT`) | Init's socket shows `GRANT` (unchanged) | The same |
-| T6. Revoke cascade | Init revokes the parent of the probe's capability. Then the probe reads and writes the socket | `read=EBADF write=EBADF`; the fixture logs the connection closed; `SYS_NET_STATS` back to the baseline TCP table count | The probe's read and write succeed, and the connection stays open |
-| T7. Revoke during the dial | A test seam (`neo-test-net-socket-lineage` only) parks the dial after its network work and before the install, until init has revoked. Then the dial resumes | `dial=EACCES`; the fixture sees the connection closed; the TCP table is at baseline | `dial=ok`: the socket installs, as a root |
-| T8. Revoke through an ancestor | Init revokes its own root-derived parent two levels up | As T6 | As T6's control |
+| T1. Rights | Dial with `y`; `sys_handle_info` on the socket | no `GRANT` | `GRANT` |
+| T2. `SYS_GRANT` | Offer the socket to the receiver | `EPERM` | `ok`: the receiver holds a copy |
+| T3. `SYS_TRY_GRANT` | The same, retried while `EAGAIN` (the receiver not yet parked) | `EPERM` | `ok` |
+| T4. Spawn inheritance | Spawn `worker` with `[socket]` | `EPERM` | `ok` |
+| T5. GRANT-bearing holder | Dial with init's root | `GRANT` (unchanged) | `GRANT` |
+| T6. Revoke cascade | Revoke `y`, then read the socket at once | `EBADF` (`closed`) | not `EBADF` (`open`) |
+| T7. Revoke during the dial | Dial the seam port with `y3`. The seam revokes `y3` between the network work and the install | `EACCES` (`parent_gone`), plus the kernel's `net_dial lineage parent_gone` line | `ok` (`installed`); xtask requires that no `net_dial lineage` line appears |
+| T8. Revoke through an ancestor | Dial with `y2` (a child of `x`), then revoke `x` | As T6 | As T6's control |
 
-**T7's seam** follows `cap_graph_race`'s barriers (`process.rs`): an `AtomicU32` armed by the leg, a spin with a bound,
-and a reached flag the leg waits for. It compiles only under the scenario's feature, which `product_features_tests`
-already keeps out of product kernels (`neo-test*`).
+**The harness** records the TCP listener and connection counts before init runs and after it exits, as
+`socket_teardown` does. It fails the run unless they match. That covers T6 and T8 removing sockets, T7's refused
+install, and the peer's held connections draining when it exits.
 
-**Required lines are exact strings.** The control scenario requires its own lines, so a mistake that leaves K1 off
-under the on-feature fails the on-scenario at T1.
+**T7's seam** is deterministic, not timed:
+- in the dial, under `neo-test-net-socket-lineage` only, a dial to port 4436 revokes its own dial capability
+  (`revoke_handle` on `cap_h`) after the network work and before the install;
+- the install's parent check then refuses, as it would after any revoke that won the race.
+
+The cross-CPU form of that race (a revoke from another process at the same moment) is the existing `cap_graph_revoke`
+scenario's concern. It covers every install that names a parent.
+
+**Required lines are exact strings.** A K1 left off under the on-feature fails at T1.
 
 ## 7. Other users of dialled sockets, checked
 
@@ -147,7 +166,8 @@ under the on-feature fails the on-scenario at T1.
 - **Init's and the shell's own dials, and the fixtures.** They have `GRANT`, so their sockets are unchanged.
   `socket_teardown` (`test_harness.rs` 4619-4654: exit, kill and revoke of the socket itself) must still pass.
 - **`SYS_NET_TCP_ENABLE_TLS`** on a socket that a revoke then closes: the kernel's TLS state goes with the connection.
-  T6 runs after a TLS handshake on the fixture, to cover it.
+  The fetch broker's scenarios cover a TLS socket whose scope is revoked. They run with K1 in its gate, though the
+  broker closes its socket before the revoke.
 
 ## 8. Concurrency (pitfall bank, `docs/concurrency-pitfalls.md`)
 
@@ -180,8 +200,9 @@ code or text is taken from any project, so there is no license table.
 
 ## 11. Gate and review
 
-- **Gate:** kernel-touching. Its tier is whatever `gate-plan` says for `syscall.rs`, `process.rs` and a scenario. The
-  merge evidence is the batch run, per the OT-58 rules.
+- **Gate:** `full-alone`. `kernel/src/arch/x86_64/syscall.rs` is a core path, and the build adds K1's feature to
+  `ci.yml`'s feature-gated clippy (the `misc` set). Its PR run is the full tier, and its merge evidence is its
+  batch-of-one run.
 - **Cross-family review:** contained kernel code (one subsystem, no SMP-core rework, no new syscall), so GPT-6-Luna,
   high. It is Claude-authored security code, so a Muse read applies too. The checklist includes the prior-art item
   (this §8 table) and the weakening item.
