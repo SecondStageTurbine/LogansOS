@@ -121,7 +121,8 @@ pub fn arm(focus: &HomeFocus) {
     // Without the kernel's latch take (no `atrium-pointer-forward`, or no
     // input-system authority) the WM can see neither Super+L nor input: no
     // lock, rather than an idle lock while someone types.
-    let probe = libneo::sys_input_sak_take();
+    // The take notes its bits (Super+L, the activity bit, Super+G).
+    let probe = super::sak_latch::take();
     if probe < 0 {
         Line::new()
             .s(b"LOCK unavailable reason=no-sak-latch errno=")
@@ -130,7 +131,6 @@ pub fn arm(focus: &HomeFocus) {
             .emit();
         return;
     }
-    note_sak(probe as u8);
     // Nor without the kernel's `sak-lock`: no Super+L, and no activity bit,
     // so the idle timer would fire while someone types. Signing in took keys,
     // so with `sak-lock` the bit has been seen by now (in this take, or in a
@@ -149,7 +149,7 @@ pub fn arm(focus: &HomeFocus) {
     let r = libneo::sys_input_sak_op(OP_REGISTER, focus.activator);
     let kernel = r == libneo::SAK_LOCK_OK;
     if !kernel && r >= 0 {
-        note_sak(r as u8);
+        super::sak_latch::note(r as u8);
     }
     KERNEL_ROUTE.store(kernel, Ordering::Release);
     Line::new()
@@ -525,6 +525,9 @@ fn attempt(scene: &mut Scene, focus: &HomeFocus) -> Result<bool, i32> {
 
 fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
     let failures = scene.lock.failures;
+    // OT-127 I1a: a Super+G typed at the lock screen is dropped here.
+    #[cfg(feature = "sak-grants")]
+    super::sak_latch::drain_at_unlock();
     LOCKED.store(false, Ordering::Release);
     REQUESTED.store(false, Ordering::Release);
     LAST_INPUT_NS.store(now_ns(), Ordering::Release);
@@ -604,6 +607,8 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
                 super::action_log::report();
                 super::permission::end_client();
             }
+            #[cfg(feature = "grants-owed-test")]
+            super::permission::end_client();
             #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
             end_arthur();
             libneo::sys_exit(0);
@@ -731,7 +736,8 @@ mod test {
         feature = "settings-boot-test",
         feature = "settings-refused-test",
         feature = "arthur-actions-test",
-        feature = "arthur-stall-test"
+        feature = "arthur-stall-test",
+        feature = "grants-owed-test"
     )))]
     pub const UNLOCKS: u32 = 2;
     /// `login_arthur_permission`, each boot: the lock over a held cap (#138
@@ -762,7 +768,8 @@ mod test {
         feature = "lock-stall-test",
         feature = "lock-park-test",
         feature = "settings-boot-test",
-        feature = "settings-refused-test"
+        feature = "settings-refused-test",
+        feature = "grants-owed-test"
     ))]
     pub const UNLOCKS: u32 = 1;
 }
