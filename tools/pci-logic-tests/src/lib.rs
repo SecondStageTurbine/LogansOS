@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host KATs for `kernel/src/drivers/pci_cap_logic.rs`: the capability walk and
 //! the extent checks that keep every `cap + N` inside the 256-byte
-//! configuration space (relay 745's finding).
+//! configuration space (relay 745's finding), and the 16-bit configuration
+//! write that must not echo a write-one-to-clear neighbour (relay 747 item 1a).
 //!
 //! The real module is mounted through `#[path]`, so these tests exercise the
 //! exact code the kernel runs, against an in-memory configuration space. The
@@ -404,5 +405,127 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A function's COMMAND/STATUS dword and a PCIe Link Control/Status dword,
+    /// with hardware write semantics: COMMAND and Link Control are plain
+    /// read/write; STATUS bits 15..11 and 8, and Link Status bits 15..14, are
+    /// write-one-to-clear (PCI 3.0 §6.2.3; PCIe Base 4.0 §7.5.3.8); the
+    /// other STATUS/Link Status bits are read-only.
+    struct W1cDevice {
+        command: u16,
+        status: u16,
+        link_control: u16,
+        link_status: u16,
+        /// The dword the address port selected.
+        selected: u8,
+    }
+
+    const STATUS_W1C: u16 = 0xf900;
+    const LINK_STATUS_W1C: u16 = 0xc000;
+    const LINK_DWORD: u8 = 0x60; // a PCIe capability at 0x50: +0x10.
+
+    impl W1cDevice {
+        fn new() -> Self {
+            W1cDevice {
+                command: 0x0006,
+                status: 0x8010, // Detected Parity Error recorded, caps list
+                link_control: 0x0040,
+                link_status: 0x8011, // Link Autonomous Bandwidth Status recorded
+                selected: 0,
+            }
+        }
+        fn read32(&self, dword: u8) -> u32 {
+            match dword {
+                0x04 => u32::from(self.command) | u32::from(self.status) << 16,
+                LINK_DWORD => u32::from(self.link_control) | u32::from(self.link_status) << 16,
+                _ => 0,
+            }
+        }
+        /// A 32-bit write: both halves are written.
+        fn write32(&mut self, dword: u8, v: u32) {
+            self.write_half(dword, 0, v as u16);
+            self.write_half(dword, 2, (v >> 16) as u16);
+        }
+        fn write_half(&mut self, dword: u8, byte: u8, v: u16) {
+            match (dword, byte) {
+                (0x04, 0) => self.command = v,
+                (0x04, 2) => self.status &= !(v & STATUS_W1C),
+                (LINK_DWORD, 0) => self.link_control = v,
+                (LINK_DWORD, 2) => self.link_status &= !(v & LINK_STATUS_W1C),
+                _ => {}
+            }
+        }
+    }
+
+    impl ConfigPorts for W1cDevice {
+        fn select(&mut self, dword_offset: u8) {
+            assert_eq!(dword_offset & 3, 0, "the address port takes a dword");
+            self.selected = dword_offset;
+        }
+        fn write16(&mut self, byte: u8, value: u16) {
+            assert!(byte == 0 || byte == 2);
+            self.write_half(self.selected, byte, value);
+        }
+    }
+
+    /// The previous `config_write_u16`: read the dword, replace one half,
+    /// write the whole dword back (the oracle for the defect).
+    fn old_write_u16(dev: &mut W1cDevice, offset: u8, value: u16) {
+        let shift = u32::from(offset & 0x2) * 8;
+        let mask = !(0xffffu32 << shift);
+        let old = dev.read32(offset & 0xfc);
+        dev.write32(offset & 0xfc, (old & mask) | (u32::from(value) << shift));
+    }
+
+    #[test]
+    fn a_command_write_keeps_status_w1c_bits() {
+        // The defect, reproduced: the old read-modify-write echoes STATUS
+        // 0x8000 back as a one and clears Detected Parity Error.
+        let mut dev = W1cDevice::new();
+        old_write_u16(&mut dev, 0x04, 0x0004);
+        assert_eq!(dev.command, 0x0004);
+        assert_eq!(
+            dev.status & 0x8000,
+            0,
+            "the old write cleared it (the defect)"
+        );
+        // The fix: a halfword write to COMMAND never touches STATUS.
+        let mut dev = W1cDevice::new();
+        write_u16(&mut dev, 0x04, 0x0004);
+        assert_eq!(dev.command, 0x0004);
+        assert_eq!(dev.status, 0x8010, "STATUS kept what it recorded");
+        // BAR sizing's pair (decode off, then restore) keeps it too.
+        write_u16(&mut dev, 0x04, 0x0006);
+        assert_eq!((dev.command, dev.status), (0x0006, 0x8010));
+    }
+
+    #[test]
+    fn a_link_control_write_keeps_link_status_w1c_bits() {
+        // rtl8125's ASPM-off write: Link Control at the PCIe capability +0x10.
+        let mut dev = W1cDevice::new();
+        old_write_u16(&mut dev, LINK_DWORD, 0x0040 & !0x3);
+        assert_eq!(
+            dev.link_status & 0x8000,
+            0,
+            "the old write cleared it (the defect)"
+        );
+        let mut dev = W1cDevice::new();
+        write_u16(&mut dev, LINK_DWORD, 0x0040 & !0x3);
+        assert_eq!((dev.link_control, dev.link_status), (0x0040, 0x8011));
+    }
+
+    #[test]
+    fn the_upper_half_is_written_at_cfc_plus_2_only() {
+        // A STATUS-clearing write (an explicit W1C, as a driver would issue)
+        // reaches STATUS alone, and COMMAND is untouched.
+        let mut dev = W1cDevice::new();
+        write_u16(&mut dev, 0x06, 0x8000);
+        assert_eq!((dev.command, dev.status), (0x0006, 0x0010));
+        // The address port always gets the dword, the data port the half.
+        let mut dev = W1cDevice::new();
+        write_u16(&mut dev, 0x62, 0x4000);
+        assert_eq!(dev.selected, 0x60);
+        assert_eq!(dev.link_control, 0x0040);
     }
 }

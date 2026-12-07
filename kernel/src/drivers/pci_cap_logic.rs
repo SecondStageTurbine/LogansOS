@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! PCI capability-list walk and extent checks, minus the hardware. Pure logic
-//! over a configuration-space reader; host-tested by `tools/pci-logic-tests`.
+//! PCI capability-list walk and extent checks, and the 16-bit configuration
+//! write's access pattern, minus the hardware. Pure logic over a
+//! configuration-space reader and a port abstraction; host-tested by
+//! `tools/pci-logic-tests`.
 //!
 //! A capability's fields are reached as `cap + N` in the 8-bit configuration
 //! offset space. The walk accepts any dword-aligned pointer from 0x40 to 0xfc,
@@ -157,4 +159,23 @@ pub const fn virtio_cap_extent(cap_len: u8) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// Configuration mechanism #1's two ports, as the 16-bit write uses them.
+pub trait ConfigPorts {
+    /// Write CONFIG_ADDRESS (0xCF8) for the dword holding `offset`.
+    fn select(&mut self, dword_offset: u8);
+    /// A 16-bit write to CONFIG_DATA + `byte` (0xCFC or 0xCFE).
+    fn write16(&mut self, byte: u8, value: u16);
+}
+
+/// Write the 16-bit register at `offset` with a true halfword access, so the
+/// other half of its dword is never written (relay 747 item 1a). A
+/// read-modify-write of the whole dword would echo the neighbour back, and a
+/// neighbour with write-one-to-clear bits (STATUS beside COMMAND, Link Status
+/// beside Link Control, Device Status beside Device Control) would lose every
+/// bit it had recorded.
+pub fn write_u16(ports: &mut impl ConfigPorts, offset: u8, value: u16) {
+    ports.select(offset & 0xfc);
+    ports.write16(offset & 0x2, value);
 }
