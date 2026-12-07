@@ -680,8 +680,8 @@ image A's feature list minus `vtd`.
 row's claim "full I-14 only on (c2) machines" becomes true on the Zenbook.
 
 **Concurrency (the pitfall bank, `docs/concurrency-pitfalls.md`).** Consulted; CP-77 (bus mastering
-after the DMA targets are fenced) applies and §4 enforces it. The bank has no VT-d entries, so the PR
-adds three (CP-114 to CP-116, numbered when it lands):
+after the DMA targets are fenced) applies and §4 enforces it. The bank had no VT-d entries, so the PR
+adds three, CP-118 to CP-120 (renumbered from the CP-114 to CP-116 first proposed here):
 
 | Class | Introduce / guard | Guard | Discriminator |
 |---|---|---|---|
