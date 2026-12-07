@@ -128,17 +128,18 @@ pub fn release_body() -> Vec<u8> {
         &pair[..],                             //   0: release pair identifier, 32
         &[0x01, 0x00, 0x00, 0x00],             //  32: release key version 1
         &[0x01, 0x00, 0x00, 0x00],             //  36: policy epoch 1
-        &[0x07, 0, 0, 0, 0, 0, 0, 0],          //  40: sequence 7
-        &[0x03, 0, 0, 0, 0, 0, 0, 0],          //  48: lowest installed sequence 3
-        b"logansos\0\0\0\0\0\0\0\0",           //  56: product, 16
-        b"x86_64-uefi\0\0\0\0\0",              //  72: platform, 16
-        &[0x00, 0x00, 0x01, 0x00, 0x02, 0x00], //  88: version 0.1.2
-        &[0x59, 0x01, 0x00, 0x00],             //  94: build 345
-        &[0x00, 0xd2, 0x49, 0x6b, 0, 0, 0, 0], //  98: created 1 800 000 000
-        &[0x00, 0xb3, 0x3f, 0x71, 0, 0, 0, 0], // 106: expires 1 900 000 000
-        &[0x01, 0x00, 0x01, 0x04],             // 114: digest suite tag, SHA-512
-        &[0x02, 0x00],                         // 118: two artifacts
-        &[0x01, 0x08],                         // 120: kind 1 (boot image), name length 8
+        &[0x01, 0x00, 0x00, 0x00],             //  40: kernel root version 1
+        &[0x07, 0, 0, 0, 0, 0, 0, 0],          //  44: sequence 7
+        &[0x03, 0, 0, 0, 0, 0, 0, 0],          //  52: lowest installed sequence 3
+        b"logansos\0\0\0\0\0\0\0\0",           //  60: product, 16
+        b"x86_64-uefi\0\0\0\0\0",              //  76: platform, 16
+        &[0x00, 0x00, 0x01, 0x00, 0x02, 0x00], //  92: version 0.1.2
+        &[0x59, 0x01, 0x00, 0x00],             //  98: build 345
+        &[0x00, 0xd2, 0x49, 0x6b, 0, 0, 0, 0], // 102: created 1 800 000 000
+        &[0x00, 0xb3, 0x3f, 0x71, 0, 0, 0, 0], // 110: expires 1 900 000 000
+        &[0x01, 0x00, 0x01, 0x04],             // 118: digest suite tag, SHA-512
+        &[0x02, 0x00],                         // 122: two artifacts
+        &[0x01, 0x08],                         // 124: kind 1 (boot image), name length 8
         b"boot.iso",
         &[0x10, 0, 0, 0, 0, 0, 0, 0], //      length 16
         &Sha512::digest(BOOT_ISO),    //      SHA-512, 64

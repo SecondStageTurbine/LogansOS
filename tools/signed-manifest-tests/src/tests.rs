@@ -115,6 +115,7 @@ fn manifest() -> ReleaseManifest {
         release_pair_id: release_1().public().pair_id(),
         release_key_version: 1,
         policy_epoch: 1,
+        kernel_root_version: 1,
         sequence: 7,
         min_installed_sequence: 3,
         product: label("logansos").unwrap(),
@@ -183,8 +184,8 @@ fn hand_laid_bodies_match_the_encoder_and_the_decoder() {
         assert_eq!(RootMetadata::decode(&v2), Ok(root_v2()), "decoder, root v2");
 
         let release = oracle::release_body();
-        assert_eq!(RELEASE_FIXED_LEN, 120);
-        assert_eq!(release.len(), 120 + (2 + 8 + 8 + 64) + (2 + 6 + 8 + 64));
+        assert_eq!(RELEASE_FIXED_LEN, 124);
+        assert_eq!(release.len(), 124 + (2 + 8 + 8 + 64) + (2 + 6 + 8 + 64));
         assert_eq!(manifest().encode().unwrap(), release, "encoder, release");
         assert_eq!(
             ReleaseManifest::decode(&release),
@@ -511,6 +512,60 @@ fn release_keys_follow_the_root() {
 // ---- 3. Negatives: the root chain ------------------------------------------
 
 /// Split a rotation object into its two envelopes.
+/// The kernel root version (the release's kernel's compiled anchor) may be
+/// the root the manifest is verified under or an older one, never a newer
+/// one, and never zero.
+#[test]
+fn the_kernels_root_is_not_newer_than_the_trusted_root() {
+    big(|| {
+        let dev = device(5, 1);
+        let with = |kernel_root_version: u32| {
+            let mut m = manifest();
+            m.kernel_root_version = kernel_root_version;
+            m
+        };
+        // Under root 1: 1 is accepted, 2 and the largest value are not.
+        let under_1 = |v| {
+            verify_release(
+                &anchor(),
+                &signed_release(&with(v), &release_1()),
+                &dev,
+                NOW,
+                st(),
+            )
+            .map(|r| r.manifest().kernel_root_version)
+        };
+        assert_eq!(under_1(1), Ok(1));
+        assert_eq!(under_1(2), Err(Error::KernelRoot));
+        assert_eq!(under_1(u32::MAX), Err(Error::KernelRoot));
+        // Zero cannot be encoded, so it cannot be signed.
+        assert_eq!(with(0).encode(), Err(Error::Malformed));
+
+        // Under root 2 (release pair 2, key version 2, epoch 2): a kernel
+        // built against root 1 or root 2 is accepted, against root 3 is not.
+        let root_2 = anchor().advance(&oracle::root_v2_rotation(), st()).unwrap();
+        let under_2 = |v| {
+            let mut m = with(v);
+            m.release_pair_id = release_2().public().pair_id();
+            m.release_key_version = 2;
+            m.policy_epoch = 2;
+            verify_release(&root_2, &signed_release(&m, &release_2()), &dev, NOW, st())
+                .map(|r| r.manifest().kernel_root_version)
+        };
+        assert_eq!(under_2(1), Ok(1));
+        assert_eq!(under_2(2), Ok(2));
+        assert_eq!(under_2(3), Err(Error::KernelRoot));
+
+        // The field is signed: changing it in a signed object breaks both
+        // signatures, so it is refused as a bad signature, not as a rule.
+        let mut object = oracle::release_object();
+        let at = signed_manifest_core::envelope::HEADER_LEN + 40;
+        assert_eq!(object[at], 1);
+        object[at] = 2;
+        assert_eq!(check(&object), Err(Error::BadSignature));
+    });
+}
+
 fn halves(rotation: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let (first, second) = rotation.split_at(rotation.len() / 2);
     (first.to_vec(), second.to_vec())
@@ -833,51 +888,66 @@ fn manifest_rules() {
             check(&signed(Role::Release, &body, &release_1()))
         };
         assert_eq!(with(&|_| {}), Ok(()));
-        assert_eq!(with(&|b| b[40] = 0), Err(Error::Malformed), "sequence 0");
+        assert_eq!(with(&|b| b[44] = 0), Err(Error::Malformed), "sequence 0");
         assert_eq!(
-            with(&|b| b[118] = 3),
+            with(&|b| b[40] = 0),
+            Err(Error::Malformed),
+            "kernel root version 0"
+        );
+        assert_eq!(
+            with(&|b| b[40] = 2),
+            Err(Error::KernelRoot),
+            "a kernel built against root 2, verified under root 1"
+        );
+        assert_eq!(
+            with(&|b| b[43] = 1),
+            Err(Error::KernelRoot),
+            "the field's high byte counts"
+        );
+        assert_eq!(
+            with(&|b| b[122] = 3),
             Err(Error::Malformed),
             "count says three"
         );
         assert_eq!(
-            with(&|b| b[118] = 1),
+            with(&|b| b[122] = 1),
             Err(Error::Malformed),
             "count says one: bytes left over"
         );
-        assert_eq!(with(&|b| b[118] = 0), Err(Error::Malformed), "count zero");
+        assert_eq!(with(&|b| b[122] = 0), Err(Error::Malformed), "count zero");
         assert_eq!(
-            with(&|b| b[120] = 6),
+            with(&|b| b[124] = 6),
             Err(Error::Unsupported),
             "unknown artifact kind"
         );
-        assert_eq!(with(&|b| b[120] = 0), Err(Error::Unsupported));
+        assert_eq!(with(&|b| b[124] = 0), Err(Error::Unsupported));
         assert_eq!(
-            with(&|b| b[120] = 3),
+            with(&|b| b[124] = 3),
             Err(Error::Malformed),
             "kind 3 before kind 2"
         );
         assert_eq!(
-            with(&|b| b[122] = b'B'),
+            with(&|b| b[126] = b'B'),
             Err(Error::Malformed),
             "upper case in a name"
         );
         assert_eq!(
-            with(&|b| b[117] = 0x01),
+            with(&|b| b[121] = 0x01),
             Err(Error::Unsupported),
             "digest tag names Ed25519"
         );
         assert_eq!(
-            with(&|b| b[114] = 2),
+            with(&|b| b[118] = 2),
             Err(Error::Unsupported),
             "digest tag version 2"
         );
         assert_eq!(
-            with(&|b| b[64] = b'x'),
+            with(&|b| b[68] = b'x'),
             Err(Error::WrongDevice),
             "another product"
         );
         assert_eq!(
-            with(&|b| b[71] = b'x'),
+            with(&|b| b[75] = b'x'),
             Err(Error::Malformed),
             "bytes after the padding"
         );

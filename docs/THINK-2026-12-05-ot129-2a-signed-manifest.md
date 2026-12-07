@@ -111,6 +111,7 @@ It answers: exactly which bytes make up this release, for which product, and whe
 | 32 | identifier of the release pair that must sign this (SHA-512 over both key identifiers, first 32 bytes) |
 | 4 | release key version |
 | 4 | policy epoch |
+| 4 | kernel root version: the version of the root metadata this release's kernel was built against (its compiled anchor), from 1. *Added 2026-12-07 for rung 2b; see the note below the table.* |
 | 8 | sequence number (the anti-rollback counter) |
 | 8 | lowest installed sequence this release may be applied over |
 | 16 | product, ASCII, zero-padded (`logansos`) |
@@ -122,6 +123,13 @@ It answers: exactly which bytes make up this release, for which product, and whe
 | 2 | artifact count, 1 to 256 |
 | per artifact | kind (1) ‖ name length (1) ‖ name (1 to 64 bytes, `a-z 0-9 . _ -`) ‖ length (8) ‖ SHA-512 digest (64) |
 
+- **The kernel root version** was added before anything shipped in this format, so there is one layout, still
+  `NEOSIG1` envelope version 1; the fixed part is 124 bytes (it was 120) and every field after the policy epoch
+  moved by 4. Rung 2b needs it: the device's trust record keeps, per slot, which root that slot's kernel carries as
+  its anchor, and that value has to be signed and known before the kernel ever boots
+  (`docs/THINK-2026-12-06-ot129-2b-signed-admission.md`, sections 4.1 and 15). The verifier's rule here is small:
+  the field is at least 1 and not above the version of the root the manifest is verified under (`Error::KernelRoot`).
+  Whether it is on a device's chain and not below its base is rung 2b's check; this verifier holds one root.
 - Artifacts are in strictly ascending order of (kind, name); a duplicate or misordered entry is refused.
 - Kinds in this version: 1 boot image, 2 kernel, 3 system volume, 4 application bundle, 5 model. An unknown kind
   is refused, not skipped.
@@ -136,6 +144,7 @@ In order: every length and reserved byte; the root chain, step by step; the rele
 against the newest root; both signatures on the manifest; then policy:
 - policy epoch not below the installed one;
 - sequence strictly above the installed one, and the installed one not below the manifest's "lowest installed";
+- the kernel root version not above the trusted root's version;
 - product and platform equal to the device's;
 - not expired, when the caller has a clock (`now` is optional: early boot may not have one, and says so).
 

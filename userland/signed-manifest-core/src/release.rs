@@ -8,16 +8,23 @@
 //! | 0 | 32 | identifier of the release pair that must sign this |
 //! | 32 | 4 | release key version |
 //! | 36 | 4 | policy epoch |
-//! | 40 | 8 | sequence number, from 1 |
-//! | 48 | 8 | lowest installed sequence this may be applied over |
-//! | 56 | 16 | product, ASCII, zero-padded |
-//! | 72 | 16 | platform, ASCII, zero-padded |
-//! | 88 | 2, 2, 2, 4 | version: major, minor, patch, build |
-//! | 98 | 8 | created, seconds since the Unix epoch |
-//! | 106 | 8 | expires, seconds since the Unix epoch; 0 for none |
-//! | 114 | 4 | digest suite tag (SHA-512) |
-//! | 118 | 2 | artifact count, 1 to 256 |
-//! | 120 | … | artifacts, strictly ascending by (kind, name) |
+//! | 40 | 4 | kernel root version: the version of the root metadata the release's kernel was built against, from 1 |
+//! | 44 | 8 | sequence number, from 1 |
+//! | 52 | 8 | lowest installed sequence this may be applied over |
+//! | 60 | 16 | product, ASCII, zero-padded |
+//! | 76 | 16 | platform, ASCII, zero-padded |
+//! | 92 | 2, 2, 2, 4 | version: major, minor, patch, build |
+//! | 102 | 8 | created, seconds since the Unix epoch |
+//! | 110 | 8 | expires, seconds since the Unix epoch; 0 for none |
+//! | 118 | 4 | digest suite tag (SHA-512) |
+//! | 122 | 2 | artifact count, 1 to 256 |
+//! | 124 | … | artifacts, strictly ascending by (kind, name) |
+//!
+//! The kernel root version (rung 2b's "anchor version") says which root the
+//! kernel in this release carries as its compiled anchor. It is signed with
+//! the rest, so a device can decide from the manifest, before it boots the
+//! kernel, whether that anchor is on its chain; and the kernel's own boot
+//! check can be held to it.
 //!
 //! Each artifact: kind (1) ‖ name length (1) ‖ name (1 to 64 bytes of
 //! `a-z 0-9 . _ -`) ‖ length (8) ‖ SHA-512 digest (64).
@@ -35,7 +42,7 @@ pub const DIGEST_LEN: usize = 64;
 pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_ARTIFACTS: usize = 256;
 /// The bytes before the first artifact.
-pub const RELEASE_FIXED_LEN: usize = 120;
+pub const RELEASE_FIXED_LEN: usize = 124;
 
 /// What an artifact is. An unknown kind is refused, never skipped.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -87,6 +94,9 @@ pub struct ReleaseManifest {
     pub release_pair_id: KeyId,
     pub release_key_version: u32,
     pub policy_epoch: u32,
+    /// The version of the root metadata the release's kernel was built
+    /// against (its compiled anchor). From 1.
+    pub kernel_root_version: u32,
     pub sequence: u64,
     pub min_installed_sequence: u64,
     pub product: [u8; LABEL_LEN],
@@ -132,6 +142,7 @@ impl ReleaseManifest {
         out.extend_from_slice(&self.release_pair_id);
         put_u32(&mut out, self.release_key_version);
         put_u32(&mut out, self.policy_epoch);
+        put_u32(&mut out, self.kernel_root_version);
         put_u64(&mut out, self.sequence);
         put_u64(&mut out, self.min_installed_sequence);
         out.extend_from_slice(&self.product);
@@ -159,6 +170,7 @@ impl ReleaseManifest {
         let release_pair_id = reader.array()?;
         let release_key_version = reader.u32()?;
         let policy_epoch = reader.u32()?;
+        let kernel_root_version = reader.u32()?;
         let sequence = reader.u64()?;
         let min_installed_sequence = reader.u64()?;
         let product = reader.array()?;
@@ -196,6 +208,7 @@ impl ReleaseManifest {
             release_pair_id,
             release_key_version,
             policy_epoch,
+            kernel_root_version,
             sequence,
             min_installed_sequence,
             product,
@@ -214,6 +227,7 @@ impl ReleaseManifest {
         check_label(&self.product)?;
         check_label(&self.platform)?;
         if self.release_key_version == 0
+            || self.kernel_root_version == 0
             || self.sequence == 0
             || self.min_installed_sequence >= self.sequence
             || (self.expires != 0 && self.expires < self.created)

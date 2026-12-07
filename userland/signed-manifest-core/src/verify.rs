@@ -203,6 +203,13 @@ pub fn verify_release(
     if manifest.policy_epoch < device.policy_epoch || manifest.policy_epoch < trusted.policy_epoch {
         return Err(Error::PolicyEpoch);
     }
+    // The kernel's compiled anchor can't be a root this one hasn't reached.
+    // (Whether it is on the device's own chain, and not below its base, is
+    // the admission decision's check: this verifier holds one root, not a
+    // chain.)
+    if manifest.kernel_root_version > trusted.root_version {
+        return Err(Error::KernelRoot);
+    }
     if manifest.sequence <= device.installed_sequence {
         return Err(Error::Rollback);
     }
