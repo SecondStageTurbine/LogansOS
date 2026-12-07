@@ -40,9 +40,13 @@ there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it
 **Relays:** next number is **717**. Outstanding: none (02:15 UTC 12-07). With the seat: 706 + 707 (OT-132, R), 699 (C0 design, N), 709 (#115 last item, Q), 715 (2b plan, Q), 712 + 713 + 714 (audio R3 and R3B, O). Cleared and waiting for landing mode: the x87 pointer scrub `32d865e6c` (relays 710 + 711), FB present `ab8004061`, the product feature guard `dd7f4958`, sparse KV `37c75c4d9`, the EHCI timeout halt `b7747aac5`. Seats also report on their PRs: sweep PR comments every hour.
 689 + 690 (x87 scrub, Seat K), 692 (FB present, Seat L).
 
-**Landing queue 02:15 UTC 12-07:** #197 LANDED as `0ebaa11aa`, #166 LANDED. Then, chained: #158 (the
-landing-mode unlock), #200 alone, #201-#204 as one batch, #205 alone, #193. CI is saturated (a dozen PR runs from the
-catch-up), so each step waits on runners.
+**Landing queue 02:20 UTC 12-07:** #197 LANDED as `0ebaa11aa`. One sequential chain (`scratchpad/chain-all.sh`): #158
+(run 47731992715, the landing-mode unlock), then #166, #200 alone, #201-#204 as one batch, #205 alone, #193.
+*PM error 12-07:* three chained watchers each waited on the previous one's output file for the word ALL-LANDED;
+#197's landing printed it, so the #166 and #158 watchers both fired at once and both recorded the same run id.
+Nothing landed wrongly (caught while both runs were queued); #166's run was cancelled and it re-fires after #158.
+Rule: one landing script, run in order, that confirms each new run id differs from the last; never chain watchers
+on each other's text output.
 
 **Audit 2026-12-07 00:30 UTC (J.c. asked for a full one). Checked: every relay line, every open PR's last comment and
 checks, every claude/* branch against main, the ten seats, the scheduled tasks, 24 h of CI runs, this file.**
