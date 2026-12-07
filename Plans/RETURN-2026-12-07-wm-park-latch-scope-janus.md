@@ -1,0 +1,21 @@
+# Return: relay 731 — WM park latch scope
+
+Reviewed `claude/wm-park-latch-scope`, `76b810b24..50de5b0f2` (two commits).
+
+## Results
+
+1. **PASS — latch wakeups are scoped to the session loop.** `apps::latched(scene)` sets the session loop's deadline to zero immediately before its own `scene.park` at `userland/neo-init/src/desktop_session.rs:2962-2974`. This covers all three flags: `next_client`, `chip_click`, and (with `atrium-windows`) `window_click` at `:4471-4477`. `Scene::park` is shared at `:470`; its other call sites are the launch proof wait (`:7122`), Home (`:8611`), and Lens (`:11092`). None has latch-driven deadline logic. All three still wake the session loop without an unrelated event because the session loop checks them before parking.
+
+2. **PASS — latches are cleared at both ownership boundaries.** On Yield, `apps::drop_latched(scene, b"yield")` runs before `home::hold` at `userland/neo-init/src/desktop_session.rs:3444-3451`; session end calls it at `:3571-3577`. It takes all three options and logs only if it actually removed a latch (`:4483-4493`). The pending actions belong to the departing session's next turn; carrying a click or client switch across the handoff would replay input against a later screen/session. The test's injected Terminal click exercises exactly that stale-action case.
+
+3. **PASS — no check-to-park lost-wakeup gap found.** `apps::latched` follows the loop's `scene.pointer_tick` and precedes its park (`userland/neo-init/src/desktop_session.rs:2910-2968`). `Scene::park` includes the pointer route as a wait item (`:470-488`). A route event arriving after the latch check remains a ready wait item and wakes the loop; the loop then polls and latches it. No other task or interrupt writes these `Scene` latch fields.
+
+4. **FAIL — runtime comparison not independently verified in this runner.** I attempted `LIMINE_DIR=/tmp/janus-limine cargo xtask neo-test desktop_park_latch_boot` at `8d466f117`; the image build stopped because `xorriso` is unavailable. `qemu-system-x86_64` is also absent, so the scenario cannot boot here at either revision. The assertion code is discriminating by inspection: `tools/xtask/src/main.rs:32404-32445` rejects a Home park count above 200, `:32447-32455` rejects a Terminal launch/front-client record after the injected click, and `:32411-32420` requires the end latch to be clear (as well as the yield-drop record). The 8d control would not meet the added yield-drop / clear-end sequence after leaving the click set, while the fix clears it. Commit `50de5b0f2` records prior-run results of 3,666 parks plus a Terminal launch on the control and 6 parks with no launch on the fix; I could not reproduce those boot results here.
+
+5. **PASS — test-only injection and instrumentation are feature-gated and excluded from the product build.** The feature is explicitly test-only in `userland/neo-init/Cargo.toml:427-429`; the injected click and test log/report helpers are under `#[cfg(feature = "park-latch-test")]` at `userland/neo-init/src/desktop_session.rs:3444-3447, 3466-3467, 3571-3572, 12869-12917`, and park counting is similarly gated at `:503-506`. `tools/xtask/src/main.rs:10769-10775` enables the feature only for `desktop-park-latch-boot-test`; the product userland feature list for `desktop-with-model` at `:11065-11082` does not include it. The functional `apps latched dropped` diagnostic is intentionally unconditional when a real pending latch is discarded (`desktop_session.rs:4487-4492`); no `park test` click/count/report log is emitted with the test feature off.
+
+6. **PASS — no unrelated changes found.** The diff changes the session park/latch behavior and adds the targeted scenario plumbing: the `desktop_session.rs` fix, `park-latch-test` feature, kernel test scenario selector, and xtask scenario/assertions. No unrelated behavior or test weakening was found.
+
+## Validation limitation
+
+The requested before/after QEMU scenario remains unverified in this runner because `xorriso` and QEMU are not installed. The failed control command was `LIMINE_DIR=/tmp/janus-limine cargo xtask neo-test desktop_park_latch_boot` at `8d466f117`; it reached ISO construction and reported `xorriso failed to launch`.
