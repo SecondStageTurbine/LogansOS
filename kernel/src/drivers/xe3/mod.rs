@@ -62,17 +62,27 @@ fn is_target(d: &pci::Device) -> bool {
     d.bdf() == (b, dv, f) && vendor_ok && d.class_code == probe_logic::CLASS_DISPLAY
 }
 
+/// The kernel's config-read backend for `probe_logic::read_header`.
+struct Config(pci::Device);
+
+impl probe_logic::ConfigRead for Config {
+    fn read16(&mut self, off: u8) -> u16 {
+        pci::config_read16(self.0, off)
+    }
+    fn read32(&mut self, off: u8) -> u32 {
+        pci::config_read32(self.0, off)
+    }
+}
+
 /// Report the found function: config reads only. Returns false when its
 /// header isn't type 0, so nothing past the common header was interpreted.
 fn report(dev: pci::Device) -> bool {
     let ptl = dev.vendor_id == probe_logic::VENDOR_INTEL && probe_logic::is_ptl(dev.device_id);
     step("begin", "header");
-    let command = pci::config_read16(dev, 0x04);
-    let status = pci::config_read16(dev, 0x06);
     let mut l = Line::new();
     let _ = write!(
         l,
-        "xe: pci {:02x}:{:02x}.{} {:04x}:{:04x} rev={:#04x} class={:06x} subsys={:04x}:{:04x} ptl={}",
+        "xe: pci {:02x}:{:02x}.{} {:04x}:{:04x} rev={:#04x} class={:06x} ptl={}",
         dev.bus,
         dev.device,
         dev.function,
@@ -80,11 +90,15 @@ fn report(dev: pci::Device) -> bool {
         dev.device_id,
         dev.revision_id,
         dev.class_triplet(),
-        pci::config_read16(dev, 0x2C),
-        pci::config_read16(dev, 0x2E),
         u8::from(ptl)
     );
     say(l.as_str());
+    // Every header read, in the order `read_header` defines (relay 752 item
+    // 2): the type-0 fields (subsystem IDs, BARs) are read only for a type-0
+    // header. The host KATs check that order on a stub.
+    let header_type = dev.header_type;
+    let h = probe_logic::read_header(&mut Config(dev), header_type);
+    let command = h.command;
     let mut l = Line::new();
     let _ = write!(
         l,
@@ -92,28 +106,26 @@ fn report(dev: pci::Device) -> bool {
         command,
         if command & 0x2 != 0 { "on" } else { "off" },
         u8::from(command & 0x4 != 0),
-        status
+        h.status
     );
     say(l.as_str());
-    // Relay 745 item 2: the type-0 fields below are interpreted only for a
-    // type-0 header.
-    let header_type = dev.header_type;
-    if !probe_logic::is_type0(header_type) {
+    let Some(t0) = h.type0 else {
         let mut l = Line::new();
         let _ = write!(l, "xe: header_type={:#04x} type0=0", header_type);
         say(l.as_str());
         step("end", "header");
         return false;
-    }
-    // BAR0 (GTTMMADR) and BAR2 (the aperture), each with its upper dword when
-    // 64-bit: raw, and decoded only as the spec defines. No extent.
-    for (idx, off) in [(0u8, 0x10u8), (2, 0x18)] {
-        let lo = pci::config_read32(dev, off);
-        let hi = if probe_logic::bar(lo, 0).is64 {
-            pci::config_read32(dev, off + 4)
-        } else {
-            0
-        };
+    };
+    let mut l = Line::new();
+    let _ = write!(
+        l,
+        "xe: subsys={:04x}:{:04x}",
+        t0.subsys_vendor, t0.subsys_id
+    );
+    say(l.as_str());
+    // BAR0 (GTTMMADR) and BAR2 (the aperture): raw, and decoded only as the
+    // spec defines. No extent.
+    for (idx, lo, hi) in t0.bars {
         let b = probe_logic::bar(lo, hi);
         let mut l = Line::new();
         let _ = write!(

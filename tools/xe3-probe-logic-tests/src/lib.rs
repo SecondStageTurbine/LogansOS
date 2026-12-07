@@ -156,4 +156,87 @@ mod tests {
         let _ = l.write_str("x");
         assert_eq!(l.as_str().len(), 160);
     }
+
+    /// A config space laid out by hand, recording every offset read (relay
+    /// 752 item 2: the read order, not only the predicates).
+    struct Stub {
+        space: [u8; 256],
+        reads: Vec<u8>,
+    }
+
+    impl Stub {
+        fn new(header_type: u8) -> Self {
+            let mut space = [0u8; 256];
+            // 00:02.0 as the review's case: 8086:B0A0, class 030000.
+            space[0x00..0x04].copy_from_slice(&[0x86, 0x80, 0xA0, 0xB0]);
+            space[0x04..0x06].copy_from_slice(&[0x07, 0x04]); // COMMAND 0x0407
+            space[0x06..0x08].copy_from_slice(&[0x10, 0x00]); // STATUS 0x0010
+            space[0x0B] = 0x03;
+            space[0x0E] = header_type;
+            // BAR0: 64-bit memory, base 0x4_1000_0000 (lo 0x1000_0004, hi 0x4).
+            space[0x10..0x14].copy_from_slice(&[0x04, 0x00, 0x00, 0x10]);
+            space[0x14..0x18].copy_from_slice(&[0x04, 0x00, 0x00, 0x00]);
+            // BAR2: 32-bit prefetchable memory, base 0x8000_0000.
+            space[0x18..0x1C].copy_from_slice(&[0x08, 0x00, 0x00, 0x80]);
+            space[0x1C..0x20].copy_from_slice(&[0xEE, 0xEE, 0xEE, 0xEE]);
+            // Subsystem 1234:5678 for type 0; for type 1 these bytes are the
+            // bridge's own fields, which the probe must not read as IDs.
+            space[0x2C..0x30].copy_from_slice(&[0x34, 0x12, 0x78, 0x56]);
+            Stub {
+                space,
+                reads: Vec::new(),
+            }
+        }
+    }
+
+    impl ConfigRead for Stub {
+        fn read16(&mut self, off: u8) -> u16 {
+            self.reads.push(off);
+            let o = off as usize;
+            u16::from_le_bytes([self.space[o], self.space[o + 1]])
+        }
+        fn read32(&mut self, off: u8) -> u32 {
+            self.reads.push(off);
+            let o = off as usize;
+            u32::from_le_bytes([
+                self.space[o],
+                self.space[o + 1],
+                self.space[o + 2],
+                self.space[o + 3],
+            ])
+        }
+    }
+
+    #[test]
+    fn non_type0_header_reads_only_command_and_status() {
+        // Type 1 (bridge), type 1 multi-function, type 2 (CardBus), and a
+        // reserved type: no subsystem, BAR or other type-0 offset is read.
+        for ht in [0x01u8, 0x81, 0x02, 0x7F] {
+            let mut c = Stub::new(ht);
+            let h = read_header(&mut c, ht);
+            assert_eq!(c.reads, vec![0x04, 0x06], "header_type {ht:#04x}");
+            assert_eq!(h.command, 0x0407);
+            assert_eq!(h.status, 0x0010);
+            assert_eq!(h.type0, None);
+        }
+    }
+
+    #[test]
+    fn type0_header_reads_subsystem_then_bars() {
+        for ht in [0x00u8, 0x80] {
+            let mut c = Stub::new(ht);
+            let h = read_header(&mut c, ht);
+            // BAR0 is 64-bit, so its upper dword (0x14) is read; BAR2 is
+            // 32-bit, so 0x1C isn't.
+            assert_eq!(c.reads, vec![0x04, 0x06, 0x2C, 0x2E, 0x10, 0x14, 0x18]);
+            assert_eq!(
+                h.type0,
+                Some(Type0 {
+                    subsys_vendor: 0x1234,
+                    subsys_id: 0x5678,
+                    bars: [(0, 0x1000_0004, 0x4), (2, 0x8000_0008, 0)],
+                })
+            );
+        }
+    }
 }
