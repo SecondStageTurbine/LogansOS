@@ -56,7 +56,14 @@ for target in "$root/kernel/x86_64-neoplutarch.json" "$root/userland/x86_64-neop
   size -t "$with" | tail -1 | awk '{printf "  with verifier: text=%d data=%d bss=%d\n", $1, $2, $3}'
   echo "  added text: $(( $(size -t "$with" | tail -1 | awk '{print $1}') - $(size -t "$base" | tail -1 | awk '{print $1}') )) bytes"
   gcc -O1 -no-pie -o "$work/h_$name" "$here/harness.c" "$with" -lpthread
-  echo -n "  "; "$work/h_$name" "$work/in" "fixture " || true
-  echo -n "  "; "$work/h_$name" "$work/tampered" "tampered" || true
+  # The fixture must be accepted (exit 0) and the tampered release refused
+  # (the harness exits with the verifier's code). Either going the other
+  # way fails the script.
+  echo -n "  "; "$work/h_$name" "$work/in" "fixture "
+  echo -n "  "
+  if "$work/h_$name" "$work/tampered" "tampered"; then
+    echo "measure.sh: the tampered release was ACCEPTED on $name" >&2
+    exit 1
+  fi
 done
 rm -f "$here/Cargo.lock"
