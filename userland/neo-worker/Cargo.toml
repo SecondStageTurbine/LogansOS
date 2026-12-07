@@ -48,6 +48,9 @@ atrium-surface-protocol = []
 # DS-1c: the Lens role (a read-only directory instrument; still DS-1b's probe
 # when spawned with no handles).
 desktop-lens = ["dep:neo-text", "libneo/atrium-launch"]
+# Test only (`desktop_lens_exit_boot`, park audit H3): the Lens exits by
+# itself 2 s after it is shown, and logs when.
+lens-exit-test = ["desktop-lens"]
 # OT-88 A1a: the probe app, a second focusable WM client for the app-model
 # scenarios (`src/probe_app.rs`).
 # L1a.1 step 2b: the pipe_stdio scenario's probe child (src/stdio_probe.rs).

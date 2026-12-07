@@ -127,9 +127,45 @@ pub fn run() -> i32 {
         return 35;
     }
 
+    // Test only (`lens-exit-test`, park audit H3): the Lens exits by itself
+    // 2 s after it is shown, with the WM's session loop parked, and logs when.
+    #[cfg(feature = "lens-exit-test")]
+    {
+        let now_ms = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(0) / 1_000_000;
+        let until = now_ms() + 2_000;
+        while now_ms() < until {
+            libneo::sys_sched_yield();
+        }
+        let mut line = [0u8; 48];
+        let head = b"LENS exiting at_ms=";
+        line[..head.len()].copy_from_slice(head);
+        let mut n = head.len();
+        let mut digits = [0u8; 20];
+        let mut v = now_ms();
+        let mut d = 0;
+        loop {
+            digits[d] = b'0' + (v % 10) as u8;
+            d += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            line[n] = digits[d];
+            n += 1;
+        }
+        line[n] = b'\n';
+        n += 1;
+        let _ = libneo::sys_write(1, line.as_ptr(), n);
+        return 9;
+    }
+
     // Static from here: wait until the broker ends the session. Only its
     // close (EPIPE) is a clean end; any other error is the Lens's own exit
     // code, so "lens ended exit=0" means the Lens stayed up until then.
+    #[allow(unreachable_code)]
     let mut byte = [0u8; 1];
     loop {
         match sys_recv(MAIN, &mut byte) {

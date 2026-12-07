@@ -2053,6 +2053,36 @@ mod tests {
         assert_eq!(motion_note_due(Some(true), false), Some(0x6D));
     }
 
+    /// Park audit H4: a note still owed bounds the WM's park, at the retry
+    /// interval and no sooner; nothing owed leaves the deadline alone.
+    #[test]
+    fn an_owed_motion_note_bounds_the_park() {
+        use super::atrium_launch::*;
+        let now = 5_000_000_000u64;
+        // Nothing owed: unchanged, even with no deadline at all.
+        assert_eq!(motion_retry_deadline(false, now, u64::MAX), u64::MAX);
+        assert_eq!(motion_retry_deadline(false, now, now + 1), now + 1);
+        // Owed with no deadline (the idle desktop): bounded by the retry.
+        assert_eq!(
+            motion_retry_deadline(true, now, u64::MAX),
+            now + MOTION_RETRY_NS
+        );
+        // Owed with an earlier deadline already: that one stands.
+        assert_eq!(motion_retry_deadline(true, now, now + 1), now + 1);
+        // At the edge of the clock: saturates, never wraps to the past.
+        assert_eq!(
+            motion_retry_deadline(true, u64::MAX - 1, u64::MAX),
+            u64::MAX
+        );
+        // Slower than the client table's 10 ms tick, so a front editor that
+        // never takes the note doesn't wake the WM a hundred times a second.
+        const _: () = assert!(MOTION_RETRY_NS >= 100_000_000);
+        // Owed exactly when a note is due: the two agree.
+        for (sent, now_state) in [(None, true), (Some(false), true), (Some(true), false)] {
+            assert!(motion_note_due(sent, now_state).is_some());
+        }
+    }
+
     /// The broker's LaunchCap rules: bound to one surface, possession proven
     /// by the token sent on the cap, allowlisted, revoked with its client.
     #[test]
