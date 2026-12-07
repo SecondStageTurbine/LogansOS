@@ -92,7 +92,7 @@ One record, **`NEOTRUST1`**. It holds what the verifier takes on trust from its 
 | **Pending rotations**: rotation objects that arrived with an update not yet marked good | The root a candidate slot is checked against | Signatures, the same way |
 | `policy_epoch` floor | The highest epoch the device has accepted | **Provenance only** (4.2). It has one signed lower bound: the current root's own `policy_epoch`. |
 | `good_sequence` | The highest release sequence marked good | **Provenance only.** No signed bound. |
-| Per slot: release sequence, manifest SHA-512, the root version it was admitted under, **the version of its kernel's compiled anchor** (written by that kernel at its first boot check; unknown until then), state (empty, placing, placed, trial, good) | What each slot holds | Provenance for the state; the slot's content is re-checked against its signed manifest (4.4) |
+| Per slot: release sequence, manifest SHA-512, the root version it was admitted under, **the version of the root its kernel was built against** (copied from the slot's verified manifest, which names it and is signed; see "The anchor version" below), state (empty, placing, placed, trial, good) | What each slot holds | Provenance for the state; the slot's content is re-checked against its signed manifest (4.4) |
 | Format version, generation, checksum | Which layout, which copy is newer, a torn copy | Not a security boundary |
 
 So the earlier draft's "the stored root body" is gone. A stored 5,264-byte body has no signature and proves
@@ -105,11 +105,31 @@ record keeps at most **8** rotations above its base, about 170 KiB with the base
 **When the base advances** (revised after relay 715; the earlier text advanced it at mark good, which dropped the
 rotations an older slot's kernel needs). The base is never above the anchor of a kernel the device may still boot:
 
-- the base may rise only to **the lowest anchor version among the slots in state `placed`, `trial` or `good`**;
-- a slot whose anchor version is still unknown (placed, not yet booted) holds the base where it is;
-- so the base moves when a slot is **retired** (set to `placing`, its old content given up) or when a slot's
-  kernel records its anchor, and it moves in that same record write. Marking a release good does not move it
-  while the other slot still holds an older kernel.
+- the base may rise only to **the lowest anchor version among the slots in state `placed`, `trial` or `good`**,
+  and only to a version whose root object is on the record's chain;
+- so the base moves when a slot is **retired** (set to `placing`, its old content given up), in that same record
+  write. Marking a release good does not move it while the other slot still holds an older kernel;
+- the base never falls.
+
+**The anchor version** (revised after relay 723: the earlier text had each kernel report its own anchor at its
+first boot, which nothing authenticated, and which left the field unknown or stale in between).
+
+- **It comes from the signed release manifest.** Rung 2a's manifest body gains one field, the version of the root
+  the release's kernel was built against (section 15 says what that changes in 2a). It is covered by both
+  signatures like every other field.
+- **Admission checks it** (2b.2), before anything is placed: the version must be that of a root on the record's
+  chain or reached by the update's pending rotations, and must not be below the base. Either failure refuses the
+  update with its own reason. So no live slot's anchor is ever off the chain or below the base.
+- **The record takes it from the verified manifest**, in the write that sets the slot `placed`, together with the
+  manifest's hash. The write that sets a slot `placing` clears it with the rest of that slot's entry, so a value
+  from the slot's previous content can't survive. A slot in `placed`, `trial` or `good` always has one; there is
+  no "unknown".
+- **The boot check compares it** with the running kernel's compiled anchor (4.6). A kernel whose compiled anchor
+  is not the root version its own signed manifest names is refused. The kernel never writes this field.
+- **At a fresh install** the first record's base is the root at the manifest's anchor version. The installer
+  refuses a bundle whose manifest names an anchor version other than the installer's own compiled anchor: it has
+  that one root object and no rotations, so it can't prove any other. (An installer and the system it installs
+  come from one build.)
 
 In an A/B update the slot being overwritten is the old one, so the write that sets it `placing` is normally the
 one that lets the base rise to the running kernel's anchor. The cap therefore binds only when one update carries
@@ -199,7 +219,8 @@ loop.
 
 ### 4.5 When things move
 
-**Everything that can strand a device moves at "mark good", and nothing moves earlier.**
+**The floors and the current root move at "mark good", and not earlier. The base moves only when a slot is
+retired (4.1), and never past the anchor of a slot the device still counts on, so it can't strand one.**
 
 - **The floors** rise to the manifest's epoch and sequence when its slot is marked good.
 - **The root advances at mark good too**, not at admission. The earlier draft advanced it at admission ("delaying
@@ -226,7 +247,7 @@ recommend accepting the latency; it is a policy choice and is listed in section 
 | Operation | Order |
 |---|---|
 | Fresh install (2b.3) | Verify the manifest; place and check every part; sync; **then** write the first record with the slot `good`. A crash before the record leaves no record, and the installer is run again. |
-| Update (2b.4) | Record the slot `placing` (it claims nothing, and it retires the slot's old content before it is overwritten); place; read back and check (4.4); record `placed` with the pending rotations; S13 selects it (`trial`); on "boot good", record `good`, the floors and the chain in **one** record write. |
+| Update (2b.4) | Record the slot `placing` (it claims nothing, it retires the slot's old content before it is overwritten, it clears that slot's whole entry including its anchor version, and the base may rise in this write); place; read back and check (4.4); record `placed` with the pending rotations and the manifest's hash and anchor version; S13 selects it (`trial`); on "boot good", record `good`, the floors and the chain in **one** record write. |
 
 Every record write is: the new record to the copy not holding the current one, sync. A power cut leaves the old
 state or the new one. The floors only rise, so a lost write never loosens the device: it leaves it where it was.
@@ -249,6 +270,7 @@ rotations):
 | The anchor is on the chain, byte for byte the root at its version | The usual case, including a new kernel whose anchor is a root the device already rotated to, or one its own update's pending rotations lead to. The rotations above the anchor are re-verified from it. The trusted root is the chain's tip (or, for a `placed` or `trial` slot, the tip the pending rotations lead to). |
 | The anchor's version is beyond everything the chain and the pending rotations reach | **Refused.** This kernel's root was not reached by rotation on this device. The slot fails its boot check, and is not marked good. What boots instead is S13's. |
 | The anchor's version is on the chain but its bytes differ from the root there | **Refused**, the same way. It is a fork. |
+| The anchor's version is not the anchor version in this slot's signed manifest (as the record holds it) | **Refused.** The kernel in the slot is not the one the manifest describes, or was built against another root than the release says. The slot fails its boot check. |
 | **The anchor's version is below the record's base** | **Refused.** The device has given up every slot built against a root that old (4.1), so this kernel is content the record retired: a stale slot, or a disk image put back. The anchor is **not** trusted: doing so would accept a root the device rotated away from. The slot fails its boot check. Recovery is below. |
 | The chain's own rotations above the anchor don't all verify | The trusted root is **the highest root the rotations verifiably reach from the anchor**, in order, stopping at the first that fails. That is never below the anchor, and the anchor is never below the base (the row above). The floors are kept, admission of updates is off, and it is reported, until a recovery path repairs the chain. This is a root below the tip the record names, but no signature supports the part above it; someone who can write the record's bytes can already delete the record (the last row). |
 | No readable record (both copies missing or torn) | The anchor, floors unknown, **admission of updates off**, the running deployment kept. With the store kernel-private (4.2), userland can't cause this; someone with the disk can, and that is the limit decision 3(e) accepts. |
@@ -259,8 +281,9 @@ signed media, which verifies its bundle against its own anchor and writes a new 
 record's history, and it needs someone at the machine: the same limit as the missing-record row.
 
 **Rollback is preserved, within the chain.** A slot that the record still lists as `placed`, `trial` or `good`
-never has an anchor below the base, by the rule in 4.1, so the "below the base" row cannot refuse a slot the
-device still counts on. It refuses only content the record has already retired.
+never has an anchor below the base: its anchor version is a signed value checked at admission (4.1), the base
+rises only to the lowest of those, and the boot check holds the kernel to the value. So the "below the base" row
+cannot refuse a slot the device still counts on. It refuses only content the record has already retired.
 
 Three consequences:
 
@@ -490,6 +513,10 @@ remained; both are changed here.
 
 ## 14. Changes after the second re-check (relay 715, Dexter, 2026-12-07)
 
+*Section 15 supersedes two things said below: the anchor version is no longer written by the kernel at its
+first boot check, and there is no "unknown" anchor that holds the base. Sections 4.1 to 4.6 carry the current
+text.*
+
 The kernel rung (2b.1a) closed and 2b.0 is not blocked. One item was open, and two lines of section 7 still
 contradicted section 13.
 
@@ -506,7 +533,43 @@ one: the base never rises above the lowest live slot's anchor, and never falls. 
 anchor below the base is refused; a slot with an unknown anchor holds the base; an update with more than eight
 rotations above the running anchor is refused; a damaged chain trusts exactly the proven prefix.
 
-**Not established.** That eight rotations is enough in practice, and whether a slot's anchor version should come
-from the signed manifest instead of from the kernel's own report at first boot. The manifest would let the base
-rule be applied before the slot has ever booted; it would also be a change to rung 2a's signed format, so it is
-not proposed here.
+**Not established.** That eight rotations is enough in practice. (The other open point here, where a slot's
+anchor version comes from, is decided in section 15.)
+
+## 15. Changes after the third re-check (relay 723, Dexter, 2026-12-07)
+
+Closed by the re-check: 4.6's below-base row and its recovery path, the damaged-chain row, the section 7 lines.
+2b.0 is not blocked. Open were the anchor-version field the base rule depends on, and one stale sentence.
+
+| Finding | Change |
+|---|---|
+| The per-slot anchor version was a kernel's own report: unauthenticated, unknown until first boot, and not cleared when a slot's content was replaced | **It comes from the signed manifest** (4.1, "The anchor version"). Admission checks it is on the chain and not below the base. The record copies it at `placed` and clears it at `placing`. The boot check compares it with the compiled anchor (a new row in 4.6). The kernel never writes it, and "unknown" no longer exists. |
+| A reported anchor below the base, or off the chain, was not handled | Both are refused at admission, before anything is placed, since the value is known then. |
+| The first record's base was not pinned | It is the root at the manifest's anchor version, and the installer refuses a bundle whose manifest names another version than the installer's own anchor. |
+| 4.5's opening sentence said everything moves at mark good | It now says what moves when: floors and current root at mark good; the base when a slot is retired. |
+
+**What changes in rung 2a** (`claude/ot129-pq-2a-manifest`, `claude/ot129-pq-2a-signer`; not landed):
+
+- **The release manifest body gains one 4-byte field**: the root version the release's kernel was built against,
+  placed after the policy epoch. Every later offset in the fixed part moves by 4. The format string stays
+  `NEOSIG1`: nothing has shipped in the old layout, so there is no second version to parse.
+- **The hand-laid byte oracle is laid out again** for the new field, and the fixture files regenerated from it.
+- **The verifier gains one rule**: the field is at least 1 and not above the version of the root the manifest is
+  verified under. (Whether it is on the device's chain and above the base is 2b.2's check; rung 2a's verifier has
+  no chain.)
+- **`neo-sign release` gains a required argument** for it. The release tooling's forward check (4.6) reads the
+  same value.
+- **Review:** relays 586 and 587 cleared a layout this changes. A narrow re-check is needed, of exactly: the new
+  field's place in the oracle, the one verifier rule and its negative tests, and the signer's argument. Nothing
+  else in 2a moves.
+
+**What this adds to the build.** 2b.1: the per-slot entry holds the anchor version with no "unknown" state; the
+tests `anchor_cleared_on_placing` and `base_rises_only_to_lowest_live_anchor_on_chain`. 2b.2: refusals for an
+anchor version off the chain, below the base, and (boot) not equal to the compiled anchor. 2b.3:
+`fresh_install_base_is_manifest_anchor`, and the installer's refusal of a bundle built against another root.
+
+**Checked by me before sending, sections 4.1 to 4.6 together:** every place that names the base, the anchor
+version, or when something moves now says the same thing. One thing I could not make follow from the text alone:
+4.4's "re-check at select and at boot" reads the manifest from the slot, and the record holds the manifest's
+hash, so the boot check's "anchor version in this slot's signed manifest" is the record's copy, which was taken
+from the manifest verified at admission. A reviewer should confirm that reading of 4.4.
