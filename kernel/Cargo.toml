@@ -1122,7 +1122,7 @@ neo-test-audio-hda-bringup-capture = ["neo-test", "audio-bringup-capture", "vtd"
 neo-test-audio-hda-capture = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
 # The capture cap alone: START refused while the indicator isn't shown,
 # STOP's discard, and a revoke of the cap above a running stream.
-neo-test-audio-hda-capture-privacy = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+neo-test-audio-hda-capture-privacy = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "ipc-try-send"]
 # OT-126 R3, Janus relay 712: the failure paths, kernel-side through the
 # real cap graph. stopfail (F1, and F2 at quarantine): every capture stop
 # and the controller-wide engine stop fail; the indicator must stay on and
