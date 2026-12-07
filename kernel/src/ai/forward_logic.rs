@@ -359,23 +359,41 @@ impl Qwen2KvCacheLayer {
         config: Qwen2LayerConfig,
         max_context: usize,
     ) -> Result<Self, ForwardLayerError> {
+        Self::try_new_gated(config, max_context, &mut || true)
+    }
+
+    /// [`Self::try_new`] with `gate` asked before each of its two
+    /// allocations (the key, then the value); `false` fails that allocation
+    /// as out of memory. The kernel's decode-reserve scenario uses it to
+    /// fail each one in turn (relay 685); every other caller passes a gate
+    /// that always allows.
+    pub fn try_new_gated(
+        config: Qwen2LayerConfig,
+        max_context: usize,
+        gate: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, ForwardLayerError> {
         if max_context == 0 || config.kv_len() == 0 {
             return Err(ForwardLayerError::Shape);
         }
         let elements = checked_mul(config.kv_len(), max_context)?;
-        let zeroed = |n: usize| -> Result<Vec<f32>, ForwardLayerError> {
+        let mut zeroed = |n: usize| -> Result<Vec<f32>, ForwardLayerError> {
+            if !gate() {
+                return Err(ForwardLayerError::OutOfMemory);
+            }
             let mut v = Vec::new();
             v.try_reserve_exact(n)
                 .map_err(|_| ForwardLayerError::OutOfMemory)?;
             v.resize(n, 0.0);
             Ok(v)
         };
+        let key = zeroed(elements)?;
+        let value = zeroed(elements)?;
         Ok(Self {
             config,
             max_context,
             used_len: 0,
-            key: zeroed(elements)?,
-            value: zeroed(elements)?,
+            key,
+            value,
         })
     }
 
@@ -613,15 +631,31 @@ impl Qwen2KvCacheSet {
         config: Qwen2LayerConfig,
         max_context: usize,
     ) -> Result<Self, ForwardLayerError> {
+        Self::try_new_sparse_gated(layer_ids, config, max_context, &mut || true)
+    }
+
+    /// [`Self::try_new_sparse`] with `gate` asked before each allocation:
+    /// the layer list, then each layer's key and value. `false` fails that
+    /// allocation as out of memory, and what was built is dropped (relay
+    /// 685: the reserve scenario fails every one of them in turn).
+    pub fn try_new_sparse_gated(
+        layer_ids: Vec<usize>,
+        config: Qwen2LayerConfig,
+        max_context: usize,
+        gate: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, ForwardLayerError> {
         if layer_ids.is_empty() || !layer_ids.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(ForwardLayerError::Shape);
+        }
+        if !gate() {
+            return Err(ForwardLayerError::OutOfMemory);
         }
         let mut layers = Vec::new();
         layers
             .try_reserve_exact(layer_ids.len())
             .map_err(|_| ForwardLayerError::OutOfMemory)?;
         for _ in 0..layer_ids.len() {
-            layers.push(Qwen2KvCacheLayer::try_new(config, max_context)?);
+            layers.push(Qwen2KvCacheLayer::try_new_gated(config, max_context, gate)?);
         }
         Ok(Self { layers, layer_ids })
     }

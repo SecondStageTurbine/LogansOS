@@ -15765,10 +15765,11 @@ mod model_stream_load_scenario {
 /// 667's fixes). A tiny Qwen3.5-shaped model (attention, GDN, GDN;
 /// `ai/fixtures/gdn_reserve_kat.neom`, byte-oracle'd by
 /// `tools/neomc/tests/gdn_reserve_kat_fixture.rs`):
-/// - the preparation makes exactly seven hooked allocations (the sparse
-///   KV's attention-layer list, then, after the KV set exists, the
-///   expected-layer list, the layer list and four buffers); failing each in
-///   turn refuses the load with `ENOMEM` and leaves no heap or frame behind.
+/// - every one of the preparation's ten allocations is hooked: the sparse
+///   KV's attention-layer list, its layer list, the attention layer's key
+///   and value, then the GDN expected-layer list, layer list and four
+///   buffers. Failing each in turn refuses the load with `ENOMEM` and leaves
+///   no heap or frame behind (relay 685).
 ///   The schedule is read in place and names are formatted on the stack, so
 ///   nothing else in it allocates;
 /// - the reserve's KV holds only the attention layer (schedule index 0):
@@ -15794,10 +15795,11 @@ fn run_gdn_reserve() -> ! {
     const CTX: usize = 32;
     const PROMPT: [u32; 4] = [3, 7, 1, 12];
     const NEW: usize = 6;
-    /// The preparation's hooked allocations: the sparse KV's attention-layer
-    /// list, then (after the KV set) the expected-layer list, the layer list,
-    /// then each GDN layer's recurrent and conv state.
-    const PREP_ALLOCS: usize = 7;
+    /// The preparation's allocations, all hooked: the sparse KV's
+    /// attention-layer list, its layer list, the one attention layer's key
+    /// and value; then the GDN expected-layer list, its layer list, and each
+    /// GDN layer's recurrent and conv state.
+    const PREP_ALLOCS: usize = 10;
     let oom = ModelError::Tensor(crate::ai::tensor::TensorError::OutOfMemory);
     let load = || {
         Model::from_neom_bytes(
@@ -16051,7 +16053,7 @@ fn run_gdn_reserve() -> ! {
     }
 
     pass(
-        "gdn_reserve=ok admission=enomem_clean_x7 kv=sparse_attention_only lease_retained_heap=0 \
+        "gdn_reserve=ok admission=enomem_clean_x10 kv=sparse_attention_only lease_retained_heap=0 \
          equivalent=tokens_and_10_logit_vectors state_carried=true reset=zeroed \
          refusals=larger,mismatch,expect_oom_unchanged busy=second errors=returned_dirty",
     );

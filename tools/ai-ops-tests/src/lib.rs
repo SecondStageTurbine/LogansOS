@@ -7512,6 +7512,29 @@ mod tests {
         for bad in [vec![], vec![3, 1], vec![1, 1]] {
             assert!(Qwen2KvCacheSet::try_new_sparse(bad, config, 8).is_err());
         }
+
+        // Relay 685: the gate is asked once per allocation (the layer list,
+        // then each layer's key and value: 1 + 2 x 2 = 5 for two layers),
+        // and refusing any one of them is OutOfMemory.
+        let mut asked = 0usize;
+        Qwen2KvCacheSet::try_new_sparse_gated(vec![1, 3], config, 8, &mut || {
+            asked += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(asked, 5);
+        for fail_at in 1..=5usize {
+            let mut n = 0usize;
+            let refused = Qwen2KvCacheSet::try_new_sparse_gated(vec![1, 3], config, 8, &mut || {
+                n += 1;
+                n != fail_at
+            });
+            assert_eq!(
+                refused.err(),
+                Some(ForwardLayerError::OutOfMemory),
+                "fail_at={fail_at}"
+            );
+        }
     }
 
     /// OT-128 M1, the KV reserve: a set allocated fallibly at a larger

@@ -956,10 +956,18 @@ pub(crate) fn prepare_walker_reserve(
             layer_ids.push(i);
         }
     }
-    let kv = Qwen2KvCacheSet::try_new_sparse(layer_ids, qwen, context).map_err(|e| match e {
-        ForwardLayerError::OutOfMemory => GdnReserveError::OutOfMemory,
-        _ => GdnReserveError::Invalid,
-    })?;
+    // Every KV allocation (the layer list, each layer's key and value) asks
+    // the same hook as try_vec (relay 685).
+    #[cfg(feature = "neo-test-gdn-reserve")]
+    let mut gate = || !debug_gdn::alloc_fails();
+    #[cfg(not(feature = "neo-test-gdn-reserve"))]
+    let mut gate = || true;
+    let kv = Qwen2KvCacheSet::try_new_sparse_gated(layer_ids, qwen, context, &mut gate).map_err(
+        |e| match e {
+            ForwardLayerError::OutOfMemory => GdnReserveError::OutOfMemory,
+            _ => GdnReserveError::Invalid,
+        },
+    )?;
     let shapes = |name: &str| -> Option<(TensorMeta, usize)> {
         let meta = validated.tensors.iter().find(|meta| {
             super::model_logic::tensor_name(tables, &validated.header, meta)
