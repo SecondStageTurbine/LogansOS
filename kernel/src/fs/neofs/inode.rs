@@ -1403,6 +1403,10 @@ impl NeoFsState {
         }
         let _entries = self.entries.lock();
         let _writeback_pause = self.cache.pause_worker();
+        // OT-101: `drain` parks, so it is taken before the `metadata` spin
+        // lock, never under it (as `debug_run_quiescent_gc` does). `entries`
+        // and the paused worker keep the free map still across the drain.
+        self.cache.drain_all()?;
         let mut metadata = self.metadata.lock();
         let previous_free = {
             let free_map = metadata
@@ -1411,7 +1415,6 @@ impl NeoFsState {
                 .ok_or(NeoFsError::UnsupportedType)?;
             count_free_blocks(&free_map.bytes, metadata.superblock.total_blocks)?
         };
-        self.cache.drain_all()?;
         let (live, _live_count) = collect_live_blocks(&self.device, &metadata.superblock)?;
         let new_map = build_swept_free_map(&metadata.superblock, &live)?;
         let free_map = metadata
