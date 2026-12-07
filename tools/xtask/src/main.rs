@@ -96,6 +96,8 @@ mod ot83_tests;
 #[cfg(test)]
 mod product_features_tests;
 #[cfg(test)]
+mod product_userland_features_tests;
+#[cfg(test)]
 mod s2_check7_tests;
 #[cfg(test)]
 mod s3_teardown_tests;
@@ -10015,6 +10017,30 @@ fn build_user_for_scenario(scenario: TestScenario) -> Result<(), String> {
 }
 
 fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
+    let f = user_features_for(feature, boot_time_image())?;
+    build_user_members(
+        f.init.as_slice(),
+        f.worker.as_slice(),
+        f.shell.as_slice(),
+        f.arthur.as_slice(),
+        feature == Some("arthur-real-brain-boot-qwen35"),
+    )
+}
+
+/// The features each userland member is built with for `feature` (a
+/// scenario's user feature, the product image's `desktop-with-model`, or a
+/// `run-desktop` WM). Builds nothing, so a host test can walk what a product
+/// image ships (`product_userland_features_tests`).
+struct UserFeatures<'a> {
+    init: Vec<&'a str>,
+    worker: Vec<&'a str>,
+    shell: Vec<&'a str>,
+    arthur: Vec<&'a str>,
+}
+
+/// [`build_user_with_feature`]'s choice of features. `boot_time` is
+/// `iso --with-model --boot-time` ([`boot_time_image`]).
+fn user_features_for(feature: Option<&str>, boot_time: bool) -> Result<UserFeatures<'_>, String> {
     let init_features: Vec<&str> = match feature {
         // B1c: the product image's WM is the full desktop with the first-boot
         // intro (#75), as `run-desktop --intro` builds it.
@@ -10843,17 +10869,16 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
     }
     // L7.1: `iso --with-model --boot-time`.
     let mut arthur_features = arthur_features;
-    if boot_time_image() && feature == Some("desktop-with-model") {
+    if boot_time && feature == Some("desktop-with-model") {
         init_features.push("boot-time");
         arthur_features.push("arthur-boot-time");
     }
-    build_user_members(
-        init_features.as_slice(),
-        worker_features.as_slice(),
-        shell_features.as_slice(),
-        arthur_features.as_slice(),
-        feature == Some("arthur-real-brain-boot-qwen35"),
-    )
+    Ok(UserFeatures {
+        init: init_features,
+        worker: worker_features,
+        shell: shell_features,
+        arthur: arthur_features,
+    })
 }
 
 /// A3p: a scenario whose WM is intro-based (the product's base) runs it

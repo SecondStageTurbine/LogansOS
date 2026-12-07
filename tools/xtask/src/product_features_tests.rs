@@ -135,6 +135,50 @@ fn no_product_root_reaches_a_neo_test_feature() {
     }
 }
 
+/// Kernel features that are test-only but not `neo-test*`: each forces a
+/// failure or turns a guard off, and none may reach a product kernel.
+const KERNEL_TEST_ONLY: &[&str] = &[
+    // Every CMOS register reads 0xFF: the wall clock falls back to
+    // boot-relative time.
+    "rtc-epoch-force-invalid",
+    // The block I/O gate off (its own `compile_error!` also needs `neo-test`).
+    "virtio-blk-io-gate-off",
+];
+
+/// Nor does a product root reach a kernel feature that is test-only by name
+/// (`-test`, `-control`, a witness, probe or fixture: the userland rule,
+/// `product_userland_features_tests::is_test_only`) or by
+/// [`KERNEL_TEST_ONLY`].
+#[test]
+fn no_product_root_reaches_a_test_only_kernel_feature() {
+    let features = kernel_features();
+    for f in KERNEL_TEST_ONLY {
+        assert!(
+            features.contains_key(*f),
+            "`{f}` is no longer a kernel feature: update KERNEL_TEST_ONLY"
+        );
+    }
+    let mut image: Vec<&str> = vec!["default", "boot-time"];
+    image.extend_from_slice(crate::PRODUCT_IMAGE_KERNEL_FEATURES);
+    for (root, roots) in [
+        ("product", vec!["product"]),
+        ("default", vec!["default"]),
+        ("image A's kernel", image),
+    ] {
+        let bad: Vec<String> = closure(&features, &roots)
+            .into_iter()
+            .filter(|f| {
+                crate::product_userland_features_tests::is_test_only(f)
+                    || KERNEL_TEST_ONLY.contains(&f.as_str())
+            })
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{root} reaches test-only kernel features {bad:?}"
+        );
+    }
+}
+
 /// The walk itself, on a hand-written table: it follows bare names, skips
 /// `dep:` and `crate/feature` entries, and finds a test feature two steps away.
 #[test]
