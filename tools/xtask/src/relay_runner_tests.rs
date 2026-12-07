@@ -74,7 +74,9 @@ impl Scratch {
         };
         exe(
             "cargo",
-            "#!/usr/bin/env bash\n[ \"$1\" = clean ] || exit 1\npwd -P >> \"$BOX/cargo-ran\"\nrm -r target\n",
+            "#!/usr/bin/env bash\n[ \"$1\" = clean ] || exit 1\n\
+             t=\"${CARGO_TARGET_DIR:-target}\"; [ \"${2:-}\" = --target-dir ] && t=\"$3\"\n\
+             echo \"$(pwd -P) removes=$t env=${CARGO_TARGET_DIR-unset}\" >> \"$BOX/cargo-ran\"\nrm -r \"$t\"\n",
         );
         exe(
             "df",
@@ -136,7 +138,10 @@ impl Scratch {
         fs::read_to_string(self.root.join("cargo-ran"))
             .unwrap_or_default()
             .lines()
-            .map(|l| l.rsplit('/').next().unwrap().to_string())
+            .map(|l| {
+                let dir = l.split(' ').next().unwrap();
+                dir.rsplit('/').next().unwrap().to_string()
+            })
             .collect()
     }
 }
@@ -168,7 +173,11 @@ fn a_clean_folder_is_cleaned_and_only_that_folder() {
 #[cfg(unix)]
 #[test]
 fn a_folder_with_work_that_is_only_local_is_left_alone() {
-    let b = Scratch::new("local", &["dirty", "untracked", "ahead", "branch"]);
+    let b = Scratch::new("local", &["dirty", "untracked", "ahead", "branch", "stash"]);
+    // A stash is work on no branch and no remote (Atlas, relay 817, item 1).
+    fs::write(b.coder("stash").join("file"), "stashed work").unwrap();
+    git(&b.coder("stash"), &["stash", "push", "-q"]);
+    assert_eq!(git(&b.coder("stash"), &["status", "--porcelain"]), "");
     fs::write(b.coder("dirty").join("file"), "changed").unwrap();
     fs::write(b.coder("untracked").join("RETURN.md"), "not yet committed").unwrap();
     fs::write(b.coder("ahead").join("new"), "new").unwrap();
@@ -182,22 +191,11 @@ fn a_folder_with_work_that_is_only_local_is_left_alone() {
     git(&branch, &["commit", "-q", "-m", "side, not pushed"]);
     git(&branch, &["checkout", "-q", "main"]);
     for (coder, why) in [
-        (
-            "dirty",
-            "1 uncommitted path(s), 0 commit(s) not on any remote",
-        ),
-        (
-            "untracked",
-            "1 uncommitted path(s), 0 commit(s) not on any remote",
-        ),
-        (
-            "ahead",
-            "0 uncommitted path(s), 1 commit(s) not on any remote",
-        ),
-        (
-            "branch",
-            "0 uncommitted path(s), 1 commit(s) not on any remote",
-        ),
+        ("dirty", "1 uncommitted path(s)"),
+        ("untracked", "1 uncommitted path(s)"),
+        ("ahead", "1 commit(s) not on any remote"),
+        ("branch", "1 commit(s) not on any remote"),
+        ("stash", "1 stash entry(ies)"),
     ] {
         let log = b.clean(coder);
         assert!(
@@ -325,7 +323,7 @@ fn only_a_clean_checkout_inside_the_workers_folder_is_removed() {
         "{log}"
     );
     assert!(
-        log.contains("atlas-review-3 left alone: 0 uncommitted path(s), 1 commit(s)"),
+        log.contains("atlas-review-3 left alone: 1 commit(s) not on any remote"),
         "{log}"
     );
     // r3's commit is on no remote, so the folder's own build output stays too.
@@ -450,5 +448,198 @@ fn old_output_of_finished_relays_is_pruned() {
         state.join("relay-1.last").exists(),
         "only .out files are pruned"
     );
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Atlas, relay 817, item 1: a checkout is removed whole, so an ignored file
+/// in it that is not build output blocks the removal; `target/`,
+/// `.ci-artifacts/` and `__pycache__/` do not. A stash blocks it too. And a
+/// git command that fails is not read as "nothing found".
+#[cfg(unix)]
+#[test]
+fn a_checkout_with_an_ignored_file_or_a_stash_is_left_alone() {
+    let b = Scratch::new("ignored", &["atlas", "chad"]);
+    let atlas = b.coder("atlas");
+    fs::write(
+        atlas.join(".gitignore"),
+        "target/\n*.key\n.ci-artifacts/\n__pycache__/\n",
+    )
+    .unwrap();
+    git(&atlas, &["commit", "-q", "-am", "ignore more"]);
+    git(&atlas, &["push", "-q", "origin", "main"]);
+    let add = |name: &str| {
+        let path = b.root.join("tmp").join(name);
+        git(
+            &atlas,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                path.to_str().unwrap(),
+                "main",
+            ],
+        );
+        path
+    };
+    let key = add("with-key");
+    fs::write(key.join("important.key"), "a secret").unwrap();
+    let generated = add("generated-only");
+    for dir in ["target", ".ci-artifacts", "tools/__pycache__"] {
+        fs::create_dir_all(generated.join(dir)).unwrap();
+        fs::write(generated.join(dir).join("out"), "generated").unwrap();
+    }
+    let log = b.clean("atlas");
+    assert!(key.join("important.key").exists(), "{log}");
+    assert!(
+        log.contains(
+            "with-key left alone: ignored file(s) that are not build output: important.key"
+        ),
+        "{log}"
+    );
+    assert!(!generated.exists(), "{log}");
+    // An ignored file in the coder's own folder is not at risk from `cargo
+    // clean`, which removes only `target/`: it stays, and the clean runs.
+    fs::write(atlas.join("mine.key"), "kept").unwrap();
+    assert_eq!(b.cargo_ran(), ["atlas"]);
+    assert!(atlas.join("mine.key").exists() && !atlas.join("target").exists());
+
+    // A stash in the clone blocks its checkouts and its own clean.
+    let chad = b.coder("chad");
+    let wt = b.root.join("tmp/chad-review");
+    git(
+        &chad,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "c1",
+            wt.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    fs::write(chad.join("file"), "stashed").unwrap();
+    git(&chad, &["stash", "push", "-q"]);
+    let log = b.clean("chad");
+    assert!(wt.exists() && chad.join("target/big").exists(), "{log}");
+    assert!(
+        log.contains("chad-review left alone: 1 stash entry(ies)"),
+        "{log}"
+    );
+
+    // git failing is "not clean", never "nothing found".
+    let (code, _) = b.sh(
+        &[],
+        "git() { case \" $* \" in *\" status \"*) return 1 ;; *) command git \"$@\" ;; esac; }\n\
+         [ \"$(tree_state \"$WORKERS/atlas\")\" = 'git status failed' ]",
+    );
+    assert_eq!(code, 0);
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Atlas, relay 817, item 2: a name in the workers folder that is a link to
+/// another coder's clone is not that coder's folder.
+#[cfg(unix)]
+#[test]
+fn a_link_to_another_coders_clone_is_refused() {
+    let b = Scratch::new("link", &["chad"]);
+    std::os::unix::fs::symlink(b.coder("chad"), b.coder("atlas")).unwrap();
+    std::os::unix::fs::symlink(b.root.join("seed"), b.coder("outside")).unwrap();
+    for name in ["atlas", "outside"] {
+        let log = b.clean(name);
+        assert!(
+            log.contains(&format!(
+                "{name} is not a real folder of that name in the workers folder"
+            )),
+            "{log}"
+        );
+    }
+    assert!(b.cargo_ran().is_empty(), "{:?}", b.cargo_ran());
+    assert!(b.coder("chad").join("target/big").exists());
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Atlas, relay 817, item 3: `cargo clean` can only delete the folder's own
+/// `target`. The environment's target directory is not passed on, the
+/// folder's own is named explicitly, and a folder whose cargo config or
+/// `target` link points elsewhere is not cleaned at all.
+#[cfg(unix)]
+#[test]
+fn cargo_clean_cannot_reach_shared_build_output() {
+    let b = Scratch::new("target", &["chad", "config", "linked"]);
+    let shared = b.root.join("shared-target");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("big"), "everyone's build output").unwrap();
+    let env = [("CARGO_TARGET_DIR", shared.to_str().unwrap())];
+
+    let (code, log) = b.sh(&env, "clean_after_relay chad 7");
+    assert_eq!(code, 0, "{log}");
+    assert!(shared.join("big").exists(), "the shared target was deleted");
+    assert!(!b.coder("chad").join("target").exists());
+    let ran = fs::read_to_string(b.root.join("cargo-ran")).unwrap();
+    assert!(ran.contains("/workers/chad/target env=unset"), "{ran}");
+
+    // The folder's own cargo config names a target directory: refuse.
+    let config = b.coder("config");
+    fs::create_dir_all(config.join(".cargo")).unwrap();
+    fs::write(
+        config.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"{}\"\n", shared.display()),
+    )
+    .unwrap();
+    git(&config, &["add", "-A"]);
+    git(&config, &["commit", "-q", "-m", "config"]);
+    git(&config, &["push", "-q", "origin", "HEAD:config"]);
+    git(&config, &["fetch", "-q", "origin"]);
+    // `target` is a link to the shared directory: refuse.
+    let linked = b.coder("linked");
+    fs::remove_dir_all(linked.join("target")).unwrap();
+    std::os::unix::fs::symlink(&shared, linked.join("target")).unwrap();
+    for name in ["config", "linked"] {
+        let (code, log) = b.sh(&env, &format!("clean_after_relay {name} 7"));
+        assert_eq!(code, 0);
+        assert!(
+            log.contains("left alone: its build output is configured or linked outside the folder"),
+            "{name}: {log}"
+        );
+    }
+    assert_eq!(b.cargo_ran(), ["chad"]);
+    assert!(shared.join("big").exists());
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Atlas, relay 817, item 7 and the note on item 5: with both switches off
+/// nothing new happens, the pruning of old output included; and a floor that
+/// can't be applied says so.
+#[cfg(unix)]
+#[test]
+fn both_switches_off_is_the_old_behaviour() {
+    let b = Scratch::new("switches", &["chad"]);
+    let off = [("CLEAN_AFTER_RELAY", "0"), ("MIN_FREE_GB", "0")];
+    b.free_gib(0);
+    let (code, log) = b.sh(
+        &off,
+        "echo 1 >> \"$STATE/done\"; echo x > \"$STATE/relay-1.out\"\n\
+         touch -d '20 days ago' \"$STATE/relay-1.out\"\n\
+         prune_outputs; clean_after_relay chad 7; ! low_on_space",
+    );
+    assert_eq!(code, 0, "{log}");
+    assert!(b.root.join("workers/.relay-runner/relay-1.out").exists());
+    assert!(b.coder("chad").join("target/big").exists());
+    assert!(b.cargo_ran().is_empty());
+    assert_eq!(log, "", "nothing is logged either");
+
+    // The floor fails open when free space can't be read, and logs it.
+    fs::write(b.root.join("free-kb"), "unknown").unwrap();
+    let (code, log) = b.sh(&[], "! low_on_space");
+    assert_eq!(code, 0);
+    assert!(
+        log.contains("free space can't be read")
+            && log.contains("the 5 GiB floor is NOT being applied"),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1, "{log}");
     let _ = fs::remove_dir_all(&b.root);
 }
