@@ -8981,6 +8981,11 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // calibrated LAPIC timer tick (CP-69).
     "fb-progress-console",
     "lapic-timer",
+    // OT-132: VT-d in the shipped image. USB is quiesced before it and fenced
+    // at bind; the isolation state follows what the units did. Here, not in
+    // Cargo's `desktop`: features only add, so `desktop` carrying it would
+    // make a `vtd`-off desktop build (the rollback) impossible.
+    "vtd",
     // Zenbook freeze lane: the lock-free corner status overlay. Image only:
     // the desktop scenarios read back every pixel.
     "freeze-watchdog",
@@ -32651,6 +32656,24 @@ mod tests {
         assert!(err.contains("669799936"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         assert!(check_product_model_files(&dir.join("absent.neom"), &vocab).is_err());
+    }
+
+    /// OT-132 §9: image A builds VT-d and the isolation state; Cargo's
+    /// `desktop` and `product` don't carry `vtd`, so the rollback build (image
+    /// A's list minus `vtd`) stays possible.
+    #[test]
+    fn image_a_has_vtd_and_desktop_does_not() {
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"vtd"));
+        let kernel = include_str!("../../../kernel/Cargo.toml");
+        for name in ["desktop", "product"] {
+            let start = kernel
+                .find(&format!("\n{name} = ["))
+                .unwrap_or_else(|| panic!("no `{name}` feature"));
+            let list = &kernel[start..];
+            let list = &list[..list.find("\n]").expect("unterminated feature list")];
+            assert!(!list.contains("\"vtd\""), "`{name}` must not pull in `vtd`");
+        }
+        assert!(kernel.contains("\ndesktop = [") && kernel.contains("\"dma-isolation\""));
     }
 
     /// Image A does not wait for bring-up evidence: `boot-evidence-holds` is
