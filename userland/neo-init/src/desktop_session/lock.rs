@@ -388,14 +388,6 @@ fn lock_input(reason: &[u8], idle_ns: u64) -> Result<(), i32> {
         .n(idle_ns / 1_000_000)
         .s(b"\n")
         .emit();
-    // Test only (`lock-no-pointer-test`, park audit H6): when, for the gap
-    // from the key typed before Super+L.
-    #[cfg(feature = "lock-no-pointer-test")]
-    Line::new()
-        .s(b"LOCK locked at_ms=")
-        .n(super::monotonic_ns() / 1_000_000)
-        .s(b"\n")
-        .emit();
     Ok(())
 }
 
@@ -471,6 +463,10 @@ fn tick(scene: &mut Scene) -> Result<(), i32> {
                 }
             }
             _ => {
+                // Test only (`lock-no-pointer-test`, park audit H6): a key
+                // reached the password field (typed after the lock engaged).
+                #[cfg(feature = "lock-no-pointer-test")]
+                Line::new().s(b"LOCK field key\n").emit();
                 if scene.lock.line.edit(key) {
                     let field = super::wm_rect(scene.chrome.layout.field);
                     paint(scene, field)?;

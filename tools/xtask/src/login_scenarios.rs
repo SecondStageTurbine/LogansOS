@@ -527,11 +527,12 @@ const LOCK_IDLE: &[SerialScriptStep] = &[
 ];
 
 /// `login_lock_no_pointer` (park audit H6): the WM's pointer claim fails
-/// (`lock-no-pointer-test`), so the park has no pointer route. In Home, `z`
-/// (its time logged), 1 s later Super+L alone, 3 s later `a`. The lock must
-/// engage on the chord itself, about 1 s after the `z`, not when the `a`
-/// wakes the WM (the kernel's lock route sends the `a` to the lock either
-/// way). Then a Backspace for the `a`, and the password.
+/// (`lock-no-pointer-test`), so the park has no pointer route. In Home, `z`,
+/// 1 s later Super+L alone, 3 s later `a`. The lock must engage on the chord
+/// itself, so the `a` reaches its password field; not when the `a` wakes the
+/// WM (the kernel's lock route queues the `a` for the WM's focus either way,
+/// and a lock engaged only then discards it as typed before the lock). Then
+/// a Backspace for the `a`, and the password.
 const LOCK_NO_POINTER: &[SerialScriptStep] = &[
     step(b"LOGIN prompt=name", b"ada\n"),
     step(b"LOGIN prompt=choose", P1),
@@ -2754,11 +2755,12 @@ fn switch_lock_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
 }
 
 /// Park audit H6: with no pointer route, Super+L still wakes the parked WM.
-/// The lock engages on the chord, about 1 s after the `z` typed before it;
-/// a WM whose park waits on the latch only with a pointer route sleeps
-/// through the chord and locks only when the `a`, 3 s later, wakes it.
-const LOCK_NO_POINTER_MAX_MS: u64 = 2_500;
-
+/// The lock engages on the chord, with nothing queued for it to discard, and
+/// the `a` typed 3 s later reaches its password field. A WM whose park waits
+/// on the latch only with a pointer route sleeps through the chord; the `a`
+/// wakes it, and the lock it engages then discards the `a` as typed before
+/// it. By sequence, not by time (relay 791 item 6): no bound for a slow
+/// runner to miss.
 fn lock_no_pointer_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
     require_serial_sequence(
         scenario,
@@ -2771,33 +2773,18 @@ fn lock_no_pointer_checks(scenario: TestScenario, observed: &ObservedTest) -> Re
             "DESKTOP home keystroke ascii=122",
             "LOCK locked reason=sak",
             "LOCK prompt=password",
+            "LOCK field key",
             "LOCK unlocked failures=0",
             "LOCK boot test done",
         ],
-        "park audit H6: with no pointer route the park waits on the SAK latch",
+        "park audit H6: with no pointer route the park waits on the SAK latch, so Super+L locks on the chord and the key typed 3 s later reaches the lock's field",
     )?;
     let serial = read_serial(observed)?;
-    let at = |key: &str| -> Option<u64> {
-        serial
-            .lines()
-            .find_map(|l| l.split(key).nth(1)?.trim().parse().ok())
-    };
-    let (Some(key_ms), Some(lock_ms)) = (at("DESKTOP home key at_ms="), at("LOCK locked at_ms="))
-    else {
+    if let Some(line) = serial.lines().find(|l| {
+        l.contains("DESKTOP handoff to=home via=lock discarded=") && !l.ends_with("discarded=0")
+    }) {
         return Err(format!(
-            "`{}`: no key or lock time; serial={}",
-            scenario.name,
-            observed.serial_log.display()
-        ));
-    };
-    let gap = lock_ms.saturating_sub(key_ms);
-    println!(
-        "[xtask] {}: the lock engaged {gap} ms after the key typed 1 s before Super+L",
-        scenario.name
-    );
-    if gap > LOCK_NO_POINTER_MAX_MS {
-        return Err(format!(
-            "`{}`: the WM slept through Super+L with no pointer route: the lock engaged {gap} ms after the key typed 1 s before it (at most {LOCK_NO_POINTER_MAX_MS} ms), when a later key woke it; serial={}",
+            "`{}`: the WM slept through Super+L with no pointer route: the lock engaged only when a later key woke it, and discarded it (`{line}`); serial={}",
             scenario.name,
             observed.serial_log.display()
         ));
