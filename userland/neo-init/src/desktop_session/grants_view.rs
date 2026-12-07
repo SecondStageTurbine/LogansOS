@@ -8,7 +8,8 @@
 //! and `grants::revoke` are the seam, Seat L's. Each revoke result is drawn
 //! as §2 says:
 //! `Revoked` and `NotFound`, the row goes; `Failed`, the row stays and says
-//! it couldn't be taken back.
+//! it couldn't be taken back. After every revoke the rows are Seat L's list
+//! again (relay 755: a revoke can take more than the row it named).
 //!
 //! The trusted-view rule (A0b-2 §2, I1b's picker): no client frame is
 //! composited into the view. The glass samples the WM's own base plane, never
@@ -91,10 +92,24 @@ impl Held {
             .collect()
     }
 
-    fn remove(&mut self, i: usize) {
-        self.entries.remove(i);
-        self.context.remove(i);
-        self.failed.remove(i);
+    /// The rows after a revoke, from Seat L's list again, not by editing
+    /// these: a revoke can take more than the row it named (a pending
+    /// grant's cap, relay 755), and a row it took must not stay on screen
+    /// saying it couldn't be. A row keeps its failed mark only while its
+    /// grant is still listed; `failed_now` is the grant whose revoke just
+    /// failed, if it did.
+    fn refill(&self, entries: Vec<Entry>, failed_now: Option<&GrantId>) -> Self {
+        let was_failed: Vec<GrantId> = (0..self.entries.len())
+            .filter(|&i| self.failed[i])
+            .filter_map(|i| GrantId::of(&self.entries[i]))
+            .collect();
+        let mut next = Self::new(entries);
+        for (i, e) in next.entries.iter().enumerate() {
+            if let Some(id) = GrantId::of(e) {
+                next.failed[i] = failed_now == Some(&id) || was_failed.contains(&id);
+            }
+        }
+        next
     }
 }
 
@@ -246,15 +261,9 @@ pub fn open(scene: &mut Scene, focus: &HomeFocus, owner: Handle) -> Result<(), i
                     .s(b"\n")
                     .emit();
                 drop((lent, whenever));
-                let old = Held {
-                    entries: held.entries.clone(),
-                    context: held.context.clone(),
-                    failed: held.failed.clone(),
-                };
-                match result {
-                    RevokeResult::Revoked | RevokeResult::NotFound => held.remove(i),
-                    RevokeResult::Failed => held.failed[i] = true,
-                }
+                let failed_now = (result == RevokeResult::Failed).then_some(&id);
+                let old = core::mem::replace(&mut held, Held::new(Vec::new()));
+                held = old.refill(grants_list(), failed_now);
                 let (ol, ow) = (old.rows(Section::Lent), old.rows(Section::Whenever));
                 let (nl, nw) = (held.rows(Section::Lent), held.rows(Section::Whenever));
                 let old_view = View {
@@ -263,9 +272,15 @@ pub fn open(scene: &mut Scene, focus: &HomeFocus, owner: Handle) -> Result<(), i
                     whenever: &ow,
                     selected: selected.as_ref(),
                 };
-                // The selection follows its row by identity; a row gone
-                // leaves nothing selected.
-                let still = selected.clone().filter(|_| result == RevokeResult::Failed);
+                // The selection follows its row by identity while it failed
+                // and is still listed; a row taken back leaves nothing
+                // selected (so a held Backspace takes back at most one).
+                let still = selected.clone().filter(|k| {
+                    result == RevokeResult::Failed
+                        && (nl.iter().map(|r| r.key(Section::Lent)))
+                            .chain(nw.iter().map(|r| r.key(Section::Whenever)))
+                            .any(|n| &n == k)
+                });
                 let new_view = View {
                     vault,
                     lent: &nl,
