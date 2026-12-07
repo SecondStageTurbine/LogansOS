@@ -2,11 +2,11 @@
 //! Host KATs for OT-128 G1's pure logic, `kernel/src/drivers/xe3/probe_logic.rs`,
 //! mounted through `#[path]` so these run the exact code the kernel runs.
 //!
-//! The oracles are independent of the code under test: register values laid
-//! out by hand from the field positions in Linux's `xe` headers at
-//! `292ac9b693fa` (`GMD_ID` 31:22 / 21:14 / 5:0; `GGC` GMS 15:8, GGMS 7:6;
-//! `DSMBASE` 63:20), the stolen-size table in `xe_ttm_stolen_mgr.c:132`-`:139`,
-//! and the offsets copied from the headers' lines, not from the module.
+//! The oracles are independent of the code under test: BAR dwords laid out by
+//! hand from the PCI Local Bus 3.0 BAR encoding (bit 0 I/O; bits 2:1 type, 2 =
+//! 64-bit; bit 3 prefetchable), PMCSR bits 1:0, the capability IDs from the
+//! spec's table, and the Panther Lake IDs copied from
+//! `include/drm/intel/pciids.h:871`-`:884` at Linux `292ac9b693fa`.
 
 #![allow(dead_code)]
 
@@ -18,133 +18,97 @@ mod tests {
     use super::probe_logic::*;
 
     #[test]
-    fn offsets_are_the_headers() {
-        // regs/xe_gt_regs.h:38 GMD_ID 0xd8c; :16 MEDIA_GT_GSI_OFFSET 0x380000;
-        // :648 FORCEWAKE_ACK_GT 0x130044; regs/xe_regs.h:35 GGC 0x108040;
-        // :39 DSMBASE 0x1080C0 (64-bit, two dwords).
-        let offs: Vec<u32> = READS.iter().map(|&(_, o)| o).collect();
+    fn panther_lake_ids_are_pciids_h() {
         assert_eq!(
-            offs,
-            [0xd8c, 0x380d8c, 0x130044, 0x108040, 0x1080c0, 0x1080c4]
+            PTL_IDS,
+            [
+                0xB080, 0xB081, 0xB082, 0xB083, 0xB084, 0xB085, 0xB086, 0xB087, 0xB08F, 0xB090,
+                0xB0A0, 0xB0A1, 0xB0B0
+            ]
         );
-        assert!(offs.iter().all(|&o| o % 4 == 0 && o < ROOT_TILE_BYTES));
-        assert_eq!(ROOT_TILE_BYTES, 0x100_0000);
+        assert!(is_ptl(DEVICE_PTL_B0A0));
+        assert!(!is_ptl(0xB088) && !is_ptl(0xFD80) && !is_ptl(0x1111));
     }
 
     #[test]
-    fn gmd_id_fields() {
-        // Xe3 30.00 rev 0: arch 30 << 22.
+    fn capability_ids_are_the_spec_table() {
         assert_eq!(
-            gmd_id(0x0780_0000),
-            GmdId {
-                arch: 30,
-                release: 0,
-                revid: 0
-            }
-        );
-        // 30.01 rev 3: + 1 << 14 + 3.
-        assert_eq!(
-            gmd_id(0x0780_4003),
-            GmdId {
-                arch: 30,
-                release: 1,
-                revid: 3
-            }
-        );
-        // Bits 13:6 belong to no field.
-        assert_eq!(
-            gmd_id(0x0780_3FC0),
-            GmdId {
-                arch: 30,
-                release: 0,
-                revid: 0
-            }
-        );
-        assert_eq!(
-            gmd_id(u32::MAX),
-            GmdId {
-                arch: 0x3ff,
-                release: 0xff,
-                revid: 0x3f
-            }
+            [CAP_PM, CAP_MSI, CAP_PCIE, CAP_MSIX],
+            [0x01, 0x05, 0x10, 0x11]
         );
     }
 
     #[test]
-    fn ggc_fields_and_stolen_size() {
-        // GGMS 0x3 (bits 7:6 = 0xC0), GMS 0xF0 (bits 15:8).
-        assert_eq!(ggc(0xF0C0), Ggc { ggms: 3, gms: 0xF0 });
-        assert_eq!(stolen_bytes(0xF0), Some(4 << 20));
-        assert_eq!(stolen_bytes(0xFE), Some(15 * (4 << 20)));
-        assert_eq!(stolen_bytes(0x00), Some(0));
-        assert_eq!(stolen_bytes(0x04), Some(128 << 20));
-        assert_eq!(stolen_bytes(0x05), None);
-        assert_eq!(stolen_bytes(0xEF), None);
-        assert_eq!(stolen_bytes(0xFF), None);
+    fn slot_and_class() {
+        assert_eq!(SLOT, (0, 2, 0));
+        assert_eq!(CLASS_DISPLAY, 0x03);
+        assert_eq!(VENDOR_INTEL, 0x8086);
     }
 
     #[test]
-    fn dsm_base_drops_the_low_20_bits() {
-        assert_eq!(dsm_base(0x7C80_1234, 0x1), 0x1_7C80_0000);
-        assert_eq!(dsm_base(0x000F_FFFF, 0), 0);
+    fn bar_64bit_memory() {
+        // lo: base 0x6000_0000, bits 2:1 = 2 (64-bit), bit 3 clear.
+        assert_eq!(
+            bar(0x6000_0004, 0x0000_0040),
+            Bar {
+                is_io: false,
+                is64: true,
+                prefetch: false,
+                base: 0x40_6000_0000
+            }
+        );
+        // Prefetchable 64-bit.
+        assert_eq!(
+            bar(0x8000_000C, 0x1),
+            Bar {
+                is_io: false,
+                is64: true,
+                prefetch: true,
+                base: 0x1_8000_0000
+            }
+        );
+    }
+
+    #[test]
+    fn bar_32bit_memory_ignores_the_high_dword() {
+        assert_eq!(
+            bar(0xFD00_0008, 0xFFFF_FFFF),
+            Bar {
+                is_io: false,
+                is64: false,
+                prefetch: true,
+                base: 0xFD00_0000
+            }
+        );
+    }
+
+    #[test]
+    fn bar_io() {
+        assert_eq!(
+            bar(0x0000_C001, 0),
+            Bar {
+                is_io: true,
+                is64: false,
+                prefetch: false,
+                base: 0xC000
+            }
+        );
     }
 
     #[test]
     fn power_states() {
         assert_eq!(
-            [0u16, 1, 2, 3, 0x8103].map(power_state),
-            ["D0", "D1", "D2", "D3", "D3"]
+            [0u16, 1, 2, 3, 0x0103].map(power_state),
+            ["D0", "D1", "D2", "D3hot", "D3hot"]
         );
     }
 
     #[test]
-    fn panther_lake_ids() {
-        assert!(is_ptl(0xB0A0));
-        assert!(is_ptl(0xB080) && is_ptl(0xB08F) && is_ptl(0xB0B0));
-        assert!(!is_ptl(0xB088) && !is_ptl(0x1234) && !is_ptl(0xFD80));
-        assert_eq!(PTL_IDS.len(), 13);
-    }
-
-    #[test]
-    fn mmio_skip_order() {
-        const DECODE: u16 = 0x2;
-        assert_eq!(mmio_skip(false, DECODE, Some(0), true), Some("not_ptl"));
-        assert_eq!(
-            mmio_skip(true, DECODE, Some(0), false),
-            Some("bar0_not_mem")
-        );
-        assert_eq!(mmio_skip(true, 0, Some(0), true), Some("decode_off"));
-        assert_eq!(mmio_skip(true, DECODE, Some(3), true), Some("not_d0"));
-        assert_eq!(mmio_skip(true, DECODE, None, true), None);
-        assert_eq!(mmio_skip(true, DECODE | 0x4, Some(0), true), None);
-    }
-
-    #[test]
-    fn decoded_lines_are_exact() {
-        let raw = [0x0780_4003, u32::MAX, 0x0001_0001, 0xF0C0, 0x7C80_0000, 0x1];
-        let mut got = Vec::new();
-        decoded_lines(&raw, |l| got.push(l.to_string()));
-        assert_eq!(
-            got,
-            [
-                "xe: gmd_id gt=primary raw=0x07804003 arch=30 release=1 rev=3 allones=0",
-                "xe: gmd_id gt=media raw=0xffffffff arch=1023 release=255 rev=63 allones=1",
-                "xe: forcewake_ack_gt raw=0x00010001 allones=0",
-                "xe: ggc raw=0x0000f0c0 ggms=0x3 gtt_8mib=1 gms=0xf0 stolen_mib=4",
-                "xe: dsmbase raw_lo=0x7c800000 raw_hi=0x00000001 base=0x17c800000",
-            ]
-        );
-    }
-
-    #[test]
-    fn an_invalid_gms_says_so() {
-        let raw = [0, 0, 0, 0x0500, 0, 0];
-        let mut got = Vec::new();
-        decoded_lines(&raw, |l| got.push(l.to_string()));
-        assert_eq!(
-            got[3],
-            "xe: ggc raw=0x00000500 ggms=0x0 gtt_8mib=0 gms=0x5 stolen_mib=invalid"
-        );
+    fn outcomes() {
+        assert_eq!(outcome(false, false), "absent");
+        assert_eq!(outcome(false, true), "absent");
+        assert_eq!(outcome(true, true), "identified_ptl");
+        assert_eq!(outcome(true, false), "identified_other");
     }
 
     #[test]
