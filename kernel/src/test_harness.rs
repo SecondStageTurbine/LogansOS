@@ -34722,7 +34722,13 @@ compile_error!("phase3_virtio_blk_abandoned_io_no_leak is QEMU-only: not in a ba
 // once, naming the thread and what it holds; it does not reap the holder;
 // an unrelated thread keeps running. Then completions flow and the holder
 // ends as in leg 1.
-// Leg 3 (the control, `PARK_HOLDER_KILL_CONTROL`): the kill reaps the worker
+// Leg 3 (a holder that makes progress): the killed holder makes eight writes
+// under one hold. Each completion is withheld for less than the bound; all
+// eight together take several bounds. No stalled kill is reported: what is
+// timed is one park, and the holder keeps being woken.
+// Leg 4 (two separate stalls): the killed holder makes two writes under one
+// hold, each withheld past the bound. Two reports, one per stalled park.
+// Leg 5 (the control, `PARK_HOLDER_KILL_CONTROL`): the kill reaps the worker
 // raw, as before F3. The checks this scenario always made hold (the late
 // completion wakes nobody, its DMA is returned), and the lock is stranded:
 // the second thread never gets it.
@@ -34739,6 +34745,12 @@ mod holder_kill {
     pub static WORKER_RESUMED: AtomicU32 = AtomicU32::new(0);
     pub static SECOND_STARTED: AtomicU32 = AtomicU32::new(0);
     pub static SECOND_DONE: AtomicU32 = AtomicU32::new(0);
+    /// How many writes the worker makes under one hold of the lock, and how
+    /// many it has finished (since the leg reset it).
+    pub static WRITES: AtomicU32 = AtomicU32::new(1);
+    pub static WRITES_DONE: AtomicU32 = AtomicU32::new(0);
+    /// The worker may start write `n` once this is above `n`.
+    pub static GO: AtomicU32 = AtomicU32::new(u32::MAX);
     /// Leg 2's unrelated thread: how far it has counted.
     pub static BYSTANDER: AtomicU32 = AtomicU32::new(0);
     pub const BYSTANDER_ROUNDS: u32 = 500;
@@ -34754,9 +34766,25 @@ mod holder_kill {
 
 #[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
 extern "C" fn virtio_blk_abandoned_io_worker() -> ! {
+    // One hold of the lock across every write: the holder is woken between
+    // writes but its hold count never reaches zero.
     let result = {
         let _held = holder_kill::lock().lock();
-        crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5)
+        let mut result = Ok(());
+        for write in 0..holder_kill::WRITES.load(Ordering::Acquire) {
+            // The scenario lets each write start, so it can withhold that
+            // write's completion first. The holder runs while it waits here:
+            // it is not parked.
+            while holder_kill::GO.load(Ordering::Acquire) <= write {
+                crate::sched::yield_now();
+            }
+            result = crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5);
+            if result.is_err() {
+                break;
+            }
+            holder_kill::WRITES_DONE.fetch_add(1, Ordering::AcqRel);
+        }
+        result
     };
     holder_kill::WORKER_RESUMED.fetch_add(1, Ordering::AcqRel);
     // A user thread reads the kill at its syscall return. This thread has no
@@ -35018,7 +35046,149 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         bystander
     );
 
-    // ---- Leg 3: the control (holders unprotected, as before F3). ----
+    // ---- Leg 3: a killed holder that keeps making progress. ----
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(STALL_BOUND_TICKS, Ordering::Release);
+    const PROGRESS_WRITES: u32 = 8;
+    holder_kill::WRITES.store(PROGRESS_WRITES, Ordering::Release);
+    holder_kill::WRITES_DONE.store(0, Ordering::Release);
+    holder_kill::GO.store(1, Ordering::Release);
+    let pid = holder_kill_park_worker("holder-kill-progress");
+    if process::terminate(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_progress_kill_failed");
+    }
+    holder_kill::KILLED.store(true, Ordering::Release);
+    let mut waited_parks = 0u32;
+    for write in 0..PROGRESS_WRITES {
+        // Withhold, then let this write start, and wait for it to park.
+        virtio_blk::debug_set_completion_hold(true);
+        holder_kill::GO.store(write + 1, Ordering::Release);
+        for _ in 0..200_000 {
+            if virtio_blk::debug_in_flight_waiting() {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if !virtio_blk::debug_in_flight_waiting() {
+            fail("reason=virtio_blk_holder_kill_progress_not_waiting");
+        }
+        // Let this park age, for less than the bound, then complete it.
+        holder_kill_pass_ticks(STALL_BOUND_TICKS / 2);
+        waited_parks += 1;
+        virtio_blk::debug_set_completion_hold(false);
+        for _ in 0..200_000 {
+            virtio_blk::handle_interrupt();
+            if holder_kill::WRITES_DONE.load(Ordering::Acquire) > write {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if holder_kill::WRITES_DONE.load(Ordering::Acquire) != write + 1 {
+            fail("reason=virtio_blk_holder_kill_progress_write_stuck");
+        }
+    }
+    virtio_blk::debug_set_completion_hold(false);
+    // The parks together outlasted the bound; no single one did.
+    if u64::from(waited_parks) * (STALL_BOUND_TICKS / 2) < STALL_BOUND_TICKS * 2 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_progress_too_short parks",
+            u64::from(waited_parks),
+        );
+    }
+    let reports = scheduler::stalled_kills_reported();
+    if reports != 1 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_progress_reported count",
+            reports,
+        );
+    }
+    for _ in 0..200_000 {
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 3 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 3 {
+        fail("reason=virtio_blk_holder_kill_progress_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_progress_zombie_not_reaped");
+    serial_println!(
+        "HOLDER_KILL progress writes={} aged_parks={} each_ticks={} bound_ticks={} new_reports=0",
+        PROGRESS_WRITES,
+        waited_parks,
+        STALL_BOUND_TICKS / 2,
+        STALL_BOUND_TICKS
+    );
+
+    // ---- Leg 4: two separate stalls of one holder, under one hold. ----
+    holder_kill::WRITES.store(2, Ordering::Release);
+    holder_kill::WRITES_DONE.store(0, Ordering::Release);
+    holder_kill::GO.store(1, Ordering::Release);
+    let pid = holder_kill_park_worker("holder-kill-two-stalls");
+    if process::terminate(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_two_stalls_kill_failed");
+    }
+    holder_kill::KILLED.store(true, Ordering::Release);
+    for stall in 1..=2u32 {
+        if !virtio_blk::debug_in_flight_waiting() {
+            fail("reason=virtio_blk_holder_kill_two_stalls_not_waiting");
+        }
+        // Past the bound, three times over: this park is reported once.
+        holder_kill_pass_ticks(STALL_BOUND_TICKS * 3);
+        let reports = scheduler::stalled_kills_reported();
+        if reports != 1 + u64::from(stall) {
+            fail_with_hex(
+                "reason=virtio_blk_holder_kill_two_stalls_reports count",
+                reports,
+            );
+        }
+        // Complete this request with the next one's completion withheld.
+        virtio_blk::debug_set_completion_hold(false);
+        for _ in 0..200_000 {
+            virtio_blk::handle_interrupt();
+            if holder_kill::WRITES_DONE.load(Ordering::Acquire) >= stall {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if holder_kill::WRITES_DONE.load(Ordering::Acquire) < stall {
+            fail("reason=virtio_blk_holder_kill_two_stalls_write_stuck");
+        }
+        if stall == 1 {
+            virtio_blk::debug_set_completion_hold(true);
+            holder_kill::GO.store(2, Ordering::Release);
+            for _ in 0..200_000 {
+                if virtio_blk::debug_in_flight_waiting() {
+                    break;
+                }
+                crate::sched::yield_now();
+                crate::sched::reap();
+            }
+        }
+    }
+    for _ in 0..200_000 {
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 4 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 4 {
+        fail("reason=virtio_blk_holder_kill_two_stalls_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_two_stalls_zombie_not_reaped");
+    if crate::drivers::block::dma::debug_live_buffers() != live_before {
+        fail("reason=virtio_blk_holder_kill_two_stalls_dma_live_leak");
+    }
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(0, Ordering::Release);
+    holder_kill::WRITES.store(1, Ordering::Release);
+    holder_kill::GO.store(u32::MAX, Ordering::Release);
+    serial_println!("HOLDER_KILL two_stalls reports=2 one_hold=1");
+
+    // ---- Leg 5: the control (holders unprotected, as before F3). ----
     holder_kill::CONTROL_LEG.store(true, Ordering::Release);
     scheduler::PARK_HOLDER_KILL_CONTROL.store(true, Ordering::Release);
     let completions_before = virtio_blk::debug_completion_count();
@@ -35089,7 +35259,7 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         fail("reason=virtio_blk_holder_kill_control_second_not_started");
     }
     if holder_kill::SECOND_DONE.load(Ordering::Acquire) != 1
-        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 2
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 4
     {
         fail("reason=virtio_blk_holder_kill_control_did_not_strand");
     }

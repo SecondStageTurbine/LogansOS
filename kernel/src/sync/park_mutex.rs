@@ -42,10 +42,12 @@
 //! what it holds the lock for, releases, and exits at its syscall boundary,
 //! which reads the kill. So a holder finishes unless the thing it waits for
 //! never arrives: a device that never completes a request keeps the holder,
-//! the lock and the killed process (there is no I/O timeout yet). That case
-//! is reported once, after `sched::STALLED_KILL_TICKS`, naming the thread
-//! and what it holds (`sched::check_stalled_kills`); the thread is still not
-//! reaped, because that would strand the lock for good. A thread
+//! the lock and the killed process (virtio-blk's completion wait has no
+//! timeout, and the block interface has no cancellation). A park that
+//! outlasts `sched::STALLED_KILL_TICKS` without the thread being woken is
+//! reported, once per such park, naming the thread and its last hold
+//! (`sched::check_stalled_kills`); the thread is still not reaped, because
+//! that would strand the lock for good. A thread
 //! that must not park (OT-93: its process is being killed) does not park for
 //! the lock; it yields and retries.
 //!
