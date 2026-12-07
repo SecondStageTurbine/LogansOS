@@ -3449,6 +3449,9 @@ fn arthur_session_turns(
                 #[cfg(feature = "park-latch-test")]
                 park_latch_test::latch(scene);
                 #[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
+                #[cfg(feature = "atrium-apps")]
+                park_rule::drop_pending(scene, &mut apps, b"yield");
+                #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
                 park_rule::drop_pending(scene, b"yield");
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
@@ -3577,6 +3580,9 @@ fn arthur_session_turns(
     #[cfg(feature = "atrium-apps")]
     apps::end_all(&mut apps);
     #[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
+    #[cfg(feature = "atrium-apps")]
+    park_rule::drop_pending(scene, &mut apps, b"session-end");
+    #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
     park_rule::drop_pending(scene, b"session-end");
     // A1b (review item 5): the session's windows leave the set with it; their
     // places are repainted when Home returns.
@@ -4335,7 +4341,21 @@ mod park_rule {
     /// or ends, so the work it read and didn't do yet is dropped, not left
     /// for Home's loop to spin on or for a later turn to run stale. Every
     /// build calls it (OT-127's Super+G request is dropped here too).
-    pub fn drop_pending(scene: &mut Scene, why: &[u8]) {
+    pub fn drop_pending(
+        scene: &mut Scene,
+        #[cfg(feature = "atrium-apps")] apps: &mut super::apps::Apps,
+        why: &[u8],
+    ) {
+        // Relay 739: a held "open with" is answered too, not left for a turn
+        // that won't come until Arthur is back (`apps::refuse_held_open_with`).
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        super::apps::refuse_held_open_with(apps, why);
+        #[cfg(feature = "atrium-apps")]
+        let _ = &apps;
         let dropped = false;
         #[cfg(feature = "atrium-apps")]
         let dropped =
@@ -5556,6 +5576,51 @@ mod apps {
         Some((held.slot, held.request_id, held.taken))
     }
 
+    /// Relay 739: the session loop leaves its pass for Home (Arthur yielded)
+    /// or ends with an "open with" still held. It is answered now, with the
+    /// launch refusal, and its file closed:
+    /// - Launching it here would launch behind Home: the editor would take
+    ///   the front and the input route as Home takes the screen, which is
+    ///   what nothing behind Home may do, and Home's resume puts Arthur back
+    ///   without reconciling another front.
+    /// - Held, Files would wait in its receive for the reply until Arthur is
+    ///   back, however long the user stays in Home.
+    /// - Refused, Files tells the user at once ("couldn't be opened... Try
+    ///   again"), as a chip click read with the Yield is dropped, not run.
+    #[cfg(all(
+        feature = "atrium-open-with",
+        feature = "atrium-windows",
+        feature = "login"
+    ))]
+    pub fn refuse_held_open_with(apps: &mut Apps, why: &[u8]) {
+        let Some(held) = apps.held_open_with.take() else {
+            return;
+        };
+        held.taken.drop_file();
+        let live = apps.generation[held.slot] == held.generation;
+        if let Some(client) = apps.others[held.slot].as_ref().filter(|_| live) {
+            // `reply` sends at once (Files waits in its receive for exactly
+            // this), else leaves it owed for the next turn.
+            reply(
+                &mut apps.pending[held.slot],
+                apps.generation[held.slot],
+                client,
+                libneo::atrium_protocol::OP_OPEN_WITH,
+                held.request_id,
+                libneo::atrium_protocol::STATUS_OPEN_WITH_LAUNCH,
+            );
+        }
+        Line::new()
+            .s(b"DESKTOP apps open-with refused why=")
+            .s(why)
+            .s(if live {
+                b" files=live\n" as &[u8]
+            } else {
+                b" files=gone\n"
+            })
+            .emit();
+    }
+
     /// Launch (or, if it is running, bring forward) `module`'s app (the
     /// probe app, under `atrium-apps-browser` the browser, or under
     /// `atrium-terminal` (L1a.3) the terminal). Returns the
@@ -5689,6 +5754,20 @@ mod apps {
         // A1b step 5 (§5 item 4): the window set is frozen while the session
         // is locked or locking, and thawed (the screen repainted from the
         // set) once it is unlocked, before the unlock's route goes back.
+        // Test only (`open-with-yield-test`, relay 739): no client turn for a
+        // second after an unlock, so Arthur's Yield, sent with it, is read
+        // before the turn that would release a held "open with".
+        #[cfg(feature = "open-with-yield-test")]
+        if super::lock::unlocked_within(1_000_000_000) {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                Line::new()
+                    .s(b"DESKTOP apps turns held test=after-unlock\n")
+                    .emit();
+            }
+            return Ok(());
+        }
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
         let locking = super::lock::locking();
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
