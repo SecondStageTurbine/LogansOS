@@ -4310,6 +4310,17 @@ mod park_rule {
             PendingWork::OpenWithReleasable,
             apps.held_open_with.is_some() && !super::lock::locking(),
         );
+        // OT-127 I1a: Super+G, and SAK bits carried from an unlock.
+        #[cfg(feature = "sak-grants")]
+        let pending = pending
+            .note(
+                neo_atrium::park::PendingWork::GrantsRequested,
+                super::grants_request::pending() && !super::arthur_reply::owed(),
+            )
+            .note(
+                neo_atrium::park::PendingWork::SakCarried,
+                super::grants_request::carried(),
+            );
         #[cfg(feature = "atrium-apps")]
         let _ = apps;
         pending
@@ -4358,6 +4369,11 @@ mod park_rule {
                 .s(b"\n")
                 .emit();
         }
+        // OT-127 I1a: a Super+G not yet served is Arthur's session's; it
+        // isn't carried past a Yield or the session's end (CARRY is: the next
+        // take anywhere sees those bits).
+        #[cfg(feature = "sak-grants")]
+        super::grants_request::drop(why);
         let _ = (scene, why);
     }
 }
@@ -8559,6 +8575,19 @@ mod grants_request {
     /// not sleep on it (nothing else wakes the loop once the latch is taken).
     pub fn pending() -> bool {
         REQUESTED.load(Ordering::Acquire)
+    }
+
+    /// The session loop hands the screen to Home or ends: a request not yet
+    /// served is dropped with it, never served on Arthur's return.
+    pub fn drop(why: &[u8]) {
+        WAITED.store(false, Ordering::Release);
+        if REQUESTED.swap(false, Ordering::AcqRel) {
+            super::Line::new()
+                .s(b"GRANTS request dropped reason=")
+                .s(why)
+                .s(b"\n")
+                .emit();
+        }
     }
 
     /// Whether SAK bits taken at an unlock wait in [`CARRY`] for the next
