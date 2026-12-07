@@ -9,8 +9,35 @@ use zeroize::Zeroize;
 pub struct Secret<const N: usize>([u8; N]);
 
 impl<const N: usize> Secret<N> {
-    /// Take ownership of secret bytes. The caller's own copy is the caller's
-    /// to wipe.
+    /// Make a secret by writing it in place. `fill` is handed the secret's
+    /// own storage, so the bytes are never held in a second array of the
+    /// caller's that would be left behind when it is moved in. If `fill`
+    /// fails, the partly written secret is dropped, which wipes it, and the
+    /// error is returned.
+    ///
+    /// This removes the copy a caller would make. It cannot remove the
+    /// compiler's: a `Secret` returned or passed by value may still be moved,
+    /// and the place it was moved from is not wiped. Keep a long-lived secret
+    /// in one place, behind a reference.
+    pub fn fill_with<E>(fill: impl FnOnce(&mut [u8; N]) -> Result<(), E>) -> Result<Self, E> {
+        let mut secret = Self::zeroed();
+        fill(&mut secret.0)?;
+        Ok(secret)
+    }
+
+    /// Make a secret by copying `bytes` in place. The caller's buffer stays
+    /// the caller's to wipe.
+    pub fn copy_from(bytes: &[u8; N]) -> Self {
+        let mut secret = Self::zeroed();
+        secret.0.copy_from_slice(bytes);
+        secret
+    }
+
+    /// Take ownership of an array of secret bytes. **For known-answer tests
+    /// only**, where the bytes are public test vectors: the array passed in
+    /// is moved, and the place it came from is not wiped. Library and tool
+    /// code uses [`Secret::fill_with`] or [`Secret::copy_from`]; a source
+    /// guard in `pq-logic-tests` fails on any other use.
     pub fn from_bytes(bytes: [u8; N]) -> Self {
         Self(bytes)
     }

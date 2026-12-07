@@ -8,6 +8,8 @@
 //! - `layout_oracle`: the stored and sent encodings, decoded by code written
 //!   here from FIPS 203 and FIPS 204, with hand-laid bytes.
 //! - `differential`: pq-core against a second implementation.
+//! - `secret`: `Secret`'s constructors, and that no library source builds a
+//!   secret from an array by value.
 //! - `stack`: the stack each operation uses, against pq-core's constants.
 //! - `inventory`: pq-core's dependency closure against its checked-in list.
 
@@ -27,5 +29,7 @@ mod kat_mlkem;
 mod layout_oracle;
 #[cfg(test)]
 mod negatives;
+#[cfg(test)]
+mod secret;
 #[cfg(test)]
 mod stack;

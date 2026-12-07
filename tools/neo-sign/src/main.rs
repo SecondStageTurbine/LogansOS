@@ -232,8 +232,8 @@ fn seed_file(path: &str) -> Outcome<Zeroizing<[u8; 64]>> {
 fn split_seeds(seeds: &[u8; 64]) -> (Secret<32>, Secret<32>) {
     let (ed25519, mldsa87) = seeds.split_at(32);
     (
-        Secret::from_bytes(ed25519.try_into().expect("32 bytes")),
-        Secret::from_bytes(mldsa87.try_into().expect("32 bytes")),
+        Secret::copy_from(ed25519.try_into().expect("32 bytes")),
+        Secret::copy_from(mldsa87.try_into().expect("32 bytes")),
     )
 }
 
