@@ -23,7 +23,16 @@ Atlas closed the PM extent and the product guard, and confirmed the ordinary pat
     - header types `0x01`, `0x81`, `0x02` and `0x7F`: exactly `[0x04, 0x06]` is read, and no type-0 fields come back;
     - header types `0x00` and `0x80`: `[0x04, 0x06, 0x2C, 0x2E, 0x10, 0x14, 0x18]` is read (BAR0 is 64-bit, BAR2
       isn't), and the values match the stub.
-  - **The tests catch the old order.** With the subsystem reads moved back before the check, both tests fail.
+  - **Which test catches the old order** (corrected after relay 771):
+    - **The mutation:** the two subsystem reads moved from after the check to before it, as revision 2 had them.
+    - **What catches it:** the non-type-0 test alone fails, because a type-1 header now reads `0x2C` and `0x2E` too.
+      With that mutation, 12 tests pass and 1 fails.
+    - **What the type-0 test checks instead:** a type-0 header still reads the same offsets in the same order and
+      gets the same values, so it passes under that mutation. It guards the type-0 sequence and values: a lost
+      subsystem or BAR read, a missed or extra upper-dword read, or a wrong decode.
+    - **The earlier claim was wrong:** an earlier version of this NOTE said both tests fail. That came from a
+      different mutation, which added the reads before the check without removing them after it. That reads the IDs
+      twice on type 0, so the type-0 test failed too.
 - **4, the counter's claim, narrowed.** What it covers, and the stated limit:
   - **Covered:** both PCI-addressed configuration writers, `config_write_u32` (`drivers/pci.rs`) and the ACPI power
     path's `SPACE_PCI_CONFIG` byte write (`acpi/power.rs`).
