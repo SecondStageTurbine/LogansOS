@@ -8,3 +8,5 @@ pub mod oracle;
 mod inventory;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust;

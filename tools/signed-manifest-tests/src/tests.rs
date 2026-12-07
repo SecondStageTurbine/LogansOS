@@ -26,12 +26,12 @@ thread_local! {
 
 /// The current test thread's stack bounds; only threads started by [`big`]
 /// have them.
-fn st() -> StackBounds {
+pub(crate) fn st() -> StackBounds {
     STACK.get().expect("a signature test must run inside big()")
 }
 
 /// ML-DSA-87 needs more stack than a test thread has by default.
-fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .stack_size(BIG_STACK)
         .spawn(move || {
@@ -51,10 +51,10 @@ fn pair(ed25519: [u8; 32], mldsa87: [u8; 32]) -> SigningPair {
     )
     .expect("a fixture pair")
 }
-fn root_a() -> SigningPair {
+pub(crate) fn root_a() -> SigningPair {
     pair(oracle::ROOT_A_ED25519_SEED, oracle::ROOT_A_MLDSA87_SEED)
 }
-fn release_1() -> SigningPair {
+pub(crate) fn release_1() -> SigningPair {
     pair(
         oracle::RELEASE_1_ED25519_SEED,
         oracle::RELEASE_1_MLDSA87_SEED,
@@ -73,7 +73,7 @@ fn root_c() -> SigningPair {
     pair([0x51; 32], [0x52; 32])
 }
 
-fn root_v1() -> RootMetadata {
+pub(crate) fn root_v1() -> RootMetadata {
     RootMetadata {
         root_version: 1,
         policy_epoch: 1,

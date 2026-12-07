@@ -52,6 +52,7 @@ pub mod release;
 pub mod root;
 #[cfg(feature = "sign")]
 pub mod sign;
+pub mod trust;
 pub mod verify;
 mod wire;
 
