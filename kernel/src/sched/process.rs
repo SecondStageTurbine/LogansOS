@@ -4264,6 +4264,15 @@ pub fn complete_grant(
         // transfer moves is refused by its kind even if a donor-side syscall
         // ever let one into a channel. The same list as the donor side
         // (`refused_by_kind`), so the two can't drift apart (relay 757).
+        //
+        // Relay 796 item 3, the one behaviour change: the root Installer
+        // carries GRANT, so a direct kernel call here with it used to install
+        // and is now refused. No kernel caller makes that call: the channel
+        // completions (`ipc/mod.rs`) run only after the donor-side syscall
+        // has refused these kinds, and the other callers (the
+        // `cap_graph_revoke` hook, test harness legs) pass channels and
+        // tensors. The `by_kind_refusals` scenario pins the refusal for each
+        // kind with a GRANT-bearing copy, the Installer included.
         if refused_by_kind(&source) {
             return Err(GrantInstallError::GrantorMissingGrant);
         }

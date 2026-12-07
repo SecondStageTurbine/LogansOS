@@ -35302,7 +35302,39 @@ mod tests {
             ("sys_spawn_impl", body(&syscall, "fn sys_spawn_impl(")),
             ("complete_grant", body(&process, "pub fn complete_grant(")),
         ];
+        // Relay 796 item 5: the two grant syscalls refuse through
+        // `grant_source_check`, whose result must decide the return; the
+        // check itself must return on `refused_by_kind`. A call whose result
+        // is ignored doesn't match.
+        let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let guarded = "if let Err(e) = grant_source_check(&source) { \
+                       channel.fail_recv_grant(side); return e; }";
+        for name in ["sys_grant_impl", "sys_try_grant_impl"] {
+            let text = &paths.iter().find(|(n, _)| *n == name).expect(name).1;
+            assert!(
+                squash(text).contains(guarded),
+                "{name} must return grant_source_check's errno after failing the receiver"
+            );
+            assert!(
+                !text.contains("refused_by_kind("),
+                "{name} must refuse through grant_source_check, not its own call"
+            );
+        }
+        let check = squash(&body(&syscall, "fn grant_source_check("));
+        assert!(
+            check.contains("if process::refused_by_kind(source) { return Err(EPERM); }"),
+            "grant_source_check must return EPERM on refused_by_kind"
+        );
+        assert!(
+            check.contains(
+                "if !source.rights().has_meta(meta_rights::GRANT) { return Err(EPERM); }"
+            ),
+            "grant_source_check must keep the GRANT rights check"
+        );
         for (name, text) in &paths {
+            if name.starts_with("sys_") && name.ends_with("grant_impl") {
+                continue;
+            }
             assert!(
                 text.contains("refused_by_kind("),
                 "{name} must ask process::refused_by_kind"
