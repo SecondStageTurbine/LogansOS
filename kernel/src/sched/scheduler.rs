@@ -2031,6 +2031,20 @@ fn note_kill_deferred(thread: &mut Thread) {
 
 /// The thread was woken: its park is over. If that park had outlasted the
 /// bound and the limit was still holding its report back, it is counted.
+///
+/// **Which callers hold the lock, and why the others are safe today
+/// (relay 756, section A).** A running clock is only ever found on a thread
+/// in a token slot, and such a thread is woken only by `wake_thread_token`,
+/// which calls this through `prepare_woken_thread` with that slot's
+/// scheduler lock held. The same helper is also called *before* any lock by
+/// the direct wakes, which are handed the parked `Box<Thread>` by its owner
+/// (a channel, a wait queue). Those are safe only because the clock is zero there:
+/// every constructor starts it at zero, only the token-table marking and
+/// observation paths start it, and this function returns at once for a zero
+/// clock, so it reads no time and makes no decision without the lock.
+/// **A new caller that could wake a thread whose clock is running must hold
+/// the scheduler lock of the queue the thread was parked in**, or the wake
+/// decision below races the checker.
 fn stop_kill_deferred_clock(thread: &mut Thread) {
     if thread.kill_deferred_since == 0 {
         return;
