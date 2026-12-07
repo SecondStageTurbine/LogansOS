@@ -93,6 +93,23 @@ frame audit's panic, because neo-init left without draining; the leg is the resu
    traced which frames.** If you want that run down, it is a question about the audit and pending writeback, not
    about this rung; `mount_authority` and `arthur_store_gate` don't see it.
 
+## Limits, stated
+
+- **This is the path and handle surface.** A holder of the `Installer` capability writes whole disks, and whoever
+  has the disk can change any byte. The plan says so (4.6, the "no readable record" row); nothing here changes it.
+- **`mkdir_at` or a rename onto the name of a disguised object** answers "exists", not `EPERM`: it reveals that the
+  name is taken and reaches nothing. Only a test hook can put a kernel-private object under a name that is not
+  reserved, so this is a property of the test's fixture, not of the record.
+- **A second mount of the same device** goes through the same NeoFS code and refuses the same way. I did not add a
+  leg for it; `mount_authority` shows the mount itself works.
+- **Syscalls that take a path or a directory handle and a name**, as I found them in `syscall.rs`: `open` (every
+  flag), the model load, `mkdir_at`, `unlink_at`, `rename_at`, `stat_at`, `readdir`. Each has a leg. Spawn takes a
+  module name, not a path. Mount and unmount take a directory handle and a name in the VFS mount table, need the
+  `MountAuthority`, and act on mount points, not on NeoFS entries: a mount point given one of the two names would
+  shadow that path for userland and reach nothing, because the kernel reads the record through the volume and
+  not through a path. No leg covers that. If there is another I did not find, it reaches NeoFS through `resolve_path` or the
+  directory operations, where the refusal is.
+
 ## Kill-switch
 
 With `trust-store` off: the kind does not exist in the enum, `from_disk(4)` is `UnsupportedType` as before, no
