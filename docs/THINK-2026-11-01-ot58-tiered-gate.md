@@ -315,7 +315,7 @@ job instances, and as jobs running at the same time:
 | What is running | Job instances | At once | Jobs |
 |---|---|---|---|
 | One seat's quick tier | 4 | 3 | plan; then `host-checks`, `build-checks`, the smoke shard |
-| A full tier: a dispatch, a full-alone PR's own run, or a batch (K = 4 today) | 8 + K = 12 | 4 + K = 8 | plan; then `host-checks`, `build-checks`, the RNG seed boot, decoder fuzz (one job), K shards; then `batch-report` for a batch (about 1 min, after the shards) |
+| A full tier: a dispatch, a full-alone PR's own run, or a batch (K = 4 today) | 1 + 4 + K = 9, or 10 with `batch-report` | 4 + K = 8 | plan; then `host-checks`, `build-checks`, the RNG seed boot, decoder fuzz (one job), K shards; then `batch-report` for a batch (about 1 min, after the shards) |
 | `main`'s post-landing push run | 3 | 2 | plan (seconds: no checkout on a push); then `host-checks`, `build-checks`. No QEMU, no RNG boot, no fuzz: the batch ran them (section 4). |
 
 `build-checks` is the product build, the 13 feature-gated clippy configurations (one job, one target dir), SPDX and
@@ -468,6 +468,16 @@ Commits and licenses were read from shallow clones (`git log -1`, the license fi
 | 2.7 a failed plan hides behind `tee` | The step runs under `bash -o pipefail` and writes the plan to a file first. |
 | 2.8 token scope | A top-level `permissions: contents: read`; only the plan job adds reads. |
 | Section 6 rows in CLAUDE.md | "At most 4 quick tiers" now matches section 3; the invariant is stated; a full-alone PR's merge evidence is its batch-of-one run. |
+
+Relay 283 (Dexter's re-check at `0f6ac193`): all four items PASS. Its five notes:
+- note 2, section 3's full-tier job count (1 + 4 + K, not 8 + K), is fixed in the table above;
+- notes 3-5 (the older close-gate and merge-bar lines in CLAUDE.md, and landing the assembled commit so
+  `revert-batch.sh` finds it) were overtaken by CLAUDE.md's tiered-gate section as it stands;
+- note 1 (`batch-report`'s verdict checked `k -eq 4`) was S3's, and S3 moved the gate to 8 shards
+  (`CI_QEMU_SHARDS`), with a verdict that names them.
+
+The rule that a PR adding a file under `kernel/` classifies it for `gate-plan` in the same PR, learned on the same
+stack (#16's `boot_time*.rs`, run 41524650534), is in CLAUDE.md's tiered-gate section.
 
 ## 11. Stacked batches (PM-approved 2026-12-06)
 

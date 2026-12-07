@@ -790,6 +790,11 @@ and 4 others, which finish within about 10 minutes).
   `full-alone` PR when the change is ready, not as work in progress.
 - The stagger still applies if `QEMU_RUNNER_LABELS` points the QEMU jobs back at self-hosted runners.
 
+**A PR that adds a file under `kernel/` classifies it in the same PR:** it goes on `CORE_PATHS` or `NON_CORE_PATHS`
+in `tools/xtask/src/main.rs`. An unclassified file is `full-alone` at run time (the fail-safe), and the host test
+`gate_plan_classifies_every_kernel_file` then fails every later run until someone classifies it. #16's
+`boot_time*.rs` reddened the first window batch (run 41524650534) this way (relay 283).
+
 **Tree identity** (a docs-only rebase keeps a gate): compare everything **except** `Plans/`, `docs/` and `*.md`, not
 only `kernel`/`userland`/`tools`/`Cargo.*`.
 
