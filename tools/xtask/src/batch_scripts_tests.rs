@@ -527,6 +527,7 @@ const VOID: i32 = 3;
 const NOT_YET: i32 = 4;
 const NOT_GREEN: i32 = 5;
 const NO_RECORD: i32 = 6;
+const CONFLICT: i32 = 7;
 
 /// Re-running a batch's failed jobs gives the run a second attempt. Its plan
 /// job did not run again: GitHub lists a copy with a new id and no notices
@@ -556,6 +557,47 @@ fn a_run_with_only_its_failed_jobs_re_run_keeps_its_record() {
     let (code, out) = runs.land(7, &base);
     assert_eq!(code, NO_RECORD, "{out}");
     runs.plan_job(7, 1, 71, Some(&record));
+
+    // Janus, relay 684, item 2: records that disagree are never resolved by
+    // taking the first. Attempt 2's plan ran and recorded another commit to
+    // land on: the run has no usable record, and a run stacked on it is void.
+    let other = record.replace(&format!("lands_on={base}"), &format!("lands_on={a_commit}"));
+    assert_ne!(record, other);
+    runs.plan_job(7, 2, 72, Some(&other));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    assert!(out.contains("conflicting batch records"), "{out}");
+    assert!(!out.contains("commit="), "{out}");
+    runs.run(
+        6,
+        "success",
+        1,
+        &format!("1:{a}"),
+        "7.2",
+        &a_commit,
+        &format!("2:{b}"),
+        &b_tree,
+    );
+    let (code, out) = runs.land(6, &a_commit);
+    assert_eq!(code, VOID, "{out}");
+    // Two notices on one plan job that disagree, and two plan jobs in one
+    // attempt that disagree, are refused the same way.
+    runs.plan_job(7, 2, 72, None);
+    runs.plan_job(7, 1, 71, Some(&format!("{record}{other}")));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+    fs::write(runs.dir.join("job-7-1"), "71\n73\n").unwrap();
+    fs::write(runs.dir.join("record-73"), &other).unwrap();
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    // The same record twice (two attempts, or a repeated notice) is one record.
+    fs::write(runs.dir.join("record-73"), format!("{record}{record}")).unwrap();
+    runs.plan_job(7, 2, 72, Some(&record));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, LAND, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+    runs.plan_job(7, 2, 72, None);
 
     // A batch stacked on attempt 1 of that run is void; re-fired on attempt 2
     // it lands.

@@ -30,6 +30,7 @@
 #   6  no such run, or it is not a CI dispatch on main, or it has no record
 #      (a bisect leg has none; a run whose plan job has not finished has none
 #      yet)
+#   7  the run's attempts or plan jobs carry records that disagree
 
 set -euo pipefail
 
@@ -61,26 +62,37 @@ if ! git merge-base --is-ancestor "$sha" "$main_ref" 2>/dev/null; then
   exit 6
 fi
 
-# The record is on the plan job of the newest attempt in which that job ran.
+# The record is on the plan job of an attempt in which that job ran.
 # Re-running only the failed jobs gives the run a new attempt whose plan job
-# is a copy of the old one, with a new id and no notices, so look back through
-# the attempts. (`attempt=` below stays the run's current attempt: a run that
-# was run again in any way still voids the runs stacked on its earlier one.)
-record=""
-n="$attempt"
-while [[ -z "$record" && "$n" -ge 1 ]]; do
-  job="$(gh api "repos/${REPO}/actions/runs/${run}/attempts/${n}/jobs?per_page=100" \
-    --jq '.jobs[] | select(.name == "Nightly Skip Check") | .id' 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$job" ]]; then
-    record="$(gh api "repos/${REPO}/check-runs/${job}/annotations?per_page=100" \
-      --jq '.[] | select(.title == "batch-record") | .message' 2>/dev/null | grep '^v1|' | head -n 1 || true)"
-  fi
-  n=$((n - 1))
+# is a copy of the old one, with a new id and no notices, so read every
+# attempt's plan job. (`attempt=` below stays the run's current attempt: a run
+# that was run again in any way still voids the runs stacked on its earlier
+# one.) Every record found must be the same one: if two attempts, two plan
+# jobs or two notices disagree, nothing says which of them the run's jobs
+# tested, and the run has no usable record.
+records=""
+n=1
+while [[ "$n" -le "$attempt" ]]; do
+  jobs="$(gh api "repos/${REPO}/actions/runs/${run}/attempts/${n}/jobs?per_page=100" \
+    --jq '.jobs[] | select(.name == "Nightly Skip Check") | .id' 2>/dev/null || true)"
+  for job in $jobs; do
+    found="$(gh api "repos/${REPO}/check-runs/${job}/annotations?per_page=100" \
+      --jq '.[] | select(.title == "batch-record") | .message' 2>/dev/null | grep '^v1|' || true)"
+    if [[ -n "$found" ]]; then records="${records}${found}"$'\n'; fi
+  done
+  n=$((n + 1))
 done
-if [[ "$record" != "v1|"* ]]; then
+records="$(sort -u <<<"$records" | sed '/^$/d')"
+if [[ -z "$records" ]]; then
   echo "batch-run-record: run ${run} has no batch record (not a batch, a bisect leg, or its plan job has not finished)" >&2
   exit 6
 fi
+if [[ "$(wc -l <<<"$records")" -ne 1 ]]; then
+  echo "batch-run-record: run ${run} has conflicting batch records across its attempts and plan jobs; none is used:" >&2
+  sed 's/^/  /' <<<"$records" >&2
+  exit 7
+fi
+record="$records"
 
 echo "run=${run}"
 echo "attempt=${attempt}"
