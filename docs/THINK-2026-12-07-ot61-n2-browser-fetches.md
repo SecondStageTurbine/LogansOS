@@ -1,12 +1,17 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: OT-61 N2, the browser app loads a page through its own fetch broker
 
-Status: design note, revision 2. Nothing is built yet. By Seat D.
+Status: design note, revision 3. Nothing is built yet. By Seat D.
 
 **Revision history.**
 - **r1** (`01d90f9b`, plus §4a at `fea25fbe`) was read by relay 757 (Atlas,
   `Plans/RETURN-2026-12-07-ot61-n2-design-atlas.md`). Verdict: FAIL, revise before building.
-- **r2** (this one) answers each of that read's six items in its own section. The PM's D1-D4 choices stand:
+- **r2** (`8959b287`) answers each of that read's six items in its own section.
+- **r3** (this one) adds K0, which the PM asked for: by-kind rules for `NetDial` on every path that moves a handle, and
+  a kernel table of who may hold one. K0 also settles D2, so r2's recommendation (A1, a grant over a bootstrap channel)
+  is withdrawn: K0 refuses that grant.
+
+The PM's D1-D4 choices stand:
   - one broker per browser, spawned by the WM;
   - a dial capability derived by the WM;
   - a fixed test URL;
@@ -14,13 +19,15 @@ Status: design note, revision 2. Nothing is built yet. By Seat D.
 
   What changes is how those choices are carried out.
 
-**r2 makes N2 a bigger slice than r1 scoped. It needs two kernel changes first:**
-- **K1:** a socket from `SYS_NET_DIAL` is a derived child of the dial capability that made it. It carries `GRANT`
-  only if that capability does.
-- **K2:** a new syscall, `SYS_CAP_TIE`. It revokes a capability when a named process ends.
+**N2 is a bigger slice than r1 scoped. It needs three kernel changes first:**
+- **K0** (§3.0): `NetDial` gets by-kind rules on every path that moves a handle. The kernel keeps a table of which
+  module may receive one, by which path, and whether its copy keeps `GRANT`. A broker's copy never does. This is how
+  the broker comes to hold its dial capability (D2).
+- **K1** (§3.2): a socket from `SYS_NET_DIAL` is a derived child of the dial capability that made it. It carries
+  `GRANT` only if that capability does.
+- **K2** (§4.1): a new syscall, `SYS_CAP_TIE`. It revokes a capability when a named process ends.
 
-Both are kernel changes with their own review (§3.2, §5). The way the broker gets its dial capability (§3.1) needs no
-kernel change: the existing grant path already does what D2 asked for.
+Each is its own kernel change with its own review (§5).
 
 The note builds on the r3 stack, as these branches:
 - S3b: `backup/ot61-s3b-click-r3`;
@@ -106,33 +113,89 @@ loads an `https://` page through the fetch broker, while the content process hol
 
 ## 3. Authority (Atlas item 1)
 
+### 3.0 K0: who may hold a `NetDial`, enforced by kind
+
+**Why.** A capability that reaches the network is at least as sensitive as the installer, the system store and
+ArthurStore, which the kernel already refuses by kind. Today a `NetDial` moves on the rights rule alone (§3.2).
+
+**Who holds one today.** Read from the N1 tip:
+
+| Holder (module) | How it gets the capability | From | Its copy keeps `GRANT`? | Why |
+|---|---|---|---|---|
+| `init` (neo-init, which runs the WM) | Kernel mint at spawn (`kernel/src/main.rs` 1190-1194) | — | Yes | The root. It is the only process that moves dial capabilities to modules other than Arthur |
+| `shell` | Spawn inheritance (`neo-init/src/main.rs` 144-146, `shell_inherited_handles`) | `init` | Yes | It derives per-host scopes (`neo-shell/src/main.rs` 580) and grants them to Arthur (`grant_arthur_caps`), so it needs `GRANT` |
+| `arthur` | `SYS_GRANT`; Arthur receives with `max_rights = USE|REVOKE + DIAL` (`neo-arthur/src/main.rs` 5201-5207) | `shell` | No | Arthur's approved network grants |
+| `fetch-broker` | Spawn inheritance (`neo-init` `fetch_broker_tests`, 8681; the kernel harness) | `init` | No (today it gets `GRANT` and drops it: A4) | Serves one content process |
+| `worker`, as the HTTPS fixture | Spawn inheritance (`fetch_broker_tests`, 8663; N1's harness) | `init` | No | Test-only |
+
+**K0's rule.**
+1. **A kernel table.** It lives in a host-testable logic module, `net_dial_holders`, beside `net_dial_cap_logic`. Each
+   row gives: recipient module, path (spawn or grant), the donor module, and whether `GRANT` survives. The rows are
+   the five above. The fixture row is compiled only under `neo-test`.
+2. **Every path that moves a `NetDial` consults the table:**
+   - spawn inheritance (`sys_spawn_impl`, keyed on the spawned module's name, as `installer_inheritable_by` is);
+   - `SYS_GRANT` and `SYS_TRY_GRANT`, donor side: the donor must be a module the table lets move one (`init`, `shell`);
+   - `complete_grant`, recipient side, keyed on the recipient's `Process::name`.
+
+   A move that no row allows returns `EPERM`, before any other check, as the existing by-kind arms do. Moves of a
+   `NetDial` keep the general rule too: the source needs `GRANT`.
+3. **The kernel installs the recipient's copy with `GRANT` removed** unless its row keeps it. That happens inside the
+   same install (`complete_grant`, or the spawn's `with_cap`), so there is no moment in which a broker holds `GRANT`.
+   The donor's copy stays the parent, so the donor can revoke it.
+4. **Who the names are.** A module name is the name of a module the kernel ships; a process can't choose its own. So
+   "the recipient is `fetch-broker`" means the kernel's own `fetch-broker` binary. The weakness of a name rule is that
+   any process allowed to spawn `fetch-broker` gets a dial-capable process. The rule therefore also requires the
+   donor to be `init` for that row.
+
+**What K0 gives D2.** The WM (init) spawns the broker with `[A, D0]`, as r1 wanted. The kernel installs a GRANT-less
+child of `D0` in the broker, and the WM keeps `D0`. This is no longer the spawn-needs-GRANT problem Atlas found: `D0`
+carries `GRANT` in the WM, and only the broker's copy is stripped, by the table, not by the broker.
+
+**K0's guards.**
+- **Host:**
+  - a test pins the table to the five rows above. A new holder means changing that test, in review;
+  - a test checks that the fixture row is under `neo-test`, and the existing `product_features_tests` proves no
+    product kernel reaches `neo-test`.
+- **Kernel scenario,** `neo-test-net-dial-holders`, one leg per path:
+  - spawn inheritance to a module not in the table (`worker` without the test row's feature, and `browser`) is
+    refused;
+  - spawn to `fetch-broker` installs without `GRANT`, and the parent's revoke reaches the copy;
+  - `SYS_GRANT` and `SYS_TRY_GRANT` from `init` to the browser are refused;
+  - a grant from `shell` to Arthur is allowed, without `GRANT`;
+  - a grant from Arthur to anyone is refused (Arthur has no `GRANT`, and isn't a donor in the table);
+  - `complete_grant`'s recipient check is reached through a test seam with the donor check bypassed, as the
+    ArthurStore defence-in-depth arm is.
+- **Kill-switch.** Feature `net-dial-holders` (implies `net-dial-cap`). Off is today's rights-only behaviour. A control
+  leg runs the same probes with it off, and shows the browser grant succeeding.
+
+**The by-kind asymmetry Atlas found** (`SYS_GRANT` refuses `MountAuthority` and `PowerControl`; `SYS_TRY_GRANT` and
+`complete_grant` don't) is not part of K0. K0 is about `NetDial`. I recommend it as its own small fix, with a test per
+kind per path, so the two reviews stay separate.
+
+**The review.** K0 changes the spawn and grant paths, and touches no teardown or scheduler code. Contained kernel code:
+GPT-6-Luna, high. It is security-relevant and Claude-authored, so a Muse read applies too, per the standing rule.
+
 ### 3.1 How the broker gets its dial capability: options
 
 | Option | What it is | Kernel change | Cost |
 |---|---|---|---|
-| **A1. Grant over a bootstrap channel** (recommended) | The WM spawns the broker with two channels, its content channel and a bootstrap channel. The broker parks in `SYS_RECV_GRANT` on the bootstrap channel with `max_rights` lacking `GRANT`. The WM grants its `GRANT`-bearing copy `D0` with `offered` lacking `GRANT`. `complete_grant` installs a GRANT-less child of `D0` in the broker, atomically under `CAP_GRAPH` | None | A broker startup change (§3.1.1). One bounded WM wait at launch (§4.2). The kernel harness path changes too (§3.1.1) |
-| A2. A spawn variant with a per-handle rights mask | `sys_spawn_*` takes, for each inherited handle, the rights to install. GRANT is needed on the parent's copy only | A new or changed spawn syscall (ABI), and its review | Every spawn variant shares `sys_spawn_impl`, so this touches the whole spawn ABI to do what grant already does |
-| A3. A kernel rule keyed to what the child is | Like `installer_inheritable_by(name)`: for the `fetch-broker` module, strip GRANT from an inherited `NetDial` | Kernel policy keyed to a module name | Name-keyed rules in the kernel are brittle. It also covers only this one case |
+| **K0, a kernel rule keyed to who the recipient is** (recommended) | §3.0. Spawn inheritance of a `NetDial` to `fetch-broker`, from `init`, installs it without `GRANT` | Part of K0 | K0's own review. It needs no extra handles, and no wait at launch |
+| A1. Grant over a bootstrap channel (r2's recommendation) | The WM grants `D0` over a channel; `complete_grant` installs a GRANT-less child | None today; **refused under K0**, which allows no grant to `fetch-broker` | A bootstrap channel and a bounded WM wait. Withdrawn: K0 settles D2 more simply, and in the kernel |
+| A2. A spawn variant with a per-handle rights mask | `sys_spawn_*` takes, for each inherited handle, the rights to install | A spawn ABI change | Touches every spawn variant, for one capability kind |
 | A4. GRANT at spawn, dropped by the child | Today's broker | None | A live delegation window. Rejected by the PM |
-| A5. Keep GRANT (the `BrowserRuntime` precedent) | `spawn_browser` hands the browser a runtime cap with GRANT, arguing that the browser had no peer but the WM to pass it to | None | Doesn't carry over: the broker's whole job is talking to a peer (the browser). See also §3.1.2 |
+| A5. Keep GRANT (the `BrowserRuntime` precedent) | Arguing the broker has no peer to pass it to | None | False: the broker's job is talking to a peer. See §3.1.2 |
 
-**Recommendation: A1.** It uses the existing contract exactly: the source needs GRANT, the recipient's copy needs
-none, and the parent keeps revocation. Nothing is weakened, and there is no window in which the broker holds GRANT.
+#### 3.1.1 What changes in the broker
 
-#### 3.1.1 What A1 changes
-
-- **The broker's start.** It reads `sys_handle_info(1)`:
-  - **A channel (the WM path).** The broker calls `SYS_RECV_GRANT(1, max = USE|DERIVE|REVOKE + DIAL|NON_PUBLIC)`.
-    `max` excludes GRANT, so the WM can't give GRANT by mistake. Then it closes handle 1.
-  - **A `NetDial` (the kernel harness path, N1's `fetch_broker` and `fetch_page_smoke`).** The harness builds handles
-    directly, so it installs the capability without GRANT. A `NetDial` that carries GRANT makes the broker exit with
-    code 3, and the line says so.
-
-  Either way, the derive-and-close (`request_root`) goes. The broker derives its per-request scopes from the capability
-  it was given. N1's window closes too.
-- **The broker's self-check line** reports GRANT absent, from `sys_handle_info`, before any request. The scenario
-  requires the line.
-- **The WM's side** is described in §4.2's steps.
+- **Its handles.** Handle 0 is the content channel. Handle 1 is a `NetDial` installed without `GRANT`: by K0 on the
+  WM's spawn path, and by N1's kernel harness, which builds handles directly and changes to install it without
+  `GRANT`.
+- **The derive-and-close goes** (`request_root`, `main.rs` 112-141). The broker derives each request's scope from
+  handle 1. N1's window closes too.
+- **It refuses a `NetDial` that carries `GRANT`.** It exits with code 3, and the line says so. Under K0 that can't
+  happen; the check is a belt.
+- **Its self-check line** reports `GRANT` absent, from `sys_handle_info`, before any request. The scenario requires the
+  line.
 
 #### 3.1.2 A finding on the same rule: the browser's runtime capability
 
@@ -141,7 +204,8 @@ already loose: the surface channel is a second WM channel. N2 makes it false, be
 browser could grant its runtime capability (`THREAD_SPAWN`) to the broker. That is thread authority under the broker's
 own budget, not network or governance authority. Even so, the argument is wrong, and N2 is what breaks it.
 
-**Recommendation: under `browser-net`, deliver the runtime the same way.**
+**Recommendation: under `browser-net`, deliver the runtime by grant, without `GRANT`.** K0 doesn't cover
+`BrowserRuntime`, so this uses the existing grant path:
 - The browser's handles become: session channel, broker channel, bootstrap channel.
 - The browser takes `USE + THREAD_SPAWN`, without GRANT, by `SYS_RECV_GRANT` on the bootstrap channel before it starts
   any thread, then closes that channel.
@@ -180,14 +244,9 @@ change under the feature `net-dial-socket-lineage`, which the N2 scenario kernel
   - then it revokes the dial capability, and a read on the socket returns `EBADF`;
   - the control leg, the same with the feature off, shows all three transfers succeeding.
 
-**By-kind refusals (Atlas's asymmetry).** The asymmetry Atlas found is real:
-- `SYS_GRANT` refuses `MountAuthority` and `PowerControl` by kind (9460-9471);
-- `SYS_TRY_GRANT` doesn't (6997-7046);
-- `complete_grant` refuses only `ArthurStore`.
-
-N2's containment doesn't rest on by-kind refusals. It rests on GRANT being absent (§3.1, K1), which every path checks,
-`complete_grant` included. Squaring the by-kind lists across the paths is a separate kernel fix. I'm reporting it to
-the PM as its own item, with a test per kind per path, so it isn't hidden inside N2.
+**By-kind refusals.** `NetDial` gets them in K0 (§3.0). The asymmetry Atlas found for `MountAuthority` and
+`PowerControl` is a separate fix (§3.0, last paragraph). The browser's containment against sockets rests on K1, which
+every path checks through the rights rule, `complete_grant` included.
 
 ### 3.3 The kernel scope, and the fixture exception
 
@@ -294,26 +353,26 @@ only its own threads.
 
 ### 4.2 `spawn_browser` with `browser-net`, step by step, and its unwind
 
-Every step runs inside the WM's launch handling. The waits are bounded inline (2 s), as Link's handshake already is.
+Every step runs inside the WM's launch handling. The one wait (the runtime grant, step 6) is bounded inline (2 s), as
+Link's handshake already is.
 Reaps never block: they use the existing `WNOHANG` `dying` list (5923-5948), never `sys_wait(_, 0)`.
 
 | Step | Action | If it fails |
 |---|---|---|
 | 1 | Find init's root `NetDial` | Launch fails (`DESKTOP apps browser broker step=root errno=`). Nothing to undo |
 | 2 | Derive `D0` (§3.3) | Close whatever handle the derive produced. Launch fails (`step=derive`) |
-| 3 | Create the broker channel (A, B) and the broker's bootstrap channel (P, Q) | Close what was created. Revoke `D0`, then close it. Launch fails |
-| 4 | Spawn the broker with `[A, Q]`, then close the WM's copies of A and Q | Close A, B, P, Q. Revoke `D0`, then close it. Launch fails (`step=broker-spawn`) |
-| 5 | Grant `D0` over P, without GRANT (`SYS_TRY_GRANT`, retried until 2 s). Then close P | Revoke `D0`. Kill the broker, which puts it on the `dying` list. Close B. Launch fails (`step=grant`) |
-| 6 | Create the browser's bootstrap channel (P2, Q2). Spawn the browser with `[session_client, B, Q2]`, budgeted. Then close the WM's copies of B and Q2 | Revoke `D0`. Kill the broker. Close B, P2, Q2. Launch fails (`step=browser-spawn`) |
-| 7 | `SYS_CAP_TIE(D0, browser)` | Kill the browser and the broker, both onto `dying`. Revoke `D0`. Launch fails (`step=tie`) |
-| 8 | Grant the runtime over P2 (§3.1.2). Then close P2 | As step 7 |
-| 9 | The desktop handshake, as today | As today: the browser goes onto `dying`. Its exit fires the tie |
+| 3 | Create the broker channel (A, B) | Revoke `D0`, then close it. Launch fails |
+| 4 | Spawn the broker with `[A, D0]`. K0 installs a GRANT-less child of `D0`. Close the WM's copy of A, and keep `D0` | Close A and B. Revoke `D0`, then close it. Launch fails (`step=broker-spawn`) |
+| 5 | Create the browser's bootstrap channel (P2, Q2). Spawn the browser with `[session_client, B, Q2]`, budgeted. Close the WM's copies of B and Q2 | Revoke `D0`. Kill the broker, which puts it on the `dying` list. Close B, P2, Q2. Launch fails (`step=browser-spawn`) |
+| 6 | `SYS_CAP_TIE(D0, browser)` | Kill the browser and the broker, both onto `dying`. Revoke `D0`. Launch fails (`step=tie`) |
+| 7 | Grant the runtime over P2 (§3.1.2), retried with `SYS_TRY_GRANT` until 2 s. Close P2 | As step 6 |
+| 8 | The desktop handshake, as today | As today: the browser goes onto `dying`. Its exit fires the tie |
 
 **Two properties of the unwind:**
-- **Revoke comes first on every failure path.** A failed revoke is logged. The broker is then killed anyway: a kill
+- **Revoke comes first on every failure path after step 2.** A failed revoke is logged. The broker is then killed anyway: a kill
   drains its handle table, which removes every dial capability and socket in it, whatever the revoke did. The kill is
   the backstop, and the revoke is what makes the window zero.
-- **After step 6 the WM holds no end of the broker channel.** The broker's `recv` therefore fails exactly when the
+- **After step 5 the WM holds no end of the broker channel.** The broker's `recv` therefore fails exactly when the
   browser's last copy of B goes, at the browser's teardown. That replaces r1's "the WM keeps copies", and makes §3.4's
   claim (the WM has no read path to the broker channel) true by construction.
 
@@ -342,12 +401,13 @@ These matter even with K2, because a stuck broker blocks only its own browser, b
 
 | Slice | What | Gate |
 |---|---|---|
+| **N2-K0** | `net-dial-holders` (§3.0): the holder table, the four paths, its scenario, host guard and control | Kernel, full tier. Cross-family review (contained kernel code: GPT-6-Luna, high), plus Muse (security, Claude-authored) |
 | **N2-K1** | `net-dial-socket-lineage` (§3.2), its scenario and control | Kernel, full tier. Cross-family review (contained kernel code: GPT-6-Luna, high) |
 | **N2-K2** | `SYS_CAP_TIE` (§4.1): its own THINK first, then the build, its scenario and control | `full-alone`, because it touches process teardown and the cap graph. Cross-family SMP review (GPT-6.1-Sol, high). Pitfall bank (§9) |
 | **N2** | The WM, broker, browser, fixture and scenario changes in this note | Userland plus the kernel harness's DNS block for N2's scenario. The tier is whatever `gate-plan` says |
 
-N2 depends on both kernel slices, and on the product-features guard (§6). The by-kind refusal asymmetry (§3.2) is a
-separate kernel item for the PM to place.
+N2 depends on all three kernel slices, and on the product-features guard (§6). The `MountAuthority`/`PowerControl`
+by-kind asymmetry (§3.0) is a separate kernel item for the PM to place.
 
 ## 6. Test-only parts and the kill-switch: the contract (Atlas item 4)
 
@@ -360,7 +420,7 @@ separate kernel item for the PM to place.
 | browser binary (script-closure-probe's `browser` bin) | `browser-net` | — | Attaches the shim; loads the URL it is given; makes the §3.5 checks; takes the runtime by grant |
 | fetch-broker | `fixture-loopback` (existing) | — | Keeps `NON_PUBLIC` for `phase4.test` |
 | neo-worker | `fetch-pages-fixture` (N1) | — | The HTTPS fixture role; with N2 it takes its listen capability by grant (§6.3) |
-| kernel | `neo-test-desktop-browser-net` | `neo-test`, `net-dial-public-only`, `net-dial-socket-lineage`, `cap-exit-tie`, and the desktop scenario's existing features | The scenario. Its own block in `test_harness.rs` injects DNS for `phase4.test`, gated on this feature alone, not on a general desktop or net-dial feature |
+| kernel | `neo-test-desktop-browser-net` | `neo-test`, `net-dial-public-only`, `net-dial-holders`, `net-dial-socket-lineage`, `cap-exit-tie`, and the desktop scenario's existing features | The scenario. Its own block in `test_harness.rs` injects DNS for `phase4.test`, gated on this feature alone, not on a general desktop or net-dial feature |
 
 **Rules on the graph.**
 - **`browser-net` without `browser-net-fixture` is a `compile_error!` in N2.** It needs a URL source, and in N2 the only
@@ -384,9 +444,9 @@ separate kernel item for the PM to place.
 
 At session start, before Home is ready:
 1. The WM derives the fixture's capability: root pattern, `USE|DIAL|NON_PUBLIC`, with GRANT on the WM's copy.
-2. It spawns neo-worker's `fetch-pages-fixture` with a bootstrap channel and a ready channel.
-3. It grants the capability without GRANT, as in §3.1.
-4. It waits for the ready byte, with a 5 s deadline.
+2. It spawns neo-worker's `fetch-pages-fixture` with that capability and a ready channel. K0's test-only `worker` row
+   installs the capability without `GRANT`. The row exists only under `neo-test`.
+3. It waits for the ready byte, with a 5 s deadline.
 
 If any of that fails, the WM logs `DESKTOP fixture step=<step> errno=`, and every browser-net launch then fails with
 `step=fixture`. The scenario fails at that line, not at a frame mismatch. The fixture is test-only, so its root-pattern
@@ -486,7 +546,7 @@ These are outside N2, recorded so N3 doesn't rediscover them:
 | Class | N2 / K1 / K2 | Discriminator |
 |---|---|---|
 | CP-53, the holder dies | The browser dies holding the broker channel. The broker dies under the shim | K2's tie (the browser's death revokes the broker's authority in teardown). The shim's `broker_gone` path, kept from N1. Controls C3 and C4 (§10) |
-| CP-87, grant and revoke race | A1's grant of `D0` racing the WM's own revoke on an unwind path | `complete_grant` holds `CAP_GRAPH` from the source lookup to the install. The existing `neo-test-cap-graph-revoke` grant leg covers it. N2 adds no split |
+| CP-87, grant and revoke race | The runtime grant (§3.1.2) racing the WM's own revoke on an unwind path. K0's recipient check and `GRANT` strip in `complete_grant` | `complete_grant` holds `CAP_GRAPH` from the source lookup to the install. K0 checks and strips inside that section, never in a split. The existing `neo-test-cap-graph-revoke` grant leg covers it |
 | CP-88, re-parent at retire | K2 changes retire to revoke for a tied capability | K2's own scenario: a tied capability's descendant in a third process is revoked, not re-parented, both when the tied process ends and when the holder closes the capability |
 | CP-91, an `Arc` dropped under the lock | K2's revoke in teardown drops handles | The same `Detached` pattern as `teardown`: drop after the lock is released |
 | CP-85, exit retires only the calling thread | As S4a | S4a's `finish` |
@@ -561,21 +621,22 @@ zero-window check.
 - **C2, the browser holds no network authority.**
   - §3.5's checks enforce it.
   - K1 makes the broker's sockets non-delegable.
-  - §3.1 keeps GRANT out of the broker.
+  - K0 decides who may hold a `NetDial`, and keeps `GRANT` out of the broker's copy.
 - **The broker's authority ends with its browser.** K2 enforces it in the kernel; C3 is the discriminator.
 - **I-14 is unaffected** (§7).
-- **New syscall:** K2's `SYS_CAP_TIE`. **Changed kernel behaviour:** K1's socket lineage. Both are feature-gated with
+- **New syscall:** K2's `SYS_CAP_TIE`. **Changed kernel behaviour:** K0's holder table and K1's socket lineage. All
+  three are feature-gated with
   kill-switches. There is no wire change to the fetch protocol. The broker's and browser's startup handle layouts
   change under `browser-net` only.
 
 ## 12. Steps
 
 1. The PM decides:
-   - A1 (§3.1);
+   - K0 as the answer to D2 (§3.0, §3.1);
    - §3.1.2's runtime delivery;
    - L2 (§4.1);
-   - placing the by-kind refusal fix (§3.2).
-2. N2-K1, on its own branch.
+   - placing the `MountAuthority`/`PowerControl` by-kind fix (§3.0).
+2. N2-K0, then N2-K1, each on its own branch.
 3. N2-K2's THINK, then the build.
 4. The product-features guard lands.
 5. N2, on `backup/ot61-n2-app-fetch` from `backup/ot61-n1-fetch-r3`, rebased onto the above. It stays branch-only
