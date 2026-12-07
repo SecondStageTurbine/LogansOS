@@ -37,7 +37,7 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **693** (683 was withdrawn unused). Outstanding: 686 (#197 park fix, Janus), 687 (#166, Chad),
+**Relays:** next number is **694** (683 was withdrawn unused). Outstanding: 686 (#197 park fix, Janus), 687 (#166, Chad),
 688 (#115, Jarvis, cross-family), 689 + 690 (Seat K's x87 pointer scrub: Atlas on the switch path, Depak on the
 information flow). Returned with a FAIL and sent to the seat: 659 (#158), 684 (#193), 685 (sparse KV).
 
