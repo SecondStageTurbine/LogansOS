@@ -45,7 +45,8 @@ A slot:
 
 - An **empty** slot is 88 zero bytes.
 - A **placing** slot has its state and its anchor version; the rest is zero.
-- A **placed**, **trial** or **good** slot has every field, and none of the two versions or the sequence is zero.
+- A **placed**, **trial** or **good** slot has every field: neither version is zero, the sequence is not zero, and
+  the hash is not all zeros.
 
 **Sizes.** The smallest record (no rotations) is 10,323 bytes. The largest (eight rotations) is 171,011 bytes. A
 store keeps two copies, so it needs 342,022 bytes.
@@ -110,10 +111,18 @@ generations 1, 2 and 3.
 4. **No slot that is not empty has an anchor version below the base's** (the base rule's invariant, plan 4.1).
 5. A slot holding a release: its anchor is not above the root it was admitted under; that root is on the chain if
    the slot is good, and reached by the chain plus the pending rotations otherwise; its sequence is at most
-   `good_sequence` if it is good and above it otherwise.
+   `good_sequence` if it is good and above it otherwise; its manifest hash is not all zeros.
 6. At least one slot is good.
 7. Pending rotations exist only while a slot is placed or on trial.
 8. The epoch floor is not below the chain tip's own policy epoch.
+
+**Where each rule comes from.** Rules 1 to 5 and 8 are the plan's (section 4). Rules 6 and 7 are this rung's, and
+the PM accepted both on 2026-12-07 after relay 783 (Dexter); the plan now states them (4.1 and 4.5):
+- **Rule 6** follows from `placing` being refused unless the other slot is good. A write can't clear the only
+  slot the device can boot.
+- **Rule 7** follows from a rotation being accepted only together with a release. A rotation offered alone is
+  refused (`stage_rotations`, `RotationWithoutRelease`) and the device stays as it was. It removes a state nothing
+  needs: whoever can sign a rotation can sign a release under it.
 
 A copy that breaks one is not a record. With both copies unreadable the device is in the plan's "no readable
 record" row (4.6).
@@ -126,3 +135,93 @@ counts, takes that many bytes, and ignores what follows (an older, longer record
 A write goes to the copy that does not hold the current record, with the generation one higher, and is synced.
 `select` reads both and takes the readable one with the higher generation. Where the two regions are (two NeoFS
 objects, or one object with two halves) is rung 2b.1a's choice.
+
+## 5. The power-cut model: what it covers and what it does not
+
+The tests are `a_power_cut_in_the_model_leaves_the_old_record_or_the_new_one` and
+`a_reader_takes_nothing_from_the_body_before_the_checksum`.
+
+**The model.** A copy is a run of 512-byte blocks. A cut leaves some subset of the new image's blocks written and
+the rest as they were. A block is written whole or not at all. Fourteen writes are cut: a fresh install, three
+updates with rotations, an abandoned update, and the base rising twice.
+
+**Enumerated in full, for each write:**
+- every subset of four or five **block groups**: block 0; each block holding part of the checksum (one or two);
+  one body block taken alone; the rest of the body together;
+- every block missing alone, for each block;
+- the first *n* blocks landed, for every *n*, and the last *n*.
+
+**Sampled, not enumerated:** 60 seeded random subsets of the blocks, per write.
+
+**Why the groups are enough.** Before the checksum has passed, a reader takes only three things from a copy: the
+magic, the format version, and the two rotation counts that give the record's length. All are in block 0, which
+also holds the rest of the header and both slots (bytes 0 to 215). The checksum is the last 64 bytes. Every other
+block holds root objects and reaches the reader only through the checksum, so which body blocks landed matters
+only as "every byte is in place, or not". The second test shows that directly: with any one body block altered or
+replaced by a stale one, and nothing else changed, the copy is refused as torn. It does this for every body block
+of every record in the history and of the largest record there can be.
+
+**Not covered. Each is an obligation on the store, rung 2b.1a:**
+1. **The real writer's block order.** The model cuts `Record::encode`'s bytes; no storage writer is exercised.
+   The store's writer must be run through the same cut model, with the blocks in the order it writes them.
+2. **A block that is itself half written.** The model takes a 512-byte block as atomic. On the copy being
+   written, a torn block fails the checksum like any other mix. On the copy holding the current record it would
+   be a loss, so the store must never write that copy.
+3. **A sync that reports success without writing.**
+4. **An earlier write landing after a later one** (the device reordering across a flush).
+5. **Selection by someone who can write the store's bytes.** Copying the older record over the newer, or
+   resealing it with a higher generation, makes `select` take it. That is the plan's stated limit for whoever has
+   the disk (4.6); the format does not prevent it.
+
+## 6. Prior art on rollback counters
+
+Read for the principle only, on 2026-12-07, each at the tip of its default branch through the raw file host. No
+code or text is borrowed.
+
+| Source | What was read | Licence | Freshness |
+|---|---|---|---|
+| The Update Framework specification (`theupdateframework/specification`, `tuf-spec.md`) | the client workflow's root update, the rollback checks, the fast-forward recovery step | Community Specification License 1.0 (its `LICENSE.md`) | the document states version 1.0.37, dated 2026-10-08 |
+| Uptane Standard (`uptane/uptane-standard`, `uptane-standard.md`) | the release counter, the ECU's metadata checks, the error-reporting and recoverability requirements | Community Specification License 1.0 (its `LICENSE`) | no date in the document; see below |
+| MCUboot design (`mcu-tools/mcuboot`, `docs/design.md`) | downgrade prevention: the security counter kept apart from the image version | Apache-2.0 (its `LICENSE`) | no date in the document; see below |
+| U-Boot (`u-boot/u-boot`, `doc/usage/fit/verified-boot.rst` and `signature.rst`) | FIT signature verification and the required-configuration key | GPL-2.0, some files "or later" (`Licenses/README`): read only, nothing copied | no date in the document; see below |
+| Android Verified Boot | **not read** | | |
+
+**What could not be done from this session, said plainly.**
+- **Commit hashes and dates.** `github.com` answers 403 to this session and the GitHub API is limited to this
+  repository, so I have the files' bytes and not the commits they came from. SHA-256 of what I read, first 16 hex
+  digits: `tuf-spec.md` `87c7136231b8cb33`, `uptane-standard.md` `850e87d6830befe5`, `mcuboot-design.md`
+  `e381e8ed68e209e3`, `uboot-verified-boot.rst` `2e65c690c58b471a`. Whether each project is alive I can only say
+  from TUF's own date.
+- **Android Verified Boot.** `android.googlesource.com` is refused to this session (403 at the proxy), and the
+  mirror paths I tried under the Android mirror organisation on the raw host answer 404
+  (`aosp-mirror/platform_external_avb`, branches `master`, `main` and three release names). I have read none of
+  it and claim nothing from it. A reviewer who can reach it should read its rollback index: where it is stored,
+  and when it advances relative to a successful boot.
+
+**What the reads say, against this design.**
+
+| Principle | Source | This design |
+|---|---|---|
+| A new root is accepted only as exactly version N+1, each step verified by the root before it | TUF, root update steps 4 and 5 | The same: `TrustedRoot::advance` (rung 2a). Rule 3 here keeps the stored chain consecutive |
+| A counter kept apart from the release version, which need not rise with every release, so that older releases with the same counter stay installable | MCUboot's security counter | `policy_epoch` is that counter; `sequence` is the version. Same-epoch fallback is the plan's 4.3 |
+| The counter "must be stored in a non-volatile and trusted component" | MCUboot | Not met, and stated: the floors are on NeoFS, protected only by who can write them (plan 4.2, decision 3(e)). A TPM counter is the later home (plan section 8) |
+| A refusal should say which kind of attack it is, and a refused update must leave the device able to update again | Uptane, the ECU's verification rules | Each `Refusal` names its rule. A refusal changes nothing: every change returns a new record or an error |
+| **Fast-forward.** Whoever holds a signing key can sign a version number so high that no honest update is ever newer. Recovery: when the key that signs a counter is rotated, the trusted counter under the old key is discarded | TUF, root update step 11 ("in order to recover from fast-forward attacks"); Uptane has the same step | **Not handled. See the finding below** |
+
+### A finding from the read: `good_sequence` has no recovery from fast-forward
+
+`good_sequence` only rises (plan 4.5; `check_step` rule 2). A release is signed by the release pair. Someone who
+holds the release key can sign a release whose sequence is near the top of the 64-bit range; once a device marks
+it good, no honest release is ever "above `good_sequence`" again. The root can rotate the release pair, which
+revokes the forged release, but the floor stays where the forger put it, and the device can never take another
+update. TUF and Uptane recover by discarding the counter when the key that signed it is rotated.
+
+**Recommendation, for a decision before the freeze.** When `good` moves the chain to a root whose
+`release_key_version` is higher than the old tip's, `good_sequence` becomes the newly good release's own sequence,
+even if that is lower. It is safe: after that rotation no release signed by the old pair verifies, so their
+sequences protect nothing; and among releases under the new pair the floor is that first good one. It costs no
+byte: the field is there. It changes two rules: "the floors only rise" gains this one exception for this one
+floor, and `check_step` rule 2 must allow it. `policy_epoch` is signed by the root, and a root-key compromise has
+no recovery in any of these designs, so it stays as it is.
+
+I have not built this. It is the plan's rule to change, and the PM's call.

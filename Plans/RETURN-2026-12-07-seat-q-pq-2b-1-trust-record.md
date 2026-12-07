@@ -109,3 +109,30 @@ taken as atomic), a sync that lies, or bytes outside the record's two regions.
 Rung 2b.1a: read NeoFS for whether an object can be refused at the resolved object, to every userland path
 operation and even to `SystemStore`; write the pure rule and its host test; then the mechanism and one negative
 QEMU test per syscall. That rung is kernel-touching.
+
+## The round after relays 783 (Dexter, design) and 784 (Jarvis, code)
+
+Range of this round: `961739ae6..` the head named in my message to the PM. The byte layout is unchanged.
+
+| Ruling or finding | What changed |
+|---|---|
+| Choice 2 kept: a rotation is accepted only with a release (PM, after 783) | `Record::stage_rotations` always refuses with the new `Refusal::RotationWithoutRelease`; test `a_rotation_without_a_release_is_refused`. Plan 4.5 is amended on `claude/ot129-pq-2b-think` |
+| Choice 1 kept: rule 6 recorded (PM, after 783) | The layout note says which rules are the plan's and which are this rung's. The plan states rule 6 and retires the section-16 test name. |
+| The "no good slot" negative also broke rule 5 (783) | It now has slot A `placed` with a sequence above `good_sequence`, so only rule 6 is broken; a control shows the same bytes with A good again are a record |
+| A live slot's manifest hash could be zero (783, minor) | Rule 5 requires it not to be; `first` and `placed` refuse with the new `Refusal::ManifestHash`; a resealed negative; test `a_manifest_hash_of_zeros_is_refused` |
+| The power-cut model is sampled and exercises no real writer (784, item 5) | The test is renamed `a_power_cut_in_the_model_leaves_the_old_record_or_the_new_one` and its text says what the model is. Enumerated in full per write: every subset of the block groups, every block missing alone, every prefix and suffix. The 60 random subsets are called a sample. New test `a_reader_takes_nothing_from_the_body_before_the_checksum` (over 1,000 body blocks, each altered and each replaced by stale bytes) is why one body block stands for the rest. The layout note's section 5 has the "not covered" list as five obligations on the 2b.1a store, the real writer's block order first |
+| The prior-art read (783, item 5; the PM) | Done for TUF, Uptane, MCUboot and U-Boot at the raw file host; the table is the layout note's section 6. **Android Verified Boot is still unread**: its own host refuses this session and the mirror paths I tried answer 404. Commit hashes and dates are not obtainable here; the note gives file hashes |
+
+**A finding the read produced, needing a decision before the freeze.** `good_sequence` has no recovery from
+fast-forward: a holder of the release key can sign a release with a sequence near the top of the range, and once
+it is marked good no honest release is ever newer, even after the root rotates that key out. TUF and Uptane
+discard a counter when the key that signs it is rotated. Recommendation in the layout note, section 6: at `good`,
+when the chain moves to a root with a higher `release_key_version`, `good_sequence` becomes the newly good
+release's own sequence. No byte changes; "the floors only rise" gains one exception. **Not built**: it is the
+plan's rule and the PM's call.
+
+**Run:** `cargo test -p signed-manifest-tests`: 51 passed (48 before this round). Clippy `-D warnings` clean on
+both crates. The two earlier mutation controls were not re-run in this round.
+
+**Still not done:** the kernel-private store's pure rule lives on `claude/ot129-pq-2b-1a` (see that branch's
+RETURN and its design note); the close-gate waits for the rebase.
