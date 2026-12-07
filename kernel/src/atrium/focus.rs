@@ -930,6 +930,40 @@ pub fn engage_lock_route() -> bool {
         ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "freeze-watchdog")]
         crate::watchdog::note_route_activated();
+        let stage_only = crate::log::enter_stage_only();
+        #[cfg(feature = "ps2-keyboard")]
+        crate::serial_println!("KEYDIAG {}", crate::drivers::ps2::i8042::Counters::now());
+        crate::serial_println!(
+            "KEYDIAG contended={} stage_dropped={} handoff_dropped={} stale={} epoch={}",
+            FLUSH_CONTENDED.load(Ordering::Relaxed),
+            STAGE_DROPPED.load(Ordering::Relaxed),
+            HANDOFF_DROPPED.load(Ordering::Relaxed),
+            STAGE_STALE.load(Ordering::Relaxed),
+            ACTIVATION_EPOCH.load(Ordering::Relaxed)
+        );
+        #[cfg(feature = "usb-hid")]
+        {
+            let (reports, bytes, errors) = crate::drivers::usb::hid_keyboard::debug_counters();
+            crate::serial_println!("KEYDIAG hid reports={} bytes={} ep_errors={}", reports, bytes, errors);
+            crate::drivers::usb::hid_keyboard::diag_dump();
+        }
+        crate::arch::x86_64::without_interrupts(|| {
+            if let Some(delivery) = try_delivery() {
+                for entry in delivery.routes.iter() {
+                    crate::serial_println!(
+                        "KEYDIAG route id={} active={} pointer={} queued={} dropped={}",
+                        entry.id,
+                        entry.id == input_route(),
+                        entry.pointer,
+                        entry.queue.len(),
+                        entry.dropped
+                    );
+                }
+            } else {
+                crate::serial_println!("KEYDIAG routes busy");
+            }
+        });
+        crate::log::leave_stage_only(stage_only);
     }
     engaged || lock_word::id(LOCK_ROUTE.load(Ordering::Acquire)) != 0
 }

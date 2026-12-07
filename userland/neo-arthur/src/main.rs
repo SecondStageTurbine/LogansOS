@@ -2126,9 +2126,51 @@ fn stage_b_log_line(bytes: &[u8]) {
     stage_b_log_newline();
 }
 
+/// One log line, assembled before it is written: the WM and Arthur share the
+/// serial console, and a line written in fragments lets another process's
+/// whole line land inside it (a split line no script can match). Each line
+/// is one `sys_write`, ended by its newline, or by the buffer filling.
+#[cfg(feature = "arthur-real-brain-boot")]
+struct LogLine {
+    busy: core::sync::atomic::AtomicBool,
+    len: core::cell::UnsafeCell<usize>,
+    buf: core::cell::UnsafeCell<[u8; LOG_LINE_CAP]>,
+}
+
+#[cfg(feature = "arthur-real-brain-boot")]
+const LOG_LINE_CAP: usize = 512;
+
+// SAFETY: `len` and `buf` are touched only while `busy` is held.
+#[cfg(feature = "arthur-real-brain-boot")]
+unsafe impl Sync for LogLine {}
+
+#[cfg(feature = "arthur-real-brain-boot")]
+static LOG_LINE: LogLine = LogLine {
+    busy: core::sync::atomic::AtomicBool::new(false),
+    len: core::cell::UnsafeCell::new(0),
+    buf: core::cell::UnsafeCell::new([0; LOG_LINE_CAP]),
+};
+
 #[cfg(feature = "arthur-real-brain-boot")]
 fn stage_b_log_bytes(bytes: &[u8]) {
-    let _ = libneo::sys_write(1, bytes.as_ptr(), bytes.len());
+    use core::sync::atomic::Ordering;
+    if LOG_LINE.busy.swap(true, Ordering::Acquire) {
+        // Re-entered (never expected: Arthur logs from one thread): write
+        // through rather than lose the bytes.
+        let _ = libneo::sys_write(1, bytes.as_ptr(), bytes.len());
+        return;
+    }
+    // SAFETY: `busy` is held (above), so nothing else touches these.
+    let (len, buf) = unsafe { (&mut *LOG_LINE.len.get(), &mut *LOG_LINE.buf.get()) };
+    for &byte in bytes {
+        buf[*len] = byte;
+        *len += 1;
+        if byte == b'\n' || *len == LOG_LINE_CAP {
+            let _ = libneo::sys_write(1, buf.as_ptr(), *len);
+            *len = 0;
+        }
+    }
+    LOG_LINE.busy.store(false, Ordering::Release);
 }
 
 #[cfg(feature = "arthur-real-brain-boot")]

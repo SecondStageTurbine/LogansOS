@@ -27,6 +27,27 @@ const REPORT_SLOTS: usize = 16;
 const PENDING_MAX: usize = 64;
 
 static REPORTS: AtomicU64 = AtomicU64::new(0);
+// KEYDIAG (local diagnostic): last reports with their tick, and pump gaps.
+static DIAG_RING: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static DIAG_IDX: AtomicU64 = AtomicU64::new(0);
+static LAST_DRAIN: AtomicU64 = AtomicU64::new(0);
+static MAX_GAP: AtomicU64 = AtomicU64::new(0);
+static GAPS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static GAP_IDX: AtomicU64 = AtomicU64::new(0);
+pub fn diag_dump() {
+    let n = DIAG_IDX.load(Ordering::Relaxed);
+    let start = n.saturating_sub(48);
+    for i in start..n {
+        let v = DIAG_RING[(i % 64) as usize].load(Ordering::Relaxed);
+        crate::serial_println!("KEYDIAG rep tick={} mod={:02x} k={:02x} {:02x} {:02x}", v >> 32, (v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
+    }
+    let g = GAP_IDX.load(Ordering::Relaxed);
+    for i in g.saturating_sub(16)..g {
+        let v = GAPS[(i % 16) as usize].load(Ordering::Relaxed);
+        crate::serial_println!("KEYDIAG gap at={} ticks={}", v >> 32, v & 0xffff_ffff);
+    }
+    crate::serial_println!("KEYDIAG max_gap={} drains_at={}", MAX_GAP.load(Ordering::Relaxed), LAST_DRAIN.load(Ordering::Relaxed));
+}
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static EP_ERRORS: AtomicU64 = AtomicU64::new(0);
 
@@ -252,6 +273,18 @@ impl Inner {
     }
 
     fn drain(&mut self) {
+        {
+            let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+            let last = LAST_DRAIN.swap(now, Ordering::Relaxed);
+            if last != 0 && now > last {
+                let gap = now - last;
+                if gap > MAX_GAP.load(Ordering::Relaxed) { MAX_GAP.store(gap, Ordering::Relaxed); }
+                if gap >= 5 {
+                    let i = GAP_IDX.fetch_add(1, Ordering::Relaxed);
+                    GAPS[(i % 16) as usize].store((now << 32) | gap, Ordering::Relaxed);
+                }
+            }
+        }
         super::host::poll_events();
         #[cfg(feature = "key-autorepeat")]
         let now_ns = crate::atrium::key_repeat::now_ns();
@@ -266,6 +299,12 @@ impl Inner {
             if code == super::host::CC_SUCCESS || code == super::host::CC_SHORT_PACKET {
                 let report = read_report(&self.report_buf, slot);
                 REPORTS.fetch_add(1, Ordering::Relaxed);
+                {
+                    let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+                    let v = (now << 32) | ((report[0] as u64) << 24) | ((report[2] as u64) << 16) | ((report[3] as u64) << 8) | report[4] as u64;
+                    let i = DIAG_IDX.fetch_add(1, Ordering::Relaxed);
+                    DIAG_RING[(i % 64) as usize].store(v, Ordering::Relaxed);
+                }
                 #[cfg(feature = "atrium-input-routing")]
                 if crate::atrium::input_routing_enabled() {
                     let mut events = [KeyEvent {

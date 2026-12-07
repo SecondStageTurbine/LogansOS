@@ -18303,6 +18303,7 @@ fn run_qemu_test_invocation(
     let memory = qemu_memory_for_scenario(scenario.name);
 
     let mut qemu = Command::new("qemu-system-x86_64");
+    if let Ok(t) = std::env::var("NEO_QEMU_TRACE") { qemu.arg("-trace").arg(t); }
     // Scenarios whose guest consumes RDRAND need QEMU's full RDRAND emulation.
     // `-cpu max` enables all TCG features including a *working* RDRAND in
     // QEMU >= 8.0. The `qemu64,+rdrand` base model advertises the RDRAND CPUID
