@@ -67,6 +67,9 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   is exercised at each landing but not between them.
 - Seat K's cleared EHCI lane, rebased onto main `9e6182627` (12-07): timeout halt `b7747aac5` (cleared, relay 696), E11 build
   `82a5ce23e`, E11 `d69c476b3`, DMAR converge `0e9223e1d` (all `=`; Seat R's OT-132 stacks on the last).
+- Seat J's cleared branches, rebased onto main `cb34491a3` (12-07), all `=` or context-only, reviews carry:
+  session language `54a0aa663`, editor catalog `a42e2cbfd`, E3 editor clipboard `6bff602b8` (on the catalog; lands
+  after it), C1 clipboard host `e576700c0`, files-core handle model `0b9e0c0e8`.
 - Relay annotations before 414 were never written (old convention); only 414 onward are meaningful to grep.
 
 **Lessons from 12-06 (standing):**
