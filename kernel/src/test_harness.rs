@@ -1245,8 +1245,22 @@ fn trust_store_private(userland: fn() -> i32) -> ! {
         (Err(_), _) | (_, Err(_)) => stop("second_mount_failed"),
         _ => stop("disk_readback_mismatch"),
     }
+    // 7. A kernel that does not know the kind: every superblock copy's
+    // tree fails validation, so the mount finds no valid superblock. It
+    // never mounts a tree that holds a kernel-private entry.
+    match crate::fs::debug_mount_as_older_kernel() {
+        Err(crate::fs::neofs::NeoFsError::NoValidSuperblock) => {}
+        Ok(_) => stop("older_kernel_mounted_the_volume"),
+        Err(other) => {
+            serial_println!("[ trust-store ] older-kernel mount: {:?}", other);
+            stop("older_kernel_other_error");
+        }
+    }
+    serial_println!(
+        "[ trust-store ] a kernel that does not know kind 4 finds no valid superblock on this volume"
+    );
     pass(
-        "trust_store_private=ok absent_at_start=yes holder=eperm:22+13 capless=eperm:22+13 listing=hidden object_under_other_names=eperm parent_rename=still_eperm copy_a=untouched copy_b=absent replace=ok:10323,171011 disk=ok",
+        "trust_store_private=ok absent_at_start=yes holder=eperm:22+13 capless=eperm:22+13 listing=hidden object_under_other_names=eperm parent_rename=still_eperm copy_a=untouched copy_b=absent replace=ok:10323,171011 disk=ok older_kernel=no_valid_superblock",
     );
 }
 

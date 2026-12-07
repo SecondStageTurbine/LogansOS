@@ -49,6 +49,8 @@ pub mod admission_hold {
         }
     }
 }
+#[cfg(feature = "neo-test-trust-store")]
+pub use format::FORGET_KERNEL_PRIVATE;
 #[allow(unused_imports)] // exported ABI tag for callers that inspect mounted volume kind
 pub use format::NeoFsKind;
 #[cfg(feature = "power-clean")]
