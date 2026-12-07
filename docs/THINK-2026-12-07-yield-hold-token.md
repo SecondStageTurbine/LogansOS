@@ -11,9 +11,9 @@ The ordered-checks fixes (`backup/ordered-checks-fix` @ `d57633305`, cleared by 
 `OP_YIELD_FOCUS` returns, and the WM after it sends the reply. The checks tie them by count instead (`yields_answered`):
 at least one yield, and at least one `DESKTOP home hold client=arthur focus=wm-home` per yield.
 
-That count can't say which hold answers which yield. Home also holds on its own, when a chip is chosen
-(`desktop_session.rs` 11019, `home::hold` from Home's loop), so a missing yield-caused hold can be hidden by a
-chip-caused one. Relay 728 accepted the count as an interim guard. This note is the exact tie.
+That count can't say which hold answers which yield. The WM also holds when the user goes back from the Lens view to
+Home (`lens::choose`, `desktop_session.rs` 11019; Seat J's correction, not a chip). That hold can repeat any number of
+times within one yield, so a missing yield-caused hold can be hidden by a Lens-back one. Relay 728 accepted the count as an interim guard. This note is the exact tie.
 
 ## The token: the yield's own request id
 
@@ -33,15 +33,18 @@ The yield request already carries a token both sides hold, so no protocol change
 2. **WM.**
    - `home::hold` takes the reason it holds:
      - a yield: `Hold::Yield(request_id)`, from the session loop at 3445;
-     - Home's own hold: `Hold::Home`, from 11019.
+     - the return from the Lens view: `Hold::LensBack`, from `lens::choose` at 11019.
+
+     Those are its only two callers on main and on Seat J's branches. The stale-front fix and H2 add none.
    - It prints the reason on its existing line: `DESKTOP home hold client=arthur focus=wm-home req=<id>` or
-     `... via=home`.
+     `... via=lens-back`.
    - The `view switch=hold` lines (`log_stale`, `log_residue`) are unchanged: they are the hold's present, and the
      hold line names the cause once.
-3. **xtask.** `yields_answered` becomes `yields_paired`:
+3. **xtask.** `yields_answered` becomes `yields_paired`, which pairs within one Arthur session: from his start to the
+   WM's `session end`, since request ids restart per surface. Within a session:
    - every Arthur `yield ... req=N` has exactly one WM `home hold ... req=N`;
    - every WM `hold ... req=N` has its yield;
-   - a `via=home` hold needs no yield.
+   - a `via=lens-back` hold must follow a `req=` hold within the same yield, before the next resume.
 
    Each process's own order stays as the split sequences check it now. A hold for an id Arthur never sent, a yield
    with no hold, or two holds for one yield fails by name.
@@ -53,20 +56,27 @@ The yield request already carries a token both sides hold, so no protocol change
 - The kill-switch question doesn't arise: these are boot-test lines (`desktop-session-boot-test`) and stage-B log
   lines, not behaviour.
 
-## Questions for Seat J
+## Seat J's answers (2026-12-07, checked on main `968cfc5b1` and their three WM branches)
 
-1. **Conflicts with #206 and the stale-front fix.** `claude/wm-park-pending-work` (#206) adds
-   `park_rule::drop_pending(scene, b"yield")` near the yield arm, and the pending stale-front-after-Yield fix touches
-   the same path. Does threading a `Hold` reason through `home::hold` conflict with either? If so, should it wait until
-   both land?
-2. **Other callers.** Are there holds besides 3445 (a yield) and 11019 (Home's own)? Any added by your pending fix
-   would need a reason too.
-3. **Request id or counter.** Is the request id the right token? The alternative is a per-session yield counter, held
-   by Arthur and the WM separately. It needs no signature change, but it can drift if a yield fails on one side.
+1. **Conflicts.** Textual only, and waiting is right.
+   - #206 adds `park_rule::drop_pending(..., b"yield")` (and `apps::drop_latched`) in the `OP_YIELD_FOCUS` arm,
+     just before `home::hold`.
+   - The stale-front fix sets `apps.front = ARTHUR` in the same arm and at `home::resume`.
+   - H2 (designed, not built) will pass `&mut Apps` through `home::hold`. If this lands first, H2 rebases onto it, and
+     the two parameters don't overlap in meaning.
+2. **Callers.** Exactly two: the yield arm (with `header.request_id` in scope) and `lens::choose`. The second is the
+   return from the Lens view, hence `via=lens-back` above.
+3. **Request id, not a counter.**
+   - A counter drifts on the paths that matter: a refused yield (a status reply, no hold, Arthur exits), and an Arthur
+     restart within a session.
+   - The checker pairs within one Arthur session.
+   - On the `desktop-actions-probe` `HOLD_ACK` path (`showcase_surface.rs` 369-384), the yield line is still printed by
+     the caller after `recv_reply` returns. Only `ack hold armed op=yield` comes before the reply, which is the same
+     order as the plain path. Checked.
 
 ## Order of work
 
-1. Seat J's answers.
+1. Seat J's answers (above).
 2. After #206 and the stale-front fix land: one PR touching neo-arthur (`yield_focus`'s return, two log sites),
    neo-init (`home::hold`'s reason, one log line) and xtask (`yields_paired` and its host tests, replacing
    `yields_answered`).
