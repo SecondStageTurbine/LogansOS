@@ -140,10 +140,29 @@ block number. There is no inode table in BUILD-2.
 | `1` | `Directory` | directory entries in direct blocks |
 | `2` | `Symlink` | type reserved; following is out of scope |
 | `3` | `Model` | readable typed model file; executable mapping must be refused in later enforcement |
-| `4..=127` | reserved | reject as unsupported in BUILD-2 |
+| `4` | `KernelPrivate` | OT-129 rung 2b.1a. An object only the kernel reads and writes: the two copies of the trust record, `.neotrust.a` and `.neotrust.b`, at the volume root. Laid out exactly as a `Regular` file (same block tree, same content hash). `available_rights` is 0. A kernel built without `trust-store` rejects it as unsupported, as before. |
+| `5..=127` | reserved | reject as unsupported in BUILD-2 |
 | `128..=255` | future/private | reject as unsupported in BUILD-2 |
 
 Type is an inode field. Filename and file extension never determine type.
+
+**`KernelPrivate`, on the disk.** The kind is in two places, as for every type: byte 8 of the inode and byte 56 of
+its directory entry, both `0x04`. The inode's `available_rights` (offset 152, 4 bytes) is `00 00 00 00`. A directory
+entry for the first copy, 64 bytes:
+
+```
+offset  bytes
+     0  2e 6e 65 6f 74 72 75 73 74 2e 61      ".neotrust.a"
+    11  00 × 37                               name padding to 48
+    48  <child inode block, u64 little-endian>
+    56  04                                    kind: KernelPrivate
+    57  00 × 7                                zero
+```
+
+No userland operation resolves, lists, opens, creates, removes or renames an object of this kind, or uses either
+of the two names at the root, whatever the caller holds (`kernel/src/fs/neofs/dir_ops_logic.rs`,
+`refused_to_userland`). The `trust_store_private` scenario checks a kernel-written disk with two host readers
+(`tools/neofs-inspect.py`, `neofs-mkfs verify`) and reads byte 56 of every such entry directly.
 
 ### 4.2 Layout
 

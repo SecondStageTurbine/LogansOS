@@ -127,6 +127,10 @@ impl NeoFsState {
         #[cfg(feature = "neo-test-neofs-dir-ops")]
         let _probe = probe::InOp::on(self);
         let dir_parts = logic::components(dir);
+        #[cfg(feature = "trust-store")]
+        if userland_refused(logic::refused_to_userland(&dir_parts, name, false)) {
+            return Err(NeoFsError::KernelPrivate);
+        }
         // An empty directory is one level tall: its entries will sit below it.
         if !logic::depth_fits(&dir_parts, 1) {
             return Err(NeoFsError::TooDeep);
@@ -170,6 +174,10 @@ impl NeoFsState {
         #[cfg(feature = "neo-test-neofs-dir-ops")]
         let _probe = probe::InOp::on(self);
         let dir_parts = logic::components(dir);
+        #[cfg(feature = "trust-store")]
+        if userland_refused(logic::refused_to_userland(&dir_parts, name, false)) {
+            return Err(NeoFsError::KernelPrivate);
+        }
         if logic::is_pinned(&dir_parts, name) {
             return Err(NeoFsError::Pinned);
         }
@@ -184,6 +192,11 @@ impl NeoFsState {
                 .find(|entry| entry.name == name)
                 .cloned()
                 .ok_or(NeoFsError::NotFound)?;
+            // The object, under any name.
+            #[cfg(feature = "trust-store")]
+            if userland_refused(entry.kind == super::super::format::NeoFsKind::KernelPrivate) {
+                return Err(NeoFsError::KernelPrivate);
+            }
             let (record, _bytes) = self.read_cached_inode(entry.child_block)?;
             if record.kind != entry.kind {
                 return Err(NeoFsError::DirectoryTypeMismatch);
@@ -235,6 +248,14 @@ impl NeoFsState {
         let _probe = probe::InOp::on(self);
         let src_parts = logic::components(src_dir);
         let dst_parts = logic::components(dst_dir);
+        // Neither out of a kernel-private name nor into one.
+        #[cfg(feature = "trust-store")]
+        if userland_refused(
+            logic::refused_to_userland(&src_parts, src_name, false)
+                || logic::refused_to_userland(&dst_parts, dst_name, false),
+        ) {
+            return Err(NeoFsError::KernelPrivate);
+        }
         if logic::is_pinned(&src_parts, src_name) {
             return Err(NeoFsError::Pinned);
         }
@@ -261,6 +282,11 @@ impl NeoFsState {
                     .cloned()
                     .ok_or(NeoFsError::NotFound)?
             };
+            // The object, under any name: it never moves.
+            #[cfg(feature = "trust-store")]
+            if userland_refused(moved.kind == super::super::format::NeoFsKind::KernelPrivate) {
+                return Err(NeoFsError::KernelPrivate);
+            }
             {
                 let dst = last_of(&mut shared, &mut tails, 1)?;
                 if dst.entries.iter().any(|entry| entry.name == dst_name) {
@@ -336,6 +362,10 @@ impl NeoFsState {
         #[cfg(feature = "neo-test-neofs-dir-ops")]
         let _probe = probe::InOp::on(self);
         let dir_parts = logic::components(dir);
+        #[cfg(feature = "trust-store")]
+        if userland_refused(logic::refused_to_userland(&dir_parts, name, false)) {
+            return Err(NeoFsError::KernelPrivate);
+        }
         let (lock, stat) = self.after_reads(|root| {
             let frames = self.handle_chain(root, &dir_parts)?;
             let parent = frames.last().ok_or(NeoFsError::InvalidDirectory)?;
@@ -344,6 +374,10 @@ impl NeoFsState {
                 .iter()
                 .find(|entry| entry.name == name)
                 .ok_or(NeoFsError::NotFound)?;
+            #[cfg(feature = "trust-store")]
+            if userland_refused(entry.kind == super::super::format::NeoFsKind::KernelPrivate) {
+                return Err(NeoFsError::KernelPrivate);
+            }
             let (record, _bytes) = self.read_cached_inode(entry.child_block)?;
             if record.kind != entry.kind {
                 return Err(NeoFsError::DirectoryTypeMismatch);
@@ -625,6 +659,9 @@ pub(super) fn stat(inode: &NeoInode, name: &str) -> Result<logic::StatAtV1, VfsE
         NeoFsKind::Regular => (logic::KIND_REGULAR, stat.size, 0),
         NeoFsKind::Symlink => (logic::KIND_SYMLINK, stat.size, 0),
         NeoFsKind::Model => (logic::KIND_MODEL, stat.size, 0),
+        // `stat_at` refuses the kind before it gets here.
+        #[cfg(feature = "trust-store")]
+        NeoFsKind::KernelPrivate => return Err(VfsError::KernelPrivate),
     };
     Ok(logic::StatAtV1 { kind, flags, size })
 }
@@ -835,6 +872,8 @@ fn to_vfs(error: NeoFsError) -> VfsError {
         NeoFsError::Contended => VfsError::Again,
         #[cfg(feature = "arthur-store")]
         NeoFsError::PrivateTree => VfsError::PrivateTree,
+        #[cfg(feature = "trust-store")]
+        NeoFsError::KernelPrivate => VfsError::KernelPrivate,
         NeoFsError::UnsupportedType => VfsError::TypeForbidden,
         NeoFsError::BlockDevice | NeoFsError::NoDurableFlush => VfsError::Io,
         // A path component that is not a directory, a full directory (64

@@ -379,8 +379,25 @@ impl NeoFsState {
         (root.inode_block, root.record.clone())
     }
 
+    /// What `path` names, for a userland operation or the kernel's own
+    /// lookups on userland's behalf. With `trust-store`, a kernel-private
+    /// name or object is refused here (`KernelPrivate`), before and after
+    /// the lookup: no VFS inode is ever made for one.
     pub(super) fn resolve_path(&self, path: &str) -> Result<(u64, InodeRecord), NeoFsError> {
+        self.resolve_path_as(path, false)
+    }
+
+    /// `kernel`: the lookup is the kernel's own, for its private objects
+    /// ([`Self::trust_read`], [`Self::trust_replace`]); nothing else passes
+    /// `true`.
+    fn resolve_path_as(&self, path: &str, kernel: bool) -> Result<(u64, InodeRecord), NeoFsError> {
         let parts = split_relative_path(path)?;
+        #[cfg(feature = "trust-store")]
+        if !kernel && userland_refused(super::dir_ops_logic::path_refused_to_userland(&parts)) {
+            return Err(NeoFsError::KernelPrivate);
+        }
+        #[cfg(not(feature = "trust-store"))]
+        let _ = kernel;
         let mut entries = self.entries.lock().clone();
         for (idx, part) in parts.iter().enumerate() {
             let entry = entries
@@ -388,6 +405,11 @@ impl NeoFsState {
                 .find(|entry| entry.name == *part)
                 .cloned()
                 .ok_or(NeoFsError::NotFound)?;
+            // The object, whatever name led to it.
+            #[cfg(feature = "trust-store")]
+            if !kernel && userland_refused(entry.kind == super::format::NeoFsKind::KernelPrivate) {
+                return Err(NeoFsError::KernelPrivate);
+            }
             let (record, _bytes) = self.read_cached_inode(entry.child_block)?;
             if idx + 1 == parts.len() {
                 return Ok((entry.child_block, record));
@@ -413,6 +435,23 @@ impl NeoFsState {
     }
 
     pub(super) fn create_regular(&self, name: String) -> Result<(u64, InodeRecord), NeoFsError> {
+        self.create_file(
+            name,
+            super::format::NeoFsKind::Regular,
+            FileRights::from_bits(FileRights::READ.bits() | FileRights::WRITE.bits()),
+            false,
+        )
+    }
+
+    /// A new, empty file of `kind` whose inode carries `rights`. `kernel`
+    /// as in [`Self::resolve_path_as`].
+    fn create_file(
+        &self,
+        name: String,
+        kind: super::format::NeoFsKind,
+        rights: FileRights,
+        kernel: bool,
+    ) -> Result<(u64, InodeRecord), NeoFsError> {
         if !self.is_writable() {
             return Err(NeoFsError::ReadOnly);
         }
@@ -422,12 +461,28 @@ impl NeoFsState {
         let _op = self.begin_write()?;
 
         let parts = split_relative_path(&name)?;
+        #[cfg(feature = "trust-store")]
+        if !kernel && userland_refused(super::dir_ops_logic::path_refused_to_userland(&parts)) {
+            return Err(NeoFsError::KernelPrivate);
+        }
+        #[cfg(not(feature = "trust-store"))]
+        let _ = kernel;
         let (leaf, parent_parts) = split_leaf(&parts)?;
         self.throttle_dirty()?;
         let _writeback_pause = self.cache.pause_worker();
         let mut root_entries = self.entries.lock();
         let mut frames = self.load_directory_chain(&root_entries, parent_parts)?;
         let parent = frames.last_mut().ok_or(NeoFsError::InvalidDirectory)?;
+        // The name is taken by a kernel-private object: the refusal is the
+        // object's, as for a lookup.
+        #[cfg(feature = "trust-store")]
+        if !kernel
+            && userland_refused(parent.entries.iter().any(|entry| {
+                entry.name == leaf && entry.kind == super::format::NeoFsKind::KernelPrivate
+            }))
+        {
+            return Err(NeoFsError::KernelPrivate);
+        }
         if parent.entries.iter().any(|entry| entry.name == leaf) {
             return Err(NeoFsError::InvalidDirectory);
         }
@@ -435,7 +490,7 @@ impl NeoFsState {
 
         let (inode_block, generation) = self.reserve_inode_block_and_generation()?;
         let record = InodeRecord {
-            kind: super::format::NeoFsKind::Regular,
+            kind,
             generation,
             file_size: 0,
             block_count: 0,
@@ -444,9 +499,7 @@ impl NeoFsState {
             double_indirect_block: 0,
             triple_indirect_block: 0,
             content_hash: hash(&[]),
-            available_rights: FileRights::from_bits(
-                FileRights::READ.bits() | FileRights::WRITE.bits(),
-            ),
+            available_rights: rights,
             directory_entry_count: 0,
             fs_block_count: self.total_blocks(),
         };
@@ -461,7 +514,7 @@ impl NeoFsState {
         parent.entries.push(DirEntry {
             name: leaf.into(),
             child_block: inode_block,
-            kind: super::format::NeoFsKind::Regular,
+            kind,
         });
         self.commit_directory_frames(&mut root_entries, &mut frames, &[])?;
         Ok((inode_block, record))
@@ -504,6 +557,10 @@ impl NeoFsState {
             return Err(NeoFsError::FileTooLarge);
         }
         let parts = split_relative_path(&name)?;
+        #[cfg(feature = "trust-store")]
+        if userland_refused(super::dir_ops_logic::path_refused_to_userland(&parts)) {
+            return Err(NeoFsError::KernelPrivate);
+        }
         let (leaf, parent_parts) = split_leaf(&parts)?;
         self.throttle_dirty()?;
         let _writeback_pause = self.cache.pause_worker();
@@ -692,6 +749,10 @@ impl NeoFsState {
         #[cfg(feature = "power-clean")]
         let _op = self.begin_write()?;
         let parts = split_relative_path(&name)?;
+        #[cfg(feature = "trust-store")]
+        if userland_refused(super::dir_ops_logic::path_refused_to_userland(&parts)) {
+            return Err(NeoFsError::KernelPrivate);
+        }
         let (leaf, parent_parts) = split_leaf(&parts)?;
         self.throttle_dirty()?;
         let _writeback_pause = self.cache.pause_worker();
@@ -1046,11 +1107,85 @@ impl NeoFsState {
             name,
             (old_inode_block, old_record.generation),
             new_inode_block,
-            super::format::NeoFsKind::Regular,
+            // The file's own kind: a regular file's, or the trust record's.
+            new_record.kind,
             &old_tree_blocks,
             &reserved,
         )?;
         Ok((new_inode_block, new_record))
+    }
+
+    /// OT-129 rung 2b.1a: one copy of the trust record, read by the kernel.
+    /// `None` when the copy has never been written. The bytes are checked
+    /// against the inode's content hash, as any file's are; whether they
+    /// are a record is the caller's to decide (`signed-manifest-core`).
+    #[cfg(feature = "trust-store")]
+    pub(super) fn trust_read(&self, copy: usize) -> Result<Option<Vec<u8>>, NeoFsError> {
+        let name = super::dir_ops_logic::KERNEL_PRIVATE_AT_ROOT
+            .get(copy)
+            .ok_or(NeoFsError::NotFound)?;
+        match self.resolve_path_as(name, true) {
+            Ok((_block, record)) => {
+                if record.kind != super::format::NeoFsKind::KernelPrivate {
+                    return Err(NeoFsError::DirectoryTypeMismatch);
+                }
+                read_verified_logical_content_cached(&self.cache, &record).map(Some)
+            }
+            Err(NeoFsError::NotFound) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// OT-129 rung 2b.1a: make `bytes` the whole of one copy of the trust
+    /// record, and return once that is on the disk. The copy is created on
+    /// its first write, with the kernel-private kind and no rights. The
+    /// replace is one copy-on-write commit ([`Self::commit_regular_replace`]),
+    /// so a cut leaves the old bytes or the new; the drain after it is the
+    /// mount's ordinary fsync.
+    ///
+    /// The caller is the record's only writer (the verification worker, one
+    /// request at a time), so nothing else changes the copy between the
+    /// lookup and the commit; if something did, the commit's version check
+    /// refuses it (`NotFound`).
+    #[cfg(feature = "trust-store")]
+    pub(super) fn trust_replace(&self, copy: usize, bytes: &[u8]) -> Result<(), NeoFsError> {
+        let kind = super::format::NeoFsKind::KernelPrivate;
+        let name = *super::dir_ops_logic::KERNEL_PRIVATE_AT_ROOT
+            .get(copy)
+            .ok_or(NeoFsError::NotFound)?;
+        let (block, record) = match self.resolve_path_as(name, true) {
+            Ok(found) => found,
+            Err(NeoFsError::NotFound) => {
+                self.create_file(name.into(), kind, FileRights::empty(), true)?
+            }
+            Err(other) => return Err(other),
+        };
+        if record.kind != kind {
+            return Err(NeoFsError::DirectoryTypeMismatch);
+        }
+        self.commit_regular_replace(name, block, &record, bytes, false)?;
+        self.fsync_regular()
+    }
+
+    /// `trust_store_private`: a kernel-private object under a name that is
+    /// not reserved, which only this hook can make. The scenario uses it to
+    /// show the refusal is on the object's kind and not on its name.
+    #[cfg(feature = "neo-test-trust-store")]
+    pub(super) fn debug_create_private(&self, name: &str, bytes: &[u8]) -> Result<(), NeoFsError> {
+        let kind = super::format::NeoFsKind::KernelPrivate;
+        let (block, record) = self.create_file(name.into(), kind, FileRights::empty(), true)?;
+        self.commit_regular_replace(name, block, &record, bytes, false)?;
+        self.fsync_regular()
+    }
+
+    /// `trust_store_private`: the bytes of a kernel-private object by name.
+    #[cfg(feature = "neo-test-trust-store")]
+    pub(super) fn debug_read_private(&self, name: &str) -> Result<Vec<u8>, NeoFsError> {
+        let (_block, record) = self.resolve_path_as(name, true)?;
+        if record.kind != super::format::NeoFsKind::KernelPrivate {
+            return Err(NeoFsError::DirectoryTypeMismatch);
+        }
+        read_verified_logical_content_cached(&self.cache, &record)
     }
 
     /// OT-92: before a mutation, drain the mount if the cache holds
@@ -1139,6 +1274,12 @@ impl NeoFsState {
                 .find(|entry| entry.name == *part)
                 .cloned()
                 .ok_or(NeoFsError::NotFound)?;
+            // A path written as if beneath a kernel-private object. The
+            // kernel's own lookups never walk through one.
+            #[cfg(feature = "trust-store")]
+            if userland_refused(entry.kind == super::format::NeoFsKind::KernelPrivate) {
+                return Err(NeoFsError::KernelPrivate);
+            }
             let (record, _bytes) = self.read_cached_inode(entry.child_block)?;
             if record.kind != super::format::NeoFsKind::Directory {
                 return Err(NeoFsError::InvalidDirectory);
@@ -1921,6 +2062,14 @@ impl NeoFsState {
     }
 }
 
+/// OT-129 rung 2b.1a: whether a userland operation is refused, given the
+/// rule's answer (`dir_ops_logic::refused_to_userland`). The scenario's
+/// revert-check (`neo-test-trust-store-control`) refuses nothing.
+#[cfg(feature = "trust-store")]
+pub(super) fn userland_refused(rule: bool) -> bool {
+    rule && !cfg!(feature = "neo-test-trust-store-control")
+}
+
 fn split_relative_path(path: &str) -> Result<Vec<&str>, NeoFsError> {
     if path.is_empty() {
         return Err(NeoFsError::InvalidDirectory);
@@ -2178,14 +2327,30 @@ impl Inode for NeoInode {
         if record.kind.as_vfs_kind() != InodeKind::Directory {
             return Err(VfsError::NotDirectory);
         }
-        let idx = usize::try_from(cursor).map_err(|_| VfsError::Invalid)?;
+        #[cfg_attr(not(feature = "trust-store"), allow(unused_mut))]
+        let mut idx = usize::try_from(cursor).map_err(|_| VfsError::Invalid)?;
+        // A kernel-private object is not listed: the cursor passes it.
+        #[cfg(feature = "trust-store")]
+        let pass_private = |entries: &[DirEntry], idx: &mut usize| {
+            while entries
+                .get(*idx)
+                .is_some_and(|entry| entry.kind == super::format::NeoFsKind::KernelPrivate)
+            {
+                *idx += 1;
+            }
+        };
         let entry = if self.name.is_none() {
-            self.state.entries.lock().get(idx).cloned()
+            let entries = self.state.entries.lock();
+            #[cfg(feature = "trust-store")]
+            pass_private(&entries, &mut idx);
+            entries.get(idx).cloned()
         } else {
             let content = read_verified_logical_content_cached(&self.state.cache, &record)
                 .map_err(|_| VfsError::Invalid)?;
             let entries =
                 parse_directory_entries(&record, &content).map_err(|_| VfsError::Invalid)?;
+            #[cfg(feature = "trust-store")]
+            pass_private(&entries, &mut idx);
             entries.get(idx).cloned()
         };
         Ok(entry.map(|entry| VfsDirEntry {

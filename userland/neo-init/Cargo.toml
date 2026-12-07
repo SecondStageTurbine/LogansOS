@@ -490,6 +490,8 @@ socket-teardown-test = []
 exit-codes-test = []
 # Dexter #187 item 3a: the mount_authority scenario.
 mount-authority-test = []
+# OT-129 rung 2b.1a: the trust_store_private scenario.
+trust-store-test = ["libneo/trust-store-test"]
 # The `.arthur` gate's scenario (arthur_store_gate).
 arthur-store-test = ["arthur-store"]
 # The user_copy_fault scenario (user-copy-fixup).

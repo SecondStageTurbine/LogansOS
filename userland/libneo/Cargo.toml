@@ -36,6 +36,9 @@ neo-image-decode = { path = "../neo-image-decode", optional = true }
 
 [features]
 default = []
+# OT-129 rung 2b.1a: the trust_store_private scenario's legs, shared by
+# neo-init and neo-worker.
+trust-store-test = []
 dw2-scene-policy = []
 # DS-1: the OP_YIELD_FOCUS verb (client hands the keyboard back to Home).
 atrium-yield = []

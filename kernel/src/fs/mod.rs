@@ -150,6 +150,10 @@ pub enum VfsError {
     /// subtree holds a private tree. `EPERM`, as every gate refusal.
     #[cfg(feature = "arthur-store")]
     PrivateTree,
+    /// OT-129 rung 2b.1a: the name or the object belongs to the kernel
+    /// (the trust record). `EPERM` for every caller, whatever it holds.
+    #[cfg(feature = "trust-store")]
+    KernelPrivate,
 }
 
 #[derive(Clone, Debug)]
@@ -1889,6 +1893,60 @@ pub fn debug_neofs_regular_blocks(path: &str) -> Result<([u64; 8], u64), VfsErro
     let normalized = normalize_absolute_path(path)?;
     let rest = normalized.strip_prefix("neofs/").ok_or(VfsError::Invalid)?;
     mounted_neofs_for_debug()?.debug_regular_blocks(rest)
+}
+
+/// `trust_store_private`: the kernel's read of one copy of the trust record
+/// through the mounted volume.
+#[cfg(feature = "neo-test-trust-store")]
+pub fn debug_trust_read(copy: usize) -> Result<Option<Vec<u8>>, neofs::NeoFsError> {
+    mounted_neofs_for_debug()
+        .map_err(|_| neofs::NeoFsError::NoBlockDevice)?
+        .trust_read(copy)
+}
+
+/// `trust_store_private`: the kernel's replace of one copy.
+#[cfg(feature = "neo-test-trust-store")]
+pub fn debug_trust_replace(copy: usize, bytes: &[u8]) -> Result<(), neofs::NeoFsError> {
+    mounted_neofs_for_debug()
+        .map_err(|_| neofs::NeoFsError::NoBlockDevice)?
+        .trust_replace(copy, bytes)
+}
+
+/// `trust_store_private`: the two disguised objects' names, mount-relative.
+#[cfg(feature = "neo-test-trust-store")]
+pub const DEBUG_TRUST_DISGUISED: [&str; 2] = ["disguised", "deep/disguised"];
+
+/// `trust_store_private`: make a kernel-private object under an ordinary
+/// name at the root, and another inside a new folder `deep`.
+#[cfg(feature = "neo-test-trust-store")]
+pub fn debug_trust_disguise(bytes: &[u8]) -> Result<(), neofs::NeoFsError> {
+    let fs = mounted_neofs_for_debug().map_err(|_| neofs::NeoFsError::NoBlockDevice)?;
+    fs.debug_mkdir_at_root("deep")?;
+    for name in DEBUG_TRUST_DISGUISED {
+        fs.debug_create_private(name, bytes)?;
+    }
+    Ok(())
+}
+
+/// `trust_store_private`: both disguised objects still hold `bytes`.
+#[cfg(feature = "neo-test-trust-store")]
+pub fn debug_trust_disguised_intact(bytes: &[u8]) -> bool {
+    let Ok(fs) = mounted_neofs_for_debug() else {
+        return false;
+    };
+    DEBUG_TRUST_DISGUISED
+        .iter()
+        .all(|name| fs.debug_read_private(name).is_ok_and(|read| read == bytes))
+}
+
+/// `trust_store_private`: one copy as a second, read-only mount of the same
+/// device reads it. That mount validates the volume from the disk (the root
+/// directory with its kernel-private entries included) and shares no cache
+/// with the mounted one.
+#[cfg(feature = "neo-test-trust-store")]
+pub fn debug_trust_read_from_disk(copy: usize) -> Result<Option<Vec<u8>>, neofs::NeoFsError> {
+    let (_index, device) = find_neofs_block_device()?;
+    neofs::NeoFs::mount_readonly(device)?.trust_read(copy)
 }
 
 #[cfg(feature = "neo-test")]

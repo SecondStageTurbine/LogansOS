@@ -11,6 +11,9 @@
 //!   set to that depth and refuses a volume past it.
 //! - The root's `hello.txt` and `model.neom` are pinned: mount refuses a
 //!   volume without them, so no operation removes or renames them.
+//! - The root's `.neotrust.a` and `.neotrust.b` are the kernel's (OT-129
+//!   rung 2b.1a): every userland operation on those names, or on an object of
+//!   the kernel-private kind under any name, is refused.
 //! - A rename never replaces: the destination name must be free. It can't
 //!   move a directory into itself or beneath itself.
 //! - `stat_at`'s reply is [`StatAtV1`], 16 bytes.
@@ -84,6 +87,44 @@ pub fn join(dir: Option<&str>, name: &str) -> String {
 /// Is `name` in the directory `dir` one mount requires?
 pub fn is_pinned(dir: &[&str], name: &str) -> bool {
     dir.is_empty() && PINNED_AT_ROOT.contains(&name)
+}
+
+/// OT-129 rung 2b.1a: the two copies of the trust record (`NEOTRUST1`). They
+/// sit at the volume's root and belong to the kernel alone.
+pub const KERNEL_PRIVATE_AT_ROOT: [&str; 2] = [".neotrust.a", ".neotrust.b"];
+
+/// Is `name` in the directory `dir` a name only the kernel may use? Names
+/// are compared as bytes, as NeoFS resolves them.
+pub fn is_kernel_private(dir: &[&str], name: &str) -> bool {
+    dir.is_empty() && KERNEL_PRIVATE_AT_ROOT.contains(&name)
+}
+
+/// Is a userland operation on `name` in `dir` refused because the name, or
+/// the object it resolves to, is the kernel's?
+///
+/// - **The name**, whether or not anything has it yet: so userland can't
+///   take it before the kernel does, and a refusal says nothing about what
+///   exists.
+/// - **The object**, whatever it is called and wherever it is:
+///   `object_is_private` is "the entry this name resolves to has the
+///   kernel-private kind". A rename can't happen (it is refused here too),
+///   but the rule does not rest on that.
+///
+/// No capability is an argument: the answer is the same for every userland
+/// caller, the session root and `SystemStore`'s holder included. Every
+/// operation asks: open in any mode, create, mkdir, unlink, stat, and each
+/// side of a rename.
+pub fn refused_to_userland(dir: &[&str], name: &str, object_is_private: bool) -> bool {
+    object_is_private || is_kernel_private(dir, name)
+}
+
+/// The same for a whole mount-relative path (an open): refused when its
+/// first component is a kernel-private name. That covers the name itself
+/// and anything written as if beneath it.
+pub fn path_refused_to_userland(parts: &[&str]) -> bool {
+    parts
+        .first()
+        .is_some_and(|first| is_kernel_private(&[], first))
 }
 
 /// Does an entry whose subtree is `height` directories tall (0: a file or

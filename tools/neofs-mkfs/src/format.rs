@@ -173,6 +173,10 @@ enum InodeKind {
     Directory = 1,
     Symlink = 2,
     Model = 3,
+    /// OT-129 rung 2b.1a: an object only the kernel reads and writes (the
+    /// trust record's copies). Laid out as a regular file; no rights. The
+    /// image builder never writes one; `verify` reads one a kernel wrote.
+    KernelPrivate = 4,
 }
 
 impl TryFrom<u8> for InodeKind {
@@ -184,6 +188,7 @@ impl TryFrom<u8> for InodeKind {
             1 => Ok(Self::Directory),
             2 => Ok(Self::Symlink),
             3 => Ok(Self::Model),
+            4 => Ok(Self::KernelPrivate),
             _ => Err(format!("unsupported inode type id {value}")),
         }
     }
@@ -196,6 +201,7 @@ impl InodeKind {
             Self::Directory => "Directory",
             Self::Symlink => "Symlink",
             Self::Model => "Model",
+            Self::KernelPrivate => "KernelPrivate",
         }
     }
 
@@ -209,6 +215,7 @@ impl InodeKind {
             }
             Self::Symlink => READ,
             Self::Model => READ | MMAP_RESERVED | GRANT_RESERVED | DERIVE_RESERVED,
+            Self::KernelPrivate => 0,
         }
     }
 }

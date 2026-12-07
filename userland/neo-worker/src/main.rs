@@ -35,6 +35,7 @@
         feature = "obj-quota-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "trust-store-test",
         feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
         feature = "atrium-slice3",
@@ -583,6 +584,11 @@ pub extern "C" fn _start() -> ! {
         sys_exit(mount_authority_worker());
     }
 
+    #[cfg(feature = "trust-store-test")]
+    {
+        sys_exit(trust_store_worker());
+    }
+
     #[cfg(feature = "arthur-store-test")]
     {
         sys_exit(arthur_store_worker());
@@ -688,6 +694,7 @@ pub extern "C" fn _start() -> ! {
         feature = "obj-quota-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "trust-store-test",
         feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
         feature = "atrium-slice3",
@@ -2813,6 +2820,18 @@ fn mount_authority_worker() -> i32 {
         0 => 20,
         _ => 21,
     }
+}
+
+/// OT-129 rung 2b.1a (`trust_store_private`): the same legs neo-init ran,
+/// from a process that holds no capability. 0, or the first leg that was
+/// not refused.
+#[cfg(feature = "trust-store-test")]
+fn trust_store_worker() -> i32 {
+    let mut buf = [0u8; 8];
+    if sys_recv(MAIN, &mut buf) < 1 || buf[0] != b'T' {
+        return 90;
+    }
+    libneo::trust_store_test::run(b'w')
 }
 
 /// `arthur_store_worker`'s exit code when every cap-less leg of its role

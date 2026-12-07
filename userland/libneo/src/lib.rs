@@ -69,6 +69,9 @@ pub mod handle_info;
 pub mod log_escape;
 /// F0: the `SYS_STAT_AT` reply.
 pub mod stat_at;
+/// OT-129 rung 2b.1a: the `trust_store_private` scenario's userland legs.
+#[cfg(feature = "trust-store-test")]
+pub mod trust_store_test;
 pub mod tz;
 /// Lane 2b: host-only image decode (`png` + `zune-jpeg`), bytes in, RGBA out.
 /// The implementation is the `neo-image-decode` crate; this re-export is the
