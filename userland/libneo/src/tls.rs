@@ -208,6 +208,89 @@ pub fn serve_https_once(
     server_write_response(socket, &mut conn, body)
 }
 
+/// OT-61 N1: one response of the fixture's page table, chosen by the
+/// request's path (`docs/THINK-2026-12-06-ot61-net-pages.md` §4).
+#[cfg(feature = "fixture-pages")]
+pub struct FixturePage {
+    /// The request path, exactly (`/`, `/page.html`).
+    pub path: &'static str,
+    /// The status line after `HTTP/1.1 `, e.g. `302 Found`.
+    pub status: &'static str,
+    /// Header lines, each ending `\r\n`; `Content-Length` and `Connection`
+    /// are added.
+    pub headers: &'static str,
+    pub body: &'static [u8],
+}
+
+/// N1's page, from `https://phase4.test:4433/`: the root redirects to
+/// `/page.html`, which links `/a.css`. Only the stylesheet places and colours
+/// `#a` (red, 100 x 100 at the origin), so a frame with `#a` drawn proves the
+/// stylesheet came through. The script logs what the scenario requires:
+/// `ready`, the page's URL, the cookie string (none: the broker keeps no
+/// jar), and the history state and length after a `replaceState`.
+#[cfg(feature = "fixture-pages")]
+pub const FIXTURE_PAGES: &[FixturePage] = &[
+    FixturePage {
+        path: "/",
+        status: "302 Found",
+        headers: "Location: /page.html\r\n",
+        body: b"",
+    },
+    FixturePage {
+        path: "/page.html",
+        status: "200 OK",
+        headers: "Content-Type: text/html; charset=utf-8\r\n",
+        body: b"<!doctype html><html><head><link rel=stylesheet href=/a.css></head><body><div id=a></div><script>console.log(\"ready\");console.log(\"href \"+location.href);console.log(\"cookie [\"+document.cookie+\"]\");history.replaceState({probe:1},\"\",\"#probe\");const state=history.state;const n=history.length;console.log(\"history-state-returned \"+JSON.stringify(state)+\" \"+n)</script></body></html>",
+    },
+    FixturePage {
+        path: "/a.css",
+        status: "200 OK",
+        headers: "Content-Type: text/css\r\n",
+        body: b"html,body{margin:0;padding:0;background:rgb(255,255,255)}#a{position:absolute;left:0;top:0;width:100px;height:100px;background:rgb(255,0,0)}",
+    },
+];
+
+/// Serve one connection from `pages`: the request's path picks the response.
+/// The path served, or `BadHttp` for a request that is not `GET` or names no
+/// page.
+#[cfg(feature = "fixture-pages")]
+pub fn serve_https_page(
+    socket: TcpSocketHandle,
+    cert_chain: &[&[u8]],
+    key_pkcs8: &[u8],
+    pages: &'static [FixturePage],
+) -> Result<&'static str, TlsError> {
+    let config = server_config(cert_chain, key_pkcs8)?;
+    let mut conn =
+        UnbufferedServerConnection::new(Arc::new(config)).map_err(|_| TlsError::RustlsNew)?;
+    let (early, early_plain) = drive_handshake_server(socket, &mut conn)?;
+    let request = server_read_request(socket, &mut conn, early, early_plain)?;
+    let path = request_path(&request).ok_or(TlsError::BadHttp)?;
+    let page = pages
+        .iter()
+        .find(|p| p.path.as_bytes() == path)
+        .ok_or(TlsError::BadHttp)?;
+    let mut response = Vec::with_capacity(page.body.len() + 160);
+    response.extend_from_slice(b"HTTP/1.1 ");
+    response.extend_from_slice(page.status.as_bytes());
+    response.extend_from_slice(b"\r\n");
+    response.extend_from_slice(page.headers.as_bytes());
+    response.extend_from_slice(b"Content-Length: ");
+    push_decimal(page.body.len(), &mut response);
+    response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    response.extend_from_slice(page.body);
+    server_write_bytes(socket, &mut conn, &response)?;
+    Ok(page.path)
+}
+
+/// The path of a `GET <path> HTTP/1.1` request line.
+#[cfg(feature = "fixture-pages")]
+fn request_path(request: &[u8]) -> Option<&[u8]> {
+    let rest = request.strip_prefix(b"GET ")?;
+    let end = rest.iter().position(|&b| b == b' ' || b == b'\r')?;
+    Some(&rest[..end])
+}
+
 fn provider() -> Arc<CryptoProvider> {
     let mut provider = rustls_rustcrypto::provider();
     provider.cipher_suites = vec![rustls_rustcrypto::TLS13_CHACHA20_POLY1305_SHA256];
@@ -425,7 +508,15 @@ fn server_write_response(
     push_decimal(body.len(), &mut response);
     response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
     response.extend_from_slice(body);
+    server_write_bytes(socket, conn, &response)
+}
 
+/// Encrypt `response` as one record and send it.
+fn server_write_bytes(
+    socket: TcpSocketHandle,
+    conn: &mut UnbufferedServerConnection,
+    response: &[u8],
+) -> Result<(), TlsError> {
     let mut incoming = Vec::new();
     let mut out = vec![0u8; TLS_IO_BUF];
     for _ in 0..HTTP_STEPS {
@@ -437,7 +528,7 @@ fn server_write_response(
             match status.state.map_err(map_rustls_error)? {
                 ConnectionState::WriteTraffic(mut writer) => {
                     written = writer
-                        .encrypt(&response, &mut out)
+                        .encrypt(response, &mut out)
                         .map_err(|_| TlsError::BufferTooSmall)?;
                 }
                 ConnectionState::BlockedHandshake => recv_append(socket, &mut incoming)?,

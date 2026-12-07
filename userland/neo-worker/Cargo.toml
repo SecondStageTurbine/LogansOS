@@ -195,6 +195,10 @@ phase4-https-fetch = []
 # OT-61 rung 5: the HTTPS fixture as the fetch broker's peer (libneo's
 # pipelined-request TLS server; #29 review item 5 keeps it off elsewhere).
 fetch-broker-fixture = ["phase4-https-fetch", "libneo/tls-pipelined-peer"]
+# OT-61 N1 (`fetch_page_smoke`): the same fixture serves libneo's page table
+# (`FIXTURE_PAGES`) over three connections: the redirect, the page, the
+# stylesheet. Off, it serves one body as before.
+fetch-pages-fixture = ["fetch-broker-fixture", "libneo/fixture-pages"]
 ipc-rendezvous-translate-fault = []
 vfs-testfs-open-read-close = []
 vfs-testfs-write-readback = []
