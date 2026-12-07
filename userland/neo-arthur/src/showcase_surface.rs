@@ -1338,6 +1338,13 @@ impl ArthurSurface {
                 while routed && libneo::sys_input_focus_poll(self.focus) == 0 && now() < until {
                     libneo::sys_sched_yield();
                 }
+                // The cap ran out with the route still his: the leg's premise
+                // (the lock came first) failed, and it says so by name
+                // (Janus 811 item 1).
+                if routed && libneo::sys_input_focus_poll(self.focus) == 0 {
+                    crate::stage_b_log_bytes(b"DESKTOP arthur lend delay capped");
+                    crate::stage_b_log_newline();
+                }
             }
         }
         let mut offer = [0u8; 1];
