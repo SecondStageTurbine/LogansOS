@@ -74,18 +74,63 @@ Limits of this number:
 - It ran on the host CPU, not under the kernel: no interrupt frames were pushed onto this stack. A kernel worker
   stack also carries whatever an interrupt taken during verification pushes; that is the margin's job.
 
+## The probe is in the repo: `tools/pq-probe/measure.sh`
+
+Both measurements are now one documented command, so anyone can re-run them: `tools/pq-probe/measure.sh` (and
+`PROFILE=dev tools/pq-probe/measure.sh`). It builds `tools/pq-probe` (a `no_std` static library, excluded from
+the workspace) for the kernel and user targets against the repo's `Cargo.lock`, sizes it with and without the
+verifier, links it into `harness.c` and runs it on a marked 1 MiB stack with the fixture's real signed objects
+and with a tampered copy. Its output on this head:
+
+| Target, profile | Added text | Stack, fixture accepted | Stack, tampered release refused |
+|---|---|---|---|
+| kernel, release | 92,096 bytes | 94,792 (92.6 KiB) | 94,792 |
+| user, release | 92,076 | 94,792 (92.6 KiB) | 94,792 |
+| kernel, **dev** | 1,068,682 | **159,464 (155.7 KiB)** | 158,664 |
+| user, dev | 1,077,756 | 159,432 (155.7 KiB) | 158,632 |
+
+(The release size differs by 27 bytes from the first run above because the probe's steps were reordered.)
+
+**The dev row is a worst case, not what a gate kernel does.** The probe has its own workspace, so the repo's
+`[profile.dev.package.*]` overrides, which optimise `pq-core`, `ml-dsa`, `sha3` and the rest in dev builds, do
+not apply to it: this row is every crate unoptimised. A gate kernel sits between the two rows. I did not
+reproduce the overrides in the probe, so the exact gate-kernel figure is still not measured; it is bounded above
+by 155.7 KiB.
+
+## The stack a caller actually has, and what follows
+
+| Where a verification could be called from | Stack there | Enough for 92.6 to 155.7 KiB? |
+|---|---|---|
+| Any kernel thread, including a syscall on behalf of a process and the installer's path | 32 KiB (`kernel/src/sched/thread.rs:58`, `STACK_SIZE`) | **No, by a factor of three to five** |
+| The same in the one build that raises it (`neo-test-arthur-real-brain-boot`) | 256 KiB | yes, but that is one test build's setting, not something to rely on |
+| The boot thread before the scheduler | not read: I did not find where its size is set | unknown |
+
+So **no caller's own stack can run a verification**, at boot or in the admission path. That is what the plan
+already says (section 3: one dedicated worker with its own stack); the measurement confirms it is a requirement
+and not a preference, and gives the size:
+
+- `signed_manifest_core::STACK_BYTES` = 192 KiB. Against the optimised figure that is 99 KiB of margin; against
+  the fully unoptimised one, 36 KiB.
+- `pq-core`'s own entry check refuses to start a verification with less than 176 KiB remaining (its 160 KiB bound
+  plus the verifier's 16 KiB margin), so a worker stack smaller than that fails closed with `StackTooSmall`, not
+  with an overflow.
+- **Proposed for 2b.3:** the worker's stack is `STACK_BYTES` (192 KiB) plus a guard page, and the boot-time check
+  runs on that worker too, not on the boot thread. The kernel already has a precedent for a dedicated large stack
+  with a recorded high-water mark (the inference stack; `kernel/src/mm/mod.rs` prints
+  `inference_stack_high_water`). The worker should record its high-water mark the same way, so the first gate run
+  gives the real in-kernel number, interrupts included.
+
 ## What this does not show
 
-- **The dev-profile stack on the kernel target** (above).
-- **That an image build gets the serial backend.** These builds set the flag by hand, outside the kernel's and
-  the images' own build configuration.
-- The size and stack probes are not in the repo (the fixture dump is). If the numbers are to be tracked budgets,
-  the probes should become an xtask step. Not done.
+- **The exact gate-kernel stack** (dev profile with the workspace's overrides, in the kernel, with interrupt
+  frames). Bounded above by 155.7 KiB here; the worker's own high-water mark will give it.
+- **The boot thread's stack size.**
+- **That an image build gets the serial backend.** The script sets the flag by hand.
 
 ## Still to do in 2b.0
 
-- The dev-profile stack measurement; then the decision in section 3 on these numbers.
+- (Done: the dev-profile bound. Section 3's decision is the PM's: verification is in the kernel, 2026-12-07.)
 - The serial pin in xtask for every image build, and its two guards (section 5).
 - `Secret::fill_with` and the migration off `from_bytes` (section 6).
 - How the worker gets its stack: a per-thread stack size or one dedicated static stack (section 3).
-- Whether the probes become a tracked xtask step.
+- (Done: the probes are `tools/pq-probe/measure.sh`. Not an xtask step and not run by CI.)

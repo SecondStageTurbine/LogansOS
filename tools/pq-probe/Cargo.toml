@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "pq-probe"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+
+# OT-129 rung 2b.0. A measurement tool, not a workspace member (the root
+# Cargo.toml excludes it): measure.sh builds it for the image targets.
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+# Off: the baseline (the same library with nothing to verify).
+verify = ["dep:signed-manifest-core"]
+
+[dependencies]
+signed-manifest-core = { path = "../../userland/signed-manifest-core", optional = true }
+
+# The kernel's release settings (root Cargo.toml, [profile.release]).
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+
+[workspace]
