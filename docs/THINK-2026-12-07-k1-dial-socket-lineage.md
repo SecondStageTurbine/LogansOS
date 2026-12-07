@@ -224,10 +224,17 @@ interleavings.
 **The pieces:**
 - **The driver** is neo-init's `socket_lineage_tests`. The off control is built with `net-socket-lineage-control`,
   which flips the expected line.
-- **The peer** is one neo-worker role. It listens on two ports, sends one byte on each connection it accepts (so a
-  read has data to find), and holds every connection.
-  - Per connection, it records whether a RST or EOF arrived, within a bounded wait.
-  - When neo-init asks `closed? <port> <n>`, it answers `rst`, `open` or `none`.
+- **The peer** is one neo-worker role. It listens on the fixture port and the seam ports 4436-4440, dials neo-init's
+  listeners (4441, 4442) when asked, sends one byte on each connection (so a read has data to find), and holds every
+  connection.
+  - It never reads. It sees each connection through a test syscall, `SYS_TEST_LINEAGE_SEAM(1, h)` (0xF0C, both
+    scenario kernels): closed or not, and the bytes waiting unread. So data that arrived before a RST still counts,
+    in both kernels.
+  - When neo-init asks for the n-th connection on a port, it waits (bounded) for a RST and answers `rst:<unread>`,
+    else `open:<unread>`, or `none:0`. neo-init asks before it reads or sends on the socket itself.
+- **The in-flight workers** (T12-T14) are told their role and port by neo-init's first message, then receive their
+  GRANT-less dial capability by `SYS_GRANT`. neo-init revokes only once `SYS_TEST_LINEAGE_SEAM(0, _)` says one seam
+  is parked.
 - **The receiver,** parked in `SYS_RECV_GRANT`, reports what it got.
 - **The harness** compares the TCP listener and connection counts before and after (`tcp::listener_count`,
   `connection_count`), as `socket_teardown` does (776 §5.2).
