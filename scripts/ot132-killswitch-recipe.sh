@@ -7,8 +7,10 @@
 # opt-level 3, one codegen unit, -Zub-checks=no), the same toolchain and the
 # same NEO_BUILD_ID, and compare them.
 #
-# Passes when .text, .rodata and .requests are byte-identical and every
-# .data difference is the line or column of a panic Location record
+# Passes when .text, .rodata and .requests are byte-identical, the complete
+# relocation tables are identical (every entry of every SHT_RELA/SHT_REL
+# section: section, offset, type, symbol, addend, in order; relay 788 F10),
+# and every .data difference is the line or column of a panic Location record
 # (relay 724 F10): a 24-byte {file: &str, line: u32, col: u32} whose file
 # pointer (stored, or a RELATIVE relocation's addend) names a `.rs` path in
 # .rodata, with every other byte of the record identical. Those move when a
@@ -80,7 +82,10 @@ def functions(path):
 import struct
 
 def elf(path):
-    """Sections {name: (vma, file bytes)} and RELATIVE relocations {vma: addend}."""
+    """Sections {name: (vma, file bytes)}; the complete relocation table, as
+    (section, offset, type, symbol, addend) in file order (SHT_REL entries
+    have addend None); RELATIVE relocations {vma: addend}; and the offsets of
+    every other relocation (relay 788 F10)."""
     raw = open(path, 'rb').read()
     assert raw[:4] == b'\x7fELF' and raw[4] == 2, 'ELF64 only'
     shoff, = struct.unpack_from('<Q', raw, 0x28)
@@ -90,7 +95,7 @@ def elf(path):
     def name(off):
         start = strtab[4] + off
         return raw[start:raw.index(b'\0', start)].decode()
-    secs, relocs = {}, {}
+    secs, table, relocs, others = {}, [], {}, set()
     for h in heads:
         n = name(h[0])
         data = b'' if h[1] == 8 else raw[h[4]:h[4] + h[5]]  # SHT_NOBITS
@@ -98,13 +103,25 @@ def elf(path):
         if h[1] == 4:  # SHT_RELA
             for o in range(0, len(data), 24):
                 r_off, r_info, r_add = struct.unpack_from('<QQq', data, o)
+                table.append((n, r_off, r_info & 0xffffffff, r_info >> 32, r_add))
                 if r_info & 0xffffffff == 8:  # R_X86_64_RELATIVE
                     # The addend is signed; a higher-half address reads
                     # negative, so take it as the unsigned address it is.
                     relocs[r_off] = r_add & 0xffffffffffffffff
-    return secs, relocs
+                else:
+                    others.add(r_off)
+        elif h[1] == 9:  # SHT_REL: no addend; never resolved here
+            for o in range(0, len(data), 16):
+                r_off, r_info = struct.unpack_from('<QQ', data, o)
+                table.append((n, r_off, r_info & 0xffffffff, r_info >> 32, None))
+                others.add(r_off)
+    return secs, table, relocs, others
 
-def location_only(da, db, vma, rodata, rodata_vma, relocs, relocs_b=None):
+def same_relocations(ta, tb):
+    """Relay 788 F10: the complete tables, entry by entry."""
+    return ta == tb
+
+def location_only(da, db, vma, rodata, rodata_vma, relocs, relocs_b=None, others=frozenset()):
     """Every differing 4-byte word of .data is a panic Location's line or
     column, with each side's file pointer resolved through its own
     relocations and equal (relay 760 F10); returns (ok, records, first bad
@@ -119,6 +136,10 @@ def location_only(da, db, vma, rodata, rodata_vma, relocs, relocs_b=None):
         good = None
         for r in (w - 16, w - 20):
             if r < 0 or r % 8 or r + 24 > len(da):
+                continue
+            # A record any non-RELATIVE relocation lands in is not resolved
+            # here, so it is never accepted (relay 788 F10).
+            if any(vma + r + k in others for k in range(0, 24, 8)):
                 continue
             ptr = struct.unpack_from('<Q', da, r)[0] or relocs.get(vma + r, 0)
             ptr_b = struct.unpack_from('<Q', db, r)[0] or relocs_b.get(vma + r, 0)
@@ -163,6 +184,26 @@ assert not location_only(_z10, _z12, 0xffffffff80002000, _ro2, _hi,
                          {0xffffffff80002000: _hi}, {0xffffffff80002000: _hi + 8})[0]
 # A changed file pointer is not a line move.
 assert not location_only(_loc, struct.pack('<QQII', 0x1001, 7, 10, 5), 0x2000, _ro, 0x1000, {})[0]
+# Relay 788 F10 (the reviewer's counterexample): the same .data, and an
+# R_X86_64_64 entry at data VMA 0x4000 whose addend is 0x2000 in the base and
+# 0x2008 at head. The RELATIVE-only maps agree; the complete tables don't.
+_base_t = [('.rela.dyn', 0x4000, 1, 3, 0x2000)]
+_head_t = [('.rela.dyn', 0x4000, 1, 3, 0x2008)]
+def _relative_only(t):
+    return {o: a for (_, o, ty, _, a) in t if ty == 8}
+assert _relative_only(_base_t) == _relative_only(_head_t)  # the old check passed
+assert not same_relocations(_base_t, _head_t)
+# Order, count, type and symbol all count.
+_rel = ('.rela.dyn', 0x10, 8, 0, 0x20)
+assert same_relocations([_rel, _base_t[0]], [_rel, _base_t[0]])
+assert not same_relocations([_rel, _base_t[0]], [_base_t[0], _rel])
+assert not same_relocations([_rel], [_rel, _rel])
+assert not same_relocations([_rel], [('.rela.dyn', 0x10, 1, 0, 0x20)])
+assert not same_relocations([_rel], [('.rela.dyn', 0x10, 8, 1, 0x20)])
+# A Location record with a non-RELATIVE relocation in it is not accepted,
+# even with identical tables.
+assert not location_only(_z10, _z12, 0xffffffff80002000, _ro2, _hi,
+                         {}, {}, frozenset({0xffffffff80002000}))[0]
 
 base, head = sys.argv[1], sys.argv[2]
 ok = True
@@ -172,16 +213,18 @@ for name in ['.text', '.rodata', '.requests']:
     ok &= same
     print(f'{name}: base={len(a)} head={len(b)} sha256={hashlib.sha256(b).hexdigest()} '
           + ('identical' if same else 'DIFFERS'))
-sa, ra = elf(base)
-sb, rb = elf(head)
-# Relay 760 F10: the relocations themselves must be the same.
-same_relocs = ra == rb
-print('relocations: base={} head={} {}'.format(len(ra), len(rb), 'identical' if same_relocs else 'DIFFER'))
+sa, ta, ra, oa = elf(base)
+sb, tb, rb, ob = elf(head)
+# Relay 788 F10: the complete relocation tables must be the same.
+same_relocs = same_relocations(ta, tb)
+types = sorted({t[2] for t in ta})
+print('relocations: base={} head={} types={} {}'.format(
+    len(ta), len(tb), types, 'identical' if same_relocs else 'DIFFER'))
 ok &= same_relocs
 dvma, da = sa['.data']
 _, db = sb['.data']
 rvma, rodata = sa['.rodata']
-loc_ok, records, bad = location_only(da, db, dvma, rodata, rvma, ra, rb)
+loc_ok, records, bad = location_only(da, db, dvma, rodata, rvma, ra, rb, oa | ob)
 diff = sum(x != y for x, y in zip(da, db)) + abs(len(da) - len(db))
 if loc_ok:
     print(f'.data: base={len(da)} head={len(db)} differing bytes={diff}, all inside {records} panic Location line/column fields')
