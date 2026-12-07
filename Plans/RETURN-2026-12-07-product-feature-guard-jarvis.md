@@ -1,0 +1,26 @@
+# Relay 703: product-image feature guard review
+
+Reviewed `backup/product-userland-feature-guard` at `ff304c1dc` (the `fabc8043` compile-time guard and `ff304c1d` xtask changes), based on `07b820df6`.
+
+## Checks
+
+1. **PASS — feature selection is behavior-preserving.** In `tools/xtask/src/main.rs:10019-10027`, `build_user_with_feature` now gets the four lists from `user_features_for(feature, boot_time_image())` and passes them to the same `build_user_members` call, including the Qwen35 post-step boolean. Comparing the refactor with the parent shows the feature match arms and post-steps are unchanged; the only logic substitution is the old `boot_time_image()` condition becoming the passed `boot_time` at `main.rs:10870-10881`. Thus for every input string (including unknown strings) and either boolean, the lists and post-steps match the previous implementation. This is a source-equivalence check; there is no exhaustive old-vs-new differential test.
+
+2. **FAIL — unsupported dependency syntax is silently skipped.** `tools/xtask/src/product_userland_features_tests.rs:125-142` only reads one-line entries in `[dependencies]` and continues when `field(rest, "path")` returns `None`. For example, changing `libneo = { path = "../libneo" }` to Cargo's equivalent table form `[dependencies.libneo]\npath = "../libneo"` (or to a multiline inline table) makes `path_deps` omit `libneo` without failing. Likewise, `activate` returns silently for an unknown dependency at `product_userland_features_tests.rs:282-284`, and the `x/feat` handling ignores a missing dependency at `247-250`. The current manifests use the supported inline form, but the requested fail-closed behavior is absent. Parse the dependency tables with a TOML parser or explicitly reject any unrecognized dependency syntax/reference.
+
+3. **PASS — all 15 product-shaped builds are covered.** `product_userland_features_tests.rs:26-61` lists image A with both boot-time values, all 13 `run-desktop` WM selections, and both product-integration variants. `cmd_run_desktop`'s option and WM selection logic is at `tools/xtask/src/main.rs:30468-30517`; `build_product_image_user` at `main.rs:12606` is shared by image A, `iso --product-kernel` (`main.rs:12595`), and `size-budget` (`main.rs:12858`). The product-integration build targets are also explicit in `main.rs:5390-5400`. I found no image or real-machine run target omitted from the list.
+
+4. **PASS, with naming limitations covered by the graph/deny-lists.** The predicate at `product_userland_features_tests.rs:81-94` recognizes `neo-test`, the required suffixes/tokens, and its four short-list entries at `65-73`; the tests exercise the required examples at `392-419`. `power-control` is a justified exception: it is the shipped power-menu path, as documented in `main.rs:8595`, and is intentionally allowed at `product_userland_features_tests.rs:75-79`. The predicate is not a complete semantic detector: `wm-stack-watermark` is explicitly test-only at `userland/neo-init/Cargo.toml:419-421` but has no matching name; its feature currently enables `lock-boot-test`, which the graph catches. Kernel `rtc-epoch-force-invalid` and `virtio-blk-io-gate-off` are also not name-classified, but are explicitly denied by `KERNEL_TEST_ONLY` at `tools/xtask/src/product_features_tests.rs:138-179`; `neo-test-product-integration` is covered by the existing `neo-test*` prefix walk at `product_features_tests.rs:99-135`. I found no dangerous test-only feature that evades both the naming rule and those graph/explicit guards. The userland examples in the dispatch (`arthur-actions-revoke-control`, `login-attempts-per-boot-control`, and `files-stale-test`) are recognized by the suffix rule.
+
+5. **PASS — the standing probes exercise all five additions.** `product_userland_features_tests.rs:363-389` adds each of `arthur-actions-revoke-control`, `login-attempts-per-boot-control`, `lock-switch-test`, `files-stale-test`, and `user-copy-fault-test` separately and asserts detection; it also asserts the transitive `libneo: neo-test` result. Ran:
+
+   ```text
+   cargo test --manifest-path tools/xtask/Cargo.toml product_userland_features_tests -- --nocapture
+   4 passed; 0 failed
+   ```
+
+6. **PASS — the compile-time pair guard fires and product integration remains buildable.** The guard is exactly `#[cfg(all(feature = "lock-switch-test", feature = "product-integration"))]` at `userland/neo-init/src/main.rs:123-128`. `cargo check --manifest-path userland/neo-init/Cargo.toml --target x86_64-unknown-none --no-default-features --features lock-switch-test,product-integration` emitted its compile error at line 126 (and also reports a duplicate `run_selected_scenario` definition under this invalid pair). The product-only check with `--features product-integration` succeeded. The other three kernel feature-guard tests passed as well: `cargo test --manifest-path tools/xtask/Cargo.toml product_features_tests -- --nocapture`.
+
+## Result
+
+The product feature lists, 15-build inventory, active test probes, kernel deny-list, and pair guard are sound in the reviewed cases. Check 2 is a blocking fail for the stated fail-closed requirement: an equivalent Cargo dependency form can make a path dependency disappear from the graph walk without a test failure.
