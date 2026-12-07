@@ -59,6 +59,9 @@ const DID_FENCE: u16 = 2;
 /// translated domain, mapping the named graphics arena (all GPU-reachable
 /// allocations) and nothing else — I-14(c2) for the graphics device.
 const DID_GRAPHICS: u16 = 3;
+/// OT-132 §4.1: the blocked domain: a present context entry over an empty
+/// second-level table, so every DMA from its requesters faults.
+const DID_BLOCKED: u16 = 4;
 
 /// Bound on the busy-poll loops waiting for a register status bit, so broken or
 /// absent hardware fails safe (we abort enabling, leaving DMA physical) instead
@@ -127,6 +130,8 @@ struct VtdState {
     /// Source-ids classified display/graphics (the iGPU) — the set
     /// `narrow_graphics()` moves to the graphics domain (Slice 5).
     graphics_sids: Vec<u16>,
+    /// OT-132 §4.1: the blocked domain, built on first use.
+    blocked: Option<Domain>,
     /// OT-132 §4.3: requesters whose re-point failed with a cleanup round
     /// that didn't complete. Bus mastering is never granted to them again.
     unconfirmed: Vec<u16>,
@@ -779,6 +784,7 @@ pub fn init() -> bool {
         graphics: None,
         connectivity_sids,
         graphics_sids,
+        blocked: None,
         unconfirmed: Vec::new(),
     });
     crate::serial_println!("[ kernel ] vtd: translation ENABLED on every unit (identity)");
@@ -1169,6 +1175,33 @@ pub fn admit_audio_requester(
         domain_root: fence.root_phys,
         arena,
     })
+}
+
+/// OT-132 §4.1: move a quiesced, unbound requester into the blocked domain
+/// (checked re-point). Its table is built before the state lock is taken
+/// for the re-point (§4.3: the lock never covers an allocation).
+pub fn block_source_id(sid: u16) -> bool {
+    let needs_table = STATE.lock().as_ref().is_some_and(|s| s.blocked.is_none());
+    let table = if needs_table {
+        alloc_zeroed_frame()
+    } else {
+        None
+    };
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    if state.blocked.is_none() {
+        let Some(root_phys) = table else {
+            return false;
+        };
+        state.blocked = Some(Domain {
+            root_phys,
+            id: DID_BLOCKED,
+        });
+    }
+    let blocked = state.blocked.unwrap();
+    repoint(state, sid, &blocked)
 }
 
 /// Restore a device to the identity domain (+ context invalidation).

@@ -128,8 +128,21 @@ pub(super) fn census_and_choose() -> Option<PciDeviceId> {
         })
         .map(probe)
         .collect();
-    let candidates: Vec<Candidate> = rows.iter().map(|row| row.candidate).collect();
-    let choice = logic::choose(&candidates);
+    // OT-132 §4.1: under `vtd` only a controller the early quiesce left
+    // halted with bus mastering off may be chosen.
+    let eligible: Vec<usize> = (0..rows.len())
+        .filter(|&_i| {
+            #[cfg(feature = "vtd")]
+            {
+                crate::drivers::usb::quiesce::outcome(rows[_i].dev.bdf())
+                    .is_some_and(|o| o.quiesced())
+            }
+            #[cfg(not(feature = "vtd"))]
+            true
+        })
+        .collect();
+    let candidates: Vec<Candidate> = eligible.iter().map(|&i| rows[i].candidate).collect();
+    let choice = logic::choose(&candidates).map(|(k, reason)| (eligible[k], reason));
     // The control: the pre-lane rule (first in PCI scan order), so the
     // scenario's keyboard on the second controller is never seen.
     #[cfg(feature = "neo-test-usb-xhci-select-control")]
@@ -410,6 +423,14 @@ pub(super) fn note_msi(configured: bool) {
 
 /// USBLEGSUP handoff: request, wait up to 500 ms (TSC-bounded, so at least
 /// that long), force on timeout, then disable every firmware SMI source.
+/// OT-132: the early quiesce did the handoff; record its verdict for the
+/// summary line.
+#[cfg(feature = "vtd")]
+pub(super) fn note_handoff(verdict: &'static str) {
+    *HANDOFF.lock() = verdict;
+}
+
+#[cfg_attr(feature = "vtd", allow(dead_code))]
 pub(super) fn legacy_handoff(base: VirtAddr, hcc1: u32) {
     let caps = logic::walk_ext_caps(
         &mut |offset| mmio_read32(base, offset),

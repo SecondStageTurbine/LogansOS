@@ -803,6 +803,17 @@ extern "C" fn _kernel_start() -> ! {
             .unwrap_or(0),
     );
 
+    // OT-132 §2: VT-d comes up before any DMA driver starts. First every USB
+    // host controller is handed off from firmware, halted and stripped of bus
+    // mastering, so none needs firmware's DMA; then `iommu::init` puts every
+    // function in the identity domain and turns translation on, and the
+    // isolation state records what it did. Each connectivity driver fences
+    // itself at bind. Gated by `vtd` (off: today's order, none of this).
+    #[cfg(all(feature = "vtd", feature = "usb-host"))]
+    drivers::usb::quiesce::quiesce_all();
+    #[cfg(feature = "vtd")]
+    drivers::iommu::init();
+
     // Real AHCI/NVMe controllers can raise MSI/MSI-X as soon as the block
     // probe enables them. Initialize the BSP local APIC before block probing
     // so early storage interrupts can issue EOI without waiting for AP startup.
@@ -858,13 +869,6 @@ extern "C" fn _kernel_start() -> ! {
             .unwrap_or(0),
     );
 
-    // Phase 7.5 BUILD-V (ISC-3): bring up VT-d after the device probes.
-    // Identity-domains every enumerated device (GPA==HPA — no regression) and
-    // enables translation; connectivity devices are narrowed to fence domains
-    // on demand (the arena lane / the (c2) proof). Gated by `vtd`; fails safe
-    // (DMA stays physical) if the platform doesn't expose VT-d.
-    #[cfg(feature = "vtd")]
-    drivers::iommu::init();
     // Trap E11: EHCI controllers deferred by `usb::init` on a remapping
     // machine are fenced and brought up here, once VT-d is up.
     #[cfg(all(feature = "vtd", feature = "usb-ehci"))]
