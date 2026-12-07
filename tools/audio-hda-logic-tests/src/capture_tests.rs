@@ -326,6 +326,41 @@ const HDA_RS: &str = include_str!("../../../kernel/src/drivers/audio/hda.rs");
 const CAPTURE_RS: &str = include_str!("../../../kernel/src/drivers/audio/hda/capture.rs");
 const INDICATOR_RS: &str = include_str!("../../../kernel/src/drivers/audio/indicator.rs");
 
+/// `src` as a capture build compiles it: every item or statement under
+/// `#[cfg(not(feature = "audio-capture"))]` removed (to its `;` or its
+/// matching `}`).
+fn capture_build(src: &str) -> String {
+    let attr = "#[cfg(not(feature = \"audio-capture\"))]";
+    let mut out = String::new();
+    let mut rest = src;
+    while let Some(i) = rest.find(attr) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + attr.len()..];
+        let mut depth = 0usize;
+        let mut end = after.len();
+        for (k, c) in after.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = k + 1;
+                        break;
+                    }
+                }
+                ';' if depth == 0 => {
+                    end = k + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The body of `fn <name>` in `src` (to its first line that is exactly `}`).
 fn body<'a>(src: &'a str, signature: &str) -> &'a str {
     let start = src
@@ -521,6 +556,80 @@ fn microphone_authority_stays_with_the_process_it_was_installed_in() {
 }
 
 #[test]
+fn split_span_never_returns_a_strip_pixel_and_drops_nothing_else() {
+    // Relay 762: every span store of a capture build goes through
+    // `split_span`. Exhaustive on a small screen: each column of each row
+    // is returned exactly when it is outside the kept rectangle.
+    use crate::indicator_logic::{in_keep, split_span};
+    for keep in [
+        None,
+        Some((5usize, 2usize, 4usize, 3usize)),
+        Some((0, 0, 3, 1)),
+        Some((7, 4, 5, 2)),
+    ] {
+        for y in 0..8 {
+            for x0 in 0..=12 {
+                for x1 in x0..=12 {
+                    let parts = split_span(keep, y, x0, x1);
+                    for x in 0..12 {
+                        let got = parts.iter().filter(|(a, b)| *a <= x && x < *b).count();
+                        let want = usize::from(x0 <= x && x < x1 && !in_keep(keep, x, y));
+                        assert_eq!(got, want, "{keep:?} y={y} {x0}..{x1} x={x}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_watchdog_never_writes_the_strip_even_if_capture_starts_mid_paint() {
+    // Janus relay 762, item 2: the paint used to sample the indicator once.
+    // Replay his sequence on a 1024x80 screen (four watchdog lines reach
+    // rows 12..75; the strip is rows 4..23): the paint begins with the
+    // indicator off, a START on another CPU draws the strip part-way
+    // through, and the paint resumes. The strip must be intact at the end.
+    use crate::indicator_logic as lamp;
+    use crate::watchdog_paint_logic as wd;
+    let (w, h) = (1024usize, 80usize);
+    let (sx, sy, sw, sh) = lamp::strip(w, h).unwrap();
+    let draw_strip = |fb: &mut Vec<u32>| {
+        for dy in 0..sh {
+            for dx in 0..sw {
+                fb[(sy + dy) * w + sx + dx] = lamp::pixel(dx, dy);
+            }
+        }
+    };
+    let intact = |fb: &Vec<u32>| {
+        (0..sh).all(|dy| (0..sw).all(|dx| fb[(sy + dy) * w + sx + dx] == lamp::pixel(dx, dy)))
+    };
+    let text = [b'#'; 192];
+    let lines: Vec<(&[u8], usize)> = (0..4).map(|_| (&text[..], 192)).collect();
+    let glyph = |_: u8| [0xffu8; 16];
+    let run = |keep: lamp::Keep| {
+        let mut fb = vec![0u32; w * h];
+        let mut stores = 0usize;
+        wd::paint(w, h, &lines, &glyph, keep, &mut |x, y, v| {
+            stores += 1;
+            if stores == 1000 {
+                // The other CPU's START: strip drawn and read back.
+                draw_strip(&mut fb);
+                assert!(intact(&fb));
+            }
+            fb[y * w + x] = v;
+        });
+        assert!(
+            stores > 1000,
+            "the paint must still be running when capture starts"
+        );
+        intact(&fb)
+    };
+    assert!(run(wd::keep(w, h)), "the watchdog covered a live strip");
+    // With the skip removed (no rectangle kept) the same sequence covers it.
+    assert!(!run(None));
+}
+
+#[test]
 fn every_framebuffer_writer_keeps_the_microphone_strip() {
     // Janus F3 (relays 712, 741): while the indicator is on, no framebuffer
     // writer covers its strip. The writers are listed in one place, the
@@ -576,17 +685,16 @@ fn every_framebuffer_writer_keeps_the_microphone_strip() {
         );
     }
 
-    // 2. In the two writer files, the functions that store are exactly the
-    //    listed ones.
-    let stores = [
-        "write_volatile(",
-        "as *mut u32",
-        "ptr::copy(",
-        "write_bytes(",
-    ];
+    // 2. In the two writer files, every raw store site of the capture
+    //    build lies in a function listed `store`, `strip`, `boot` or
+    //    `logic`; a `keep` writer has none and stores through a primitive;
+    //    every listed function exists.
+    let stores = ["write_volatile(", "ptr::copy(", ".fill(", "write_bytes("];
     for file in ["drivers/fb/mod.rs", "watchdog.rs"] {
-        let text = &touching.iter().find(|(r, _)| r == file).unwrap().1;
-        let mut found: Vec<String> = Vec::new();
+        let full = &touching.iter().find(|(r, _)| r == file).unwrap().1;
+        let text = capture_build(full);
+        let mine: Vec<&(String, String, String)> =
+            listed.iter().filter(|(f, _, _)| f == file).collect();
         let mut current = String::new();
         for line in text.lines() {
             let t = line.trim_start();
@@ -603,57 +711,37 @@ fn every_framebuffer_writer_keeps_the_microphone_strip() {
             {
                 current = t.to_string();
             }
-            if stores.iter().any(|p| line.contains(p)) && !found.contains(&current) {
-                found.push(current.clone());
+            let deref_store = t.starts_with('*') && t.contains(" = ");
+            if stores.iter().any(|p| line.contains(p)) || deref_store {
+                let entry = mine
+                    .iter()
+                    .find(|(_, sig, _)| current.starts_with(sig.as_str()));
+                match entry {
+                    Some((_, _, kind))
+                        if ["store", "strip", "boot", "logic"].contains(&kind.as_str()) => {}
+                    Some((_, sig, kind)) => panic!("a raw store in `{kind}` writer {sig}: {t}"),
+                    None => panic!("unlisted framebuffer store in {file}: {current}"),
+                }
             }
         }
-        let mine: Vec<&(String, String, String)> =
-            listed.iter().filter(|(f, _, _)| f == file).collect();
-        for w in &found {
-            assert!(
-                mine.iter().any(|(_, sig, _)| w.starts_with(sig.as_str())),
-                "unlisted framebuffer store in {file}: {w}"
-            );
-        }
-        for (_, sig, _) in &mine {
-            assert!(
-                found.iter().any(|w| w.starts_with(sig.as_str())),
-                "listed but not a store: {sig}"
-            );
-        }
-        // 3. Every `keep` writer skips the strip while the indicator is on.
-        let text = text.clone() + "\n";
+        let text = text + "\n";
         for (_, sig, kind) in &mine {
-            if kind == "clip" {
-                assert!(
-                    body(&text, sig).contains("mic_keep(s)"),
-                    "{sig} does not clip"
-                );
-                continue;
-            }
-            if kind != "keep" {
-                assert!(
-                    kind == "strip" || kind == "boot",
-                    "{sig}: unknown kind {kind}"
-                );
-                continue;
-            }
             let b = body(&text, sig);
-            assert!(
-                b.contains("fill_row_keep(")
-                    || b.contains("in_mic_keep(")
-                    || b.contains("mic_keep(s)")
-                    || b.contains("indicator::is_on()"),
-                "{sig} does not keep the strip"
-            );
-            let raw = b.matches(".fill(color.0)").count();
-            let off = b
-                .matches("#[cfg(not(feature = \"audio-capture\"))]")
-                .count();
-            assert!(
-                raw <= off,
-                "{sig}: an unclipped fill outside the capture-off build"
-            );
+            match kind.as_str() {
+                "store" => assert!(
+                    b.contains("split_span(mic_keep(s)") || b.contains("in_keep(mic_keep(s)"),
+                    "{sig}: a primitive that doesn't decide the strip itself"
+                ),
+                "keep" => assert!(
+                    b.contains("fill_row_keep(")
+                        || b.contains("store_px(")
+                        || b.contains("copy_span("),
+                    "{sig}: a writer that doesn't store through a primitive"
+                ),
+                "logic" => assert!(b.contains("watchdog_paint_logic::keep(width, height)")),
+                "strip" | "boot" => {}
+                other => panic!("{sig}: unknown kind {other}"),
+            }
         }
     }
     let fb = code(&fb_src);
