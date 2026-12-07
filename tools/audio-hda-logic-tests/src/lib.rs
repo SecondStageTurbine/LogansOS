@@ -54,6 +54,11 @@ mod audio_fixture;
 #[path = "../../../userland/libneo/src/audio_measure.rs"]
 mod audio_measure;
 
+/// R3B: the capture resampler (its tests run here too).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_resample.rs"]
+mod audio_resample;
+
 #[cfg(test)]
 mod abi_tests;
 
