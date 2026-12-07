@@ -47,8 +47,9 @@
 //! ```
 //!
 //! Integers are little-endian. An empty slot is all zeros. A `placing` slot
-//! has its state and its anchor version and is otherwise zero. Every record
-//! has exactly one encoding.
+//! has its state and its anchor version and is otherwise zero. A slot with a
+//! release has no zero version, sequence or hash. Every record has exactly
+//! one encoding.
 
 use alloc::vec::Vec;
 
@@ -115,6 +116,13 @@ pub enum Refusal {
     Rollback,
     /// The policy epoch is below the floor, or below the root's own.
     PolicyEpoch,
+    /// A rotation offered without a release. A rotation is accepted only
+    /// together with a release admitted under the root it leads to
+    /// ([`Record::placed`]); alone it is refused and the device stays as
+    /// it was.
+    RotationWithoutRelease,
+    /// A manifest hash of all zeros: not the hash of any object.
+    ManifestHash,
     /// A ninth rotation above the base. `holder` is the slot whose anchor
     /// keeps the base where it is.
     TooManyRotations { holder: SlotId },
@@ -276,6 +284,9 @@ impl Record {
         if sequence == 0 {
             return Err(Refusal::Rollback);
         }
+        if manifest_sha512 == [0; MANIFEST_HASH_LEN] {
+            return Err(Refusal::ManifestHash);
+        }
         let mut slots = [Slot::Empty; SLOT_COUNT];
         slots[slot.index()] = Slot::Live {
             state: LiveState::Good,
@@ -386,10 +397,15 @@ impl Record {
     ///    was admitted under; that root is on the chain if the slot is good,
     ///    and reached by the chain and the pending rotations otherwise; its
     ///    sequence is at most `good_sequence` if it is good and above it
-    ///    otherwise.
+    ///    otherwise; its manifest hash is not all zeros.
     /// 6. At least one slot is good.
     /// 7. Pending rotations exist only while a slot is `placed` or `trial`.
     /// 8. The epoch floor is not below the chain tip's own policy epoch.
+    ///
+    /// Rules 1 to 5 and 8 are the plan's (section 4). Rules 6 and 7 are
+    /// this rung's, accepted on 2026-12-07 and written into the plan
+    /// then: rule 6 because `placing` is refused unless the other slot is
+    /// good, rule 7 because a rotation is accepted only with a release.
     pub fn check(&self) -> Result<(), Refusal> {
         if self.generation == 0 || self.chain.len() + self.pending.len() > MAX_ROTATIONS {
             return Err(Refusal::Inconsistent);
@@ -415,6 +431,7 @@ impl Record {
             if release.anchor_version > release.root_version
                 || release.root_version > reach
                 || release.sequence == 0
+                || release.manifest_sha512 == [0; MANIFEST_HASH_LEN]
                 || good != (release.sequence <= self.good_sequence)
             {
                 return Err(Refusal::Inconsistent);
@@ -497,6 +514,9 @@ impl Record {
         if release.sequence <= self.good_sequence {
             return Err(Refusal::Rollback);
         }
+        if release.manifest_sha512 == [0; MANIFEST_HASH_LEN] {
+            return Err(Refusal::ManifestHash);
+        }
         if self.chain.len() + pending.len() > MAX_ROTATIONS {
             return Err(Refusal::TooManyRotations {
                 holder: self.base_holder(),
@@ -520,6 +540,18 @@ impl Record {
             release,
         };
         next.checked()
+    }
+
+    /// A rotation offered without a release: **always refused**, with
+    /// [`Refusal::RotationWithoutRelease`], whatever the rotations are.
+    ///
+    /// The record has no state for it. Pending rotations are written only
+    /// by [`Self::placed`], with the release admitted under the root they
+    /// lead to, and whoever can sign a rotation can sign a release under it.
+    /// This function exists so the rule has a name and a test, and so a
+    /// caller looking for this change finds the refusal.
+    pub fn stage_rotations(&self, _rotations: &[&[u8]]) -> Result<Self, Refusal> {
+        Err(Refusal::RotationWithoutRelease)
     }
 
     /// The slot has been chosen to boot.
