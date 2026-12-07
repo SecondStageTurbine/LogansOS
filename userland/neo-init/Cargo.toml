@@ -604,3 +604,9 @@ net-dial-public-only = ["phase4-https-fetch"]
 # (scenario fetch_broker); the worker serves the HTTPS fixture.
 fetch-broker = ["net-dial-cap", "dep:fetch-proto"]
 net-dial-cap-kill-switch = []
+# K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6): the dial-socket
+# lineage legs (scenario net_socket_lineage); `-control` expects K1 off
+# (scenario net_socket_lineage_off). The worker is the TCP peer and the
+# grant receiver (neo-worker `socket-lineage-peer`).
+net-socket-lineage-test = ["net-dial-cap"]
+net-socket-lineage-control = ["net-socket-lineage-test"]

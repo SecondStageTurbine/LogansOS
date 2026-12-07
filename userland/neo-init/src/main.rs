@@ -110,6 +110,7 @@
         feature = "phase4-slaac-udp-ipv6-loopback",
         feature = "phase4-https-fetch",
         feature = "net-dial-cap-kill-switch",
+        feature = "net-socket-lineage-test",
         feature = "fetch-broker",
         feature = "vault-phase-b",
         feature = "desktop-session",
@@ -810,6 +811,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "net-dial-cap-kill-switch")]
 fn run_selected_scenario() -> i32 {
     https_fetch_kill_switch_tests::run()
+}
+
+#[cfg(feature = "net-socket-lineage-test")]
+fn run_selected_scenario() -> i32 {
+    socket_lineage_tests::run()
 }
 
 #[cfg(feature = "fetch-broker")]
@@ -2245,6 +2251,7 @@ mod gpu_glass_slice6_tests {
     feature = "phase4-slaac-udp-ipv6-loopback",
     feature = "phase4-https-fetch",
     feature = "net-dial-cap-kill-switch",
+    feature = "net-socket-lineage-test",
     feature = "fetch-broker",
     feature = "vm-primitives",
     feature = "wallclock-probe",
@@ -8940,6 +8947,221 @@ mod https_fetch_tests {
             }
         }
         Err(84)
+    }
+}
+
+#[cfg(feature = "net-socket-lineage-test")]
+mod socket_lineage_tests {
+    //! K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6). With K1 on, a
+    //! socket dialled with a GRANT-less dial capability carries no GRANT, so
+    //! SYS_GRANT, SYS_TRY_GRANT and spawn inheritance refuse it, and revoking
+    //! the capability (or an ancestor) removes it. `net-socket-lineage-control`
+    //! expects the kernel without K1: every transfer succeeds and the socket
+    //! survives the revoke. Each leg's result goes on one summary line, which
+    //! xtask checks exactly.
+    use libneo::{
+        CapRights, EACCES, EAGAIN, EBADF, EPERM, Handle, NetDialCap, TcpSocketHandle, meta_rights,
+        net_dial_rights, sys_chan_create, sys_derive, sys_grant, sys_handle_info, sys_kill,
+        sys_net_dial, sys_net_dial_cap_derive, sys_recv, sys_revoke, sys_sched_yield, sys_send,
+        sys_spawn, sys_tcp_close, sys_tcp_recv, sys_try_grant, sys_wait, sys_write,
+    };
+
+    const ROOT: NetDialCap = NetDialCap(Handle(0));
+    const HOST: &str = libneo::tls::PHASE4_TEST_HOST;
+    const PORT: u16 = libneo::tls::PHASE4_TEST_PORT;
+    /// The kernel's `NET_SOCKET_LINEAGE_SEAM_PORT` (test_harness.rs): a dial
+    /// to it has its capability revoked between the network work and the
+    /// install. The peer listens here too.
+    const SEAM_PORT: u16 = 4436;
+    /// Whether the kernel has K1 (`net-dial-socket-lineage`).
+    const K1: bool = !cfg!(feature = "net-socket-lineage-control");
+    /// The kernel's `socket_rights::READ | WRITE`.
+    const SOCKET_READ_WRITE: u8 = (1 << 4) | (1 << 5);
+    const READY: &[u8] = b"ready";
+
+    pub fn run() -> i32 {
+        match legs() {
+            Ok(()) => 0,
+            Err(code) => {
+                let msg = alloc::format!("[ neo-init ] net_socket_lineage FAILED code={code}\n");
+                let _ = sys_write(1, msg.as_ptr(), msg.len());
+                code
+            }
+        }
+    }
+
+    fn legs() -> Result<(), i32> {
+        // The peer: its ready/done channel at 0, the root dial cap at 1
+        // (listening needs the root pattern).
+        let (peer_local, peer_remote) = sys_chan_create().map_err(|_| 1)?;
+        let (_pid, peer) = sys_spawn("worker", &[peer_remote, Handle(0)]).map_err(|_| 2)?;
+        let mut ready = [0u8; 8];
+        let n = sys_recv(peer_local, &mut ready);
+        if n != READY.len() as i64 || &ready[..READY.len()] != READY {
+            return Err(3);
+        }
+        // The receiver: its grant channel at 0, nothing else.
+        let (recv_local, recv_remote) = sys_chan_create().map_err(|_| 4)?;
+        let (_pid, receiver) = sys_spawn("worker", &[recv_remote]).map_err(|_| 5)?;
+
+        let x = sys_net_dial_cap_derive(ROOT, HOST, PORT).map_err(|_| 6)?;
+        let y = no_grant(x).ok_or(7)?;
+        let s1 = dial(y, PORT).ok_or(8)?;
+
+        // T1: the socket's own rights.
+        let meta = sys_handle_info(s1.0).map_err(|_| 9)?.cap_meta;
+        let t1 = if meta & meta_rights::GRANT == 0 {
+            "no_grant"
+        } else {
+            "grant"
+        };
+        // T2: SYS_GRANT to the receiver, parked in SYS_RECV_GRANT. Without
+        // K1 it completes; with K1 it is refused before it parks.
+        let offered = CapRights::new(meta_rights::USE, SOCKET_READ_WRITE);
+        let t2 = errno_word(sys_grant(recv_local, Handle(s1.0), offered));
+        // T3: SYS_TRY_GRANT. EAGAIN means the rights check passed and the
+        // receiver isn't parked yet: retry, bounded.
+        let mut r = EAGAIN;
+        for _ in 0..4096 {
+            r = sys_try_grant(recv_local, Handle(s1.0), offered);
+            if r != EAGAIN {
+                break;
+            }
+            sys_sched_yield();
+        }
+        let t3 = errno_word(r);
+        // T4: spawn inheritance.
+        let t4 = match sys_spawn("worker", &[Handle(s1.0)]) {
+            Ok((_pid, child)) => {
+                let _ = sys_kill(child);
+                let _ = sys_wait(child, 0);
+                "ok"
+            }
+            Err(e) => errno_word(e),
+        };
+        // T5: init's own root has GRANT, so its socket keeps it.
+        let s2 = dial(ROOT, PORT).ok_or(10)?;
+        let meta2 = sys_handle_info(s2.0).map_err(|_| 11)?.cap_meta;
+        let t5 = if meta2 & meta_rights::GRANT != 0 {
+            "grant"
+        } else {
+            "no_grant"
+        };
+        let _ = sys_tcp_close(s2);
+        // T6: revoke the socket's own dial cap, then use the socket at once
+        // (before anything else can take its slot).
+        if sys_revoke(y.0) != 0 {
+            return Err(12);
+        }
+        let t6 = gone_or_open(s1);
+        // T8: revoke an ancestor two levels up (x, the parent of y2).
+        let y2 = no_grant(x).ok_or(13)?;
+        let s3 = dial(y2, PORT).ok_or(14)?;
+        if sys_revoke(x.0) != 0 {
+            return Err(15);
+        }
+        let t8 = gone_or_open(s3);
+        // T7: the kernel's seam revokes y3 after the network work and before
+        // the install. With K1 the install's parent check refuses it.
+        let x2 = sys_net_dial_cap_derive(ROOT, HOST, SEAM_PORT).map_err(|_| 16)?;
+        let y3 = no_grant(x2).ok_or(17)?;
+        let t7 = match loop_dial(y3, SEAM_PORT) {
+            Ok(s) => {
+                let _ = sys_tcp_close(s);
+                "installed"
+            }
+            Err(EACCES) => "parent_gone",
+            Err(e) => errno_word(e),
+        };
+        let _ = sys_revoke(x2.0);
+
+        let line = alloc::format!(
+            "[ neo-init ] net_socket_lineage rights={t1} grant={t2} try_grant={t3} spawn={t4} root={t5} revoke={t6} ancestor_revoke={t8} mid_dial={t7}\n"
+        );
+        let _ = sys_write(1, line.as_ptr(), line.len());
+
+        // Done: the peer exits (its listeners and accepted sockets drain with
+        // its table). The receiver may be parked in SYS_RECV_GRANT, so it is
+        // killed. Both are waited, so the harness's table check sees them
+        // gone.
+        if sys_send(peer_local, b"done") != 4 {
+            return Err(18);
+        }
+        if sys_wait(peer, 0) != Ok(0) {
+            return Err(19);
+        }
+        let _ = sys_kill(receiver);
+        let _ = sys_wait(receiver, 0);
+
+        let want = if K1 {
+            (
+                "no_grant",
+                "EPERM",
+                "EPERM",
+                "EPERM",
+                "closed",
+                "closed",
+                "parent_gone",
+            )
+        } else {
+            ("grant", "ok", "ok", "ok", "open", "open", "installed")
+        };
+        if (t1, t2, t3, t4, t6, t8, t7) != want || t5 != "grant" {
+            return Err(20);
+        }
+        Ok(())
+    }
+
+    /// A child of `parent` with its dial rights and without GRANT: the shape
+    /// of the broker's request root and of Arthur's grants.
+    fn no_grant(parent: NetDialCap) -> Option<NetDialCap> {
+        sys_derive(
+            parent.0,
+            CapRights::new(
+                meta_rights::USE | meta_rights::DERIVE | meta_rights::REVOKE,
+                net_dial_rights::DIAL,
+            ),
+        )
+        .ok()
+        .map(NetDialCap)
+    }
+
+    fn dial(cap: NetDialCap, port: u16) -> Option<TcpSocketHandle> {
+        loop_dial(cap, port).ok()
+    }
+
+    fn loop_dial(cap: NetDialCap, port: u16) -> Result<TcpSocketHandle, i64> {
+        for _ in 0..4096 {
+            match sys_net_dial(cap, HOST, port) {
+                Ok(socket) => return Ok(socket),
+                Err(EAGAIN) => sys_sched_yield(),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(EAGAIN)
+    }
+
+    /// After a revoke: `closed` if the socket's handle went with it (EBADF).
+    /// Otherwise `open`, and the socket is closed here so the tables drain.
+    fn gone_or_open(socket: TcpSocketHandle) -> &'static str {
+        let mut buf = [0u8; 1];
+        if sys_tcp_recv(socket, &mut buf) == EBADF {
+            "closed"
+        } else {
+            let _ = sys_tcp_close(socket);
+            "open"
+        }
+    }
+
+    fn errno_word(r: i64) -> &'static str {
+        match r {
+            0 => "ok",
+            EPERM => "EPERM",
+            EBADF => "EBADF",
+            EACCES => "EACCES",
+            EAGAIN => "EAGAIN",
+            _ => "other",
+        }
     }
 }
 
