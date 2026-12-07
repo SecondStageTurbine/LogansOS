@@ -1,220 +1,276 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: K1, a dialled socket is a child of the dial capability that made it
+# THINK: K1, network objects belong to the dial capability that made them
 
-Status: design note, nothing built. By Seat D. K1 is the first of N2's kernel items. The PM decided on 2026-12-07
-that it goes first, as its own kernel change with its own review, because "sockets that outlive their capability's
-revoke and can be handed on are a flaw in the capability model on their own account, whatever N2 does". Relay 772
-(Atlas, `Plans/RETURN-2026-12-07-ot61-n2-design-r2-atlas.md` §2) passed the rule at design scope, as N2's THINK r2
-§3.2 stated it. This note is that rule's own design, with what the build must do and prove.
+Status: design note, revision 2. By Seat D. K1 is the first of N2's kernel items; the PM put it first as its own
+kernel change.
 
-Source references are to `origin/main` @ `18800bcc`.
+**Revisions:**
+- **r1** (`e57dfbd6`) was read by relay 776 (Chad, `Plans/RETURN-2026-12-07-k1-dial-socket-lineage-design-chad.md`).
+  Verdict: FAIL at design scope. The dial rights rule and the install-race handling passed. What failed:
+  - the broker's listener escape;
+  - an untrue I/O claim;
+  - a scenario that couldn't produce its own observations;
+  - the pitfall mapping.
+- **r2** (this one) answers each of those, marked "(776 §n)" where it lands. It also takes the PM's item 4 (2026-12-07,
+  04:22): a wildcard dial capability must not be able to listen.
+
+**About the code on this branch.** Code built from r1 is on this branch (`22ae7508`, `f3fa629f`). It was pushed
+before the hold on this branch reached me, and it is not for review. It is rebuilt from this note after the re-read
+passes.
+
+Source references are to `origin/main` @ `18800bcc`, the baseline Chad read.
 
 ## 1. The defect
 
-`sys_net_dial_impl` (`kernel/src/arch/x86_64/syscall.rs` 6165-6265, the `net-dial-cap` form) does two things in
-order:
-1. It checks the caller's `NetDial` capability: `USE`, `DIAL`, the scope, and `NON_PUBLIC` under
-   `net-dial-public-only`.
-2. It installs the new connection as a handle with:
-   - rights `full_tcp_socket_rights()` (`kernel/src/sched/process.rs` 315-320), which are
-     `USE|DERIVE|GRANT|REVOKE` + `READ|WRITE|CLOSE`;
-   - **no parent:** `install_cap(&proc, handle, None)` at 6258, with the comment at 6255-6257: "Revocation does not
-     cascade to live sockets by design … See OT-61 if cascade-on-revoke is later required."
+`SYS_NET_DIAL`, `SYS_NET_LISTEN_TCP` and `SYS_NET_ACCEPT_TCP` (`kernel/src/arch/x86_64/syscall.rs` 6165-6265,
+5957-6011, 6014-6040) mint network objects with full rights, `GRANT` included (`kernel/src/sched/process.rs`
+315-329):
+- **A dialled socket and a listener are new lineage roots** (`install_cap(.., None)`). So revoking the `NetDial` that
+  authorised them reaches neither.
+- **An accepted socket is a child of its listener,** with full rights.
+- **So a holder of a GRANT-less `NetDial` can still mint objects it can hand on, and revoking its capability leaves
+  them alive.**
 
-So, whatever the dial capability was:
-- **A socket can always be handed on.**
-  - `SYS_GRANT` (9431) and `SYS_TRY_GRANT` (7014) check only that the source has `GRANT`, and a socket always has it.
-    So does the common install, `complete_grant` (`process.rs` 4248).
-  - Spawn inheritance (2191) accepts any non-file handle with `GRANT`.
-  - So a holder of a GRANT-less, narrow dial capability (N2's broker, or Arthur with a shell-granted scope) can still
-    give a connected socket to any process that will receive it.
-- **A socket outlives the revoke of its capability.** A revoke walks the derivation graph from the revoked capability
-  (`revoke_handle`, `process.rs` 3824-3900). A socket installed with no parent isn't in that graph, so the revoke
-  leaves it connected. When the shell revokes an Arthur network grant (`neo-shell/src/main.rs` 639, 822), Arthur's open
-  connections stay open.
+**Chad's concrete escape (776 §1).**
+1. The fetch broker derives a GRANT-less copy of the root with the generic `sys_derive`
+   (`userland/fetch-broker/src/main.rs` 112-141). That copy keeps the root's wildcard host and port
+   (`process.rs` 1341).
+2. That copy passes the listen check, which wants `USE`, `DIAL` and the root pattern, not `GRANT` (5963).
+3. A compromised broker listens, accepts a full-rights socket, and grants it on.
+4. The launcher's revoke of the broker's capability reaches neither the listener nor the accepted socket.
 
-## 2. The rule
+## 2. The rules
 
-**A socket made by `SYS_NET_DIAL` is a derived child of the exact `NetDial` capability that authorised it. It carries
-`GRANT` only if that capability does.**
+Under the kernel feature `net-socket-lineage` (r1 called it `net-dial-socket-lineage`; renamed because it now covers
+listeners too):
 
-- **Parent.** The dial capability's cap id: the one the syscall checked, snapshotted with its rights before the
-  network work.
-- **Rights.** `full_tcp_socket_rights()`, with `GRANT` removed unless the dial capability's rights have `GRANT`.
-  - This is not an intersection of TCP rights with `NetDial` rights (772): the semantic bits are the socket's own.
-    Only the `GRANT` meta right follows the dial capability.
-  - It lives in one host-testable function, `net_dial_cap_logic::dialled_socket_rights(dial: CapRights) -> CapRights`.
-- **Consequences:**
-  - From a GRANT-less dial capability, all three transfer paths refuse the socket by the rights rule they already
-    apply:
-    - `SYS_GRANT`, at 9431 and again in `complete_grant`;
-    - `SYS_TRY_GRANT`, at 7014 and again in `complete_grant`;
-    - spawn inheritance, at 2191.
+**R1. A dialled socket is a derived child of the exact `NetDial` that authorised the dial.**
+- That is the capability whose handle the syscall checked. For the broker it is the per-request leaf
+  (`fetch-broker/src/main.rs` 188-207), not the stored scope (776 §4).
+- Its rights are `full_tcp_socket_rights()` with `GRANT` removed unless that `NetDial` has `GRANT`.
+- Only the delegation right follows the capability. The socket's other rights are its own, and aren't intersected
+  with `NetDial`'s different semantic namespace (776 §1 confirms).
 
-    `sys_derive` can't add a right back.
-  - A revoke of the dial capability, or of any ancestor of it, reaches the socket:
-    - the walk removes the handle;
-    - `Detached` releases it after `CAP_GRAPH`;
-    - the last network handle leaving closes the connection (`release_net`, `process.rs` 2224-2246).
+**R2. A listener is a derived child of the `NetDial` that authorised the listen, with the same `GRANT` rule.**
 
-    A later use of the handle fails with `EBADF`. Bytes already sent stay sent: a revoke stops further I/O, it doesn't
-    recall any.
-  - A holder whose dial capability carries `GRANT` gets the same sockets as today, except that a revoke of that
-    capability now closes them. Today those holders are `init` and the shell, and their test fixtures.
+**R3. An accepted socket is a child of its listener, as today, and keeps `GRANT` only if the listener has it.**
 
-## 3. The race with a revoke during the dial (772)
+**R4. Listening needs a new `NetDial` semantic right, `LISTEN`, besides the root pattern.**
+- The root is minted with `DIAL|LISTEN` (`|NON_PUBLIC` with `net-dial-public-only`).
+- A capability derived without `LISTEN` can't listen, whatever its scope. The broker's request root and leaves are
+  derived without it.
+- This answers the PM's item 4 by splitting `LISTEN` from `DIAL`. It doesn't narrow the port: a broker needs any
+  HTTPS port.
+- Arthur's grants are concrete host:port scopes. They already fail the root-pattern check, and they also lack
+  `LISTEN`.
 
-The dial does DNS and TCP with no lock held: it snapshots the handle under the handle lock and drops it (6185-6187,
-CP-1). A revoke can therefore land between the check and the install. K1 must not reopen that window:
-- **The snapshot takes the cap id with the rights** (today it takes host, port and rights). After the network work,
-  the syscall never looks the numeric slot up again: the slot may by then hold another handle.
-- **The install names that cap id as the parent,** through the existing `install_cap` → `install_minted_locked`
-  (`process.rs` 3584-3675). That re-checks, under `CAP_GRAPH`, that the parent is still live (CP-87), and refuses with
-  `ParentGone` otherwise.
-- **On `ParentGone`**, the syscall closes the new connection the way `accept`'s failed install does
-  (`tcp::close_connection`, 6036): it marks the connection closed and takes it out of the table. Today's
-  `remove_connection` only does the second. It returns `EACCES`: the authority was revoked. The refused handle is dropped after `CAP_GRAPH`, which
-  `install_cap` already does (CP-91).
-- **`CAP_GRAPH` is never held across networking.** The dial already takes it today, inside `install_cap` with
-  `None`, so K1 adds no lock and no new lock order. It adds only the parent check.
+**Why both R2/R3 and R4 (776 §1: "decide and say which").** R4 removes the broker's ability to listen at all. R2/R3
+make any listener that a `LISTEN` holder makes non-delegable by default, and revocable with its capability. R4 alone
+would leave the fixtures' and the shell's listeners as independent roots. R2/R3 alone would leave a compromised broker
+able to listen, even though what it accepted couldn't leave. Together the rule is the same for every network object:
+it belongs to the capability that made it.
 
-## 4. What K1 doesn't cover (stated, not hidden)
+**The consequences, for a holder without `GRANT`:**
+- `SYS_GRANT` (9431), `SYS_TRY_GRANT` (7014) and spawn inheritance (2191) refuse each such object on the rights rule
+  they already apply. `complete_grant` re-checks (`process.rs` 4248).
+- `sys_derive` can't add `GRANT` back (`process.rs` 3735).
+- A revoke of the `NetDial`, or of any ancestor, removes every dialled socket, listener and accepted socket below it
+  under `CAP_GRAPH`, and releases them after the lock (§3a says what that does to I/O already in flight).
+- Holders with `GRANT` (`init`, the shell, the fixtures) get the same rights as today. Their objects' ancestry
+  changes: a revoke of their capability now reaches them (776 §4).
 
-- **Listeners and accepted sockets.**
-  - `SYS_NET_LISTEN_TCP` mints a full-rights listener with no parent (5978-6011).
-  - `accept` makes each accepted socket a child of its listener (6014-6040), with full rights.
-  - Only root-pattern holders can listen (5957-5976). Today those are `init`, the shell, and the test fixtures.
-  - The same rule could apply there: a listener as a child of its `NetDial`, carrying `GRANT` only if that capability
-    does. Accepted sockets would then follow their listener's `GRANT`.
+**The current holders, including the broker's derived copy (776 §1):**
 
-  I recommend that as **K1b**, a follow-up. It isn't needed by N2, whose broker can't listen. It touches every fixture
-  that listens, so it should be reviewed on its own.
-- **The ambient legacy syscalls** on kernels without `net-dial-cap`, image A's included. Out of scope; recorded for
-  N3.
-- **Automatic revoke when a process dies.** That is K2.
-- **Undoing I/O already done.**
+| Holder | Capability | `GRANT` | Scope | Listen after K1 |
+|---|---|---|---|---|
+| `init` | root | yes | `*:0` | yes (`LISTEN`) |
+| `shell` | root, inherited | yes | `*:0` | yes |
+| `arthur` | shell-derived concrete scopes, granted | no | host:port | no (scope and right) |
+| `fetch-broker` request root | `sys_derive` of the root | no | `*:0` | **no (no `LISTEN`)**. Today: yes |
+| `fetch-broker` per-request leaf | `net_dial_cap_derive` of the request root | no | host:port | no |
+| `worker` fixtures | root, inherited | yes | `*:0` | yes (test-only) |
+
+## 3. The install, and every refusal (776 §2 PASS; §3 correction)
+
+- **The snapshot.** The syscall takes `(cap_id, rights, host, port)` from one `handles.get` (6185-6187). After the
+  network work it installs against that cap id, never the numeric slot. Chad walked every ordering of dial, revoke,
+  close and slot reuse and found none that installs under the wrong capability.
+- **Every refusal disposes of the connection (776 §2).** `ParentGone`, `RecipientGone` and `Quota` all do. The syscall
+  keeps a socket `Arc`, as `accept` does (6028), and closes it after `CAP_GRAPH` is released.
+  - Only `ParentGone` returns `EACCES`; the others keep today's errnos.
+  - A refused handle was never installed, so it never counted as a network handle, and dropping it is not
+    `release_net`. The explicit close is required.
+- **How it closes.** A refused dial's connection, and every socket a revoke removes, is closed with
+  `reset_and_close` (`net/tcp.rs` 699), which sends the peer a RST, not with `close_connection`, which tells the peer
+  nothing (776 §2 correction). So a revoke ends the connection at both ends.
+  - An explicit `SYS_SOCKET_CLOSE` keeps today's behaviour.
+  - `Detached` learns which removals came from a revoke: `revoke_handle` marks them.
+- **Listen** gets the same install: snapshot, parent check, and every refusal disposed of (the listener is removed
+  from `LISTENERS`).
+- **`CAP_GRAPH` is never held across networking.**
+
+## 3a. What a revoke does to I/O already in flight (776 §3)
+
+r1 said "a revoke stops further I/O". That isn't true of an operation that already holds the socket on another CPU
+(776 §3). r2's contract, made true by one change in `net/tcp.rs`:
+
+**The linearization point is the socket's own lock (`inner`).** The close, from an explicit close or from a revoke's
+release, takes `inner` and sets `Closed`. It also:
+- empties `rx_queue`;
+- drops the unacknowledged data;
+- drops the kernel TLS state (`inner.tls`, set by `SYS_NET_TCP_ENABLE_TLS`).
+
+Each of these is dropped after `inner` is released, so no `Drop` runs under it (CP-111).
+
+**Then:**
+- **A read** checks `state == Closed` under `inner` before it copies anything (`recv_stream_with`, 507-528, gains the
+  check). A read that takes `inner` after the close returns `ENOTCONN` and copies nothing, even if bytes were queued.
+  A read that took `inner` before the close completes with the bytes it copied: it linearizes before the revoke.
+- **A write** already checks `Established` under `inner` while it prepares its segment (`send_stream`, 436-482).
+  - A write that prepares after the close returns `ENOTCONN`.
+  - A write that prepared before the close may still queue its segment after it: it linearizes before the revoke. The
+    close's RST follows that segment, since both go through the same egress queue, so the peer sees the data and then
+    the reset.
+- **A blocked reader** (the bounded yield loop, `syscall.rs` 6521-6535) re-checks on each pass. It ends with `ENOTCONN`
+  at its next pass after the close, not `EAGAIN` after its 1024 passes.
+- **Once a revoke's release has run,** no further byte is copied out or queued in.
+- **What isn't promised:** that bytes already queued for sending, or a segment prepared before the close, are
+  recalled.
+- **The `Arc` held by an in-flight syscall** keeps the object alive until that syscall returns. That is memory
+  lifetime, not authority: Chad found no use-after-free (776 §3).
+
+**The send errno (776 §5.1).** Today `sys_socket_send_impl` discards `tcp_socket_lookup`'s `EBADF` and returns
+`ENOSYS` on a `net-dial-cap` kernel (6431-6452). K1 returns the lookup's error (`EBADF` for a revoked handle) when the
+handle isn't a TCP socket and there is no datagram path.
+
+## 4. Out of scope
+
+- The ambient syscalls on kernels without `net-dial-cap` (image A's case): that's the PM's separate item,
+  `backup/image-a-net-dial-cap`.
+- Revoke when a process dies (K2).
+- The holder rule (the PM's K0, its own THINK).
+- Recalling I/O that linearized before a revoke (§3a).
 
 ## 5. Kill-switch
 
-- **Feature `net-dial-socket-lineage`** (implies `net-dial-cap`). Off means `install_cap(.., None)` with full rights
-  and today's `remove_connection` path, bit for bit as source behaviour. The function `dialled_socket_rights` isn't
-  called.
-- **Host test:** `dialled_socket_rights` returns full TCP rights exactly when the dial capability has `GRANT`, and the
-  same minus `GRANT` otherwise, for every combination of the dial capability's meta bits.
-- **Scenario control:** the same legs with the feature off show the transfers succeeding and the socket surviving the
-  revoke (§6). The control is what proves the scenario can fail.
+- **Feature `net-socket-lineage`** (implies `net-dial-cap`). Off means:
+  - dial, listen and accept install as today: full rights, no parent for dials and listeners;
+  - the root has no `LISTEN` bit, and listen doesn't check for it;
+  - refusals use `remove_connection`;
+  - close, read and send are as today.
 
-## 6. The scenario: `net_socket_lineage`
+  Bit for bit as source behaviour: every change is under the feature.
+- **Host tests** (`net_dial_cap_logic`, shared with the fetch broker, so no kernel types):
+  - `network_object_meta(full, authoriser_meta, grant)` is checked against the complete expected value for all 16
+    authoriser meta combinations, not only the `GRANT` bit (776 §1);
+  - the listen decision checks the root pattern and the `LISTEN` bit, both required.
 
-(Revised at build time: the kernel's close marks a connection closed without sending a FIN, so a peer can't see a
-close. Each leg is checked from the dialling side instead, and the harness checks the TCP tables at the end.)
+## 6. The scenarios: `net_socket_lineage` and `net_socket_lineage_off` (776 §5)
 
-**Setup.**
-- **Kernel feature** `neo-test-net-socket-lineage` = `neo-test` + `net-dial-socket-lineage` + `ipc-try-send`.
-  - `ipc-try-send` is needed by T3 (`SYS_TRY_GRANT`) and by the peer's `SYS_TRY_RECV`.
-  - DNS for `phase4.test` (loopback) is injected by the existing phase-4 block, which now names this scenario's two
-    features.
-- **Control feature** `neo-test-net-socket-lineage-off` = the same without `net-dial-socket-lineage`.
-- **The driver** is neo-init's `socket_lineage_tests`, under userland feature `net-socket-lineage-test`.
-  `net-socket-lineage-control` expects K1 off.
-- **The helpers** are one neo-worker role, `socket-lineage-peer`, told apart by handle 1:
-  - **with init's root `NetDial`,** it is the TCP peer. It listens on 4433 and on the seam port 4436, and holds
-    every connection it accepts until init says `done`;
-  - **without one,** it is the receiver, parked in `SYS_RECV_GRANT` for the grant legs.
-- **The dialling side is init itself.** It derives `x` (scoped to `phase4.test:4433`, with `GRANT`) and `y`, a
-  GRANT-less child of `x`: the shape of the broker's request root and of Arthur's grants.
+**Both kernels have `net-dial-cap` and `ipc-try-send`; only `net-socket-lineage` differs** (776 §5: the control must
+keep authorisation enforcement on). The test seams compile under both scenario features, so the control runs the same
+interleavings.
 
-**Legs.** Init prints one line with every leg's result, and xtask requires it exactly.
-- With K1: `rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed ancestor_revoke=closed
-  mid_dial=parent_gone`.
-- In the control: `rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open ancestor_revoke=open
-  mid_dial=installed`.
+**The pieces:**
+- **The driver** is neo-init's `socket_lineage_tests`. The off control is built with `net-socket-lineage-control`,
+  which flips the expected line.
+- **The peer** is one neo-worker role. It listens on two ports, sends one byte on each connection it accepts (so a
+  read has data to find), and holds every connection.
+  - Per connection, it records whether a RST or EOF arrived, within a bounded wait.
+  - When neo-init asks `closed? <port> <n>`, it answers `rst`, `open` or `none`.
+- **The receiver,** parked in `SYS_RECV_GRANT`, reports what it got.
+- **The harness** compares the TCP listener and connection counts before and after (`tcp::listener_count`,
+  `connection_count`), as `socket_teardown` does (776 §5.2).
 
-| Leg | What | K1 on | Control (K1 off) |
+**Legs.** "x" is a scoped capability with `GRANT`, and "y" a GRANT-less child of x.
+
+| Leg | What | On | Off |
 |---|---|---|---|
-| T1. Rights | Dial with `y`; `sys_handle_info` on the socket | no `GRANT` | `GRANT` |
-| T2. `SYS_GRANT` | Offer the socket to the receiver | `EPERM` | `ok`: the receiver holds a copy |
-| T3. `SYS_TRY_GRANT` | The same, retried while `EAGAIN` (the receiver not yet parked) | `EPERM` | `ok` |
-| T4. Spawn inheritance | Spawn `worker` with `[socket]` | `EPERM` | `ok` |
-| T5. GRANT-bearing holder | Dial with init's root | `GRANT` (unchanged) | `GRANT` |
-| T6. Revoke cascade | Revoke `y`, then read the socket at once | `EBADF` (`closed`) | not `EBADF` (`open`) |
-| T7. Revoke during the dial | Dial the seam port with `y3`. The seam revokes `y3` between the network work and the install | `EACCES` (`parent_gone`), plus the kernel's `net_dial lineage parent_gone` line | `ok` (`installed`); xtask requires that no `net_dial lineage` line appears |
-| T8. Revoke through an ancestor | Dial with `y2` (a child of `x`), then revoke `x` | As T6 | As T6's control |
+| T1 rights | Dial with y; `handle_info` gives meta and semantic | meta `USE\|DERIVE\|REVOKE`, semantic `READ\|WRITE\|CLOSE` | meta includes `GRANT` |
+| T2 `SYS_GRANT` | The receiver is proved parked first (it says `parked` and then blocks), then the offer is made | `EPERM`, and the receiver's `recv_grant` fails | `ok`, and the receiver got a socket |
+| T3 `SYS_TRY_GRANT` | The receiver re-parks and says so before the offer | `EPERM` | `ok` |
+| T4 spawn | Spawn a worker with `[socket]`; the child reports receipt, closes its copy, and exits | `EPERM` | `ok`, and the child reports a socket |
+| T5 root | Dial with init's root | `GRANT` kept | the same |
+| T6 revoke | Revoke y; then read, send, and ask the peer | read and send `EBADF`, peer `rst` | the read returns the staged byte, the peer `open` |
+| T7 revoke at install | A seam parks the dial after its network work. The leg revokes y3, releases the seam, and requires the seam's `reached` line (it fails on timeout) | `EACCES`, kernel `parent_gone`, peer `rst` | `installed`: the dial returns a socket, which survives |
+| T7b slot reuse (CP-12) | As T7, but before releasing, the leg derives a new live capability that takes y3's old slot | `EACCES`: the install refuses against y3's id and doesn't attach to the new one | `installed` as a root |
+| T8 ancestor | A fresh tree: x2, y2, then a dial with y2; revoke x2 | as T6 | as T6's control |
+| T9 close then ancestor (CP-88) | Dial with a child z of x3; close z (the socket re-parents to x3); revoke x3 | the socket is gone (`EBADF`), peer `rst` | survives |
+| T10 listen | Listen with the broker-shaped GRANT-less root copy, then with init's root | the copy: `EACCES` (no `LISTEN`); the root: ok, the listener without `GRANT` if the root's GRANT-less child listened | the copy: ok |
+| T11 accept lineage | A `LISTEN`-holding child L of x4 listens; the peer dials in; accept; revoke x4 | the listener and the accepted socket are gone (`EBADF`) | both survive |
+| T12 two-CPU read (776 §3) | The peer queues a byte. A reader thread on CPU 1 is parked by a seam after its socket lookup, before `inner`. Init on CPU 0 revokes, and the leg confirms the release ran. Then the reader resumes | `ENOTCONN`, zero bytes copied | the byte is copied |
+| T13 two-CPU write | A writer thread on CPU 1 is parked by a seam between preparing its segment and queuing it. Init revokes and the release runs. The writer resumes, and the peer reports what arrived | the segment, then `rst`, in that order | the segment, and no `rst` |
+| T14 two-CPU write, before prepare | The same seam, placed before the prepare | `ENOTCONN`, and nothing arrives | the segment arrives |
 
-**The harness** records the TCP listener and connection counts before init runs and after it exits, as
-`socket_teardown` does. It fails the run unless they match. That covers T6 and T8 removing sockets, T7's refused
-install, and the peer's held connections draining when it exits.
+**The seams** follow `cap_graph_race`:
+- a flag armed by the leg, through a test-only syscall argument under `neo-test-net-socket-lineage*`;
+- a `reached` flag the kernel logs;
+- a bounded spin, which fails the run on timeout instead of escaping silently;
+- a release the leg triggers.
 
-**T7's seam** is deterministic, not timed:
-- in the dial, under `neo-test-net-socket-lineage` only, a dial to port 4436 revokes its own dial capability
-  (`revoke_handle` on `cap_h`) after the network work and before the install;
-- the install's parent check then refuses, as it would after any revoke that won the race.
+The two-CPU legs run the reader or writer as a thread of init's, placed on CPU 1 with the existing
+`thread_create_for_current_on_cpu` (`process.rs` 5326, as `threads_tls` places its threads), while init's main
+thread revokes on CPU 0. The seams don't exist outside the scenario features, and `product_features_tests` keeps
+`neo-test*` out of product kernels.
 
-The cross-CPU form of that race (a revoke from another process at the same moment) is the existing `cap_graph_revoke`
-scenario's concern. It covers every install that names a parent.
+**Mutations each leg catches (776 §5.5):**
+- **rights stripped, no parent link** → T6/T8 (the socket survives);
+- **the parent re-read from the slot** → T7b;
+- **no close check in read** → T12;
+- **no `LISTEN` check** → T10;
+- **listener lineage missing** → T11.
 
-**Required lines are exact strings.** A K1 left off under the on-feature fails at T1.
+**Kernel TLS (776 §5.5).** The claim that the kernel's TLS state is freed is covered by T6 run once more after
+`SYS_NET_TCP_ENABLE_TLS` on the dialled socket, with key material from a fixed test vector. The fixture's user-space
+TLS alone doesn't set `inner.tls`.
 
-## 7. Other users of dialled sockets, checked
+**Required lines.**
+- The driver prints one line with every leg's result, and xtask requires it exactly. The control requires its own
+  line.
+- The on-scenario also requires the kernel's `parent_gone` and seam lines.
+- The control requires the seam lines and no `parent_gone`.
 
-- **The fetch broker** (`userland/fetch-broker`). `Conn::close` (240-244) already orders TLS drop, socket close, then
-  scope revoke (772 confirms it). The revoke closes nothing that is still in use. Its N1 scenarios (`fetch_broker`,
-  `fetch_page_smoke`) must pass with K1 on, in K1's own gate.
-- **Arthur** (`neo-arthur/src/main.rs` 5047-5057). It dials with a shell-granted, GRANT-less scope, and never passes
-  sockets on. Behaviour change: when the shell revokes the grant, Arthur's open connection now closes. That is the
-  point of the rule. The `arthur-grants` scenarios run in K1's gate.
-- **Init's and the shell's own dials, and the fixtures.** They have `GRANT`, so their sockets are unchanged.
-  `socket_teardown` (`test_harness.rs` 4619-4654: exit, kill and revoke of the socket itself) must still pass.
-- **`SYS_NET_TCP_ENABLE_TLS`** on a socket that a revoke then closes: the kernel's TLS state goes with the connection.
-  The fetch broker's scenarios cover a TLS socket whose scope is revoked. They run with K1 in its gate, though the
-  broker closes its socket before the revoke.
+## 7. Other users
 
-## 8. Concurrency (pitfall bank, `docs/concurrency-pitfalls.md`)
+- **The fetch broker:**
+  - `Conn::close` drops TLS, closes the socket, then revokes its scope (240-244), so nothing it still uses is revoked;
+  - its request root is now derived without `LISTEN`, a one-line change in `request_root`;
+  - its scenarios (`fetch_broker`, `fetch_page_smoke`) run in K1's gate.
+- **Arthur:** a shell revoke now ends its open connection, with a RST. That is intended. The `arthur-grants`
+  scenarios run in the gate.
+- **Init, the shell and the fixtures:** the same rights, and they keep listening. Their objects are now revocable
+  through their capability. `phase4_https_fetch` closes before it revokes (`neo-init/src/main.rs` 8831-8836), so it is
+  unaffected. `socket_teardown` stays, and runs in the gate.
+
+## 8. Concurrency (pitfall bank, `docs/concurrency-pitfalls.md`) (776 §6)
 
 | Class | K1 | Discriminator |
 |---|---|---|
-| CP-87, revoke walk vs concurrent install | **Touches it:** the dial's install now names a parent that a concurrent revoke can remove | The existing `install_minted_locked` parent re-check under `CAP_GRAPH`. T7 makes the interleaving deterministic, and `cap_graph_revoke`'s legs still pass |
-| CP-91, a last `Arc` dropped under a global IF-off lock | **Touches it:** a refused socket handle, and sockets removed by a revoke, are dropped. The last drop closes the connection, which takes the TCP table locks | `install_cap` and `revoke_handle` already drop after `CAP_GRAPH`. `release_net` asserts `!cap_graph_held_here()` under `neo-test`, and T6 and T7 run with it |
-| CP-1, a new nested lock order | **Guards it:** no new lock. The dial already takes `CAP_GRAPH` in `install_cap(None)`, after dropping the handle lock | Review of the diff: no lock taken between the snapshot and the install |
-| CP-53, the holder dies | Leave N-A: a dying holder's sockets drain with its table, as today | `socket_teardown` |
+| CP-87, revoke walk vs concurrent install | Touches it: dial and listen install naming a parent | T7, T7b; `cap_graph_revoke`'s legs unchanged |
+| CP-12, slot reuse (ABA) | Touches it: the snapshot is by cap id, never by slot | T7b |
+| CP-88, laundering by close or exit | Touches it: a socket below a closed capability must re-parent, not escape | T9; `cap_graph_revoke`'s close, exit and kill legs |
+| CP-1, lock order | Guards it. The dial snapshot takes only the handle lock. The install takes `CAP_GRAPH` → handles. The release takes `inner`, then `CONNECTIONS`, `LISTENERS` and the egress queue, each after `CAP_GRAPH`. The existing grant order, `Channel.state` → `CAP_GRAPH`, is unchanged, and nothing takes `CAP_GRAPH` under a TCP lock | Review against this list; `release_net`'s `!cap_graph_held_here()` assertion (2236) |
+| CP-111, a last reference dropped under a global lock | Touches it: the close drops queues and TLS state | Dropped after `inner` and after `CAP_GRAPH`; the same assertion |
+| CP-92, the `Detached` release pattern | Touches it: revoke-marked removals release after the lock | T6, T8 and the table check |
+| CP-91, pinned process `Arc`s and shootdowns | Leave N-A, keeping the existing guard: K1 adds no process `Arc` drop | — |
+| A refused handle is not a network-count release | Touches it | §3's explicit close; the T7 table check |
+| An in-flight operation's `Arc` vs a closed object | Touches it | T12, T13, T14 |
+| CP-53, one-shot authority | Leave N-A: K1 adds no one-shot object | — |
+| CP-14/CP-30, park and wake | Leave N-A: the read stays a bounded yield loop. Map again if a park is ever introduced | — |
 
-## 9. I-14, fault containment
+## 9. I-14, gate, review
 
-K1 is a connectivity-path change, so the three vectors:
-- **(a) Lock isolation.** The dial path takes:
-  - the caller's handle lock, for the snapshot only;
-  - the TCP connection table, as today;
-  - `CAP_GRAPH` and the recipient's handle lock, in `install_cap`, as today.
+- **I-14.** No driver and no DMA. The locks are those in §8, none of them a governance lock. Every new loop is a
+  bounded test seam.
+- **Gate:** `full-alone` (`syscall.rs`, `process.rs`, `net/tcp.rs`, `ci.yml`'s clippy sets).
+- **Review:**
+  - a design re-read (relay 776's follow-up);
+  - then a code review: contained kernel code, so GPT-6-Luna, high;
+  - and Muse, because it is Claude-authored security code.
+- **Prior art:** none borrowed. Our own `accept` lineage, generalised.
 
-  Release takes the TCP locks after `CAP_GRAPH`. None of these is an AI-governance lock (`INFLIGHT`, `RECENCY`,
-  `ARENA`, the reservation, `TABLE`). The PR body carries the grep over the changed functions.
-- **(b) Liveness.** No new loop and no new wait. T7's seam spin is bounded and test-only.
-- **(c) Memory.** No DMA change.
+## 10. Steps
 
-## 10. Prior art (the rule is in our own capability model, not a new feature)
-
-Nothing is borrowed. The principle, that an object made with a capability belongs to that capability's derivation
-tree so that revoking the capability reaches it, is the one seL4's capability derivation tree applies to objects
-retyped from untyped memory, and the one our own `accept` already applies to sockets under a listener (6014-6040). No
-code or text is taken from any project, so there is no license table.
-
-## 11. Gate and review
-
-- **Gate:** `full-alone`. `kernel/src/arch/x86_64/syscall.rs` is a core path, and the build adds K1's feature to
-  `ci.yml`'s feature-gated clippy (the `misc` set). Its PR run is the full tier, and its merge evidence is its
-  batch-of-one run.
-- **Cross-family review:** contained kernel code (one subsystem, no SMP-core rework, no new syscall), so GPT-6-Luna,
-  high. It is Claude-authored security code, so a Muse read applies too. The checklist includes the prior-art item
-  (this §8 table) and the weakening item.
-- **Kill-switch:** §5. **Invariants:** no new invariant. It strengthens C2's containment (OT-61).
-
-## 12. Steps
-
-1. The PM reads this note (or routes it for a read).
-2. The build, branch-only while landing mode lasts:
-   - `dialled_socket_rights` and its host test;
-   - the dial change behind `net-dial-socket-lineage`;
-   - the T7 seam;
-   - the scenario and its control;
-   - the N1 and Arthur scenarios in the same gate.
-3. K1b (listeners), if the PM wants it, after K1.
+1. The re-read of this revision.
+2. The code, rebuilt from this note on this branch, after the re-read passes.
+3. It lands before the holder rule (K0), which assumes it.
