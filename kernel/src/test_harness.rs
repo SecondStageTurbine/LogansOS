@@ -38321,6 +38321,21 @@ fn run_machine_report() -> ! {
     } else if !has_avx2 {
         fail("reason=machine_report_no_avx2_on_cpu_max");
     }
+    // Relay 792 F3: CPU 1 reading as not ready (quiescing for a shootdown)
+    // leaves the CPU count but not the features: it still vetoes what it
+    // lacks. With the hetero feature, AVX2 must stay out.
+    let (cores_q, features_q) = crate::machine_report::cpus_up_without_for_test(1);
+    if features_q != r.features || cores_q + 1 != r.cores_online {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=machine_report_quiesced_cpu_dropped features={:#x} quiesced_features={:#x} cores={} quiesced_cores={}",
+            SCENARIO,
+            r.features,
+            features_q,
+            r.cores_online,
+            cores_q
+        );
+        debug_exit(EXIT_FAILURE);
+    }
     if r.bandwidth_mbps != 0 || r.usable_gpu_bytes != 0 {
         fail("reason=machine_report_unmeasured_not_zero");
     }

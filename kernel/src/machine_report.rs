@@ -6,13 +6,19 @@
 use crate::arch::x86_64::per_cpu::{MAX_CPUS, current_cpu_id, tlb_shootdown_ready};
 use crate::machine_report_logic::{CpuidRegs, MachineReport, usable_features};
 use core::arch::x86_64::{__cpuid, __cpuid_count};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Each CPU's usable features, read on that CPU by [`record_this_cpu`] before
 /// it first marks itself ready (relay 778 F3). Nothing assumes the cores
 /// agree: a hybrid part could, in principle, give a feature to some cores and
 /// not others, and a feature one core lacks isn't one the machine has.
 static CPU_FEATURES: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+/// Set once by [`record_this_cpu`], after its features, and never cleared
+/// (relay 792 F3). Feature membership follows this, not the shootdown ready
+/// bit: quiescing for a shootdown isn't leaving the machine, and a CPU that
+/// resumes mid-call must still veto the features it lacks.
+static CPU_ADMITTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 /// Record this CPU's usable features. Called on each CPU, once, just before
 /// its first `mark_tlb_shootdown_ready()` (the BSP's preemption-ready point
@@ -30,6 +36,7 @@ pub fn record_this_cpu(cpu: u32) {
             f
         };
         CPU_FEATURES[cpu as usize].store(f, Ordering::Relaxed);
+        CPU_ADMITTED[cpu as usize].store(true, Ordering::Release);
     }
 }
 
@@ -89,33 +96,44 @@ fn free_bytes() -> u64 {
     crate::mm::with_frame_alloc(|fa| fa.free_pages_counted()).saturating_mul(4096)
 }
 
-/// The CPUs that came up, and the features every one of them has, read once
-/// now. A CPU is up if it is this CPU, or a reported CPU whose
-/// `tlb_shootdown_ready` bit reads true (it finished scheduler init and is
-/// entering its poll loop). An AP that bring-up rejected never sets the bit,
-/// so it isn't counted, unlike Limine's reported count. The bit can lag
-/// bring-up and shootdown quiesce withdraws it for a while, so this is a
-/// snapshot (the lesson of OT-128 C0's relay 749), never more than reported.
+/// The CPUs up now, and the features every admitted CPU has, in one pass.
 ///
-/// The features are the intersection of the caller's own, read now, and the
-/// recorded features of every CPU found up (relay 778 F3). A CPU that is up
-/// recorded its features before it first set its bit, so the `Acquire` read
-/// of the bit makes them visible. If the thread migrates mid-call, both CPUs
-/// are still in the intersection (each is up, or is the one read now).
-fn cpus_up() -> (u32, u32) {
+/// **CPUs up** (a snapshot): this CPU, and every reported CPU whose
+/// `tlb_shootdown_ready` bit reads true. An AP that bring-up rejected never
+/// sets the bit. The bit lags bring-up and quiesce withdraws it for a while,
+/// so the count is at least 1 and never more than reported.
+///
+/// **Features** (relay 778 F3, relay 792): the intersection of the caller's
+/// own, read now, and the recorded features of every CPU that was ever
+/// admitted ([`CPU_ADMITTED`], set once, never cleared), whether or not it is
+/// ready this instant. A CPU quiescing for a shootdown still vetoes what it
+/// lacks, so it can't resume into a mask that promises it a feature. The
+/// `Acquire` load of the flag makes its recorded features visible.
+fn cpus_up_with(ready: impl Fn(u32) -> bool) -> (u32, u32) {
     let reported = crate::arch::x86_64::smp::reported_cpu_count().min(MAX_CPUS) as u32;
     let mut features = usable_features(&cpuid_regs());
     let me = current_cpu_id();
     let mut up = 0;
     for c in 0..reported {
-        if tlb_shootdown_ready(c) {
-            up += 1;
+        if CPU_ADMITTED[c as usize].load(Ordering::Acquire) {
             features &= CPU_FEATURES[c as usize].load(Ordering::Relaxed);
-        } else if c == me {
+        }
+        if c == me || ready(c) {
             up += 1;
         }
     }
     (up, features)
+}
+
+fn cpus_up() -> (u32, u32) {
+    cpus_up_with(tlb_shootdown_ready)
+}
+
+/// Test only (relay 792 F3): the same pass with a CPU forced to read as not
+/// ready, as if it were quiescing for a shootdown.
+#[cfg(feature = "neo-test-machine-report")]
+pub fn cpus_up_without_for_test(cpu: u32) -> (u32, u32) {
+    cpus_up_with(|c| c != cpu && tlb_shootdown_ready(c))
 }
 
 /// Measure now.

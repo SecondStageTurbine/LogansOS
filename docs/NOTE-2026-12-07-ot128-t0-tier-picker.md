@@ -81,7 +81,11 @@ fields come from:
     itself ready (`machine_report::record_this_cpu`, called at the BSP's preemption-ready point and in
     `run_ap_bootstrap`). The ready bit's `AcqRel` swap publishes that store.
   - **The record is the intersection** of the caller's features, read during the call, and the recorded features of
-    every CPU found up. A feature one core lacks isn't one the machine has, so a thread can't migrate onto a core that
+    every CPU ever admitted (relay 792): a flag set once, after its features, and never cleared. Membership doesn't
+    follow the shootdown ready bit, so a CPU quiescing for a shootdown still vetoes what it lacks and can't resume
+    into a mask that promises it a feature. The scenario forces CPU 1 to read as not ready: the CPU count drops by one
+    and the features don't change. With membership following the ready bit, the hetero run FAILs
+    `machine_report_quiesced_cpu_dropped` (features 0x0, quiesced 0x1). A feature one core lacks isn't one the machine has, so a thread can't migrate onto a core that
     lacks a feature the record promised.
   - **The discriminator:** `neo-test-machine-report-hetero` (test only) makes CPU 1 record no AVX2.
     - `machine_report` with it reports `features=0x0` on 4 CPUs, while the caller has AVX2.
