@@ -68,6 +68,9 @@ pub enum Error {
     TooOldToUpgrade,
     /// The policy epoch is below the installed one or the root's.
     PolicyEpoch,
+    /// The release's kernel was built against a root newer than the one the
+    /// manifest is verified under.
+    KernelRoot,
     /// The product or the platform is not this device's.
     WrongDevice,
     /// The manifest's expiry time has passed.
