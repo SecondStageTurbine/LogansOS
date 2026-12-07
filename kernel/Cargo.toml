@@ -1137,7 +1137,7 @@ neo-test-audio-hda-capture-scrub-kill = ["neo-test", "audio-hda", "vtd", "audio-
 # F3: with both consoles, console, progress-console, fill and scroll writes
 # while the indicator is on (before any capture, then during capture) must
 # leave every pixel of the strip intact.
-neo-test-audio-hda-capture-console = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "framebuffer-console", "fb-progress-console"]
+neo-test-audio-hda-capture-console = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "framebuffer-console", "fb-progress-console", "atrium-compositor-g1"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail

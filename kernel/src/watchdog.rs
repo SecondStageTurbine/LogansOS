@@ -507,6 +507,15 @@ fn paint(lines: &[&Line]) {
         return;
     }
     let top = height - block_h - 4;
+    // OT-126 R3 (Janus, relay 741): while the microphone indicator is on,
+    // its strip is the kernel's; this writer skips it like every fb
+    // primitive. `is_on` is a lock-free load (no lock is taken here).
+    #[cfg(feature = "audio-capture")]
+    let keep = if crate::drivers::audio::indicator::is_on() {
+        crate::drivers::audio::indicator_logic::strip(width, height)
+    } else {
+        None
+    };
     for (row, line) in lines.iter().enumerate() {
         let y0 = top + row * glyph_h;
         let columns = (width / glyph_w).min(line.len);
@@ -530,6 +539,12 @@ fn paint(lines: &[&Line]) {
                         let on = bits & (0x80 >> gx) != 0;
                         for sx in 0..scale {
                             let x = x0 + gx * scale + sx;
+                            #[cfg(feature = "audio-capture")]
+                            if keep.is_some_and(|(mx, my, mw, mh)| {
+                                x >= mx && x < mx + mw && y >= my && y < my + mh
+                            }) {
+                                continue;
+                            }
                             if x < width {
                                 unsafe {
                                     core::ptr::write_volatile(

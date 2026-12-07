@@ -661,6 +661,12 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 INDICATOR_REFUSALS.fetch_add(1, Ordering::Relaxed);
                 indicator::note(event::REFUSED);
                 serial_println!("audio-hda: capture refused: indicator not shown");
+                // Depak (relay 742, item 3): after an XRUN the stream may
+                // still hold staged samples. The indicator can't be shown,
+                // so they are discarded here, before it can go off: nothing
+                // is readable once it is off.
+                slot.queue.stop();
+                slot.staging.scrub();
                 hide_if_quiet();
                 return Err(CallError::NoDevice);
             }
@@ -669,6 +675,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
             if program(ctrl, cap.sd).is_err() {
                 if let Some(slot) = cap.slot.as_mut() {
                     slot.queue.fail();
+                    slot.staging.scrub();
                 }
                 hide_if_quiet();
                 return Err(CallError::NoDevice);

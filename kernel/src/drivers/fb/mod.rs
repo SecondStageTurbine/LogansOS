@@ -673,11 +673,23 @@ impl PresentTarget<'_> {
     /// Copy `src` (whole little-endian XRGB8888 pixels, `src.len() % 4 == 0`)
     /// to the row `dst_y`, starting at pixel `dst_x`. Clipped against the
     /// framebuffer bounds.
+    /// The microphone strip reads back as drawn on, read under the lock
+    /// this batch holds (the gate's look inside a present).
+    #[cfg(all(feature = "neo-test", feature = "audio-capture"))]
+    pub fn mic_strip_shows_on(&self) -> bool {
+        mic_strip_reads(self.s, true)
+    }
+
     pub fn copy_row_px(&self, dst_x: usize, dst_y: usize, src: &[u8]) {
         if dst_y >= self.s.height || dst_x >= self.s.width {
             return;
         }
         let px = (src.len() / 4).min(self.s.width - dst_x);
+        // OT-126 R3 (Janus, relay 741): while the microphone indicator is
+        // on, a client frame never lands on its strip, not even until the
+        // overlay after the batch redraws it.
+        #[cfg(feature = "audio-capture")]
+        let keep = mic_keep(self.s);
         // SAFETY: dst_y/dst_x bounds-checked above, `px` clipped to the row
         // remainder; the row pointer derives from Limine's valid base+pitch.
         // Source pixels are read as unaligned little-endian u32s (frame
@@ -686,6 +698,10 @@ impl PresentTarget<'_> {
             let row_ptr =
                 (self.s.base.as_ptr() as *mut u8).add(dst_y * self.s.pitch_bytes) as *mut u32;
             for i in 0..px {
+                #[cfg(feature = "audio-capture")]
+                if in_mic_keep(keep, dst_x + i, dst_y) {
+                    continue;
+                }
                 let v = u32::from_le_bytes([
                     src[i * 4],
                     src[i * 4 + 1],

@@ -431,6 +431,16 @@ fn no_capture_dma_before_the_indicator_and_no_indicator_off_before_stop() {
     // The stop path and the START failure paths hide only through the check.
     let stop = body(&capture, "fn stop_and_hide(");
     assert!(stop.find("hw_stop(ctrl, cap)").unwrap() < stop.find("hide_if_quiet()").unwrap());
+    // Depak relay 742, item 3: a refused START discards what an XRUN left
+    // staged before the indicator can go off.
+    let refused = locked
+        .find("capture refused: indicator not shown")
+        .expect("refusal");
+    let tail = &locked[refused..];
+    let stop = tail.find("slot.queue.stop();").expect("discard");
+    let scrub = tail.find("slot.staging.scrub();").expect("scrub");
+    assert!(stop < tail.find("hide_if_quiet()").unwrap());
+    assert!(scrub < tail.find("hide_if_quiet()").unwrap());
     let settle = body(&capture, "fn settle_indicator(");
     assert!(settle.contains("hide_if_quiet()"));
     assert!(!settle.contains("running"));
@@ -502,6 +512,12 @@ fn microphone_authority_stays_with_the_process_it_was_installed_in() {
     );
     let grant = body(&syscall, "fn sys_grant_impl(");
     assert!(grant.contains("if process::is_capture_authority(&source)"));
+    // Depak relay 742: the second grant syscall, and the install every grant
+    // goes through.
+    let try_grant = body(&syscall, "fn sys_try_grant_impl(");
+    assert!(try_grant.contains("if process::is_capture_authority(&source)"));
+    let install = body(&process, "pub fn complete_grant(");
+    assert!(install.contains("if is_capture_authority(&source)"));
 }
 
 #[test]
@@ -511,8 +527,8 @@ fn every_framebuffer_writer_keeps_the_microphone_strip() {
     // pointer is listed here; a new writer fails this test until it is
     // classed. The pixel primitives skip the strip; `draw_mic` is the strip
     // itself; `init` and `show_refusal` run at boot before any capture; the
-    // compositor's `copy_row_px` runs inside `with_present`, whose overlay
-    // redraws the strip after the copy.
+    // compositor's `copy_row_px` skips the strip too (Janus, relay 741: the
+    // overlay after the batch came too late).
     let fb = code(include_str!("../../../kernel/src/drivers/fb/mod.rs"));
     let keeps = [
         "fn fill(&self,",
@@ -521,13 +537,13 @@ fn every_framebuffer_writer_keeps_the_microphone_strip() {
         "pub fn fill_rect(",
         "fn scroll_up_pixels(",
         "pub fn blit_rgba(",
+        "pub fn copy_row_px(",
     ];
     let exempt = [
         "unsafe fn init(",
         "unsafe fn show_refusal(",
         "fn draw_mic(",
         "unsafe fn fill_row_keep(",
-        "pub fn copy_row_px(",
     ];
     let mut writers = Vec::new();
     let mut current = "";
@@ -569,6 +585,14 @@ fn every_framebuffer_writer_keeps_the_microphone_strip() {
             "{k}: an unclipped fill outside the capture-off build"
         );
     }
+    // The watchdog writes the framebuffer itself, outside `fb`: its one
+    // writer skips the strip as well.
+    let watchdog = code(include_str!("../../../kernel/src/watchdog.rs")) + "\n";
+    assert_eq!(watchdog.matches("write_volatile(").count(), 1);
+    let paint = body(&watchdog, "fn paint(");
+    let skip = paint.find("indicator::is_on()").expect("watchdog keep");
+    assert!(skip < paint.find("write_volatile(").unwrap());
+    assert!(paint.contains("x >= mx && x < mx + mw && y >= my && y < my + mh"));
     let keep = body(&fb, "fn mic_keep(");
     assert!(keep.contains("indicator::is_on()"));
     let present = body(&fb, "pub fn with_present<");

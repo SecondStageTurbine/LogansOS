@@ -4375,6 +4375,12 @@ pub fn complete_grant(
         if matches!(source, Handle::ArthurStore { .. }) {
             return Err(GrantInstallError::GrantorMissingGrant);
         }
+        // OT-126 rung 3 (Depak, relay 742): microphone authority likewise,
+        // whichever grant syscall offered it.
+        #[cfg(feature = "audio-capture")]
+        if is_capture_authority(&source) {
+            return Err(GrantInstallError::GrantorMissingGrant);
+        }
         let source_rights = source.rights();
         if !source_rights.has_meta(meta_rights::GRANT) {
             return Err(GrantInstallError::GrantorMissingGrant);

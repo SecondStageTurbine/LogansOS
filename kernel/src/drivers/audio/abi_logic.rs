@@ -566,8 +566,8 @@ impl<const N: usize> ByteRing<N> {
     }
 
     /// [`pop_into`](Self::pop_into), then erase the bytes taken from the
-    /// ring (volatile stores), so a sample handed to its reader is no longer
-    /// held here (Depak, check 4).
+    /// ring (a fill kept by `black_box`, as [`scrub`](Self::scrub)), so a
+    /// sample handed to its reader is no longer held here (Depak, check 4).
     pub fn pop_scrub_into(&mut self, out: &mut [u8]) -> usize {
         let start = self.head;
         let n = self.pop_into(out);

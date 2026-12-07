@@ -7047,6 +7047,13 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         channel.fail_recv_grant(side);
         return EPERM;
     }
+    // OT-126 rung 3 (Depak, relay 742): nor microphone authority, by its
+    // kind, as `sys_grant` refuses it.
+    #[cfg(feature = "audio-capture")]
+    if process::is_capture_authority(&source) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
     #[cfg(feature = "installer")]
     if matches!(source, Handle::Installer { .. }) {
         channel.fail_recv_grant(side);
