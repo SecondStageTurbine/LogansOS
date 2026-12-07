@@ -26,10 +26,9 @@ setup-core = { path = "../setup-core", optional = true }
 # L2.1 (feature `arthur-action-log`): the NAL1 action-log record and chain.
 action-log-core = { path = "../action-log-core", optional = true }
 picker-core = { path = "../picker-core", optional = true }
+arthur-view-core = { path = "../arthur-view-core", optional = true }
 # Desktop S3 (feature `desktop-glass`): the glass chrome scene.
 neo-atrium = { path = "../neo-atrium", optional = true }
-# OT-127 I1a (`desktop-caps`): the vault state the grants view draws, as plain data.
-arthur-view-core = { path = "../arthur-view-core", optional = true }
 # F11 S6b: the catalog (setup, Home's clock verbs and readout).
 i18n-core = { path = "../i18n-core" }
 # OT-61 rung 5c: the fetch broker's wire format (the content side of the
@@ -252,7 +251,7 @@ sak-grants = ["desktop-home"]
 # OT-127 I1a, the WM half: Super+G opens *What Arthur holds*
 # (`desktop_session/grants_view.rs`, `neo-atrium/grants-panel`), modal in the
 # WM's focus. Off: Super+G is taken and reported only, as `sak-grants` does.
-desktop-caps = ["sak-grants", "neo-atrium/grants-panel", "dep:arthur-view-core"]
+desktop-caps = ["sak-grants", "neo-atrium/grants-panel", "arthur-actions-standing"]
 # Boot test (`login_grants_owed`): Arthur's actions and the lock's boot test
 # (one unlock), with Super+G: served at once with nothing owed, held while a
 # reply to Arthur is owed, and dropped when typed at the lock screen.
@@ -367,9 +366,10 @@ arthur-actions = ["login", "desktop-home", "libneo/atrium-permission", "libneo/a
 # L1.3b: writes go through the same prompt (J.c.'s decision 4 is open; off).
 arthur-actions-write = ["arthur-actions"]
 # A0a (#138 review F4): the picker offers "whenever" and the record is
-# consulted. Off in image A until A0b brings revoke and the grants view, so
+# consulted, and a grant can be revoked by hand (A0b-2: `grants::revoke`,
+# called from the grants view). Off in image A until it ships check 4, so
 # nothing granted there lasts past its action. On in the boot test.
-arthur-actions-standing = ["arthur-actions"]
+arthur-actions-standing = ["arthur-actions", "libneo/arthur-grant-revoke", "dep:arthur-view-core"]
 # Control (test only): the lent cap is not revoked at OP_PERMISSION_DONE.
 arthur-actions-revoke-control = ["arthur-actions"]
 # L2.1 (THINK-2026-10-30-l2): every request, answer, lend, refusal and done

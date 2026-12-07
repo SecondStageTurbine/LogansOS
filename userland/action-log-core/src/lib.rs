@@ -112,6 +112,9 @@ pub const DONE_UNREPORTED: u32 = 0xFFFF_FFFF;
 /// #138 review (Chad 5): a `Done` whose cap the WM revoked because the lock
 /// engaged while it was still lent.
 pub const DONE_LOCKED: u32 = 0xFFFF_FFFE;
+/// A0b-2: a `Done` whose cap the WM revoked because the owner revoked its
+/// grant by hand, in the grants view.
+pub const DONE_REVOKED: u32 = 0xFFFF_FFFD;
 /// Where a repair keeps the bytes it cut off the log.
 pub const BROKEN_PATH: &str = "/neofs/.system/actions.broken";
 

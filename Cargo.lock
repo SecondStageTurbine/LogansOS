@@ -187,6 +187,9 @@ dependencies = [
 [[package]]
 name = "arthur-view-core"
 version = "0.0.1"
+dependencies = [
+ "action-log-core",
+]
 
 [[package]]
 name = "atrium-logic-tests"

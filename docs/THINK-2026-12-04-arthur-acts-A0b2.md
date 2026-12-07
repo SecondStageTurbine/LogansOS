@@ -84,6 +84,33 @@ keeps asserting that.
   plain list needs one for its own gate. Until Seat M names theirs, it opens on a WM-owned chord taken the way
   Super+L is (the kernel's SAK route, so no client can type it), and the scenario drives it with keys.
 
+### 2a. The seam as agreed with Seat M (2026-12-07)
+
+Seat M owns the key and the drawing; A0b-2 owns the fill and the revoke. There is one seam, and no second
+chord.
+- **The key.** Super+G: the kernel's `sak-grants` chord (latch bit `0x20`, on main via #179). Seat M's WM serves
+  it (`claude/ot127-i1a-wm-grants-rebased`), and its view opens on it (`claude/ot127-i1-caps-wm`,
+  `grants_view.rs`). The view is modal in the WM's own focus, like the picker:
+  - Up and Down move the selection;
+  - Backspace revokes (the key decoder has no Delete);
+  - Esc closes it, and so does the lock.
+- **The two functions**, in neo-init's `desktop_session/grants.rs` behind `arthur-actions-standing`. Seat M's view
+  calls them:
+  - `pub fn grants_list() -> Vec<arthur_view_core::Entry>`, once when the view opens. The view splits the rows by
+    scope: `Standing` goes under "Whenever", the rest under "Lent now".
+  - `pub fn revoke(id: &arthur_view_core::GrantId) -> arthur_view_core::RevokeResult`: synchronous, from the WM's
+    loop, once per Backspace on the selected row.
+  - Until A0b-2 lands, the view's stubs return an empty list and `NotFound`, against a local mirror of
+    `RevokeResult`.
+- **The lines check 4's scenario keys on**, kept stable by Seat M:
+  - `GRANTS view open lent=L whenever=W vault=not-set-up|locked|unlocked`;
+  - `GRANTS revoke result=revoked|not-found|failed`;
+  - `GRANTS revoke none-selected`;
+  - `GRANTS view closed by=esc|lock`.
+  The first Down selects the first row; "Lent now" rows come before "Whenever" rows.
+- **A0b-2's own lines:** `GRANTS fill rows=N standing=S lent=L` and the revoke's NAL1 records. Check 4's scenario
+  is A0b-2's.
+
 ## 3. The forged-choice probe (check 8)
 
 **What holds today (verified in #138's code).**

@@ -4,9 +4,9 @@
 //!
 //! The panel draws only what the WM hands it as plain data (THINK I1 §4: it
 //! never reads `.system/` itself). The list and the revoke are Seat L's
-//! (A0b-2, THINK-2026-12-04-arthur-acts-A0b2 §1-2): [`grants_list`] and
-//! [`revoke`] here are the seam, stubbed until Seat L's WM side lands (an
-//! empty list; nothing to revoke). Each revoke result is drawn as §2 says:
+//! (A0b-2, THINK-2026-12-04-arthur-acts-A0b2 §1-2): `grants::grants_list`
+//! and `grants::revoke` are the seam, Seat L's. Each revoke result is drawn
+//! as §2 says:
 //! `Revoked` and `NotFound`, the row goes; `Failed`, the row stays and says
 //! it couldn't be taken back.
 //!
@@ -24,7 +24,7 @@
 use super::{Rect, Scene, home, home::HomeFocus, lock};
 use alloc::string::String;
 use alloc::vec::Vec;
-use arthur_view_core::{Entry, GrantId, Scope, VaultState};
+use arthur_view_core::{Entry, GrantId, RevokeResult, Scope, VaultState};
 use core::fmt::Write;
 use libneo::{EAGAIN, Handle, INPUT_EVENT_V1_LEN, sys_input_focus_activate, sys_input_focus_recv};
 use neo_atrium::grants_panel::{self, Geometry, Row, RowKey, Section, View};
@@ -34,31 +34,7 @@ fn log(line: &[u8]) {
     super::log(line);
 }
 
-/// A revoke's result, as Seat L's A0b-2 defines it
-/// (`arthur_view_core::RevokeResult` gains `Failed` there; this mirror goes
-/// when it lands).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RevokeResult {
-    Revoked,
-    /// Already gone (revoked, done, or never there).
-    NotFound,
-    /// Fail closed: any cap lent from it was revoked, but the record
-    /// couldn't be rewritten, so the grant may still stand.
-    Failed,
-}
-
-/// The seam: the grants Arthur holds now, as the view model's entries.
-/// Seat L's A0b-2 fills it; until then there are none.
-fn grants_list() -> Vec<Entry> {
-    Vec::new()
-}
-
-/// The seam: Seat L's revoke (plan, the lent cap first, the record's
-/// rewrite, the kind-8 log). Until it lands nothing can be selected, so this
-/// is never reached with a grant; it answers `NotFound`.
-fn revoke(_id: &GrantId) -> RevokeResult {
-    RevokeResult::NotFound
-}
+use super::grants::{grants_list, revoke};
 
 /// The vault's state as plain data. Vault Phase B isn't built: not set up.
 fn vault() -> grants_panel::Vault {

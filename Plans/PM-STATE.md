@@ -1,7 +1,98 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PM state: where everything stands right now
 
-**Last updated:** 2026-12-05 04:30 UTC, `main` @ `782d3ae2` (+ docs).
+**Last updated:** 2026-12-07 00:15 UTC, `main` @ `4484d660a` (+ docs). The snapshot just below is current; sections
+further down that predate it are history where they disagree.
+
+## Snapshot 2026-12-07 00:15 UTC (read this before the older sections)
+
+**Landing mode is still in force** (J.c., 2026-12-05; rule under "How the PM works"). No new code PRs, no branch runs;
+seats do branch-only work and push at checkpoints. The PM lifts it when the queue is down to a few PRs or #158 lands.
+On 12-06 the PM forgot the rule after a context reset and told seven seats to open PRs and fire runs; it retracted
+before any started. Seat D had been idle *because* of the rule.
+
+**Landed 12-06:** #194, #195 (tick limit 30→40 ms, recorded as weakened), #178 (OT-133), #168 (EHCI E1), #196 (WM
+stack fix, `62fb5a160`), #172 (BE211 groundwork, `d99720b60`), #169 (EHCI E2, `e680e06bb`), #170 (EHCI E3,
+`4484d660a`, stacked on #169). #150 closed as superseded (Seat L).
+
+**Open PRs, in landing order:**
+- **#184–#188 + #134** (Seat M; all cleared, relays 533/534/536/542/543/449 plus the scrim relays 676/677): Seat M is
+  rebasing each and checking its head carries exactly the cleared content; then one shared batch run.
+- **#197** (A1b, Seat J; cleared at `44fa10ba0`, relay 682): its batch on main went red only with #172 present
+  (`desktop_windows_minimise_boot` hangs 4/4, run 47703428582; passes in 60 s on the pre-#172 branch). Seat J is
+  diagnosing; head now `e7dc39ec7`. A code change beyond the rebase needs a narrow re-check.
+- **#158** (Seat P, shared full batches; the landing-mode unlock): relay 659 FAIL item 3 (four-shard evidence has no
+  pre-reshard date check). Sent to Seat P 12-07.
+- **#193** (Seat P): review queued as relay 684. **#166**: Seat P dropping `tools/b9-property-pilot/` (relay 568's
+  last item). **#173** (docs-only runbook): PM to read and land. **#115** (orphaned since 11-13): Seat Q adopting,
+  branch-only rebase; it needs a cross-family review and a CP table.
+
+**Cleared branches waiting for landing mode to lift (part C below, still accurate):** plus Seat K's AMD rehearsal
+(`claude/ot123-amd-rehearsal` 86c89c7b6), Seat N's M1+GDN rebased (`claude/ot128-gdn-reserve` a0ae431f2, local QEMU
+4/4 PASS, body on `claude/ot128-m1-pr-body` 25d0d7848), Seat L's FB present step 1 (`claude/fb-present-irq-window`).
+
+**Seats now (all branch-only):** D N1 fetch shim; J #197 diagnosis; K the AMD x87 FXSAVE pointer leak (measured
+scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–#188 refresh, then I1 caps wiring
+(stacked on #185); N sparse KV; O audio rebases; P #158 fix, #166; Q #115 + next PQ rung; R OT-132 slice 3b (VT-d
+boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
+there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
+
+**Relays:** next number is **708**. Outstanding: 706 + 707 (OT-132 implementation: Janus cross-family, Depak containment), 705 (FB present build fix, Chad), 704 (G0 THINK re-check, Dexter), 703 (product feature guard, Jarvis), 700 + 701 (x87 scrub re-checks, Atlas and Depak). With the seat for fixes: 688 (#115, Seat Q),
+689 + 690 (x87 scrub, Seat K), 692 (FB present, Seat L).
+
+**Landing queue 00:50 UTC 12-07, in order (each chained in the PM's scratchpad):** #197 (run 47722780188), #166, #158
+(cleared at `d664cb976`, relay 694: the landing-mode unlock), then Seat M's replacements #200 alone, #201-#204 as
+one batch, #205 alone (these replace #184-#188 and #134, cleared by relay 691), then #193 (cleared at `35f6cb02a`).
+
+**Audit 2026-12-07 00:30 UTC (J.c. asked for a full one). Checked: every relay line, every open PR's last comment and
+checks, every claude/* branch against main, the ten seats, the scheduled tasks, 24 h of CI runs, this file.**
+- Landed since the snapshot: #173 (`73331d651`, docs). #197's fix `e7dc39ec7` is green (run 47714887162); it lands
+  when relay 686 passes. #158 has a new head `d664cb976` (Seat P's item-3 fix; PR run going).
+- #193's Test-weakening guard is red (2 unexplained): Seat P adds a `Weakened:` heading with its relay-684 fix.
+- #115: read `claude/ot101-entries-lock-rebased` @ `bc20a33d8`, not the PR's stale head (its old run is red). The
+  full-alone run goes after relay 688 clears. Seat Q is adding the missing throttle-across-a-flip scenario.
+- Seat Q opened #198/#199 on the PM's wrong message and closed them on the correction; nothing ran to completion.
+- Pushing to `claude/ot61-**` starts the 8-job closure build: Seat D holds work on `backup/ot61-*` names instead.
+- Old-branch triage done (Seat D, `Plans/AUDIT-2026-12-07-old-branches.md`): 55 `claude/*` branches older than 11-29
+  with commits not on main and no PR. 34 landed otherwise, 13 superseded, 6 scratch, **2 live**: (1)
+  `claude/a2-lock-hold-belt` commit `781341a63`, a 6-line `compile_error!` that refuses `lock-switch-test` with
+  `product-integration` (Muse's note on #111); main has the feature and no guard. Seat D re-applies it as a small PR
+  when landing mode lifts. (2) `claude/ot58-docs-followup`: the rule that a PR adding a file under `kernel/`
+  classifies it in the same PR (CORE_PATHS / NON_CORE_PATHS), and the relay-283 THINK paragraph; docs only, to be
+  re-applied by hand.
+- The repo has 763 branches. For J.c. to delete when convenient (seats and the PM get 403): the five ot61 ones
+  already listed, `claude/seatd-n1-fetch-backup`, `claude/seatd-s3b-r2-backup`, `claude/seatd-s4a-r2-backup`, the
+  audio `-onmain` and `-d99720b` copies once Seat O confirms, and whatever the triage marks SCRATCH.
+- No scheduled full CI exists on this repo (only the daily preview image). Full tier runs at every landing, so main
+  is exercised at each landing but not between them.
+- Seat K's cleared EHCI lane, rebased onto main `9e6182627` (12-07): timeout halt `b7747aac5` (cleared, relay 696), E11 build
+  `82a5ce23e`, E11 `d69c476b3`, DMAR converge `0e9223e1d` (all `=`; Seat R's OT-132 stacks on the last).
+- Relay annotations before 414 were never written (old convention); only 414 onward are meaningful to grep.
+
+**Lessons from 12-06 (standing):**
+- *Every relay names a RETURN file that doesn't exist on main.* Relay 659 reused relay 564's file name, so
+  `unbanked.sh` (which only checks the name is on main) never flagged it and #158 sat 15 h on an unread FAIL.
+  `unbanked.sh` now also flags a RETURN whose content differs from main's.
+- *Before calling a relay unrun, look for its return under an older name or branch:* both 637 and 659 had returned
+  into earlier relays' files. Only re-queue (new id; the runner runs each id once) when nothing turns up.
+- *Track the queue from the board, not memory:* `scratchpad/board.sh` lists every open PR against its last
+  review-log line; branches with cleared reviews and no PR are listed by the branch audit (cleared, part C).
+- *Hold docs pushes to main while a stacked run is pending*; a push voids the stack.
+- *Publish-scan false positive:* USB/spec section numbers (four-part § references) read as IPv4. Check each hit, then land by
+  hand: ancestor check, push, comment (GitHub marks the PR merged).
+- *Full-alone PRs need a green full run on their own head before the batch.*
+- *A stall red, not a lost key (Seat L, 12-07):* `login_arthur_permission` failing on `hid-keyboard: report slots
+  exhausted` is the host/guest stall only if all three hold in the failing boot's serial: that failure reason; a
+  `report slots exhausted count=N gap_ticks=G gap_mcycles=M` line with G small and M in the thousands; and the end
+  lines `hid-keyboard: key presses=K`, `input: keys evicted=0`, `XTASK hmp keys_sent=K` with both K equal. Then re-run
+  the failed job once and record it. Sent != decoded or evicted > 0 is a real loss. The check is not weakened while
+  the stall is being diagnosed (Seat L, `diag/tick-stall`).
+- *Close-gate gap (Seat L, 12-07):* `scripts/worker-close-gate.sh` runs kernel clippy on default features only, so a
+  change confined to feature-gated code (atrium, the g1 compositor) can pass it and not compile. Seats build a
+  scenario kernel (`cargo xtask neo-test --build-only <scenario>`) before reporting a kernel change. Seat P is adding
+  CI's feature-clippy list to the close-gate.
+- *An hourly check runs in the PM session (J.c., 2026-12-06):* board, idle seats, landing-mode lift condition.
+
 
 This is the PM's live notebook (J.c., 2026-12-04). It answers: who is working on what right now, what is waiting on
 whom, and what number comes next. **Any PM session, new or continuing, reads this first and updates it whenever
@@ -15,6 +106,10 @@ never tell him reviews are waiting on him. Watch every PR's comments for seat re
 and #182 reports, Seat N's #136/#183 note and Seat P's #166 report sat unanswered for 15 hours because they arrived as
 PR comments before a comment watcher existed; four reviews were never queued. One command lists them:
 `for n in $(gh api "repos/SecondStageTurbine/LogansOS/pulls?state=open&per_page=100" --jq '.[].number'); do gh api "repos/SecondStageTurbine/LogansOS/issues/$n/comments?per_page=100" --jq 'if length>0 then .[-1].created_at+" "+(.[-1].body[0:160]) else empty end'; done`.
+
+**Pitfall-bank (CP) numbers are claimed here before use (2026-12-07).** Unlanded branches were picking the same next
+number. Main's highest is CP-116 (114 and 115 unused). Claimed: CP-114 Seat Q (#115); CP-117 Seat K (x87 pointer
+scrub); CP-118, 119, 120 Seat R (OT-132). CP-115 is free.
 
 **HMP test-key bytes are claimed here before use (2026-12-06).** Seats add new HMP bytes to `tools/xtask` on
 unlanded branches, so two can pick the same byte (Seat M chose 0xC0, already Seat D's). Claimed beyond main's

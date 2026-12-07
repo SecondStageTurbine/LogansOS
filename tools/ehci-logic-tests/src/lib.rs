@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Host KATs for `kernel/src/drivers/usb/ehci_logic.rs` (OT-123 E1).
+//! Host KATs for `kernel/src/drivers/usb/ehci_logic.rs` (OT-123 E1) and,
+//! in `hub_tests`, for the shared hub class `hub_logic.rs` (E2).
 //!
 //! The real module is mounted through `#[path]`, so these tests exercise the
 //! exact code the kernel runs. Every expected word is laid out by hand from
@@ -21,6 +22,11 @@ mod dma_isolation_logic;
 mod drivers {
     pub(crate) use super::dma_isolation_logic;
 }
+#[path = "../../../kernel/src/drivers/usb/hub_logic.rs"]
+mod hub_logic;
+
+#[cfg(test)]
+mod hub_tests;
 
 #[cfg(test)]
 mod tests {
@@ -216,6 +222,76 @@ mod tests {
         // Split shape (E3): S-mask 0x01, C-mask 0x1C, hub 2, port 1:
         // 1 | 0x1C << 8 | 2 << 16 = 0x2_0000 | 1 << 23 = 0x80_0000 | 1 << 30.
         assert_eq!(qh_caps(0x01, 0x1c, 2, 1), 0x4082_1C01);
+    }
+
+    #[test]
+    fn split_targets_name_their_tt() {
+        // E3: a low-speed mouse on port 4 of the hub at address 1.
+        let ls = Target {
+            speed: Eps::Low,
+            hub_addr: 1,
+            hub_port: 4,
+        };
+        assert!(ls.split() && !Target::HIGH.split());
+        // Interrupt: S-mask 0x01 | C-mask 0x1C << 8 = 0x1C00 | hub 1 << 16 =
+        // 0x1_0000 | port 4 << 23 = 0x200_0000 | mult 1 << 30 = 0x4201_1C01.
+        assert_eq!(ls.endpoint_caps(true), 0x4201_1C01);
+        // Async (control/bulk): masks 0, the hub and port kept: 0x4201_0000.
+        assert_eq!(ls.endpoint_caps(false), 0x4201_0000);
+        // High speed: no hub fields; interrupt in microframe 0 only.
+        assert_eq!(Target::HIGH.endpoint_caps(true), 0x4000_0001);
+        assert_eq!(Target::HIGH.endpoint_caps(false), 0x4000_0000);
+        // Low-speed EP0 at address 0, MPS 8, NAK reload 0:
+        // Low 1 << 12 = 0x1000 | DTC 0x4000 | 8 << 16 = 0x8_0000
+        // | control 1 << 27 = 0x0800_0000 = 0x0808_5000.
+        let ep0 = EndpointChars {
+            address: 0,
+            endpoint: 0,
+            speed: Eps::Low,
+            toggle_from_qtd: true,
+            head_of_list: false,
+            max_packet: ls.ep0_initial_max_packet(),
+            nak_reload: 0,
+        };
+        assert_eq!(qh_chars(ep0), 0x0808_5000);
+        assert_eq!(Target::HIGH.ep0_initial_max_packet(), 64);
+        // NAK reload: kept for high-speed async only.
+        assert_eq!(Target::HIGH.nak_reload(false, 4), 4);
+        assert_eq!(Target::HIGH.nak_reload(true, 4), 0);
+        assert_eq!(ls.nak_reload(false, 4), 0);
+    }
+
+    #[test]
+    fn targets_from_the_seams_link() {
+        // Review 485: the QH fields come from the seam's Link. A low-speed
+        // device behind the hub at address 1, port 4:
+        assert_eq!(
+            Target::from_link(Eps::Low, Some((1, 4))),
+            Some(Target {
+                speed: Eps::Low,
+                hub_addr: 1,
+                hub_port: 4
+            })
+        );
+        // High speed never uses a TT, even if one is named.
+        assert_eq!(
+            Target::from_link(Eps::High, Some((1, 4))),
+            Some(Target::HIGH)
+        );
+        assert_eq!(Target::from_link(Eps::High, None), Some(Target::HIGH));
+        // Full speed with no TT can't be reached on EHCI (no companion).
+        assert_eq!(Target::from_link(Eps::Full, None), None);
+    }
+
+    #[test]
+    fn ep0_max_packet_from_the_device_descriptor() {
+        // USB 2.0 §5.5.3: full speed 8/16/32/64; low speed always 8.
+        assert_eq!(ep0_max_packet(Eps::Full, 64), 64);
+        assert_eq!(ep0_max_packet(Eps::Full, 16), 16);
+        assert_eq!(ep0_max_packet(Eps::Full, 9), 8);
+        assert_eq!(ep0_max_packet(Eps::Full, 0), 8);
+        assert_eq!(ep0_max_packet(Eps::Low, 64), 8);
+        assert_eq!(ep0_max_packet(Eps::High, 8), 64);
     }
 
     #[test]
@@ -670,5 +746,243 @@ mod bring_up {
         let mut f = Fake::running();
         f.pr_clears = false;
         assert_eq!(reset_port(&mut f, 1), PortReset::Stuck);
+    }
+}
+
+/// Relay 649 B2: `queue_params` is the only way the driver's `Queue::new` gets
+/// a queue head's words and schedule (its fields are private to
+/// `ehci_logic`). Every expected word is laid out by hand from the EHCI 1.0
+/// QH layout (§3.6.2): characteristics = address 6:0 | endpoint 11:8 |
+/// EPS 13:12 (full 0, low 1, high 2) | DTC 14 | H 15 | max packet 26:16 |
+/// C 27 (non-high-speed control) | RL 31:28; capabilities = S-mask 7:0 |
+/// C-mask 15:8 | hub address 22:16 | hub port 29:23 | Mult 31:30 (1).
+#[cfg(test)]
+mod queue_params_tests {
+    use super::ehci_logic::*;
+
+    fn fs(hub_addr: u8, hub_port: u8) -> Target {
+        Target {
+            speed: Eps::Full,
+            hub_addr,
+            hub_port,
+        }
+    }
+    fn ls(hub_addr: u8, hub_port: u8) -> Target {
+        Target {
+            speed: Eps::Low,
+            hub_addr,
+            hub_port,
+        }
+    }
+    fn words(t: Target, address: u8, ep: QueueEndpoint) -> (u32, u32, Schedule) {
+        let p = queue_params(t, address, ep);
+        (p.chars(), p.caps(), p.schedule())
+    }
+
+    #[test]
+    fn high_speed_queue_heads() {
+        // EP0 at address 0: EPS 2 (0x2000) | DTC (0x4000) | max packet 64
+        // (0x40 << 16) | RL 4 (0x4 << 28) = 0x4040_6000. Caps: Mult 1 only.
+        assert_eq!(
+            words(Target::HIGH, 0, QueueEndpoint::Control),
+            (0x4040_6000, 0x4000_0000, Schedule::Async)
+        );
+        // Bulk EP2, 512 bytes, address 5: 0x05 | 0x200 | 0x2000 |
+        // 0x0200_0000 | RL 4 = 0x4200_2205.
+        assert_eq!(
+            words(
+                Target::HIGH,
+                5,
+                QueueEndpoint::Bulk {
+                    endpoint: 2,
+                    max_packet: 512
+                }
+            ),
+            (0x4200_2205, 0x4000_0000, Schedule::Async)
+        );
+        // Interrupt EP1, 8 bytes: 0x05 | 0x100 | 0x2000 | 0x8 << 16, RL 0 =
+        // 0x0008_2105. Caps: S-mask 0x01 (microframe 0) | Mult = 0x4000_0001.
+        assert_eq!(
+            words(
+                Target::HIGH,
+                5,
+                QueueEndpoint::Interrupt {
+                    endpoint: 1,
+                    max_packet: 8
+                }
+            ),
+            (0x0008_2105, 0x4000_0001, Schedule::Periodic)
+        );
+    }
+
+    #[test]
+    fn full_speed_queue_heads_split_through_the_tt() {
+        // Behind hub 3, port 2: caps hub 3 << 16 = 0x3_0000, port 2 << 23 =
+        // 0x100_0000, Mult 0x4000_0000 = 0x4103_0000 (async: no masks).
+        // EP0: EPS 0 | DTC 0x4000 | max packet 8 (0x8 << 16) | C 0x0800_0000,
+        // RL 0 (split) = 0x0808_4000.
+        assert_eq!(
+            words(fs(3, 2), 0, QueueEndpoint::Control),
+            (0x0808_4000, 0x4103_0000, Schedule::Async)
+        );
+        // Bulk EP1, 64 bytes, address 7: 0x07 | 0x100 | 0x40 << 16 =
+        // 0x0040_0107 (no C bit: not a control endpoint).
+        assert_eq!(
+            words(
+                fs(3, 2),
+                7,
+                QueueEndpoint::Bulk {
+                    endpoint: 1,
+                    max_packet: 64
+                }
+            ),
+            (0x0040_0107, 0x4103_0000, Schedule::Async)
+        );
+        // Interrupt EP1, 4 bytes: 0x07 | 0x100 | 0x4 << 16 = 0x0004_0107.
+        // Caps: S-mask 0x01 | C-mask 0x1c << 8 = 0x1c00 | 0x4103_0000 =
+        // 0x4103_1c01.
+        assert_eq!(
+            words(
+                fs(3, 2),
+                7,
+                QueueEndpoint::Interrupt {
+                    endpoint: 1,
+                    max_packet: 4
+                }
+            ),
+            (0x0004_0107, 0x4103_1c01, Schedule::Periodic)
+        );
+    }
+
+    #[test]
+    fn low_speed_queue_heads_split_through_the_tt() {
+        // Behind hub 3, port 4: port 4 << 23 = 0x200_0000, so caps
+        // 0x4203_0000. EP0: EPS 1 (0x1000) | DTC 0x4000 | 8 << 16 | C bit =
+        // 0x0808_5000.
+        assert_eq!(
+            words(ls(3, 4), 0, QueueEndpoint::Control),
+            (0x0808_5000, 0x4203_0000, Schedule::Async)
+        );
+        // Interrupt EP1, 8 bytes, address 9: 0x09 | 0x100 | 0x1000 |
+        // 0x8 << 16 = 0x0008_1109; caps 0x1c01 | 0x4203_0000 = 0x4203_1c01.
+        assert_eq!(
+            words(
+                ls(3, 4),
+                9,
+                QueueEndpoint::Interrupt {
+                    endpoint: 1,
+                    max_packet: 8
+                }
+            ),
+            (0x0008_1109, 0x4203_1c01, Schedule::Periodic)
+        );
+    }
+
+    #[test]
+    fn max_packet_is_masked_to_eleven_bits() {
+        // A wMaxPacketSize with high-bandwidth bits set (12:11) keeps only
+        // the size: 0x1400 & 0x7ff = 0x400 (1024).
+        let p = queue_params(
+            Target::HIGH,
+            1,
+            QueueEndpoint::Bulk {
+                endpoint: 1,
+                max_packet: 0x1400,
+            },
+        );
+        assert_eq!((p.chars() >> 16) & 0x7ff, 0x400);
+    }
+}
+
+/// Relay 649 B1: which queues have a TT to clear, and the blocked set.
+#[cfg(test)]
+mod tt_block_tests {
+    use super::ehci_logic::*;
+
+    #[test]
+    fn only_split_queues_name_a_tt_hub() {
+        let bulk = QueueEndpoint::Bulk {
+            endpoint: 1,
+            max_packet: 64,
+        };
+        assert_eq!(queue_params(Target::HIGH, 2, bulk).tt_hub(), None);
+        let fs = Target {
+            speed: Eps::Full,
+            hub_addr: 3,
+            hub_port: 2,
+        };
+        assert_eq!(queue_params(fs, 7, bulk).tt_hub(), Some(3));
+        assert_eq!(
+            queue_params(fs, 0, QueueEndpoint::Control).tt_hub(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn an_error_on_the_status_stage_still_recovers_the_tt() {
+        // Relay 656 input: the status qTD retired with HALTED|XACTERR, so
+        // the wait finished and nothing is in flight, but the transfer
+        // failed. The queue needs no reset; the TT still needs clearing.
+        assert_eq!(
+            control_end(true, true, 0, true),
+            ControlEnd {
+                reset_queue: false,
+                recover_tt: true
+            }
+        );
+        // A timeout, or work left in flight: reset and recover.
+        assert_eq!(
+            control_end(true, false, 1, false),
+            ControlEnd {
+                reset_queue: true,
+                recover_tt: true
+            }
+        );
+        assert_eq!(
+            control_end(true, true, 2, false),
+            ControlEnd {
+                reset_queue: true,
+                recover_tt: true
+            }
+        );
+        // Success on a split queue: nothing to do.
+        assert_eq!(
+            control_end(true, true, 0, false),
+            ControlEnd {
+                reset_queue: false,
+                recover_tt: false
+            }
+        );
+        // High speed: never a TT to recover, even on an error.
+        assert!(!control_end(false, true, 0, true).recover_tt);
+        assert!(control_end(false, false, 1, false).reset_queue);
+    }
+
+    #[test]
+    fn a_blocked_translator_stays_blocked_and_only_it() {
+        let mut b = TtBlocks::new();
+        assert!(!b.is_blocked(0, 3));
+        b.block(0, 3);
+        assert!(b.is_blocked(0, 3));
+        // Another hub, or the same address on another controller: not blocked.
+        assert!(!b.is_blocked(0, 4));
+        assert!(!b.is_blocked(1, 3));
+        // Blocking twice takes one slot.
+        b.block(0, 3);
+        for hub in 10..25 {
+            b.block(0, hub);
+        }
+        assert!(!b.is_blocked(1, 99), "15 more fit in 16 slots");
+    }
+
+    #[test]
+    fn a_full_table_fails_closed() {
+        let mut b = TtBlocks::new();
+        for hub in 0..17 {
+            b.block(0, hub);
+        }
+        // The 17th didn't fit: every translator now reads as blocked.
+        assert!(b.is_blocked(0, 16));
+        assert!(b.is_blocked(1, 99));
     }
 }

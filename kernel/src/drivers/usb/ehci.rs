@@ -5,9 +5,16 @@
 //!
 //! What E1 drives: the controller (BIOS handoff, reset, schedules), its root
 //! ports, and control, bulk and interrupt transfers to HIGH-SPEED devices on
-//! a root port, handed to the class drivers through `usb::host`. A hub (E2)
-//! and full/low-speed devices behind a hub's transaction translator (E3) are
-//! named in the log and left alone. There is no companion controller on the
+//! a root port, handed to the class drivers through `usb::host`.
+//!
+//! E2 adds high-speed hubs ([`drive_hub`], over the shared `hub_logic`) and
+//! the high-speed devices behind them. E3 adds full- and low-speed devices
+//! behind a high-speed hub: every transfer to them is a split transaction
+//! through the hub's transaction translator. Their queue heads carry the
+//! speed, the hub address and port, the control-endpoint bit on EP0 and no
+//! NAK reload; a split interrupt endpoint starts in microframe 0 and
+//! completes in microframes 2-4 (`ehci_logic::Target`). A full-speed hub
+//! behind a TT is named and not driven. There is no companion controller on the
 //! 80E3 (N_CC = 0), so a full- or low-speed device on a root port is named
 //! and not driven.
 //!
@@ -42,6 +49,7 @@ use x86_64::VirtAddr;
 
 use super::ehci_logic as logic;
 use super::ehci_logic::{Addressing, Eps, Pid};
+use super::hub_logic;
 use crate::drivers::block::DmaBuffer;
 use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::drivers::pci::{self, Device as PciDeviceId};
@@ -67,7 +75,6 @@ const CONTROL_MAX: usize = 0x1000 - CONTROL_DATA;
 /// How long one control transfer may take.
 const CONTROL_TIMEOUT_MS: u64 = 1000;
 /// NAK counter reload for asynchronous (control, bulk) queue heads.
-const ASYNC_NAK_RELOAD: u8 = 4;
 /// At most this many controllers (the 80E3 has two).
 const MAX_CONTROLLERS: usize = 4;
 
@@ -317,6 +324,49 @@ pub fn schedule_audit(ctrl: usize) -> (usize, usize) {
         }
     }
     (reachable, unkept)
+}
+
+/// Every queue head controller `ctrl` can reach, with the schedule it is on
+/// and its characteristics and capabilities words as the controller reads
+/// them (relay 649 B2: the scenarios check the real words, not the
+/// constructor's arguments). The heads of both schedules are left out.
+#[cfg(feature = "neo-test")]
+pub fn queue_heads(ctrl: usize) -> Vec<(logic::Schedule, u32, u32)> {
+    let list = CONTROLLERS.lock();
+    let Some(c) = list.get(ctrl) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let head = lo(c.seg, c.async_head.physical_addr().as_u64());
+    let dummy = lo(c.seg, c.dummy.physical_addr().as_u64());
+    for (schedule, start, end) in [
+        (logic::Schedule::Async, &c.async_head, Some(head)),
+        (logic::Schedule::Periodic, &c.dummy, None),
+    ] {
+        let mut link = dma_read32(start, logic::QH_HLINK);
+        let mut hops = 0;
+        while link & logic::LINK_TERMINATE == 0 && hops < 256 {
+            let qh = link & !0x1f;
+            if Some(qh) == end || qh == dummy {
+                break;
+            }
+            let Some(page) = c
+                .keep
+                .iter()
+                .find(|p| lo(c.seg, p.physical_addr().as_u64()) == qh)
+            else {
+                break;
+            };
+            out.push((
+                schedule,
+                dma_read32(page, logic::QH_CHARS),
+                dma_read32(page, logic::QH_CAPS),
+            ));
+            link = dma_read32(page, logic::QH_HLINK);
+            hops += 1;
+        }
+    }
+    out
 }
 
 /// Keep `page` for the controller's life (see `Controller::keep`).
@@ -593,6 +643,8 @@ struct Queue {
     ctrl: usize,
     op: VirtAddr,
     schedule: logic::Schedule,
+    /// The hub whose TT carries this queue's split transactions (E3).
+    tt_hub: Option<u8>,
     /// Next qTD to fill.
     head: usize,
     /// Oldest qTD not yet reported complete.
@@ -602,12 +654,11 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(
-        ctrl: usize,
-        schedule: logic::Schedule,
-        chars: u32,
-        caps: u32,
-    ) -> Result<Self, &'static str> {
+    /// A queue head and its qTD ring for `params` (relay 649 B2: the words
+    /// and the schedule come only from `logic::queue_params`).
+    fn new(ctrl: usize, params: logic::QueueParams) -> Result<Self, &'static str> {
+        let (chars, caps, schedule) = (params.chars(), params.caps(), params.schedule());
+        let tt_hub = params.tt_hub();
         let (seg, op) = {
             let list = CONTROLLERS.lock();
             (list[ctrl].seg, list[ctrl].op)
@@ -620,6 +671,7 @@ impl Queue {
             ctrl,
             op,
             schedule,
+            tt_hub,
             head: 0,
             tail: 0,
             posted: [0; RING_QTDS],
@@ -739,6 +791,16 @@ impl Queue {
         Ok(())
     }
 
+    /// Set EP0's max packet size once the device descriptor gives it.
+    fn set_max_packet(&self, max_packet: u16) {
+        let chars = dma_read32(&self.page, logic::QH_CHARS);
+        dma_write32(
+            &self.page,
+            logic::QH_CHARS,
+            (chars & !(0x7ff << 16)) | (u32::from(max_packet & 0x7ff) << 16),
+        );
+    }
+
     fn set_address(&self, address: u8) {
         let chars = dma_read32(&self.page, logic::QH_CHARS);
         dma_write32(
@@ -778,6 +840,8 @@ pub struct Device {
     data: Arc<DmaBuffer>,
     data_addr: FencedDmaAddr,
     seg: Addressing,
+    /// Speed, and the TT a full/low-speed device is reached through (E3).
+    target: logic::Target,
 }
 
 /// One configured bulk or interrupt endpoint.
@@ -786,26 +850,12 @@ pub struct Pipe {
     pid: Pid,
 }
 
-fn ep0_chars(address: u8) -> u32 {
-    logic::qh_chars(logic::EndpointChars {
-        address,
-        endpoint: 0,
-        speed: Eps::High,
-        toggle_from_qtd: true,
-        head_of_list: false,
-        max_packet: 64,
-        nak_reload: ASYNC_NAK_RELOAD,
-    })
-}
-
 impl Device {
-    fn new(ctrl: usize) -> Result<Self, &'static str> {
+    fn new(ctrl: usize, target: logic::Target) -> Result<Self, &'static str> {
         let seg = CONTROLLERS.lock()[ctrl].seg;
         let ep0 = Queue::new(
             ctrl,
-            logic::Schedule::Async,
-            ep0_chars(0),
-            logic::qh_caps(0, 0, 0, 0),
+            logic::queue_params(target, 0, logic::QueueEndpoint::Control),
         )?;
         let (data, data_addr) = arena_page()?;
         link(&ep0);
@@ -817,6 +867,7 @@ impl Device {
             data,
             data_addr,
             seg,
+            target,
         })
     }
 
@@ -833,6 +884,9 @@ impl Device {
         }
         if !healthy(self.ctrl, self.ep0.op) {
             return Err("controller stopped");
+        }
+        if tt_blocked(self.ctrl, self.ep0.tt_hub) {
+            return Err("translator blocked (CLEAR_TT_BUFFER failed)");
         }
         let dir_in = setup[0] & 0x80 != 0;
         for (i, b) in setup.iter().enumerate() {
@@ -891,8 +945,19 @@ impl Device {
                 transferred = len.saturating_sub(c.residue as usize);
             }
         }
-        if !finished || self.ep0.in_flight() != 0 {
+        let end = logic::control_end(
+            self.ep0.tt_hub.is_some(),
+            finished,
+            self.ep0.in_flight(),
+            result.is_err(),
+        );
+        if end.reset_queue {
             self.ep0.reset()?;
+        }
+        if end.recover_tt {
+            recover_tt(&self.ep0, true, dir_in);
+        }
+        if end.reset_queue {
             return Err(if finished {
                 "control transfer halted"
             } else {
@@ -958,39 +1023,59 @@ impl Device {
 
     /// One queue per endpoint, in order: bulk ones on the async ring,
     /// interrupt ones on the periodic schedule (every frame, microframe 0).
+    /// This device's place on the bus, as the host seam carries it
+    /// (`usb::host::Link`): its address, speed and, below high speed, the TT
+    /// (the hub's USB address and port).
+    pub fn link(&self) -> super::host::Link {
+        super::host::Link {
+            address: self.address,
+            speed: match self.target.speed {
+                Eps::High => super::UsbSpeed::High,
+                Eps::Full => super::UsbSpeed::Full,
+                Eps::Low => super::UsbSpeed::Low,
+            },
+            tt: self.target.split().then_some(super::host::TtPort {
+                hub: self.target.hub_addr,
+                port: self.target.hub_port,
+            }),
+        }
+    }
+
     pub fn configure_endpoints(
         &mut self,
         endpoints: &[super::UsbEndpoint],
     ) -> Result<Vec<Pipe>, &'static str> {
+        // Every queue head is built from the seam's Link (review 485): the
+        // address, the speed and, below high speed, the TT for split
+        // transactions.
+        let seam = self.link();
+        let speed = match seam.speed {
+            super::UsbSpeed::High => Eps::High,
+            super::UsbSpeed::Low => Eps::Low,
+            _ => Eps::Full,
+        };
+        let target = logic::Target::from_link(speed, seam.tt.map(|t| (t.hub, t.port)))
+            .ok_or("a full/low-speed device with no transaction translator")?;
         let mut pipes = Vec::new();
         for ep in endpoints {
             if !ep.is_bulk() && !ep.is_interrupt() {
                 return Err("only bulk and interrupt endpoints are driven");
             }
-            let chars = logic::qh_chars(logic::EndpointChars {
-                address: self.address,
-                endpoint: ep.number(),
-                speed: Eps::High,
-                toggle_from_qtd: false,
-                head_of_list: false,
-                max_packet: ep.max_packet & 0x7ff,
-                nak_reload: if ep.is_interrupt() {
-                    0
-                } else {
-                    ASYNC_NAK_RELOAD
-                },
-            });
-            let caps = if ep.is_interrupt() {
-                logic::qh_caps(logic::HS_INTERRUPT_SMASK, 0, 0, 0)
+            let ep_kind = if ep.is_interrupt() {
+                logic::QueueEndpoint::Interrupt {
+                    endpoint: ep.number(),
+                    max_packet: ep.max_packet,
+                }
             } else {
-                logic::qh_caps(0, 0, 0, 0)
+                logic::QueueEndpoint::Bulk {
+                    endpoint: ep.number(),
+                    max_packet: ep.max_packet,
+                }
             };
-            let schedule = if ep.is_interrupt() {
-                logic::Schedule::Periodic
-            } else {
-                logic::Schedule::Async
-            };
-            let queue = Queue::new(self.ctrl, schedule, chars, caps)?;
+            let queue = Queue::new(
+                self.ctrl,
+                logic::queue_params(target, seam.address, ep_kind),
+            )?;
             link(&queue);
             pipes.push(Pipe {
                 queue,
@@ -1039,6 +1124,9 @@ impl Pipe {
         if !healthy(self.queue.ctrl, self.queue.op) {
             return RING_QTDS - 1;
         }
+        if tt_blocked(self.queue.ctrl, self.queue.tt_hub) {
+            return RING_QTDS - 1;
+        }
         self.queue
             .push(self.pid, addr.phys(), len, false, true)
             .unwrap_or(RING_QTDS - 1)
@@ -1057,7 +1145,9 @@ impl Pipe {
     /// Restart a halted queue empty (bulk recovery, `msc`). On a stopped
     /// controller nothing is rewritten; the next transfer fails the same way.
     pub fn requeue(&mut self) {
-        let _ = self.queue.reset();
+        if self.queue.reset().is_ok() {
+            recover_tt(&self.queue, false, matches!(self.pid, Pid::In));
+        }
     }
 }
 
@@ -1113,8 +1203,31 @@ fn port_scan(ctrl: usize) {
 }
 
 fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
-    let mut dev = Device::new(ctrl)?;
+    enumerate_device(ctrl, port, 0, None, logic::Target::HIGH)
+}
+
+/// Address and describe the high-speed device now answering at address 0,
+/// and hand it on: a hub to [`drive_hub`], anything else to the class
+/// drivers. `root_port` is the root port it hangs from; `parent` is the hub
+/// address and port it sits on, if any; `depth` counts the hubs above it;
+/// `target` is its speed and, below high speed, its TT (E3).
+fn enumerate_device(
+    ctrl: usize,
+    root_port: u8,
+    depth: u8,
+    parent: Option<(u8, u8)>,
+    target: logic::Target,
+) -> Result<(), &'static str> {
+    let port = root_port;
+    let mut dev = Device::new(ctrl, target)?;
     let mut desc = [0u8; 18];
+    if target.split() {
+        // Below high speed EP0 starts at 8 bytes: read the first 8 of the
+        // device descriptor for bMaxPacketSize0 (USB 2.0 §9.6.1).
+        dev.control_read(0x80, 6, 0x0100, 0, 8, &mut desc)?;
+        dev.ep0
+            .set_max_packet(logic::ep0_max_packet(target.speed, desc[7]));
+    }
     dev.control_read(0x80, 6, 0x0100, 0, 18, &mut desc)?;
     let address = {
         let mut list = CONTROLLERS.lock();
@@ -1134,15 +1247,19 @@ fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
     let product_id = u16::from_le_bytes([desc[10], desc[11]]);
     let (class, subclass, protocol) = (desc[4], desc[5], desc[6]);
     let num_configs = desc[17].clamp(1, 4);
-    if class == 0x09 {
-        crate::serial_println!(
-            "ehci: controller {} port {} hub {:04x}:{:04x} - hubs on EHCI are E2, not driven yet",
-            ctrl,
-            port,
-            vendor_id,
-            product_id
-        );
-        return Ok(());
+    if class == hub_logic::CLASS_HUB {
+        if target.split() {
+            crate::serial_println!(
+                "ehci: controller {} port {} address {} {:04x}:{:04x}: a full-speed hub behind a TT - not driven",
+                ctrl,
+                port,
+                address,
+                vendor_id,
+                product_id
+            );
+            return Ok(());
+        }
+        return drive_hub(ctrl, root_port, depth, dev, vendor_id, product_id);
     }
     let mut configurations = Vec::new();
     for idx in 0..num_configs {
@@ -1158,7 +1275,11 @@ fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
         port,
         #[cfg(feature = "usb-hotplug")]
         route: 0,
-        speed: super::UsbSpeed::High,
+        speed: match target.speed {
+            Eps::High => super::UsbSpeed::High,
+            Eps::Full => super::UsbSpeed::Full,
+            Eps::Low => super::UsbSpeed::Low,
+        },
         vendor_id,
         product_id,
         class,
@@ -1166,19 +1287,293 @@ fn enumerate(ctrl: usize, port: u8) -> Result<(), &'static str> {
         protocol,
         configurations,
     };
-    crate::serial_println!(
-        "ehci: controller {} port {} address {} high-speed {:04x}:{:04x}",
-        ctrl,
-        port,
-        address,
-        vendor_id,
-        product_id
-    );
+    match parent {
+        None => {
+            crate::serial_println!(
+                "ehci: controller {} port {} address {} {} {:04x}:{:04x}",
+                ctrl,
+                port,
+                address,
+                speed_name(target.speed),
+                vendor_id,
+                product_id
+            );
+        }
+        Some((hub, hub_port)) => {
+            crate::serial_println!(
+                "ehci: controller {} port {} hub {} port {} address {} {} {:04x}:{:04x}",
+                ctrl,
+                port,
+                hub,
+                hub_port,
+                address,
+                speed_name(target.speed),
+                vendor_id,
+                product_id
+            );
+        }
+    }
     // An unclaimed device keeps its idle control queue linked (E1 does not
     // unlink: that needs the async-advance doorbell, trap E10). Its pages are
     // kept by the controller (`Controller::keep`), so dropping `dev` frees
     // nothing the controller can reach; it costs two arena pages and nothing
     // runs on it.
     let _ = super::offer_device(device, super::host::Claimed::Ehci(dev));
+    Ok(())
+}
+
+fn speed_name(speed: Eps) -> &'static str {
+    match speed {
+        Eps::High => "high-speed",
+        Eps::Full => "full-speed (split)",
+        Eps::Low => "low-speed (split)",
+    }
+}
+
+// --- E2: hubs ---------------------------------------------------------------------
+
+/// Hubs on EHCI, kept for the system's lifetime: their control queues stay
+/// linked, and nothing polls their status-change endpoint (no hotplug yet).
+static HUBS: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+
+/// Send one hub-class request; `out` receives an IN data stage.
+fn hub_request(
+    dev: &mut Device,
+    req: hub_logic::Request,
+    out: &mut [u8],
+) -> Result<(), &'static str> {
+    if req.bm_request_type & 0x80 != 0 {
+        dev.control_read(
+            req.bm_request_type,
+            req.b_request,
+            req.w_value,
+            req.w_index,
+            req.w_length,
+            out,
+        )
+    } else {
+        dev.control_no_data(req.bm_request_type, req.b_request, req.w_value, req.w_index)
+    }
+}
+
+/// A registered hub's control pipe, found in `HUBS` for each request (the
+/// port walk's transport, and TT recovery's). The lock is held for one
+/// request at a time, never across a child's enumeration, so a child's TT
+/// recovery can reach its parent hub mid-walk.
+struct HubRef {
+    ctrl: usize,
+    address: u8,
+}
+
+impl hub_logic::HubTransport for HubRef {
+    fn request(&mut self, req: hub_logic::Request, data: &mut [u8]) -> Result<(), &'static str> {
+        let mut hubs = HUBS.lock();
+        let hub = hubs
+            .iter_mut()
+            .find(|h| h.ctrl == self.ctrl && h.address == self.address)
+            .ok_or("hub not registered")?;
+        hub_request(hub, req, data)
+    }
+    fn delay_ms(&mut self, ms: u64) {
+        spin_ms(ms);
+    }
+    fn now_ms(&mut self) -> u64 {
+        rdtsc() / cycles(1).max(1)
+    }
+}
+
+/// Translators blocked after a failed CLEAR_TT_BUFFER (relay 649 B1).
+static TT_BLOCKED: Mutex<logic::TtBlocks> = Mutex::new(logic::TtBlocks::new());
+
+fn tt_blocked(ctrl: usize, hub: Option<u8>) -> bool {
+    hub.is_some_and(|h| TT_BLOCKED.lock().is_blocked(ctrl as u8, h))
+}
+
+/// After an interrupted or failed control/bulk split transaction on `q`
+/// (its host side already reset): CLEAR_TT_BUFFER to the parent hub. If the
+/// hub doesn't accept it, the translator is blocked: every later transfer
+/// through it is refused. Interrupt (periodic) queues and high-speed queues
+/// have no TT buffer to clear.
+fn recover_tt(q: &Queue, control: bool, dir_in: bool) {
+    let Some(hub) = q.tt_hub else {
+        return;
+    };
+    if !matches!(q.schedule, logic::Schedule::Async) {
+        return;
+    }
+    let chars = dma_read32(&q.page, logic::QH_CHARS);
+    let (address, endpoint) = ((chars & 0x7f) as u8, ((chars >> 8) & 0xf) as u8);
+    // A control transfer clears both of its buffers and needs both
+    // accepted; bulk clears its one direction (relay 656).
+    let (values, n) = hub_logic::tt_clear_values(address, endpoint, control, dir_in);
+    let cleared = hub_logic::clear_tt_all(
+        &mut HubRef {
+            ctrl: q.ctrl,
+            address: hub,
+        },
+        &values[..n],
+    );
+    if !cleared {
+        TT_BLOCKED.lock().block(q.ctrl as u8, hub);
+    }
+    crate::serial_println!(
+        "ehci: controller {} hub {} TT buffer for device {} ep {}: {}",
+        q.ctrl,
+        hub,
+        address,
+        endpoint,
+        if cleared {
+            "cleared"
+        } else {
+            "clear failed - translator blocked"
+        }
+    );
+}
+
+/// Log one port's outcome from the walk.
+fn log_port(ctrl: usize, hub: u8, port: u8, outcome: hub_logic::PortOutcome) {
+    use hub_logic::PortOutcome as O;
+    match outcome {
+        O::Empty | O::Enumerated(_) => {}
+        O::StatusFailed => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} status failed",
+                ctrl,
+                hub,
+                port
+            );
+        }
+        O::OverCurrent(status) => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} over-current (status={:#06x}) - not driven",
+                ctrl,
+                hub,
+                port,
+                status
+            );
+        }
+        O::ResetFailed { isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset request failed - isolated={}",
+                ctrl,
+                hub,
+                port,
+                isolated
+            );
+        }
+        O::NotEnabled { status, isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} reset did not enable the device (status={:#06x}) - isolated={}",
+                ctrl,
+                hub,
+                port,
+                status,
+                isolated
+            );
+        }
+        O::EnumerationFailed { isolated } => {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} enumeration failed - isolated={}",
+                ctrl,
+                hub,
+                port,
+                isolated
+            );
+        }
+    }
+    crate::log::flush();
+}
+
+/// Drive a high-speed hub (USB 2.0 §11): configure it, power every port, wait
+/// for power-good, then reset each connected port in turn and enumerate the
+/// high-speed device behind it. A full- or low-speed device needs split
+/// transactions through the hub's TT (E3) and is named, not driven. Each wait
+/// is bounded in TSC time, and one bad port never stops the others.
+fn drive_hub(
+    ctrl: usize,
+    root_port: u8,
+    depth: u8,
+    mut hub: Device,
+    vendor_id: u16,
+    product_id: u16,
+) -> Result<(), &'static str> {
+    let address = hub.address;
+    if depth + 1 >= hub_logic::MAX_HUB_DEPTH {
+        crate::serial_println!(
+            "ehci: controller {} hub {} {:04x}:{:04x}: too many hub tiers - not driven",
+            ctrl,
+            address,
+            vendor_id,
+            product_id
+        );
+        return Ok(());
+    }
+    let mut config = [0u8; 9];
+    hub.control_read(0x80, 6, 0x0200, 0, 9, &mut config)?;
+    hub.control_no_data(0x00, 9, u16::from(config[5]), 0)?;
+    let mut raw = [0u8; hub_logic::HUB_DESCRIPTOR_LEN as usize];
+    hub_request(&mut hub, hub_logic::get_hub_descriptor(), &mut raw)?;
+    let desc = hub_logic::HubDescriptor::parse(&raw)?;
+    crate::serial_println!(
+        "ehci: controller {} port {} hub {} {:04x}:{:04x} ports={} tt_think={} power_good={}ms",
+        ctrl,
+        root_port,
+        address,
+        vendor_id,
+        product_id,
+        desc.ports,
+        desc.tt_think_bits(),
+        desc.power_good_ms()
+    );
+    for p in 1..=desc.ports {
+        if let Err(reason) = hub_request(
+            &mut hub,
+            hub_logic::set_port_feature(p, hub_logic::FEAT_PORT_POWER),
+            &mut [],
+        ) {
+            crate::serial_println!(
+                "ehci: controller {} hub {} port {} power failed: {}",
+                ctrl,
+                address,
+                p,
+                reason
+            );
+        }
+    }
+    spin_ms(desc.power_good_ms());
+
+    // Relay 649 (A1): every port given up on is isolated, and the walk stops
+    // at the first one whose isolation can't be confirmed, before any later
+    // port's device is reset to the default address.
+    // Registered before the walk, so a child's TT recovery can reach it
+    // (relay 649 B1).
+    HUBS.lock().push(hub);
+    let walk = hub_logic::walk_ports(
+        &mut HubRef { ctrl, address },
+        desc.ports,
+        |_, p, speed| {
+            let target = match hub_logic::ehci_child_plan(speed) {
+                hub_logic::ChildPlan::Direct => logic::Target::HIGH,
+                hub_logic::ChildPlan::ThroughTt(speed) => logic::Target {
+                    speed: match speed {
+                        hub_logic::ChildSpeed::Low => Eps::Low,
+                        _ => Eps::Full,
+                    },
+                    hub_addr: address,
+                    hub_port: p,
+                },
+            };
+            enumerate_device(ctrl, root_port, depth + 1, Some((address, p)), target).map(|_| ())
+        },
+        |p, outcome| log_port(ctrl, address, p, outcome),
+    );
+    if let Err(p) = walk {
+        crate::serial_println!(
+            "ehci: controller {} hub {} port {}: isolation not confirmed - later ports not reset",
+            ctrl,
+            address,
+            p
+        );
+    }
     Ok(())
 }
