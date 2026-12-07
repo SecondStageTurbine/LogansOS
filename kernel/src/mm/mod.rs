@@ -463,6 +463,9 @@ where
     F: FnOnce(&mut frame::BuddyAllocator) -> R,
 {
     use crate::arch::x86_64::without_interrupts;
+    // Relay 724 F9: no allocation under the VT-d state lock.
+    #[cfg(all(feature = "vtd", feature = "neo-test"))]
+    crate::drivers::iommu::note_allocation();
     without_interrupts(|| {
         #[cfg(debug_assertions)]
         {

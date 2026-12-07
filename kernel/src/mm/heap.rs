@@ -121,6 +121,9 @@ unsafe impl GlobalAlloc for IrqSafeHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         #[cfg(feature = "neo-test-instrumentation")]
         HEAP_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        // Relay 724 F9: no allocation under the VT-d state lock.
+        #[cfg(all(feature = "vtd", feature = "neo-test"))]
+        crate::drivers::iommu::note_allocation();
 
         let ptr = without_interrupts(|| {
             self.inner

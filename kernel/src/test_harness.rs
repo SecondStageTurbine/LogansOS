@@ -15283,6 +15283,16 @@ pub fn ring0_fault_reached_halt(vector: crate::user_fault_logic::Vector) {
 }
 
 fn pass(extra: &str) -> ! {
+    // Relay 724 F9: every vtd cell also proves nothing allocated under the
+    // VT-d state lock, on whatever path it took.
+    #[cfg(feature = "vtd")]
+    {
+        let n = crate::drivers::iommu::allocations_under_state();
+        if n != 0 {
+            serial_println!("OT132 allocations under the vtd state lock: {}", n);
+            fail("reason=vtd_alloc_under_state");
+        }
+    }
     crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     frame("PASS", extra);
     debug_exit(EXIT_SUCCESS);

@@ -122,6 +122,51 @@ struct Qi {
     seq: u32,
 }
 
+/// A fixed set of source ids: nothing in it allocates, so it can change
+/// under `STATE` (relay 724 F9).
+#[derive(Clone, Copy)]
+struct SidSet {
+    sids: [u16; SidSet::CAP],
+    len: usize,
+    /// An insert found it full.
+    overflowed: bool,
+}
+
+impl SidSet {
+    const CAP: usize = 64;
+    const EMPTY: SidSet = SidSet {
+        sids: [0; SidSet::CAP],
+        len: 0,
+        overflowed: false,
+    };
+
+    fn listed(&self, sid: u16) -> bool {
+        self.sids[..self.len].contains(&sid)
+    }
+
+    /// Whether `sid` is in the set, or might be (it overflowed): the
+    /// unconfirmed set fails closed.
+    fn contains(&self, sid: u16) -> bool {
+        self.overflowed || self.listed(sid)
+    }
+
+    fn insert(&mut self, sid: u16) {
+        if self.listed(sid) {
+            return;
+        }
+        if self.len < Self::CAP {
+            self.sids[self.len] = sid;
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    fn as_slice(&self) -> &[u16] {
+        &self.sids[..self.len]
+    }
+}
+
 struct VtdState {
     units: Vec<Unit>,
     root_table_phys: u64,
@@ -134,7 +179,7 @@ struct VtdState {
     graphics: Option<Domain>,
     /// Source-ids classified display/graphics (the iGPU) — the set
     /// `narrow_graphics()` moves to the graphics domain (Slice 5).
-    graphics_sids: Vec<u16>,
+    graphics_sids: SidSet,
     /// OT-132 §4.1: the blocked domain, built on first use.
     blocked: Option<Domain>,
     /// Relay 706 F4: functions no translating unit is proven to cover (no
@@ -144,10 +189,72 @@ struct VtdState {
     uncovered: Vec<u16>,
     /// OT-132 §4.3: requesters whose re-point failed with a cleanup round
     /// that didn't complete. Bus mastering is never granted to them again.
-    unconfirmed: Vec<u16>,
+    unconfirmed: SidSet,
 }
 
 static STATE: SwitchMutex<Option<VtdState>> = SwitchMutex::new(None);
+
+/// Relay 724 F9 (§4.3, design §4.5 E): which CPU holds `STATE`
+/// (`u32::MAX`: none). The `neo-test` allocators count an allocation made on
+/// that CPU while it holds the lock, and every `vtd` cell fails on a nonzero
+/// count, so nothing allocates under the lock on success or failure paths.
+static STATE_HOLDER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Allocations made while this CPU held `STATE` (`neo-test`).
+#[cfg(feature = "neo-test")]
+static ALLOC_UNDER_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// `STATE`, with its holder recorded (relay 724 F9).
+struct StateGuard {
+    guard: crate::sync::switch_mutex::SwitchMutexGuard<'static, Option<VtdState>>,
+    previous: u32,
+}
+
+impl core::ops::Deref for StateGuard {
+    type Target = Option<VtdState>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for StateGuard {
+    fn drop(&mut self) {
+        STATE_HOLDER.store(self.previous, Ordering::Release);
+    }
+}
+
+fn lock_state() -> StateGuard {
+    let guard = STATE.lock();
+    let previous = STATE_HOLDER.swap(
+        crate::arch::x86_64::per_cpu::current_cpu_id(),
+        Ordering::AcqRel,
+    );
+    StateGuard { guard, previous }
+}
+
+/// Called by the `neo-test` heap and frame allocators on every allocation:
+/// counts one made while this CPU holds `STATE`.
+#[cfg(feature = "neo-test")]
+pub fn note_allocation() {
+    // Nobody holds it (also every allocation before per-CPU init, when the
+    // CPU id can't be read yet).
+    let holder = STATE_HOLDER.load(Ordering::Acquire);
+    if holder != u32::MAX && holder == crate::arch::x86_64::per_cpu::current_cpu_id() {
+        ALLOC_UNDER_STATE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Allocations made under `STATE` so far (`neo-test`).
+#[cfg(feature = "neo-test")]
+pub fn allocations_under_state() -> u64 {
+    ALLOC_UNDER_STATE.load(Ordering::Relaxed)
+}
 
 // ── frame + table helpers ────────────────────────────────────────────────────────
 
@@ -892,7 +999,7 @@ fn boot_skip() -> Option<st::Skip> {
 /// the state comes from `vtd_state_logic::outcome`. Returns whether every
 /// unit is translating.
 pub fn init() -> bool {
-    if STATE.lock().is_some() {
+    if lock_state().is_some() {
         return enabled();
     }
 
@@ -1164,7 +1271,7 @@ pub fn init() -> bool {
     }
     let (identity, root_table_phys, graphics_sids) =
         built.expect("Enabled implies the identity domain was built");
-    *STATE.lock() = Some(VtdState {
+    *lock_state() = Some(VtdState {
         units,
         root_table_phys,
         agaw: agaw.expect("Enabled implies an AGAW"),
@@ -1172,10 +1279,16 @@ pub fn init() -> bool {
         identity,
         fence: None,
         graphics: None,
-        graphics_sids,
+        graphics_sids: {
+            let mut set = SidSet::EMPTY;
+            for sid in &graphics_sids {
+                set.insert(*sid);
+            }
+            set
+        },
         blocked: None,
         uncovered: coverage_gaps(),
-        unconfirmed: Vec::new(),
+        unconfirmed: SidSet::EMPTY,
     });
     crate::serial_println!("[ kernel ] vtd: translation ENABLED on every unit (identity)");
     true
@@ -1451,7 +1564,7 @@ fn census_untranslated() {
 /// Whether translation is on on **every** unit (OT-132 §3; it used to be
 /// any unit).
 pub fn enabled() -> bool {
-    let guard = STATE.lock();
+    let guard = lock_state();
     let Some(state) = guard.as_ref() else {
         return false;
     };
@@ -1468,7 +1581,7 @@ pub fn grant_allowed(sid: u16) -> bool {
     STATE
         .lock()
         .as_ref()
-        .is_some_and(|s| !s.unconfirmed.contains(&sid))
+        .is_some_and(|s| !s.unconfirmed.contains(sid))
 }
 
 /// Bus mastering may be granted to `sid` as far as VT-d is concerned: no
@@ -1478,7 +1591,7 @@ pub fn grant_allowed_or_untranslated(sid: u16) -> bool {
     STATE
         .lock()
         .as_ref()
-        .is_none_or(|s| !s.unconfirmed.contains(&sid))
+        .is_none_or(|s| !s.unconfirmed.contains(sid))
 }
 
 /// Set where AP bring-up begins: every context-entry writer runs on the BSP
@@ -1521,7 +1634,7 @@ pub fn fence_source_id(sid: u16) -> bool {
     let Some(fence) = ensure_fence_domain() else {
         return false;
     };
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let Some(state) = guard.as_mut() else {
         return false;
     };
@@ -1534,7 +1647,7 @@ pub fn fence_source_id(sid: u16) -> bool {
 /// allocated, unused.
 fn ensure_fence_domain() -> Option<Domain> {
     let (existing, agaw, coherent) = {
-        let guard = STATE.lock();
+        let guard = lock_state();
         let state = guard.as_ref()?;
         (state.fence, state.agaw, state.coherent)
     };
@@ -1551,7 +1664,7 @@ fn ensure_fence_domain() -> Option<Domain> {
         base,
         base + len
     );
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let state = guard.as_mut()?;
     Some(*state.fence.get_or_insert(built))
 }
@@ -1560,7 +1673,7 @@ fn ensure_fence_domain() -> Option<Domain> {
 /// (as [`ensure_fence_domain`]).
 fn ensure_graphics_domain() -> Option<Domain> {
     let (existing, agaw, coherent) = {
-        let guard = STATE.lock();
+        let guard = lock_state();
         let state = guard.as_ref()?;
         (state.graphics, state.agaw, state.coherent)
     };
@@ -1577,7 +1690,7 @@ fn ensure_graphics_domain() -> Option<Domain> {
         base,
         base + len
     );
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let state = guard.as_mut()?;
     Some(*state.graphics.get_or_insert(built))
 }
@@ -1594,7 +1707,7 @@ pub fn fence_graphics_source_id(sid: u16) -> bool {
     let Some(graphics) = ensure_graphics_domain() else {
         return false;
     };
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let Some(state) = guard.as_mut() else {
         return false;
     };
@@ -1613,12 +1726,13 @@ pub fn narrow_graphics() -> usize {
     }
     // Snapshot the sids and drop the lock before re-locking in
     // fence_graphics_source_id (SwitchMutex is not reentrant).
-    let sids: Vec<u16> = match STATE.lock().as_ref() {
-        Some(s) => s.graphics_sids.clone(),
+    // Relay 724 F9: a copy of a fixed array, no allocation under the lock.
+    let sids: SidSet = match lock_state().as_ref() {
+        Some(s) => s.graphics_sids,
         None => return 0,
     };
     let mut count = 0;
-    for sid in sids {
+    for &sid in sids.as_slice() {
         if fence_graphics_source_id(sid) {
             count += 1;
         }
@@ -1692,7 +1806,7 @@ pub fn admit_audio_requester(
     // here (no arena yet) is refused by `precheck` below as before.
     let prebuilt_fence = ensure_fence_domain();
 
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let Some(state) = guard.as_mut() else {
         return Err(Refusal::NotInitialised);
     };
@@ -1762,13 +1876,13 @@ pub fn admit_audio_requester(
 /// (checked re-point). Its table is built before the state lock is taken
 /// for the re-point (§4.3: the lock never covers an allocation).
 pub fn block_source_id(sid: u16) -> bool {
-    let needs_table = STATE.lock().as_ref().is_some_and(|s| s.blocked.is_none());
+    let needs_table = lock_state().as_ref().is_some_and(|s| s.blocked.is_none());
     let table = if needs_table {
         alloc_zeroed_frame()
     } else {
         None
     };
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let Some(state) = guard.as_mut() else {
         return false;
     };
@@ -1789,7 +1903,7 @@ pub fn block_source_id(sid: u16) -> bool {
 /// hardware walks, or `None` if the entry isn't present (gate read-back).
 #[cfg(feature = "neo-test")]
 pub fn context_domain(sid: u16) -> Option<u16> {
-    let guard = STATE.lock();
+    let guard = lock_state();
     let state = guard.as_ref()?;
     let bus = logic::source_id_bus(sid);
     let root_low = read_slot(state.root_table_phys, (bus as usize) * 2);
@@ -1808,25 +1922,33 @@ pub fn context_domain(sid: u16) -> Option<u16> {
 /// the table the hardware walks names it, and bus mastering as read now.
 /// Printed once the drivers have bound.
 pub fn census() {
-    let guard = STATE.lock();
-    let Some(state) = guard.as_ref() else {
-        drop(guard);
-        census_untranslated();
-        return;
-    };
+    // Relay 724 F9: enumerate and size the rows before the lock, print after
+    // it; under the lock only the context entries are read.
     let devices = pci::enumerate_all();
-    crate::serial_println!("[ kernel ] vtd: census functions={}", devices.len());
-    for dev in &devices {
-        let sid = logic::source_id(dev.bus, dev.device, dev.function);
-        let root_low = read_slot(state.root_table_phys, (dev.bus as usize) * 2);
-        let did = if root_low & logic::ROOT_PRESENT == 0 {
-            None
-        } else {
-            let ctx = root_low & logic::ADDR_4K_MASK;
-            let devfn = logic::source_id_devfn(sid) as usize;
-            (read_slot(ctx, devfn * 2) & logic::CTX_PRESENT != 0)
-                .then(|| ((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16)
+    let mut rows: Vec<(Option<u16>, bool)> = Vec::with_capacity(devices.len());
+    {
+        let guard = lock_state();
+        let Some(state) = guard.as_ref() else {
+            drop(guard);
+            census_untranslated();
+            return;
         };
+        for dev in &devices {
+            let sid = logic::source_id(dev.bus, dev.device, dev.function);
+            let root_low = read_slot(state.root_table_phys, (dev.bus as usize) * 2);
+            let did = if root_low & logic::ROOT_PRESENT == 0 {
+                None
+            } else {
+                let ctx = root_low & logic::ADDR_4K_MASK;
+                let devfn = logic::source_id_devfn(sid) as usize;
+                (read_slot(ctx, devfn * 2) & logic::CTX_PRESENT != 0)
+                    .then(|| ((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16)
+            };
+            rows.push((did, state.unconfirmed.contains(sid)));
+        }
+    }
+    crate::serial_println!("[ kernel ] vtd: census functions={}", devices.len());
+    for (dev, &(did, unconfirmed)) in devices.iter().zip(rows.iter()) {
         let domain = match did {
             None => "none",
             Some(DID_IDENTITY) if dev.vendor_id == 0x1af4 => "identity (paravirtual)",
@@ -1850,18 +1972,14 @@ pub fn census() {
             domain,
             command & 0x4 != 0,
             policy(dev, seen_of(did), command & 0x4 != 0),
-            if state.unconfirmed.contains(&sid) {
-                " vtd-unconfirmed"
-            } else {
-                ""
-            }
+            if unconfirmed { " vtd-unconfirmed" } else { "" }
         );
     }
 }
 
 /// Restore a device to the identity domain (+ context invalidation).
 pub fn identity_source_id(sid: u16) -> bool {
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let Some(state) = guard.as_mut() else {
         return false;
     };
@@ -1948,8 +2066,8 @@ fn repoint(state: &mut VtdState, sid: u16, domain: &Domain) -> bool {
                 unit,
                 round
             );
-            if !state.unconfirmed.contains(&sid) {
-                state.unconfirmed.push(sid);
+            if !state.unconfirmed.contains(sid) {
+                state.unconfirmed.insert(sid);
             }
             false
         }
@@ -1959,7 +2077,7 @@ fn repoint(state: &mut VtdState, sid: u16, domain: &Domain) -> bool {
 /// Drain faults across all units (poll-driven; a production fault MSI would
 /// call the same bounded path). Returns the total handled this call.
 pub fn poll_faults() -> u32 {
-    let guard = STATE.lock();
+    let guard = lock_state();
     let Some(state) = guard.as_ref() else {
         return 0;
     };
@@ -1982,7 +2100,7 @@ pub fn fault_hold() {
     const POLLS: u32 = 300;
     // Relay 707 F4: with no unit under this kernel's control there is no
     // fault log to read; say so instead of counting zero.
-    if STATE.lock().is_none() {
+    if lock_state().is_none() {
         let why = untranslated_domain();
         for poll in 1..=POLLS {
             wait_ms(100);
@@ -2052,7 +2170,7 @@ pub fn shutdown_disable(plan: &[(regs::RemapRegs, u32)]) -> usize {
 /// Runtime kill-switch: clear Translation-Enable on every unit, returning to
 /// physical DMA (≡ pre-VT-d). The dispatch's "translation never enabled" form.
 pub fn disable() {
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let Some(state) = guard.as_mut() else {
         return;
     };
