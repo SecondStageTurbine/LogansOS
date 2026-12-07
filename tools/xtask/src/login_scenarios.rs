@@ -487,11 +487,17 @@ const PERMISSION2: &[SerialScriptStep] = &[
     step(b"LOCK unlocked", b"\x80stallreply\n"),
     step(b"DESKTOP arthur reply stall armed", &[PAUSE, HMP_SUPER_L]),
     step(b"PERMISSION refused reason=undelivered", P1),
+    // Janus 811 item 7: Arthur takes his stalled reply on a key, typed only
+    // after the WM gave it up and the lock is undone; he must hear 36.
+    step(b"LOCK unlocked", b"g"),
     // #138 re-check 4 (Dexter 515): a destroy whose reply Arthur takes 4 s
     // late, then his exit. The WM serves the lock meanwhile and delivers the
     // reply (while still locked) before it waits for the exit; after the
     // unlock, Home launches a new Arthur.
-    step(b"LOCK unlocked", b"\x80quithold\n"),
+    step(
+        b"DESKTOP arthur reply stall done status=",
+        b"\x80quithold\n",
+    ),
     step(
         b"DESKTOP arthur ack hold armed op=destroy",
         &[PAUSE, HMP_SUPER_L],
@@ -2251,14 +2257,20 @@ fn arthur_permission(
         ],
         "boot 2: a reply the WM gave up is owed, and Arthur, taking it late, hears it was given up",
     )?;
+    absent(
+        scenario,
+        &second,
+        "DESKTOP arthur late hold capped",
+        "Arthur's stalled reply is released by the script's key, never by the cap",
+    )?;
     require_serial_sequence(
         scenario,
         &first,
         &[
-            // The ready leg's `R` is taken on one pass and its `X` lands on
-            // a later one, so both tails end with the abandon.
-            "PERMISSION given up done after=abandon",
-            "PERMISSION given up done after=abandon",
+            // Each tail ends; which step it ends on depends on the pass that
+            // takes `R` (Janus 811 item 7: `R` and `X` may go in one).
+            "PERMISSION given up done after=",
+            "PERMISSION given up done after=",
         ],
         "boot 1: each given-up lend's tail is paid in full",
     )?;
@@ -2289,6 +2301,7 @@ fn arthur_permission(
     for needle in [
         "DESKTOP arthur lend delay capped",
         "DESKTOP arthur lend delay unrouted",
+        "DESKTOP arthur late hold capped",
     ] {
         absent(
             scenario,

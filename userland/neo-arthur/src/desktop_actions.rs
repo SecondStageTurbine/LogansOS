@@ -303,20 +303,20 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             }
         }
         // #138 re-check 2 (Chad 5): a read of todo.txt (lent from the record)
-        // whose reply Arthur never takes, for 12 s. The WM must keep the lock
-        // live meanwhile and give the request up as undelivered.
-        "stallreply" => {
-            match surface.permission_unanswered("/neofs/todo.txt", "stallreply", 12_000_000_000) {
-                Ok(status) => {
-                    crate::stage_b_log_bytes(b"DESKTOP arthur reply stall done status=");
-                    crate::stage_b_log_u64(u64::from(status));
-                    crate::stage_b_log_newline();
-                    reply.extend_from_slice(b"(reply stall probe answered)");
-                    Some(0)
-                }
-                Err(code) => Some(code),
+        // whose reply Arthur doesn't take until the script's key, typed once
+        // the WM has given it up and the lock is undone. The WM must keep the
+        // lock live meanwhile, give the request up as undelivered, and owe
+        // him the reply.
+        "stallreply" => match surface.permission_unanswered("/neofs/todo.txt", "stallreply") {
+            Ok(status) => {
+                crate::stage_b_log_bytes(b"DESKTOP arthur reply stall done status=");
+                crate::stage_b_log_u64(u64::from(status));
+                crate::stage_b_log_newline();
+                reply.extend_from_slice(b"(reply stall probe answered)");
+                Some(0)
             }
-        }
+            Err(code) => Some(code),
+        },
         // Landing run 47735067681: a lend of todo.txt (from the record) that
         // Arthur holds, before the offer (`lateoffer`) or after it, before his
         // `R` (`lateready`), until the script's key, which it types once the

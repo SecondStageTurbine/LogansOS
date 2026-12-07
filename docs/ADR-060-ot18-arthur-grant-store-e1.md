@@ -200,7 +200,7 @@ meanwhile. What is owed, by the step given up:
 | the path | one byte `X` (0x58, `LEND_ABANDONED`) as the path message (no path is one byte) |
 | the offer, or the decision byte | `X` where the offer or the decision goes |
 | `R` | the client's late `R`, taken, then `X` |
-| the grant, after `G` | the client's grant receive failed (`EPIPE`), by a try-grant from a handle no table holds, until its next message |
+| the grant, after `G` | the client's grant receive failed (`EPIPE`), by a try-grant from a handle no table holds, until its next message or 30 s (then the WM stops, and logs it expired) |
 | `A` | the client's late `A`, taken |
 
 The client takes `X`, `EPIPE` from the grant receive, or status 36 as "given up": no cap, its session goes on. Status
