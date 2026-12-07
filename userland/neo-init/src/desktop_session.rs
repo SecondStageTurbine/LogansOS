@@ -8640,6 +8640,13 @@ mod grants_request {
         REQUESTED.load(Ordering::Acquire)
     }
 
+    /// Whether SAK bits taken at an unlock wait in [`CARRY`] for the next
+    /// take: the kernel's latch is already empty, so the park must not sleep
+    /// on them either.
+    pub fn carried() -> bool {
+        CARRY.load(Ordering::Acquire) != 0
+    }
+
     /// The session loop's turn, called only with nothing owed to Arthur
     /// (the view holds the client, so a request made while a reply is owed
     /// waits for it): whether to open the view now. A request is dropped if
