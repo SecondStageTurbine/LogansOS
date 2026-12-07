@@ -64,6 +64,14 @@ log() { echo "$(date -u +%FT%TZ) [${ONLY:-all}] $*" >> "$LOG"; }
 # missing from the remotes: such a tree holds no work that is not also on GitHub.
 # Anything else is left exactly as it is and logged.
 #
+# Two limits, accepted as they stand (Atlas, relay 819):
+#   - `cargo` is whatever PATH finds first. The clean passes its own target directory
+#     and clears the two target variables, but a wrapper named `cargo` earlier in PATH
+#     could still send the clean somewhere else.
+#   - The ignored directories a checkout may hold (`target/`, `.ci-artifacts/`,
+#     `__pycache__/`) are allowed by name. A directory with one of those names is
+#     treated as generated output whatever is in it.
+#
 # CLEAN_AFTER_RELAY=0 turns the clean-up off, the pruning of old relay output included;
 # MIN_FREE_GB=0 turns the floor off. With both, the runner does exactly what it did
 # before any of this.
