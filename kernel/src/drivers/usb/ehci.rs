@@ -597,39 +597,48 @@ fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, 
 /// Each controller's port count, by index.
 static PORTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Trap E2: take the controller from the BIOS, then turn its SMIs off.
+/// Trap E2: take the controller from the BIOS, then turn its SMIs off
+/// (`logic::handoff`: a bounded, aligned walk; the OS-owned byte written
+/// alone).
 fn legacy_handoff(dev: PciDeviceId, eecp: u8) {
-    let mut offset = eecp;
-    let mut hops = 0;
-    while offset >= 0x40 && hops < 16 {
-        let cap = pci::config_read32(dev, offset);
-        if (cap & 0xff) as u8 == logic::EC_ID_LEGACY {
-            let bios_before = cap & logic::LEGSUP_BIOS_OWNED != 0;
-            pci::config_write32(dev, offset, cap | logic::LEGSUP_OS_OWNED);
-            let released = wait_ms(logic::HANDOFF_TIMEOUT_MS, || {
-                pci::config_read32(dev, offset) & logic::LEGSUP_BIOS_OWNED == 0
-            });
-            if !released {
-                // Take it anyway (as every driver does), and say so.
-                let v = pci::config_read32(dev, offset);
-                pci::config_write32(
-                    dev,
-                    offset,
-                    (v & !logic::LEGSUP_BIOS_OWNED) | logic::LEGSUP_OS_OWNED,
-                );
-            }
-            // SMI enables (15:0) off; the change bits (31:29) are
-            // write-1-to-clear.
-            pci::config_write32(dev, offset + logic::LEGCTLSTS_OFFSET, 0xe000_0000);
-            crate::serial_println!(
-                "ehci: handoff bios_owned_before={} released={} smi=off",
-                bios_before,
-                released
-            );
-            return;
+    struct Regs(PciDeviceId);
+    impl logic::LegacyRegs for Regs {
+        fn read32(&mut self, offset: u8) -> u32 {
+            pci::config_read32(self.0, offset)
         }
-        offset = ((cap >> 8) & 0xff) as u8;
-        hops += 1;
+        fn write8(&mut self, offset: u8, value: u8) {
+            pci::config_write8(self.0, offset, value);
+        }
+        fn write32(&mut self, offset: u8, value: u32) {
+            pci::config_write32(self.0, offset, value);
+        }
+        fn wait_released(&mut self, offset: u8, timeout_ms: u64) -> bool {
+            let dev = self.0;
+            wait_ms(timeout_ms, || {
+                pci::config_read32(dev, offset) & logic::LEGSUP_BIOS_OWNED == 0
+            })
+        }
+    }
+    match logic::handoff(&mut Regs(dev), eecp) {
+        logic::Handoff::Absent => {}
+        logic::Handoff::Malformed => {
+            crate::serial_println!(
+                "ehci: handoff skipped: extended capability chain from eecp={:#x} is malformed; nothing written",
+                eecp
+            );
+        }
+        logic::Handoff::Taken {
+            at,
+            bios_before,
+            released,
+        } => {
+            crate::serial_println!(
+                "ehci: handoff bios_owned_before={} released={} smi=off at={:#x}",
+                bios_before,
+                released,
+                at
+            );
+        }
     }
 }
 

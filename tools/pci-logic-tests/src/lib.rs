@@ -470,6 +470,9 @@ mod tests {
             assert!(byte == 0 || byte == 2);
             self.write_half(self.selected, byte, value);
         }
+        fn write8(&mut self, _byte: u8, _value: u8) {
+            unreachable!("the 16-bit tests write no bytes");
+        }
     }
 
     /// The previous `config_write_u16`: read the dword, replace one half,
@@ -691,6 +694,9 @@ mod tests {
         }
         fn write16(&mut self, byte: u8, value: u16) {
             self.0.push(('w', byte, value));
+        }
+        fn write8(&mut self, byte: u8, value: u8) {
+            self.0.push(('b', byte, u16::from(value)));
         }
     }
 
@@ -993,5 +999,16 @@ mod tests {
         assert_eq!(f.c.read16(0x52), 0x8001);
         // Configuration space: the control word alone, written once, last.
         assert_eq!(f.trace, vec![(0x52, 2, 0x8001)]);
+    }
+
+    #[test]
+    fn a_byte_write_reaches_its_own_byte_only() {
+        // Every offset: the address port gets the dword, the data port the
+        // byte within it (0xCFC + offset & 3), and nothing else is written.
+        for off in 0u8..=0xff {
+            let mut p = Recorder::default();
+            write_u8(&mut p, off, 0x5a);
+            assert_eq!(p.0, vec![('s', off & 0xfc, 0), ('b', off & 3, 0x5a)]);
+        }
     }
 }

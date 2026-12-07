@@ -1029,6 +1029,14 @@ pub fn config_write32(dev: Device, offset: u8, value: u32) {
     config_write_u32(dev.bus, dev.device, dev.function, offset, value)
 }
 
+/// Write one configuration byte of `dev` with a true 8-bit access (the EHCI
+/// handoff's USBLEGSUP semaphore bytes). The caller proves the offset lies
+/// inside configuration space.
+#[cfg(feature = "usb-ehci")]
+pub fn config_write8(dev: Device, offset: u8, value: u8) {
+    config_write_u8(dev.bus, dev.device, dev.function, offset, value)
+}
+
 /// Map `len` bytes of physical MMIO at `phys` (uncached) and return its
 /// virtual address: the I2C-HID touchpad reads a candidate BAR slot before
 /// claiming it.
@@ -1407,34 +1415,42 @@ fn config_read_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     }
 }
 
+/// Configuration mechanism #1's ports for one function (the true 8- and
+/// 16-bit writes, `cap_logic::write_u8` / `write_u16`).
+struct Mech1 {
+    bus: u8,
+    device: u8,
+    function: u8,
+}
+impl cap_logic::ConfigPorts for Mech1 {
+    fn select(&mut self, dword_offset: u8) {
+        let address = 0x8000_0000u32
+            | ((self.bus as u32) << 16)
+            | ((self.device as u32) << 11)
+            | ((self.function as u32) << 8)
+            | (dword_offset as u32);
+        // SAFETY: configuration mechanism #1's address port; the same
+        // early, single-user discipline as `config_write_u32`.
+        unsafe { Port::<u32>::new(CONFIG_ADDRESS).write(address) };
+    }
+    fn write16(&mut self, byte: u8, value: u16) {
+        // SAFETY: a 16-bit access to CONFIG_DATA + 0 or + 2, which
+        // mechanism #1 defines for the halfword at that byte of the
+        // selected dword.
+        unsafe { Port::<u16>::new(CONFIG_DATA + byte as u16).write(value) };
+    }
+    fn write8(&mut self, byte: u8, value: u8) {
+        // SAFETY: an 8-bit access to CONFIG_DATA + 0..=3, which
+        // mechanism #1 defines for that byte of the selected dword.
+        unsafe { Port::<u8>::new(CONFIG_DATA + byte as u16).write(value) };
+    }
+}
+
 /// A true 16-bit configuration write (`cap_logic::write_u16`): the other half
 /// of the dword is not written, so a write-one-to-clear neighbour (STATUS
 /// beside COMMAND) keeps what it recorded. The previous read-modify-write of
 /// the whole dword echoed it back and cleared it (relay 747 item 1a).
 fn config_write_u16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
-    struct Mech1 {
-        bus: u8,
-        device: u8,
-        function: u8,
-    }
-    impl cap_logic::ConfigPorts for Mech1 {
-        fn select(&mut self, dword_offset: u8) {
-            let address = 0x8000_0000u32
-                | ((self.bus as u32) << 16)
-                | ((self.device as u32) << 11)
-                | ((self.function as u32) << 8)
-                | (dword_offset as u32);
-            // SAFETY: configuration mechanism #1's address port; the same
-            // early, single-user discipline as `config_write_u32`.
-            unsafe { Port::<u32>::new(CONFIG_ADDRESS).write(address) };
-        }
-        fn write16(&mut self, byte: u8, value: u16) {
-            // SAFETY: a 16-bit access to CONFIG_DATA + 0 or + 2, which
-            // mechanism #1 defines for the halfword at that byte of the
-            // selected dword.
-            unsafe { Port::<u16>::new(CONFIG_DATA + byte as u16).write(value) };
-        }
-    }
     if let Err(m) = cap_logic::write_u16(
         &mut Mech1 {
             bus,
@@ -1469,6 +1485,21 @@ fn log_misaligned(bus: u8, device: u8, function: u8, m: cap_logic::Misaligned) {
     line!(serial_println_isr);
     #[cfg(not(any(feature = "neo-test", feature = "power-control")))]
     line!(serial_println);
+}
+
+/// A true 8-bit configuration write (`cap_logic::write_u8`): the rest of the
+/// dword is not written. Feature-gated to its one user, the EHCI handoff.
+#[cfg(feature = "usb-ehci")]
+fn config_write_u8(bus: u8, device: u8, function: u8, offset: u8, value: u8) {
+    cap_logic::write_u8(
+        &mut Mech1 {
+            bus,
+            device,
+            function,
+        },
+        offset,
+        value,
+    );
 }
 
 fn config_write_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {

@@ -986,3 +986,214 @@ mod tt_block_tests {
         assert!(b.is_blocked(1, 99));
     }
 }
+
+/// The BIOS handoff (trap E2): the bounded walk and the byte-wide semaphore.
+#[cfg(test)]
+mod handoff_tests {
+    use super::ehci_logic::*;
+
+    /// A function's configuration space, dword by dword, with a model of a
+    /// BIOS that lets go when the OS-owned bit is set (or never, or only
+    /// after a delay), and a record of every write.
+    struct Space {
+        dw: [u32; 64],
+        /// The BIOS clears its bit once it sees OS-owned set.
+        bios_lets_go: bool,
+        writes: Vec<(u8, u8, u32)>,
+        reads: Vec<u8>,
+    }
+
+    impl Space {
+        fn new() -> Self {
+            Space {
+                dw: [0; 64],
+                bios_lets_go: true,
+                writes: Vec::new(),
+                reads: Vec::new(),
+            }
+        }
+        /// An extended capability at `off`: id, next pointer, and the upper
+        /// half (for USBLEGSUP, the semaphores).
+        fn cap(&mut self, off: u8, id: u8, next: u8, upper: u32) {
+            self.dw[usize::from(off >> 2)] = u32::from(id) | u32::from(next) << 8 | upper;
+        }
+        fn get(&self, off: u8) -> u32 {
+            self.dw[usize::from(off >> 2)]
+        }
+    }
+
+    impl LegacyRegs for Space {
+        fn read32(&mut self, offset: u8) -> u32 {
+            assert_eq!(offset & 3, 0, "only aligned dwords are read");
+            self.reads.push(offset);
+            self.get(offset)
+        }
+        fn write8(&mut self, offset: u8, value: u8) {
+            self.writes.push((offset, 1, u32::from(value)));
+            let shift = u32::from(offset & 3) * 8;
+            let d = &mut self.dw[usize::from(offset >> 2)];
+            *d = (*d & !(0xff << shift)) | u32::from(value) << shift;
+        }
+        fn write32(&mut self, offset: u8, value: u32) {
+            assert_eq!(offset & 3, 0);
+            self.writes.push((offset, 4, value));
+            self.dw[usize::from(offset >> 2)] = value;
+        }
+        fn wait_released(&mut self, offset: u8, _timeout_ms: u64) -> bool {
+            let d = &mut self.dw[usize::from(offset >> 2)];
+            if self.bios_lets_go && *d & LEGSUP_OS_OWNED != 0 {
+                *d &= !LEGSUP_BIOS_OWNED;
+            }
+            *d & LEGSUP_BIOS_OWNED == 0
+        }
+    }
+
+    #[test]
+    fn the_handoff_writes_the_os_byte_alone_then_turns_smis_off() {
+        // EECP 0x68; USBLEGSUP there, owned by the BIOS.
+        let mut sp = Space::new();
+        sp.cap(0x68, EC_ID_LEGACY, 0, LEGSUP_BIOS_OWNED);
+        let h = handoff(&mut sp, 0x68);
+        assert_eq!(
+            h,
+            Handoff::Taken {
+                at: 0x68,
+                bios_before: true,
+                released: true
+            }
+        );
+        // The OS byte at +3 alone (never a dword echoing the BIOS byte),
+        // then USBLEGCTLSTS.
+        assert_eq!(sp.writes, vec![(0x6b, 1, 1), (0x6c, 4, LEGCTLSTS_SMI_OFF)]);
+        assert_eq!(sp.get(0x68) & LEGSUP_BIOS_OWNED, 0);
+        assert_ne!(sp.get(0x68) & LEGSUP_OS_OWNED, 0);
+    }
+
+    #[test]
+    fn a_bios_that_releases_early_is_not_set_owned_again() {
+        // The defect the byte write closes: the BIOS clears its bit between
+        // our read and our write. The old whole-dword write (read value |
+        // OS-owned) set it again; the byte write can't touch it.
+        let mut sp = Space::new();
+        sp.cap(0x68, EC_ID_LEGACY, 0, LEGSUP_BIOS_OWNED);
+        let read = sp.get(0x68);
+        sp.dw[0x68 >> 2] &= !LEGSUP_BIOS_OWNED; // the BIOS lets go now
+        let old = read | LEGSUP_OS_OWNED;
+        assert_ne!(old & LEGSUP_BIOS_OWNED, 0, "the old write sets it again");
+        sp.write8(0x68 + LEGSUP_OS_BYTE, 1);
+        assert_eq!(
+            sp.get(0x68) & LEGSUP_BIOS_OWNED,
+            0,
+            "the byte write doesn't"
+        );
+        assert_eq!((LEGSUP_BIOS_BYTE, LEGSUP_OS_BYTE), (2, 3));
+        assert_eq!(LEGSUP_BIOS_OWNED, 1 << (8 * 2));
+        assert_eq!(LEGSUP_OS_OWNED, 1 << (8 * 3));
+    }
+
+    #[test]
+    fn a_bios_that_never_lets_go_has_its_byte_cleared() {
+        let mut sp = Space::new();
+        sp.bios_lets_go = false;
+        sp.cap(0x68, EC_ID_LEGACY, 0, LEGSUP_BIOS_OWNED);
+        let h = handoff(&mut sp, 0x68);
+        assert_eq!(
+            h,
+            Handoff::Taken {
+                at: 0x68,
+                bios_before: true,
+                released: false
+            }
+        );
+        assert_eq!(
+            sp.writes,
+            vec![(0x6b, 1, 1), (0x6a, 1, 0), (0x6c, 4, LEGCTLSTS_SMI_OFF)]
+        );
+    }
+
+    #[test]
+    fn a_legacy_capability_at_0xfc_is_refused_and_nothing_written() {
+        // USBLEGCTLSTS would be at 0x100: offset + 4 overflows a u8.
+        let mut sp = Space::new();
+        sp.cap(0x40, 0x0a, 0xfc, 0);
+        sp.cap(0xfc, EC_ID_LEGACY, 0, LEGSUP_BIOS_OWNED);
+        assert_eq!(handoff(&mut sp, 0x40), Handoff::Malformed);
+        assert!(sp.writes.is_empty());
+        // EECP pointing straight at it, too.
+        assert_eq!(handoff(&mut sp, 0xfc), Handoff::Malformed);
+        assert!(sp.writes.is_empty());
+    }
+
+    #[test]
+    fn the_last_offset_that_fits_is_0xf8() {
+        let mut sp = Space::new();
+        sp.cap(0xf8, EC_ID_LEGACY, 0, 0);
+        assert_eq!(find_legacy_cap(0xf8, |o| sp.get(o)), LegacyCap::At(0xf8));
+        let h = handoff(&mut sp, 0xf8);
+        assert_eq!(
+            h,
+            Handoff::Taken {
+                at: 0xf8,
+                bios_before: false,
+                released: true
+            }
+        );
+        assert_eq!(sp.writes.last(), Some(&(0xfc, 4, LEGCTLSTS_SMI_OFF)));
+    }
+
+    #[test]
+    fn an_unaligned_pointer_is_refused_and_nothing_written() {
+        let mut sp = Space::new();
+        // A next pointer of 0x62, and an EECP of 0x41.
+        sp.cap(0x40, 0x0a, 0x62, 0);
+        sp.cap(0x60, EC_ID_LEGACY, 0, LEGSUP_BIOS_OWNED);
+        assert_eq!(handoff(&mut sp, 0x40), Handoff::Malformed);
+        assert_eq!(handoff(&mut sp, 0x41), Handoff::Malformed);
+        assert!(sp.writes.is_empty());
+        assert!(sp.reads.iter().all(|o| o & 3 == 0));
+    }
+
+    #[test]
+    fn a_looping_list_is_refused_and_nothing_written() {
+        let mut sp = Space::new();
+        // 0x40 -> 0x50 -> 0x40, and a self-loop at 0x60.
+        sp.cap(0x40, 0x0a, 0x50, 0);
+        sp.cap(0x50, 0x0b, 0x40, 0);
+        sp.cap(0x60, 0x0c, 0x60, 0);
+        assert_eq!(handoff(&mut sp, 0x40), Handoff::Malformed);
+        assert_eq!(handoff(&mut sp, 0x60), Handoff::Malformed);
+        assert!(sp.writes.is_empty());
+        // Each loop is detected on its first revisit, not after the hop cap.
+        assert!(sp.reads.len() <= 4, "reads: {:?}", sp.reads);
+    }
+
+    #[test]
+    fn pointers_below_0x40_and_clean_ends() {
+        let mut sp = Space::new();
+        assert_eq!(handoff(&mut sp, 0), Handoff::Absent, "no EECP");
+        sp.cap(0x40, 0x0a, 0, 0);
+        assert_eq!(handoff(&mut sp, 0x40), Handoff::Absent, "chain ends");
+        sp.cap(0x40, 0x0a, 0x20, 0);
+        assert_eq!(
+            handoff(&mut sp, 0x40),
+            Handoff::Malformed,
+            "into the header"
+        );
+        assert_eq!(handoff(&mut sp, 0x3c), Handoff::Malformed);
+        assert!(sp.writes.is_empty());
+    }
+
+    #[test]
+    fn the_walk_stops_after_48_hops() {
+        // 48 distinct capabilities, 0x40..=0xfc, none legacy, each pointing
+        // on; the last points back into the chain (a loop at hop 48).
+        let mut sp = Space::new();
+        for i in 0..48u8 {
+            let off = 0x40 + i * 4;
+            let next = if i == 47 { 0x40 } else { off + 4 };
+            sp.cap(off, 0x0a, next, 0);
+        }
+        assert_eq!(find_legacy_cap(0x40, |o| sp.get(o)), LegacyCap::Malformed);
+        assert_eq!(LEGACY_WALK_MAX_HOPS, 48);
+    }
+}
