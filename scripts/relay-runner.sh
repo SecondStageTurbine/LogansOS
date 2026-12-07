@@ -55,9 +55,10 @@ log() { echo "$(date -u +%FT%TZ) [${ONLY:-all}] $*" >> "$LOG"; }
 #
 # What it will never do: delete a worker folder, touch another coder's folder, or
 # touch anything outside the workers folder, with one exception: a throwaway checkout
-# that this coder's folder registered under the temp directory (RELAY_TMP). Relay 798
-# measured the box: 29 such review checkouts under the temp directory, and three build
-# directories, held 46 of its 47 reclaimable GiB. It removes build output with `cargo
+# that this coder's folder registered with `git worktree add`, wherever it sits.
+# Registration is what makes it that coder's. Relay 798 measured the box: 29 such
+# review checkouts under the system temp directory, and three build directories, held
+# 46 of its 47 reclaimable GiB. A directory nobody registered is never touched. It removes build output with `cargo
 # clean` and a checkout with `git worktree remove` (never by deleting files itself,
 # never forced), and only from a tree with nothing uncommitted and no commit that is
 # missing from the remotes: such a tree holds no work that is not also on GitHub.
@@ -68,8 +69,6 @@ log() { echo "$(date -u +%FT%TZ) [${ONLY:-all}] $*" >> "$LOG"; }
 MIN_FREE_GB="${MIN_FREE_GB:-5}"
 CLEAN_AFTER_RELAY="${CLEAN_AFTER_RELAY:-1}"
 OUT_KEEP_DAYS="${OUT_KEEP_DAYS:-14}"
-# Where reviewers make throwaway checkouts besides the workers folder. Empty = nowhere.
-RELAY_TMP="${RELAY_TMP-${TMPDIR:-${TEMP:-/tmp}}}"
 
 # free_gb DIR: whole GiB free on DIR's filesystem ("" if df can't say).
 free_gb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print int($4 / 1048576) }'; }
@@ -99,9 +98,15 @@ inside() {
 }
 # under_workers PATH: PATH is inside the workers folder.
 under_workers() { inside "$WORKERS" "$1"; }
-# checkout_root_ok PATH: a place a throwaway checkout may be removed from: the workers
-# folder or the temp directory.
-checkout_root_ok() { under_workers "$1" || inside "$RELAY_TMP" "$1"; }
+# in_other_clone CODER PATH: PATH is inside the workers folder, in the folder of a clone
+# that is not CODER's (another coder's folder).
+in_other_clone() {
+  local real root child
+  under_workers "$2" || return 1
+  real=$(cd "$2" && pwd -P); root=$(cd "$WORKERS" && pwd -P)
+  child=${real#"$root"/}; child=${child%%/*}
+  [ "$child" != "$1" ] && [ -d "$root/$child/.git" ]
+}
 
 # clean_after_relay CODER ID: see the block comment above. Called with CODER's lock held.
 clean_after_relay() {
@@ -117,13 +122,13 @@ clean_after_relay() {
   before=$(free_gb "$WORKERS")
 
   # (2) Checkouts this folder registered (`git worktree add`), other than the folder
-  # itself, in the workers folder or the temp directory: remove each one that is clean.
-  # Only this folder's own registrations are listed, so another coder's are not seen. A linked checkout has a .git FILE; a folder
+  # itself, wherever they sit: remove each one that is clean. Only this folder's own
+  # registrations are listed, so another coder's are not seen. A linked checkout has a .git FILE; a folder
   # with a .git DIRECTORY is somebody's clone and is never removed.
   while IFS= read -r wt; do
     if [ "$first" = 1 ]; then first=0; continue; fi      # the first entry is the folder itself
     [ -d "$wt" ] || continue                             # already gone: `worktree prune` below
-    if ! checkout_root_ok "$wt"; then log "relay $id: checkout $wt is outside the workers folder and the temp directory, left alone"; continue; fi
+    if in_other_clone "$coder" "$wt"; then log "relay $id: checkout $wt is inside another coder's folder, left alone"; continue; fi
     if [ ! -f "$wt/.git" ]; then log "relay $id: $wt is not a linked checkout, left alone"; continue; fi
     wtstate=$(tree_state "$wt" HEAD)
     if [ "$wtstate" != clean ]; then log "relay $id: checkout $wt left alone: $wtstate"; continue; fi
