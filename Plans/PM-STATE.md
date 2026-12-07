@@ -37,7 +37,7 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **685** (683 was withdrawn unused). Outstanding: 684 (#193). Relay 637 had in fact returned
+**Relays:** next number is **686** (683 was withdrawn unused). Outstanding: 685 (sparse KV). 684 returned (#193 FAIL item 2, sent to Seat P). Relay 637 had in fact returned
 (PASS; the net THINK is cleared), into relay 634's file name, the same miss as 659.
 
 **Lessons from 12-06 (standing):**
