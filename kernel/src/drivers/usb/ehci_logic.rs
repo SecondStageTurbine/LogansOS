@@ -34,6 +34,136 @@ pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
 /// USBLEGCTLSTS, at USBLEGSUP + 4: the SMI enables and status (trap E2: we
 /// write the enables to zero after the handoff).
 pub const LEGCTLSTS_OFFSET: u8 = 0x04;
+/// The byte of USBLEGSUP holding HC BIOS Owned (bit 16). The two semaphores
+/// are adjacent bytes (EHCI 1.0 §2.1.7; §5.1).
+pub const LEGSUP_BIOS_BYTE: u8 = 2;
+/// The byte of USBLEGSUP holding HC OS Owned (bit 24).
+pub const LEGSUP_OS_BYTE: u8 = 3;
+/// The handoff touches USBLEGSUP and USBLEGCTLSTS: 8 bytes from the
+/// capability, so it must start at 0xf8 or below.
+pub const LEGACY_EXTENT: u8 = 8;
+/// USBLEGCTLSTS written after the handoff: the SMI enables (15:0) off and
+/// the change bits (31:29), which are write-one-to-clear, cleared.
+pub const LEGCTLSTS_SMI_OFF: u32 = 0xe000_0000;
+
+/// Where the extended-capability walk (HCCPARAMS.EECP, then each
+/// capability's next pointer, bits 15:8) found USB Legacy Support.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyCap {
+    /// USBLEGSUP at this configuration offset, with all [`LEGACY_EXTENT`]
+    /// bytes inside configuration space.
+    At(u8),
+    /// A clean end of the chain (EECP 0, or a next pointer of 0) without a
+    /// legacy capability: firmware has nothing to hand over.
+    Absent,
+    /// The chain is malformed: a pointer below 0x40 (other than 0), not
+    /// dword-aligned, past 0xf8 for the legacy capability, seen twice (a
+    /// loop), or more hops than configuration space holds. Nothing is
+    /// written.
+    Malformed,
+}
+
+/// The most capabilities the walk follows: 0x40..=0xfc holds 48 dwords.
+pub const LEGACY_WALK_MAX_HOPS: usize = 48;
+
+/// Walk the extended capabilities from `eecp`, reading each dword through
+/// `read32(offset)`, to the legacy-support capability. Every pointer it
+/// reads through is dword-aligned and in 0x40..=0xfc, so `read32` is never
+/// asked for a misaligned or out-of-range dword, and the capability it
+/// returns leaves room for USBLEGCTLSTS at +4.
+pub fn find_legacy_cap(eecp: u8, mut read32: impl FnMut(u8) -> u32) -> LegacyCap {
+    if eecp == 0 {
+        return LegacyCap::Absent;
+    }
+    let mut seen = [false; 64];
+    let mut offset = eecp;
+    for _ in 0..LEGACY_WALK_MAX_HOPS {
+        if offset < 0x40 || offset & 0x3 != 0 {
+            return LegacyCap::Malformed;
+        }
+        let slot = usize::from(offset >> 2);
+        if seen[slot] {
+            return LegacyCap::Malformed;
+        }
+        seen[slot] = true;
+        let cap = read32(offset);
+        if (cap & 0xff) as u8 == EC_ID_LEGACY {
+            return if u16::from(offset) + u16::from(LEGACY_EXTENT) <= 0x100 {
+                LegacyCap::At(offset)
+            } else {
+                LegacyCap::Malformed
+            };
+        }
+        let next = ((cap >> 8) & 0xff) as u8;
+        if next == 0 {
+            return LegacyCap::Absent;
+        }
+        offset = next;
+    }
+    LegacyCap::Malformed
+}
+
+/// Configuration space as the handoff uses it.
+pub trait LegacyRegs {
+    fn read32(&mut self, offset: u8) -> u32;
+    /// A true 8-bit write (`pci::config_write8`).
+    fn write8(&mut self, offset: u8, value: u8);
+    fn write32(&mut self, offset: u8, value: u32);
+    /// Wait up to `timeout_ms` for HC BIOS Owned at `offset` to clear.
+    fn wait_released(&mut self, offset: u8, timeout_ms: u64) -> bool;
+}
+
+/// What the handoff found and did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handoff {
+    /// No legacy capability: nothing to do.
+    Absent,
+    /// The capability chain is malformed: nothing was written.
+    Malformed,
+    /// The controller was taken: whether the BIOS owned it before, and
+    /// whether it let go within the timeout (if not, its byte was cleared).
+    Taken {
+        at: u8,
+        bios_before: bool,
+        released: bool,
+    },
+}
+
+/// Trap E2: take the controller from the BIOS, then turn its SMIs off.
+///
+/// The OS-owned semaphore is set with a byte write at USBLEGSUP + 3, so the
+/// BIOS-owned byte at + 2 is never written back: a whole-dword write echoed
+/// it, and a BIOS that released between our read and our write had it set
+/// again (registers: EHCI 1.0 §2.1.7 USBLEGSUP, §2.1.8 USBLEGCTLSTS;
+/// protocol: §5.1).
+///
+/// If the BIOS doesn't let go within [`HANDOFF_TIMEOUT_MS`], its byte is
+/// cleared and the controller taken anyway. That is our policy, not the
+/// specification's: §5.1 has the OS set OS Owned and wait for BIOS Owned to
+/// clear, and leaves the wait to the OS. Drivers differ: NetBSD forces after
+/// a one-second timeout; FreeBSD reports the timeout and leaves BIOS Owned
+/// set. We force, keeping the previous code's behaviour, so a firmware that
+/// never answers can't leave the controller unusable; the log line says
+/// `released=false` when it happens.
+pub fn handoff(regs: &mut impl LegacyRegs, eecp: u8) -> Handoff {
+    let at = match find_legacy_cap(eecp, |o| regs.read32(o)) {
+        LegacyCap::At(at) => at,
+        LegacyCap::Absent => return Handoff::Absent,
+        LegacyCap::Malformed => return Handoff::Malformed,
+    };
+    let bios_before = regs.read32(at) & LEGSUP_BIOS_OWNED != 0;
+    regs.write8(at + LEGSUP_OS_BYTE, 1);
+    let released = regs.wait_released(at, HANDOFF_TIMEOUT_MS);
+    if !released {
+        regs.write8(at + LEGSUP_BIOS_BYTE, 0);
+    }
+    regs.write32(at + LEGCTLSTS_OFFSET, LEGCTLSTS_SMI_OFF);
+    Handoff::Taken {
+        at,
+        bios_before,
+        released,
+    }
+}
 
 // --- Capability registers (MMIO, from BAR0) ----------------------------------
 

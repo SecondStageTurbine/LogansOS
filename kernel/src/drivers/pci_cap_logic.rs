@@ -167,6 +167,8 @@ pub trait ConfigPorts {
     fn select(&mut self, dword_offset: u8);
     /// A 16-bit write to CONFIG_DATA + `byte` (0xCFC or 0xCFE).
     fn write16(&mut self, byte: u8, value: u16);
+    /// An 8-bit write to CONFIG_DATA + `byte` (0xCFC to 0xCFF).
+    fn write8(&mut self, byte: u8, value: u8);
 }
 
 /// A configuration write whose offset isn't a multiple of its width. It
@@ -216,6 +218,17 @@ pub const PMCSR_PME_STATUS: u16 = 1 << 15;
 /// on purpose would need its own helper; no caller does.
 pub const fn pmcsr_write_value(value: u16) -> u16 {
     value & !PMCSR_PME_STATUS
+}
+
+/// Write the byte at `offset` with a true 8-bit access: the other three bytes
+/// of its dword are never written, so a neighbour's write-one-to-clear or
+/// semaphore bits keep their value (the EHCI handoff sets USBLEGSUP's
+/// OS-owned byte at +3 without echoing the BIOS-owned byte at +2). Every
+/// offset is aligned for a byte; the caller proves it lies inside
+/// configuration space (its extent).
+pub fn write_u8(ports: &mut impl ConfigPorts, offset: u8, value: u8) {
+    ports.select(offset & 0xfc);
+    ports.write8(offset & 0x3, value);
 }
 
 /// MSI Control: MSI Enable (bit 0).
