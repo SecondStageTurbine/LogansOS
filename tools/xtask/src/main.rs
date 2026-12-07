@@ -35286,10 +35286,19 @@ mod tests {
             let end = src[start..].find("\n}\n").expect("function end") + start;
             src[start..end].to_string()
         };
-        let kinds = ["Installer", "SystemStore", "ArthurStore", "MountAuthority", "PowerControl"];
+        let kinds = [
+            "Installer",
+            "SystemStore",
+            "ArthurStore",
+            "MountAuthority",
+            "PowerControl",
+        ];
         let paths = [
             ("sys_grant_impl", body(&syscall, "fn sys_grant_impl(")),
-            ("sys_try_grant_impl", body(&syscall, "fn sys_try_grant_impl(")),
+            (
+                "sys_try_grant_impl",
+                body(&syscall, "fn sys_try_grant_impl("),
+            ),
             ("sys_spawn_impl", body(&syscall, "fn sys_spawn_impl(")),
             ("complete_grant", body(&process, "pub fn complete_grant(")),
         ];
@@ -35308,7 +35317,10 @@ mod tests {
         // And the shared list names every kind.
         let list = body(&process, "pub fn refused_by_kind(");
         for kind in kinds {
-            assert!(list.contains(&format!("Handle::{kind} {{")), "refused_by_kind lacks {kind}");
+            assert!(
+                list.contains(&format!("Handle::{kind} {{")),
+                "refused_by_kind lacks {kind}"
+            );
         }
     }
 
