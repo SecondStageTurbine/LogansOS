@@ -304,9 +304,9 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 |---|---|
 | every RMRR is a well-formed **inclusive** range: `base ≤ limit`, `base` page-aligned, and `limit + 1` (computed with an overflow check) page-aligned. So `[0x1000, 0x1fff]` is valid. This is the check Linux's `rmrr_sanity_check` makes on the exclusive end | a reversed, misaligned or overflowing range is ignored with a line; if its scope names a non-USB device, `NotDriven` (`unsupported:rmrr-range`) |
 | every RMRR whose scope names an identity-domained device lies inside the identity coverage (below 512 GiB) | `NotDriven` (`unsupported:rmrr-above-identity`) |
-| every RMRR is in memory the memory map marks reserved, or, if it's in usable RAM, none of its frames is allocated; those frames are then reserved | `Unreadable` (`rmrr-conflict`), refuse |
+| every RMRR is in memory the memory map marks reserved. **As built (deviation D2, relay 707 F10):** an RMRR that overlaps usable RAM at all is refused, because the kernel can't tell a free frame from an allocated one at this point in boot. This fails closed (no reach is added) but drops the reserve-and-continue branch this row first described: a machine whose firmware put an RMRR in free usable RAM boots `Unreadable` instead | `Unreadable` (`rmrr-conflict`), refuse |
 | no RMRR overlaps `dma_arena`, `graphics_arena`, `wifi_arena` (reserved later from the allocator, so excluded by the previous row) | same row |
-| every device scope is in segment 0 (we enumerate segment 0 only) | a scope in another segment: `NotDriven` (`unsupported:segment`) |
+| every device scope, and every DRHD unit, is in segment 0 (we enumerate segment 0 only; a unit elsewhere would get a root table built from segment 0's functions; relay 707 F6) | a scope or unit in another segment: `NotDriven` (`unsupported:segment`) |
 
 **Per device:**
 - **Identity-domained devices** (storage, iGPU, everything not fenced): identity maps every RMRR
@@ -323,8 +323,7 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 - **An RMRR shared by USB and another function** is relaxed for the USB function only; the other
   function keeps it through identity, or through its own domain (the Wi-Fi rule, arena note §7).
 - **Governance and tensor memory** are never mapped for an RMRR's sake. They're allocator memory, and
-  the preflight's usable-RAM row reserves an RMRR's frames before anyone else can have them, or
-  refuses.
+  the preflight's usable-RAM row refuses any RMRR in usable RAM (D2), so none can name them.
 
 ## 6. What each device does, per state
 

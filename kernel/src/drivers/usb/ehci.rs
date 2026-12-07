@@ -375,6 +375,7 @@ fn keep(ctrl: usize, page: &Arc<DmaBuffer>) {
 }
 
 /// Every EHCI on the bus, up to the cap.
+#[cfg(feature = "vtd")]
 fn find_all() -> Vec<PciDeviceId> {
     pci::enumerate_all()
         .into_iter()
