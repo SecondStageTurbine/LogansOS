@@ -1050,7 +1050,8 @@ pub fn init() -> bool {
     .filter(|(bases, _, _, _)| !bases.is_empty());
     #[cfg(any(
         feature = "neo-test-vtd-dmar-unparsable",
-        feature = "neo-test-vtd-sweep-unnamed"
+        feature = "neo-test-vtd-sweep-unnamed",
+        feature = "neo-test-vtd-virtio-accel-refused"
     ))]
     let parsed: Option<(Vec<u64>, Vec<Option<u16>>, u8, u8)> = {
         let _ = parsed;

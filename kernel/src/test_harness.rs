@@ -1384,6 +1384,8 @@ const SCENARIO: &str = "vtd_xhci_arena_fail";
 const SCENARIO: &str = "vtd_fb_unknown";
 #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
 const SCENARIO: &str = "vtd_sweep_unnamed";
+#[cfg(feature = "neo-test-vtd-virtio-accel-refused")]
+const SCENARIO: &str = "vtd_virtio_accel_refused";
 #[cfg(feature = "neo-test-vtd-stale-iotlb")]
 const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
@@ -2095,6 +2097,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-xhci-arena-fail",
     feature = "neo-test-vtd-fb-unknown",
     feature = "neo-test-vtd-sweep-unnamed",
+    feature = "neo-test-vtd-virtio-accel-refused",
     feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -6406,6 +6409,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
     ot132::run_sweep_unnamed();
+
+    #[cfg(feature = "neo-test-vtd-virtio-accel-refused")]
+    ot132::run_virtio_accel_refused();
 
     #[cfg(feature = "neo-test-vtd-stale-iotlb")]
     ot132::run_stale_iotlb();
@@ -51906,7 +51912,8 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-xhci-bind-fail-running",
     feature = "neo-test-vtd-xhci-arena-fail",
     feature = "neo-test-vtd-fb-unknown",
-    feature = "neo-test-vtd-sweep-unnamed"
+    feature = "neo-test-vtd-sweep-unnamed",
+    feature = "neo-test-vtd-virtio-accel-refused"
 ))]
 #[allow(dead_code)]
 mod ot132 {
@@ -52348,6 +52355,40 @@ mod ot132 {
             fail("reason=vtd_sweep_unnamed_bme_left_on");
         }
         pass("vtd_sweep_unnamed=ok class=0700 bme=0");
+    }
+
+    /// Relay 724 (a) / 725 N4, `vtd_virtio_accel_refused`: on
+    /// tables-unreadable the virtio-accel probe reads the §6 paravirtual
+    /// row and refuses: the device was seen, the probe did not complete, no
+    /// queue is ready, and its bus mastering reads 0.
+    #[cfg(feature = "neo-test-vtd-virtio-accel-refused")]
+    pub fn run_virtio_accel_refused() -> ! {
+        let state = crate::drivers::dma_isolation::state();
+        let probe = crate::drivers::accel::virtio_accel::last_probe_snapshot();
+        let Some(dev) = pci::enumerate_all()
+            .into_iter()
+            .find(|d| d.vendor_id == 0x1af4 && d.device_id == 0x1040 + 41)
+        else {
+            fail("reason=vtd_virtio_accel_refused_no_device");
+        };
+        let bme = pci::command(dev) & 0x4 != 0;
+        serial_println!(
+            "OT132 virtio_accel_refused state={} seen={} probe_ok={} queue_ready={} bme={}",
+            state.name(),
+            probe.seen,
+            probe.probe_ok,
+            probe.queue_ready,
+            bme
+        );
+        if state != Isolation::Unreadable
+            || !probe.seen
+            || probe.probe_ok
+            || probe.queue_ready
+            || bme
+        {
+            fail("reason=vtd_virtio_accel_not_refused");
+        }
+        pass("vtd_virtio_accel_refused=ok refused bme=0");
     }
 
     /// `vtd_late_repoint`: after AP bring-up, an armed refusal.

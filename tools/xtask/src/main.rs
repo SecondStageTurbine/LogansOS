@@ -8648,6 +8648,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 724 (a) / 725 N4.
+    TestScenario {
+        name: "vtd_virtio_accel_refused",
+        feature: "neo-test-vtd-virtio-accel-refused",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "vtd_stale_iotlb",
         feature: "neo-test-vtd-stale-iotlb",
@@ -9159,6 +9167,7 @@ const OT132_CELLS: &[&str] = &[
     "vtd_xhci_arena_fail",
     "vtd_fb_unknown",
     "vtd_sweep_unnamed",
+    "vtd_virtio_accel_refused",
 ];
 
 /// The OT-132 cells with two xHCIs (04.0 with a stick, 05.0 empty).
@@ -18853,7 +18862,8 @@ fn run_qemu_test_invocation(
 
     let virtio_accel_scenario = scenario.name == "virtio_accel_identity_roundtrip"
         || scenario.name == "virtio_accel_forward_equiv"
-        || scenario.name == "virtio_accel_migrate_roundtrip";
+        || scenario.name == "virtio_accel_migrate_roundtrip"
+        || scenario.name == "vtd_virtio_accel_refused";
     let machine = if virtio_accel_scenario {
         "q35,memory-backend=virtio_accel_mem"
     } else {

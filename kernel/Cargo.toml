@@ -2585,6 +2585,9 @@ neo-test-vtd-fb-unknown = ["neo-test", "vtd", "dma-isolation"]
 # Relay 725 N1: a class the table doesn't name (QEMU pci-serial, 0x0700)
 # has bus mastering cleared by the refusal sweep.
 neo-test-vtd-sweep-unnamed = ["neo-test", "vtd", "dma-isolation"]
+# Relay 724 (a)/725 N4: virtio-accel on a refusing state (the DMAR parse
+# is forced to fail): seen, refused, no queue, bus mastering 0.
+neo-test-vtd-virtio-accel-refused = ["neo-test", "vtd", "dma-isolation", "virtio-accel"]
 neo-test-vtd-stale-iotlb = ["neo-test", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
