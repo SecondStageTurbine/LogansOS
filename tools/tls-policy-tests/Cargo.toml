@@ -19,3 +19,10 @@ rustls = { version = "0.23.34", default-features = false, features = ["custom-pr
 rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc", "zeroize"] }
 # The real X25519 arithmetic for the fixed-key test group (`src/fixed.rs`).
 x25519-dalek = { version = "=2.0.1", default-features = false }
+
+# `tls_policy.rs` also has a `tls-hybrid` side (rung 1.2). This crate tests
+# the module with that feature off, so the name is declared to the cfg check
+# and deliberately not offered as a feature: `tools/tls-hybrid-tests` is the
+# crate that compiles the module with it on.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tls-hybrid"))'] }

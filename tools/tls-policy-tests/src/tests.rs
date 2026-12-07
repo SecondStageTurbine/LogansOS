@@ -324,6 +324,12 @@ const FORBIDDEN: &[(&str, &str)] = &[
     // A clock.
     ("TimeProvider", "impl TimeProvider for T {}"),
     ("UnixTime", "let t = UnixTime::now();"),
+    // The hybrid groups, taken or built outside the policy (rung 1.2).
+    ("tls_hybrid", "use crate::tls_hybrid::HybridGroup;"),
+    (
+        "shape_with",
+        "let p = tls_policy::shape_with(&policy, base, &groups);",
+    ),
     // A configuration built without the policy function.
     (
         "ClientConfig::builder",

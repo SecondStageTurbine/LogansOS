@@ -287,8 +287,8 @@ fn algorithms_are_named_and_sized() {
     assert_eq!(id(dsa), suite::Algorithm::MlDsa87.id());
 }
 
-/// The kill-switch: `pq` is off by default, nothing in the workspace but this
-/// test crate turns it on, and with it off pq-core links nothing.
+/// The kill-switch: `pq` is off by default, no image build turns it on, and
+/// with it off pq-core links nothing.
 #[test]
 fn pq_is_off_by_default_and_nothing_else_enables_it() {
     let root = repo_root();
@@ -314,16 +314,95 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
         })
         .map(|(name, _)| name)
         .collect();
+    // Rung 1.2: libneo may depend on pq-core, for the hybrid TLS group. The
+    // two test crates are host-only. libneo is in every image, so its
+    // dependency is checked below: optional, behind one feature that is off
+    // by default and that no manifest turns on.
     assert_eq!(
         dependents,
-        ["pq-logic-tests"],
-        "a crate other than the tests depends on pq-core"
+        ["libneo", "pq-logic-tests", "tls-hybrid-tests"],
+        "a crate other than libneo and the tests depends on pq-core"
     );
+
+    let libneo = std::fs::read_to_string(root.join("userland/libneo/Cargo.toml")).unwrap();
+    let dependency = libneo
+        .lines()
+        .find(|l| l.starts_with("pq-core = "))
+        .expect("libneo's pq-core dependency");
+    assert!(
+        dependency.contains("optional = true"),
+        "libneo links pq-core unconditionally: {dependency}"
+    );
+    assert!(libneo.contains("\n[features]\ndefault = []\n"));
+    let enabling: Vec<&str> = libneo
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains("pq-core") && *l != dependency)
+        .collect();
+    assert_eq!(
+        enabling,
+        [
+            "tls-hybrid = [\"dep:pq-core\", \"pq-core/pq\", \"dep:x25519-dalek\", \"dep:subtle\", \"dep:zeroize\"]"
+        ],
+        "only `tls-hybrid` may turn pq-core on in libneo"
+    );
+    assert_eq!(
+        manifests_enabling_libneo_tls_hybrid(&root),
+        Vec::<String>::new(),
+        "a manifest turns on libneo's `tls-hybrid`: that puts post-quantum secrets in an image"
+    );
+}
+
+/// Every manifest under the source trees with a line that names both libneo
+/// and `tls-hybrid`. A crate turns the feature on with such a line, whether
+/// in its dependency entry or in one of its own features (`libneo/tls-hybrid`).
+fn manifests_enabling_libneo_tls_hybrid(root: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() {
+                if name != "target" && name != ".git" && name != "third_party" {
+                    walk(&path, found);
+                }
+            } else if name == "Cargo.toml" && !path.ends_with("libneo/Cargo.toml") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                if text
+                    .lines()
+                    .any(|l| !l.trim_start().starts_with('#') && enables_libneo_tls_hybrid(l))
+                {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for tree in ["userland", "kernel", "tools"] {
+        walk(&root.join(tree), &mut found);
+    }
+    found.sort();
+    found
+}
+
+fn enables_libneo_tls_hybrid(line: &str) -> bool {
+    line.contains("libneo") && line.contains("tls-hybrid")
+}
+
+/// The scan above sees both ways a manifest can turn the feature on.
+#[test]
+fn a_manifest_that_enables_the_hybrid_feature_is_seen() {
+    assert!(enables_libneo_tls_hybrid(
+        "libneo = { path = \"../libneo\", features = [\"tls-hybrid\"] }"
+    ));
+    assert!(enables_libneo_tls_hybrid("pq = [\"libneo/tls-hybrid\"]"));
+    assert!(!enables_libneo_tls_hybrid(
+        "libneo = { path = \"../libneo\", features = [\"tls12\"] }"
+    ));
+    assert!(!enables_libneo_tls_hybrid("tls-hybrid = []"));
 }
 
 /// The workspace crates that exist for the post-quantum work. Everything
 /// else is "the other crates" below.
-const PQ_CRATES: [&str; 2] = ["pq-core", "pq-logic-tests"];
+const PQ_CRATES: [&str; 3] = ["pq-core", "pq-logic-tests", "tls-hybrid-tests"];
 
 /// The features Cargo resolves for every package, as `name vX.Y.Z|a,b,c`
 /// lines, when the workspace is built without the crates in `exclude`.

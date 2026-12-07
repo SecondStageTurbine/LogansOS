@@ -1221,9 +1221,13 @@ dependencies = [
  "i18n-core",
  "linked_list_allocator",
  "neo-image-decode",
+ "pq-core",
  "rustls",
  "rustls-rustcrypto",
  "spin",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -2567,6 +2571,22 @@ dependencies = [
  "arrayref",
  "bytemuck",
  "strict-num",
+]
+
+[[package]]
+name = "tls-hybrid-tests"
+version = "0.0.1"
+dependencies = [
+ "fips203",
+ "getrandom 0.2.17",
+ "pq-core",
+ "rustls",
+ "rustls-rustcrypto",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

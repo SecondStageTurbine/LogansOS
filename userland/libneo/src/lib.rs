@@ -92,6 +92,8 @@ pub mod pipe_abi;
 #[allow(dead_code)]
 pub mod power_abi;
 pub mod tls;
+#[cfg(feature = "tls-hybrid")]
+pub mod tls_hybrid;
 pub mod tls_policy;
 pub mod wait_abi;
 

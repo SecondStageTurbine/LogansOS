@@ -31,11 +31,23 @@ rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, feature
 # a host test cannot unify std into the no_std userland binaries that link
 # libneo.
 neo-image-decode = { path = "../neo-image-decode", optional = true }
+# OT-129 rung 1.2 (feature `tls-hybrid`, off by default and on in no image):
+# the hybrid key-exchange group. ML-KEM-768 is pq-core's; X25519 and the
+# constant-time comparison are the crates rustls-rustcrypto already links, at
+# the lockfile's versions; zeroize wipes the per-connection secrets.
+pq-core = { path = "../pq-core", optional = true }
+x25519-dalek = { version = "=2.0.1", default-features = false, optional = true }
+subtle = { version = "2.6", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false, optional = true }
 
 # Phase 2.5+ will add serde, ciborium, futures-core for the inference protocol.
 
 [features]
 default = []
+# OT-129 rung 1.2: X25519MLKEM768 for TLS 1.3, and the strict profile. Off:
+# TLS is exactly rung 1.1 (the kill-switch). No image turns it on until rung
+# 1.4, which waits on the random source (rung 0a) and a timing check.
+tls-hybrid = ["dep:pq-core", "pq-core/pq", "dep:x25519-dalek", "dep:subtle", "dep:zeroize"]
 dw2-scene-policy = []
 # DS-1: the OP_YIELD_FOCUS verb (client hands the keyboard back to Home).
 atrium-yield = []

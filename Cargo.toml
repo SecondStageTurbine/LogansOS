@@ -72,6 +72,7 @@ members = [
     # OT-129 rung 0b: host KATs, oracle and inventory check for userland/pq-core.
     "tools/pq-logic-tests",
     "tools/tls-policy-tests",
+    "tools/tls-hybrid-tests",
     "tools/lapic-timer-logic-tests",
     "tools/acpi-timer-logic-tests",
     "tools/dma-isolation-logic-tests",
