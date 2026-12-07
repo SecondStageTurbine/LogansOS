@@ -118,3 +118,15 @@ dropped version each give bytes that differ from it. The earlier "mutation check
 **For the PR body, when there is one:** rung 1.1's evidence is "each configuration sends the committed baseline
 bytes under a fixed random source". With the real random source two hellos are never the same bytes, and the
 field-by-field test covers that case.
+
+## Addendum, 2026-12-07: the two QEMU scenarios, run locally
+
+The close-gate is host-side, and landing mode means this branch has had no CI run. The two scenarios that link the
+routed TLS paths were run in this seat's container on `13915957d` (QEMU 8.2.2; CI uses 10.2.3):
+
+| Scenario | What it exercises | Result |
+|---|---|---|
+| `phase4_https_fetch` | `libneo::tls` through `tls_policy`, kernel record layer | pass, first attempt |
+| `fetch_broker` | the broker's TLS through `tls_policy`, user-space record layer | pass, first attempt |
+
+This is local evidence, not the PR's CI run; the PR's own run is still owed when landing mode lifts.

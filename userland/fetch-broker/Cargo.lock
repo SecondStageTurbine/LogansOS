@@ -368,6 +368,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "i18n-core"
+version = "0.0.1"
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -402,6 +406,7 @@ name = "libneo"
 version = "0.0.1"
 dependencies = [
  "getrandom",
+ "i18n-core",
  "linked_list_allocator",
  "rustls",
  "rustls-rustcrypto",
