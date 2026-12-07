@@ -66,6 +66,10 @@ pub mod msc_logic;
 pub mod mt7601u;
 #[cfg(feature = "mt7601u")]
 pub mod operation_budget_logic;
+#[cfg(feature = "uac1-parse")]
+pub mod uac1;
+#[cfg(feature = "uac1-parse")]
+pub mod uac1_logic;
 pub mod usb_parse;
 pub mod xhci;
 #[cfg(feature = "xhci-silicon")]

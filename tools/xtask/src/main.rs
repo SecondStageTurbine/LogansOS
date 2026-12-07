@@ -7537,6 +7537,13 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        name: "uac1_qemu_usb_audio",
+        feature: "neo-test-uac1-qemu-usb-audio",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "usb_ethernet_baremetal",
         feature: "neo-test-usb-ethernet-baremetal",
         user_feature: None,
@@ -19359,6 +19366,15 @@ fn run_qemu_test_invocation(
             "-device",
             "rtl8139,netdev=rtl0,romfile=",
         ]);
+    }
+
+    if scenario.name == "uac1_qemu_usb_audio" {
+        // OT-126 R4A: QEMU's UAC1 playback device on qemu-xhci, audio to
+        // nowhere. Only its descriptors are read (no isochronous traffic).
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+        qemu.args(["-audiodev", "none,id=uac0"]);
+        qemu.arg("-device")
+            .arg("usb-audio,audiodev=uac0,bus=xhci0.0");
     }
 
     if scenario.name == "usb_ethernet" || scenario.name == "usb_ethernet_baremetal" {
