@@ -284,12 +284,12 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
             Err(code) => Some(code),
         },
         // #138 re-check 2 (Dexter D3): after the owner's pick, Arthur holds
-        // the lend 3.5 s before taking the WM's `O` (inside the WM's 5 s
-        // bound); the script's Super+L lands meanwhile. The WM's decision must
-        // be `N`: nothing lent, Arthur's answer a denial.
+        // the lend until the lock takes the input route from him (the
+        // script's Super+L), at most 4 s, inside the WM's 5 s bound. The WM's
+        // decision must be `N`: nothing lent, Arthur's answer a denial.
         "holdready" => {
             crate::showcase_surface::HOLD_LEND_NS
-                .store(3_500_000_000, core::sync::atomic::Ordering::Relaxed);
+                .store(4_000_000_000, core::sync::atomic::Ordering::Relaxed);
             let action = DesktopAction::Read {
                 path: "/neofs/escape.txt",
             };

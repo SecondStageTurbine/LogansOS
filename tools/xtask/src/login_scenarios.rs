@@ -337,7 +337,9 @@ const PERMISSION1: &[SerialScriptStep] = &[
         b"PERMISSION picker action=read path=/neofs/escape.txt",
         PICK_ONCE,
     ),
-    step(b"DESKTOP arthur lend delay armed", &[PAUSE, HMP_SUPER_L]),
+    // Arthur holds until the lock takes his route (at most 4 s), so the lock
+    // goes at once: it must engage inside the WM's 5 s lend bound.
+    step(b"DESKTOP arthur lend delay armed", &[HMP_SUPER_L]),
     step(
         b"DESKTOP arthur permission action=read path=/neofs/escape.txt status=31",
         P1,
