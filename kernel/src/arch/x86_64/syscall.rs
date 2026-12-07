@@ -7001,16 +7001,12 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         }
         Err(e) => return e,
     };
-    if !source.rights().has_meta(meta_rights::GRANT) {
+    // The donor-side checks both grant syscalls share (relay 796):
+    // `grant_source_check`'s result is what refuses, and a refusal fails the
+    // parked receiver.
+    if let Err(e) = grant_source_check(&source) {
         channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // The kinds no transfer moves, by kind whatever their rights: one list
-    // (`process::refused_by_kind`) for this path, `sys_grant`, spawn and
-    // `complete_grant`, so the paths can't drift apart again (relay 757).
-    if process::refused_by_kind(&source) {
-        channel.fail_recv_grant(side);
-        return EPERM;
+        return e;
     }
     let payload = crate::ipc::GrantPayload {
         grantor_pid: donor_pid,
@@ -9405,16 +9401,12 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         }
         Err(e) => return e,
     };
-    if !source.rights().has_meta(meta_rights::GRANT) {
+    // The donor-side checks both grant syscalls share (relay 796):
+    // `grant_source_check`'s result is what refuses, and a refusal fails the
+    // parked receiver.
+    if let Err(e) = grant_source_check(&source) {
         channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // The kinds no transfer moves, by kind whatever their rights: one list
-    // (`process::refused_by_kind`) for this path, `sys_grant`, spawn and
-    // `complete_grant`, so the paths can't drift apart again (relay 757).
-    if process::refused_by_kind(&source) {
-        channel.fail_recv_grant(side);
-        return EPERM;
+        return e;
     }
 
     let payload = crate::ipc::GrantPayload {
@@ -10323,6 +10315,21 @@ fn sys_input_focus_recv_impl(h: u32, out: *mut u8, out_len: usize) -> i64 {
 #[cfg(feature = "installer")]
 fn installer_inheritable_by(name: &str) -> bool {
     name == "shell"
+}
+
+/// The donor-side source checks of `SYS_GRANT` and `SYS_TRY_GRANT`, in one
+/// place so the two can't drift (relays 757, 796): the source must carry
+/// `GRANT`, and a kind no transfer moves (`process::refused_by_kind`) is
+/// refused whatever its rights. `Err` is the errno the syscall returns after
+/// failing the parked receiver.
+fn grant_source_check(source: &Handle) -> Result<(), i64> {
+    if !source.rights().has_meta(meta_rights::GRANT) {
+        return Err(EPERM);
+    }
+    if process::refused_by_kind(source) {
+        return Err(EPERM);
+    }
+    Ok(())
 }
 
 /// Spawn's one exception to [`process::refused_by_kind`]: the installer
