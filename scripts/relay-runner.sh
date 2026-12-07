@@ -11,6 +11,19 @@
 # reviewer per worker seat, J.c. 2026-12-04). The per-coder lock keeps one coder to one
 # relay at a time; a coder's next relay waits for a later cycle. MAX_PARALLEL caps how many
 # run at once across all coders.
+#
+# After each relay it cleans that coder's folder, and it starts nothing when the disk is
+# nearly full: see "Disk" below.
+#
+# A running copy does not pick up a new version of this file. To restart it (Git Bash):
+#   1. wait until no relay is running:   ls "$WORKERS/.relay-runner"/lock-* 2>/dev/null   (prints nothing)
+#   2. stop every copy:                  pkill -f relay-runner.sh
+#   3. take the new file:                git -C "$WORKERS/relay-runner-repo" fetch -q origin main &&
+#                                        git -C "$WORKERS/relay-runner-repo" show origin/main:scripts/relay-runner.sh > relay-runner.sh
+#   4. start it as before, once per engine if you run one per engine (ONLY=codex, ONLY=deepseek, ...):
+#                                        nohup bash relay-runner.sh >/dev/null 2>&1 &
+# Stopping while a relay runs leaves its lock behind (cleared after LOCK_STALE_MIN minutes) and
+# its relay unfinished, which is why step 1 comes first.
 set -u
 WORKERS="${WORKERS:-/e/AI Automation/workers}"
 REPO="${REPO:-$WORKERS/relay-runner-repo}"          # a plain clone used only to read the queue
@@ -34,12 +47,127 @@ slug() {
 
 log() { echo "$(date -u +%FT%TZ) [${ONLY:-all}] $*" >> "$LOG"; }
 
+# ── Disk: clean up after each relay, and stop before the disk is full ─────────
+# The review box ran down to under 1 GiB free (2026-12-07): no review removed its
+# throwaway checkouts or build output, and nothing here cleaned. After each relay,
+# still inside that coder's lock, the runner now reclaims what is safe to reclaim in
+# that coder's folder, and it starts no relay while free space is under MIN_FREE_GB.
+#
+# What it will never do: delete a worker folder, touch another coder's folder, or
+# touch anything outside the workers folder. It removes build output with `cargo
+# clean` and a checkout with `git worktree remove` (never by deleting files itself,
+# never forced), and only from a tree with nothing uncommitted and no commit that is
+# missing from the remotes: such a tree holds no work that is not also on GitHub.
+# Anything else is left exactly as it is and logged.
+#
+# CLEAN_AFTER_RELAY=0 turns the clean-up off (the runner then behaves as before);
+# MIN_FREE_GB=0 turns the floor off.
+MIN_FREE_GB="${MIN_FREE_GB:-5}"
+CLEAN_AFTER_RELAY="${CLEAN_AFTER_RELAY:-1}"
+OUT_KEEP_DAYS="${OUT_KEEP_DAYS:-14}"
+
+# free_gb DIR: whole GiB free on DIR's filesystem ("" if df can't say).
+free_gb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print int($4 / 1048576) }'; }
+
+# tree_state DIR [REVS]: "clean", or why DIR must be left alone. Clean means nothing
+# uncommitted (untracked files count) and no commit, on REVS, that no remote-tracking
+# ref has. REVS is `HEAD --branches` for a coder's folder (every local branch), and
+# `HEAD` for a linked checkout: removing a checkout deletes no branch and no commit, so
+# only what it has checked out could be left unreachable.
+tree_state() {
+  local dirty ahead revs="${2:-HEAD --branches}"
+  git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git checkout"; return; }
+  dirty=$(git -C "$1" status --porcelain 2>/dev/null | wc -l)
+  ahead=$(git -C "$1" log --oneline $revs --not --remotes 2>/dev/null | wc -l)
+  if [ "$dirty" -eq 0 ] && [ "$ahead" -eq 0 ]; then echo clean; return; fi
+  echo "$((dirty)) uncommitted path(s), $((ahead)) commit(s) not on any remote"
+}
+
+# under_workers PATH: PATH is inside the workers folder (and is not the folder itself).
+under_workers() {
+  local real root
+  real=$(cd "$1" 2>/dev/null && pwd -P) || return 1
+  root=$(cd "$WORKERS" 2>/dev/null && pwd -P) || return 1
+  case "$real" in "$root"/?*) return 0 ;; *) return 1 ;; esac
+}
+
+# clean_after_relay CODER ID: see the block comment above. Called with CODER's lock held.
+clean_after_relay() {
+  local coder="$1" id="$2" dir state before after wt first=1 wtstate top
+  [ "$CLEAN_AFTER_RELAY" = 1 ] || return 0
+  case "$coder" in ""|*[!A-Za-z0-9_-]*) log "relay $id: clean-up skipped, odd coder name"; return 0 ;; esac
+  dir="$WORKERS/$coder"
+  under_workers "$dir" || { log "relay $id: clean-up skipped, $dir is not inside the workers folder"; return 0; }
+  top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || top=""
+  if [ -z "$top" ] || [ "$(cd "$top" && pwd -P)" != "$(cd "$dir" && pwd -P)" ] || [ ! -d "$dir/.git" ]; then
+    log "relay $id: clean-up skipped, $dir is not a clone of its own"; return 0
+  fi
+  before=$(free_gb "$WORKERS")
+
+  # (2) Checkouts this folder registered (`git worktree add`), other than the folder
+  # itself: remove each one that is clean. A linked checkout has a .git FILE; a folder
+  # with a .git DIRECTORY is somebody's clone and is never removed.
+  while IFS= read -r wt; do
+    if [ "$first" = 1 ]; then first=0; continue; fi      # the first entry is the folder itself
+    [ -d "$wt" ] || continue                             # already gone: `worktree prune` below
+    if ! under_workers "$wt"; then log "relay $id: checkout $wt is outside the workers folder, left alone"; continue; fi
+    if [ ! -f "$wt/.git" ]; then log "relay $id: $wt is not a linked checkout, left alone"; continue; fi
+    wtstate=$(tree_state "$wt" HEAD)
+    if [ "$wtstate" != clean ]; then log "relay $id: checkout $wt left alone: $wtstate"; continue; fi
+    if git -C "$dir" worktree remove "$wt" >/dev/null 2>&1; then log "relay $id: removed checkout $wt"
+    else log "relay $id: git would not remove checkout $wt, left alone"; fi
+  done < <(git -C "$dir" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+
+  # (1) The folder's own build output.
+  state=$(tree_state "$dir")
+  if [ "$state" = clean ]; then
+    if ( cd "$dir" && cargo clean ) >/dev/null 2>&1; then log "relay $id: cargo clean in $dir"
+    else log "relay $id: cargo clean failed in $dir"; fi
+    git -C "$dir" worktree prune 2>/dev/null
+  else
+    log "relay $id: $dir left alone, nothing cleaned: $state"
+  fi
+  after=$(free_gb "$WORKERS")
+  log "relay $id: free space ${before:-?} GiB before clean-up, ${after:-?} GiB after"
+}
+
+# low_on_space: true (and one log line) when free space is under the floor. The loop
+# then starts nothing this cycle, so no relay spends one of its tries on a full disk.
+low_on_space() {
+  local free
+  [ "$MIN_FREE_GB" -gt 0 ] 2>/dev/null || return 1
+  free=$(free_gb "$WORKERS")
+  [ -n "$free" ] || return 1                             # df can't say: don't block on it
+  [ "$free" -lt "$MIN_FREE_GB" ] || return 1
+  log "free space $free GiB is under the floor of $MIN_FREE_GB GiB: no relay started this cycle"
+  return 0
+}
+
+# prune_outputs: delete relay-<id>.out files older than OUT_KEEP_DAYS, for finished
+# relays only (ids in `done`). A relay that has not finished keeps its output.
+prune_outputs() {
+  local f id
+  find "$STATE" -maxdepth 1 -name 'relay-*.out' -type f -mtime +"$OUT_KEEP_DAYS" 2>/dev/null |
+  while IFS= read -r f; do
+    id=${f##*/relay-}; id=${id%.out}
+    if grep -qx "$id" "$STATE/done"; then rm -f "$f"; fi
+  done
+  return 0
+}
+
+# Sourced with RELAY_RUNNER_LIB=1 (the host tests): the functions only, no loop.
+if [ "${RELAY_RUNNER_LIB:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
+
 [ -d "$REPO/.git" ] || git clone -q https://github.com/SecondStageTurbine/LogansOS.git "$REPO"
 
 while true; do
   # A lock left by a reboot or a killed run would keep its coder "busy" for ever. No relay
   # runs this long, so clear locks older than LOCK_STALE_MIN minutes.
   find "$STATE" -maxdepth 1 -name 'lock-*' -type d -mmin +"${LOCK_STALE_MIN:-240}" -exec rmdir {} \; 2>/dev/null
+  prune_outputs
+  if low_on_space; then
+    sleep "$INTERVAL"; continue
+  fi
   if git -C "$REPO" fetch -q origin main 2>>"$LOG"; then
     # Queue lines: RELAY <id> | <coder> | <model> | <effort> | <dispatch path> | <section>
     git -C "$REPO" show origin/main:Plans/RELAY-QUEUE.md 2>/dev/null | grep '^RELAY ' |
@@ -84,8 +212,9 @@ while true; do
               -o "$STATE/relay-$id.last" "$prompt" < /dev/null ) >> "$STATE/relay-$id.out" 2>&1
           rc=$? ;;
       esac
-      rmdir "$lock" 2>/dev/null
       log "relay $id: exit $rc"
+      clean_after_relay "$coder" "$id"                   # still inside this coder's lock
+      rmdir "$lock" 2>/dev/null
       # Done only if the reply names a commit SHA: coders exit 0 when they report a block.
       # ponytail: any hex run of 7-40 chars counts; check the RETURN branch if that misfires.
       [ $rc -eq 0 ] && grep -qE '\b[0-9a-f]{7,40}\b' "$STATE/relay-$id.last" && echo "$id" >> "$STATE/done"
