@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # RETURN: OT-129 rung 2b.0, qualify the verifier for the image targets (Seat Q), in progress
 
-Branch `claude/ot129-pq-2b-0`, stacked on `claude/ot129-pq-2a-signer` @ `f68911c1a`. Branch-only under landing
+Branch `claude/ot129-pq-2b-0`, stacked on `claude/ot129-pq-2a-signer` @ `c5edbbf3b` (re-stacked 2026-12-07 after rung 2a gained the kernel root version field). Branch-only under landing
 mode: no PR, no CI run. The plan is `docs/THINK-2026-12-06-ot129-2b-signed-admission.md` on
 `claude/ot129-pq-2b-think` (sections 3, 5, 6 and 7).
 
@@ -44,18 +44,48 @@ How far to trust the number:
 90 KiB of code and no static data is small beside the kernel image. The PM named no limit, so this is the number
 for that decision, not the decision.
 
+## Third result: stack on the kernel target, 92.6 KiB at the high-water mark
+
+The same probe, built for each image target as a static library, linked into a small host program and run on a
+1 MiB stack filled with a marker byte; the deepest byte overwritten is the high-water mark. The kernel target is
+x86-64 code with no operating-system dependency, so it runs on the host as it is. The inputs are the fixture's
+real signed objects (`tools/signed-manifest-tests/examples/dump-fixture.rs`, added on this branch, writes them).
+
+| Target | What ran | Result | Stack used |
+|---|---|---|---|
+| `kernel/x86_64-neoplutarch.json` | anchor the root; verify the release under it; check the kernel artifact; apply the rotation (four ML-DSA-87 and four Ed25519 verifications in all) | every step accepted | **94,792 bytes (92.6 KiB)**, the same on three runs |
+| `userland/x86_64-neoplutarch-user.json` | the same | every step accepted | 94,792 bytes (92.6 KiB) |
+| kernel target, one byte of the release changed | the same | refused at the release (`rc=3`) | 94,792 bytes |
+
+So the verifier's code for the kernel target not only builds: it verifies the real fixture and refuses a changed
+one.
+
+Against the constants: `signed_manifest_core::STACK_BYTES` is 192 KiB (ML-DSA-87's 160 KiB verify bound plus two
+16 KiB margins), about twice this measurement. **The plan's worker stack of `STACK_BYTES` plus a guard page is
+enough on this evidence, with that margin.** I do not propose lowering the constant from one measurement.
+
+Limits of this number:
+- It is an optimised build (the kernel's release settings). **Gate kernels are built in the dev profile.** The
+  workspace optimises the post-quantum crates in dev for the user target for exactly this reason (rung 0b); whether
+  the kernel's dev build does the same for these crates, and what an unoptimised `signed-manifest-core` costs on
+  top, is not measured. It must be before 2b.3 runs a verification in a gate kernel.
+- It is one input. ML-DSA verification's stack does not depend on the message, but a larger manifest or a longer
+  rotation chain was not tried.
+- It ran on the host CPU, not under the kernel: no interrupt frames were pushed onto this stack. A kernel worker
+  stack also carries whatever an interrupt taken during verification pushes; that is the margin's job.
+
 ## What this does not show
 
-- **Stack on the kernel target.** Not measured. It needs the code to run on that target with a stack probe; the
-  plan requires the worker's stack size to come from that measurement, not from the user-target constant.
-- **That the build is right, not just that it compiles.** No test ran on either target.
-- The builds ran outside the kernel's and the images' own build configuration, so they do not yet show the pin
-  reaching a real image build.
+- **The dev-profile stack on the kernel target** (above).
+- **That an image build gets the serial backend.** These builds set the flag by hand, outside the kernel's and
+  the images' own build configuration.
+- The size and stack probes are not in the repo (the fixture dump is). If the numbers are to be tracked budgets,
+  the probes should become an xtask step. Not done.
 
 ## Still to do in 2b.0
 
-- The kernel-target stack measurement, and the decision in section 3 on both numbers.
+- The dev-profile stack measurement; then the decision in section 3 on these numbers.
 - The serial pin in xtask for every image build, and its two guards (section 5).
 - `Secret::fill_with` and the migration off `from_bytes` (section 6).
 - How the worker gets its stack: a per-thread stack size or one dedicated static stack (section 3).
-- Whether the size probe becomes a tracked xtask step.
+- Whether the probes become a tracked xtask step.
