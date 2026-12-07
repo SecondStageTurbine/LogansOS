@@ -292,7 +292,38 @@ enum PartitionJob {
         scratch_ptr: usize,
         scratch_len: usize,
     },
+    /// OT-128 C0: one measurement unit per partition (`cols == parts`), so unit
+    /// `u` is meant for CPU `u`. Units whose `active_mask` bit is clear run
+    /// nothing; every unit records where it ran ([`PROBE_OUT_WORDS`]).
+    #[cfg(feature = "arthur-perf-probe")]
+    Probe {
+        kernel: ProbeKernel,
+        active_mask: u64,
+    },
 }
+
+/// OT-128 C0: what a probe unit measures (`super::perf_probe`).
+#[cfg(feature = "arthur-perf-probe")]
+#[derive(Copy, Clone)]
+pub enum ProbeKernel {
+    /// Record the CPU and its core type only.
+    Identify,
+    /// Stream-read `blocks` blocks of `block_bytes`, whose direct-mapped
+    /// addresses are the `usize` table at `table_ptr`; active unit `r` of `n`
+    /// reads blocks `r, r + n, …`.
+    StreamRead {
+        table_ptr: usize,
+        blocks: usize,
+        block_bytes: usize,
+    },
+    /// `iters` rounds of `vpdpbusd`, registers only.
+    Vnni { iters: u64 },
+}
+
+/// OT-128 C0: output words per probe unit, as `f32` bit patterns: start TSC
+/// (lo, hi), end TSC (lo, hi), the CPU that ran it, its core type.
+#[cfg(feature = "arthur-perf-probe")]
+pub const PROBE_OUT_WORDS: usize = 6;
 
 impl PartitionJob {
     /// Output values per unit.
@@ -303,6 +334,8 @@ impl PartitionJob {
             Self::Swiglu { .. } => 1,
             #[cfg(feature = "par-elementwise")]
             Self::AttnHeads { params, .. } => params.head_dim as usize,
+            #[cfg(feature = "arthur-perf-probe")]
+            Self::Probe { .. } => PROBE_OUT_WORDS,
         }
     }
 }
@@ -449,6 +482,34 @@ pub fn run_matmul_q8_0(
         },
         cols,
         effective_parts(cols),
+        out,
+    )
+}
+
+/// OT-128 C0: run `kernel` as `parts` single-unit partitions, unit `u` meant for
+/// CPU `u` (the BSP runs unit 0). `out` holds [`PROBE_OUT_WORDS`] words per
+/// unit. The usual fallbacks apply and are what the probe measures: a unit an
+/// AP doesn't claim in time is stolen by the BSP, and a job that finds
+/// `PAR_BUSY` held runs every unit on the BSP. Refused for more units than
+/// online CPUs or than mask bits.
+#[cfg(feature = "arthur-perf-probe")]
+pub fn run_probe(
+    kernel: ProbeKernel,
+    parts: usize,
+    active_mask: u64,
+    out: &mut [f32],
+) -> Result<(), ForwardLayerError> {
+    let online = crate::arch::x86_64::smp::online_cpu_count().clamp(1, MAX_PARTS);
+    if parts == 0 || parts > online || parts > 64 {
+        return Err(ForwardLayerError::Shape);
+    }
+    run_job(
+        PartitionJob::Probe {
+            kernel,
+            active_mask,
+        },
+        parts,
+        parts,
         out,
     )
 }
@@ -672,6 +733,38 @@ unsafe fn execute(work: &PartitionWork, out_sub: &mut [f32]) -> Result<(), Forwa
                 weights,
                 out_sub,
             )?)
+        }
+        #[cfg(feature = "arthur-perf-probe")]
+        PartitionJob::Probe {
+            kernel,
+            active_mask,
+        } => {
+            for (i, u) in (work.col_start..work.col_end).enumerate() {
+                let active = u < 64 && active_mask & (1u64 << u) != 0;
+                let (start, end) = if active {
+                    let below = active_mask & ((1u64 << u) - 1);
+                    super::perf_probe::run_unit(
+                        kernel,
+                        below.count_ones() as usize,
+                        active_mask.count_ones() as usize,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let words = [
+                    start as u32,
+                    (start >> 32) as u32,
+                    end as u32,
+                    (end >> 32) as u32,
+                    per_cpu::current_cpu_id(),
+                    super::perf_probe::core_type(),
+                ];
+                let dst = &mut out_sub[i * PROBE_OUT_WORDS..(i + 1) * PROBE_OUT_WORDS];
+                for (d, w) in dst.iter_mut().zip(words) {
+                    *d = f32::from_bits(w);
+                }
+            }
+            Ok(())
         }
     }
 }

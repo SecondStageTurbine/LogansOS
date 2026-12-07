@@ -1031,6 +1031,12 @@ extern "C" fn _kernel_start() -> ! {
     #[cfg(feature = "forward-perf")]
     crate::ai::forward_perf::calibrate_tsc_hz();
 
+    // OT-128 C0: the Zenbook measurement probe (bandwidth, AVX-VNNI rate, core
+    // types), once, after the TSC is calibrated and the APs poll for work.
+    // Default-off; refused with `product`.
+    #[cfg(feature = "arthur-perf-probe")]
+    crate::ai::perf_probe::run_at_boot();
+
     // Zenbook ask-freeze: build the boot model now, before userland, with
     // interrupts on and on the guarded inference stack (`boot_modules::preload`).
     // The tick discriminator calls it itself, beside a co-runner.

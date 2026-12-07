@@ -387,6 +387,11 @@ ot16-graph-walker = []
 # XSAVE(x87|SSE|AVX). Required by default OT-40 preemptible inference; still
 # disabled when that feature is disabled via the kill-switch/no-default path.
 xsave-fpu = []
+# OT-128 C0: the Zenbook measurement probe (`docs/NOTE-2026-12-07-ot128-c0-probe.md`).
+# At boot it prints core types, streaming-read bandwidth and the AVX-VNNI rate per
+# core type, on `par_matmul`'s fork-join. Default off; a `compile_error!` refuses it
+# with `product`. Off, `PartitionJob::Probe` and the module don't exist.
+arthur-perf-probe = ["threaded-matmul", "prefill-perf", "xsave-fpu"]
 # Phase 7.5 BUILD-V: Intel VT-d / IOMMU (the I-14(c2) hardware DMA fence). When
 # OFF (the default), the ACPI/DMAR parse and the `iommu` driver are not compiled
 # at all — the kernel is bit-for-bit pre-VT-d (the Rule-1 kill-switch, ISC-6).
@@ -1937,6 +1942,9 @@ neo-test-smp-concurrent-reap-after-terminate = ["neo-test"]
 # parity oracle is invariant under threading). Needs -smp>=2 (the CI QEMU gate
 # runs NEO_SMP=4).
 neo-test-threaded-matmul-parity = ["neo-test", "threaded-matmul", "par-elementwise"]
+# OT-128 C0: the measurement probe runs at boot; the scenario checks its counts
+# and xtask checks every `perf_probe` line's format. Needs -smp>=2.
+neo-test-perf-probe = ["neo-test", "arthur-perf-probe"]
 # Lever 2, test only: the attention fork threshold drops to 1, so every cached
 # decode step of a short-context forward scenario forks by q-head range. Run with
 # NEO_TEST_EXTRA_FEATURES=threaded-matmul,par-elementwise,neo-test-par-attention-every-step

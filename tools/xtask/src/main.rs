@@ -93,6 +93,10 @@ mod ot61_c05_tests;
 mod ot61_tls_gate;
 #[cfg(test)]
 mod ot83_tests;
+// OT-128 C0: the `perf_probe` serial lines' format.
+mod perf_probe_format;
+#[cfg(test)]
+mod perf_probe_format_tests;
 #[cfg(test)]
 mod product_features_tests;
 #[cfg(test)]
@@ -6747,6 +6751,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "threaded_matmul_parity_grace_time",
         feature: "neo-test-threaded-matmul-parity-grace-time",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-128 C0: the Zenbook measurement probe (`arthur-perf-probe`) runs at
+    // boot on the fork-join; the kernel checks it covered every thread count,
+    // core type and VNNI row, and xtask checks every line's format. QEMU's
+    // numbers aren't checked.
+    TestScenario {
+        name: "perf_probe",
+        feature: "neo-test-perf-probe",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -19010,6 +19025,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "arthur_memory_delegation"
             | "arthur_memory_forgetting"
             | "xsave_ymm_context_switch"
+            // OT-128 C0: AVX and AVX-VNNI, so the probe's `vpdpbusd` path runs.
+            | "perf_probe"
             | "xsave_ebx_understated"
             | "xsave_ap_policy"
             // CP-38: without AVX/XSAVE (qemu64) the xsave-fpu stub silently takes
@@ -26675,6 +26692,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             ],
             "DW-1 must prove root+two text clients, WM-owned full-scene composition, focus isolation, direct-present refusal, INV-WM-1, stacking bytes, and focus atomicity",
         )?;
+    }
+    if scenario.name == "perf_probe" {
+        let serial = fs::read_to_string(&observed.serial_log)
+            .map_err(|e| format!("read serial log {}: {e}", observed.serial_log.display()))?;
+        perf_probe_format::check(&serial).map_err(|e| {
+            format!(
+                "`{}`: {e}; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            )
+        })?;
     }
     if scenario.name == "dw2_scene_policy" {
         require_serial_sequence(
