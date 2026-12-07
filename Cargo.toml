@@ -86,6 +86,8 @@ members = [
     "tools/audio-hda-logic-tests",
     "tools/rtc-logic-tests",
     "tools/boot-time-logic-tests",
+    # OT-128 G1: the Xe3 identity probe's decodes and lines.
+    "tools/xe3-probe-logic-tests",
     "tools/tz-logic-tests",
     "tools/ntls-logic-tests",
     "tools/handle-info-logic-tests",

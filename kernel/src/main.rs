@@ -857,6 +857,10 @@ extern "C" fn _kernel_start() -> ! {
             .map(|r| r.address as u64)
             .unwrap_or(0),
     );
+    // OT-128 G1: the Xe3 GPU's read-only identity probe (feature `xe3-probe`;
+    // off => not compiled). Binds nothing; the GOP console is untouched.
+    #[cfg(feature = "xe3-probe")]
+    drivers::xe3::identity_probe();
 
     // Phase 7.5 BUILD-V (ISC-3): bring up VT-d after the device probes.
     // Identity-domains every enumerated device (GPA==HPA — no regression) and
@@ -1086,6 +1090,9 @@ extern "C" fn _kernel_start() -> ! {
         // The BE211 identity lines, likewise kept on screen by that hold.
         #[cfg(all(feature = "iwl-be211-probe", feature = "fb-progress-console"))]
         drivers::net::iwl::evidence_summary();
+        // The Xe3 identity lines (OT-128 G1), likewise.
+        #[cfg(all(feature = "xe3-probe", feature = "fb-progress-console"))]
+        drivers::xe3::evidence_summary();
         // The touchpad's check: the last thing on the boot console. Without
         // `boot-evidence-holds`, its lines only (no 6 s check, no 30 s hold).
         #[cfg(all(

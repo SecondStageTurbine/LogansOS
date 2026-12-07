@@ -8548,6 +8548,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     },
     // L7.1: the boot-time stamps, QEMU's no-FPDT path, the record, and
     // SYS_BOOT_TIMES's checks.
+    // OT-128 G1: the Xe3 identity probe's absent path on q35, and its read
+    // discipline on QEMU's VGA as a stand-in. Control:
+    // NEO_TEST_EXTRA_FEATURES=neo-test-xe3-probe-control must FAIL
+    // `command_changed`.
+    TestScenario {
+        name: "xe3_probe",
+        feature: "neo-test-xe3-probe",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "boot_time",
         feature: "neo-test-boot-time",
@@ -19345,6 +19356,12 @@ fn run_qemu_test_invocation(
             "-device",
             "hda-duplex,bus=hda0.0,audiodev=audio0",
         ]);
+    }
+
+    if scenario.name == "xe3_probe" {
+        // OT-128 G1's stand-in: a second display function whose BAR0 (16 MiB
+        // of VRAM) no kernel mapping covers yet. The boot VGA stays at 00:01.0.
+        qemu.args(["-device", "secondary-vga,vgamem_mb=16"]);
     }
 
     if scenario.name == "rtl8125_absent"

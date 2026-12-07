@@ -3138,6 +3138,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xe3-probe-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "xhci-silicon-logic-tests"
 version = "0.0.1"
 

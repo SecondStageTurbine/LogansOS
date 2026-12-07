@@ -900,7 +900,8 @@ unsafe fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
 #[cfg(any(
     feature = "xhci-silicon",
     feature = "i2c-hid-touchpad",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "xe3-probe"
 ))]
 const PCI_CAP_ID_PM: u8 = 0x01;
 
@@ -909,7 +910,8 @@ const PCI_CAP_ID_PM: u8 = 0x01;
 #[cfg(any(
     feature = "xhci-silicon",
     feature = "i2c-hid-touchpad",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "xe3-probe"
 ))]
 pub fn power_management_csr(dev: Device) -> Option<u16> {
     let cap = find_capability(dev, PCI_CAP_ID_PM)?;
@@ -937,7 +939,8 @@ pub fn write_power_management_csr(dev: Device, value: u16) {
 #[cfg(any(
     feature = "rtl8125",
     feature = "audio-hda",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "xe3-probe"
 ))]
 pub fn config_read16(dev: Device, offset: u8) -> u16 {
     config_read_u16(dev.bus, dev.device, dev.function, offset)
@@ -969,7 +972,8 @@ pub fn capability(dev: Device, cap_id: u8) -> Option<u8> {
     feature = "i2c-hid-touchpad",
     feature = "neo-test-audio-hda-off",
     feature = "usb-ehci",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "xe3-probe"
 ))]
 pub fn config_read32(dev: Device, offset: u8) -> u32 {
     config_read_u32(dev.bus, dev.device, dev.function, offset)
@@ -980,7 +984,8 @@ pub fn config_read32(dev: Device, offset: u8) -> u32 {
 #[cfg(any(
     feature = "i2c-hid-touchpad",
     feature = "usb-ehci",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "neo-test-xe3-probe-control"
 ))]
 pub fn config_write32(dev: Device, offset: u8, value: u32) {
     config_write_u32(dev.bus, dev.device, dev.function, offset, value)

@@ -2,7 +2,8 @@
 # NOTE: OT-128 G1, the Xe3 identify-only probe (plan)
 
 **Status:** the plan for G1 (`docs/THINK-2026-12-04-arthur-on-the-gpu.md` §6; the G0 THINK
-`docs/THINK-2026-12-07-ot128-g0-xe3.md` §2, cleared by relay 704). Branch `claude/ot128-g1-xe3-probe`. No code yet.
+`docs/THINK-2026-12-07-ot128-g0-xe3.md` §2, cleared by relay 704). Branch `claude/ot128-g1-xe3-probe`. The code
+follows it on the same branch; "As built" at the end records where they differ.
 The runbook for the run is `docs/runbook-baremetal-zenbook-s14.md` (photos are the evidence; there is no serial port).
 
 ## What G1 is for
@@ -39,8 +40,9 @@ the same table.
   console. The size is taken from the address alignment only where it is unambiguous, and otherwise left `unknown`.
 - **Never writes COMMAND.** This is unlike the BE211 probe, which sets memory decode briefly: this device is scanning
   out the console, so G1 doesn't touch it. If memory decode is off, G1 prints `decode=off` and skips every MMIO read.
-- **Five 32-bit MMIO reads** through BAR0, each from a single 4 KiB page mapped uncacheable for the read and unmapped
-  after: `GMD_ID`, the media `GMD_ID`, `FORCEWAKE_ACK_GT`, `GGC`, and `DSMBASE`'s two halves.
+- **Six 32-bit MMIO reads** through BAR0, each from a 4 KiB page mapped uncacheable with the existing BAR helper:
+  `GMD_ID`, the media `GMD_ID`, `FORCEWAKE_ACK_GT`, `GGC`, and `DSMBASE`'s two halves. Only on a Panther Lake ID
+  (BAR0 isn't sized, so the 16 MiB root tile is known from the part), with decode on and in D0.
   - No MMIO write: no forcewake request, no GGTT, no reset.
   - Every read is printed with the absolute BAR offset, so the GT it belongs to is never ambiguous (X8).
 - **Never sets bus mastering, never binds, never loads firmware.** The device can start no DMA because of G1.
@@ -83,7 +85,7 @@ Every line starts `xe:`.
 | # | What goes wrong | How the photo tells us |
 |---|---|---|
 | F1 | No function at `00:02.0`, or not class `0x03` | `xe: absent slot=00:02.0`, plus the scan's display-class functions if any are elsewhere |
-| F2 | A different device ID (another Panther Lake SKU) | The ID line shows it. Everything else is still read: G0's facts hold for the whole `INTEL_PTL_IDS` list (`pciids.h:882`). |
+| F2 | A different device ID | The ID line shows it, with `ptl=`. Any ID in `INTEL_PTL_IDS` (`pciids.h:871`-`:884`) is read in full. Any other ID gets its config lines and `mmio skipped reason=not_ptl`. |
 | F3 | Memory decode off | `decode=off`, and no MMIO line. That is a finding about firmware, not a failure. |
 | F4 | The device is in D3 | `pmcsr_state=D3`. MMIO reads would return all-ones, so they are skipped with `reason=d3`. |
 | F5 | An MMIO read returns `0xffffffff` | Printed raw, with `allones=1`. Usually power or decode; F3/F4's lines say which. |
@@ -93,6 +95,8 @@ Every line starts `xe:`.
 | F9 | BAR0 under 16 MiB, or 32-bit | The BAR line shows it. `xe` refuses a BAR0 under 16 MiB (`xe_mmio.c:114`). |
 | F10 | The probe hangs | The last `xe:` line names the step: `xe: begin step=<name>` goes out before each MMIO read. |
 | F11 | The console stops updating after G1 | It must not (X14). The photo after G1's lines shows the console still advancing, and the touchpad check after it. |
+
+| F12 | BAR0's pages already lie under a huge-page kernel mapping | `xe: mmio skipped reason=hhdm_huge_page`. Mapping such a page would panic, and the mapping may be cacheable. Every page is checked before anything is mapped or read. |
 
 **Captured before it's needed:** the absolute offset with every read (X8), the raw value beside every decoded one, the
 power state and COMMAND before any read, and the per-step `begin` lines (F10).
@@ -120,3 +124,27 @@ G1 can be written now. Its run waits for a Zenbook window. The same window can c
 3. the normal image, for Arthur's split.
 
 That one window answers C0, G1 and G2's DMAR question.
+
+## As built
+
+- **The code:**
+  - `kernel/src/drivers/xe3/mod.rs`, and `probe_logic.rs` (pure);
+  - the boot hook beside the BE211 probe's, and its summary beside `iwl:`'s, above the touchpad check;
+  - `mm::hhdm_huge_mapped`: a read-only page-table walk, under the feature only.
+- **F12 was found on the gate,** not foreseen. QEMU's boot VGA has its BAR0 as the GOP framebuffer, which the HHDM
+  maps with huge pages, and `map_kernel_mmio_page` panicked on it. The probe now checks every page first and skips
+  with a line. On the Zenbook, BAR0 is MMIO, not the framebuffer, but the check costs nothing and turns a possible
+  boot panic into a line.
+- **MMIO is read only on a Panther Lake ID** (F2 as revised above).
+- **The QEMU scenario `xe3_probe`:**
+  - **The boot probe takes the absent path,** with no MMIO line. q35's 00:02.0 is `1234:1111`, not Intel.
+  - **On the boot VGA,** `reason=hhdm_huge_page`: no read and no panic.
+  - **On a `secondary-vga` stand-in** (xtask adds it), forced to the Panther Lake path: exactly the six offsets in
+    order, COMMAND unchanged, bus mastering clear.
+  - **The control** (`neo-test-xe3-probe-control`) sets bus mastering once, and FAILs `command_changed`. Checked.
+- **Host KATs:** `tools/xe3-probe-logic-tests`, 10 cases:
+  - the offsets against the header lines;
+  - the field decodes against hand-laid values;
+  - the stolen-size table, including its invalid ranges;
+  - the exact decoded lines.
+- **CI:** a clippy entry for `xe3-probe` with the screen set it rides with.
