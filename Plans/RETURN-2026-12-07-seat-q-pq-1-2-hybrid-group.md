@@ -7,8 +7,11 @@ under landing mode: no PR, no CI run. Built to the plan's section 13
 `Plans/RETURN-2026-12-07-ot129-1-think-recheck-jarvis.md`): closed on all five points, a build specification as
 written. The code in this range has not been reviewed.
 
-Close-gate (`scripts/worker-close-gate.sh`, `CLOSE_GATE_DOCKER=env`) on `3c7306449`, rebased on `origin/main`:
-satisfied, host side. Later commits on this branch change documents only.
+Close-gate (`scripts/worker-close-gate.sh`, `CLOSE_GATE_DOCKER=env`: the session toolchain, not the CI image) on
+`dea110717`, the one code commit of this rung, rebased on `origin/main` @ `b7bdf446b`: satisfied, host side;
+self-stat 29 files changed, 3613 insertions, 76 deletions (rung 1.1 and 1.2 together). The commit after it changes
+only this file. Before the rebase and squash that commit was `fbbc42dff`, and the first cut was four commits
+ending `3c7306449`.
 
 ## What is built
 
