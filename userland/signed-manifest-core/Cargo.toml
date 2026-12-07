@@ -18,3 +18,11 @@ sign = []
 pq-core = { path = "../pq-core", features = ["pq"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["zeroize"] }
 sha2 = { version = "=0.10.9", default-features = false }
+
+# The serial-backend guard in lib.rs names a cfg that only the compiler flags
+# set, and the std image target's own `target_os`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(curve25519_dalek_backend, values("serial"))',
+    'cfg(target_os, values("neoplutarch"))',
+] }
