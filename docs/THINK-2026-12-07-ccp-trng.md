@@ -36,14 +36,18 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 
 - **Feature `rng-ccp-trng`** (in `product`). Off: none of this is compiled, and `collect_entropy_32` is unchanged
   (the kill-switch, checked bit-for-bit on the sections).
-- **Probe, once, after `mm::init`** (just before `drivers::block::init`): find `1022:1537` class `10:80`; read
+- **Probe, once, right after `sched::init_bsp()`**, which starts the LAPIC timer and so publishes the calibrated TSC
+  rate the retry wait needs (below; CP-80): find `1022:1537` class `10:80`; read
   COMMAND, BAR 2 and `Q_MASK_REG`. **No configuration writes at all**: we never enable decode or bus mastering. If
   the firmware left memory decode off, the source is skipped and the line says `decode-off`.
 - **Map 16 bytes** of BAR 2 (`map_bar_region`, which does not size the BAR, so no scratch writes either).
 - **Start-up test** (SP 800-90B §4.4): 1024 words through the health tests, then discarded. Any failure here,
   intermittent or not, keeps the source out for the boot.
 - **Reads:** a 0 is "not ready": retried, never used, and the twelfth 0 in a row ends the draw (`not-ready`), as
-  Linux does (it returns `-EIO` once more than 10 retries have failed). `0xFFFF_FFFF` ends it at once (`all-ones`: the function stopped decoding or is powered down).
+  Linux does (it returns `-EIO` once more than 10 retries have failed). Each retry first waits **100 µs of TSC
+  time** (`ZERO_RETRY_US`), so `not-ready` means more than a millisecond without a value, not twelve reads faster
+  than the TRNG produces; with no calibrated rate it falls back to a pause count that nothing depends on (CP-80).
+  The cycle count multiplies first in u128, rounds up and saturates (CP-80's two truncation traps). `0xFFFF_FFFF` ends it at once (`all-ones`: the function stopped decoding or is powered down).
 - **Health tests on the 32-bit words**, persistent for the life of the source (continuous testing), assumed
   min-entropy **H = 8 bits per 32-bit word** (a quarter bit per bit; jitterentropy's own assumption is a third):
   - RCT (§4.4.1), `C = 1 + ⌈−log2 α / H⌉`: intermittent at α = 2⁻³⁰ → **5**, permanent at α = 2⁻⁶⁰ → **9** identical
@@ -78,7 +82,19 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 | CC7 | The CCP hides behind the PSP on other AMD generations (`1022:1456` CCP-5a etc.) | `ccp=absent` | matched on `1537` only: the one ID with this register layout here |
 | CC8 | A reseed's MMIO reads stall (device gone mid-boot) | the reseed takes longer, never hangs | every draw is bounded: 41 words plus at most 11 zeros before each, then `not-ready` (the twelfth zero), which retires the source |
 
-## 5. I-14 (fault containment)
+## 5. Concurrency pitfall bank (`docs/concurrency-pitfalls.md`)
+
+The change adds one spin lock (the CCP state) and a bounded wait under `KERNEL_RNG`.
+
+| Class | Introduce / guard / N/A | How |
+|---|---|---|
+| CP-1 lock order | guard | One order, `KERNEL_RNG` → CCP (`draw_for_seed` under the reseed). The probe takes the CCP lock alone, drops it, then calls `reseed_now` |
+| CP-3 a lock held across an unbounded wait | guard | Every draw is bounded: 41 words, at most 11 waits of 100 µs before each, then `not-ready` retires the source. The jitter collection already holds `KERNEL_RNG` for comparable time |
+| CP-37 one non-IRQ-safe lock from preemptible and IF=0 contexts | N/A | The CCP lock is taken only by the boot thread (probe) and under `KERNEL_RNG` (reseeds); no interrupt path reaches either |
+| CP-71 a log write under another lock | unchanged class | `rng:` lines are already printed under `KERNEL_RNG` by the seed path; the CCP adds a state-change line there. No path takes a log lock and then the CCP lock |
+| CP-80 a wait counted in spins | guard | The retry wait is TSC time at the calibrated rate; the spin count is only the backstop. Host KAT: `the_retry_wait_is_time_rounded_up_never_truncated`; QEMU: `rng_ccp_sim` returns "not ready" on every fourth read, so the timed wait runs (368 times per run) |
+
+## 6. I-14 (fault containment)
 
 - (a) **Lock isolation:** no interrupt handler; no AI-governance lock is taken. The reads run under `KERNEL_RNG` and
   the CCP's own lock only.
@@ -86,7 +102,7 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 - (c) **Memory isolation:** **no device-initiated DMA.** Bus mastering is never enabled, the probe writes nothing to
   the device, and the driver only reads two registers. No `dma_arena` buffer is needed.
 
-## 6. Kill-switch and tests
+## 7. Kill-switch and tests
 
 - **Kill-switch:** with `rng-ccp-trng` off, `.text`/`.rodata` are byte-identical to `main` (checked like the x87 scrub).
 - **Host KATs** (`tools/rng-logic-tests`): the cutoffs restated from the formulas, the word health tests
@@ -95,11 +111,12 @@ raw files fetched with `curl` (tag v6.12, `adc218676eef`, 2024-11-17).
 - **QEMU** (10.2.3, CI's version) has no CCP, so:
   - `rng_ccp_absent`: the probe finds nothing and says `ccp=absent`; the boot is unchanged.
   - `rng_ccp_sim` and `rng_ccp_sim_stuck` (test-only feature): the 32-bit read is replaced by a simulated register
-    (a good generator, and a stuck one), and everything after it runs as on silicon: start-up test, publish, forced
-    reseed, credit. The stuck one must fail RCT, credit nothing and keep booting on jitter.
+    (a good generator that is "not ready" on every fourth read, and a stuck one), and everything after it runs as on
+    silicon: start-up test, timed retries, publish, forced reseed, credit. The stuck one must fail RCT, credit
+    nothing and keep booting on jitter.
 - **Silicon:** the 80E3 photo's `rng: ccp=` line is the evidence; the runbook gets a row.
 
-## 7. Open for the reviewer
+## 8. Open for the reviewer
 
 - The assumed min-entropy, **8 bits per 32-bit word**, is a design parameter, not a measurement: AMD does not publish
   one for this TRNG, and Linux credits it fully. It is one constant, beside `RDRAND_CREDIT_PRE_ZEN_AMD`.

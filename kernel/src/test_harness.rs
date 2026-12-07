@@ -51514,6 +51514,16 @@ mod rng_ccp {
             if credited_after != credited + 1 {
                 fail("second_reseed_did_not_credit_the_ccp");
             }
+            // Every fourth simulated read was "not ready": the timed retry
+            // wait ran for each (start-up 1024 words + two draws of 41).
+            #[cfg(feature = "neo-test-rng-ccp-sim")]
+            {
+                let waits = ccp::RETRY_WAITS_FOR_TEST.load(core::sync::atomic::Ordering::Relaxed);
+                serial_println!("[ test ] rng_ccp: retry waits={}", waits);
+                if waits < (1024 + 2 * 41) / 3 {
+                    fail("timed_retry_wait_not_exercised");
+                }
+            }
         }
         serial_println!(
             "NEO_TEST/1 event=PASS name={} probed={} credited_reseeds={}",

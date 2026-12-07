@@ -3,7 +3,8 @@
 //! credited seed source. Design: `docs/THINK-2026-12-07-ccp-trng.md`; the
 //! policy and the health tests are `ccp_logic`'s (host-tested).
 //!
-//! The probe runs once, after `mm::init`; the boot seed (before PCI) is not
+//! The probe runs once, after the scheduler has started the timer (so a zero
+//! read's retry waits real time, CP-80); the boot seed (before PCI) is not
 //! changed. When the source passes its start-up test the probe forces one
 //! reseed, and every later reseed draws from it too.
 //!
@@ -22,7 +23,7 @@ enum Reg {
     #[cfg_attr(feature = "test-rng-ccp-sim", allow(dead_code))]
     Mmio(u64),
     #[cfg(feature = "test-rng-ccp-sim")]
-    Sim(u64),
+    Sim { state: u64, reads: u64 },
 }
 
 impl Reg {
@@ -36,7 +37,7 @@ impl Reg {
                 core::ptr::read_volatile((*base + offset as u64) as *const u32)
             },
             #[cfg(feature = "test-rng-ccp-sim")]
-            Reg::Sim(state) => sim_read(state, offset),
+            Reg::Sim { state, reads } => sim_read(state, reads, offset),
         }
     }
 }
@@ -83,6 +84,7 @@ fn start(mut reg: Reg, qmr: u32) -> CcpStatus {
     let mut health = WordHealth::new();
     let status = ccp_logic::draw(
         || reg.read(ccp_logic::TRNG_OUT_REG),
+        retry_wait,
         &mut health,
         ccp_logic::STARTUP_WORDS,
         |_| {},
@@ -120,6 +122,7 @@ pub fn draw_for_seed(out: &mut [u32; ccp_logic::WORDS_PER_SEED]) -> CcpStatus {
     let Ccp { reg, health, .. } = ccp;
     let status = ccp_logic::draw(
         || reg.read(ccp_logic::TRNG_OUT_REG),
+        retry_wait,
         health,
         ccp_logic::WORDS_PER_SEED as u32,
         |w| {
@@ -147,6 +150,37 @@ pub fn state_for_test() -> (CcpStatus, Option<CcpStatus>, u32) {
         CREDITED_RESEEDS.load(core::sync::atomic::Ordering::Acquire),
     )
 }
+
+/// The wait after a zero read: [`ccp_logic::ZERO_RETRY_US`] of TSC time at
+/// the LAPIC timer's calibrated rate (the probe runs after the scheduler has
+/// started it), or the spin backstop when no rate is known.
+fn retry_wait() {
+    #[cfg(feature = "lapic-timer")]
+    let hz = crate::arch::x86_64::lapic_timer::tsc_hz();
+    #[cfg(not(feature = "lapic-timer"))]
+    let hz = 0;
+    match ccp_logic::retry_wait_cycles(hz, ccp_logic::ZERO_RETRY_US) {
+        Some(cycles) => {
+            // SAFETY: RDTSC reads the time-stamp counter; no memory access.
+            let start = unsafe { core::arch::x86_64::_rdtsc() };
+            // SAFETY: as above.
+            while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < cycles {
+                core::hint::spin_loop();
+            }
+        }
+        None => {
+            for _ in 0..ccp_logic::ZERO_RETRY_BACKSTOP_SPINS {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Zero reads the simulated register returned (each one waited), for the
+/// scenario.
+#[cfg(feature = "test-rng-ccp-sim")]
+pub static RETRY_WAITS_FOR_TEST: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Find the function and map its registers. No configuration write.
 #[cfg(not(feature = "test-rng-ccp-sim"))]
@@ -187,18 +221,30 @@ fn find_and_map() -> Result<(Reg, u32), CcpStatus> {
 fn find_and_map() -> Result<(Reg, u32), CcpStatus> {
     // SAFETY: RDTSC reads the time-stamp counter; no memory access.
     let seed = unsafe { core::arch::x86_64::_rdtsc() } | 1;
-    Ok((Reg::Sim(seed), 0x1f))
+    Ok((
+        Reg::Sim {
+            state: seed,
+            reads: 0,
+        },
+        0x1f,
+    ))
 }
 
-/// The simulated `TRNG_OUT`: xorshift64* (`test-rng-ccp-sim`), or one
-/// constant word (`test-rng-ccp-sim-stuck`), which the RCT must catch.
+/// The simulated `TRNG_OUT`: xorshift64* (`test-rng-ccp-sim`), with every
+/// fourth read "not ready" (0) so the timed retry wait runs; or one constant
+/// word (`test-rng-ccp-sim-stuck`), which the RCT must catch.
 #[cfg(feature = "test-rng-ccp-sim")]
-fn sim_read(state: &mut u64, offset: u32) -> u32 {
+fn sim_read(state: &mut u64, reads: &mut u64, offset: u32) -> u32 {
     if offset != ccp_logic::TRNG_OUT_REG {
         return 0x1f;
     }
     if cfg!(feature = "test-rng-ccp-sim-stuck") {
         return 0x5eed_5eed;
+    }
+    *reads += 1;
+    if (*reads).is_multiple_of(4) {
+        RETRY_WAITS_FOR_TEST.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return 0;
     }
     let mut x = *state;
     x ^= x >> 12;

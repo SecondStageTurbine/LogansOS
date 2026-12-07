@@ -50,9 +50,31 @@ pub const COMMAND_MEMORY: u16 = 1 << 1;
 /// eleven are tolerated, and so here.
 pub const MAX_ZERO_RUN: u32 = 12;
 
+/// The wait after each zero, in microseconds of TSC time (CP-80: a latency
+/// bound is time, not a spin count). Twelve zeros in a row therefore mean the
+/// TRNG gave no value for more than a millisecond. Linux's hwrng core spaces
+/// its retries out in time too (it sleeps between failed reads).
+pub const ZERO_RETRY_US: u64 = 100;
+
+/// The backstop when the TSC rate is unknown: this many `PAUSE`s per wait.
+/// Nothing depends on its length (CP-80).
+pub const ZERO_RETRY_BACKSTOP_SPINS: u32 = 20_000;
+
+/// TSC cycles in `us` microseconds at `tsc_hz`: multiplied first in u128,
+/// rounded up and saturated, so neither a sub-MHz rate nor a non-integral
+/// MHz rate truncates the wait (CP-80's two traps). `None` when the rate is
+/// unknown (0): the caller uses the spin backstop.
+pub fn retry_wait_cycles(tsc_hz: u64, us: u64) -> Option<u64> {
+    if tsc_hz == 0 {
+        return None;
+    }
+    let cycles = (tsc_hz as u128 * us as u128).div_ceil(1_000_000);
+    Some(u64::try_from(cycles).unwrap_or(u64::MAX))
+}
+
 /// The assumed min-entropy of one 32-bit word, in bits: a quarter bit per bit.
 /// AMD publishes no figure for this TRNG; Linux credits it fully. A design
-/// parameter, not a measurement (THINK §7). The cutoffs below follow from it.
+/// parameter, not a measurement (THINK §8). The cutoffs below follow from it.
 #[allow(dead_code)] // the cutoffs' basis; the host KATs restate them from it
 pub const H_BITS_PER_WORD: u32 = 8;
 
@@ -246,11 +268,13 @@ impl WordHealth {
 }
 
 /// Draw `wanted` good words: each non-zero, non-all-ones read is tested and
-/// handed to `keep`. `read` is one `TRNG_OUT` read. Bounded: at most
-/// `wanted` words plus [`MAX_ZERO_RUN`] - 1 zeros before each. `Ok` only when
-/// all `wanted` words passed; any failure ends the draw.
+/// handed to `keep`. `read` is one `TRNG_OUT` read; `wait` runs after each
+/// zero ([`ZERO_RETRY_US`]). Bounded: at most `wanted` words plus
+/// [`MAX_ZERO_RUN`] - 1 zeros (and waits) before each. `Ok` only when all
+/// `wanted` words passed; any failure ends the draw.
 pub fn draw(
     mut read: impl FnMut() -> u32,
+    mut wait: impl FnMut(),
     health: &mut WordHealth,
     wanted: u32,
     mut keep: impl FnMut(u32),
@@ -264,6 +288,7 @@ pub fn draw(
             if zeros >= MAX_ZERO_RUN {
                 return CcpStatus::NotReady { zeros };
             }
+            wait();
             continue;
         }
         zeros = 0;

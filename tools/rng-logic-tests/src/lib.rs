@@ -773,27 +773,35 @@ mod ccp {
             if i % 12 == 0 { words() } else { 0 }
         };
         let mut kept = Vec::new();
-        assert_eq!(draw(read, &mut h, 10, |w| kept.push(w)), CcpStatus::Ok);
+        let mut waits = 0;
+        assert_eq!(
+            draw(read, || waits += 1, &mut h, 10, |w| kept.push(w)),
+            CcpStatus::Ok
+        );
         assert_eq!(kept.len(), 10);
         assert!(kept.iter().all(|&w| w != 0));
-        // Twelve in a row: not ready, nothing more kept.
+        assert_eq!(waits, 10 * 11, "one wait after every zero");
+        // Twelve in a row: not ready after eleven waits, nothing kept.
         let mut h = WordHealth::new();
-        let mut kept = 0;
+        let (mut kept, mut waits) = (0, 0);
         assert_eq!(
-            draw(|| 0, &mut h, 10, |_| kept += 1),
+            draw(|| 0, || waits += 1, &mut h, 10, |_| kept += 1),
             CcpStatus::NotReady { zeros: 12 }
         );
-        assert_eq!(kept, 0);
+        assert_eq!((kept, waits), (0, 11));
     }
 
     #[test]
     fn draw_stops_on_all_ones_and_on_a_health_failure() {
         let mut h = WordHealth::new();
-        assert_eq!(draw(|| u32::MAX, &mut h, 4, |_| {}), CcpStatus::AllOnes);
+        assert_eq!(
+            draw(|| u32::MAX, || {}, &mut h, 4, |_| {}),
+            CcpStatus::AllOnes
+        );
         let mut h = WordHealth::new();
         let mut kept = 0;
         assert_eq!(
-            draw(|| 0x5eed_5eed, &mut h, STARTUP_WORDS, |_| kept += 1),
+            draw(|| 0x5eed_5eed, || {}, &mut h, STARTUP_WORDS, |_| kept += 1),
             CcpStatus::Failed(HealthFailure::Rct {
                 permanent: false,
                 count: 5
@@ -804,8 +812,25 @@ mod ccp {
             "words before the failure were kept; the draw is not credited"
         );
         let mut h = WordHealth::new();
-        assert_eq!(draw(lcg(9), &mut h, STARTUP_WORDS, |_| {}), CcpStatus::Ok);
+        assert_eq!(
+            draw(lcg(9), || {}, &mut h, STARTUP_WORDS, |_| {}),
+            CcpStatus::Ok
+        );
         assert_eq!(h.words, STARTUP_WORDS as u64);
+    }
+
+    #[test]
+    fn the_retry_wait_is_time_rounded_up_never_truncated() {
+        // CP-80's cases: unknown rate, a sub-MHz rate, a non-integral MHz
+        // rate, a common rate, and saturation.
+        assert_eq!(ZERO_RETRY_US, 100);
+        assert_eq!(retry_wait_cycles(0, 100), None);
+        assert_eq!(retry_wait_cycles(500_000, 100), Some(50));
+        assert_eq!(retry_wait_cycles(500_001, 100), Some(51));
+        assert_eq!(retry_wait_cycles(2_399_999_999, 100), Some(240_000));
+        assert_eq!(retry_wait_cycles(2_000_000_000, 100), Some(200_000));
+        assert_eq!(retry_wait_cycles(1, 1), Some(1));
+        assert_eq!(retry_wait_cycles(u64::MAX, u64::MAX), Some(u64::MAX));
     }
 
     #[test]
