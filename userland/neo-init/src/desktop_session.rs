@@ -8634,6 +8634,12 @@ mod grants_request {
         }
     }
 
+    /// Whether a request waits to be served: the session loop's park must
+    /// not sleep on it (nothing else wakes the loop once the latch is taken).
+    pub fn pending() -> bool {
+        REQUESTED.load(Ordering::Acquire)
+    }
+
     /// The session loop's turn, called only with nothing owed to Arthur
     /// (the view holds the client, so a request made while a reply is owed
     /// waits for it): whether to open the view now. A request is dropped if
