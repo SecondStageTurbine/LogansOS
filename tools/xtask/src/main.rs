@@ -9454,6 +9454,9 @@ fn build_kernel_default(options: &BuildOptions) -> Result<(), String> {
 /// the image and CI's `image-kernel-build` compile the same kernel.
 const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     "desktop",
+    // OT-125 A0b-2 (PM decision (a), 2026-12-07): unlink and rename, for the
+    // grant record's crash-safe replace (a revoke must survive a crash).
+    "neofs-dir-ops",
     // `atrium-pointer-forward`: the intro's desktop takes the pointer.
     "atrium-pointer-forward",
     "real-lm",
