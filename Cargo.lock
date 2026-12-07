@@ -2592,6 +2592,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "uac1-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "uart_16550"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
