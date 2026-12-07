@@ -15506,6 +15506,10 @@ const NON_CORE_PATHS: &[&str] = &[
     // scheduler or per-CPU state.
     "kernel/src/boot_time.rs",
     "kernel/src/boot_time_logic.rs",
+    // OT-128 T0b: CPUID/XCR0 reads, a memory-map sum and one free-page count
+    // through `with_frame_alloc`; no scheduler or per-CPU state.
+    "kernel/src/machine_report.rs",
+    "kernel/src/machine_report_logic.rs",
     "kernel/src/errno.rs",
     "kernel/src/install_bundle_logic.rs",
     "kernel/src/install_ui_logic.rs",
