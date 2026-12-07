@@ -288,6 +288,9 @@ pub enum Refusal {
     BadEntry { entry: u16, size: u32 },
     /// The MSI-X table's BAR region couldn't be mapped.
     TableUnmapped,
+    /// MSI setup: the function's MSI-X Enable wouldn't clear, and MSI and
+    /// MSI-X must never both be enabled (PCI 3.0 §6.8.2.3).
+    MsixStillOn,
 }
 
 /// A refused setup: why, and what silencing the source did.
@@ -313,17 +316,84 @@ pub trait MsixTable: MsiConfig {
     fn table_write32(&mut self, at: usize, value: u32);
 }
 
+/// What MSI setup did to the function's MSI-X, first, before anything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsixBefore {
+    /// The function has no MSI-X capability.
+    None,
+    /// MSI-X was already disabled; nothing was written.
+    WasOff,
+    /// MSI-X was enabled (by firmware, or left enabled and masked by a
+    /// refused MSI-X setup) and is now disabled.
+    TurnedOff,
+    /// MSI-X was enabled and its Enable bit wouldn't clear: MSI is refused
+    /// ([`Refusal::MsixStillOn`]).
+    StuckOn,
+}
+
+/// Clear MSI-X Enable at `msix_cap` if it is set, and read it back. The
+/// Function Mask and the table are left as they are.
+pub fn msix_off(
+    mut read16: impl FnMut(u8) -> u16,
+    mut write16: impl FnMut(u8, u16),
+    msix_cap: u8,
+) -> MsixBefore {
+    let control = read16(msix_cap + 2);
+    if control & MSIX_ENABLE == 0 {
+        return MsixBefore::WasOff;
+    }
+    write16(msix_cap + 2, control & !MSIX_ENABLE);
+    if read16(msix_cap + 2) & MSIX_ENABLE != 0 {
+        MsixBefore::StuckOn
+    } else {
+        MsixBefore::TurnedOff
+    }
+}
+
+/// What [`setup_msi`] did: to MSI-X first, then to MSI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsiSetup {
+    pub msix: MsixBefore,
+    pub result: Result<(), Refused>,
+}
+
 /// Program MSI at `cap` (found with [`extent::HEADER_AND_CONTROL`]) for
-/// `vector` and enable it. Every refusal goes through one exit, which
-/// silences the source ([`quiet_msi`]) before returning, so "refused" always
-/// means "silenced, or reported as not silenced" (relay 780 item 2).
+/// `vector` and enable it.
+///
+/// `msix_cap` is the function's MSI-X capability, if it has one (found with
+/// the same extent). Its Enable is cleared first, before any check, so the
+/// function never has both on (PCI 3.0 §6.8.2.3) and a refused MSI leaves
+/// no MSI-X behind to block the INTx fallback. Firmware may have left
+/// MSI-X on, or a refused MSI-X setup left it enabled and masked before this
+/// fallback.
+///
+/// Every refusal goes through one exit, which silences MSI ([`quiet_msi`])
+/// before returning, so "refused" always means "silenced, or reported as
+/// not silenced" (relay 780 item 2).
 pub fn setup_msi(
     d: &mut impl MsiConfig,
     cap: u8,
+    msix_cap: Option<u8>,
     vector: u8,
     address: Option<u32>,
-) -> Result<(), Refused> {
-    program_msi(d, cap, vector, address).map_err(|why| {
+) -> MsiSetup {
+    let msix = match msix_cap {
+        None => MsixBefore::None,
+        Some(x) => {
+            let cell = core::cell::RefCell::new(&mut *d);
+            msix_off(
+                |o| cell.borrow().read16(o),
+                |o, v| cell.borrow_mut().write16(o, v),
+                x,
+            )
+        }
+    };
+    let programmed = if msix == MsixBefore::StuckOn {
+        Err(Refusal::MsixStillOn)
+    } else {
+        program_msi(d, cap, vector, address)
+    };
+    let result = programmed.map_err(|why| {
         let cell = core::cell::RefCell::new(d);
         let quiet = quiet_msi(
             |o| cell.borrow().read16(o),
@@ -331,7 +401,8 @@ pub fn setup_msi(
             cap,
         );
         Refused { why, quiet }
-    })
+    });
+    MsiSetup { msix, result }
 }
 
 fn program_msi(

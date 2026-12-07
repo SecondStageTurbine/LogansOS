@@ -5,7 +5,7 @@
 //! write that must not echo a write-one-to-clear neighbour (relay 747 item 1a),
 //! the PMCSR write that must not clear its own PME_Status, the alignment rule
 //! for configuration writes, and the MSI/MSI-X setup whose every refusal
-//! silences the source (relay 780).
+//! silences the source (relay 780), and MSI setup turning MSI-X off first.
 //!
 //! The real module is mounted through `#[path]`, so these tests exercise the
 //! exact code the kernel runs, against an in-memory configuration space. The
@@ -742,6 +742,8 @@ mod tests {
         mapped: Option<(u8, u32, u32)>,
         table: Vec<(usize, u32)>,
         writes: usize,
+        /// A control word at this offset whose bit 15 won't change.
+        stuck: Option<u8>,
     }
 
     impl Fake {
@@ -752,6 +754,7 @@ mod tests {
                 mapped: None,
                 table: Vec::new(),
                 writes: 0,
+                stuck: None,
             }
         }
     }
@@ -762,6 +765,11 @@ mod tests {
         }
         fn write16(&mut self, o: u8, v: u16) {
             self.writes += 1;
+            let v = if self.stuck == Some(o) {
+                (v & 0x7fff) | (self.c.read16(o) & 0x8000)
+            } else {
+                v
+            };
             self.c.set16(o as usize, v);
         }
         fn read32(&self, o: u8) -> u32 {
@@ -801,7 +809,7 @@ mod tests {
         // 64-bit with mask bits at 0xf0: 20 bytes, to 0x104.
         let mut f = Fake::new(Config::chain(&[(0xf0, MSI)]));
         f.c.set16(0xf2, 0x0181);
-        let r = setup_msi(&mut f, 0xf0, 0x40, ADDR);
+        let r = setup_msi(&mut f, 0xf0, None, 0x40, ADDR).result;
         assert_eq!(
             r,
             Err(Refused {
@@ -817,7 +825,7 @@ mod tests {
     fn msi_refused_for_no_address_is_silenced() {
         let mut f = Fake::new(Config::chain(&[(0x50, MSI)]));
         f.c.set16(0x52, 0x0081);
-        let r = setup_msi(&mut f, 0x50, 0x40, None);
+        let r = setup_msi(&mut f, 0x50, None, 0x40, None).result;
         assert_eq!(
             r,
             Err(Refused {
@@ -830,7 +838,7 @@ mod tests {
         assert_only_silenced(&f);
         // A source that was off: left alone, reported quiet, nothing written.
         let mut f = Fake::new(Config::chain(&[(0x50, MSI)]));
-        let r = setup_msi(&mut f, 0x50, 0x40, None);
+        let r = setup_msi(&mut f, 0x50, None, 0x40, None).result;
         assert_eq!(
             r.unwrap_err().quiet,
             Quiet {
@@ -847,7 +855,13 @@ mod tests {
         // firmware: cleared to one message.
         let mut f = Fake::new(Config::chain(&[(0x50, MSI)]));
         f.c.set16(0x52, 0x00a0);
-        assert_eq!(setup_msi(&mut f, 0x50, 0x41, ADDR), Ok(()));
+        assert_eq!(
+            setup_msi(&mut f, 0x50, None, 0x41, ADDR),
+            MsiSetup {
+                msix: MsixBefore::None,
+                result: Ok(())
+            }
+        );
         assert_eq!(f.read32(0x54), 0xfee0_0000);
         assert_eq!(f.read32(0x58), 0);
         assert_eq!(f.c.read16(0x5c), 0x0041);
@@ -921,5 +935,102 @@ mod tests {
             vec![(28, 1), (16, 0xfee0_0000), (20, 0), (24, 0x41), (28, 0)]
         );
         assert_eq!(f.c.read16(0x52), 0x8001);
+    }
+
+    // --- MSI setup turns MSI-X off first ------------------------------------
+
+    /// A function with MSI at 0x50 (64-bit) and MSI-X at 0x70 (two entries,
+    /// table in BAR 2 at 0x2000), MSI-X control as given.
+    fn both(msix_control: u16) -> Fake {
+        let mut f = Fake::new(Config::chain(&[(0x50, MSI), (0x70, MSIX)]));
+        f.c.set16(0x52, 0x0080);
+        f.c.set16(0x72, msix_control);
+        f.c.set16(0x74, 0x2002);
+        f
+    }
+
+    #[test]
+    fn an_msi_only_driver_turns_off_msix_firmware_left_on() {
+        // AHCI, xHCI, HD Audio: MSI only. Firmware left MSI-X enabled and
+        // unmasked; MSI setup disables it before enabling MSI.
+        let mut f = both(0x8001);
+        let done = setup_msi(&mut f, 0x50, Some(0x70), 0x41, ADDR);
+        assert_eq!(
+            done,
+            MsiSetup {
+                msix: MsixBefore::TurnedOff,
+                result: Ok(())
+            }
+        );
+        assert_eq!(f.c.read16(0x72), 0x0001, "MSI-X off; size kept");
+        assert_eq!(f.c.read16(0x52), 0x0081, "MSI on");
+    }
+
+    #[test]
+    fn the_msi_fallback_after_a_refused_msix_turns_it_off() {
+        // NVMe, virtio-blk, virtio-accel: MSI-X first, MSI on refusal. The
+        // refusal leaves MSI-X enabled and masked; the fallback disables it,
+        // so the two are never on together.
+        let mut f = both(0x8001);
+        f.maps = false;
+        let r = setup_msix(&mut f, 0x70, 0x40, 0, ADDR);
+        assert_eq!(r.unwrap_err().why, Refusal::TableUnmapped);
+        assert_eq!(f.c.read16(0x72), 0xc001, "enabled, masked");
+        let done = setup_msi(&mut f, 0x50, Some(0x70), 0x41, ADDR);
+        assert_eq!(done.msix, MsixBefore::TurnedOff);
+        assert_eq!(done.result, Ok(()));
+        assert_eq!(f.c.read16(0x72), 0x4001, "disabled; the mask is left");
+        assert_eq!(f.c.read16(0x52), 0x0081);
+    }
+
+    #[test]
+    fn a_refused_msi_still_turns_msix_off() {
+        // With no address MSI is refused and the driver falls back to INTx,
+        // which an enabled MSI-X would block: MSI-X is off all the same.
+        let mut f = both(0x8001);
+        let done = setup_msi(&mut f, 0x50, Some(0x70), 0x41, None);
+        assert_eq!(done.msix, MsixBefore::TurnedOff);
+        assert_eq!(done.result.unwrap_err().why, Refusal::NoAddress);
+        assert_eq!(f.c.read16(0x72), 0x0001);
+        assert_eq!(f.c.read16(0x52), 0x0080);
+    }
+
+    #[test]
+    fn msix_already_off_is_not_written() {
+        let mut f = both(0x0001);
+        let done = setup_msi(&mut f, 0x50, Some(0x70), 0x41, ADDR);
+        assert_eq!(done.msix, MsixBefore::WasOff);
+        assert_eq!(done.result, Ok(()));
+        assert_eq!(f.c.read16(0x72), 0x0001);
+        // The MSI address, upper dword, data and control: four writes, none
+        // of them to MSI-X.
+        assert_eq!(f.writes, 4);
+    }
+
+    #[test]
+    fn msix_that_wont_turn_off_refuses_msi() {
+        let mut f = both(0x8001);
+        f.stuck = Some(0x72);
+        let done = setup_msi(&mut f, 0x50, Some(0x70), 0x41, ADDR);
+        assert_eq!(done.msix, MsixBefore::StuckOn);
+        let r = done.result.unwrap_err();
+        assert_eq!(r.why, Refusal::MsixStillOn);
+        assert_eq!(f.c.read16(0x52), 0x0080, "MSI never enabled");
+        assert_eq!(f.read32(0x54), 0, "nothing programmed");
+    }
+
+    #[test]
+    fn msix_off_touches_only_the_enable_bit() {
+        for control in [0x8000u16, 0xc7ff, 0x8001, 0xc000] {
+            let mut f = both(control);
+            let cell = core::cell::RefCell::new(&mut f);
+            let before = msix_off(
+                |o| cell.borrow().read16(o),
+                |o, v| cell.borrow_mut().write16(o, v),
+                0x70,
+            );
+            assert_eq!(before, MsixBefore::TurnedOff);
+            assert_eq!(f.c.read16(0x72), control & 0x7fff);
+        }
     }
 }

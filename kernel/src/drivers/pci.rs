@@ -788,20 +788,52 @@ pub fn enable_bus_mastering(dev: Device) {
 }
 
 pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
+    // MSI and MSI-X must never both be on, and an enabled MSI-X also blocks
+    // the INTx fallback: MSI-X, if the function has it, is turned off first,
+    // on every path, the no-MSI one included. Firmware may have left it on,
+    // or a refused MSI-X setup left it enabled and masked before this
+    // fallback.
+    let msix = find_capability(dev, PCI_CAP_ID_MSIX, extent::HEADER_AND_CONTROL);
     let Some(cap) = find_capability(dev, PCI_CAP_ID_MSI, extent::HEADER_AND_CONTROL) else {
+        if let Some(x) = msix {
+            let before = cap_logic::msix_off(
+                |o| config_read_u16(dev.bus, dev.device, dev.function, o),
+                |o, v| config_write_u16(dev.bus, dev.device, dev.function, o, v),
+                x,
+            );
+            log_msix_before(dev, before);
+        }
         return false;
     };
     // CP-68: the BSP's APIC ID, not a hard-coded 0; refused if it needs more
     // than the 8-bit MSI destination. Every refusal, this one included,
     // silences a source firmware may have left on (`cap_logic::setup_msi`).
     let address = crate::arch::x86_64::apic::msi_address_for_bsp();
-    match cap_logic::setup_msi(&mut FnConfig::new(dev), cap, vector, address) {
+    let done = cap_logic::setup_msi(&mut FnConfig::new(dev), cap, msix, vector, address);
+    log_msix_before(dev, done.msix);
+    match done.result {
         Ok(()) => true,
         Err(r) => {
             log_refused_setup(dev, PCI_CAP_ID_MSI, cap, r);
             false
         }
     }
+}
+
+/// One line when MSI setup had to turn an enabled MSI-X off, or couldn't.
+fn log_msix_before(dev: Device, before: cap_logic::MsixBefore) {
+    let what = match before {
+        cap_logic::MsixBefore::TurnedOff => "turned off",
+        cap_logic::MsixBefore::StuckOn => "would NOT turn off",
+        cap_logic::MsixBefore::None | cap_logic::MsixBefore::WasOff => return,
+    };
+    crate::serial_println!(
+        "[ kernel ] pci: {:02x}:{:02x}.{} MSI-X was enabled before MSI setup; {}",
+        dev.bus,
+        dev.device,
+        dev.function,
+        what
+    );
 }
 
 /// Turn a function's MSI off (clear MSI Enable in its capability), so it can
@@ -1163,6 +1195,9 @@ fn log_refused_setup(dev: Device, cap_id: u8, ptr: u8, r: cap_logic::Refused) {
                 ),
                 cap_logic::Refusal::TableUnmapped => {
                     f.write_str("setup refused: the table's BAR region could not be mapped")
+                }
+                cap_logic::Refusal::MsixStillOn => {
+                    f.write_str("setup refused: the function's MSI-X Enable would not clear")
                 }
             }
         }
