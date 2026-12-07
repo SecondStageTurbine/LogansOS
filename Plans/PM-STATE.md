@@ -110,6 +110,15 @@ checks, every claude/* branch against main, the ten seats, the scheduled tasks, 
   desktop_home_boot, desktop_icons_boot, desktop_pointer_boot and desktop_resize_boot, and the Lens block has the
   same shape. Two (desktop_apps_arthur_yield_hang_boot, desktop_windows_arthur_hang_boot) type a key on an early
   line and can lose it. Seat D is fixing them on Seat L's pattern (one sequence per process, tied by content).
+- *Correction, the stall's side is NOT settled (Seat L, 12-07 03:18):* the "vCPU ran for the whole gap" figure came
+  from schedstat run time, which also counts the vCPU thread's time in the host kernel. A host-side stall (for example
+  direct memory compaction for a huge page while heavy compiler jobs fragment host memory) would look the same. Treat
+  run 6 as "the guest made no progress for seconds with IRQ0 raised", not as proof of a guest interrupts-off section.
+  The discriminator is the vCPU thread's user time against system time across each gap, with the host's compaction
+  counters sampled alongside; Seat L is adding both. Both stalls so far came while Seat L ran heavy compiler jobs in
+  another tree; the failing-build loop alone (run 12) did not reproduce it. The item below is superseded on this point.
+  The exact syscall-window measurement is parked after two failed design reads (relays 726, 737); the survey of long
+  interrupts-off syscalls stands on its own and leads to a fix THINK either way.
 - *The stall is the guest's (Seat L, 12-07 02:30):* a traced run under build load caught it. QEMU kept raising IRQ0
   at the normal rate and the vCPU thread ran for the whole gap (5.54 s of a 5.55 s gap) without taking it: the
   kernel ran for seconds with interrupts off. Not the host; the "report slots exhausted" check stays. Working
