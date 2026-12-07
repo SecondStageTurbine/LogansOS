@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# RETURN: OT-129 rung 2b.0, qualify the verifier for the image targets (Seat Q), in progress
+# RETURN: OT-129 rung 2b.0, qualify the verifier for the image targets (Seat Q)
 
 Branch `claude/ot129-pq-2b-0`, stacked on `claude/ot129-pq-2a-signer` @ `c5edbbf3b` (re-stacked 2026-12-07 after rung 2a gained the kernel root version field). Branch-only under landing
 mode: no PR, no CI run. The plan is `docs/THINK-2026-12-06-ot129-2b-signed-admission.md` on
@@ -207,17 +207,71 @@ through `pq-core`, so it gets the `mlkem768` change when the branches meet, and 
 Run: `pq-logic-tests` 49 passed (was 45), `signed-manifest-tests` 22, `neo-sign` 9; workspace clippy
 `-D warnings` clean; `tools/pq-probe/measure.sh` gives the same size and stack as before.
 
+## The serial pin and its two guards (plan section 5)
+
+**The pin.** Every image's `.cargo/config.toml` now has, in each `[target.*]` rustflags list:
+
+```
+"--cfg", 'curve25519_dalek_backend="serial"',
+```
+
+That is 20 files: the kernel's and the 19 userland images', covering all three image targets
+(`x86_64-neoplutarch`, `x86_64-neoplutarch-user`, `x86_64-unknown-neoplutarch`). It is global, TLS's X25519
+included (the PM's decision 3).
+
+**A change from the plan, and why.** Section 5 said "one place in xtask". I put the flag in the config files
+instead. `ci.yml` builds and lints images directly, without xtask (`cd kernel && cargo clippy`, `cargo build
+--features product`, about forty `cd userland/neo-init && cargo clippy` lines). With an xtask-only pin those builds
+would run without the flag, and guard 1 would stop them the day the kernel links the verifier. A config file is
+read by every build of its image. The plan's worry was that twenty hand-written copies drift; guard 2 is what
+stops that.
+
+**Guard 1, compile time.** `signed-manifest-core/src/lib.rs` has a `compile_error!` for `target_os = "none"` or
+`"neoplutarch"` without the cfg. Host builds are exempt and the comment says so. The crate's `Cargo.toml` declares
+the two cfg values so the host lint stays quiet.
+
+**Guard 2, a host test.** `tools/xtask/src/serial_pin_tests.rs` (runs in `cargo test --workspace`):
+- `every_image_pins_the_serial_backend` reads `kernel/.cargo/config.toml` and every `userland/*/.cargo/config.toml`
+  and fails, naming the file and section, for any `[target.*]` section without the exact line. It also fails if it
+  finds fewer than 20 configs, or a config with no `[target.*]` section.
+- `a_config_without_the_pin_is_reported` is its control: an unpinned section, a pin in a different section, a
+  commented-out pin and `"simd"` are each reported; a pinned section is not.
+
+**What I ran.**
+
+| Check | Result |
+|---|---|
+| Guard 1 fires: `tools/pq-probe` with `--features verify` for the user target, no flag | `error: signed-manifest-core: this image is built without ...` |
+| The same build with the flag | builds |
+| Control: `userland/fetch-broker` built with the old config, `cargo build -v` | `curve25519_dalek` compiled with `curve25519_dalek_backend="simd"` (its build script's choice on x86-64) |
+| `userland/fetch-broker` with the pin | compiled with `"serial"` only |
+| xtask's extra kernel flags still apply: `CARGO_TARGET_X86_64_NEOPLUTARCH_RUSTFLAGS=-Zub-checks=no cargo config get` in `kernel/` | the list has the pin, the link arguments and the extra flag |
+| `cd kernel && cargo clippy -Zjson-target-spec -- -D warnings` | clean |
+| `cd userland/neo-init && cargo build -Zjson-target-spec --bin neo-init` | builds |
+| `cargo fmt --all --check`; clippy `-D warnings` on xtask, signed-manifest-core, its tests and neo-sign | clean |
+| `signed-manifest-tests` 22, `neo-sign` 9, `pq-logic-tests` 49, the two new xtask tests | pass |
+
+**What the control does not show.** The fetch broker's linked binary has no `backend::vector` symbols with or
+without the pin. TLS uses X25519, which is the Montgomery ladder, and that only uses the serial field code; the
+vector backend is for Edwards points, which is Ed25519 verification, and no image links that yet. So today the pin
+changes what `curve25519-dalek` is compiled as in every image, and changes no code an image runs. It starts to
+matter at 2b.3, which is what it is for.
+
+**Not run.** No QEMU scenario and no full `cargo test --workspace`; the close-gate waits for the rebase. Every image
+rebuilds once because its flags changed. The branch touches build configuration, so as a PR it is `full-alone`.
+
 ## What this does not show
 
 - **The exact gate-kernel stack** (dev profile with the workspace's overrides, in the kernel, with interrupt
   frames). Bounded above by 155.7 KiB here; the worker's own high-water mark will give it.
 - **The boot thread's stack size as a checked number** (above: Limine's default, 64 KiB from memory, unverified).
-- **That an image build gets the serial backend.** The script sets the flag by hand.
+- **A symbol-level difference in a shipped image** from the pin (above: none exists until an image links Ed25519).
 
 ## Still to do in 2b.0
 
 - (Done: the dev-profile bound. Section 3's decision is the PM's: verification is in the kernel, 2026-12-07.)
-- The serial pin in xtask for every image build, and its two guards (section 5).
+- (Done: the serial pin, in every image's cargo config, and its two guards.)
+- Rebase onto `main` and the close-gate, when rung 2a's branches may be rebased.
 - (Done: `Secret::fill_with`, `copy_from` and the migration.)
 - (Decided: the inference stack's mechanism, a second instance. The caller-or-worker shape is 2b.3's.)
 - (Done: the probes are `tools/pq-probe/measure.sh`. Not an xtask step and not run by CI.)

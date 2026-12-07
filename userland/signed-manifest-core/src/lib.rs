@@ -30,6 +30,22 @@
 
 extern crate alloc;
 
+// The serial-backend pin (plan section 5). `ed25519-dalek` takes its
+// arithmetic from `curve25519-dalek`, which otherwise picks a SIMD backend by
+// CPU, at build time and again at run time. Every image pins the serial one in
+// its `.cargo/config.toml`; that flag reaches this crate too, so a build for an
+// image target without it stops here. Host builds (the signer, the tests) are
+// exempt: they don't run on the device.
+#[cfg(all(
+    any(target_os = "none", target_os = "neoplutarch"),
+    not(curve25519_dalek_backend = "serial")
+))]
+compile_error!(
+    "signed-manifest-core: this image is built without \
+     `--cfg curve25519_dalek_backend=\"serial\"`. Add it to the image's \
+     .cargo/config.toml rustflags (tools/xtask/src/serial_pin_tests.rs)."
+);
+
 pub mod envelope;
 pub mod keys;
 pub mod release;
