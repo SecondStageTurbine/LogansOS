@@ -4,3 +4,9 @@ name = "ehci-logic-tests"
 version = "0.0.1"
 edition = "2024"
 license = "MPL-2.0"
+
+# The kernel files these tests include gate some arms on `vtd` (OT-132);
+# declared so the host build knows the cfg. Off here: the tests check the
+# vtd-off decisions.
+[features]
+vtd = []
