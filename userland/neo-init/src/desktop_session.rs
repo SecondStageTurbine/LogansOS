@@ -2875,6 +2875,15 @@ fn arthur_session_turns(
                 } else {
                     deadline
                 };
+                // OT-127 I1a: Super+G, once its latch is taken, is served on
+                // the next turn; nothing else wakes the park for it. With a
+                // reply owed it waits on the tick above.
+                #[cfg(feature = "sak-grants")]
+                let deadline = if grants_request::pending() && !arthur_reply::owed() {
+                    0
+                } else {
+                    deadline
+                };
                 #[cfg(feature = "desktop-park-witness")]
                 let parked_at = {
                     apps::witness_set(&apps);
@@ -7978,6 +7987,12 @@ mod grants_request {
             (t, c) if t <= 0 => i64::from(c),
             (t, c) => t | i64::from(c),
         }
+    }
+
+    /// Whether a request waits to be served: the session loop's park must
+    /// not sleep on it (nothing else wakes the loop once the latch is taken).
+    pub fn pending() -> bool {
+        REQUESTED.load(Ordering::Acquire)
     }
 
     /// The session loop's turn, called only with nothing owed to Arthur
