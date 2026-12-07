@@ -218,9 +218,10 @@ fn a_folder_with_work_that_is_only_local_is_left_alone() {
 }
 
 /// Throwaway checkouts a review made with `git worktree add`: a clean one
-/// inside the workers folder or the temp directory is removed (relay 798:
-/// the box's space was in review checkouts under the temp directory); one
-/// with local-only work, and one anywhere else, are left alone.
+/// is removed wherever it sits, because the coder's folder registered it
+/// (relay 798: the box's space was in review checkouts under the system temp
+/// directory). One with local-only work is left alone, and so are another
+/// coder's checkouts and a directory nobody registered.
 #[cfg(unix)]
 #[test]
 fn only_a_clean_checkout_inside_the_workers_folder_is_removed() {
@@ -269,6 +270,15 @@ fn only_a_clean_checkout_inside_the_workers_folder_is_removed() {
     add(&dirty, "r2");
     add(&ahead, "r3");
     add(&outside, "r4");
+    let outside_dirty = b.root.join("outside-review-dirty");
+    add(&outside_dirty, "r5");
+    fs::write(outside_dirty.join("RETURN.md"), "not committed").unwrap();
+    // A directory outside the workers folder that nobody registered.
+    let stray = b.root.join("tmp/not-registered");
+    fs::create_dir_all(stray.join("target")).unwrap();
+    // A checkout atlas registered inside chad's folder.
+    let in_chad = b.coder("chad").join("target/atlas-checkout");
+    add(&in_chad, "r6");
     fs::write(dirty.join("RETURN.md"), "not committed").unwrap();
     fs::write(ahead.join("RETURN.md"), "committed, not pushed").unwrap();
     git(&ahead, &["add", "-A"]);
@@ -279,8 +289,22 @@ fn only_a_clean_checkout_inside_the_workers_folder_is_removed() {
     assert!(dirty.join("RETURN.md").exists() && dirty.join("target/big").exists());
     assert!(ahead.join("RETURN.md").exists());
     assert!(
-        outside.join("target/big").exists(),
-        "a checkout outside the workers folder was touched"
+        !outside.exists(),
+        "the clean registered checkout outside the workers folder is still there: {log}"
+    );
+    assert!(outside_dirty.join("RETURN.md").exists(), "{log}");
+    assert!(
+        log.contains("outside-review-dirty left alone: 1 uncommitted path(s)"),
+        "{log}"
+    );
+    assert!(
+        stray.join("target").exists(),
+        "an unregistered directory was touched"
+    );
+    assert!(in_chad.join("file").exists(), "{log}");
+    assert!(
+        log.contains("atlas-checkout is inside another coder's folder, left alone"),
+        "{log}"
     );
     assert!(log.contains("removed checkout"), "{log}");
     assert!(
@@ -304,24 +328,11 @@ fn only_a_clean_checkout_inside_the_workers_folder_is_removed() {
         log.contains("atlas-review-3 left alone: 0 uncommitted path(s), 1 commit(s)"),
         "{log}"
     );
-    assert!(
-        log.contains(
-            "outside-review is outside the workers folder and the temp directory, left alone"
-        ),
-        "{log}"
-    );
     // r3's commit is on no remote, so the folder's own build output stays too.
     assert!(atlas.join("target/big").exists());
     assert!(b.cargo_ran().is_empty());
     // The worker folders themselves are never removed, clean or not.
     assert!(atlas.join(".git").is_dir() && b.coder("chad").join(".git").is_dir());
-
-    // With no temp directory named, checkouts there are left alone too.
-    let again = b.root.join("tmp/review-again");
-    add(&again, "t3");
-    let (code, log) = b.sh(&[("RELAY_TMP", "")], "clean_after_relay atlas 7");
-    assert_eq!(code, 0);
-    assert!(again.exists(), "{log}");
 
     // Once that RETURN is pushed, the checkout and the build output both go.
     git(&ahead, &["push", "-q", "origin", "r3"]);
