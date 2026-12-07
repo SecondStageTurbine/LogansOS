@@ -31,6 +31,23 @@
 ))]
 compile_error!("integrated Arthur must render through its G1 surface, not framebuffer-console");
 
+// Park audit H6 (relay 746): `sak-lock` latches Super+L and keeps it from
+// every client, but only `atrium-pointer-forward` gives the WM a way to take
+// it (`SYS_INPUT_SAK_TAKE`) or to wait on it (`WAIT_KIND_SAK`). A desktop
+// kernel with the one and not the other swallows the lock chord: nothing
+// reads it, and the session never locks from the keyboard. `sak-lock-route`
+// (the product image's) and `sak-grants` with it are unaffected; `sak-lock`
+// or `sak-grants` without the pointer route, in a `desktop-session` kernel,
+// is refused here.
+#[cfg(all(
+    feature = "sak-lock",
+    feature = "desktop-session",
+    not(feature = "atrium-pointer-forward")
+))]
+compile_error!(
+    "`sak-lock` in a `desktop-session` kernel requires `atrium-pointer-forward` (use `sak-lock-route`): without it Super+L is latched and nothing can take it"
+);
+
 extern crate alloc;
 
 // Phase 7.5 BUILD-V: ACPI/DMAR discovery for the VT-d driver. Compiled only
