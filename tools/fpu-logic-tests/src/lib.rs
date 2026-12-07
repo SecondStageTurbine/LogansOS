@@ -199,4 +199,81 @@ mod tests {
             assert_eq!(ap_verdict(FXSAVE, SAME_CPU), ApVerdict::Admit);
         }
     }
+
+    mod pointer_leak {
+        use super::super::fpu_logic::{
+            FNSTENV_LEN, Scrub, VENDOR_AMD, XSAVEERPTR, choose_scrub, env_pointers,
+            pointer_leak_expected, scrub_code,
+        };
+
+        // "GenuineIntel" in (EBX, EDX, ECX), and "AuthenticAMD", spelled out
+        // from the ASCII bytes, not taken from the code under test.
+        const INTEL: (u32, u32, u32) = (0x756e_6547, 0x4965_6e69, 0x6c65_746e);
+        const AMD: (u32, u32, u32) = (
+            u32::from_le_bytes(*b"Auth"),
+            u32::from_le_bytes(*b"enti"),
+            u32::from_le_bytes(*b"cAMD"),
+        );
+
+        #[test]
+        fn the_vendor_constant_is_authenticamd() {
+            assert_eq!(VENDOR_AMD, AMD);
+        }
+
+        #[test]
+        fn amd_without_xsaveerptr_leaks() {
+            // The A8-6410: max extended leaf 8000_001Eh, 8000_0008h EBX = 0
+            // (docs/THINK-2026-12-04-lenovo-80e3-bringup.md, CPUID dump).
+            assert!(pointer_leak_expected(AMD, 0x8000_001e, 0));
+            // A part with no 8000_0008h leaf at all can't report the bit.
+            assert!(pointer_leak_expected(AMD, 0x8000_0007, 1 << 2));
+            // Other EBX bits don't count (CLZERO bit 0, IRPERF bit 1).
+            assert!(pointer_leak_expected(AMD, 0x8000_0008, 0b11));
+        }
+
+        #[test]
+        fn amd_with_xsaveerptr_and_intel_do_not() {
+            assert_eq!(XSAVEERPTR, 1 << 2);
+            assert!(!pointer_leak_expected(AMD, 0x8000_0008, 1 << 2));
+            assert!(!pointer_leak_expected(AMD, 0x8000_0021, 0x0000_1007));
+            assert!(!pointer_leak_expected(INTEL, 0x8000_0008, 0));
+            assert!(!pointer_leak_expected((0, 0, 0), 0, 0));
+        }
+
+        #[test]
+        fn the_scrub_follows_the_prediction_or_the_observation() {
+            assert_eq!(choose_scrub(false, false, true), Scrub::None);
+            assert_eq!(choose_scrub(false, false, false), Scrub::None);
+            assert_eq!(choose_scrub(true, false, true), Scrub::Fninit);
+            assert_eq!(choose_scrub(false, true, true), Scrub::Fninit);
+            assert_eq!(choose_scrub(true, true, false), Scrub::Fild);
+            assert_eq!(choose_scrub(false, true, false), Scrub::Fild);
+        }
+
+        #[test]
+        fn scrub_codes_match_the_shim() {
+            // The restore shim tests 0 (none) and 1 (FNINIT); anything else is
+            // the dummy load.
+            assert_eq!(scrub_code(Scrub::None), 0);
+            assert_eq!(scrub_code(Scrub::Fninit), 1);
+            assert_eq!(scrub_code(Scrub::Fild), 2);
+        }
+
+        #[test]
+        fn env_pointers_reads_fip_at_12_and_fdp_at_20() {
+            // A 32-bit protected-mode FNSTENV image laid out by hand (FCW,
+            // FSW, FTW, FIP offset, FCS and opcode, FDP offset, FDS), as
+            // QEMU v10.2.0's `do_fstenv` (data32) stores it.
+            let mut env = [0u8; FNSTENV_LEN];
+            env[0..4].copy_from_slice(&0x0000_037fu32.to_le_bytes());
+            env[4..8].copy_from_slice(&0x0000_3800u32.to_le_bytes());
+            env[8..12].copy_from_slice(&0x0000_ffffu32.to_le_bytes());
+            env[12..16].copy_from_slice(&[0x78, 0x56, 0x34, 0x12]);
+            env[16..20].copy_from_slice(&0x0123_0008u32.to_le_bytes());
+            env[20..24].copy_from_slice(&[0xef, 0xcd, 0xab, 0x89]);
+            env[24..28].copy_from_slice(&0x0000_0010u32.to_le_bytes());
+            assert_eq!(env_pointers(&env), (0x1234_5678, 0x89ab_cdef));
+            assert_eq!(env_pointers(&[0u8; FNSTENV_LEN]), (0, 0));
+        }
+    }
 }
