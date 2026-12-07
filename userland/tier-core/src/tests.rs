@@ -372,3 +372,19 @@ fn resolve_never_reports_a_changed_choice() {
         fingerprint: _,
     } = resolve(&ZENBOOK, &Q, &p, Choice::Auto, None, 0);
 }
+
+#[test]
+fn a_zero_hash_is_remapped_to_one() {
+    // Relay 777: the ZENBOOK machine with 4,788,885,501 GiB of usable GPU
+    // memory. Its layout is
+    // 2000000000000000 03000000 10000000 fd97701d01000000; FNV-1a 32 over
+    // those 24 bytes is exactly 0, computed outside this crate (Python,
+    // offset 0x811C9DC5, prime 0x01000193). 0 means "no fingerprint
+    // stored", so the result must be 1.
+    let m = Machine {
+        usable_gpu_bytes: 5_142_026_652_770_893_824,
+        ..ZENBOOK
+    };
+    assert_eq!(m.usable_gpu_bytes >> 30, 4_788_885_501);
+    assert_eq!(fingerprint(&m), 1);
+}
