@@ -2379,6 +2379,10 @@ mod phase4_https_worker {
             return 92;
         }
 
+        #[cfg(feature = "fetch-pages-fixture")]
+        return serve_pages(listener);
+
+        #[cfg_attr(feature = "fetch-pages-fixture", allow(unreachable_code))]
         let socket = match accept_one(listener) {
             Ok(socket) => socket,
             Err(code) => return code,
@@ -2404,6 +2408,61 @@ mod phase4_https_worker {
                 94
             }
         }
+    }
+
+    /// OT-61 N1: one connection per page the probe's load asks for, in
+    /// order: `/` (the redirect, which the broker follows), `/page.html`,
+    /// `/a.css`. Each served path is printed; the scenario requires the three.
+    #[cfg(feature = "fetch-pages-fixture")]
+    fn serve_pages(listener: libneo::TcpListenerHandle) -> i32 {
+        const CONNECTIONS: usize = 3;
+        for n in 0..CONNECTIONS {
+            let socket = match accept_patiently(listener) {
+                Ok(socket) => socket,
+                Err(code) => return code,
+            };
+            let result = libneo::tls::serve_https_page(
+                socket,
+                libneo::tls::PHASE4_TEST_CERT_CHAIN,
+                libneo::tls::PHASE4_TEST_KEY_PKCS8,
+                libneo::tls::FIXTURE_PAGES,
+            );
+            let _ = sys_tcp_close(socket);
+            match result {
+                Ok(path) => {
+                    let msg = b"[ neo-worker ] fixture served ";
+                    let _ = sys_write(1, msg.as_ptr(), msg.len());
+                    let _ = sys_write(1, path.as_ptr(), path.len());
+                    let _ = sys_write(1, b"\n".as_ptr(), 1);
+                }
+                Err(err) => {
+                    let msg = b"[ neo-worker ] fixture page server error=";
+                    let _ = sys_write(1, msg.as_ptr(), msg.len());
+                    let code = [err.code(), b' ', b'0' + n as u8, b'\n'];
+                    let _ = sys_write(1, code.as_ptr(), code.len());
+                    return 94;
+                }
+            }
+        }
+        0
+    }
+
+    /// Accept, yielding between polls: the probe starts Servo before its
+    /// first fetch, which takes far longer than `accept_one`'s spin allows.
+    /// Bounded, so a load that never fetches ends the worker (exit 95) rather
+    /// than hanging it.
+    #[cfg(feature = "fetch-pages-fixture")]
+    fn accept_patiently(
+        listener: libneo::TcpListenerHandle,
+    ) -> Result<libneo::TcpSocketHandle, i32> {
+        for _ in 0..(1u32 << 24) {
+            match sys_net_accept_tcp(listener) {
+                Ok(socket) => return Ok(socket),
+                Err(EAGAIN) => libneo::sys_sched_yield(),
+                Err(_) => return Err(93),
+            }
+        }
+        Err(95)
     }
 
     fn accept_one(listener: libneo::TcpListenerHandle) -> Result<libneo::TcpSocketHandle, i32> {

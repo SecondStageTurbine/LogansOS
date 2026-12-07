@@ -76,6 +76,10 @@ atrium-keymap = []
 # request pipelined with the client's Finished, and receives wait through more
 # empty polls (a peer in another process). Off, libneo's TLS is unchanged.
 tls-pipelined-peer = []
+# OT-61 N1: the TLS fixture serves a small page table by request path
+# (`FIXTURE_PAGES`, `serve_https_page`): a redirect, a page and its stylesheet.
+# Off, the fixture serves only `PHASE4_TEST_BODY`, unchanged.
+fixture-pages = []
 # C1.1 test-only: enables SYS_FUTEX_QUEUE_LEN and sys_futex_queue_len.
 # Must NOT ship in production — test-only discriminator for the threads_futex barrier.
 neo-test = []
