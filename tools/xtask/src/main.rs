@@ -3304,6 +3304,7 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_lock_stall"
         | "login_grants_owed"
         | "login_grants_view"
+        | "login_grants_revoke"
         | "login_lock_park"
         | "login_terminal_lock"
         | "login_switch_lock"
@@ -4911,6 +4912,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_GRANTS_VIEW_SCENARIO,
         feature: "neo-test-grants-view",
         user_feature: Some("grants-view-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-125 A0b-2 check 4: a standing grant for todo.txt (seeded); Arthur
+        // holds a cap lent from it and sends no DONE; the owner opens the
+        // grants view (Super+G) and revokes the grant. Arthur's read through
+        // the kept cap fails, the next request opens the picker, and the log
+        // has the revoke. Control: `arthur-actions-revoke-record-control` as
+        // the user feature (must FAIL: the record isn't rewritten, so the
+        // next request is lent from it).
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_SCENARIO,
+        feature: "neo-test-grants-revoke",
+        user_feature: Some("grants-revoke-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10147,6 +10162,20 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-pointer",
             "cap-rooted-open",
         ],
+        Some("grants-revoke-test") => vec![
+            "grants-revoke-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
+        Some("arthur-actions-revoke-record-control") => vec![
+            "arthur-actions-revoke-record-control",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
         Some("grants-view-test") => vec![
             "grants-view-test",
             "desktop-busy",
@@ -10370,6 +10399,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("arthur-contained-control")
         | Some("grants-owed-test")
         | Some("grants-view-test")
+        | Some("grants-revoke-test")
+        | Some("arthur-actions-revoke-record-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control")
         | Some("desktop-scroll-boot-test")
@@ -10723,6 +10754,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("arthur-actions-test")
         | Some("grants-owed-test")
         | Some("grants-view-test")
+        | Some("grants-revoke-test")
+        | Some("arthur-actions-revoke-record-control")
         | Some("arthur-actions-revoke-control")
         | Some("arthur-action-log-chain-control") => vec![
             "desktop-session",

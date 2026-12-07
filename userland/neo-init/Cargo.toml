@@ -258,6 +258,13 @@ desktop-caps = ["sak-grants", "neo-atrium/grants-panel", "arthur-actions-standin
 grants-owed-test = ["arthur-actions", "lock-boot-test", "sak-grants"]
 # Boot test (`login_grants_view`): the same, with Super+G opening the view.
 grants-view-test = ["grants-owed-test", "desktop-caps"]
+# Boot test (`login_grants_revoke`, OT-125 A0b-2 check 4): the same, over a
+# standing grant for todo.txt (seeded) that Arthur holds a cap from; the
+# owner revokes it in the view. The log's records are listed at the end.
+grants-revoke-test = ["grants-view-test", "arthur-actions-standing", "arthur-action-log"]
+# Control (test only, `login_grants_revoke` must FAIL): a hand revoke takes
+# the lent cap but leaves the record, so the next request is lent from it.
+arthur-actions-revoke-record-control = ["grants-revoke-test"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]

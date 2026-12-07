@@ -399,3 +399,25 @@ pub fn report() {
         .s(b"\n")
         .emit();
 }
+
+/// Boot test (`login_grants_revoke`): every record in the log, one line each:
+/// `ACTIONLOG record kind=K action=A detail=D path=P`.
+#[cfg(feature = "grants-revoke-test")]
+pub fn list() {
+    let log = login::read_small_up_to(alc::PATH, CAP).unwrap_or_default();
+    let mut at = 0;
+    while let Some((record, len)) = alc::decode(&log[at..]) {
+        Line::new()
+            .s(b"ACTIONLOG record kind=")
+            .n(record.kind as u64)
+            .s(b" action=")
+            .n(u64::from(record.action))
+            .s(b" detail=")
+            .n(u64::from(record.detail))
+            .s(b" path=")
+            .s(record.path.as_bytes())
+            .s(b"\n")
+            .emit();
+        at += len;
+    }
+}

@@ -590,8 +590,14 @@ const SCENARIO: &str = "login_arthur_contained_mailbox";
 ))]
 const SCENARIO: &str = "login_grants_owed";
 /// OT-127 I1a: the same kernel; Super+G opens *What Arthur holds*.
-#[cfg(feature = "neo-test-grants-view")]
+#[cfg(all(
+    feature = "neo-test-grants-view",
+    not(feature = "neo-test-grants-revoke")
+))]
 const SCENARIO: &str = "login_grants_view";
+/// OT-125 A0b-2 check 4: the same kernel; the owner revokes a grant there.
+#[cfg(feature = "neo-test-grants-revoke")]
+const SCENARIO: &str = "login_grants_revoke";
 /// A9-D: DS-1's session answered by a real generation, the WM turning the
 /// busy emblem meanwhile (the same Home end view).
 #[cfg(feature = "neo-test-desktop-busy-boot")]

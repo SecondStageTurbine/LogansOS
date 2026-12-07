@@ -63,6 +63,7 @@ pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
 pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
 pub const LOGIN_GRANTS_OWED_SCENARIO: &str = "login_grants_owed";
 pub const LOGIN_GRANTS_VIEW_SCENARIO: &str = "login_grants_view";
+pub const LOGIN_GRANTS_REVOKE_SCENARIO: &str = "login_grants_revoke";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
@@ -107,6 +108,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | ARTHUR_CONTAINED_MAILBOX_SCENARIO
             | LOGIN_GRANTS_OWED_SCENARIO
             | LOGIN_GRANTS_VIEW_SCENARIO
+            | LOGIN_GRANTS_REVOKE_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -598,6 +600,35 @@ const GRANTS_VIEW: &[SerialScriptStep] = &[
     step(b"LOCK prompt=password", P1),
 ];
 
+/// `login_grants_revoke` (OT-125 A0b-2 check 4): Arthur, launched from Home,
+/// reads todo.txt, lent from its seeded standing grant, and keeps the cap
+/// without sending DONE for 25 s. Meanwhile Super+G opens the grants view:
+/// the cap lent now, then the standing grant. Down, Down selects the
+/// standing grant, Backspace revokes it, Esc closes the view. Arthur's read
+/// through the kept cap then fails, and the next read of todo.txt opens the
+/// picker (Esc: denied). Super+L and the password end the boot.
+const GRANTS_REVOKE: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", b"\x80revokehold\n"),
+    step(b"DESKTOP arthur revoke hold armed", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=1 whenever=1 vault=not-set-up",
+        &[PAUSE, HMP_DOWN, PAUSE, HMP_DOWN, PAUSE, 0x08],
+    ),
+    step(b"GRANTS revoke result=revoked", &[PAUSE, 0x1b]),
+    step(b"DESKTOP arthur revoke hold read=", READ_TODO),
+    step(
+        b"PERMISSION picker action=read path=/neofs/todo.txt",
+        PICK_CANCEL,
+    ),
+    step(b"PERMISSION answer=deny", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
 /// `login_lock_park` (L2b): Arthur, launched from Home, takes `p`, then
 /// sends a commit whose reply it doesn't receive for 12 s, so the WM is
 /// parked in that send. Super+L, then `x`, both during the park; the lock
@@ -1008,7 +1039,8 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_TERMINAL_LOCK_SCENARIO
         | LOGIN_SWITCH_LOCK_SCENARIO
         | LOGIN_GRANTS_OWED_SCENARIO
-        | LOGIN_GRANTS_VIEW_SCENARIO => {
+        | LOGIN_GRANTS_VIEW_SCENARIO
+        | LOGIN_GRANTS_REVOKE_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
         SETTINGS_STORE_SCENARIO => {
@@ -1504,6 +1536,7 @@ fn lock(
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
     let grants = scenario.name == LOGIN_GRANTS_OWED_SCENARIO;
     let view = scenario.name == LOGIN_GRANTS_VIEW_SCENARIO;
+    let revoke = scenario.name == LOGIN_GRANTS_REVOKE_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1527,6 +1560,8 @@ fn lock(
             GRANTS_OWED
         } else if view {
             GRANTS_VIEW
+        } else if revoke {
+            GRANTS_REVOKE
         } else {
             LOCK_IDLE
         }),
@@ -1547,6 +1582,8 @@ fn lock(
         grants_owed_checks(scenario, &observed)
     } else if view {
         grants_view_checks(scenario, &observed)
+    } else if revoke {
+        grants_revoke_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2514,6 +2551,44 @@ fn grants_view_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
             "`{}`: a key typed with the view up reached Arthur",
             scenario.name
         ));
+    }
+    Ok(())
+}
+
+fn grants_revoke_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "PERMISSION lent from record action=read path=/neofs/todo.txt",
+            "DESKTOP arthur revoke hold armed",
+            "GRANTS fill rows=2 standing=1 lent=1",
+            "GRANTS view open lent=1 whenever=1 vault=not-set-up",
+            "PERMISSION lent revoked reason=hand action=read path=/neofs/todo.txt",
+            "PERMISSION grant revoked action=read path=/neofs/todo.txt",
+            "GRANTS revoke result=revoked",
+            "GRANTS view closed by=esc",
+            "DESKTOP arthur revoke hold read=-",
+            "PERMISSION done outcome=0 revoked=none",
+            "PERMISSION picker action=read path=/neofs/todo.txt",
+            "PERMISSION answer=deny",
+            "LOCK unlocked failures=0",
+            // NAL1: the lend, the hand revoke, and the held cap's `Done` as
+            // the revoke's (DONE_REVOKED, 0xFFFF_FFFD).
+            "ACTIONLOG record kind=5 action=1 detail=0 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=8 action=1 detail=0 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=7 action=1 detail=4294967293 path=/neofs/todo.txt",
+            "LOCK boot test done",
+        ],
+        "the owner's revoke in the grants view must take the cap Arthur holds and the \
+         standing grant, so the next request asks again",
+    )?;
+    let serial = read_serial(observed)?;
+    for absent in ["GRANTS revoke result=failed", "PERMISSION seed failed"] {
+        if serial.contains(absent) {
+            return Err(format!("`{}`: serial has `{absent}`", scenario.name));
+        }
     }
     Ok(())
 }

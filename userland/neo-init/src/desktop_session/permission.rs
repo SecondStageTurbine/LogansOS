@@ -1353,11 +1353,14 @@ pub(super) mod hand {
             Some(result) => result,
             None => {
                 let mut out = alloc::vec![0u8; RECORD_MAX];
-                let written = bytes.as_deref().is_some_and(|bytes| {
-                    grant_store::revoke_grant(bytes, scope, &id.path, &mut out)
-                        .ok()
-                        .is_some_and(|o| login::write_whole(RECORD, &out[..o.bytes_written]))
-                });
+                // Control: the record is left as it was, and the revoke
+                // reported done (the next request is then lent from it).
+                let written = cfg!(feature = "arthur-actions-revoke-record-control")
+                    || bytes.as_deref().is_some_and(|bytes| {
+                        grant_store::revoke_grant(bytes, scope, &id.path, &mut out)
+                            .ok()
+                            .is_some_and(|o| login::write_whole(RECORD, &out[..o.bytes_written]))
+                    });
                 revoke::after_rewrite(written)
             }
         };
@@ -1373,5 +1376,32 @@ pub(super) mod hand {
             RevokeResult::NotFound => log(b"grant revoke not-found", action, &id.path),
         }
         result
+    }
+}
+
+/// Boot test (`login_grants_revoke`): todo.txt, and a record whose one
+/// entry is a standing read of it, as a "whenever" pick writes it (that pick
+/// is `login_arthur_permission`'s).
+#[cfg(feature = "grants-revoke-test")]
+pub fn seed_revoke() {
+    let path = "/neofs/todo.txt";
+    let mut ok =
+        login::read_small_up_to(path, 64).is_some() || login::write_whole(path, b"call ada");
+    if read_record().is_none() {
+        let (scope, rights) = scope_rights(PERMISSION_READ);
+        let entry = GrantEntry {
+            scope,
+            resource: path,
+            rights,
+            granted_by: "picker",
+        };
+        let mut out = alloc::vec![0u8; RECORD_MAX];
+        ok &= grant_store::serialize_grants(&[entry], &mut out)
+            .is_some_and(|len| login::write_whole(RECORD, &out[..len]));
+    }
+    if !ok {
+        Line::new()
+            .s(b"PERMISSION seed failed path=/neofs/todo.txt\n")
+            .emit();
     }
 }

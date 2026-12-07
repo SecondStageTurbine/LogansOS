@@ -1332,6 +1332,9 @@ neo-test-arthur-contained-mailbox = ["neo-test-login", "sak-lock-route", "file-c
 neo-test-grants-owed = ["neo-test-arthur-permission", "sak-grants"]
 # OT-127 I1a (`login_grants_view`): the same kernel; the WM opens the view.
 neo-test-grants-view = ["neo-test-grants-owed"]
+# OT-125 A0b-2 check 4 (`login_grants_revoke`): the same kernel; the owner
+# revokes a standing grant in the view.
+neo-test-grants-revoke = ["neo-test-grants-view"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial

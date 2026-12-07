@@ -1315,6 +1315,8 @@ pub fn run() -> i32 {
     }
     #[cfg(feature = "arthur-actions-test")]
     permission::seed();
+    #[cfg(feature = "grants-revoke-test")]
+    permission::seed_revoke();
     #[cfg(feature = "desktop-intro")]
     intro::start(&mut scene);
     // OT-87 R4.4b: the Install chip, where this boot shows it.
