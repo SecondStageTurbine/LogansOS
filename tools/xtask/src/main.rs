@@ -8563,6 +8563,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // The same guard compiled exactly as a product kernel has it (no arming).
+    TestScenario {
+        name: "vtd_late_repoint_product",
+        feature: "neo-test-vtd-late-repoint-product",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "vtd_stale_iotlb",
         feature: "neo-test-vtd-stale-iotlb",
@@ -9063,6 +9071,7 @@ const OT132_CELLS: &[&str] = &[
     "vtd_quiesce_fail_bar",
     "vtd_unbound_usb_blocked",
     "vtd_late_repoint",
+    "vtd_late_repoint_product",
     "vtd_stale_iotlb",
 ];
 

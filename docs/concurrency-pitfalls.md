@@ -4946,7 +4946,7 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   Between the two, an interrupt source must be either off or self-masking.
 - **Source.** Ours. The touchpad (`touchpad::start_service`) and the USB port service already follow it.
 
-### CP-117 — A VT-d context entry rewritten in place while a unit may cache the old one
+### CP-118 — A VT-d context entry rewritten in place while a unit may cache the old one
 
 - **Shape.** A context entry is two 64-bit words. Rewriting a present entry (low word, then high) leaves a window
   where the unit's walk sees half old, half new, and a unit that already cached the old entry keeps translating with
@@ -4963,7 +4963,7 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **Source.** The Linux shape (`domain_context_mapping_one`, context teardown: never rewrite a present entry), read
   for the principle; `docs/DESIGN-2026-12-05-ot132-vtd-in-images.md` §4.3.
 
-### CP-118 — An invalidation counted as complete because its busy bit cleared
+### CP-119 — An invalidation counted as complete because its busy bit cleared
 
 - **Shape.** `CCMD.ICC` or the IOTLB register's `IVT` clearing means the unit finished processing the request, not
   that it did what was asked: the actual-granularity field (`CAIG`, `IAIG`) says what it did, and `IAIG = 0` means
@@ -4980,7 +4980,7 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `vtd_invalidate_timeout_qi` inject failures into round 1, round 2 and the cleanup round, on both interfaces.
 - **Source.** VT-d specification revision 4.0 §§11.4.6.1, 11.4.6.3 (as relay 529 checked them); ours.
 
-### CP-119 — A context-entry writer that runs after APs start
+### CP-120 — A context-entry writer that runs after APs start
 
 - **Shape.** Every VT-d context-entry writer (VT-d init, the xHCI and RTL8125 binds, the graphics arm, the future
   Wi-Fi bind, the blocked domain) runs on the BSP before AP bring-up, under the VT-d state lock. A writer added later,

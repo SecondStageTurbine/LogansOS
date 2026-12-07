@@ -1362,6 +1362,8 @@ const SCENARIO: &str = "vtd_quiesce_fail_bar";
 const SCENARIO: &str = "vtd_unbound_usb_blocked";
 #[cfg(feature = "neo-test-vtd-late-repoint")]
 const SCENARIO: &str = "vtd_late_repoint";
+#[cfg(feature = "neo-test-vtd-late-repoint-product")]
+const SCENARIO: &str = "vtd_late_repoint_product";
 #[cfg(feature = "neo-test-vtd-stale-iotlb")]
 const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
@@ -2062,6 +2064,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-vtd-quiesce-fail-bar",
     feature = "neo-test-vtd-unbound-usb-blocked",
     feature = "neo-test-vtd-late-repoint",
+    feature = "neo-test-vtd-late-repoint-product",
     feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -6342,6 +6345,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-vtd-late-repoint")]
     ot132::run_late_repoint();
+
+    #[cfg(feature = "neo-test-vtd-late-repoint-product")]
+    ot132::run_late_repoint_product();
 
     #[cfg(feature = "neo-test-vtd-stale-iotlb")]
     ot132::run_stale_iotlb();
@@ -51767,6 +51773,7 @@ pub fn ot132_seam_firmware_translation() {
     feature = "neo-test-vtd-quiesce-fail-bar",
     feature = "neo-test-vtd-unbound-usb-blocked",
     feature = "neo-test-vtd-late-repoint",
+    feature = "neo-test-vtd-late-repoint-product",
     feature = "neo-test-vtd-stale-iotlb"
 ))]
 #[allow(dead_code)]
@@ -51983,6 +51990,24 @@ mod ot132 {
             fail("reason=vtd_inv_unconfirmed_wrong");
         }
         pass("vtd_invalidate_timeout=ok rounds=1,2,cleanup kinds=timeout,error");
+    }
+
+    /// `vtd_late_repoint_product`: the guard as a product kernel builds it
+    /// (nothing arms it): any re-point after AP bring-up is refused.
+    #[cfg(feature = "neo-test-vtd-late-repoint-product")]
+    pub fn run_late_repoint_product() -> ! {
+        use crate::drivers::iommu;
+        ensure_arena();
+        let Some(vga) = find(0x03, 0x00, None) else {
+            fail("reason=vtd_late_no_vga");
+        };
+        let ok = iommu::fence_source_id(sid(vga));
+        let domain = iommu::context_domain(sid(vga));
+        serial_println!("OT132 late(product) repoint={} domain={:?}", ok, domain);
+        if ok || domain != Some(1) {
+            fail("reason=vtd_late_repoint_product_not_refused");
+        }
+        pass("vtd_late_repoint_product=ok refused=true entry=unchanged armed=never");
     }
 
     /// `vtd_late_repoint`: after AP bring-up, an armed refusal.

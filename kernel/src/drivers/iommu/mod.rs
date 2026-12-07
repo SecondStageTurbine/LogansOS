@@ -1167,9 +1167,14 @@ pub fn note_aps_starting() {
 pub static ENFORCE_LATE_REPOINT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Whether a re-point now is refused (§10): after AP bring-up began.
+/// Whether a re-point now is refused (§10): after AP bring-up began. The
+/// `vtd_late_repoint_product` cell builds this exactly as a product kernel
+/// does (no arming).
 fn late_repoint_refused() -> bool {
-    #[cfg(feature = "neo-test")]
+    #[cfg(all(
+        feature = "neo-test",
+        not(feature = "neo-test-vtd-late-repoint-product")
+    ))]
     if !ENFORCE_LATE_REPOINT.load(Ordering::Acquire) {
         return false;
     }

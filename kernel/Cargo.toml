@@ -2557,6 +2557,7 @@ neo-test-vtd-quiesce-fail-bme = ["neo-test", "usb-storage", "vtd", "dma-isolatio
 neo-test-vtd-quiesce-fail-bar = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 neo-test-vtd-unbound-usb-blocked = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
 neo-test-vtd-late-repoint = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-late-repoint-product = ["neo-test", "vtd", "dma-isolation"]
 neo-test-vtd-stale-iotlb = ["neo-test", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
