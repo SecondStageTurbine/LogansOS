@@ -203,6 +203,8 @@ pub mod lang;
 pub mod layout;
 pub mod material;
 pub mod motion;
+// The WM's park rule: never park with work already read (#197).
+pub mod park;
 pub mod pointer_grab;
 pub mod power;
 pub mod scene;
