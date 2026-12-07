@@ -120,11 +120,62 @@ and not a preference, and gives the size:
   `inference_stack_high_water`). The worker should record its high-water mark the same way, so the first gate run
   gives the real in-kernel number, interrupts included.
 
+## How the worker gets its stack (the PM's direction, 2026-12-07), for the 2b.3 note
+
+**Chosen: the mechanism the kernel's inference stack already uses**, not a per-thread stack size. One dedicated
+stack, mapped once at boot, switched onto for the call. A per-thread stack-size knob would change thread creation
+for every thread and is a much larger review; the PM ruled it out and I found no reason to argue.
+
+What `kernel/src/mm/inference_stack.rs` gives, read from its module note and `inference_stack_logic.rs`:
+
+| Property | The inference stack | What verification needs |
+|---|---|---|
+| Size | 256 KiB, with a 64 KiB unmapped guard below and 4 KiB above | 192 KiB (`STACK_BYTES`); the measured need is 92.6 KiB optimised, 155.7 KiB at worst |
+| Mapping | once, at boot, global, before any user pmap, so nothing is mapped or unmapped at run time | the same |
+| One caller at a time | a yielding lock (`BUSY`): a second caller yields, with a short interrupt window each round | the same; see below |
+| Interrupts | the call runs with interrupts on; the caller's flag is restored | the same: a verify is long enough that it must not run with interrupts off |
+| Overflow | the low guard turns it into `#DF`, reported and halted | the same, and `pq-core`'s entry check refuses before that with `StackTooSmall` |
+| Evidence | a canary and a fill pattern per call, folded into a high-water mark the census prints | the same; this is where the in-kernel stack figure will come from |
+| Kill | a thread in an inference syscall is marked and never reaped while it owns the stack (CP-65) | the same class of rule is needed for the verifier's caller |
+
+**A second stack of the same kind, not the inference stack itself.** Reasons, each checkable:
+- the inference stack exists only in builds with the inference feature, and admission must exist without it;
+- a forward takes seconds and holds the stack for all of it; a boot-time check or an install would wait behind a
+  generate;
+- the two have different owners and different kill rules, and one `BUSY` lock for both would tie them together.
+So 2b.3 makes the mechanism reusable (the pure layout logic already is a separate file) and gives verification its
+own region: 192 KiB, with guards of the same sizes.
+
+**What serialises two verifications on the one stack.** Two things, and both are needed:
+1. the stack's own lock, as `BUSY`: only one thread is ever on the stack;
+2. the plan's one-request queue (2b plan, section 4.2): the worker is the only code that reads or writes the trust
+   record, and one request is in flight at a time, so a read, a decision and a write cannot interleave with
+   another's.
+The first protects the memory, the second protects the record. With a dedicated worker thread as the only caller,
+the first is never contended; it stays, because "never contended" is a property of the callers and the lock makes
+it a property of the stack.
+
+**Open for 2b.3, not decided here:** whether the caller switches onto the stack itself (as inference does, inside
+its own syscall) or hands the request to a worker thread that lives on it. The plan says a worker; the inference
+mechanism is the first shape. They differ in who can be killed and when, so 2b.3's note must pick one and give the
+kill rule (CP-65's class, and CP-114's from #115 if the caller parks while it waits).
+
+## The boot thread's stack
+
+The kernel makes no stack-size request of the bootloader: its Limine requests are the base revision, framebuffer,
+HHDM, memory maps, modules, executable address and MP (`kernel/src/main.rs:157-185`, `arch/x86_64/smp.rs:27`), and
+`boot/limine.conf` and the linker script set no stack. The boot thread runs on the stack Limine supplies
+(`kernel/src/sched/thread.rs:5`, `:131`). So its size is **Limine's default, which the kernel does not control**.
+From my memory of the Limine protocol that default is 64 KiB; **I have not checked it against the pinned Limine
+(v8.6.0) here**, which is a binary release with no source in this container. Either way it is far below a
+verify's need, and under the accepted design nothing verifies on it. If a known boot stack is wanted, the fix is
+one `StackSizeRequest` in `main.rs`; that is not part of this rung.
+
 ## What this does not show
 
 - **The exact gate-kernel stack** (dev profile with the workspace's overrides, in the kernel, with interrupt
   frames). Bounded above by 155.7 KiB here; the worker's own high-water mark will give it.
-- **The boot thread's stack size.**
+- **The boot thread's stack size as a checked number** (above: Limine's default, 64 KiB from memory, unverified).
 - **That an image build gets the serial backend.** The script sets the flag by hand.
 
 ## Still to do in 2b.0
@@ -132,5 +183,5 @@ and not a preference, and gives the size:
 - (Done: the dev-profile bound. Section 3's decision is the PM's: verification is in the kernel, 2026-12-07.)
 - The serial pin in xtask for every image build, and its two guards (section 5).
 - `Secret::fill_with` and the migration off `from_bytes` (section 6).
-- How the worker gets its stack: a per-thread stack size or one dedicated static stack (section 3).
+- (Decided: the inference stack's mechanism, a second instance. The caller-or-worker shape is 2b.3's.)
 - (Done: the probes are `tools/pq-probe/measure.sh`. Not an xtask step and not run by CI.)
