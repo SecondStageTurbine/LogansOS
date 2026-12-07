@@ -50,6 +50,7 @@ const NOTES: Row<'static> = Row {
     scope: Scope::ThisRequest,
     context: "turn 3 \u{b7} read my notes",
     cut: false,
+    failed: false,
 };
 const BOOK: Row<'static> = Row {
     object: "book-draft.txt",
@@ -57,6 +58,7 @@ const BOOK: Row<'static> = Row {
     scope: Scope::Whenever,
     context: "granted in turn 1, 4 December",
     cut: false,
+    failed: false,
 };
 
 fn geometry() -> Geometry {
@@ -414,6 +416,7 @@ fn grants_preview() {
             scope: Scope::Whenever,
             context: "granted in turn 2, 4 December",
             cut: true,
+            failed: false,
         },
     ];
     let v = view(&lent, &whenever, Some(0));
@@ -680,11 +683,16 @@ fn every_text_pixel_background_meets_4_5_to_1() {
     let lent = [NOTES];
     let whenever = [BOOK, Row { cut: true, ..BOOK }];
     let rows = many(20);
+    let failed = [Row {
+        failed: true,
+        ..BOOK
+    }];
     let views = [
         ("unselected", view(&lent, &whenever, None)),
         ("lend selected", view(&lent, &whenever, Some(0))),
         ("grant selected", view(&lent, &whenever, Some(1))),
         ("cut selected", view(&lent, &whenever, Some(2))),
+        ("failed selected", view(&lent, &failed, Some(1))),
         ("empty", view(&[], &[], None)),
         ("past the fold", view(&rows, &[], Some(19))),
         (
@@ -746,4 +754,25 @@ fn the_lines_are_what_paint_draws() {
             }
         }
     }
+}
+
+/// A revoke that failed (Seat L's `RevokeResult::Failed`) keeps its row, and
+/// the second line says so, in place of the context, never beside it.
+#[test]
+fn a_failed_revoke_keeps_the_row_and_says_so() {
+    use crate::grants_panel::NOT_TAKEN_BACK;
+    let failed = [Row {
+        failed: true,
+        ..BOOK
+    }];
+    let v = view(&[], &failed, Some(0));
+    let ls = lines(&v, &geometry());
+    assert!(ls.iter().any(|l| l.text == NOT_TAKEN_BACK));
+    assert!(!ls.iter().any(|l| l.text == BOOK.context));
+    assert!(ls.iter().any(|l| l.text == BOOK.chip()));
+    // Still selectable and revocable: a failed revoke is tried again.
+    assert!(revoke_target(&v).is_some());
+    let ok = [BOOK];
+    let plain = lines(&view(&[], &ok, Some(0)), &geometry());
+    assert!(!plain.iter().any(|l| l.text == NOT_TAKEN_BACK));
 }
