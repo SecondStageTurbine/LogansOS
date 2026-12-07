@@ -511,3 +511,33 @@ fn decimator_removes_what_would_fold_into_the_passband() {
         assert!(a <= 30.0, "{f} Hz folds to {alias} Hz at {a}");
     }
 }
+
+/// The taps' own response at `f` Hz (48 kHz), in dB relative to DC, by a
+/// float DFT of the committed table (the generator's measurement, made here
+/// so the documented limits are asserted, not just claimed).
+fn taps_db(f: f64) -> f64 {
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (n, &t) in super::audio_resample::TAPS.iter().enumerate() {
+        let a = 2.0 * core::f64::consts::PI * f * n as f64 / 48_000.0;
+        re += t as f64 * a.cos();
+        im += t as f64 * a.sin();
+    }
+    20.0 * ((re * re + im * im).sqrt() / 32_768.0).max(1e-12).log10()
+}
+
+#[test]
+fn decimator_taps_meet_the_documented_limits_across_the_band() {
+    // Documented in audio_resample.rs: within 0.002 dB to 6 kHz, at least
+    // 71.8 dB down from 10 kHz to Nyquist. Swept every 10 Hz (the worst
+    // stopband point, -71.88 dB, sits between the generator's 50 Hz steps).
+    let mut worst_pass = 0.0f64;
+    for f in (0..=600).map(|k| k as f64 * 10.0) {
+        worst_pass = worst_pass.max(taps_db(f).abs());
+    }
+    assert!(worst_pass <= 0.0025, "passband ripple {worst_pass} dB");
+    let mut worst_stop = f64::MIN;
+    for f in (1_000..=2_400).map(|k| k as f64 * 10.0) {
+        worst_stop = worst_stop.max(taps_db(f));
+    }
+    assert!(worst_stop <= -71.8, "stopband {worst_stop} dB");
+}

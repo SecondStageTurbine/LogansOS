@@ -13,7 +13,7 @@
 //! [`TAPS`] is a 63-tap Kaiser-windowed sinc (cutoff 8 kHz, β for about
 //! 70 dB), quantized to Q15 with its sum exactly 32,768, generated offline by
 //! `tools/audio-hda-logic-tests/gen/decimator_taps.py`. Measured there: flat
-//! within 0.002 dB to 6 kHz, at least 71.9 dB down from 10 kHz. Content at
+//! within 0.002 dB to 6 kHz, at least 71.8 dB down from 10 kHz. Content at
 //! 10 kHz and up would fold into 0–6 kHz and is removed; 8–10 kHz folds into
 //! 6–8 kHz, above the passband.
 //!
