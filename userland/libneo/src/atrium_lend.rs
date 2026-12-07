@@ -90,6 +90,80 @@ pub fn lend<I: LendIo, E>(
 /// nothing.
 pub const LEND_GRANT: u8 = b'G';
 pub const LEND_NONE: u8 = b'N';
+/// A lend the WM gave up (its bound ran out): sent where the peer waits for
+/// the offer or for the decision, it ends the lend with nothing granted.
+pub const LEND_ABANDONED: u8 = b'X';
+
+/// What a lend the WM gave up still owes the peer, so both sides end it in
+/// step (the lend's channel is a rendezvous: a try lands only on a peer
+/// parked on its side, so a peer the WM stopped trying would wait for good).
+/// The WM owes it until it is done, and takes no request of the peer's
+/// meanwhile, except while releasing a grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tail {
+    /// The peer will wait for the offer or the decision: send it
+    /// [`LEND_ABANDONED`] there.
+    Abandon,
+    /// The offer landed and the peer's `R` hasn't: take it (the peer sends it
+    /// before anything else), then [`Tail::Abandon`].
+    TakeReady,
+    /// `G` was sent and the grant didn't land: release the peer's grant
+    /// receive (it fails), until the peer's next message shows it is past it.
+    ReleaseGrant,
+    /// The grant landed and the peer's `A` hasn't: take it.
+    TakeAck,
+}
+
+/// The tail a lend that ended in `error` owes, given whether `G` was sent.
+/// `None`: nothing (the peer's channel failed or it answered wrong, so it
+/// is no longer in the lend; or `between` failed, the WM's own error).
+pub fn tail<E>(error: &LendError<E>, granting: bool) -> Option<Tail> {
+    match *error {
+        LendError::TimedOut(Step::Offer) => Some(Tail::Abandon),
+        LendError::TimedOut(Step::Ready) => Some(Tail::TakeReady),
+        // The decision byte didn't land (`G` and `N` both wait for the peer).
+        LendError::TimedOut(Step::Grant) if !granting => Some(Tail::Abandon),
+        // `G` landed; the grant itself waited and failed.
+        LendError::Failed(Step::Grant) | LendError::TimedOut(Step::Grant) if granting => {
+            Some(Tail::ReleaseGrant)
+        }
+        LendError::TimedOut(Step::Ack) => Some(Tail::TakeAck),
+        _ => None,
+    }
+}
+
+/// The channel side of a lend's tail: each call one try.
+pub trait TailIo {
+    fn try_send(&mut self, byte: u8) -> Try;
+    /// Receive one control byte; anything but `expected` is `Failed`.
+    fn try_control(&mut self, expected: u8) -> Try;
+    /// Fail the peer's grant receive if it is parked in one (a no-op if not).
+    fn release_grant(&mut self);
+}
+
+/// One try at `tail`: what is still owed (`None`: done, or the peer's channel
+/// failed or it answered wrong, and nothing more can be owed to it).
+pub fn drive<I: TailIo>(tail: Tail, io: &mut I) -> Option<Tail> {
+    match tail {
+        Tail::Abandon => match io.try_send(LEND_ABANDONED) {
+            Try::NotReady => Some(Tail::Abandon),
+            Try::Done | Try::Failed => None,
+        },
+        Tail::TakeReady => match io.try_control(b'R') {
+            Try::Done => drive(Tail::Abandon, io),
+            Try::NotReady => Some(Tail::TakeReady),
+            Try::Failed => None,
+        },
+        Tail::ReleaseGrant => {
+            io.release_grant();
+            Some(Tail::ReleaseGrant)
+        }
+        Tail::TakeAck => match io.try_control(b'A') {
+            Try::NotReady => Some(Tail::TakeAck),
+            Try::Done | Try::Failed => None,
+        },
+    }
+}
 
 /// The channel side of a permission lend's grant step.
 pub trait DecidedGrantIo {
@@ -142,5 +216,10 @@ impl Decision {
     /// `N` was sent: the lend ended with nothing granted, by the WM's choice.
     pub fn refused(&self) -> bool {
         self.refused
+    }
+
+    /// `G` was sent: the peer is in (or entering) its grant receive.
+    pub fn granting(&self) -> bool {
+        self.granting
     }
 }

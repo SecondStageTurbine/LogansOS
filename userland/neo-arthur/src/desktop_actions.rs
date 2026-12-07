@@ -9,8 +9,9 @@ use crate::desktop_action_logic::{DesktopAction, LIST, READ, UNDO};
 use crate::showcase_surface::ArthurSurface;
 use alloc::vec::Vec;
 use libneo::atrium_protocol::{
-    STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GRANTED_ALWAYS, STATUS_PERMISSION_NOTHING_TO_UNDO,
-    STATUS_PERMISSION_PATH, STATUS_PERMISSION_READ_ONLY, STATUS_PERMISSION_UNDONE,
+    STATUS_PERMISSION_DENIED, STATUS_PERMISSION_GIVEN_UP, STATUS_PERMISSION_GRANTED_ALWAYS,
+    STATUS_PERMISSION_NOTHING_TO_UNDO, STATUS_PERMISSION_PATH, STATUS_PERMISSION_READ_ONLY,
+    STATUS_PERMISSION_UNDONE,
 };
 use libneo::{CapRights, FileHandle, FileRights, meta_rights};
 
@@ -78,6 +79,9 @@ pub fn respond(
         reply.extend_from_slice(match status {
             STATUS_PERMISSION_READ_ONLY => b"I can only read for now, so I didn't change ",
             STATUS_PERMISSION_DENIED => b"You didn't allow that, so I left ",
+            // The WM gave the request up (Arthur's side was too slow): the
+            // owner allowed it, but nothing was lent.
+            STATUS_PERMISSION_GIVEN_UP => b"That took me too long, so I didn't touch ",
             STATUS_PERMISSION_PATH => b"I can't use ",
             _ => b"I couldn't get access to ",
         });
@@ -303,10 +307,39 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
         // live meanwhile and give the request up as undelivered.
         "stallreply" => {
             match surface.permission_unanswered("/neofs/todo.txt", "stallreply", 12_000_000_000) {
-                Ok(()) => {
-                    crate::stage_b_log_bytes(b"DESKTOP arthur reply stall done");
+                Ok(status) => {
+                    crate::stage_b_log_bytes(b"DESKTOP arthur reply stall done status=");
+                    crate::stage_b_log_u64(u64::from(status));
                     crate::stage_b_log_newline();
                     reply.extend_from_slice(b"(reply stall probe answered)");
+                    Some(0)
+                }
+                Err(code) => Some(code),
+            }
+        }
+        // Landing run 47735067681: a lend of todo.txt (from the record) that
+        // Arthur holds, before the offer (`lateoffer`) or after it, before his
+        // `R` (`lateready`), until the script's key, which it types once the
+        // WM has given the lend up. Arthur must hear "given up" (status 36),
+        // and his next request must work.
+        "lateoffer" | "lateready" => {
+            use crate::showcase_surface::{HOLD_KEY, HOLD_KEY_OFFER, HOLD_KEY_READY};
+            let (at, leg): (u8, &[u8]) = if line == "lateoffer" {
+                (HOLD_KEY_OFFER, b"offer")
+            } else {
+                (HOLD_KEY_READY, b"ready")
+            };
+            HOLD_KEY.store(at, core::sync::atomic::Ordering::Relaxed);
+            let read = DesktopAction::Read {
+                path: "/neofs/todo.txt",
+            };
+            let late = respond(surface, read, line, reply);
+            let next = late.and_then(|()| respond(surface, read, "latenext", reply));
+            match next {
+                Ok(()) => {
+                    crate::stage_b_log_bytes(b"DESKTOP arthur late lend done leg=");
+                    crate::stage_b_log_bytes(leg);
+                    crate::stage_b_log_newline();
                     Some(0)
                 }
                 Err(code) => Some(code),

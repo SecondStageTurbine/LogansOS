@@ -1788,7 +1788,8 @@ const ARTHUR_REPLY_TICK_NS: u64 = 10_000_000;
 mod arthur_reply {
     use super::monotonic_ns;
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+    use libneo::atrium_lend::{Tail, TailIo, Try};
     use libneo::atrium_protocol::REPLY_LEN;
     use libneo::{EAGAIN, ENOSYS, Handle};
 
@@ -1830,6 +1831,7 @@ mod arthur_reply {
     /// Arthur's replies on `surface` become tries from here on.
     pub fn arm(surface: Handle) {
         ARTHUR_OWED.with(|owed| *owed = None);
+        set_tail(None);
         ARTHUR_SURFACE.store(surface.0, Ordering::Relaxed);
     }
 
@@ -1837,6 +1839,151 @@ mod arthur_reply {
     pub fn disarm() {
         ARTHUR_SURFACE.store(u32::MAX, Ordering::Relaxed);
         ARTHUR_OWED.with(|owed| *owed = None);
+        set_tail(None);
+    }
+
+    /// Landing run 47735067681: the rest of a permission request the WM gave
+    /// up (its 5 s bound ran out), owed to Arthur so both sides end it in
+    /// step. His channel is a rendezvous: a try lands only while he is parked
+    /// on his side, so a step the WM stopped trying left him waiting for good.
+    /// Only the session loop's thread touches it (as the owed reply).
+    static LEND_TAIL: AtomicU8 = AtomicU8::new(0);
+
+    fn set_tail(tail: Option<Tail>) {
+        LEND_TAIL.store(
+            match tail {
+                None => 0,
+                Some(Tail::Abandon) => 1,
+                Some(Tail::TakeReady) => 2,
+                Some(Tail::ReleaseGrant) => 3,
+                Some(Tail::TakeAck) => 4,
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    fn tail() -> Option<Tail> {
+        match LEND_TAIL.load(Ordering::Relaxed) {
+            1 => Some(Tail::Abandon),
+            2 => Some(Tail::TakeReady),
+            3 => Some(Tail::ReleaseGrant),
+            4 => Some(Tail::TakeAck),
+            _ => None,
+        }
+    }
+
+    fn tail_name(tail: Tail) -> &'static [u8] {
+        match tail {
+            Tail::Abandon => b"abandon",
+            Tail::TakeReady => b"take-ready",
+            Tail::ReleaseGrant => b"release-grant",
+            Tail::TakeAck => b"take-ack",
+        }
+    }
+
+    /// What a request the WM gave up still owes Arthur.
+    #[cfg(all(feature = "arthur-actions", not(feature = "atrium-apps")))]
+    pub enum Owe {
+        /// Its reply never landed: owed whole (with a lend to follow, the
+        /// given-up status in its place).
+        Reply([u8; REPLY_LEN]),
+        /// The path or the lend never completed: the lend's tail.
+        Tail(Tail),
+        /// Nothing: his channel failed, or he answered wrong.
+        Nothing,
+    }
+
+    #[cfg(all(feature = "arthur-actions", not(feature = "atrium-apps")))]
+    pub fn owe(owe: Owe) {
+        match owe {
+            Owe::Reply(bytes) => {
+                ARTHUR_OWED.with(|owed| {
+                    *owed = Some(Pending {
+                        bytes,
+                        since: monotonic_ns(),
+                    })
+                });
+                super::Line::new()
+                    .s(b"PERMISSION given up owes=reply\n")
+                    .emit();
+            }
+            Owe::Tail(tail) => {
+                set_tail(Some(tail));
+                super::Line::new()
+                    .s(b"PERMISSION given up owes=")
+                    .s(tail_name(tail))
+                    .s(b"\n")
+                    .emit();
+            }
+            Owe::Nothing => {}
+        }
+    }
+
+    /// A message of Arthur's was taken: he is past a released grant receive.
+    pub fn moved_on() {
+        if tail() == Some(Tail::ReleaseGrant) {
+            set_tail(None);
+            super::Line::new()
+                .s(b"PERMISSION given up done after=release-grant\n")
+                .emit();
+        }
+    }
+
+    /// Whether the loop must retry something owed to Arthur every tick (his
+    /// receive fires no wait): an owed reply, or any lend tail.
+    #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
+    pub fn retrying() -> bool {
+        owed() || tail().is_some()
+    }
+
+    struct TailChan(Handle);
+
+    impl TailIo for TailChan {
+        fn try_send(&mut self, byte: u8) -> Try {
+            match libneo::sys_try_send(self.0, &[byte]) {
+                1 => Try::Done,
+                EAGAIN => Try::NotReady,
+                _ => Try::Failed,
+            }
+        }
+        fn try_control(&mut self, expected: u8) -> Try {
+            let mut bytes = [0u8; libneo::atrium_protocol::MAX_MESSAGE_LEN];
+            match libneo::sys_try_recv(self.0, &mut bytes) {
+                1 if bytes[0] == expected => {
+                    super::Line::new()
+                        .s(b"PERMISSION given up took late=")
+                        .s(&[expected])
+                        .s(b"\n")
+                        .emit();
+                    Try::Done
+                }
+                EAGAIN => Try::NotReady,
+                _ => Try::Failed,
+            }
+        }
+        fn release_grant(&mut self) {
+            // A source handle no table holds: the kernel fails the peer's
+            // parked grant receive (`EPIPE`) and grants nothing. Never the
+            // revoked cap's own index, which the WM's table may reuse.
+            let _ = libneo::sys_try_grant(self.0, Handle(u32::MAX), libneo::CapRights::new(0, 0));
+        }
+    }
+
+    /// One try at the lend's tail, if one is owed.
+    fn drive_tail() {
+        let Some(owed) = tail() else {
+            return;
+        };
+        let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
+        let next = libneo::atrium_lend::drive(owed, &mut TailChan(surface));
+        set_tail(next);
+        if next.is_none() {
+            super::Line::new()
+                .s(b"PERMISSION given up done after=")
+                .s(tail_name(owed))
+                .s(b"\n")
+                .emit();
+        }
     }
 
     /// Image A: armed for one Arthur session, disarmed when it ends.
@@ -1891,6 +2038,10 @@ mod arthur_reply {
     /// Whether a reply to Arthur is still owed (his next request waits).
     pub fn owed() -> bool {
         ARTHUR_OWED.with(|owed| owed.is_some())
+            || matches!(
+                tail(),
+                Some(Tail::Abandon | Tail::TakeReady | Tail::TakeAck)
+            )
     }
 
     /// Proof that nothing is owed to Arthur (#138 re-check 4, Dexter 515).
@@ -1931,6 +2082,7 @@ mod arthur_reply {
     /// that never takes his reply stalls only his own requests, never the WM,
     /// whose loop keeps serving the lock and the input.
     pub fn flush(bound: Option<u64>) -> Result<(), &'static [u8]> {
+        drive_tail();
         let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
         ARTHUR_OWED.with(|owed| {
             let Some(pending) = *owed else {
@@ -2888,7 +3040,10 @@ fn arthur_session_turns(
             };
             if arthur_turn {
                 match try_recv_request(surface) {
-                    Ok(Some(incoming)) => break incoming,
+                    Ok(Some(incoming)) => {
+                        arthur_reply::moved_on();
+                        break incoming;
+                    }
                     Ok(None) => {}
                     Err(_) => break 'serve Some(24),
                 }
@@ -2962,7 +3117,7 @@ fn arthur_session_turns(
                 // Image A: a reply owed to Arthur is retried every tick (his
                 // receive fires no wait), as the client table's is.
                 #[cfg(not(feature = "atrium-apps"))]
-                let deadline = if arthur_reply::owed() {
+                let deadline = if arthur_reply::retrying() {
                     deadline.min(monotonic_ns().saturating_add(ARTHUR_REPLY_TICK_NS))
                 } else {
                     deadline
@@ -3312,27 +3467,46 @@ fn arthur_session_turns(
                         libneo::sys_sched_yield();
                         Ok(())
                     };
-                    let mut deliver = || -> Result<bool, i32> {
+                    // Landing run 47735067681: a step not taken in its bound
+                    // gives the request up, and what it still owes Arthur is
+                    // owed (`arthur_reply::owe`), so he never waits for good.
+                    let lends = permission::lent(&answer).is_some();
+                    let given_up = encode_reply(Reply {
+                        opcode: libneo::atrium_protocol::OP_PERMISSION,
+                        request_id: header.request_id,
+                        status: libneo::atrium_protocol::STATUS_PERMISSION_GIVEN_UP,
+                        identity,
+                    });
+                    let mut deliver = || -> Result<Option<arthur_reply::Owe>, i32> {
+                        use arthur_reply::Owe;
                         use permission_lend::Lent;
                         if !permission_lend::send(surface, &reply, &mut between)? {
-                            return Ok(false);
+                            return Ok(Some(Owe::Reply(if lends { given_up } else { reply })));
                         }
                         if let Some(picked) = answer.picked()
                             && !permission_lend::send(surface, picked.as_bytes(), &mut between)?
                         {
-                            return Ok(false);
+                            // A 1-byte `X` where the path goes: no path is one byte.
+                            return Ok(Some(Owe::Tail(libneo::atrium_lend::Tail::Abandon)));
                         }
                         Ok(match permission::lent(&answer) {
-                            Some((cap, rights)) => matches!(
-                                permission_lend::lend(surface, cap, rights, &mut between)?,
-                                Lent::Granted | Lent::Refused
-                            ),
-                            None => true,
+                            Some((cap, rights)) => {
+                                match permission_lend::lend(surface, cap, rights, &mut between)? {
+                                    Lent::Granted | Lent::Refused => None,
+                                    Lent::TimedOut(_, tail) | Lent::Failed(_, tail) => {
+                                        Some(tail.map_or(Owe::Nothing, Owe::Tail))
+                                    }
+                                }
+                            }
+                            None => None,
                         })
                     };
                     match deliver() {
-                        Ok(true) => {}
-                        Ok(false) => permission::undelivered(&mut permissions),
+                        Ok(None) => {}
+                        Ok(Some(owe)) => {
+                            permission::undelivered(&mut permissions);
+                            arthur_reply::owe(owe);
+                        }
                         Err(code) => return code,
                     }
                 }
@@ -4555,11 +4729,13 @@ mod apps {
             Ok(())
         })? {
             Lent::Granted | Lent::Refused => Ok(true),
-            Lent::TimedOut(step) => {
+            // With the client table a hung Arthur is ended (the caller
+            // contains him), so no tail is owed.
+            Lent::TimedOut(step, _) => {
                 log_lend(b"hung", step);
                 Ok(false)
             }
-            Lent::Failed(step) => {
+            Lent::Failed(step, _) => {
                 log_lend(b"failed", step);
                 Ok(false)
             }
@@ -7149,7 +7325,7 @@ fn grant_over(chan: Handle, handle: Handle, rights: CapRights) -> bool {
 #[cfg(feature = "arthur-actions")]
 mod permission_lend {
     use super::monotonic_ns;
-    use libneo::atrium_lend::{DecidedGrantIo, Decision, LendError, LendIo, Step, Try};
+    use libneo::atrium_lend::{DecidedGrantIo, Decision, LendError, LendIo, Step, Tail, Try};
     use libneo::{CapRights, EAGAIN, Handle};
 
     /// Each step's bound: the reply, the path, the whole lend.
@@ -7244,10 +7420,12 @@ mod permission_lend {
         Granted,
         /// `N`: the lock engaged meanwhile; nothing granted (logged here).
         Refused,
-        /// Arthur didn't take a step in the bound.
-        TimedOut(Step),
-        /// Arthur's channel failed, or he answered wrong.
-        Failed(Step),
+        /// Arthur didn't take a step in the bound; with what the lend still
+        /// owes him (`atrium_lend::tail`).
+        TimedOut(Step, Option<Tail>),
+        /// Arthur's channel failed, or he answered wrong (or, after `G`, the
+        /// grant didn't land: then its release is owed).
+        Failed(Step, Option<Tail>),
     }
 
     /// The lend of `cap` over `channel` (`O`, `R`, the decision, the grant,
@@ -7276,8 +7454,14 @@ mod permission_lend {
                     .emit();
                 Ok(Lent::Refused)
             }
-            Err(LendError::TimedOut(step)) => Ok(Lent::TimedOut(step)),
-            Err(LendError::Failed(step)) => Ok(Lent::Failed(step)),
+            Err(error) => {
+                let tail = libneo::atrium_lend::tail(&error, io.decision.granting());
+                Ok(match error {
+                    LendError::TimedOut(step) => Lent::TimedOut(step, tail),
+                    LendError::Failed(step) => Lent::Failed(step, tail),
+                    LendError::Between(e) => return Err(e),
+                })
+            }
         }
     }
 }

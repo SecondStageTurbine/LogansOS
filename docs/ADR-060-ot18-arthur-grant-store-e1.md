@@ -187,3 +187,22 @@ or `N` (`LEND_NONE`), with no grant. The WM sends `N` when the screen locked whi
 transition has then revoked the cap, so nothing is lent behind the lock. The client takes `N` as a denial
 (`STATUS_PERMISSION_DENIED`, no cap), and its session goes on. Only the permission lend carries the byte; every other
 atrium lend is unchanged.
+
+**A permission request the WM gives up (landing run 47735067681, 2026-12-07).** Each step of a permission's delivery
+(the reply, the picked path, the lend's steps) is a try, bounded at 5 s, after which the WM gives the request up and
+records it Refused (`REFUSED_UNDELIVERED`). The channel is a rendezvous (a try lands only on a peer parked on its
+side), so the WM owes the client the rest, retried each pass of its loop, and takes no request of the client's
+meanwhile. What is owed, by the step given up:
+
+| Given up at | Owed to the client |
+|---|---|
+| the reply | the reply; when a lend would have followed, the same reply with status `STATUS_PERMISSION_GIVEN_UP` (36) |
+| the path | one byte `X` (0x58, `LEND_ABANDONED`) as the path message (no path is one byte) |
+| the offer, or the decision byte | `X` where the offer or the decision goes |
+| `R` | the client's late `R`, taken, then `X` |
+| the grant, after `G` | the client's grant receive failed (`EPIPE`), by a try-grant from a handle no table holds, until its next message |
+| `A` | the client's late `A`, taken |
+
+The client takes `X`, `EPIPE` from the grant receive, or status 36 as "given up": no cap, its session goes on. Status
+36 is the client's reading only; the WM sends it only in an owed reply. The control bytes are taken only as the owed
+step's expected byte, by position in the lend, never by discarding whatever arrives.
