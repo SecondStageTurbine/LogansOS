@@ -567,7 +567,7 @@ mod ccp {
         assert_eq!((CLASS, SUBCLASS), (0x10, 0x80));
         assert_eq!(BAR_INDEX, 2);
         assert_eq!((Q_MASK_REG, TRNG_OUT_REG), (0x000, 0x00c));
-        assert!(MAP_LEN >= TRNG_OUT_REG + 4);
+        const { assert!(MAP_LEN >= TRNG_OUT_REG + 4) };
         assert_eq!(COMMAND_MEMORY, 0x0002);
     }
 
