@@ -89,6 +89,8 @@ mod keymap_layout_tests;
 #[cfg(test)]
 mod keymap_tests;
 #[cfg(test)]
+mod landing_board_tests;
+#[cfg(test)]
 mod ot61_c05_tests;
 mod ot61_tls_gate;
 #[cfg(test)]
