@@ -295,8 +295,13 @@ const SCENARIO: &str = "xsave_ebx_understated";
 ))]
 const SCENARIO: &str = "irq_xmm_preserve";
 /// OT-123: the x87 pointer scrub, and its control without it.
-#[cfg(feature = "neo-test-fpu-pointer-scrub")]
+#[cfg(all(
+    feature = "neo-test-fpu-pointer-scrub",
+    not(feature = "neo-test-fpu-pointer-scrub-fild")
+))]
 const SCENARIO: &str = "fpu_pointer_scrub";
+#[cfg(feature = "neo-test-fpu-pointer-scrub-fild")]
+const SCENARIO: &str = "fpu_pointer_scrub_fild";
 #[cfg(feature = "neo-test-fpu-pointer-scrub-off")]
 const SCENARIO: &str = "fpu_pointer_scrub_off";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
@@ -51403,17 +51408,23 @@ fn run_dma_isolation() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
-/// OT-123: the x87 pointer leak across a context switch, with the scrub
-/// (`fpu_pointer_scrub`) and without it (`fpu_pointer_scrub_off`, the
-/// control). QEMU TCG does not restore FIP/FDP from a saved image, so it
-/// behaves like an AMD part without XSaveErPtr: without the scrub the
-/// incoming thread sees the outgoing thread's data pointer.
+/// OT-123: the x87 pointer scrub's plumbing across a context switch. QEMU
+/// can't stand in for AMD silicon, so this is no verdict on the leak itself
+/// (the 80E3's boot line gives that); it checks that the scrub is always
+/// published, and that it runs on the switch path.
+///
+/// QEMU TCG happens not to restore FIP/FDP from a saved image either, which
+/// gives the check something to catch: without the scrub
+/// (`fpu_pointer_scrub_off`, the control) the incoming thread sees the
+/// outgoing thread's data pointer, and must, or the check has lost its power.
 ///
 /// A reader thread first loads its own word (so its saved image is not the
 /// init image), then waits. The main thread loads its mark, so FDP names it,
-/// and switches to the reader, which reads FDP through FNSTENV as soon as it
-/// runs. With the scrub, FDP must not name the main thread's mark; the
-/// control must see it, or the check has lost its power.
+/// and switches to the reader, which reads FDP through FNSTENV first thing.
+/// - `fpu_pointer_scrub`: the scrub is published (never 0), and the reader
+///   doesn't see the main thread's mark.
+/// - `fpu_pointer_scrub_fild`: the dummy load is forced; the reader's FDP must
+///   name the word's direct-map alias, not its kernel-image address.
 #[cfg(any(
     feature = "neo-test-fpu-pointer-scrub",
     feature = "neo-test-fpu-pointer-scrub-off"
@@ -51488,6 +51499,17 @@ mod fpu_pointer_scrub {
         debug_exit(EXIT_FAILURE);
     }
 
+    fn fail(reason: &str, seen: u32, mark: u32) -> ! {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason={} reader_fdp={:#x} main_mark={:#x}",
+            SCENARIO,
+            reason,
+            seen,
+            mark
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
     pub fn run() -> ! {
         crate::sched::spawn("fpu-ptr-reader", reader);
         wait_for(&READY, "reader");
@@ -51497,42 +51519,47 @@ mod fpu_pointer_scrub {
         wait_for(&DONE, "read");
 
         let mark = core::ptr::addr_of!(MARK_MAIN) as usize as u32;
-        let reader_mark = core::ptr::addr_of!(MARK_READER) as usize as u32;
         let seen = SEEN_FDP.load(Ordering::Acquire);
         let leaked = seen == mark;
         #[cfg(feature = "neo-test-fpu-pointer-scrub")]
-        let scrub = crate::arch::x86_64::fpu::FPU_PTR_SCRUB.load(Ordering::Acquire);
+        let (scrub, alias) = (
+            crate::arch::x86_64::fpu::FPU_PTR_SCRUB.load(Ordering::Acquire),
+            crate::arch::x86_64::fpu::FPU_SCRUB_ALIAS.load(Ordering::Acquire),
+        );
         #[cfg(not(feature = "neo-test-fpu-pointer-scrub"))]
-        let scrub = 0u8;
+        let (scrub, alias) = (0u8, 0u64);
         serial_println!(
-            "[ test ] fpu_pointer_scrub: reader_fdp={:#x} main_mark={:#x} reader_mark={:#x} leaked={} scrub={}",
+            "[ test ] fpu_pointer_scrub: reader_fdp={:#x} main_mark={:#x} leaked={} scrub={} alias={:#x}",
             seen,
             mark,
-            reader_mark,
+            u8::from(leaked),
+            scrub,
+            alias
+        );
+
+        if cfg!(feature = "neo-test-fpu-pointer-scrub-off") {
+            if !leaked {
+                fail("control_saw_no_leak_check_has_no_power", seen, mark);
+            }
+        } else {
+            if scrub == 0 {
+                fail("scrub_not_published", seen, mark);
+            }
+            if leaked {
+                fail("reader_saw_previous_threads_fdp", seen, mark);
+            }
+            if cfg!(feature = "neo-test-fpu-pointer-scrub-fild") {
+                if scrub != 2 || alias == 0 || seen != alias as u32 {
+                    fail("dummy_load_did_not_name_the_hhdm_alias", seen, mark);
+                }
+            }
+        }
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} leaked={} scrub={}",
+            SCENARIO,
             u8::from(leaked),
             scrub
         );
-        let want_leak = cfg!(feature = "neo-test-fpu-pointer-scrub-off");
-        if leaked == want_leak {
-            serial_println!(
-                "NEO_TEST/1 event=PASS name={} leaked={} scrub={}",
-                SCENARIO,
-                u8::from(leaked),
-                scrub
-            );
-            super::debug_exit(super::EXIT_SUCCESS);
-        }
-        serial_println!(
-            "NEO_TEST/1 event=FAIL name={} reason={} reader_fdp={:#x} main_mark={:#x}",
-            SCENARIO,
-            if want_leak {
-                "control_saw_no_leak_check_has_no_power"
-            } else {
-                "reader_saw_previous_threads_fdp"
-            },
-            seen,
-            mark
-        );
-        debug_exit(EXIT_FAILURE);
+        super::debug_exit(super::EXIT_SUCCESS);
     }
 }

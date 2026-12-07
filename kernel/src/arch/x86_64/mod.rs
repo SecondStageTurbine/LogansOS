@@ -224,17 +224,7 @@ pub unsafe fn enable_sse() -> bool {
     // so it goes before the control words are loaded.
     #[cfg(feature = "fpu-pointer-scrub")]
     if let Some(r) = fpu::decide_pointer_scrub() {
-        crate::serial_println!(
-            "[ kernel ] cpu: x87 pointers leak_expected={} leak_seen={} fninit_clears={} scrub={}",
-            u8::from(r.expected),
-            u8::from(r.observed),
-            u8::from(r.fninit_clears),
-            match r.scrub {
-                fpu_logic::Scrub::None => "none",
-                fpu_logic::Scrub::Fninit => "fninit",
-                fpu_logic::Scrub::Fild => "fild",
-            }
-        );
+        crate::serial_println!("[ kernel ] {}", r);
     }
     load_kernel_fp_control();
 

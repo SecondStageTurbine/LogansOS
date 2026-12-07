@@ -146,44 +146,79 @@ pub fn pointer_leak_expected(
 }
 
 /// What the context switch does to the x87 error pointers before it restores
-/// the incoming thread's image.
-#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
+/// the incoming thread's image. With `fpu-pointer-scrub` it always does one:
+/// QEMU can't stand in for silicon, so no self-test result is trusted to
+/// switch the scrub off (fail closed).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum Scrub {
-    /// Nothing: the restore replaces them.
-    None,
-    /// FNINIT, which sets them to 0, so no kernel address shows.
+    /// FNINIT, which leaves both pointers 0, so no address shows. Chosen only
+    /// when the boot self-test saw it do that on this CPU.
     Fninit,
-    /// FNCLEX; EMMS; FILD from a fixed kernel word (Linux's sequence). The
-    /// pointers then name that word: a kernel address, but the same one for
-    /// every thread.
+    /// FNCLEX; EMMS; FILD from a fixed word read through its direct-map
+    /// (HHDM) alias, so the pointers name that word. The HHDM base is fixed
+    /// and not secret (ADR-008); a kernel-image address would reveal the
+    /// executable slide.
     Fild,
 }
 
-/// The scrub for this CPU. It scrubs when CPUID predicts the leak or the boot
-/// self-test saw it; it prefers FNINIT when the self-test saw FNINIT clear the
-/// pointers, and otherwise falls back to Linux's dummy load.
+/// The scrub for this CPU: FNINIT only when the self-test verified it, which
+/// needs FNSTENV to work at all (`fnstenv_ok`: after a load, FDP named the
+/// loaded word) and FNINIT to have zeroed FIP and FDP. Anything less, or
+/// anything inconclusive, takes the dummy load.
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
-pub fn choose_scrub(expected: bool, observed: bool, fninit_clears: bool) -> Scrub {
-    match (expected || observed, fninit_clears) {
-        (false, _) => Scrub::None,
-        (true, true) => Scrub::Fninit,
-        (true, false) => Scrub::Fild,
+pub fn choose_scrub(fnstenv_ok: bool, fninit_zeroed: bool) -> Scrub {
+    if fnstenv_ok && fninit_zeroed {
+        Scrub::Fninit
+    } else {
+        Scrub::Fild
     }
 }
 
-/// The byte [`Scrub`] is published as, for the restore shim.
+/// The byte [`Scrub`] is published as, for the restore shim: 0 means not
+/// decided yet (no thread has been switched), 1 FNINIT, 2 the dummy load.
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub const fn scrub_code(s: Scrub) -> u8 {
     match s {
-        Scrub::None => 0,
         Scrub::Fninit => 1,
         Scrub::Fild => 2,
     }
 }
 
-/// The size of FNSTENV's image in 32-bit protected-mode format, the one it
-/// stores at the default operand size in 64-bit mode.
+/// What the boot CPU found and chose, and the boot line that reports it.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
+pub struct ScrubReport {
+    /// CPUID predicts the leak (AMD without XSaveErPtr).
+    pub expected: bool,
+    /// The self-test saw the previous pointers survive a restore. Under QEMU
+    /// this says what QEMU does, not what the silicon does.
+    pub observed: bool,
+    /// After a load, FNSTENV's FDP named the loaded word.
+    pub fnstenv_ok: bool,
+    /// FNINIT set FIP and FDP to 0.
+    pub fninit_zeroed: bool,
+    pub scrub: Scrub,
+}
+
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
+impl core::fmt::Display for ScrubReport {
+    /// `cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fninit_zeroes=1 scrub=fninit`
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "cpu: x87 pointers leak_expected={} leak_seen={} fnstenv={} fninit_zeroes={} scrub={}",
+            u8::from(self.expected),
+            u8::from(self.observed),
+            if self.fnstenv_ok { "ok" } else { "unusable" },
+            u8::from(self.fninit_zeroed),
+            match self.scrub {
+                Scrub::Fninit => "fninit",
+                Scrub::Fild => "fild-hhdm",
+            }
+        )
+    }
+}
+
 #[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub const FNSTENV_LEN: usize = 28;
 

@@ -4958,16 +4958,21 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **Where it bit.** Found in the OT-123 audit for the Lenovo 80E3 (AMD A8-6410, 8000_0008h EBX = 0). The
   `xsave-fpu` switch path (`fpu_restore_area_asm`, which the product kernel builds) restored straight through.
   QEMU TCG doesn't restore the pointers either, so the leak reproduces on every runner.
-- **Guard.** `fpu-pointer-scrub` (in the product set). The boot CPU, once and before any switch, predicts the leak
-  from CPUID (`fpu_logic::pointer_leak_expected`), tests it (save an image whose FDP names one word, load another,
-  restore, read FDP) and checks that FNINIT zeroes both pointers; then it publishes the scrub (CP-108: one global
-  policy, never republished by an AP). The restore shim runs it first: FNCLEX, then FNINIT (no address left), or
-  Linux's EMMS; FILD from a fixed word if FNINIT doesn't clear them on that part. Only RFLAGS changes. The boot log
-  (mirrored to the fb console) names what it found: `cpu: x87 pointers leak_expected= leak_seen= fninit_clears=
-  scrub=`.
+- **Guard.** `fpu-pointer-scrub` (in the product set). The boot CPU, once and before any switch, publishes a scrub
+  the restore shim runs first (CP-108: one global policy, never republished by an AP). It always scrubs (fail
+  closed): QEMU can't stand in for silicon, so no self-test result turns it off. It checks that FNSTENV reads a
+  pointer back, then that FNINIT zeroes both; only then is the scrub FNINIT (no address left). Otherwise, or if
+  either check is inconclusive, it is Linux's FNCLEX; EMMS; FILD, from a fixed word read through its direct-map
+  (HHDM) alias. The HHDM base is fixed and not secret (ADR-008); the word's kernel-image address would put the
+  executable slide in FDP. Only RFLAGS changes (the dummy load borrows RAX and puts it back). The boot log
+  (mirrored to the fb console) reports the CPUID prediction, the self-test and the choice:
+  `cpu: x87 pointers leak_expected= leak_seen= fnstenv= fninit_zeroes= scrub=`, then `cpu: x87 pointer scrub
+  alias=`. The 80E3 photo of that line is the evidence about the silicon.
 - **Discriminator.** `fpu_pointer_scrub`: a reader thread with a non-init image waits; the main thread loads its
-  mark and switches to it; the reader's FDP must not name the mark (it reads 0). Control `fpu_pointer_scrub_off`
-  (no scrub) must see the mark, or the check has lost its power.
+  mark and switches to it. The scrub must be published, and the reader's FDP must not name the mark (it reads 0).
+  `fpu_pointer_scrub_fild` forces the dummy load: the reader's FDP must be the HHDM alias. Control
+  `fpu_pointer_scrub_off` (no scrub) must see the mark, or the check has lost its power. These check the plumbing
+  under QEMU, which doesn't restore the pointers either; they are no verdict on AMD silicon.
 - **Source.** Linux v6.12 `arch/x86/kernel/cpu/amd.c` (`X86_BUG_FXSAVE_LEAK` on AMD without `XSAVEERPTR`) and
   `arch/x86/kernel/fpu/core.c` (`restore_fpregs_from_fpstate`), read for the principle only; FreeBSD
   `sys/amd64/amd64/fpu.c` `fpu_clean_state` (BSD-2, main `ba5f4f4a9ee3`).

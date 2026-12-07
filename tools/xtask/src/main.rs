@@ -4111,6 +4111,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-123: the dummy-load scrub forced; FDP must name the HHDM alias.
+        name: "fpu_pointer_scrub_fild",
+        feature: "neo-test-fpu-pointer-scrub-fild",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-123: its control, built without the scrub, must see the leak.
         name: "fpu_pointer_scrub_off",
         feature: "neo-test-fpu-pointer-scrub-off",

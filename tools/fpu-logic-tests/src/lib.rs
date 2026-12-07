@@ -202,7 +202,7 @@ mod tests {
 
     mod pointer_leak {
         use super::super::fpu_logic::{
-            FNSTENV_LEN, Scrub, VENDOR_AMD, XSAVEERPTR, choose_scrub, env_pointers,
+            FNSTENV_LEN, Scrub, ScrubReport, VENDOR_AMD, XSAVEERPTR, choose_scrub, env_pointers,
             pointer_leak_expected, scrub_code,
         };
 
@@ -241,22 +241,47 @@ mod tests {
         }
 
         #[test]
-        fn the_scrub_follows_the_prediction_or_the_observation() {
-            assert_eq!(choose_scrub(false, false, true), Scrub::None);
-            assert_eq!(choose_scrub(false, false, false), Scrub::None);
-            assert_eq!(choose_scrub(true, false, true), Scrub::Fninit);
-            assert_eq!(choose_scrub(false, true, true), Scrub::Fninit);
-            assert_eq!(choose_scrub(true, true, false), Scrub::Fild);
-            assert_eq!(choose_scrub(false, true, false), Scrub::Fild);
+        fn fninit_only_when_verified_else_the_dummy_load() {
+            assert_eq!(choose_scrub(true, true), Scrub::Fninit);
+            // FNINIT left a pointer, or FNSTENV gave nothing usable: fail
+            // closed to the dummy load, never to no scrub.
+            assert_eq!(choose_scrub(true, false), Scrub::Fild);
+            assert_eq!(choose_scrub(false, true), Scrub::Fild);
+            assert_eq!(choose_scrub(false, false), Scrub::Fild);
         }
 
         #[test]
         fn scrub_codes_match_the_shim() {
-            // The restore shim tests 0 (none) and 1 (FNINIT); anything else is
-            // the dummy load.
-            assert_eq!(scrub_code(Scrub::None), 0);
+            // The restore shim skips on 0 (not decided), runs FNINIT on 1, and
+            // the dummy load on anything else.
             assert_eq!(scrub_code(Scrub::Fninit), 1);
             assert_eq!(scrub_code(Scrub::Fild), 2);
+        }
+
+        #[test]
+        fn the_boot_line_reads_exactly() {
+            let r = ScrubReport {
+                expected: true,
+                observed: true,
+                fnstenv_ok: true,
+                fninit_zeroed: true,
+                scrub: Scrub::Fninit,
+            };
+            assert_eq!(
+                r.to_string(),
+                "cpu: x87 pointers leak_expected=1 leak_seen=1 fnstenv=ok fninit_zeroes=1 scrub=fninit"
+            );
+            let r = ScrubReport {
+                expected: false,
+                observed: false,
+                fnstenv_ok: false,
+                fninit_zeroed: false,
+                scrub: Scrub::Fild,
+            };
+            assert_eq!(
+                r.to_string(),
+                "cpu: x87 pointers leak_expected=0 leak_seen=0 fnstenv=unusable fninit_zeroes=0 scrub=fild-hhdm"
+            );
         }
 
         #[test]

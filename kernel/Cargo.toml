@@ -816,6 +816,10 @@ neo-test-irq-xmm-preserve = ["neo-test"]
 # (no scrub: the reader must see the previous thread's FDP under TCG).
 neo-test-fpu-pointer-scrub = ["neo-test", "fpu-pointer-scrub"]
 neo-test-fpu-pointer-scrub-off = ["neo-test", "xsave-fpu"]
+# The same with the dummy-load scrub forced (QEMU verifies FNINIT, so that
+# path would otherwise never run): the reader's FDP must name the HHDM alias.
+neo-test-fpu-pointer-scrub-fild = ["neo-test-fpu-pointer-scrub", "test-fpu-scrub-fild"]
+test-fpu-scrub-fild = ["fpu-pointer-scrub"]
 # Same scenario on qemu64 (no XSAVE): covers the FXSAVE fallback inside the
 # xsave-fpu stub, where the DF leg is the only cld on the path.
 neo-test-irq-xmm-preserve-fxsave = ["neo-test-irq-xmm-preserve"]
