@@ -1,89 +1,101 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# Measuring how long the kernel runs with interrupts off (boot tests only)
+# Which syscall runs longest with interrupts off (boot tests only) — revision 2
 
 **Why.** Under build load, a login boot test goes up to 8.5 s without taking a timer tick. The host-side trace of
 run 6 (2026-12-07) settles which side does it: QEMU raised IRQ0 at its normal rate through every gap, and the vCPU
-thread ran for the whole gap. So the guest kernel ran for seconds with interrupts off (IF=0). The tick-gap witness
-(where a gap's ending tick landed) can't name the code (Atlas 719 item 4). This note measures the thing itself: the
-longest interval each CPU ran with IF=0, and where that interval began.
+thread ran for the whole gap. So the guest kernel ran for seconds with interrupts off (IF=0), or (CP-73) kept them
+off nearly all the time. The survey `SURVEY-2026-12-07-if-off-syscalls.md` lists syscalls whose bodies run IF=0 by
+default for work that grows with their input.
+
+**Revision 2 (after Atlas 726).** Revision 1 tried to hook every IF transition in the kernel. Atlas showed that the
+hook set was incomplete (context-switch continuations, first dispatch, #BP with IF=0, the asm-only #PF path, direct
+crate calls such as `rtc.rs:190`), that exception entry would split real regions, that a first-statement hook can read
+user GS, and that its recovery bounds don't hold on APs. This revision answers a narrower question, and says what it
+can't see:
+
+> **Which syscall ran longest with IF=0 before it first turned interrupts on, returned, or blocked?**
 
 ## 1. What is measured
 
-Per CPU, an IF=0 **region** is the time from a transition 1→0 to the next transition 0→1. The measurement keeps,
-per CPU:
-- `start`: the TSC when the open region began (0: no region open);
-- `site`: what began it (below);
-- the longest closed region: its length in TSC cycles and its `site`.
+Per CPU, one **syscall window** at a time:
+- **Opens** at `syscall_dispatch`'s first statement (`syscall.rs:1102`), after the entry stub's SWAPGS, so GS is the
+  kernel's. It records the TSC, the syscall number, and the CPU's switch epoch (below).
+- **Re-opens** when a `with_interrupts_enabled` body restores IF=0 (`mod.rs`, the restore guard's drop), with the
+  same number, recorded by the dispatcher at entry.
+- **Closes**, recording its length against its number, at the first of:
+  - `with_interrupts_enabled` entry, before its `enable_interrupts` (the opt-in every IF-on syscall body uses, per the
+    survey);
+  - `enable_interrupts_and_halt`, before the `sti; hlt` pair (the pair stays adjacent);
+  - `syscall_dispatch`'s return (`syscall.rs:1608`).
+- **Is set aside as "blocked"**, not counted as IF=0 time, if the CPU's switch epoch changed since it opened. The
+  epoch is a per-CPU counter the scheduler's context switch increments (one statement where the switch already runs
+  IF=0). A window that spanned a switch is time when another thread ran, and its IF state then is unknown (Atlas 726
+  §2: a user thread's first dispatch enables IF with no hook). These windows are counted, never maximised.
 
-Only 1→0 and 0→1 transitions count. A guard entered with IF already 0, and its restore to IF=0, change nothing, so
-nesting needs no counter: the outermost transition opens the region and the matching re-enable closes it. A context
-switch inside a region doesn't end it: IF stays 0 across the switch, and the region is the CPU's, not the thread's.
+Per CPU and per syscall number, the measurement keeps the longest closed, unblocked window. Per CPU, it keeps the
+number of windows, of blocked windows, and of **anomalies**: a close with no open window, or an open over an open
+window (Atlas 726 §5: an inconsistency is counted and printed, never silent). An open window at the final snapshot is
+reported with its elapsed time so far, as a lower bound (Atlas 726 §5).
 
-## 2. Where it begins (1→0)
+## 2. Sampling at interrupt entry (supporting)
 
-| Site | How it's recorded | `site` value |
-|---|---|---|
-| `syscall` entry (SYSCALL masks IF through FMASK) | first statement of `syscall_dispatch` | `syscall:<nr>` |
-| interrupt entry (the gate clears IF) | first statement of each Rust interrupt body: the timer, the other IRQs, the exception handlers | `irq:<vector>` |
-| `arch::disable_interrupts`, `arch::without_interrupts` with IF=1 | inside the two helpers, `#[track_caller]` | `guard:<file>:<line>` |
-| a raw `cli` (two today: `cpu_stop`'s final halt and one in `arch/x86_64/mod.rs`) | not hooked: the first never re-enables, and the second is listed in the review for a decision | — |
+At the timer and IPI entries the interrupted RIP and CS are already in the frame. The timer body (BSP only) keeps,
+for the longest delivery gap (TSC since the last tick; the tick's worth calibrated over ticks 100–200):
+- where it was delivered (`idle`, `user` or `kernel`);
+- the interrupted RIP, minus a kernel symbol's address, so `nm` resolves it on a KASLR boot;
+- the syscall number of the window open on that CPU when it landed, if any.
 
-For syscall entry and interrupt entry the start is a few instructions late (the asm stub before the Rust body). That
-under-counts by tens of cycles, which is far below what is being looked for (seconds).
+This is labelled **delivery gap**: supporting evidence only. It doesn't classify anything by itself (Atlas 719 §4).
 
-## 3. Where it ends (0→1)
+## 3. What it can't see (stated, not bounded)
 
-| Site | How it's recorded |
-|---|---|
-| return to user from a syscall (SYSRET restores the user's IF=1) | the last statement of `syscall_dispatch` |
-| return from an interrupt body to a context with IF=1 (every context it interrupted had IF=1, or it wasn't delivered) | the last statement of each Rust interrupt body that returns |
-| `arch::enable_interrupts`, `with_interrupts_enabled`, `enable_interrupts_and_halt` | inside the helpers |
-| `without_interrupts` restoring IF=1 | inside the helper (it is reimplemented over `disable`/`enable` so the restore is visible) |
+- **IF=0 outside syscalls:** interrupt and exception handlers, kernel threads, idle's own checks, AP and BSP startup.
+- **IF=0 inside a syscall after its first opt-in,** except through `with_interrupts_enabled`'s restore. A body that
+  re-disables directly (`without_interrupts` inside an IF-on body, `mm/inference_stack.rs:377/380`'s direct crate
+  calls) is unseen; one that enables directly makes its window over-long. The output names the syscall, and the
+  known direct sites are listed with it: `acpi/power.rs:210,338,445,447,461,464`, `mm/inference_stack.rs:377,380`,
+  `arch/x86_64/rtc.rs:190`.
+- **The asm entry and return tails** (`syscall.rs:879–928` and `929–968`; the XSAVE variant `1012–1029` and
+  `1030–1071`, with `fpu.rs:42–61` and `fpu.rs:66`). These are straight-line work plus an XSAVE/XRSTOR of a fixed
+  area, with no lock, loop or scheduler call. That is a work bound, not a time bound. If the windows found are short
+  while gaps are long, these tails are the next place to look, with test-only asm timestamps.
+- **The compatibility SYSCALL sink** (`syscall.rs:749,759`): terminal, never dispatched.
+- **Many short IF=0 regions** (CP-73's `sti; cli` shadow starvation): short windows don't exonerate the kernel.
+  Large windows identify a syscall; small ones mean "look further", not "the host".
 
-**What can still be missed, and how it is bounded.** A re-enable the kernel makes some other way (an `sti` or a
-`popf` that isn't through these helpers, or code calling the `x86_64` crate's `interrupts::enable` directly) leaves the
-region open. Two catches bound the error:
-- **A delivered interrupt proves IF was 1.** Interrupt entry first closes any open region at that moment, then opens
-  its own. A missed re-enable therefore over-counts by at most the time to the next delivered interrupt: about one tick
-  (10 ms) when the timer is running.
-- **Syscall entry comes from ring 3, where IF is always 1.** A region still open at syscall entry is closed there and
-  counted in `unclosed`. A nonzero `unclosed` means an exit path isn't hooked; the line prints it, so a gap in the hooks
-  is visible, not silent.
+## 4. Safety and cost
 
-A raw grep for `x86_64::instructions::interrupts::enable` and `sti` outside `arch/` goes in the build's RETURN, with
-each site hooked or explained.
-
-## 4. What it costs
-
-Under `neo-test` only: at each hooked transition, one `rdtsc` and two or three relaxed per-CPU atomic stores, and at a
-close a compare against the CPU's maximum. Nothing allocates, no lock is taken, and nothing is logged from these
-paths (CP-71). A product build compiles none of it: the hooks are `#[cfg(feature = "neo-test")]` statements, and the
-timer stub's extra RIP load from the witness is gated the same way (Atlas 719 item 2).
+- Every update runs with IF=0: the dispatcher's entry and exit already run IF=0, and the opt-in hooks run before
+  `sti` and after `cli`. A CPU updates only its own record, so it is pinned by IF=0, with no lock. NMI halts the
+  CPU (`idt.rs:1421`) and never writes.
+- Timestamps: `_rdtsc` between `compiler_fence(SeqCst)`s. A window is seconds long, so a few hundred cycles of
+  ordering slack doesn't matter, and the note says so instead of claiming exactness.
+- **Snapshot (CP-13, Atlas 726 §4):** each CPU's record has a sequence counter. The writer makes it odd, writes the
+  fields (all atomics), then makes it even, with Release ordering, all inside one IF=0 stretch, so it's never left odd
+  across an enable or a switch. The reader copies the fields between two Acquire loads of an equal even counter, up
+  to 8 tries, then prints `unavailable` rather than a zero. The final print runs in the harness, outside any update.
+- **Product absence:** under `neo-test` only. The record module, the epoch statement, the hooks and the timer stub's
+  extra RIP argument are all `cfg`'d. The stub uses feature-specific asm fragments and handler signatures, so the
+  product stub is byte-for-byte main's. `without_interrupts`'s original implementation is untouched. Proof: the
+  feature-off kernel ELF's `.text` hash at the build's head equals main's, for both FPU variants.
 
 ## 5. The output
 
-At the end of each login boot test, beside the key witness, one line per CPU that saw a region:
+At the end of each login boot test, beside the key witness:
+- per CPU: `irqoff-syscall: cpu=C windows=W blocked=B anomalies=A open_kcycles=O` (or `unavailable`);
+- then the five longest, across CPUs: `irqoff-syscall: top nr=NR kcycles=N cpu=C`;
+- `timer: delivery gap max_kcycles=M ticks_worth=T at=idle|user|kernel rip_off=0x... in_syscall=NR|none`.
 
-`irqoff: cpu=C longest_kcycles=N site=syscall:NR|irq:VEC|guard:FILE:LINE unclosed=U`
-
-The line is read from a snapshot that is coherent per CPU (CP-13, Atlas 719 item 3): each CPU's maximum and site are
-written under a per-CPU sequence counter (odd while writing), and the reader retries until it sees the same even value
-before and after.
-
-**How it is read against the tick gaps.** The tick period comes from the calibrated baseline (the TSC over ticks
-100–200, over 100), not a measured minimum (Atlas 719 item 4).
-- A longest IF=0 region of seconds names the code: its `site` is the syscall number, the vector or the guard's line.
-- A longest region of microseconds, alongside a tick gap of seconds, rules the kernel out.
-
-The witness's gap line stays, relabelled `timer: delivery gaps ... ending in idle/user/kernel context`, as supporting
-evidence only.
+**Reading it:** a top window of seconds names the syscall, and the survey row says what it does IF=0. Windows of
+milliseconds while delivery gaps are seconds point at section 3's list.
 
 ## 6. Reproducing the stall
 
-On a 4-CPU host, run the traced scenario while a failing build loops in another worktree:
+On a 4-CPU host, run the traced scenario while a **failing** build loops in another worktree. Run 6 reproduced it;
+succeeding kernel rebuilds (runs 9, 10), six busy loops (run 4) and 512 MiB fsync writes (run 5) did not.
 
 ```
-# terminal 1: a build that fails at the kernel, over and over (what run 6 had)
+# terminal 1: an xtask build that fails at the kernel, over and over
 cd <another worktree>; touch kernel/src/lib.rs   # the kernel has no lib.rs; this makes the build fail
 while :; do cargo xtask neo-test --build-only login_lock_session >/dev/null 2>&1; done
 
@@ -92,10 +104,10 @@ NEO_QEMU_EXTRA_ARGS="-msg timestamp=on -name diag,debug-threads=on -trace pic_se
   cargo xtask neo-test login_arthur_permission
 ```
 
-(Remove the empty `kernel/src/lib.rs` afterwards.) Run 6 had 103 gaps over 1 s across its two boots. Six busy loops
-alone (run 4) and 512 MiB fsync writes alone (run 5) gave none.
+Remove the empty `kernel/src/lib.rs` afterwards. Run 6 had 103 gaps over 1 s across its two boots. Whether the
+failing loop reproduces it reliably is being checked now (run 6's was one occurrence).
 
 ## 7. What this note doesn't decide
 
-Why a syscall would run for seconds with IF=0, and what to change, is the next question: which syscalls run with
-IF=0 and how long each can take. That gets its own list and a THINK before any fix, since it is SMP-core work.
+The fix: whether long syscalls opt into IF-on one by one, or the default changes. That's SMP-core work, and gets
+its own THINK and a cross-family review before any code.
