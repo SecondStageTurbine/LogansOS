@@ -2574,12 +2574,15 @@ fn grants_revoke_checks(scenario: TestScenario, observed: &ObservedTest) -> Resu
             "PERMISSION picker action=read path=/neofs/todo.txt",
             "PERMISSION answer=deny",
             "LOCK unlocked failures=0",
-            // NAL1: the lend, the hand revoke, and the held cap's `Done` as
-            // the revoke's (DONE_REVOKED, 0xFFFF_FFFD).
+            "LOCK boot test done",
+            // NAL1, listed as the boot ends: the lend, the hand revoke, the
+            // held cap's `Done` as the revoke's (DONE_REVOKED, 0xFFFF_FFFD),
+            // then the next request, asked and denied.
             "ACTIONLOG record kind=5 action=1 detail=0 path=/neofs/todo.txt",
             "ACTIONLOG record kind=8 action=1 detail=0 path=/neofs/todo.txt",
             "ACTIONLOG record kind=7 action=1 detail=4294967293 path=/neofs/todo.txt",
-            "LOCK boot test done",
+            "ACTIONLOG record kind=1 action=1 detail=0 path=/neofs/todo.txt",
+            "ACTIONLOG record kind=4 action=1 detail=0 path=/neofs/todo.txt",
         ],
         "the owner's revoke in the grants view must take the cap Arthur holds and the \
          standing grant, so the next request asks again",
