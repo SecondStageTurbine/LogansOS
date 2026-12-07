@@ -179,3 +179,60 @@ pub fn write_u16(ports: &mut impl ConfigPorts, offset: u8, value: u16) {
     ports.select(offset & 0xfc);
     ports.write16(offset & 0x2, value);
 }
+
+/// MSI Control: MSI Enable (bit 0).
+pub const MSI_ENABLE: u16 = 1 << 0;
+/// MSI-X Control: MSI-X Enable (bit 15) and Function Mask (bit 14).
+pub const MSIX_ENABLE: u16 = 1 << 15;
+pub const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+
+/// What silencing a function's MSI or MSI-X did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quiet {
+    /// The source was on before (MSI Enable set; MSI-X enabled).
+    pub was_on: bool,
+    /// Read back after: it can't signal (MSI Enable clear; MSI-X disabled or
+    /// function-masked).
+    pub quiet: bool,
+}
+
+/// Silence an MSI capability through its control word at `cap + 2` (in range
+/// whenever the capability was found with [`extent::HEADER_AND_CONTROL`]):
+/// clear MSI Enable if it is set, then read it back. Touches no other field.
+/// The one procedure for the power-off path and a refused setup.
+pub fn quiet_msi(
+    mut read16: impl FnMut(u8) -> u16,
+    mut write16: impl FnMut(u8, u16),
+    cap: u8,
+) -> Quiet {
+    let control = read16(cap + 2);
+    let was_on = control & MSI_ENABLE != 0;
+    if was_on {
+        write16(cap + 2, control & !MSI_ENABLE);
+    }
+    Quiet {
+        was_on,
+        quiet: read16(cap + 2) & MSI_ENABLE == 0,
+    }
+}
+
+/// Silence an MSI-X capability through its control word at `cap + 2`: set the
+/// Function Mask if MSI-X is enabled (as the power-off path always has), then
+/// read it back. A masked function holds its messages pending and signals
+/// none; MSI-X Enable is left as it was, and so is the table.
+pub fn quiet_msix(
+    mut read16: impl FnMut(u8) -> u16,
+    mut write16: impl FnMut(u8, u16),
+    cap: u8,
+) -> Quiet {
+    let control = read16(cap + 2);
+    let was_on = control & MSIX_ENABLE != 0;
+    if was_on {
+        write16(cap + 2, control | MSIX_FUNCTION_MASK);
+    }
+    let after = read16(cap + 2);
+    Quiet {
+        was_on,
+        quiet: after & MSIX_ENABLE == 0 || after & MSIX_FUNCTION_MASK != 0,
+    }
+}

@@ -798,9 +798,13 @@ pub fn configure_msi_fixed_vector(dev: Device, vector: u8) -> bool {
     };
     let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
     // Every field the setup below writes must lie inside configuration space.
+    // If they don't, the control word still does: silence the source first,
+    // so a firmware-enabled MSI can't keep signalling a vector we don't
+    // handle (relay 759 item 6).
     let span = cap_logic::msi_extent(control);
     if !cap_logic::fits(cap, span) {
-        log_out_of_range(dev, PCI_CAP_ID_MSI, cap, span);
+        let q = quiet_msi_at(dev.bus, dev.device, dev.function, cap);
+        log_refused_source(dev, PCI_CAP_ID_MSI, cap, span, q);
         return false;
     }
     let is_64_bit = control & (1 << 7) != 0;
@@ -848,9 +852,16 @@ pub fn msi_enabled(dev: Device) -> bool {
 }
 
 pub fn configure_msix_fixed_vector(dev: Device, vector: u8, table_entry: u16) -> bool {
-    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSIX, extent::MSIX_TABLE) else {
+    let Some(cap) = find_capability(dev, PCI_CAP_ID_MSIX, extent::HEADER_AND_CONTROL) else {
         return false;
     };
+    // The table dword at +4 must fit too; if it doesn't, the control word
+    // still does: mask the function before refusing it (relay 759 item 6).
+    if !cap_logic::fits(cap, extent::MSIX_TABLE) {
+        let q = quiet_msix_at(dev.bus, dev.device, dev.function, cap);
+        log_refused_source(dev, PCI_CAP_ID_MSIX, cap, extent::MSIX_TABLE, q);
+        return false;
+    }
     let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
     let table_size = ((control & 0x07ff) as u32) + 1;
     if table_entry as u32 >= table_size {
@@ -1084,6 +1095,41 @@ fn lookup_capability(dev: Device, cap_id: u8, extent: u8) -> Lookup {
     )
 }
 
+/// Clear MSI Enable through the control word (`cap_logic::quiet_msi`): the
+/// one procedure for the power-off path and a refused setup. Takes no lock.
+fn quiet_msi_at(bus: u8, device: u8, function: u8, cap: u8) -> cap_logic::Quiet {
+    cap_logic::quiet_msi(
+        |o| config_read_u16(bus, device, function, o),
+        |o, v| config_write_u16(bus, device, function, o, v),
+        cap,
+    )
+}
+
+/// Set the MSI-X Function Mask (`cap_logic::quiet_msix`): the one procedure
+/// for the power-off path and a refused setup. Takes no lock.
+fn quiet_msix_at(bus: u8, device: u8, function: u8, cap: u8) -> cap_logic::Quiet {
+    cap_logic::quiet_msix(
+        |o| config_read_u16(bus, device, function, o),
+        |o, v| config_write_u16(bus, device, function, o, v),
+        cap,
+    )
+}
+
+/// A refused MSI or MSI-X capability, and whether it was silenced.
+fn log_refused_source(dev: Device, cap_id: u8, ptr: u8, extent: u8, q: cap_logic::Quiet) {
+    crate::serial_println!(
+        "[ kernel ] pci: {:02x}:{:02x}.{} capability {:#04x} at {:#04x} needs {} bytes past the end of config space; treated as absent; was_on={} silenced={}",
+        dev.bus,
+        dev.device,
+        dev.function,
+        cap_id,
+        ptr,
+        extent,
+        u8::from(q.was_on),
+        if q.quiet { "yes" } else { "NO" }
+    );
+}
+
 fn log_out_of_range(dev: Device, cap_id: u8, ptr: u8, extent: u8) {
     crate::serial_println!(
         "[ kernel ] pci: {:02x}:{:02x}.{} capability {:#04x} at {:#04x} needs {} bytes past the end of config space; treated as absent",
@@ -1241,9 +1287,6 @@ pub struct StopMask {
 /// nothing, takes no lock.
 #[cfg(feature = "power-stop-cpus")]
 pub fn mask_interrupts_for_stop() -> StopMask {
-    const MSI_ENABLE: u16 = 1 << 0;
-    const MSIX_ENABLE: u16 = 1 << 15;
-    const MSIX_FUNCTION_MASK: u16 = 1 << 14;
     const COMMAND_INTX_DISABLE: u16 = 1 << 10;
     let mut out = StopMask::default();
     for bus in 0..=u8::MAX {
@@ -1267,34 +1310,17 @@ pub fn mask_interrupts_for_stop() -> StopMask {
                 // No logging here (no lock may be taken); a capability that
                 // doesn't fit is left alone, as if absent.
                 let msi = lookup_capability(dev, PCI_CAP_ID_MSI, extent::HEADER_AND_CONTROL).ptr();
-                if let Some(cap) = msi {
-                    let control = config_read_u16(bus, device, function, cap + 2);
-                    if control & MSI_ENABLE != 0 {
-                        config_write_u16(bus, device, function, cap + 2, control & !MSI_ENABLE);
-                        out.msi_disabled += 1;
-                    }
-                }
+                let msi_on = msi.is_some_and(|cap| {
+                    let q = quiet_msi_at(bus, device, function, cap);
+                    out.msi_disabled += u32::from(q.was_on);
+                    !q.quiet
+                });
                 let msix =
                     lookup_capability(dev, PCI_CAP_ID_MSIX, extent::HEADER_AND_CONTROL).ptr();
-                if let Some(cap) = msix {
-                    let control = config_read_u16(bus, device, function, cap + 2);
-                    if control & MSIX_ENABLE != 0 {
-                        config_write_u16(
-                            bus,
-                            device,
-                            function,
-                            cap + 2,
-                            control | MSIX_FUNCTION_MASK,
-                        );
-                        out.msix_masked += 1;
-                    }
-                }
-                let msi_on = msi.is_some_and(|cap| {
-                    config_read_u16(bus, device, function, cap + 2) & MSI_ENABLE != 0
-                });
                 let msix_open = msix.is_some_and(|cap| {
-                    let c = config_read_u16(bus, device, function, cap + 2);
-                    c & MSIX_ENABLE != 0 && c & MSIX_FUNCTION_MASK == 0
+                    let q = quiet_msix_at(bus, device, function, cap);
+                    out.msix_masked += u32::from(q.was_on);
+                    !q.quiet
                 });
                 if msi_on || msix_open {
                     out.left_on += 1;
