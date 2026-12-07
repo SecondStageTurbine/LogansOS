@@ -37,7 +37,7 @@ scrub, fail closed, 80E3 photo is the verdict); L stall diagnosis; M the #184–
 boot order, USB quiesce), stacked on Seat K's DMAR converge replayed onto main (K's `3d31e7d35` = `8d1aaffe9`
 there). R's late-re-point refusal is test-relaxed when a scenario doesn't arm it: an explicit review item.
 
-**Relays:** next number is **699**. Outstanding: 697 (FB present fixes, Chad), 698 (G0 Xe3 THINK, Dexter). With the seat for fixes: 688 (#115, Seat Q),
+**Relays:** next number is **699**. Outstanding: none (01:10 UTC 12-07). With the seat for fixes: 688 (#115, Seat Q),
 689 + 690 (x87 scrub, Seat K), 692 (FB present, Seat L).
 
 **Landing queue 00:50 UTC 12-07, in order (each chained in the PM's scratchpad):** #197 (run 47722780188), #166, #158
