@@ -85,6 +85,8 @@ pub const WHENEVER_HEAD: &str = "WHENEVER";
 pub const LENT_EMPTY: &str = "Nothing lent now.";
 pub const WHENEVER_EMPTY: &str = "No standing grants.";
 pub const CUT: &str = "cut";
+/// A failed revoke's second line (Seat L, A0b-2 §2).
+pub const NOT_TAKEN_BACK: &str = "Couldn't be taken back. Try again.";
 pub const HINTS: &str = "Delete revoke    \u{2191}\u{2193} choose    Esc close";
 
 /// The vault's state, as the WM reports it (Seat L's addition 4). Only the
@@ -194,6 +196,10 @@ pub struct Row<'a> {
     pub context: &'a str,
     /// Revoked, and the WM has Seat L's result: the row reads `cut`.
     pub cut: bool,
+    /// A revoke of it failed (Seat L's `RevokeResult::Failed`: the record
+    /// couldn't be rewritten, so the grant may still stand). The row stays,
+    /// its second line saying so ([`NOT_TAKEN_BACK`]).
+    pub failed: bool,
 }
 
 impl<'a> Row<'a> {
@@ -210,6 +216,7 @@ impl<'a> Row<'a> {
             scope: Scope::from_view(entry.scope)?,
             context,
             cut: entry.outcome == outcome::GRANT_REVOKED,
+            failed: false,
         })
     }
 
@@ -781,7 +788,13 @@ pub fn lines(view: &View<'_>, g: &Geometry) -> Vec<Line> {
                     LABEL_PRIMARY
                 };
                 text(ROW_PX, &row.chip(), row_x, r.y + 24, color);
-                text(SMALL_PX, row.context, row_x, r.y + 44, LABEL_SECONDARY);
+                // A failed revoke says so in the second line's place, in the
+                // primary colour: the grant may still stand.
+                if row.failed {
+                    text(SMALL_PX, NOT_TAKEN_BACK, row_x, r.y + 44, LABEL_PRIMARY);
+                } else {
+                    text(SMALL_PX, row.context, row_x, r.y + 44, LABEL_SECONDARY);
+                }
                 if row.cut {
                     text(
                         ROW_PX,
