@@ -165,8 +165,12 @@ enum Evidence {
     Smoke,
     /// This many of the eight QEMU shards.
     Shards(usize),
-    /// This many of the four shards the suite had before 2026-12-05.
+    /// This many of the four shards the suite had, in a run created before
+    /// the 8-shard suite reached `main`.
     OldShards(usize),
+    /// All four of those shards, in a run created at this time (`""`: the
+    /// time can't be read).
+    OldShardsAt(&'static str),
 }
 
 /// A fixture batch for `batch-plan.sh`: an `origin` with `main` and one
@@ -229,9 +233,18 @@ impl PlanFixture {
                         jobs.push_str(&format!("QEMU Integration Tests (shard {shard}/8)\n"));
                     }
                 }
-                Evidence::OldShards(n) => {
-                    for shard in 1..=*n {
+                Evidence::OldShards(_) | Evidence::OldShardsAt(_) => {
+                    let (n, created) = match evidence {
+                        Evidence::OldShards(n) => (*n, "2026-12-05T21:00:00Z"),
+                        Evidence::OldShardsAt(at) => (4, *at),
+                        _ => unreachable!(),
+                    };
+                    for shard in 1..=n {
                         jobs.push_str(&format!("QEMU Integration Tests (shard {shard}/4)\n"));
+                    }
+                    if !created.is_empty() {
+                        fs::write(fixtures.join(format!("run-{run}")), format!("{created}\n"))
+                            .unwrap();
                     }
                 }
             }
@@ -491,6 +504,8 @@ fn a_batch_of_five_fails_the_plan() {
 /// eight shards green on its head (a smoke job, or seven shards, is not
 /// enough), and a `quick` member needs the smoke job. A run from before the
 /// suite went to eight shards counts with all four of its shards, not three.
+/// A four-shard run created once the 8-shard suite was on `main` does not
+/// count (Janus, relay 659, item 3), nor does one whose time can't be read.
 #[cfg(unix)]
 #[test]
 fn a_shared_batch_keeps_each_members_evidence_rule() {
@@ -504,6 +519,24 @@ fn a_shared_batch_keeps_each_members_evidence_rule() {
             (Some("quick"), Evidence::Smoke),
             (Some("full-shared"), Evidence::OldShards(4)),
             (Some("full-shared"), Evidence::OldShards(3)),
+            (
+                Some("full-shared"),
+                Evidence::OldShardsAt("2026-12-06T03:14:08Z"),
+            ),
+            (
+                Some("full-shared"),
+                Evidence::OldShardsAt("2026-12-06T03:14:09Z"),
+            ),
+            (
+                Some("full-shared"),
+                Evidence::OldShardsAt("2026-12-07T00:00:00Z"),
+            ),
+            (Some("full-shared"), Evidence::OldShardsAt("")),
+            (Some("full-shared"), Evidence::OldShardsAt("2026-12-05")),
+            (
+                Some("full-alone"),
+                Evidence::OldShardsAt("2026-12-06T12:00:00Z"),
+            ),
         ],
     );
     for (batch, pr, tier) in [
@@ -511,6 +544,11 @@ fn a_shared_batch_keeps_each_members_evidence_rule() {
         ("3 1", 3, "full-shared"),
         ("1 4", 4, "quick"),
         ("1 7", 7, "full-shared"),
+        ("1 9", 9, "full-shared"),
+        ("1 10", 10, "full-shared"),
+        ("1 11", 11, "full-shared"),
+        ("1 12", 12, "full-shared"),
+        ("13", 13, "full-alone"),
     ] {
         let (ok, out) = f.plan(batch, None);
         assert!(!ok, "batch `{batch}` must fail: {out}");
@@ -522,6 +560,8 @@ fn a_shared_batch_keeps_each_members_evidence_rule() {
     let (ok, out) = f.plan("5 1", None);
     assert!(ok, "{out}");
     let (ok, out) = f.plan("6 1", None);
+    assert!(ok, "{out}");
+    let (ok, out) = f.plan("8 1", None);
     assert!(ok, "{out}");
 }
 

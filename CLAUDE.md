@@ -698,7 +698,8 @@ of the 4 took 70 to 120 minutes, and nothing else in a run takes 10.
   measured), so a scenario-only PR is still `quick`. `cargo xtask shard-coverage 8`, in the host job, proves every
   scenario is in exactly one shard; a host test holds the workflow, the batch plan and the report to the one number.
 - Same scenarios, same assertions.
-- A run from before the change counts as evidence with its complete set of 4 shards; never a mix of the two.
+- A run created before the change reached `main` (2026-12-06 03:14:09 UTC, `RESHARD_AT` in `scripts/batch-plan.sh`) counts as
+  evidence with its complete set of 4 shards; a 4-shard run created later does not, and never a mix of the two.
 
 **Merge bar.** It replaces "the gate green on the exact SHA" in the merge bar above. The batch run's `batch-report` must say "Merge
 evidence: yes" for the batch tree. The merge report names:

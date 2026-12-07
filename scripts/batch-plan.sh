@@ -14,8 +14,10 @@
 #      succeeded (quick), or whose eight `QEMU Integration Tests (shard i/8)`
 #      jobs all succeeded (full-shared and full-alone: its own run was the full
 #      tier). A run
-#      from before the suite went from 4 shards to 8 (2026-12-05) counts with
-#      its complete set of four `(shard i/4)` jobs: it ran the same scenarios.
+#      created before the suite went from 4 shards to 8 on `main` (RESHARD_AT
+#      below) counts with its complete set of four `(shard i/4)` jobs: it ran
+#      the same scenarios. A four-shard run created at or after that time, or
+#      one whose creation time can't be read, does not count.
 #      Never a mix, and never part of either set. Skipped,
 #      neutral, cancelled or missing are not green. A smoke run never stands in
 #      for a full-tier PR (Dexter #47 item 2.1).
@@ -157,6 +159,10 @@ tier_of() {
   echo "$tier"
 }
 
+# When the 8-shard suite reached `main` (#182, c74f24446: its push run was
+# created at this time). A PR run created from then on runs 8 shards.
+RESHARD_AT="2026-12-06T03:14:09Z"
+
 members=()
 heads=()
 tiers=()
@@ -189,7 +195,8 @@ for i in "${!prs[@]}"; do
     what="a passing 'QEMU smoke (quick tier)' job"
   else
     # All 8 shards of today's suite, or all 4 of the suite as it was sharded
-    # before 2026-12-05 (drop the second set once no open PR has such a run).
+    # in a run created before RESHARD_AT (drop the second set once no open PR
+    # has such a run).
     want='QEMU Integration Tests [(]shard [1-8]/8[)]'
     need=8
     want_old='QEMU Integration Tests [(]shard [1-4]/4[)]'
@@ -201,10 +208,21 @@ for i in "${!prs[@]}"; do
       --jq '.workflow_runs[] | select(.name == "CI" and .status == "completed" and .conclusion == "success") | .id'); do
     passed="$(gh api --paginate "repos/${REPO}/actions/runs/${run}/jobs?per_page=100" \
       --jq '.jobs[] | select(.conclusion == "success") | .name')"
-    if [[ "$(count_jobs "$want" <<<"$passed")" -eq "$need" ]] ||
-       { [[ -n "$want_old" ]] && [[ "$(count_jobs "$want_old" <<<"$passed")" -eq "$need_old" ]]; }; then
+    if [[ "$(count_jobs "$want" <<<"$passed")" -eq "$need" ]]; then
       green_run="$run"
       break
+    fi
+    if [[ -n "$want_old" ]] && [[ "$(count_jobs "$want_old" <<<"$passed")" -eq "$need_old" ]]; then
+      # The old set counts only for a run created before the reshard. The
+      # time is GitHub's, in UTC (`2026-12-06T03:14:09Z`), so the strings
+      # compare as times; anything else is not a time we can read.
+      created="$(gh api "repos/${REPO}/actions/runs/${run}" --jq .created_at 2>/dev/null || true)"
+      if grep -qx '[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z' <<<"$created" \
+         && [[ "$created" < "$RESHARD_AT" ]]; then
+        green_run="$run"
+        break
+      fi
+      echo "batch-plan: run ${run} has the four-shard set but was not created before ${RESHARD_AT} (created: ${created:-unreadable}); not counted" >&2
     fi
   done
   if [[ -z "$green_run" ]]; then
