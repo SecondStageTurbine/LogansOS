@@ -96,6 +96,8 @@ mod ot83_tests;
 #[cfg(test)]
 mod product_features_tests;
 #[cfg(test)]
+mod relay_queue_lint_tests;
+#[cfg(test)]
 mod s2_check7_tests;
 #[cfg(test)]
 mod s3_teardown_tests;
