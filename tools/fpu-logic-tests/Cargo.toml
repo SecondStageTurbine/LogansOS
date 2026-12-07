@@ -4,3 +4,9 @@ name = "fpu-logic-tests"
 version = "0.0.1"
 edition = "2024"
 license = "MPL-2.0"
+
+[features]
+# Declared (never enabled here) so the `fpu-pointer-scrub` gate in the
+# path-`mod`'d `fpu_logic.rs` is a known cfg under check-cfg. The host tests
+# exercise the decision logic directly.
+fpu-pointer-scrub = []

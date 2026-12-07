@@ -175,6 +175,8 @@ product = [
     # The cache finds a block through an index, not a scan.
     "neofs-cache-index",
     "boot-eth0",
+    # OT-123: no x87 pointer leak between threads on AMD parts.
+    "fpu-pointer-scrub",
 ]
 # Desktop stage S1: a production (non-neo-test) session boot. neo-init stays
 # resident as the trusted userland compositor/WM owner instead of halting after
@@ -387,6 +389,12 @@ ot16-graph-walker = []
 # XSAVE(x87|SSE|AVX). Required by default OT-40 preemptible inference; still
 # disabled when that feature is disabled via the kill-switch/no-default path.
 xsave-fpu = []
+# OT-123: on AMD parts without XSaveErPtr (CPUID 8000_0008h EBX bit 2), a
+# restore leaves the previous thread's x87 FIP/FDP/FOP live, so they leak to
+# the next thread. The boot CPU tests the leak and FNINIT, and the restore shim
+# overwrites the pointers first (FNINIT, or Linux's dummy load). OFF => the
+# restore shim and boot are bit-for-bit as before (the kill-switch).
+fpu-pointer-scrub = ["xsave-fpu"]
 # Phase 7.5 BUILD-V: Intel VT-d / IOMMU (the I-14(c2) hardware DMA fence). When
 # OFF (the default), the ACPI/DMAR parse and the `iommu` driver are not compiled
 # at all — the kernel is bit-for-bit pre-VT-d (the Rule-1 kill-switch, ISC-6).

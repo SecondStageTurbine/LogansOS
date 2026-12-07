@@ -217,6 +217,25 @@ pub unsafe fn enable_sse() -> bool {
     // `xsave-fpu`, every kernel thread) runs on whatever is live here. With
     // `xsave-fpu`, new threads' images are constructed by
     // `FpuState::new_initial` instead (CP-45).
+    //
+    // The x87 pointer scrub (AMD without XSaveErPtr): the boot CPU tests the
+    // leak and FNINIT here, before any thread is switched, and publishes the
+    // scrub the restore shim runs. Its self-test leaves the x87 unit reset,
+    // so it goes before the control words are loaded.
+    #[cfg(feature = "fpu-pointer-scrub")]
+    if let Some(r) = fpu::decide_pointer_scrub() {
+        crate::serial_println!(
+            "[ kernel ] cpu: x87 pointers leak_expected={} leak_seen={} fninit_clears={} scrub={}",
+            u8::from(r.expected),
+            u8::from(r.observed),
+            u8::from(r.fninit_clears),
+            match r.scrub {
+                fpu_logic::Scrub::None => "none",
+                fpu_logic::Scrub::Fninit => "fninit",
+                fpu_logic::Scrub::Fild => "fild",
+            }
+        );
+    }
     load_kernel_fp_control();
 
     if cr4 & CR4_SMAP != 0 {

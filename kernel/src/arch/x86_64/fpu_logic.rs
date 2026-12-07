@@ -125,15 +125,18 @@ pub fn ap_verdict(policy: Policy, ap: ApXsave) -> ApVerdict {
 // read for the principle only.
 
 /// "AuthenticAMD", as CPUID leaf 0 returns it in (EBX, EDX, ECX).
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub const VENDOR_AMD: (u32, u32, u32) = (0x6874_7541, 0x6974_6e65, 0x444d_4163);
 
 /// CPUID 8000_0008h EBX bit 2, XSaveErPtr: the CPU always saves and restores
 /// the x87 error pointers.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub const XSAVEERPTR: u32 = 1 << 2;
 
 /// Whether CPUID says this CPU leaks the x87 error pointers across a restore:
 /// an AMD part whose 8000_0008h EBX lacks XSaveErPtr (or that has no such
 /// leaf).
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub fn pointer_leak_expected(
     vendor: (u32, u32, u32),
     max_ext_leaf: u32,
@@ -144,6 +147,7 @@ pub fn pointer_leak_expected(
 
 /// What the context switch does to the x87 error pointers before it restores
 /// the incoming thread's image.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum Scrub {
     /// Nothing: the restore replaces them.
@@ -159,6 +163,7 @@ pub enum Scrub {
 /// The scrub for this CPU. It scrubs when CPUID predicts the leak or the boot
 /// self-test saw it; it prefers FNINIT when the self-test saw FNINIT clear the
 /// pointers, and otherwise falls back to Linux's dummy load.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub fn choose_scrub(expected: bool, observed: bool, fninit_clears: bool) -> Scrub {
     match (expected || observed, fninit_clears) {
         (false, _) => Scrub::None,
@@ -168,6 +173,7 @@ pub fn choose_scrub(expected: bool, observed: bool, fninit_clears: bool) -> Scru
 }
 
 /// The byte [`Scrub`] is published as, for the restore shim.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub const fn scrub_code(s: Scrub) -> u8 {
     match s {
         Scrub::None => 0,
@@ -178,11 +184,13 @@ pub const fn scrub_code(s: Scrub) -> u8 {
 
 /// The size of FNSTENV's image in 32-bit protected-mode format, the one it
 /// stores at the default operand size in 64-bit mode.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub const FNSTENV_LEN: usize = 28;
 
 /// The low 32 bits of (FIP, FDP) from an FNSTENV image: the FPU instruction
 /// pointer offset at byte 12 and the data pointer offset at byte 20, both
 /// little-endian dwords.
+#[cfg_attr(not(feature = "fpu-pointer-scrub"), allow(dead_code))]
 pub fn env_pointers(env: &[u8; FNSTENV_LEN]) -> (u32, u32) {
     let dword = |at: usize| u32::from_le_bytes([env[at], env[at + 1], env[at + 2], env[at + 3]]);
     (dword(12), dword(20))
