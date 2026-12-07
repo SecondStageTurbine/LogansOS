@@ -21,21 +21,44 @@ pub fn row_copy_px(width: usize, dst_x: usize, src_len: usize) -> usize {
 }
 
 /// The framebuffer's geometry: what a row copy is clipped to and addressed by.
+/// Only [`Geometry::new`] makes one, and it checks the geometry fits its buffer,
+/// so [`span`] can't name a byte past it (Chad 697).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
-    pub width: usize,
-    pub height: usize,
+    width: usize,
+    height: usize,
     /// Bytes from one row's start to the next's. At least `width * 4`, and
     /// often more (the Lenovo 80E3's 1366-pixel rows are 5632 bytes apart,
     /// not 5464).
-    pub pitch_bytes: usize,
+    pitch_bytes: usize,
+    /// The framebuffer's length in bytes, at least `height * pitch_bytes`.
+    len: usize,
+}
+
+impl Geometry {
+    /// A framebuffer of `width` x `height` pixels, rows `pitch_bytes` apart,
+    /// over `len` bytes. `None` unless every row's pixels fit inside its pitch
+    /// (`pitch_bytes >= width * 4`) and every row fits the buffer
+    /// (`height * pitch_bytes <= len`), with no product overflowing.
+    pub fn new(width: usize, height: usize, pitch_bytes: usize, len: usize) -> Option<Self> {
+        if pitch_bytes < width.checked_mul(4)? || height.checked_mul(pitch_bytes)? > len {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            pitch_bytes,
+            len,
+        })
+    }
 }
 
 /// Where a row copy of `src_len` bytes to pixel (`dst_x`, `dst_y`) lands:
 /// its byte offset from the framebuffer's base, and the whole pixels it
 /// writes. `None` when nothing is written (the pixel is off the screen, or
-/// the source holds no whole pixel). The kernel copies exactly this span, so
-/// the host KAT covers its addressing, not only its clipping.
+/// the source holds no whole pixel), or when the copy wouldn't end inside
+/// the buffer. The kernel copies exactly this span, so the host KAT covers
+/// its addressing, not only its clipping. All arithmetic is checked.
 pub fn span(
     geometry: Geometry,
     dst_x: usize,
@@ -49,11 +72,18 @@ pub fn span(
     if px == 0 {
         return None;
     }
-    Some((dst_y * geometry.pitch_bytes + dst_x * 4, px))
+    let at = dst_y
+        .checked_mul(geometry.pitch_bytes)?
+        .checked_add(dst_x.checked_mul(4)?)?;
+    let end = at.checked_add(px.checked_mul(4)?)?;
+    if end > geometry.len {
+        return None;
+    }
+    Some((at, px))
 }
 
-/// The row copy over a whole framebuffer's bytes (`fb`, at least
-/// `height * pitch_bytes` long): the host model of `PresentTarget::copy_row_px`,
+/// The row copy over a whole framebuffer's bytes (`fb`, at least the
+/// geometry's length): the host model of `PresentTarget::copy_row_px`,
 /// through the same [`span`]. Returns the pixels written.
 pub fn copy_row(
     fb: &mut [u8],

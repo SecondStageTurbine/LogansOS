@@ -46,17 +46,15 @@ mod present_row_tests {
     /// The Lenovo 80E3's panel: 1366 pixels wide, rows 1408 pixels (5632
     /// bytes) apart (Linux: `efifb: mode is 1366x768x32, linelength=5632`).
     /// Fewer rows than the panel's 768, for the test's size.
-    const PANEL: Geometry = Geometry {
-        width: 1366,
-        height: 6,
-        pitch_bytes: 5632,
-    };
+    fn panel() -> Geometry {
+        Geometry::new(1366, 6, 5632, 6 * 5632).unwrap()
+    }
 
     /// The old loop, as `PresentTarget::copy_row_px` had it, over a whole
     /// framebuffer's bytes: bounds checked, then each pixel rebuilt from its
     /// little-endian bytes and stored as a little-endian `u32` at
     /// `dst_y * pitch + (dst_x + i) * 4`.
-    fn old_copy(fb: &mut [u8], g: Geometry, dst_x: usize, dst_y: usize, src: &[u8]) {
+    fn old_copy(fb: &mut [u8], g: Shape, dst_x: usize, dst_y: usize, src: &[u8]) {
         if dst_y >= g.height || dst_x >= g.width {
             return;
         }
@@ -69,9 +67,36 @@ mod present_row_tests {
         }
     }
 
+    /// A framebuffer's shape, for the old loop and the buffers (`Geometry`'s
+    /// fields are private: only `Geometry::new` makes one).
+    #[derive(Clone, Copy)]
+    struct Shape {
+        width: usize,
+        height: usize,
+        pitch_bytes: usize,
+    }
+
+    impl Shape {
+        fn geometry(self) -> Geometry {
+            Geometry::new(
+                self.width,
+                self.height,
+                self.pitch_bytes,
+                self.height * self.pitch_bytes,
+            )
+            .unwrap()
+        }
+    }
+
+    const PANEL_SHAPE: Shape = Shape {
+        width: 1366,
+        height: 6,
+        pitch_bytes: 5632,
+    };
+
     /// A framebuffer of `g`'s shape whose bytes count up from `seed`, padding
     /// included.
-    fn fb_of(g: Geometry, seed: u8) -> Vec<u8> {
+    fn fb_of(g: Shape, seed: u8) -> Vec<u8> {
         (0..g.height * g.pitch_bytes)
             .map(|i| seed.wrapping_add((i % 251) as u8))
             .collect()
@@ -80,20 +105,20 @@ mod present_row_tests {
     #[test]
     fn a_hand_laid_span_on_the_panel() {
         // Row 2, pixel 3: 2 * 5632 + 3 * 4 = 11276, two whole pixels.
-        assert_eq!(span(PANEL, 3, 2, 8), Some((11_276, 2)));
+        assert_eq!(span(panel(), 3, 2, 8), Some((11_276, 2)));
         // The row's first pixel is at 2 * 5632, never 2 * 1366 * 4 = 10928
         // (width for pitch) nor 1 * 5632 or 3 * 5632 (a row off).
-        assert_eq!(span(PANEL, 0, 2, 4), Some((11_264, 1)));
+        assert_eq!(span(panel(), 0, 2, 4), Some((11_264, 1)));
         // The last pixel of the last row.
-        assert_eq!(span(PANEL, 1365, 5, 4), Some((5 * 5632 + 1365 * 4, 1)));
+        assert_eq!(span(panel(), 1365, 5, 4), Some((5 * 5632 + 1365 * 4, 1)));
     }
 
     #[test]
     fn the_bytes_land_on_the_right_row_and_nowhere_else() {
         let src = [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD];
-        let before = fb_of(PANEL, 0x40);
+        let before = fb_of(PANEL_SHAPE, 0x40);
         let mut fb = before.clone();
-        assert_eq!(copy_row(&mut fb, PANEL, 3, 2, &src), 2);
+        assert_eq!(copy_row(&mut fb, panel(), 3, 2, &src), 2);
         let at = 2 * 5632 + 3 * 4;
         assert_eq!(&fb[at..at + 8], &src);
         // Every other byte is unchanged: the row above and below, this row's
@@ -116,22 +141,67 @@ mod present_row_tests {
         assert_eq!(row_copy_px(4, 1, 3), 0);
         assert_eq!(row_copy_px(1920, 0, 1920 * 4), 1920);
         // Off the screen below, and nothing whole to write.
-        assert_eq!(span(PANEL, 0, 6, 16), None);
-        assert_eq!(span(PANEL, 0, 0, 3), None);
-        assert_eq!(span(PANEL, 1366, 0, 16), None);
+        assert_eq!(span(panel(), 0, 6, 16), None);
+        assert_eq!(span(panel(), 0, 0, 3), None);
+        assert_eq!(span(panel(), 1366, 0, 16), None);
+    }
+
+    /// Chad 697: a geometry that doesn't fit its buffer is refused, and no
+    /// span can end past the buffer or overflow.
+    #[test]
+    fn a_geometry_that_does_not_fit_is_refused() {
+        // Chad's example: a pitch near usize::MAX. Two rows overflow the
+        // product, so the geometry is refused; one row doesn't fit 4 bytes.
+        assert_eq!(Geometry::new(1, 2, usize::MAX - 1, usize::MAX), None);
+        assert_eq!(Geometry::new(1, 1, usize::MAX - 1, 4), None);
+        // A pitch smaller than the row's pixels (width * 4 = 5464 > 5460).
+        assert_eq!(Geometry::new(1366, 6, 5460, 6 * 5632), None);
+        // A width whose row overflows.
+        assert_eq!(
+            Geometry::new(usize::MAX / 2, 1, usize::MAX, usize::MAX),
+            None
+        );
+        // A buffer one byte short of its last row.
+        assert_eq!(Geometry::new(1366, 6, 5632, 6 * 5632 - 1), None);
+        // Exactly fitting is fine: a pitch equal to width * 4, and a buffer
+        // of exactly height * pitch.
+        assert!(Geometry::new(1366, 6, 5464, 6 * 5464).is_some());
+        assert!(Geometry::new(1366, 6, 5632, 6 * 5632).is_some());
+    }
+
+    /// Every span the panel geometry gives ends inside its buffer, the last
+    /// row's last pixel included.
+    #[test]
+    fn no_span_ends_past_the_buffer() {
+        let g = panel();
+        let len = 6 * 5632;
+        for dst_y in 0..8 {
+            for dst_x in [0, 1, 1365, 1366, 5000] {
+                for src_len in [4, 8, 1366 * 4, 5632, usize::MAX] {
+                    if let Some((at, px)) = span(g, dst_x, dst_y, src_len) {
+                        assert!(at + px * 4 <= len, "dst ({dst_x}, {dst_y}) len {src_len}");
+                    }
+                }
+            }
+        }
+        // The very last pixel, and a source far longer than the row.
+        assert_eq!(
+            span(g, 1365, 5, usize::MAX),
+            Some((len - 5632 + 1365 * 4, 1))
+        );
     }
 
     #[test]
     fn every_row_offset_and_length_matches_the_old_loop() {
         // The panel's pitch, a pitch equal to width * 4, and a small odd one.
         let shapes = [
-            PANEL,
-            Geometry {
+            PANEL_SHAPE,
+            Shape {
                 width: 7,
                 height: 4,
                 pitch_bytes: 28,
             },
-            Geometry {
+            Shape {
                 width: 5,
                 height: 3,
                 pitch_bytes: 36,
@@ -146,7 +216,7 @@ mod present_row_tests {
                         let mut old = fb_of(g, 0x90);
                         let mut new = old.clone();
                         old_copy(&mut old, g, dst_x, dst_y, &src);
-                        copy_row(&mut new, g, dst_x, dst_y, &src);
+                        copy_row(&mut new, g.geometry(), dst_x, dst_y, &src);
                         assert!(
                             old == new,
                             "pitch {} dst_x {dst_x} dst_y {dst_y} src_len {src_len}",
