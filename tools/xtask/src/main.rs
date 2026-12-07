@@ -24871,6 +24871,8 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 // still window-relative.
                 "DESKTOP pointer move from=674,337 to=554,397 client_at=562,431 blur_regions_total=6 residue_pixels=0",
                 "DESKTOP pointer forward client=arthur phase=down local=278,31",
+                // The grab that is dragged off the window's left edge.
+                "DESKTOP pointer forward client=arthur phase=down local=278,31",
                 "DESKTOP home hold client=arthur",
             ],
             WHY,
@@ -28134,9 +28136,11 @@ fn require_serial_sequence(
 /// The WM's forwarded presses and the client's received presses, tied by
 /// content rather than by serial position (the two are printed by different
 /// processes): the nth `DESKTOP pointer forward client=arthur phase=down
-/// local=X` is the nth `DESKTOP arthur pointer buttons=1 phase=1 local=X`.
-/// The client may see presses after the last forward (a title-band grab is
-/// forwarded as a drag, not a down), never fewer than were forwarded.
+/// local=X` is the nth `DESKTOP arthur pointer buttons=1 phase=1 local=X`,
+/// and there are exactly as many presses as forwards (every press the client
+/// gets is forwarded, the drag's grab included; a title-band press is the
+/// WM's and reaches neither list). A press lost, duplicated, moved or
+/// reordered fails.
 fn forwards_paired(serial: &str) -> Result<(), String> {
     fn locals<'a>(serial: &'a str, prefix: &str) -> Vec<&'a str> {
         serial
@@ -28153,7 +28157,7 @@ fn forwards_paired(serial: &str) -> Result<(), String> {
     if forwards.is_empty() {
         return Err("the WM forwarded no press".into());
     }
-    if presses.len() < forwards.len() {
+    if presses.len() != forwards.len() {
         return Err(format!(
             "the WM forwarded {} presses ({forwards:?}) and the client received {} ({presses:?})",
             forwards.len(),
@@ -35632,7 +35636,7 @@ mod forwards_paired_tests {
 
     #[test]
     fn the_wm_line_first_pairs() {
-        let serial = [FWD_A, PRESS_A, FWD_B, PRESS_B, PRESS_B].join("\n");
+        let serial = [FWD_A, PRESS_A, FWD_B, PRESS_B, FWD_B, PRESS_B].join("\n");
         assert_eq!(forwards_paired(&serial), Ok(()));
     }
 
@@ -35640,7 +35644,7 @@ mod forwards_paired_tests {
     /// client's line reached the serial before the WM's.
     #[test]
     fn the_client_line_first_pairs() {
-        let serial = [PRESS_A, FWD_A, PRESS_B, FWD_B, PRESS_B].join("\n");
+        let serial = [PRESS_A, FWD_A, PRESS_B, FWD_B, PRESS_B, FWD_B].join("\n");
         assert_eq!(forwards_paired(&serial), Ok(()));
     }
 
@@ -35662,6 +35666,13 @@ mod forwards_paired_tests {
     fn a_forward_the_client_never_got_fails() {
         let serial = [FWD_A, PRESS_A, FWD_B].join("\n");
         assert!(forwards_paired(&serial).unwrap_err().contains("received 1"));
+    }
+
+    /// Jarvis 718: a press delivered twice must fail.
+    #[test]
+    fn a_duplicated_press_fails() {
+        let serial = [FWD_A, FWD_B, PRESS_A, PRESS_B, PRESS_B, PRESS_B].join("\n");
+        assert!(forwards_paired(&serial).unwrap_err().contains("received 4"));
     }
 
     #[test]
