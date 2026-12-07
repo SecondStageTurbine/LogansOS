@@ -74,7 +74,8 @@ fn a_clean_queue_has_no_findings() {
          RELAY 4 | dexter | DeepSeek | high | {D} | **RETURNED 2026-12-06**: PASS, all four.\n\
          RELAY 7 | chad | GPT | high | {D} | check the lint reports a RETURNED note with no file; RETURN `Plans/RETURN-7.md`\n\
          RELAY 8 | chad | GPT | high | {D} | Section 8; RETURN `Plans/RETURN-2.md` **RETURNED:** PASS\n\
-         RELAY 9 | chad | GPT | high | {D} | Section 9; RETURN `Plans/RETURN-2.md` RETURNED 2026-12-03**: PASS\n\
+         RELAY 9 | chad | GPT | high | {D} | Section 9; RETURN `Plans/RETURN-2.md` **RETURNED 2026-12-03**: PASS\n\
+         RELAY 704 | chad | GPT | high | {D} | relay 804, the text of its line: (2) a RETURNED note is now `**RETURNED` or `RETURNED <yyyy-mm-dd>`, not the bare word; RETURN `Plans/RETURN-704.md` on `codex/x`\n\
          NOTE 5 | prometheus | local | **RETURNED 2026-12-05:** banked | {D} | research\n\
          WITHDRAWN 2026-12-04 (never ran) RELAY 6 | prometheus | Qwen | - | {D} | Section 6\n\
          NOTE 6 | prometheus | local | {D} | a note about relay 6 is not a second relay 6\n\
