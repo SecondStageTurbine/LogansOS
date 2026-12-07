@@ -19,6 +19,8 @@ members = [
     "userland/fetch-proto",
     "userland/nmc1-client",
     "userland/settings-core",
+    # OT-128 T0a: the model tier rule (B-12); no I/O, nothing calls it yet.
+    "userland/tier-core",
     "userland/i18n-core",
     "userland/files-core",
     "userland/neo-files",
