@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "stalled-kill-logic-tests"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+
+# OT-101 F3: host tests for kernel/src/sched/stalled_kill_logic.rs, the
+# decisions of the stalled-kill report. The real module is mounted through
+# `#[path]`. No image links this crate.
