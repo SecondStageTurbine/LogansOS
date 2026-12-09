@@ -36,6 +36,7 @@
 #   4  not yet: the batches ahead of this one have not all landed
 #   5  this run is not green (red, cancelled, still running)
 #   6  no such run, or it has no batch record
+#   7  the run's own records disagree (scripts/batch-run-record.sh)
 
 set -euo pipefail
 
@@ -83,7 +84,7 @@ for i in "${!chain[@]}"; do
   status=0
   arec="$("$here/batch-run-record.sh" "$ahead" 2>/dev/null)" || status=$?
   if [[ $status -ne 0 ]]; then
-    echo "batch-land-check: VOID. Run ${ahead}, which gates the batch ahead (${groups[$i]}), is missing or has no record. Re-fire run ${run}'s batch on the current stack." >&2
+    echo "batch-land-check: VOID. Run ${ahead}, which gates the batch ahead (${groups[$i]}), is missing, has no record, or has records that disagree. Re-fire run ${run}'s batch on the current stack." >&2
     exit 3
   fi
   a_state="$(field status "$arec"), $(field conclusion "$arec"), attempt $(field attempt "$arec")"

@@ -102,6 +102,66 @@ fn batch_assemble_is_deterministic() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The first stacked landing was void because the landing worktree signed its
+/// commits and the runner did not: same tree, different commit. The assembly
+/// gives the same commit under a configuration that signs every commit,
+/// appends a merge log, sets an encoding header and has a hook that edits the
+/// message.
+#[test]
+fn batch_assemble_ignores_the_local_git_configuration() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_repo("assemble-config");
+    fs::write(dir.join("base"), "base").unwrap();
+    git(&dir, &["add", "base"]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    let a = side_commit(&dir, &base, "a", "a");
+    let b = side_commit(&dir, &base, "b", "b");
+    let plain = assemble(&dir, &base, &[&a, &b]);
+
+    // A signer that always "succeeds" with a fixed signature block.
+    let tools = dir.join(".git").join("fake-tools");
+    fs::create_dir_all(tools.join("hooks")).unwrap();
+    let exe = |path: &Path, body: &str| {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let signer = tools.join("signer");
+    exe(
+        &signer,
+        "#!/bin/sh\ncat >/dev/null\nprintf '\\n[GNUPG:] SIG_CREATED D\\n' >&2\n\
+         printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+    );
+    exe(
+        &tools.join("hooks").join("prepare-commit-msg"),
+        "#!/bin/sh\necho 'added by a hook' >> \"$1\"\n",
+    );
+    for (key, value) in [
+        ("commit.gpgsign", "true"),
+        ("gpg.format", "openpgp"),
+        ("gpg.program", signer.to_str().unwrap()),
+        ("user.signingkey", "seat"),
+        ("merge.log", "true"),
+        ("i18n.commitEncoding", "ISO-8859-1"),
+        ("core.hooksPath", tools.join("hooks").to_str().unwrap()),
+    ] {
+        git(&dir, &["config", key, value]);
+    }
+
+    // The configuration does change an ordinary merge here: it is signed.
+    git(&dir, &["checkout", "-q", "--detach", &base]);
+    git(&dir, &["merge", "-q", "--no-ff", "-m", "ordinary", &a]);
+    let ordinary = git(&dir, &["cat-file", "commit", "HEAD"]);
+    assert!(ordinary.contains("gpgsig "), "{ordinary}");
+    assert!(ordinary.contains("added by a hook"), "{ordinary}");
+
+    let configured = assemble(&dir, &base, &[&a, &b]);
+    assert_eq!(plain, configured);
+    let tip = git(&dir, &["cat-file", "commit", &configured.1]);
+    assert!(!tip.contains("gpgsig "), "{tip}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Dexter #47 item 2.6: the revert takes the batch's own merges and nothing
 /// else. `main` here is: base, an unrelated PR's merge, the batch (members 1
 /// and 2), a second batch (member 1), a docs commit. Reverting the first
@@ -808,7 +868,8 @@ impl Runs {
             r#"#!/usr/bin/env bash
 a="$*"
 case "$a" in
-  *"/jobs"*) id="${a#*actions/runs/}"; echo "${id%%/*}" ;;
+  *"/jobs"*) id="${a#*actions/runs/}"; id="${id%%/*}"; n="${a#*/attempts/}"; n="${n%%/*}"
+    cat "$FAKE_GH/job-${id}-${n}" 2>/dev/null || echo "$id" ;;
   *"check-runs/"*) id="${a#*check-runs/}"; cat "$FAKE_GH/record-${id%%/*}" 2>/dev/null ;;
   *"actions/runs/"*) id="${a#*actions/runs/}"; cat "$FAKE_GH/run-${id%% *}" 2>/dev/null || exit 1 ;;
 esac
@@ -864,6 +925,17 @@ esac
         .unwrap();
     }
 
+    /// The plan job of one attempt of a run gets its own id, as on GitHub,
+    /// where a job copied into a later attempt has a new id and no notices.
+    fn plan_job(&self, id: u32, attempt: u32, job: u32, record: Option<&str>) {
+        fs::write(
+            self.dir.join(format!("job-{id}-{attempt}")),
+            format!("{job}\n"),
+        )
+        .unwrap();
+        fs::write(self.dir.join(format!("record-{job}")), record.unwrap_or("")).unwrap();
+    }
+
     fn forget(&self, id: u32) {
         let _ = fs::remove_file(self.dir.join(format!("run-{id}")));
     }
@@ -917,6 +989,100 @@ const VOID: i32 = 3;
 const NOT_YET: i32 = 4;
 const NOT_GREEN: i32 = 5;
 const NO_RECORD: i32 = 6;
+const CONFLICT: i32 = 7;
+
+/// Re-running a batch's failed jobs gives the run a second attempt. Its plan
+/// job did not run again: GitHub lists a copy with a new id and no notices
+/// (run 47635460766). The record is still read, from the first attempt's plan
+/// job, so the batch can land; and the run now reports attempt 2, so a run
+/// stacked on its first attempt is still void.
+#[test]
+fn a_run_with_only_its_failed_jobs_re_run_keeps_its_record() {
+    let (dir, base) = repo_with_base("rerun");
+    let a = commit_on(&dir, &base, "a", "a.rs");
+    let b = commit_on(&dir, &base, "b", "b.rs");
+    let (a_tree, a_commit) = assemble(&dir, &base, &[&a]);
+    let (b_tree, _) = assemble(&dir, &a_commit, &[&b]);
+    let runs = Runs::new(&dir, &base);
+
+    runs.run(7, "success", 2, "", "", &base, &format!("1:{a}"), &a_tree);
+    let record = fs::read_to_string(runs.dir.join("record-7")).unwrap();
+    fs::remove_file(runs.dir.join("record-7")).unwrap();
+    runs.plan_job(7, 1, 71, Some(&record));
+    runs.plan_job(7, 2, 72, None);
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), a_commit);
+
+    // Without a record on any attempt there is still nothing to land.
+    runs.plan_job(7, 1, 71, None);
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, NO_RECORD, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+
+    // Janus, relay 684, item 2: records that disagree are never resolved by
+    // taking the first. Attempt 2's plan ran and recorded another commit to
+    // land on: the run has no usable record, and a run stacked on it is void.
+    let other = record.replace(&format!("lands_on={base}"), &format!("lands_on={a_commit}"));
+    assert_ne!(record, other);
+    runs.plan_job(7, 2, 72, Some(&other));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    assert!(out.contains("conflicting batch records"), "{out}");
+    assert!(!out.contains("commit="), "{out}");
+    runs.run(
+        6,
+        "success",
+        1,
+        &format!("1:{a}"),
+        "7.2",
+        &a_commit,
+        &format!("2:{b}"),
+        &b_tree,
+    );
+    let (code, out) = runs.land(6, &a_commit);
+    assert_eq!(code, VOID, "{out}");
+    // Two notices on one plan job that disagree, and two plan jobs in one
+    // attempt that disagree, are refused the same way.
+    runs.plan_job(7, 2, 72, None);
+    runs.plan_job(7, 1, 71, Some(&format!("{record}{other}")));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+    fs::write(runs.dir.join("job-7-1"), "71\n73\n").unwrap();
+    fs::write(runs.dir.join("record-73"), &other).unwrap();
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    // The same record twice (two attempts, or a repeated notice) is one record.
+    fs::write(runs.dir.join("record-73"), format!("{record}{record}")).unwrap();
+    runs.plan_job(7, 2, 72, Some(&record));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, LAND, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+    runs.plan_job(7, 2, 72, None);
+
+    // A batch stacked on attempt 1 of that run is void; re-fired on attempt 2
+    // it lands.
+    let stacked = |id: u32, on: &str| {
+        runs.run(
+            id,
+            "success",
+            1,
+            &format!("1:{a}"),
+            on,
+            &a_commit,
+            &format!("2:{b}"),
+            &b_tree,
+        );
+    };
+    stacked(8, "7.1");
+    let (code, out) = runs.land(8, &a_commit);
+    assert_eq!(code, VOID, "{out}");
+    stacked(9, "7.2");
+    let (code, out) = runs.land(9, &a_commit);
+    assert_eq!(code, LAND, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
 
 /// OT-58 stacked batches, the void-and-refire rule in the middle of a stack
 /// (Janus, relay 576, items 4 and 5). A, B and C are stacked: B's run is on
