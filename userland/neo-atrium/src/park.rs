@@ -68,6 +68,12 @@ pending_work! {
     /// next turn launches it (A1b relay 668 item 3). Without this, an unlock
     /// that gives the route back to Home (no resume step) left it waiting.
     OpenWithReleasable = 3, "open-with-releasable";
+    /// Super+G noted, served by the next turn when nothing's owed to Arthur
+    /// (OT-127 I1a). With a reply owed, the owed-reply tick bounds the park.
+    GrantsRequested = 4, "grants-requested";
+    /// SAK bits held in CARRY from an unlock, handed to the next take: the
+    /// kernel's latch is already empty, so it won't wake the park (OT-127 I1a).
+    SakCarried = 5, "sak-carried";
 }
 
 /// The set of [`PendingWork`] the session loop holds before it parks.
@@ -177,7 +183,9 @@ mod tests {
                 "next-client",
                 "chip-click",
                 "window-click",
-                "open-with-releasable"
+                "open-with-releasable",
+                "grants-requested",
+                "sak-carried"
             ]
         );
     }
