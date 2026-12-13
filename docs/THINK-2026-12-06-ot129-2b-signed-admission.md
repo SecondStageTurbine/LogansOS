@@ -878,8 +878,9 @@ build differs from it, the build is wrong.*
 
 | Function | The question (4.3, 4.6) | Inputs | It must not take |
 |---|---|---|---|
-| `admit` | May this update be placed over what is here? | The compiled anchor; the record, if readable; the admission switch; the manifest object; the rotations that came with it; the target slot; product and platform; the time, only if confirmed | Anything read from the slots; any flag that skips a check |
+| `admit` | May this update be placed over what is here? | The compiled anchor; the record, if readable; **which slot this kernel booted from, as a value only the boot check can make (20.2a)**; the admission switch; the manifest object; the rotations that came with it; the target slot; product and platform; the time, only if confirmed | Anything read from the slots; any flag that skips a check |
 | `boot_root` | Which root does this kernel trust for this slot? | The compiled anchor; the record, if readable; the slot | The manifest; a clock |
+| `BootRoot::running` | Which slot is running, for `admit`? | The `boot_root` result and the `verify_bootable` result for the same slot | Anything a caller could fill in by hand |
 | `verify_bootable` | May this slot, admitted earlier, still run? | The root from `boot_root`; the manifest object as read from the slot; the record's SHA-512 of it; product and platform; the epoch floor; the compiled anchor version | A sequence, `min_installed_sequence`, a clock |
 
 All three are pure: no disk, no clock, no setting is read inside them. They live in `signed-manifest-core`
@@ -891,11 +892,22 @@ Each step refuses with its own reason; nothing is written by this function.
 
 1. **The switch.** Off → refused (`Off::Disabled`), before anything is looked at. Off never means "accept".
 2. **A record.** None readable → refused (`Off::NoRecord`): the floors are unknown (4.6, last row).
+2a. **The running release is good, and the update is for the other slot** (added after relay 909):
+   - the running slot is not a caller's word. It is a `Running` value, which only `BootRoot::running` makes,
+     and only from a `boot_root` result and the `verify_bootable` result whose manifest hash it names. In a
+     kernel that is: the slot the boot step loaded from, after its boot check passed;
+   - the record, **as it is now**, must hold that slot as `good`, with the same manifest hash the boot check
+     matched → else admission is off (`Off::RunningNotGood`). A release that is `placed` or on `trial` admits
+     nothing, whatever its anchor;
+   - the update's target must be the other slot → else `TargetIsRunning`. A running release is never
+     overwritten;
+   - the compiled anchor's version must be the one the record holds for the running slot → else
+     `NotTheRunningSlots`.
 3. **The running kernel's anchor against the record** (4.6):
    - it verifies under its own root pair;
    - its version is not below the base → else `BelowBase`;
-   - the record has a root at that version on its **committed** chain → else `NotReached`; if only the pending
-     rotations reach it, the running release is not yet good and admission is off (`Off::RunningOnTrial`);
+   - the record has a root at that version on its **committed** chain → else `NotReached` (a good slot's anchor
+     is always committed; step 2a has already refused a slot that is not good);
    - that root is the anchor byte for byte → else `Fork`;
    - every rotation on the chain above it verifies, one step at a time → else admission is off
      (`Off::ChainDamaged`). The root reached is the **current root**.
@@ -920,12 +932,15 @@ artifact, then writes `placed`. It never builds a record itself.
 4.6's table, row for row: no record → the anchor, floors unknown, admission off; an `empty` or `placing` slot →
 refused; below the base, beyond the record, or a fork → refused; otherwise verify the rotations above the anchor
 in order (the chain for a `good` slot; the chain and the pending rotations for a `placed` or `trial` slot), and
-if one fails, the root is the highest reached before it and admission is off. It also hands back the record's
+if one fails, the root is the highest reached before it and admission is off. **Admission is also reported off
+for a slot that is `placed` or on `trial`** (`Off::RunningNotGood`), so `boot_root` and `admit` give the same
+answer. It also hands back the record's
 epoch floor and the record's SHA-512 for the slot's manifest, so the caller cannot take them from elsewhere.
 
 ### 20.4 `verify_bootable`
 
-4.3's right column, in this order: the object's SHA-512 equals the record's, **before anything else**; role and
+4.3's right column, in this order: the object's SHA-512 equals the record's, **before anything else, the stack
+check included** (relay 909, item 3: the build had the stack check first; the build changes, not this line); role and
 decoding; the release key; both signatures; the manifest's epoch equal to the root's and the root's not below the
 floor; product and platform; the manifest's kernel root version equal to the compiled anchor version. Its return
 type is its own (`BootableRelease`), so a boot check cannot be handed to code that wants an admission.
@@ -953,6 +968,20 @@ One refusal test per gate, each asserting the exact reason:
 
 Every admitted case writes the two returned records through 2b.1's `check_step` and carries them to `good`.
 Mutation controls: each rule removed in turn must fail a test, or be shown equivalent.
+
+**Added after relay 909:**
+
+- the reviewer's sequence: `fresh()`, admit `rel(7,0,3,1)` into A, `trial(A)`, run A, then an update for A and
+  an update for B: both `Off::RunningNotGood`; and `boot_root` for the trial slot reports the same;
+- a running release marked good after boot admits; a record whose running slot no longer holds the booted
+  manifest's hash does not; the target being the running slot; the anchor not the running slot's;
+- `Running` cannot be made from a `boot_root` of one slot and the boot check of another's manifest;
+- the boot check with junk bytes and no stack at all answers `NotTheAdmittedManifest`;
+- the boot check refuses a wrong product alone, with the platform right;
+- the walk stops at the first rotation that fails and does not call the verifier again; a stack shortage in
+  the walk is an error and not "damaged" (both on the walk's loop itself, with a counting verifier);
+- a chain damaged in the middle: the root is the one before the damage, with later rotations present;
+- **every** admitted case in the tests goes through `check_step` to `good`, not only some.
 
 ### 20.6 Standing rules
 
