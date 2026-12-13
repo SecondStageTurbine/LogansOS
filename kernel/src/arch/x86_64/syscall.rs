@@ -172,7 +172,9 @@ pub const SYS_THREAD_DETACH: u64 = 0x49;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 pub const SYS_SCHED_YIELD: u64 = 0x4A;
 #[cfg(feature = "browser-runtime")]
@@ -196,7 +198,9 @@ pub const SYS_PROCESS_SELF: u64 = 0x50;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 pub const SYS_HANDLE_INFO: u64 = 0x51;
 /// OT-61 C2.2: `SYS_SPAWN_BUDGETED(name, len, handles, n, budget_bytes)`:
@@ -375,7 +379,11 @@ pub const SYS_INPUT_SAK_TAKE: u64 = 0x1B3;
 /// DI-1a (THINK §8.5): `SYS_RECV` that returns EAGAIN instead of parking
 /// when no sender is waiting, so the single-threaded WM can poll its
 /// surface channel and the pointer route in one loop.
-#[cfg(feature = "atrium-pointer-forward")]
+#[cfg(any(
+    feature = "atrium-pointer-forward",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
 pub const SYS_TRY_RECV: u64 = 0x1B4;
 /// OT-22 rung 1: `(items, n, deadline_monotonic_ns)` → ready mask (bit i =
 /// item i) or ETIMEDOUT. Each item is 8 bytes: `u32 handle, u32 kind`
@@ -1208,10 +1216,13 @@ extern "C" fn syscall_dispatch(
         SYS_THREAD_JOIN => sys_thread_join_impl(a0, a1 as *mut i32),
         #[cfg(feature = "browser-runtime")]
         SYS_THREAD_DETACH => sys_thread_detach_impl(a0),
+        // K1's scenarios (both kernels) yield while they poll.
         #[cfg(any(
             feature = "browser-runtime",
             feature = "atrium-pointer-forward",
-            feature = "desktop-session"
+            feature = "desktop-session",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
         ))]
         SYS_SCHED_YIELD => sys_sched_yield_impl(),
         #[cfg(feature = "browser-runtime")]
@@ -1224,10 +1235,13 @@ extern "C" fn syscall_dispatch(
         SYS_THREAD_SET_TLS => sys_thread_set_tls_impl(a0),
         #[cfg(any(feature = "browser-runtime", feature = "cap-rooted-open"))]
         SYS_PROCESS_SELF => sys_process_self_impl(),
+        // K1's scenarios (both kernels) read a handle's kind and rights.
         #[cfg(any(
             feature = "browser-runtime",
             feature = "cap-rooted-open",
-            feature = "installer"
+            feature = "installer",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
         ))]
         SYS_HANDLE_INFO => sys_handle_info_impl(a0, a1, a2 as usize),
         #[cfg(feature = "mem-quota")]
@@ -1484,7 +1498,12 @@ extern "C" fn syscall_dispatch(
         }
         #[cfg(feature = "atrium-pointer-forward")]
         SYS_INPUT_SAK_TAKE => sys_input_sak_take_impl(a0, a1 as u32),
-        #[cfg(feature = "atrium-pointer-forward")]
+        // K1's TCP peer polls its control channel between accepts.
+        #[cfg(any(
+            feature = "atrium-pointer-forward",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
         SYS_TRY_RECV => sys_try_recv_impl(a0 as u32, a1, a2 as usize),
         #[cfg(feature = "ipc-try-send")]
         SYS_TRY_SEND => sys_try_send_impl(a0 as u32, a1, a2 as usize),
@@ -7367,7 +7386,11 @@ fn sys_recv_impl(h: u32, buf: u64, max_len: usize) -> i64 {
 
 /// `SYS_TRY_RECV`: `sys_recv_impl` without parking (EAGAIN when no sender
 /// waits). Same lookup, same IRQ discipline.
-#[cfg(feature = "atrium-pointer-forward")]
+#[cfg(any(
+    feature = "atrium-pointer-forward",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
 fn sys_try_recv_impl(h: u32, buf: u64, max_len: usize) -> i64 {
     if max_len == 0 {
         return EINVAL;
@@ -9321,7 +9344,9 @@ fn sys_process_self_impl() -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 fn sys_handle_info_impl(idx: u64, out: u64, len: usize) -> i64 {
     use crate::sched::handle_info_logic::{RECORD_LEN, encode};
@@ -9533,7 +9558,9 @@ fn sys_thread_detach_impl(tid: u64) -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 fn sys_sched_yield_impl() -> i64 {
     crate::sched::yield_now();

@@ -286,7 +286,11 @@ impl Channel {
     /// sender is waiting it restores the endpoint and returns `EAGAIN`
     /// instead of parking. It only ever takes the existing send-blocked
     /// handoff, so it adds no park or wake edge.
-    #[cfg(feature = "atrium-pointer-forward")]
+    #[cfg(any(
+        feature = "atrium-pointer-forward",
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
     pub fn try_recv(
         self: &Arc<Self>,
         my_side: EndpointSide,

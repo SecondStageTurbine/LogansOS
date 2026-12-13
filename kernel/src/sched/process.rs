@@ -1247,7 +1247,9 @@ impl Handle {
     #[cfg(any(
         feature = "browser-runtime",
         feature = "cap-rooted-open",
-        feature = "installer"
+        feature = "installer",
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
     ))]
     pub fn handle_info(&self) -> super::handle_info_logic::HandleInfo {
         use super::handle_info_logic as hi;

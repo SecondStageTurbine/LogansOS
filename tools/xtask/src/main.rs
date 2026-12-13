@@ -34738,6 +34738,37 @@ mod net_socket_lineage_line_tests {
         assert_eq!(callers, ["fn send_stream", "fn shutdown_write"]);
     }
 
+    /// #235's first boot: the scenario's programs call SYS_HANDLE_INFO,
+    /// SYS_SCHED_YIELD and SYS_TRY_RECV, which were compiled only for desktop
+    /// and browser kernels, so the worker read ENOSYS and the scenario
+    /// stalled. Each syscall's dispatch arm must name both K1 kernels.
+    #[test]
+    fn net_socket_lineage_kernels_have_their_syscalls() {
+        let syscall = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../kernel/src/arch/x86_64/syscall.rs"
+        ))
+        .expect("syscall.rs");
+        for name in ["SYS_HANDLE_INFO", "SYS_SCHED_YIELD", "SYS_TRY_RECV"] {
+            let arm = format!("        {name} =>");
+            let at = syscall
+                .find(&arm)
+                .unwrap_or_else(|| panic!("{name}'s dispatch arm"));
+            let cfg_start = syscall[..at].rfind("#[cfg(").expect("cfg");
+            let cfg = &syscall[cfg_start..at];
+            assert!(
+                !cfg[cfg.find(")]").expect("cfg end")..].contains("=>"),
+                "{name}: the nearest cfg belongs to another arm"
+            );
+            for kernel in [
+                "neo-test-net-socket-lineage\"",
+                "neo-test-net-socket-lineage-off\"",
+            ] {
+                assert!(cfg.contains(kernel), "{name} is not compiled in {kernel}");
+            }
+        }
+    }
+
     /// 842 F8: the one-CPU scenario's frames carry the on-kernel's name, and
     /// its PASS is read as its own.
     #[test]
