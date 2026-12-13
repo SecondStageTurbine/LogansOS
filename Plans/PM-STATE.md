@@ -232,6 +232,8 @@ PR comments before a comment watcher existed; four reviews were never queued. On
 files fall under the existing vendoring rule, so that needed no decision.
 
 **Pitfall-bank (CP) numbers are claimed here before use (2026-12-07).** Unlanded branches were picking the same next
+**Backlog row numbers are claimed here too (2026-12-13).** `docs/BACKLOG.md` on main ends at B-16. Claimed: B-17 #249 (Seat N, boot thread yield-spin); B-18, B-19, B-20 the T0c branch (Seat N; it wrote them as 17-19); B-21 the revoke build (Seat L; it wrote B-17). Next free: B-22. Ask the PM before using a number.
+
 number. **Updated 2026-12-13:** main's highest is CP-117, which the PM gave to Seat J's park entry on main without reading this list (it had been claimed by Seat K); that is the PM's error, and it cost the audio stack a second renumbering. Claimed now: CP-114 Seat Q (#115); CP-118, 119, 120 Seat R (OT-132, PR #245); CP-121 Seat K (x87 pointer scrub, moved from 117); CP-122, 123, 124 Seat O (the audio stack's entry, the print-under-a-driver-lock entry, the shared-counter entry). CP-115 is free. Next free: CP-125. **The PM reads this list before putting any pitfall entry on main, and adds the claim here in the same push.**
 
 **HMP test-key bytes are claimed here before use (2026-12-06).** Seats add new HMP bytes to `tools/xtask` on
