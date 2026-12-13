@@ -124,8 +124,10 @@ pub fn check(_anchor: &[u8], _manifest: &[u8], items: &[Item<'_>]) -> Result<Ver
 /// the same bytes: the installer lists every disk through the same
 /// preflight, and the check (two signature checks and a SHA-512 of every
 /// file, the model included) runs once.
-static VERDICT: SwitchMutex<Option<([u8; 32], Result<Verified, Unverified>)>> =
-    SwitchMutex::new(None);
+static VERDICT: SwitchMutex<Option<Cached>> = SwitchMutex::new(None);
+
+/// What a verdict was given on (`identity`), and the verdict.
+type Cached = ([u8; 32], Result<Verified, Unverified>);
 
 /// Which slices a verdict was given on: every item's kind, name, address
 /// and length, and the manifest's.
