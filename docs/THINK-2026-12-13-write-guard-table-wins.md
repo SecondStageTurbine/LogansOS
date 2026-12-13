@@ -252,16 +252,18 @@ test crate** (`tools/block-guard-logic-tests/src/guard_model.rs`):
   the newest sealed copy whose tree verifies, as mount does; checks the free map against the reachable set, as
   mount does; hashes every file; and applies the zero rule of 4.1. It is checked against the host verifier
   (`neofs-mkfs verify`) on a fresh volume, where both accept and the walk accounts for exactly the blocks mkfs
-  wrote;
+  wrote; and it has a byte fixture of its own, laid out by hand (first row below), because it is itself a reader
+  of a byte layout;
 - volumes are real `neofs-mkfs` images; files that are moved or resized are re-sealed as the format says.
 
-Eighteen tests, all passing. Each test of the model's rules asserts `main`'s result on the refused disk as well
+Nineteen tests, all passing. Each test of the model's rules asserts `main`'s result on the refused disk as well
 as the model's, and checks that every claim the model keeps is one of `main`'s. Each rule has a control that
 differs from its refused case in that rule alone; the two rows without one say why. The walk's own tests assert
 the walk.
 
 | Rule or case | Refused disk | Control (arms) | Test |
 |---|---|---|---|
+| **The walk's own byte fixture** | A 64-block volume laid out by hand in the test from the format spec, by neither the walk nor mkfs (superblock, free map, root directory of one entry, one five-byte file); then eleven single bytes displaced in turn, each refused | The walk accepts it and accounts for exactly its six blocks; `tools/neofs-inspect.py --verify`, a third reader with its own pure-Python BLAKE3, accepts the same bytes | `model_the_walk_reads_a_hand_laid_volume` |
 | The walk agrees with mkfs | — | A fresh volume: verified, exactly mkfs's blocks | `model_the_walk_reads_a_real_mkfs_volume` |
 | The walk's refusals (each a volume that otherwise verifies) | The reachable root marked free with the map's hash updated in all copies (relay 923, item 8); a free bit past the high-water mark; a changed content byte; a non-zero byte in an inode block's padding and in a secondary copy's block; an inode field changed without re-sealing; a re-sealed root the superblock's hash does not name; a free-map bit changed without the hash | The last case with the hash updated; the newest copy's tree gone and an older copy's whole: the older is taken | `model_the_walk_refuses_what_a_mount_must` |
 | A live volume | The same disk with no witness (a candidate only) | The volume: the same claim as `main` | `model_a_live_volume_arms_exactly_as_main_does` |

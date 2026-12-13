@@ -576,6 +576,129 @@ fn model_the_walk_reads_a_real_mkfs_volume() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A volume laid out by hand from `docs/specs/neofs-format.md`, byte by
+/// byte, by neither the walk nor mkfs: 64 blocks, one copy slot, a free
+/// map, a root directory with one entry, one five-byte file.
+///
+/// | Block | Holds |
+/// |---|---|
+/// | 0 | the superblock (512 bytes) |
+/// | 1 | the free map, all zero |
+/// | 2 | the root inode: a directory of one 64-byte entry, data in block 3 |
+/// | 3 | the entry: name `a.txt`, child block 4, kind 0 |
+/// | 4 | the file's inode: 5 bytes, data in block 5 |
+/// | 5 | `hello` |
+fn hand_laid_volume() -> Vec<u8> {
+    let block = BLOCK as usize;
+    let mut v = vec![0u8; 64 * block];
+    let inode = |kind: u8, size: u64, data: u64, entries: u32, hash: [u8; 32]| {
+        let mut i = [0u8; 256];
+        i[0..8].copy_from_slice(b"NEOFSINO");
+        i[8] = kind;
+        i[9] = 1; // type_version
+        i[12..16].copy_from_slice(&1u32.to_le_bytes()); // generation
+        i[16..24].copy_from_slice(&size.to_le_bytes());
+        i[24..32].copy_from_slice(&1u64.to_le_bytes()); // block_count
+        i[32..40].copy_from_slice(&data.to_le_bytes()); // direct_blocks[0]
+        i[104..136].copy_from_slice(&hash);
+        i[156..160].copy_from_slice(&entries.to_le_bytes());
+        let checksum = seal(&i[..224]);
+        i[224..256].copy_from_slice(&checksum);
+        i
+    };
+    // Block 5: the file's bytes. Block 4: its inode.
+    v[5 * block..5 * block + 5].copy_from_slice(b"hello");
+    let file = inode(0, 5, 5, 0, seal(b"hello"));
+    v[4 * block..4 * block + 256].copy_from_slice(&file);
+    // Block 3: the directory's one entry. Block 2: the root inode.
+    let mut entry = [0u8; 64];
+    entry[..5].copy_from_slice(b"a.txt");
+    entry[48..56].copy_from_slice(&4u64.to_le_bytes());
+    entry[56] = 0;
+    v[3 * block..3 * block + 64].copy_from_slice(&entry);
+    let root = inode(1, 64, 3, 1, seal(&entry));
+    v[2 * block..2 * block + 256].copy_from_slice(&root);
+    // Block 0: the superblock.
+    let mut sb = [0u8; 512];
+    sb[0..8].copy_from_slice(b"NEOFSv1\0");
+    sb[8..10].copy_from_slice(&1u16.to_le_bytes()); // format_version
+    sb[10..12].copy_from_slice(&12u16.to_le_bytes()); // block_size_log2
+    sb[12] = 1; // type_version
+    sb[16..24].copy_from_slice(&64u64.to_le_bytes()); // total_blocks
+    sb[24..32].copy_from_slice(&6u64.to_le_bytes()); // next_free_block
+    sb[32..40].copy_from_slice(&1u64.to_le_bytes()); // generation
+    sb[40..48].copy_from_slice(&2u64.to_le_bytes()); // root_inode_block
+    sb[48..80].copy_from_slice(&seal(&root));
+    sb[80..84].copy_from_slice(&256u32.to_le_bytes()); // inode_size_bytes
+    sb[84..88].copy_from_slice(&2u32.to_le_bytes()); // next_generation
+    sb[88..96].copy_from_slice(&1u64.to_le_bytes()); // free_map_start_block
+    sb[96..104].copy_from_slice(&1u64.to_le_bytes()); // free_map_block_count
+    sb[104..136].copy_from_slice(&seal(&vec![0u8; block]));
+    let checksum = seal(&sb[..480]);
+    sb[480..512].copy_from_slice(&checksum);
+    v[..512].copy_from_slice(&sb);
+    v
+}
+
+/// The walk's own byte fixture (the PM's caution, relay 945's dispatch):
+/// the walk reads a volume that neither it nor mkfs produced, and accounts
+/// for exactly its six blocks. A third reader, `tools/neofs-inspect.py`
+/// with its own pure-Python BLAKE3, verifies the same bytes. Then one byte
+/// at a time is moved off the layout, and the walk refuses each.
+#[test]
+fn model_the_walk_reads_a_hand_laid_volume() {
+    let bytes = hand_laid_volume();
+    let len = bytes.len() as u64;
+    let mut img = Sparse::new(len, 512);
+    img.put(0, &bytes);
+    let witness = walk(&img, 0, len).expect("the hand-laid volume verifies");
+    assert_eq!(witness.blocks, (0..6).collect::<BTreeSet<u64>>());
+    assert_eq!(&witness.superblock[..], &bytes[..512]);
+
+    let path = scratch_file("hand-laid.raw");
+    std::fs::write(&path, &bytes).unwrap();
+    let inspector = workspace().join("tools/neofs-inspect.py");
+    let output = Command::new("python3")
+        .arg(&inspector)
+        .arg(&path)
+        .arg("--verify")
+        .output()
+        .expect("run neofs-inspect.py");
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        output.status.success(),
+        "the inspector: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("a.txt"));
+
+    // Each field the walk depends on, displaced: a value the layout does
+    // not allow, with no re-sealing, so the hash over it is what refuses.
+    let block = BLOCK as usize;
+    for at in [
+        40,              // superblock: root_inode_block
+        48,              // superblock: root_inode_hash
+        104,             // superblock: free_map_hash
+        2 * block + 16,  // root inode: file_size
+        2 * block + 32,  // root inode: direct_blocks[0]
+        2 * block + 104, // root inode: content_hash
+        3 * block + 48,  // directory entry: child_block
+        4 * block + 8,   // file inode: kind
+        4 * block + 224, // file inode: checksum
+        5 * block,       // file content
+        5 * block + 5,   // one byte past the file's end
+    ] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        let mut img = Sparse::new(len, 512);
+        img.put(0, &changed);
+        // A superblock edit breaks its seal, so there is no copy at all;
+        // every other edit leaves a sealed copy whose tree fails.
+        assert!(walk(&img, 0, len).is_none(), "byte {at}");
+    }
+}
+
 /// What the walk refuses that a looser reader accepts. Each case changes
 /// one thing on a volume that otherwise verifies.
 #[test]
