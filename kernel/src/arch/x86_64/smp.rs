@@ -48,7 +48,7 @@ static APS_READY: AtomicU32 = AtomicU32::new(0);
 
 /// Serial phase A: no AP has finished bring-up (the boot mirror's exclusive
 /// delivery asserts it runs before any AP can print).
-#[cfg(feature = "serial-probe")]
+#[cfg(all(feature = "serial-probe", feature = "fb-progress-console"))]
 pub fn no_ap_ready() -> bool {
     APS_READY.load(Ordering::Acquire) == 0
 }

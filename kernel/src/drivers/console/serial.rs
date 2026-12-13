@@ -657,9 +657,8 @@ pub mod timing {
         let hz = 0;
         let invariant = {
             use core::arch::x86_64::__cpuid;
-            // SAFETY: CPUID is always available on x86_64.
-            let max = unsafe { __cpuid(0x8000_0000) }.eax;
-            max >= 0x8000_0007 && unsafe { __cpuid(0x8000_0007) }.edx & (1 << 8) != 0
+            let max = __cpuid(0x8000_0000).eax;
+            max >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 8) != 0
         };
         (hz, invariant)
     }
