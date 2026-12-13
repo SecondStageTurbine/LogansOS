@@ -185,6 +185,11 @@ impl BlockDeviceLogSink {
 
         self.rewrite_header(0).map_err(|failure| failure.err)?;
         *SINK.lock() = Some(self);
+        // Serial phase A: the UART verdict was decided before any sink was
+        // installed; its one delivery here, the sink's first line (the
+        // assignment's guard dropped at the end of its statement).
+        #[cfg(feature = "serial-probe")]
+        crate::drivers::console::serial::presence::deliver_to_sink();
         Ok(())
     }
 
@@ -554,6 +559,31 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
 
     let mut writer = SinkWriter { sink };
     let _ = writer.write_fmt(args);
+}
+
+/// Serial phase A: stage one line in the installed sink, waiting for `SINK`
+/// (never use at IF=0: CP-71). Only a successful `install`'s delivery uses
+/// it, from its caller's normal context. True when the sink took the line
+/// (installed and not degraded).
+#[cfg(feature = "serial-probe")]
+pub fn write_fmt_waiting(args: fmt::Arguments<'_>) -> bool {
+    debug_assert!(
+        x86_64::instructions::interrupts::are_enabled(),
+        "write_fmt_waiting at IF=0 (CP-71)"
+    );
+    let guard = SINK.lock();
+    let Some(sink) = guard.as_ref() else {
+        return false;
+    };
+    // `serial_probe_sink_failed`: the sink degraded between install and this
+    // delivery (as a printer filling it on a failing disk would leave it).
+    #[cfg(feature = "neo-test-serial-probe-sink-failed")]
+    {
+        sink.inner.lock().degraded = true;
+    }
+    let mut writer = SinkWriter { sink };
+    let _ = writer.write_fmt(args);
+    !sink.inner.lock().degraded
 }
 
 /// How long the panic path tries a sink lock before giving up, in spin

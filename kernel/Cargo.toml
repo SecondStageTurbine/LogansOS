@@ -228,6 +228,17 @@ i2c-hid-bar-assign = ["i2c-hid-touchpad"]
 # log on a target with no serial port). Enabled by `xtask iso --with-model`
 # and bare-metal bundles; feature-off ⇒ not compiled (byte-identical).
 fb-progress-console = []
+# Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). `serial-probe`:
+# test COM1 (scratch register, saved and restored; LSR not all ones) before
+# programming it; no COM1 writes after the probe when it is absent, and the
+# verdict line (`uart: com1 present|absent`) is delivered once to each of the
+# UART (when present), the boot mirror and a block log sink, as each becomes
+# ready. `serial-timing`: TSC counters for the UART and mirror halves of a
+# print, summarised as the boot console's last line (written to the mirror
+# with an acknowledged write) and at test exit. Both in image A; off => not
+# compiled (today's code).
+serial-probe = []
+serial-timing = []
 # L7.1: the boot-time numbers. The kernel stamps the TSC at entry and at
 # desktop start, reads the firmware's boot timestamps (FPDT/FBPT), prints
 # one `[ boot ] time:` line as the boot console's last, and serves them
@@ -1072,6 +1083,24 @@ neo-test-audio-hda-off = ["neo-test"]
 # `i2c_hid_probed_without_match`.
 neo-test-i2c-hid-absent = ["neo-test", "i2c-hid-touchpad", "atrium-input-routing"]
 neo-test-i2c-hid-absent-control = ["neo-test-i2c-hid-absent"]
+# Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). The hooks both
+# probe scenarios share (delivery counters, the post-probe COM1 write count);
+# not a scenario.
+neo-test-serial-probe-hooks = ["serial-probe", "serial-timing", "fb-progress-console"]
+# `serial_probe_absent`: QEMU with no COM1 (transcript on debugcon 0xE9). The
+# probe says absent, no COM1 write after it, and the verdict line is delivered
+# exactly once to the mirror and to a sink installed later. Control: no probe
+# (must FAIL com1_written_after_probe).
+neo-test-serial-probe-absent = ["neo-test", "neo-test-serial-probe-hooks"]
+neo-test-serial-probe-absent-control = ["neo-test-serial-probe-absent"]
+# `serial_probe_present`: QEMU's COM1 with the mirror on; the line exactly once
+# on the UART, the mirror and the sink.
+neo-test-serial-probe-present = ["neo-test", "neo-test-serial-probe-hooks"]
+# Control: the mirror gets two deliveries; the exact counts must FAIL it.
+neo-test-serial-probe-duplicate-control = ["neo-test-serial-probe-present"]
+# `serial_probe_sink_failed`: the sink is degraded between install and the
+# report's delivery; the attempt is recorded as failed (sink=0 failed=1).
+neo-test-serial-probe-sink-failed = ["neo-test", "neo-test-serial-probe-hooks"]
 neo-test-arthur-console = ["neo-test", "framebuffer-console", "usb-hid"]
 neo-test-v1-console-liveness = ["neo-test", "framebuffer-console", "usb-hid"]
 # Atrium G1 compositor slice-1 (Rung 0, OT-63/OT-52): the two ratified kernel

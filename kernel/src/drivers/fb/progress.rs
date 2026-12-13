@@ -61,6 +61,14 @@ pub fn start() {
         cols,
         rows
     );
+    // Serial phase A: the UART verdict was decided before the mirror was on;
+    // its one delivery to the screen, right after the line above.
+    #[cfg(feature = "serial-probe")]
+    crate::drivers::console::serial::presence::deliver_to_mirror();
+    // `serial_probe_present`'s duplicate control: a second delivery, which the
+    // exact counts must catch (mirror=2).
+    #[cfg(feature = "neo-test-serial-probe-duplicate-control")]
+    crate::drivers::console::serial::presence::deliver_to_mirror();
     super::log_identity();
 }
 
@@ -178,7 +186,7 @@ impl Write for NewlineCounter {
 /// `attempts` tries instead of dropping the line; false when the console is
 /// off, a panic owns the screen, the lock stayed busy, or any glyph cell was
 /// not drawn.
-#[cfg(feature = "dma-isolation")]
+#[cfg(any(feature = "dma-isolation", feature = "serial-timing"))]
 pub fn write_fmt_drawn(args: fmt::Arguments, attempts: u32) -> bool {
     if !ACTIVE.load(Ordering::Acquire) || panicking() {
         return false;
@@ -198,6 +206,39 @@ pub fn write_fmt_drawn(args: fmt::Arguments, attempts: u32) -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+/// Serial phase A: draw one line holding the console exclusively and report
+/// whether every glyph was drawn. Only `start`'s own delivery uses it: the BSP,
+/// before any AP is up, with interrupts off for the draw, so the console and
+/// framebuffer locks are free (every other user only tries them).
+#[cfg(feature = "serial-probe")]
+pub fn write_fmt_exclusive(args: fmt::Arguments) -> bool {
+    debug_assert!(
+        crate::arch::x86_64::smp::no_ap_ready(),
+        "write_fmt_exclusive after an AP came up"
+    );
+    if !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    crate::arch::x86_64::without_interrupts(|| {
+        let mut guard = CONSOLE.lock();
+        let Some(console) = guard.as_mut() else {
+            return false;
+        };
+        console.undrawn = 0;
+        let _ = console.write_fmt(args);
+        console.undrawn == 0
+    })
+}
+
+/// `write_fmt`, reporting whether the mirror was on when it was called
+/// (serial phase A's timing counts these attempts, dropped draws included).
+#[cfg(feature = "serial-timing")]
+pub fn write_fmt_timed(args: fmt::Arguments) -> bool {
+    let on = ACTIVE.load(Ordering::Acquire);
+    write_fmt(args);
+    on
 }
 
 /// Mirror one formatted log write. Called by `serial::_print`.

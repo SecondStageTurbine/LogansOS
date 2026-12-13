@@ -975,6 +975,12 @@ const SCENARIO: &str = "audio_hda_off";
 const SCENARIO: &str = "iwl_be211_absent";
 #[cfg(feature = "neo-test-i2c-hid-absent")]
 const SCENARIO: &str = "i2c_hid_absent";
+#[cfg(feature = "neo-test-serial-probe-absent")]
+const SCENARIO: &str = "serial_probe_absent";
+#[cfg(feature = "neo-test-serial-probe-present")]
+const SCENARIO: &str = "serial_probe_present";
+#[cfg(feature = "neo-test-serial-probe-sink-failed")]
+const SCENARIO: &str = "serial_probe_sink_failed";
 #[cfg(feature = "neo-test-input-queue-flood")]
 const SCENARIO: &str = "input_queue_flood";
 #[cfg(feature = "neo-test-hid-contention")]
@@ -1806,6 +1812,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-off",
     feature = "neo-test-iwl-be211-absent",
     feature = "neo-test-i2c-hid-absent",
+    feature = "neo-test-serial-probe-absent",
+    feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
     feature = "neo-test-wait-any-core",
@@ -2220,6 +2229,9 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-audio-hda-off",
         feature = "neo-test-iwl-be211-absent",
         feature = "neo-test-i2c-hid-absent",
+        feature = "neo-test-serial-probe-absent",
+        feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
         feature = "neo-test-phase3-virtio-blk-raw-rw-smoke",
@@ -5847,6 +5859,12 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_iwl_be211_absent();
     #[cfg(feature = "neo-test-i2c-hid-absent")]
     run_i2c_hid_absent();
+    #[cfg(any(
+        feature = "neo-test-serial-probe-absent",
+        feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed"
+    ))]
+    run_serial_probe();
 
     #[cfg(feature = "neo-test-input-queue-flood")]
     run_input_queue_flood();
@@ -11488,14 +11506,29 @@ pub fn syscall_msr_trap(kind: SyscallMsrTrap, sf: &InterruptStackFrame, err: u64
         // No `serial_println!`: this CPU may already hold the serial lock.
         // SAFETY: COM1 was initialized at boot; polled writes only.
         let mut com1 = unsafe { uart_16550::SerialPort::new(0x3F8) };
-        for part in [
+        // Serial phase A: an absent COM1 is never written.
+        #[cfg(feature = "serial-probe")]
+        let parts_to_write: &[&str] = if crate::drivers::console::serial::presence::uart_present() {
+            &[
+                "NEO_TEST/1 event=FAIL name=",
+                SCENARIO,
+                " reason=trap_in_trap_hook\n",
+            ]
+        } else {
+            &[]
+        };
+        #[cfg(not(feature = "serial-probe"))]
+        let parts_to_write: &[&str] = &[
             "NEO_TEST/1 event=FAIL name=",
             SCENARIO,
             " reason=trap_in_trap_hook\n",
-        ] {
+        ];
+        for part in parts_to_write.iter().copied() {
             for &b in part.as_bytes() {
                 com1.send(b);
             }
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            crate::drivers::console::serial::note_com1_write();
         }
         write_debug_exit_port(EXIT_FAILURE);
         crate::arch::halt_forever();
@@ -32591,6 +32624,120 @@ fn run_ps2_key_repeat() -> ! {
     pass("ps2_key_repeat=ok held=repeats(k>=500ms+k/30s) release=stops escape=no_repeat");
 }
 
+/// Serial phase A, `serial_probe_absent` / `serial_probe_present`
+/// (`docs/THINK-2026-12-13-serial-phase-a.md` section 1.2). The probe's
+/// verdict (the scenario's premise: absent with QEMU's `-serial none`,
+/// present otherwise), its report delivered exactly once to each recipient
+/// (the UART when present, the boot mirror, then the sink installed here on
+/// virtio disk 0, its sealed header provisioned by xtask), the line exactly
+/// once in the sink, and no COM1 write after the probe when absent. The boot
+/// summary's acknowledged mirror write is exercised too. The control
+/// (`neo-test-serial-probe-absent-control`) skips the probe: COM1 is
+/// written and FAILs `com1_written_after_probe`.
+#[cfg(any(
+    feature = "neo-test-serial-probe-absent",
+    feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed"
+))]
+fn run_serial_probe() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::drivers::console::serial::{self, presence};
+    use crate::log::block_sink::{
+        BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE, HEADER_SIZE,
+    };
+    let want_present = !cfg!(feature = "neo-test-serial-probe-absent");
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device.clone(), DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    let mirror_summary = serial::timing::boot_summary_for_test();
+    // The summary's failure accounting: with the mirror stopped, a second
+    // boot summary is not drawn, is counted (`summary_mirror_failed=1` in the
+    // exit line, which xtask parses) and says so on the UART when present.
+    crate::drivers::fb::progress::stop();
+    let second_summary = serial::timing::boot_summary_for_test();
+    crate::log::flush();
+    let (uart, mirror, sink_n) = presence::deliveries_for_test();
+    let (mirror_failed, sink_failed) = presence::failures_for_test();
+    let want_sink_failed = cfg!(feature = "neo-test-serial-probe-sink-failed");
+    let writes = serial::com1_writes_after_probe_for_test();
+    // The region's first 4 KiB of data, in one read (as the sink reads its
+    // header).
+    let block = device.geometry().logical_block_size as u64;
+    let lba = (DEFAULT_REGION_OFFSET + HEADER_SIZE as u64) / block;
+    let buffer = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=sink_dma"));
+    if device
+        .read_block(lba, core::slice::from_ref(&buffer))
+        .is_err()
+    {
+        fail("reason=sink_read");
+    }
+    // SAFETY: filled by the read; not shared with a request.
+    let bytes = unsafe { buffer.as_slice() };
+    let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+    let in_sink = count(b"uart: com1 ");
+    // The stopped-mirror summary's own notice, in the sink: every
+    // `mirror=not-drawn` occurrence, and how many are exactly the one
+    // expected line (count 1, the line's end).
+    let not_drawn_any = count(b"mirror=not-drawn");
+    let not_drawn_exact = count(b"serial-timing: mirror=not-drawn summary_mirror_failed=1\n");
+    serial_println!(
+        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} failed mirror={} sink={} sink_lines={} sink_not_drawn={}/{} com1_writes_after_probe={} boot_summary_mirror={} second_summary_mirror={}",
+        presence::verdict_for_test(),
+        uart,
+        mirror,
+        sink_n,
+        mirror_failed,
+        sink_failed,
+        in_sink,
+        not_drawn_exact,
+        not_drawn_any,
+        writes,
+        mirror_summary,
+        second_summary
+    );
+    if !want_present && writes != 0 {
+        fail("reason=com1_written_after_probe");
+    }
+    if presence::verdict_for_test() != Some(want_present) {
+        fail("reason=premise_verdict");
+    }
+    let want_uart = if want_present { 1 } else { 0 };
+    let (want_sink, want_sink_failed_n, want_lines) = if want_sink_failed {
+        (0, 1, 0)
+    } else {
+        (1, 0, 1)
+    };
+    if uart != want_uart
+        || mirror != 1
+        || sink_n != want_sink
+        || mirror_failed != 0
+        || sink_failed != want_sink_failed_n
+    {
+        fail("reason=delivery_counts");
+    }
+    if in_sink != want_lines {
+        fail("reason=sink_line_count");
+    }
+    // Relay 962 3B: the not-drawn notice reaches a healthy sink exactly once
+    // (absent UART included: there the sink is its only immediate carrier);
+    // a degraded sink has none.
+    if not_drawn_any != want_lines || not_drawn_exact != want_lines {
+        fail("reason=sink_not_drawn_count");
+    }
+    if !mirror_summary {
+        fail("reason=boot_summary_not_drawn");
+    }
+    if second_summary {
+        fail("reason=stopped_mirror_drew_summary");
+    }
+    pass("deliveries=exact");
+}
+
 /// I2C-HID touchpad lane: the driver on a machine that is not the Zenbook
 /// (QEMU's DSDT is `BOCHS`/`BXPCDSDT`). The quirk must not match and
 /// nothing may be probed; then two proofs that need no device:
@@ -45464,6 +45611,9 @@ pub(crate) fn login_cut_fired(step: u64, op: &[u8], lba: u64) -> ! {
 }
 
 fn debug_exit(code: u32) -> ! {
+    // Serial phase A: the run's print cost, before the exit.
+    #[cfg(feature = "serial-timing")]
+    crate::drivers::console::serial::timing::summary("exit");
     if code == EXIT_SUCCESS {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     } else if code == EXIT_FAILURE {
