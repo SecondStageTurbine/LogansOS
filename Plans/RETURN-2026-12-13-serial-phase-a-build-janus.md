@@ -263,4 +263,4 @@ the seat's evidence, not this review's measurements. The host tests do not
 exercise the timestamp placement, failed deliveries or duplicate mirror case.
 Semantic search was unavailable; used direct source reads and exact searches.
 
-Cleanup: after push, remove the clean detached `.relay944-review` worktree, run `cargo clean` for its generated test artifacts, and prune its worktree registration; no build output was created outside the worker folder.
+Cleanup: after the review was pushed, ran `cargo clean` in the clean detached `.relay944-review` worktree (748 generated files, 230.8 MiB), removed that worktree, and pruned its registration; no build output was created outside the worker folder, and no uncommitted or unpushed work was removed.
