@@ -120,8 +120,14 @@ mark** and still live is zero (allocations since the mark, minus frees of buffer
 The mark is set while no buffer is changing (the same check the read uses), so a free racing the mark cannot be
 counted on the wrong side of it.
 
-**Not tested by a scenario:** the replacement case itself. No code path leaks a DMA buffer to make one from, and I
-did not add a hook that leaks one on purpose. The rule is in the arithmetic above.
+**Tested since relay 867.** `frame_audit_dirty_exit` ends with the sequence itself, on real buffers: allocate
+one, set the mark, allocate a second, free the first. The frame count is back at its value at the mark (1033) and
+the count of buffers allocated since the mark is 1, so a quiet read is not a zero and the audit would not take
+it. Free the second: the count is 0 and the frames are one fewer. Control, run and reverted: with frees counted
+whatever their serial, the leg fails (`replacement_hidden_by_a_freed_old_buffer`).
+
+**The panic names the bound that ran out** (relay 867, item 9): `3000 timer ticks`, or `2000000000 passes (the
+timer tick did not reach its bound)`.
 
 ### Item 4: the scenario now proves the audit waited
 
@@ -162,7 +168,7 @@ allocation and free paths, read from another thread, and a wait loop.
 | Class | Introduce, guard or not applicable | Discriminator |
 |---|---|---|
 | CP-13, a torn multi-word read | **Guarded.** The audit needs the frame count and the buffer count from one moment. The read takes "changes started" and "changes running" before and after the frame count and discards the pair if either moved or any change was running | `frame_audit_dirty_exit` passes with a request in flight on entry; its control reads without the check and fails |
-| CP-12, ABA on a reused slot (here: a count that returns to its old value) | **Guarded since relay 853.** Buffers are counted by serial against a mark, not as a total | The arithmetic in item 1. Not exercised by a scenario |
+| CP-12, ABA on a reused slot (here: a count that returns to its old value) | **Guarded since relay 853.** Buffers are counted by serial against a mark, not as a total | The replacement leg of `frame_audit_dirty_exit`, and its control |
 | CP-9 and CP-11, store-to-load reordering and a wrong `Ordering` | **Guarded.** Every counter update is an atomic read-modify-write and every load is `SeqCst`. A writer raises "running" and "started" before it touches a frame, so a reader that sees neither move read no partial change | By reading: `dma.rs`, `BufferChange` and `debug_frames_when_quiet` |
 | CP-3 and CP-37, a lock held across a wait, or taken at both `IF=0` and `IF=1` | **Not applicable.** No lock is added. `DmaBuffer`'s drop can run in any context, and it now does two more atomic operations | By reading |
 | CP-80, a wait counted in spins | **Guarded.** The bound is 3,000 timer ticks | The bound is printed on every run |

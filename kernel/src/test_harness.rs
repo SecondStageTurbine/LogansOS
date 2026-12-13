@@ -6074,6 +6074,52 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if passes == u64::MAX || passes == 0 {
             fail("reason=frame_audit_dirty_exit_audit_did_not_wait_for_the_block_layer");
         }
+        // The replacement sequence (relay 853, item 1; relay 867): a
+        // buffer from before the mark is freed while a newer one is kept.
+        // The count of buffers allocated since the mark must stay at one,
+        // so a quiet read is not a zero and the audit would not accept it;
+        // only when the newer one goes is it zero.
+        {
+            use crate::drivers::block::dma::{
+                DmaBuffer, debug_frames_when_quiet, debug_mark_frame_buffers,
+            };
+            let quiet = || {
+                (0..1_000_000u32)
+                    .find_map(|_| debug_frames_when_quiet())
+                    .unwrap_or((u64::MAX, u64::MAX))
+            };
+            let Ok(old) = DmaBuffer::alloc_zeroed(4096) else {
+                fail("reason=frame_audit_replacement_alloc_failed");
+            };
+            debug_mark_frame_buffers();
+            let (frames_at_mark, live_at_mark) = quiet();
+            let Ok(new) = DmaBuffer::alloc_zeroed(4096) else {
+                fail("reason=frame_audit_replacement_alloc_failed");
+            };
+            drop(old);
+            let (frames_replaced, live_replaced) = quiet();
+            drop(new);
+            let (frames_after, live_after) = quiet();
+            serial_println!(
+                "[ frame-audit ] replacement: at the mark {} frames, {} since it; old freed and new kept: {} frames, {} since it; new freed: {} frames, {} since it",
+                frames_at_mark,
+                live_at_mark,
+                frames_replaced,
+                live_replaced,
+                frames_after,
+                live_after
+            );
+            // The frame count alone cannot tell: it is back where it was.
+            if live_at_mark != 0 || frames_replaced != frames_at_mark {
+                fail("reason=frame_audit_replacement_setup");
+            }
+            if live_replaced != 1 {
+                fail("reason=frame_audit_replacement_hidden_by_a_freed_old_buffer");
+            }
+            if live_after != 0 || frames_after + 1 != frames_at_mark {
+                fail("reason=frame_audit_replacement_not_zero_after_the_new_buffer_went");
+            }
+        }
         serial_println!(
             "NEO_TEST/1 event=FRAME_AUDIT_DIRTY_EXIT name={} dirty_blocks_at_exit={} in_flight_dma_buffers_at_audit={} waited_passes={}",
             SCENARIO,
@@ -6081,7 +6127,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             in_flight,
             passes
         );
-        pass("frame_audit=clean dirty_at_exit=1 request_in_flight_at_audit=1 block_idle_wait=1");
+        pass(
+            "frame_audit=clean dirty_at_exit=1 request_in_flight_at_audit=1 block_idle_wait=1 replacement=counted",
+        );
     }
 
     // The `.arthur` gate (THINK §6): neo-init's legs and four workers.

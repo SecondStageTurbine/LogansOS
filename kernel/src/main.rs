@@ -1363,15 +1363,20 @@ fn frames_after_block_idle() -> u64 {
         if passes == 0 {
             crate::test_harness::frame_audit_dirty_exit_seen_busy();
         }
-        if TICKS.load(Relaxed) >= deadline || passes >= BLOCK_IDLE_BOUND_PASSES {
+        let ticks_out = TICKS.load(Relaxed) >= deadline;
+        if ticks_out || passes >= BLOCK_IDLE_BOUND_PASSES {
             panic!(
                 "block layer not idle: {} frame-backed DMA buffers allocated since the baseline are \
-                 still live after {} ticks ({} passes; bound {} ticks): a request still in flight, \
-                 or a buffer never released. The frame audit was not run.",
+                 still live after {} ticks and {} passes. The bound that ran out: {}. A request is \
+                 still in flight, or a buffer was never released. The frame audit was not run.",
                 dma::debug_frame_buffers_since_mark(),
                 TICKS.load(Relaxed) - start,
                 passes,
-                BLOCK_IDLE_BOUND_TICKS
+                if ticks_out {
+                    "3000 timer ticks"
+                } else {
+                    "2000000000 passes (the timer tick did not reach its bound)"
+                }
             );
         }
         passes += 1;
