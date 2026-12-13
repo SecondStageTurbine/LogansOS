@@ -13,7 +13,7 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use core::time::Duration;
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 use x86_64::VirtAddr;
 
 use crate::ai::ops::OpKind;

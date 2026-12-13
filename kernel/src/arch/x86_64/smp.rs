@@ -159,6 +159,8 @@ pub fn bring_up_aps() {
         Some(response) => response,
         None => {
             serial_println!("[ kernel ] smp: no MP response from Limine - single-CPU boot");
+            // One CPU, its per-CPU area wired: locks may follow its slot.
+            crate::sync::held::per_cpu_ready();
             return;
         }
     };
@@ -306,6 +308,11 @@ pub fn bring_up_aps() {
             ready,
             started
         );
+        // Every started AP is past its per-CPU init, so no CPU can take a
+        // lock with GS not yet wired: lock charges may now follow each CPU's
+        // slot (THINK long-IF=0 §5.2). A degraded bringup (below) keeps the
+        // shared boot counter, so interrupt windows skip (counted) instead.
+        crate::sync::held::per_cpu_ready();
     } else {
         serial_println!(
             "[ kernel ] smp: AP ready-barrier TIMEOUT - only {}/{} AP(s) signaled; an AP is stuck in per-CPU init - proceeding degraded",

@@ -224,7 +224,8 @@ static DEVICES: SwitchMutex<Vec<Arc<UsbDevice>>> =
     SwitchMutex::new_ordered(Vec::new(), crate::sync::lock_order::USB_CORE);
 /// Which driver claimed which slot (the USB summary's `driver=` column).
 #[cfg(feature = "xhci-silicon")]
-static CLAIMS: spin::Mutex<Vec<(u8, &'static str)>> = spin::Mutex::new(Vec::new());
+static CLAIMS: crate::sync::spin::Mutex<Vec<(u8, &'static str)>> =
+    crate::sync::spin::Mutex::new(Vec::new());
 
 /// OT-123 C1: every USB device enumerated, as the eth0 evidence summary
 /// prints it: the first [`boot_eth0_logic::SEEN_SHOWN`] kept, all counted,

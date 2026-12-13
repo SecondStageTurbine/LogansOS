@@ -47,6 +47,7 @@ pub mod ioapic;
 ))]
 #[path = "ioapic_logic.rs"]
 pub mod ioapic_logic;
+pub mod irq_window;
 #[cfg(feature = "lapic-timer")]
 pub mod lapic_timer;
 #[cfg(feature = "lapic-timer")]

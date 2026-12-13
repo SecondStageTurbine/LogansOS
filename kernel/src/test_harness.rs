@@ -7724,7 +7724,7 @@ static IRQSAFE_BENCH_MUTEX: crate::sync::IrqSafeMutex<u64> = crate::sync::IrqSaf
 #[cfg(feature = "neo-test-irqsafe-mutex-bench")]
 static SWITCH_BENCH_MUTEX: crate::sync::SwitchMutex<u64> = crate::sync::SwitchMutex::new(0);
 #[cfg(feature = "neo-test-irqsafe-mutex-bench")]
-static SPIN_BENCH_MUTEX: spin::Mutex<u64> = spin::Mutex::new(0);
+static SPIN_BENCH_MUTEX: crate::sync::spin::Mutex<u64> = crate::sync::spin::Mutex::new(0);
 
 #[cfg(feature = "neo-test-irqsafe-mutex-bench")]
 struct BenchStats {
@@ -19179,8 +19179,9 @@ fn run_usb_storage_read() -> ! {
 /// succeeded, and the error that ended it (0 = none yet; else 1 + the
 /// `BlockError` discriminant: NoDevice is 1).
 #[cfg(feature = "neo-test-usb-storage-unplug")]
-static UNPLUG_DEVICE: spin::Once<alloc::sync::Arc<dyn crate::drivers::block::BlockDevice>> =
-    spin::Once::new();
+static UNPLUG_DEVICE: crate::sync::spin::Once<
+    alloc::sync::Arc<dyn crate::drivers::block::BlockDevice>,
+> = crate::sync::spin::Once::new();
 #[cfg(feature = "neo-test-usb-storage-unplug")]
 static UNPLUG_READS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test-usb-storage-unplug")]
@@ -23192,7 +23193,8 @@ fn fb_console_lit(row: usize, rows: usize, scale: usize) -> usize {
 
 /// Where the panic text must land, and what was lit there before it.
 #[cfg(feature = "neo-test-fb-panic-holding-serial")]
-static FB_PANIC_AT: spin::Mutex<Option<(usize, usize, usize)>> = spin::Mutex::new(None);
+static FB_PANIC_AT: crate::sync::spin::Mutex<Option<(usize, usize, usize)>> =
+    crate::sync::spin::Mutex::new(None);
 
 /// Draws made by the CPU-1 drawer (R1-3).
 #[cfg(feature = "neo-test-fb-panic-holding-serial")]
@@ -30859,18 +30861,20 @@ fn run_lock_route_races() -> ! {
 #[cfg(feature = "neo-test-ipc-try-send")]
 mod ipc_try_send {
     use super::*;
-    pub static FIXTURE: spin::Mutex<Option<SmpRendezvousFixture>> = spin::Mutex::new(None);
+    pub static FIXTURE: crate::sync::spin::Mutex<Option<SmpRendezvousFixture>> =
+        crate::sync::spin::Mutex::new(None);
     pub static ROUNDS_DONE: AtomicU64 = AtomicU64::new(0);
     pub static FAILED: AtomicU64 = AtomicU64::new(0);
     pub static SENT: AtomicU64 = AtomicU64::new(0);
-    pub static GRANT_CHANNEL: spin::Mutex<Option<alloc::sync::Arc<crate::ipc::Channel>>> =
-        spin::Mutex::new(None);
+    pub static GRANT_CHANNEL: crate::sync::spin::Mutex<
+        Option<alloc::sync::Arc<crate::ipc::Channel>>,
+    > = crate::sync::spin::Mutex::new(None);
     pub static GRANT_RECIPIENT: AtomicU64 = AtomicU64::new(0);
     pub static GRANT_RESULT: core::sync::atomic::AtomicI64 =
         core::sync::atomic::AtomicI64::new(i64::MIN);
     pub const ROUNDS: u64 = 201;
-    pub static GRANTOR_PAYLOAD: spin::Mutex<Option<crate::ipc::GrantPayload>> =
-        spin::Mutex::new(None);
+    pub static GRANTOR_PAYLOAD: crate::sync::spin::Mutex<Option<crate::ipc::GrantPayload>> =
+        crate::sync::spin::Mutex::new(None);
     pub static GRANTOR_RESULT: core::sync::atomic::AtomicI64 =
         core::sync::atomic::AtomicI64::new(i64::MIN);
 
