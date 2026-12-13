@@ -258,14 +258,22 @@ impl Scene {
         lit
     }
 
-    /// After a park that began at `start` with `deadline`: while the level
-    /// moved, how far past the deadline the WM woke (CP-14's witness).
+    /// After a park that began at `start`: while the level moved, how far
+    /// past the light's own frame instant the WM woke (CP-14's witness). It
+    /// is measured against the light's due time, not the deadline the park
+    /// was handed, so a deadline the light failed to pass on is caught too;
+    /// a moving level with no frame due counts the whole park.
     #[cfg_attr(not(feature = "desktop-park"), allow(dead_code))]
-    pub(super) fn presence_parked(&mut self, start: u64, deadline: u64) {
-        if !self.presence.moving || deadline == u64::MAX {
+    pub(super) fn presence_parked(&mut self, start: u64) {
+        if !self.presence.moving {
             return;
         }
-        let over = monotonic_ns().saturating_sub(deadline.max(start));
+        let now = monotonic_ns();
+        let due = match self.presence.next_ns {
+            u64::MAX => start,
+            due => due.max(start),
+        };
+        let over = now.saturating_sub(due);
         self.presence.max_overslept_ns = self.presence.max_overslept_ns.max(over);
     }
 
