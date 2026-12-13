@@ -9016,6 +9016,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Relay 973 F6: an NMI on an AP whose GS base isn't the kernel's.
+        name: "irq_window_nmi_unknown_gs",
+        feature: "neo-test-irq-window-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the NMI doesn't mark GS unknown, so the serial lock's
+        // GS read faults inside the NMI with the lock held. IGNORED in the
+        // gate: it must time out (run by hand with `--include-ignored`).
+        name: "irq_window_nmi_unknown_gs_control",
+        feature: "neo-test-irq-window-nmi-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "irq_window_count_off_control",
         feature: "neo-test-irq-window-count-off-control",
         user_feature: None,
@@ -26369,6 +26387,11 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "irq_window skip opened=false tick_pending=true skipped=1",
             "irq_window stretch on=true under_lock=skipped runs=1 if_restored=off",
             "irq_window switch holder=1 main=0 holder_after=0",
+            "irq_window stretch restored if1_closure_off=on if0_skip_closure_on=off",
+            "irq_window switch_in_window switched=true xmm8_15=kept",
+            "irq_window quarantine exited_holding=quarantined force_unlock=safe",
+            "irq_window poison drained=poisoned window=refused quarantined=true",
+            "irq_window cross_cpu ",
             "irq_window_primitive=ok counts=balanced window=tick skip=forced stretch=checked switch=per_thread",
         ] {
             require_serial_contains(
@@ -26376,6 +26399,16 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "every spin lock must count once per holder, and a window must open only at count 0",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_nmi_unknown_gs" {
+        for needle in ["[ trap  ] NMI ", "irq_window_nmi_unknown_gs=ok "] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "an NMI on a CPU without the kernel's GS must print and mark GS unknown, never read it",
             )?;
         }
     }

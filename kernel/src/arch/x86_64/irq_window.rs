@@ -138,8 +138,17 @@ pub fn with_irqs_on<R>(f: impl FnOnce() -> R) -> R {
         }
         if !allowed() {
             note_skip();
-            // Run at IF=0, restored to off whatever `f` does.
-            return super::without_interrupts(f);
+            // Run at IF=0, restored to off whatever `f` does (a guard, so an
+            // unwinding exit restores it too).
+            struct RestoreOff;
+            impl Drop for RestoreOff {
+                #[inline(always)]
+                fn drop(&mut self) {
+                    super::disable_interrupts();
+                }
+            }
+            let _restore = RestoreOff;
+            return f();
         }
         TAKEN.fetch_add(1, Ordering::Relaxed);
         super::with_interrupts_enabled(f)

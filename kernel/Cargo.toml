@@ -2564,6 +2564,13 @@ neo-test-irq-window = ["neo-test", "syscall-irq-windows"]
 # ...and its control: nothing is counted, so the window under a lock opens
 # (the scenario reports it; the forced skip can fail).
 neo-test-irq-window-count-off-control = ["neo-test-irq-window"]
+# Relay 973 F6: an NMI to an AP whose GS base is not the kernel's (a swapgs
+# transition, as from ring 3) completes its trap print: no lock reads GS once
+# the NMI has marked GS unknown. Needs NEO_SMP>=2. Its control skips that
+# mark; the lock's lookup then faults inside the NMI and the run hangs
+# (ignored in the gate; run by hand, it must time out).
+neo-test-irq-window-nmi = ["neo-test", "syscall-irq-windows"]
+neo-test-irq-window-nmi-control = ["neo-test-irq-window-nmi"]
 # OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
 # an IVRS), and the notice exactly once wherever the arena alone is allowed
 # (no IOMMU, or one this kernel does not drive: J.c., 2026-12-05). All three
