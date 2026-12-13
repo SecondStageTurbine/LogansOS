@@ -184,6 +184,12 @@ static LAST_BDF: AtomicU32 = AtomicU32::new(0);
 static DESCRIPTOR_PUBLISH_BARRIERS: AtomicU64 = AtomicU64::new(0);
 static NOTIFICATION_SUPPRESSION_BARRIERS: AtomicU64 = AtomicU64::new(0);
 static COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+/// Serial phase A: the per-completion line's budget.
+#[cfg(feature = "print-throttle")]
+static COMPLETION_LINES: crate::drivers::console::serial_logic::Throttle =
+    crate::drivers::console::serial_logic::Throttle::new(
+        crate::drivers::console::serial_logic::SITE_LIMIT,
+    );
 static IRQ_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT_DMA_BUFFERS: AtomicU32 = AtomicU32::new(0);
@@ -781,6 +787,7 @@ impl VirtioAccelInner {
             IRQ_COMPLETIONS.fetch_add(1, Ordering::AcqRel);
         }
         let _isr = unsafe { mmio_read8(self.isr, 0) };
+        #[cfg(not(feature = "print-throttle"))]
         serial_println!(
             "[ kernel ] virtio-accel: completion bdf=0x{:06x} token={} status={} output_len={}",
             self.bdf,
@@ -788,6 +795,11 @@ impl VirtioAccelInner {
             status_code,
             output_len
         );
+        // Serial phase A: one line per completion, under the device's lock and
+        // from the ISR: the first 8, then one suppression line (`COMPLETIONS`
+        // keeps the total).
+        #[cfg(feature = "print-throttle")]
+        completion_line(self.bdf, pending.token.sequence, status_code, output_len);
     }
 }
 
@@ -1286,4 +1298,25 @@ unsafe fn mmio_write32(base: VirtAddr, offset: usize, value: u32) {
 
 unsafe fn mmio_write64(base: VirtAddr, offset: usize, value: u64) {
     unsafe { write_volatile((base.as_u64() as usize + offset) as *mut u64, value.to_le()) }
+}
+
+/// The per-completion line, throttled (serial phase A).
+#[cfg(feature = "print-throttle")]
+fn completion_line(bdf: u32, sequence: u64, status: u32, output_len: u64) {
+    crate::drivers::console::serial::throttled(
+        &COMPLETION_LINES,
+        "[ kernel ] virtio-accel: completion",
+        format_args!(
+            "[ kernel ] virtio-accel: completion bdf=0x{:06x} token={} status={} output_len={}",
+            bdf, sequence, status, output_len
+        ),
+    );
+}
+
+/// `print_throttle_sites`: `n` completion lines through the real path.
+#[cfg(feature = "neo-test-print-throttle-sites")]
+pub fn completion_lines_for_test(n: u32) {
+    for i in 0..n {
+        completion_line(0, u64::from(i), 0, 0);
+    }
 }

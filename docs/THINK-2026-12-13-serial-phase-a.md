@@ -233,3 +233,44 @@ product kernel built with all four off: its `.text` matches main's byte for byte
 - Phase A measures it (section 2) and removes the per-request and per-completion places where a lock was held
   across it (section 3).
 - Phase B's ring is the fix for the cost itself.
+
+## 7. As built (added with the build; sections 1-6 are the design under review)
+
+These are the places the build differs from the text above. Each difference is the smaller or the more honest
+choice.
+
+**Timing counters are shared, not per-CPU** (section 2).
+- **Why:** `per_cpu::current_cpu_id()` reads GS, and prints run before GS is set up (the first is in
+  `serial::init`).
+- **What:** the counters are three relaxed atomics per half, shared.
+- **The cost:** cross-CPU traffic on one cache line per print, small next to a UART write.
+
+**The throttle's before-and-after calls each site's own error function** (section 3.2), instead of injecting
+device completions.
+- **Why:** QEMU's USB devices can't be made to fail completions without a fault-injection layer in the xHCI path.
+- **What changed at each site:** the error print moved into a small function (`note_completion_error` in
+  `hid_keyboard`, `hid_mouse` and `cdc_ecm`; `completion_line` in `virtio_accel`). The call site calls it with
+  the feature on, and keeps its old inline print with it off.
+- **What the scenario does:** it calls those functions 32 times each.
+- **So:** "the device keeps working after the errors" is **not** tested. The site's counting and printing are.
+
+**The mirror check** (section 1) records that the report was written to the mirror while it was on. It does not
+check each glyph was drawn: `write_fmt_drawn` exists only in `dma-isolation` builds.
+
+**Every feature off is byte-identical to main.** Each change is a `cfg` split that keeps main's code with the
+feature off (for admission, main's `complete` and `cancel_pid` verbatim).
+
+| Kernel | Base | `.text` bytes | SHA-256 (first 16 hex) |
+|---|---|---|---|
+| Image A, main | main 899c75114 | 1,612,293 | `3fdd75ae60e53e79` |
+| Image A, branch, all four features off | main 899c75114 | 1,612,293 | `3fdd75ae60e53e79` |
+| Image A, branch, all four on (as shipped) | main 899c75114 | 1,617,861 | — |
+
+- All three were built with the same `NEO_BUILD_ID`. The ID is embedded in `.rodata`, so builds with different
+  IDs don't compare.
+- **The size delta is +5,568 B,** under the 1,633,221 B ceiling in `tools/size-budget.toml`.
+
+**The test kernels.**
+- `print_throttle_sites` also carries `serial-probe` and `serial-timing`. QEMU's COM1 must read `present`, and the
+  `serial-timing: at=exit` line is checked for its shape.
+- That test build has no `lapic-timer`, so the line prints cycles and `tsc_hz=0`.

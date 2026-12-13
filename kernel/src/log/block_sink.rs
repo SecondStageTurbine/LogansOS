@@ -185,6 +185,10 @@ impl BlockDeviceLogSink {
 
         self.rewrite_header(0).map_err(|failure| failure.err)?;
         *SINK.lock() = Some(self);
+        // Serial phase A: the UART verdict was decided before any sink was
+        // installed; replay it into this one.
+        #[cfg(feature = "serial-probe")]
+        crate::drivers::console::serial::presence::report_to_sink();
         Ok(())
     }
 
