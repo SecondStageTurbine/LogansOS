@@ -147,7 +147,8 @@ mod capture;
 #[allow(unused_imports)]
 pub use capture::{
     CANARY, debug_canary, debug_canary_left, debug_engines_stuck, debug_fill, debug_filled_periods,
-    debug_hide_indicator, debug_scrub_counts, debug_staging_is_zero, debug_stop_fails, mic_quiet,
+    debug_hide_indicator, debug_lose_period, debug_phantom_overrun, debug_scrub_counts,
+    debug_staging_is_zero, debug_stop_fails, mic_quiet,
 };
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed
@@ -1451,6 +1452,15 @@ static STREAM_STOPS: AtomicU64 = AtomicU64::new(0);
 static TEARDOWNS: AtomicU64 = AtomicU64::new(0);
 static PERIODS_PLAYED: AtomicU64 = AtomicU64::new(0);
 static LAPS_LOST: AtomicU64 = AtomicU64::new(0);
+/// Playback streams stopped as XRUN (a drain's end, an underrun or a lost
+/// lap): every START after the first of a stream follows one.
+static PLAY_XRUNS: AtomicU64 = AtomicU64::new(0);
+/// Test-only fault, the bring-up retry's control: the next `n` playback
+/// streams each lose one lap, once some frames have played.
+#[cfg(feature = "neo-test")]
+static DEBUG_LOSE_LAPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test")]
+static DEBUG_LAST_LOST_GEN: AtomicU64 = AtomicU64::new(0);
 static READBACK_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static EAPD_UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 
@@ -2088,9 +2098,28 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
     let elapsed = now.wrapping_sub(slot.last_tick);
     slot.last_tick = now;
-    if elapsed >= LAP_TICKS {
+    #[cfg(feature = "neo-test")]
+    let forced = slot.queue.query(abi::QUERY_COMPLETED_FRAMES).unwrap_or(0) > 0
+        && DEBUG_LAST_LOST_GEN.load(Ordering::Acquire) != slot.obj.generation()
+        && DEBUG_LOSE_LAPS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+    #[cfg(feature = "neo-test")]
+    if forced {
+        DEBUG_LAST_LOST_GEN.store(slot.obj.generation(), Ordering::Release);
+    }
+    #[cfg(not(feature = "neo-test"))]
+    let forced = false;
+    if elapsed >= LAP_TICKS || forced {
+        // PM ruling on the capture cell: the case names itself.
+        serial_println!(
+            "audio-hda: playback lap lost (service {} ticks late{}); the ring's frames are dropped",
+            elapsed,
+            if forced { ", injected" } else { "" }
+        );
         slot.queue.lap_lost();
         LAPS_LOST.fetch_add(1, Ordering::Relaxed);
+        PLAY_XRUNS.fetch_add(1, Ordering::Relaxed);
         stop_or_quarantine(ctrl, play);
         return true;
     }
@@ -2111,6 +2140,7 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
             }
             Some(abi::Step::StopUnderrun) => {
                 PERIODS_PLAYED.fetch_add(1, Ordering::Relaxed);
+                PLAY_XRUNS.fetch_add(1, Ordering::Relaxed);
                 stop_or_quarantine(ctrl, play);
                 return true;
             }
@@ -2118,6 +2148,14 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
         }
     }
     played
+}
+
+/// The bring-up retry's control: the next `n` running playback passes
+/// count as lost laps.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_lose_laps(n: u32) {
+    DEBUG_LOSE_LAPS.store(n, Ordering::Release);
 }
 
 /// Why a stream call failed, before it becomes an errno.
@@ -2323,6 +2361,7 @@ pub struct PlaybackReport {
     pub teardowns: u64,
     pub periods: u64,
     pub laps_lost: u64,
+    pub xruns: u64,
     pub converter_running: bool,
 }
 
@@ -2335,6 +2374,7 @@ pub fn playback_report() -> PlaybackReport {
         teardowns: TEARDOWNS.load(Ordering::Relaxed),
         periods: PERIODS_PLAYED.load(Ordering::Relaxed),
         laps_lost: LAPS_LOST.load(Ordering::Relaxed),
+        xruns: PLAY_XRUNS.load(Ordering::Relaxed),
         readback_mismatches: READBACK_MISMATCHES.load(Ordering::Relaxed),
         route_switches: ROUTE_SWITCHES.load(Ordering::Relaxed),
         ..Default::default()

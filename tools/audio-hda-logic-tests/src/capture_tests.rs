@@ -50,6 +50,57 @@ fn capture_parses_only_when_the_build_has_capture() {
 }
 
 #[test]
+fn the_capture_ledger_balances_through_reads_overruns_stops_and_failure() {
+    // PM ruling on the capture cell: every completed frame was read,
+    // discarded by an explicit STOP or failure, or is still staged.
+    let balanced = |q: &CaptureQueue| {
+        let (c, r, d) = q.ledger();
+        c == r + d + q.staged() as u64
+    };
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    for _ in 0..4 {
+        q.period_done();
+    }
+    assert!(balanced(&q));
+    // Overrun with staging full: staged stays readable, nothing lost.
+    assert_eq!(q.period_done(), Some(CaptureStep::StopOverrun));
+    assert!(balanced(&q));
+    q.commit_read(480);
+    q.commit_read(100);
+    assert!(balanced(&q));
+    assert_eq!(q.ledger(), (1920, 580, 0));
+    // STOP discards what's left, and says so.
+    q.stop();
+    assert_eq!(q.ledger(), (1920, 580, 1340));
+    assert!(balanced(&q));
+    // Again, ending in a failure.
+    q.start().unwrap();
+    q.period_done();
+    q.fail();
+    assert_eq!(q.ledger(), (2400, 580, 1820));
+    assert!(balanced(&q));
+    // A stream that ends with frames staged: they are discarded.
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    q.period_done();
+    q.discard_staged();
+    assert_eq!(q.ledger(), (480, 0, 480));
+    // The control: a period lost unaccounted breaks the balance.
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    q.period_done();
+    q.period_done();
+    q.debug_lose(480);
+    assert!(!balanced(&q));
+    // The other control: an overrun counted without a stop.
+    let mut q = CaptureQueue::new(CFG);
+    q.debug_count_overrun();
+    assert_eq!(q.query(QUERY_OVERRUNS), Ok(1));
+    assert_eq!(q.state(), State::Stopped);
+}
+
+#[test]
 fn the_capture_queue_stages_finished_periods_and_stops_on_overrun() {
     let mut q = CaptureQueue::new(CFG);
     assert_eq!(q.read_span(480), Err(AbiError::Again));
