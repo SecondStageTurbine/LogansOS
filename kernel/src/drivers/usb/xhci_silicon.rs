@@ -660,29 +660,19 @@ pub fn log_usb_summary() {
         // "NOT driven" and why.
         #[cfg(feature = "usb-ehci")]
         if dev.prog_if == 0x20 {
-            match super::super::ehci::not_driven_reason((dev.bus, dev.device, dev.function)) {
-                None => {
-                    crate::serial_println!(
-                        "usb-summary: ehci {:02x}:{:02x}.{} {:04x}:{:04x} driven (high-speed root-port devices; see ehci: lines)",
+            crate::serial_println!(
+                "{}",
+                super::super::xhci_silicon_logic::EhciSummary {
+                    bdf: (dev.bus, dev.device, dev.function),
+                    vendor: dev.vendor_id,
+                    device: dev.device_id,
+                    not_driven: super::super::ehci::not_driven_reason((
                         dev.bus,
                         dev.device,
-                        dev.function,
-                        dev.vendor_id,
-                        dev.device_id
-                    );
+                        dev.function
+                    )),
                 }
-                Some(why) => {
-                    crate::serial_println!(
-                        "usb-summary: ehci {:02x}:{:02x}.{} {:04x}:{:04x} present, NOT driven: {} - USB 2.0 sockets don't work",
-                        dev.bus,
-                        dev.device,
-                        dev.function,
-                        dev.vendor_id,
-                        dev.device_id,
-                        why
-                    );
-                }
-            }
+            );
             continue;
         }
         let kind = match dev.prog_if {
