@@ -14722,8 +14722,8 @@ fn run_spawn_exact_lookup() -> ! {
     let path =
         |bytes: Option<&'static [u8]>| bytes.and_then(crate::module_path_of).unwrap_or("none");
     let suffix = path(crate::find_module_by_path_suffix("/neo-worker"));
-    let exact = path(crate::find_spawn_module("worker"));
-    let init = path(crate::find_spawn_module("init"));
+    let exact = crate::find_spawn_module("worker").map_or("none", |m| m.path);
+    let init = crate::find_spawn_module("init").map_or("none", |m| m.path);
     serial_println!(
         "[ kernel ] spawn_exact_lookup suffix={} exact={} init={}",
         suffix,

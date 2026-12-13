@@ -27,6 +27,9 @@ pub mod gpu_submit_cap_logic;
 pub mod handle_info_logic;
 pub mod kthread;
 pub mod net_dial_cap_logic;
+/// K0: the holder rule's table (docs/THINK-2026-12-07-netdial-holder-rule.md).
+#[cfg(feature = "netdial-holders")]
+pub mod netdial_holders_logic;
 pub mod process;
 pub mod scheduler;
 pub mod thread;

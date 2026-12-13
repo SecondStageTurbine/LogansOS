@@ -2130,6 +2130,11 @@ fn sys_spawn_impl(
         Some(p) => p,
         None => return EINVAL,
     };
+    // The module this spawn will load, by the same exact lookup the spawn
+    // makes (`/modules/neo-<name>`; the boot modules never change). Spawn's
+    // policy decisions read this resolved path, never the caller's string
+    // (K0, THINK §1, §1a).
+    let child_module: Option<&'static str> = crate::find_spawn_module(name).map(|m| m.path);
     let mut inherited: alloc::vec::Vec<InheritedHandle> =
         alloc::vec::Vec::with_capacity(handles_count);
     if handles_count > 0 {
@@ -2149,9 +2154,43 @@ fn sys_spawn_impl(
                     // branch below, so a cap that carried GRANT would still
                     // be refused by its kind.
                     Some(ref h)
-                        if process::refused_by_kind(h) && !spawn_kind_exception(h, name) =>
+                        if process::refused_by_kind(h)
+                            && !spawn_kind_exception(h, child_module) =>
                     {
                         return Err(EPERM);
+                    }
+                    // K0 (THINK §2): a dial capability moves at spawn only
+                    // along a row of the holder table (donor, child,
+                    // `Spawn`), checked before the rights; the donor's copy
+                    // still needs GRANT, and the child's keeps it only if
+                    // the row says so.
+                    #[cfg(feature = "netdial-holders")]
+                    Some(h @ Handle::NetDial { .. }) => {
+                        use crate::sched::netdial_holders_logic::{Decision, Path, decide};
+                        let keep_grant = match decide(
+                            Path::Spawn,
+                            caller.module.path(),
+                            child_module,
+                            cfg!(feature = "neo-test"),
+                        ) {
+                            Decision::Allow { keep_grant } => keep_grant,
+                            Decision::Refuse => return Err(EPERM),
+                        };
+                        let rights = h.rights();
+                        if !rights.has_meta(meta_rights::GRANT) {
+                            return Err(EPERM);
+                        }
+                        let rights = if keep_grant {
+                            rights
+                        } else {
+                            CapRights::new(rights.meta & !meta_rights::GRANT, rights.semantic)
+                        };
+                        let parent = h.cap_id();
+                        let child = h.clone().with_cap(process::alloc_cap_id(), rights);
+                        inherited.push(InheritedHandle {
+                            handle: child,
+                            parent: Some(parent),
+                        });
                     }
                     #[cfg(not(feature = "cap-rooted-open"))]
                     Some(h @ Handle::File { rights, .. }) if is_spawn_inheritable_dir(rights) => {
@@ -2277,7 +2316,7 @@ fn sys_spawn_impl(
         Err(_) => return ENOENT,
     };
     #[cfg(feature = "freeze-watchdog")]
-    if name == "arthur" {
+    if child_module == Some("/modules/neo-arthur") {
         crate::watchdog::note_arthur_spawned();
     }
     #[cfg(feature = "neo-test-pipe-stdio-late-control")]
@@ -6990,11 +7029,12 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         Err(e) => return e,
     };
     let donor_pid = crate::sched::current_pid();
-    let source = match crate::arch::x86_64::without_interrupts(|| {
+    let (source, donor_module) = match crate::arch::x86_64::without_interrupts(|| {
         let donor = process::get(donor_pid).ok_or(EINVAL)?;
-        donor.handles.lock().get(src_h).ok_or(EBADF)
+        let h = donor.handles.lock().get(src_h).ok_or(EBADF)?;
+        Ok((h, donor.module))
     }) {
-        Ok(h) => h,
+        Ok(v) => v,
         Err(EBADF) => {
             channel.fail_recv_grant(side);
             return EBADF;
@@ -7004,7 +7044,7 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
     // The donor-side checks both grant syscalls share (relay 796):
     // `grant_source_check`'s result is what refuses, and a refusal fails the
     // parked receiver.
-    if let Err(e) = grant_source_check(&source) {
+    if let Err(e) = grant_source_check(&source, donor_module) {
         channel.fail_recv_grant(side);
         return e;
     }
@@ -9390,11 +9430,12 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
     };
 
     let donor_pid = crate::sched::current_pid();
-    let source = match crate::arch::x86_64::without_interrupts(|| {
+    let (source, donor_module) = match crate::arch::x86_64::without_interrupts(|| {
         let donor = process::get(donor_pid).ok_or(EINVAL)?;
-        donor.handles.lock().get(src_h).ok_or(EBADF)
+        let h = donor.handles.lock().get(src_h).ok_or(EBADF)?;
+        Ok((h, donor.module))
     }) {
-        Ok(h) => h,
+        Ok(v) => v,
         Err(EBADF) => {
             channel.fail_recv_grant(side);
             return EBADF;
@@ -9404,7 +9445,7 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
     // The donor-side checks both grant syscalls share (relay 796):
     // `grant_source_check`'s result is what refuses, and a refusal fails the
     // parked receiver.
-    if let Err(e) = grant_source_check(&source) {
+    if let Err(e) = grant_source_check(&source, donor_module) {
         channel.fail_recv_grant(side);
         return e;
     }
@@ -10311,10 +10352,11 @@ fn sys_input_focus_recv_impl(h: u32, out: *mut u8, out_len: usize) -> i64 {
 
 /// DI-1a: the caller holds the exact, non-delegable input-system authority
 /// (THINK §8.2). No enforcement toggle opens this (Jarvis F3).
-/// OT-87 R4.4: the only module a spawn may hand the `Installer` cap to.
+/// OT-87 R4.4: the only module a spawn may hand the `Installer` cap to,
+/// by the resolved entry's exact path, not the requested string (K0 §1a).
 #[cfg(feature = "installer")]
-fn installer_inheritable_by(name: &str) -> bool {
-    name == "shell"
+fn installer_inheritable_by(module: Option<&str>) -> bool {
+    module == Some("/modules/neo-shell")
 }
 
 /// The donor-side source checks of `SYS_GRANT` and `SYS_TRY_GRANT`, in one
@@ -10322,7 +10364,21 @@ fn installer_inheritable_by(name: &str) -> bool {
 /// `GRANT`, and a kind no transfer moves (`process::refused_by_kind`) is
 /// refused whatever its rights. `Err` is the errno the syscall returns after
 /// failing the parked receiver.
-fn grant_source_check(source: &Handle) -> Result<(), i64> {
+///
+/// K0 (THINK §2): with `netdial-holders`, a `NetDial` is refused first unless
+/// the donor's module gives by `Grant` in some row (the syscall doesn't know
+/// the recipient; `complete_grant` checks the pair).
+fn grant_source_check(source: &Handle, donor: process::ModuleIdentity) -> Result<(), i64> {
+    #[cfg(feature = "netdial-holders")]
+    if matches!(source, Handle::NetDial { .. })
+        && !crate::sched::netdial_holders_logic::donor_may_grant(
+            donor.path(),
+            cfg!(feature = "neo-test"),
+        )
+    {
+        return Err(EPERM);
+    }
+    let _ = donor;
     if !source.rights().has_meta(meta_rights::GRANT) {
         return Err(EPERM);
     }
@@ -10334,12 +10390,12 @@ fn grant_source_check(source: &Handle) -> Result<(), i64> {
 
 /// Spawn's one exception to [`process::refused_by_kind`]: the installer
 /// authority, inherited by the shell (OT-87 R4.4).
-fn spawn_kind_exception(h: &Handle, name: &str) -> bool {
+fn spawn_kind_exception(h: &Handle, module: Option<&str>) -> bool {
     #[cfg(feature = "installer")]
     if matches!(h, Handle::Installer { .. }) {
-        return installer_inheritable_by(name);
+        return installer_inheritable_by(module);
     }
-    let _ = (h, name);
+    let _ = (h, module);
     false
 }
 

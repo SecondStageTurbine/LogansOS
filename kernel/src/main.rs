@@ -324,11 +324,20 @@ pub fn is_spawn_module_path(path: &str, name: &str) -> bool {
     path.strip_prefix(SPAWN_MODULE_PREFIX) == Some(name)
 }
 
+/// A spawnable module's boot entry: its exact path and its bytes, from one
+/// lookup, so a process's identity (`Process::module`) and its code can't
+/// come from two different entries (K0, THINK §1).
+#[derive(Clone, Copy)]
+pub struct SpawnModule {
+    pub path: &'static str,
+    pub bytes: &'static [u8],
+}
+
 /// The spawnable user module `name`, by exact path (`/modules/neo-<name>`).
 /// Used for every spawn by name and for init, so a module staged elsewhere
 /// with the same file name can never stand in for it. Module data lives for
 /// the kernel's lifetime (Limine), hence `'static`.
-pub fn find_spawn_module(name: &str) -> Option<&'static [u8]> {
+pub fn find_spawn_module(name: &str) -> Option<SpawnModule> {
     #[cfg(feature = "model-boot-module")]
     {
         boot_modules::find_spawn(name)
@@ -341,9 +350,12 @@ pub fn find_spawn_module(name: &str) -> Option<&'static [u8]> {
             .iter()
             .find(|m| is_spawn_module_path(m.path(), name))?;
         let slice = module.data();
-        // SAFETY: Limine documents that module data lives for the kernel's
-        // entire lifetime in HHDM-mapped memory.
-        Some(unsafe { core::slice::from_raw_parts(slice.as_ptr(), slice.len()) })
+        Some(SpawnModule {
+            path: module.path(),
+            // SAFETY: Limine documents that module data lives for the
+            // kernel's entire lifetime in HHDM-mapped memory.
+            bytes: unsafe { core::slice::from_raw_parts(slice.as_ptr(), slice.len()) },
+        })
     }
 }
 
@@ -413,34 +425,12 @@ pub(crate) fn spawn_std_real_smoke() -> i32 {
 fn spawn_neo_init() -> i32 {
     use sched::process;
 
-    // B1a: through the registry, so a consumable `/models/` module can never
-    // be borrowed as neo-init.
-    #[cfg(feature = "model-boot-module")]
-    let bytes: &'static [u8] =
-        boot_modules::find_spawn("init").expect("limine: no module /modules/neo-init found");
-    #[cfg(not(feature = "model-boot-module"))]
-    let response = MODULE_REQUEST
-        .response()
-        .expect("limine: no module response (did limine.conf forget module_path?)");
-
-    #[cfg(not(feature = "model-boot-module"))]
-    let module = response
-        .modules()
-        .iter()
-        .find(|m| is_spawn_module_path(m.path(), "init"))
-        .expect("limine: no module /modules/neo-init found");
-
-    // limine 0.6 File::data() returns the bytes as a slice. The lifetime is
-    // tied to the module reference (and therefore to MODULE_REQUEST's static
-    // response), which lives for the kernel's lifetime — safe to widen to
-    // 'static.
-    #[cfg(not(feature = "model-boot-module"))]
-    let bytes: &'static [u8] = {
-        let slice = module.data();
-        // SAFETY: Limine documents that module data lives for the kernel's
-        // entire lifetime in HHDM-mapped memory.
-        unsafe { core::slice::from_raw_parts(slice.as_ptr(), slice.len()) }
-    };
+    // Exactly `/modules/neo-init`, through the same lookup every spawn by
+    // name uses (B1a: under `model-boot-module` that is the registry, so a
+    // consumable `/models/` module can never be borrowed as neo-init). The
+    // entry gives init's identity and its bytes together (K0, THINK §1).
+    let init_module = find_spawn_module("init").expect("limine: no module /modules/neo-init found");
+    let bytes = init_module.bytes;
     serial_println!(
         "[ kernel ] elf: neo-init module at 0x{:016x} size={} bytes",
         bytes.as_ptr() as usize,
@@ -549,7 +539,7 @@ fn spawn_neo_init() -> i32 {
         feature = "neo-test-gpu-glass-slice6"
     ))]
     let inherited = &inherited_vec[..];
-    let pid = process::spawn_user("neo-init", bytes, inherited)
+    let pid = process::spawn_user_loaded("neo-init", init_module, inherited)
         .expect("spawn_user(neo-init) failed — fatal at Phase 1.5 boot");
     serial_println!("[ kernel ] proc: neo-init spawned with pid={}", pid.0);
 

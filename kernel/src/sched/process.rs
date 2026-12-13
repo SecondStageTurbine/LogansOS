@@ -506,9 +506,34 @@ pub fn alloc_pid() -> ProcessId {
 /// switching CR3). Pmap is built mutably during ELF load, then handed
 /// to the Process constructor which wraps it in Arc; after that point
 /// it is read-only until BUILD-4 (sys_brk) introduces interior mutability.
+/// K0 (docs/THINK-2026-12-07-netdial-holder-rule.md §1): which boot-module
+/// entry a process was loaded from. Set once, at construction, from the entry
+/// the kernel actually loaded; never from the caller's string, and never
+/// written after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleIdentity {
+    /// The exact path of the boot-module entry this process's ELF came from.
+    Loaded(&'static str),
+    /// Not started from a resolved module entry (raw bytes, the kernel):
+    /// matches no policy row.
+    Unknown,
+}
+
+impl ModuleIdentity {
+    /// The path, or `None` for `Unknown` (the logic modules' form).
+    pub fn path(self) -> Option<&'static str> {
+        match self {
+            ModuleIdentity::Loaded(path) => Some(path),
+            ModuleIdentity::Unknown => None,
+        }
+    }
+}
+
 pub struct Process {
     pub pid: ProcessId,
     pub name: &'static str,
+    /// K0: the boot-module entry this process was loaded from.
+    pub module: ModuleIdentity,
     /// `None` for the kernel process. `Some` for user processes.
     pub pmap: Option<Arc<Pmap>>,
     /// Per-process IPC handle table. Phase 1.5b: only IPC channel handles
@@ -764,6 +789,7 @@ impl Process {
         Self {
             pid: KERNEL_PID,
             name,
+            module: ModuleIdentity::Unknown,
             pmap: None,
             handles: SwitchMutex::new(HandleTable::new()),
             derivations: edges::Derivations::new(),
@@ -787,7 +813,14 @@ impl Process {
         }
     }
 
+    /// A user process the kernel builds directly (test fixtures, probes):
+    /// no resolved module entry, so `ModuleIdentity::Unknown` (K0).
     pub fn new_user(name: &'static str, pmap: Pmap) -> Self {
+        Self::new_user_from(name, ModuleIdentity::Unknown, pmap)
+    }
+
+    /// A user process with the identity its spawn resolved (K0, THINK §1).
+    pub fn new_user_from(name: &'static str, module: ModuleIdentity, pmap: Pmap) -> Self {
         // OT-61 C2.2b: the process's handles charge its own account.
         #[cfg(feature = "obj-quota")]
         let handles = HandleTable::with_account(pmap.account().cloned());
@@ -796,6 +829,7 @@ impl Process {
         Self {
             pid: alloc_pid(),
             name,
+            module,
             pmap: Some(Arc::new(pmap)),
             handles: SwitchMutex::new(handles),
             derivations: edges::Derivations::new(),
@@ -4281,7 +4315,8 @@ pub fn complete_grant(
             return Err(GrantInstallError::GrantorMissingGrant);
         }
 
-        let actual = source_rights.intersection(offered).intersection(max_rights);
+        #[cfg_attr(not(feature = "netdial-holders"), allow(unused_mut))]
+        let mut actual = source_rights.intersection(offered).intersection(max_rights);
         if actual.meta == 0 {
             return Err(GrantInstallError::EmptyIntersection);
         }
@@ -4289,6 +4324,27 @@ pub fn complete_grant(
         let recipient = g
             .get_pinned(recipient_pid)
             .ok_or(GrantInstallError::RecipientGone)?;
+        // K0 (THINK §2): a dial capability's grant completes only along a
+        // `Grant` row naming both modules, read from the two pinned processes
+        // inside this section (CP-87: the section isn't split). A pair outside
+        // the table is `GrantorMissingGrant` (donor EBADF, recipient EPIPE),
+        // and the copy keeps GRANT only if the row says so.
+        #[cfg(feature = "netdial-holders")]
+        if matches!(source, Handle::NetDial { .. }) {
+            use crate::sched::netdial_holders_logic::{Decision, Path, decide};
+            match decide(
+                Path::Grant,
+                grantor.module.path(),
+                recipient.module.path(),
+                cfg!(feature = "neo-test"),
+            ) {
+                Decision::Refuse => return Err(GrantInstallError::GrantorMissingGrant),
+                Decision::Allow { keep_grant: true } => {}
+                Decision::Allow { keep_grant: false } => {
+                    actual = CapRights::new(actual.meta & !meta_rights::GRANT, actual.semantic);
+                }
+            }
+        }
         #[cfg(feature = "neo-test-cap-graph-revoke")]
         cap_graph_race::after_recipient_lookup(recipient_pid);
         let child_cap_id = alloc_cap_id();
@@ -4682,7 +4738,7 @@ impl From<ElfError> for SpawnError {
 /// `spawn_user` compiles exactly as before (the closure below is still
 /// `spawn_user`'s, not a helper's, so no symbol in the kernel moves).
 macro_rules! spawn_user_body {
-    ($name:expr, $elf_bytes:expr, $inherited:expr, $new_pmap:expr, $stdio:expr) => {{
+    ($name:expr, $module:expr, $elf_bytes:expr, $inherited:expr, $new_pmap:expr, $stdio:expr) => {{
     let shootdown_quiesce = crate::mm::tlb_shootdown::quiesce_local_cpu();
     let result = without_interrupts(|| {
         let elf = Elf::parse($elf_bytes)?;
@@ -4697,7 +4753,7 @@ macro_rules! spawn_user_body {
         // gives RSP ≡ 8 mod 16.
         let initial_user_rsp = USER_STACK_TOP - 8;
 
-        let process = Process::new_user($name, pmap);
+        let process = Process::new_user_from($name, $module, pmap);
         let pid = process.pid;
         let pmap_for_thread = process
             .pmap
@@ -4839,30 +4895,66 @@ macro_rules! spawn_user_body {
 /// changed while quiesced are covered by a full local flush before readiness
 /// is restored. `spawn_user` returns with IF enabled so the republished CPU is
 /// immediately able to acknowledge remote shootdowns.
+///
+/// K0: raw bytes carry no resolved module entry, so the process's identity
+/// is `ModuleIdentity::Unknown` and it matches no holder row. Only
+/// [`spawn_user_loaded`] and the spawns by name give `Loaded`.
 pub fn spawn_user(
     name: &'static str,
     elf_bytes: &[u8],
     inherited: &[InheritedHandle],
 ) -> Result<ProcessId, SpawnError> {
-    spawn_user_stdio(name, elf_bytes, inherited, SpawnStdio::NONE)
+    spawn_user_stdio(
+        name,
+        ModuleIdentity::Unknown,
+        elf_bytes,
+        inherited,
+        SpawnStdio::NONE,
+    )
+}
+
+/// [`spawn_user`] from a resolved boot-module entry: the process's identity
+/// is the entry's exact path, and its code the entry's bytes (K0, THINK §1).
+/// Init's spawn.
+pub fn spawn_user_loaded(
+    name: &'static str,
+    module: crate::SpawnModule,
+    inherited: &[InheritedHandle],
+) -> Result<ProcessId, SpawnError> {
+    spawn_user_stdio(
+        name,
+        ModuleIdentity::Loaded(module.path),
+        module.bytes,
+        inherited,
+        SpawnStdio::NONE,
+    )
 }
 
 /// [`spawn_user`] with a stdio selection (L1a.1 step 2b), already checked
-/// against `inherited` by the caller (`SYS_SPAWN_STDIO`).
-pub fn spawn_user_stdio(
+/// against `inherited` by the caller (`SYS_SPAWN_STDIO`), and the identity
+/// its caller resolved.
+fn spawn_user_stdio(
     name: &'static str,
+    module: ModuleIdentity,
     elf_bytes: &[u8],
     inherited: &[InheritedHandle],
     stdio: SpawnStdio,
 ) -> Result<ProcessId, SpawnError> {
     #[cfg(not(feature = "mem-quota"))]
     {
-        spawn_user_body!(name, elf_bytes, inherited, Pmap::new(), stdio)
+        spawn_user_body!(name, module, elf_bytes, inherited, Pmap::new(), stdio)
     }
     // OT-61 C2.2: an unbudgeted child shares its spawner's memory account.
     #[cfg(feature = "mem-quota")]
     {
-        spawn_user_in(name, elf_bytes, inherited, caller_mem_account(), stdio)
+        spawn_user_in(
+            name,
+            module,
+            elf_bytes,
+            inherited,
+            caller_mem_account(),
+            stdio,
+        )
     }
 }
 
@@ -4911,12 +5003,13 @@ pub fn spawn_user_by_name_budgeted(
 ) -> Result<ProcessId, SpawnError> {
     // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
     // elsewhere with the same file name is not this one).
-    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    let module = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     let account =
         crate::mm::mem_account_logic::MemAccount::child(&caller_mem_account(), limit_frames);
     spawn_user_in(
         name_to_static(name),
-        bytes,
+        ModuleIdentity::Loaded(module.path),
+        module.bytes,
         inherited,
         account,
         SpawnStdio::NONE,
@@ -4927,6 +5020,7 @@ pub fn spawn_user_by_name_budgeted(
 #[cfg(feature = "mem-quota")]
 fn spawn_user_in(
     name: &'static str,
+    module: ModuleIdentity,
     elf_bytes: &[u8],
     inherited: &[InheritedHandle],
     account: Arc<crate::mm::mem_account_logic::MemAccount>,
@@ -4941,6 +5035,7 @@ fn spawn_user_in(
             .map_err(|_| SpawnError::ObjQuota)?;
     let spawned = spawn_user_body!(
         name,
+        module,
         elf_bytes,
         inherited,
         Pmap::new_charged(account),
@@ -4966,7 +5061,7 @@ pub fn spawn_user_by_name_budgeted2(
 ) -> Result<ProcessId, SpawnError> {
     // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
     // elsewhere with the same file name is not this one).
-    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    let module = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     let account = crate::mm::mem_account_logic::MemAccount::child_with_obj_limit(
         &caller_mem_account(),
         limit_frames,
@@ -4974,7 +5069,8 @@ pub fn spawn_user_by_name_budgeted2(
     );
     spawn_user_in(
         name_to_static(name),
-        bytes,
+        ModuleIdentity::Loaded(module.path),
+        module.bytes,
         inherited,
         account,
         SpawnStdio::NONE,
@@ -4996,8 +5092,14 @@ pub fn spawn_user_by_name(
 ) -> Result<ProcessId, SpawnError> {
     // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
     // elsewhere with the same file name is not this one).
-    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
-    spawn_user(name_to_static(name), bytes, inherited)
+    let module = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    spawn_user_stdio(
+        name_to_static(name),
+        ModuleIdentity::Loaded(module.path),
+        module.bytes,
+        inherited,
+        SpawnStdio::NONE,
+    )
 }
 
 /// [`spawn_user_by_name`] with a stdio selection (L1a.1 step 2b,
@@ -5010,8 +5112,14 @@ pub fn spawn_user_by_name_stdio(
 ) -> Result<ProcessId, SpawnError> {
     // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
     // elsewhere with the same file name is not this one).
-    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
-    spawn_user_stdio(name_to_static(name), bytes, inherited, stdio)
+    let module = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    spawn_user_stdio(
+        name_to_static(name),
+        ModuleIdentity::Loaded(module.path),
+        module.bytes,
+        inherited,
+        stdio,
+    )
 }
 
 /// Phase 1.5 stop-gap: Process::name is `&'static str` but `sys_spawn`

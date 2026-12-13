@@ -298,6 +298,12 @@ net-dial-cap = []
 # addresses (checked after the kernel's own resolution). Root caps carry the
 # right, so every existing holder dials as with plain net-dial-cap.
 net-dial-public-only = ["net-dial-cap"]
+# K0, the holder rule (docs/THINK-2026-12-07-netdial-holder-rule.md): one
+# table (`sched/netdial_holders_logic.rs`) decides which module may give a
+# NetDial to which, at spawn, at the grant syscalls (donor) and in
+# `complete_grant` (both ends), and whether the copy keeps GRANT. Off is the
+# rights-only rule of plain net-dial-cap (the kill-switch).
+netdial-holders = ["net-dial-cap"]
 ai-generate = []
 # OT-40: re-enable interrupts around long in-kernel inference compute windows.
 # OFF restores the previous syscall-body IF=0 behavior for the kill switch.

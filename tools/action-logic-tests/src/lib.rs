@@ -152,6 +152,9 @@ mod net_dial_cap_logic;
 #[path = "../../../kernel/src/sched/gpu_submit_cap_logic.rs"]
 mod gpu_submit_cap_logic;
 
+#[path = "../../../kernel/src/sched/netdial_holders_logic.rs"]
+mod netdial_holders_logic;
+
 #[path = "../../../kernel/src/sched/gpu_compute_cap_logic.rs"]
 mod gpu_compute_cap_logic;
 
@@ -791,5 +794,148 @@ mod tests {
         }
         assert!(!super::net_dial_cap_logic::authority_allows(true, false));
         assert!(super::net_dial_cap_logic::authority_allows(true, true));
+    }
+}
+
+/// K0 (docs/THINK-2026-12-07-netdial-holder-rule.md §5): the holder table.
+#[cfg(test)]
+mod netdial_holders_tests {
+    use super::netdial_holders_logic::{
+        ARTHUR, Decision, FETCH_BROKER, INIT, Path, ROWS, Row, SHELL, WORKER, decide,
+        donor_may_grant, rows,
+    };
+
+    const MODULES: [&str; 7] = [
+        INIT,
+        SHELL,
+        ARTHUR,
+        FETCH_BROKER,
+        WORKER,
+        "/modules/neo-browser",
+        "/modules/x/neo-shell",
+    ];
+
+    /// The pin (THINK §4): the table is exactly these rows. A new holder
+    /// changes this test in the same PR, so a row can't be added silently.
+    #[test]
+    fn the_table_is_pinned() {
+        let row = |path, donor, recipient, keep_grant, test_only| Row {
+            path,
+            donor,
+            recipient,
+            keep_grant,
+            test_only,
+        };
+        assert_eq!(
+            ROWS,
+            [
+                row(Path::Spawn, INIT, SHELL, true, false),
+                row(Path::Grant, SHELL, ARTHUR, false, false),
+                row(Path::Spawn, INIT, FETCH_BROKER, false, false),
+                row(Path::Spawn, INIT, WORKER, false, true),
+            ]
+        );
+        assert_eq!(rows(false).count(), 3);
+        assert_eq!(rows(true).count(), 4);
+    }
+
+    /// Every (path, donor, recipient) over the known modules and `Unknown`:
+    /// allowed exactly when a compiled row names it, with that row's GRANT.
+    #[test]
+    fn decide_is_the_table_and_nothing_else() {
+        let ids: Vec<Option<&str>> = MODULES.iter().map(|m| Some(*m)).chain([None]).collect();
+        for test_rows in [false, true] {
+            for path in [Path::Spawn, Path::Grant] {
+                for &donor in &ids {
+                    for &recipient in &ids {
+                        let want = rows(test_rows)
+                            .find(|r| {
+                                r.path == path
+                                    && Some(r.donor) == donor
+                                    && Some(r.recipient) == recipient
+                            })
+                            .map_or(Decision::Refuse, |r| Decision::Allow {
+                                keep_grant: r.keep_grant,
+                            });
+                        assert_eq!(
+                            decide(path, donor, recipient, test_rows),
+                            want,
+                            "{path:?} {donor:?} -> {recipient:?} test_rows={test_rows}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_row_and_its_neighbours() {
+        let allow = |keep_grant| Decision::Allow { keep_grant };
+        assert_eq!(
+            decide(Path::Spawn, Some(INIT), Some(SHELL), false),
+            allow(true)
+        );
+        assert_eq!(
+            decide(Path::Grant, Some(SHELL), Some(ARTHUR), false),
+            allow(false)
+        );
+        assert_eq!(
+            decide(Path::Spawn, Some(INIT), Some(FETCH_BROKER), false),
+            allow(false)
+        );
+        assert_eq!(
+            decide(Path::Spawn, Some(INIT), Some(WORKER), true),
+            allow(false)
+        );
+        // The test row is absent from a product kernel.
+        assert_eq!(
+            decide(Path::Spawn, Some(INIT), Some(WORKER), false),
+            Decision::Refuse
+        );
+        // A wrong path, an unlisted donor or recipient, Unknown either side.
+        assert_eq!(
+            decide(Path::Grant, Some(INIT), Some(SHELL), true),
+            Decision::Refuse
+        );
+        assert_eq!(
+            decide(Path::Spawn, Some(SHELL), Some(ARTHUR), true),
+            Decision::Refuse
+        );
+        assert_eq!(
+            decide(Path::Spawn, Some(INIT), Some(ARTHUR), true),
+            Decision::Refuse
+        );
+        assert_eq!(
+            decide(Path::Grant, Some(SHELL), Some(WORKER), true),
+            Decision::Refuse
+        );
+        assert_eq!(
+            decide(Path::Grant, Some(FETCH_BROKER), Some(WORKER), true),
+            Decision::Refuse
+        );
+        assert_eq!(
+            decide(Path::Spawn, None, Some(SHELL), true),
+            Decision::Refuse
+        );
+        assert_eq!(
+            decide(Path::Grant, Some(SHELL), None, true),
+            Decision::Refuse
+        );
+        // Exact paths only: a decoy with the same file name is not the shell.
+        assert_eq!(
+            decide(Path::Spawn, Some(INIT), Some("/modules/x/neo-shell"), true),
+            Decision::Refuse
+        );
+    }
+
+    /// The grant syscalls' donor half: only a Grant row's donor passes.
+    #[test]
+    fn only_the_shell_may_grant_a_dial_cap() {
+        for test_rows in [false, true] {
+            for m in MODULES {
+                assert_eq!(donor_may_grant(Some(m), test_rows), m == SHELL, "{m}");
+            }
+            assert!(!donor_may_grant(None, test_rows));
+        }
     }
 }
