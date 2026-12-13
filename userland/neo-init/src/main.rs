@@ -12359,8 +12359,7 @@ mod audio_bringup {
     const RESTARTS_MAX: u32 = 5;
 
     /// A repeat that lost audio (a lost lap left frames that can never
-    /// play). The run retries such a repeat once, printed; a second loss
-    /// fails the run (PM ruling on the capture cell).
+    /// play). It fails the step; there is no retry (PM, 2026-12-13).
     const LOST_AUDIO: i32 = 23;
 
     /// One repeat: open, feed the whole program, START once the queue is
@@ -12610,11 +12609,12 @@ mod audio_bringup {
             let p_closed = p.is_none_or(|p| {
                 sys_audio_control(p, abi::ACTION_STOP) == 0 && sys_close(FileHandle(p)) == 0
             });
-            let r = r?;
+            // Cleanup is checked before the leg's own verdict is returned
+            // (relay 880 item 4): a cleanup failure can't hide behind it.
             if !stopped || !closed || !p_closed {
                 return Err(34);
             }
-            Ok(r)
+            r
         }
 
         fn leg_inner(s: u32, p: Option<u32>) -> Result<(Summary, u32), i32> {

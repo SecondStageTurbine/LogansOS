@@ -4965,8 +4965,15 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             && report.teardowns >= streams
             && report.periods >= 600;
         #[cfg(feature = "neo-test-audio-hda-bringup-laps1")]
-        let ok =
-            exit_code == 23 && accounted && report.laps_lost == 1 && report.lap_lost_refused == 1;
+        // The first repeat loses its lap and nothing else happens: one
+        // stream, torn down; the one restart is the one after the lost lap.
+        let ok = exit_code == 23
+            && accounted
+            && streams == 1
+            && report.teardowns == 1
+            && restarts == 1
+            && report.laps_lost == 1
+            && report.lap_lost_refused == 1;
         if ok {
             pass("audio_bringup=played3 root=closed restarts=none");
         }
@@ -5138,14 +5145,14 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     //   count equals the restart count exactly (relay 856: no overrun
     //   without its restart, not even a final one); each leg checks its
     //   own stream's counters too (the bring-up's verdict 42);
-    // - playback restarts are each preceded by an XRUN, and a retried
-    //   repeat is accepted only when the driver refused a START on a
-    //   stream whose lap-lost branch fired (relay 856, item 4).
-    // The controls: a period lost unaccounted must break the ledger; an
-    // overrun counted without a stop must fail the leg's check (42);
-    // capture restarts over the bound fail the leg (43); a period still
-    // holding the canary, and an indicator/DMA ordering violation, fail
-    // the clean check; a retry with no lap-lost behind it fails.
+    // - playback never restarts and loses no lap.
+    // The controls: a capture lap lost is recovered with every counter
+    // agreeing (`capture_lap`); a period lost unaccounted must break the
+    // ledger; an overrun counted without a stop must fail the leg's check
+    // (42); capture restarts over the bound fail the leg (43); a period
+    // still holding the canary, and an indicator/DMA ordering violation,
+    // fail their checks. Each control passes only if its own check failed
+    // and every other check is clean (relay 880 item 4).
     #[cfg(any(
         feature = "neo-test-audio-hda-bringup-capture",
         feature = "neo-test-audio-hda-bringup-capture-lose",
@@ -5176,6 +5183,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         let events = indicator::events();
         let ordering = indicator_logic::ordering(&events);
         let (completed, read, discarded, staged) = cap.ledger;
+        #[allow(unused_variables)] // the lose control checks the deficit instead
         let ledger_ok = completed == read + discarded + staged;
         let cap_restarts = cap.starts.saturating_sub(2);
         let play_restarts = play.starts.saturating_sub(play.teardowns);
@@ -5201,14 +5209,10 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             hda::debug_canary_left(),
             ordering
         );
-        // Three plays plus the tone leg's playback (one more if a repeat
-        // was retried); two capture legs of 4 s in all (400 periods).
-        // Each scenario's verdict below uses only the checks meant for it.
-        #[allow(unused_variables)]
-        let recovered = cap_restarts <= 10
-            && cap.overruns == cap_restarts
-            && play_restarts <= play.xruns
-            && play_restarts <= 25;
+        // Three plays plus the tone leg's playback; two capture legs of 4 s
+        // in all (400 periods). Relay 880 item 4: every control's verdict
+        // requires its own fault AND every other check clean, so a second
+        // fault can't hide behind the intended one.
         let canary_ok = hda::debug_canary_left() == 0;
         let left_clean = !play.open
             && !cap.open
@@ -5216,40 +5220,82 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             && !cap.indicator_on
             && cap.ring_zero
             && hda::quarantined_pages() == 0;
-        #[allow(unused_variables)]
-        let clean = left_clean && canary_ok && ordering.is_ok();
+        // Playback is untouched by every capture fault: no restart, no lost
+        // lap, all four streams torn down.
+        let playback_clean = play_restarts == 0 && play.laps_lost == 0 && play.teardowns == 4;
+        let ordering_ok = ordering.is_ok();
         #[cfg(feature = "neo-test-audio-hda-bringup-capture")]
         let ok = exit_code == 0
             && ledger_ok
-            && clean
+            && left_clean
+            && canary_ok
+            && ordering_ok
             && cap_restarts == 0
             && cap.overruns == 0
-            && play_restarts == 0
-            && play.laps_lost == 0
-            && play.teardowns == 4
+            && playback_clean
             && cap.periods >= 400;
         // One injected capture lap: the driver stops the stream as an
-        // overrun, neo-init restarts it, every counter agrees and the ledger
-        // balances; the strict cell above would fail this run.
+        // overrun, neo-init restarts it once, every counter agrees and the
+        // ledger balances; the strict cell above would fail this run.
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
         let ok = exit_code == 0
             && ledger_ok
-            && recovered
-            && clean
+            && left_clean
+            && canary_ok
+            && ordering_ok
             && cap_restarts == 1
-            && cap.overruns == 1;
+            && cap.overruns == 1
+            && playback_clean;
+        // A period lost unaccounted: the ledger is short by exactly 480.
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-lose")]
-        let ok =
-            exit_code == 0 && !ledger_ok && completed == read + discarded + staged + 480 && clean;
+        let ok = exit_code == 0
+            && completed == read + discarded + staged + 480
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 0
+            && playback_clean;
+        // An overrun counted with no stop: the tone leg's own check fails
+        // (42) before the quiet leg runs.
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-phantom")]
-        let ok = exit_code == 42 && ledger_ok;
-        // Relay 856 controls: each fault fails exactly the check meant for it.
+        let ok = exit_code == 42
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 1
+            && playback_clean;
+        // Six capture laps lost in the quiet leg: five restarts, then the
+        // leg's bound (43).
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
-        let ok = exit_code == 43 && ledger_ok;
+        let ok = exit_code == 43
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 5
+            && cap.overruns == 6
+            && playback_clean;
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
-        let ok = exit_code == 0 && ledger_ok && left_clean && ordering.is_ok() && !canary_ok;
+        let ok = exit_code == 0
+            && ledger_ok
+            && left_clean
+            && !canary_ok
+            && ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 0
+            && playback_clean;
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-order")]
-        let ok = exit_code == 0 && ledger_ok && left_clean && canary_ok && ordering.is_err();
+        let ok = exit_code == 0
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && !ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 0
+            && playback_clean;
         if ok {
             pass(
                 "audio_bringup_capture=played3 tone_leg=ran quiet_leg=ran roots=closed ordering=ok ledger=checked",
