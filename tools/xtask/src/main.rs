@@ -27558,8 +27558,8 @@ fn require_observed_terminal_pass(
 
 /// K1's summary line, K1 on (neo-init's `socket_lineage_tests::WANT_ON`).
 /// tcp-close-fin's summary lines (the kernel's), per kernel.
-const TCP_CLOSE_FIN_ON: &str = "[ kernel ] tcp_close_fin c1=fin:1/0:tw c1b=fin:1/none:1/0 c2=rst c3=data/fin_after_data c4=fin/early c5=fin/early c6=fin/fins:20/rst_at:60:0/tw c7=16fin+4rst:16/expired:0 c7g=64fin+4rst:64/expired:0 c8=rst c9=fin/rst:0 c9b=fin/FinWait2/rst:0 c9c=fin/none:0/gone c10=fin/ack/ack_saved/tw/none/rst_ack c11=fin/ack/Closing/none/TimeWait c12=tw/no_tw/Established c13=cap:1024/skip:1/no_tw c14=60 c15=win:1/kept:whole c16=TimeWait/gone/tw/none";
-const TCP_CLOSE_FIN_OFF: &str = "[ kernel ] tcp_close_fin c1=none:0/0:no_tw c1b=none:0/none:0/0 c2=none c3=data/none c4=none/early c5=none/early c6=none/fins:0/rst_at:none:0/no_tw c7=0fin+0rst:0/expired:0 c7g=0fin+0rst:0/expired:0 c8=rst c9=none/rst:0 c9b=none/Closed/rst:0 c9c=none/none:0/gone c10=none/rst/rst/no_tw/rst/synack c11=none/rst/Closed/rst/Closed c12=no_tw/no_tw/Established c13=n/a c14=n/a c15=n/a c16=n/a";
+const TCP_CLOSE_FIN_ON: &str = "[ kernel ] tcp_close_fin c1=fin:1/0:tw c1b=fin:1/none:1/0 c2=rst c3=data/fin_after_data c4=fin/early c5=fin/early c6=fin/fins:20/rst_at:60:0/tw/after:0 c7=16fin+4rst:16/expired:0 c7g=64fin+4rst:64/expired:0 c8=rst c9=fin/rst:0 c9b=fin/FinWait2/rst:0 c9c=fin/none:0/gone c10=fin/ack/ack_saved/tw/none/rst_ack c11=fin/ack/Closing/none/TimeWait c12=tw/no_tw/Established c13=cap:1024/skip:1/no_tw c14=60 c15=win:1/kept:whole c15b=rst:0 c16=TimeWait/gone/tw/none c17=busy/tw/gone/0 c18=busy/tw/gone/0 c19=busy/tw/gone/0";
+const TCP_CLOSE_FIN_OFF: &str = "[ kernel ] tcp_close_fin c1=none:0/0:no_tw c1b=none:0/none:0/0 c2=none c3=data/none c4=none/early c5=none/early c6=none/fins:0/rst_at:none:0/no_tw/after:0 c7=0fin+0rst:0/expired:0 c7g=0fin+0rst:0/expired:0 c8=rst c9=none/rst:0 c9b=none/Closed/rst:0 c9c=none/none:0/gone c10=none/rst/rst/no_tw/rst/synack c11=none/rst/Closed/rst/Closed c12=no_tw/no_tw/Established c13=n/a c14=n/a c15=n/a c15b=n/a c16=n/a c17=n/a c18=n/a c19=n/a";
 
 const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=USE|DERIVE|REVOKE;CLOSE|READ|WRITE grant=EPERM/err try_grant=EPERM/err spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM/err accepted=no_grant/EPERM/err accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
 /// K1's summary line, K1 off (the control; neo-init's `WANT_OFF`).
@@ -34771,6 +34771,77 @@ mod net_socket_lineage_line_tests {
             })
             .collect();
         assert_eq!(callers, ["fn send_stream", "fn shutdown_write"]);
+    }
+
+    /// tcp-close-fin §9a (relay 896): with the feature, one function takes a
+    /// connection out of `CONNECTIONS`. Every function that mutates the table
+    /// is `retire` or `insert_connection`, or is compiled only without the
+    /// feature (or without K1, which the feature implies).
+    #[test]
+    fn tcp_connections_have_one_remover() {
+        let tcp = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../kernel/src/net/tcp.rs"
+        ))
+        .expect("tcp.rs");
+        let tcp = match tcp.find("#[cfg(test)]\nmod tests") {
+            Some(end) => &tcp[..end],
+            None => &tcp[..],
+        };
+        let lines: Vec<&str> = tcp.lines().collect();
+        let mutates = |l: &str| {
+            l.contains("CONNECTIONS.lock().remove(")
+                || l.contains("CONNECTIONS.lock().insert(")
+                || l.contains("CONNECTIONS.lock().retain(")
+                || l.contains("CONNECTIONS.lock().clear(")
+                || (l.contains("let mut ") && l.contains("= CONNECTIONS.lock()"))
+        };
+        let mut seen = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if !mutates(line) {
+                continue;
+            }
+            let f = (0..i)
+                .rev()
+                .find(|&j| {
+                    let t = lines[j].trim_start();
+                    t.starts_with("fn ")
+                        || t.starts_with("pub fn ")
+                        || t.starts_with("pub(crate) fn ")
+                })
+                .expect("enclosing fn");
+            let sig = lines[f].trim_start();
+            let name = sig[sig.find("fn ").expect("fn") + 3..]
+                .split(['(', '<'])
+                .next()
+                .expect("name")
+                .to_string();
+            let attrs: String = (0..f)
+                .rev()
+                .take_while(|&j| {
+                    let t = lines[j].trim_start();
+                    t.starts_with("#[")
+                        || t.starts_with("//")
+                        || t.starts_with("))]")
+                        || t.starts_with("feature")
+                        || t.starts_with("all(")
+                        || t.starts_with("any(")
+                })
+                .map(|j| lines[j])
+                .collect::<Vec<_>>()
+                .join("\n");
+            let off = attrs.contains("not(feature = \"tcp-close-fin\")")
+                || attrs.contains("not(feature = \"net-socket-lineage\")");
+            assert!(
+                name == "retire" || name == "insert_connection" || off,
+                "`{name}` mutates CONNECTIONS with tcp-close-fin on; only `retire` may remove"
+            );
+            seen.push(name);
+        }
+        assert!(
+            seen.iter().any(|n| n == "retire"),
+            "no `retire` found: {seen:?}"
+        );
     }
 
     /// 842 F8: the one-CPU scenario's frames carry the on-kernel's name, and

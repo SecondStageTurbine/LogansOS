@@ -51772,6 +51772,153 @@ mod tcp_close_fin {
         Ok(format!("{}/{when}", words(&out)))
     }
 
+    /// C15b (relay 896 item 8): the admission call site. The window is grown
+    /// (one MSS per ACKed segment), then a segment is ACKed but for its last
+    /// byte and four more go behind it: the window stays under 64 KiB
+    /// (58,401) while the queue retains 73,000 payload bytes. The close
+    /// resets: measuring the window there would keep it as an orphan.
+    #[cfg(feature = "tcp-close-fin")]
+    fn over_cap_close() -> R<String> {
+        const BIG: usize = 14_600;
+        let c = connect(41021)?;
+        let mut snd = c.snd;
+        for _ in 0..32 {
+            let n = c
+                .socket
+                .send_stream(&[0x5A; 1460])
+                .map_err(|_| "reason=c15b_grow")?;
+            snd = snd.wrapping_add(n as u32);
+            drain();
+            peer(c.remote, c.local, c.rcv, snd, TcpFlags::ACK, &[]);
+            drain();
+        }
+        let n = c
+            .socket
+            .send_stream(&[0x5A; BIG])
+            .map_err(|_| "reason=c15b_front")?;
+        snd = snd.wrapping_add(n as u32);
+        drain();
+        peer(
+            c.remote,
+            c.local,
+            c.rcv,
+            snd.wrapping_sub(1),
+            TcpFlags::ACK,
+            &[],
+        );
+        drain();
+        for _ in 0..4 {
+            c.socket
+                .send_stream(&[0x5A; BIG])
+                .map_err(|_| "reason=c15b_fill")?;
+            drain();
+        }
+        let (window, kept) = tcp::retained_for_test(&c.socket);
+        if window as usize > crate::net::tcp_close_logic::ORPHAN_MAX_RETAINED
+            || kept <= crate::net::tcp_close_logic::ORPHAN_MAX_RETAINED
+        {
+            return Err("reason=c15b_setup");
+        }
+        drop_last(&c);
+        let out = drain();
+        Ok(format!("{}:{}", words(&out), orphans()))
+    }
+
+    /// C17-C19's second terminal path, run by a seam at a retirement gap.
+    #[cfg(feature = "tcp-close-fin")]
+    #[derive(Clone, Copy)]
+    enum Seam {
+        /// C17: a handled socket's completion gap, then its local close.
+        LocalClose,
+        /// C18: an orphan's completion gap, then the peer's RST.
+        OrphanRst,
+        /// C19: an orphan's deadline gap, then the peer's RST.
+        DeadlineRst,
+    }
+
+    /// What a passive open on the tuple got, right after the seam's second
+    /// path: `busy` (the tuple still held), or `admitted`.
+    #[cfg(feature = "tcp-close-fin")]
+    static SEAM_PASSIVE: spin::Mutex<Option<&'static str>> = spin::Mutex::new(None);
+
+    #[cfg(feature = "tcp-close-fin")]
+    fn passive_attempt(socket: &TcpSocket) {
+        let tuple = socket.tuple();
+        let other = Arc::new(TcpSocket::new(ProcessId(0), tuple, TcpState::SynReceived));
+        let got = match tcp::insert_connection(other) {
+            Ok(()) => {
+                let _ = tcp::remove_connection(tuple);
+                "admitted"
+            }
+            Err(_) => "busy",
+        };
+        *SEAM_PASSIVE.lock() = Some(got);
+    }
+
+    #[cfg(feature = "tcp-close-fin")]
+    fn peer_rst(socket: &TcpSocket) {
+        let tuple = socket.tuple();
+        peer(tuple.remote, tuple.local, 0, 0, TcpFlags::RST, &[]);
+    }
+
+    #[cfg(feature = "tcp-close-fin")]
+    fn hook_close(socket: &TcpSocket) {
+        socket.close();
+        passive_attempt(socket);
+    }
+
+    #[cfg(feature = "tcp-close-fin")]
+    fn hook_rst(socket: &TcpSocket) {
+        peer_rst(socket);
+        passive_attempt(socket);
+    }
+
+    /// C17-C19: force one interleaving with a seam, then report the passive
+    /// open's result, the TIME-WAIT entry, whether the connection is gone,
+    /// and the orphans left. Each must read `busy/tw/gone/0`.
+    #[cfg(feature = "tcp-close-fin")]
+    fn seam_leg(port: u16, seam: Seam) -> R<String> {
+        use tcp::close_seam::{Gap, arm, armed};
+        *SEAM_PASSIVE.lock() = None;
+        let c = connect(port)?;
+        match seam {
+            Seam::LocalClose => {
+                c.socket
+                    .shutdown_write()
+                    .map_err(|_| "reason=seam_shutdown")?;
+                let fin = fin_seq(&drain()).ok_or("reason=seam_no_fin")?;
+                arm(Gap::Completion, port, hook_close);
+                finish(&c, fin);
+            }
+            Seam::OrphanRst => {
+                drop_last(&c);
+                let fin = fin_seq(&drain()).ok_or("reason=seam_no_fin")?;
+                arm(Gap::Completion, port, hook_rst);
+                finish(&c, fin);
+            }
+            Seam::DeadlineRst => {
+                drop_last(&c);
+                drain();
+                arm(Gap::Deadline, port, hook_rst);
+                for _ in 0..PAST_DEADLINE {
+                    tcp::tick();
+                    drain();
+                }
+            }
+        }
+        drain();
+        if armed() {
+            return Err("reason=seam_not_reached");
+        }
+        let passive = SEAM_PASSIVE.lock().take().unwrap_or("none");
+        let gone = if tcp::lookup_connection(tuple(&c)?).is_none() {
+            "gone"
+        } else {
+            "present"
+        };
+        Ok(format!("{passive}/{}/{gone}/{}", tw(&c)?, orphans()))
+    }
+
     pub fn legs() -> R<String> {
         drain();
         let conns = tcp::connection_count();
@@ -51852,20 +51999,26 @@ mod tcp_close_fin {
         let c = connect(41006)?;
         drop_last(&c);
         let first = words(&drain());
-        let (mut fins, mut rst_at) = (0usize, None);
+        // `after`: every segment after the RST (relay 896 item 8): none, so
+        // nothing of it is retransmitted once it is ended.
+        let (mut fins, mut rst_at, mut after) = (0usize, None, 0usize);
         for t in 1..=PAST_DEADLINE {
             tcp::tick();
             for seg in drain() {
+                if rst_at.is_some() {
+                    after += 1;
+                    continue;
+                }
                 match kind(&seg) {
-                    "fin" if rst_at.is_none() => fins += 1,
-                    "rst" if rst_at.is_none() => rst_at = Some(t),
+                    "fin" => fins += 1,
+                    "rst" => rst_at = Some(t),
                     _ => {}
                 }
             }
         }
         let rst_at = rst_at.map_or(String::from("none"), |t| format!("{t}"));
         let c6 = format!(
-            "{first}/fins:{fins}/rst_at:{rst_at}:{}/{}",
+            "{first}/fins:{fins}/rst_at:{rst_at}:{}/{}/after:{after}",
             orphans(),
             tw(&c)?
         );
@@ -52201,6 +52354,22 @@ mod tcp_close_fin {
         #[cfg(not(feature = "tcp-close-fin"))]
         let (c15, c16) = (String::from("n/a"), String::from("n/a"));
 
+        // C15b, C17-C19 (with the feature; relay 896).
+        #[cfg(feature = "tcp-close-fin")]
+        let (c15b, c17, c18, c19) = (
+            over_cap_close()?,
+            seam_leg(41022, Seam::LocalClose)?,
+            seam_leg(41023, Seam::OrphanRst)?,
+            seam_leg(41024, Seam::DeadlineRst)?,
+        );
+        #[cfg(not(feature = "tcp-close-fin"))]
+        let (c15b, c17, c18, c19) = (
+            String::from("n/a"),
+            String::from("n/a"),
+            String::from("n/a"),
+            String::from("n/a"),
+        );
+
         if tcp::connection_count() != conns {
             return Err("reason=connections_left");
         }
@@ -52208,7 +52377,7 @@ mod tcp_close_fin {
             return Err("reason=orphans_left");
         }
         Ok(format!(
-            "c1={c1} c1b={c1b} c2={c2} c3={c3} c4={c4} c5={c5} c6={c6} c7={c7} c7g={c7g} c8={c8} c9={c9} c9b={c9b} c9c={c9c} c10={c10} c11={c11} c12={c12} c13={c13} c14={c14} c15={c15} c16={c16}"
+            "c1={c1} c1b={c1b} c2={c2} c3={c3} c4={c4} c5={c5} c6={c6} c7={c7} c7g={c7g} c8={c8} c9={c9} c9b={c9b} c9c={c9c} c10={c10} c11={c11} c12={c12} c13={c13} c14={c14} c15={c15} c15b={c15b} c16={c16} c17={c17} c18={c18} c19={c19}"
         ))
     }
 }

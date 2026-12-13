@@ -10,6 +10,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use spin::{Lazy, Mutex};
 
+#[cfg(feature = "tcp-close-fin")]
+use crate::net::tcp_close_logic::{Owed, retire_inserts};
+
 use crate::drivers::net;
 use crate::net::arp;
 use crate::net::interface;
@@ -344,6 +347,16 @@ pub struct TcpSocket {
     /// Whoever swaps it to false releases the slot, exactly once.
     #[cfg(feature = "tcp-close-fin")]
     orphan: AtomicBool,
+    /// tcp-close-fin §9a: the retirement this connection is owed, recorded
+    /// once under `inner` by its first terminal step ([`Owed`]'s encoding:
+    /// the kind, written last with `Release`, and its numbers), so `retire`
+    /// can read it without `inner`.
+    #[cfg(feature = "tcp-close-fin")]
+    retire_kind: core::sync::atomic::AtomicU8,
+    #[cfg(feature = "tcp-close-fin")]
+    retire_seq: AtomicU32,
+    #[cfg(feature = "tcp-close-fin")]
+    retire_ack: AtomicU32,
     pub handles: crate::net::HandleCount,
 }
 
@@ -464,6 +477,12 @@ impl TcpSocket {
             pending_close: core::sync::atomic::AtomicU8::new(PENDING_NONE),
             #[cfg(feature = "tcp-close-fin")]
             orphan: AtomicBool::new(false),
+            #[cfg(feature = "tcp-close-fin")]
+            retire_kind: core::sync::atomic::AtomicU8::new(0),
+            #[cfg(feature = "tcp-close-fin")]
+            retire_seq: AtomicU32::new(0),
+            #[cfg(feature = "tcp-close-fin")]
+            retire_ack: AtomicU32::new(0),
             handles: crate::net::HandleCount::default(),
         }
     }
@@ -581,7 +600,7 @@ impl TcpSocket {
                 if !crate::net::tcp_close_logic::deadline_ends(logic_state(inner.state)) {
                     return Served::Nothing;
                 }
-                let parts = take_closed(&mut inner);
+                let parts = self.close_and_record(&mut inner, true);
                 drop(inner);
                 let _ = enqueue_tcp_segment(self.tuple, TcpFlags::RST, parts.seq, parts.ack, &[]);
                 Served::Deleted {
@@ -619,22 +638,23 @@ impl TcpSocket {
             }
             Served::Deleted { parts, time_wait } => (parts, time_wait),
         };
+        // tcp-close-fin §9a: the one remover. It honours the retirement this
+        // connection is owed (TIME-WAIT for a deadline, recorded under
+        // `inner`) and releases the orphan slot if it is the one that removed.
         #[cfg(feature = "tcp-close-fin")]
-        if time_wait {
-            // relay 874 item 4: the removal and the TIME-WAIT entry are one
-            // step under `CONNECTIONS`, so no new connection can take the
-            // tuple between them (and if one already has, no entry).
-            retire_to_time_wait(self, parts.seq, parts.ack);
-        } else {
-            remove_this_connection(self);
+        {
+            #[cfg(feature = "neo-test-tcp-close-fin")]
+            if time_wait {
+                close_seam::at(close_seam::Gap::Deadline, self);
+            }
+            let _ = time_wait;
+            retire(self);
         }
         #[cfg(not(feature = "tcp-close-fin"))]
         {
             let _ = time_wait;
             remove_this_connection(self);
         }
-        #[cfg(feature = "tcp-close-fin")]
-        self.release_orphan();
         drop(parts);
     }
 
@@ -664,7 +684,7 @@ impl TcpSocket {
                 || (admits(retained_cost(&inner)) && ORPHAN_LEDGER.lock().reserve(self.owner.0)));
         let action = decide(state, unread, reserved);
         if !action.orphan {
-            let parts = take_closed(&mut inner);
+            let parts = self.close_and_record(&mut inner, false);
             drop(inner);
             if action.send == Send::Rst {
                 let _ = enqueue_tcp_segment(self.tuple, TcpFlags::RST, parts.seq, parts.ack, &[]);
@@ -727,8 +747,51 @@ impl TcpSocket {
         {
             return;
         }
-        remove_this_connection(self);
-        self.release_orphan();
+        retire(self);
+    }
+
+    /// tcp-close-fin §9a: record the retirement this connection is owed.
+    /// Called under `inner` (`_inner` is its guard's contents), in the same
+    /// critical section as the terminal state change; the first record wins.
+    #[cfg(feature = "tcp-close-fin")]
+    fn record_owed(&self, _inner: &TcpSocketInner, owed: Owed) {
+        let recorded = self.owed();
+        if recorded.record(owed) == recorded {
+            return;
+        }
+        let (kind, seq, ack) = owed.encode();
+        self.retire_seq.store(seq, Ordering::Relaxed);
+        self.retire_ack.store(ack, Ordering::Relaxed);
+        self.retire_kind.store(kind, Ordering::Release);
+    }
+
+    /// tcp-close-fin §9a: the retirement recorded, `Unset` before any.
+    #[cfg(feature = "tcp-close-fin")]
+    fn owed(&self) -> Owed {
+        let kind = self.retire_kind.load(Ordering::Acquire);
+        Owed::decode(
+            kind,
+            self.retire_seq.load(Ordering::Relaxed),
+            self.retire_ack.load(Ordering::Relaxed),
+        )
+    }
+
+    /// tcp-close-fin §9a: `take_closed`, recording what the connection is
+    /// owed: TIME-WAIT with the RST's numbers (`time_wait`, the deadline), or
+    /// nothing. A connection already owed TIME-WAIT keeps it.
+    #[cfg(feature = "tcp-close-fin")]
+    fn close_and_record(&self, inner: &mut TcpSocketInner, time_wait: bool) -> ClosedParts {
+        let parts = take_closed(inner);
+        let owed = if time_wait {
+            Owed::TimeWait {
+                seq: parts.seq,
+                ack: parts.ack,
+            }
+        } else {
+            Owed::Nothing
+        };
+        self.record_owed(inner, owed);
+        parts
     }
 
     /// tcp-close-fin: whether this connection is an orphan (test-only reader).
@@ -741,6 +804,12 @@ impl TcpSocket {
     /// and take out what the close drops. The caller holds `tx`.
     #[cfg(feature = "net-socket-lineage")]
     fn close_locked(&self) -> ClosedParts {
+        #[cfg(feature = "tcp-close-fin")]
+        {
+            let mut inner = self.inner.lock();
+            self.close_and_record(&mut inner, false)
+        }
+        #[cfg(not(feature = "tcp-close-fin"))]
         take_closed(&mut self.inner.lock())
     }
 
@@ -806,6 +875,8 @@ impl TcpSocket {
                     Ok(record) => record,
                     Err(_) => {
                         inner.state = TcpState::Closed;
+                        #[cfg(feature = "tcp-close-fin")]
+                        self.record_owed(&inner, Owed::Nothing);
                         return Err(TcpError::Invalid);
                     }
                 }
@@ -1023,24 +1094,80 @@ struct OrphanDrops {
     _tls: Option<TlsSocketState>,
 }
 
-/// tcp-close-fin (relay 874 item 4): take `socket` out of `CONNECTIONS` and
-/// hold its tuple in TIME-WAIT, in one step under `CONNECTIONS`
-/// (`CONNECTIONS`, then `TIME_WAITS`). A connection that already took the
-/// tuple (it can't while this one is in the table) gets no entry over it.
+/// tcp-close-fin §9a: the one function that takes a connection out of
+/// `CONNECTIONS`. Under `CONNECTIONS`: remove the entry for its tuple if it is
+/// this socket, and if this call removed it and it is owed TIME-WAIT, insert
+/// the entry in the same step (`CONNECTIONS`, then `TIME_WAITS`). A second
+/// call finds it gone and does nothing. The caller that removed it releases
+/// its orphan slot, after `CONNECTIONS`. Every caller has recorded what the
+/// connection is owed under `inner` first, and released `inner`.
 #[cfg(feature = "tcp-close-fin")]
-fn retire_to_time_wait(socket: &TcpSocket, seq: u32, ack: u32) {
+fn retire(socket: &TcpSocket) {
+    let owed = socket.owed();
+    debug_assert!(
+        owed != Owed::Unset,
+        "a connection retired before its terminal step recorded what it is owed"
+    );
     let removed = {
         let mut table = CONNECTIONS.lock();
         let removed = match table.get(&socket.tuple) {
             Some(entry) if core::ptr::eq(Arc::as_ptr(entry), socket) => table.remove(&socket.tuple),
             _ => None,
         };
-        if !table.contains_key(&socket.tuple) {
+        if let Some((seq, ack)) = retire_inserts(removed.is_some(), owed) {
             insert_time_wait(socket.tuple, socket.owner, seq, ack);
         }
         removed
     };
+    if removed.is_some() {
+        socket.release_orphan();
+    }
     drop(removed);
+}
+
+/// tcp-close-fin's seams (test-only, §9a): a hook armed for one local port
+/// runs once, at the gap between a terminal step and its `retire`, so a
+/// second terminal path can be run exactly there on one CPU.
+#[cfg(feature = "neo-test-tcp-close-fin")]
+pub mod close_seam {
+    use super::TcpSocket;
+    use spin::Mutex;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Gap {
+        /// The exchange reached TIME-WAIT; `inner` released, not yet retired.
+        Completion,
+        /// The deadline's RST is queued and `tx` released, not yet retired.
+        Deadline,
+    }
+
+    type Armed = Option<(Gap, u16, fn(&TcpSocket))>;
+    static ARMED: Mutex<Armed> = Mutex::new(None);
+
+    pub fn arm(gap: Gap, local_port: u16, hook: fn(&TcpSocket)) {
+        *ARMED.lock() = Some((gap, local_port, hook));
+    }
+
+    /// Whether the hook is still armed (not yet run).
+    pub fn armed() -> bool {
+        ARMED.lock().is_some()
+    }
+
+    pub(super) fn at(gap: Gap, socket: &TcpSocket) {
+        let hook = {
+            let mut armed = ARMED.lock();
+            match *armed {
+                Some((g, port, hook)) if g == gap && port == socket.tuple.local.port => {
+                    *armed = None;
+                    Some(hook)
+                }
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            hook(socket);
+        }
+    }
 }
 
 #[cfg(feature = "tcp-close-fin")]
@@ -1228,8 +1355,9 @@ impl Drop for TxGuard<'_> {
 }
 
 /// Take `socket` out of `CONNECTIONS` if the entry for its tuple is still
-/// this socket (a later connection may reuse the tuple).
-#[cfg(feature = "net-socket-lineage")]
+/// this socket (a later connection may reuse the tuple). With tcp-close-fin,
+/// `retire` (§9a) is the only remover instead.
+#[cfg(all(feature = "net-socket-lineage", not(feature = "tcp-close-fin")))]
 fn remove_this_connection(socket: &TcpSocket) {
     let removed = {
         let mut table = CONNECTIONS.lock();
@@ -1348,8 +1476,22 @@ pub fn lookup_connection(tuple: FourTuple) -> Option<Arc<TcpSocket>> {
     CONNECTIONS.lock().get(&tuple).cloned()
 }
 
+#[cfg(not(feature = "tcp-close-fin"))]
 pub fn remove_connection(tuple: FourTuple) -> Option<Arc<TcpSocket>> {
     CONNECTIONS.lock().remove(&tuple)
+}
+
+/// tcp-close-fin §9a: a connection abandoned before use (a failed active
+/// open, a refused install) leaves through the one remover, owed nothing.
+#[cfg(feature = "tcp-close-fin")]
+pub fn remove_connection(tuple: FourTuple) -> Option<Arc<TcpSocket>> {
+    let socket = CONNECTIONS.lock().get(&tuple).cloned()?;
+    {
+        let inner = socket.inner.lock();
+        socket.record_owed(&inner, Owed::Nothing);
+    }
+    retire(&socket);
+    Some(socket)
 }
 
 /// Close `socket` and take it out of `CONNECTIONS`, but only if the entry
@@ -1839,6 +1981,10 @@ impl TcpSocket {
             }
             let was_half_open = inner.state == TcpState::SynReceived;
             inner.state = TcpState::Closed;
+            // §9a: owed nothing, unless the exchange already reached
+            // TIME-WAIT (RFC 1337: a RST doesn't end TIME-WAIT early).
+            #[cfg(feature = "tcp-close-fin")]
+            self.record_owed(&inner, Owed::Nothing);
             // tcp-close-fin §3: a peer's RST ends an orphan (no RST back).
             #[cfg(feature = "tcp-close-fin")]
             let unacked = core::mem::take(&mut inner.unacked);
@@ -1861,7 +2007,7 @@ impl TcpSocket {
         let mut accept_ready = false;
         let mut ack_to_send = None;
         #[cfg(feature = "tcp-close-fin")]
-        let mut retire = None;
+        let mut retire = false;
         {
             let mut inner = self.inner.lock();
             // tcp-close-fin §2: data reaching an orphan has no reader: RST,
@@ -1935,6 +2081,8 @@ impl TcpSocket {
                                 Ok(plaintext) => plaintext,
                                 Err(_) => {
                                     inner.state = TcpState::Closed;
+                                    #[cfg(feature = "tcp-close-fin")]
+                                    self.record_owed(&inner, Owed::Nothing);
                                     return Err(TcpError::Invalid);
                                 }
                             }
@@ -2011,8 +2159,18 @@ impl TcpSocket {
             // segment for a socket already in TIME-WAIT is refused above
             // (`_ => Invalid`), so this is the one transition.
             #[cfg(feature = "tcp-close-fin")]
-            if inner.state == TcpState::TimeWait {
-                retire = Some((inner.snd_nxt, inner.rcv_nxt));
+            match inner.state {
+                TcpState::TimeWait => {
+                    let owed = Owed::TimeWait {
+                        seq: inner.snd_nxt,
+                        ack: inner.rcv_nxt,
+                    };
+                    self.record_owed(&inner, owed);
+                    retire = true;
+                }
+                // LAST-ACK's end.
+                TcpState::Closed => self.record_owed(&inner, Owed::Nothing),
+                _ => {}
             }
             // tcp-close-fin §3: an orphan the exchange took to TIME-WAIT or
             // CLOSED is done; nothing of it is retransmitted after this.
@@ -2023,9 +2181,14 @@ impl TcpSocket {
                 inner.unacked.clear();
             }
         }
+        // §9a: the TIME-WAIT owed was recorded above, under `inner`; any
+        // remover (this one, or a close, RST or deadline that got here first)
+        // inserts it in the step that removes the connection.
         #[cfg(feature = "tcp-close-fin")]
-        if let Some((seq, ack)) = retire {
-            retire_to_time_wait(self, seq, ack);
+        if retire {
+            #[cfg(feature = "neo-test-tcp-close-fin")]
+            close_seam::at(close_seam::Gap::Completion, self);
+            self::retire(self);
         }
         if let Some((seq, ack)) = ack_to_send {
             enqueue_tcp_segment(self.tuple, TcpFlags::ACK, seq, ack, &[])?;

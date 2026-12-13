@@ -239,3 +239,52 @@ pub fn time_wait_input(syn: bool, ack: bool, fin: bool, rst: bool) -> TimeWaitIn
         TimeWaitInput::Drop
     }
 }
+
+/// The retirement a connection is owed when it leaves the table (§9a):
+/// recorded once, by the first path that moves it to a terminal state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// Not yet terminal.
+    Unset,
+    /// Removed with no TIME-WAIT entry.
+    Nothing,
+    /// Removed with a TIME-WAIT entry, re-ACKing with these numbers.
+    TimeWait { seq: u32, ack: u32 },
+}
+
+impl Owed {
+    /// First writer wins: a later terminal path leaves the record as it is.
+    pub fn record(self, new: Owed) -> Owed {
+        match self {
+            Owed::Unset => new,
+            recorded => recorded,
+        }
+    }
+
+    /// The record as the kernel stores it: a kind and its two numbers.
+    pub fn encode(self) -> (u8, u32, u32) {
+        match self {
+            Owed::Unset => (0, 0, 0),
+            Owed::Nothing => (1, 0, 0),
+            Owed::TimeWait { seq, ack } => (2, seq, ack),
+        }
+    }
+
+    pub fn decode(kind: u8, seq: u32, ack: u32) -> Owed {
+        match kind {
+            0 => Owed::Unset,
+            1 => Owed::Nothing,
+            _ => Owed::TimeWait { seq, ack },
+        }
+    }
+}
+
+/// The one remover's decision (§9a): the TIME-WAIT entry to insert, in the
+/// same step, if this call removed the connection and one is owed. A call that
+/// found it gone inserts nothing: whoever removed it did.
+pub fn retire_inserts(removed: bool, owed: Owed) -> Option<(u32, u32)> {
+    match owed {
+        Owed::TimeWait { seq, ack } if removed => Some((seq, ack)),
+        _ => None,
+    }
+}

@@ -833,9 +833,9 @@ mod tests {
 #[cfg(test)]
 mod tcp_close_tests {
     use super::tcp_close_logic::{
-        Action, MAX_ORPHANS, MAX_ORPHANS_PER_OWNER, ORPHAN_MAX_RETAINED, OrphanLedger, Send, State,
-        TimeWaitInput, admits, data_after_close_resets, deadline_ends, decide, retained_cost,
-        time_wait_input, wants_orphan,
+        Action, MAX_ORPHANS, MAX_ORPHANS_PER_OWNER, ORPHAN_MAX_RETAINED, OrphanLedger, Owed, Send,
+        State, TimeWaitInput, admits, data_after_close_resets, deadline_ends, decide,
+        retained_cost, retire_inserts, time_wait_input, wants_orphan,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1046,6 +1046,57 @@ mod tcp_close_tests {
             time_wait_input(true, true, false, false),
             TimeWaitInput::Drop
         );
+    }
+
+    /// §9a (relay 896): the owed retirement, first writer wins, in every order
+    /// of the recorders of relay 896's three interleavings: the exchange's
+    /// completion (TIME-WAIT), a local close, a peer's RST, the deadline.
+    #[test]
+    fn the_first_recorder_wins_in_every_order() {
+        let tw = Owed::TimeWait { seq: 5, ack: 9 };
+        let deadline = Owed::TimeWait { seq: 7, ack: 3 };
+        let recorders = [tw, Owed::Nothing, Owed::Nothing, deadline];
+        let mut order = [0usize, 1, 2, 3];
+        let mut permutations = 0;
+        loop {
+            let owed = order
+                .iter()
+                .fold(Owed::Unset, |owed, &i| owed.record(recorders[i]));
+            assert_eq!(owed, recorders[order[0]], "order {order:?}");
+            permutations += 1;
+            // The next permutation, in lexicographic order.
+            let Some(i) = (0..3).rev().find(|&i| order[i] < order[i + 1]) else {
+                break;
+            };
+            let j = (i + 1..4).rev().find(|&j| order[i] < order[j]).unwrap();
+            order.swap(i, j);
+            order[i + 1..].reverse();
+        }
+        assert_eq!(permutations, 24);
+        for owed in [Owed::Unset, Owed::Nothing, tw] {
+            let (k, s, a) = owed.encode();
+            assert_eq!(Owed::decode(k, s, a), owed);
+        }
+    }
+
+    /// §9a: the remover inserts the entry iff it removed the connection and
+    /// TIME-WAIT is owed. Two removers, one table entry: only the first
+    /// removes, so exactly one inserts.
+    #[test]
+    fn exactly_one_remover_inserts() {
+        let tw = Owed::TimeWait { seq: 1, ack: 2 };
+        assert_eq!(retire_inserts(true, tw), Some((1, 2)));
+        assert_eq!(retire_inserts(false, tw), None);
+        assert_eq!(retire_inserts(true, Owed::Nothing), None);
+        assert_eq!(retire_inserts(true, Owed::Unset), None);
+        let mut in_table = true;
+        let inserts: usize = (0..2)
+            .map(|_| {
+                let removed = std::mem::replace(&mut in_table, false);
+                usize::from(retire_inserts(removed, tw).is_some())
+            })
+            .sum();
+        assert_eq!(inserts, 1);
     }
 
     /// RFC 1122 4.2.2.13: unread data resets even when a slot was reserved

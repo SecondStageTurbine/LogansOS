@@ -386,7 +386,7 @@ The build is on `backup/tcp-close-fin-build`, on top of K1 (`claude/k1-dial-sock
 
 ## 9a. Retirement: one remover, an owed retirement recorded first (relay 896)
 
-**Status: design, ahead of its code** (relay 896; the PM reads this before the build round).
+**Status:** the design (`e2f76ba4f`, read by the PM before the code), then built; where the build differs, it says so.
 
 **Why r885's version was wrong.** It made each retirement atomic (remove and insert, one step under `CONNECTIONS`),
 but there were still several removers. Completion set TIME-WAIT under `inner`, released it, and only then retired.
@@ -441,10 +441,11 @@ Every terminal transition with the feature on. "Removes" names the call to `reti
 | Close, a row that deletes (§2), `PENDING_CLOSE` | any but TIME-WAIT | CLOSED (RST or silent), `tx` + `inner` | `None` | `retire` in `finish_served` |
 | Close of a socket in TIME-WAIT (in the gap or after) | TIME-WAIT | CLOSED, silent, `tx` + `inner` | nothing (`TimeWait` already) | `retire` in `finish_served`: inserts the entry if the completion's call hasn't yet; a no-op if it has |
 | TLS seal or open failure (send, receive) | ESTABLISHED | CLOSED, `inner` | `None` | at its close (the socket keeps its handle) |
-| Abandoned before use: a failed active open, an install that failed after creation (the five `remove_connection(tuple)` sites in `syscall.rs` and `happy_eyeballs.rs`) | SYN-SENT, or any, unexchanged | none | `None` | `abandon(socket)`: records `None` if unset, then `retire` (by identity, replacing the by-tuple removal) |
+| Abandoned before use: a failed active open, an install that failed after creation (the five `remove_connection(tuple)` sites in `syscall.rs` and `happy_eyeballs.rs`) | SYN-SENT, or any, unexchanged | none | `None` | `remove_connection(tuple)` itself, with the feature: it looks the entry up, records `None` on it if unset, and calls `retire` (so the five call sites are unchanged; built this way instead of a new `abandon`) |
 
-Removal from `CONNECTIONS` anywhere else is a defect. The build adds an xtask source test: under the feature,
-`CONNECTIONS` is mutated (`remove`, `insert`) only in `retire`, `insert_connection` and the test-only helpers.
+Removal from `CONNECTIONS` anywhere else is a defect. The xtask source test `tcp_connections_have_one_remover`
+fails if any function that mutates `CONNECTIONS` is compiled with the feature and is not `retire` or
+`insert_connection` (the old removers are now compiled only without the feature, or without K1).
 
 **Without the feature** nothing changes: completion inserts the entry under `inner` and the socket stays in the
 table until its close, as on main (K1's close path when K1 is on).
