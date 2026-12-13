@@ -866,3 +866,106 @@ counter when its signing key rotates. So they support the idea of a counter that
 it; they are not a proof of this proposal. Android Verified Boot, read by the reviewer at source, advances its
 stored floors only from slots that booted successfully, which supports moving at mark good; it has no rule for a
 reset on key rotation.
+
+## 20. Rung 2b.2: the admission decision as functions (2026-12-13)
+
+Host only, stacked on `claude/ot129-pq-2b-1`; it does not need 2b.1a landed, because it uses the record's rules
+and never the store. *The build was already made when this section was asked for (my report and the PM's go-ahead
+crossed); it is at `claude/ot129-pq-2b-2`, `5772b7f92`. This section is the plan it must be held to; where the
+build differs from it, the build is wrong.*
+
+### 20.1 Three functions, and what each may know
+
+| Function | The question (4.3, 4.6) | Inputs | It must not take |
+|---|---|---|---|
+| `admit` | May this update be placed over what is here? | The compiled anchor; the record, if readable; the admission switch; the manifest object; the rotations that came with it; the target slot; product and platform; the time, only if confirmed | Anything read from the slots; any flag that skips a check |
+| `boot_root` | Which root does this kernel trust for this slot? | The compiled anchor; the record, if readable; the slot | The manifest; a clock |
+| `verify_bootable` | May this slot, admitted earlier, still run? | The root from `boot_root`; the manifest object as read from the slot; the record's SHA-512 of it; product and platform; the epoch floor; the compiled anchor version | A sequence, `min_installed_sequence`, a clock |
+
+All three are pure: no disk, no clock, no setting is read inside them. They live in `signed-manifest-core`
+(`no_std`, no `unsafe`). No primitive is written: signatures are rung 2a's, the hash is `sha2`'s SHA-512.
+
+### 20.2 `admit`, in order
+
+Each step refuses with its own reason; nothing is written by this function.
+
+1. **The switch.** Off → refused (`Off::Disabled`), before anything is looked at. Off never means "accept".
+2. **A record.** None readable → refused (`Off::NoRecord`): the floors are unknown (4.6, last row).
+3. **The running kernel's anchor against the record** (4.6):
+   - it verifies under its own root pair;
+   - its version is not below the base → else `BelowBase`;
+   - the record has a root at that version on its **committed** chain → else `NotReached`; if only the pending
+     rotations reach it, the running release is not yet good and admission is off (`Off::RunningOnTrial`);
+   - that root is the anchor byte for byte → else `Fork`;
+   - every rotation on the chain above it verifies, one step at a time → else admission is off
+     (`Off::ChainDamaged`). The root reached is the **current root**.
+4. **The update's rotations.** More than eight is refused before any is checked (it bounds the work). Each must
+   verify as one step from the root before it (rung 2a's `advance`). The root they reach is the one the manifest
+   is judged under.
+5. **The manifest** (rung 2a's `verify_release`, unchanged), fed from the record: the committed release key
+   version, `good_sequence`, the epoch floor. That gives 4.3's left column: both signatures; the release key the
+   root names; the manifest's epoch equal to the root's and not below the floor; the sequence within its key
+   version (section 19); `min_installed_sequence`; product and platform; expiry when the time is known; the
+   kernel root version not above the root reached.
+6. **The record's own rules, as a dry run:** `placing` (the other slot is good; the kernel root version is not
+   below the base; the base may rise) and then `placed` (the exact cap after the base has moved; the root
+   reached; the floor; the key version the update commits to). The manifest's SHA-512 goes in the slot's entry.
+
+**Returns:** the verified release (its artifact checks are what the copy loop and the read-back use), the root,
+and the two records to write, `placing` then `placed`. The caller writes `placing`, copies and reads back every
+artifact, then writes `placed`. It never builds a record itself.
+
+### 20.3 `boot_root`
+
+4.6's table, row for row: no record → the anchor, floors unknown, admission off; an `empty` or `placing` slot →
+refused; below the base, beyond the record, or a fork → refused; otherwise verify the rotations above the anchor
+in order (the chain for a `good` slot; the chain and the pending rotations for a `placed` or `trial` slot), and
+if one fails, the root is the highest reached before it and admission is off. It also hands back the record's
+epoch floor and the record's SHA-512 for the slot's manifest, so the caller cannot take them from elsewhere.
+
+### 20.4 `verify_bootable`
+
+4.3's right column, in this order: the object's SHA-512 equals the record's, **before anything else**; role and
+decoding; the release key; both signatures; the manifest's epoch equal to the root's and the root's not below the
+floor; product and platform; the manifest's kernel root version equal to the compiled anchor version. Its return
+type is its own (`BootableRelease`), so a boot check cannot be handed to code that wants an admission.
+
+### 20.5 Tests the build owes
+
+One refusal test per gate, each asserting the exact reason:
+
+- both signatures (each slot damaged in turn), for `admit` and for `verify_bootable`;
+- wrong key (signed by another pair under the trusted pair's identifier; and under its own); wrong role;
+- wrong epoch; wrong platform; wrong product;
+- replay (the installed sequence and below); `min_installed_sequence` not met;
+- expiry with a confirmed time, and admitted without one;
+- rotations: a skipped version, wrong order, a damaged signature, a kernel root the update does not reach, nine
+  in one update, and the cap under a pinned base;
+- the first release under a new release key from sequence 1, and refused if it names a release to apply over;
+- revocation by epoch;
+- the record's refusals surfacing: anchor version below the base; no good slot;
+- the anchor: below the base, not reached, fork, not validly signed, reached only by pending rotations;
+- a damaged chain: admission off, and `boot_root` gives exactly the proven prefix with the floors kept;
+- `boot_root` for each slot state and with no record;
+- boot: an older sequence and an aged release still run; `manifest_hash_mismatch_refused` (a validly signed older
+  manifest with the same kernel root); `kernel_root_not_the_compiled_anchor_refused`;
+- the run-time kill-switch: off refuses a valid update and a malformed one alike.
+
+Every admitted case writes the two returned records through 2b.1's `check_step` and carries them to `good`.
+Mutation controls: each rule removed in turn must fail a test, or be shown equivalent.
+
+### 20.6 Standing rules
+
+- **Kill-switch (I-2).** Run time: 20.2 step 1, tested. Build: nothing links these functions until 2b.3, whose
+  feature-off check is byte for byte.
+- **Byte oracle (I-12).** No new byte layout. The record's and the manifest's oracles are 2b.1's and 2a's.
+- **Prior art.** No new source is used: the designs are those surveyed for 2a and in section 19 (TUF's root
+  chain and roles, Android Verified Boot's floors moving only after a good boot).
+- **Concurrency, I-14, drivers:** not touched; pure functions with no shared state.
+- **Review wanted:** a code review and a security read from another model family, of the build against this
+  section, with the standing "was anything weakened" item. Rung 2a's and 2b.1's tests are unchanged.
+
+### 20.7 Not in this rung
+
+The worker thread and its stack (2b.3), the installer's use (2b.3), the boot step and what boots instead (2b.4,
+S13), the store (2b.1a), and the stack measurement of these functions on the kernel's verification stack (2b.3).
