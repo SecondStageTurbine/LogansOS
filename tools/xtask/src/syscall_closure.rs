@@ -2076,6 +2076,12 @@ pub(crate) struct Report {
     /// Handle-kind declarations checked, one per scenario build that reaches
     /// one.
     pub kind_pairs: usize,
+    /// Of those, the ones that pass only by `when = NAME`: the author's
+    /// attestation. The check finds NAME in the kernel's condition; it does
+    /// not verify that the condition constrains the handle passed.
+    pub kind_attested: usize,
+    /// One line per attested declaration. Reported, not failures.
+    pub attested: Vec<String>,
 }
 
 impl Report {
@@ -2235,6 +2241,9 @@ pub(crate) fn check_with_kinds(
     // (syscall, kind, program, place, what is wrong) -> scenarios.
     let mut kind_wrong: BTreeMap<(String, String, String, String, String), Vec<String>> =
         BTreeMap::new();
+    // (syscall, kind, program, place, condition, line) -> scenarios.
+    let mut kind_attested: BTreeMap<(String, String, String, String, String, u32), usize> =
+        BTreeMap::new();
     for (scenario, features, program, d) in &kind_work {
         report.kind_pairs += 1;
         if !bodies.contains_key(features) {
@@ -2265,15 +2274,34 @@ pub(crate) fn check_with_kinds(
         }
         let wrong = match (&verdicts[&key], d.accepts) {
             (KindVerdict::Accepted, true) | (KindVerdict::Refused(_), false) => continue,
-            // Accepted for some arguments only: the declaration must say
-            // which, by naming something the kernel's condition names.
+            // Accepted for some arguments only. `when = NAME` is the
+            // author's attestation that the call is one of them. What is
+            // checked is the spelling: NAME is in the kernel's condition.
+            // Whether that condition constrains the handle passed is not
+            // verified (a source scan cannot), so the pass is reported and
+            // counted apart.
             (KindVerdict::AcceptedUnder(guard), true)
                 if d.condition
                     .as_ref()
                     .is_some_and(|c| guard.names.contains(c)) =>
             {
+                report.kind_attested += 1;
+                *kind_attested
+                    .entry((
+                        d.syscall.clone(),
+                        d.kind.clone(),
+                        program.clone(),
+                        d.place.clone(),
+                        d.condition.clone().unwrap_or_default(),
+                        guard.line,
+                    ))
+                    .or_default() += 1;
                 continue;
             }
+            (KindVerdict::AcceptedUnder(guard), _) if guard.names.is_empty() => format!(
+                "cannot be read for it (the kind is accepted only by a sort inside the scrutinee of the `match` at line {}, and the check does not follow that sort's result into the arms)",
+                guard.line
+            ),
             (KindVerdict::AcceptedUnder(guard), _) => {
                 let names: Vec<&str> = guard.names.iter().map(String::as_str).collect();
                 format!(
@@ -2302,6 +2330,11 @@ pub(crate) fn check_with_kinds(
             ))
             .or_default()
             .push(scenario.clone());
+    }
+    for ((syscall, kind, program, place, condition, line), scenarios) in kind_attested {
+        report.attested.push(format!(
+            "{syscall} given a `{kind}` handle: accepted under an attested condition. {program} declares `when = {condition}` ({place}); in {scenarios} scenario kernel(s) the kind is accepted only inside the condition at line {line}, which names `{condition}`. NOT verified: that this condition constrains the handle the program passes."
+        ));
     }
     for ((syscall, kind, program, place, wrong), scenarios) in kind_wrong {
         let shown: Vec<&str> = scenarios.iter().take(6).map(String::as_str).collect();
@@ -2874,8 +2907,56 @@ enum Sort {
 pub(crate) struct Guard {
     /// Every identifier in the enclosing conditions.
     pub names: BTreeSet<String>,
-    /// The innermost `if`'s line.
+    /// The innermost `if`'s line (or the `match`'s, for a sort in a
+    /// scrutinee).
     pub line: u32,
+}
+
+/// The scrutinee of every `match` in `toks`: from the `match` to the `{` of
+/// its arms. A sort found there (`match take(fd, |h| matches!(h, ..)) { .. }`)
+/// is not the function's answer: the arms decide what happens with its
+/// result, and the check does not follow it there. So such a sort is treated
+/// as guarded, with no names: it can refuse a kind, and it can make the
+/// result "accepted under a condition" (which fails), but it never adds an
+/// unguarded acceptance.
+fn scrutinee_ranges(toks: &[Tok]) -> Vec<(usize, usize, u32)> {
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        if !toks[i].is("match") {
+            continue;
+        }
+        let mut open = i + 1;
+        while open < toks.len() && !toks[open].is("{") {
+            if toks[open].is("(") || toks[open].is("[") {
+                open = match_close(toks, open);
+            }
+            open += 1;
+        }
+        if open < toks.len() {
+            out.push((i, open, toks[i].line));
+        }
+    }
+    out
+}
+
+/// [`guard_at`], and a guard without names for a sort inside a `match`
+/// scrutinee.
+fn sort_guard(
+    ranges: &[(usize, usize, BTreeSet<String>, u32)],
+    scrutinees: &[(usize, usize, u32)],
+    pos: usize,
+) -> Option<Guard> {
+    let mut guard = guard_at(ranges, pos);
+    for (start, open, line) in scrutinees {
+        if *start < pos && pos < *open {
+            let g = guard.get_or_insert(Guard {
+                names: BTreeSet::new(),
+                line: *line,
+            });
+            g.line = (*line).max(g.line);
+        }
+    }
+    guard
 }
 
 /// The guarded ranges of `toks`: each `if` block, and an `else { .. }` after
@@ -2985,6 +3066,7 @@ fn handle_kinds(pattern: &[Tok]) -> Vec<String> {
 /// Every place in `toks` that sorts handles by kind.
 fn handle_sorts(toks: &[Tok]) -> Vec<Sort> {
     let ranges = guarded_ranges(toks);
+    let scrutinees = scrutinee_ranges(toks);
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -2997,7 +3079,7 @@ fn handle_sorts(toks: &[Tok]) -> Vec<Sort> {
             let kinds = handle_kinds(&toks[i + 3..close]);
             if !kinds.is_empty() {
                 out.push(Sort::List {
-                    guard: guard_at(&ranges, i),
+                    guard: sort_guard(&ranges, &scrutinees, i),
                     kinds,
                     line: toks[i].line,
                 });
@@ -3077,12 +3159,13 @@ fn handle_sorts(toks: &[Tok]) -> Vec<Sort> {
             out.push(Sort::Match {
                 arms,
                 on_result,
-                guard: guard_at(&ranges, i),
+                guard: sort_guard(&ranges, &scrutinees, i),
             });
         }
         // The scrutinee and the arms may hold further sorts (a `matches!`
         // inside `match take(.., |h| matches!(..)) { .. }`): keep scanning
-        // from just after the `match`.
+        // from just after the `match`. A sort in the scrutinee is guarded
+        // (`scrutinee_ranges`).
         i += 1;
     }
     out

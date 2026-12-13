@@ -796,10 +796,17 @@ pub enum KernelHandleKind {
 /// of this kind. It is not a proof for this call: a particular slot, the
 /// handle's rights, or its state can still make the kernel refuse.
 ///
-/// Where the kernel takes the kind only under a condition on another argument
-/// (`SYS_CLOSE` takes some kinds only in slot 1), the check fails unless the
-/// declaration names something that condition names:
+/// Where the kernel takes the kind only under a condition (`SYS_CLOSE` takes
+/// some kinds only in slot 1), the check fails unless the declaration names
+/// something that condition names:
 /// `kernel_accepts!(SYS_CLOSE, NetDial, when = STDOUT_FD)`.
+///
+/// **`when =` is your attestation, not something the check proves.** The
+/// check verifies one thing about it: the name appears in the kernel's
+/// condition (a wrong or absent name fails). It does NOT verify that the
+/// condition constrains the handle this code passes, or that this call meets
+/// it. The check's output lists every such declaration as "accepted under an
+/// attested condition" and counts them apart.
 #[macro_export]
 macro_rules! kernel_accepts {
     ($sys:ident, $kind:ident) => {

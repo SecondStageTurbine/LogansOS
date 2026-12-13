@@ -245,10 +245,23 @@ a sort inside one arm of a `match` on another argument, or a function that retur
 an unguarded sort (`sys_close_impl` returns `EBADF` for slot 1 on kernels without `net-dial-public-only`): that is
 the "slot, rights or state" above.
 
-**A reader gap found while fixing this.** A `matches!` inside the scrutinee of a `match`
-(`match take(.., |h| matches!(h, Handle::X { .. })) { Ok(_) => .. }`) was skipped: the scan jumped from the `match`
-to its arms. It now scans the scrutinee too. That is the shape of the slot-1 path, so before this fix the slot-1
-sort was not being read at all.
+**`when = NAME` is the author's attestation, not something the check proves (relay 1013 item 1; PM ruling).** The
+check verifies one thing about it: NAME appears in the kernel's condition. A wrong or absent name fails. It does
+**not** verify that the condition constrains the handle the program passes: `if STDOUT_FD == 1 { .. }` accepts the
+kind for every slot, and `when = STDOUT_FD` still passes (`limit_a_named_condition_is_an_attestation_not_a_proof`
+pins that). A source scan cannot prove that relation, so the check does not claim to. Every declaration that passes
+this way is printed as "accepted under an attested condition ... NOT verified", and the summary counts them apart
+from the declarations that were checked.
+
+**A sort inside a `match` scrutinee (relay 1013 item 4).** A `matches!` inside the scrutinee of a `match`
+(`match take(.., |h| matches!(h, Handle::X { .. })) { Ok(_) => .. }`) used to be skipped: the scan jumped from the
+`match` to its arms. That is the shape of the slot-1 path, so the slot-1 sort was not being read at all. It is now
+read, **only-stricter**: the arms decide what the scrutinee's result means and the check does not follow it there,
+so a sort in a scrutinee is treated as guarded with nothing to name. It can refuse a kind, and it can turn a result
+into "accepted under a condition" (which fails, and which `when =` cannot rescue unless an enclosing `if` gives a
+name); it never adds an unguarded acceptance. I kept the fix, made stricter, instead of taking it out, because
+without it the slot-1 path reads as "no sort here" and the relay 996 fix would rest on a sort the reader never saw.
+The reviewer's shape (the scrutinee lists a kind the arms refuse) is `a_sort_in_a_match_scrutinee_never_adds_an_acceptance`.
 
 **The other three limits stay, each pinned by a test** (`limit_*` in `syscall_kind_tests.rs`), so a change to any
 is deliberate:
