@@ -1096,6 +1096,11 @@ neo-test-serial-probe-absent-control = ["neo-test-serial-probe-absent"]
 # `serial_probe_present`: QEMU's COM1 with the mirror on; the line exactly once
 # on the UART, the mirror and the sink.
 neo-test-serial-probe-present = ["neo-test", "neo-test-serial-probe-hooks"]
+# Control: the mirror gets two deliveries; the exact counts must FAIL it.
+neo-test-serial-probe-duplicate-control = ["neo-test-serial-probe-present"]
+# `serial_probe_sink_failed`: the sink is degraded between install and the
+# report's delivery; the attempt is recorded as failed (sink=0 failed=1).
+neo-test-serial-probe-sink-failed = ["neo-test", "neo-test-serial-probe-hooks"]
 neo-test-arthur-console = ["neo-test", "framebuffer-console", "usb-hid"]
 neo-test-v1-console-liveness = ["neo-test", "framebuffer-console", "usb-hid"]
 # Atrium G1 compositor slice-1 (Rung 0, OT-63/OT-52): the two ratified kernel

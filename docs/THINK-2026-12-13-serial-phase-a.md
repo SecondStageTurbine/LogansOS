@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: serial phase A — the UART presence probe and print timing (r2)
+# THINK: serial phase A — the UART presence probe and print timing (r3)
 
 **Seat:** J. **Date:** 2026-12-13. **Base:** `main` 6d5b0c522. **Status:** design r2, for one review round, then
 the build resumes against it.
@@ -79,8 +79,8 @@ through `_print`, so no recipient gets a second copy.
 | Recipient | When | How | Delivered means | On bounded failure |
 |---|---|---|---|---|
 | **UART** | at the end of `serial::init`, only if present | the port just programmed, under `SERIAL` (UART only) | the bytes were written to the transmitter (the existing writer, its wait unchanged) | none possible beyond today's writer |
-| **Mirror** | inside `progress::start`, right after its own `fb-progress: on` line, before `start` returns | under `CONSOLE` taken with `lock()`, drawing the line and checking every glyph cell was drawn (`undrawn == 0`, the check `write_fmt_drawn` uses) | every glyph drawn | not retried. Recorded as `mirror=failed` in the boot summary (section 2), so the photo shows it |
-| **Sink** | in `BlockDeviceLogSink::install`, after the `SINK` assignment's guard drops, only when install succeeded | `SINK.lock()`, then the sink's own `append` | the bytes are in the sink's staging (persisted by its next flush, as every line is) | a degraded sink drops them, the same as every line, and its degradation marker records it. Delivery is recorded as `sink=failed` when degraded |
+| **Mirror** | inside `progress::start`, right after its own `fb-progress: on` line, before `start` returns | under `CONSOLE` taken with `lock()`, drawing the line and checking every glyph cell was drawn (`undrawn == 0`, the check `write_fmt_drawn` uses) | every glyph drawn | not retried. Counted in `mirror_failed` and printed as `probe_mirror=failed` in every timing summary (section 2) |
+| **Sink** | in `BlockDeviceLogSink::install`, after the `SINK` assignment's guard drops, only when install succeeded | `SINK.lock()`, then the sink's own `append` | the bytes are in the sink's staging (persisted by its next flush, as every line is) | a degraded sink drops them, the same as every line, and its degradation marker records it. The attempt is counted in `sink_failed` and printed as `probe_sink=failed` |
 
 **Why the mirror and sink paths can take a lock instead of trying it.**
 - **The mirror:** `progress::start` runs on the BSP before any AP starts (`main.rs:745`, APs at `:922`), and it is
@@ -101,9 +101,12 @@ through `_print`, so no recipient gets a second copy.
 - **Sink:** the report is the first line staged after the header rewrite, before any line from the install's
   caller.
 
-**Counting.** Three test-visible delivery counters (`uart`, `mirror`, `sink`), each incremented once on a successful
-delivery. A scenario asserts their **exact** values, plus the exact number of occurrences of the line in the
-transcript and in the sink.
+**Counting.** Three test-visible delivery counters (`uart`, `mirror`, `sink`) and two failure counters
+(`mirror_failed`, `sink_failed`). Every attempt adds one (`fetch_add`) to exactly one of them: a successful delivery
+to its recipient's counter, a failed one to its failure counter. They are counts, not flags, so a second delivery
+reads 2 and fails the exact check. The summary prints each recipient's status from them: `ok` when only successes
+were counted, `failed` when any failure was, `none` when neither. A scenario asserts the **exact** values of all
+five, plus the exact number of occurrences of the line in the transcript and in the sink.
 
 ### 1.2 Tests
 
@@ -134,6 +137,15 @@ So a dead counter can't pass both halves.
 
 That is the duplicate case relay 921 gave: a present UART with the mirror on.
 
+**The duplicate control** (`neo-test-serial-probe-duplicate-control`, on `serial_probe_present`): `progress::start`
+delivers the report to the mirror twice. It must FAIL with `delivery_counts` (mirror reads 2), which shows the
+counters are counts.
+
+**`serial_probe_sink_failed`.** The present build, with the sink marked degraded just before its delivery:
+- delivery counters `uart=1`, `mirror=1`, `sink=0`; failure counters `mirror_failed=0`, `sink_failed=1`;
+- the line appears **zero** times in the sink;
+- the exit summary says `probe_sink=failed`.
+
 **Scope.**
 - Only `serial_probe_absent` uses the debug console. Every other scenario keeps its COM1 capture.
 - The debugcon copy is in `_print` only. This scenario doesn't validate COM1 byte fidelity or ISR-only
@@ -145,8 +157,10 @@ That is the duplicate case relay 921 gave: a present UART with the mirror on.
 
 **What is timed:**
 - **the UART half of `_print` and of `write_bytes`:** the `SERIAL` section, lock wait included, counted only when a
-  port exists;
-- **the mirror half of `_print`:** `progress::write_fmt`, counted only when the mirror was on.
+  port exists. Both TSC reads are inside the IF-off closure: the first right after the port check, the second
+  right after the write;
+- **the mirror half of `_print`:** `progress::write_fmt`, counted only when the mirror was on. It counts attempts:
+  a draw that drops glyphs, or skips because the console was busy, is counted and timed like a drawn one.
 
 **The counters.** Per half: `count`, `total_cycles`, `worst_cycles`. They are **shared relaxed atomics**, not
 per-CPU.
@@ -159,45 +173,65 @@ per-CPU.
   - No time bound is claimed. The update is lock-free and allocation-free.
 
 **TSC endpoints.**
-- **The UART half:** both reads are inside `without_interrupts` on the same CPU, so no migration.
+- **The UART half:** both reads are inside `without_interrupts` on the same CPU, so no migration and no interrupt
+  between them.
 - **The mirror half** runs at IF=1 and can be preempted or migrated between its two reads. It measures elapsed
   time including any preemption. That is the time the caller (and its locks) waited, which is the quantity of
   interest.
-- This assumes an invariant, synchronised TSC. The summary prints `tsc_invariant=` from CPUID 0x80000007 EDX bit 8,
-  so a reader can discount the mirror figure where it's 0.
+- This assumes an invariant TSC, synchronised across CPUs. The summary prints `tsc_invariant=` from CPUID
+  0x80000007 EDX bit 8, so a reader can discount the mirror figure where it's 0. **The bit says the rate is
+  constant; it does not prove the CPUs' counters agree.** A mirror print that migrates between its two reads
+  measures the difference of two CPUs' counters, which is only elapsed time if firmware synchronised them. No
+  check is made; a reader takes the mirror half's figures as approximate on any machine.
 
 **Arithmetic.** Cycles are `u64`; overflow needs more than 2^64 cycles, about 190 years at 3 GHz. Microseconds are
 `cycles * 1_000_000 / hz` in `u128`. With `tsc_hz == 0` (no calibrated rate, `lapic_timer.rs:103-104`) the line
 prints cycles and `tsc_hz=0`, never a time.
 
 **The boot summary** (image A, just before `progress::stop()`, `main.rs:1113`):
-1. **Snapshot:** read all six counters once. The summary's own output is not part of this snapshot. Prints by
-   other CPUs after the snapshot are not in it: the line is "as of the snapshot", and says `at=boot`.
+1. **Snapshot:** read the six timing counters once, plus the delivery and failure counters. The summary's own
+   output is not part of this snapshot. Prints by other CPUs after the snapshot are not in it: the line is "as of
+   the snapshot", and says `at=boot`. **The reads are separate relaxed loads, not one transaction:** a print on
+   another CPU during the snapshot can leave its count in and its total out, or its total in and its worst out.
+   The figures are each exact as of its own load, and only approximately consistent with each other.
 2. **UART:** write the line through the UART half only, if present.
 3. **Mirror,** acknowledged and bounded:
    - try `CONSOLE` up to `SUMMARY_MIRROR_TRIES` (2,000,000 spins, about a millisecond, the panic takeover's bound);
    - draw the line;
    - check `undrawn == 0`.
 
-   This is the `write_fmt_drawn` mechanism, now built with `serial-timing` as well as `dma-isolation`.
-4. **On failure** (another CPU kept `CONSOLE`, or glyphs were dropped, or the mirror already stopped), count it in
-   `summary_mirror_failed`:
-   - when a UART is present, a second UART line says `serial-timing: mirror=not-drawn`;
-   - when absent, nothing can carry it, and the photo simply lacks the line. That limit is stated, not fixed:
+   This is the `write_fmt_drawn` mechanism, now built with `serial-timing` as well as `dma-isolation`. The tries
+   bound only the wait for `CONSOLE`. Once it is taken, `write_fmt_drawn` first replays any newlines other writers
+   lost (`LOST_NEWLINES`), then draws the line, so the work under the lock is that replay plus one line, and the
+   replay count is not bounded by the tries.
+4. **On failure** (another CPU kept `CONSOLE`, or glyphs were dropped, or the mirror already stopped), add one to
+   `summary_mirror_failed`, which every later summary prints:
+   - when a UART is present, a second UART line says `serial-timing: mirror=not-drawn summary_mirror_failed=<n>`;
+   - the same line goes to the log sink (`log::write_fmt`), if one is installed;
+   - with neither, nothing carries it now, and the photo simply lacks the line; the exit summary still counts it. That limit is stated, not fixed:
      another drawer can stop the mirror earlier (`fb/mod.rs:286-293`).
 5. **Then** `progress::stop()`.
 
 **The exit summary** (`debug_exit`, `test_harness.rs:45466`): snapshot and print through `_print` **before**
 `log::flush`, so it reaches the sink before the flush.
 
-**Test.** `serial_probe_present` and `serial_probe_absent` build with `serial-timing`. Both have `serial-timing` on
+**The line's fields**, in order: `at=`, `uart n= total_us|total_cycles= worst_us|worst_cycles=`, `mirror n=
+total… worst…`, `tsc_hz=`, `tsc_invariant=`, `probe_mirror=`, `probe_sink=`, `summary_mirror_failed=`.
+
+**Test.** `serial_probe_present`, `serial_probe_absent` and `serial_probe_sink_failed` build with `serial-timing`. Both have `serial-timing` on
 for every print from the first one, including the probe report and the prints before trap init. That is the
 early-GS case relay 921 gave, so these boots fault if timing used GS.
 
-| Scenario | `uart n=` | `mirror n=` | Other checks |
-|---|---|---|---|
-| `serial_probe_present` | above 0 | above 0 | the exit line is present once and its fields parse |
-| `serial_probe_absent` | exactly 0 (no port) | above 0 | the line reaches the debugcon transcript |
+Each scenario calls the boot summary twice: once with the mirror on (it must be drawn), then after
+`progress::stop()` (it must not be, so `summary_mirror_failed` must read 1). xtask parses the exit line field by
+field: every field above is required and appears once, numbers must parse, `tsc_invariant` is 0 or 1, the two
+statuses are `ok`, `failed` or `none`, each worst is at most its total, and a zero count has a zero total.
+
+| Scenario | `uart n=` | `mirror n=` | `probe_mirror` / `probe_sink` | `summary_mirror_failed` | Other checks |
+|---|---|---|---|---|---|
+| `serial_probe_present` | above 0 | above 0 | `ok` / `ok` | 1 | exactly one `mirror=not-drawn` UART line |
+| `serial_probe_absent` | exactly 0, total 0 (no port) | above 0 | `ok` / `ok` | 1 | the line reaches the debugcon transcript |
+| `serial_probe_sink_failed` | above 0 | above 0 | `ok` / `failed` | 1 | exactly one `mirror=not-drawn` UART line |
 
 QEMU's values say nothing about hardware, and no time threshold is asserted.
 
@@ -283,25 +317,28 @@ Nothing is copied.
 | 6: off modes and the text gate | PASS | §3 (procedure: same tree, every other feature kept, fixed `NEO_BUILD_ID`, saved ELFs, pinned main; test hooks absent from the product) |
 | 7: CP-111 and CP-115 misapplied; CP-44 and CP-2/3 missing; the "no writes" claim; exclusions qualified | FAIL | §4 (CP-44 and CP-2/3 rows; CP-111 and CP-115 leave with the moved-out changes; the probe's writes acknowledged), §5 (what remains, stated) |
 
-## 9. As built (added with the r2 build; sections 1-8 are the design)
+## 9. As built (added with the r2 build, updated with the relay 944 fixes; sections 1-8 are the design)
 
-**Commits on `claude/serial-phase-a`:** fd3622f46 (this note, r2), then cb255695a (the build against it).
+**Commits on `claude/serial-phase-a`:** the note r2, the build against it, this section, then one commit with the
+relay 944 fixes to the build and to sections 1, 2 and 9 together (section 10).
 
 **Differences from the text above:**
 - The mirror delivery's debug assert uses `smp::no_ap_ready()`: no AP has passed its readiness barrier.
   `online_cpu_count()` counts the CPUs Limine reports, not the ones online.
 - The control (`neo-test-serial-probe-absent-control`) skips the mirror and sink deliveries as well as the probe.
   So it has no report anywhere and fails with `com1_writes_after_probe=124 sink_lines=0`.
-- The scenarios also call the boot summary (`timing::boot_summary_for_test`) and require its mirror write to be
-  acknowledged.
+- The scenarios call the boot summary (`timing::boot_summary_for_test`) twice: with the mirror on (it must be
+  drawn) and after `progress::stop()` (it must not be).
 
 **Results (local QEMU):**
 
 | Run | Verdict | Deliveries (uart/mirror/sink) | Sink lines | Post-probe COM1 writes | Summary mirror | Notes |
 |---|---|---|---|---|---|---|
-| `serial_probe_present` | PASS | 1/1/1 | 1 | — | drawn | transcript has exactly one `uart: com1 present scr_ok=1 lsr=0x60` |
-| `serial_probe_absent` | PASS | 0/1/1 | 1 | 0 | drawn | exit line `uart n=0` |
+| `serial_probe_present` | PASS | 1/1/1 | 1 | — | drawn, then not-drawn after stop | one `uart: com1 present scr_ok=1 lsr=0x60`; exit `uart n=125 … probe_mirror=ok probe_sink=ok summary_mirror_failed=1` |
+| `serial_probe_absent` | PASS | 0/1/1 | 1 | 0 | drawn, then not-drawn after stop | exit `uart n=0 total_cycles=0 worst_cycles=0 … summary_mirror_failed=1` |
+| `serial_probe_sink_failed` | PASS | 1/1/0, `sink_failed=1` | 0 | — | drawn, then not-drawn after stop | exit `… probe_sink=failed summary_mirror_failed=1` |
 | `serial_probe_absent` control | FAIL `com1_written_after_probe` | 0/0/0 | 0 | 124 | — | — |
+| `serial_probe_present` duplicate control | FAIL `delivery_counts` | 1/2/1 | — | — | — | the mirror delivery counted twice |
 
 **Image A kernel `.text`.** All three were built with one fixed `NEO_BUILD_ID`; main is 899c75114, whose code is
 unchanged up to 6d5b0c522.
@@ -310,6 +347,20 @@ unchanged up to 6d5b0c522.
 |---|---|---|
 | main | 1,612,293 | `3fdd75ae60e53e79` |
 | branch, both features off | 1,612,293 | `3fdd75ae60e53e79` (identical) |
-| branch, both on (as shipped) | 1,618,117 | `c3f8705d6331dd00` |
+| branch, both on (as shipped) | 1,617,925 | `d9faa4068ce51a10` |
 
-The delta is **+5,824 B**, under the 1,633,221 B ceiling.
+The delta is **+5,632 B** (r2's build was +5,824 B), under the 1,633,221 B ceiling. Re-measured on the relay 944
+build: the features-off kernel is still byte-identical to main.
+
+## 10. Relay 944, item by item
+
+| Item | Case given | Fix | Test |
+|---|---|---|---|
+| 2: counts were success flags | a second delivery still read 1 | every delivery `fetch_add`s (§1.1 Counting) | the duplicate control: a second mirror delivery FAILs `delivery_counts` |
+| 2: a failed sink delivery left no record | degraded sink, `sink` read 0 and nothing said why | `sink_failed` counted; `probe_sink=failed` in every summary (§1.1) | `serial_probe_sink_failed`: counters 1/1/0 with `sink_failed=1`, 0 sink lines, exit `probe_sink=failed` |
+| 3A: UART timing endpoints outside the IF-off section | an interrupt between the read and the lock inflated the UART half | both reads inside the `without_interrupts` closure, after the port check, in `_print` and `write_bytes` (§2) | `serial_probe_absent` exit line: `uart n=0 total=0` (no port, no count) |
+| 3B: a not-drawn summary was not counted | the failure lived only in a UART line | `summary_mirror_failed` counted, printed by every later summary, and also written to the sink (§2 step 4) | all three scenarios run a summary after `progress::stop()` and require `summary_mirror_failed=1` in the exit line, and (with a UART) exactly one `mirror=not-drawn` line |
+| 3C: the xtask oracle checked substrings | `serial-timing: at=exit uart n=bogus mirror n=bogus` passed | the exit line is parsed field by field (§2 Test) | xtask unit test `serial_probe_transcripts_are_parsed_and_counted_exactly`: the bogus line, a missing field, a non-number, a bad status, a worst above its total, `summary_mirror_failed=0`, two probe lines, no not-drawn line, a UART count on absent, a probe line on absent, and `probe_sink=ok` on sink-failed all fail |
+| note: snapshot loads | not one transaction | stated (§2 step 1) | — |
+| note: `LOST_NEWLINES` replay | the tries don't bound the work under the lock | stated (§2 step 3) | — |
+| note: TSC sync | the invariant bit doesn't prove cross-CPU sync | stated (§2 TSC endpoints) | — |

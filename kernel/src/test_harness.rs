@@ -979,6 +979,8 @@ const SCENARIO: &str = "i2c_hid_absent";
 const SCENARIO: &str = "serial_probe_absent";
 #[cfg(feature = "neo-test-serial-probe-present")]
 const SCENARIO: &str = "serial_probe_present";
+#[cfg(feature = "neo-test-serial-probe-sink-failed")]
+const SCENARIO: &str = "serial_probe_sink_failed";
 #[cfg(feature = "neo-test-input-queue-flood")]
 const SCENARIO: &str = "input_queue_flood";
 #[cfg(feature = "neo-test-hid-contention")]
@@ -1812,6 +1814,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-serial-probe-absent",
     feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
     feature = "neo-test-wait-any-core",
@@ -2228,6 +2231,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-i2c-hid-absent",
         feature = "neo-test-serial-probe-absent",
         feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
         feature = "neo-test-phase3-virtio-blk-raw-rw-smoke",
@@ -5857,7 +5861,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_i2c_hid_absent();
     #[cfg(any(
         feature = "neo-test-serial-probe-absent",
-        feature = "neo-test-serial-probe-present"
+        feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed"
     ))]
     run_serial_probe();
 
@@ -32631,7 +32636,8 @@ fn run_ps2_key_repeat() -> ! {
 /// written and FAILs `com1_written_after_probe`.
 #[cfg(any(
     feature = "neo-test-serial-probe-absent",
-    feature = "neo-test-serial-probe-present"
+    feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed"
 ))]
 fn run_serial_probe() -> ! {
     use crate::drivers::block::DmaBuffer;
@@ -32639,7 +32645,7 @@ fn run_serial_probe() -> ! {
     use crate::log::block_sink::{
         BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE, HEADER_SIZE,
     };
-    let want_present = cfg!(feature = "neo-test-serial-probe-present");
+    let want_present = !cfg!(feature = "neo-test-serial-probe-absent");
     let Some(device) = crate::drivers::block::get_device(0) else {
         fail("reason=no_sink_disk");
     };
@@ -32649,8 +32655,15 @@ fn run_serial_probe() -> ! {
         fail("reason=sink_install");
     }
     let mirror_summary = serial::timing::boot_summary_for_test();
+    // The summary's failure accounting: with the mirror stopped, a second
+    // boot summary is not drawn, is counted (`summary_mirror_failed=1` in the
+    // exit line, which xtask parses) and says so on the UART when present.
+    crate::drivers::fb::progress::stop();
+    let second_summary = serial::timing::boot_summary_for_test();
     crate::log::flush();
     let (uart, mirror, sink_n) = presence::deliveries_for_test();
+    let (mirror_failed, sink_failed) = presence::failures_for_test();
+    let want_sink_failed = cfg!(feature = "neo-test-serial-probe-sink-failed");
     let writes = serial::com1_writes_after_probe_for_test();
     // The region's first 4 KiB of data, in one read (as the sink reads its
     // header).
@@ -32668,14 +32681,17 @@ fn run_serial_probe() -> ! {
     let needle: &[u8] = b"uart: com1 ";
     let in_sink = bytes.windows(needle.len()).filter(|w| *w == needle).count();
     serial_println!(
-        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} sink_lines={} com1_writes_after_probe={} boot_summary_mirror={}",
+        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} failed mirror={} sink={} sink_lines={} com1_writes_after_probe={} boot_summary_mirror={} second_summary_mirror={}",
         presence::verdict_for_test(),
         uart,
         mirror,
         sink_n,
+        mirror_failed,
+        sink_failed,
         in_sink,
         writes,
-        mirror_summary
+        mirror_summary,
+        second_summary
     );
     if !want_present && writes != 0 {
         fail("reason=com1_written_after_probe");
@@ -32684,16 +32700,29 @@ fn run_serial_probe() -> ! {
         fail("reason=premise_verdict");
     }
     let want_uart = if want_present { 1 } else { 0 };
-    if uart != want_uart || mirror != 1 || sink_n != 1 {
+    let (want_sink, want_sink_failed_n, want_lines) = if want_sink_failed {
+        (0, 1, 0)
+    } else {
+        (1, 0, 1)
+    };
+    if uart != want_uart
+        || mirror != 1
+        || sink_n != want_sink
+        || mirror_failed != 0
+        || sink_failed != want_sink_failed_n
+    {
         fail("reason=delivery_counts");
     }
-    if in_sink != 1 {
+    if in_sink != want_lines {
         fail("reason=sink_line_count");
     }
     if !mirror_summary {
         fail("reason=boot_summary_not_drawn");
     }
-    pass("deliveries=exact sink_lines=1");
+    if second_summary {
+        fail("reason=stopped_mirror_drew_summary");
+    }
+    pass("deliveries=exact");
 }
 
 /// I2C-HID touchpad lane: the driver on a machine that is not the Zenbook

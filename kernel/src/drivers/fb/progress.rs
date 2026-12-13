@@ -65,6 +65,10 @@ pub fn start() {
     // its one delivery to the screen, right after the line above.
     #[cfg(feature = "serial-probe")]
     crate::drivers::console::serial::presence::deliver_to_mirror();
+    // `serial_probe_present`'s duplicate control: a second delivery, which the
+    // exact counts must catch (mirror=2).
+    #[cfg(feature = "neo-test-serial-probe-duplicate-control")]
+    crate::drivers::console::serial::presence::deliver_to_mirror();
     super::log_identity();
 }
 
@@ -228,8 +232,8 @@ pub fn write_fmt_exclusive(args: fmt::Arguments) -> bool {
     })
 }
 
-/// `write_fmt`, reporting whether the mirror was on (serial phase A's timing
-/// counts only draws that happened).
+/// `write_fmt`, reporting whether the mirror was on when it was called
+/// (serial phase A's timing counts these attempts, dropped draws included).
 #[cfg(feature = "serial-timing")]
 pub fn write_fmt_timed(args: fmt::Arguments) -> bool {
     let on = ACTIVE.load(Ordering::Acquire);

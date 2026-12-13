@@ -575,6 +575,12 @@ pub fn write_fmt_waiting(args: fmt::Arguments<'_>) -> bool {
     let Some(sink) = guard.as_ref() else {
         return false;
     };
+    // `serial_probe_sink_failed`: the sink degraded between install and this
+    // delivery (as a printer filling it on a failing disk would leave it).
+    #[cfg(feature = "neo-test-serial-probe-sink-failed")]
+    {
+        sink.inner.lock().degraded = true;
+    }
     let mut writer = SinkWriter { sink };
     let _ = writer.write_fmt(args);
     !sink.inner.lock().degraded
