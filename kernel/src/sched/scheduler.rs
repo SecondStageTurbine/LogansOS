@@ -90,6 +90,20 @@ pub(crate) fn disable_preemption() -> PreemptionGuard {
     PreemptionGuard { cpu_id }
 }
 
+/// Whether timer preemption is disabled on this CPU (a read; B-23's entry
+/// assertion that USB halt recovery runs preemptible).
+#[cfg(feature = "usb-halt-recovery")]
+pub(crate) fn preemption_disabled() -> bool {
+    PREEMPT_DISABLE_DEPTH[per_cpu::current_cpu_id() as usize].load(Ordering::Acquire) != 0
+}
+
+/// Whether this CPU's scheduler exists, so `yield_now` may be called (a
+/// read; B-23: a recovery wait in the boot DHCP window spins instead).
+#[cfg(feature = "usb-halt-recovery")]
+pub(crate) fn scheduler_ready() -> bool {
+    scheduler_for_cpu(per_cpu::current_cpu_id()).is_some()
+}
+
 #[cfg(feature = "neo-test-instrumentation")]
 static CONTEXT_SWITCH_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test-instrumentation")]

@@ -225,7 +225,6 @@ pub enum Stage {
     DeviceClear,
     Ep0Repair,
     Tt,
-    Resume,
     LockAdmission,
     Deadline,
 }
@@ -471,6 +470,18 @@ impl EpState {
     }
 }
 
+/// An admission check's answer (§3.3 step 1, H4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Generation unchanged and every port on the route connected.
+    Yes,
+    /// The device or a port on its route is gone: terminal, no reset.
+    Gone,
+    /// The route couldn't be read just now (a hub busy with another request
+    /// past the deadline): a failed stage, not a verdict on the device.
+    Unknown,
+}
+
 /// A device clear's result (§3.3 step 5).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ClearResult {
@@ -487,7 +498,7 @@ pub trait XhciSteps {
     fn now(&mut self) -> (u64, u64);
     /// Generation unchanged, slot enabled, and every port on the route
     /// connected and link-active (H4).
-    fn admitted(&mut self) -> bool;
+    fn admitted(&mut self) -> Admission;
     fn ep_state(&mut self) -> EpState;
     fn reset_endpoint(&mut self, deadline: &Deadline) -> Option<u32>;
     fn stop_endpoint(&mut self, deadline: &Deadline) -> Option<u32>;
@@ -519,8 +530,10 @@ pub fn run_xhci(
             if deadline.passed(t, c) {
                 return Outcome::Failed(Stage::Deadline);
             }
-            if !steps.admitted() {
-                return Outcome::Gone;
+            match steps.admitted() {
+                Admission::Yes => {}
+                Admission::Gone => return Outcome::Gone,
+                Admission::Unknown => return Outcome::Failed(Stage::Admission),
             }
         }};
     }
@@ -600,13 +613,14 @@ pub fn run_xhci(
     Outcome::Recovered
 }
 
-/// A schedule pause's result (§3.3 EHCI step 2).
+/// An EHCI queue restart's result (§3.3 EHCI steps 2-3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PauseResult {
+    /// Paused, emptied, resumed, each confirmed.
     Paused,
     /// The lock wasn't admitted before the deadline.
     NotAdmitted,
-    /// The pause didn't confirm: the controller is killed, as today.
+    /// A pause or resume didn't confirm: the controller is killed, as today.
     ControllerKilled,
 }
 
@@ -614,13 +628,13 @@ pub enum PauseResult {
 pub trait EhciSteps {
     fn now(&mut self) -> (u64, u64);
     /// Generation unchanged; every port on the route connected and enabled.
-    fn admitted(&mut self) -> bool;
-    /// Pause the pipe's schedule (async for bulk, periodic for interrupt)
-    /// under `CMD_LOCK`, admitted by the deadline, and confirm it.
-    fn pause(&mut self, deadline: &Deadline) -> PauseResult;
-    /// Empty the queue: every qTD token zeroed, tail=head, overlay token 0
-    /// (DATA0). Then resume the schedule and confirm. False if either fails.
-    fn requeue_checked(&mut self, deadline: &Deadline) -> bool;
+    fn admitted(&mut self) -> Admission;
+    /// Under `CMD_LOCK` (admitted by the deadline): pause the pipe's schedule
+    /// (async for bulk, periodic for interrupt) and confirm it, empty the
+    /// queue (every qTD token zeroed, tail=head, overlay token 0, so DATA0),
+    /// then resume and confirm. A pause or resume that doesn't confirm kills
+    /// the controller, as today.
+    fn requeue_empty(&mut self, deadline: &Deadline) -> PauseResult;
     /// Discard the pipe's completions and bump its epoch.
     fn drain_stale(&mut self);
     fn clear_halt(&mut self, deadline: &Deadline) -> ClearResult;
@@ -635,20 +649,18 @@ pub fn run_ehci(steps: &mut impl EhciSteps, deadline: &Deadline, tt: bool) -> Ou
             if deadline.passed(t, c) {
                 return Outcome::Failed(Stage::Deadline);
             }
-            if !steps.admitted() {
-                return Outcome::Gone;
+            match steps.admitted() {
+                Admission::Yes => {}
+                Admission::Gone => return Outcome::Gone,
+                Admission::Unknown => return Outcome::Failed(Stage::Admission),
             }
         }};
     }
     stage!();
-    match steps.pause(deadline) {
+    match steps.requeue_empty(deadline) {
         PauseResult::Paused => {}
         PauseResult::NotAdmitted => return Outcome::Failed(Stage::LockAdmission),
         PauseResult::ControllerKilled => return Outcome::Dead(Stage::Quiesce),
-    }
-    stage!();
-    if !steps.requeue_checked(deadline) {
-        return Outcome::Failed(Stage::Resume);
     }
     steps.drain_stale();
     stage!();

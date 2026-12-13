@@ -61,6 +61,11 @@ pub use silicon::{keyboard_bound, log_usb_summary, mouse_bound, report_counts};
 #[cfg(feature = "usb-hotplug")]
 #[path = "xhci_hotplug.rs"]
 pub mod hotplug;
+// B-23: the hard-path recovery steps for a halted bulk or interrupt pipe
+// (docs/THINK-2026-12-13-usb-halt-recovery.md §3.3). Off: not compiled.
+#[cfg(feature = "usb-halt-recovery")]
+#[path = "xhci_halt.rs"]
+pub(crate) mod halt;
 
 pub const XHCI_MSI_VECTOR: u8 = 0xf3;
 
@@ -497,9 +502,16 @@ static PENDING: Lazy<IrqSafeMutex<Vec<Trb>>> = Lazy::new(|| IrqSafeMutex::new(Ve
 struct EpRoute {
     slot: u8,
     dci: u8,
-    queue: Arc<IrqSafeMutex<Vec<Trb>>>,
+    queue: Arc<IrqSafeMutex<Vec<Stamped>>>,
     drops: Arc<AtomicU64>,
+    /// The pipe's event epoch (B-23 H12), stamped on each event as it is
+    /// routed. It only changes when recovery drains the pipe after a confirmed
+    /// stop, so with `usb-halt-recovery` off every event carries epoch 0.
+    epoch: Arc<core::sync::atomic::AtomicU32>,
 }
+
+/// A routed Transfer Event and the epoch its pipe had when it was routed.
+type Stamped = (Trb, u32);
 
 /// Async-endpoint routing table (BUILD-B). Registered at Configure
 /// Endpoint; unrouted Transfer Events fall through to PENDING exactly as
@@ -516,7 +528,7 @@ fn route_transfer_event(slot: u8, dci_value: u8, trb: Trb) -> bool {
         if route.slot == slot && route.dci == dci_value {
             let mut queue = route.queue.lock();
             if queue.len() < EP_QUEUE_CAP {
-                queue.push(trb);
+                queue.push((trb, route.epoch.load(Ordering::Acquire)));
             } else {
                 route.drops.fetch_add(1, Ordering::Relaxed);
             }
@@ -994,11 +1006,12 @@ impl Bound {
     /// Between two polls: yield to any ready thread (a recovery wait, which
     /// must leave the CPU to governance threads), or spin.
     fn pause(&self) {
-        if self.yields {
+        #[cfg(feature = "usb-halt-recovery")]
+        if self.yields && super::halt::scheduler_ready() {
             crate::sched::scheduler::yield_now();
-        } else {
-            core::hint::spin_loop();
+            return;
         }
+        core::hint::spin_loop();
     }
 }
 
@@ -2036,6 +2049,39 @@ fn control_in(
     w_length: u16,
     data: FencedDmaAddr,
 ) -> Result<(), &'static str> {
+    control_in_bound(
+        db,
+        slot_id,
+        ep0_ring,
+        ep0_addr,
+        ep0_state,
+        bm_request_type,
+        b_request,
+        w_value,
+        w_index,
+        w_length,
+        data,
+        Bound::NONE,
+    )
+}
+
+/// [`control_in`] under `bound` (B-23: a hub status read inside a recovery
+/// attempt's deadline).
+#[allow(clippy::too_many_arguments)] // the EP0 programming tuple — local to enumeration
+fn control_in_bound(
+    db: VirtAddr,
+    slot_id: u8,
+    ep0_ring: &DmaBuffer,
+    ep0_addr: FencedDmaAddr,
+    ep0_state: &mut ProducerRing,
+    bm_request_type: u8,
+    b_request: u8,
+    w_value: u16,
+    w_index: u16,
+    w_length: u16,
+    data: FencedDmaAddr,
+    bound: Bound,
+) -> Result<(), &'static str> {
     let setup_param = (bm_request_type as u64)
         | ((b_request as u64) << 8)
         | ((w_value as u64) << 16)
@@ -2082,8 +2128,8 @@ fn control_in(
     // transfer (the F5 one-event-then-silence class, designed out).
     let mut tolerance: u32 = 8;
     loop {
-        let event = wait_event_match(ep0_event(slot_id), Bound::NONE)
-            .ok_or("control transfer: no event (F5)")?;
+        let event =
+            wait_event_match(ep0_event(slot_id), bound).ok_or("control transfer: no event (F5)")?;
         let code = event.completion_code();
         if event.parameter == status_phys {
             return match code {
@@ -2182,8 +2228,12 @@ pub struct EndpointPipe {
     ring: Arc<DmaBuffer>,
     ring_addr: FencedDmaAddr,
     state: ProducerRing,
-    queue: Arc<IrqSafeMutex<Vec<Trb>>>,
+    queue: Arc<IrqSafeMutex<Vec<Stamped>>>,
     drops: Arc<AtomicU64>,
+    /// Shared with this pipe's route (B-23 H12).
+    epoch: Arc<core::sync::atomic::AtomicU32>,
+    /// Events dropped because they carried an older epoch.
+    stale: u64,
 }
 
 impl EndpointPipe {
@@ -2209,8 +2259,23 @@ impl EndpointPipe {
     /// replacement queue is pre-reserved so the ISR never allocates
     /// (Forge m2: replace, not clone — no per-drain copy).
     pub fn completions(&mut self) -> Vec<Trb> {
-        let mut queue = self.queue.lock();
-        core::mem::replace(&mut *queue, Vec::with_capacity(EP_QUEUE_CAP))
+        let drained = {
+            let mut queue = self.queue.lock();
+            core::mem::replace(&mut *queue, Vec::with_capacity(EP_QUEUE_CAP))
+        };
+        // B-23 H12: an event routed before recovery's drain carries the old
+        // epoch and is dropped here, never matched to a buffer at a reused
+        // ring index. With recovery off the epoch never moves.
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let mut out = Vec::with_capacity(drained.len());
+        for (trb, stamp) in drained {
+            if stamp == epoch {
+                out.push(trb);
+            } else {
+                self.stale += 1;
+            }
+        }
+        out
     }
 
     /// [`Self::completions`] for the host-neutral seam: each routed Transfer
@@ -2670,11 +2735,13 @@ impl ClaimedDevice {
         for ep in pending {
             let queue = Arc::new(IrqSafeMutex::new(Vec::with_capacity(EP_QUEUE_CAP)));
             let drops = Arc::new(AtomicU64::new(0));
+            let epoch = Arc::new(core::sync::atomic::AtomicU32::new(0));
             EP_ROUTES.lock().push(EpRoute {
                 slot: self.slot_id,
                 dci: ep.dci,
                 queue: queue.clone(),
                 drops: drops.clone(),
+                epoch: epoch.clone(),
             });
             pipes.push(EndpointPipe {
                 slot_id: self.slot_id,
@@ -2685,6 +2752,8 @@ impl ClaimedDevice {
                 state: ep.state,
                 queue,
                 drops,
+                epoch,
+                stale: 0,
             });
         }
         Ok(pipes)
