@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: OT-129 rung 2b.3 — signed admission in the installer (design only, revision 2)
+# THINK: OT-129 rung 2b.3 — signed admission in the installer (design only, revision 3)
 
 **Date:** 2026-12-13. **Seat:** Q. **Status:** a design note. No code, no CI, nothing built or run for it.
 **Revision 1** (`723c8358b`) was failed by relay 933 (`Plans/RETURN-2026-12-13-pq-2b-3-note-janus.md`): it passed
@@ -53,18 +53,18 @@ Revision 1 held a dedicated stack and a yielding lock across the whole admission
 the deepest frame is not covered by the entry check, and the lock's scope was stated two ways. The revision
 shrinks what the stack and its lock are for until those problems cannot arise.
 
-**The rule: the borrowed stack is held for the two signature checks and nothing else.**
+**The rule: the borrowed stack is held for one signature check at a time and nothing else.**
 
 | Property | Rule |
 |---|---|
-| What runs on it | `TrustedRoot::anchor` and the manifest's two signatures (the part of `admit_fresh` that needs the stack). Pure computation over kernel memory. No I/O, no allocation that can sleep, no park, no call back into the installer |
-| Interrupts | **Off for the whole time on the borrowed stack**, set and restored by the runner itself, as `run_checked` sets its own state. So no timer frame ever lands on it, the thread cannot be preempted, migrated or killed while on it, and it cannot be entered again |
-| The lock | A plain spin lock taken with interrupts off, one global stack. A second caller on another CPU spins for the length of one verification. Nobody parks holding it, so there is no holder to kill and no waiter to orphan |
+| What runs on it | One dual-signature check at a time: first the anchor's (`TrustedRoot::anchor`), then the manifest's (`verify_release`'s signature step). Each is one Ed25519 and one ML-DSA-87 verification with its message hashing. Pure computation over kernel memory. No I/O, no allocation that can sleep, no park, no logging, no call back into the installer, **through the whole called graph** |
+| Interrupts | **Off while on the borrowed stack**, set and restored by the runner itself (restored to whatever the caller had, on or off). So no timer frame lands on it, and the thread cannot be preempted, migrated or killed there. **Each masked section is one check, with an interrupt window on either side** (next row) |
+| The lock, and the bound on masking | One global stack, one lock. **A masked section is: an interrupt window, take the lock, run one check, release the lock, an interrupt window.** A caller that finds the lock held does not spin masked: each failed try is followed by an interrupt window (an instruction run with interrupts on, per CP-73) before the next try. So by construction no CPU stays masked for more than one check plus the runner's overhead, whatever the contention: a waiter's masked time is one try, and a holder's is one check. The lock is not fair; a waiter can be passed over, but it is taking interrupts while it waits, and the only contenders are holders of the installer capability. Nobody parks holding it |
 | Everything else | SHA-512 of the parts, the claim, every write and the record run on the caller's ordinary stack, outside the lock, exactly as the installer runs today |
-| Size | 192 KiB usable (the verifier's own requirement: it refuses below 176 KiB remaining), one guard page below and one above. Against the dev figure of 159,464 B that leaves 37,144 B, with no interrupt frames to budget for |
-| NMI, machine check, double fault | The build must show these run on their own stacks (IST). If any does not, its frames land here, and the 37 KiB is what is left for them: that is then measured and stated |
-| Overflow | Runs into the guard page: a kernel page fault and a stop, never a silent overwrite. **It is not reported as `StackTooSmall`** (revision 1 was wrong): that error is only the entry check |
-| How long interrupts are off | **Measured for the code, not in a kernel** (below): about 0.8 ms in a release build, about 1.2 ms in a dev build with the crypto crates optimised, **about 70 ms in a plain dev build**. So the rule needs the crypto crates built optimised in dev, as the tree already does for other crypto; then one timer period (10 ms at 100 Hz) is not reached on hardware of this class |
+| Size | 192 KiB usable (the verifier refuses below 176 KiB remaining). Against the plain dev figure of 159,464 B that leaves 37,144 B; with the crypto crates optimised (below) the figure is 66 to 95 KiB. No interrupt frames to budget for |
+| NMI, machine check, double fault | On `main`, NMI and double fault have their own stacks per CPU (`arch/x86_64/gdt.rs:100`, `idt.rs:297`, `:300`). **Machine check does not** (`idt.rs:291`): its handler, which is fatal, runs on the interrupted stack (`:1167`), and masking interrupts does not stop it. So either its frame depth is measured and fits in what is left above the verifier's use, and that is stated; or machine check is given its own stack on every CPU. The build picks one and shows it; this note does not claim all three are independent |
+| Overflow | **Not established by one guard page.** The tree has no stack probes (`mm/inference_stack.rs:42`, `:47`), so a frame larger than the guard can step over it, with interrupts on or off. Rule: the unmapped extent below the stack is **1 MiB** (address space only, no memory), and the build records the largest single frame on the compiled path (from the compiler's stack-size output or the disassembly) and shows it is below that; the verifier's whole measured use is under 160 KiB. With that shown, running out is a page fault or a double fault and a stop. Without it, nothing is claimed. Either way it is never `StackTooSmall`: that is only the entry check |
+| How long interrupts are off | One check at a time. **Measured for the code, not in a kernel** (below), for both checks together: about 0.8 ms release, about 1.2 ms dev with the crypto crates optimised, **about 70 ms in a plain dev build**; one check is about half (not measured separately). **The budget: one masked section is at most 10 ms, measured in the kernel**, which is one timer period at 100 Hz and a fifth of the TLB shootdown's final deadline (50 ms, `mm/tlb_shootdown.rs:21`, `:393`). The plain dev build breaks that budget on real hardware, so the crypto crates are built optimised in dev |
 
 **The measurement, and what it is worth.** The two checks on the fresh path (`TrustedRoot::anchor`, then
 `verify_release`: two Ed25519 and two ML-DSA-87 verifications over the fixture objects) were compiled for the
@@ -146,7 +146,9 @@ table's; and the kernel holds the bundle's hash while the manifest inside the bu
 | The four userland modules | `AppBundle` | their file names | Each file |
 | The pinned model and vocabulary | `Model` | their file names | Each file |
 
-No new artifact kind, so rung 2a's cleared format is untouched. The names are this note's proposal; the dispatch
+No new artifact kind, so rung 2a's cleared format is untouched. The names are this note's proposal, and they are
+a new mapping in the manifest: the bundle's own part names (hyphenated, `install_bundle_logic.rs:71`) do not
+change; the dispatch
 fixes them with a hand-laid byte example (the 512 table bytes, the manifest's entries, each SHA-512).
 
 **Completeness is checked in both directions, by the installer, not assumed:** every bundle part, the table, every
@@ -194,22 +196,35 @@ bootable last would mean taking the template apart; the second form is a small, 
 - **A kernel with this feature, booting from a disk whose LogansOS NeoFS partition has INCOMPLETE set, stops
   before starting any userland**, with a plain message on screen and serial: the installation was interrupted;
   boot the installer and choose Finish. It mounts nothing and writes nothing.
-- The check reads the GPT entry's attribute through the existing GPT reader. It is not a guard change: the guard
+- The check reads the GPT entry's attribute through the existing GPT reader, **on the disk the kernel booted
+  from** (`boot_medium.rs:23`), not the first incomplete disk it happens to find, and it runs before the boot
+  mounts (`main.rs:970`) and before userland (`:1130`). Today's kernel only skips an incomplete partition and
+  carries on (`fs/mod.rs:1269`, `:1499`, `:1645`); that is not this barrier. It is not a guard change: the guard
   already refuses writes to an INCOMPLETE partition; this stops the boot as well.
 - W6 clears INCOMPLETE only after the record is durable, so: **INCOMPLETE clear ⇒ the record was written and
   synced; INCOMPLETE set ⇒ the installed kernel does not run a system.**
 - What it does not cover: a kernel without this feature placed on that ESP, or another OS's loader. Those are
   not ours to stop.
 
-**Every cut, by where it falls:**
+**Every cut, by where it falls.** Revision 2's table was wrong for W1 and W2 and incomplete for W5 and W6. This
+one is relay 950's, checked against the code it cites; it is for a fresh install from a blank disk on readable
+media. GPT copy preference is `gpt_logic.rs:275`, `:282`; W1 writes the backup (`install_logic.rs:322`, `:432`);
+W6 writes arrays before headers, backup first (`:348`, `:423`).
 
-| Cut during | The target afterwards | What the installer offers | If booted |
-|---|---|---|---|
-| W1, W2 | A partial or unreadable table | **Refused** as unrecognised (not Finish); the owner chooses the disk again as blank only by erasing it | Nothing of ours to boot |
-| W3 | ESP partly written, partition INCOMPLETE | Finish | May not boot; if the kernel loads, the barrier stops it |
-| W4, W5 before the record | A bootable ESP, a volume with no record, INCOMPLETE | Finish | The barrier stops it |
-| Between the record's two copies | One copy, INCOMPLETE | Finish rewrites both (the same generation-1 record, byte for byte) | The barrier stops it |
-| W6 | One table complete, one not; the record durable | The table rules pick the valid one | Boots, with its record, or is stopped, never a system without a record |
+| Cut | What the installer offers afterwards | If the target is booted |
+|---|---|---|
+| W1, before a valid backup header is durable | Blank → Fresh, if the blank checks still pass; refused as foreign if a torn table fails them | No loader of ours |
+| W1 after the backup is durable; all of W2 with that backup intact | Incomplete → Finish, even with the primary absent or partial | No loader of ours yet |
+| W3, including its successful end | Incomplete → Finish | May not load; if our kernel loads, the barrier stops it |
+| W4; W5's deployment and manifest; before or during the first record copy becoming durable | Incomplete → Finish | Stopped. Zero or one durable valid record copy |
+| First record copy durable, up to and during the second | Incomplete → Finish | Stopped. At least one valid copy |
+| Both copies durable and read back, the rest of W5, up to W6 | Incomplete → Finish | Stopped, though the record is complete |
+| W6 while the primary still validates as incomplete | Incomplete → Finish (a complete backup does not override a valid primary) | Stopped. The record is durable |
+| W6 once the primary no longer validates and the complete backup is selected, or the complete primary validates; after W6 | Installed: neither Fresh nor Finish | Boots, with its record |
+
+Finish rewrites the record (the same generation-1 record, byte for byte). Under the barrier and this ordering no
+cut leaves a system that runs without its record and without INCOMPLETE. That is a design conclusion; the
+power-cut scenario is what tests it.
 
 "Mark good" in this rung is the end of a successful install. One slot, no fallback: if the installed system does
 not boot, the installer is run again.
@@ -256,9 +271,21 @@ the two-way inventory as a pure function, with an item missing from each side; m
 **xtask** (host): the manifest module is built after the kernel; `check_staged` refuses an image whose manifest
 does not verify under the image's anchor, or does not match the inventory in either direction.
 
-**The stack, in the kernel:** high-water use in dev and release on the real path; the time interrupts are off;
-a bound too short by one page is refused at entry; two CPUs entering at once both get correct verdicts; the
-stack's mapping and guard pages are visible on every CPU; NMI and machine-check frames go to their own stacks.
+**The stack, in the kernel:**
+
+- high-water use in dev and release on the real path, and the largest single frame on the compiled path against
+  the unmapped extent below the stack;
+- **the longest masked section, measured** (a timestamp at each end of every masked section, the maximum kept),
+  under contention from two and four CPUs, against the 10 ms budget; and the tick count across a verification,
+  as `boot_model_load_ticks` does;
+- **TLB shootdowns issued from another CPU while two CPUs contend for the stack:** none reaches its 50 ms
+  deadline (relay 950's holder-plus-waiter case: with a window between holders, the waiter answers between tries);
+- the interrupt state is restored for a caller that had interrupts on and for one that had them off;
+- an entry bound that leaves 176 KiB minus one page remaining is refused (192 KiB minus one page is not a
+  failing bound and is not the test);
+- two CPUs entering at once both get correct verdicts; the stack's mapping and unmapped extent are the same on
+  every CPU;
+- the chosen rule for NMI, machine check and double fault, on every CPU.
 
 **QEMU** (VM only), driven like `install_fresh`. For each mutation the outer BLAKE3 pin is recomputed where
 needed, so the manifest check is what refuses and not the pin:
@@ -272,7 +299,7 @@ needed, so the manifest check is what refuses and not the pin:
 | `install_wrong_platform` | Platform changed, correctly signed | Refused; no write |
 | `install_damaged_part` | One byte changed, in turn, in: the table, each bundle part, a deployment file, the model, the vocabulary | Refused; no write |
 | `install_inventory` | A manifest that omits an installed item; a manifest that names an item not present | Both refused; no write |
-| `install_signed_power_cut` | A cut at every write and flush boundary of W1 to W6, including between the record's copies; after each, classify, and boot the target | The table in 3.4, row for row. Booting after W3, W4 and inside W5 is stopped by the barrier |
+| `install_signed_power_cut` | A cut at every write and flush boundary of W1 to W6, including inside and between the record's two writes and their syncs; after each, classify, and boot the target | The table in 3.4, row for row |
 | `install_record_write_fails` | The record's write or read-back made to fail | The install fails; W6 does not run; INCOMPLETE stays; Finish completes it |
 | `install_over_installed` | An installed target with its record intact, and with both record copies unreadable; both start modes | Refused, as today |
 | `install_verify_only` (first half) | A valid bundle | LIST reports verified; RUN refuses before W1; nothing written, no claim kept |
@@ -298,7 +325,7 @@ Each refusal scenario has a control build that skips the new check and must then
 
   | Source | Revision, date | Licence | What is used | Limits |
   |---|---|---|---|---|
-  | The inference stack, in this tree (`kernel/src/mm/inference_stack.rs`) | `c2223ebce`, 2026-12-03 | MPL-2.0 | The shape of a mapped, guarded stack entered by a runner that sets its own interrupt state | Its header says it has no stack probes, that a timer-frame copy can fault at the guard, and that its lifecycle marker is added by the inference syscall, not by the runner. 3.1 avoids all three by keeping interrupts off and never parking |
+  | The inference stack, in this tree (`kernel/src/mm/inference_stack.rs`) | `c2223ebce`, 2026-12-03 | MPL-2.0 | The shape of a mapped, guarded stack entered by a runner that sets its own interrupt state | Its header says it has no stack probes, that a timer-frame copy can fault at the guard, and that its lifecycle marker is added by the inference syscall, not by the runner. 3.1 avoids the timer frame and the lifecycle marker by keeping interrupts off and never parking. **It does not avoid the missing stack probes**: that is the overflow row of 3.1 |
   | TUF (root chain, roles) and the dependency table of rung 2a | `docs/THINK-2026-12-05-ot129-2a-signed-manifest.md` section 2; relay 909 read TUF 1.0.37 (2026-10-08) section 5.3 at source | — | Nothing new in this rung | Inherited |
   | Android Verified Boot: stored rollback state advances only from a slot that booted | Relay 909 read the AVB README at `db0f2e554a6a` at source. **I could not fetch it:** its host is not reachable from this seat, so I have no licence or date of my own to give | Not verified by me | The principle that state moves at "good", which in this rung is the end of a successful install | A precedent for a policy, not a rule of AVB as a whole; it says nothing about a fresh install |
 
@@ -335,9 +362,10 @@ Not blocked by the guard: 2b.2; steps 1 to 4 of section 7 as the verify-only hal
 
 ## 9. Decisions wanted
 
-1. **The stack held only for the signature checks, interrupts off, a spin lock** (3.1), in place of the plan's
-   worker. Recommended, on condition that the measured time with interrupts off is acceptable; if it is not, the
-   fallback form is designed in full before anything is built.
+1. **The stack held for one signature check at a time, interrupts off for that check, an interrupt window
+   between** (3.1), in place of the plan's worker. Recommended, on two conditions shown in the kernel: the longest
+   masked section is within 10 ms under contention, and the overflow rule holds. If either fails, the
+   interrupts-on form is designed in full before anything is built.
 2. **The split** (section 4), with the verify-only half unable to install. Recommended.
 3. **The manifest as a second boot module, and the names and kinds of 3.2.** Recommended: it removes both
    cycles and leaves `NEOINST1` and rung 2a's format untouched.
@@ -364,3 +392,19 @@ Not blocked by the guard: 2b.2; steps 1 to 4 of section 7 as the verify-only hal
 | 7. The split could install without a record | Section 4: the first half refuses a valid bundle before W1 |
 | 8. Missing tests | Section 5 |
 | 8. Prior art without licences and dates | Section 6's table; AVB stated as not fetched by me |
+
+## 11. What changed from revision 2 (relay 950)
+
+Closed by relay 950: today's interrupt discipline; the manifest as a second module, the build order and the
+two-way inventory; the verify-only half; the prior-art disclosure; the guard dependency table.
+
+| Finding | Change |
+|---|---|
+| 2A. The masked interval was not bounded by one verification: a waiter masks while it waits, then does its own | By construction: one check per masked section, an interrupt window before taking the lock, after releasing it, and after every failed try. A stated budget (10 ms per masked section, against the 50 ms shootdown deadline), measured under contention; a scenario with shootdowns from another CPU |
+| 2A. "Two signatures" must mean the whole anchor-plus-release operation | The measurement in 3.1 is of exactly that: both dual checks with their message hashing |
+| 2. Machine check has no stack of its own on `main` | 3.1 states it, and the two ways to settle it; section 5 no longer assumes all three are independent |
+| 2B. One guard page does not establish the overflow outcome | 3.1: a 1 MiB unmapped extent, the largest frame shown against it, a page fault or a double fault; nothing claimed without that. The prior-art row no longer says interrupts-off avoids the missing probes |
+| 5. The cut table was wrong for W1 and W2 and incomplete | Replaced with relay 950's table; the scenario's oracle is that table, with cuts inside and between the record's writes |
+| 5. The barrier must use the boot disk and run before mounts | 3.4 |
+| 3. The dotted names are a new mapping | 3.2 |
+| 8. "One page too short" was not a failing bound | Section 5: 176 KiB minus one page remaining |
