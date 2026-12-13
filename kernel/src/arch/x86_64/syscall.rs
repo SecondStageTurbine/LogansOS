@@ -172,7 +172,9 @@ pub const SYS_THREAD_DETACH: u64 = 0x49;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off"
 ))]
 pub const SYS_SCHED_YIELD: u64 = 0x4A;
 #[cfg(feature = "browser-runtime")]
@@ -196,7 +198,9 @@ pub const SYS_PROCESS_SELF: u64 = 0x50;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off"
 ))]
 pub const SYS_HANDLE_INFO: u64 = 0x51;
 /// OT-61 C2.2: `SYS_SPAWN_BUDGETED(name, len, handles, n, budget_bytes)`:
@@ -1216,7 +1220,9 @@ extern "C" fn syscall_dispatch(
         #[cfg(any(
             feature = "browser-runtime",
             feature = "atrium-pointer-forward",
-            feature = "desktop-session"
+            feature = "desktop-session",
+            feature = "neo-test-netdial-holders",
+            feature = "neo-test-netdial-holders-off"
         ))]
         SYS_SCHED_YIELD => sys_sched_yield_impl(),
         #[cfg(feature = "browser-runtime")]
@@ -1232,7 +1238,9 @@ extern "C" fn syscall_dispatch(
         #[cfg(any(
             feature = "browser-runtime",
             feature = "cap-rooted-open",
-            feature = "installer"
+            feature = "installer",
+            feature = "neo-test-netdial-holders",
+            feature = "neo-test-netdial-holders-off"
         ))]
         SYS_HANDLE_INFO => sys_handle_info_impl(a0, a1, a2 as usize),
         #[cfg(feature = "mem-quota")]
@@ -8955,7 +8963,9 @@ fn sys_process_self_impl() -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off"
 ))]
 fn sys_handle_info_impl(idx: u64, out: u64, len: usize) -> i64 {
     use crate::sched::handle_info_logic::{RECORD_LEN, encode};
@@ -9167,7 +9177,9 @@ fn sys_thread_detach_impl(tid: u64) -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off"
 ))]
 fn sys_sched_yield_impl() -> i64 {
     crate::sched::yield_now();

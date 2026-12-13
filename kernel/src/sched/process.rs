@@ -1263,7 +1263,9 @@ impl Handle {
     #[cfg(any(
         feature = "browser-runtime",
         feature = "cap-rooted-open",
-        feature = "installer"
+        feature = "installer",
+        feature = "neo-test-netdial-holders",
+        feature = "neo-test-netdial-holders-off"
     ))]
     pub fn handle_info(&self) -> super::handle_info_logic::HandleInfo {
         use super::handle_info_logic as hi;

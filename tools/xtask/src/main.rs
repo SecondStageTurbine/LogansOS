@@ -35195,6 +35195,36 @@ mod netdial_holders_image_tests {
         out
     }
 
+    /// The netdial_holders programs call SYS_HANDLE_INFO and SYS_SCHED_YIELD,
+    /// which only desktop, browser or installer kernels compiled: on K0's
+    /// kernels they answered ENOSYS (the same gap hung #235's first boot).
+    /// Each dispatch arm must name both K0 kernels.
+    #[test]
+    fn netdial_holders_kernels_have_their_syscalls() {
+        let syscall = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../kernel/src/arch/x86_64/syscall.rs"
+        ))
+        .expect("syscall.rs");
+        for name in ["SYS_HANDLE_INFO", "SYS_SCHED_YIELD"] {
+            let arm = format!("        {name} =>");
+            let at = syscall
+                .find(&arm)
+                .unwrap_or_else(|| panic!("{name}'s dispatch arm"));
+            let cfg = &syscall[syscall[..at].rfind("#[cfg(").expect("cfg")..at];
+            assert!(
+                !cfg[cfg.find(")]").expect("cfg end")..].contains("=>"),
+                "{name}: the nearest cfg belongs to another arm"
+            );
+            for kernel in [
+                "neo-test-netdial-holders\"",
+                "neo-test-netdial-holders-off\"",
+            ] {
+                assert!(cfg.contains(kernel), "{name} is not compiled in {kernel}");
+            }
+        }
+    }
+
     /// Relay 870 item 1: a process's `Loaded` identity always names the
     /// boot entry its bytes came from, by construction:
     /// - `SpawnModule` and `LoadedPath` are built only in `spawn_module.rs`,
