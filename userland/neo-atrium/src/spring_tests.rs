@@ -482,6 +482,7 @@ fn every_bloom_motion_rests_within_the_bound() {
         assert_eq!(w, 0, "closed after turning back at frame {k}");
         worst = worst.max(n);
     }
-    assert!(worst <= 39 && worst <= BLOOM_FRAME_BOUND, "{worst}");
+    assert!(worst <= 39, "{worst}");
+    const { assert!(39 <= BLOOM_FRAME_BOUND) };
     assert_eq!(OPEN, 256 * SUB);
 }
