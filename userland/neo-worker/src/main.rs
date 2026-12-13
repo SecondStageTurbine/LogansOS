@@ -3320,6 +3320,7 @@ mod netdial_holders_roles {
 
     pub fn run() -> i32 {
         let mut role = [0u8; 1];
+        say(b"[ neo-worker ] netdial_holders waiting role\n");
         if sys_recv(CONTROL, &mut role) != 1 {
             say(b"[ neo-worker ] netdial_holders FAILED role recv\n");
             return 70;
@@ -3331,7 +3332,10 @@ mod netdial_holders_roles {
             b'q' => report(grant_word(1)),
             b'g' => receiver(),
             b'd' => donor(),
-            _ => 71,
+            _ => {
+                say(b"[ neo-worker ] netdial_holders FAILED unknown role\n");
+                71
+            }
         }
     }
 
@@ -3339,6 +3343,7 @@ mod netdial_holders_roles {
         if sys_send(CONTROL, word) == word.len() as i64 {
             0
         } else {
+            say(b"[ neo-worker ] netdial_holders FAILED report\n");
             72
         }
     }
@@ -3358,6 +3363,7 @@ mod netdial_holders_roles {
 
     fn receiver() -> i32 {
         for _ in 0..64 {
+            say(b"[ neo-worker ] netdial_holders receiver parked\n");
             let receipt: &[u8] = match sys_recv_grant(CONTROL, FULL) {
                 Ok(h) => {
                     let w: &[u8] = if grant_word(h.0) == b"grant" {
@@ -3370,10 +3376,14 @@ mod netdial_holders_roles {
                     let _ = sys_close(FileHandle(h.0));
                     w
                 }
-                Err(EBADF) => return 73,
+                Err(EBADF) => {
+                    say(b"[ neo-worker ] netdial_holders FAILED receiver EBADF\n");
+                    return 73;
+                }
                 Err(_) => b"err",
             };
             if report(receipt) != 0 {
+                say(b"[ neo-worker ] netdial_holders FAILED receiver report\n");
                 return 74;
             }
         }
@@ -3382,11 +3392,14 @@ mod netdial_holders_roles {
 
     fn donor() -> i32 {
         if report(grant_word(1)) != 0 {
+            say(b"[ neo-worker ] netdial_holders FAILED donor report\n");
             return 75;
         }
         loop {
             let mut cmd = [0u8; 3];
+            say(b"[ neo-worker ] netdial_holders donor waiting\n");
             if sys_recv(CONTROL, &mut cmd) != 3 {
+                say(b"[ neo-worker ] netdial_holders FAILED donor recv\n");
                 return 76;
             }
             let (chan, source) = (Handle(u32::from(cmd[1])), Handle(u32::from(cmd[2])));
@@ -3404,7 +3417,10 @@ mod netdial_holders_roles {
                     r
                 }
                 b'x' => return 0,
-                _ => return 77,
+                _ => {
+                    say(b"[ neo-worker ] netdial_holders FAILED donor command\n");
+                    return 77;
+                }
             };
             let word: &[u8] = match r {
                 0 => b"ok",
@@ -3414,6 +3430,7 @@ mod netdial_holders_roles {
                 _ => b"other",
             };
             if report(word) != 0 {
+                say(b"[ neo-worker ] netdial_holders FAILED donor report\n");
                 return 78;
             }
         }
