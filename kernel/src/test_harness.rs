@@ -600,7 +600,10 @@ const SCENARIO: &str = "login_grants_view";
     feature = "neo-test-grants-revoke",
     not(feature = "neo-test-grants-revoke-crash"),
     not(feature = "neo-test-grants-revoke-done"),
-    not(feature = "neo-test-grants-revoke-early")
+    not(feature = "neo-test-grants-revoke-early"),
+    not(feature = "neo-test-grants-revoke-once"),
+    not(feature = "neo-test-grants-revoke-overlap"),
+    not(feature = "neo-test-grants-revoke-regrant")
 ))]
 const SCENARIO: &str = "login_grants_revoke";
 /// Janus 754 item 4: pending marks cleared by a DONE, not the hand revoke.
@@ -609,6 +612,15 @@ const SCENARIO: &str = "login_grants_revoke_done";
 /// Atlas 893 F1: a hand revoke failed before the unlink, then Arthur's DONE.
 #[cfg(feature = "neo-test-grants-revoke-early")]
 const SCENARIO: &str = "login_grants_revoke_early";
+/// Atlas 898 F1a: a record-only obligation must not take a later Once grant.
+#[cfg(feature = "neo-test-grants-revoke-once")]
+const SCENARIO: &str = "login_grants_revoke_once";
+/// Atlas 898 F1b: one obligation per grant, its revoke logged once.
+#[cfg(feature = "neo-test-grants-revoke-overlap")]
+const SCENARIO: &str = "login_grants_revoke_overlap";
+/// PM, relay 898: the owner records the grant again; the row and the log agree.
+#[cfg(feature = "neo-test-grants-revoke-regrant")]
+const SCENARIO: &str = "login_grants_revoke_regrant";
 /// Depak 721 F1, Janus 735: a revoke cut short by a crash at each step, and
 /// the boot after it.
 #[cfg(feature = "neo-test-grants-revoke-crash-new")]

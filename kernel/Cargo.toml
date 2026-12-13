@@ -1343,6 +1343,10 @@ neo-test-grants-revoke-crash = ["neo-test-grants-revoke"]
 neo-test-grants-revoke-done = ["neo-test-grants-revoke"]
 # Atlas 893 F1 (`login_grants_revoke_early`): the same kernel.
 neo-test-grants-revoke-early = ["neo-test-grants-revoke"]
+# Atlas 898 F1a, F1b and the re-grant case: the same kernel.
+neo-test-grants-revoke-once = ["neo-test-grants-revoke"]
+neo-test-grants-revoke-overlap = ["neo-test-grants-revoke"]
+neo-test-grants-revoke-regrant = ["neo-test-grants-revoke"]
 neo-test-grants-revoke-crash-new = ["neo-test-grants-revoke-crash"]
 neo-test-grants-revoke-crash-unlinked = ["neo-test-grants-revoke-crash"]
 neo-test-grants-revoke-crash-renamed = ["neo-test-grants-revoke-crash"]

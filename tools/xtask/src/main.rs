@@ -3307,6 +3307,9 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_grants_revoke"
         | "login_grants_revoke_done"
         | "login_grants_revoke_early"
+        | "login_grants_revoke_once"
+        | "login_grants_revoke_overlap"
+        | "login_grants_revoke_regrant"
         | "login_grants_revoke_crash_new"
         | "login_grants_revoke_crash_unlinked"
         | "login_grants_revoke_crash_renamed"
@@ -4975,6 +4978,33 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_GRANTS_REVOKE_EARLY_SCENARIO,
         feature: "neo-test-grants-revoke-early",
         user_feature: Some("grants-revoke-early-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Atlas 898 F1a: a revoke owed to the record only (its cap went, its
+        // removal unconfirmed) must not take a later Once grant of the path.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_ONCE_SCENARIO,
+        feature: "neo-test-grants-revoke-once",
+        user_feature: Some("grants-revoke-once-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Atlas 898 F1b: a grant has one obligation at a time, and its
+        // revoke is logged once; no row outlives it.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_OVERLAP_SCENARIO,
+        feature: "neo-test-grants-revoke-overlap",
+        user_feature: Some("grants-revoke-early-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // PM, relay 898: the owner records an owed grant again; its
+        // obligation ends unlogged, and the view and the log agree.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_REGRANT_SCENARIO,
+        feature: "neo-test-grants-revoke-regrant",
+        user_feature: Some("grants-revoke-once-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10286,6 +10316,13 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "cap-rooted-open",
             "arthur-contained",
         ],
+        Some("grants-revoke-once-test") => vec![
+            "grants-revoke-once-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
         Some("grants-revoke-early-test") => vec![
             "grants-revoke-early-test",
             "desktop-busy",
@@ -10525,6 +10562,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-view-test")
         | Some("grants-revoke-test")
         | Some("grants-revoke-early-test")
+        | Some("grants-revoke-once-test")
         | Some("grants-revoke-crash-new")
         | Some("grants-revoke-crash-unlinked")
         | Some("grants-revoke-crash-renamed")
@@ -10886,6 +10924,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-view-test")
         | Some("grants-revoke-test")
         | Some("grants-revoke-early-test")
+        | Some("grants-revoke-once-test")
         | Some("grants-revoke-crash-new")
         | Some("grants-revoke-crash-unlinked")
         | Some("grants-revoke-crash-renamed")

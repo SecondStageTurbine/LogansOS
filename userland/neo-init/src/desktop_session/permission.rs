@@ -399,6 +399,17 @@ mod pending {
 /// returned 0, or when there is no record file of ours to fsync.
 #[cfg(feature = "arthur-actions-standing")]
 fn drain_record() -> bool {
+    // Boot test (`login_grants_revoke_once`/`_regrant`, Atlas 898 F1a): the
+    // first drain fails, as a device error would.
+    #[cfg(feature = "grants-revoke-once-test")]
+    {
+        static FAILED_ONCE: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !FAILED_ONCE.swap(true, Ordering::AcqRel) {
+            Line::new().s(b"PERMISSION record drain failed\n").emit();
+            return false;
+        }
+    }
     let tmp = alloc::format!("{RECORD}.new");
     for path in [RECORD, tmp.as_str()] {
         match sys_open(path, OPEN_ROOT_TEMPORARY, FileRights::READ) {
@@ -1550,7 +1561,8 @@ pub(super) mod hand {
     fn revoke_cap(cap: Handle, own: Option<(&str, u16)>) -> bool {
         #[cfg(all(
             feature = "grants-revoke-test",
-            not(feature = "grants-revoke-crash-test")
+            not(feature = "grants-revoke-crash-test"),
+            not(feature = "grants-revoke-once-test")
         ))]
         {
             // The first two: one per grant in Janus 735's sequence.
@@ -1818,7 +1830,12 @@ pub fn seed_revoke() {
         };
         // The crash legs: todo.txt's read, and a sibling grant (a read of
         // notes.txt) that every cut must leave standing (Janus 735 item 2).
-        let crash = cfg!(feature = "grants-revoke-crash-test");
+        // The once and regrant legs (Atlas 898 F1a) seed the same: todo.txt's
+        // read alone, so a new read of it opens the picker once it's gone.
+        let crash = cfg!(any(
+            feature = "grants-revoke-crash-test",
+            feature = "grants-revoke-once-test"
+        ));
         let (scope, rights) = scope_rights(PERMISSION_READ);
         let sibling = GrantEntry {
             scope,

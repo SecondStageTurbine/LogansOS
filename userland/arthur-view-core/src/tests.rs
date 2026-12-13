@@ -606,6 +606,36 @@ mod history {
         assert_eq!(out[0].outcome, outcome::GRANT_REVOKED);
     }
 
+    /// PM, relay 898: a grant whose revoke failed and which the owner then
+    /// recorded again ("whenever") is one grant in the record, so one row in
+    /// the grants view. The history lists both grant events; it must agree
+    /// with the view on the grant's state: active before a revoke, and,
+    /// after the one revoke that takes, revoked in every entry for it (the
+    /// record has no entry for it left).
+    #[test]
+    fn a_regranted_grant_revoked_once_is_revoked() {
+        let todo = "/neofs/todo.txt";
+        let failed = action_log_core::REFUSED_REVOKE_FAILED;
+        let mut log = alloc::vec![
+            rec(0, LogKind::AllowedAlways, 1, 0, todo),
+            rec(1, LogKind::Refused, 1, failed, todo),
+            rec(2, LogKind::AllowedAlways, 1, 0, todo),
+        ];
+        let states = |log: &[_]| -> Vec<u8> {
+            entries(log.iter().cloned(), turn_of, rights_of)
+                .into_iter()
+                .filter(|e| e.kind == Kind::Grant)
+                .map(|e| e.outcome)
+                .collect()
+        };
+        assert_eq!(states(&log), [outcome::GRANT_ACTIVE, outcome::GRANT_ACTIVE]);
+        log.push(rec(3, LogKind::GrantRevoked, 1, 0, todo));
+        assert_eq!(
+            states(&log),
+            [outcome::GRANT_REVOKED, outcome::GRANT_REVOKED]
+        );
+    }
+
     #[test]
     fn a_revoke_takes_back_only_its_own_grant() {
         let todo = "/neofs/todo.txt";
