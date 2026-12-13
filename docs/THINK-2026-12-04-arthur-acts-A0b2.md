@@ -220,6 +220,116 @@ show the grant as active while the record has none: the safe direction.
 `DONE_REVOKED`'s value is shared with `REFUSED_TRUNCATED` by kind-scoped reuse, as `DONE_LOCKED`'s is with
 `REFUSED_ROTATED`; a reader reads a detail with its kind.
 
+### 1c. Owed revokes: the state model (2026-12-13, after Atlas 893 and 898)
+
+This lane has bounced several rounds on when a "pending mark" starts, ends and what it proves. Each fix patched a
+sequence. This section writes the state down first. It is the authority for what follows: where §1a's paragraphs on
+pending marks, `revoke_lent_cap` and cap-less marks disagree with it, this section wins, and the code is changed to
+match it.
+
+**What is tracked.** A *grant* is identified by (path, rights), standing scope: the identity the view's rows and
+`GrantId` carry. An *obligation* says the owner asked to revoke a grant and that revoke isn't finished. There is **at
+most one obligation per grant**, of exactly one of two kinds:
+
+| Kind | Holds | Means | Is evidence about |
+|---|---|---|---|
+| `CapOwed { cap, grant, record_durable }` | a cap handle that is lent **now**, and the grant it was lent from | the owner revoked `grant`; `cap`, lent from it, must still go; `record_durable` says whether the record's removal of `grant` already held | `cap` only, and only while that exact handle is still lent (it can't be reused while lent, and the obligation ends when it goes) |
+| `RecordOwed { grant }` | no cap | the owner revoked `grant`; its removal from the record isn't confirmed | the record only, never any cap |
+
+A `RecordOwed` is **never evidence about a capability**, above all not one granted later: a cap lent after it, even
+for the same path and rights, came from a separate grant (a pick, or a still-standing entry) and is judged only by
+the record and the planner, exactly as if no obligation existed.
+
+**Events that create an obligation.** Only a hand revoke of a standing grant `G` (`hand::revoke`):
+
+| Event | Obligation after |
+|---|---|
+| step 1 fails and a cap `H` lent from `G` is lent now (`plan.revoke_lent`) | `CapOwed { H, G, record_durable: false }` |
+| step 1 fails and no cap lent from `G` is lent now | `RecordOwed { G }` (the row must survive: a post-rename failure leaves the cache without `G`) |
+| step 1 holds, `H`'s revoke is refused | `CapOwed { H, G, record_durable: true }` |
+
+If `G` already has an obligation, it is **replaced in place** (the same slot), never duplicated: a `RecordOwed { G }`
+becomes the new `CapOwed`, and a `CapOwed` is updated. So creating one needs a free slot only when `G` had none.
+
+**Events that end or change an obligation.**
+
+| Event | Effect on `G`'s obligation | Log |
+|---|---|---|
+| a hand revoke of `G` ends with `Revoked` or `NotFound` (step 1 held: the record, re-read, durably lacks `G`; and any cap from `G` went) | ended | `GrantRevoked(G)`, see the exactly-once rule |
+| `H` goes, by any path (the lock, DONE, the session's end, the lock's second line, a hand revoke of another grant or of `G`), for `CapOwed { H, G, … }` | the record is re-read (drained first unless `record_durable`): lacks `G` → ended; holds `G`, or can't be read or drained → becomes `RecordOwed { G }` in place | ended: `GrantRevoked(G)`; changed: `grant revoke incomplete` |
+| the owner records `G` again (a "whenever" pick writes its entry) | ended: the revoke is superseded by the owner's new grant | none: `G` was never logged revoked, so the history shows it active, which it is |
+| the WM restarts | every obligation is lost (they live in the WM) | none |
+
+After a WM restart the record on disk is the truth. A `RecordOwed` whose removal hadn't reached the disk shows up as
+the record's own entry again, so it still has a row. One whose removal had reached the disk has no row and needs none:
+the grant is gone. Its `GrantRevoked` was never written, so the history may show it active: the safe direction,
+stated as a gap.
+
+**What a retry may touch.** A retry is a hand revoke of the row for `G`:
+- **with `CapOwed { H, G, … }`, and `H` is the cap lent now:** the plan treats the record as holding `G` (`H` came
+  from it), so `H` is revoked, and step 1 runs as always;
+- **with `RecordOwed { G }`:** step 1 runs (rewrite if the record holds `G`, otherwise drain and re-read). The plan
+  sees the record **as read**, never promoted. A cap lent now is revoked only if the planner's ordinary rule takes
+  it from that record, that is when the record still holds `G` and the cap was lent from it. A cap from a later pick
+  is never touched (the planner's `Absent`/`NoMatch` branch keeps it);
+- **with no obligation:** the ordinary hand revoke.
+
+**The view: exactly one row per grant.** The rows are the union, by grant identity, of the record's entries and the
+obligations. A grant in both is one row. A this-request row (the cap lent now from a pick) is separate, by scope.
+
+**`GrantRevoked(G)` is logged exactly once per revoke of `G`.** It is appended only by the event that **ends `G`'s
+obligation, or ends a hand revoke with no obligation, with the record verified to lack `G`**. The obligation is
+removed before the append, so a second event finds nothing to end and logs nothing. Converting `CapOwed` to
+`RecordOwed` logs no `GrantRevoked`. A retry of a `RecordOwed` logs it when it ends the obligation. A later revoke of a
+grant the owner records again is a new revoke, and logs its own.
+
+**Capacity.** Eight slots, one per grant with an obligation. A hand revoke of a grant with no obligation is admitted
+only when a slot is free (`Busy` otherwise, before anything is touched). Every other transition reuses the grant's
+own slot (create-over-existing, `CapOwed` → `RecordOwed`, `RecordOwed` → `CapOwed`) or frees one (end). So an
+admitted revoke always has room for the obligation its failure creates, and an automatic conversion never needs a
+slot.
+
+**Every path against these rules.**
+
+| Path | Before | After | Logs `GrantRevoked(G)` |
+|---|---|---|---|
+| hand, standing `G`, record unreadable | any | unchanged; the cap from `G`, if any, is revoked (`Failed`), and on success its obligation follows the "`H` goes" row | no |
+| hand, standing `G`, no obligation, table full | none | none (`Busy`) | no |
+| hand, standing `G`, step 1 fails, `H` from `G` lent | none / `RecordOwed` / `CapOwed` | `CapOwed { H, G, false }` | no |
+| hand, standing `G`, step 1 fails, no cap from `G` | none / `RecordOwed` | `RecordOwed { G }` | no |
+| hand, standing `G`, step 1 holds, `H` refused | none / `RecordOwed` / `CapOwed` | `CapOwed { H, G, true }` | no |
+| hand, standing `G`, step 1 holds, cap went or none | any | none | yes, once |
+| hand, this-request row (a pick's cap `H`) | `CapOwed { H, … }` of other grants | each follows "`H` goes" | for each one that ends, once |
+| lock, DONE, session end, the lock's second line: `H` goes | `CapOwed { H, G, … }` | none, or `RecordOwed { G }` | if ended, once |
+| a "whenever" pick records `G` | any | none | no |
+| a picked Once grant `H'` for `G`'s path | `RecordOwed { G }` | unchanged; `H'` is a separate grant | no |
+| WM restart | any | none | no |
+
+**The two reviewer sequences, as tests that fail on today's code.**
+- **F1a** (a `RecordOwed` must not take a later Once grant). The post-rename fsync fails on the standing read's
+  revoke (`CapOwed`, not durable); DONE takes the cap and its drain fails (injected), so the obligation becomes
+  `RecordOwed`. A new read of the same path opens the picker (the cache lacks the entry); the owner picks Once, lending
+  a new cap. Retrying the old row must leave that cap alone: Arthur's read through it succeeds. It must also end the
+  `RecordOwed` with one `GrantRevoked`. Today the cap-less hit is promoted to `Match` and the Once cap is revoked.
+- **F1b** (one obligation per grant, logged once). The early failure (`.new` write) leaves `G` in the record and,
+  after DONE, a `RecordOwed { G }`. A new read is lent from the record (cap `H`). Retrying the row removes `G` and the
+  cap revoke is refused (injected), so the obligation becomes `CapOwed { H, G, true }`, replacing the `RecordOwed`.
+  DONE takes `H` and logs `GrantRevoked(G)` once. The reopened view has no row for `G`, and the log has exactly one
+  `GrantRevoked` for it. Today both marks coexist, the cap-less one keeps the row, and its retry logs a second
+  `GrantRevoked`.
+
+**What changes in the code** (the next commit, after this section is read):
+- the mark table holds an obligation per grant, keyed by (path, rights), with an explicit kind (`CapOwed` with its
+  handle and `record_durable`, or `RecordOwed`). The `NO_CAP` sentinel goes;
+- `hand::revoke` looks up `G`'s obligation by grant, promotes the record to `Match` only for a `CapOwed` whose cap is
+  the one lent now, and writes the after-state of the table above;
+- `revoke_lent_cap` ends or converts each `CapOwed` on the cap, in place;
+- `record()` (a "whenever" pick) ends `G`'s obligation;
+- `rows()` lists the union by grant;
+- new scenario legs for F1a and F1b, and the drain-failure injection F1a needs. The record control and the five crash
+  cuts are re-run: the control reaches the "`H` goes" path (Atlas 898 item 4), and the cuts are re-run on the changed
+  code rather than argued about.
+
 ### 1b. Image A's kernel needs `neofs-dir-ops` (PM decision (a), 2026-12-07)
 
 The crash-safe replace needs unlink and rename. Image A's kernel doesn't have them, so in image A today a revoke
