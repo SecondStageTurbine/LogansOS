@@ -11,8 +11,12 @@
 
 #![no_std]
 
+pub mod facts;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_facts;
 
 /// A model tier (THINK §2.10). Q is always present; T1–T5 are size classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
