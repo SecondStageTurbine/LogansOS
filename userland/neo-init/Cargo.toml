@@ -200,7 +200,9 @@ desktop-lens-spring = ["desktop-lens-pointer", "desktop-motion", "neo-atrium/spr
 # Boot tests: desktop_full_boot's session with the spring (and park), the
 # bloom held at frame 4 until the pointer moves; the kill variant then kills
 # the Lens (the close from mid-bloom); the RM twin under Reduce Motion.
-desktop-spring-boot-test = ["desktop-lens-spring", "desktop-full-boot-test", "desktop-park"]
+# The hold and the frame lines alone, for any session (relay 981 follow-up).
+desktop-spring-hold-test = ["desktop-lens-spring"]
+desktop-spring-boot-test = ["desktop-spring-hold-test", "desktop-full-boot-test", "desktop-park"]
 desktop-spring-kill-test = ["desktop-spring-boot-test"]
 desktop-spring-rm-boot-test = ["desktop-lens-spring", "desktop-full-boot-test", "desktop-park", "reduce-motion"]
 # OT-22 rung 1 (kernel `wait-multiplex`): every WM loop that polled in a
@@ -428,6 +430,8 @@ login-attempts-per-boot-control = ["login-backoff-test"]
 lock-spawn-test = ["lock-boot-test"]
 # `lock_idle`: the idle time is 6 s instead of 10 min.
 lock-idle-test = ["lock-boot-test"]
+# OT-127 I4b: `login_spring_lock`: a bloom held mid-flight, then Super+L.
+lock-spring-test = ["lock-boot-test", "desktop-spring-hold-test"]
 # `lock_stall` (AAG F3): Arthur stalls in its handshake; Super+L must lock.
 lock-stall-test = ["lock-boot-test"]
 # `lock_park` (L2b): Arthur never receives the WM's reply; Super+L must lock.

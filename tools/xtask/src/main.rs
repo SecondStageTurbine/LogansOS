@@ -5251,6 +5251,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-127 I4b: the lock over a Lens bloom held mid-flight (Super+L at
+        // the hold): the spring is cut before the lock engages, no spring
+        // frame follows, and the locked screen stays the lock's.
+        name: login_scenarios::LOGIN_SPRING_LOCK_SCENARIO,
+        feature: "neo-test-lock-spring",
+        user_feature: Some("lock-spring-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-66 L2 (AAG F3): Arthur stalls before its 'M'; Super+L locks
         // during the stall, not after it.
         name: login_scenarios::LOGIN_LOCK_STALL_SCENARIO,
@@ -11118,6 +11128,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-spring-boot-test")
         | Some("desktop-spring-kill-test")
         | Some("desktop-spring-rm-boot-test")
+        | Some("lock-spring-test")
         | Some("desktop-intro")
         | Some("desktop-intro-boot-test")
         | Some("install-atrium-boot-test")
@@ -11353,6 +11364,16 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("login-attempts-per-boot-control")
         | Some("settings-cut-test")
         | Some("lock-idle-test") => vec!["desktop-session-boot-test", "desktop-home"],
+        // OT-127 I4b: the lock over a held bloom. The spring scenarios'
+        // Arthur (he opens the Lens on `list /` and ends with the session),
+        // with `desktop-resize`: the login image's WM refuses a buffer
+        // import without it.
+        Some("lock-spring-test") => vec![
+            "desktop-session-boot-test",
+            "desktop-home",
+            "desktop-lens",
+            "desktop-resize",
+        ],
         // OT-66 L2: the product's Arthur (no model) talking to the full
         // desktop's WM, with the lock probe's pictures and emblem.
         Some("lock-spawn-test") => vec![

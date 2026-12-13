@@ -43,9 +43,9 @@ pub struct LensSpring {
     /// The longest a park overslept this spring's next frame (CP-14).
     overslept_ns: u64,
     /// Test only: frozen at a frame until released (§6's hold).
-    #[cfg(feature = "desktop-spring-boot-test")]
+    #[cfg(feature = "desktop-spring-hold-test")]
     held: Option<Option<(i32, i32)>>,
-    #[cfg(feature = "desktop-spring-boot-test")]
+    #[cfg(feature = "desktop-spring-hold-test")]
     hold_done: bool,
 }
 
@@ -63,9 +63,9 @@ impl LensSpring {
             start_ns: now,
             presented: 0,
             overslept_ns: 0,
-            #[cfg(feature = "desktop-spring-boot-test")]
+            #[cfg(feature = "desktop-spring-hold-test")]
             held: None,
-            #[cfg(feature = "desktop-spring-boot-test")]
+            #[cfg(feature = "desktop-spring-hold-test")]
             hold_done: false,
         }
     }
@@ -80,7 +80,7 @@ impl LensSpring {
 }
 
 /// The frame the boot test holds a bloom at (§6).
-#[cfg(feature = "desktop-spring-boot-test")]
+#[cfg(feature = "desktop-spring-hold-test")]
 pub const HOLD_FRAME: u32 = 4;
 
 impl Scene {
@@ -183,7 +183,7 @@ impl Scene {
                 s.next_ns = now;
                 s.presented = 0;
                 s.overslept_ns = 0;
-                #[cfg(feature = "desktop-spring-boot-test")]
+                #[cfg(feature = "desktop-spring-hold-test")]
                 {
                     s.held = None;
                 }
@@ -228,7 +228,7 @@ impl Scene {
             return self.spring_cut(b"lock");
         }
         let now = monotonic_ns();
-        #[cfg(feature = "desktop-spring-boot-test")]
+        #[cfg(feature = "desktop-spring-hold-test")]
         if self.spring_held(now) {
             return Ok(());
         }
@@ -251,7 +251,7 @@ impl Scene {
             return Ok(());
         };
         s.presented += written.iter().filter(|r| !r.is_empty()).count() as u64;
-        #[cfg(feature = "desktop-spring-boot-test")]
+        #[cfg(feature = "desktop-spring-hold-test")]
         {
             Line::new()
                 .s(b"DESKTOP spring frame kind=")
@@ -274,7 +274,7 @@ impl Scene {
                     .emit();
             }
         }
-        #[cfg(not(feature = "desktop-spring-boot-test"))]
+        #[cfg(not(feature = "desktop-spring-hold-test"))]
         let _ = (weight, frames);
         let Some(s) = self.lens_spring.as_ref() else {
             return Ok(());
@@ -288,7 +288,7 @@ impl Scene {
     /// Test only: a held spring stays frozen until the pointer moves (the
     /// harness's release, after its capture); with
     /// `desktop-spring-kill-test` the release then kills the Lens.
-    #[cfg(feature = "desktop-spring-boot-test")]
+    #[cfg(feature = "desktop-spring-hold-test")]
     fn spring_held(&mut self, now: u64) -> bool {
         let sprite = self.sprite_at;
         let Some(s) = self.lens_spring.as_mut() else {
@@ -452,7 +452,7 @@ impl Scene {
     /// The park deadline a moving spring sets: its next frame (§3.4).
     pub(super) fn lens_spring_deadline(&self) -> u64 {
         match self.lens_spring.as_ref() {
-            #[cfg(feature = "desktop-spring-boot-test")]
+            #[cfg(feature = "desktop-spring-hold-test")]
             Some(s) if s.held.is_some() => u64::MAX,
             Some(s) => s.next_ns,
             None => u64::MAX,

@@ -625,7 +625,11 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
                 super::action_log::report();
                 super::permission::end_client();
             }
-            #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+            #[cfg(any(
+                feature = "lock-terminal-test",
+                feature = "arthur-stall-test",
+                feature = "lock-spring-test"
+            ))]
             end_arthur();
             libneo::sys_exit(0);
         }
@@ -636,15 +640,27 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
 /// `login_terminal_lock`: the session's Arthur is the product's (it opens the
 /// terminal on `open terminal`), which never exits by itself, so the boot
 /// test ends it, as `arthur-actions-test` does.
-#[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+#[cfg(any(
+    feature = "lock-terminal-test",
+    feature = "arthur-stall-test",
+    feature = "lock-spring-test"
+))]
 static ARTHUR: AtomicU32 = AtomicU32::new(u32::MAX);
 
-#[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+#[cfg(any(
+    feature = "lock-terminal-test",
+    feature = "arthur-stall-test",
+    feature = "lock-spring-test"
+))]
 pub fn note_arthur(process: libneo::ProcessHandle) {
     ARTHUR.store(process.0, Ordering::Release);
 }
 
-#[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+#[cfg(any(
+    feature = "lock-terminal-test",
+    feature = "arthur-stall-test",
+    feature = "lock-spring-test"
+))]
 fn end_arthur() {
     let handle = ARTHUR.load(Ordering::Acquire);
     if handle != u32::MAX {
@@ -752,6 +768,7 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-spring-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test",
         feature = "arthur-actions-test",
@@ -785,6 +802,7 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-spring-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test"
     ))]
