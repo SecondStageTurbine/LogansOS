@@ -29,12 +29,20 @@ The controller ends masked, and the interrupt that caused it is already counted.
 returns `Idle`, so it never re-arms. Interrupts stay off until something else enables INTCTL (a stream START, through
 `hw_start`).
 
-The driver keeps working, because the service polls every tick (it drains the RIRB and reads stream positions
-whether or not an interrupt came). The cost of the defect is:
-- interrupt-driven latency is lost (verb responses and period completions wait for the next tick);
-- the storm gate sees no interrupts, so it measures nothing.
+**The consequence, exactly (relay 1007 item 1).** What this trace demonstrates is a persistent loss of controller
+interrupt delivery: INTCTL stays masked until something else enables it, such as a playback START
+(`hda_start`'s `intctl_enable!`). It is **not** shown to stall a stream, lose a period or cause a storm:
+- playback and capture keep polling their stream positions every service pass;
+- the service sleeps one tick between passes whether or not an interrupt came;
+- verb callers poll for their responses.
 
-On a controller whose streams all stop, it can stay masked for good.
+So no audio path here waits on the interrupt, and an earlier draft's "interrupt-driven latency is lost" was wrong:
+that latency doesn't exist in this driver. What is lost is:
+- the masked interrupt path;
+- the IRQ diagnostics, which freeze;
+- the storm gate's sampling (it sees no interrupts, so it measures nothing).
+
+No audible symptom is proven.
 
 ## The smallest fix: re-arm on a count published after the mask
 1. The service's delta reads `MASKS` instead of `IRQS`: a count the handler bumps only after its mask write.
@@ -81,6 +89,27 @@ recovery, playback, the bring-up and capture cells.
 **Host:** the gate's logic is unchanged (`hda_logic::observe` takes a delta either way). A host model like
 `window_model.rs` can walk the handler's and service's steps for both delta sources. With `IRQS` an interleaving
 leaves the controller masked with nothing pending; with `MASKS` none does.
+
+## Pitfall-bank consultation (relay 1007 item 5)
+Entries on `main` are cited from `main`. CP-122 is on the audio stack (#231 @ `4834bae87`), CP-123 on the
+deferred-log branch (`ea24e440d`) and CP-124 on the codec-identity branch (`0b6a8b20e`), none landed yet. Their
+content is cited from those revisions, not inferred from the numbers.
+
+| CP | Its trap | This change | Discriminator |
+|---|---|---|---|
+| CP-72 (an edge-triggered line left asserted when the ISR returns) | An edge source that is still asserted at ISR exit never interrupts again. | **Not applicable as written.** HDA uses MSI, and the handler acknowledges every status bit it read. This race isn't the device's line; it's the driver re-enabling INTCTL before its own mask lands. The shared rule (re-check after the last acknowledgement, so no event is lost between acknowledgement and re-enable) is what the fix applies to the enable: the service re-enables only on a count published after the mask. | `audio_hda_rearm_race` and its off control (below). |
+| CP-75 (a level-triggered line EOI'd or unmasked while the device still asserts it) | Unmask while still asserted gives a storm. | **Guarded, unchanged.** The service re-enables only after a pass that made progress, and the storm gate quarantines after three fruitless passes. The fix changes which count the gate reads, not its rule: the gate gets the same deltas, later. | `audio_hda_storm` (fruitless interrupts must still quarantine, pending bounded); host `storm_gate_quarantines_after_three_fruitless_passes`. |
+| CP-76 (two writers interleaving on the I/O APIC's index/data pair) | An index/data register pair written from two contexts. | **Not applicable.** HDA's INTCTL is a direct 32-bit register, not an index/data pair; its enabling writers are serialised by the driver lock. Recorded because the ordering here is also between two writers (the handler's mask, the service's enable) of one register. | Review item. |
+| CP-116 (a driver that starts its service thread from its boot probe) | Interrupts taken before the service exists. | **Unchanged.** The handler still masks on entry; before the service runs, the controller stays masked. With the fix, an interrupt taken before the service exists bumps `MASKS` after its mask, and the service's first pass sees it and re-arms (the same `rearms > 0` that `audio_hda_codec_identity` requires). | `audio_hda_codec_identity` (`rearms > 0`), `audio_hda_no_iommu`. |
+| CP-122 (authority checked at lookup, used after the revoke returned; #231 @ `4834bae87`) | Publication after revoke. | **Not touched, and teardown checked.** The case relay 1007 names: the last handle closes while an interrupt is pending. Teardown runs `hw_stop` first, which removes the stream's bit from `intctl` under the driver lock. A later re-arm, on either count source, writes the current `intctl` without that bit, so pending mask credit can't restore a removed stream's interrupt. The fix changes only the count the service reads. | `audio_hda_playback` (revoke legs), `audio_hda_revoke`, `audio_hda_recovery`. |
+| CP-123 (a serial print under a driver lock; `ea24e440d`) | A wait under the driver lock. | **Not applicable.** The fix adds one MMIO read in the handler (no lock) and no print anywhere. | `audio_hda_bringup_capture_churn` (START hold bound) stays armed. |
+| CP-124 (a counter shared by an interrupt handler and thread context that brackets an MMIO write; `0b6a8b20e`) | Classifying a read by a thread-side counter can excuse a fault. | **Applies to the method, and avoided.** The fix doesn't classify: the service consumes a count the handler publishes after a non-posted read-back of its own mask (Release), loaded with Acquire. It records this race as CP-124's product finding. The test-only window protocol there is independent, and is unchanged by this fix. | `audio_hda_rearm_race` (on) and `audio_hda_rearm_race_off` (must fail with `audio_hda_left_masked`), plus a host model of both count sources. |
+| Release/Acquire on a count (CP-9, store→load reordering) | A count read before the write it stands for. | **Guarded.** On x86 the `lock add` orders the earlier MMIO read and the mask write before the count is published, and the read-back makes the mask non-posted first. The Release/Acquire states the order for other architectures. | Review item; the host model. |
+
+**Teardown rows (relay 1007).** Closing the last handle while an interrupt is pending removes that stream's bit
+(`hw_stop`, from `teardown`), as above. If the handler's `MASKS` bump lands after teardown, the next pass sees a delta and re-arms with the
+current `intctl`, which lacks the bit. That is one harmless re-enable of the controller summary bit, bounded by the
+storm gate.
 
 ## The off mode (PM, 2026-12-13)
 The fix ships behind a feature, `audio-hda-rearm-after-mask`, on by default in every image that builds
