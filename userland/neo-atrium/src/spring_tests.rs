@@ -349,7 +349,38 @@ fn entry_points_clamp_outside_the_domain() {
     m.fling(i64::MIN);
     for _ in 0..MAX_FRAMES {
         let v = m.step();
-        assert!(v.abs() <= POS_MAX + X_MAX, "{v}");
+        assert!(v.abs() <= POS_MAX, "{v}");
         assert!(m.velocity().abs() <= U_MAX);
+    }
+}
+
+/// Relay 932: the reviewer's input. At the position maximum with the
+/// velocity maximum, one step would carry the value past the domain; it
+/// stops at the edge instead, still. Every step of every named spring from
+/// the domain's corners returns a value within ±POS_MAX.
+#[test]
+fn a_step_never_returns_a_value_past_the_domain() {
+    let mut m = Motion::at_rest(Spring::new(SNAPPY), POS_MAX);
+    m.fling(U_MAX);
+    assert_eq!(m.step(), POS_MAX);
+    assert_eq!(m.velocity(), 0, "stopped at the edge");
+    for spec in [SNAPPY, BLOOM, GENTLE, OVER] {
+        for (at, target, u) in [
+            (POS_MAX, -POS_MAX, U_MAX),
+            (POS_MAX, -POS_MAX, -U_MAX),
+            (-POS_MAX, POS_MAX, U_MAX),
+            (-POS_MAX, POS_MAX, -U_MAX),
+            (POS_MAX, POS_MAX, U_MAX),
+            (-POS_MAX, -POS_MAX, -U_MAX),
+        ] {
+            let mut m = Motion::at_rest(Spring::new(spec), at);
+            m.retarget(target);
+            m.fling(u);
+            for _ in 0..MAX_FRAMES {
+                let v = m.step();
+                assert!(v.abs() <= POS_MAX, "{spec:?} {at} {target} {u}: {v}");
+            }
+            assert_eq!(m.value(), m.target());
+        }
     }
 }

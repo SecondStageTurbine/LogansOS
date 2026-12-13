@@ -37,7 +37,8 @@
 //! ±[`X_MAX`] (the distance between any two positions); a velocity within
 //! ±[`U_MAX`] (2²⁴ a frame). Every public entry point clamps its argument into
 //! the domain, and the step clamps its result into it, so nothing outside
-//! is ever held. The matrix is private, built only by [`Spring::new`], and its
+//! is ever held: [`Motion::value`] is always within ±`POS_MAX` (a motion that
+//! reaches the edge stops there, still). The matrix is private, built only by [`Spring::new`], and its
 //! entries lie within ±[`M_MAX`] (2³², four in Q30; the real springs' are
 //! within 1.1). Inside the domain the step cannot overflow or narrow: each
 //! product is at most 2³²·2²⁵ = 2⁵⁷, their sum 2⁵⁸, and the result 2²⁸
@@ -281,7 +282,8 @@ impl Motion {
         *self = Self::at_rest(self.spring, target);
     }
 
-    /// One frame; returns the new value.
+    /// One frame; returns the new value, always within ±[`POS_MAX`] (a
+    /// motion that reaches the edge stops there, its velocity zeroed).
     pub fn step(&mut self) -> i64 {
         if self.at_rest_now() {
             return self.target;
@@ -292,8 +294,17 @@ impl Motion {
             self.x = 0;
             self.u = 0;
         } else {
-            self.x = x;
-            self.u = u;
+            // Relay 932: the value stays within ±POS_MAX. A motion that
+            // would carry it past the edge stops at the edge, still.
+            let lo = -POS_MAX - self.target;
+            let hi = POS_MAX - self.target;
+            if x < lo || x > hi {
+                self.x = x.clamp(lo, hi);
+                self.u = 0;
+            } else {
+                self.x = x;
+                self.u = u;
+            }
         }
         self.value()
     }
