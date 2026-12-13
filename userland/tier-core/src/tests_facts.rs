@@ -323,8 +323,8 @@ fn the_settings_packing_round_trips() {
         ..STORED
     };
     assert_eq!(facts_cpus_key(&f), 0x000E_0010);
-    assert_eq!(facts_from_keys(0x000E_0010, AVX2 | VNNI, 0), Some(f));
-    assert_eq!(facts_from_keys(0, AVX2, 0), None);
+    assert_eq!(facts_from_keys(0x000E_0010, AVX2 | VNNI, 0), Ok(Some(f)));
+    assert_eq!(facts_from_keys(0, 0, 0), Ok(None));
     let n = Notice {
         fields: FIELD_FEATURES | FIELD_GPU,
         from_cpus: 16,
@@ -332,6 +332,51 @@ fn the_settings_packing_round_trips() {
         from_gpu_gib: 8,
     };
     assert_eq!(notice_key(&n), 0x0010_0006);
-    assert_eq!(notice_from_keys(0x0010_0006, AVX2 | VNNI, 8), n);
-    assert_eq!(notice_from_keys(0x0010_0000, 1, 1), NONE);
+    assert_eq!(notice_from_keys(0x0010_0006, AVX2 | VNNI, 8), Ok(n));
+    assert_eq!(notice_from_keys(0, 0, 0), Ok(NONE));
+}
+
+/// Relay 882 item 4: every value no boot writes is refused, one per shape.
+#[test]
+fn malformed_facts_keys_are_refused() {
+    use Malformed::*;
+    for (cpus, features, gpu, want) in [
+        (0, AVX2, 0, FactsStrayFields),
+        (0, 0, 8, FactsStrayFields),
+        (0x0001_0000, 0, 0, FactsNoCpus),
+        (0x0000_0001, 0, 0, FactsNoAdmitted),
+        (0x0011_0010, 0, 0, FactsAdmittedAboveReported),
+        (0x0010_0010, 0x10, 0, FactsUndefinedFeature),
+    ] {
+        assert_eq!(
+            facts_from_keys(cpus, features, gpu),
+            Err(want),
+            "{cpus:#x} {features:#x} {gpu}"
+        );
+    }
+    // The edges that are valid: one CPU, all admitted; B equal to A.
+    assert!(facts_from_keys(0x0001_0001, 0, 0).is_ok());
+    assert!(facts_from_keys(0x0010_0010, 0xF, 0).is_ok());
+}
+
+#[test]
+fn malformed_notice_keys_are_refused() {
+    use Malformed::*;
+    for (n, from_features, from_gpu, want) in [
+        (0x0000_0008, 0, 0, NoticeUndefinedField),
+        (0x0010_0100, 0, 0, NoticeUndefinedField),
+        (0x0010_0000, 0, 0, NoticeStrayFrom),
+        (0, AVX2, 0, NoticeStrayFrom),
+        (0, 0, 8, NoticeStrayFrom),
+        (0x0000_0001, 0, 0, NoticeNoFromCpus),
+        (0x0010_0002, 0x10, 0, NoticeUndefinedFeature),
+    ] {
+        assert_eq!(
+            notice_from_keys(n, from_features, from_gpu),
+            Err(want),
+            "{n:#x} {from_features:#x} {from_gpu}"
+        );
+    }
+    // A GPU-only notice needs no "from" A.
+    assert!(notice_from_keys(0x0000_0004, 0, 8).is_ok());
 }

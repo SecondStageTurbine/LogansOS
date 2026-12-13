@@ -22,21 +22,49 @@ pub struct State {
     pub tx: facts::BootTx,
 }
 
-/// The stored facts, run and notice, from the settings in force.
+/// The stored facts, run and notice, from the settings in force. A stored
+/// value no boot writes (relay 882 item 4) is logged and treated as absent:
+/// facts as none stored (this boot classifies as first and writes fresh
+/// ones), a notice as none pending (the boot's write clears it). Never
+/// trusted.
 fn stored(s: &Settings) -> (Option<facts::Facts>, CoreRun, facts::Notice) {
+    let stored_facts = match facts::facts_from_keys(
+        s.get(Key::FactsCpus),
+        s.get(Key::FactsFeatures),
+        s.get(Key::FactsGpuGib),
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            refused(b"facts", e);
+            None
+        }
+    };
+    let notice = match facts::notice_from_keys(
+        s.get(Key::Notice),
+        s.get(Key::NoticeFromFeatures),
+        s.get(Key::NoticeFromGpuGib),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            refused(b"notice", e);
+            facts::Notice::default()
+        }
+    };
     (
-        facts::facts_from_keys(
-            s.get(Key::FactsCpus),
-            s.get(Key::FactsFeatures),
-            s.get(Key::FactsGpuGib),
-        ),
+        stored_facts,
         CoreRun::from_raw(s.get(Key::CoreRun)).unwrap_or(CoreRun::Normal),
-        facts::notice_from_keys(
-            s.get(Key::Notice),
-            s.get(Key::NoticeFromFeatures),
-            s.get(Key::NoticeFromGpuGib),
-        ),
+        notice,
     )
+}
+
+fn refused(what: &[u8], e: facts::Malformed) {
+    Line::new()
+        .s(b"TIER stored ")
+        .s(what)
+        .s(b" refused reason=")
+        .n(e as u64)
+        .s(b"\n")
+        .emit();
 }
 
 /// `s` with a transaction's writes applied. Every value is in its key's

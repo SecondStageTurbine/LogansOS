@@ -328,18 +328,65 @@ pub const fn facts_cpus_key(f: &Facts) -> u32 {
     (f.cpus_reported & 0xFFFF) | (f.cpus_admitted_max & 0xFFFF) << 16
 }
 
-/// The stored facts from `FactsCpus`, `FactsFeatures` and `FactsGpuGib`;
-/// `None` when nothing is stored (`FactsCpus` 0).
-pub const fn facts_from_keys(cpus: u32, features: u32, gpu_gib: u32) -> Option<Facts> {
+/// A stored value no boot writes (relay 882 item 4). The session treats it
+/// as absent, logs it, and never trusts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Malformed {
+    /// `FactsCpus` 0 with features or GPU memory stored.
+    FactsStrayFields,
+    /// A of 0 with a maximum B stored.
+    FactsNoCpus,
+    /// A maximum B of 0: every boot admits at least its boot CPU.
+    FactsNoAdmitted,
+    /// A maximum B above A.
+    FactsAdmittedAboveReported,
+    /// A feature bit no CPU reports.
+    FactsUndefinedFeature,
+    /// A notice bit outside the defined fields, or bits 8-15 set.
+    NoticeUndefinedField,
+    /// No field pending, but a "from" value stored.
+    NoticeStrayFrom,
+    /// The cores field pending with a "from" A of 0.
+    NoticeNoFromCpus,
+    /// A "from" feature bit no CPU reports.
+    NoticeUndefinedFeature,
+}
+
+/// The stored facts from `FactsCpus`, `FactsFeatures` and `FactsGpuGib`:
+/// `Ok(None)` when nothing is stored (all three 0), and `Err` for any value
+/// no boot writes.
+pub const fn facts_from_keys(
+    cpus: u32,
+    features: u32,
+    gpu_gib: u32,
+) -> Result<Option<Facts>, Malformed> {
     if cpus == 0 {
-        return None;
+        return if features == 0 && gpu_gib == 0 {
+            Ok(None)
+        } else {
+            Err(Malformed::FactsStrayFields)
+        };
     }
-    Some(Facts {
-        cpus_reported: cpus & 0xFFFF,
-        cpus_admitted_max: cpus >> 16,
+    let reported = cpus & 0xFFFF;
+    let admitted_max = cpus >> 16;
+    if reported == 0 {
+        return Err(Malformed::FactsNoCpus);
+    }
+    if admitted_max == 0 {
+        return Err(Malformed::FactsNoAdmitted);
+    }
+    if admitted_max > reported {
+        return Err(Malformed::FactsAdmittedAboveReported);
+    }
+    if features & !crate::CpuFeatures::ALL != 0 {
+        return Err(Malformed::FactsUndefinedFeature);
+    }
+    Ok(Some(Facts {
+        cpus_reported: reported,
+        cpus_admitted_max: admitted_max,
         features,
         gpu_gib,
-    })
+    }))
 }
 
 /// `Notice`: the changed fields in bits 0-7, the "from" A in bits 16-31.
@@ -348,20 +395,40 @@ pub const fn notice_key(n: &Notice) -> u32 {
 }
 
 /// The pending notice from `Notice`, `NoticeFromFeatures` and
-/// `NoticeFromGpuGib`.
-pub const fn notice_from_keys(n: u32, from_features: u32, from_gpu_gib: u32) -> Notice {
-    if n & FIELDS_ALL == 0 {
-        return Notice {
-            fields: 0,
-            from_cpus: 0,
-            from_features: 0,
-            from_gpu_gib: 0,
+/// `NoticeFromGpuGib`: none when all three are 0, and `Err` for any value no
+/// boot writes (undefined bits are refused, not masked).
+pub const fn notice_from_keys(
+    n: u32,
+    from_features: u32,
+    from_gpu_gib: u32,
+) -> Result<Notice, Malformed> {
+    let fields = n & 0xFFFF;
+    let from_cpus = n >> 16;
+    if fields & !FIELDS_ALL != 0 {
+        return Err(Malformed::NoticeUndefinedField);
+    }
+    if fields == 0 {
+        return if n == 0 && from_features == 0 && from_gpu_gib == 0 {
+            Ok(Notice {
+                fields: 0,
+                from_cpus: 0,
+                from_features: 0,
+                from_gpu_gib: 0,
+            })
+        } else {
+            Err(Malformed::NoticeStrayFrom)
         };
     }
-    Notice {
-        fields: n & FIELDS_ALL,
-        from_cpus: n >> 16,
+    if fields & FIELD_CORES != 0 && from_cpus == 0 {
+        return Err(Malformed::NoticeNoFromCpus);
+    }
+    if from_features & !crate::CpuFeatures::ALL != 0 {
+        return Err(Malformed::NoticeUndefinedFeature);
+    }
+    Ok(Notice {
+        fields,
+        from_cpus,
         from_features,
         from_gpu_gib,
-    }
+    })
 }
