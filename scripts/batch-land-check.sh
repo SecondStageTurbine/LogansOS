@@ -70,7 +70,7 @@ echo "batch-land-check: running from $(git rev-parse --short "${head_commit:-HEA
 if [[ -z "${MAIN_REF:-}" ]]; then
   if ! remote_tip="$(gh api "repos/${REPO}/git/ref/heads/main" --jq .object.sha 2>/dev/null)" \
       || ! grep -qx '[0-9a-f]\{40\}' <<<"$remote_tip"; then
-    echo "batch-land-check: STALE CHECK FAILED. Could not read main's tip from GitHub, so this checkout's ${main_ref} can't be shown to be current. Nothing was checked." >&2
+    echo "batch-land-check: STALE CHECK FAILED. Could not read main's tip from GitHub, so this checkout's ${main_ref} can't be shown to be current. Nothing was checked. Check that gh can reach the repository (gh api repos/${REPO}/git/ref/heads/main) and run this again." >&2
     exit 8
   fi
   if [[ "$remote_tip" != "$main_tip" ]]; then
@@ -82,8 +82,11 @@ if [[ "$head_commit" != "$main_tip" ]]; then
   echo "batch-land-check: STALE. This checkout is at $(git rev-parse --short "${head_commit:-HEAD}" 2>/dev/null || echo '?'), not at ${main_ref} ($(git rev-parse --short "$main_tip")), so the batch scripts it runs are not main's. Nothing was checked. Run: git checkout --detach ${main_ref}" >&2
   exit 8
 fi
-if [[ -n "$(git status --porcelain --untracked-files=no -- scripts/ 2>/dev/null)" ]]; then
-  echo "batch-land-check: STALE. scripts/ has uncommitted changes in this checkout, so the batch scripts it runs are not main's. Nothing was checked." >&2
+# Untracked files count: a script nobody committed is not main's either. A
+# git status that fails is not read as "no change".
+if ! scripts_changed="$(git status --porcelain --untracked-files=all -- scripts/ 2>/dev/null)" \
+    || [[ -n "$scripts_changed" ]]; then
+  echo "batch-land-check: STALE. scripts/ has uncommitted or untracked files in this checkout, so the batch scripts it runs are not main's. Nothing was checked. See them with: git status -- scripts/ ; put them aside with: git stash push --include-untracked -- scripts/" >&2
   exit 8
 fi
 

@@ -750,7 +750,7 @@ A batch can be gated on that commit while the batches ahead of it are still runn
      rule above), and it is then assembled on that `main`.
 - **The landing folder must be current.** The check refuses, with exit 8 and before reading anything, when the
   folder it runs in is not at `main`'s tip, when that folder's `origin/main` is not GitHub's `main`, or when its
-  `scripts/` has uncommitted changes. A stale folder runs old batch scripts against an old `main` (2026-12-13: it
+  `scripts/` has uncommitted or untracked files. A stale folder runs old batch scripts against an old `main` (2026-12-13: it
   failed to assemble a batch that merges cleanly). The message gives the command: `git fetch origin main && git
   checkout --detach origin/main`. The check leaves the folder at the commit to land, so after each landing, fetch
   and return to `origin/main` before the next check.

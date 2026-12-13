@@ -1144,6 +1144,11 @@ fn a_stale_landing_folder_is_refused() {
         out.contains("Could not read main's tip from GitHub"),
         "{out}"
     );
+    // Every refusal says what to run (Atlas, relay 836, item 5).
+    assert!(
+        out.contains("gh api repos/owner/name/git/ref/heads/main"),
+        "{out}"
+    );
 
     // With MAIN_REF set, the folder must still be at that ref.
     git(&dir, &["checkout", "-q", "--detach", &newer]);
@@ -1156,7 +1161,27 @@ fn a_stale_landing_folder_is_refused() {
     git(&dir, &["add", "scripts/batch-x.sh"]);
     let (code, out) = runs.land_from_here(7, Some(&base));
     assert_eq!(code, STALE, "{out}");
-    assert!(out.contains("scripts/ has uncommitted changes"), "{out}");
+    assert!(
+        out.contains("scripts/ has uncommitted or untracked files"),
+        "{out}"
+    );
+    assert!(
+        out.contains("git stash push --include-untracked -- scripts/"),
+        "{out}"
+    );
+    // An untracked file under scripts/ counts too.
+    git(&dir, &["rm", "-q", "--cached", "scripts/batch-x.sh"]);
+    assert_eq!(
+        git(&dir, &["status", "--porcelain", "--untracked-files=no"]),
+        ""
+    );
+    let (code, out) = runs.land_from_here(7, Some(&base));
+    assert_eq!(code, STALE, "{out}");
+    assert!(out.contains("uncommitted or untracked"), "{out}");
+    // With scripts/ as main has it, the same folder lands.
+    fs::remove_dir_all(dir.join("scripts")).unwrap();
+    let (code, out) = runs.land_from_here(7, Some(&base));
+    assert_eq!(code, LAND, "{out}");
     let _ = fs::remove_dir_all(&dir);
 }
 
